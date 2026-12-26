@@ -80,6 +80,7 @@
 - Keep Miso Git open if you go on working with the mouse after choosing to wait for git, in the Metal prototype.
 - Do nothing in Miso Git, and say what changed, when another program changed the repository after you were asked. Never write over a file that git ignores, such as an `.env`, in the Metal prototype.
 - Keep what was typed in a file whose save fails while Miso Code asks about another one, in the Metal prototype.
+- Say why when Miso Code can’t show a file in the Finder, in the Metal prototype. Nothing happened when it was gone.
 
 ## 0.2.0 · 2026-12-24
 
