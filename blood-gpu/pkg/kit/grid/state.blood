@@ -50,6 +50,14 @@ pub struct State {
     priv lay: Layout = Layout {}
     priv picks: kit.list.Picks
     priv held: kit.scroll.Held = kit.scroll.Held.new()
+    /// Sideways, for free cells beyond the edge.
+    priv slide: kit.scroll.Held = kit.scroll.Held.new()
+    /// What a person moves goes to whole places.
+    priv snaps: bool = false
+    priv news: Option<SeatNews> = .None
+    /// Where in the content the hand took hold.
+    priv took_x: f32 = 0.0
+    priv took_y: f32 = 0.0
     priv box: ui.Id = ui.Id.none()
     priv calm: bool = false
     /// To come into sight once the size is known.
@@ -59,6 +67,8 @@ pub struct State {
     /// What was taken from here last. It stays in the hand when a folder that opened shows other cells.
     priv hand: kit.list.Hand = kit.list.Hand.new()
     priv band: Option<Band> = .None
+    /// Where among free cells the hand is, as in the last draw.
+    priv over: Option<Target> = .None
     /// When the grid last scrolled under the hand.
     priv crept: u64 = 0
     /// The cell under what the hand holds.
@@ -94,13 +104,23 @@ struct Band {
 @derive(Copy) struct Slow { cell: u64, since: u64 }
 struct Edit { cell: u64, name: kit.Renaming }
 
-/// The pointer, in the box and from its top left in the window. `up` is how far the content was scrolled.
-@derive(Copy, Eq) pub struct Spot { priv x: f32, priv y: f32, priv left: f32, priv top: f32, priv up: f32 }
-@derive(Copy, Eq) pub enum Target { On(u64), Before(u64), Inside }
+/// The pointer, in the box and from its top left in the window. `up` and `over` are how far the content was scrolled.
+@derive(Copy, Eq) pub struct Spot {
+    priv x: f32, priv y: f32, priv left: f32, priv top: f32, priv up: f32, priv over: f32 = 0.0
+}
+@derive(Copy, Eq) pub enum Target {
+    On(u64), Before(u64), Inside
+    /// What the hand took from here goes so far from where it was.
+    By { dx: f32, dy: f32 }
+    /// Something new comes among free cells, at this point of the content.
+    Near { x: f32, y: f32 }
+}
 
 pub enum Msg {
     Sized { box: ui.Id, w: f32, h: f32, calm: bool }
     Roll(kit.scroll.HeldMsg)
+    /// The same sideways.
+    Slide(kit.scroll.HeldMsg)
     Press { hit: Option<(u64, bool)>, at: Spot, clicks: u32, mods: ui.Mods, front: bool }
     Pull(Spot)
     Release(Spot)
@@ -116,6 +136,7 @@ pub enum Msg {
     Key { key: ui.KeyIn, mods: ui.Mods }
     Type(str)
     Aim(Option<u64>)
+    Over(Option<Target>)
     /// Something was held over the cell long enough.
     Spring
     Slow
@@ -134,6 +155,8 @@ pub enum Msg {
     Before(u64)
     /// Somewhere else in the grid.
     Inside
+    /// Cells of a free grid were moved in it. That is done already: see `State.take_news`.
+    Moved
 }
 
 /// What the owner should do or know. Cells are named by their ids.
@@ -170,7 +193,10 @@ pub fn State.new(name: str, look: Look = Look {}, move o: Options = Options {}) 
 /// is there stays chosen.
 pub fn State.show(mut s: State, move ids: Vec<str>, move groups: Vec<Group> = []) {
     let all: Vec<Group> = if groups.is_empty() { [Group { title: "", count: ids.len() }] } else { move groups }
-    if ids == s.ids && all == s.lay.groups { return }
+    if ids == s.ids && all == s.lay.groups && s.lay.free is .None { return }
+    s.change(move ids, move all, .None)
+}
+fn State.change(mut s: State, move ids: Vec<str>, move all: Vec<Group>, move free: Option<Free>) {
     let old = std.mem.replace(mut s.ids, move ids)
     let places = std.Map.new<str, u64>()
     let follows = !s.picks.is_new() || s.grab is .Some(_) || s.edit is .Some(_) || s.pending is .Some(_)
@@ -194,7 +220,9 @@ pub fn State.show(mut s: State, move ids: Vec<str>, move groups: Vec<Group> = []
     s.aim = .None
     s.slow = .None
     s.lay.groups = move all
+    s.lay.free = move free
     s.lay.lay()
+    s.settle_seats()
     s.settle(s.held.target())
 }
 /// Another size of the pictures or the names. What was at the top stays there.
@@ -208,8 +236,10 @@ pub fn State.set_look(mut s: State, look: Look) {
 }
 /// How the cells look now, for the controls that change it.
 pub fn State.look(s: State) -> Look { s.lay.look }
-priv fn State.settle(mut s: State, at: f32) {
+fn State.settle(mut s: State, at: f32) {
     s.held.all = s.lay.all
+    s.slide.all = s.lay.wide()
+    if s.slide.target() > s.slide.most() || s.lay.free is .None { s.slide.put(0.0) }
     // A shorter grid can't stay where the longer one was.
     if s.held.view > 0.0 && at != s.held.target() || at > s.held.most() { s.held.put(at) }
 }
@@ -242,12 +272,15 @@ pub fn State.focus_id(s: State) -> ui.Id { s.box.child("cells") }
 /// A cell, for a menu beside it or something that flies out of it.
 pub fn State.cell_id(s: State, id: str) -> Option<ui.Id> {
     let i = s.find(id)?
-    .Some(s.focus_id().child("line").index(s.lay.row_of(i)).child("cell").index(id.hash()))
+    let line = s.focus_id().child("line").index(s.lay.row_of(i))
+    let hold = if s.lay.free is .Some(_) { line.child("seat").index(id.hash()) } else { line }
+    .Some(hold.child("cell").index(id.hash()))
 }
 priv fn State.place(s: State, t: Target) -> Place {
     match t {
         .On(i) => if i < s.ids.len() { .On(s.ids[i].clone()) } else { .Inside }
-        .Before(i) => .Before(std.num.min(i, s.ids.len())), .Inside => .Inside
+        .Before(i) => .Before(std.num.min(i, s.ids.len())), .Inside | .Near { .. } => .Inside
+        .By { .. } => .Moved
     }
 }
 /// The same for the content. `own` is for what came from this grid.
@@ -255,9 +288,13 @@ fn State.target(s: State, x: f32, y: f32, own: bool, about: |u64| -> Item) -> Op
     if s.lay.hit(x, y) is .Some((i, _)) && about(i).takes && !(own && s.hand.has(s.ids[i])) {
         return .Some(.On(i))
     }
+    let mine = own && s.find(s.hand.id) is .Some(_)
+    if s.lay.free is .Some(_) {
+        return .Some(if mine { .By { dx: x - s.took_x, dy: y - s.took_y } } else { .Near { x, y } })
+    }
     if s.o.between { return .Some(.Before(s.lay.gap(x, y))) }
     // What is here already doesn't move.
-    if own && s.find(s.hand.id) is .Some(_) { .None } else { .Some(.Inside) }
+    if mine { .None } else { .Some(.Inside) }
 }
 
 /// Scrolls just far enough that the cell shows, and the heading with it if it is in the first line.
@@ -267,6 +304,10 @@ priv fn State.reveal(mut s: State, cell: u64, now: u64) {
         return
     }
     let (top, bottom) = s.around(cell)
+    if s.lay.free is .Some(_) {
+        let r = s.lay.room(cell)
+        s.slide.reveal(r.x - SIDE, r.right() + SIDE, now)
+    }
     if !s.calm { return s.held.reveal(top, bottom, now) }
     s.held.put(std.num.min(top, std.num.max(s.held.target(), bottom - s.held.view)))
 }
@@ -328,15 +369,23 @@ pub fn State.on<M>(mut s: State, move m: Msg, mut cmds: ui.Cmds<M>, about: |u64|
             if s.lay.w != w {
                 s.lay.w = w
                 s.lay.lay()
+                s.settle_seats()
             }
             s.held.all = s.lay.all
             s.held.view = h
+            s.slide.view = w
+            s.slide.all = s.lay.wide()
+            s.slide.put(s.slide.target())
             s.pending = .None
             s.held.put(at)
         }
         .Roll(m) => {
             s.slow = .None
             s.held.on(m, now)
+            return s.stretch_band(now)
+        }
+        .Slide(m) => {
+            s.slide.on(m, now)
             return s.stretch_band(now)
         }
         .Press { hit, at, clicks, mods, front } => {
@@ -389,6 +438,7 @@ pub fn State.on<M>(mut s: State, move m: Msg, mut cmds: ui.Cmds<M>, about: |u64|
         .Key { key, mods } => return s.key(key, mods, mut cmds, about)
         .Type(text) => return s.letters(text, now, about)
         .Aim(cell) => s.aim = match cell { .Some(cell) => .Some(Aim { cell, since: now }), .None => .None }
+        .Over(to) => s.over = to
         .Spring => if s.aim is .Some(a) && !a.done && a.cell < s.ids.len() {
             s.aim = .Some(Aim { done: true, ..a })
             return .Some(.Sprung(s.ids[a.cell].clone()))
@@ -399,6 +449,7 @@ pub fn State.on<M>(mut s: State, move m: Msg, mut cmds: ui.Cmds<M>, about: |u64|
         }
         .Land(t) => {
             s.aim = .None
+            s.put(t)
             return .Some(.Dropped(s.place(t)))
         }
         .Field(.Edit(change)) => return s.type_in(change)
@@ -434,7 +485,7 @@ priv fn State.press(
         let had = s.picks.count() > 0
         if plain { s.picks.clear() }
         if s.o.many {
-            s.band = .Some(Band { x: at.x, y: at.y + at.up, to: at, was: s.picks.now(), turns: mods.cmd })
+            s.band = .Some(Band { x: at.x + at.over, y: at.y + at.up, to: at, was: s.picks.now(), turns: mods.cmd })
         }
         return if plain && had { .Some(.Chose) } else { .None }
     }
@@ -450,7 +501,8 @@ priv fn State.press(
     let late = plain && had && !alone
     s.grab = .Some(Grab { cell, from: at, plain, late, again: plain && alone && on_name && front && clicks == 1 })
     if late || plain && alone { return .None }
-    s.picks.press(cell, mods)
+    // Free cells have no order that a person sees, so Shift adds the one and not all between.
+    s.picks.press(cell, if s.lay.free is .Some(_) && mods.shift { ui.Mods { cmd: true } } else { mods })
     .Some(.Chose)
 }
 
@@ -469,7 +521,9 @@ fn State.pull(mut s: State, to: Spot, now: u64, about: |u64| -> Item) -> Option<
     if !far(g.from, to) || !s.o.drags || !s.picks.has(g.cell) { return .None }
     s.grab = .Some(Grab { moved: true, ..g })
     let f = g.from
-    let from = s.lay.room(g.cell).offset(f.left, f.top - f.up)
+    let from = s.lay.room(g.cell).offset(f.left - f.over, f.top - f.up)
+    s.took_x = f.x + f.over
+    s.took_y = f.y + f.up
     let id = s.ids[g.cell].clone()
     s.hand = kit.list.Hand.of(id, about(g.cell).name, s.chosen())
     .Some(.Carry(.Lift { id, node: ui.NO_KEY, from, start_x: f.left + f.x, start_y: f.top + f.y, x, y }))
@@ -479,16 +533,16 @@ priv fn far(a: Spot, b: Spot) -> bool {
 }
 
 /// The rubber band in the content.
-fn State.band_rect(s: State, at: f32) -> Option<ui.Rect> {
+fn State.band_rect(s: State, over: f32, at: f32) -> Option<ui.Rect> {
     let .Some(b) = s.band else { return .None }
     if !b.moved { return .None }
-    let x = std.num.clamp(b.to.x, 0.0, std.num.max(s.lay.w, 0.0))
+    let x = std.num.clamp(b.to.x, 0.0, std.num.max(s.lay.w, 0.0)) + over
     let y = std.num.clamp(b.to.y, 0.0, std.num.max(s.held.view, 0.0)) + at
     let (left, top) = (std.num.min(x, b.x), std.num.min(y, b.y))
     .Some(ui.Rect.new(left, top, (x - b.x).abs(), (y - b.y).abs()))
 }
 priv fn State.stretch_band(mut s: State, now: u64) -> Option<Out> {
-    let r = s.band_rect(s.held.at(now))?
+    let r = s.band_rect(s.slide.at(now), s.held.at(now))?
     let .Some(b) = s.band else { return .None }
     if s.picks.band(b.was, s.lay.under(r), b.turns) { .Some(.Chose) } else { .None }
 }
@@ -540,7 +594,9 @@ priv fn State.key<M>(
         }
         _ => {
             let to = s.next(key)?
-            if mods.shift { s.picks.stretch(to) } else { s.picks.only(to) }
+            if mods.shift && s.lay.free is .Some(_) {
+                if s.picks.has(to) { s.picks.stand(to) } else { s.picks.press(to, ui.Mods { cmd: true }) }
+            } else if mods.shift { s.picks.stretch(to) } else { s.picks.only(to) }
             s.reveal(to, now)
             return .Some(.Chose)
         }

@@ -18,8 +18,9 @@ priv const FAINT: f32 = 0.5
 /// What all cells of a frame share.
 @derive(Copy) struct Frame {
     p: kit.Palette
-    /// How far the content is scrolled, and how much of it shows.
+    /// How far the content is scrolled, down and sideways, and how much of it shows.
     up: f32
+    over: f32
     h: f32
     front: bool
     /// What is chosen is in the hand.
@@ -37,7 +38,7 @@ priv fn State.laid(s: State, fresh: Option<Layout>) -> view Layout from { s, fre
 }
 priv fn State.relaid(s: State, w: f32) -> Option<Layout> {
     if s.lay.w == w { return .None }
-    let l = Layout { look: s.lay.look, w, groups: s.lay.groups.clone() }
+    let l = Layout { look: s.lay.look, w, groups: s.lay.groups.clone(), free: s.lay.free.clone() }
     l.lay()
     .Some(move l)
 }
@@ -66,11 +67,12 @@ pub fn State.draw<M: std.Clone>(
     let calm = p.reduce_motion || !(v.springs.pref is .Full)
     let box = v.scope_id().child("box")
     if s.box != box || s.held.view != h || s.lay.w != w || s.calm != calm { v.tell(send(.Sized { box, w, h, calm })) }
-    if s.held.busy(now) { v.keep_moving() }
+    if s.held.busy(now) || s.slide.busy(now) { v.keep_moving() }
     let fresh = s.relaid(w)
     let l = s.laid(fresh)
     let up = ui.engine.on_pixels(s.fit(w, h, now))
-    let target = s.hand(mut v, c, up, send, about)
+    let over = ui.engine.on_pixels(std.num.clamp(s.slide.at(now), 0.0, std.num.max(l.wide() - w, 0.0)))
+    let target = s.hand(mut v, c, (over, up), send, about)
     s.wait(mut v, now, target, send)
     let aimed: Option<u64> = match target { .Some(.On(i)) => .Some(i), _ => .None }
     let k = l.look
@@ -78,7 +80,7 @@ pub fn State.draw<M: std.Clone>(
     let lifted = c.held() is .Some(one) && s.grab is .Some(g) && g.moved && !g.gone && s.hand.id == one.id
     let front = v.is_focused(box.child("cells")) && p.key
     let f = Frame {
-        p, up, h, front, lifted, aimed, font
+        p, up, over, h, front, lifted, aimed, font
         note: ui.Font.sized(k.text - NOTE_LESS, p.m.type.face(ui.FACE_REGULAR))
     }
 
@@ -97,14 +99,17 @@ pub fn State.draw<M: std.Clone>(
             }))
         }
     }
-    s.draw_layer(mut v, l, p, up, target)
-    v.on_input { move e => with_send(s.on_pointer(e, l, up, front), send) }
+    s.draw_layer(mut v, l, p, (over, up), target)
+    v.on_input { move e => with_send(s.on_pointer(e, l, (over, up), front), send) }
     v.skip_tab()
     v.keep_focus()
     v.decorative()
-    s.draw_field(mut v, l, p, up, send)
+    s.draw_field(mut v, l, p, (over, up), send)
     if s.held.knob(ui.Rect.new(0.0, 0.0, w, h), l.all, up, now, v.scrollers_take_room) is .Some(k) {
         s.held.draw_knob(mut v, k, p, |m: kit.scroll.HeldMsg| -> M { send(.Roll(m)) })
+    }
+    if s.slide.knob_across(ui.Rect.new(0.0, 0.0, w, h), l.wide(), over, now, v.scrollers_take_room) is .Some(k) {
+        s.slide.draw_knob(mut v, k, p, |m: kit.scroll.HeldMsg| -> M { send(.Slide(m)) })
     }
     v.end(move all)
 }
@@ -125,7 +130,9 @@ priv fn State.draw_lines<M: std.Clone>(
         v.end(v.open_list("cells", ui.Box { w: .Fill, h: .Fill }, ui.ListAt.none()))
         return
     }
-    let (first, end) = (l.row_at(up - BEYOND), l.row_at(up + h + BEYOND) + 1)
+    // Free cells can reach into the line after theirs.
+    let more = if l.free is .Some(_) { l.step.h } else { 0.0 }
+    let (first, end) = (l.row_at(up - BEYOND - more), l.row_at(up + h + BEYOND) + 1)
     let kept = l.pinned(up)
     let shown = ui.ListAt { first, end, anchor: first, top: l.row(first).top - up, sticky: kept, count: l.rows }
     let list = v.open_list("cells", ui.Box { w: .Fill, h: .Fill }, shown)
@@ -137,6 +144,24 @@ priv fn State.draw_lines<M: std.Clone>(
             let own = v.open_stack_at("heading", n, ui.Box { w: .Fixed(l.w), h: .Fixed(r.h) })
             if r.h > 0.0 && !hides { draw_heading(mut v, f.p, l, r.span, .Lies, send) }
             v.end(move own)
+            continue
+        }
+        if l.free is .Some(free) {
+            let row = v.open_stack_at("line", n, ui.Box { w: .Fixed(l.w), h: .Fixed(r.h) })
+            for i in free.cells(line) {
+                let at = l.room(i).offset(-f.over, -r.top)
+                if at.right() <= 0.0 || at.x >= l.w { continue }
+                // What starts left of the grid keeps its end where it is.
+                let left = std.num.max(at.x, 0.0)
+                let hold = v.open_row_at("seat", s.ids[i].hash(), ui.Box {
+                    w: .Fixed(at.right()), h: .Fixed(at.bottom()), justify: .End
+                    pad: ui.Insets { left, top: at.y, right: 0.0, bottom: 0.0 }
+                })
+                s.draw_cell(mut v, l, f, i, send, about, picture)
+                v.end(move hold)
+            }
+            v.end(move row)
+            v.describe_role(.Group)
             continue
         }
         let row = v.open_row_at("line", n, ui.Box {
@@ -286,10 +311,13 @@ fn lines_of<M>(mut v: ui.View<M>, name: str, font: ui.Font, room: f32, before: f
 }
 
 /// The rubber band, and the line between two cells where something would land.
-priv fn State.draw_layer<M>(s: State, mut v: ui.View<M>, l: Layout, p: kit.Palette, up: f32, to: Option<Target>) {
+priv fn State.draw_layer<M>(
+    s: State, mut v: ui.View<M>, l: Layout, p: kit.Palette, at: (f32, f32), to: Option<Target>,
+) {
+    let (over, up) = at
     let layer = v.open_stack("pointer", ui.Box { w: .Fill, h: .Fill })
-    if s.band_rect(up) is .Some(r) {
-        let at = r.offset(0.0, -up)
+    if s.band_rect(over, up) is .Some(r) {
+        let at = r.offset(-over, -up)
         let _ = v.paint_rect(ui.PaintRect { at, fill: p.ink(0.08), border_w: 1.0, border_color: p.ink(0.25) })
     }
     if to is .Some(.Before(i)) {
@@ -302,12 +330,13 @@ priv fn State.draw_layer<M>(s: State, mut v: ui.View<M>, l: Layout, p: kit.Palet
 
 /// The field for a name. It lies over the layer, in a list of its own that is scrolled like the other.
 priv fn State.draw_field<M>(
-    s: State, mut v: ui.View<M>, l: Layout, p: kit.Palette, up: f32, send: |move Msg| -> M from {},
+    s: State, mut v: ui.View<M>, l: Layout, p: kit.Palette, at: (f32, f32), send: |move Msg| -> M from {},
 ) {
     let .Some(e) = s.edit else { return }
     if e.cell >= l.count { return }
     let row = l.row_of(e.cell)
-    let r = l.room(e.cell)
+    let (over, up) = at
+    let r = l.room(e.cell).offset(-over, 0.0)
     let words = l.words()
     let tall = l.look.line() + FIELD_MORE
     let shown = ui.ListAt { first: row, end: row + 1, anchor: row, top: r.y - up, sticky: .None, count: l.rows }
@@ -344,12 +373,13 @@ fn State.field_id(s: State) -> ui.Id {
 
 /// Where what the hand holds would go, if it is over the grid. Near an end the grid scrolls.
 priv fn State.hand<M>(
-    s: State, mut v: ui.View<M>, c: kit.reorder.Carry, up: f32, send: |move Msg| -> M from {}, about: |u64| -> Item,
+    s: State, mut v: ui.View<M>, c: kit.reorder.Carry, at: (f32, f32), send: |move Msg| -> M from {},
+    about: |u64| -> Item,
 ) -> Option<Target> {
     let r = c.over(mut v, s.box)?
     let h = c.held()?
     s.creep(mut v, kit.reorder.pull(h.y, r.y, r.bottom()), send)
-    let to = s.target(h.x - r.x, h.y - r.y + up, h.id == s.hand.id, about)?
+    let to = s.target(h.x - r.x + at.0, h.y - r.y + at.1, h.id == s.hand.id, about)?
     c.land(mut v, send(.Land(to)))
     .Some(to)
 }
@@ -370,6 +400,7 @@ priv fn State.wait<M>(s: State, mut v: ui.View<M>, now: u64, to: Option<Target>,
     }
     let over: Option<u64> = match to { .Some(.On(i)) => .Some(i), _ => .None }
     let was: Option<u64> = match s.aim { .Some(a) => .Some(a.cell), .None => .None }
+    if s.lay.free is .Some(_) && s.over != to { v.tell(send(.Over(to))) }
     if over != was { v.tell(send(.Aim(over))) } else if s.aim is .Some(a) && !a.done {
         if now >= a.since + SPRING_NS { v.tell(send(.Spring)) } else { v.keep_moving() }
     }
@@ -378,10 +409,11 @@ priv fn State.wait<M>(s: State, mut v: ui.View<M>, now: u64, to: Option<Target>,
 
 // Input
 
-priv fn State.on_pointer(s: State, e: ui.InputEvent, l: Layout, up: f32, front: bool) -> ui.Reply<Msg> {
-    let at = Spot { x: e.x, y: e.y, left: e.rect.x, top: e.rect.y, up }
+priv fn State.on_pointer(s: State, e: ui.InputEvent, l: Layout, scrolled: (f32, f32), front: bool) -> ui.Reply<Msg> {
+    let (over, up) = scrolled
+    let at = Spot { x: e.x, y: e.y, left: e.rect.x, top: e.rect.y, up, over }
     let under = l.pinned(up) is .Some(k) && e.y < k.y + HEADING
-    let hit: Option<(u64, Part)> = if under { .None } else { l.hit(e.x, e.y + up) }
+    let hit: Option<(u64, Part)> = if under { .None } else { l.hit(e.x + over, e.y + up) }
     let busy = s.grab is .Some(_) || s.band is .Some(_)
     match e.kind {
         .Down { button, clicks } => {
@@ -396,6 +428,9 @@ priv fn State.on_pointer(s: State, e: ui.InputEvent, l: Layout, up: f32, front: 
         .Move => if busy { .Send(.Pull(at)) } else { .Pass }
         .Up { .. } => if busy { .Send(.Release(at)) } else { .Pass }
         .Cancel => if busy { .Send(.LetGo) } else { .Pass }
+        .Wheel { dx, dy, precise, phase, momentum } => if s.slide.most() > 0.0 && dx.abs() > dy.abs() {
+            .Send(.Slide(.Wheel { by: dx, precise, phase, momentum, at_ns: e.time_ns }))
+        } else { roll(s.held.input(e)) }
         _ => roll(s.held.input(e))
     }
 }
