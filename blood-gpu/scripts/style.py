@@ -31,6 +31,10 @@ scripts/style-allowance.json lets it have:
            whose buttons do nothing says `// Only tells.` This checks that the test is there, not what it does nor
            that every button has one: whoever reviews it has to. A dialog that is built in another way isn't seen.
            Tests, samples and the galleries don't count.
+  pipes    a closure or its type between pipes. Blood has one spelling for both, with an arrow: `{ m => .Pop(m) }` or
+           `{ (m: PopMsg) -> Msg => .Pop(m) }` for `|m: PopMsg| -> Msg { .Pop(m) }`, and `PopMsg -> Msg` or
+           `(move PopMsg, u64) -> Msg` for the type `|PopMsg| -> Msg`. `./b rewrite --pass callable-type --in FOLDER`
+           changes types. Tests count.
   worded   an error that is only a sentence, `Result<_, str>`: an enum says what happened
   bare     a function or constant with neither `pub` nor `priv` that no other file mentions, so it should be
            `priv`, or any such item that another package names in full, so it should be `pub`. A method called
@@ -425,6 +429,15 @@ def dropped(path, source, code):
             yield f"{path}:{n + 1}: a failure is dropped: tell it, handle it, or say in a comment why nothing is lost"
 
 
+def pipes(path, code):
+    """The closures and closure types between pipes. Where a value or a type can start, a pipe is nothing else."""
+    for m in re.finditer(r"(?<!\|)\|", code):
+        before = code[:m.start()].rstrip()[-8:]
+        if before.endswith(tuple("(,=:{[<;")) or re.search(r"[-=]>$|\b(?:return|move)$", before):
+            words = code[m.start():code.find("|", m.end()) + 1]
+            yield f"{path}:{code.count(chr(10), 0, m.start()) + 1}: write {' '.join(words.split())} with an arrow"
+
+
 def worded(path, code):
     for m in re.finditer(r"\bResult<[^;{}\n]*, str>", code):
         yield f"{path}:{code.count(chr(10), 0, m.start()) + 1}: an error that is only a sentence: use an enum"
@@ -707,6 +720,7 @@ def findings(with_reach):
             source = file.read_text()
             code, prose = split(source)
             sources[path], texts[path] = code, source
+            found[package(path), "pipes"] += pipes(path, code)
             for n, (line, bare) in enumerate(zip(source.split("\n"), code.split("\n")), 1):
                 comment = line.lstrip().startswith("//")
                 if len(line) > WIDEST and n not in prose and (comment or len(bare) > WIDEST):

@@ -190,6 +190,8 @@ BAD = [
     ("params", "pkg/words", "too_many takes 9", "pkg/words/words.blood",
         "pub fn too_many(\n    a: u64, b: u64, c: u64\n    d: u64, e: u64, f: u64, g: u64, h: u64, i: u64\n) -> u64 {\n"
         "    a + b + c + d + e + f + g + h + i\n}\n"),
+    ("pipes", "pkg/words", "write |u64| with an arrow", "pkg/words/words.blood",
+        "pub fn worked(work: |u64| -> u64) -> u64 { work(1) }\n"),
     ("lint", "pkg/words", "conditional_assert", "pkg/words/words_tests.blood",
         'test "a check: in a branch. words.b" { for n in [1u64, 2] { if n > 1 { assert checked(n) is .Ok(_) } } }\n'),
     ("lint", "pkg/words", "assertless_test", "pkg/words/words_tests.blood",
@@ -392,6 +394,11 @@ DROPS = [
 ]
 WORDED = [("Result<u64, str>", 1), ("Result<Vec<u64>, str>", 1), ("Result<(u64, Word), str>", 1), ("Result<(), str>", 1),
           ("Result<str, Fault>", 0), ("Result<Vec<str>, Fault>", 0)]
+PIPES = [("fn a(send: |move Msg| -> Out) {", 1), ("fn a(go: || -> (), of: |u64, str| -> u64) {", 2),
+         ("v.scope(\"a\", |m: Msg| -> Out { .In(m) }) { mut v => s.draw(mut v) }", 1), ("let f = |a, b| a + b", 1),
+         (".A | .B => f(|x| x + 1)", 1), ("one(), || two()", 1), ("a || b && (c || d) | e", 0), (".A\n    | .B(_) => 1", 0),
+         ("let text = \"(|a| b)\" // f(|a| b)", 0), ("fn a(send: (move Msg) -> Out, of: u64 -> str) {", 0),
+         ("on({ (m: Msg) -> Out => .In(m) }, { => 1 })", 0)]
 # Whom a package of each kind may use.
 KINDS = {("model", "model"), ("screens", "model"), ("screens", "screens"), ("live", "model"), ("live", "live")}
 
@@ -457,6 +464,9 @@ def pattern_mistakes():
     for text, finds in WORDED:
         if len(list(style.worded("a.blood", f"fn a() -> {text} {{"))) != finds:
             yield f"worded {'misses' if finds else 'finds'} {text}"
+    for text, finds in PIPES:
+        if len(list(style.pipes("a.blood", style.split(text)[0]))) != finds:
+            yield f"pipes {'misses' if finds else 'finds'} {text}"
     for mine in ("model", "screens", "live"):
         for theirs in ("model", "screens", "live"):
             if style.crosses(mine, theirs) == ((mine, theirs) in KINDS):
