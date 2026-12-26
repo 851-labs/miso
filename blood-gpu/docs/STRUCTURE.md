@@ -136,7 +136,9 @@ Add it to `Symbol` and `Symbol.info` in `pkg/kit/symbols/symbol.blood`. `swift s
 
 ## Maps
 
-`Map` and `Set` can be made slow by whoever picks the keys. So they are for keys that are ours, or few. Many keys from outside, such as words of a text or links in a terminal, go into a `std.BTreeMap` or a `std.BTreeSet`. The lists of the kit keep a `Map` for the ids of their rows: with 100,000 files in a folder the other takes 60 ms and not 11.
+`Map` and `Set` can be made slow by whoever picks the keys, and a cloned repository or an unpacked archive picks the names of its files. So keys from outside go into a `std.BTreeMap` or a `std.BTreeSet`: names and paths from a disk or a repository, words of a text, links, and the ids that a list, a grid or a tree of the kit is given, which are often paths. For 10,000 paths that takes 4 ms and not 0.5, when the content of a view changes and not in its frames; for 100,000 it is 65 and 7.
+
+`Map` and `Set` are for numbers and ids that are ours, and for keys that are few whatever comes in. The second kind says so beside the map. The standard library's map with a secret key needs chance, which only the live part has.
 
 ## Tests
 
