@@ -152,19 +152,7 @@ fn main() {
     "apps/one/above/above.blood": "namespace one.above\n\npub fn over() -> str { one.below.under() }\n",
     "apps/one/below/below.blood": '''namespace one.below
 
-priv enum Role { Normal, Destructive }
-priv enum Answer { Drop(u64), Clear, Told(Kind) }
-priv enum Kind { All, One(u64) }
-priv struct Alert {}
-priv fn Alert.button(a: Alert, text: str, role: Role, to: Answer) -> str { "$text ${role is .Normal} ${to is .Clear}" }
-pub fn under() -> str {
-    let a = Alert {}
-    let some = a.button("Drop", .Destructive, .Drop(2))
-    let one = a.button("Tell", .Normal, .Told(.One(2)))
-    // It is for whatever is there by then.
-    let all = a.button("Clear", .Destructive, .Clear)
-    "$some $one $all"
-}
+pub fn under() -> str { "under" }
 ''',
     "apps/one/notes/package.blood": 'Package { name: "one.notes", caps: [], deps: [Dep { name: "words" }] }\n',
     "apps/one/notes/notes.blood": '''namespace one.notes
@@ -251,10 +239,6 @@ BAD = [
         "\n\n\npub fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }\n"),
     ("dropped", "apps/one/notes/live", "a failure is dropped", "apps/one/notes/live/live.blood",
         "\n\n\npub fn remove(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }\n"),
-    ("asks", "apps/one", "doesn't say what the alert asked", "apps/one/below/below.blood",
-        '\n\n\npub fn wipe() -> str { Alert {}.button("Clear", .Destructive, .Clear) }\n'),
-    ("asks", "apps/one", "doesn't say what the alert asked", "apps/one/below/below.blood",
-        '\n\n\npub fn tell() -> str { Alert {}.button("Tell", .Normal, .Told(.All)) }\n'),
     ("worded", "pkg/words", "only a sentence", "pkg/words/words.blood",
         'pub fn told(n: u64) -> Result<u64, str> { if n > 3 { .Err("full") } else { .Ok(n) } }\n'),
     ("bare", "pkg/words", "alone is used only in its file", "pkg/words/help.blood", "fn alone() -> u64 { 2 }\n"),
@@ -412,6 +396,52 @@ WORDED = [("Result<u64, str>", 1), ("Result<Vec<u64>, str>", 1), ("Result<(u64, 
 KINDS = {("model", "model"), ("screens", "model"), ("screens", "screens"), ("live", "model"), ("live", "live")}
 
 
+# What stands above and in the line of an alert, and whether `asks` has something to say. The app has the test "a late
+# yes" and one with a long name, and another app has the test "elsewhere".
+LONG_NAME = "a yes to what was asked hits nothing else, " + "whatever changed meanwhile, " * 3 + "ever"
+ASKED = [
+    ('// Answered late: "a late yes"', None),
+    ("// Only tells.", None),
+    ('// Why it asks at all.\n    // Answered late: "a late yes"\n    // Answered late: "it is tagged"', None),
+    (f'// Answered late: "{LONG_NAME[:60]}\n    // {LONG_NAME[60:]}"', None),
+    ("", "name the test"),
+    ("// It is for whatever is there by then.", "name the test"),
+    ("// Only tells who did it", "name the test"),
+    ('// Answered late: "a late yes"\n', "name the test"),
+    ('// Answered late: ""', "has no test"),
+    ('// Answered late: "a later yes"', "has no test"),
+    ('// Answered late: "elsewhere"', "has no test"),
+    ('// Answered late: "a late yes"\n    // Answered late: "gone"', 'has no test "gone"'),
+]
+ALERTS = ['let a = ui.Alert.new<Msg>("Erase?", "")', 'cmds.alert(ui.Alert.new(t, x))', 'kit.dialog(mut v, "d", m, o, p, f) { mut v, w =>']
+
+
+def asked_mistakes():
+    """What the rule `asks` says wrongly or not at all."""
+    tests = {
+        "apps/a/b/b_tests.blood": f'test "a late yes" {{}}\n@tag("x") test "it is tagged" {{}}\ntest "{LONG_NAME}" {{}}\n',
+        "apps/z/z_tests.blood": 'test "elsewhere" {}\n',
+    }
+
+    def said(path, text):
+        texts = {**tests, path: text}
+        return [line for _, line in style.asks({one: style.split(text)[0] for one, text in texts.items()}, texts)]
+    for alert in ALERTS:
+        for above, words in ASKED:
+            found = said("apps/a/screens/a.blood", f"fn a() {{\n    let b = 1\n    {above}\n    {alert}\n}}\n")
+            if len(found) != bool(words) or words and words not in found[0]:
+                yield f"asks says {found} of {alert} under {above!r}, not {words}"
+        for free in ("apps/a/samples/a.blood", "apps/a/a_tests.blood", "apps/miso-ui/a.blood"):
+            if said(free, f"fn a() {{\n    {alert}\n}}\n"):
+                yield f"asks finds {alert} in {free}"
+    for name, count in (("in the package", 0), ("a late yes", 1)):
+        text = f'// Answered late: "{name}"\nui.Alert.new()\ntest "in the package" {{}}\n'
+        if len(said("pkg/leaving/leaving.blood", text)) != count:
+            yield f"asks looks for the test of a package in the wrong place: {name}"
+    if said("apps/a/a.blood", 'test "at the end" {}\n// Answered late: "at the end"\nui.Alert.new()\n'):
+        yield "asks doesn't see a test beside the alert"
+
+
 def pattern_mistakes():
     """What the rules that go by words miss of all the words they know, or find where nothing is."""
     kept, style.KINDS = style.KINDS, {"pkg/a": "model", "pkg/s": "screens", "pkg/l": "live"}
@@ -486,7 +516,7 @@ def run_mistakes(folder):
 
 
 def main():
-    wrong = [*reach_mistakes(), *pattern_mistakes()]
+    wrong = [*reach_mistakes(), *asked_mistakes(), *pattern_mistakes()]
     with tempfile.TemporaryDirectory(prefix="miso-style-") as top:
         wrong += run_mistakes(pathlib.Path(top))
     with tempfile.TemporaryDirectory(prefix="miso-style-") as top:
@@ -503,7 +533,7 @@ def main():
             wrong.append(f"not found: {rule} in {where}: {words}")
     wrong += [f"found, and nothing in BAD says so: {one}" for one in left]
     rules = set(re.findall(r"^  ([a-z]+) {2,}\w", style.__doc__, re.M))
-    wrong += [f"BAD has nothing for the rule {rule}" for rule in sorted(rules - {rule for rule, *_ in BAD} - {"reach"})]
+    wrong += [f"BAD has nothing for the rule {rule}" for rule in sorted(rules - {rule for rule, *_ in BAD} - {"reach", "asks"})]
     if wrong:
         sys.exit("\n".join(["style_tests: style.py doesn't find what it should", *wrong]))
     print(f"ok: style_tests, {len(BAD) + sum(bool(words) for *_, words in REACH)} offences found")

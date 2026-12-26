@@ -24,10 +24,13 @@ scripts/style-allowance.json lets it have:
            of the JSON reader whose failure becomes a value, `.None` or `continue`. `?`, `fail` and an outcome with a
            name, as in `?? return .Unreadable`, are fine. So is a comment that says why nothing is lost, on the line
            or one of the two above. Tests and samples don't count.
-  asks     a button of an alert whose message says nothing about what the alert asked, such as `.Erase`. The alert
-           stays open while other things happen, so its answer carries what it named, or the number of its question:
-           `.Erase(files)`. `cancel` is the button that does nothing. So a comment is fine here too that says why it
-           doesn't matter, like in `dropped`. Tests and samples don't count.
+  asks     an alert or a dialog (`ui.Alert.new`, `kit.dialog(`) without a comment right above it that names the test
+           of its answer, or names one that its app, or its package in pkg, doesn't have. While it is open, other
+           things happen. So for each button that acts, a test changes the world between the question and the yes,
+           and sees that nothing else is hit: `// Answered late: "the name of that test"`, once for each test. One
+           whose buttons do nothing says `// Only tells.` This checks that the test is there, not what it does nor
+           that every button has one: whoever reviews it has to. A dialog that is built in another way isn't seen.
+           Tests, samples and the galleries don't count.
   worded   an error that is only a sentence, `Result<_, str>`: an enum says what happened
   bare     a function or constant with neither `pub` nor `priv` that no other file mentions, so it should be
            `priv`, or any such item that another package names in full, so it should be `pub`. A method called
@@ -77,6 +80,8 @@ ALONE = {
     "pkg/appkit": "only the kit's tests use it",
     "pkg/file_icons": "a set of icons for any app, which Miso UI shows",
 }
+# The galleries: what their alerts ask about is made up.
+SHOWS = {"apps/miso-ui", "apps/pixelbook"}
 # Enums of which a place picks a few, like numbers or words: a new one changes nothing for the others.
 PICKED = {"HighlightRole", "Icon", "Key", "Language", "Symbol"}
 # What a package is, where its folder doesn't say it. In an app, `screens` and `live` do, and any other is a model.
@@ -374,13 +379,29 @@ def has_reason(lines, n):
     return False
 
 
-def asks(path, source, code):
-    """The buttons of alerts whose message names nothing, without a reason beside them."""
-    lines = source.split("\n")
-    for m in re.finditer(r"\.button\([^\n]*?,\s*\.(?:Normal|Destructive|Cancel),\s*(?:\.?\w+\()*\.\w+[)\s]*\)", code):
-        n = code.count("\n", 0, m.start())
-        if not has_reason(lines, n):
-            yield f"{path}:{n + 1}: the button's message doesn't say what the alert asked: give it that, or the question's number"
+def asks(sources, texts):
+    """The alerts and dialogs that name no test for a late answer, or one that isn't there. `texts` has the
+    files with their comments."""
+    tests = collections.defaultdict(set)
+    for path, text in texts.items():
+        tests["/".join(path.split("/")[:2])].update(re.findall(r'^(?:@.* )?test "((?:[^"\\]|\\.)*)"', text, re.M))
+    for path, code in sources.items():
+        home = "/".join(path.split("/")[:2])
+        if path.endswith("_tests.blood") or "/samples/" in path or home in SHOWS:
+            continue
+        lines = texts[path].split("\n")
+        for m in re.finditer(r"\bui\.Alert\.new\b|\bkit\.dialog\(", code):
+            n = code.count("\n", 0, m.start())
+            above = n
+            while above and lines[above - 1].lstrip().startswith("//"):
+                above -= 1
+            note = " ".join(line.strip().lstrip("/").strip() for line in lines[above:n])
+            named = re.findall(r'Answered late: "((?:[^"\\]|\\.)*)"', note)
+            for name in named:
+                if name not in tests[home]:
+                    yield path, f"{path}:{n + 1}: {home} has no test \"{name}\""
+            if not named and not re.search(r"\bOnly tells\.", note):
+                yield path, f"{path}:{n + 1}: name the test that answers this late: `// Answered late: \"…\"`, or `// Only tells.`"
 
 
 def dropped(path, source, code):
@@ -672,7 +693,7 @@ def linted():
 
 
 def findings(with_reach):
-    found, sources, engine = collections.defaultdict(list), {}, {}
+    found, sources, texts, engine = collections.defaultdict(list), {}, {}, {}
     # What the engine and the language name. The tests of the engine have enums that nothing else sees.
     foreign = [frozenset(two) for two in (("Some", "None"), ("Ok", "Err"), ("Less", "Equal", "Greater"))]
     for top in TOPS:
@@ -685,7 +706,7 @@ def findings(with_reach):
                 continue
             source = file.read_text()
             code, prose = split(source)
-            sources[path] = code
+            sources[path], texts[path] = code, source
             for n, (line, bare) in enumerate(zip(source.split("\n"), code.split("\n")), 1):
                 comment = line.lstrip().startswith("//")
                 if len(line) > WIDEST and n not in prose and (comment or len(bare) > WIDEST):
@@ -693,7 +714,6 @@ def findings(with_reach):
             if not path.endswith("_tests.blood"):
                 if "/samples/" not in path:
                     found[package(path), "dropped"] += dropped(path, source, code)
-                    found[package(path), "asks"] += asks(path, source, code)
                 found[package(path), "worded"] += worded(path, code)
                 found[package(path), "layers"] += outside(path, code)
                 if not is_app(package(path)):
@@ -705,6 +725,8 @@ def findings(with_reach):
     known = [(name, frozenset(cases)) for code in shipped.values() for name, cases in enums(code)]
     for path, code in shipped.items():
         found[package(path), "cases"] += hidden_cases(path, code, known, foreign)
+    for path, message in asks(sources, texts):
+        found[package(path), "asks"].append(message)
     for path, message in listed_cases(sources):
         found[package(path), "cases"].append(message)
     for where, all_ in bare_items(sources).items():
