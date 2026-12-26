@@ -23,6 +23,8 @@ MARK = b"org.miso.trial"
 FOLDERS = ["a", "a/deep", "b", "b/deep", "c"]
 FILES = ["a/x.txt", "a/deep/x.txt", "a/deep/y.txt", "b/x.txt", "b/deep/x.txt", "c/z.txt", "x.txt"]
 BIG = "a/deep/y.txt"
+# What the app writes itself, as in apps/file-trial.
+WRITTEN = b"written by the app\n" * 5_000
 libc = ctypes.CDLL(None, use_errno=True)
 
 
@@ -123,7 +125,7 @@ class Place:
             if whole:
                 found.add(text)
             return [] if whole else [f"without its attributes {short}"]
-        if text[:4] == b"book":
+        if text[:4] == b"book" or text == WRITTEN:
             return []
         if path.suffix == ".zip" and zipfile.is_zipfile(path):
             with zipfile.ZipFile(path) as archive:
@@ -143,9 +145,9 @@ def any_list(rng, place):
                 items.append(item)
         into = rng.choice(tops) / rng.choice(FOLDERS + [""])
         work = rng.choice(["copy", "copy", "move", "move", "move", "trash", "duplicate", "alias", "compress", "folder",
-                           "rename", "tag"])
+                           "rename", "tag", "write", "rewrite", "rewrite"])
         rest = [str(i) for i in items]
-        if work in ("copy", "move", "alias", "folder"):
+        if work in ("copy", "move", "alias", "folder", "write"):
             rest.insert(0, str(into))
         if work == "rename":
             # Two of them change places.
