@@ -2148,7 +2148,7 @@ static bool grow_glyphs(UiMetal *m, InstanceBuffer *b) {
 // Dark vibrant ink is subtracted (vibrant_ink in the shaders), which takes another blend state.
 #define INK_VIBRANT_SHIFT 30u
 #define GLYPH_VIBRANT     3u
-#define ICON_VIBRANT      1u
+#define SYMBOL_VIBRANT    1u
 static inline bool dark_ink(const _Float16 premul[4]) { return (float)premul[1] < 0.2f * (float)premul[3]; }
 static inline bool takes_light(const GlyphInst *g, uint32_t vibrant) {
     return (g->clip_ix >> INK_VIBRANT_SHIFT) == vibrant && dark_ink((const _Float16 *)&g->color);
@@ -4847,7 +4847,7 @@ static void shape_icons_to_insts(
         }
         inst->clip_ix = clip_ix;
         if (monochrome_symbol && (ir->size_milli & UI_ICON_VIBRANT)) {
-            inst->clip_ix = (clip_ix & 0xFFFFu) | (ICON_VIBRANT << INK_VIBRANT_SHIFT);
+            inst->clip_ix = (clip_ix & 0xFFFFu) | (SYMBOL_VIBRANT << INK_VIBRANT_SHIFT);
             if (dark_ink((const _Float16 *)&inst->color)) m->frame_saw_less_ink = true;
         }
     }
@@ -5633,8 +5633,8 @@ static void draw_icons_range(
     const GlyphInst *icons = m->slots[ri].icons.items;
     bool bound = false;
     for (uint32_t end = start + count, next; start < end; start = next) {
-        bool less = less_pso && takes_light(&icons[start], ICON_VIBRANT);
-        for (next = start + 1u; next < end && less == (less_pso && takes_light(&icons[next], ICON_VIBRANT));) next++;
+        bool less = less_pso && takes_light(&icons[start], SYMBOL_VIBRANT);
+        for (next = start + 1u; next < end && less == (less_pso && takes_light(&icons[next], SYMBOL_VIBRANT));) next++;
         if (less != bound) [enc setRenderPipelineState:less ? less_pso : icon_pso];
         bound = less;
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:next - start baseInstance:start]; ui_probe_draw();

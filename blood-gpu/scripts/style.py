@@ -11,8 +11,8 @@ scripts/style-allowance.json lets it have:
            use, or a folder that uses one above it or that
            isn't there. The order is in docs/STRUCTURE.md, and tests don't count.
   layers   packages that use each other in a circle, a model that uses anything but other models, a screen that
-           names the live part, the live part that names a screen, or files, processes and the network anywhere
-           but in the live part, the apps and the replays. The compiler lets all of it pass. Tests don't count.
+           names the live part, the live part that names a screen, or files, processes, the network, the clock, the
+           environment, chance and tasks anywhere but in the live part, the apps and the replays. The compiler lets all of it pass. Tests don't count.
   layout   a package whose name isn't its path, a package outside apps/ and pkg/, a package in the folder of an app that something else uses, or one in pkg/
            that fewer than two apps need. GALLERIES and ALONE have the exceptions.
   cases    a place that hides a new case of one of our enums: `!(x is .A | .B)`, a `_ =>` or `other =>` beside
@@ -42,6 +42,9 @@ scripts/style-allowance.json lets it have:
   fields   a field of a `pub struct` in a package with neither `pub` nor `priv`: any package can write it
   engine   a file of pkg/ui or pkg/abi that upstream lacks and docs/ENGINE.md doesn't list, or the other way
            round. Tests don't count.
+  caps     a package.blood without `caps`, with one that neither its code names nor a package it uses has, or that
+           gives a package more than that one asks for. What only tests need belongs in `test_caps`.
+  numbers  a number or name that C and Blood both have and that isn't the same in both: scripts/shared_numbers.py
   docs     a file, command, option, environment variable or name in the code that README.md or docs/ mentions and
            that doesn't exist, or a block of Blood code there, which nothing compiles: name a file instead
 
@@ -57,6 +60,7 @@ import sys
 import doc_claims
 import engine_files
 import reach
+import shared_numbers
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STRUCTURE = ROOT / "docs/STRUCTURE.md"
@@ -90,7 +94,15 @@ KINDS = {
 MAY_USE = {"model": {"model"}, "screens": {"model", "screens"}, "live": {"model", "live"}}
 # The lines of blood lint that count.
 COUNTED = re.compile(r": (?:warning lint\[|advice lint\[(?:unused_needs|unused_fails)\])")
-OUTSIDE = re.compile(r"\bstd\.sys\.(?:Fs|Net|Process|Host|(?:read|write)_\w+)\b|\bstd\.process\b|\bhttp\.\w+")
+# What the code of a package that needs a capability names. `std.sys.Host` is all of the system but the network.
+NEEDS = {
+    "Clock": r"\bstd\.sys\.(?:\w*Clock|Host)\b", "Env": r"\bstd\.sys\.(?:\w*Env|Host)\b",
+    "Fs": r"\bstd\.sys\.(?:\w*Fs|FsSys|Host)\b", "Net": r"\bstd\.sys\.\w*Net\b|\bhttp\.",
+    "Process": r"\bstd\.sys\.(?:\w*Process|Host)\b", "Random": r"\bstd\.sys\.\w*Random\b",
+    "Scheduler": r"\bstd\.tasks\b|\bScheduler\b", "Stdio": r"\bstd\.sys\.(?:\w*Stdio|Host)\b|\bdbg\(",
+}
+OUTSIDE = re.compile(r"\bstd\.sys\.(?:\w*(?:Clock|Env|Fs|Net|Process|Random|Stdio)|FsSys|Host|command|(?:read|write|spawn)\w*)\b"
+                     r"|\bstd\.(?:process|tasks)\b|\bhttp\.\w+")
 
 
 def ours(path):
@@ -306,7 +318,7 @@ def enums(code):
                 continue
             depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(code[i], 0)
             i += 1
-        yield m[1], frozenset(cases)
+        yield m[1], cases
 
 
 def matches(code):
@@ -348,7 +360,7 @@ def hidden_cases(path, code, known, foreign):
 
 
 # What can fail outside the app.
-FALLIBLE = re.compile(r"\b(?:std\.sys\.(?:Fs|Net|Poll|Process|Random)\.\w+|std\.sys\.(?:(?:read|write)_|spawn)\w+|private_files\.\w+"
+FALLIBLE = re.compile(r"\b(?:std\.sys\.(?:Fs|Net|Poll|Process|Random)\.\w+|std\.sys\.(?:(?:read|write)_|spawn)\w*|private_files\.\w+"
                       r"|std\.json\.decode(?:<[^()]*?>)?)\(")
 # What comes after `??` or `=>` and still says what happened.
 SAID = re.compile(r"\s*(?:fail\b|return (?:\.Err\b|\.(?!None\b)[A-Z])|\.(?!None\b)[A-Z]|\{|\?)")
@@ -459,6 +471,11 @@ def declared(manifest, field):
     return found
 
 
+def crosses(mine, theirs):
+    """Whether a package of one kind may not use one of the other."""
+    return theirs not in MAY_USE.get(mine, {theirs})
+
+
 def circles(used):
     """The packages that use each other, as lists of names."""
     def reach(start):
@@ -524,6 +541,36 @@ def layout():
     return wrong
 
 
+def granted(text):
+    """The capabilities in the first `caps` of a text, or None without one."""
+    listed = re.search(r"(?<!_)\bcaps: \[([^\]]*)\]", text)
+    return set(re.findall(r"\.(\w+)", listed[1])) if listed else None
+
+
+def capabilities(sources):
+    """What is wrong with the capabilities in each package.blood, as (package, message)."""
+    texts = {where: re.sub(r"//.*", "", file.read_text()) for where, file in manifests().items()}
+    dep = re.compile(r"\bDep \{([^{}]*)\}")
+    own = {called(ROOT / where / "package.blood"): granted(dep.sub("", text)) for where, text in texts.items()}
+    for where, text in texts.items():
+        if not ours(where + "/"):
+            continue
+        caps = granted(dep.sub("", text))
+        if caps is None:
+            yield where, f"{where}/package.blood has no `caps`: say what it may do, or `caps: []`"
+            continue
+        passed = set()
+        for one in dep.findall(re.split(r"\btest_deps: \[", text)[0]):
+            name, given = re.search(r'name: "([\w.]+)"', one)[1], granted(one) or set()
+            passed |= given
+            for cap in sorted(given - (own.get(name) or set())) if name in own else ():
+                yield where, f"{where}/package.blood gives `{name}` .{cap}, which that one doesn't ask for"
+        code = "\n".join(code for path, code in sources.items() if package(path) == where)
+        for cap in sorted(caps - passed):
+            if not re.search(NEEDS[cap], code):
+                yield where, f"{where}/package.blood has .{cap}, which nothing in it uses"
+
+
 def is_plain(where, folder):
     """Whether a folder of a package only sorts files, and has no namespace of its own."""
     return all(
@@ -581,7 +628,7 @@ def uses():
     crossed = collections.defaultdict(list)
     for where, targets in used.items():
         for name in sorted(targets):
-            if kind(where_is[name]) not in MAY_USE.get(kind(where), {kind(where_is[name])}):
+            if crosses(kind(where), kind(where_is[name])):
                 crossed[where].append(f"{where} is a {kind(where)} package and uses `{name}`")
     for circle in circles({name_of[where]: targets for where, targets in used.items()}):
         crossed[where_is[circle[0]]].append(f"packages use each other: {', '.join(circle)}")
@@ -615,6 +662,16 @@ def warnings(text):
             yield where_is[name], line
 
 
+def linted():
+    """What blood lint says of the whole workspace."""
+    lint = subprocess.run([ROOT / "b", "lint"], capture_output=True, text=True)
+    text = lint.stdout + lint.stderr
+    # What the compiler refuses isn't linted.
+    if "lint[" not in text and lint.returncode or re.search(r"^\[\w+\] rejected ", text, re.M):
+        sys.exit(f"style: blood lint did not run\n{text[-2000:]}")
+    return text
+
+
 def findings(with_reach):
     found, sources, engine = collections.defaultdict(list), {}, {}
     # What the engine and the language name. The tests of the engine have enums that nothing else sees.
@@ -625,7 +682,7 @@ def findings(with_reach):
             if not ours(path):
                 if not path.endswith("_tests.blood"):
                     engine[path] = split(file.read_text())[0]
-                    foreign += [cases for _, cases in enums(engine[path])]
+                    foreign += [frozenset(cases) for _, cases in enums(engine[path])]
                 continue
             source = file.read_text()
             code, prose = split(source)
@@ -646,7 +703,7 @@ def findings(with_reach):
                 if count > MOST_PARAMS:
                     found[package(path), "params"].append(f"{path}:{n}: {name} takes {count} parameters")
     shipped = {path: code for path, code in sources.items() if not path.endswith("_tests.blood")}
-    known = [one for code in shipped.values() for one in enums(code)]
+    known = [(name, frozenset(cases)) for code in shipped.values() for name, cases in enums(code)]
     for path, code in shipped.items():
         found[package(path), "cases"] += hidden_cases(path, code, known, foreign)
     for path, message in listed_cases(sources):
@@ -655,16 +712,15 @@ def findings(with_reach):
         found[where, "bare"] += all_
     for where, all_ in of_tests(sources).items():
         found[where, "tests"] += all_
+    for where, line in capabilities(shipped):
+        found[where, "caps"].append(line)
+    for path, line in shared_numbers.wrong(ROOT, TOPS, package, enums):
+        found[package(path), "numbers"].append(line)
     if with_reach:
         told = reach.promised((ROOT / "docs/SERVICES.md").read_text())
         for where, line in reach.wrong(ROOT, sources, package, is_app, engine, told):
             found[where, "reach"].append(line)
-    lint = subprocess.run([ROOT / "b", "lint"], capture_output=True, text=True)
-    text = lint.stdout + lint.stderr
-    # What the compiler refuses isn't linted.
-    if "lint[" not in text and lint.returncode or re.search(r"^\[\w+\] rejected ", text, re.M):
-        sys.exit(f"style: blood lint did not run\n{text[-2000:]}")
-    for where, line in warnings(text):
+    for where, line in warnings(linted()):
         found[where, "lint"].append(line)
     for rule, wrong in zip(("uses", "layers"), uses()):
         for where, all_ in wrong.items():

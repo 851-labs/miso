@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "wake.h"
 
+// The numbers of `quick_look.blood`.
 enum { NEWS_TURNED = 1, NEWS_PRESSED = 2, NEWS_ENDED = 3 };
 
 @interface OutsideFile : NSObject <QLPreviewItem>

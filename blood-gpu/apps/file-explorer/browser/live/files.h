@@ -5,7 +5,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 
-// What a piece of news is. The same numbers are in `news.blood`.
+// What a piece of news is. In the order of `Kind` in `news.blood`.
 enum {
     NEWS_LISTED = 1,   // items; `extra` is 1 for the last piece, plus 2 when a whole folder is read once more
     NEWS_CHANGED = 2,  // items, and those that are gone, which have only a path
@@ -21,14 +21,16 @@ enum {
     NEWS_APPS = 12,    // path and title of each, with a 0 after both; `extra` is 1 if the first is the usual one
     NEWS_ASKED = 13,   // nothing in it: whoever waits has something else to look at
 };
-// How many numbers an item has: kind, flags, size, size on the disk, four dates, disk, file, stamp, and the lengths of
+// The numbers of `news.blood`. How many numbers an item has: kind, flags, size, size on the disk, four dates, disk, file, stamp, and the lengths of
 // path, title, type, words, tags and target.
 enum { ITEM_NUMBERS = 17 };
+// The numbers of `news.blood`.
 enum { KIND_FOLDER, KIND_FILE, KIND_PACKAGE, KIND_VOLUME, KIND_LINK_FOLDER, KIND_LINK_FILE, KIND_LINK_NOTHING, KIND_ALIAS, KIND_GONE = 99 };
+// The numbers of `news.blood`.
 enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_SHORT = 8, FLAG_AWAY = 16 };
-// Copies are made under such a name, and nobody is shown one.
+// Copies are made under such a name, and nobody is shown one. The numbers of `graves.blood`.
 #define PART_PREFIX ".miso-copy-"
-// In the app's own folder: an alias before it goes to its place. `jobs.blood` has the same.
+// In the app's own folder: an alias before it goes to its place. The numbers of `jobs.blood`.
 #define ALIAS_PREFIX "Alias-"
 
 @interface MisoNews : NSObject {

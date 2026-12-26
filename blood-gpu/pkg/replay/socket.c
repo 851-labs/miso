@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 enum { CLIENTS = 8, LONGEST_LINE = 65536 };
-// What replay_socket_open says. Drive.Refused has the words.
+// What replay_socket_open says. The numbers of `drive.blood`.
 enum { OPENED = 0, IN_USE = 1, TOO_LONG = 2, NOT_PRIVATE = 3, FAILED = 4 };
 
 typedef struct {

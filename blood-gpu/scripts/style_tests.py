@@ -4,6 +4,9 @@ one offence after the other each must be found, by its rule and in its package, 
 maps and lints both, so this also notices when it words something in a new way.
 
 A new rule needs both here: something close to it that is fine in GOOD, and an offence in BAD."""
+import contextlib
+import io
+import json
 import pathlib
 import re
 import subprocess
@@ -96,6 +99,25 @@ pub fn first(t: Option<str>) -> u64 {{
         _ => 0
     }}
 }}
+''',
+    "pkg/words/native.c": '''// The numbers of `native.blood`.
+enum { MARK_ONE = 1, MARK_TWO };
+// In the order of `Tone` in `words.blood`.
+enum { TONE_CALM = 3, TONE_LOUD, TONE_ODD };
+// In the order of `Fault` in `words.blood`.
+enum { FAULT_GONE, FAULT_FULL };
+static const int64_t FAR = 1ll << 40;
+#define UI_WIDE 0x10u  // as WIDE
+#define PREFIX ".part-"
+#define UNSHARED 7
+''',
+    "pkg/words/native.blood": '''namespace words
+
+pub const MARK_ONE: u64 = 1
+pub const MARK_TWO: u64 = 1u64 << 1
+pub const FAR: i64 = 1_099_511_627_776
+pub const WIDE: u32 = 16u32
+pub const PREFIX: str = ".part-"
 ''',
     "pkg/words/help.blood": "namespace words\n\nfn helped() -> u64 { one() }\npriv fn one() -> u64 { 1 }\n",
     "pkg/words/words_tests.blood": '''namespace words
@@ -241,6 +263,19 @@ BAD = [
     ("engine", "pkg/ui", "ui.blood is upstream's too", "docs/ENGINE.md",
         ("| `extra.blood` |", "| `extra.blood`, `ui.blood`, `gone.blood` |")),
     ("engine", "pkg/ui", "gone.blood is gone", "docs/ENGINE.md", ""),
+    ("caps", "apps/two", "has no `caps`", "apps/two/package.blood", ("caps: [], ", "")),
+    ("caps", "apps/one", "has .Net, which nothing", "apps/one/package.blood",
+        ("caps: [.Fs]\n", "caps: [.Fs, .Net]\n")),
+    ("caps", "apps/one", "gives `words` .Fs", "apps/one/package.blood",
+        ('Dep { name: "words" }', 'Dep { name: "words", caps: [.Fs] }')),
+    ("numbers", "pkg/words", "MARK_THREE has no `const` in native.blood", "pkg/words/native.c",
+        ("MARK_TWO }", "MARK_TWO, MARK_THREE }")),
+    ("numbers", "pkg/words", "the cases of `Tone`", "pkg/words/native.c",
+        ("TONE_LOUD, TONE_ODD", "TONE_ODD, TONE_LOUD")),
+    ("numbers", "pkg/words", "the cases of `Fault`", "pkg/words/native.c", ("FAULT_FULL", "FAULT_FULL = 5")),
+    ("numbers", "pkg/words", "FAR is 1099511627776, and 5 in", "pkg/words/native.blood", ("1_099_511_627_776", "5")),
+    ("numbers", "pkg/words", "UI_WIDE is 16, and 17 in", "pkg/words/native.blood", ("16u32", "17u32")),
+    ("numbers", "pkg/words", "PREFIX is .part-, and .piece- in", "pkg/words/native.blood", (".part-", ".piece-")),
     ("docs", "docs", "there is no gone.blood", "docs/ENGINE.md", ""),
     ("docs", "docs", "there is no nowhere.blood", "docs/STRUCTURE.md", "\nSee `nowhere.blood`.\n"),
     ("docs", "docs", "there is no one/main.blood", "docs/STRUCTURE.md", "\nSee `one/main.blood`.\n"),
@@ -336,8 +371,119 @@ def reach_mistakes():
     reach.callers = asked
 
 
+# What `outside` finds in a model, word by word.
+OUTSIDE = """std.sys.Fs.stat(p) std.sys.FsSys std.sys.SystemFs std.sys.Net.dial(p) std.sys.Process.run(c) std.sys.Host
+std.sys.Clock.now() std.sys.Env.var(p) std.sys.Random.next() std.sys.Stdio.eprintln(p) std.sys.command(p)
+std.sys.read_text(p) std.sys.write_atomic(p) std.sys.spawn(c) std.process.exit(1) std.tasks.sleep(1) http.get(p)"""
+INSIDE = "std.time.millis(1) std.sync.Mutex.new(1) std.path.join(p, p) std.json.decode(p) my.http"
+# A line, and whether `dropped` finds something in it.
+DROPS = [
+    *((f"    let n = {call}(p) ?? 0", True) for call in (
+        "std.sys.Fs.stat", "std.sys.Net.dial", "std.sys.Poll.wait", "std.sys.Process.run", "std.sys.Random.next",
+        "std.sys.read_text", "std.sys.write_atomic", "std.sys.spawn", "private_files.read", "std.json.decode",
+        "std.json.decode<Vec<u8>>")),
+    ("    let n = words.many(p) ?? 0", False),
+    ("    let _ = try save(p)", True),
+    ("    save(p) ?? ()", True),
+    ("    let n = try { save(p)? } catch { std.sys.IoError { .. } => 0 }", True),
+    ("    let n = try { save(p)? } catch { std.sys.IoError { .. } => fail .Gone }", False),
+    ("    let n = std.sys.Fs.stat(p) ?? fail .Gone", False),
+    ("    let n = std.sys.Fs.stat(p) ?? return .Err(.Gone)", False),
+    ("    let n = std.sys.Fs.stat(p) ?? return .None", True),
+    ("    let n = std.sys.Fs.stat(p) ?? .None", True),
+    ('    let n = std.sys.Fs.stat(p) ?? return "It is gone"', False),
+    ('    let n = std.sys.Fs.stat(p) ?? return ""', True),
+    ('    let n = (std.sys.Fs.stat(p) ?? 0) + (many(p) ?? return "It is gone")', True),
+    ('    let n = std.sys.Fs.stat(p) ?? told("It is gone")', True),
+    ("    let n = std.json.decode<Word>(p) ?? return .None", False),
+    ("    // Nobody misses an old one.\n    let n = std.sys.Fs.stat(p) ?? 0", False),
+    ("    // Nobody misses an old one.\n\n    let n = std.sys.Fs.stat(p) ?? 0", False),
+    ("    // Nobody misses an old one.\n\n\n    let n = std.sys.Fs.stat(p) ?? 0", True),
+    ("    // For now\n    let n = std.sys.Fs.stat(p) ?? 0", True),
+]
+WORDED = [("Result<u64, str>", 1), ("Result<Vec<u64>, str>", 1), ("Result<(u64, Word), str>", 1), ("Result<(), str>", 1),
+          ("Result<str, Fault>", 0), ("Result<Vec<str>, Fault>", 0)]
+# Whom a package of each kind may use.
+KINDS = {("model", "model"), ("screens", "model"), ("screens", "screens"), ("live", "model"), ("live", "live")}
+
+
+def pattern_mistakes():
+    """What the rules that go by words miss of all the words they know, or find where nothing is."""
+    kept, style.KINDS = style.KINDS, {"pkg/a": "model", "pkg/s": "screens", "pkg/l": "live"}
+    for one in OUTSIDE.split():
+        for where, finds in (("pkg/a", 1), ("pkg/s", 1), ("pkg/l", 0), ("pkg/unknown", 0)):
+            if len(list(style.outside(f"{where}/a.blood", one))) != finds:
+                yield f"layers finds {one} in {where} wrongly" if not finds else f"layers doesn't find {one} in {where}"
+    yield from (f"layers says {one}" for one in style.outside("pkg/a/a.blood", INSIDE))
+    style.KINDS = kept
+    for line, finds in DROPS:
+        if len(list(style.dropped("a.blood", line, style.split(line)[0]))) != finds:
+            yield f"dropped {'misses' if finds else 'finds'} {line.strip()}"
+    for text, finds in WORDED:
+        if len(list(style.worded("a.blood", f"fn a() -> {text} {{"))) != finds:
+            yield f"worded {'misses' if finds else 'finds'} {text}"
+    for mine in ("model", "screens", "live"):
+        for theirs in ("model", "screens", "live"):
+            if style.crosses(mine, theirs) == ((mine, theirs) in KINDS):
+                yield f"layers is wrong about a {mine} package that uses a {theirs} one"
+        if not style.crosses(mine, None):
+            yield f"layers lets a {mine} package use one whose kind nobody said"
+    if style.crosses(None, "live"):
+        yield "layers finds something in an app"
+
+
+def ends(call):
+    """Whether something ends without a failure, and what it prints."""
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said):
+            call()
+    except SystemExit as end:
+        return not end.code, said.getvalue() + str(end.code)
+    return True, said.getvalue()
+
+
+# What there is, what is allowed, the options, whether that passes, and what is allowed afterwards.
+RUNS = [
+    ({"long": 2}, {"long": 2}, [], True, {"long": 2}),
+    ({"long": 3}, {"long": 2}, [], False, {"long": 2}),
+    ({"long": 1}, {}, [], False, {}),
+    ({}, {"long": 2}, [], True, {"long": 2}),
+    ({"long": 1}, {"long": 2}, ["--shrink"], True, {"long": 1}),
+    ({"long": 3}, {"long": 2}, ["--shrink"], False, {"long": 2}),
+    ({"long": 1}, {}, ["--shrink"], False, {}),
+    ({"long": 1, "params": 1}, {"long": 1}, ["--shrink"], False, {"long": 1}),
+    ({}, {"long": 2, "reach": 3}, ["--shrink"], True, {"reach": 3}),
+    ({"reach": 1}, {"reach": 3}, ["--shrink", "--reach"], True, {"reach": 1}),
+]
+
+
+def run_mistakes(folder):
+    """What `main` does wrong with what is found and allowed, and whether a lint that didn't run passes."""
+    kept = style.findings, style.ALLOWANCE, style.ROOT, sys.argv
+    style.ALLOWANCE = folder / "allowance.json"
+    for found, allowed, options, passes, after in RUNS:
+        style.findings = lambda with_reach: {("pkg/a", rule): [f"{rule} {n}" for n in range(count)] for rule, count in found.items()}
+        style.ALLOWANCE.write_text(json.dumps({"pkg/a": allowed} if allowed else {}))
+        sys.argv = ["style.py", *options]
+        ok, said = ends(style.main)
+        left = json.loads(style.ALLOWANCE.read_text()).get("pkg/a", {})
+        if ok != passes or left != after or not passes and "pkg/a has" not in said:
+            yield f"{found} with {allowed} allowed and {options}: passes is {ok}, and {left} is allowed then"
+    style.ROOT = folder
+    for says, code, passes in (("", 0, True), ("", 1, False), ("a.b: warning lint[x]: y", 1, True),
+                               ("a.b: warning lint[x]: y\n[check] rejected z", 1, False)):
+        (folder / "b").write_text(f"#!/bin/sh\nprintf '%s' '{says}'\nexit {code}\n")
+        (folder / "b").chmod(0o755)
+        if ends(style.linted)[0] != passes:
+            yield f"a lint that says {says!r} and ends with {code} {'fails' if passes else 'passes'}"
+    style.findings, style.ALLOWANCE, style.ROOT, sys.argv = kept
+
+
 def main():
-    wrong = list(reach_mistakes())
+    wrong = [*reach_mistakes(), *pattern_mistakes()]
+    with tempfile.TemporaryDirectory(prefix="miso-style-") as top:
+        wrong += run_mistakes(pathlib.Path(top))
     with tempfile.TemporaryDirectory(prefix="miso-style-") as top:
         good, bad = pathlib.Path(top, "good"), pathlib.Path(top, "bad")
         written(good, GOOD)

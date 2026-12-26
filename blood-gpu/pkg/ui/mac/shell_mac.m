@@ -307,8 +307,8 @@ static inline void shell_borrow_cleanup(MacShell **sp) {
 #define BORROW_SHELL(var, host) \
     MacShell *var __attribute__((cleanup(shell_borrow_cleanup))) = borrow_shell(host)
 
-// `ui.SECRET_INPUT`: the editor with the keyboard holds a secret.
-#define UI_IME_SECRET 0xFFFFFFFFu
+// The numbers of `text_input.blood`. The editor with the keyboard holds a secret.
+#define UI_SECRET_INPUT 0xFFFFFFFFu
 // ui.IME_CAN_UNDO, ui.IME_CAN_REDO, ui.IME_READ_ONLY, ui.IME_HOLDS_KEYS and ui.IME_COMMANDS, in UiImeCursor.active.
 #define UI_IME_CAN_UNDO 2u
 #define UI_IME_HOLDS_KEYS 16u
@@ -320,7 +320,7 @@ static inline void shell_borrow_cleanup(MacShell **sp) {
 // calls, so each window asks once. Main thread only.
 static void sync_secure_input(MacShell *s, bool key) {
     pthread_mutex_lock(&s->mu);
-    bool want = key && !s->headless && s->ime_cursor.active != 0u && s->ime_cursor.pad == UI_IME_SECRET;
+    bool want = key && !s->headless && s->ime_cursor.active != 0u && s->ime_cursor.pad == UI_SECRET_INPUT;
     bool change = want != s->secure_input;
     s->secure_input = want;
     pthread_mutex_unlock(&s->mu);

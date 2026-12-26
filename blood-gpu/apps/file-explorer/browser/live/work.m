@@ -832,7 +832,7 @@ int32_t files_pack(uint64_t handle, uint64_t ticket, const uint8_t *from, size_t
 }
 
 // Deletes for good: one name in an open folder, and all below it. It never goes through a link or to another disk.
-// The same numbers are in `graves.blood`.
+// The numbers of `graves.blood`.
 enum { GRAVE_NAMED, GRAVE_TRASH, GRAVE_PART, GRAVE_MOVED };
 typedef struct {
     MisoFiles *files;

@@ -15,6 +15,7 @@ enum { PIECE = 1000, PIECE_TEXT = 512 * 1024 };
 // So many files are looked at by one thread.
 enum { AT_ONCE = 64 };
 // `stat` leaves the birth of an unknown date before 1970, and dates go as numbers without a sign.
+// The numbers of `news.blood`.
 static const int64_t DATE_FROM = 1ll << 40;
 
 typedef struct {

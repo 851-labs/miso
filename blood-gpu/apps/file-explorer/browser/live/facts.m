@@ -246,7 +246,7 @@ void files_measure(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t
     }
 }
 
-// Which symbol a disk has, and whether it can go: the numbers of `news.blood`.
+// Which symbol a disk has, and whether it can go: The numbers of `news.blood`.
 enum { DISK_OWN, DISK_EXTERNAL, DISK_IMAGE, DISK_SERVER, DISK_EJECTS = 8 };
 // Tells of every disk that a person sees. With `within`, only of those in that folder, for an app without a window.
 static void tell_volumes(MisoFiles *f, NSString *within) {
