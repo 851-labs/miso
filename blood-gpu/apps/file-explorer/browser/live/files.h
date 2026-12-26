@@ -51,6 +51,8 @@ enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_SHORT = 8, FLA
     NSMutableArray<MisoNews *> *news;
     // By ticket: what is looked at, and what was told to stop.
     NSMutableDictionary<NSNumber *, id> *looks;
+    // Where looks hear of changes, for `disk_hear`.
+    uint64_t hearing;
     NSMutableSet<NSNumber *> *stopped;
     // Of file types, by their ending.
     NSMutableDictionary<NSString *, NSArray *> *classes;

@@ -28,6 +28,8 @@ python3 scripts/measure.py   # time clean and incremental builds, about a minute
 
 `scripts/test-live.sh ../server/target/debug/miso` runs the tests that need a server, on disposable profiles. They have the tag `real-server`, and `./b test` leaves them out. Build the server first, in `../server`.
 
+`./b test pkg/disk --tag real-watch` runs the tests that hear of changes from macOS itself, and so does `apps/file-explorer/browser/live`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.Watching(.Looks)`, which looks by itself.
+
 `./b test pkg/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
 
 `./b sanitize` runs the tests of each folder with C in it under each sanitizer, one after the other. Of the engine it runs the test files that build small Mac programs, and checks those programs. Run it with the folder or the test file after a change to its C, and as a whole before a release. A failure leaves its whole output in `build`. Tests on virtual time can’t run this way, and it says how many.

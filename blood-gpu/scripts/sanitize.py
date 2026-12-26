@@ -65,7 +65,8 @@ def main():
             began = time.monotonic()
             # Everything takes many times as long, tsan most of all.
             run = subprocess.run(
-                [blood, "test", where, f"--{tool}", "--timeout", "180", "--skip-tag", "real-server"],
+                [blood, "test", where, f"--{tool}", "--timeout", "180", "--skip-tag", "real-server",
+                 "--skip-tag", "real-watch"],
                 cwd=ROOT, capture_output=True, text=True, env={**env, "MISO_SANITIZER": CLANG[tool]})
             text = run.stdout + run.stderr
             found = re.findall(r"\b(picked|passed|failed|refused)=(\d+)", text.split("listed=")[-1])

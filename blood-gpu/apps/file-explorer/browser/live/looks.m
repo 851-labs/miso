@@ -1,7 +1,7 @@
 // The mailbox that all news comes through, and the folders that are looked at. Each look has a queue of its own: it
 // reads the folder there, and hears there what other programs change.
 #include "files.h"
-#include <CoreServices/CoreServices.h>
+#include "../../../../pkg/disk/hear.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -45,7 +45,7 @@
     dispatch_queue_t queue;
     // With links followed, as the system tells of changes. The Trash has several.
     NSMutableArray<NSString *> *folders;
-    FSEventStreamRef stream;
+    DiskEar *ear;
     // Finds the folder again after it was moved. -1 for more than one.
     int own;
     // Names with changes, and whether to read everything again.
@@ -117,27 +117,21 @@ static void tell_room(MisoFiles *f, MisoLook *l) {
     [f post:n];
 }
 
-static void on_events(ConstFSEventStreamRef stream, void *info, size_t count, void *paths,
-                      const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]);
+static void hear(MisoLook *l, NSArray<NSString *> *all, const FSEventStreamEventFlags *flags);
 static void unwatch(MisoLook *l) {
-    if (!l->stream) return;
-    FSEventStreamStop(l->stream);
-    FSEventStreamInvalidate(l->stream);
-    FSEventStreamRelease(l->stream);
-    l->stream = NULL;
+    if (l->ear) disk_hear_end(l->ear);
+    l->ear = nil;
 }
 static void watch(MisoLook *l) {
     unwatch(l);
-    FSEventStreamContext context = {.info = (__bridge void *)l, .retain = CFRetain, .release = CFRelease};
-    FSEventStreamCreateFlags how = kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagWatchRoot |
-                                   kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer;
-    // "Since now" would be since a busy system gets to it, and what changes until then would be missed. The first change
-    // is told at once: of what waits, a busy system leaves out more.
-    l->stream = FSEventStreamCreate(NULL, on_events, &context, (__bridge CFArrayRef)l->folders,
-                                    FSEventsGetCurrentEventId(), 0.1, how);
-    if (!l->stream) return;
-    FSEventStreamSetDispatchQueue(l->stream, l->queue);
-    FSEventStreamStart(l->stream);
+    __weak MisoLook *look = l;
+    MisoFiles *f = l->files;
+    if (!f) return;
+    l->ear = disk_hear(l->folders, 0.1, HEAR_BY_FILE, f->hearing, l->queue,
+                       ^(NSArray<NSString *> *all, const FSEventStreamEventFlags *flags) {
+        MisoLook *one = look;
+        if (one) hear(one, all, flags);
+    });
 }
 
 // The folder has another path, or it is gone.
@@ -170,7 +164,7 @@ static void tell_changes(MisoFiles *f, MisoLook *l) {
     if (l->moved) {
         l->moved = false;
         if (l->folders.count == 1) follow(f, l);
-        if (!l->stream) return;
+        if (!l->ear) return;
     }
     if (l->changed.count > MANY) l->busy = true;
     if (l->lost || l->changed.count > MANY) {
@@ -208,7 +202,7 @@ static void doubt(MisoLook *l) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), l->queue, ^{
         l->waits = false;
         MisoFiles *f = l->files;
-        if (!f || !l->stream || [f isStopped:l->ticket]) return;
+        if (!f || !l->ear || [f isStopped:l->ticket]) return;
         // Once more after the last of much, as its end can be missing too.
         bool was = l->busy;
         l->busy = l->heard.count > FEW || (l->felt && l->heard.count == 0);
@@ -233,19 +227,12 @@ static void feel(MisoLook *l) {
     dispatch_source_set_cancel_handler(l->names, ^{ close(own); });
     dispatch_resume(l->names);
 }
-static void on_events(ConstFSEventStreamRef stream, void *info, size_t count, void *paths,
-                      const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
-    (void)stream;
-    (void)ids;
-    MisoLook *l = (__bridge MisoLook *)info;
+static void hear(MisoLook *l, NSArray<NSString *> *all, const FSEventStreamEventFlags *flags) {
     MisoFiles *f = l->files;
     if (!f || [f isStopped:l->ticket]) return;
-    NSArray<NSString *> *all = (__bridge NSArray *)paths;
     FSEventStreamEventFlags lost = kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
                                    kFSEventStreamEventFlagKernelDropped;
-    for (size_t i = 0; i < count; i++) {
-        // Only says that what was before the watch is over.
-        if (flags[i] & kFSEventStreamEventFlagHistoryDone) continue;
+    for (size_t i = 0; i < all.count; i++) {
         if (flags[i] & kFSEventStreamEventFlagRootChanged) l->moved = true;
         if (flags[i] & lost) l->lost = true;
         for (NSString *folder in l->folders) {
@@ -270,7 +257,7 @@ static void read_looks(MisoFiles *f) {
     @synchronized(f->looks) { looks = f->looks.allValues; }
     for (MisoLook *l in looks) {
         dispatch_async(l->queue, ^{
-            if (!l->stream || [f isStopped:l->ticket]) return;
+            if (!l->ear || [f isStopped:l->ticket]) return;
             l->lost = true;
             @autoreleasepool { tell_changes(f, l); }
         });
@@ -281,15 +268,6 @@ void files_to_front(void) {
     @autoreleasepool { [NSNotificationCenter.defaultCenter postNotificationName:FRONT object:nil]; }
 }
 
-// For tests: the system says nothing about this look any more.
-void files_deafen(uint64_t handle, uint64_t ticket) {
-    @autoreleasepool {
-        MisoFiles *f = files_of(handle);
-        MisoLook *l;
-        @synchronized(f->looks) { l = f->looks[@(ticket)]; }
-        if (l) dispatch_sync(l->queue, ^{ FSEventStreamStop(l->stream); });
-    }
-}
 // For tests: what the system would say about one path in a look's folder. It loses changes only under load.
 void files_told(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t length, uint32_t flags) {
     @autoreleasepool {
@@ -297,12 +275,12 @@ void files_told(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t le
         NSArray<NSString *> *one = @[ text_of(path, length) ];
         MisoLook *l;
         @synchronized(f->looks) { l = f->looks[@(ticket)]; }
-        if (l) dispatch_async(l->queue, ^{ on_events(NULL, (__bridge void *)l, 1, (__bridge void *)one, &flags, NULL); });
+        if (l) dispatch_async(l->queue, ^{ hear(l, one, &flags); });
     }
 }
 
-// 0 without folders to stay in.
-uint64_t files_new(const uint8_t *folders, size_t length) {
+// 0 without folders to stay in. `hearing` is one of `HEAR_…`.
+uint64_t files_new(const uint8_t *folders, size_t length, uint64_t hearing) {
     @autoreleasepool {
         NSMutableData *fence = fence_make(text_of(folders, length));
         if (!fence) return 0;
@@ -314,6 +292,7 @@ uint64_t files_new(const uint8_t *folders, size_t length) {
         }
         MisoFiles *f = [MisoFiles new];
         f->fence = fence;
+        f->hearing = hearing;
         f->rest = [NSCondition new];
         f->news = [NSMutableArray new];
         // Whoever comes back to the app sees what is there, whatever the system lost meanwhile.
