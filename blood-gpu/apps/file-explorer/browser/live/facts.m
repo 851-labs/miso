@@ -309,10 +309,13 @@ void files_volumes(uint64_t handle, const uint8_t *within, size_t length) {
     }
 }
 
-// Looks for files below a folder without Spotlight: by a word in the name, by a tag, or those that were opened. For an
-// app without a window, and for disks without an index.
-enum { FIND_NAME, FIND_TAG, FIND_OPENED, FIND_LIMIT = 10000 };
+// Looks for files below a folder without Spotlight: by a word in the name, by a tag, those that were opened, or all of
+// them for somebody else to judge. For an app without a window, and for disks without an index.
+enum { FIND_NAME, FIND_TAG, FIND_OPENED, FIND_ALL, FIND_LIMIT = 10000 };
+// What the news of found files say besides that they are the last ones.
+enum { FOUND_UNJUDGED = 4, FOUND_CUT = 8 };
 static bool fits_words(const Visit *v, uint64_t what, NSString *text, NSArray<NSString *> *all) {
+    if (what == FIND_ALL) return true;
     if (what == FIND_NAME) {
         NSString *name = @(v->name);
         bool any = false;
@@ -347,31 +350,40 @@ void files_find(uint64_t handle, uint64_t ticket, const uint8_t *folder, size_t 
                 failed(f, ticket, why);
                 return;
             }
+            const uint64_t mark = what == FIND_ALL ? FOUND_UNJUDGED : 0;
             __block MisoNews *n = [MisoNews kind:NEWS_LISTED ticket:ticket];
+            n->extra = mark;
             __block uint64_t found = 0, seen = 0;
+            __block bool cut = false;
             walk(f, &h, top.UTF8String, true, ^(const Visit *v) {
-                if (found >= FIND_LIMIT || (seen++ % 256 == 0 && [f isStopped:ticket])) return ECANCELED;
+                if (seen++ % 256 == 0 && [f isStopped:ticket]) return ECANCELED;
                 if (v->what == WALK_OUT || v->what == WALK_BAD || v->level == 0) return 0;
                 // Nobody looks for what is hidden, or in the parts of a package.
                 if (v->name[0] == '.' || v->it->st_flags & UF_HIDDEN) return v->what == WALK_IN ? WALK_SKIP : 0;
                 if (!fits_words(v, what, text, all)) return 0;
+                // Only those that fit count, and nobody knows that yet of unjudged ones.
+                if (!mark && found >= FIND_LIMIT) {
+                    cut = true;
+                    return ECANCELED;
+                }
                 Held one = {.folder = v->folder, .name = v->name, .it = *v->it};
                 if (item_read_at(f, n, &one, v->path) == 0) found++;
                 if (n->numbers.length >= 1000 * ITEM_NUMBERS * 8) {
                     [f post:n];
                     n = [MisoNews kind:NEWS_LISTED ticket:ticket];
+                    n->extra = mark;
                 }
                 return 0;
             });
             let_go(&h);
-            n->extra = 1;
+            n->extra = 1 | mark | (cut ? FOUND_CUT : 0);
             [f post:n];
         });
     }
 }
 
 // Tells of files that somebody else found. One that is gone by now is left out.
-static void tell_found(MisoFiles *f, uint64_t ticket, NSArray<NSString *> *paths) {
+static void tell_found(MisoFiles *f, uint64_t ticket, NSArray<NSString *> *paths, bool cut) {
     MisoNews *n = [MisoNews kind:NEWS_LISTED ticket:ticket];
     for (NSString *path in paths) {
         @autoreleasepool {
@@ -383,14 +395,14 @@ static void tell_found(MisoFiles *f, uint64_t ticket, NSArray<NSString *> *paths
             }
         }
     }
-    n->extra = 1;
+    n->extra = 1 | (cut ? FOUND_CUT : 0);
     [f post:n];
 }
 void files_known(uint64_t handle, uint64_t ticket, const uint8_t *paths, size_t length) {
     @autoreleasepool {
         MisoFiles *f = files_of(handle);
         NSArray<NSString *> *all = [text_of(paths, length) componentsSeparatedByString:@"\0"];
-        later(^{ tell_found(f, ticket, all); });
+        later(^{ tell_found(f, ticket, all, false); });
     }
 }
 // Asks Spotlight, in one folder or on all disks. It answers once.
@@ -412,20 +424,22 @@ void files_spotlight(uint64_t handle, uint64_t ticket, const uint8_t *query, siz
             }
             NSArray<NSString *> *scope = folder.length ? @[ folder ] : fence_folders(f);
             MDQuerySetSearchScope(q, (__bridge CFArrayRef)scope, 0);
-            MDQuerySetMaxCount(q, FIND_LIMIT);
+            // One more, to see whether there are more.
+            MDQuerySetMaxCount(q, FIND_LIMIT + 1);
             if (!MDQueryExecute(q, kMDQuerySynchronous)) {
                 CFRelease(q);
                 failed(f, ticket, EIO);
                 return;
             }
             NSMutableArray<NSString *> *paths = [NSMutableArray new];
-            for (CFIndex i = 0; i < MDQueryGetResultCount(q); i++) {
+            CFIndex count = MDQueryGetResultCount(q);
+            for (CFIndex i = 0; i < MIN(count, FIND_LIMIT); i++) {
                 MDItemRef item = (MDItemRef)MDQueryGetResultAtIndex(q, i);
                 NSString *path = item ? CFBridgingRelease(MDItemCopyAttribute(item, kMDItemPath)) : nil;
                 if (path) [paths addObject:path];
             }
             CFRelease(q);
-            tell_found(f, ticket, paths);
+            tell_found(f, ticket, paths, count > FIND_LIMIT);
         });
     }
 }
