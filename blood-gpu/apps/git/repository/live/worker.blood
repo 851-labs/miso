@@ -19,62 +19,65 @@ pub fn serve(
 ) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, worker.Wake, disk.Calls } {
     let far = way.recv() ?? return
     let watch = disk.Watch.new()
-    let known = std.sync.Mutex.new(Known {})
-    let voices = std.sync.Channel.new<worker.Voice<git.repository.Heard>>(1)
-    if move voices.try_send(far.voice()) is .Err(.Full { item } | .Closed { item }) {
-        worker.Voice.end<git.repository.Heard>(move item)
-    }
+    let (jobs, known) = worker.Far.share<Asked, git.repository.Heard, Known>(move far, Known {})
     scope {
-        let watching = fork { tell_changes(watch, known, voices) }
+        let watching = fork { tell_changes(watch, known) }
         let shop = Shop { setup: setup.found(), fence: fence.clone() }
         // What came while another job ran. The app lets only a few wait.
         let later: Vec<Asked> = []
         loop {
-            let _ = gather(far, mut later, core.Ticket.new(0))
-            let asked = later.try_remove(0) ?? far.next() ?? break
+            let _ = gather(jobs, mut later, core.Ticket.new(0))
+            let asked = later.try_remove(0) ?? jobs.next() ?? break
             if asked.job is .Settle { round } {
-                far.settle(round)
+                jobs.settle(round)
                 continue
             }
             if asked.job is .Forget(_) { continue }
             if asked.job is .Close {
                 watch.close()
                 shop.open = .None
-                known.with { mut k => k = Known {} }
+                worker.turn(known).with { mut k => k.state = Known {} }
             }
-            if asked.job is .Status | .Open(_) { known.with { mut k => k.told = false } }
+            if asked.job is .Status | .Open(_) { worker.turn(known).with { mut k => k.state.told = false } }
             let ticket = asked.ticket
-            let event = shop.answer(asked, { => gather(far, mut later, ticket) })
-            let deaf: Option<git.repository.Repo> = .None
-            for ran in move std.mem.take(mut shop.ran) { far.post(git.repository.Heard { event: .Ran(move ran) }) }
+            let event = shop.answer(asked, { => gather(jobs, mut later, ticket) })
+            let is_deaf = false
             if event is .Some(.Opened(repo)) && shop.open is .Some(o) {
-                known.with { mut k => k = Known { repo: .Some(repo.clone()), objects: "${o.places.common}/objects" } }
-                // The app asks for everything after this, so nothing that changes from now on is missed.
-                if !watch.open([o.places.root.clone(), o.places.git.clone(), o.places.common.clone()]) {
-                    deaf = .Some(repo.clone())
+                // The app asks for everything after the answer, so nobody has to hear of a change before it. One after
+                // it isn't missed, as the watch has begun by then.
+                worker.turn(known).with { mut k =>
+                    k.state = Known {
+                        repo: .Some(repo.clone()), objects: "${o.places.common}/objects", told: true
+                    }
                 }
+                is_deaf = !watch.open([o.places.root.clone(), o.places.git.clone(), o.places.common.clone()])
             }
-            if move event is .Some(e) { far.post(git.repository.Heard { ticket: .Some(ticket), event: move e }) }
-            if deaf is .Some(repo) { far.post(git.repository.Heard { event: .Unwatched(repo.clone()) }) }
-            // The disk tells too, but later. What failed can have changed something as well.
-            if asked.job.changes() && known.with({ mut k => k.news(.Anything) }) is .Some(repo) {
-                far.post(git.repository.Heard { event: .Moved(repo.clone()) })
+            worker.turn(known).with { mut k =>
+                for ran in move std.mem.take(mut shop.ran) { k.post(git.repository.Heard { event: .Ran(move ran) }) }
+                if event is .Some(e) { k.post(git.repository.Heard { ticket: .Some(ticket), event: e.clone() }) }
+                if event is .Some(.Opened(repo)) {
+                    k.state.told = false
+                    if is_deaf { k.post(git.repository.Heard { event: .Unwatched(repo.clone()) }) }
+                }
+                // The disk tells too, but later. What failed can have changed something as well.
+                if asked.job.changes() && k.state.news(.Anything) is .Some(repo) {
+                    k.post(git.repository.Heard { event: .Moved(repo.clone()) })
+                }
             }
         }
         watch.stop()
         std.tasks.Task.cancel(move watching)
     }
-    std.sync.Channel.close_drain(move voices) { move v => worker.Voice.end<git.repository.Heard>(move v) }
     disk.Watch.free(move watch)
-    let _ = std.sync.Mutex.into_inner(move known)
-    worker.Far.hang_up<Asked, git.repository.Heard>(move far)
+    worker.close_ledger<Known, git.repository.Heard>(move known)
+    worker.Queue.hang_up<Asked, git.repository.Heard>(move jobs)
 }
 /// Takes what has come into the queue. False if nobody waits any more for the answer to `now`.
 priv fn gather(
-    far: worker.Far<Asked, git.repository.Heard>, mut later: Vec<Asked>, now: core.Ticket
+    jobs: worker.Queue<Asked, git.repository.Heard>, mut later: Vec<Asked>, now: core.Ticket
 ) -> bool {
     let goes_on = true
-    while move far.try_next() is .Some(asked) {
+    while move jobs.try_next() is .Some(asked) {
         if asked.job is .Forget(ticket) {
             if ticket == now { goes_on = false }
             later.retain { a => a.ticket != ticket || a.job.changes() }
@@ -157,17 +160,16 @@ priv fn Shop.restore(mut s: Shop, kept: git.repository.Kept)
 }
 
 priv fn tell_changes(
-    watch: disk.Watch, known: std.sync.Mutex<Known>
-    voices: std.sync.Channel<worker.Voice<git.repository.Heard>>
+    watch: disk.Watch, known: std.sync.Mutex<worker.Ledger<Known, git.repository.Heard>>
 ) needs { disk.Calls, std.tasks.Tasks, worker.Wake } {
-    let voice = voices.recv() ?? return
     while watch.next() is .Some(moved) {
-        let repo = known.with { mut k => k.news(moved) }
-        let .Some(r) = repo else { continue }
-        voice.post(git.repository.Heard { event: .Moved(r.clone()) })
-        std.tasks.sleep(std.time.millis(GAP_MS)) ?? break
+        let is_news = worker.turn(known).with { mut k =>
+            let .Some(r) = k.state.news(moved) else { return false }
+            k.post(git.repository.Heard { event: .Moved(r.clone()) })
+            true
+        }
+        if is_news { std.tasks.sleep(std.time.millis(GAP_MS)) ?? break }
     }
-    worker.Voice.end<git.repository.Heard>(move voice)
 }
 priv fn Known.news(mut k: Known, moved: disk.Moved) -> Option<git.repository.Repo> {
     if k.told { return .None }

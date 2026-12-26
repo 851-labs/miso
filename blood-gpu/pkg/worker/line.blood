@@ -12,6 +12,7 @@
 /// A `Line` is a plain number, so any callback can keep it. Use it only on the thread that made it, and not after
 /// `close`. Copying it takes a `clone`. The worker takes
 /// its end out of `way`, answers each job with `post`, and hands the end to `hang_up` when `next` has nothing more.
+/// A worker of several tasks calls `share` first.
 ///
 /// The app's thread never waits, except in `settle`. A job that finds no room is answered at once as refused, and what
 /// must arrive without an answer goes with `tell` and waits on the app's side.
@@ -50,8 +51,15 @@ pub linear struct Far<Job: std.Storable, Event: std.Storable> {
     priv inbox: Shared<Mutex<Inbox<Event>>>
     priv bell: std.sync.Sink<()>
 }
-/// For a second task of the worker that has news of its own. Like the ends, it gets there through a channel.
-pub linear struct Voice<Event: std.Storable> { priv inbox: Shared<Mutex<Inbox<Event>>> }
+/// The worker's end when several of its tasks have something to say: it takes the jobs, and the `Ledger` speaks.
+pub linear struct Queue<Job: std.Storable, Event: std.Storable> { priv far: Far<Job, Event> }
+/// What the tasks of a worker know together, and their only way to speak to the app. It lives in a lock, so whoever
+/// makes an event of the state posts it before anybody else can change the state. The app hears things in the order in
+/// which they happened, and nothing old overtakes what is newer.
+pub linear struct Ledger<State: std.Portable, Event: std.Storable> {
+    pub state: State
+    priv inbox: Shared<Mutex<Inbox<Event>>>
+}
 
 pub fn line<Job: std.Storable, Event: std.Storable>() -> (Line<Job, Event>, std.sync.Channel<Far<Job, Event>>) {
     let (near, way) = open_line<Job, Event>()
@@ -204,29 +212,6 @@ pub fn Far.post<Job: std.Storable, Event: std.Storable>(f: Far<Job, Event>, move
     f.inbox.with_mutex() { q => q.events.push(move event) }
     Wake.ring()
 }
-pub fn Far.voice<Job: std.Storable, Event: std.Storable>(f: Far<Job, Event>) -> Voice<Event> {
-    Voice<Event> { inbox: f.inbox.share() }
-}
-pub fn Voice.post<Event: std.Storable>(v: Voice<Event>, move event: Event) needs { Wake } {
-    v.inbox.with_mutex() { q => q.events.push(move event) }
-    Wake.ring()
-}
-/// Posts news that nobody asked for. Each event that still waits goes through `join`, which can put it into the new one
-/// and says whether it did. So an app that is busy finds the news once, however long it took.
-pub fn Voice.tell<Event: std.Storable>(
-    v: Voice<Event>, move event: Event, join: |Event, mut Event| -> bool
-) needs { Wake } {
-    v.inbox.with_mutex() { q =>
-        let news = move event
-        for old in move std.mem.take(mut q.events) { if !join(old, mut news) { q.events.push(move old) } }
-        q.events.push(move news)
-    }
-    Wake.ring()
-}
-pub fn Voice.end<Event: std.Storable>(move v: Voice<Event>) {
-    let Voice { inbox } = move v
-    Shared.release_mutex(move inbox)
-}
 pub fn Far.settle<Job: std.Storable, Event: std.Storable>(f: Far<Job, Event>, round: u64) {
     f.inbox.with_mutex() { q => q.settled = round }
     // Full means that it rings already.
@@ -236,5 +221,58 @@ pub fn Far.hang_up<Job: std.Storable, Event: std.Storable>(move f: Far<Job, Even
     let Far { jobs, inbox, bell } = move f
     std.sync.Channel.release(move jobs)
     std.sync.Sink.release(move bell)
+    Shared.release_mutex(move inbox)
+}
+
+/// For a worker of several tasks. Each may borrow the lock with the ledger. `close_ledger` ends it after them.
+pub fn Far.share<Job: std.Storable, Event: std.Storable, State: std.Portable>(
+    move f: Far<Job, Event>, move state: State
+) -> (Queue<Job, Event>, std.sync.Mutex<Ledger<State, Event>>) {
+    let ledger = std.sync.Mutex.new(Ledger<State, Event> { state: move state, inbox: f.inbox.share() })
+    (Queue<Job, Event> { far: move f }, move ledger)
+}
+pub fn Queue.next<Job: std.Storable, Event: std.Storable>(q: Queue<Job, Event>) -> Option<Job> { q.far.next() }
+pub fn Queue.try_next<Job: std.Storable, Event: std.Storable>(q: Queue<Job, Event>) -> Option<Job> { q.far.try_next() }
+pub fn Queue.settle<Job: std.Storable, Event: std.Storable>(q: Queue<Job, Event>, round: u64) { q.far.settle(round) }
+pub fn Queue.hang_up<Job: std.Storable, Event: std.Storable>(move q: Queue<Job, Event>) {
+    let Queue { far } = move q
+    Far.hang_up<Job, Event>(move far)
+}
+/// The ledger for one turn: `worker.turn(ledger).with { mut l => .. }`. Whatever is made of the state has to be posted
+/// before the turn ends, as in the next one the state can be another.
+pub fn turn<State: std.Portable, Event: std.Storable>(
+    ledger: view std.sync.Mutex<Ledger<State, Event>>
+) -> view std.sync.Mutex<Ledger<State, Event>> from { ledger } needs { Wake } {
+    Wake.pass()
+    ledger
+}
+pub fn Ledger.post<State: std.Portable, Event: std.Storable>(
+    l: Ledger<State, Event>, move event: Event
+) needs { Wake } {
+    l.inbox.with_mutex() { q => q.events.push(move event) }
+    Wake.ring()
+}
+/// Posts news that nobody asked for. Each event that still waits goes through `join`, which can put it into the new one
+/// and says whether it did. So an app that is busy finds the news once, however long it took.
+pub fn Ledger.tell<State: std.Portable, Event: std.Storable>(
+    l: Ledger<State, Event>, move event: Event, join: |Event, mut Event| -> bool
+) needs { Wake } {
+    l.inbox.with_mutex() { q =>
+        let news = move event
+        for old in move std.mem.take(mut q.events) { if !join(old, mut news) { q.events.push(move old) } }
+        q.events.push(move news)
+    }
+    Wake.ring()
+}
+/// One whose events nobody hears, for the test of a task.
+pub fn open_ledger<State: std.Portable, Event: std.Storable>(
+    move state: State
+) -> std.sync.Mutex<Ledger<State, Event>> {
+    std.sync.Mutex.new(
+        Ledger<State, Event> { state: move state, inbox: Shared.new_mutex<Inbox<Event>>(Inbox<Event> {}) }
+    )
+}
+pub fn close_ledger<State: std.Portable, Event: std.Storable>(move ledger: std.sync.Mutex<Ledger<State, Event>>) {
+    let Ledger { state: _, inbox } = std.sync.Mutex.into_inner(move ledger)
     Shared.release_mutex(move inbox)
 }

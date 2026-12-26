@@ -12,41 +12,40 @@ pub fn serve(
 ) needs { std.sys.Fs, std.tasks.Tasks, worker.Wake, disk.Calls } {
     let far = way.recv() ?? return
     let watch = disk.Watch.new()
-    let known: std.sync.Mutex<Known> = std.sync.Mutex.new(Known { folder: folder.clone() })
-    // It hands over this one voice.
-    let voices = std.sync.Channel.new<worker.Voice<settings.Heard>>(1)
-    if move voices.try_send(far.voice()) is .Err(.Full { item } | .Closed { item }) {
-        worker.Voice.end<settings.Heard>(move item)
-    }
+    let (jobs, known) = worker.Far.share<Asked, settings.Heard, Known>(move far, Known { folder: folder.clone() })
     scope {
-        let watching = fork { tell_changes(watch, known, voices) }
-        while far.next() is .Some(asked) {
-            match asked.job {
-                .Settle { round } => far.settle(round)
-                .Follow(project) => {
-                    // The watch begins first, so that no change is missed. Without one the app shows what it read last,
-                    // and nothing is lost: each change reads the file again before it writes.
-                    let _ = watch.open(roots(folder, project))
-                    let news = known.with { mut k => k.follow(project) }
-                    for heard in move news { far.post(move heard) }
-                }
-                .Change(place, changes) => {
-                    let event = known.with { mut k => k.change(place, changes) }
-                    far.post(settings.Heard { ticket: .Some(asked.ticket), place: place.clone(), event })
-                }
-                .Write { place, text, was } => {
-                    let event = known.with { mut k => k.write(place, text, was) }
-                    far.post(settings.Heard { ticket: .Some(asked.ticket), place: place.clone(), event })
-                }
-            }
+        let watching = fork { tell_changes(watch, known) }
+        while jobs.next() is .Some(asked) {
+            if asked.job is .Settle { round } { jobs.settle(round) }
+            // The watch begins first, so that no change is missed. Without one the app shows what it read last, and
+            // nothing is lost: each change reads the file again before it writes.
+            if asked.job is .Follow(project) { let _ = watch.open(roots(folder, project)) }
+            do_job(known, asked)
         }
         watch.stop()
         std.tasks.Task.join_ok(move watching)
     }
-    std.sync.Channel.close_drain(move voices) { move v => worker.Voice.end<settings.Heard>(move v) }
     disk.Watch.free(move watch)
-    let _ = std.sync.Mutex.into_inner(move known)
-    worker.Far.hang_up<Asked, settings.Heard>(move far)
+    worker.close_ledger<Known, settings.Heard>(move known)
+    worker.Queue.hang_up<Asked, settings.Heard>(move jobs)
+}
+priv fn do_job(
+    known: std.sync.Mutex<worker.Ledger<Known, settings.Heard>>, asked: Asked
+) needs { std.sys.Fs, worker.Wake } {
+    worker.turn(known).with { mut k =>
+        match asked.job {
+            .Settle { .. } => ()
+            .Follow(project) => for heard in move k.state.follow(project) { k.post(move heard) }
+            .Change(place, changes) => {
+                let event = k.state.change(place, changes)
+                k.post(settings.Heard { ticket: .Some(asked.ticket), place: place.clone(), event })
+            }
+            .Write { place, text, was } => {
+                let event = k.state.write(place, text, was)
+                k.post(settings.Heard { ticket: .Some(asked.ticket), place: place.clone(), event })
+            }
+        }
+    }
 }
 /// What the person's files have now, for an app that doesn't want to show the usual settings first. It waits for the
 /// disk, so it is for the start.
@@ -55,18 +54,18 @@ pub fn read_now(folder: str) -> Vec<settings.Heard> needs { std.sys.Fs } {
     [settings.Heard { event: look(folder, place), place: place.clone() } for place in places]
 }
 priv fn tell_changes(
-    watch: disk.Watch
-    known: std.sync.Mutex<Known>
-    voices: std.sync.Channel<worker.Voice<settings.Heard>>
+    watch: disk.Watch, known: std.sync.Mutex<worker.Ledger<Known, settings.Heard>>
 ) needs { std.sys.Fs, disk.Calls, worker.Wake } {
-    let voice = voices.recv() ?? return
-    while watch.next() is .Some(_) {
-        for heard in known.with({ mut k => k.news() }) {
+    while watch.next() is .Some(_) { look_again(known) }
+}
+/// Tells what is new in the files.
+priv fn look_again(known: std.sync.Mutex<worker.Ledger<Known, settings.Heard>>) needs { std.sys.Fs, worker.Wake } {
+    worker.turn(known).with { mut k =>
+        for heard in move k.state.news() {
             // The newest text of a file is all there is to know about it.
-            voice.tell(heard.clone(), { old, new => old.ticket is .None && old.place == new.place })
+            k.tell(move heard, { old, new => old.ticket is .None && old.place == new.place })
         }
     }
-    worker.Voice.end<settings.Heard>(move voice)
 }
 
 /// The folders to listen to. One that has no real path yet is heard of once it comes. Somebody

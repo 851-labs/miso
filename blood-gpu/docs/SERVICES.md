@@ -44,9 +44,16 @@ One rule for every channel and every list that one thread fills and another empt
 4. Work that needs an answer is never dropped without a word. A background task waits for room. The thread that draws never waits: a job that finds no room is answered as one that never went out.
 5. Whoever makes a channel closes it, and cancelling a task ends its wait for room.
 
+What a task tells the app is posted under the lock that it was made under: `worker.Far.share` gives a worker's tasks a `Ledger`, which has their state and is their only way to speak. Otherwise another task can get in between, and the app ends with the older news. Answers that only one task gives, or that the app compares by their ticket, need no state in it.
+
 A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/chat/connection/link/notes.blood` and `apps/code/definitions/live/room.blood` are examples of both.
 
-The live layer of `file_explorer.browser` doesn't follow this yet.
+Three locks are the exception, because taking turns with the files is what they are for:
+
+- `code.project.live` and `settings.files` hold their ledger while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
+- `file_explorer.browser.live` holds `notes` while it writes down what is unfinished, as each version of that file has to have all of it.
+
+No window waits for any of the three. Only the worker's own tasks do.
 
 ## The services
 

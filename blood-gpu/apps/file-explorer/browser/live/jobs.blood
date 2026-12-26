@@ -100,9 +100,14 @@ fn Tally.progress(t: Tally) -> file_explorer.browser.Progress {
     }
 }
 
+/// The undo of an earlier job finds nothing to take back, and says so.
+priv const MOST_KEPT: u64 = 1000
 struct Works {
+    /// In their order. New ones find no room when there are `worker.MOST_JOBS`.
+    waiting: Vec<Job> = []
+    /// Those that asked something.
     parked: Vec<Job> = []
-    /// What each finished job can take back.
+    /// What the last jobs can take back, at most `MOST_KEPT` of them.
     kept: Vec<(core.Ticket, Vec<Back>)> = []
     /// Of the jobs that run.
     tallies: Vec<(core.Ticket, Tally)> = []
@@ -112,7 +117,8 @@ struct Memory { origins: Origins = Origins {}, works: Works = Works {} }
 /// What the workers share. Whoever has `memory` doesn't touch a disk: everybody else waits, also for a folder on
 /// another one. `notes` is for taking turns while the file in the app's own folder is written, which has to have all
 /// of it: one job at a time waits for that, and nobody who only looks.
-struct Common { memory: view Mutex<Memory>, notes: view Mutex<Unfinished> }
+/// Whoever has `memory` also tells what comes of it, so that nothing is heard of a job after its end.
+struct Common { memory: view Mutex<worker.Ledger<Memory, file_explorer.browser.Heard>>, notes: view Mutex<Unfinished> }
 struct Shop {
     files: u64
     /// The app's own folder, and this process, for the names of parts.
@@ -123,9 +129,7 @@ struct Shop {
 }
 
 /// Runs a job until it ends or asks.
-fn run(
-    s: Shop, m: Common, voice: worker.Voice<file_explorer.browser.Heard>, move j: Job
-) needs {
+fn run(s: Shop, m: Common, move j: Job) needs {
     std.sys.Fs, std.sys.Clock, worker.Wake, Mac, Hands, Shovel, Person, disk.Calls, disk.Trash
 } {
     let j = move j
@@ -133,18 +137,18 @@ fn run(
     loop {
         match move std.mem.replace(mut j.stage, .Working) {
             .Planned(plan) => {
-                j.tell(s, m, voice, true)
+                j.tell(s, m, true)
                 j.steps = s.steps_of(m, mut j, plan)
                 j.steps.reverse()
                 s.count(mut j)
-                j.tell(s, m, voice, true)
+                j.tell(s, m, true)
             }
             .Working => {
                 if Mac.is_stopped(s.files, ticket.number) { break }
                 let step = j.steps.pop() catch { std.NotFound {} => break }
                 let path = step.path()
                 j.tally.at = file_explorer.browser.typed(file_explorer.browser.name_of(path))
-                j.tell(s, m, voice, false)
+                j.tell(s, m, false)
                 let done = try s.step(m, mut j, step)
                 s.settle_step(mut j, path, done)
             }
@@ -153,11 +157,7 @@ fn run(
                 s.save_origins(m, mut j)
                 j.stage = .Waits(move clash)
                 // It has to be put aside before anyone can answer.
-                m.memory.with { mut a =>
-                    a.works.tallies.retain({ t => t.0 != ticket })
-                    a.works.parked.push(move j)
-                }
-                voice.post(heard(ticket, .Asks(move question)))
+                m.park(move j, question)
                 if !Mac.is_stopped(s.files, ticket.number) { return }
                 // The stop can have come just before that, and found nothing to take up.
                 j = s.unpark(m, ticket) ?? return
@@ -173,12 +173,23 @@ fn run(
         }
     }
     if Mac.is_stopped(s.files, ticket.number) { j.out.stopped = true }
-    s.end(m, move j, voice)
+    s.end(m, move j)
+}
+/// Puts a job aside and tells what it asks.
+priv fn Common.park(
+    m: Common, move j: Job, question: file_explorer.browser.Conflict
+) needs { worker.Wake } {
+    let ticket = j.ticket
+    worker.turn(m.memory).with { mut a =>
+        a.state.works.tallies.retain({ t => t.0 != ticket })
+        a.state.works.parked.push(move j)
+        a.post(heard(ticket, .Asks(question.clone())))
+    }
 }
 fn Shop.unpark(s: Shop, m: Common, job: core.Ticket) -> Option<Job> {
     m.memory.with { mut a =>
-        let .Some(at) = a.works.parked.find_index({ j => j.ticket == job }) else { return .None }
-        .Some(a.works.parked.remove(at) catch { std.NotFound {} => return .None })
+        let .Some(at) = a.state.works.parked.find_index({ j => j.ticket == job }) else { return .None }
+        .Some(a.state.works.parked.remove(at) catch { std.NotFound {} => return .None })
     }
 }
 /// What a stopped job leaves half done was cleaned up, and is no trouble.
@@ -187,9 +198,7 @@ priv fn Shop.settle_step(
 ) needs { Mac } {
     if done is .Err(why) && !Mac.is_stopped(s.files, j.ticket.number) { j.trouble(path, why) }
 }
-priv fn Shop.end(
-    s: Shop, m: Common, move j: Job, voice: worker.Voice<file_explorer.browser.Heard>
-) needs { std.sys.Fs, worker.Wake, Mac } {
+priv fn Shop.end(s: Shop, m: Common, move j: Job) needs { std.sys.Fs, worker.Wake, Mac } {
     let j = move j
     let ticket = j.ticket
     s.save_origins(m, mut j)
@@ -206,15 +215,16 @@ priv fn Shop.end(
     }
     let out = j.out.clone()
     out.undoes = !j.backs.is_empty()
-    m.memory.with { mut a =>
-        a.works.tallies.retain({ t => t.0 != ticket })
-        if out.undoes { a.works.kept.push((ticket, j.backs.clone())) } else if j.undoes is .Some(u) {
-            // Nothing was taken back, but perhaps it can be another time.
-            a.works.kept.push((u.0, u.1.clone()))
-        }
-    }
     Mac.forget(s.files, ticket.number)
-    voice.post(heard(ticket, .Finished(move out)))
+    worker.turn(m.memory).with { mut a =>
+        a.state.works.tallies.retain({ t => t.0 != ticket })
+        if out.undoes { a.state.works.kept.push((ticket, j.backs.clone())) } else if j.undoes is .Some(u) {
+            // Nothing was taken back, but perhaps it can be another time.
+            a.state.works.kept.push((u.0, u.1.clone()))
+        }
+        if a.state.works.kept.len() > MOST_KEPT { let _ = a.state.works.kept.try_remove(0) }
+        a.post(heard(ticket, .Finished(move out)))
+    }
 }
 fn Job.trouble(mut j: Job, path: str, why: file_explorer.browser.Fault) {
     j.out.troubles.push(file_explorer.browser.Trouble { path: path.clone(), why })
@@ -224,42 +234,48 @@ fn Job.did(mut j: Job, from: str, to: str) {
 }
 /// How often a job says how far it is, in milliseconds.
 priv const SOMETIMES: u64 = 100
-priv fn Job.tell(
-    mut j: Job, s: Shop, m: Common, voice: worker.Voice<file_explorer.browser.Heard>, always: bool
-) needs { std.sys.Clock, worker.Wake } {
+priv fn Job.tell(mut j: Job, s: Shop, m: Common, always: bool) needs { std.sys.Clock, worker.Wake } {
     let now = worker.clock_millis()
     let is_due = always || now >= j.tally.told + SOMETIMES
     if is_due { j.tally.told = now }
-    j.share(s, m)
-    if is_due { voice.post(heard(j.ticket, .Progress(j.tally.progress()))) }
-}
-/// Lets the others see how far it is, for the news of a copy under way.
-fn Job.share(j: Job, s: Shop, m: Common) {
-    m.memory.with { mut a =>
-        a.works.tallies.retain({ t => t.0 != j.ticket })
-        a.works.tallies.push((j.ticket, j.tally.clone()))
+    worker.turn(m.memory).with { mut a =>
+        a.state.works.share(j)
+        if is_due { tell_progress(a, j.ticket, j.tally) }
     }
 }
-/// What is said of a copy that is under way.
-fn Shop.copied(s: Shop, m: Common, n: News) -> Option<file_explorer.browser.Heard> {
-    m.memory.with { mut a =>
-        let .Some(i) = a.works.tallies.find_index({ t => t.0 == n.ticket }) else { return .None }
-        a.works.tallies[i].1.now = Copied { bytes: n.numbers[0], items: n.numbers[1] }
-        .Some(heard(n.ticket, .Progress(a.works.tallies[i].1.progress())))
+/// Lets the others see how far it is, for the news of a copy under way.
+fn Works.share(mut w: Works, j: Job) {
+    w.tallies.retain({ t => t.0 != j.ticket })
+    w.tallies.push((j.ticket, j.tally.clone()))
+}
+/// An app that is busy finds the last one.
+priv fn tell_progress(
+    a: worker.Ledger<Memory, file_explorer.browser.Heard>, ticket: core.Ticket, tally: Tally
+) needs { worker.Wake } {
+    a.tell(heard(ticket, .Progress(tally.progress())), { old, _ =>
+        old.ticket == .Some(ticket) && old.event is .Progress(_)
+    })
+}
+/// Says how far a copy is that is under way. One that has ended says nothing more.
+fn copied(m: Common, n: News) needs { worker.Wake } {
+    worker.turn(m.memory).with { mut a =>
+        let .Some(i) = a.state.works.tallies.find_index({ t => t.0 == n.ticket }) else { return }
+        a.state.works.tallies[i].1.now = Copied { bytes: n.numbers[0], items: n.numbers[1] }
+        tell_progress(a, n.ticket, a.state.works.tallies[i].1)
     }
 }
 /// What can't be written down now is tried again with the next job, and said once.
 priv fn Shop.save_origins(s: Shop, m: Common, mut j: Job) needs { std.sys.Fs, Mac } {
-    let new = m.memory.with({ mut a => std.mem.replace(mut a.origins.fresh, []) })
+    let new = m.memory.with({ mut a => std.mem.replace(mut a.state.origins.fresh, []) })
     if new.is_empty() { return }
     let done = try {
         s.has_data()?
         save_origins(s.data, new)?
     }
     let is_news = m.memory.with { mut a =>
-        let was_told = a.origins.is_lacking
-        a.origins.is_lacking = done is .Err(_)
-        if done is .Err(_) { a.origins.fresh.append_cloned(new) }
+        let was_told = a.state.origins.is_lacking
+        a.state.origins.is_lacking = done is .Err(_)
+        if done is .Err(_) { a.state.origins.fresh.append_cloned(new) }
         !was_told
     }
     if done is .Err(why) && is_news { j.trouble(std.path.join(s.data, ORIGINS), why) }
@@ -268,8 +284,8 @@ priv fn Shop.save_origins(s: Shop, m: Common, mut j: Job) needs { std.sys.Fs, Ma
 /// Another number each time, for names.
 fn Common.count(c: Common) -> u64 {
     c.memory.with { mut a =>
-        a.works.parts += 1
-        a.works.parts
+        a.state.works.parts += 1
+        a.state.works.parts
     }
 }
 /// The start of the names of all parts of a job.
