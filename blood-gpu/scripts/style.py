@@ -79,6 +79,7 @@ GALLERIES = {"pixelbook": "chat", "file-trial": "file-explorer"}
 ALONE = {
     "pkg/appkit": "only the kit's tests use it",
     "pkg/file_icons": "a set of icons for any app, which Miso UI shows",
+    "pkg/quitting": "the File Explorer and Miso Code come next",
 }
 # The galleries: what their alerts ask about is made up.
 SHOWS = {"apps/miso-ui", "apps/pixelbook"}
@@ -91,7 +92,7 @@ KINDS = {
     "apps/chat/chrome": "screens", "apps/chat/samples": "screens", "apps/chat/shortcuts": "screens",
     "apps/file-explorer/drags": "screens", "apps/file-explorer/pictures": "screens", "pkg/block": "screens",
     "pkg/brand": "screens",
-    "pkg/interface_icons": "screens", "pkg/kit": "screens", "pkg/tree_icons": "screens", "pkg/ui": "screens",
+    "pkg/interface_icons": "screens", "pkg/kit": "screens", "pkg/quitting": "screens", "pkg/tree_icons": "screens", "pkg/ui": "screens",
     "apps/chat/connection": "live", "apps/chat/desk": "live", "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live",
     "pkg/settings/files": "live", "pkg/worker": "live",
 }

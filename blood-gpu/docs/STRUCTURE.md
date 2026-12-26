@@ -32,6 +32,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Conversations | `apps/chat/conversation`. The window around them is `apps/chat/window`, and what it draws is in `screens` there |
 | A control, a color, a font size | `pkg/kit` |
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the tickets of answers |
+| What every app does when it is asked to quit | `pkg/quitting` |
 | The guard before an app that is tried out gets to real files | `pkg/trial` |
 | Files that only this user can read | `pkg/private_files` |
 | What several screens draw alike | `apps/chat/chrome` |
@@ -151,13 +152,14 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/file-trial` | Does a list of jobs with the files of a throwaway folder, for `./b crash-trials` | `file_explorer.browser.live`, `file_explorer.browser`, `disk`, `worker`, `core` |
 | `apps/pixelbook` | Every part of the app on a page of its own | `chat.window.screens`, `replay`, `kit`, `chat.window`, `chat.conversation`, `chat.ids`, `chat.decisions`, `chat.drafts`, `chat.sidebar`, `chat.accounts`, `chat.server`, `chat.chrome`, `chat.changes.screens`, `chat.conversation.screens`, `chat.accounts.screens`, `chat.server.screens`, `chat.settings`, `chat.files`, `chat.settings.screens`, `chat.sidebar.screens`, `chat.sending.screens`, `chat.samples`, `chat.shortcuts`, `text`, `ui` |
 | `apps/code` | Miso Code, an editor for the files of one folder | `replay`, `kit`, `code.project.live`, `code.definitions.live`, `settings.rows`, `settings.files`, `code.project`, `code.definitions`, `settings`, `disk`, `worker`, `bell`, `text`, `core`, `ui`, `tree_icons`, `interface_icons` |
-| `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `git.repository.live`, `git.repository.screens`, `block`, `disk`, `replay`, `trial`, `worker`, `core`, `bell`, `kit`, `git.repository`, `ui` |
+| `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `git.repository.live`, `git.repository.screens`, `block`, `disk`, `replay`, `trial`, `quitting`, `worker`, `core`, `bell`, `kit`, `git.repository`, `ui` |
 | `apps/miso-ui` | Every control of the kit on one page | `replay`, `terminal`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |
 | `pkg/replay` | The frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
 | `pkg/tree_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit` |
 | `pkg/file_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit` |
 | `pkg/interface_icons` | Pierre's icons in place of SF Symbols, for an app that asks for them, and a few symbols of our own | `kit` and `ui` in tests |
+| `pkg/quitting` | Quitting an app that still has something to do: it waits a little, then asks | `core`, `ui` |
 | `pkg/block` | What a tool that fills a pane says to the app around it: its name, commands, toolbar and wishes | `kit`, `ui` |
 | `pkg/kit` | Our tokens and controls | `terminal`, `text`, `ui`, and `appkit` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |

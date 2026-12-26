@@ -77,6 +77,7 @@
 - Write “1 GB” for a file of 999,999,999 bytes instead of “1000 MB”, in the Metal prototype.
 - Ask again before Miso Code quits without your last settings if you chose Quit Anyway once and then stayed, in the Metal prototype.
 - Stop waiting for files dragged from another app once nothing has come for five minutes, in the Metal prototype.
+- Keep Miso Git open if you go on working with the mouse after choosing to wait for git, in the Metal prototype.
 
 ## 0.2.0 · 2026-12-24
 
