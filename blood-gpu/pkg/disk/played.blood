@@ -4,6 +4,23 @@ namespace disk
 
 /// "Something has that name", as `disk.m` says it.
 priv const EEXIST: i32 = 17
+priv const EINVAL: i32 = 22
+/// "Another file has the path by now".
+priv const ESTALE: i32 = 70
+priv fn number_of(done: Result<(), std.sys.IoError>) -> i32 {
+    match done {
+        .Ok(_) => 0
+        .Err(why) => code_of(why.kind)
+    }
+}
+/// Why the file `id` at this path can't be touched, or 0. Without an `id` it is any file.
+priv fn refusal_of(path: str, id: [u64]) -> i32 needs { std.sys.Fs } {
+    if !id.is_empty() && (id.len() != 2 || id[1] == 0) { return EINVAL }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(it) => if id.is_empty() || (id[0] == it.dev && id[1] == it.inode) { 0 } else { ESTALE }
+        .Err(why) => code_of(why.kind)
+    }
+}
 /// Says that something changed in any of the folders.
 pub shareable service Hand { fn stir() }
 pub layer Played: Calls, Watches, Hand needs { std.sys.Fs } {
@@ -12,18 +29,41 @@ pub layer Played: Calls, Watches, Hand needs { std.sys.Fs } {
     fn stir() { stirred.release(1) }
     fn rename(from: [u8], to: [u8], id: [u64]) -> i32 {
         let (old, new) = (std.text.from_utf8_lossy(from), std.text.from_utf8_lossy(to))
-        if (try std.sys.Fs.stat(new)).is_ok() { return EEXIST }
-        if (try std.sys.Fs.rename(old, new)).is_ok() { 0 } else { 2 }
+        if new.starts_with("$old/") { return EINVAL }
+        let refused = refusal_of(old, id)
+        if refused != 0 { return refused }
+        if (try std.sys.Fs.lstat(new)).is_ok() { return EEXIST }
+        number_of(try std.sys.Fs.rename(old, new))
     }
-    /// It has none.
+    /// It has none of the Mac's. `BoxTrash` works on it.
     fn trash(path: [u8], id: [u64], mut place: [u8], mut length: [u64]) -> i32 { -1 }
-    fn id(path: [u8], mut id: [u64]) -> i32 { 0 }
+    fn id(path: [u8], mut id: [u64]) -> i32 {
+        match try std.sys.Fs.lstat(std.text.from_utf8_lossy(path)) {
+            .Ok(it) => {
+                id[0] = it.dev
+                id[1] = it.inode
+                0
+            }
+            .Err(why) => code_of(why.kind)
+        }
+    }
     /// Its files have no facts.
-    fn copy_facts(from: [u8], to: [u8]) -> i32 { 0 }
+    fn copy_facts(from: [u8], to: [u8]) -> i32 {
+        for path in [from, to] {
+            let refused = refusal_of(std.text.from_utf8_lossy(path), [])
+            if refused != 0 { return refused }
+        }
+        0
+    }
     fn copy(from: [u8], to: [u8]) -> i32 {
         let (old, new) = (std.text.from_utf8_lossy(from), std.text.from_utf8_lossy(to))
-        if (try std.sys.Fs.stat(new)).is_ok() { return EEXIST }
-        if (try std.sys.Fs.copy_file(old, new)).is_ok() { 0 } else { 2 }
+        let refused = refusal_of(old, [])
+        if refused != 0 { return refused }
+        if (try std.sys.Fs.lstat(new)).is_ok() { return EEXIST }
+        match try std.sys.Fs.copy_file(old, new) {
+            .Ok(_) => 0
+            .Err(why) => code_of(why.kind)
+        }
     }
     fn watch_new() -> Handle { Handle { raw: 1 } }
     fn watch_open(watch: Handle, roots: [u8], seconds: f64) -> bool { true }
@@ -52,4 +92,57 @@ pub layer NoPrograms: std.sys.Process {
     fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
     fn ignore_sigpipe() {}
     fn exit(_code: u8) {}
+}
+
+priv fn has(path: str, text: str) -> bool needs { std.sys.Fs } {
+    // A file that can't be read hasn't these words either.
+    (std.sys.Fs.read_text(path) ?? "nothing") == text
+}
+/// What the disk of the Mac and the one without a disk both have to do with the files in a new folder. Says what is
+/// wrong.
+priv fn wrongs_of(top: str) -> Vec<str> needs { std.sys.Fs, Calls } fails { std.sys.IoError, Refusal } {
+    let seen: Vec<(str, bool)> = []
+    std.sys.Fs.make_dir_all("$top/in")?
+    for name in ["a", "b", "in/c"] { std.sys.Fs.write("$top/$name", std.bytes.of_str(name))? }
+    let (a, b) = (only_at("$top/a")?, only_at("$top/b")?)
+    seen.push(("two files are two", a != b))
+    seen.push(("nothing is no file", (try only_at("$top/none")) == .Err(.System(2))))
+
+    seen.push(("a taken name", (try rename("$top/a", "$top/b")) == .Err(.Taken)))
+    seen.push(("the name of a folder", (try rename("$top/a", "$top/in")) == .Err(.Taken)))
+    seen.push(("nothing to rename", (try rename("$top/none", "$top/new")) == .Err(.System(2))))
+    seen.push(("into no folder", (try rename("$top/a", "$top/none/a")) == .Err(.System(2))))
+    seen.push(("a folder into itself", (try rename("$top/in", "$top/in/x")) == .Err(.System(22))))
+    seen.push(("another file", (try rename_only(b, "$top/a", "$top/new")) == .Err(.Replaced)))
+    let unknown = Only.File { volume: 1, number: 0 }
+    seen.push(("no file at all", (try rename_only(unknown, "$top/a", "$top/new")) == .Err(.System(22))))
+    seen.push(("nothing happened", has("$top/a", "a") && has("$top/b", "b") && has("$top/in/c", "in/c")))
+    rename_only(a, "$top/a", "$top/in/a")?
+    seen.push(("a file stays the same", has("$top/in/a", "a") && only_at("$top/in/a")? == a))
+    rename("$top/in", "$top/out")?
+    seen.push(("a folder goes with all in it", has("$top/out/a", "a") && has("$top/out/c", "in/c")))
+
+    copy("$top/b", "$top/b2")?
+    seen.push(("a copy is another file", has("$top/b2", "b") && has("$top/b", "b") && only_at("$top/b2")? != b))
+    seen.push(("a copy takes no name", (try copy("$top/b", "$top/out/a")) == .Err(.Taken) && has("$top/out/a", "a")))
+    seen.push(("a copy of nothing", (try copy("$top/none", "$top/new")) == .Err(.System(2))))
+    copy_facts("$top/b", "$top/b2")?
+    seen.push(("facts of nothing", (try copy_facts("$top/none", "$top/b2")) == .Err(.System(2))))
+
+    provide { BoxTrash("$top/trash") } {
+        seen.push(("the Trash refuses another file", (try Trash.put("$top/b2", b)) == .Err(.Replaced)))
+        seen.push(("the Trash says where", Trash.put("$top/b2", .Any)? == .Some("$top/trash/0 b2") && has("$top/trash/0 b2", "b")))
+        seen.push(("the Trash has nothing to take", (try Trash.put("$top/b2", .Any)) == .Err(.System(2))))
+    }
+    [name.clone() for (name, is_right) in seen if !is_right]
+}
+test "the disk of the Mac keeps the contract" {
+    provide { std.sys.Host, Native, MacCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert wrongs_of(std.sys.Fs.resolve(dir.path())?)? == []
+    }
+}
+test "the disk without a disk keeps the contract" {
+    provide { std.sys.MemFs, Played } { assert wrongs_of("/top")? == [] }
 }
