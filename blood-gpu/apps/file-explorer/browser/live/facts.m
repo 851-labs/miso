@@ -194,6 +194,84 @@ void files_details(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t
     }
 }
 
+// A smart folder is small. Any program can have written it, and lists in lists need stack: so few bytes of them always fit
+// into that of the thread that reads them.
+enum { SAVED_MOST = 65536, SAVED_STACK = 64 << 20 };
+// What the Finder writes into one. Anything else would be lost if it was written anew.
+static bool only_has(NSDictionary *all, NSArray<NSString *> *known) {
+    for (id key in all)
+        if (![known containsObject:key]) return false;
+    return true;
+}
+static NSString *text_in(id value) {
+    return [value isKindOfClass:NSString.class] && [value rangeOfString:@"\0"].location == NSNotFound ? value : nil;
+}
+// Adds the question and the scopes, each with a 0 after it. 0, or why not.
+static int add_saved(MisoNews *n, NSData *data) {
+    id all = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
+    if (![all isKindOfClass:NSDictionary.class]) return EISDIR;
+    id inner = all[@"RawQueryDict"];
+    if (![inner isKindOfClass:NSDictionary.class]) inner = @{};
+    NSString *question = text_in(inner[@"RawQuery"]) ?: text_in(all[@"RawQuery"]);
+    if (!question) return EISDIR;
+    id scopes = inner[@"SearchScopes"] ?: @[];
+    if (![scopes isKindOfClass:NSArray.class]) return EISDIR;
+    NSMutableArray<NSString *> *texts = [@[ question ] mutableCopy];
+    for (id one in scopes) {
+        NSString *scope = text_in(one);
+        if (!scope) return EISDIR;
+        [texts addObject:scope];
+    }
+    bool same = !all[@"RawQuery"] || [question isEqual:all[@"RawQuery"]];
+    bool known = only_has(all, @[ @"CompatibleVersion", @"RawQuery", @"RawQueryDict", @"SearchCriteria", @"Version" ]);
+    known = known && only_has(inner, @[ @"FinderFilesOnly", @"RawQuery", @"SearchScopes", @"UserFilesOnly" ]);
+    n->extra = same && known ? 1 : 0;
+    for (NSString *text in texts) add_text(n, text);
+    return 0;
+}
+static int read_saved(MisoFiles *f, MisoNews *n, NSString *asked) {
+    // Reading never downloads, whatever happens to the file meanwhile.
+    if (setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) != 0)
+        return errno;
+    Held h;
+    int file = -1, why = hold_through(f, asked.UTF8String, &h);
+    if (why) return why;
+    if (!S_ISREG(h.it.st_mode)) why = EISDIR;
+    else if (h.it.st_flags & SF_DATALESS) why = EDEADLK;
+    else if (h.it.st_size > SAVED_MOST) why = EFBIG;
+    if (!why) why = item_read_at(f, n, &h, asked.UTF8String);
+    if (!why) why = open_at(h.folder, h.name, &h.it, &file);
+    if (!why) {
+        NSMutableData *data = [NSMutableData dataWithLength:SAVED_MOST + 1];
+        size_t got = 0;
+        ssize_t more = 0;
+        while (got <= SAVED_MOST && (more = read(file, (char *)data.mutableBytes + got, SAVED_MOST + 1 - got)) > 0) got += (size_t)more;
+        if (more < 0) why = errno;
+        else if (got > SAVED_MOST) why = EFBIG;
+        data.length = got;
+        if (!why) why = add_saved(n, data);
+    }
+    if (file >= 0) close(file);
+    let_go(&h);
+    return why;
+}
+// What a smart folder says: its item, the question and where it looks.
+void files_saved(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t length) {
+    @autoreleasepool {
+        MisoFiles *f = files_of(handle);
+        NSString *asked = text_of(path, length);
+        NSThread *reader = [[NSThread alloc] initWithBlock:^{
+            @autoreleasepool {
+                MisoNews *n = [MisoNews kind:NEWS_SAVED ticket:ticket];
+                int why = read_saved(f, n, asked);
+                why ? failed(f, ticket, why) : [f post:n];
+            }
+        }];
+        reader.stackSize = SAVED_STACK;
+        [reader start];
+    }
+}
+
 // Holds a folder that may be reached through links, to walk through it. "." is its name there.
 static int hold_folder(MisoFiles *f, NSString *path, Held *h) {
     *h = (Held){.folder = -1, .name = "."};
