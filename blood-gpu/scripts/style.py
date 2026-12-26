@@ -46,7 +46,7 @@ scripts/style-allowance.json lets it have:
            gives a package more than that one asks for. What only tests need belongs in `test_caps`.
   numbers  a number or name that C and Blood both have and that isn't the same in both: scripts/shared_numbers.py
   docs     a file, command, option, environment variable or name in the code that README.md or docs/ mentions and
-           that doesn't exist, or a block of Blood code there, which nothing compiles: name a file instead
+           that doesn't exist, a command of ./b that ./b help or docs/TOOLS.md leaves out, or a block of Blood code there, which nothing compiles: name a file instead
 
 ./b style --shrink lowers the allowance to what is left, for `reach` only with --reach. Nothing raises it.
 """

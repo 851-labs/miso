@@ -16,14 +16,16 @@ import subprocess
 import sys
 import time
 
+import commands
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FOLDER = pathlib.Path(os.environ.get("TMPDIR") or "/tmp") / "miso-drive"
-APPS = {"code": "code", "pixelbook": "pixelbook", "miso-ui": "miso_ui", "file-explorer": "file_explorer", "git": "git"}
 READY_S, ANSWER_S, STOP_S = 30, 60, 8
 
 HELP = """Runs an app without a window, a Dock icon or a permission, and drives it from separate commands.
 
-  ./b drive start code FOLDER [--name NAME] [flags]   or pixelbook STORY, miso-ui SECTION, file-explorer FOLDER, or git
+  ./b drive start code FOLDER [--name NAME] [flags]   or pixelbook STORY, miso-ui SECTION, file-explorer FOLDER, or
+                                        any other app of ./b help
   ./b drive box FOLDER                  a new throwaway home and data folder, for file-explorer --home --data
   ./b drive tree [--json] [--full]      what is there, with a number for every control
   ./b drive do 'press #12' 'type hello' 'key cmd+s'
@@ -159,7 +161,7 @@ def start(args, rest):
     # The list of recent projects of the person stays as it is.
     if args.app == "code" and "--data" not in rest:
         rest = [*rest, "--data", str(FOLDER / f"{name}.data")]
-    command = [str(ROOT / "build" / APPS[args.app]), *rest, "--headless", "--listen", name]
+    command = [str(ROOT / "build" / commands.package(args.app)), *rest, "--headless", "--listen", name]
     log = FOLDER / f"{name}.log"
     # MISO_BACKGROUND keeps voices quiet, and everything else that a replay may not do.
     with open(log, "wb") as out:
@@ -227,7 +229,7 @@ def main():
     parser.add_argument("--name", "-n")
     verb, words = sys.argv[1], sys.argv[2:]
     if verb == "start":
-        parser.add_argument("app", choices=APPS)
+        parser.add_argument("app", choices=commands.apps())
         start(*parser.parse_known_args(words))
     elif verb == "box":
         parser.add_argument("folder")

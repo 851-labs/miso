@@ -1,10 +1,13 @@
-"""What README.md and docs/ name and that isn't there: the rule `docs` of ./b style.
+"""What README.md and docs/ name and that isn't there: the rule `docs` of ./b style. Also a command of ./b that ./b help or
+docs/TOOLS.md leaves out.
 
 It checks files and folders, commands and scripts, options, environment variables, and names in the code. It can't tell
 whether a sentence is true. A name in capitals that stands for something, as in `--out FOLDER`, isn't checked."""
 import collections
 import re
 import subprocess
+
+import commands
 
 # What ./b hands on to the compiler.
 COMPILER = {"build", "map", "lint", "show"}
@@ -47,6 +50,23 @@ class Names:
         return (holder, item) in self.pairs or any(item in self.words[path] for path in self.homes[holder])
 
 
+def unlisted(root, own):
+    """The commands that ./b help or docs/TOOLS.md doesn't have, and those that only the help has. `own` are those of `b`.
+    An app comes into the help by itself."""
+    apps = set(commands.apps(root))
+    asked = subprocess.run([root / "b", "help"], capture_output=True, text=True)
+    lines = re.findall(r"^  \./b ([\w-]+(?:, [\w-]+)*)", asked.stdout, re.M)
+    helped = {word for line in lines for word in line.split(", ")}
+    for word in sorted((own | COMPILER | apps) - helped):
+        yield f"scripts/commands.py: ./b help leaves out {word}"
+    for word in sorted(helped - own - COMPILER - apps):
+        yield f"scripts/commands.py: ./b help has {word}, and ./b doesn't"
+    tools = root / "docs/TOOLS.md"
+    told = {word for _, one, in_block in said(tools.read_text()) if in_block for word in re.findall(r"\./b ([\w-]+)", one)}
+    for word in sorted((own | COMPILER) - told):
+        yield f"docs/TOOLS.md: no block of commands has ./b {word}"
+
+
 def wrong(root, upstream="docs/ENGINE.md"):
     """What isn't there, as lines. `upstream` tells about names that only upstream has, so its names aren't checked."""
     listed = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=root, capture_output=True, text=True)
@@ -59,8 +79,9 @@ def wrong(root, upstream="docs/ENGINE.md"):
                      and path not in ("scripts/doc_claims.py", "scripts/style_tests.py"))
     words = set(re.findall(r"\w+", code))
     options = set(OPTION.findall(code))
-    commands = COMPILER | {word for line in re.findall(r"^([\w |-]+)\)", (root / "b").read_text(), re.M)
-                           for word in line.split(" | ")}
+    own = {word for line in re.findall(r"^([\w |-]+)\)", (root / "b").read_text(), re.M) for word in line.split(" | ")}
+    yield from unlisted(root, own)
+    known = COMPILER | own | set(commands.apps(root)) | {"help"}
     names = Names((path, (root / path).read_text()) for path in files if path.endswith(".blood"))
     for doc in sorted(path for path in files if re.fullmatch(r"README\.md|docs/[^/]+\.md", path)):
         text = (root / doc).read_text()
@@ -88,8 +109,8 @@ def wrong(root, upstream="docs/ENGINE.md"):
             if re.match(r"(?:apps|pkg|scripts|docs)/[\w/.-]+$", folder) and not STANDS_FOR.search(folder):
                 if folder not in folders and folder not in ends:
                     yield f"{where}: there is no {folder}"
-            command = re.match(r"\./b ([\w-]+)", one)
-            if command and command[1] not in commands:
+            command = re.match(r"\./b ([a-z][\w-]*)", one)
+            if command and command[1] not in known:
                 yield f"{where}: ./b has no {command[1]}"
             for option in OPTION.findall(one):
                 if option not in options and not one.startswith("git "):

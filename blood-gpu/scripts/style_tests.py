@@ -23,6 +23,7 @@ LONG = "a" * 121
 GOOD = {
     "b": f'''#!/bin/sh
 set -eu
+case "$1" in help) printf '  ./b %s\\n' 'check       all' 'build, lint, map, show   of the compiler'; exit ;; esac
 root="{REPOSITORY}"
 blood=$(sh "$root/scripts/toolchain.sh")
 . "$root/scripts/compiler-env.sh"
@@ -43,6 +44,7 @@ exec "$blood" "$@"
 ./b check --loud a.txt   # `--never` and MISO_NEVER are only a remark
 ```
 ''',
+    "docs/TOOLS.md": "```sh\n./b check  # all\n./b build\n./b lint\n./b map\n./b show\n```\n",
     "scripts/run.sh": 'test "$1" = --loud && echo "$MISO_QUIET"\n',
     "docs/STRUCTURE.md": '''See `apps/one/main.blood`, in `apps/one`, and `apps/NAME/main.blood`.
 
@@ -282,6 +284,9 @@ BAD = [
     ("docs", "docs", "there is no apps/three", "docs/STRUCTURE.md", "\nSee `apps/three`.\n"),
     ("docs", "docs", "there is no docs/GONE.md", "README.md", "\n[Gone](docs/GONE.md)\n"),
     ("docs", "docs", "./b has no dance", "README.md", "\n```sh\n./b dance\n```\n"),
+    ("docs", "docs", "./b help leaves out sing", "b", ("\ncheck) exec", "\nsing) ;;\ncheck) exec")),
+    ("docs", "docs", "no block of commands has ./b sing", "b", ""),
+    ("docs", "docs", "./b help has hum, and ./b doesn't", "b", ("'check       all'", "'check       all' 'hum  a tune'")),
     ("docs", "docs", "nothing takes --silent", "README.md", "\n`--silent` helps.\n"),
     ("docs", "docs", "nothing takes -AppleLoud", "README.md", "\n`-AppleLoud Always` too.\n"),
     ("docs", "docs", "nothing reads MISO_SILENT", "README.md", "\n`MISO_SILENT=1` too.\n"),

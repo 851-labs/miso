@@ -70,13 +70,24 @@ The owner joins a part with `v.scope(key, OwnerMsg.Part)` for drawing and `cmds.
 ## Add something
 
 - **A control or a token** that two screens need: `pkg/kit`, with a section in Miso UI.
-- **A feature:** a folder in its app’s folder, a line in `workspace.blood` and, for the chat, a story in Pixelbook. [SERVICES.md](SERVICES.md) has the pattern.
+- **An app:** see below.
+- **A feature:** a folder in its app’s folder and, for the chat, a story in Pixelbook. If it has `screens` or `live`, `workspace.blood` gets a line for the folder. [SERVICES.md](SERVICES.md) has the pattern.
 - **A flag, a replay step or a number in the report:** `pkg/replay`.
 - **What every app needs** of layout, text, input or rendering: `pkg/ui`. It follows upstream, so keep changes there small.
 
+### An app
+
+A folder in `apps` with a `main.blood` that uses `pkg/replay` is an app: `./b NAME`, `./b drive start NAME` and `./b help` find it by themselves. `apps/git` is the one to look at.
+
+1. `apps/NAME/package.blood`: the name, `entry`, `caps`, and what it uses, with `ui`, `kit` and `replay` among it. Its first line is what `./b help` says of the app. Keep the empty `ffi` of `apps/git/package.blood`, which `./b drive` needs.
+2. `apps/NAME/main.blood`: `State` with a `replay.tools.Tools`, `Msg`, `windows`, `draw_window`, `on` and `main`. In `apps/git` they are in `state.blood`, `window.blood`, `update.blood` and `main.blood`. Take over the half of `main` that shows samples, and of `configure` in `args.blood` what reads the options.
+3. Its first feature, as below, in `apps/NAME/FEATURE`. `workspace.blood` gets the line `"apps/NAME/*"`, and `"apps/NAME/FEATURE/*"` for its `screens`.
+4. On this page: a row in the first table, one with what it uses and one with its folders.
+5. `./b check` and `./b style` say what is still missing.
+
 ### A setting
 
-In the File Explorer: an entry in `entries()` in `apps/file-explorer/settings.blood`, and the line that reads it. In Miso Code: an entry in `entries()` in `apps/code/settings/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The Settings window, its search, the settings file and its checks come from the entry, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In the File Explorer: an entry in `entries()` in `apps/file-explorer/settings.blood`, and the line that reads it. In Miso Code: an entry in `entries()` in `apps/code/settings/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Code also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 In the chat, with the same `settings.Settings` below:
 
