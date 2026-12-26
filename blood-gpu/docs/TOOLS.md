@@ -13,7 +13,7 @@
 ./b hot [miso-ui] [flags]     # open Pixelbook or Miso UI and load every saved change into it
 python3 scripts/measure.py   # time clean and incremental builds, about a minute
 ./b headers                  # write the headers that the engine's C and Metal share with its Blood
-./b sanitize [asan|ubsan|tsan] [folder ...]  # memory errors, undefined behavior and data races in our C
+./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
 ./b style                    # the rules for our code and these documents: `scripts/style.py` lists them
 ```
 
@@ -21,7 +21,7 @@ python3 scripts/measure.py   # time clean and incremental builds, about a minute
 
 `./b test pkg/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
 
-`./b sanitize` runs the tests of each folder with C in it under each sanitizer, one after the other. The small Mac programs that the engine's tests build are checked as well. Run it with the folder after a change to its C, and as a whole before a release. A failure leaves its whole output in `build`. Tests on virtual time can’t run this way, and it says how many.
+`./b sanitize` runs the tests of each folder with C in it under each sanitizer, one after the other. Of the engine it runs the test files that build small Mac programs, and checks those programs. Run it with the folder or the test file after a change to its C, and as a whole before a release. A failure leaves its whole output in `build`. Tests on virtual time can’t run this way, and it says how many.
 
 `./b style` checks the rules at the start of `scripts/style.py`: long lines, open names, who uses whom, whether what these documents name exists, and more. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. Before that, `scripts/style_tests.py` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example there. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
 

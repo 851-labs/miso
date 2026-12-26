@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Runs the tests that reach C of ours under Apple's sanitizers: ./b sanitize [asan|ubsan|tsan ...] [FOLDER ...].
-asan finds bad and freed memory, ubsan undefined arithmetic in the C, and tsan data races. Without a folder it takes
-each one with C in it, but for the engine, which follows upstream, and tables of shapes. It adds the threads of the
-connection to the server.
+"""Runs the tests that reach C of ours under Apple's sanitizers: ./b sanitize [asan|ubsan|tsan ...] [PATH ...].
+asan finds bad and freed memory, ubsan undefined arithmetic in the C, and tsan data races. Without a path it takes
+each folder with C in it, but for tables of shapes, and the threads of the connection to the server. Of the engine it
+takes the test files that build small Mac programs out of its C, because the other thousands of tests never reach it.
 
-Each folder runs on its own under each sanitizer, so a run needs little memory and says what is wrong where. Tests on
+Each path runs on its own under each sanitizer, so a run needs little memory and says what is wrong where. Tests on
 virtual time can't run natively. They are counted, and don't fail the run."""
 import os
 import re
@@ -30,23 +30,26 @@ exec /usr/bin/xcrun "$@"
 CLANG = {"asan": "address", "ubsan": "undefined", "tsan": "thread"}
 
 
-def folders():
+def paths():
     found = {"apps/chat/connection"}
     for top in ("apps", "pkg"):
         for file in [*(ROOT / top).rglob("*.m"), *(ROOT / top).rglob("*.c")]:
             where = file.parent.relative_to(ROOT).as_posix()
             if not where.startswith(("pkg/ui", "pkg/abi")) and file.name not in TABLES:
                 found.add(where)
+    for file in (ROOT / "pkg/ui").glob("*_tests.blood"):
+        if '"xcrun"' in file.read_text():
+            found.add(file.relative_to(ROOT).as_posix())
     return sorted(found)
 
 
 def main():
     blood, words = sys.argv[1], sys.argv[2:]
     tools = [w for w in words if w in TOOLS] or TOOLS
-    chosen = [w.rstrip("/") for w in words if w not in TOOLS] or folders()
+    chosen = [w.rstrip("/") for w in words if w not in TOOLS] or paths()
     for where in chosen:
-        if not (ROOT / where).is_dir():
-            sys.exit(f"sanitize: {where} is no folder. Give its path, such as pkg/disk")
+        if not (ROOT / where).exists():
+            sys.exit(f"sanitize: there is no {where}. Give the path of a folder or a file of tests, such as pkg/disk")
     quiet = ROOT / "build/tsan-quiet.txt"
     quiet.parent.mkdir(exist_ok=True)
     quiet.write_text(QUIET)
