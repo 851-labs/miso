@@ -218,6 +218,16 @@ void disk_watch_mind(uint64_t handle, const uint8_t *paths, size_t length) {
 void disk_watch_to_front(void) {
     @autoreleasepool { [NSNotificationCenter.defaultCenter postNotificationName:FRONT object:nil]; }
 }
+// For tests: how many files and folders it holds open.
+uint64_t disk_watch_holds(uint64_t handle) {
+    @autoreleasepool {
+        MisoFolderWatch *w = watch_of(handle);
+        [w->rest lock];
+        uint64_t count = w->minds.count;
+        [w->rest unlock];
+        return count;
+    }
+}
 // For tests: the system says nothing more.
 void disk_watch_deafen(uint64_t handle) {
     @autoreleasepool { FSEventStreamStop(watch_of(handle)->stream); }
