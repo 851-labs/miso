@@ -161,7 +161,6 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/core` | Tickets, which bring the answer of a service back to what asked, and moments on the calendar | nothing |
 | `pkg/text` | Markdown and source highlighting, without drawing | nothing |
 | `pkg/terminal` | What command-line programs write, and the screen of a terminal, without drawing | nothing |
-| `pkg/shell` | Programs on a pseudo-terminal, as a service. No app uses it yet | nothing |
 | `pkg/appkit` | AppKit's own colors and fonts, to hold the tokens against | nothing |
 | `pkg/ui` | The engine: layout, text, input, motion, accessibility, the Metal renderer and the macOS host | `abi` |
 
