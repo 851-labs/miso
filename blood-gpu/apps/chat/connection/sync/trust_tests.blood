@@ -91,7 +91,7 @@ test "a broken stream is asked for again only from the server that is still ther
     assert streams(.HangsUp, server("i"))? > 30
 }
 
-test "a server that says it is another device gets no connection" {
+test "a server that says it is another device, or speaks another version, gets no connection" {
     let hello = "{\"version\":1,\"deviceId\":\"another\",\"capabilities\":[],\"maxRequestBytes\":100}"
     provide {
         std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live, chat.connection.service.Secrets.Memory
@@ -100,6 +100,15 @@ test "a server that says it is another device gets no connection" {
         let a = connected("/app")?
         assert (try Api.connect(a.profile, a.endpoint, 0, a.files.clone())) is .Err(f)
             && f == chat.connection.service.problem(.Changed)
+    }
+    let newer = "{\"version\":2,\"deviceId\":\"${"0".repeat(64)}\",\"capabilities\":[],\"maxRequestBytes\":100}"
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live, chat.connection.service.Secrets.Memory
+        Transport.Fixed(newer), chat.connection.service.Helper.Says("{\"token\":\"t\"}")
+    } {
+        let a = connected("/app")?
+        assert (try Api.connect(a.profile, a.endpoint, 0, a.files.clone())) is .Err(f)
+            && f == .Unsupported(2)
     }
     provide {
         std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live, chat.connection.service.Secrets.Memory
@@ -227,5 +236,70 @@ test "an answer goes only to the question that the person saw, and not once it h
     provide { std.sys.Clock.Live } {
         assert answer(ASKED, "q")? == ["question.respond"]
         assert answer(ASKED, "before")?.is_empty() && answer(ASKED.replace("9999999999999", "1"), "q")?.is_empty()
+    }
+}
+
+test "a stop whose answer was lost isn’t kept for later, when it would stop something else" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live, chat.connection.service.Secrets.Memory
+        Transport.Fixed(""), chat.connection.service.Helper.Flaky
+    } {
+        let a = Api { methods: [Command.Stop.method().listed()], ..connected("/app")? }
+        let done = a.perform(.Stop { ticket: .new(1), turn: Receipt { thread_id: .new("t"), turn_id: .new("u") } })
+        assert done is .Conversation { result: .Err(.Unconfirmed), .. } && a.outbox.unresolved()?.is_empty()
+    }
+}
+
+/// Starts a server when asked, and takes its time for everything.
+layer chat.connection.service.Helper.Slow: chat.connection.service.Helper, chat.connection.service.Given needs {
+    std.tasks.Tasks
+} {
+    let seen: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>(Vec.new())
+    fn inputs() -> Vec<str> { seen.with_mutex() { s => s.clone() } }
+    fn invoke(args: Vec<str>, input: str) -> str fails { chat.connection.service.Failure } {
+        std.tasks.sleep(std.time.millis(10)) ?? fail .Offline
+        let runs = seen.with_mutex() { s =>
+            if args[0] == "ensure" { s.push(input.clone()) }
+            !s.is_empty()
+        }
+        if runs { server("i") } else { chat.connection.service.VACANT.clone() }
+    }
+}
+test "two that connect at once to a new profile make its credentials once" {
+    provide {
+        std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.MemFs, std.sys.Random.Fixed
+        chat.connection.service.Secrets.Memory, chat.connection.service.Helper.Slow, NoServer
+    } {
+        let config = LinkConfig { profile: "/profile", files: chat.connection.service.LocalFiles { folder: "/app" } }
+        scope {
+            let one = fork { let _ = try config.enter() }
+            let two = fork { let _ = try config.enter() }
+            std.tasks.Task.join_ok(move one)
+            std.tasks.Task.join_ok(move two)
+        }
+        let inputs = chat.connection.service.Given.inputs()
+        assert inputs.len() == 2 && inputs[0].contains("passphrase") && !inputs[1].contains("passphrase")
+    }
+}
+
+/// Remembers a project, some time after it read what there is.
+priv fn remember(config: LinkConfig, name: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let done = try config.edit_settings("d") { mut s =>
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+        s.accounts.push(chat.connection.service.SavedAccount { id: .new(name), provider: "codex", key: true })
+        .Ok(())
+    }
+    assert done is .Ok(_)
+}
+test "two that change the settings at once both keep their change" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.MemFs } {
+        let config = LinkConfig { profile: "/profile", files: chat.connection.service.LocalFiles { folder: "/app" } }
+        scope {
+            let one = fork { remember(config, "one") }
+            let two = fork { remember(config, "two") }
+            std.tasks.Task.join_ok(move one)
+            std.tasks.Task.join_ok(move two)
+        }
+        assert config.files.settings()? is .Some(s) && s.accounts.len() == 2
     }
 }
