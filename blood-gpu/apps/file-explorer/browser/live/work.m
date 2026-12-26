@@ -493,6 +493,30 @@ int32_t files_folder(uint64_t handle, const uint8_t *path, size_t length, bool o
         return why;
     }
 }
+// Fills a file, a new one or a copy of ours, and waits until the disk has it. 0, or why not.
+int32_t files_write(uint64_t handle, const uint8_t *path, size_t length, const uint8_t *bytes, size_t count,
+                    bool is_new) {
+    @autoreleasepool {
+        NSString *at = text_of(path, length);
+        Held h;
+        int why = is_new ? hold_free(files_of(handle), at.UTF8String, &h) : hold(files_of(handle), at.UTF8String, &h);
+        if (why) return why;
+        int how = O_WRONLY | O_NOFOLLOW | O_CLOEXEC | (is_new ? O_CREAT | O_EXCL : O_TRUNC);
+        int file = openat(h.folder, h.name, how, 0666);
+        if (file < 0) why = errno;
+        for (size_t done = 0; !why && done < count;) {
+            ssize_t n = write(file, bytes + done, MIN(count - done, (size_t)1 << 30));
+            if (n > 0) done += (size_t)n;
+            else if (n == 0) why = EIO;
+            else if (errno != EINTR) why = errno;
+        }
+        // Not every disk knows the first one.
+        if (!why && fcntl(file, F_FULLFSYNC) != 0 && fsync(file) != 0) why = errno;
+        if (file >= 0 && close(file) != 0 && !why) why = errno;
+        let_go(&h);
+        return why;
+    }
+}
 // Makes an empty folder with all that belongs to another one: dates, permissions, tags. 0, or why not.
 int32_t files_shell(uint64_t handle, const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length) {
     @autoreleasepool {
