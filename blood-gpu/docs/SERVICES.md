@@ -41,19 +41,22 @@ One rule for every channel and every list that one thread fills and another empt
 1. It has a bound, and a line beside it says what happens when it is full. Where a list can't have one, that line says why it stays short.
 2. A channel that hands something over, such as the end of a line, has room for just that.
 3. Of a state, only the newest waits: it replaces or joins what nobody took yet. The channel is then a bell with room for one, and the state is in a lock.
-4. Work that needs an answer is never dropped without a word. A background task waits for room. The thread that draws never waits: a job that finds no room is answered as one that never went out.
+4. Work that needs an answer is never dropped without a word. A background task waits for room. The thread that draws never waits: a job that finds no room is told at once that there is too much to do already, so that it never began. It is not told as "offline", "failed" or "couldn’t confirm", since then the person looks in the wrong place.
 5. Whoever makes a channel closes it, and cancelling a task ends its wait for room.
 
 What a task tells the app is posted under the lock that it was made under: `worker.Far.share` gives a worker's tasks a `Ledger`, which has their state and is their only way to speak. Otherwise another task can get in between, and the app ends with the older news. Answers that only one task gives, or that the app compares by their ticket, need no state in it.
 
 A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/chat/connection/link/notes.blood` and `apps/code/definitions/live/room.blood` are examples of both.
 
-Three locks are the exception, because taking turns with the files is what they are for:
+These are the exception, because taking turns with the files or a server is what they are for:
 
 - `code.project.live` and `settings.files` hold their ledger while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
 - `file_explorer.browser.live` holds `notes` while it writes down what is unfinished, as each version of that file has to have all of it.
 
-No window waits for any of the three. Only the worker's own tasks do.
+- `code.project.live` has `minding`, for the two tasks that tell the watch what the app shows. Without it the older list could come last.
+- `chat.connection.sync.LinkConfig` has a `door` for starting, replacing and joining the server of this Mac, so that two tasks never start two, and `saving` for changes of the saved accounts and projects.
+
+No window waits for any of them. Only the workers' own tasks do.
 
 ## The services
 
