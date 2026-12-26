@@ -38,6 +38,7 @@ int main(void) {
 
         // On no display the link says nothing, but the app's motion and timers go on, slowly.
         present(true);
+        (void)frames(0.5, true);  // The first frame makes the pipelines, which takes long under a sanitizer.
         int on = frames(0.5, true);
         [g_window setFrame:away display:NO];
         CHECK(!g_window.screen);
