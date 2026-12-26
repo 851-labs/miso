@@ -1,9 +1,10 @@
 """Removes the disks and folders that a stopped test of Miso Files left: a test that is ended from outside can't do it.
-Only those whose processes have ended, by the number in the folder's name. The next run calls this first."""
+Only those whose processes have ended, by the number in the folder's name. ./b test calls this before and after."""
 
 import datetime
 import os
 import pathlib
+import plistlib
 import re
 import shutil
 import subprocess
@@ -41,6 +42,29 @@ def left(top):
             yield folder
 
 
+def makers_of(image, top):
+    """The processes whose folders an image lies in, by its path: the folders themselves can be gone."""
+    if not image.startswith(f"{top}/"):
+        return []
+    names = pathlib.PurePath(image).relative_to(top).parts[:2]
+    if not any(kind.fullmatch(name) for name in names for kind in (TEST, TRIAL)):
+        return []
+    return [m[1] for name in names for kind in (RUNNER, TEST, TRIAL) if (m := kind.fullmatch(name))]
+
+
+def orphans(attached, top, is_there):
+    """The devices of images that nobody needs any more, from what `hdiutil info -plist` says."""
+    for image in attached.get("images", []):
+        makers = makers_of(os.path.realpath(image.get("image-path", "")), top)
+        devices = sorted((e["dev-entry"] for e in image.get("system-entities", []) if "dev-entry" in e), key=len)
+        if makers and devices and not any(is_there(process) for process in makers):
+            yield devices[0]
+
+
+def is_alive(process):
+    return subprocess.run(["ps", "-p", str(process)], capture_output=True, check=False).returncode == 0
+
+
 def disks_in(folder):
     said = subprocess.run(["mount"], capture_output=True, text=True, check=True).stdout
     places = [line.split(" on ", 1)[1].rsplit(" (", 1)[0] for line in said.splitlines() if " on " in line]
@@ -53,6 +77,9 @@ def temporary():
 
 
 def main():
+    said = subprocess.run(["hdiutil", "info", "-plist"], capture_output=True, check=True).stdout
+    for device in list(orphans(plistlib.loads(said), str(temporary()), is_alive)):
+        subprocess.run(["hdiutil", "detach", "-quiet", "-force", device], check=False)
     for folder in list(left(temporary())):
         for disk in disks_in(folder):
             subprocess.run(["hdiutil", "detach", "-quiet", "-force", disk], check=False)
