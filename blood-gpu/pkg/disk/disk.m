@@ -205,3 +205,12 @@ int32_t disk_copy_facts(const uint8_t *from, size_t from_length, const uint8_t *
         return utimensat(AT_FDCWD, new.UTF8String, times, 0) == 0 ? 0 : errno;
     }
 }
+// Where the disk can, both share their bytes until one of them changes.
+int32_t disk_copy(const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length) {
+    @autoreleasepool {
+        NSString *old = text_of(from, from_length);
+        NSString *new = text_of(to, to_length);
+        if (!old || !new) return EINVAL;
+        return copyfile(old.UTF8String, new.UTF8String, NULL, COPYFILE_CLONE | COPYFILE_NOFOLLOW_DST) == 0 ? 0 : errno;
+    }
+}

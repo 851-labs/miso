@@ -1,0 +1,171 @@
+/// Giving up a merge, a rebase, a cherry-pick or a revert, and taking that back. Git itself has no way back from it. So
+/// before it, all that git knows of it is copied to a place among the kept files: the changed files, the index, and
+/// its own notes about what it is in the middle of. Nothing else in git's folder is ever written by hand.
+namespace git.repository.live
+
+/// Git's notes, files and folders, in its folder.
+priv const NOTES: [str; 12] = [
+    "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "AUTO_MERGE", "CHERRY_PICK_HEAD", "REVERT_HEAD"
+    "REBASE_HEAD", "ORIG_HEAD", "rebase-merge", "rebase-apply", "sequencer"
+]
+/// Where HEAD is: at a branch, or at a commit.
+@derive(Eq) priv struct Standing { branch: str = "", at: str }
+priv struct Course { word: str, before: Standing, after: Standing, paths: Vec<str> }
+
+fn Shop.give_up(mut s: Shop, doing: git.repository.Doing) -> git.repository.Kept
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls } fails { git.repository.Fault, Stopped } {
+    s.ready()?
+    let word = s.course_word(doing)?
+    let now = s.status({ => true })?
+    let .Some(o) = s.open else { fail fault(.NoRepository) }
+    let (root, dir) = (o.places.root.clone(), o.places.git.clone())
+    let before = s.standing()?
+    let seen: Set<str> = Set.new()
+    for f in now.files {
+        // Git leaves new files alone, and those of another repository.
+        if f.is_new { continue }
+        let _ = seen.insert(f.path.clone())
+        if !f.was.is_empty() { let _ = seen.insert(f.was.clone()) }
+    }
+    // Commits that it made already go, too, with files that nothing says about now.
+    if goes_back_to(dir)? is .Some(id) {
+        let words: Vec<str> = ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "HEAD", id]
+        let a = s.look(move words, { => true })?
+        if a.code != 0 || a.cut { fail said(a) }
+        for p in git.repository.reading.paths_in(a.out) { let _ = seen.insert(p.clone()) }
+    }
+    let paths = [p.clone() for p in seen.items_view()]
+    let place = s.new_place()?
+    try { keep_course(place, root, dir, paths)? } catch {
+        git.repository.Fault { kind, text } => {
+            // It holds copies and nothing else, and git was asked for nothing yet.
+            let _ = try std.sys.Fs.remove_tree(place)
+            fail fault(kind, text)
+        }
+    }
+    s.must([word.clone(), "--abort"])?
+    let after = s.standing()?
+    written(try std.sys.Fs.write("$place/note", course_note(Course { word, before, after, paths })))?
+    .Course { place: std.path.file_name(place) ?? fail fault(.Git), doing }
+}
+/// The commit that HEAD was at before all of it, if git notes one: then it has several steps.
+priv fn goes_back_to(dir: str) -> Option<str> needs { std.sys.Fs } fails { git.repository.Fault } {
+    for name in ["sequencer/head", "rebase-merge/orig-head", "rebase-apply/orig-head"] {
+        if on_disk("$dir/$name")? is .None { continue }
+        let text = small_file("$dir/$name") ?? fail fault(.Git, "Nobody can read “$dir/$name”.")
+        return .Some(text.trim().clone())
+    }
+    .None
+}
+priv fn keep_course(place: str, root: str, dir: str, paths: Vec<str>)
+    needs { std.sys.Fs, disk.Calls } fails { git.repository.Fault } {
+    for i in 0..paths.len() {
+        // A repository in this one stays as it is.
+        if on_disk("$root/${paths[i]}")? is .Some(.Dir) || !is_file(root, paths[i])? { continue }
+        copied(try disk.copy("$root/${paths[i]}", "$place/files/$i"))?
+    }
+    copied(try disk.copy("$dir/index", "$place/course/index"))?
+    for name in NOTES { if on_disk("$dir/$name")? is .Some(_) { copy_all("$dir/$name", "$place/course/$name")? } }
+}
+priv fn copied(r: Result<(), disk.Refusal>) fails { git.repository.Fault } {
+    if r is .Err(_) { fail fault(.Git, NO_PLACE) }
+}
+/// A file, or a folder with all that is in it.
+priv fn copy_all(from: str, to: str) needs { std.sys.Fs, disk.Calls } fails { git.repository.Fault } {
+    if !(on_disk(from)? is .Some(.Dir)) { return copied(try disk.copy(from, to))? }
+    written(try std.sys.Fs.create_dir_mode(to, 0o755))?
+    for e in listed(from)? { copy_all("$from/${e.name}", "$to/${e.name}")? }
+}
+priv fn Shop.standing(mut s: Shop) -> Standing
+    needs { std.sys.Process, std.sys.Clock } fails { git.repository.Fault, Stopped } {
+    let a = s.look(["symbolic-ref", "--quiet", "HEAD"], { => true })?
+    if a.code > 1 { fail said(a) }
+    Standing { branch: std.text.from_utf8_lossy(a.out).trim().clone(), at: s.head_id()? }
+}
+
+/// Everything as it was before it was given up, if nothing happened since.
+fn Shop.take_up(mut s: Shop, name: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls } fails { git.repository.Fault, Stopped } {
+    if !is_place(name) { fail fault(.Missing) }
+    s.ready()?
+    let .Some(o) = s.open else { fail fault(.NoRepository) }
+    let (root, dir) = (o.places.root.clone(), o.places.git.clone())
+    let place = "$dir/$KEPT/$name"
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$place/note", MOST) ?? fail fault(.Missing)
+    let c = read_course(bytes) ?? fail fault(.Missing)
+    let now = s.status({ => true })?
+    let is_calm = now.doing == .Nothing && now.staged() == 0 && now.conflicts() == 0
+    if !is_calm || s.standing()? != c.after { fail fault(.InTheWay) }
+    let ours: Set<str> = Set.new()
+    for p in c.paths { let _ = ours.insert(p.clone()) }
+    let is_new = now.files.any({ f => ours.contains(f.path) }) || c.paths.any({ p => s.unsure.contains(p) })
+    if is_new { fail fault(.InTheWay) }
+    for i in 0..c.paths.len() {
+        let is_back = on_disk("$place/files/$i")? is .Some(_)
+        if is_back && !has_way(root, c.paths[i])? { fail fault(.InTheWay) }
+    }
+    // Another git that works here has the lock, and then nothing happens.
+    let lock = "$dir/index.lock"
+    if (try disk.copy("$place/course/index", lock)) is .Err(why) {
+        fail if why is .Taken { fault(.Locked) } else { fault(.Git, "Nobody can write to git’s folder. $AS_BEFORE") }
+    }
+    try { s.lay_course(place, root, dir, c)? } catch {
+        git.repository.Fault { text, .. } => {
+            // If it stays, git itself says that the index is locked.
+            let _ = try std.sys.Fs.remove(lock)
+            fail fault(.Git, "$text All of it is still in “$place”.")
+        }
+        Stopped {} => {
+            // The same here.
+            let _ = try std.sys.Fs.remove(lock)
+            fail Stopped {}
+        }
+    }
+    // Everything is back. The copies only take room.
+    let _ = try std.sys.Fs.remove_tree(place)
+}
+/// The files, HEAD, the index and at last the notes: until then git is in the middle of nothing.
+priv fn Shop.lay_course(mut s: Shop, place: str, root: str, dir: str, c: Course)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls } fails { git.repository.Fault, Stopped } {
+    for i in 0..c.paths.len() {
+        let whole = "$root/${c.paths[i]}"
+        if on_disk(whole)? is .Some(.Dir) { continue }
+        if on_disk(whole)? is .Some(_) {
+            if (try disk.rename(whole, "$place/since/$i")) is .Err(why) { fail moved_badly(c.paths[i], why) }
+        }
+        if on_disk("$place/files/$i")? is .None { continue }
+        written(try std.sys.Fs.make_dir_all(std.path.parent(whole) ?? "$root"))?
+        if (try disk.copy("$place/files/$i", whole)) is .Err(why) { fail moved_badly(c.paths[i], why) }
+    }
+    if c.after != c.before {
+        let words: Vec<str> = ["update-ref", "-m", "${c.word}: taken up again"]
+        // On a branch, HEAD takes it along. Otherwise only HEAD goes there.
+        if c.before.branch.is_empty() { words.push("--no-deref") }
+        for one in ["HEAD", c.before.at.clone()] { words.push(one.clone()) }
+        s.must(move words)?
+    }
+    if (try std.sys.Fs.rename("$dir/index.lock", "$dir/index")) is .Err(_) { fail fault(.Git, NO_PLACE) }
+    for e in listed("$place/course")? {
+        if e.name == "index" { continue }
+        // Git keeps some of them, such as ORIG_HEAD, when nothing is going on.
+        if on_disk("$dir/${e.name}")? is .Some(_) {
+            if (try disk.rename("$dir/${e.name}", "$place/since/${e.name}")) is .Err(why) { fail moved_badly(e.name, why) }
+        }
+        if (try disk.rename("$place/course/${e.name}", "$dir/${e.name}")) is .Err(why) { fail moved_badly(e.name, why) }
+    }
+}
+priv fn course_note(c: Course) -> Vec<u8> {
+    let all: Vec<str> = [
+        "course", c.word.clone(), c.before.branch.clone(), c.before.at.clone(), c.after.branch.clone(), c.after.at.clone()
+    ]
+    all.append_cloned(c.paths)
+    git.repository.reading.path_list(all)
+}
+priv fn read_course(d: [u8]) -> Option<Course> {
+    let all = git.repository.reading.paths_in(d)
+    if all.len() < 6 || all[0] != "course" { return .None }
+    .Some(Course {
+        word: all[1].clone(), before: Standing { branch: all[2].clone(), at: all[3].clone() }
+        after: Standing { branch: all[4].clone(), at: all[5].clone() }, paths: [all[i].clone() for i in 6..all.len()]
+    })
+}

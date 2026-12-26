@@ -1,0 +1,157 @@
+/// Merges, the conflicts that stop them, and going on. What the person decides about a file is written as `discard`
+/// does it: the file from before is put aside first, with a note that says what the index had.
+namespace git.repository.live
+
+/// Merges into the branch that is checked out. Conflicts are no trouble: the next look shows them.
+fn Shop.merge(mut s: Shop, from: git.repository.Tip)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
+    s.ready()?
+    let word = match from {
+        .Branch(_) | .Remote(_) | .Tag(_) | .At(_) => tip_words(from)?[0].clone(), .Head | .All => fail fault(.Missing)
+    }
+    let name = match from { .Branch(n) | .Remote(n) | .Tag(n) => n.clone(), .At(id) => id.short(), .Head | .All => "" }
+    if s.status({ => true })?.doing != .Nothing { fail fault(.Git, "Something else has to end first.") }
+    if !s.has("$word^{commit}", { => true })? { fail fault(.Missing) }
+    // The marks in a file and the message have the name as git is given it. The short one is only for a name that
+    // nothing else has.
+    let a = s.look(["rev-parse", "--verify", "--quiet", "--symbolic-full-name", name.clone()], { => true })?
+    let to = if std.text.from_utf8_lossy(a.out).trim() == word { name.clone() } else { word }
+    let words: Vec<str> = ["merge", "--no-edit", "--no-autostash", "--no-overwrite-ignore", to]
+    let a = s.change(move words, [], ["merge", name], .Agrees)?
+    s.went(a)?
+}
+/// Commits what the conflicts became, and does what is left.
+fn Shop.go_on(mut s: Shop, doing: git.repository.Doing)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
+    s.ready()?
+    let word = s.course_word(doing)?
+    let n = s.status({ => true })?.conflicts()
+    if n > 0 { fail fault(.Git, "${wording.counted(n, "file")} still in conflict.") }
+    let a = s.change([word, "--continue"], [], [], .Agrees)?
+    s.went(a)?
+}
+/// The command that it goes on and ends with, if it is still what the person saw.
+fn Shop.course_word(mut s: Shop, doing: git.repository.Doing) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
+    let now = s.status({ => true })?.doing
+    if now != doing { fail fault(.Git, "Git is at something else by now. Nothing happened.") }
+    match doing {
+        .Merging => "merge", .Picking => "cherry-pick", .Reverting => "revert", .Rebasing { .. } => "rebase"
+        .Nothing | .Bisecting => fail fault(.Missing)
+    }
+}
+/// Git stopping at a conflict is an answer, and not trouble.
+priv fn Shop.went(mut s: Shop, a: Answer)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
+    if a.code != 0 && s.status({ => true })?.conflicts() == 0 { fail why(a) }
+}
+
+/// The versions of a file that git can't bring together: 1 is from before, 2 is ours, and 3 is theirs.
+@derive(Eq) struct Version { stage: u8, entry: Entry }
+priv fn Shop.versions_of(mut s: Shop, path: str, goes_on: || -> bool) -> Vec<Version>
+    needs { std.sys.Process, std.sys.Clock } fails { git.repository.Fault, Stopped } {
+    let a = s.look(["ls-files", "--unmerged", "-z", "--full-name"], goes_on)?
+    if a.code != 0 || a.cut { fail said(a) }
+    let all = git.repository.reading.index_entries(a.out) ?? fail fault(.Git, NO_SENSE)
+    [
+        Version { stage: e.stage.to_u8(), entry: Entry { mode: e.mode.clone(), id: e.id.clone() } }
+        for e in all if e.path == path
+    ]
+}
+/// The file in the folder with its marks. Nobody is there to say more about one that isn't in conflict.
+fn Shop.clash(mut s: Shop, path: str, goes_on: || -> bool) -> git.repository.Clash
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
+    let sides = s.versions_of(path, goes_on)?
+    let kind = kind_of(sides) ?? fail fault(.Missing)
+    let .Some(o) = s.open else { fail fault(.NoRepository) }
+    let bytes = if is_plain(o.places.root, path)? { read_whole("${o.places.root}/$path")? } else { [] }
+    let out = git.repository.Clash { path: path.clone(), kind, seal: git.repository.seal_of(bytes) }
+    let has_marks = kind is .BothChanged | .BothAdded && !bytes.contains(0)
+    if has_marks && git.repository.reading.clash_file(move bytes) is .Some(c) {
+        out.ours = c.ours.clone()
+        out.theirs = c.theirs.clone()
+        out.parts = c.parts()
+    }
+    out
+}
+priv fn is_plain(root: str, path: str) -> bool needs { std.sys.Fs } fails { git.repository.Fault } {
+    is_file(root, path)? && on_disk("$root/$path")? is .Some(.File)
+}
+priv fn kind_of(sides: Vec<Version>) -> Option<git.repository.Conflict> {
+    match (sides.any({ v => v.stage == 1 }), sides.any({ v => v.stage == 2 }), sides.any({ v => v.stage == 3 })) {
+        (true, true, true) => .Some(.BothChanged), (false, true, true) => .Some(.BothAdded)
+        (true, false, false) => .Some(.BothRemoved), (false, true, false) => .Some(.OursAdded)
+        (false, false, true) => .Some(.TheirsAdded), (true, false, true) => .Some(.OursRemoved)
+        (true, true, false) => .Some(.TheirsRemoved), (false, false, false) => .None
+    }
+}
+
+/// Writes the file with what was decided. When nothing is in conflict in it any more, it is staged.
+fn Shop.solve(mut s: Shop, how: git.repository.Solution) -> git.repository.Kept
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls } fails { git.repository.Fault, Stopped } {
+    s.ready()?
+    let path = how.path.clone()
+    if !git.repository.reading.is_exact(path) { fail fault(.Git, "This Mac has no file of that name. $AS_BEFORE") }
+    let sides = s.versions_of(path, { => true })?
+    if sides.is_empty() { fail fault(.Git, "“$path” isn’t in conflict any more.") }
+    // A link or a repository of its own has no lines, and its versions aren't those of a file.
+    if sides.any({ v => !v.entry.mode.starts_with("100") }) { fail fault(.Git, "“$path” is no plain file. $AS_BEFORE") }
+    let .Some(o) = s.open else { fail fault(.NoRepository) }
+    let root = o.places.root.clone()
+    let whole = "$root/$path"
+    let has_file = is_plain(root, path)?
+    if !has_file && !has_way(root, path)? { fail fault(.Git, "The folder of “$path” is gone. $AS_BEFORE") }
+    let old = if has_file { read_whole(whole)? } else { [] }
+    if git.repository.seal_of(old) != how.seal { fail fault(.Git, "“$path” isn’t what it was a moment ago. $AS_BEFORE") }
+    let new: Option<Vec<u8>> = match how.picks {
+        .Some(picks) => {
+            let file = git.repository.reading.clash_file(old.clone()) ?? fail fault(.Missing)
+            .Some(file.solved(picks) ?? fail fault(.Missing))
+        }
+        .Whole(side) => s.side_of(path, sides, side)?
+    }
+    let is_solved = match new {
+        .Some(bytes) => git.repository.reading.clash_file(bytes.clone()) is .None, .None => true
+    }
+    let item = Item { path: path.clone(), before: Entry {}, after: Entry {}, has_file }
+    item.left = match new { .Some(bytes) => git.repository.seal_of(bytes), .None => NOTHING_LEFT.clone() }
+    item.sides = sides.clone()
+    item.at = s.whereabouts()?
+    let place = s.new_place()?
+    written(try std.sys.Fs.write("$place/note", note_of([item])))?
+    let is_program = mode_of(sides, how.picks) == "100755"
+    swap_file(place, root, path, if has_file { .Some(old) } else { .None }, new, is_program)?
+    if is_solved {
+        s.must(
+            ["update-index", "--add", "--remove", "--replace", "-z", "--stdin"]
+            git.repository.reading.path_list([path.clone()]), ["add", "-A", "--", path.clone()]
+        )?
+    }
+    .Work { place: std.path.file_name(place) ?? fail fault(.Git), paths: [path] }
+}
+/// Which commit is checked out, and what git is in the middle of. Undo only makes sense in the same place.
+fn Shop.whereabouts(mut s: Shop) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
+    "${s.status({ => true })?.doing} ${s.head_id()?}"
+}
+priv const AS_BEFORE: str = "Nothing happened."
+priv fn mode_of(sides: Vec<Version>, picks: git.repository.Picks) -> str {
+    let stage: u8 = if picks is .Whole(.Theirs) { 3 } else { 2 }
+    let at = sides.find_index({ v => v.stage == stage }) ?? 0
+    sides[at].entry.mode.clone()
+}
+/// One side as it is in the folder: git keeps some files in another form. Nothing if that side has no file.
+priv fn Shop.side_of(mut s: Shop, path: str, sides: Vec<Version>, side: git.repository.Side) -> Option<Vec<u8>>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
+    let stage: u8 = match side { .Ours => 2, .Theirs => 3 }
+    let .Some(i) = sides.find_index({ v => v.stage == stage }) else { return .None }
+    // As with a checkout, the person's own filters run.
+    .Some(s.in_folder(path, sides[i].entry.id)?)
+}
+/// The commit that HEAD leads to, and nothing before the first one.
+fn Shop.head_id(mut s: Shop) -> str
+    needs { std.sys.Process, std.sys.Clock } fails { git.repository.Fault, Stopped } {
+    let a = s.look(["rev-parse", "--verify", "--quiet", "HEAD"], { => true })?
+    if a.code > 1 { fail said(a) }
+    std.text.from_utf8_lossy(a.out).trim().clone()
+}
