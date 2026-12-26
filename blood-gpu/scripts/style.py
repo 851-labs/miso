@@ -93,7 +93,7 @@ KINDS = {
     "pkg/brand": "screens",
     "pkg/interface_icons": "screens", "pkg/kit": "screens", "pkg/quitting": "screens", "pkg/tree_icons": "screens", "pkg/ui": "screens",
     "apps/chat/connection": "live", "apps/chat/desk": "live", "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live",
-    "pkg/settings/files": "live", "pkg/worker": "live",
+    "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/worker": "live",
 }
 MAY_USE = {"model": {"model"}, "screens": {"model", "screens"}, "live": {"model", "live"}}
 # The lines of blood lint that count.
