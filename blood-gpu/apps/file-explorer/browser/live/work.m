@@ -629,28 +629,68 @@ int32_t files_lock(uint64_t handle, const uint8_t *path, size_t length, bool on,
         return why;
     }
 }
-// Gives a file these tags, each "Red\n6" with a 0 after it, and the color of the last one, as the Finder does.
-int32_t files_tag(uint64_t handle, const uint8_t *path, size_t length, const uint8_t *tags, size_t tags_length, const uint64_t *id,
-                  size_t count) {
+// The name in a tag, "Red\n6".
+static NSString *tag_name(NSString *tag) { return [tag componentsSeparatedByString:@"\n"].firstObject; }
+static NSArray<NSString *> *tags_in(const uint8_t *text, size_t length) {
+    NSMutableArray<NSString *> *all = [[text_of(text, length) componentsSeparatedByString:@"\0"] mutableCopy];
+    [all removeObject:@""];
+    return all;
+}
+// Puts tags at the end of `out`, each with a 0 after it. Whether they find room.
+static bool tell_tags(NSArray<NSString *> *tags, uint8_t *out, size_t room, size_t *at) {
+    for (NSString *tag in tags) {
+        const char *text = tag.UTF8String;
+        size_t size = strlen(text) + 1;
+        if (size > room - *at) return false;
+        memcpy(out + *at, text, size);
+        *at += size;
+    }
+    return true;
+}
+// Changes the tags of a file, and its color to that of the last one, as the Finder does. The tags in `drop` go, those in
+// `add` come, and all others stay, whoever gave them. But `before` is for Undo, if it isn't empty: what a job left, a 0,
+// and what was there before the job. A file that has exactly the first gets the second, in its order. Each tag is
+// "Red\n6" with a 0 after it. `told` gets the tags that it had and those that it has now, and `used` where each of the two ends.
+int32_t files_tag(uint64_t handle, const uint8_t *path, size_t length, const uint8_t *add, size_t add_length,
+                  const uint8_t *drop, size_t drop_length, const uint8_t *before, size_t before_length, const uint64_t *id, size_t count, uint8_t *told, size_t told_length, uint64_t *used,
+                  size_t used_length) {
     @autoreleasepool {
         static const char *const NAME = "com.apple.metadata:_kMDItemUserTags";
         Held h;
         int file;
-        if (count != 2 || !id[1]) return EINVAL;
+        if (count != 2 || !id[1] || used_length != 2) return EINVAL;
         int why = open_only(files_of(handle), text_of(path, length).UTF8String, id, &h, &file);
         if (why) return why;
         let_go(&h);
         // Nobody who can't read a file may change its tags.
         if (file < 0) return EACCES;
-        NSMutableArray<NSString *> *all = [[text_of(tags, tags_length) componentsSeparatedByString:@"\0"] mutableCopy];
-        [all removeObject:@""];
         // What can't be read would be lost, and nobody could take it back.
         bool whole;
-        tags_of(file, &whole);
+        NSArray<NSString *> *had = tags_of(file, &whole), *all;
+        // Nothing but the 0 between the two makes an empty name.
+        size_t left = 0;
+        while (left < before_length && before[left]) left += strnlen((const char *)before + left, before_length - left) + 1;
+        if (before_length && left < before_length && [had isEqualToArray:tags_in(before, left)])
+            all = tags_in(before + left, before_length - left);
+        else {
+            NSMutableArray<NSString *> *more = [tags_in(add, add_length) mutableCopy];
+            [more removeObjectsInArray:had];
+            NSMutableSet<NSString *> *names = [NSMutableSet setWithArray:tags_in(drop, drop_length)];
+            for (NSString *tag in more) [names addObject:tag_name(tag)];
+            NSMutableArray<NSString *> *rest = [NSMutableArray new];
+            for (NSString *tag in had) if (![names containsObject:tag_name(tag)]) [rest addObject:tag];
+            [rest addObjectsFromArray:more];
+            all = rest;
+        }
+        size_t end = 0;
         uint8_t finder[32] = {0};
         if (!whole) why = EFTYPE;
-        else if (fgetxattr(file, XATTR_FINDERINFO_NAME, finder, sizeof finder, 0, 0) < 0 && errno != ENOATTR) why = errno;
-        if (why) {
+        else if (!tell_tags(had, told, told_length, &end)) why = EFBIG;
+        used[0] = end;
+        if (!why && !tell_tags(all, told, told_length, &end)) why = EFBIG;
+        used[1] = end;
+        if (!why && fgetxattr(file, XATTR_FINDERINFO_NAME, finder, sizeof finder, 0, 0) < 0 && errno != ENOATTR) why = errno;
+        if (why || [all isEqualToArray:had]) {
             close(file);
             return why;
         }
@@ -709,9 +749,10 @@ int32_t files_hide_ending(uint64_t handle, const uint8_t *path, size_t length, b
         return why;
     }
 }
-// Gives a file a comment, or none for an empty text. `old` gets the one that it had. One that can't be kept for Undo
+// Gives a file a comment instead of `was`, or none for an empty text. If it has another one than that, somebody wrote
+// it meanwhile, and it stays. `old` gets the one that it had. One that can't be kept for Undo
 // stays, and so does what isn't a text. The Finder has a second copy among its own notes, which this doesn't touch.
-static int comment(int file, NSString *text, uint8_t *old, size_t old_length, uint64_t *used) {
+static int comment(int file, NSString *text, NSString *expected, uint8_t *old, size_t old_length, uint64_t *used) {
     static const char *const NAME = "com.apple.metadata:kMDItemFinderComment";
     ssize_t size = fgetxattr(file, NAME, NULL, 0, 0, 0);
     if (size < 0 && errno != ENOATTR) return errno;
@@ -725,7 +766,8 @@ static int comment(int file, NSString *text, uint8_t *old, size_t old_length, ui
         if (!chars || chars.length > old_length) return EFBIG;
         [chars getBytes:old length:chars.length];
         used[0] = chars.length;
-    }
+        if (![was isEqualToString:expected]) return ESTALE;
+    } else if (expected.length) return ESTALE;
     if (!text.length) return fremovexattr(file, NAME, 0) == 0 || errno == ENOATTR ? 0 : errno;
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:text
                                                               format:NSPropertyListBinaryFormat_v1_0
@@ -734,8 +776,8 @@ static int comment(int file, NSString *text, uint8_t *old, size_t old_length, ui
     if (!data) return EINVAL;
     return fsetxattr(file, NAME, data.bytes, data.length, 0, 0) == 0 ? 0 : errno;
 }
-int32_t files_comment(uint64_t handle, const uint8_t *path, size_t length, const uint8_t *text, size_t text_length, const uint64_t *id,
-                      size_t count, uint8_t *old, size_t old_length, uint64_t *used, size_t used_length) {
+int32_t files_comment(uint64_t handle, const uint8_t *path, size_t length, const uint8_t *text, size_t text_length,
+                      const uint8_t *was, size_t was_length, const uint64_t *id, size_t count, uint8_t *old, size_t old_length, uint64_t *used, size_t used_length) {
     @autoreleasepool {
         Held h;
         int file;
@@ -744,7 +786,7 @@ int32_t files_comment(uint64_t handle, const uint8_t *path, size_t length, const
         if (why) return why;
         let_go(&h);
         if (file < 0) return EACCES;
-        why = comment(file, text_of(text, text_length), old, old_length, used);
+        why = comment(file, text_of(text, text_length), text_of(was, was_length), old, old_length, used);
         close(file);
         return why;
     }

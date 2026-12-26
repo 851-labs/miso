@@ -242,9 +242,15 @@ static void add_item(MisoFiles *f, MisoNews *into, int folder, const char *at, c
     NSData *used = was_used ? extra_of(file, USED, &unread) : nil;
     if (used.length >= sizeof opened) memcpy(&opened, used.bytes, sizeof opened);
 
-    uint64_t stamp = mix(mix(0, (uint64_t)it->modified.tv_sec), (uint64_t)it->modified.tv_nsec);
-    stamp = mix(mix(stamp, (uint64_t)it->changed.tv_sec), (uint64_t)it->changed.tv_nsec);
-    stamp = mix(mix(stamp, (uint64_t)it->size), it->file);
+    uint64_t number = disk_number(it->file, it->type == VREG && it->size == 0, it->created, made_up);
+    // A disk without numbers has no more than every other second of a date either. What it says of a file that was just
+    // written is finer than what it says later.
+    uint64_t stamp = mix(mix(0, (uint64_t)it->modified.tv_sec / (made_up ? 2 : 1)), (uint64_t)it->size);
+    if (!made_up) {
+        stamp = mix(mix(stamp, (uint64_t)it->modified.tv_nsec), (uint64_t)it->changed.tv_sec);
+        stamp = mix(stamp, (uint64_t)it->changed.tv_nsec);
+    }
+    stamp = mix(stamp, number);
 
     NSString *words = kind == KIND_VOLUME ? @"Volume" : is_link || kind == KIND_ALIAS ? @"Alias" : class[1];
     NSString *uti = kind == KIND_VOLUME ? @"public.volume" : is_link ? @"public.symlink"
@@ -258,7 +264,7 @@ static void add_item(MisoFiles *f, MisoNews *into, int folder, const char *at, c
     [into number:date(it->added)];
     [into number:date(opened)];
     [into number:(uint64_t)(uint32_t)it->disk];
-    [into number:disk_number(it->file, it->type == VREG && it->size == 0, it->created, made_up)];
+    [into number:number];
     [into number:stamp];
     const char *texts[] = {path, title, uti.UTF8String, words.UTF8String};
     for (int i = 0; i < 4; i++) {

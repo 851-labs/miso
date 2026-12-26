@@ -57,6 +57,7 @@ fn State.act(mut s: State, a: Act, mut cmds: ui.Cmds<Msg>) -> Vec<block.Ask>
                 [file_explorer.browser.typed(wording.file_name(c)) for c in first(chosen, 8)], "\n"
             )
             let more = if chosen.len() > 8 { "\nand ${chosen.len() - 8} more" } else { "" }
+            // Answered late: "a file that was changed or replaced since the question isn’t deleted for good"
             let ask = ui.Alert.new<Msg>("Delete $what for good?", "This can’t be undone.\n\n$list$more")
             ask.critical = true
             ask.button("Delete", .Destructive, .Erase(.of(doomed)))
@@ -64,21 +65,16 @@ fn State.act(mut s: State, a: Act, mut cmds: ui.Cmds<Msg>) -> Vec<block.Ask>
             cmds.alert(move ask)
         }
         .EmptyTrash => {
-            let ask = ui.Alert.new<Msg>(
-                "Delete everything in the Trash for good?", "This is the Trash of every disk. It can’t be undone."
-            )
-            ask.critical = true
-            // It names no files: the yes is for whatever is there by then, as the title says.
-            ask.button("Empty Trash", .Destructive, .EmptyTrash)
-            ask.cancel("Cancel")
-            cmds.alert(move ask)
+            s.stop_emptying()
+            let order = file_explorer.browser.Order { hidden: true }
+            s.emptying = .Some(file_explorer.browser.Listing.new(file_explorer.browser.Folders.look(.Trash, order)))
         }
         .GetInfo => return [.Info(if chosen.is_empty() { [s.folder() ?? return []] } else { move chosen })]
         .Eject => if s.volume() is .Some(path) { s.asked.push(file_explorer.browser.Opener.eject(path)) }
         .Undo | .Redo => {
             let back = a is .Undo
             let deed = (if back { s.past.undo() } else { s.past.redo() }) ?? return []
-            let job = file_explorer.browser.Jobs.begin(.Undo(deed.job))
+            let job = file_explorer.browser.Jobs.begin(.Undo(deed.job), [])
             s.past.start(job, back)
             let word = if back { "Undo" } else { "Redo" }
             s.jobs.push(Job { ticket: job, title: "$word ${deed.title}" })
@@ -179,6 +175,7 @@ fn State.open_beside(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) -> Vec<blo
 /// Puts the field for a name over the one that is there.
 fn State.begin_rename(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) {
     let .Some(i) = s.item(path) else { return }
+    s.naming = .Some(.of(i))
     // Without the ending, which most people want to keep.
     let whole = i.kind.opens() || i.flags.short
     let chosen = if whole { i.title.len() } else { file_explorer.browser.split_name(i.title).0.len() }
@@ -196,8 +193,41 @@ fn State.name_problem(s: State, path: str, typed: str) -> str {
     }
     fault_words(.BadName, named([path.clone()]))
 }
+/// Hears what is in the Trash that is to be emptied.
+fn State.hear_emptying(mut s: State, h: file_explorer.browser.Heard, mut cmds: ui.Cmds<Msg>) -> bool {
+    let .Some(l) = std.mem.replace(mut s.emptying, .None) else { return false }
+    let mine = move l
+    let was_coming = mine.stage is .Coming
+    let heard = mine.hear(h)
+    if was_coming && !(mine.stage is .Coming) { cmds.send(.AskToEmpty) }
+    s.emptying = .Some(move mine)
+    heard
+}
+/// The yes is for what this found, and for nothing that comes later.
+fn State.ask_to_empty(mut s: State, mut cmds: ui.Cmds<Msg>) needs { file_explorer.browser.Folders } {
+    let .Some(l) = std.mem.replace(mut s.emptying, .None) else { return }
+    file_explorer.browser.Folders.leave(l.ticket)
+    if l.stage is .Failed(why) { return say(unseen_words(why, "The Trash"), mut cmds) }
+    // The Finder keeps in this one where things were.
+    let all = [i.clone() for i in l.items if wording.file_name(i.path) != ".DS_Store"]
+    if all.is_empty() { return say("The Trash is empty.", mut cmds) }
+    let what = if all.len() == 1 { "the item" } else { "the ${grouped(all.len())} items" }
+    // Answered late: "what comes into the Trash after the question stays there"
+    let ask = ui.Alert.new<Msg>(
+        "Delete $what in the Trash for good?", "This is the Trash of every disk. It can’t be undone."
+    )
+    ask.critical = true
+    ask.button("Empty Trash", .Destructive, .Erase(.trash(all)))
+    ask.cancel("Cancel")
+    cmds.alert(move ask)
+}
+fn State.stop_emptying(mut s: State) needs { file_explorer.browser.Folders } {
+    if std.mem.replace(mut s.emptying, .None) is .Some(l) { file_explorer.browser.Folders.leave(l.ticket) }
+}
 fn State.rename(mut s: State, path: str, typed: str, mut cmds: ui.Cmds<Msg>) needs { file_explorer.browser.Jobs } {
+    let began = std.mem.replace(mut s.naming, .None)
     let .Some(i) = s.item(path) else { return }
+    let was: file_explorer.browser.Seen = if began is .Some(b) && b.path == path { b.clone() } else { .of(i) }
     if typed == i.title || typed.is_empty() { return }
     let old = wording.file_name(path)
     // The ending that isn't shown stays.
@@ -209,16 +239,21 @@ fn State.rename(mut s: State, path: str, typed: str, mut cmds: ui.Cmds<Msg>) nee
             return
         }
     }
-    if s.asks_about(i, name, mut cmds) { return }
-    s.name_it(path, name)
+    if s.asks_about(i, was, name, mut cmds) { return }
+    s.name_it(was, name)
 }
-fn State.name_it(mut s: State, path: str, name: str) needs { file_explorer.browser.Jobs } {
+/// `was` is the file as the person saw it when they began.
+fn State.name_it(
+    mut s: State, was: file_explorer.browser.Seen, name: str
+) needs { file_explorer.browser.Jobs } {
+    let path = was.path.clone()
     let old = wording.file_name(path)
     if name == old { return }
     let title = if s.item(path) is .Some(i) { i.title.clone() } else { "$old" }
-    s.begin(.Rename([(path.clone(), name.clone())]), "Rename of “$title”", .Choose)
+    s.begin_as_seen(.Rename([(path.clone(), name.clone())]), [was.clone()], "Rename of “$title”", .Choose)
 }
 fn say(text: str, mut cmds: ui.Cmds<Msg>) {
+    // Only tells.
     let a = ui.Alert.new<Msg>(text, "")
     a.cancel("OK")
     cmds.alert(move a)

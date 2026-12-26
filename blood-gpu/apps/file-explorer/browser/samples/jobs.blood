@@ -10,26 +10,38 @@ enum Step {
     Make { path: str, thing: Thing }
     Trash(str), PutBack(str)
     Names(Vec<(str, str)>)
-    Tag { path: str, tags: Vec<file_explorer.browser.Tag> }
+    Tag(file_explorer.browser.Retag)
     Lock { path: str, on: bool }
     HideEnding { path: str, on: bool }
-    Comment { path: str, text: str }
+    /// Only instead of the comment `was`.
+    Comment { path: str, text: str, was: str }
     Rewrite { path: str, id: file_explorer.browser.Id, stamp: u64, words: str }
-    /// Without an `id` whatever is there.
-    Erase { path: str, id: Option<file_explorer.browser.Id> }
+    Erase(file_explorer.browser.Seen)
     /// Put back exactly there, or not at all.
     Return { from: str, to: str }
     Remake(str)
+}
+/// The path of what it is about, or nothing if that is several.
+priv fn Step.takes(s: Step) -> str {
+    match s {
+        .Copy { from, .. } | .Move { from, .. } | .Place { from, .. } | .Return { from, .. } => from.clone()
+        .Make { thing, .. } => if thing.item.kind is .Alias { thing.target.clone() } else { "" }
+        .Names(_) => ""
+        .Tag(r) => r.path.clone()
+        .Trash(path) | .PutBack(path) | .Clear(path) | .Remake(path) | .Lock { path, .. } | .HideEnding { path, .. }
+        | .Comment { path, .. } | .Rewrite { path, .. } => path.clone()
+        .Erase(was) => was.path.clone()
+    }
 }
 /// How one thing that was done is taken back.
 @derive(Eq) enum Back {
     Moved { from: str, to: str }
     Made(str), Cleared(str)
     Names(Vec<(str, str)>)
-    Tagged { path: str, tags: Vec<file_explorer.browser.Tag> }
+    Tagged(file_explorer.browser.Retag)
     Locked { path: str, on: bool }
     Hidden { path: str, on: bool }
-    Commented { path: str, text: str }
+    Commented { path: str, text: str, now: str }
 }
 struct Job {
     ticket: core.Ticket
@@ -42,14 +54,26 @@ struct Job {
     backs: Vec<Back> = []
 }
 
-fn BrowserWorld.begin(mut w: BrowserWorld, work: file_explorer.browser.Work) -> core.Ticket {
+fn BrowserWorld.begin(
+    mut w: BrowserWorld, work: file_explorer.browser.Work, seen: Vec<file_explorer.browser.Seen>
+) -> core.Ticket {
     let out = file_explorer.browser.Outcome {}
-    let steps = w.steps_of(work, mut out)
+    // Something else is at these paths by now.
+    let others = [s.path.clone() for s in seen if w.item(s.path) is .Some(i) && i.id != s.id]
+    for path in others { trouble(mut out, path, .Changed) }
+    let is_one = match work {
+        .Compress(_) | .NewFolder { .. } | .Rename(_) | .Write { .. } => true
+        .Copy { into, .. } | .Move { into, .. } | .Alias { into, .. } => others.contains(into)
+        .Duplicate(_) | .Trash(_) | .PutBack(_) | .Tag(_) | .Lock { .. } | .HideEnding { .. } | .Comment { .. }
+        | .Rewrite { .. } | .Undo(_) => false
+    }
+    let steps: Vec<Step> = if is_one && !others.is_empty() { [] } else { w.steps_of(work, mut out) }
+    steps.retain({ s => !others.contains(s.takes()) })
     w.start(move steps, move out)
 }
 /// The one way to the step that deletes for good.
-fn BrowserWorld.erase(mut w: BrowserWorld, all: Vec<(str, Option<file_explorer.browser.Id>)>) -> core.Ticket {
-    w.start([.Erase { path: path.clone(), id } for (path, id) in all], file_explorer.browser.Outcome {})
+fn BrowserWorld.erase(mut w: BrowserWorld, all: Vec<file_explorer.browser.Seen>) -> core.Ticket {
+    w.start([.Erase(one.clone()) for one in all], file_explorer.browser.Outcome {})
 }
 priv fn BrowserWorld.start(
     mut w: BrowserWorld, move steps: Vec<Step>, move out: file_explorer.browser.Outcome
@@ -140,10 +164,12 @@ priv fn BrowserWorld.steps_of(
         ]))
         .Trash(items) => for path in items { steps.push(.Trash(path.clone())) }
         .PutBack(items) => for path in items { steps.push(.PutBack(path.clone())) }
-        .Tag(all) => for (path, tags) in all { steps.push(.Tag { path: path.clone(), tags: tags.clone() }) }
+        .Tag(all) => for r in all { steps.push(.Tag(r.clone())) }
         .Lock { items, on } => for path in items { steps.push(.Lock { path: path.clone(), on }) }
         .HideEnding { items, on } => for path in items { steps.push(.HideEnding { path: path.clone(), on }) }
-        .Comment(all) => for (path, text) in all { steps.push(.Comment { path: path.clone(), text: text.clone() }) }
+        .Comment { path, text, was } => steps.push(.Comment {
+            path: path.clone(), text: text.clone(), was: was.clone()
+        })
         .Write { into, name, bytes } => {
             if w.shut(into) is .Some(why) {
                 trouble(mut out, into, why)
@@ -171,10 +197,12 @@ priv fn BrowserWorld.steps_of(
                     .Made(path) => .Trash(path.clone())
                     .Cleared(path) => .Remake(path.clone())
                     .Names(names) => .Names([(to.clone(), from.clone()) for (from, to) in names])
-                    .Tagged { path, tags } => .Tag { path: path.clone(), tags: tags.clone() }
+                    .Tagged(r) => .Tag(r.clone())
                     .Locked { path, on } => .Lock { path: path.clone(), on }
                     .Hidden { path, on } => .HideEnding { path: path.clone(), on }
-                    .Commented { path, text } => .Comment { path: path.clone(), text: text.clone() }
+                    .Commented { path, text, now } => .Comment {
+                        path: path.clone(), text: text.clone(), was: now.clone()
+                    }
                 })
             }
         }
@@ -282,15 +310,17 @@ priv fn BrowserWorld.step(mut w: BrowserWorld, mut j: Job, step: Step) {
             else { w.place(mut j, from, to, false) }
         }
         .Names(names) => w.rename(mut j, names)
-        .Tag { path, tags } => {
-            let .Some(i) = w.find(path) else {
-                trouble(mut j.out, path, .Missing)
+        .Tag(r) => {
+            let .Some(i) = w.find(r.path) else {
+                trouble(mut j.out, r.path, .Missing)
                 return
             }
-            j.backs.push(.Tagged { path: path.clone(), tags: std.mem.replace(mut w.things[i].item.tags, tags.clone()) })
+            let now = r.over(w.things[i].item.tags)
+            let old = std.mem.replace(mut w.things[i].item.tags, now.clone())
+            if old != now { j.backs.push(.Tagged(.between(r.path, now, old))) }
             w.things[i].item.stamp += 1
-            j.did(path, path)
-            for t in tags { if !w.tags.any({ known => known.name == t.name }) { w.tags.push(t.clone()) } }
+            j.did(r.path, r.path)
+            for t in now { if !w.tags.any({ known => known.name == t.name }) { w.tags.push(t.clone()) } }
         }
         .Lock { path, on } => {
             let .Some(i) = w.find(path) else {
@@ -308,18 +338,20 @@ priv fn BrowserWorld.step(mut w: BrowserWorld, mut j: Job, step: Step) {
             w.things[i].item.entitle(path)
             j.did(path, path)
         }
-        .Comment { path, text } => {
+        .Comment { path, text, was } => {
             let i = w.free_to_change(mut j, path) ?? return
+            if w.things[i].comment != was { return trouble(mut j.out, path, .Changed) }
             let old = std.mem.replace(mut w.things[i].comment, text.clone())
-            j.backs.push(.Commented { path: path.clone(), text: move old })
+            j.backs.push(.Commented { path: path.clone(), text: move old, now: text.clone() })
             j.did(path, path)
         }
-        .Erase { path, id } => {
+        .Erase(was) => {
+            let path = was.path.clone()
             let .Some(it) = w.item(path) else {
                 trouble(mut j.out, path, .Missing)
                 return
             }
-            if (id ?? it.id) != it.id {
+            if file_explorer.browser.Seen.of(it) != was {
                 trouble(mut j.out, path, .Changed)
                 return
             }
