@@ -52,6 +52,7 @@ enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_SHORT = 8, FLA
     // Of file types, by their ending.
     NSMutableDictionary<NSString *, NSArray *> *classes;
     dispatch_source_t volumes;
+    id front;
     // By ticket and then by path: what each original was when it was copied, for a move that deletes it afterwards.
     NSMutableDictionary<NSNumber *, NSMutableDictionary<NSString *, NSData *> *> *originals;
     // The folders to stay in, which `fence.m` knows how to read.

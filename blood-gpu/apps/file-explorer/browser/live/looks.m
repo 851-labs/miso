@@ -263,6 +263,24 @@ static void on_events(ConstFSEventStreamRef stream, void *info, size_t count, vo
     @autoreleasepool { tell_changes(f, l); }
 }
 
+// AppKit's name for "the app is in front now". A program without a window never says it.
+static NSNotificationName const FRONT = @"NSApplicationDidBecomeActiveNotification";
+static void read_looks(MisoFiles *f) {
+    NSArray<MisoLook *> *looks;
+    @synchronized(f->looks) { looks = f->looks.allValues; }
+    for (MisoLook *l in looks) {
+        dispatch_async(l->queue, ^{
+            if (!l->stream || [f isStopped:l->ticket]) return;
+            l->lost = true;
+            @autoreleasepool { tell_changes(f, l); }
+        });
+    }
+}
+// For tests: the app comes to the front.
+void files_to_front(void) {
+    @autoreleasepool { [NSNotificationCenter.defaultCenter postNotificationName:FRONT object:nil]; }
+}
+
 // For tests: the system says nothing about this look any more.
 void files_deafen(uint64_t handle, uint64_t ticket) {
     @autoreleasepool {
@@ -298,6 +316,14 @@ uint64_t files_new(const uint8_t *folders, size_t length) {
         f->fence = fence;
         f->rest = [NSCondition new];
         f->news = [NSMutableArray new];
+        // Whoever comes back to the app sees what is there, whatever the system lost meanwhile.
+        __weak MisoFiles *files = f;
+        f->front = [NSNotificationCenter.defaultCenter addObserverForName:FRONT object:nil queue:nil
+                                                               usingBlock:^(NSNotification *_) {
+            (void)_;
+            MisoFiles *one = files;
+            if (one) read_looks(one);
+        }];
         f->looks = [NSMutableDictionary new];
         f->stopped = [NSMutableSet new];
         f->classes = [NSMutableDictionary new];
@@ -437,6 +463,8 @@ void files_stop(uint64_t handle) {
             [f->looks removeAllObjects];
         }
         for (MisoLook *l in looks) end_look(l);
+        if (f->front) [NSNotificationCenter.defaultCenter removeObserver:f->front];
+        f->front = nil;
         if (f->volumes) dispatch_source_cancel(f->volumes);
         f->volumes = nil;
         [f->rest lock];
