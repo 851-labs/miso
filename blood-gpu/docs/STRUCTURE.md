@@ -151,7 +151,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/file-trial` | Does a list of jobs with the files of a throwaway folder, for `./b crash-trials` | `file_explorer.browser.live`, `file_explorer.browser`, `disk`, `worker`, `core` |
 | `apps/pixelbook` | Every part of the app on a page of its own | `chat.window.screens`, `replay`, `kit`, `chat.window`, `chat.conversation`, `chat.ids`, `chat.decisions`, `chat.drafts`, `chat.sidebar`, `chat.accounts`, `chat.server`, `chat.chrome`, `chat.changes.screens`, `chat.conversation.screens`, `chat.accounts.screens`, `chat.server.screens`, `chat.settings`, `chat.files`, `chat.settings.screens`, `chat.sidebar.screens`, `chat.sending.screens`, `chat.samples`, `chat.shortcuts`, `text`, `ui` |
 | `apps/code` | Miso Code, an editor for the files of one folder | `replay`, `kit`, `code.project.live`, `code.definitions.live`, `settings.rows`, `settings.files`, `code.project`, `code.definitions`, `settings`, `disk`, `worker`, `bell`, `text`, `core`, `ui`, `tree_icons`, `interface_icons` |
-| `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `git.repository.live`, `git.repository.screens`, `block`, `disk`, `replay`, `trial`, `worker`, `bell`, `kit`, `git.repository`, `ui` |
+| `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `git.repository.live`, `git.repository.screens`, `block`, `disk`, `replay`, `trial`, `worker`, `core`, `bell`, `kit`, `git.repository`, `ui` |
 | `apps/miso-ui` | Every control of the kit on one page | `replay`, `terminal`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |
 | `pkg/replay` | The frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
@@ -169,7 +169,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/trial` | Which folders an app may use while someone tries it out: throwaway ones, and never a real home | `wording` |
 | `pkg/wording` | Small text rules that several models share | nothing |
 | `pkg/private_files` | Files of an app that only this user can read or change | nothing |
-| `pkg/core` | Tickets, which bring the answer of a service back to what asked | nothing |
+| `pkg/core` | Tickets, which bring the answer of a service back to what asked, and how long an app that quits waits | nothing |
 | `pkg/text` | Markdown and source highlighting, without drawing | nothing |
 | `pkg/terminal` | What command-line programs write, and the screen of a terminal, without drawing | nothing |
 | `pkg/appkit` | AppKit's own colors and fonts, to hold the tokens against | nothing |
