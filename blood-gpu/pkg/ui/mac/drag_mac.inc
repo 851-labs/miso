@@ -6,14 +6,20 @@
 #include <sys/stat.h>
 #include "ui_pictures.h"
 
+// The numbers of `drop.blood`.
 enum { UI_PARCEL_IMAGE = 0u, UI_PARCEL_TEXT = 1u, UI_PARCEL_FOLDER = 2u, UI_PARCEL_OTHER = 3u, UI_PARCEL_WORDS = 4u };
+// The numbers of `drop.blood`.
 enum { UI_PARCEL_LISTED = 0u, UI_PARCEL_READY = 1u, UI_PARCEL_TOO_LARGE = 2u, UI_PARCEL_UNREADABLE = 3u };
+// The numbers of `drop.blood`.
 // UI_PARCELS_ARRIVED is the low byte below the number of an arrival.
 enum { UI_PARCELS_CLIPBOARD = 1u, UI_PARCELS_OVER = 2u, UI_PARCELS_LANDED = 3u, UI_PARCELS_ARRIVED = 4u };
+// The numbers of `drop.blood`.
 // UI_DROP_OWN is added when the drag began in the same window, and UI_DROP_COPY when it can only copy, as with Option.
 enum { UI_DROP_OVER = 1u, UI_DROP_LEAVE = 2u, UI_DROP_LAND = 3u, UI_DROP_AWAIT = 4u, UI_DROP_ARRIVE = 5u, UI_DROP_OWN = 8u, UI_DROP_COPY = 16u };
+// The numbers of `drop.blood`.
 // The keys that are held, and what else is known of the drag. A drag of files out of this window began with UI_DROP_LENT.
 enum { UI_DROP_LENT = 6u, UI_DROP_OPT = 32u, UI_DROP_CMD = 64u, UI_DROP_CTRL = 128u, UI_DROP_PROMISED = 256u, UI_DROP_LINKS = 512u };
+// The numbers of `drop.blood`.
 // How the app takes a drag. UI_TAKES_PATHS is added when it wants every path and reads no file.
 enum { UI_TAKES_NOT = 0u, UI_TAKES_COPY = 1u, UI_TAKES_MOVE = 2u, UI_TAKES_LINK = 3u, UI_TAKES_PATHS = 16u };
 
@@ -292,7 +298,9 @@ static NSData *parcels_on(NSPasteboard *board, bool read, bool clipboard) {
 }
 
 static NSData *g_pasted, *g_over, *g_landed;
-static NSData *arrived_parcels(uint32_t number, bool take);
+@class UiArrival;
+static NSMutableDictionary<NSNumber *, UiArrival *> *g_arrivals;
+static NSData *arrived_parcels(uint32_t number);
 
 // Copies the parcels of `from`. Without `out` it only returns their size, and for the clipboard reads them first.
 uint64_t blood_ui_parcels(uint64_t host, uint64_t from, uint8_t *out, uint64_t cap) {
@@ -303,8 +311,13 @@ uint64_t blood_ui_parcels(uint64_t host, uint64_t from, uint8_t *out, uint64_t c
             NSPasteboard *board = clipboard_board(s);
             g_pasted = board ? parcels_on(board, true, true) : nil;
         }
-        NSData *wire = (from & 0xffu) == UI_PARCELS_ARRIVED ? arrived_parcels((uint32_t)(from >> 8), out != NULL && cap > 0) : from == UI_PARCELS_CLIPBOARD ? g_pasted : from == UI_PARCELS_OVER ? g_over : g_landed;
-        if (out && cap >= wire.length) memcpy(out, wire.bytes, wire.length);
+        bool arrived = (from & 0xffu) == UI_PARCELS_ARRIVED;
+        NSData *wire = arrived ? arrived_parcels((uint32_t)(from >> 8)) : from == UI_PARCELS_CLIPBOARD ? g_pasted : from == UI_PARCELS_OVER ? g_over : g_landed;
+        if (out && cap >= wire.length) {
+            memcpy(out, wire.bytes, wire.length);
+            // Whoever had too little room asks again.
+            if (arrived && cap > 0) [g_arrivals removeObjectForKey:@((uint32_t)(from >> 8))];
+        }
         return wire.length;
     }
 }
@@ -382,7 +395,9 @@ static void drop_left(uint64_t host) {
 // ---- Promised files
 
 // They have this long, as an original may have to come from iCloud first.
+#ifndef ARRIVAL_SECONDS
 #define ARRIVAL_SECONDS 300
+#endif
 
 // One drop of files that are still being written, each promise into a folder of its own.
 @interface UiArrival : NSObject
@@ -398,7 +413,6 @@ static void drop_left(uint64_t host) {
 @implementation UiArrival
 @end
 
-static NSMutableDictionary<NSNumber *, UiArrival *> *g_arrivals;
 static uint32_t g_arrival_last;
 static NSURL *g_arrival_root;
 
@@ -458,12 +472,11 @@ static void end_arrival(uint32_t number) {
     post_wakeup_event();
 }
 
-static NSData *arrived_parcels(uint32_t number, bool take) {
+static NSData *arrived_parcels(uint32_t number) {
     UiArrival *arrival = g_arrivals[@(number)];
     if (!arrival.over) return nil;
     NSMutableData *out = [NSMutableData data];
     for (NSData *parcel in arrival.parcels) [out appendData:parcel];
-    if (take) [g_arrivals removeObjectForKey:@(number)];
     return out;
 }
 

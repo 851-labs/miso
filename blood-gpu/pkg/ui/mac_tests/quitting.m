@@ -42,6 +42,10 @@ int main(int argc, char **argv) {
         if (argc > 1) {
             int code = app(argv[1]);
             blood_ui_close(g_host);
+            usleep(300000);  // One window is still there, so nobody may have said yes yet.
+            FILE *kept = fopen(argv[1], "a");
+            fputs(", one", kept);
+            fclose(kept);
             blood_ui_close(g_second);
             usleep(200000);  // The answer is there before the process ends.
             return code;
@@ -72,17 +76,18 @@ int main(int argc, char **argv) {
         CHECK(kill(pid, 0) == 0);
         error = nil;
         NSAppleEventDescriptor *reply = ask(&error);
+        // What was in the file when the answer came.
+        char kept[16] = { 0 };
+        FILE *f = fopen(file, "r");
+        (void)fread(kept, 1u, 15u, f);
+        fclose(f);
         int status = 0;
         CHECK(waitpid(pid, &status, 0) == pid);
-        char kept[8] = { 0 };
-        FILE *f = fopen(file, "r");
-        (void)fread(kept, 1u, 7u, f);
-        fclose(f);
         unlink(file);
         CHECK(reply && !error, "%s", error.description.UTF8String);
         CHECK([reply paramDescriptorForKeyword:keyErrorNumber].int32Value == 0);
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 7, "%d", status);
-        CHECK(strcmp(kept, "draft") == 0);
+        CHECK(strcmp(kept, "draft, one") == 0, "%s", kept);
         puts("ok");
     }
     return 0;

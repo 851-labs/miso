@@ -36,6 +36,32 @@ static NSArray<NSFilePromiseReceiver *> *all_promises_on(NSPasteboard *board) {
     return [board readObjectsForClasses:@[ NSFilePromiseReceiver.class ] options:@{}];
 }
 
+// How much there is in the folder of an arrival by now.
+static uint64_t arrived_bytes(NSURL *folder) {
+    uint64_t bytes = 0;
+    NSArray *asked = @[ NSURLFileSizeKey ];
+    for (NSURL *url in [NSFileManager.defaultManager enumeratorAtURL:folder includingPropertiesForKeys:asked options:0 errorHandler:nil]) {
+        NSNumber *size = nil;
+        [url getResourceValue:&size forKey:NSURLFileSizeKey error:NULL];
+        bytes += 1u + size.unsignedLongLongValue;
+    }
+    return bytes;
+}
+
+// Ends an arrival once nothing more came for ARRIVAL_SECONDS: the other app may never answer. Large files take longer
+// than that, and grow meanwhile.
+static void watch_arrival(uint32_t number, NSURL *folder, uint64_t before) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ARRIVAL_SECONDS * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        uint64_t now = arrived_bytes(folder);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UiArrival *arrival = g_arrivals[@(number)];
+            if (!arrival || arrival.over) return;
+            if (now == before) end_arrival(number);
+            else watch_arrival(number, folder, now);
+        });
+    });
+}
+
 // Asks for the files. They land by their paths, in a folder that nobody else deletes: only the app knows when it has
 // moved them to where they were dropped.
 static bool await_files(uint64_t host, NSArray<NSFilePromiseReceiver *> *promises) {
@@ -62,8 +88,9 @@ static bool await_files(uint64_t host, NSArray<NSFilePromiseReceiver *> *promise
             NSMutableData *parcel = [NSMutableData data];
             if (!error && url.path.length) put_path(parcel, url.path);
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (arrival.over) return;
                 [arrival.parcels addObject:parcel];
-                if (!arrival.over && arrival.parcels.count >= arrival.expected) end_arrival(number);
+                if (arrival.parcels.count >= arrival.expected) end_arrival(number);
             });
         };
         if (!write_private_promise(root, queue, reader)) [promise receivePromisedFilesAtDestination:root options:@{} operationQueue:queue reader:reader];
@@ -71,6 +98,7 @@ static bool await_files(uint64_t host, NSArray<NSFilePromiseReceiver *> *promise
     }
     push_arrival(host, UI_DROP_AWAIT, number);
     post_wakeup_event();
+    watch_arrival(number, root, 0u);
     return true;
 }
 
