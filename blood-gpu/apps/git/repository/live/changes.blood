@@ -77,36 +77,39 @@ priv fn with_paths(words: Vec<str>, paths: Vec<str>) -> Vec<str> {
     told
 }
 
-/// What `git add -A` does with these paths. That one compares every path with every file, which takes it half a minute
-/// for ten thousand of them. A path that is gone is staged as gone.
-fn Shop.stage(mut s: Shop, paths: Vec<str>)
+/// Goes on if nothing changed since the person looked.
+fn same(changed: Option<git.repository.Fault>) fails { git.repository.Fault } {
+    if changed is .Some(f) { fail fault(f.kind, f.text) }
+}
+/// The same for a name.
+fn Shop.leads_there(mut s: Shop, seen: git.repository.Spot)
+    needs { std.sys.Process, std.sys.Clock } fails { git.repository.Fault, Stopped } {
+    let now = s.commit_of(tip_words(seen.tip)?[0])? ?? fail fault(.Missing)
+    same(seen.changed(.Some(now)))?
+}
+
+/// What `git add -A` does with these files. That one compares every path with every file, which takes it half a minute
+/// for ten thousand of them. A file that is gone is staged as gone.
+fn Shop.stage(mut s: Shop, files: Vec<git.repository.Change>)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
     s.ready()?
-    if paths.is_empty() { return }
-    s.are_there(paths)?
+    if files.is_empty() { return }
+    same(s.status({ => true })?.has_all(files))?
+    let paths = [f.path.clone() for f in files]
     // A repository in this one is listed as a folder, and its commit is staged.
     let plain = [if p.ends_with("/") { p[..p.len() - 1].clone() } else { p.clone() } for p in paths]
     let words: Vec<str> = ["update-index", "--add", "--remove", "--replace", "-z", "--stdin"]
     s.must(move words, git.repository.reading.path_list(plain), with_paths(["add", "-A"], paths))?
 }
-/// Git says nothing about a path that neither the disk nor the index has.
-priv fn Shop.are_there(mut s: Shop, paths: Vec<str>)
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
-    let .Some(o) = s.open else { fail fault(.NoRepository) }
-    let root = o.places.root.clone()
-    let gone: Vec<str> = []
-    for p in paths { if on_disk("$root/$p")? is .None { gone.push(p.clone()) } }
-    if gone.is_empty() { return }
-    let a = s.look(["ls-files", "--stage", "-z", "--full-name"], { => true })?
-    if a.code != 0 || a.cut { fail said(a) }
-    let index = git.repository.reading.index_entries(a.out) ?? fail fault(.Git, NO_SENSE)
-    let known: Set<str> = Set.new()
-    for e in index { let _ = known.insert(e.path.clone()) }
-    if gone.any({ p => !known.contains(p) }) { fail fault(.Missing) }
-}
-fn Shop.unstage(mut s: Shop, paths: Vec<str>)
+fn Shop.unstage(mut s: Shop, files: Vec<git.repository.Change>)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
     s.ready()?
+    same(s.status({ => true })?.has_all(files))?
+    let paths: Vec<str> = []
+    for f in files {
+        paths.push(f.path.clone())
+        if f.staged is .Renamed { paths.push(f.was.clone()) }
+    }
     s.on_paths(["reset", "-q"], paths)?
 }
 
@@ -127,12 +130,18 @@ fn why(a: Answer) -> git.repository.Fault {
     f
 }
 
-fn Shop.commit(mut s: Shop, message: git.repository.Message, how: git.repository.CommitHow)
+fn Shop.commit(
+    mut s: Shop, message: git.repository.Message, how: git.repository.CommitHow, seen: git.repository.Basis
+)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
     if message.title.trim().is_empty() { fail fault(.BadName, "A commit needs a title.") }
     s.ready()?
+    same(seen.changed(s.status({ => true })?))?
     let words: Vec<str> = ["commit"]
-    if how.amends { words.push("--amend") }
+    if how.amends is .Some(last) {
+        same(git.repository.Spot { tip: .Head, at: last.clone() }.changed(seen.stand.at))?
+        words.push("--amend")
+    }
     if how.skips_hooks { words.push("--no-verify") }
     let told = words.clone()
     told.push("-m")
@@ -153,35 +162,50 @@ priv const CAREFUL: str = "--no-overwrite-ignore"
 
 fn Shop.check_out(mut s: Shop, to: git.repository.Target)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
-    let words: Vec<str> = match to {
-        .Branch(name) => {
+    let words: Vec<str> = ["switch", CAREFUL.clone()]
+    match to {
+        .Branch { name, at } => {
             if !names_exactly(name) { fail fault(.Missing) }
-            ["switch", CAREFUL.clone(), "--no-guess", name.clone()]
+            s.ready()?
+            s.leads_there(git.repository.Spot { tip: .Branch(name.clone()), at: at.clone() })?
+            s.must_have_room(.Some(s.head_tree()?), "refs/heads/$name")?
+            words.push("--no-guess")
+            words.push(name.clone())
         }
-        .At(id) => ["switch", CAREFUL.clone(), "--detach", checked(id)?]
+        .At(id) => {
+            words.push("--detach")
+            words.push(checked(id)?)
+            s.ready()?
+            if s.commit_of(id.hex)? is .None { fail fault(.Missing) }
+            s.must_have_room(.Some(s.head_tree()?), id.hex)?
+        }
     }
-    s.ready()?
     s.must(move words)?
 }
-fn Shop.branch(mut s: Shop, name: str, from: git.repository.Tip)
+fn Shop.branch(mut s: Shop, name: str, from: Option<git.repository.Spot>)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
     if !names_exactly(name) { fail fault(.BadName) }
     let words: Vec<str> = ["switch", CAREFUL.clone(), "-c", name.clone()]
+    s.ready()?
     match from {
         // In a repository without a commit there is nothing to name.
-        .Head => {}
-        .All => fail fault(.Missing)
-        .Branch(_) | .Remote(_) | .Tag(_) | .At(_) => words.append_move(tip_words(from)?)
+        .None => if s.commit_of("HEAD")? is .Some(_) { fail fault(.Changed) }
+        .Some(spot) => {
+            if spot.tip is .All { fail fault(.Missing) }
+            s.leads_there(spot)?
+            s.must_have_room(.Some(s.head_tree()?), spot.at.hex)?
+            words.append_move(tip_words(spot.tip)?)
+        }
     }
-    s.ready()?
     let a = s.change(move words)?
     if a.code != 0 { fail named(a) }
 }
-fn Shop.rename(mut s: Shop, from: str, to: str)
+fn Shop.rename(mut s: Shop, from: str, was: git.repository.Oid, to: str)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
     if !names_exactly(to) { fail fault(.BadName) }
     if !names_exactly(from) { fail fault(.Missing) }
     s.ready()?
+    s.leads_there(git.repository.Spot { tip: .Branch(from.clone()), at: was.clone() })?
     let a = s.change(["branch", "-m", from.clone(), to.clone()])?
     if a.code != 0 { fail named(a) }
 }

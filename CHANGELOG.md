@@ -78,6 +78,7 @@
 - Ask again before Miso Code quits without your last settings if you chose Quit Anyway once and then stayed, in the Metal prototype.
 - Stop waiting for files dragged from another app once nothing has come for five minutes, in the Metal prototype.
 - Keep Miso Git open if you go on working with the mouse after choosing to wait for git, in the Metal prototype.
+- Do nothing in Miso Git, and say what changed, when another program changed the repository after you were asked. Never write over a file that git ignores, such as an `.env`, in the Metal prototype.
 - Keep what was typed in a file whose save fails while Miso Code asks about another one, in the Metal prototype.
 
 ## 0.2.0 · 2026-12-24

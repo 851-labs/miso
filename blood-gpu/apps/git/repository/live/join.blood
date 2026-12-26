@@ -3,40 +3,46 @@
 namespace git.repository.live
 
 /// Merges into the branch that is checked out. Conflicts are no trouble: the next look shows them.
-fn Shop.merge(mut s: Shop, from: git.repository.Tip)
+fn Shop.merge(mut s: Shop, from: git.repository.Spot, into: git.repository.Stand)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
     s.ready()?
-    let word = match from {
-        .Branch(_) | .Remote(_) | .Tag(_) | .At(_) => tip_words(from)?[0].clone(), .Head | .All => fail fault(.Missing)
+    let name = match from.tip {
+        .Branch(n) | .Remote(n) | .Tag(n) => n.clone(), .At(id) => id.short(), .Head | .All => fail fault(.Missing)
     }
-    let name = match from { .Branch(n) | .Remote(n) | .Tag(n) => n.clone(), .At(id) => id.short(), .Head | .All => "" }
-    if s.status({ => true })?.doing != .Nothing { fail fault(.Git, "Something else has to end first.") }
-    if !s.has("$word^{commit}", { => true })? { fail fault(.Missing) }
+    let word = tip_words(from.tip)?[0].clone()
+    let now = s.status({ => true })?.stand()
+    if now.doing != .Nothing { fail fault(.Git, "Something else has to end first.") }
+    same(into.changed(now))?
+    s.leads_there(from)?
     // The marks in a file and the message have the name as git is given it. The short one is only for a name that
     // nothing else has.
     let a = s.look(["rev-parse", "--verify", "--quiet", "--symbolic-full-name", name.clone()], { => true })?
     let to = if std.text.from_utf8_lossy(a.out).trim() == word { name.clone() } else { word }
+    let from = s.head_tree()?
+    let result = s.merged(.None, from, to)?.tree
+    s.must_have_room(.Some(from), result)?
     let words: Vec<str> = ["merge", "--no-edit", "--no-autostash", "--no-overwrite-ignore", to]
     let a = s.change(move words, [], ["merge", name], .Agrees)?
     s.went(a)?
 }
 /// Commits what the conflicts became, and does what is left.
-fn Shop.go_on(mut s: Shop, doing: git.repository.Doing)
+fn Shop.go_on(mut s: Shop, seen: git.repository.Basis)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
     s.ready()?
-    let word = s.course_word(doing)?
-    let n = s.status({ => true })?.conflicts()
+    let now = s.status({ => true })?
+    same(seen.changed(now))?
+    let word = course_word(now.doing)?
+    let n = now.conflicts()
     if n > 0 { fail fault(.Git, "${wording.counted(n, "file")} still in conflict.") }
+    let picks = s.picks_left(now.doing)?
+    if !picks.is_empty() { s.must_have_room_for(s.index_tree()?, picks)? }
     let a = s.change([word, "--continue"], [], [], .Agrees)?
     s.went(a)?
 }
-/// The command that it goes on and ends with, if it is still what the person saw.
-fn Shop.course_word(mut s: Shop, doing: git.repository.Doing) -> str
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
-    let now = s.status({ => true })?.doing
-    if now != doing { fail fault(.Git, "Git is at something else by now. Nothing happened.") }
+/// The command that it goes on and ends with.
+fn course_word(doing: git.repository.Doing) -> str fails { git.repository.Fault } {
     match doing {
-        .Merging => "merge", .Picking => "cherry-pick", .Reverting => "revert", .Rebasing { .. } => "rebase"
+        .Merging { .. } => "merge", .Picking(_) => "cherry-pick", .Reverting(_) => "revert", .Rebasing { .. } => "rebase"
         .Nothing | .Bisecting => fail fault(.Missing)
     }
 }
@@ -65,7 +71,7 @@ fn Shop.clash(mut s: Shop, path: str, goes_on: || -> bool) -> git.repository.Cla
     let kind = kind_of(sides) ?? fail fault(.Missing)
     let .Some(o) = s.open else { fail fault(.NoRepository) }
     let bytes = if is_plain(o.places.root, path)? { read_whole("${o.places.root}/$path")? } else { [] }
-    let out = git.repository.Clash { path: path.clone(), kind, seal: git.repository.seal_of(bytes) }
+    let out = git.repository.Clash { path: path.clone(), kind, seal: seal_of_clash(sides, bytes) }
     let has_marks = kind is .BothChanged | .BothAdded && !bytes.contains(0)
     if has_marks && git.repository.reading.clash_file(move bytes) is .Some(c) {
         out.ours = c.ours.clone()
@@ -73,6 +79,12 @@ fn Shop.clash(mut s: Shop, path: str, goes_on: || -> bool) -> git.repository.Cla
         out.parts = c.parts()
     }
     out
+}
+/// Another merge can leave the same marks in it, and be about other versions.
+priv fn seal_of_clash(sides: Vec<Version>, bytes: [u8]) -> str {
+    let all = std.bytes.of_str("${sides_text(sides)}\n")
+    for b in bytes { all.push(b) }
+    git.repository.seal_of(all)
 }
 priv fn is_plain(root: str, path: str) -> bool needs { std.sys.Fs } fails { git.repository.Fault } {
     is_file(root, path)? && on_disk("$root/$path")? is .Some(.File)
@@ -102,7 +114,7 @@ fn Shop.solve(mut s: Shop, how: git.repository.Solution) -> git.repository.Kept
     let has_file = is_plain(root, path)?
     if !has_file && !has_way(root, path)? { fail fault(.Git, "The folder of “$path” is gone. $AS_BEFORE") }
     let old = if has_file { read_whole(whole)? } else { [] }
-    if git.repository.seal_of(old) != how.seal { fail fault(.Git, "“$path” isn’t what it was a moment ago. $AS_BEFORE") }
+    if seal_of_clash(sides, old) != how.seal { fail fault(.Changed, "“$path” isn’t what it was a moment ago. $AS_BEFORE") }
     let new: Option<Vec<u8>> = match how.picks {
         .Some(picks) => {
             let file = git.repository.reading.clash_file(old.clone()) ?? fail fault(.Missing)
@@ -132,9 +144,15 @@ fn Shop.solve(mut s: Shop, how: git.repository.Solution) -> git.repository.Kept
 /// Which commit is checked out, and what git is in the middle of. Undo only makes sense in the same place.
 fn Shop.whereabouts(mut s: Shop) -> str
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
-    "${s.status({ => true })?.doing} ${s.head_id()?}"
+    let now = s.status({ => true })?
+    let what: Vec<str> = match now.doing {
+        .Nothing => ["nothing"], .Bisecting => ["search"], .Picking(id) => ["pick", id.hex.clone()]
+        .Reverting(id) => ["revert", id.hex.clone()], .Merging { with } => [id.hex.clone() for id in with]
+        .Rebasing { step, of, .. } => ["rebase", "$step", "$of"]
+    }
+    "${std.text.join(what, " ")} ${s.head_id()?}"
 }
-priv const AS_BEFORE: str = "Nothing happened."
+const AS_BEFORE: str = "Nothing happened."
 priv fn mode_of(sides: Vec<Version>, picks: git.repository.Picks) -> str {
     let stage: u8 = if picks is .Whole(.Theirs) { 3 } else { 2 }
     let at = sides.find_index({ v => v.stage == stage }) ?? 0
