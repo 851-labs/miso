@@ -1,0 +1,111 @@
+/// The queue of jobs under a clock and a scheduler that the test owns. The same seed gives the same run.
+///
+/// Only the queue is real here, with everybody who works on it. The disk is behind C, so what a job does is played: it
+/// takes a while, some ask something, and all the time there is news of how far they are.
+namespace file_explorer.browser.live
+
+priv bundle Rehearsed = { std.tasks.Tasks, worker.Wake }
+priv const JOBS: u64 = 12
+priv const HANDS: u64 = 4
+
+/// What the app hears, and what is wrong with it.
+priv struct Story {
+    finished: Vec<core.Ticket> = []
+    asked: Vec<core.Ticket> = []
+    /// News of a job after its end, a second end, and a question that came twice.
+    wrong: u64 = 0
+}
+priv fn Story.hear(mut s: Story, h: file_explorer.browser.Heard) {
+    let .Some(ticket) = h.ticket else { return }
+    if s.finished.contains(ticket) { s.wrong += 1 }
+    if h.event is .Finished(_) { s.finished.push(ticket) }
+    if h.event is .Asks(_) {
+        if s.asked.contains(ticket) { s.wrong += 1 }
+        s.asked.push(ticket)
+    }
+}
+/// Every third one asks before it goes on.
+priv fn play(m: Common, move j: Job, seed: u64) needs { Rehearsed } {
+    let j = move j
+    let rng = std.rand.seeded(seed * 1000 + j.ticket.number)
+    worker.turn(m.memory).with { mut a => a.state.works.share(j) }
+    std.tasks.sleep(std.time.millis(rng.below(20).to_i64())) ?? ()
+    if j.ticket.number % 3 == 0 && j.stage is .Planned(_) {
+        let bring = Bring { from: "/a", to: "/b", copies: true }
+        let item = file_explorer.browser.Item { path: "/a", title: "a" }
+        let seen = file_explorer.browser.Seen.of(item)
+        j.stage = .Waits(Clash { bring, coming: seen.clone(), there: seen, meeting: .Files })
+        let question = file_explorer.browser.Conflict { coming: item.clone(), there: item, merges: false, more: 0 }
+        m.park(move j, question)
+        return
+    }
+    m.finish(j, file_explorer.browser.Outcome {})
+}
+/// Asks for all jobs, answers every question at once and quits after the last answer. Returns what the app has heard by
+/// the time that nobody works any more.
+priv fn work(seed: u64, pause: u64) -> Story needs { Rehearsed } {
+    std.tasks.fiber_seed(seed)
+    let rng = std.rand.seeded(seed)
+    let story = Story {}
+    let (near, way) = worker.open_line<Asked, file_explorer.browser.Heard>()
+    if move (try way.recv()) is .Ok(far) {
+        let (jobs, memory) = worker.Far.share<Asked, file_explorer.browser.Heard, Memory>(move far, Memory {})
+        let notes = std.sync.Mutex.new(Unfinished {})
+        let m = Common { memory, notes }
+        // As few rings as there are workers, so most jobs come without one.
+        let bell = std.sync.Channel.new<()>(HANDS)
+        let over = std.sync.Atomic.new<bool>(false)
+        scope {
+            let working = fork {
+                std.tasks.par_for([n for n in 0..HANDS]) { _ =>
+                    m.do_jobs(bell) { move j => play(m, move j, seed) }
+                }
+            }
+            let telling = fork {
+                let bytes: u64 = 0
+                while !over.load(.SeqCst) {
+                    bytes += 1
+                    let ticket = core.Ticket.new(bytes % JOBS + 1)
+                    copied(m, News { kind: .Copied, ticket, extra: 0, numbers: [bytes, 0], text: [] })
+                    std.tasks.sleep(std.time.millis(1)) ?? ()
+                }
+            }
+            for n in 1..JOBS + 1 {
+                let _ = m.refuses(Job.new(.new(n), .Erase(.of([]))), bell)
+                if pause > 0 { std.tasks.sleep(std.time.millis(rng.below(pause).to_i64())) ?? () }
+            }
+            let answered: u64 = 0
+            // Far longer than all jobs take, if none is lost.
+            for _ in 0..1000 {
+                if answered == JOBS / 3 { break }
+                for h in near.take_if({ _ => true }) { story.hear(h) }
+                for ticket in story.asked[answered..] { no_shop().take_up(m, ticket, .Some((.Skip, false)), bell) }
+                answered = story.asked.len()
+                std.tasks.sleep(std.time.millis(1)) ?? ()
+            }
+            // The app quits, with jobs that run and some that wait.
+            std.sync.Channel.close(bell)
+            std.tasks.Task.join_ok(move working)
+            over.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move telling)
+        }
+        for h in near.take_if({ _ => true }) { story.hear(h) }
+        std.sync.Channel.release(move bell)
+        let _ = std.sync.Mutex.into_inner(move notes)
+        worker.close_ledger<Memory, file_explorer.browser.Heard>(move memory)
+        worker.Queue.hang_up<Asked, file_explorer.browser.Heard>(move jobs)
+    }
+    worker.Near.let_go<Asked, file_explorer.browser.Heard>(move near)
+    worker.end_way<Asked, file_explorer.browser.Heard>(move way)
+    story
+}
+test "every job ends once, also when the app quits meanwhile, and nothing is heard of it after that" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, worker.Wake.Wandering(seed) } {
+        for pause in [0u64, 10] {
+            let story = work(seed, pause)
+            story.finished.sort_by { a, b => std.Ord.cmp(a.number, b.number) }
+            assert story.finished == [core.Ticket.new(n) for n in 1..JOBS + 1]
+            assert story.wrong == 0 && story.asked.len() == JOBS / 3
+        }
+    }
+}
