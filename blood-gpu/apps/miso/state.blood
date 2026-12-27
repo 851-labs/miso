@@ -1,55 +1,155 @@
+/// The window: tabs with panes, and an app of another process in each pane.
 namespace miso
 
 @derive(Copy, Eq) enum WinId { Main }
-pub enum Msg { Seen(Seen), ToggleHud, Close, Look(ui.Appearance) }
-/// What a pane showed when the window was last drawn.
-@derive(Eq) struct Seen {
-    picture: ui.Size = ui.Size { w: 0.0, h: 0.0 }
-    title: str = ""
-    health: miso.panes.Health = .Runs
-    keys: bool = false
+
+pub enum Msg {
+    Start
+    /// From the service of installed apps.
+    Heard(Vec<miso.installed.Heard>)
+    /// From the apps in the panes.
+    Crew(Vec<miso.panes.News>)
+    /// The window has another size, or is on another display.
+    Sized { size: ui.Size, scale: f32 }
+    Run(str), Key(kit.commands.StrokeMsg), Quick(kit.PaletteMsg)
+    Strip(kit.strip.TabMsg), Carry(kit.reorder.CarryMsg), CloseTab(u64), CloseOthers(u64)
+    Grip(GripMsg)
+    /// The list of apps in an empty pane, and its button.
+    Picker { pane: u64, m: kit.list.Msg }, Browse(Option<u64>)
+    /// A press on a pane that shows no app.
+    Touch(u64)
+    /// The panel for a file has an answer, for this pane or a new tab.
+    Picked(Option<u64>), Sheet(kit.DialogMsg)
+    Reopen(u64), Close(u64)
+    /// An app that should close hasn't for a while, by the number of the question.
+    Late { pane: u64, round: u64 }
+    Keep(u64), CloseAnyway(u64)
+    Look(ui.Appearance), ToggleHud
+    End(quitting.Msg)
 }
+
+/// Why a pane shows words in place of its app.
+@derive(Copy, Eq) enum Gone { Crashed, NotStarted, Closed, Missing }
+/// A pane without a running app.
+@derive(Copy) struct Ended { pane: u64, why: Gone }
+/// An app that was asked to close.
+@derive(Copy) struct Closing { pane: u64, round: u64, late: bool = false }
+/// The list in an empty pane.
+struct Picker { pane: u64, list: kit.list.State }
+/// What the service is at. `pane` gets the app, and without one it gets a new tab.
+struct Job { ticket: core.Ticket, pane: Option<u64>, name: str = "" }
+
 pub struct State {
+    /// Follows the Mac unless told otherwise.
     look: ui.Appearance = .System
     tools: replay.tools.Tools = replay.tools.Tools.new()
-    trying: str = ""
-    with: Vec<str> = []
-    pane: Option<miso.panes.Pane>
-    seen: Seen
-    open: bool = true
+    size: ui.Size = ui.Size { w: WIDE, h: HIGH }
+    /// Pixels for a point on the display of the window.
+    scale: f32 = 2.0
+    layout: miso.layout.Layout = miso.layout.Layout.new()
+    /// What the layout was when it was last kept.
+    kept: str = ""
+    crew: miso.panes.Crew
+    /// None before the service has said it.
+    apps: Option<Vec<miso.installed.App>> = .None
+    /// A program that was named at the start, beside the installed ones.
+    tried: Option<miso.installed.App> = .None
+    pickers: Vec<Picker> = []
+    ended: Vec<Ended> = []
+    closing: Vec<Closing> = []
+    rounds: u64 = 0
+    job: Option<Job> = .None
+    /// The file that was named at the start.
+    first: str = ""
+    /// What the dialog asks about, and which pane it is for.
+    offer: Option<(miso.installed.Offer, Option<u64>)> = .None
+    sheet: kit.Modal = kit.Modal.new()
+    strip: kit.strip.Strip = kit.strip.Strip.new()
+    carry: kit.reorder.Carry = kit.reorder.Carry.new()
+    /// The divider under the hand.
+    held: Option<Held> = .None
+    quick: kit.CommandPalette = kit.CommandPalette.new()
+    actions: Vec<kit.PaletteAction> = []
+    map: kit.commands.Keymap
+    strokes: kit.commands.Strokes = kit.commands.Strokes.new()
+    /// The empty pane whose list was last given the keyboard.
+    listening: Option<u64> = .None
+    quitting: quitting.Quitting = quitting.Quitting.new()
+    /// What the menu bar shows.
+    bar: str = ""
 }
-const BAR: f32 = 40.0
-fn State.room(s: State, w: f32, h: f32) -> ui.Rect { ui.Rect.new(0.0, BAR, w, std.num.max(1.0, h - BAR)) }
+fn State.new() -> State {
+    let map = kit.commands.Keymap.new(commands())
+    State { crew: miso.panes.Crew.new(shortcuts(map)), map: move map }
+}
 
-pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match move msg {
-        .Seen(now) => s.seen = move now
-        .ToggleHud => s.tools.toggle_hud()
-        .Look(look) => s.look = look
-        .Close => s.open = false
-    }
-    move cmds
+/// The room for the panes, under the tabs.
+fn State.room(s: State) -> miso.layout.Room { room_in(s.size) }
+fn room_in(size: ui.Size) -> miso.layout.Room {
+    let bar = BAR.to_i64()
+    miso.layout.Room { x: 0, y: bar, w: size.w.floor().to_i64(), h: std.num.max(1, size.h.floor().to_i64() - bar) }
 }
-fn windows(s: State, mut sh: ui.app.Shell<WinId, Msg>) {
-    if !s.open { return }
-    let spec = replay.window.spec("Miso", s.tools.unseen.size ?? ui.Size { w: 1100.0, h: 760.0 }, s.look)
-    spec.faces = kit.theme_faces()
-    sh.window(.Main, "Miso", move spec, .Close)
+fn sizes() -> miso.layout.Sizes { miso.layout.Sizes {} }
+fn rect(r: miso.layout.Room) -> ui.Rect { ui.Rect.new(r.x.to_f32(), r.y.to_f32(), r.w.to_f32(), r.h.to_f32()) }
+
+/// Something lies over the panes, so they neither get clicks nor keys. Their pictures stay.
+fn State.is_covered(s: State) -> bool { s.sheet.is_open() || s.quick.is_open() }
+/// Where the apps are that the person sees, for `Crew.tend`.
+fn State.spots(s: State) -> Vec<miso.panes.Spot> {
+    if s.is_covered() { return [] }
+    [
+        miso.panes.Spot { pane: p.pane, at: s.stage(p.pane, rect(p.room)) }
+        for p in s.layout.tab().rooms(s.room(), sizes()).panes if p.shown && s.shows_app(p.pane)
+    ]
 }
-fn framed(s: State, mut v: ui.View<Msg>) {
-    s.tools.frame(Msg.ToggleHud, mut v) { mut v => s.draw(s.tools.palette(v.look()), mut v) }
+/// The part of a pane that its app has. The question over it needs its clicks for itself.
+fn State.stage(s: State, pane: u64, r: ui.Rect) -> ui.Rect {
+    if s.is_late(pane) { ui.Rect.new(r.x, r.y + QUESTION, r.w, std.num.max(1.0, r.h - QUESTION)) } else { r }
 }
-fn draw_window(_id: WinId, s: State, mut v: ui.View<Msg>) { framed(s, mut v) }
-priv fn State.draw(s: State, p: kit.Palette, mut v: ui.View<Msg>) {
-    let (w, h) = (v.vw, v.vh)
-    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        let line = ui.Rect.new(100.0, 10.0, 400.0, 20.0)
-        kit.place_text(mut v, "title", s.seen.title, line, ui.Font { size_pt: 13.0 }, p.label)
-        let r = s.room(w, h)
-        if s.pane is .Some(pane) && s.seen.picture.w > 0.0 {
-            let scale = 2.0
-            let size = ui.Size { w: s.seen.picture.w / scale, h: s.seen.picture.h / scale }
-            kit.place(mut v, "pane", r) { mut v => v.image("picture", size, pane.image()) }
-        }
-    }
+fn State.is_late(s: State, pane: u64) -> bool { s.closing.any({ c => c.pane == pane && c.late }) }
+priv fn State.shows_app(s: State, pane: u64) -> bool { s.crew.has(pane) && s.why(pane) is .None }
+/// The pane that should have the keyboard, if an app is in it.
+fn State.wanted(s: State) -> Option<u64> {
+    let pane = s.layout.focus()
+    if s.is_covered() || !s.shows_app(pane) { .None } else { .Some(pane) }
+}
+/// An app in sight has begun, and its first picture is on its way.
+fn State.starts(s: State) -> bool {
+    s.spots().any({ o => s.crew.face(o.pane).picture.w <= 0.0 && s.crew.face(o.pane).health is .Runs })
+}
+fn State.why(s: State, pane: u64) -> Option<Gone> {
+    if s.ended.find({ e => e.pane == pane }) is .Some(e) { .Some(e.why) } else { .None }
+}
+
+/// All that can be opened: the installed ones, and the one from the command line.
+fn State.offered(s: State) -> Vec<miso.installed.App> {
+    let out: Vec<miso.installed.App> = []
+    if s.tried is .Some(a) { out.push(a.clone()) }
+    if s.apps is .Some(all) { for a in all { out.push(a.clone()) } }
+    out
+}
+fn State.app(s: State, id: str) -> Option<miso.installed.App> {
+    for a in s.offered() { if a.about.id == id { return .Some(a.clone()) } }
+    .None
+}
+/// What the pane is called: as its app says, or by the app's name.
+fn State.title(s: State, pane: u64) -> str {
+    let id = s.layout.app_of(pane)
+    if id.is_empty() { return if s.is_bare() { "Miso" } else { "New Tab" } }
+    let said = s.crew.face(pane).title
+    if !said.is_empty() && s.why(pane) is .None { return said }
+    s.app_name(pane)
+}
+fn State.app_name(s: State, pane: u64) -> str {
+    let id = s.layout.app_of(pane)
+    if s.app(id) is .Some(a) { a.about.name.clone() } else { id }
+}
+
+/// What to keep of the layout, if that has changed. While someone drags or quits, it is on its way to something else.
+fn State.news_to_keep(mut s: State) -> Option<str> {
+    if s.held is .Some(_) || s.quitting.is_on() { return .None }
+    let now = s.layout.text()
+    if now == s.kept { return .None }
+    s.kept = now.clone()
+    .Some(now)
 }
