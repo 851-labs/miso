@@ -6,7 +6,7 @@
 Everything is on a grid of 20, a unit for each point that a tile has in the list. Each tile is a rounded square with a
 light edge, and what it shows on top.
 """
-from math import atan2, cos, degrees, radians, sin
+from math import atan2, cos, degrees, hypot, pi, radians, sin
 from pathlib import Path
 
 from outlines import Fade, outline, path, table
@@ -53,16 +53,61 @@ def tile(edge: Fade, ground: Fade):
     return [layer(smooth(0, 0, 20, 20, 5.2), edge), layer(smooth(0.5, 0.5, 19, 19, 4.7), ground)]
 
 
+def inside(x, y) -> bool:
+    """Whether a point is in a tile. The formula is the one of `corner_edge` in the shaders."""
+    reach = 5.2 * 1.528665
+    a, b = (max(0.0, (abs(v - 10) - 10 + reach) / reach) for v in (x, y))
+    slope = min(a, b) / max(a, b, 1e-9)
+    bulge = (((-0.926054 * slope + 3.15601) * slope - 3.64122) * slope + 1.26803) * slope + 0.268531
+    return hypot(a, b) < 1 / (1 - slope * slope * min(1, hypot(a, b)) * bulge)
+
+
+def blob(x, y, r, wobble, turn, points=36) -> str:
+    """A drop with a wavy outline around a point of the tile. What would be outside of the tile is cut off."""
+    at = []
+    for i in range(points):
+        angle = 2 * pi * i / points
+        far = r * (1 + wobble * sin(2 * angle + turn) + 0.7 * wobble * sin(3 * angle + 1.7 * turn))
+        if not inside(x + far * cos(angle), y + far * sin(angle)):
+            near = 0.0
+            for _ in range(20):
+                middle = (near + far) / 2
+                if inside(x + middle * cos(angle), y + middle * sin(angle)):
+                    near = middle
+                else:
+                    far = middle
+        at.append((x + far * cos(angle), y + far * sin(angle)))
+    # Curves from the middle of one side to that of the next, each around the point between them.
+    middles = [((a + c) / 2, (b + e) / 2) for (a, b), (c, e) in zip(at, at[1:] + at[:1])]
+    out = f"M{middles[-1][0]:.3f} {middles[-1][1]:.3f}"
+    return out + "".join(f"Q{a:.3f} {b:.3f} {c:.3f} {e:.3f}" for (a, b), (c, e) in zip(at, middles)) + "Z"
+
+
 def palette():
-    """A painter's palette, whose paints are holes to the rainbow under it."""
-    rainbow = [0x18D2F5, 0x2F8CFF, 0x8B5CFF, 0xF04FB4, 0xFF7A45, 0xFFC933]
-    lighter = [0x7BE6FB, 0x86BBFF, 0xBDA0FF, 0xF89AD4, 0xFFB08F, 0xFFE08A]
-    across = [Fade((1, 2), (19, 18), [(i / 5, ink) for i, ink in enumerate(inks)]) for inks in (lighter, rainbow)]
-    plate = ("M10 4.2C6.4 4.2 3.6 6.8 3.6 10.1C3.6 13.4 6.4 15.9 9.7 15.9C10.8 15.9 11.4 15.2 11.4 14.4"
-             "C11.4 13.6 10.8 13.2 10.8 12.5C10.8 11.7 11.4 11.3 12.2 11.3H13.9C15.5 11.3 16.5 10.3 16.5 8.9"
-             "C16.5 6.1 13.6 4.2 10 4.2Z")
-    paints = "".join(dot(*at) for at in ((6.3, 9.9, 1.05), (7.9, 7.2, 1.05), (11, 6.5, 1.05), (13.8, 8.2, 1.05)))
-    return tile(*across) + [layer(plate + paints, down(0xFFFFFF, 0xF1F1FA, top=4, bottom=16), holes=True)]
+    """A painter's palette on large drops of paint, each with a glow in its middle and a shadow on what is under it."""
+    out = [layer(smooth(0, 0, 20, 20, 5.2), Fade((3, 0), (17, 20), [(0, 0x5A2BFF), (1, 0xB51BFF)]))]
+    drops = [
+        # Middle, radius, waves; the fade from one point to another; the glow.
+        ((2.6, 3.2, 8.4, 0.14, 0.3), Fade((0, 0), (9, 10), [(0, 0x25EAFF), (1, 0x2A7BFF)]), 0x5CFBFF),
+        ((17.4, 17, 9.2, 0.13, 1.2), Fade((9, 9), (20, 20), [(0, 0xFF1F8F), (1, 0xFF6A2B)]), None),
+        ((18.6, 18.4, 5.8, 0.16, 2.4), Fade((13, 13), (20, 20), [(0, 0xFFA01F), (1, 0xFFE43A)]), 0xFFF07A),
+        ((16.4, 2.4, 4.7, 0.18, 1.7), Fade((13, 0), (20, 7), [(0, 0xFF7AE0), (1, 0xFF2E93)]), 0xFF9AEC),
+        ((2.7, 17.1, 4.3, 0.18, 0.2), Fade((0, 13), (7, 20), [(0, 0x2BF5C0), (1, 0x12B5FF)]), 0x7CFFE0),
+    ]
+    for (x, y, r, wobble, turn), ink, glow in drops:
+        out.append(layer(blob(x, y + 0.35, r + 0.25, wobble, turn), 0x1A0060, cover=14))
+        out.append(layer(blob(x, y, r, wobble, turn), ink))
+        # Fades are straight, so the glow is many thin layers on top of each other.
+        out += [layer(blob(x, y, r * (0.92 - 0.8 * i / 15), wobble, turn), glow, cover=9) for i in range(16) if glow]
+    out.append(layer(smooth(0, 0, 20, 20, 5.2) + smooth(0.5, 0.5, 19, 19, 4.7), 0xFFFFFF, cover=28, holes=True))
+    plate = ("M10 4.664C6.688 4.664 4.112 7.056 4.112 10.092C4.112 13.128 6.688 15.428 9.724 15.428"
+             "C10.736 15.428 11.288 14.784 11.288 14.048C11.288 13.312 10.736 12.944 10.736 12.3"
+             "C10.736 11.564 11.288 11.196 12.024 11.196H13.588C15.06 11.196 15.98 10.276 15.98 8.988"
+             "C15.98 6.412 13.312 4.664 10 4.664Z")
+    shadow = [(kind, [v + 0.65 * (i % 2) for i, v in enumerate(at)]) for kind, at in path(plate)]
+    out += [[shadow, 24, False, None, 0x2A0070], layer(plate, down(0xFFFFFF, 0xF1F1FA, top=4, bottom=16))]
+    paints = ((6.6, 9.91, 0x1FB6FF), (8.07, 7.42, 0x7B4DFF), (10.92, 6.78, 0xFF2E93), (13.5, 8.34, 0xFF9A1F))
+    return out + [layer(dot(x, y, 1.03), ink) for x, y, ink in paints]
 
 
 def code():
@@ -87,7 +132,7 @@ def page():
 def command():
     """The sign on the Command key: a square whose sides go on into a loop at each corner."""
     out = tile(down(0xC3C7D0, 0x6D717C), down(0x9A9FAB, 0x5B5F6A))
-    low, high, r, half = 8, 12, 2, 0.7
+    low, high, r, half = 8.5, 11.5, 1.5, 0.6
     sign = "".join(box(at - half, low - r, 2 * half, high - low + 2 * r, 0) for at in (low, high))
     sign += "".join(box(low - r, at - half, high - low + 2 * r, 2 * half, 0) for at in (low, high))
     # Three quarters of a ring, from one side around the corner to the other. The open quarter is towards the middle.
@@ -98,7 +143,7 @@ def command():
         far, near = r + half, r - half
         sign += (f"M{x + far * ax:.4f} {y + far * ay:.4f}A{far} {far} 0 1 1 {x + far * bx:.4f} {y + far * by:.4f}"
                  f"L{x + near * bx:.4f} {y + near * by:.4f}A{near} {near} 0 1 0 {x + near * ax:.4f} {y + near * ay:.4f}Z")
-    return out + [layer(sign, 0xFFFFFF)]
+    return out + [layer(sign, down(0xFFFFFF, 0xF0F1F5, top=5, bottom=15))]
 
 
 ICONS = {"appearance": palette, "editor": code, "files": page, "keys": command}
