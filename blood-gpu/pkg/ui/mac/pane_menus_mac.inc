@@ -67,6 +67,10 @@ static NSString *chord_of(NSMenuItem *item) {
     return [NSString stringWithFormat:@"%lu %@", (unsigned long)mods, key.lowercaseString];
 }
 
+static bool is_chord(NSMenuItem *item, const char *key) {
+    return [chord_of(item) isEqualToString:[NSString stringWithFormat:@"%lu %s", (unsigned long)NSEventModifierFlagCommand, key]];
+}
+
 static void each_item(NSMenu *menu, void (^see)(NSMenuItem *)) {
     for (NSMenuItem *item in [menu.itemArray copy]) {
         if (item.submenu) each_item(item.submenu, see);
@@ -155,7 +159,7 @@ static NSMenuItem *menu_of_app(NSMenuItem *first, uint64_t pane) {
     NSMenu *menu = first.submenu;
     for (NSMenuItem *item in [menu.itemArray copy]) {
         // Whatever the app calls it, this is how it quits.
-        if ([chord_of(item) isEqualToString:[NSString stringWithFormat:@"%lu q", (unsigned long)NSEventModifierFlagCommand]]) [menu removeItem:item];
+        if (is_chord(item, "q")) [menu removeItem:item];
         if (item.action != @selector(orderFrontStandardAboutPanel:)) continue;
         item.title = [@"About " stringByAppendingString:menu.title];
         aim_at_pane(item, @selector(aboutPane:), pane);
@@ -184,8 +188,9 @@ static NSMenu *bar_with(Pane *p, NSMenu *own) {
     NSMutableArray<NSString *> *chords = [NSMutableArray array];
     void (^note)(NSMenuItem *) = ^(NSMenuItem *item) { NSString *chord = chord_of(item); if (chord) [chords addObject:chord]; };
     each_item(miso.submenu, note);
-    bool edits = false;
-    for (NSMenuItem *top in theirs.itemArray) edits = edits || menu_has(top.submenu, @selector(copy:));
+    // An app that copies more than text, as files, has a Copy of its own.
+    __block bool edits = false;
+    each_item(theirs, ^(NSMenuItem *item) { edits = edits || item.action == @selector(copy:) || is_chord(item, "c"); });
     for (NSMenuItem *top in own.itemArray) {
         // One Edit menu does for both: its commands go to whatever has the keyboard.
         for (NSMenuItem *item in [top.submenu.itemArray copy]) if (edits && is_editing_item(item)) [top.submenu removeItem:item];

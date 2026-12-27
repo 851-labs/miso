@@ -21,7 +21,9 @@ static void show_bar_of(uint64_t host, const char *name, uint32_t token) {
     standard(&b, CLOSE);
     end_menu(&b);
     begin_menu(&b, "Edit");
-    for (uint32_t c = UNDO; c <= ALL; c++) standard(&b, c);
+    // The third copies files, with an item of its own.
+    if (strcmp(name, "Three") == 0) put_item(&b, 1u, 6u, "Copy", 'c');
+    else for (uint32_t c = UNDO; c <= ALL; c++) standard(&b, c);
     end_menu(&b);
     begin_menu(&b, "Window");
     standard(&b, MINIMIZE);
@@ -208,6 +210,14 @@ int main(int argc, char **argv) {
         BAR(@"Miso|Edit|Pane|Window");
         CHECK(blood_mac_pane_over(two) == 0u && g_window.visible);
         (void)blood_mac_pane_drop(one);
+
+        uint64_t three = start_pane(3u, "Three", 0);
+        CHECK(blood_mac_pane_focus(g_host, three) == 1u);
+        BAR(@"Miso|Three|File|Edit|Pane|Window");
+        CHECK([items_of(3) hasPrefix:@"Copy c|"] && [items_of(3) componentsSeparatedByString:@"Copy"].count == 2u, "%s", items_of(3).UTF8String);
+        type(@"c", kVK_ANSI_C, CMD);
+        SAYS(three, @"ready #6");
+        (void)blood_mac_pane_drop(three);
         (void)blood_mac_pane_drop(two);
         end_with_board();
     }
