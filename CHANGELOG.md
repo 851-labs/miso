@@ -20,6 +20,7 @@
 - Unfold the code of an example in Miso UI smoothly the first time too, in the Metal prototype.
 - Close a collapsible smoothly, without a frame in which it is already gone, in the Metal prototype.
 - Round pop-up buttons and combo boxes all the way, like other buttons, in the Metal prototype.
+- Draw dialogs on glass, like the alerts of macOS, in the Metal prototype.
 - Show every file and folder icon at once in Miso UI, without the samples of icon sizes and weights, in the Metal prototype.
 - Give each window the files that were chosen in its own panel when two windows ask at once, in the Metal prototype. One could get the other’s.
 - Keep only the pages of the app in Pixelbook, in the order a person meets them, now that Miso UI has every control, in the Metal prototype.
