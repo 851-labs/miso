@@ -4613,7 +4613,9 @@ static const AtlasEntry *lookup_or_raster_icon(
             const bool compensate = (kind == UI_ICON_SYMBOL && size_milli > 0u && dst_w > 0u && dst_h > 0u && (dst_w != pw || dst_h != ph));
             double rw = compensate ? (double)dst_w : (double)pw;
             double rh = compensate ? (double)dst_h : (double)ph;
-            CGFloat sc = (CGFloat)fmin((rw * 0.92) / isz.width, (rh * 0.92) / isz.height);
+            // One with a size of its own needs no margin. Shrinking it even a little squashes it: see below.
+            double fill = kind == UI_ICON_SYMBOL && size_milli > 0u ? 1.0 : 0.92;
+            CGFloat sc = (CGFloat)fmin((rw * fill) / isz.width, (rh * fill) / isz.height);
             if (size_milli > 0u) sc = (CGFloat)fmin((double)sc, (double)m->scale);
             dw = isz.width * sc * (CGFloat)(compensate ? ((double)pw / rw) : 1.0);
             dh = isz.height * sc * (CGFloat)(compensate ? ((double)ph / rh) : 1.0);
