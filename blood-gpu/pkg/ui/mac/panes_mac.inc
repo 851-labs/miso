@@ -28,6 +28,8 @@ typedef struct Pane {
     char title[256];
     NSData *bar;
     uint32_t bar_token;
+    bool sheet;                 // It draws a sheet over its pane.
+    uint32_t own_keys[OWN_KEYS_MAX], own_key_n;
 } Pane;
 
 // What the window keeps while it has panes. On the main thread only, as all of this.
@@ -40,6 +42,12 @@ typedef struct ShellPanes {
 } ShellPanes;
 
 static Pane *g_panes[PANES_MAX];
+// pane_menus_mac.inc
+static void panes_bar_stale(void);
+static bool pane_took_choice(const HostEvent *ev);
+static void pane_set_sheet(Pane *p, const PaneSays *says, const uint8_t *bytes);
+static void pane_set_own_keys(Pane *p, const PaneSays *says, const uint8_t *bytes);
+
 static bool g_pane_speaks;  // A call on behalf of a pane, which the window's own app could make too.
 
 static Pane *pane_of(uint64_t handle) {
@@ -101,6 +109,7 @@ static bool pointer_kind(uint32_t kind) {
 static bool panes_take_locked(MacShell *s, HostEvent *ev) {
     ShellPanes *all = s->panes;
     if (!all) return false;
+    if (pane_took_choice(ev)) return true;
     if (pointer_kind(ev->kind)) {
         // A pinch and a scroll come where the pointer is, and only the others say where that is.
         bool placed = ev->kind == UI_INBOX_EV_MOVE || ev->kind == UI_INBOX_EV_DOWN || ev->kind == UI_INBOX_EV_UP;
@@ -152,7 +161,9 @@ static int64_t pane_look(MacShell *s, const Pane *p) {
     bool front = !win || getenv("MISO_BACKGROUND") != NULL;
     bool active = front || win.isKeyWindow || (win.isMainWindow && NSApp.isActive);
     bool key = (front || win.isKeyWindow) && s->panes->focused == p->handle;
-    return (dark ? PANE_LOOK_DARK : 0) | (active ? PANE_LOOK_ACTIVE : 0) | (key ? PANE_LOOK_KEY : 0);
+    return (dark ? PANE_LOOK_DARK : 0) | (active ? PANE_LOOK_ACTIVE : 0) | (key ? PANE_LOOK_KEY : 0)
+        // Only an app that a person can see gets the clipboard.
+        | (s->window && !s->headless ? PANE_LOOK_BOARD : 0);
 }
 
 static void pane_caret(MacShell *s, Pane *p) {
@@ -191,6 +202,7 @@ static void panes_settle(MacShell *s) {
     }
     if (!all->look_stale) return;
     all->look_stale = false;
+    panes_bar_stale();
     for (uint32_t i = 0; i < PANES_MAX; i++) {
         Pane *p = g_panes[i];
         if (!p || p->shell != s->handle) continue;
@@ -250,6 +262,13 @@ static void panes_tick(MacShell *s, double shows_at) {
     set_display_link_active(s, s->link_app);
 }
 
+// A menu or a drag of macOS had the pointer and kept the release of its button.
+static void panes_let_go(MacShell *s) {
+    if (!s->panes) return;
+    s->panes->buttons = 0u;
+    s->panes->grabbed = 0uLL;
+}
+
 static bool pane_holds_pointer(const MacShell *s) { return s->panes && s->panes->hovered && !g_pane_speaks; }
 static bool pane_holds_keys(const MacShell *s) { return s->panes && s->panes->focused && !g_pane_speaks; }
 
@@ -278,6 +297,7 @@ static void pane_over(Pane *p, int32_t status) {
     pane_wants_ticks(s, p, false);
     p->over = true;
     p->status = status;
+    panes_bar_stale();
     if (!s || !s->panes) return;
     if (s->panes->focused == p->handle) s->panes->focus_stale = true;
     if (s->panes->hovered == p->handle) { s->panes->hovered = 0uLL; s->panes->cursor_stale = true; }
@@ -299,9 +319,10 @@ static void pane_ask(Pane *p, const PaneSays *says, const uint8_t *bytes) {
     if (says->a == UI_ASK_BAR) {
         p->bar = [NSData dataWithBytes:bytes length:says->len];
         p->bar_token = (uint32_t)says->b;
+        panes_bar_stale();
         return;
     }
-    if (says->a == UI_ASK_SHEET) return;
+    if (says->a == UI_ASK_SHEET) { pane_set_sheet(p, says, bytes); return; }
     if (!ask_for(p->handle, (uint64_t)says->a, (uint64_t)says->b, bytes, says->len)) push_answer(p->handle, UI_ANSWER_DIALOG, 0u, (uint32_t)says->b);
 }
 
@@ -352,6 +373,7 @@ static void pane_hear(Pane *p, PaneMessage *m) {
         case PANE_POPUP: pane_popup(p, says, m->bytes); break;
         case PANE_ASK: pane_ask(p, says, m->bytes); break;
         case PANE_BYE: pane_over(p, 0); break;
+        case PANE_OWN_KEYS: pane_set_own_keys(p, says, m->bytes); break;
         default: break;
     }
     pane_forget(right);

@@ -15,6 +15,7 @@ typedef struct Guest {
 } Guest;
 
 static Guest g_guest;
+static NSPasteboard *g_private_board;  // drag_mac.inc
 
 static bool guest_say(PaneSays says, const void *bytes, size_t len) {
     return pane_send(g_guest.to_window, says, bytes, len, MACH_PORT_NULL, 1000u);
@@ -31,6 +32,9 @@ static bool guest_waits(void) {
         bool read = given && sscanf(given, "%u %u %lf %u", &w, &h, &scale, &look) == 4 && w > 0 && h > 0 && w <= 16384 && h <= 16384
             && isfinite(scale) && scale >= 1.0 && scale <= 4.0;
         unsetenv("MISO_PANE");
+        const char *board = getenv("MISO_PANE_BOARD");
+        if (read && board) g_private_board = [NSPasteboard pasteboardWithName:@(board)];
+        unsetenv("MISO_PANE_BOARD");
         if (!read) return;
         mach_port_array_t ports = NULL;
         mach_msg_type_number_t count = 0;
@@ -193,6 +197,7 @@ static void guest_close(MacShell *s) {
     if (g_guest.gone) dispatch_source_cancel(g_guest.gone);
 }
 
+static bool guest_has_board(void) { return (g_guest.look & PANE_LOOK_BOARD) != 0u; }
 static double guest_shows_at(void) { return g_guest.shows_at; }
 static NSAppearanceName guest_appearance(void) { return (g_guest.look & PANE_LOOK_DARK) ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua; }
 static double guest_hz(void) { return g_guest.hz; }

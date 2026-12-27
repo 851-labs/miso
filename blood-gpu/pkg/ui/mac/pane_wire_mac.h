@@ -28,9 +28,10 @@ typedef enum PaneKind {
     PANE_ASK,          // A question of kind a and token b.
     PANE_ANSWER,       // The window to the app: the files that were chosen, for token a.
     PANE_BYE,          // The app closed its window.
+    PANE_OWN_KEYS = 96,  // The Command chords that it answers before its menus do.
 } PaneKind;
 
-typedef enum PaneLook { PANE_LOOK_DARK = 1, PANE_LOOK_KEY = 2, PANE_LOOK_ACTIVE = 4 } PaneLook;
+typedef enum PaneLook { PANE_LOOK_DARK = 1, PANE_LOOK_KEY = 2, PANE_LOOK_ACTIVE = 4, PANE_LOOK_BOARD = 8 } PaneLook;
 
 typedef struct PaneSays {
     uint32_t kind, len;

@@ -274,6 +274,11 @@ static struct { NSMenu *menu; uint64_t host; uint32_t token; bool wanted, answer
 
 static void paint_menu_item(NSMenuItem *item, UiMenuPick *pick, bool red);
 
+// pane_menus_mac.inc
+static bool pane_chose(uint64_t pane, uint32_t id, uint32_t token);
+static bool bar_waits(UiMenuPick *pick);
+static void set_menu_bar(uint64_t host, uint32_t token, NSData *wire);
+
 static NSWindow *host_window(uint64_t host) {
     BORROW_SHELL(s, window_host(host));
     return s ? s->window : nil;
@@ -303,13 +308,14 @@ static bool has_sheet(uint64_t host) {
         if (g_popup.answered || pick.token != g_popup.token) return;
         g_popup.answered = true;
     }
+    if (pick.kind == UI_ANSWER_BAR && pane_chose(pick.host, pick.number, pick.token)) return;
     push_answer(pick.kind == UI_ANSWER_BAR ? bar_host(pick) : pick.host, pick.kind, pick.number, pick.token);
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     UiMenuPick *pick = item.representedObject;
     if (![pick isKindOfClass:[UiMenuPick class]]) return YES;
     // A sheet has to be answered before anything else happens in its window.
-    return pick.enabled && (pick.kind != UI_ANSWER_BAR || pick.app_wide || !has_sheet(bar_host(pick)));
+    return pick.enabled && (pick.kind != UI_ANSWER_BAR || pick.app_wide || !bar_waits(pick));
 }
 // Red would be hard to read on the selection, so the chosen row takes the menu's own color.
 - (void)menu:(NSMenu *)menu willHighlightItem:(NSMenuItem *)item {
@@ -432,7 +438,7 @@ static NSMenu *read_menu(Wire *w, NSString *title, uint64_t host, uint32_t kind,
         } else if (tag == 3) {
             NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:wire_text(w, 2) action:nil keyEquivalent:@""];
             item.image = menu_symbol(wire_text(w, 2), nil);
-            bool names_app = kind == UI_ANSWER_BAR && title.length == 0 && menu.numberOfItems == 0;
+            bool names_app = kind == UI_ANSWER_BAR && window_host(host) == host && title.length == 0 && menu.numberOfItems == 0;
             if (names_app) g_declared_name = item.title;
             item.submenu = read_menu(w, item.title, host, kind, token);
             [menu addItem:item];
@@ -536,6 +542,7 @@ static void run_popup(void) {
 static void push_pointer(uint64_t host) {
     BORROW_SHELL(s, window_host(host));
     if (!s || !s->metal_view) return;
+    panes_let_go(s);
     NSPoint screen = NSEvent.mouseLocation;
     NSPoint pt = [s->metal_view convertPoint:s->window.mouseLocationOutsideOfEventStream fromView:nil];
     bool over = NSPointInRect(pt, s->metal_view.bounds) && [NSWindow windowNumberAtPoint:screen belowWindowWithWindowNumber:0] == s->window.windowNumber;
@@ -634,14 +641,7 @@ static bool is_editing_item(NSMenuItem *item) {
         || a == @selector(paste:) || a == @selector(selectAll:);
 }
 
-static void set_menu_bar(uint64_t host, uint32_t token, NSData *wire) {
-    static uint64_t shown_host;
-    static uint32_t shown_token;
-    if (host == shown_host && token == shown_token) return;
-    NSMenu *bar = menu_from_wire(wire, host, UI_ANSWER_BAR, token);
-    if (!bar) return;
-    shown_host = host;
-    shown_token = token;
+static void install_bar(NSMenu *bar) {
     g_edit_menu = nil;
     g_close_menu_item = nil;
     NSMenu *windows = nil, *services = nil;

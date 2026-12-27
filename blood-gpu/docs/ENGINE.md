@@ -77,6 +77,7 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `share_mac.inc` | frames in memory that the GPU reads from two processes |
 | `guest_mac.inc` | the app's end: its first window is the pane |
 | `panes_mac.inc` | the window's end: events, pictures, menus and focus of its panes |
+| `pane_menus_mac.inc` | the menu bar for the pane with the keyboard: Miso's menus around those of its app |
 | `cover_mac.inc` | leaves out the frames of a window that nobody can see |
 | `drag_mac.inc` | the clipboard and drags, for `drop.blood` |
 | `file_drags_mac.inc` | drags of files by their paths, for `file_drop.blood` |
@@ -128,6 +129,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - An editor whose letters are commands says so with `View.text_commands` (`IME_COMMANDS`). Keys then skip input methods but not the menu bar, Option types the letter of the layout, and an accent doesn’t wait for a letter.
 - `View.text_input` is our editor (`field/area.blood`). With the focus in one, the clipboard is read at once. An app can read it too, when a person asks for that (`Cmds.read_clipboard`).
 - The menu bar comes from the app (`mac/menu_mac.inc`). Context menus carry symbols, headers, destructive items and standard commands (wire version 2). Undo and Redo are on only when they would do something, and Hide and Quit name the app. While the window has a sheet, one of macOS or one it draws (`has_sheet`), its items are off, except those marked `Menu.app_wide`, and so are Close and Full Screen.
+- While a pane has the keyboard, the menu bar is Miso's menu, one with the name of its app, the app's other menus and the rest of Miso's (`mac/pane_menus_mac.inc`). Menus with the same title become one. Of two items with the same shortcut Miso's keeps it, and Close Window of the app closes its pane.
 - Files and pictures come from the clipboard and from drags (`drop.blood`, `mac/drag_mac.inc`). Every text field takes dropped text and links, and selected text can be dragged to move or copy it.
 - Dividers show macOS 15's cursors for columns and rows.
 - The button under a mouse's wheel arrives as `Middle`. Further buttons do nothing.

@@ -40,7 +40,7 @@ static NSPasteboard *g_private_board;
 // the real one.
 static NSPasteboard *clipboard_board(const MacShell *s) {
     if (g_private_board) return g_private_board;
-    return s->window && !s->headless ? NSPasteboard.generalPasteboard : nil;
+    return (s->window && !s->headless) || (s->in_pane && guest_has_board()) ? NSPasteboard.generalPasteboard : nil;
 }
 
 // For tests: from now on everything uses a board of its own, which holds `bytes` as `type`. Without a type
@@ -49,12 +49,17 @@ uint64_t blood_ui_private_board(const uint8_t *type, uint64_t type_len, const ui
     if (type_len == 0uLL) {
         [g_private_board releaseGlobally];
         g_private_board = nil;
+        unsetenv("MISO_PANE_BOARD");
         return 1;
     }
     NSString *name = [[NSString alloc] initWithBytes:type length:type_len encoding:NSUTF8StringEncoding];
     if (!name || (len > 0uLL && !bytes)) return 0;
     // Not pasteboardWithUniqueName: its names are clock ticks, and two tests that start together got the same board.
-    if (!g_private_board) g_private_board = [NSPasteboard pasteboardWithName:[@"blood-ui-test-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    if (!g_private_board) {
+        g_private_board = [NSPasteboard pasteboardWithName:[@"blood-ui-test-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        // Apps in the panes of this one share it.
+        setenv("MISO_PANE_BOARD", g_private_board.name.UTF8String, 1);
+    }
     if (more == 0uLL) [g_private_board clearContents];
     NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
     return [item setData:[NSData dataWithBytes:bytes length:len] forType:name] && [g_private_board writeObjects:@[ item ]];

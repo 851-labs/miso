@@ -31,6 +31,7 @@
 #include <math.h>
 #include <poll.h>
 #include <spawn.h>
+#include <libproc.h>
 #include <sys/wait.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -292,6 +293,9 @@ static bool pane_holds_keys(const MacShell *s);
 static uint64_t window_host(uint64_t host);
 static bool tell_pane(uint64_t host, HostEvent ev);
 static bool give_pane(uint64_t host, uint32_t token, NSData *paths);
+static void panes_let_go(MacShell *s);
+static bool pane_owns_key(const MacShell *s, uint32_t key, uint32_t mods);
+static bool guest_has_board(void);
 
 // menu_mac.inc
 static void run_appkit_pump(uint64_t wait_ms, void (^pump)(void));
@@ -3073,11 +3077,11 @@ static NSView *shell_hit_view(const MacShell *s, NSPoint win_pt) {
 }
 
 static bool owns_key(const MacShell *s, NSEvent *e, uint32_t mods) {
-    if (s->own_key_n == 0u) return false;
+    if (s->own_key_n == 0u && !s->panes) return false;
     int32_t named = named_key_code(e.keyCode);
     uint32_t key = named != 0 ? (uint32_t)named : chord_key(e);
     for (uint32_t i = 0; i < s->own_key_n; i++) if (s->own_keys[i] == (key | mods << 24)) return true;
-    return false;
+    return pane_owns_key(s, key, mods);
 }
 
 // Takes what waits in a window's inbox, unless the window still waits for its last frame to show:
@@ -3462,6 +3466,7 @@ uint64_t blood_ui_set_own_keys(uint64_t host, const uint32_t *keys, uint64_t n) 
     if (!s || n > OWN_KEYS_MAX || (n > 0uLL && !keys)) return 0uLL;
     if (n > 0uLL) memcpy(s->own_keys, keys, (size_t)n * sizeof *keys);
     s->own_key_n = (uint32_t)n;
+    if (s->in_pane) (void)guest_say((PaneSays){ .kind = PANE_OWN_KEYS }, keys, (size_t)n * sizeof *keys);
     return 1uLL;
 }
 
@@ -6483,4 +6488,5 @@ uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : shell_n
 #include "menu_mac.inc"
 #include "guest_mac.inc"
 #include "panes_mac.inc"
+#include "pane_menus_mac.inc"
 #include "drag_mac.inc"
