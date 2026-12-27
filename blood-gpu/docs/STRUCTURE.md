@@ -37,7 +37,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The guard before an app that is tried out gets to real files | `pkg/trial` |
 | Files that only this user can read | `pkg/private_files` |
 | What several screens draw alike | `apps/chat/chrome` |
-| Installing an app in Miso | `apps/miso/installed` |
+| Installing an app in Miso, and the file that an app is | `apps/miso/installed`. `apps/miso/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
 | An app of another process in a pane | `apps/miso/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
 | A shortcut | `apps/chat/shortcuts` |
 | How the app talks to the server | `apps/chat/connection`, and `apps/chat/protocol` for what the server sends |
@@ -157,7 +157,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/pixelbook` | Every part of the app on a page of its own | `chat.window.screens`, `replay`, `kit`, `chat.window`, `chat.conversation`, `chat.ids`, `chat.decisions`, `chat.drafts`, `chat.sidebar`, `chat.accounts`, `chat.server`, `chat.chrome`, `chat.changes.screens`, `chat.conversation.screens`, `chat.accounts.screens`, `chat.server.screens`, `chat.settings`, `chat.files`, `chat.settings.screens`, `chat.sidebar.screens`, `chat.sending.screens`, `chat.samples`, `chat.shortcuts`, `text`, `ui` |
 | `apps/code` | Miso Code, an editor for the files of one folder | `code.screens`, `replay`, `kit`, `code.project.live`, `code.definitions.live`, `settings.files`, `code.project`, `code.definitions`, `settings`, `disk`, `worker`, `bell`, `core`, `ui` |
 | `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `git.repository.live`, `git.repository.screens`, `block`, `disk`, `replay`, `trial`, `quitting`, `worker`, `core`, `bell`, `kit`, `git.repository`, `ui` |
-| `apps/miso` | Miso, a window whose panes are apps of other processes | `miso.panes`, `replay`, `kit`, `ui` |
+| `apps/miso` | Miso, a window whose panes are apps of other processes | `miso.panes`, `miso.installed.live`, `miso.installed`, `replay`, `kit`, `ui` |
 | `apps/miso/installed` | The apps that are installed in Miso, and the service that installs and removes them | `core` |
 | `apps/miso-ui` | Every control of the kit on one page | `replay`, `terminal`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |
 | `pkg/replay` | The frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |

@@ -16,6 +16,7 @@ COMMANDS = {
         ("style [--shrink] [--reach]", "the rules for our code and docs, see scripts/style.py"),
         ("sanitize [asan|ubsan|tsan] [PATH ...]", "memory errors, undefined behavior and data races in our C"),
         ("crash-trials [--lists N] [--kinds ...]", "end file jobs in the middle and look for losses, on throwaway disks"),
+        ("pack APP", "build an app into build/APP.miso-app, a file that miso install takes"),
         ("headers", "write the headers that C and Metal share with Blood"),
         ("lint, map, show, build", "the compiler's own; the rest is in ./b --help"),
     ],

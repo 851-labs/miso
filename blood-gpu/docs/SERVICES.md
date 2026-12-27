@@ -52,6 +52,7 @@ These are the exception, because taking turns with the files or a server is what
 
 - `code.project.live` and `settings.files` hold their ledger while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
 - `file_explorer.browser.live` holds `notes` while it writes down what is unfinished, as each version of that file has to have all of it.
+- `miso.installed.live` holds its ledger while it reads which apps there are, so that the older of two lists never comes last. Installing holds nothing.
 
 - `code.project.live` has `minding`, for the two tasks that tell the watch what the app shows. Without it the older list could come last.
 - `chat.connection.sync.LinkConfig` has a `door` for starting, replacing and joining the server of this Mac, so that two tasks never start two, and `saving` for changes of the saved accounts and projects.
@@ -91,6 +92,8 @@ A service of a list gives the whole state once, and then typed changes. The conn
 | `file_explorer.outside.Drags` | lift files off a window | how each drag ended |
 | `file_explorer.outside.Sharing` | offer the ways to share files | whether one was chosen |
 | `file_explorer.pictures.Service` | where pictures of files come from | the source, which every picture names when it is drawn |
+| `miso.installed.Shelf` | the installed apps, what is in the file of an app, install the one that was looked at, remove one | the apps whenever they change, the offer, installed, removed, or why not |
+| `miso.installed.News` | everything that the one above answers, once a turn | |
 | `chat.server.Service` | review, update or stop a server, answer its request | the report, or why not and the report |
 | `chat.sidebar.Service` | pin, rename, order and archive conversations, make sections | the lists whenever they change, and whether an edit was taken |
 | `chat.conversation.Service` | follow the conversations that windows show, read older messages | each conversation once, then new text and activity in order |

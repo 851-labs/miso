@@ -18,6 +18,7 @@
 ./b review [section ...]      # capture sections of Miso UI in every look, into build/review/sheet.png
 ./b file-explorer [FOLDER]    # the File Explorer. In a window its files are made up, under /Home/sam
 ./b git                      # Miso Git. For now its repository is made up
+./b pack file-explorer        # build an app into build/file-explorer.miso-app, a file that Miso installs
 ./b drive start code FOLDER   # run an app without a window and drive it from the command line, see below
 ./b hot [miso-ui] [flags]     # open Pixelbook or Miso UI and load every saved change into it
 python3 scripts/measure.py   # time clean and incremental builds, about a minute
@@ -35,6 +36,19 @@ python3 scripts/measure.py   # time clean and incremental builds, about a minute
 `./b sanitize` runs the tests of each folder with C in it under each sanitizer, one after the other. Of the engine it runs the test files that build small Mac programs, and checks those programs. Run it with the folder or the test file after a change to its C, and as a whole before a release. A failure leaves its whole output in `build`. Tests on virtual time can’t run this way, and it says how many.
 
 `./b style` checks the rules at the start of `scripts/style.py`: long lines, open names, who uses whom, whether what these documents name exists, and more. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. Before that, `scripts/style_tests.py` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example there. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
+
+## Apps for Miso
+
+An app for Miso is one file, `NAME.miso-app`. `apps/NAME/miso.json` describes it: its id, name and version, what it says of itself and needs, and the files for each kind of machine. `./b pack NAME` builds the app and packs it. `apps/miso/installed/format.blood` has the format and its limits.
+
+```sh
+./b pack file-explorer
+build/miso install --apps /tmp/apps build/file-explorer.miso-app
+build/miso list --apps /tmp/apps
+build/miso remove --apps /tmp/apps file-explorer
+```
+
+`install` checks the whole file and prints what it says of itself with its SHA-256. Nobody signs these files yet. `--apps` names a folder for a trial: without it the apps go to `Library/Application Support/Miso Apps` in the home of whoever runs it. A command ends with 1 when something didn’t work and with 2 when it wasn’t understood. `build/miso pack DESCRIPTION.json OUT` packs any other program.
 
 ## Flags
 
