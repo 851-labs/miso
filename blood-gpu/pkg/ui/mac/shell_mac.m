@@ -6525,3 +6525,4 @@ uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : shell_n
 #include "pane_menus_mac.inc"
 #include "drag_mac.inc"
 #include "pane_access_mac.inc"
+#include "panels_mac.inc"

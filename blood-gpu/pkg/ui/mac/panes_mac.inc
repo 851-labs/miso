@@ -86,6 +86,9 @@ static void pane_set_own_keys(Pane *p, const PaneSays *says, const uint8_t *byte
 // pane_drops_mac.inc
 static void pane_drag_ended(const Pane *p);
 static void pane_hear_drag(MacShell *s, Pane *p, const PaneSays *says, mach_port_t right);
+// panels_mac.inc
+static void pane_panels_end(const Pane *p);
+static void pane_hear_panel(MacShell *s, Pane *p, const PaneSays *says, mach_port_t right);
 // pane_access_mac.inc
 static void pane_hear_access(MacShell *s, Pane *p, const PaneSays *says, const uint8_t *bytes, mach_port_t right);
 static void pane_access_moved(MacShell *s, Pane *p);
@@ -589,6 +592,7 @@ static void pane_over(Pane *p, int32_t status) {
     p->status = status;
     pane_access_end(p);
     pane_drag_ended(p);
+    pane_panels_end(p);
     panes_bar_stale();
     p->later = nil;
     p->marked = nil;
@@ -695,6 +699,7 @@ static void pane_hear(Pane *p, PaneMessage *m) {
         case PANE_ASK: pane_ask(p, says, m->bytes); break;
         case PANE_BYE: pane_over(p, 0); break;
         case PANE_TAKES: case PANE_LEND_FILES: case PANE_LEND_ONE: pane_hear_drag(s, p, says, right); break;
+        case PANE_SHARE: case PANE_PREVIEW: pane_hear_panel(s, p, says, right); break;
         case PANE_ACCESS: case PANE_ANNOUNCE: pane_hear_access(s, p, says, m->bytes, right); break;
         case PANE_OWN_KEYS: pane_set_own_keys(p, says, m->bytes); break;
         default: break;
@@ -898,6 +903,7 @@ uint64_t blood_mac_pane_place(uint64_t pane, int64_t x, int64_t y, uint64_t w, u
     p->placed = true;
     if (sized) pane_say_size(s, p);
     panes_sync_covered(s);
+    if (turned && !p->shown) pane_panels_end(p);
     if (!p->shown && s->panes->hovered == pane) {
         s->panes->hovered = 0uLL;
         s->panes->cursor_stale = true;

@@ -28,7 +28,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Messages that aren’t sent yet | `apps/chat/drafts` |
 | The composer, sending a message, stopping a turn | `apps/chat/sending` |
 | What the galleries show instead of a server | `apps/chat/samples`, and `samples` in each feature |
-| The files of the whole Mac, for the File Explorer | `apps/file-explorer/browser`, and `apps/file-explorer/outside` for Quick Look, the clipboard, sharing and drags out, which `apps/file-explorer/drags` does on the Mac. `apps/file-explorer/views` remembers how each folder is shown |
+| The files of the whole Mac, for the File Explorer | `apps/file-explorer/browser`, and `apps/file-explorer/outside` for Quick Look, the clipboard, sharing and drags out. `apps/file-explorer/panels` and `apps/file-explorer/drags` do what needs the window. `apps/file-explorer/views` remembers how each folder is shown |
 | The program that touches the files for the File Explorer | `apps/file-explorer/backend`. It has no window, and `apps/file-explorer/browser/live/beyond.blood` is what both ends agree on |
 | The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/file-explorer/crash-tester`. It has no window |
 | Branches, commits and changes of a git repository | `apps/git/repository` |
@@ -157,7 +157,7 @@ A package uses only those below it, and a folder in a package only those after i
 
 | Package | What it is | Uses |
 |---|---|---|
-| `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `file_explorer.browser.screens`, `block`, `replay`, `kit`, `file_explorer.pictures`, `file_explorer.browser.live`, `file_explorer.outside.live`, `file_explorer.drags`, `file_explorer.views.live`, `file_explorer.browser`, `file_explorer.outside`, `file_explorer.views`, `settings.rows`, `settings.files`, `settings`, `disk`, `quitting`, `trial`, `remote`, `worker`, `bell`, `ui` |
+| `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `file_explorer.browser.screens`, `block`, `replay`, `kit`, `file_explorer.pictures`, `file_explorer.browser.live`, `file_explorer.outside.live`, `file_explorer.drags`, `file_explorer.panels`, `file_explorer.views.live`, `file_explorer.browser`, `file_explorer.outside`, `file_explorer.views`, `settings.rows`, `settings.files`, `settings`, `disk`, `quitting`, `trial`, `remote`, `worker`, `bell`, `ui` |
 | `apps/pixelbook` | Every part of the app on a page of its own | `chat.window.screens`, `replay`, `kit`, `chat.window`, `chat.conversation`, `chat.ids`, `chat.decisions`, `chat.drafts`, `chat.sidebar`, `chat.accounts`, `chat.server`, `chat.chrome`, `chat.changes.screens`, `chat.conversation.screens`, `chat.accounts.screens`, `chat.server.screens`, `chat.settings`, `chat.files`, `chat.settings.screens`, `chat.sidebar.screens`, `chat.sending.screens`, `chat.samples`, `chat.shortcuts`, `text`, `ui` |
 | `apps/code` | Miso Code, an editor for the files of one folder | `code.screens`, `replay`, `kit`, `code.project.live`, `code.definitions.live`, `code.shell.live`, `settings.files`, `code.project`, `code.definitions`, `code.shell`, `settings`, `disk`, `worker`, `bell`, `core`, `ui` |
 | `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `git.repository.live`, `git.repository.screens`, `block`, `disk`, `replay`, `trial`, `quitting`, `worker`, `core`, `bell`, `wording`, `kit`, `git.repository`, `ui` |

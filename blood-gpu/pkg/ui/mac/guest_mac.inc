@@ -108,6 +108,7 @@ static void guest_repaint(MacShell *s) {
 
 static void guest_hear_drag(MacShell *s, uint64_t host, const PaneMessage *m);  // pane_drops_mac.inc
 static void guest_access_flush(MacShell *s);  // pane_access_mac.inc
+static void guest_panel_news(const PaneSays *says);  // panels_mac.inc
 
 static void guest_hear(const PaneMessage *m) {
     const PaneSays *says = &m->head.says;
@@ -149,6 +150,7 @@ static void guest_hear(const PaneMessage *m) {
             break;
         case PANE_CLOSE: inbox_push_quit(s); break;
         case PANE_DRAG: case PANE_ARRIVAL: case PANE_LENT_END: guest_hear_drag(s, g_guest.shell, m); break;
+        case PANE_PANEL_NEWS: guest_panel_news(says); break;
         default: break;
     }
     guest_access_flush(s);

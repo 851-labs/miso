@@ -39,6 +39,10 @@ typedef enum PaneKind {
     PANE_LEND_FILES,   // The app to the window: a drag of files with the number a.
     PANE_LEND_ONE,     // The app to the window: a drag of a picture or text.
     PANE_LENT_END,     // The window to the app: how the drag a ended, in b.
+    // The share sheet and Quick Look, see panels_mac.inc.
+    PANE_SHARE,        // The app to the window: offers files, with the number a.
+    PANE_PREVIEW,      // The app to the window: does b to the Quick Look of number a.
+    PANE_PANEL_NEWS,   // The window to the app: what happened in the panel a with the number b.
     // What VoiceOver knows, see pane_access_mac.inc.
     PANE_ACCESS,       // The app to the window: what changed in its tree.
     PANE_ANNOUNCE,     // The app to the window: words to say, politely if a is set.

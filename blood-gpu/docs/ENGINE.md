@@ -79,6 +79,7 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `panes_mac.inc` | the window's end: events, pictures, menus and focus of its panes |
 | `pane_menus_mac.inc` | the menu bar for the pane with the keyboard: Miso's menus around those of its app |
 | `pane_drops_mac.inc`, `pane_blob_mac.h` | drags over panes and out of them, and more bytes for an app in a pane than a message holds |
+| `panels_mac.inc` | the share sheet and Quick Look for files, also for the apps in panes |
 | `pane_access_mac.inc` | what VoiceOver knows of the apps in panes: the window has a copy of their trees |
 | `cover_mac.inc` | leaves out the frames of a window that nobody can see |
 | `drag_mac.inc` | the clipboard and drags, for `drop.blood` |
