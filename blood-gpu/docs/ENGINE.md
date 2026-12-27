@@ -38,6 +38,7 @@ Blood, in `pkg/ui`:
 | --- | --- |
 | `anchor.blood` | keeps a panel beside a control while that moves, and tells it of a press elsewhere |
 | `coat.blood` | what a theme paints a part with: a few layers under one number |
+| `liquid.blood` | rain that lands on boxes, splashes, gathers there and runs off their sides (`View.rain`) |
 | `drop.blood` | files and pictures that are dropped on a node, pasted, or dragged out |
 | `file_drop.blood` | files that a browser of files takes by their paths, and lends |
 | `flair.blood` | the pointers and the sounds of a theme |
@@ -95,6 +96,7 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `frame_mac.inc` | takes the frame of a window from macOS and gives it back, for `frame.blood` |
 | `glass_mac.inc` | splits a frame where glass needs what is under it, and keeps the blurs |
 | `keys_mac.inc` | what a key press means: a shortcut, text, or a command of the person's own key bindings |
+| `liquid_mac.inc` | draws the liquid of `liquid.blood` over a finished frame: how much is where, and then its surface |
 | `look_mac.inc` | reads the system for `look.blood` |
 | `menu_mac.inc` | AppKit's menus, alerts and panels, for `menu_host.blood` |
 | `outlines_mac.inc`, `ui_outlines.h` | symbols that a package brings along as outlines, in one or more layers that can have colors of their own; `pkg/brand`, `pkg/tree_icons` and `pkg/file_icons` do |

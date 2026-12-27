@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "pkg/kit/built_in.blood"
-ORDER = ["aqua", "aero", "metro", "christmas", "horror"]
+ORDER = ["aqua", "aero", "metro", "christmas", "blood"]
 
 
 def with_art(folder, lines):

@@ -1020,6 +1020,7 @@ static bool float_takes(NSEvent *e);
 static uint64_t float_target(uint64_t host, uint32_t kind, int64_t *a, int64_t *b);
 static uint64_t float_room(uint64_t host);
 static void frame_after_full_screen(uint64_t host);
+static bool frame_is_own(const MacShell *s);
 static void frame_round(MacShell *s, NSWindow *win);
 static uint64_t frame_set(uint64_t host, const uint8_t *bytes, uint64_t len);
 static uint64_t frame_act(uint64_t host, uint64_t act);
@@ -2164,7 +2165,7 @@ static void sync_displays(void) {
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->window == target) {
             s->entering_fullscreen = false;
-            frame_round(s, target);
+            if (frame_is_own(s)) frame_round(s, target);
             wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
         }
     }

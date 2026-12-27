@@ -1599,3 +1599,123 @@ fragment float4 upload_fs(
     device const uchar *bgra = bytes + u.offset + upload_texel(pos, u) * 4u;
     return float4(float(bgra[2]), float(bgra[1]), float(bgra[0]), float(bgra[3])) / 255.0f;
 }
+
+// What rains on the window (liquid.blood, liquid_mac.inc). A drop is a stroke from rect.xy to rect.zw whose ends have
+// the radii border.xy. A pool is a piece of a surface from rect.xy to rect.zw, border.xy deep at its two sides. Each
+// adds how much liquid there is to a texture: 1 in the middle, a half at its edge, and nothing a little farther out.
+struct DropVOut {
+    float4 pos [[position]];
+    float2 pt;
+    uint iid [[flat]];
+};
+
+constant float LIQUID_REACH = 1.848f;
+
+vertex DropVOut drop_vs(
+    uint vid [[vertex_id]], uint iid [[instance_id]],
+    device const QuadInst *quads [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]]
+) {
+    device const QuadInst &q = quads[iid];
+    float2 a = q.rect.xy, b = q.rect.zw;
+    float most = max(float(q.border.x), float(q.border.y));
+    float2 lo, hi;
+    if (q.border.z < 0.5h) {
+        float r = most * LIQUID_REACH * (q.border.w > 0.5h ? 1.7f : 1.0f) + 1.5f;
+        lo = min(a, b) - r;
+        hi = max(a, b) + r;
+    } else {
+        // The pieces of a pool meet, so that no place is counted twice.
+        uint ends = uint(q.border.w);
+        lo = float2(a.x - ((ends & 1u) != 0u ? 3.0f : 0.0f), min(a.y, b.y) - most - 5.0f);
+        hi = float2(b.x + ((ends & 2u) != 0u ? 3.0f : 0.0f), max(a.y, b.y) + max(float(q.radii.y), float(q.radii.z)) + 5.0f);
+    }
+    float2 pt = float2((vid == 1u || vid == 3u || vid == 4u) ? hi.x : lo.x, (vid == 2u || vid == 4u || vid == 5u) ? hi.y : lo.y);
+    DropVOut out;
+    out.pos = float4(to_ndc_pt(pt, u.viewport_pt), 0.0f, 1.0f);
+    out.pt = pt;
+    out.iid = iid;
+    return out;
+}
+
+static inline float liquid_falloff(float d, float r) {
+    float t = saturate(d / (r * LIQUID_REACH));
+    return (1.0f - t * t) * (1.0f - t * t);
+}
+
+fragment float4 drop_fs(DropVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]]) {
+    device const QuadInst &q = quads[in.iid];
+    float2 p = in.pt;
+    if (p.x < q.clip.x || p.y < q.clip.y || p.x > q.clip.x + q.clip.z || p.y > q.clip.y + q.clip.w) discard_fragment();
+    float2 a = q.rect.xy, b = q.rect.zw;
+    float much;
+    if (q.border.z < 0.5h) {
+        float2 way = b - a;
+        float t = saturate(dot(p - a, way) / max(dot(way, way), 1e-4f));
+        float r = mix(float(q.border.x), float(q.border.y), t);
+        float2 off = p - a - way * t;
+        float rough = float(q.border.w);
+        if (rough > 0.5f) {
+            // A trail winds a little, and is thick where more of it dried.
+            float y = p.y - a.y;
+            off.x += 0.5f * sin(y * 0.13f + rough) + 0.3f * sin(y * 0.29f + rough * 1.7f);
+            float thick = 0.5f + 0.5f * sin(y * 0.093f + rough * 2.1f) * sin(y * 0.047f + rough);
+            r *= 0.42f + 1.1f * thick * thick;
+        }
+        much = liquid_falloff(length(off), max(r, 0.05f));
+    } else {
+        float t = saturate((p.x - a.x) / max(b.x - a.x, 1e-3f));
+        float edge = mix(a.y, b.y, t);
+        float deep = mix(float(q.border.x), float(q.border.y), t);
+        float foot = mix(float(q.radii.y), float(q.radii.z), t);
+        float half_deep = clamp((deep + foot) * 0.5f, 0.05f, 5.5f);
+        float over = edge - deep + half_deep - p.y;
+        float under = p.y - (edge + foot - half_deep);
+        much = liquid_falloff(max(over, 0.0f), half_deep) * liquid_falloff(max(under, 0.0f), half_deep);
+        uint ends = uint(q.border.w);
+        if ((ends & 1u) != 0u) much *= saturate((p.x - a.x + 3.0f) / 4.5f);
+        if ((ends & 2u) != 0u) much *= saturate((b.x + 3.0f - p.x) / 4.5f);
+    }
+    much *= float(q.radii.x);
+    // How bright it is goes along, for what a dialog dims.
+    return float4(much, much * float(q.radii.w), 0.0f, 0.0f);
+}
+
+// The body of it, with a shadow under it and a light from the top left.
+fragment float4 fs_pour(
+    FullscreenVOut in [[stage_in]], texture2d<float> much [[texture(0)]],
+    device const QuadInst *quads [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]]
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 px = 1.0f / float2(much.get_width(), much.get_height());
+    float2 pt = px * max(u.scale, 1.0f);
+    float2 here = much.sample(s, in.uv).rg;
+    float d = here.r;
+    float cast = much.sample(s, in.uv - pt * float2(0.7f, 2.0f)).r;
+    if (d < 0.02f && cast < 0.1f) discard_fragment();
+    // How it changes over a point, from both sides.
+    float2 slope = float2(
+        much.sample(s, in.uv + float2(px.x, 0.0f)).r - much.sample(s, in.uv - float2(px.x, 0.0f)).r,
+        much.sample(s, in.uv + float2(0.0f, px.y)).r - much.sample(s, in.uv - float2(0.0f, px.y)).r) * 0.5f;
+    float steep = length(slope);
+    float soft = max(steep * 0.7f, 0.01f);
+    float body = smoothstep(0.5f - soft, 0.5f + soft, d);
+    float shade = smoothstep(0.2f, 0.75f, cast) * 0.42f * (1.0f - body);
+
+    // It is round at its edge and flat where there is much.
+    float in_by = saturate((d - 0.5f) * 2.0f);
+    float2 out_way = steep > 1e-5f ? -slope / steep : float2(0.0f);
+    float tilt = (1.0f - in_by) * saturate(steep * u.scale * 12.0f);
+    float3 n = normalize(float3(out_way * tilt, sqrt(max(1.0f - tilt * tilt, 0.02f))));
+    float3 light = normalize(float3(-0.42f, -0.72f, 0.62f));
+    float lit = saturate(dot(n, light));
+    float3 back = reflect(-light, n);
+    float gleam = pow(saturate(back.z), 26.0f);
+    float rim = pow(saturate(dot(n, normalize(float3(0.5f, 0.75f, 0.35f)))), 5.0f);
+
+    float3 ink = float3(quads[0].fill.rgb);
+    // Dark where it is thick, and red where the light comes through.
+    float3 c = ink * mix(0.55f, 0.24f, in_by) + ink * lit * 1.15f + ink * rim * 1.1f + float3(1.0f, 0.84f, 0.8f) * gleam;
+    c *= here.g / max(d, 1e-3f);
+    float4 over = to_target(float4(c * body, body));
+    return over + float4(0.0f, 0.0f, 0.0f, shade);
+}

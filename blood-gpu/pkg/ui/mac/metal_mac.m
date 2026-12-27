@@ -342,6 +342,9 @@ typedef struct {
     // The quads that are glass or a blur, in the order they are drawn.
     uint32_t        glass_n;
     uint32_t        glass_ix[MAX_GLASS];
+    // The liquid over the window, behind all other quads (liquid_mac.inc).
+    uint32_t        drop_start;
+    uint32_t        drop_n;
     // The caret as the app drew it, or UINT32_MAX. It blinks by itself (caret_mac.inc).
     uint32_t        caret_ix;
     QuadInst        caret_quad;
@@ -350,7 +353,7 @@ typedef struct {
 
 typedef enum {
     PIPE_QUAD, PIPE_TRI, PIPE_GLYPH, PIPE_GLYPH_COLOR, PIPE_ICON, PIPE_GLYPH_LESS, PIPE_ICON_LESS, PIPE_STROKE, PIPE_IMAGE, PIPE_BLUR_FIRST, PIPE_BLUR, PIPE_LOOK, PIPE_GLASS,
-    PIPE_EDGE, PIPE_UPLOAD_MASK, PIPE_UPLOAD, PIPE_COUNT
+    PIPE_EDGE, PIPE_DROP, PIPE_POUR, PIPE_UPLOAD_MASK, PIPE_UPLOAD, PIPE_COUNT
 } UiPipeline;
 
 // One retained snapshot per encode: a frame never mixes a reloaded shader with an old one.
@@ -455,6 +458,7 @@ struct UiMetal {
     UiMetalPipelines           pipelines;
     UiMaterialPipelines        materials;
     GlassCut                   glass[GLASS_CUTS];
+    id<MTLTexture>             liquid_tex;
     // How bright it is under each watched piece, written by the GPU.
     id<MTLBuffer>              glass_seen[RING_COUNT];
     void                     (*glass_turned)(uint64_t, uint32_t, bool);
@@ -5183,6 +5187,8 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
         [PIPE_LOOK]        = { @"vs_fullscreen", @"fs_look" },
         [PIPE_GLASS]       = { @"vs_glass", @"fs_glass" },
         [PIPE_EDGE]        = { @"vs_glass", @"fs_edge" },
+        [PIPE_DROP]        = { @"drop_vs", @"drop_fs" },
+        [PIPE_POUR]        = { @"vs_fullscreen", @"fs_pour" },
         [PIPE_UPLOAD_MASK] = { @"upload_vs", @"upload_mask_fs" },
         [PIPE_UPLOAD]      = { @"upload_vs", @"upload_fs" },
     };
@@ -5213,6 +5219,10 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
     }
     if (pass == PIPE_GLYPH_LESS || pass == PIPE_ICON_LESS) {
         color.rgbBlendOperation = MTLBlendOperationReverseSubtract;
+        color.destinationRGBBlendFactor = MTLBlendFactorOne;
+    }
+    if (pass == PIPE_DROP) {
+        color.pixelFormat = MTLPixelFormatRG16Float;
         color.destinationRGBBlendFactor = MTLBlendFactorOne;
     }
     if (pass == PIPE_LOOK) color.writeMask = MTLColorWriteMaskNone;
@@ -5276,6 +5286,8 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, UiMetalPipelines *
         [PIPE_LOOK] = f->glass_n,
         [PIPE_EDGE] = f->glass_n,
         [PIPE_GLASS] = f->glass_n,
+        [PIPE_DROP] = f->drop_n,
+        [PIPE_POUR] = f->drop_n,
     };
     return pipelines_for(m, needed, out);
 }
@@ -5964,6 +5976,8 @@ static inline void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture
     [enc setFragmentBytes:px length:sizeof(px) atIndex:4];
 }
 
+#include "liquid_mac.inc"
+
 static bool encode_passes(
     UiMetal *m,
     id<MTLCommandBuffer> cb,
@@ -6018,6 +6032,7 @@ static bool encode_passes(
     );
     if (!enc) return false;
     [enc endEncoding];
+    if (!liquid_draw(m, cb, target_tex, f, &psos)) return false;
 
     pthread_mutex_lock(&m->post_pass_mu);
     if (post_pass_on && m->post_pass_fn && target_tex) {
@@ -6471,13 +6486,18 @@ uint64_t ui_metal_render_frame(
         uint32_t base_q_mask[UI_BAND_MASK_WORDS];
         uint32_t ov_q_mask[UI_BAND_MASK_WORDS];
         uint32_t q_cap = (slot->quads.capacity > qn) ? (slot->quads.capacity - qn) : 0u;
-        ui_partition_quads_banded(quads, quad_count, fb_cn, qdst ? qdst + qn : NULL, q_cap,
+        uint32_t drop_n = liquid_count(quads, quad_count);
+        ui_partition_quads_banded(quads, quad_count - drop_n, fb_cn, qdst ? qdst + qn : NULL, q_cap,
                                   &part_base_q, &base_q_max_band, base_q_mask,
                                   &ov_q_count, &ov_q_max_band, ov_q_mask);
         if (qn > 0u) ui_band_mask_set(base_q_mask, 0u);
         uint32_t base_q_end = qn + part_base_q;
         uint32_t ov_q_start = base_q_end;
         qn = ov_q_start + ov_q_count;
+
+        uint32_t drop_start = qn;
+        if (!qdst || qn + drop_n > slot->quads.capacity) drop_n = 0u;
+        if (drop_n > 0u) memcpy(qdst + qn, quads + quad_count - drop_n, (size_t)drop_n * sizeof(QuadInst));
 
         uint32_t glass_n = 0u;
         uint32_t glass_ix[MAX_GLASS];
@@ -6777,6 +6797,8 @@ uint64_t ui_metal_render_frame(
             .has_color_glyphs = has_color_glyphs,
             .has_less_ink = m->frame_saw_less_ink,
             .glass_n = glass_n,
+            .drop_start = drop_start,
+            .drop_n = drop_n,
             .caret_ix = caret_ix,
             .caret_quad = caret_quad,
             .uniforms = { { (float)m->width_pt, (float)m->height_pt }, m->scale, m->frame_ix },

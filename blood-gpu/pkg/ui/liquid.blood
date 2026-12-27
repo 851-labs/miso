@@ -1,0 +1,731 @@
+/// A liquid that rains on the window. It gathers at the top, falls in drops, and splashes on every box whose coat has a
+/// `Pool` layer. There it lies as deep as the layer says, flows to the ends, runs down the sides and drips on. The shell
+/// keeps one `Downpour`, moves it by the clock of each frame, and draws it over everything as one body (fs_pour).
+namespace ui
+
+/// What rains, for `View.rain`.
+@derive(Copy)
+pub struct Rain {
+    pub ink: ui.Color
+    /// How far from the top of the window it starts.
+    pub top: f32 = 0.0
+    /// How much of it there is: 0 lets what is there run dry.
+    pub much: f32 = 1.0
+    /// Without this it stands still and the window can rest. What was in the air is gone.
+    pub moves: bool = true
+}
+
+/// Lets it rain on the window for this frame.
+pub fn View.rain<Msg>(mut v: ui.View<Msg>, r: ui.Rain) { v.decl.rain = .Some(r) }
+
+namespace ui.engine
+
+/// A drop or a stroke of liquid, in a quad of its own kind: see drop_vs.
+pub const QUAD_DROP: u32 = 8u32
+priv const SHAPE_DROP: f32 = 0.0
+priv const SHAPE_POOL: f32 = 1.0
+
+/// The liquid moves in steps of this many seconds, however often there is a frame.
+priv const STEP: f32 = 1.0 / 120.0
+/// See `Basin.level`.
+const OVER: u32 = 0x100000u32
+priv const PULL: f32 = 1300.0
+priv const MOST_BASINS: u64 = 64
+priv const MOST_DROPS: u64 = 360
+priv const MOST_RUNS: u64 = 180
+/// The columns that a pool is kept in, at most, and how wide one is at least.
+priv const COLUMNS: u64 = 128
+priv const COLUMN: f32 = 3.0
+/// A layer as thin as this sticks where it is.
+priv const FILM: f32 = 1.1
+/// How deep it stands at an end before it goes over.
+priv const LIP: f32 = 2.4
+/// How long a box that is out of sight keeps what lies on it, in seconds.
+priv const KEPT: f32 = 20.0
+/// How far apart drops hang from the top.
+priv const BEAD_ROOM: f32 = 31.0
+priv const MOST_BEADS: u64 = 96
+
+/// A box that catches the liquid. Places on it count from its top left corner, so all of it moves with the box.
+@derive(Copy)
+priv struct Basin {
+    key: u64, at: ui.Rect, clip: ui.Rect, radius: f32, alpha: f32
+    deep: f32, runs: f32, throws: f32
+    /// What is higher lies over what is lower. The boxes of a layer over the page begin at `OVER`.
+    level: u32
+    /// How much of its coat shows, how much did before that changed, and which way it goes: 1, -1 or 0.
+    shown: f32, before: f32, way: f32 = 0.0
+    here: bool = true
+    gone: f32 = 0.0
+    wet: bool = false
+    /// What went over the left and the right end and didn't run down yet.
+    left: f32 = 0.0, right: f32 = 0.0
+}
+
+/// `level` is that of the box it comes from, so that menus and panels can hide it.
+@derive(Copy)
+priv struct Drop { x: f32, y: f32, vx: f32, vy: f32, r: f32, level: u32 = std.u32.MAX, from: f32 = -1000.0, age: f32 = 0.0 }
+
+/// What runs down a box: on its `Left` or `Right` side, or a little way over its `Front`.
+@derive(Copy, Eq) priv enum Side { Left, Right, Front }
+@derive(Copy)
+priv struct Trickle {
+    key: u64, side: Side, x: f32, y: f32, r: f32, speed: f32 = 0.0
+    /// How far one on the front gets, how long it hangs at the end, and how much is left of its trail.
+    far: f32 = 0.0, hangs: f32 = 0.0, trail: f32 = 1.0
+    /// Fell off, so that only the trail is there.
+    left: bool = false
+    wide: f32
+}
+
+@derive(Copy) priv struct Bead { r: f32, full: f32, speed: f32 }
+
+pub struct Downpour {
+    priv on: bool = false
+    priv moves: bool = false
+    priv basins: Vec<Basin> = []
+    /// How deep each column of each basin is, and how much flows from it to the next one.
+    priv depth: Vec<f32> = []
+    priv flow: Vec<f32> = []
+    priv drops: Vec<Drop> = []
+    priv trickles: Vec<Trickle> = []
+    priv beads: Vec<Bead> = []
+    /// What a dialog dims, how much, and from which level on it doesn't.
+    priv dim: f32 = 0.0
+    priv dim_to: u32 = 0
+    priv now: u64 = 0
+    priv rest: f32 = 0.0
+    priv seed: u32 = 0x9E3779B9u32
+    priv node: u64 = 0
+    priv nth: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Downpour.chance(mut l: Downpour) -> f32 {
+    let s = l.seed
+    s = s ^ s << 13
+    s = s ^ s >> 17
+    s = s ^ s << 5
+    l.seed = s
+    (s >> 8).to_f32() / 16777216.0
+}
+@budget(max_heap_allocs: 0)
+priv fn Downpour.between(mut l: Downpour, a: f32, b: f32) -> f32 { a + (b - a) * l.chance() }
+
+@budget(max_heap_allocs: 0)
+priv fn Basin.count(b: Basin) -> u64 { std.num.clamp(b.at.w / COLUMN, 4.0, COLUMNS.to_f32()).to_u64() }
+/// How far the top edge is below that of the box at `x`, where the corner is round.
+@budget(max_heap_allocs: 0)
+priv fn Basin.dip(b: Basin, x: f32) -> f32 {
+    let r = std.num.min(b.radius, std.num.min(b.at.w, b.at.h) / 2.0)
+    let d = r - std.num.min(x, b.at.w - x)
+    if d <= 0.0 || r <= 0.0 { return 0.0 }
+    r - std.f32.sqrt(std.num.max(r * r - d * d, 0.0))
+}
+@budget(max_heap_allocs: 0)
+priv fn Basin.shows(b: Basin, x: f32, y: f32) -> bool {
+    is_no_clip(b.clip) || x >= b.clip.x && x <= b.clip.right() && y >= b.clip.y && y <= b.clip.bottom()
+}
+@budget(max_heap_allocs: 0)
+priv fn Basin.has(b: Basin, x: f32, y: f32) -> bool {
+    x > b.at.x && x < b.at.right() && y > b.at.y && y < b.at.bottom()
+}
+
+/// Whether it lies over the page: a menu, or a bar that the page scrolls under, which has a pool of no depth.
+@budget(max_heap_allocs: 0)
+priv fn Basin.hides(b: Basin) -> bool { b.throws == 0.0 && (b.level >= OVER || b.deep == 0.0) }
+
+/// Whether a menu, a panel or a bar hides this place of what is on `level`.
+@budget(max_heap_allocs: 0)
+priv fn Downpour.covered(l: Downpour, x: f32, y: f32, level: u32) -> bool {
+    for b in l.basins {
+        if b.level > level && b.here && b.hides() && b.has(x, y) { break true }
+    } else { false }
+}
+
+/// A dry one, which takes no room until it rains.
+@budget(max_heap_allocs: 0)
+fn Downpour.new() -> Downpour { Downpour {} }
+
+/// Before a frame's coats are read.
+fn Downpour.begin(mut l: Downpour, rain: Option<ui.Rain>) {
+    l.on = rain is .Some(_)
+    if !l.on {
+        l.now = 0
+        if !l.basins.is_empty() || !l.beads.is_empty() { l.dry() }
+        return
+    }
+    if l.depth.is_empty() {
+        for _ in 0..MOST_BASINS * COLUMNS { l.depth.push(0.0); l.flow.push(0.0) }
+        l.basins.reserve(MOST_BASINS)
+        l.drops.reserve(MOST_DROPS)
+        l.trickles.reserve(MOST_RUNS)
+        l.beads.reserve(MOST_BEADS)
+    }
+    for i in 0..l.basins.len() { l.basins[i].here = false }
+    l.node = 0
+    l.nth = 0
+}
+/// Wipes everything off.
+fn Downpour.dry(mut l: Downpour) {
+    l.basins.clear()
+    l.drops.clear()
+    l.trickles.clear()
+    l.beads.clear()
+    for i in 0..l.depth.len() { l.depth[i] = 0.0; l.flow[i] = 0.0 }
+}
+
+/// Whether a frame has to say which boxes catch it.
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn Downpour.is_on(l: Downpour) -> bool { l.on }
+
+@budget(max_heap_allocs: 0)
+priv fn key_of(id: u64, nth: u64) -> u64 { (id ^ nth.wrapping_mul(0x9E3779B97F4A7C15)) | 1 }
+
+/// A box of the frame whose coat has a layer for it. `shown` is how much of the coat shows.
+@budget(max_heap_allocs: 0)
+fn Downpour.catch(mut l: Downpour, id: ui.Id, layer: ui.CoatLayer, at: ui.Rect, radius: f32, clip: ui.Rect, level: u32, alpha: f32, shown: f32) {
+    // Two coats on one box, as while a press fades in, are one place to fall on.
+    if l.node == id.bits && l.nth > 0 {
+        for i in 0..l.basins.len() {
+            let b = l.basins[i]
+            if b.here && b.at == at && (b.throws > 0.0) == (layer.kind is .Splash) { return }
+        }
+    }
+    if l.node != id.bits { l.nth = 0 }
+    l.node = id.bits
+    l.nth += 1
+    let key = key_of(id.bits, l.nth)
+    let splashes = layer.kind is .Splash
+    let now = Basin {
+        key, at, clip, radius, alpha, level, shown, before: shown
+        deep: if splashes { 0.0 } else { layer.step }, runs: if splashes { 0.0 } else { layer.line }
+        throws: if splashes { layer.step } else { 0.0 }
+    }
+    let slot = l.basins.find_index({ b => b.key == key })
+    if slot is .Some(i) {
+        let b = l.basins[i]
+        // One that comes back after a while was not changed by anybody.
+        let before = if b.gone > 0.4 && shown > 0.5 { shown } else { b.before }
+        l.basins[i] = Basin { before, way: b.way, wet: b.wet, left: b.left, right: b.right, ..now }
+        return
+    }
+    if shown < 0.5 { now.before = 0.0 }
+    if l.basins.len() >= MOST_BASINS {
+        // The one that is out of sight for the longest makes room.
+        let oldest: u64 = l.basins.len()
+        let most: f32 = 0.0
+        for i in 0..l.basins.len() {
+            if !l.basins[i].here && l.basins[i].gone >= most { oldest = i; most = l.basins[i].gone }
+        }
+        if oldest == l.basins.len() { return }
+        l.basins[oldest] = now
+        l.clear_columns(oldest)
+        return
+    }
+    l.basins.push(now)
+    l.clear_columns(l.basins.len() - 1)
+}
+@budget(max_heap_allocs: 0)
+priv fn Downpour.clear_columns(mut l: Downpour, i: u64) {
+    for c in i * COLUMNS..(i + 1) * COLUMNS { l.depth[c] = 0.0; l.flow[c] = 0.0 }
+}
+
+/// How much of what is on `level` still shines through a dialog's shade.
+@budget(max_heap_allocs: 0)
+priv fn Downpour.light(l: Downpour, level: u32) -> f32 { if level < l.dim_to { 1.0 - l.dim } else { 1.0 } }
+
+/// Finds the shade that a dialog lays over the window.
+@budget(max_heap_allocs: 0)
+fn Downpour.look_for_shade(mut l: Downpour, decl: Decl, shown: Shown) {
+    l.dim = 0.0
+    l.dim_to = 0
+    if !decl.has_overlay || shown.presented.len() < decl.len() { return }
+    let window = shown.presented[0]
+    for i in 0..decl.len() {
+        let .Some(cover) = modal_backdrop_cover(decl, shown, i) else { continue }
+        if cover.w < window.w * 0.95 || cover.h < window.h * 0.8 { continue }
+        let .Some(bg) = shown.style[i].bg else { continue }
+        l.dim = ui.clamp01(bg.alpha() * shown.alpha[i])
+        l.dim_to = OVER + i.to_u32()
+    }
+}
+
+/// Moves it on to `t_ns`.
+@budget(max_heap_allocs: 0)
+fn Downpour.run(mut l: Downpour, rain: ui.Rain, t_ns: u64, size: ui.Size) {
+    let passed = if l.now == 0 || t_ns < l.now { 0.0 } else { (t_ns - l.now).to_f32() / 1_000_000_000.0 }
+    l.now = t_ns
+    l.moves = rain.moves
+    l.hang(size)
+    if !rain.moves {
+        l.drops.clear()
+        l.rest = 0.0
+        for i in 0..l.basins.len() { l.basins[i].before = l.basins[i].shown }
+        return
+    }
+    // After a pause it goes on where it was, and doesn't catch up.
+    l.rest += std.num.min(passed, 0.05)
+    l.burst()
+    while l.rest >= STEP {
+        l.rest -= STEP
+        l.drip(rain, size)
+        l.fall(size)
+        for i in 0..l.basins.len() { if l.basins[i].wet { l.level(i) } }
+        l.trickle()
+    }
+    l.forget(passed)
+}
+
+/// Takes one out, and puts the last in its place.
+@budget(max_heap_allocs: 0)
+priv fn drop_at<T: std.Copy>(mut all: Vec<T>, i: u64) {
+    let last = all.len() - 1
+    all.swap(i, last)
+    all.truncate(last)
+}
+/// Lets go of boxes that are gone for long.
+@budget(max_heap_allocs: 0)
+priv fn Downpour.forget(mut l: Downpour, passed: f32) {
+    for i in 0..l.basins.len() {
+        let b = l.basins[i]
+        if b.here { continue }
+        l.basins[i].gone = b.gone + passed
+        if b.gone > KEPT && b.key != 0 {
+            l.basins[i].key = 0
+            l.basins[i].wet = false
+        }
+    }
+}
+
+/// As many beads as there is room for.
+@budget(max_heap_allocs: 0)
+priv fn Downpour.hang(mut l: Downpour, size: ui.Size) {
+    let n = std.num.min((size.w / BEAD_ROOM).to_u64() + 1, MOST_BEADS)
+    l.beads.truncate(n)
+    while l.beads.len() < n {
+        let b = l.bead()
+        b.r = l.between(1.5, b.full)
+        l.beads.push(b)
+    }
+}
+@budget(max_heap_allocs: 0)
+priv fn Downpour.bead(mut l: Downpour) -> Bead {
+    // Most stay small for long, and a few fall often.
+    let c = l.chance()
+    Bead { r: 1.6, full: l.between(3.0, 5.6), speed: 0.18 + 1.0 * c * c * c }
+}
+@budget(max_heap_allocs: 0)
+priv fn bead_x(i: u64) -> f32 {
+    let odd = (i.wrapping_mul(0x9E3779B1) >> 7 & 0xFF).to_f32() / 255.0
+    (i.to_f32() + 0.15 + 0.7 * odd) * BEAD_ROOM
+}
+/// How far a bead hangs down.
+@budget(max_heap_allocs: 0)
+priv fn Bead.sag(b: Bead) -> f32 {
+    let t = b.r / b.full
+    1.0 + 11.0 * t * t * t * t
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Downpour.drip(mut l: Downpour, rain: ui.Rain, size: ui.Size) {
+    for i in 0..l.beads.len() {
+        let b = l.beads[i]
+        b.r += b.speed * rain.much * STEP
+        if b.r < b.full { l.beads[i] = b; continue }
+        let y = rain.top + b.sag()
+        if bead_x(i) < size.w {
+            let d = Drop { x: bead_x(i), y, vx: 0.0, vy: 12.0, r: b.full * 0.86, from: rain.top }
+            // Just under the top there can be a box that it already hangs on.
+            if l.floor(d, rain.top) is .Some((at, column)) { l.land(d, at, column) } else { l.throw(d) }
+        }
+        l.beads[i] = l.bead()
+    }
+}
+@budget(max_heap_allocs: 0)
+priv fn Downpour.throw(mut l: Downpour, d: Drop) { if l.drops.len() < MOST_DROPS { l.drops.push(d) } }
+
+@budget(max_heap_allocs: 0)
+priv fn Downpour.fall(mut l: Downpour, size: ui.Size) {
+    let i: u64 = 0
+    while i < l.drops.len() {
+        let d = l.drops[i]
+        let from = d.y
+        // The small ones feel the air.
+        let air = 1.0 - STEP * 1.6 / std.num.max(d.r, 0.6)
+        d.vy = std.num.min(d.vy * air + PULL * STEP, 950.0)
+        d.vx = d.vx * air
+        d.x += d.vx * STEP
+        d.y += d.vy * STEP
+        d.age += STEP
+        let hit: Option<(u64, u64)> = if d.vy > 0.0 { l.floor(d, from) } else { .None }
+        if hit is .Some((at, column)) {
+            drop_at(mut l.drops, i)
+            l.land(d, at, column)
+            continue
+        }
+        if d.y > size.h + 30.0 || d.x < -30.0 || d.x > size.w + 30.0 {
+            drop_at(mut l.drops, i)
+            continue
+        }
+        l.drops[i] = d
+        i += 1
+    }
+}
+/// The basin and the column that a drop fell into on its way down from `from`.
+@budget(max_heap_allocs: 0)
+priv fn Downpour.floor(l: Downpour, d: Drop, from: f32) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    let top = std.f32.MAX
+    for i in 0..l.basins.len() {
+        let b = l.basins[i]
+        if !b.here || !(b.deep > 0.0) || b.level >= OVER && b.level > d.level { continue }
+        let x = d.x - b.at.x
+        if x < 0.0 || x >= b.at.w || b.at.y > d.y || b.at.bottom() < from { continue }
+        let n = b.count()
+        let c = std.num.min((x / b.at.w * n.to_f32()).to_u64(), n - 1)
+        let y = b.at.y + b.dip(x) - l.depth[i * COLUMNS + c]
+        if from > y + 0.01 || d.y < y || y >= top || !b.shows(d.x, y) || l.covered(d.x, y, b.level) { continue }
+        top = y
+        best = .Some((i, c))
+    }
+    best
+}
+
+/// A drop comes down on a pool: most of it stays, some jumps up again, and the pool makes a wave.
+@budget(max_heap_allocs: 0)
+priv fn Downpour.land(mut l: Downpour, d: Drop, at: u64, column: u64) {
+    let b = l.basins[at]
+    let y = b.at.y + b.dip(d.x - b.at.x) - l.depth[at * COLUMNS + column]
+    let area = std.f32.PI * d.r * d.r
+    let big = d.r > 1.7 && d.vy > 170.0
+    if big {
+        let n = (3.0 + d.r * 1.3 * std.num.min(d.vy / 500.0, 1.4)).to_u64()
+        for i in 0..n {
+            let out: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+            let r = l.between(0.7, 1.25)
+            let up = std.num.min(d.vy, 800.0) * l.between(0.18, 0.46)
+            l.throw(Drop { x: d.x + out * d.r * 0.6, y: y - 1.5, vx: out * l.between(16.0, 105.0), vy: -up, r, level: b.level })
+            area -= std.f32.PI * r * r * 0.7
+        }
+    }
+    l.pour(at, column, std.num.max(area, 0.4), d.r)
+    // The blow pushes the liquid away to both sides.
+    let push = std.num.min(d.vy, 800.0) * d.r * 0.10
+    let n = b.count()
+    for k in 0..3u64 {
+        let f = push / (k + 1).to_f32()
+        if column + k < n { l.flow[at * COLUMNS + column + k] += f }
+        if column >= k + 1 { l.flow[at * COLUMNS + column - k - 1] -= f }
+    }
+}
+@budget(max_heap_allocs: 0)
+priv fn Downpour.pour(mut l: Downpour, at: u64, column: u64, area: f32, r: f32) {
+    let b = l.basins[at]
+    let (n, wide) = (b.count(), b.at.w / b.count().to_f32())
+    let reach = std.num.max(std.f32.ceil(r * 2.0 / wide), 1.0).to_u64()
+    let (from, to) = (if column > reach { column - reach } else { 0 }, std.num.min(column + reach + 1, n))
+    for c in from..to { l.depth[at * COLUMNS + c] += area / (wide * (to - from).to_f32()) }
+    l.basins[at].wet = true
+}
+
+/// How deep it stands on a column before it runs over the front, which is not the same everywhere.
+@budget(max_heap_allocs: 0)
+priv fn Basin.sill(b: Basin, column: u64) -> f32 {
+    let odd = (((b.key >> 9) + column / 4).wrapping_mul(0x9E3779B97F4A7C15) >> 40 & 0xFF).to_f32() / 255.0
+    b.deep * (0.45 + 0.75 * odd)
+}
+/// How high the ground of a column is.
+@budget(max_heap_allocs: 0)
+priv fn Basin.bed(b: Basin, column: u64, n: u64, crown: f32) -> f32 {
+    let t = (column.to_f32() + 0.5) / n.to_f32()
+    let s = 2.0 * t - 1.0
+    crown * (1.0 - s * s) - b.dip(t * b.at.w)
+}
+/// One step of a pool: it levels out as shallow water does, only thicker, and goes over its ends.
+@budget(max_heap_allocs: 0)
+priv fn Downpour.level(mut l: Downpour, at: u64) {
+    let b = l.basins[at]
+    let n = b.count()
+    let wide = b.at.w / n.to_f32()
+    let o = at * COLUMNS
+    // A box is a little higher in the middle, so nothing stays there for good.
+    let crown = std.num.min(b.at.w * 0.006, 1.6)
+    for c in 0..n - 1 {
+        let (a, z) = (l.depth[o + c], l.depth[o + c + 1])
+        let drop = b.bed(c, n, crown) + a - b.bed(c + 1, n, crown) - z
+        let h = if drop > 0.0 { a } else { z }
+        let slip = ui.clamp01((h - FILM) / FILM)
+        let q = l.flow[o + c] + PULL * 0.55 * drop / wide * h * STEP
+        q *= 1.0 - STEP * 7.0
+        // No column gives more than it has.
+        let most = std.num.max(if q > 0.0 { a } else { z }, 0.0) * wide / STEP * 0.4
+        l.flow[o + c] = std.num.clamp(q * (0.6 + 0.4 * slip) * (if slip > 0.0 { 1.0 } else { 0.0 }), -most, most)
+    }
+    let any = false
+    for c in 0..n {
+        let in_flow = if c > 0 { l.flow[o + c - 1] } else { 0.0 }
+        let out = if c + 1 < n { l.flow[o + c] } else { 0.0 }
+        let h = l.depth[o + c] + (in_flow - out) * STEP / wide
+        // A film dries.
+        h = std.num.max(h - (if h < FILM { 0.012 } else { 0.004 }) * STEP, 0.0)
+        if c == 0 || c + 1 == n {
+            let over = std.num.max(h - LIP, 0.0) * 5.0 * STEP
+            h -= over
+            if c == 0 { l.basins[at].left += over * wide } else { l.basins[at].right += over * wide }
+        } else if h > b.sill(c) {
+            let more = (h - b.sill(c)) * 4.0 * STEP
+            if l.spill(at, (c.to_f32() + 0.5) * wide, more * wide) { h -= more }
+        }
+        if h > 0.02 { any = true }
+        l.depth[o + c] = h
+    }
+    l.basins[at].wet = any
+    if l.basins[at].left > 11.0 { l.over_end(at, .Left, l.basins[at].left); l.basins[at].left = 0.0 }
+    if l.basins[at].right > 11.0 { l.over_end(at, .Right, l.basins[at].right); l.basins[at].right = 0.0 }
+}
+
+/// What went over an end joins the trickle that is just starting there, or is a new one.
+@budget(max_heap_allocs: 0)
+priv fn Downpour.over_end(mut l: Downpour, at: u64, side: Side, area: f32) {
+    let b = l.basins[at]
+    for i in 0..l.trickles.len() {
+        let t = l.trickles[i]
+        if t.key != b.key || t.side != side || t.left || t.y > 9.0 { continue }
+        l.trickles[i].r = std.num.min(std.f32.sqrt(t.r * t.r + area / std.f32.PI), 3.4)
+        return
+    }
+    if l.trickles.len() >= MOST_RUNS { return }
+    let r = std.num.clamp(std.f32.sqrt(area / std.f32.PI), 1.7, 3.0)
+    l.trickles.push(Trickle { key: b.key, side, x: 0.0, y: std.num.min(b.radius * 0.4, b.at.h / 2.0), r, wide: 0.8 + r * 0.25 })
+}
+/// Too much in the middle runs over the front. Says whether there is a way for it.
+@budget(max_heap_allocs: 0)
+priv fn Downpour.spill(mut l: Downpour, at: u64, x: f32, area: f32) -> bool {
+    let b = l.basins[at]
+    if !(b.runs > 0.0) { return false }
+    // Small boxes keep their words free.
+    let most = std.num.min(b.runs, b.at.h * 0.34)
+    for i in 0..l.trickles.len() {
+        let t = l.trickles[i]
+        if t.key != b.key || !(t.side is .Front) || (t.x - x).abs() > 13.0 { continue }
+        l.trickles[i].r = std.num.min(std.f32.sqrt(t.r * t.r + area / std.f32.PI), 3.0)
+        l.trickles[i].far = std.num.min(t.far + area * 0.35, most)
+        l.trickles[i].trail = 1.0
+        return true
+    }
+    if l.trickles.len() >= MOST_RUNS { return false }
+    let far = most * l.between(0.3, 0.8)
+    let wide = l.between(1.0, 1.7)
+    l.trickles.push(Trickle { key: b.key, side: .Front, x: x + l.between(-3.0, 3.0), y: 0.0, r: 1.5, far, wide })
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Downpour.trickle(mut l: Downpour) {
+    let i: u64 = 0
+    while i < l.trickles.len() {
+        let t = l.trickles[i]
+        let at = l.basins.find_index({ b => b.key == t.key })
+        let .Some(at) = at else { drop_at(mut l.trickles, i); continue }
+        let b = l.basins[at]
+        if t.left {
+            t.trail -= STEP / 7.0
+            if t.trail <= 0.0 { drop_at(mut l.trickles, i); continue }
+            l.trickles[i] = t
+            i += 1
+            continue
+        }
+        // It sticks here and slips there, as on real things.
+        let rough = 0.35 + 1.1 * ui.clamp01(0.5 + 0.5 * std.f32.sin(t.y * 0.31 + t.wide * 40.0))
+        let speed = (10.0 + 27.0 * t.r) * rough
+        let end = if t.side is .Front { t.far } else { b.at.h }
+        if t.side is .Front { speed *= std.num.clamp((end - t.y) / 9.0, 0.0, 1.0) }
+        t.speed += (speed - t.speed) * STEP * 9.0
+        if t.y < end {
+            let by = std.num.min(t.speed * STEP, end - t.y)
+            t.y += by
+            t.r = std.num.max(t.r - by * 0.0035, 1.0)
+        }
+        if t.side is .Front {
+            // It stays for a while, and dries from the tip up.
+            if t.y > end - 1.5 {
+                t.r = std.num.max(t.r - STEP * 0.05, 1.0)
+                t.trail -= STEP / 26.0
+                if t.trail <= 0.0 { drop_at(mut l.trickles, i); continue }
+            }
+        } else if t.y >= end - 0.01 {
+            t.hangs += STEP
+            if t.hangs > 0.55 + 0.5 * std.f32.fract(t.wide * 91.0) {
+                t.left = true
+                if b.here {
+                    l.throw(Drop {
+                        x: b.edge(t), y: b.at.bottom() + 1.0 + t.r, vx: 0.0, vy: 10.0, r: t.r, level: b.level
+                        from: b.at.bottom()
+                    })
+                }
+            }
+        }
+        l.trickles[i] = t
+        i += 1
+    }
+}
+/// Where a trickle is on the window, from left to right.
+@budget(max_heap_allocs: 0)
+priv fn Basin.edge(b: Basin, t: Trickle) -> f32 {
+    let bend = if b.radius > 0.0 && t.y < b.radius { b.dip(t.y) * 0.5 } else { 0.0 }
+    match t.side {
+        .Left => b.at.x - t.r * 0.15 + bend, .Right => b.at.right() + t.r * 0.15 - bend, .Front => b.at.x + t.x
+    }
+}
+
+/// Drops fly from what was just switched, the way that its thumb went.
+@budget(max_heap_allocs: 0)
+priv fn Downpour.burst(mut l: Downpour) {
+    for i in 0..l.basins.len() {
+        let b = l.basins[i]
+        if !b.here || !(b.throws > 0.0) { continue }
+        let by = b.shown - b.before
+        // It begins when the thumb leaves, and again when it turns around on the way.
+        if by == 0.0 || by * b.way > 0.0 {
+            l.basins[i].before = b.shown
+            if by == 0.0 { l.basins[i].way = 0.0 }
+            continue
+        }
+        if by.abs() < 0.05 { continue }
+        let to: f32 = if by > 0.0 { 1.0 } else { -1.0 }
+        l.basins[i].before = b.shown
+        l.basins[i].way = to
+        if !b.shows(b.at.x + b.at.w / 2.0, b.at.y + b.at.h / 2.0) { continue }
+        let wide = b.at.w > b.at.h * 1.3
+        let way = if wide { to } else { 0.0 }
+        let x = b.at.x + b.at.w / 2.0 + (if wide { (b.shown - 0.5) * (b.at.w - b.at.h) } else { 0.0 })
+        let y = b.at.y + b.at.h * 0.4
+        for k in 0..b.throws.to_u64() {
+            // A few heavy ones, and a spray around them.
+            let heavy = k % 4 == 0
+            let r = if heavy { l.between(1.7, 2.9) } else { l.between(0.7, 1.5) }
+            let turn = l.between(-1.0, 1.0) + way * 0.35
+            let fast = if heavy { l.between(150.0, 290.0) } else { l.between(170.0, 430.0) }
+            let up = std.f32.cos(turn * 0.95)
+            l.throw(Drop {
+                x: x + turn * b.at.h * 0.4, y, vx: std.f32.sin(turn * 0.95) * fast, vy: -up * fast, r, level: b.level
+            })
+        }
+    }
+}
+
+/// The most quads that it needs now.
+@budget(max_heap_allocs: 0)
+fn Downpour.quads(l: Downpour) -> u64 {
+    if !l.on { return 0 }
+    let n = l.beads.len() + 1 + l.drops.len() * 2 + l.trickles.len() * 2
+    for b in l.basins { if b.wet && b.here { n += b.count() } }
+    n
+}
+
+/// Adds it to a frame, as its last quads.
+@budget(max_heap_allocs: 0)
+fn Downpour.draw(l: Downpour, rain: ui.Rain, size: ui.Size, mut out: Vec<QuadInst>) {
+    let ink = premul(rain.ink, 1.0)
+    let all = ui.Rect.new(-100.0, rain.top - 20.0, size.w + 200.0, size.h + 200.0)
+    // What hangs from the top: a rim, and the beads in it.
+    out.push(stroke(-20.0, rain.top - 2.6, size.w + 20.0, rain.top - 2.6, 4.2, 4.2, 1.0, 1.0, all, ink))
+    for i in 0..l.beads.len() {
+        let b = l.beads[i]
+        let x = bead_x(i)
+        out.push(stroke(x, rain.top - 1.5, x, rain.top + b.sag(), b.r * 1.5, b.r, 1.0, 1.0, all, ink))
+    }
+    for d in l.drops {
+        if l.covered(d.x, d.y, d.level) { continue }
+        // The faster it is, the longer it looks.
+        let speed = std.f32.sqrt(d.vx * d.vx + d.vy * d.vy)
+        let long = std.num.min(speed * 0.016, d.r * 3.2) / std.num.max(speed, 1.0)
+        out.push(stroke(d.x - d.vx * long, d.y - d.vy * long, d.x, d.y, d.r * 0.4, d.r, 1.0, l.light(d.level), all, ink))
+        // Until it tears off, a thread holds it.
+        let thread = d.y - d.from
+        if thread < 22.0 { out.push(stroke(d.x, d.from, d.x, d.y, 1.1 - thread * 0.03, 0.9 - thread * 0.02, 1.0, 1.0, all, ink)) }
+    }
+    for t in l.trickles {
+        let .Some(at) = l.basins.find_index({ b => b.key == t.key }) else { continue }
+        let b = l.basins[at]
+        if !b.here { continue }
+        let (x, y) = (b.edge(t), b.at.y + t.y)
+        if l.covered(x, y, b.level) { continue }
+        let clip = if is_no_clip(b.clip) { all } else { b.clip }
+        let top = b.at.y + (if t.side is .Front { 0.0 } else { std.num.min(b.radius * 0.4, t.y) })
+        let wide = t.wide * std.num.min(t.trail * 1.6, 1.0)
+        if wide > 0.15 { out.push(stroke(x, top, x, y, wide * 1.25, wide, b.alpha, l.light(b.level), clip, ink, 1.0 + t.wide * 37.0)) }
+        if !t.left {
+            let r = t.r * std.num.min(t.trail * 3.0, 1.0)
+            out.push(stroke(x, y - r * 1.3, x, y, r * 0.6, r, b.alpha, l.light(b.level), clip, ink))
+        }
+    }
+    for i in 0..l.basins.len() { if l.basins[i].wet && l.basins[i].here { l.draw_pool(i, ink, all, mut out) } }
+}
+@budget(max_heap_allocs: 0)
+priv fn Downpour.draw_pool(l: Downpour, at: u64, ink: simd<f16, 4>, all: ui.Rect, mut out: Vec<QuadInst>) {
+    let b = l.basins[at]
+    let n = b.count()
+    let wide = b.at.w / n.to_f32()
+    let o = at * COLUMNS
+    let clip = if is_no_clip(b.clip) { all } else { b.clip }
+    for c in 0..n {
+        let here = l.depth[o + c]
+        let left = if c > 0 { (l.depth[o + c - 1] + here) / 2.0 } else { here * 0.6 }
+        let right = if c + 1 < n { (l.depth[o + c + 1] + here) / 2.0 } else { here * 0.6 }
+        if left < 0.08 && right < 0.08 { continue }
+        let (x0, x1) = (c.to_f32() * wide, (c + 1).to_f32() * wide)
+        if l.covered(b.at.x + (x0 + x1) / 2.0, b.at.y, b.level) { continue }
+        let ends = (if c == 0 { 1.0 } else { 0.0 }) + (if c + 1 == n { 2.0 } else { 0.0 })
+        out.push(QuadInst {
+            rect: std.simd.f32x4.from_array([
+                b.at.x + x0, b.at.y + b.dip(x0), b.at.x + x1, b.at.y + b.dip(x1)
+            ])
+            border: half4(left, right, SHAPE_POOL, ends)
+            radii: half4(b.alpha, b.drape(x0, left), b.drape(x1, right), l.light(b.level))
+            ..drop_quad(b.alpha, 1.0, clip, ink)
+        })
+    }
+}
+/// How far it hangs over the edge of the box at `x`, in lobes, where it is `deep`.
+@budget(max_heap_allocs: 0)
+priv fn Basin.drape(b: Basin, x: f32, deep: f32) -> f32 {
+    let turn = (b.key >> 20 & 0xFF).to_f32() * 0.1
+    let a = std.f32.sin(x * 0.142 + turn) + 0.7 * std.f32.sin(x * 0.081 + turn * 2.3)
+    let lobe = ui.clamp01(0.42 + 0.33 * a)
+    let most = std.num.min(b.at.h * 0.28, 9.0)
+    std.num.min(deep * (0.35 + 1.9 * lobe * lobe), most * (0.35 + 0.65 * lobe))
+}
+/// A stroke from one round end to another. One that is `rough` is wider here and thinner there, as its number says.
+@budget(max_heap_allocs: 0)
+priv fn stroke(
+    x0: f32, y0: f32, x1: f32, y1: f32, r0: f32, r1: f32, alpha: f32, light: f32, clip: ui.Rect, ink: simd<f16, 4>, rough: f32 = 0.0
+) -> QuadInst {
+    QuadInst {
+        rect: std.simd.f32x4.from_array([x0, y0, x1, y1]), border: half4(r0, r1, SHAPE_DROP, rough)
+        ..drop_quad(alpha, light, clip, ink)
+    }
+}
+@budget(max_heap_allocs: 0)
+priv fn drop_quad(alpha: f32, light: f32, clip: ui.Rect, ink: simd<f16, 4>) -> QuadInst {
+    QuadInst {
+        radii: half4(alpha, 0.0, 0.0, light), fill: ink
+        ..quad(ui.Rect.zero(), clip, QUAD_DROP, QUAD_OVERLAY, 0.0, 0.0, ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
+    }
+}
+
+// For the tests.
+/// How much lies on the boxes of `id`, in square points.
+fn Downpour.lying(l: Downpour, id: u64) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..l.basins.len() {
+        let b = l.basins[i]
+        if b.key != key_of(id, 1) { continue }
+        for c in 0..b.count() { sum += l.depth[i * COLUMNS + c] * b.at.w / b.count().to_f32() }
+    }
+    sum
+}
+fn Downpour.flying(l: Downpour) -> u64 { l.drops.len() }
+fn Downpour.trickling(l: Downpour) -> u64 { l.trickles.len() }

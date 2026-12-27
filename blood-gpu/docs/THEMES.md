@@ -2,7 +2,7 @@
 
 A theme changes how everything looks: colors, sizes, fonts, how each part is painted, and how some controls are built. It is a folder with a `theme.conf`, and with fonts, icons, pointers and sounds if it brings its own. There is no code in it, so a theme from somebody else can’t do anything but look different.
 
-The built-in ones are in [`themes`](../themes). `python3 scripts/themes.py` puts them into the apps. Mac, Grid and Clay are in [`themes.blood`](../pkg/kit/themes.blood), because they keep the Mac’s way to paint.
+The built-in ones are in [`themes`](../themes). `python3 scripts/themes.py` puts them into the apps. Mac isn’t there. It is what every other theme changes.
 
 See all of them side by side under Themes in Miso UI:
 
@@ -82,6 +82,8 @@ A part has layers, from the lowest up. At most 24.
 | `rows COLOR COLOR WIDTH STEP`, `columns` | thin lines |
 | `stripes COLOR COLOR WIDTH` | as on candy |
 | `brushed COLOR`, `grain COLOR` | metal, and fine noise |
+| `pool DEPTH RUNS` | what `decor blood` rains lies on the part up to `DEPTH`, runs over its front as far as `RUNS`, and drips from its sides. `pool 0 0` is for a bar that the page scrolls under, and hides what lies on the page |
+| `splash DROPS` | throws that many drops when the part comes or goes, such as `[switch-on]` when a switch is flicked. Without `decor blood` there are none |
 | `drips COLOR LENGTH`, `snow COLOR HEIGHT` | hangs from the top edge, or lies on it |
 
 After it come options, in any order. `at LEFT TOP RIGHT BOTTOM` puts a layer somewhere else than all over the part: `12`, `50%` or `100%-2`. `in N` moves all edges in. `radius N` and `corners top`, `bottom` or `none` change its corners.
