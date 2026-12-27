@@ -110,7 +110,7 @@
 - Show relative line numbers in Miso Code while Vim Mode is on, in the Metal prototype. `:set norelativenumber` turns them off until the app quits.
 - Make the forms, the pop-up buttons in them and the search over a sidebar look as in System Settings, in all apps of the Metal prototype.
 - Keep symbols in tight places round, such as the magnifying glass of a search field, in the Metal prototype.
-- See your apps in the File Explorer, in the Metal prototype: Applications in the sidebar shows them with their icons and sizes, those of macOS too. They can’t be changed or opened from there yet.
+- See your apps in the File Explorer, in the Metal prototype: Applications in the sidebar shows them with their icons and sizes, those of macOS too. Double-click one to start it. They can’t be changed from there.
 - Open the menu behind the three dots of the File Explorer under its button, and show symbols beside the places in its sidebar settings.
 
 ## 0.2.0 · 2026-12-24

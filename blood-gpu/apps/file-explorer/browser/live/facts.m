@@ -13,6 +13,7 @@
 #include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static void later(dispatch_block_t work) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -618,6 +619,54 @@ void files_open(uint64_t handle, uint64_t ticket, const uint8_t *paths, size_t l
                                     }];
             }
             dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ done(first); });
+        });
+    }
+}
+// Starts apps of the Mac, or brings them to the front. All of them have to be apps in the folders of `shown`: what is in
+// the fence is somebody's file, and nothing else on the Mac may be started from here.
+void files_launch(uint64_t handle, uint64_t ticket, const uint8_t *paths, size_t length) {
+    @autoreleasepool {
+        MisoFiles *f = files_of(handle);
+        NSArray<NSString *> *asked = [text_of(paths, length) componentsSeparatedByString:@"\0"];
+        later(^{
+            NSMutableArray<NSURL *> *urls = [NSMutableArray new];
+            int why = 0;
+            for (NSString *path in asked) {
+                if (!path.length || why) continue;
+                NSString *real = nil;
+                Held h;
+                why = lead(f, path, true, &real);
+                if (!why) why = hold_to_see(f, real.UTF8String, &h);
+                if (why) continue;
+                if (fence_holds(f, h.folder)) why = EPERM;
+                let_go(&h);
+                if (why) continue;
+                NSURL *url = [NSURL fileURLWithPath:real];
+                UTType *type = nil;
+                [url getResourceValue:&type forKey:NSURLContentTypeKey error:nil];
+                if ([type conformsToType:UTTypeApplicationBundle]) [urls addObject:url];
+                else why = EPERM;
+            }
+            if (!why && !urls.count) why = ENOENT;
+            if (why) {
+                failed(f, ticket, why);
+                return;
+            }
+            dispatch_group_t group = dispatch_group_create();
+            __block bool bad = false;
+            for (NSURL *url in urls) {
+                dispatch_group_enter(group);
+                [NSWorkspace.sharedWorkspace openApplicationAtURL:url
+                                                    configuration:[NSWorkspaceOpenConfiguration configuration]
+                                                completionHandler:^(NSRunningApplication *a, NSError *e) {
+                                                    (void)a;
+                                                    @synchronized(group) { bad = bad || e; }
+                                                    dispatch_group_leave(group);
+                                                }];
+            }
+            dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                bad ? failed(f, ticket, EIO) : [f post:[MisoNews kind:NEWS_DONE ticket:ticket]];
+            });
         });
     }
 }
