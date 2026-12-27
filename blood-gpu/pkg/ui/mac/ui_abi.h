@@ -78,6 +78,10 @@ bool       ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text
 void       ui_mac_a11y_reset_cursor_rects(UiMacA11y *a);
 void       ui_mac_a11y_set_cursor_override(UiMacA11y *a, bool active);
 void       ui_mac_a11y_sync_cursor_rects(UiMacA11y *a);
+// For a tree that has only a part of the view: what holds its roots, and where in the view it begins, in points.
+void       ui_mac_a11y_place(UiMacA11y *a, void *container, float x, float y);
+// The keyboard is with another tree of the window, so nothing in this one has the focus.
+void       ui_mac_a11y_set_away(UiMacA11y *a, bool away);
 void      *ui_mac_a11y_root_children(UiMacA11y *a);
 void      *ui_mac_a11y_focused_element(UiMacA11y *a);
 // The text of the focused text area, or NULL.

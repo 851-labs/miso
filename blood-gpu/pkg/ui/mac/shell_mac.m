@@ -296,6 +296,17 @@ static bool give_pane(uint64_t host, uint32_t token, NSData *paths);
 static void panes_let_go(MacShell *s);
 static bool pane_owns_key(const MacShell *s, uint32_t key, uint32_t mods);
 static bool guest_has_board(void);
+// pane_access_mac.inc
+static uint64_t guest_access(MacShell *s, const UiA11yNode *nodes, uint64_t node_count, const uint64_t *removed, uint64_t removed_count,
+                             const uint8_t *text, uint64_t text_len, uint64_t focus, bool focus_changed);
+static uint64_t guest_announce(MacShell *s, const uint8_t *text, uint64_t len, bool polite);
+static void guest_access_restart(MacShell *s);
+static struct Pane *pane_with_keys(MacShell *s);
+static UiMacA11y *access_with_keys(MacShell *s);
+static id access_focus(MacShell *s);
+static NSArray *panes_access_children(MacShell *s);
+static id panes_access_hit(MacShell *s, NSPoint point);
+static void panes_access_scaled(MacShell *s);
 
 // menu_mac.inc
 static void run_appkit_pump(uint64_t wait_ms, void (^pump)(void));
@@ -999,23 +1010,28 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef ev, void *user_data
 
 static uint32_t first_scalar(NSString *str);
 
-static void on_a11y_action(void *ctx, uint32_t action, uint64_t node_id) {
-    MacShell *s = (MacShell *)ctx;
-    if (!s || node_id == 0uLL) return;
+// The events that an action of an assistive app is for the app: one or two.
+static int a11y_events(MacShell *s, uint32_t action, uint64_t node_id, HostEvent out[2]) {
     bool step = action == UI_A11Y_ACT_MORE || action == UI_A11Y_ACT_LESS;
-    HostEvent ev = {
+    out[0] = (HostEvent){
         .kind = UI_EV_A11Y_ACTION,
         .mods = step ? UI_A11Y_ACT_FOCUS : action,
         .a = (int32_t)(uint32_t)(node_id & 0xFFFFFFFFuLL),
         .b = (int32_t)(uint32_t)(node_id >> 32),
         .t_ns = shell_now_ns(s),
     };
-    inbox_push(s, ev);
-    if (step) {
-        // Up is always more. Right makes a pane at the trailing edge narrower.
-        int32_t key = action == UI_A11Y_ACT_MORE ? NSUpArrowFunctionKey : NSDownArrowFunctionKey;
-        inbox_push(s, (HostEvent){ .kind = 7u, .a = key, .t_ns = shell_now_ns(s) });
-    }
+    // Up is always more. Right makes a pane at the trailing edge narrower.
+    int32_t key = action == UI_A11Y_ACT_MORE ? NSUpArrowFunctionKey : NSDownArrowFunctionKey;
+    out[1] = (HostEvent){ .kind = UI_INBOX_EV_KEY, .a = key, .t_ns = out[0].t_ns };
+    return step ? 2 : 1;
+}
+
+static void on_a11y_action(void *ctx, uint32_t action, uint64_t node_id) {
+    MacShell *s = (MacShell *)ctx;
+    if (!s || node_id == 0uLL) return;
+    HostEvent evs[2];
+    int n = a11y_events(s, action, node_id, evs);
+    for (int i = 0; i < n; i++) inbox_push(s, evs[i]);
     if (!s->headless) post_wakeup_event();
 }
 
@@ -1494,16 +1510,14 @@ static bool is_title_press(NSEvent *e) {
     BORROW_SHELL(s, self.shellHandle);
     if (!s || !s->a11y) return @[];
     NSArray *kids = (__bridge NSArray *)ui_mac_a11y_root_children(s->a11y);
-    return kids ? [kids copy] : @[];
+    return [kids ?: @[] arrayByAddingObjectsFromArray:panes_access_children(s)];
 }
 
 - (id)accessibilityFocusedUIElement {
     {
         BORROW_SHELL(s, self.shellHandle);
-        if (s && s->a11y) {
-            id el = (__bridge id)ui_mac_a11y_focused_element(s->a11y);
-            if (el) return el;
-        }
+        id el = s ? access_focus(s) : nil;
+        if (el) return el;
     }
     return [super accessibilityFocusedUIElement];
 }
@@ -1511,6 +1525,8 @@ static bool is_title_press(NSEvent *e) {
 - (id)accessibilityHitTest:(NSPoint)point {
     {
         BORROW_SHELL(s, self.shellHandle);
+        id over = s ? panes_access_hit(s, point) : nil;
+        if (over) return over;
         if (s && s->a11y) {
             id hit = (__bridge id)ui_mac_a11y_hit_test(s->a11y, (float)point.x, (float)point.y);
             if (hit) return hit;
@@ -1742,7 +1758,8 @@ static bool is_title_press(NSEvent *e) {
     snapshot_ime_preedit(s, &snap);
     // Without marked text the document is what the text area shows.
     if (snap.len == 0u) {
-        NSString *text = s->a11y ? (__bridge NSString *)ui_mac_a11y_focused_text(s->a11y) : nil;
+        UiMacA11y *tree = access_with_keys(s);
+        NSString *text = tree ? (__bridge NSString *)ui_mac_a11y_focused_text(tree) : nil;
         NSRange in = NSIntersectionRange(range, NSMakeRange(0, text.length));
         if (in.length == 0u) return nil;
         in = [text rangeOfComposedCharacterSequencesForRange:in];
@@ -4198,6 +4215,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     pthread_mutex_lock(&s->a11y_mu);
     if (s->a11y) ui_mac_a11y_set_ui_scale(s->a11y, next_ui);
     pthread_mutex_unlock(&s->a11y_mu);
+    panes_access_scaled(s);
     if (s->headless) {
         if (s->metal) ui_metal_resize(s->metal, s->w_pt, s->h_pt, s->scale * s->ui_scale);
         return 1u;
@@ -4379,6 +4397,7 @@ uint64_t blood_ui_a11y_update(
 ) {
     BORROW_SHELL(s, host);
     if (!s) return 0u;
+    if (s->in_pane) return guest_access(s, nodes, node_count, removed, removed_count, text_bytes, text_len, focus_id, focus_changed != 0uLL);
     pthread_mutex_lock(&s->a11y_mu);
     UiMacA11y *a = s->a11y;
     uint64_t ok = 0u;
@@ -4395,6 +4414,7 @@ uint64_t blood_ui_a11y_update(
 uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t polite) {
     BORROW_SHELL(s, host);
     if (!s || !text || text_len == 0u) return 0u;
+    if (s->in_pane) return guest_announce(s, text, text_len, polite != 0uLL);
     pthread_mutex_lock(&s->a11y_mu);
     UiMacA11y *a = s->a11y;
     uint64_t ok = (a && ui_mac_a11y_announce(a, text, text_len, polite != 0uLL)) ? 1u : 0u;
@@ -4439,8 +4459,8 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
         }
     }
     if (elsewhere) caret_moved(host);
-    if (moved && !s->headless && s->a11y) {
-        id field = (__bridge id)ui_mac_a11y_focused_element(s->a11y);
+    if (moved && !s->headless) {
+        id field = access_focus(s);
         if (field) NSAccessibilityPostNotification(field, NSAccessibilitySelectedTextChangedNotification);
     }
     return 1u;
@@ -5006,6 +5026,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     pthread_mutex_lock(&s->a11y_mu);
     UiMacA11y *fresh_a11y = ui_mac_a11y_create(s->headless ? NULL : (__bridge void *)s->metal_view, on_a11y_action, s);
     if (fresh_a11y) ui_mac_a11y_set_ui_scale(fresh_a11y, s->ui_scale);
+    if (fresh_a11y) ui_mac_a11y_set_away(fresh_a11y, pane_with_keys(s) != NULL);
     pthread_mutex_lock(&s->mu);
     if (ui_shell_core_is_closing(&s->core) || ui_shell_core_live_active(&s->core)) {
         pthread_mutex_unlock(&s->mu);
@@ -5051,6 +5072,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     pthread_mutex_unlock(&s->mu);
     if (old_a11y) ui_mac_a11y_destroy(old_a11y);
     pthread_mutex_unlock(&s->a11y_mu);
+    if (s->in_pane) guest_access_restart(s);
 
     @autoreleasepool {
         if (!s->headless) {
@@ -6490,3 +6512,4 @@ uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : shell_n
 #include "panes_mac.inc"
 #include "pane_menus_mac.inc"
 #include "drag_mac.inc"
+#include "pane_access_mac.inc"

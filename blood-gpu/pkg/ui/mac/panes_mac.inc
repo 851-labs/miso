@@ -30,6 +30,8 @@ typedef struct Pane {
     uint32_t bar_token;
     bool sheet;                 // It draws a sheet over its pane.
     uint32_t own_keys[OWN_KEYS_MAX], own_key_n;
+    UiMacA11y *a11y;            // Its tree for VoiceOver, once it sent one, and the element around it.
+    NSAccessibilityElement *group;
 } Pane;
 
 // What the window keeps while it has panes. On the main thread only, as all of this.
@@ -49,6 +51,11 @@ static void pane_set_sheet(Pane *p, const PaneSays *says, const uint8_t *bytes);
 static void pane_set_own_keys(Pane *p, const PaneSays *says, const uint8_t *bytes);
 // pane_drops_mac.inc
 static void pane_hear_drag(MacShell *s, Pane *p, const PaneSays *says, mach_port_t right);
+// pane_access_mac.inc
+static void pane_hear_access(MacShell *s, Pane *p, const PaneSays *says, const uint8_t *bytes, mach_port_t right);
+static void pane_access_moved(MacShell *s, Pane *p);
+static void pane_access_end(Pane *p);
+static void panes_access_focus(MacShell *s);
 
 static bool g_pane_speaks;  // A call on behalf of a pane, which the window's own app could make too.
 
@@ -195,6 +202,7 @@ static void panes_settle(MacShell *s) {
         all->look_stale = true;
         Pane *p = pane_of(all->focused);
         if (p) pane_caret(s, p);
+        panes_access_focus(s);
         // The window's app shows which pane has the keyboard.
         pthread_mutex_lock(&s->mu);
         s->repaint_pending = true;
@@ -299,6 +307,7 @@ static void pane_over(Pane *p, int32_t status) {
     pane_wants_ticks(s, p, false);
     p->over = true;
     p->status = status;
+    pane_access_end(p);
     panes_bar_stale();
     if (!s || !s->panes) return;
     if (s->panes->focused == p->handle) s->panes->focus_stale = true;
@@ -376,6 +385,7 @@ static void pane_hear(Pane *p, PaneMessage *m) {
         case PANE_ASK: pane_ask(p, says, m->bytes); break;
         case PANE_BYE: pane_over(p, 0); break;
         case PANE_TAKES: case PANE_LEND_FILES: case PANE_LEND_ONE: pane_hear_drag(s, p, says, right); break;
+        case PANE_ACCESS: case PANE_ANNOUNCE: pane_hear_access(s, p, says, m->bytes, right); break;
         case PANE_OWN_KEYS: pane_set_own_keys(p, says, m->bytes); break;
         default: break;
     }
@@ -480,6 +490,7 @@ uint64_t blood_mac_pane_place(uint64_t pane, int64_t x, int64_t y, uint64_t w, u
     if (sized) (void)pane_say(p, (PaneSays){ .kind = PANE_SIZE, .a = (int64_t)w, .b = (int64_t)h, .f = s->scale * s->ui_scale }, NULL, 0);
     if (turned) (void)pane_say(p, (PaneSays){ .kind = PANE_COVERED, .a = shown == 0 }, NULL, 0);
     if (moved) pane_caret(s, p);
+    if (sized || turned || moved) pane_access_moved(s, p);
     return 1uLL;
 }
 

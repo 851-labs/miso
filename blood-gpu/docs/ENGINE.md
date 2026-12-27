@@ -79,6 +79,7 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `panes_mac.inc` | the window's end: events, pictures, menus and focus of its panes |
 | `pane_menus_mac.inc` | the menu bar for the pane with the keyboard: Miso's menus around those of its app |
 | `pane_drops_mac.inc`, `pane_blob_mac.h` | drags over panes and out of them, and more bytes for an app in a pane than a message holds |
+| `pane_access_mac.inc` | what VoiceOver knows of the apps in panes: the window has a copy of their trees |
 | `cover_mac.inc` | leaves out the frames of a window that nobody can see |
 | `drag_mac.inc` | the clipboard and drags, for `drop.blood` |
 | `file_drags_mac.inc` | drags of files by their paths, for `file_drop.blood` |
@@ -142,6 +143,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - A box without a name isn't in the tree; what is in it counts as its parent's. There are more roles, text ranges, help, heading levels and "open the shortcut menu". `inspect/access_lint.blood` finds controls without a name.
 - A list with numbered rows is a table with rows, cells and one column, as `NSTableView` has it.
 - Each control offers only the actions and states it has. The words of a control aren't said again by the text inside it. Search and secret fields have roles of their own, and only what opens says whether it is open.
+- An app in a pane sends its tree to the window, which shows it to VoiceOver inside a group with the app's name. An action there goes back as an event and gives the pane the keyboard. Only the pane with the keyboard has a focus and makes announcements (`mac/pane_access_mac.inc`).
 - VoiceOver's increment and decrement move a slider, and widen the pane on either side of a divider.
 
 **Host functions**
