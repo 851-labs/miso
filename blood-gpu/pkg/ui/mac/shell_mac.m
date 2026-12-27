@@ -102,6 +102,8 @@ typedef struct MacShell {
     bool               is_panel;
     bool               is_overlay;
     bool               is_clear; // nothing lies behind its content
+    float              frame_title, frame_radius; // frame_mac.inc
+    bool               frame_all_round;
     bool               no_key;
     bool               ignores_mouse;
     bool               activating;
@@ -1017,6 +1019,14 @@ static void float_gone(uint64_t host);
 static bool float_takes(NSEvent *e);
 static uint64_t float_target(uint64_t host, uint32_t kind, int64_t *a, int64_t *b);
 static uint64_t float_room(uint64_t host);
+static void frame_after_full_screen(uint64_t host);
+static void frame_round(MacShell *s, NSWindow *win);
+static uint64_t frame_set(uint64_t host, const uint8_t *bytes, uint64_t len);
+static uint64_t frame_act(uint64_t host, uint64_t act);
+static uint64_t flair_cursor(uint64_t host, uint64_t kind, const uint8_t *bytes, uint64_t len);
+static uint64_t flair_sound(uint64_t host, const uint8_t *bytes, uint64_t len);
+// The pointers of a theme, by UI_CURSOR_*.
+static NSCursor *g_own_cursors[5];
 static uint64_t float_place(uint64_t host, uint64_t under, const uint8_t *bytes, uint64_t len);
 
 static OSStatus on_hotkey(EventHandlerCallRef next, EventRef ev, void *user_data) {
@@ -1210,6 +1220,7 @@ static NSString *plain_string_from_ime(id string) {
 }
 
 static NSCursor *ns_cursor_for(uint32_t kind) {
+    if (kind < 5u && g_own_cursors[kind]) return g_own_cursors[kind];
     switch (kind) {
         case UI_CURSOR_POINTER:   return [NSCursor pointingHandCursor];
         case UI_CURSOR_TEXT:      return [NSCursor IBeamCursor];
@@ -1223,7 +1234,7 @@ static void apply_view_cursor_rects(NSView *view, uint64_t handle, bool include_
     BORROW_SHELL(s, handle);
     if (!s) return;
     uint32_t kind = atomic_load_explicit(&s->cursor_kind, memory_order_acquire);
-    if (kind != UI_CURSOR_DEFAULT) {
+    if (kind != UI_CURSOR_DEFAULT || g_own_cursors[UI_CURSOR_DEFAULT]) {
         NSRect bounds = view.bounds;
         if (!NSIsEmptyRect(bounds)) [view addCursorRect:bounds cursor:ns_cursor_for(kind)];
         return;
@@ -1237,7 +1248,7 @@ static bool apply_view_cursor_update(uint64_t handle) {
         BORROW_SHELL(s, handle);
         if (s) kind = atomic_load_explicit(&s->cursor_kind, memory_order_acquire);
     }
-    if (kind != UI_CURSOR_DEFAULT) {
+    if (kind != UI_CURSOR_DEFAULT || g_own_cursors[UI_CURSOR_DEFAULT]) {
         [ns_cursor_for(kind) set];
         return true;
     }
@@ -1318,11 +1329,19 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     if (wake) post_wakeup_event();
 }
 
+// How much of the top of a window without macOS's frame it can be moved by.
+static CGFloat own_title_height(NSEvent *e) {
+    uint64_t host = 0uLL;
+    MacShell *s __attribute__((cleanup(shell_borrow_cleanup))) = borrow_shell_for_nswindow(e.window, &host);
+    return s ? s->frame_title * (s->ui_scale > 0.0f ? s->ui_scale : 1.0f) : 0.0;
+}
+
 // A press where the window's title would be, which AppKit lets a person drag the window by.
 static bool is_title_press(NSEvent *e) {
     NSWindow *win = e.window;
-    if (!win || !(win.styleMask & NSWindowStyleMaskTitled) || (win.styleMask & NSWindowStyleMaskFullScreen)) return false;
+    if (!win || (win.styleMask & NSWindowStyleMaskFullScreen)) return false;
     if (e.modifierFlags & NSEventModifierFlagControl) return false;
+    if (!(win.styleMask & NSWindowStyleMaskTitled)) return e.locationInWindow.y >= NSMaxY(win.contentView.frame) - own_title_height(e);
     return e.locationInWindow.y >= NSMaxY(win.contentLayoutRect);
 }
 
@@ -2145,6 +2164,7 @@ static void sync_displays(void) {
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->window == target) {
             s->entering_fullscreen = false;
+            frame_round(s, target);
             wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
         }
     }
@@ -2161,6 +2181,7 @@ static void sync_displays(void) {
             wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
         }
     }
+    frame_after_full_screen(self.shellHandle);
     if (wake) post_wakeup_event();
 }
 - (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
@@ -2438,11 +2459,30 @@ static void sync_close_menu_for_key_window(NSWindow *ignoring) {
 @interface UiWindow : NSWindow
 @end
 @implementation UiWindow
+// AppKit says no for one without its own frame (frame_mac.inc).
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+- (void)performClose:(id)sender {
+    if (self.styleMask & NSWindowStyleMaskTitled) return [super performClose:sender];
+    if (![self.delegate respondsToSelector:@selector(windowShouldClose:)] || [self.delegate windowShouldClose:self]) [self close];
+}
+- (void)performMiniaturize:(id)sender {
+    if (self.styleMask & NSWindowStyleMaskTitled) return [super performMiniaturize:sender];
+    [self miniaturize:sender];
+}
+- (void)performZoom:(id)sender {
+    if (self.styleMask & NSWindowStyleMaskTitled) return [super performZoom:sender];
+    [self zoom:sender];
+}
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item.action == @selector(performClose:) || item.action == @selector(toggleFullScreen:)) {
         uint64_t host = 0uLL;
         MacShell *s __attribute__((cleanup(shell_borrow_cleanup))) = borrow_shell_for_nswindow(self, &host);
         if (s && s->draws_sheet) return NO;
+    }
+    if (!(self.styleMask & NSWindowStyleMaskTitled)) {
+        if (item.action == @selector(performClose:) || item.action == @selector(performZoom:)) return YES;
+        if (item.action == @selector(performMiniaturize:)) return (self.styleMask & NSWindowStyleMaskMiniaturizable) != 0;
     }
     return [super validateMenuItem:item];
 }
@@ -6571,6 +6611,8 @@ uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : shell_n
 
 #include "place_mac.inc"
 #include "float_mac.inc"
+#include "frame_mac.inc"
+#include "flair_mac.inc"
 #include "look_mac.inc"
 #include "menu_mac.inc"
 #include "guest_mac.inc"

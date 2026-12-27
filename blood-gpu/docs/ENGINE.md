@@ -40,10 +40,13 @@ Blood, in `pkg/ui`:
 | `coat.blood` | what a theme paints a part with: a few layers under one number |
 | `drop.blood` | files and pictures that are dropped on a node, pasted, or dragged out |
 | `file_drop.blood` | files that a browser of files takes by their paths, and lends |
+| `flair.blood` | the pointers and the sounds of a theme |
+| `float.blood` | small windows without a frame over the app's, for menus and alerts that it draws itself |
+| `frame.blood` | a window whose title bar, buttons and edge the app draws |
 | `glass.blood` | glass and materials, declared as views |
 | `look.blood` | how the Mac looks now: appearance, accent, accessibility options, system colors |
 | `menu_host.blood` | the menu bar, context menus, alerts and file panels as data |
-| `menu_kept.blood` | the menus, alerts and file panels of a window without a screen, for a tool to answer |
+| `menu_kept.blood` | the menus, alerts and file panels that macOS doesn't show: those that the app draws, and those of a window without a screen, for a tool to answer |
 | `picture.blood` | pictures by name, which the renderer paints and keeps |
 | `touch.blood` | which control is pressed, held and for how long, dragged or focused, for `draw` |
 | `walk.blood` | a row of buttons that is one stop for Tab, with the arrow keys inside it |
@@ -87,6 +90,9 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `cover_mac.inc` | leaves out the frames of a window that nobody can see |
 | `drag_mac.inc` | the clipboard and drags, for `drop.blood` |
 | `file_drags_mac.inc` | drags of files by their paths, for `file_drop.blood` |
+| `flair_mac.inc` | pointers and sounds, for `flair.blood` |
+| `float_mac.inc` | the small windows of `float.blood` |
+| `frame_mac.inc` | takes the frame of a window from macOS and gives it back, for `frame.blood` |
 | `glass_mac.inc` | splits a frame where glass needs what is under it, and keeps the blurs |
 | `keys_mac.inc` | what a key press means: a shortcut, text, or a command of the person's own key bindings |
 | `look_mac.inc` | reads the system for `look.blood` |

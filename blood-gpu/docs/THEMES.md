@@ -1,6 +1,6 @@
 # Themes
 
-A theme changes how everything looks: colors, sizes, fonts, how each part is painted, and how some controls are built. It is a folder with a `theme.conf`, and with fonts if it brings its own. There is no code in it, so a theme from somebody else can’t do anything but look different.
+A theme changes how everything looks: colors, sizes, fonts, how each part is painted, and how some controls are built. It is a folder with a `theme.conf`, and with fonts, icons, pointers and sounds if it brings its own. There is no code in it, so a theme from somebody else can’t do anything but look different.
 
 The built-in ones are in [`themes`](../themes). `python3 scripts/themes.py` puts them into the apps. Mac, Grid and Clay are in [`themes.blood`](../pkg/kit/themes.blood), because they keep the Mac’s way to paint.
 
@@ -9,6 +9,18 @@ See all of them side by side under Themes in Miso UI:
 ```bash
 ./b miso-ui themes
 ```
+
+## Your own
+
+Every folder in `~/Library/Application Support/Miso Themes` is a theme in all apps. One with the name of a theme that is there already takes its place.
+
+While you write one, start an app with its folder. It is read again whenever you save, and what is wrong with it is said in the terminal, with the line:
+
+```bash
+./b miso-ui themes --theme ~/my-theme
+```
+
+A folder `icons` has pictures for symbols, named after SF Symbols, such as `trash.svg`. PDF and PNG work too. They are shapes in one color, and get the color of the words beside them. Symbols without a picture stay as they are.
 
 ## The file
 
@@ -48,8 +60,10 @@ A line that begins with `# ` is a comment. `only light` or `only dark` is for a 
 | Heading | What it has |
 | --- | --- |
 | `[colors]` | `ink`, `content`, `window`, `under-page`, `field`, `tip`, `accent`, `on-accent`, `link`, `focus`, `red`, `orange`, `yellow`, `green`, `blue`, `pink`, `cyan`, `purple`, `glass`, `scrim`. `secondary` is how strong quiet words are, and `dims` how dark it gets behind a dialog, from 0 to 1. `hues` has 8 colors, `terminal` 16, and `code` 6: keyword, string, number, type, call and comment |
-| `[sizes]` | `radius-` with `small`, `check`, `field`, `control`, `row`, `group`, `panel` or `pill`. `text-` with `large-title`, `title`, `title2`, `title3`, `large`, `body`, `callout`, `subheadline`, `caption`, `leading` or `code-line`. `height-` and `pad-` with `mini`, `small`, `regular`, `large` or `extra-large`. `form-row`, `menu-row`, `nav-row`, `list-row`, `toolbar-control`, `check-box`, `slider`, `badge`, `outline`, `ring`. As parts of the Mac’s: `fill`, `shadow`, `frost`, `rim`, `pace`, `bounce`. `off-contrast` is the least contrast of the words on a button that is off |
+| `[sizes]` | `radius-` with `small`, `check`, `field`, `control`, `row`, `group`, `panel` or `pill`. `text-` with `large-title`, `title`, `title2`, `title3`, `large`, `body`, `callout`, `subheadline`, `caption`, `leading` or `code-line`. `height-` and `pad-` with `mini`, `small`, `regular`, `large` or `extra-large`. `title-bar`, `window-edge`, `window-button`, `window-button-height` and `radius-window`, for a window with a frame of its own. `form-row`, `menu-row`, `nav-row`, `list-row`, `toolbar-control`, `check-box`, `slider`, `badge`, `outline`, `ring`. As parts of the Mac’s: `fill`, `shadow`, `frost`, `rim`, `pace`, `bounce`. `off-contrast` is the least contrast of the words on a button that is off |
 | `[fonts]` | `regular`, `medium`, `semibold`, `bold` and `code`: the name of a font, or a file beside `theme.conf` |
+| `[cursors]` | `arrow`, `hand`, `text`, `sideways` or `updown`, then the point that points, from the top left, and a picture of at most 64 points: `arrow 2 2 arrow.svg` |
+| `[sounds]` | `press`, `menu` and `alert`: the name of a sound of macOS, such as `Pop`, or a file. They are silent while the sound effects of macOS are off |
 | `[build]` | how controls are built, below |
 | a part | how it is painted, below |
 
@@ -100,10 +114,12 @@ A part has the states `hover`, `press`, `off` and `behind`, when its window isn�
 | `arrow` | `chevron` or `triangle`, on pop-up buttons |
 | `check` | `check` or `cross` |
 | `fold` | `chevron`, `triangle` or `plus-box`, on what opens and closes |
-| `window` | `system`, or the buttons of the window drawn by the theme: `round` at the left, `wide` at the right |
-| `decor` | `none`, `snow`, `blood`, `lights` or `embers` |
+| `window` | `system`, or a title bar, edges and buttons drawn by the theme: `round` ones at the left, `wide` ones at the right. macOS still moves, resizes and zooms the window |
+| `decor` | `none`, or any of `snow`, `lights`, `blood` and `embers`. It moves only in the front window, and rests when nobody has touched it for 45 seconds and with Reduce Motion |
 | `menu-gutter` | `yes` keeps room for symbols before the rows of a menu |
 | `lens` | `no` when a held thumb doesn’t become glass |
+
+A theme that paints `menu` gets its menus and alerts drawn by the app, in small windows of their own. Otherwise they are the Mac’s.
 
 ## Rules
 

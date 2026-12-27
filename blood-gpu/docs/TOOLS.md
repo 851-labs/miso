@@ -57,7 +57,7 @@ A story or a section can follow without `--page`.
 | Flag | What it does |
 | --- | --- |
 | `--page NAME`, `--light`, `--dark` | where to start |
-| `--theme NAME` | the theme to start with: `mac`, `grid` or `clay` |
+| `--theme NAME`, `--theme FOLDER` | the theme to start with, such as `mac` or `aqua`. One in a folder is read again whenever its `theme.conf` changes. [THEMES.md](THEMES.md) has more |
 | `--hud` | show the frame HUD; ⌃⌘P toggles it |
 | `--script FILE` | replay events, then quit |
 | `--shot NAME` | capture the page at rest, then quit |

@@ -7,7 +7,8 @@
 // are on the main thread. Each side leaves its autorelease pools balanced before it switches.
 
 enum { UI_ANSWER_POPUP = 1u, UI_ANSWER_BAR = 2u, UI_ANSWER_DIALOG = 3u };
-enum { UI_ASK_BAR = 1u, UI_ASK_ALERT = 2u, UI_ASK_FILES = 3u, UI_ASK_SHEET = 4u, UI_ASK_SYMBOLS = 5u, UI_ASK_ROOM = 6u, UI_ASK_FLOAT = 7u };
+enum { UI_ASK_BAR = 1u, UI_ASK_ALERT = 2u, UI_ASK_FILES = 3u, UI_ASK_SHEET = 4u, UI_ASK_SYMBOLS = 5u, UI_ASK_ROOM = 6u, UI_ASK_FLOAT = 7u,
+    UI_ASK_FRAME = 8u, UI_ASK_FRAME_ACT = 9u, UI_ASK_CURSOR = 10u, UI_ASK_SOUND = 11u };
 
 // ---- Two stacks
 
@@ -779,6 +780,10 @@ uint64_t blood_ui_ask(uint64_t host, uint64_t kind, uint64_t token, const uint8_
         return s != NULL;
     }
     if (kind == UI_ASK_ROOM) return float_room(host);
+    if (kind == UI_ASK_CURSOR) return flair_cursor(host, token, bytes, len);
+    if (kind == UI_ASK_SOUND) return flair_sound(host, bytes, len);
+    if (kind == UI_ASK_FRAME) return frame_set(host, bytes, len);
+    if (kind == UI_ASK_FRAME_ACT) return frame_act(host, token);
     if (kind == UI_ASK_FLOAT) return bytes ? float_place(host, token, bytes, len) : 0;
     {
         BORROW_SHELL(s, host);

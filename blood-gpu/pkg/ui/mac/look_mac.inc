@@ -7,7 +7,7 @@
 enum {
     LOOK_DARK = 1u, LOOK_CONTRAST = 2u, LOOK_REDUCE_MOTION = 4u, LOOK_REDUCE_TRANSPARENCY = 8u,
     LOOK_OVERLAY_SCROLLERS = 16u, LOOK_SCROLLER_JUMPS = 32u, LOOK_KEY = 64u, LOOK_ACTIVE = 128u,
-    LOOK_KEYBOARD_NAVIGATION = 256u, LOOK_DIFFERENTIATE = 512u, LOOK_NO_BUTTONS = 1024u,
+    LOOK_KEYBOARD_NAVIGATION = 256u, LOOK_DIFFERENTIATE = 512u, LOOK_NO_BUTTONS = 1024u, LOOK_OWN_FRAME = 2048u,
     LOOK_READ = 1u << 31,
 };
 enum { LOOK_COLORS = 32 };
@@ -195,6 +195,7 @@ uint64_t blood_ui_look(uint64_t host, float *out, uint64_t count) {
         if (front) flags |= LOOK_KEY | LOOK_ACTIVE;
 
         if ((win.styleMask & NSWindowStyleMaskFullScreen) || look_forced("full-screen")) flags |= LOOK_NO_BUTTONS;
+        else if (s->frame_title > 0.0f && !s->in_pane) flags |= LOOK_OWN_FRAME;
 
         // Without a screen every Mac looks the same.
         NSWorkspace *ws = s->headless ? nil : NSWorkspace.sharedWorkspace;
