@@ -28,7 +28,7 @@ static void end_with_board(void) {
 }
 
 // Starts this program as `name`, in a pane at `x`.
-static uint64_t start_pane(uint64_t slot, const char *name, int64_t x) {
+__attribute__((unused)) static uint64_t start_pane(uint64_t slot, const char *name, int64_t x) {
     uint64_t pane = blood_mac_pane_start(g_host, slot, 200u, 300u, (const uint8_t *)g_program, strlen(g_program), (const uint8_t *)name, strlen(name) + 1u);
     CHECK(pane != 0u);
     CHECK(blood_mac_pane_place(pane, x, 0, 200u, 300u, 1u) == 1u);

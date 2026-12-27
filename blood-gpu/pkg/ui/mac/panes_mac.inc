@@ -47,6 +47,8 @@ static void panes_bar_stale(void);
 static bool pane_took_choice(const HostEvent *ev);
 static void pane_set_sheet(Pane *p, const PaneSays *says, const uint8_t *bytes);
 static void pane_set_own_keys(Pane *p, const PaneSays *says, const uint8_t *bytes);
+// pane_drops_mac.inc
+static void pane_hear_drag(MacShell *s, Pane *p, const PaneSays *says, mach_port_t right);
 
 static bool g_pane_speaks;  // A call on behalf of a pane, which the window's own app could make too.
 
@@ -373,6 +375,7 @@ static void pane_hear(Pane *p, PaneMessage *m) {
         case PANE_POPUP: pane_popup(p, says, m->bytes); break;
         case PANE_ASK: pane_ask(p, says, m->bytes); break;
         case PANE_BYE: pane_over(p, 0); break;
+        case PANE_TAKES: case PANE_LEND_FILES: case PANE_LEND_ONE: pane_hear_drag(s, p, says, right); break;
         case PANE_OWN_KEYS: pane_set_own_keys(p, says, m->bytes); break;
         default: break;
     }

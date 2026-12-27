@@ -29,6 +29,13 @@ typedef enum PaneKind {
     PANE_ANSWER,       // The window to the app: the files that were chosen, for token a.
     PANE_BYE,          // The app closed its window.
     PANE_OWN_KEYS = 96,  // The Command chords that it answers before its menus do.
+    // Drags, see pane_drops_mac.inc.
+    PANE_DRAG,         // The window to the app: phase a of the visit b, how in c, at the place of the event, and the name of the board.
+    PANE_TAKES,        // The app to the window: how it takes the visit b, in a.
+    PANE_ARRIVAL,      // The window to the app: promised files, phase a of the number b.
+    PANE_LEND_FILES,   // The app to the window: a drag of files with the number a.
+    PANE_LEND_ONE,     // The app to the window: a drag of a picture or text.
+    PANE_LENT_END,     // The window to the app: how the drag a ended, in b.
 } PaneKind;
 
 typedef enum PaneLook { PANE_LOOK_DARK = 1, PANE_LOOK_KEY = 2, PANE_LOOK_ACTIVE = 4, PANE_LOOK_BOARD = 8 } PaneLook;

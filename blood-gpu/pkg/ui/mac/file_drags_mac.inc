@@ -110,6 +110,11 @@ static NSMutableDictionary<NSNumber *, NSMutableArray<NSNumber *> *> *g_lent_end
 
 static void end_lent(uint32_t takes) {
     UiDragSource *source = drag_source();
+    if (source.host & PANE_HANDLE) {
+        pane_lent_end(source.host, source.number, takes);
+        source.files = nil;
+        return;
+    }
     if (!source.files) return;
     source.files = nil;
     if (!g_lent_ends) g_lent_ends = [NSMutableDictionary dictionary];
@@ -117,6 +122,8 @@ static void end_lent(uint32_t takes) {
     [g_lent_ends[@(source.host)] addObject:@(source.number << 8 | takes)];
     post_wakeup_event();
 }
+
+static uint64_t g_lent_last;
 
 uint64_t blood_ui_lent(uint64_t host) {
     NSMutableArray<NSNumber *> *ends = g_lent_ends[@(host)];
@@ -147,6 +154,7 @@ uint64_t blood_ui_lend_files(uint64_t host, uint64_t movable, const uint8_t *byt
     if (![NSThread isMainThread] || !bytes) return 0;
     @autoreleasepool {
         BORROW_SHELL(s, host);
+        if (s && s->in_pane) return guest_lend_files(s, host, movable != 0uLL, bytes, len);
         bool privately = s && s->headless && g_private_board;
         if (!s || (!privately && (s->headless || !s->window || !s->metal_view || (NSEvent.pressedMouseButtons & 1u) == 0 || menu_is_tracking()))) return 0;
         CGFloat zoom = s->ui_scale > 0.0f ? (CGFloat)s->ui_scale : 1.0, scale = 0;
@@ -175,13 +183,12 @@ uint64_t blood_ui_lend_files(uint64_t host, uint64_t movable, const uint8_t *byt
         }
         CGImageRelease(shown);
         if (wire.bad || files.count == 0) return 0;
-        static uint64_t last;
         UiDragSource *source = drag_source();
         source.host = host;
         source.carried = nil;
         source.files = files;
         source.movable = movable != 0;
-        source.number = ++last;
+        source.number = ++g_lent_last;
         if (privately) {
             [g_private_board clearContents];
             [g_private_board writeObjects:writers];
@@ -194,6 +201,6 @@ uint64_t blood_ui_lend_files(uint64_t host, uint64_t movable, const uint8_t *byt
         }
         // macOS has the pointer now, and keeps the release of the button.
         inbox_push(s, (HostEvent){ .kind = UI_EV_DROP, .mods = UI_DROP_LENT, .t_ns = shell_now_ns(s) });
-        return last;
+        return g_lent_last;
     }
 }

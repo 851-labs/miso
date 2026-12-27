@@ -93,6 +93,8 @@ static void guest_repaint(MacShell *s) {
     pthread_mutex_unlock(&s->mu);
 }
 
+static void guest_hear_drag(MacShell *s, uint64_t host, const PaneMessage *m);  // pane_drops_mac.inc
+
 static void guest_hear(const PaneMessage *m) {
     const PaneSays *says = &m->head.says;
     BORROW_SHELL(s, g_guest.shell);
@@ -127,6 +129,7 @@ static void guest_hear(const PaneMessage *m) {
             keep_answer(g_guest.shell, (uint32_t)says->a, [NSData dataWithBytes:m->bytes length:says->len]);
             break;
         case PANE_CLOSE: inbox_push_quit(s); break;
+        case PANE_DRAG: case PANE_ARRIVAL: case PANE_LENT_END: guest_hear_drag(s, g_guest.shell, m); break;
         default: break;
     }
     post_wakeup_event();
@@ -172,8 +175,8 @@ static bool guest_open(MacShell *s, uint64_t handle) {
     dispatch_source_set_event_handler(g_guest.heard, ^{
         static PaneMessage m;
         while (pane_receive(inbox, &m)) {
-            pane_forget(m.head.port.name);
             @autoreleasepool { guest_hear(&m); }
+            pane_forget(m.head.port.name);
         }
     });
     dispatch_activate(g_guest.heard);
