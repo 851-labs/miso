@@ -66,6 +66,7 @@
 - Go to where a name is defined in Miso Code with a Command-click or F12, and back and forward with Control-minus and Control-Shift-minus, in the Metal prototype. On the definition itself it lists the uses. It says when some files couldn’t be read.
 - Keep the first lines of the functions, types and blocks around the top in sight while scrolling in Miso Code, in the Metal prototype.
 - Open the settings of Miso Code in a window with Command-comma: each row of its list is one page, a search goes through all of them, and commands can get other keys, in the Metal prototype.
+- Walk through the files and the pages of the settings in Miso Code with `j`, `k`, `gg`, `G` and counts when Vim Mode is on, close and open folders with `h` and `l`, open a file with `l` or `o`, and search with `/`, in the Metal prototype.
 - Start Miso Git, a window on a repository with the panels and keys of Lazygit: files, branches, commits with their graph, stashes and changes. For now the repository is made up and no git runs, in the Metal prototype.
 - See in Miso Git how much of what you discarded is still kept for Undo, and delete it with Empty Kept Files, in the Metal prototype.
 - Keep a commit in Miso Git when you quit while its hooks still run, and ask before quitting on it. Say when what shows can be out of date, in the Metal prototype.
