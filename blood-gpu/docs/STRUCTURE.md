@@ -155,7 +155,7 @@ A package uses only those below it, and a folder in a package only those after i
 |---|---|---|
 | `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `file_explorer.browser.screens`, `block`, `replay`, `kit`, `file_explorer.pictures`, `file_explorer.browser.live`, `file_explorer.outside.live`, `file_explorer.drags`, `file_explorer.views.live`, `file_explorer.browser`, `file_explorer.outside`, `file_explorer.views`, `settings.rows`, `settings.files`, `settings`, `disk`, `quitting`, `trial`, `worker`, `bell`, `wording`, `ui` |
 | `apps/pixelbook` | Every part of the app on a page of its own | `chat.window.screens`, `replay`, `kit`, `chat.window`, `chat.conversation`, `chat.ids`, `chat.decisions`, `chat.drafts`, `chat.sidebar`, `chat.accounts`, `chat.server`, `chat.chrome`, `chat.changes.screens`, `chat.conversation.screens`, `chat.accounts.screens`, `chat.server.screens`, `chat.settings`, `chat.files`, `chat.settings.screens`, `chat.sidebar.screens`, `chat.sending.screens`, `chat.samples`, `chat.shortcuts`, `text`, `ui` |
-| `apps/code` | Miso Code, an editor for the files of one folder | `code.screens`, `replay`, `kit`, `code.project.live`, `code.definitions.live`, `settings.files`, `code.project`, `code.definitions`, `settings`, `disk`, `worker`, `bell`, `core`, `ui`, `interface_icons` |
+| `apps/code` | Miso Code, an editor for the files of one folder | `code.screens`, `replay`, `kit`, `code.project.live`, `code.definitions.live`, `settings.files`, `code.project`, `code.definitions`, `settings`, `disk`, `worker`, `bell`, `core`, `ui` |
 | `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `git.repository.live`, `git.repository.screens`, `block`, `disk`, `replay`, `trial`, `quitting`, `worker`, `core`, `bell`, `kit`, `git.repository`, `ui` |
 | `apps/miso` | Miso, a window whose panes are apps of other processes | `miso.panes`, `replay`, `kit`, `ui` |
 | `apps/miso/installed` | The apps that are installed in Miso, and the service that installs and removes them | `core` |
@@ -164,7 +164,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
 | `pkg/tree_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit` |
 | `pkg/file_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit` |
-| `pkg/interface_icons` | Pierre's icons in place of SF Symbols, for an app that asks for them, and a few symbols of our own | `kit` and `ui` in tests |
+| `pkg/interface_icons` | A few symbols of our own, for what no SF Symbol shows | `kit` and `ui` in tests |
 | `pkg/quitting` | Quitting an app that still has something to do: it waits a little, then asks | `core`, `ui` |
 | `pkg/block` | What a tool that fills a pane says to the app around it: its name, commands, toolbar and wishes | `kit`, `ui` |
 | `pkg/kit` | Our tokens and controls | `terminal`, `text`, `ui`, and `appkit` in tests |

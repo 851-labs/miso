@@ -65,9 +65,9 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-## Pierre's interface icons
+## Pierre's lock icon
 
-The interface icons of Miso Code (`pkg/interface_icons/shapes.c`) and the lock in `pkg/tree_icons/shapes.c` come from `@pierre/icons` 0.9.0, https://github.com/pierrecomputer/icons. We changed them: `scripts/icons.py` converted the SVG files to outlines, and turned or mirrored some of them. The package has no NOTICE file.
+The lock in `pkg/tree_icons/shapes.c` comes from `@pierre/icons` 0.9.0, https://github.com/pierrecomputer/icons. We changed it: `scripts/icons.py` converted the SVG file to an outline. The package has no NOTICE file.
 
                                  Apache License
                            Version 2.0, January 2004

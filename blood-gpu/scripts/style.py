@@ -83,6 +83,7 @@ GALLERIES = {"pixelbook": "chat"}
 ALONE = {
     "pkg/appkit": "only the kit's tests use it",
     "pkg/file_icons": "a set of icons for any app, which Miso UI shows",
+    "pkg/interface_icons": "symbols for any app, though only the File Explorer needs one so far",
 }
 # The galleries: what their alerts ask about is made up.
 SHOWS = {"apps/miso-ui", "apps/pixelbook"}

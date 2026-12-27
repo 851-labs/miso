@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turns SVG icons into the outlines that pkg/tree_icons, pkg/file_icons and pkg/interface_icons embed.
+"""Turns SVG icons into the outlines that pkg/tree_icons and pkg/file_icons embed.
 
 Run it after a change to the lists below: python3 scripts/icons.py FOLDER
 
@@ -16,7 +16,7 @@ import file_icons
 from outlines import camel, outline, package, path, table, wrapped
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES, INTERFACE = ROOT / "pkg/tree_icons", ROOT / "pkg/interface_icons"
+FILES = ROOT / "pkg/tree_icons"
 # Drawings that are taken from the older version. 0.0.13 drew the whale of Docker anew, without its containers.
 OLDER = ["docker"]
 
@@ -43,31 +43,6 @@ OWN_ENDINGS = {
     "file-text-duo": "toml plist xml entitlements xcconfig strings pdf properties", "image-duo": "heic heif",
     "lang-c": "inc", "file-zip-duo": "dmg zst",
 }
-
-# The kit's symbols by the name that kit.Symbol gives them, and the icon that stands in for each: turned by that many
-# degrees to the right, or in a mirror. What isn't here keeps its SF Symbol.
-STAND_INS = """
-archivebox=Bin arrow.clockwise=Reload arrow.counterclockwise=Reload/mirror arrow.down=ArrowRight/90
-arrow.down.to.line=Download arrow.triangle.branch=Branch arrow.turn.down.left=Replace arrow.up=ArrowRight/270
-arrow.up.right=ArrowUpRight arrow.up.right.square=Share arrow.uturn.backward=Reply bold=TextBold bolt.circle=Bolt
-book=Book bubble.left=Comment bubble.middle.bottom=Comment calendar=Calendar chart.xyaxis.line=LineGraphAxis
-checkmark=Check checkmark.circle.fill=LinearDone checkmark.shield=ShieldKeyhole chevron.backward=ChevronSm/90
-chevron.down=ChevronSm chevron.forward=ChevronSm/270 chevron.left.forwardslash.chevron.right=Code
-chevron.right=ChevronSm/270 chevron.up.chevron.down=Chevrons circle.fill=CircleFill circle.lefthalf.filled=ColorAuto
-clock=Waiting command=Terminal cpu=Token desktopcomputer=Desktop display=Desktop doc=File doc.on.doc=Copy
-doc.text=FileText ellipsis=Ellipsis exclamationmark.bubble=CommentIssue exclamationmark.circle=Issue
-exclamationmark.triangle=CiWarning exclamationmark.triangle.fill=CiWarningFill eye=Eye eye.slash=EyeSlash folder=Folder
-folder.badge.plus=FolderPlus gearshape=Gear info.circle=Info info.circle.fill=InfoFill italic=TextItalics key=Key
-laptopcomputer=Laptop link=Link list.bullet=ListUnordered lock=Lock lock.open=LockOpen magnifyingglass=Search
-minus=Minus minus.circle=Archived note.text=FileRichText paintpalette=Themes paperclip=Paperclip pencil=Pencil
-person.bubble=Convo person.fill=Person photo=Image pin=Pin plus=Plus plus.forwardslash.minus=SymbolDiffstat
-puzzlepiece=Extensions questionmark.bubble=Question scroll=Logs server.rack=Server sidebar.left=SidebarLeft
-sidebar.right=Sidebar slider.horizontal.3=Switches sparkles=Sparkles square.and.arrow.up=Share
-square.and.pencil=PencilSquircle square.on.square=Copy square.stack.3d.up=Layers strikethrough=TextStrike
-switch.2=Switches tag=Tag terminal=Terminal text.alignleft=Paragraph text.bubble=Comment text.bubble.fill=CommentFill
-textformat=Type trash=Trash tray=Inbox wrench=Wrench xmark=X xmark.circle.fill=CiFailedFill
-"""
-
 
 # In how many steps a gradient fades, each a layer. More can't be told apart at the size of an icon.
 FADE_STEPS = 16
@@ -148,14 +123,6 @@ def layers(svg: str):
     return (w, h), out
 
 
-def turned(shape, how: str, w: float, h: float):
-    def put(x, y):
-        x, y = x - w / 2, y - h / 2
-        x, y = {"mirror": (-x, y), "90": (-y, x), "270": (y, -x), "": (x, y)}[how]
-        return x + w / 2, y + h / 2
-    return [(c, [n for i in range(0, len(p), 2) for n in put(p[i], p[i + 1])]) for c, p in shape]
-
-
 def slug(icon: str) -> str:
     return re.sub(r"^lang-|-duo$|-2$", "", re.sub(r"-duo$", "", icon))
 
@@ -234,26 +201,6 @@ def files(pierre: dict[str, str], other: dict[str, str]) -> None:
     print(f"{len(facts)} tree icons, {(FILES / 'shapes.c').stat().st_size // 1024} KB")
 
 
-def interface(pierre: dict[str, str]) -> None:
-    entries, names = [], []
-    for pair in STAND_INS.split():
-        symbol, icon = pair.split("=")
-        icon, _, how = icon.partition("/")
-        (w, h), parts = layers(pierre[f"svg/Icon{icon}.svg"])
-        entries.append(outline(symbol, (w, h), [[turned(p[0], how, w, h), *p[1:]] for p in parts]))
-        names.append(f'"{symbol}"')
-    (INTERFACE / "shapes.c").write_text(table(
-        "// Stand-ins for SF Symbols, by the same names. Made by scripts/icons.py from Pierre's icons 0.9.0. Don't edit\n"
-        "// it. THIRD_PARTY_NOTICES.md has the license.\n", entries,
-        "void interface_icons_add(void) {\n    static bool there;\n"
-        "    if (!there) ui_add_outlines(shapes, sizeof shapes / sizeof shapes[0]);\n    there = true;\n}\n"))
-    (INTERFACE / "names.blood").write_text(
-        "/// Made by scripts/icons.py from Pierre's icons 0.9.0. Don't edit it.\nnamespace interface_icons\n\n"
-        f"/// The symbols of the kit that have a stand-in.\npub const NAMES: [str; {len(names)}] = [\n"
-        + wrapped(names, "    ", ", ") + "\n]\n")
-    print(f"{len(names)} interface icons, {(INTERFACE / 'shapes.c').stat().st_size // 1024} KB")
-
-
 def main() -> None:
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -266,7 +213,6 @@ def main() -> None:
             assert svg in ours
             ours[svg] = older[svg]
     files(ours, other)
-    interface(other)
     file_icons.write(package(folder, "material-icon-theme-5.27.0.tgz"))
 
 
