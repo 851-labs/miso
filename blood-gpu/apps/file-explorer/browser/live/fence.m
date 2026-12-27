@@ -19,18 +19,20 @@ static bool is_in(const char *path, const char *folder) {
     if (strcmp(folder, "/") == 0) return true;
     return strncmp(path, folder, size) == 0 && (path[size] == 0 || path[size] == '/');
 }
-bool fence_holds(MisoFiles *f, int file) {
+static bool is_within(NSData *posts, int file) {
     struct stat it;
     char path[PATH_MAX], folder[PATH_MAX];
-    if (!f || fstat(file, &it) != 0 || fcntl(file, F_GETPATH, path) != 0) return false;
-    const Post *all = f->fence.bytes;
-    for (size_t i = 0; i < f->fence.length / sizeof(Post); i++) {
+    if (fstat(file, &it) != 0 || fcntl(file, F_GETPATH, path) != 0) return false;
+    const Post *all = posts.bytes;
+    for (size_t i = 0; i < posts.length / sizeof(Post); i++) {
         // A disk that is mounted in one of them is not a part of it.
         if (all[i].disk != it.st_dev || fcntl(all[i].folder, F_GETPATH, folder) != 0) continue;
         if (is_in(path, folder)) return true;
     }
     return false;
 }
+bool fence_holds(MisoFiles *f, int file) { return f && is_within(f->fence, file); }
+bool fence_shows(MisoFiles *f, int file) { return fence_holds(f, file) || (f && is_within(f->shown, file)); }
 // The folder that something is in, with links followed. What isn't a folder has the place of the one that it is in: a
 // file with two names could tell the other one.
 static int check_around(MisoFiles *f, const char *path) {
@@ -69,10 +71,16 @@ int fence_through(MisoFiles *f, const char *path) {
     if (!realpath(path, real)) return fence_at(f, path) ?: ENOENT;
     return fence_at(f, real);
 }
+int fence_shows_through(MisoFiles *f, const char *path) {
+    int file = path[0] == '/' ? open(path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+    bool shows = file >= 0 && fence_shows(f, file);
+    if (file >= 0) close(file);
+    return shows ? 0 : fence_through(f, path);
+}
 int fence_open(MisoFiles *f, const char *path, int *folder) {
     *folder = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (*folder < 0) return fence_through(f, path) ?: errno ?: EIO;
-    if (fence_holds(f, *folder)) return 0;
+    if (fence_shows(f, *folder)) return 0;
     close(*folder);
     *folder = -1;
     return EPERM;
@@ -154,6 +162,24 @@ NSMutableData *fence_make(NSString *folders) {
     if (good && all.length) return all;
     fence_free(all);
     return nil;
+}
+// Named here and nowhere else, so nobody can ask for another. The Mac has its own apps in the second, and Safari in the
+// third.
+NSMutableData *fence_make_shown(void) {
+    static const char *const APPS[] = {"/Applications", "/System/Applications", "/System/Cryptexes/App/System/Applications"};
+    NSMutableData *all = [NSMutableData new];
+    for (size_t i = 0; i < sizeof APPS / sizeof *APPS; i++) {
+        Post one = {.folder = open(APPS[i], O_EVTONLY | O_DIRECTORY | O_CLOEXEC)};
+        struct stat it;
+        if (one.folder < 0) continue;
+        if (fstat(one.folder, &it) != 0) {
+            close(one.folder);
+            continue;
+        }
+        one.disk = it.st_dev;
+        [all appendBytes:&one length:sizeof one];
+    }
+    return all;
 }
 void fence_free(NSMutableData *fence) {
     const Post *all = fence.bytes;

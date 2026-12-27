@@ -10,17 +10,18 @@
 #include <unistd.h>
 
 // Whether what is there is a part of its folder. "..", or a disk that is mounted there, can be outside.
-static int check_own(MisoFiles *f, const Held *h) {
+typedef bool (*Rule)(MisoFiles *f, int file);
+static int check_own(MisoFiles *f, const Held *h, Rule rule) {
     struct stat around;
     if (!S_ISDIR(h->it.st_mode) || fstat(h->folder, &around) != 0) return 0;
     if (around.st_dev == h->it.st_dev && strcmp(h->name, "..") != 0) return 0;
     int own = openat(h->folder, h->name, O_EVTONLY | O_DIRECTORY | O_CLOEXEC);
     if (own < 0) return errno;
-    bool holds = fence_holds(f, own);
+    bool holds = rule(f, own);
     close(own);
     return holds ? 0 : EPERM;
 }
-static int hold_with(MisoFiles *f, const char *path, int links, Held *h) {
+static int hold_with(MisoFiles *f, const char *path, int links, Rule rule, Held *h) {
     char around[PATH_MAX];
     const char *name = strrchr(path, '/');
     *h = (Held){.folder = -1, .name = name && name[1] ? name + 1 : "."};
@@ -32,23 +33,32 @@ static int hold_with(MisoFiles *f, const char *path, int links, Held *h) {
     h->folder = open(around, O_SEARCH | O_DIRECTORY | O_CLOEXEC | links);
     // Nobody learns whether something is outside.
     if (h->folder < 0) return errno == ELOOP ? ELOOP : fence_at(f, path) ?: ENOENT;
-    if (fence_holds(f, h->folder)) return 0;
+    if (rule(f, h->folder)) return 0;
     let_go(h);
     // The top of what is inside is in a folder outside, so it is held itself. `fence_needs` keeps it from going away.
     h->folder = open(path, O_SEARCH | O_DIRECTORY | O_CLOEXEC | (links ? links : O_NOFOLLOW));
     h->name = ".";
-    if (h->folder >= 0 && fence_holds(f, h->folder)) return 0;
+    if (h->folder >= 0 && rule(f, h->folder)) return 0;
     let_go(h);
     return EPERM;
 }
-int hold_free(MisoFiles *f, const char *path, Held *h) { return hold_with(f, path, O_NOFOLLOW_ANY, h); }
-static int look_at(MisoFiles *f, Held *h) {
-    int why = fstatat(h->folder, h->name, &h->it, AT_SYMLINK_NOFOLLOW) == 0 ? check_own(f, h) : errno;
+int hold_free(MisoFiles *f, const char *path, Held *h) {
+    return hold_with(f, path, O_NOFOLLOW_ANY, fence_holds, h);
+}
+static int look_at(MisoFiles *f, Held *h, Rule rule) {
+    int why = fstatat(h->folder, h->name, &h->it, AT_SYMLINK_NOFOLLOW) == 0 ? check_own(f, h, rule) : errno;
     if (why) let_go(h);
     return why;
 }
-int hold(MisoFiles *f, const char *path, Held *h) { return hold_free(f, path, h) ?: look_at(f, h); }
-int hold_through(MisoFiles *f, const char *path, Held *h) { return hold_with(f, path, 0, h) ?: look_at(f, h); }
+int hold(MisoFiles *f, const char *path, Held *h) {
+    return hold_free(f, path, h) ?: look_at(f, h, fence_holds);
+}
+int hold_through(MisoFiles *f, const char *path, Held *h) {
+    return hold_with(f, path, 0, fence_holds, h) ?: look_at(f, h, fence_holds);
+}
+int hold_to_see(MisoFiles *f, const char *path, Held *h) {
+    return hold_with(f, path, 0, fence_shows, h) ?: look_at(f, h, fence_shows);
+}
 void let_go(Held *h) {
     if (h->folder >= 0) close(h->folder);
     h->folder = -1;

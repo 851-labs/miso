@@ -38,10 +38,11 @@ static NSString *target_of(const Held *h, NSString *path) {
     return is_still(h) ? to.path : nil;
 }
 // Follows links and aliases to what they lead to, all of it inside. 0 with its real path, or why not.
-static int lead(MisoFiles *f, NSString *asked, NSString **found) {
+static int lead(MisoFiles *f, NSString *asked, bool only_looks, NSString **found) {
     NSString *at = asked;
     // Nobody learns whether something is there from a question about a place outside.
     int outside = fence_at(f, at.UTF8String);
+    if (outside && only_looks && fence_shows_through(f, at.UTF8String) == 0) outside = 0;
     if (outside) return outside;
     // An alias can lead to another one. A circle ends too.
     for (int i = 0; i < 16; i++) {
@@ -49,7 +50,7 @@ static int lead(MisoFiles *f, NSString *asked, NSString **found) {
         if (!realpath(at.UTF8String, real)) return errno;
         at = @(real);
         Held h;
-        int why = hold(f, real, &h), file;
+        int why = only_looks ? hold_to_see(f, real, &h) : hold(f, real, &h), file;
         if (why) return why;
         bool other = open_at(h.folder, h.name, &h.it, &file) == 0 && is_alias(file, &h.it);
         if (file >= 0) close(file);
@@ -73,8 +74,8 @@ void files_resolve(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t
         later(^{
             NSString *at = nil;
             MisoNews *n = [MisoNews kind:NEWS_FOUND ticket:ticket];
-            int why = lead(f, asked, &at);
-            if (!why) why = item_read(f, n, at.UTF8String, false);
+            int why = lead(f, asked, true, &at);
+            if (!why) why = item_see(f, n, at.UTF8String);
             why ? failed(f, ticket, why) : [f post:n];
         });
     }
@@ -179,7 +180,7 @@ void files_details(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t
         later(^{
             MisoNews *n = [MisoNews kind:NEWS_DETAILS ticket:ticket];
             Held h;
-            int why = hold_through(f, asked.UTF8String, &h), file = -1;
+            int why = hold_to_see(f, asked.UTF8String, &h), file = -1;
             if (!why) {
                 why = item_read_at(f, n, &h, asked.UTF8String);
                 // What can't be read is told without what is in it.
@@ -288,7 +289,7 @@ void files_measure(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t
             Held h;
             int why = hold_folder(f, asked, &h);
             // A single file.
-            if (why == ENOTDIR) why = hold_through(f, asked.UTF8String, &h);
+            if (why == ENOTDIR) why = hold_to_see(f, asked.UTF8String, &h);
             if (why) {
                 failed(f, ticket, why);
                 return;
@@ -415,25 +416,22 @@ static bool fits_words(const Visit *v, uint64_t what, NSString *text, NSArray<NS
     close(file);
     return fits;
 }
+// In a folder, or in several in one. They have a 0 after each.
 void files_find(uint64_t handle, uint64_t ticket, const uint8_t *folder, size_t length, uint64_t what,
                 const uint8_t *words, size_t words_length) {
     @autoreleasepool {
         MisoFiles *f = files_of(handle);
-        NSString *top = text_of(folder, length), *text = text_of(words, words_length);
+        NSMutableArray<NSString *> *tops = [[text_of(folder, length) componentsSeparatedByString:@"\0"] mutableCopy];
+        [tops removeObject:@""];
+        NSString *text = text_of(words, words_length);
         later(^{
             NSArray<NSString *> *all = [text componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-            Held h;
-            int why = hold_folder(f, top, &h);
-            if (why) {
-                failed(f, ticket, why);
-                return;
-            }
             const uint64_t mark = what == FIND_ALL ? FOUND_UNJUDGED : 0;
             __block MisoNews *n = [MisoNews kind:NEWS_LISTED ticket:ticket];
             n->extra = mark;
             __block uint64_t found = 0, seen = 0;
             __block bool cut = false;
-            walk(f, &h, top.UTF8String, true, ^(const Visit *v) {
+            int (^visit)(const Visit *) = ^(const Visit *v) {
                 if (seen++ % 256 == 0 && [f isStopped:ticket]) return ECANCELED;
                 if (v->what == WALK_OUT || v->what == WALK_BAD || v->level == 0) return 0;
                 // Nobody looks for what is hidden, or in the parts of a package.
@@ -452,8 +450,18 @@ void files_find(uint64_t handle, uint64_t ticket, const uint8_t *folder, size_t 
                     n->extra = mark;
                 }
                 return 0;
-            });
-            let_go(&h);
+            };
+            for (NSUInteger i = 0; i < MAX(tops.count, 1u); i++) {
+                Held h;
+                int why = hold_folder(f, tops.count ? tops[i] : @"", &h);
+                if (why && i == 0) {
+                    failed(f, ticket, why);
+                    return;
+                }
+                if (why || cut) continue;
+                walk(f, &h, tops[i].UTF8String, true, visit);
+                let_go(&h);
+            }
             n->extra = 1 | mark | (cut ? FOUND_CUT : 0);
             [f post:n];
         });
@@ -566,7 +574,7 @@ void files_open(uint64_t handle, uint64_t ticket, const uint8_t *paths, size_t l
             for (NSString *path in asked) {
                 NSString *real = nil;
                 if (!path.length || why) continue;
-                why = lead(f, path, &real);
+                why = lead(f, path, false, &real);
                 if (real) [urls addObject:[NSURL fileURLWithPath:real]];
             }
             if (!why && with.length) why = fence_through(f, with.UTF8String);

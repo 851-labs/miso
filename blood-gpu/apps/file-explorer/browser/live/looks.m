@@ -23,7 +23,10 @@
 @end
 
 @implementation MisoFiles
-- (void)dealloc { fence_free(fence); }
+- (void)dealloc {
+    fence_free(fence);
+    fence_free(shown);
+}
 - (void)post:(MisoNews *)one {
     [rest lock];
     // Only the last count of a job is worth telling.
@@ -146,7 +149,7 @@ static void follow(MisoFiles *f, MisoLook *l) {
         failed(f, l->ticket, l->own >= 0 ? ENOENT : ENXIO);
         return;
     }
-    if (!fence_holds(f, l->own)) {
+    if (!fence_shows(f, l->own)) {
         unwatch(l);
         failed(f, l->ticket, EPERM);
         return;
@@ -181,7 +184,7 @@ static void tell_changes(MisoFiles *f, MisoLook *l) {
     MisoNews *n = [MisoNews kind:NEWS_CHANGED ticket:l->ticket];
     for (NSString *path in l->changed) {
         MisoNews *one = [MisoNews kind:0 ticket:0];
-        if (item_read(f, one, path.UTF8String, false) != 0) {
+        if (item_see(f, one, path.UTF8String) != 0) {
             item_read(f, n, path.UTF8String, true);
             continue;
         }
@@ -292,6 +295,7 @@ uint64_t files_new(const uint8_t *folders, size_t length, uint64_t hearing) {
         }
         MisoFiles *f = [MisoFiles new];
         f->fence = fence;
+        f->shown = fence_make_shown();
         f->hearing = hearing;
         f->rest = [NSCondition new];
         f->news = [NSMutableArray new];
@@ -330,7 +334,7 @@ void files_look(uint64_t handle, uint64_t ticket, const uint8_t *paths, size_t l
             @autoreleasepool {
                 int why = ENOENT;
                 for (NSString *path in asked) {
-                    int outside = fence_through(f, path.UTF8String);
+                    int outside = fence_shows_through(f, path.UTF8String);
                     NSString *real = outside ? nil : real_path(path);
                     if (real) [l->folders addObject:real];
                     else if (l->folders.count == 0) why = outside ?: errno;

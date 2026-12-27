@@ -192,6 +192,14 @@ static uint64_t link_kind(MisoFiles *f, int folder, const char *name, const char
     close(file);
     return !inside ? KIND_LINK_NOTHING : is_dir ? KIND_LINK_FOLDER : KIND_LINK_FILE;
 }
+// What Spotlight says that an app holds, or 0. To count it would take long.
+static uint64_t size_of_app(const char *path) {
+    MDItemRef app = MDItemCreate(NULL, (__bridge CFStringRef)(@(path) ?: @""));
+    if (!app) return 0;
+    id size = CFBridgingRelease(MDItemCopyAttribute(app, CFSTR("kMDItemLogicalSize")));
+    CFRelease(app);
+    return [size isKindOfClass:NSNumber.class] ? [size unsignedLongLongValue] : 0;
+}
 // `at` is its name in the open folder, `path` and `name` are what is told.
 static void add_item(MisoFiles *f, MisoNews *into, int folder, const char *at, const char *path, const char *name,
                      const Fact *it, bool made_up) {
@@ -257,7 +265,9 @@ static void add_item(MisoFiles *f, MisoNews *into, int folder, const char *at, c
                   : kind == KIND_ALIAS  ? @"com.apple.alias-file" : class[0];
     [into number:kind];
     [into number:flags];
-    [into number:is_dir ? 0 : (uint64_t)it->size + 1];
+    // Only of the Mac's apps, which stay as they are. Spotlight can be late with those that a job works with.
+    uint64_t holds = kind == KIND_PACKAGE && !fence_holds(f, folder) ? size_of_app(path) : 0;
+    [into number:!is_dir ? (uint64_t)it->size + 1 : holds ? holds + 1 : 0];
     [into number:is_dir ? 0 : (uint64_t)it->on_disk + 1];
     [into number:date(it->created)];
     [into number:date(it->modified)];
@@ -307,6 +317,14 @@ int item_read_at(MisoFiles *f, MisoNews *into, const Held *h, const char *path) 
     }
     add_item(f, into, h->folder, h->name, real, strrchr(real, '/') + 1, &it, made_up);
     return 0;
+}
+int item_see(MisoFiles *f, MisoNews *into, const char *path) {
+    Held h;
+    int why = hold_to_see(f, path, &h);
+    if (why) return why;
+    why = item_read_at(f, into, &h, path);
+    let_go(&h);
+    return why;
 }
 int item_read(MisoFiles *f, MisoNews *into, const char *path, bool gone) {
     if (gone) {

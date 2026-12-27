@@ -62,6 +62,8 @@ enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_SHORT = 8, FLA
     NSMutableDictionary<NSNumber *, NSMutableDictionary<NSString *, NSData *> *> *originals;
     // The folders to stay in, which `fence.m` knows how to read.
     NSMutableData *fence;
+    // Those that may only be looked at, in the same way.
+    NSMutableData *shown;
     // Jobs read it while they work, without the lock of the news.
     _Atomic bool over;
 }
@@ -80,7 +82,13 @@ bool fence_holds(MisoFiles *f, int file);
 int fence_at(MisoFiles *f, const char *path);
 // And for what a link at the end leads to.
 int fence_through(MisoFiles *f, const char *path);
-// Opens a folder inside to read it. 0, or why not.
+// What is only looked at can also be where the Mac has its apps. Nothing that changes, opens or copies a file may ask
+// these two, or `hold_to_see`, `item_see` and `fence_open`.
+bool fence_shows(MisoFiles *f, int file);
+int fence_shows_through(MisoFiles *f, const char *path);
+// The folders of the apps, for `shown`.
+NSMutableData *fence_make_shown(void);
+// Opens a folder to read it. 0, or why not.
 int fence_open(MisoFiles *f, const char *path, int *folder);
 NSArray<NSString *> *fence_folders(MisoFiles *f);
 // Whether something is a folder of the fence, or has one somewhere in it. It stays where it is, whoever asks.
@@ -100,6 +108,8 @@ typedef struct {
 int hold(MisoFiles *f, const char *path, Held *h);
 // The same where links on the way are fine: they are followed once.
 int hold_through(MisoFiles *f, const char *path, Held *h);
+// The same for what is only looked at.
+int hold_to_see(MisoFiles *f, const char *path, Held *h);
 // For a place where nothing is yet, so `it` says nothing.
 int hold_free(MisoFiles *f, const char *path, Held *h);
 void let_go(Held *h);
@@ -130,6 +140,8 @@ int walk(MisoFiles *f, const Held *top, const char *path, bool stays, int (^visi
 
 // Adds what is at `path` to the news. 0, or why not. `gone` puts one without anything but its path there instead.
 int item_read(MisoFiles *f, MisoNews *into, const char *path, bool gone);
+// The same for what is only looked at.
+int item_see(MisoFiles *f, MisoNews *into, const char *path);
 // The same for something that is held.
 int item_read_at(MisoFiles *f, MisoNews *into, const Held *h, const char *path);
 // Reads a folder and gives each piece to `piece`, which returns whether to go on. 0, or why not.
