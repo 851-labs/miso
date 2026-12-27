@@ -1,0 +1,98 @@
+/// What goes over the stream. A frame is its length in four bytes, its kind in one, and the rest. A long message is
+/// several frames. The other end can send anything, so whatever isn't like this is refused.
+namespace remote
+
+/// The longest frame, without its length.
+const FRAME: u64 = 262_144
+/// The longest message. A folder with a million files comes in pieces that are shorter.
+pub const MOST: u64 = 268_435_456
+/// Nothing longer counts before both ends know each other.
+const HELLO_MOST: u64 = 4096
+priv const HEAD: u64 = 4
+
+/// Nobody can read what came.
+@derive(Copy, Eq, Show) struct Garbled {}
+
+@derive(Copy, Eq, Show) enum Kind {
+    Hello
+    /// Instead of `Hello`: why this end won't work.
+    No
+    /// The start of a message, or more of it.
+    Part
+    /// The end of a message, or all of it.
+    Last
+}
+priv fn Kind.number(k: Kind) -> u8 { match k { .Hello => 1, .No => 2, .Part => 3, .Last => 4 } }
+priv fn Kind.of(n: u8) -> Kind fails { Garbled } {
+    match n { 1 => .Hello, 2 => .No, 3 => .Part, 4 => .Last, _ => fail Garbled {} }
+}
+
+/// Adds a message to what goes out. False if it is too long, and then nothing is added.
+fn put_message<T: bind.Pack>(mut out: std.bytes.Bytes, message: T, most: u64) -> bool {
+    let bytes: buf<u8> = std.buf.new<u8>()
+    message.pack(mut bytes)
+    let (at, len) = (0u64, bytes.len())
+    if len > most { return false }
+    while len - at > FRAME - 1 {
+        put_frame(mut out, .Part, std.buf.slice_u8(bytes, at, at + FRAME - 1))
+        at += FRAME - 1
+    }
+    put_frame(mut out, .Last, std.buf.slice_u8(bytes, at, len))
+    true
+}
+fn put_frame(mut out: std.bytes.Bytes, kind: Kind, bytes: [u8]) {
+    out.push_u32_le((bytes.len() + 1).to_u32())
+    out.push_byte(kind.number())
+    out.push_bytes(bytes)
+}
+
+struct Message { kind: Kind, bytes: Vec<u8> }
+/// Reads all of it as one value.
+fn Message.read<T: bind.Pack>(m: Message) -> T fails { Garbled } {
+    try {
+        let r = bind.reader_with_limit(m.bytes, MOST)?
+        let value: T = bind.Pack.unpack(m.bytes, mut r)?
+        bind.finished(m.bytes, r)?
+        value
+    } catch { bind.TooLarge { .. } | std.Malformed { .. } => fail Garbled {} }
+}
+
+/// Makes messages of what comes in, whatever pieces it comes in.
+struct Inlet {
+    /// As it came. What is before `at` was read.
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv at: u64 = 0
+    /// The parts of a message so far.
+    priv whole: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The longest message that counts.
+    most: u64 = HELLO_MOST
+}
+/// The next message, if all of it is there. After a failure nothing more can be read.
+fn Inlet.next(mut i: Inlet) -> Option<Message> fails { Garbled } {
+    loop {
+        let there = i.bytes.len() - i.at
+        let len = if there < HEAD { 0 } else { i.length() }
+        if there >= HEAD && (len == 0 || len > FRAME) { fail Garbled {} }
+        if there < HEAD || there < HEAD + len {
+            i.bytes.consume(i.at)
+            i.at = 0
+            return .None
+        }
+        let from = i.at + HEAD
+        i.at = from + len
+        let kind = Kind.of(i.bytes.view_of()[from])?
+        // Parts without anything in them would go on forever.
+        if kind is .Part && len == 1 || i.whole.len() + len - 1 > i.most { fail Garbled {} }
+        if (kind is .Hello | .No) && !i.whole.is_empty() { fail Garbled {} }
+        i.whole.push_bytes(i.bytes.view_of()[from + 1..i.at])
+        if kind is .Part { continue }
+        let bytes = std.mem.replace(mut i.whole, std.bytes.Bytes.new())
+        return .Some(Message { kind, bytes: bytes.into_vec() })
+    }
+}
+priv fn Inlet.length(i: Inlet) -> u64 {
+    let all = i.bytes.view_of()
+    let len: u64 = 0
+    for k in 0..HEAD { len = len * 256 + all[i.at + HEAD - 1 - k].to_u64() }
+    len
+}
