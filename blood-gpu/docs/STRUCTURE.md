@@ -24,6 +24,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | One feature of the chat: accounts, server access, settings, files, the sidebar, places, decisions, changes | `apps/chat/NAME` |
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, and `pkg/settings/rows` for the rows of their window |
 | The files of a project, for Miso Code | `apps/code/project`. Its windows are `apps/code/screens` |
+| The tiles beside the pages of Miso Code’s settings | `scripts/page_icons.py`, which draws them for `apps/code/page_icons` |
 | The terminal of Miso Code | `apps/code/screens/console.blood`, and `apps/code/shell` for the programs in it |
 | Messages that aren’t sent yet | `apps/chat/drafts` |
 | The composer, sending a message, stopping a turn | `apps/chat/sending` |

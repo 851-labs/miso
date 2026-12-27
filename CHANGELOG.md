@@ -104,6 +104,7 @@
 - Center the steps in the path bar of the File Explorer in the Metal prototype.
 - Leave Shared and AirDrop out of the side bar of the File Explorer in the Metal prototype, as nothing could be shown there.
 - See the menus of an app in a pane of Miso in the menu bar, drag files, text and pictures to and from it, and let VoiceOver read and use it, in the Metal prototype.
+- Choose the icons of files and folders in Miso Code: Tree Icons, the more colorful File Icons, or plain Symbols. The pages of its settings have small tiles in color. Both are in the Metal prototype.
 - Show the branch in Miso Code, with how many commits there are to pull and to push, in the Metal prototype. It counts what git fetched last.
 - Run your shell in a panel under the files of Miso Code with ⌃` or ⌘J, in the Metal prototype. It ends when you close the project or quit.
 - Show relative line numbers in Miso Code while Vim Mode is on, in the Metal prototype. `:set norelativenumber` turns them off until the app quits.

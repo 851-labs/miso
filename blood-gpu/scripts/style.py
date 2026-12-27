@@ -83,7 +83,6 @@ GALLERIES = {"pixelbook": "chat"}
 ALONE = {
     "pkg/appkit": "only the kit's tests use it",
     "pkg/remote": "the other apps have their workers inside, and nothing in it is about files",
-    "pkg/file_icons": "a set of icons for any app, which Miso UI shows",
     "pkg/interface_icons": "symbols for any app, though only the File Explorer needs one so far",
 }
 # The galleries: what their alerts ask about is made up.
@@ -96,7 +95,7 @@ KINDS = {
     "pkg/wording": "model",
     "apps/chat/chrome": "screens", "apps/chat/samples": "screens", "apps/chat/shortcuts": "screens",
     "apps/file-explorer/drags": "screens", "apps/file-explorer/panels": "screens", "apps/file-explorer/pictures": "screens", "apps/miso/panes": "screens", "pkg/block": "screens",
-    "pkg/brand": "screens",
+    "pkg/brand": "screens", "apps/code/page_icons": "screens", "pkg/file_icons": "screens",
     "pkg/interface_icons": "screens", "pkg/kit": "screens", "pkg/quitting": "screens", "pkg/tree_icons": "screens", "pkg/ui": "screens",
     "apps/chat/connection": "live", "apps/chat/desk": "live", "apps/file-explorer/crash-tester": "live",
     "apps/file-explorer/backend": "live", "pkg/trial": "live",
