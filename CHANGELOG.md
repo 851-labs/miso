@@ -84,6 +84,7 @@
 - Keep what was typed in a file whose save fails while Miso Code asks about another one, in the Metal prototype.
 - Say why when Miso Code can’t show a file in the Finder, in the Metal prototype. Nothing happened when it was gone.
 - Try the File Explorer in a window with real files in a throwaway folder from `./b drive box`, in the Metal prototype. It still refuses your own folders.
+- Match the Finder’s side bar headings, light up toolbar buttons in one shape under the pointer, and make the File Explorer’s search field glass, in the Metal prototype.
 
 ## 0.2.0 · 2026-12-24
 
