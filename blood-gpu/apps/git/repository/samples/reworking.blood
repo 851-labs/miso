@@ -10,6 +10,8 @@ struct Course {
     /// The branch that a rebase is about, and where it was. HEAD is at no branch while it goes on.
     home: Option<Named> = .None
     of: u64 = 0
+    /// It stopped after a commit, for the person to amend it.
+    waits: bool = false
     onto: Option<git.repository.Oid> = .None
 }
 
@@ -18,9 +20,9 @@ fn GitWorld.rework(mut w: GitWorld, what: git.repository.Rework, from: git.repos
         .Onto(spot) => ["rebase", match spot.tip {
             .Branch(n) | .Remote(n) | .Tag(n) => n.clone(), .Head | .All | .At(_) => spot.at.short()
         }]
-        .Pick(id) => ["cherry-pick", id.short()], .Revert(id) => ["revert", id.short()]
+        .Pick(all) => named("cherry-pick", all), .Revert(all) => named("revert", all)
         .Back { to, keeps } => ["reset", if keeps { "--soft" } else { "--keep" }, to.short()]
-        .Rewrite { commit, .. } => ["rebase", "-i", "${commit.short()}^"]
+        .Rewrite { commits, .. } => ["rebase", "-i", "${if commits.is_empty() { "" } else { commits[0].short() }}^"]
     }
     if w.trouble(words) is .Some(t) { return t }
     let now = w.status()
@@ -40,7 +42,7 @@ fn GitWorld.rework(mut w: GitWorld, what: git.repository.Rework, from: git.repos
             ]
             if !w.begin_course(turns, .Some(spot.at.clone()), .None) { return w.fails(.InTheWay) }
         }
-        .Rewrite { commit, how } => {
+        .Rewrite { commits, how } => {
             if !is_clean { return w.fails(.Git) }
             let line: Vec<git.repository.Oid> = []
             let at: Option<git.repository.Oid> = .Some(head)
@@ -48,24 +50,33 @@ fn GitWorld.rework(mut w: GitWorld, what: git.repository.Rework, from: git.repos
                 line.push(id.clone())
                 at = w.parent_of(i)
             }
-            let i = line.find_index({ id => id == commit }) ?? return w.fails(.Missing)
-            let turns = how.turns(commit, line) ?? return w.fails(.Git)
-            let oldest = how.oldest(commit, line) ?? return w.fails(.Git)
-            for one in line.slice(0, i + 1) {
-                if w.commits[w.find(one) ?? 0].commit.parents.len() > 1 { return w.fails(.Git) }
+            let there = w.reach([w.head_at() ?? return w.fails(.Missing)])
+            for id in commits { if !(w.find(id) is .Some(i) && there[i]) { return w.fails(.Missing) } }
+            let last: u64 = 0
+            for id in commits { last = std.num.max(last, line.find_index({ one => one == id }) ?? line.len() - 1) }
+            if line.slice(0, last + 1).any({ id => w.commits[w.find(id) ?? 0].commit.parents.len() > 1 }) {
+                if commits.len() != 1 || !w.rewrite_among(commits[0], how) { return w.fails(.Git) }
+                return w.done(words, .None)
             }
+            let turns = how.turns(commits, line) ?? return w.fails(.Git)
+            let oldest = line[turns.len() - 1].clone()
+            if w.commits[w.find(oldest) ?? 0].commit.parents.len() > 1 { return w.fails(.Git) }
             let message: Option<git.repository.Message> = if how is .Reword(m) { .Some(m.clone()) } else { .None }
             let base = w.parent_of(w.find(oldest) ?? 0)
             if !w.begin_course(turns, base, message) { return w.fails(.InTheWay) }
         }
-        .Pick(id) | .Revert(id) => {
-            let i = w.find(id) ?? return w.fails(.Missing)
+        .Pick(all) | .Revert(all) => {
+            for id in all { if w.find(id) is .None { return w.fails(.Missing) } }
+            if all.is_empty() { return w.fails(.Missing) }
             let is_back = what is .Revert(_)
-            let turn = git.repository.Turn { word: if is_back { "revert" } else { "pick" }, at: id.clone() }
-            if w.is_in_the_way(w.commits[i].tree, w.tree_at(w.parent_of(i))) { return w.fails(.InTheWay) }
-            let doing: git.repository.Doing = if is_back { .Reverting(id.clone()) } else { .Picking(id.clone()) }
+            let word = if is_back { "revert" } else { "pick" }
+            for id in all {
+                let i = w.find(id) ?? continue
+                if w.is_in_the_way(w.commits[i].tree, w.tree_at(w.parent_of(i))) { return w.fails(.InTheWay) }
+            }
             let was = w.steps.len()
-            if w.redo(Course { turn }, doing) && w.steps.len() == was { return w.fails(.Git) }
+            let left = [git.repository.Turn { word: word.clone(), at: id.clone() } for id in all]
+            if w.run_picks(Course { left }) && w.steps.len() == was { return w.fails(.Git) }
         }
         .Back { to, keeps } => {
             if w.find(to) is .None { return w.fails(.Missing) }
@@ -109,6 +120,17 @@ priv fn GitWorld.begin_course(
     w.run_course(Course { left: turns.clone(), words: words.clone(), home, of: turns.len(), onto })
     true
 }
+/// Commits that come from elsewhere, or are taken back, one after the other. False if a conflict stops it.
+priv fn GitWorld.run_picks(mut w: GitWorld, course: Course) -> bool {
+    let c = course.clone()
+    while !c.left.is_empty() {
+        c.turn = c.left[0].clone()
+        c.left = c.left.slice(1, c.left.len())
+        let id = c.turn.at.clone()
+        if !w.redo(c, if c.turn.word == "revert" { .Reverting(id) } else { .Picking(id) }) { return false }
+    }
+    true
+}
 /// Does what is left, until a conflict stops it.
 priv fn GitWorld.run_course(mut w: GitWorld, course: Course) {
     let c = course.clone()
@@ -121,6 +143,11 @@ priv fn GitWorld.run_course(mut w: GitWorld, course: Course) {
             step: c.of - c.left.len(), of: c.of, from: .Some(home.at.clone()), onto: c.onto.clone()
         }
         if !w.redo(c, doing) { return }
+        if c.turn.word == "edit" {
+            c.waits = true
+            w.joining = .Some(Joining { from: c.turn.at.clone(), title: "", apart: [], doing, course: c.clone() })
+            return
+        }
     }
     let end = w.head_at()
     w.on = home.name.clone()
@@ -157,6 +184,106 @@ priv fn GitWorld.keep_step(mut w: GitWorld, c: Course, title: str) {
 }
 /// The conflicts of a step are decided.
 fn GitWorld.go_on_with(mut w: GitWorld, j: Joining) {
-    w.keep_step(j.course, j.title)
-    if j.doing is .Rebasing { .. } { w.run_course(j.course) }
+    if !j.course.waits { w.keep_step(j.course, j.title) } else if w.head_at() is .Some(id) && w.find(id) is .Some(i) {
+        // What is staged by now belongs to the commit.
+        let c = w.commits[i].commit.clone()
+        let message = git.repository.Message { title: c.subject, body: c.body }
+        if w.commits[i].tree.files != w.index.files { let _ = w.record(c.parents, message, "edit") }
+    }
+    if j.doing is .Rebasing { .. } { w.run_course(Course { waits: false, ..j.course.clone() }) }
+        else { let _ = w.run_picks(j.course) }
+}
+/// A commit with merges after it. All that comes after is made once more, and nothing happens if there is a conflict.
+priv fn GitWorld.rewrite_among(mut w: GitWorld, id: git.repository.Oid, how: git.repository.Rewrite) -> bool {
+    let i = w.find(id) ?? return false
+    let head = w.head_at() ?? return false
+    let there = w.reach([head.clone()])
+    if w.commits[i].commit.parents.len() > 1 || how is .Edit { return false }
+    // The lower and the upper of two that have to be next to each other.
+    let pair: Option<(u64, u64)> = .None
+    if how.takes_older() { pair = .Some((w.find(w.parent_of(i) ?? return false) ?? return false, i)) }
+    if how is .Later {
+        let above = [n for n in 0..there.len() if there[n] && w.commits[n].commit.parents.contains(id)]
+        if above.len() != 1 { return false }
+        pair = .Some((i, above[0]))
+    }
+    if pair is .Some((low, high)) {
+        let at = w.commits[low].commit.id.clone()
+        let children = [n for n in 0..there.len() if there[n] && w.commits[n].commit.parents.contains(at)]
+        let is_plain = w.commits[low].commit.parents.len() < 2 && w.commits[high].commit.parents.len() == 1
+        if children.len() != 1 || !is_plain { return false }
+    }
+    let (work, index, on, at, steps, many) = (
+        w.work.clone(), w.index.clone(), w.on.clone(), w.at.clone(), w.steps.clone(), w.commits.len()
+    )
+    w.on = ""
+    // What each old commit is now.
+    let now: Map<str, git.repository.Oid> = Map.new()
+    let is_torn = false
+    for n in 0..many {
+        if !there[n] { continue }
+        let c = w.commits[n].commit.clone()
+        let parents = [(now.lookup(p.hex) ?? p).clone() for p in c.parents]
+        let new: Option<git.repository.Oid> = if pair is .Some((low, high)) && (n == low || n == high) {
+            if n == low { continue }
+            let before = w.commits[low].commit.parents.clone()
+            if how is .Earlier | .Later {
+                match w.redo_on(high, before) { .Some(one) => w.redo_on(low, [one]), .None => .None }
+            } else { w.melt(low, high, how is .Squash) }
+        } else if n == i {
+            match how {
+                .Drop => if parents.is_empty() { .None } else { .Some(parents[0].clone()) }
+                .Reword(m) => w.redo_on(n, parents, .Some(m.clone()))
+                .Edit | .Squash | .Fixup | .Earlier | .Later => .None
+            }
+        } else if parents == c.parents { continue } else { w.redo_on(n, parents) }
+        let .Some(new) = new else {
+            is_torn = true
+            break
+        }
+        now.insert(c.id.hex.clone(), new)
+    }
+    w.on = on
+    w.at = at
+    if is_torn {
+        w.work = work
+        w.index = index
+        w.steps = steps
+        while w.commits.len() > many { let _ = w.commits.try_pop() }
+        return false
+    }
+    w.steps = steps
+    let end = (now.lookup(head.hex) ?? head).clone()
+    w.stand_on(.Some(end.clone()))
+    w.lead(end, "rebase (finish)")
+    true
+}
+/// The index and the files of this commit. What git doesn't follow stays.
+priv fn GitWorld.stand_on(mut w: GitWorld, at: Option<git.repository.Oid>) {
+    let tree = w.tree_at(at)
+    for p in all_paths([w.index.paths(), tree.paths()]) { w.work.set(p, tree.get(p)) }
+    w.index = tree
+}
+/// What a commit changed, with other parents. Nothing if that is a conflict.
+priv fn GitWorld.redo_on(
+    mut w: GitWorld, i: u64, parents: Vec<git.repository.Oid>, words: Option<git.repository.Message> = .None
+) -> Option<git.repository.Oid> {
+    let start: Option<git.repository.Oid> = if parents.is_empty() { .None } else { .Some(parents[0].clone()) }
+    w.stand_on(start.clone())
+    w.at = start
+    let (own, was, c) = (w.commits[i].tree.clone(), w.tree_at(w.parent_of(i)), w.commits[i].commit.clone())
+    if !w.blend(was, own, "").is_empty() { return .None }
+    .Some(w.record(parents, words ?? git.repository.Message { title: c.subject, body: c.body }, "rebase"))
+}
+/// Both in one, with the words of the lower one, and those of the other after them.
+priv fn GitWorld.melt(mut w: GitWorld, low: u64, high: u64, both: bool) -> Option<git.repository.Oid> {
+    let (a, b) = (w.commits[low].commit.clone(), w.commits[high].commit.clone())
+    w.stand_on(.Some(b.id.clone()))
+    let body = if both { "${a.body}\n\n${b.subject}".trim().clone() } else { a.body }
+    .Some(w.record(a.parents, git.repository.Message { title: a.subject, body }, "rebase"))
+}
+priv fn named(word: str, all: Vec<git.repository.Oid>) -> Vec<str> {
+    let out: Vec<str> = [word.clone()]
+    for id in all { out.push(id.short()) }
+    out
 }

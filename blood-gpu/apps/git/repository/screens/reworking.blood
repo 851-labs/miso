@@ -5,15 +5,58 @@ priv const STAY: str = "The old commits stay in the reflog."
 
 /// The commit that the keyboard is on, of the branch that is checked out, and its place in the list.
 priv fn State.own_commit(s: State) -> Option<u64> { if s.tab() == .Some(.Commits) { s.at(.Commits) } else { .None } }
-/// Whether git can do it to the commit here. No merge may be made once more.
+/// The chosen commits of a tab, as places in its list, the newest first.
+priv fn State.chosen_in(s: State, t: Tab) -> Vec<u64> {
+    let l: view List = s.lists[index(t)]
+    [l.shown[row] for row in l.rows.picks.rows() if row < l.shown.len()]
+}
+/// How many there are. It copies nothing.
+fn State.count_chosen(s: State) -> u64 {
+    match s.tab() { .Some(t) => s.lists[index(t)].rows.picks.count(), .None => 0 }
+}
+/// The commit before this one, if nothing else comes from that one.
+priv fn State.below(s: State, i: u64) -> Option<u64> {
+    if s.commits[i].parents.len() != 1 { return .None }
+    let id: view git.repository.Oid = s.commits[i].parents[0]
+    for n in 0..s.commits.len() {
+        if n != i && s.commits[n].parents.contains(id) { return .None }
+        if s.commits[n].id == id { return if s.commits[n].parents.len() > 1 { .None } else { .Some(n) } }
+    }
+    .None
+}
+/// The one that comes from this one, if it is the only one and no merge.
+priv fn State.above(s: State, i: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    for n in 0..i {
+        if !s.commits[n].parents.contains(s.commits[i].id) { continue }
+        if out is .Some(_) || s.commits[n].parents.len() > 1 { return .None }
+        out = .Some(n)
+    }
+    out
+}
+/// A merge is this one or comes after it.
+priv fn State.has_merge_from(s: State, i: u64) -> bool {
+    for n in 0..std.num.min(i + 1, s.commits.len()) { if s.commits[n].parents.len() > 1 { return true } }
+    false
+}
+/// Whether git can do it to the chosen commits. It is asked for in each frame, so it copies nothing.
 fn State.can_rewrite(s: State, a: Act) -> bool {
-    if !(s.status.doing is .Nothing) { return false }
-    let .Some(i) = s.own_commit() else { return false }
+    if !(s.status.doing is .Nothing) || s.tab() != .Some(.Commits) { return false }
+    let l: view List = s.lists[index(.Commits)]
+    let n = l.rows.picks.count()
+    let .Some(first) = l.rows.picks.first() else { return false }
+    if first >= l.shown.len() { return false }
     let takes_older = a is .Squash | .Fixup | .MoveDown
-    if a is .MoveUp && i == 0 || takes_older && i + 1 >= s.commits.len() { return false }
-    let last = if takes_older { i + 1 } else { i }
-    for n in 0..last + 1 { if s.commits[n].parents.len() > 1 { return false } }
-    true
+    if n == 1 {
+        let i = l.shown[first]
+        if takes_older { return s.below(i) is .Some(_) }
+        return if a is .MoveUp { s.above(i) is .Some(_) } else { s.commits[i].parents.len() < 2 }
+    }
+    if a is .Reword | .EditCommit || a is .MoveUp && l.shown[first] == 0 { return false }
+    let last = l.shown[first]
+    for row in first..l.shown.len() { if l.rows.picks.has(row) { last = l.shown[row] } }
+    if takes_older { last += 1 }
+    last < s.commits.len() && !s.has_merge_from(last)
 }
 /// Whether there is a commit for `C`, `t` or `g`.
 fn State.can_rework(s: State, a: Act) -> bool {
@@ -21,27 +64,34 @@ fn State.can_rework(s: State, a: Act) -> bool {
     let (tab, here) = (s.tab(), s.commit_here())
     if a is .Rebase && tab == .Some(.Local) { return s.branch() is .Some(b) && !b.is_head }
     if a is .Rebase { return tab == .Some(.Remotes) && here is .Some(_) }
-    if a is .CherryPick { return tab is .Some(.Log | .Reflog) && here is .Some(_) }
-    if a is .Revert { return s.own_commit() is .Some(_) }
-    tab is .Some(.Commits | .Reflog) && here is .Some(id) && s.status.head.at != .Some(id)
+    if a is .CherryPick { return tab is .Some(.Log | .Reflog) && s.count_chosen() > 0 }
+    if a is .Revert { return tab == .Some(.Commits) && s.count_chosen() > 0 }
+    tab is .Some(.Commits | .Reflog) && s.count_chosen() == 1 && here is .Some(id) && s.status.head.at != .Some(id)
 }
 /// A remote has this commit already, and refuses the branch once it is another one.
 priv fn State.is_shared(s: State, i: u64) -> bool {
     s.status.head.track is .Some(t) && !t.is_gone && i >= t.ahead
 }
 priv fn State.warning(s: State, i: u64) -> str {
+    let again = if s.has_merge_from(i) { " Merges after it are made again, and their conflicts come back." } else { "" }
     if s.status.head.track is .Some(t) && s.is_shared(i) {
-        " “${t.name}” has it already, and refuses a push after this."
-    } else { "" }
+        "$again “${t.name}” has it already, and refuses a push after this."
+    } else { again }
+}
+fn commits_words(all: Vec<git.repository.Oid>) -> str {
+    if all.len() == 1 { all[0].short() } else { "${all.len()} commits" }
 }
 fn State.rework(mut s: State, what: git.repository.Rework, from: git.repository.Stand) needs { git.repository.Join } {
     let .Some(r) = s.repo else { return }
     let did = match what {
-        .Onto(_) => "Rebased", .Pick(id) => "Picked ${id.short()}", .Revert(id) => "Reverted ${id.short()}"
+        .Onto(_) => "Rebased", .Pick(all) => "Picked ${commits_words(all)}", .Revert(all) => "Reverted ${commits_words(all)}"
         .Back { to, .. } => "Reset to ${to.short()}"
-        .Rewrite { commit, how } => match how {
-            .Reword(_) => "Reworded ${commit.short()}", .Squash | .Fixup => "Squashed ${commit.short()}"
-            .Drop => "Dropped ${commit.short()}", .Earlier | .Later => "Moved ${commit.short()}"
+        .Rewrite { commits, how } => {
+            let did = match how {
+                .Reword(_) => "Reworded", .Squash | .Fixup => "Squashed", .Drop => "Dropped", .Earlier | .Later => "Moved"
+                .Edit => "Stopped at"
+            }
+            "$did ${commits_words(commits)}"
         }
     }
     s.expect(git.repository.Join.rework(r, what, from), .Did(did))
@@ -54,14 +104,28 @@ fn State.ask_rework(mut s: State, a: Act, mut cmds: ui.Cmds<Msg>) needs { git.re
         let title = "Do you want to rebase “$here” onto “$onto”?"
         return s.ask_question(title, "$text $STAY", "Rebase", .Onto(spot), mut cmds)
     }
-    let .Some(id) = s.commit_here() else { return }
+    if a is .Reset {
+        if s.commit_here() is .Some(id) { s.ask_reset(id, mut cmds) }
+        return
+    }
+    if !(a is .CherryPick | .Revert) { return s.ask_rewrite(a, mut cmds) }
+    let .Some(t) = s.tab() else { return }
+    // The newest is the first here, and so it is the first that is taken back, but the last that is picked.
+    let all: Vec<git.repository.Oid> = []
+    for i in s.chosen_in(t) {
+        if t is .Reflog { all.push(s.steps[i].at.clone()) } else if t is .Log { all.push(s.main.commits[i].id.clone()) }
+            else { all.push(s.commits[i].id.clone()) }
+    }
+    if all.is_empty() { return }
+    let (words, is_one) = (commits_words(all), all.len() == 1)
     if a is .CherryPick {
-        let title = "Do you want to cherry-pick ${id.short()} onto “$here”?"
-        s.ask_question(title, "What it changed becomes a new commit there.", "Cherry-Pick", .Pick(id), mut cmds)
-    } else if a is .Revert {
-        let title = "Do you want to revert ${id.short()}?"
-        s.ask_question(title, "A new commit takes back what it changed.", "Revert", .Revert(id), mut cmds)
-    } else if a is .Reset { s.ask_reset(id, mut cmds) } else { s.ask_rewrite(a, mut cmds) }
+        all.reverse()
+        let text = if is_one { "What it changed becomes a new commit there." } else { "Each becomes a new commit there." }
+        s.ask_question("Do you want to cherry-pick $words onto “$here”?", text, "Cherry-Pick", .Pick(all), mut cmds)
+    } else {
+        let text = if is_one { "A new commit takes back what it changed." } else { "A new commit for each takes it back." }
+        s.ask_question("Do you want to revert $words?", text, "Revert", .Revert(all), mut cmds)
+    }
 }
 priv fn State.ask_question(
     s: State, title: str, text: str, yes: str, what: git.repository.Rework, mut cmds: ui.Cmds<Msg>
@@ -84,28 +148,45 @@ priv fn State.ask_reset(s: State, to: git.repository.Oid, mut cmds: ui.Cmds<Msg>
 }
 /// Moving a commit that nobody else has asks nothing, as it can be moved back.
 priv fn State.ask_rewrite(mut s: State, a: Act, mut cmds: ui.Cmds<Msg>) needs { git.repository.Join } {
-    let .Some(i) = s.own_commit() else { return }
-    let c = s.commits[i].clone()
-    let name = "“${c.subject}”"
+    let chosen = s.chosen_in(.Commits)
+    if chosen.is_empty() { return }
+    let is_one = chosen.len() == 1
+    let (first, last) = (chosen[0], chosen[chosen.len() - 1])
+    let name = if is_one { "“${s.commits[first].subject}”" } else { "${chosen.len()} commits" }
     let how: git.repository.Rewrite = if a is .Squash { .Squash } else if a is .Fixup { .Fixup }
-        else if a is .DropCommit { .Drop } else if a is .MoveDown { .Earlier } else { .Later }
-    let what = git.repository.Rework.Rewrite { commit: c.id.clone(), how }
+        else if a is .DropCommit { .Drop } else if a is .MoveDown { .Earlier } else if a is .EditCommit { .Edit }
+        else { .Later }
+    // The row of the commit that they go to or past.
+    let next: Option<u64> = if a is .MoveUp { if is_one { s.above(first) } else { .Some(first.saturating_sub(1)) } }
+        else if is_one { s.below(last) } else { .Some(last + 1) }
+    let commits = [s.commits[i].id.clone() for i in chosen]
+    let what = git.repository.Rework.Rewrite { commits, how }
     if a is .DropCommit {
-        let text = "Its changes go with it. $STAY${s.warning(i)}"
-        return s.ask_question("Do you want to drop $name?", text, "Drop", what, mut cmds)
+        let text = "${if is_one { "Its" } else { "Their" }} changes go with ${if is_one { "it" } else { "them" }}."
+        return s.ask_question("Do you want to drop $name?", "$text $STAY${s.warning(last)}", "Drop", what, mut cmds)
     }
+    if a is .EditCommit {
+        let text = "The commits after it are taken off until you choose Continue. Amend it, or change and stage files, before that."
+        let title = "Do you want to edit $name?"
+        return s.ask_question(title, "$text $STAY${s.warning(last)}", "Edit", what, mut cmds)
+    }
+    let .Some(to) = next else { return }
+    if to >= s.commits.len() { return }
     if a is .Squash | .Fixup {
-        let words = if a is .Squash { "Its message is added to that one." } else { "Its message goes." }
-        let title = "Do you want to squash $name into “${s.commits[i + 1].subject}”?"
-        return s.ask_question(title, "$words $STAY${s.warning(i + 1)}", "Squash", what, mut cmds)
+        let is_run = last - first + 1 == chosen.len()
+        let into = if is_one || is_run { "“${s.commits[to].subject}”" } else { "the ones below them" }
+        let words = if a is .Squash { if is_one { "Its message is added to that one." } else { "Their messages are added." } }
+            else if is_one { "Its message goes." } else { "Their messages go." }
+        let title = "Do you want to squash $name into $into?"
+        return s.ask_question(title, "$words $STAY${s.warning(to)}", "Squash", what, mut cmds)
     }
-    let lowest = if a is .MoveDown { i + 1 } else { i }
-    if s.is_shared(lowest) {
+    let lowest = if a is .MoveDown { to } else { last }
+    if s.is_shared(lowest) || s.has_merge_from(lowest) {
         return s.ask_question("Do you want to move $name?", "$STAY${s.warning(lowest)}", "Move", what, mut cmds)
     }
     s.rework(what, s.status.stand())
-    // The choice goes with it.
-    s.lists[index(.Commits)].rows.picks.only(if a is .MoveDown { i + 1 } else { i - 1 })
+    // The choice goes with them, once their new IDs are there.
+    s.to_choose = if is_one { [to] } else { [if a is .MoveDown { i + 1 } else { i - 1 } for i in chosen] }
 }
 fn State.open_reword(mut s: State) {
     let .Some(i) = s.own_commit() else { return }
