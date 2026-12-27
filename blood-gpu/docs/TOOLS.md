@@ -39,7 +39,7 @@ python3 scripts/measure.py   # time clean and incremental builds, about a minute
 
 ## Apps for Miso
 
-An app for Miso is one file, `NAME.miso-app`. `apps/NAME/miso.json` describes it: its id, name and version, what it says of itself and needs, and the files for each kind of machine. `./b pack NAME` builds the app and packs it. `apps/miso/installed/format.blood` has the format and its limits.
+An app for Miso is one file, `NAME.miso-app`. `apps/NAME/miso.json` describes it: its id, name and version, the SF Symbol that stands for it, what it says of itself and needs, and the files for each kind of machine. `./b pack NAME` builds the app and packs it. `apps/miso/installed/format.blood` has the format and its limits.
 
 ```sh
 ./b pack file-explorer
