@@ -69,6 +69,7 @@
 - Walk through the files and the pages of the settings in Miso Code with `j`, `k`, `gg`, `G` and counts when Vim Mode is on, close and open folders with `h` and `l`, open a file with `l` or `o`, and search with `/`, in the Metal prototype.
 - Start Miso Git, a window on a repository with the panels and keys of Lazygit: files, branches, commits with their graph, stashes and changes. For now the repository is made up and no git runs, in the Metal prototype.
 - See Miso Git as panes with clear borders, laid out as in Lazygit: each with its key, its tabs and its count. Drag their dividers, and press `+` to enlarge one, in the Metal prototype.
+- Look at your own repositories in Miso Git with `./b git --repo FOLDER`: files, changes, branches, commits and stashes. It is read-only, and nothing in the app can change them yet, in the Metal prototype.
 - See in Miso Git how much of what you discarded is still kept for Undo, and delete it with Empty Kept Files, in the Metal prototype.
 - Keep a commit in Miso Git when you quit while its hooks still run, and ask before quitting on it. Say when what shows can be out of date, in the Metal prototype.
 - Keep a new setting that follows a comment such as `/*/ size */` in `settings.json`, instead of writing it into the comment, in the Metal prototype.
