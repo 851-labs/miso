@@ -21,6 +21,22 @@ def box(x, y, w, h, r) -> str:
             f"H{x + r}A{r} {r} 0 0 1 {x} {y + h - r}V{y + r}A{r} {r} 0 0 1 {x + r} {y}Z")
 
 
+def smooth(x, y, w, h, r) -> str:
+    """The same with the corners of macOS, which begin a radius and a half away. The numbers are SwiftUI's."""
+    bend = [(1.08849, 0), (0.86841, 0), (0.63149, 0.07491), (0.37282, 0.16906), (0.16906, 0.37282), (0.07491, 0.63149),
+            (0, 0.86841), (0, 1.08849), (0, 1.52866)]
+    out = ""
+    # Each corner with the way back along the side before it, and on along the one after it.
+    for cx, cy, back, on in ((x + w, y, (-1, 0), (0, 1)), (x + w, y + h, (0, -1), (-1, 0)),
+                             (x, y + h, (1, 0), (0, -1)), (x, y, (0, 1), (1, 0))):
+        def at(a, b):
+            return f"{cx + r * (a * back[0] + b * on[0]):.4f} {cy + r * (a * back[1] + b * on[1]):.4f}"
+        out += ("L" if out else "M") + at(1.52866, 0)
+        for i in range(0, 9, 3):
+            out += "C" + " ".join(at(*p) for p in bend[i:i + 3])
+    return out + "Z"
+
+
 def dot(x, y, r) -> str:
     return f"M{x - r} {y}A{r} {r} 0 0 1 {x + r} {y}A{r} {r} 0 0 1 {x - r} {y}Z"
 
@@ -34,7 +50,7 @@ def layer(shape: str, ink, cover=100, holes=False):
 
 
 def tile(edge: Fade, ground: Fade):
-    return [layer(box(0, 0, 20, 20, 4.9), edge), layer(box(0.5, 0.5, 19, 19, 4.4), ground)]
+    return [layer(smooth(0, 0, 20, 20, 5.2), edge), layer(smooth(0.5, 0.5, 19, 19, 4.7), ground)]
 
 
 def palette():

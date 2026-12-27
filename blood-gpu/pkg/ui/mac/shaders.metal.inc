@@ -83,11 +83,33 @@ static inline bool clip_reject(float4 c, float2 pt) {
            pt.y < c.y || pt.y >= c.y + c.w;
 }
 
-// How far `v` is from the middle of a corner's curve, along x and y both at least 0. `bend` is the exponent of
-// a squircle, so rings of the same bend around one middle are parallel, and 0 or 2 is a circle.
-static inline float corner_reach(float2 v, float bend) {
-    if (!(bend > 2.0f)) return length(v);
-    return pow(pow(v.x, bend) + pow(v.y, bend), 1.0f / bend);
+// Where the continuous corner of radius 1 begins, along each side.
+constant float SMOOTH_REACH = 1.528665f;
+
+// How far a point is from a corner of Core Animation, which bends ever more on its way in and out instead of all at
+// once. `q` is how far the point is past the two sides, below 0 inside. `circle` goes from 0 to 1 as the box becomes a
+// pill, whose ends are plain half circles. Measured on macOS 27, and within 0.07 points of SwiftUI's own path.
+static inline float corner_edge(float2 q, float r, float circle) {
+    float reach = r * SMOOTH_REACH;
+    float2 in = q + mix(reach, r, circle);
+    float2 a = max(float2(0.0f), (q + reach) / reach);
+    float len = length(a), larger = max(a.x, a.y);
+    float slope = larger == 0.0f ? 0.0f : saturate(min(a.x, a.y) / larger);
+    float bulge = (((-0.926054f * slope + 3.15601f) * slope - 3.64122f) * slope + 1.26803f) * slope + 0.268531f;
+    float smooth = len + 1.0f - 1.0f / (1.0f - slope * slope * saturate(len) * bulge);
+    float round = length(max(float2(0.0f), a * SMOOTH_REACH - 0.528665f)) * 0.65416557f + 0.34583443f;
+    return min(max(in.x, in.y), 0.0f) + (mix(smooth, round, circle) - 1.0f) * reach;
+}
+
+// The same for what a box clips. `v` is how far inside the point is from both sides of the clip, `r` the radius there.
+// `bend` is `squircle_bend` of the box itself: its radius in 64ths of a point, and `circle` as the fraction. What its
+// radius is larger is the border between them, so the clip ends where the border does.
+static inline float clip_corner(float2 v, float r, float bend) {
+    if (!(bend > 0.0f)) return (v.x < r && v.y < r) ? length(r - v) - r : -r;
+    float whole = floor(bend), own = whole / 64.0f, border = max(own - r, 0.0f);
+    float2 q = -v - border;
+    if (min(v.x, v.y) + border >= own * SMOOTH_REACH) return -r;
+    return corner_edge(q, own, bend - whole) + border;
 }
 
 // Exact 4-corner CSG intersection clip coverage in [0, 1].
@@ -111,10 +133,10 @@ static inline float clip_coverage(ClipRect cr, float2 pt, float aa) {
     float2 qbox = float2(max(x0 - pt.x, pt.x - x1), max(y0 - pt.y, pt.y - y1));
     float d = length(max(qbox, float2(0.0f))) + min(max(qbox.x, qbox.y), 0.0f);
     float4 e = cr.bend;
-    if (tl > 0.0f && pt.x < x0 + tl && pt.y < y0 + tl) d = max(d, corner_reach(float2(x0 + tl, y0 + tl) - pt, e.x) - tl);
-    if (tr > 0.0f && pt.x > x1 - tr && pt.y < y0 + tr) d = max(d, corner_reach(float2(pt.x - x1 + tr, y0 + tr - pt.y), e.y) - tr);
-    if (br > 0.0f && pt.x > x1 - br && pt.y > y1 - br) d = max(d, corner_reach(pt - float2(x1 - br, y1 - br), e.z) - br);
-    if (bl > 0.0f && pt.x < x0 + bl && pt.y > y1 - bl) d = max(d, corner_reach(float2(x0 + bl - pt.x, pt.y - y1 + bl), e.w) - bl);
+    if (tl > 0.0f) d = max(d, clip_corner(pt - float2(x0, y0), tl, e.x));
+    if (tr > 0.0f) d = max(d, clip_corner(float2(x1 - pt.x, pt.y - y0), tr, e.y));
+    if (br > 0.0f) d = max(d, clip_corner(float2(x1, y1) - pt, br, e.z));
+    if (bl > 0.0f) d = max(d, clip_corner(float2(pt.x - x0, y1 - pt.y), bl, e.w));
     return clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
 }
 
@@ -180,23 +202,15 @@ static inline float shadow_rounded_box(float2 p, float2 half_size, float r, floa
     return clamp(mix(base, arc, corner_w), 0.0f, 1.0f);
 }
 
-// Continuous Apple-style squircle SDF: gentle p=2.7 superellipse for cards/panes, blending
-// smoothly to a true circular arc (p=2.0) by rad >= 0.95 * min_half so pills/switches stay round.
+// How far a point is from a box with round corners. With `squircle` they are those of `corner_edge`.
 // `squircle_bend` in gpu/abi.blood has the same numbers for what such a box clips.
 static inline float sdf_rrect(float2 p, float2 half_size, float r, bool squircle) {
     float min_half = min(half_size.x, half_size.y);
     float rad = min(r, min_half);
-    float2 q = abs(p) - (half_size - float2(rad));
-    float2 qp = max(q, float2(0.0f));
-    float outer;
-    if (squircle && rad > 1.5f && rad < min_half * 0.95f && qp.x > 0.0f && qp.y > 0.0f) {
-        float ratio = rad / max(min_half, 1e-4f);
-        float exp_p = mix(2.7f, 2.0f, smoothstep(0.55f, 0.95f, ratio));
-        outer = corner_reach(qp, exp_p);
-    } else {
-        outer = length(qp);
-    }
-    return outer + min(max(q.x, q.y), 0.0f) - rad;
+    float2 q = abs(p) - half_size;
+    if (squircle && rad > 0.25f) return corner_edge(q, rad, smoothstep(min_half * 0.65f, min_half * 0.98f, rad));
+    q += rad;
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - rad;
 }
 
 // Selects the quadrant corner radius for p from (TL, TR, BR, BL) = (x, y, z, w).
@@ -1102,18 +1116,10 @@ static inline GlassEdge glass_edge(float2 p, float2 half_size, float radius) {
     float2 flat = q.x > q.y ? float2(1.0f, 0.0f) : float2(0.0f, 1.0f);
     if (r < 0.25f) return GlassEdge { length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f), flat * side };
     float circle = smoothstep(most * 0.65f, most * 0.98f, r);
-    float reach = r * 1.528665f;
-    float2 in = q + mix(reach, r, circle);
-    float2 a = max(float2(0.0f), (q + reach) / reach);
-    float len = length(a), larger = max(a.x, a.y);
-    float slope = larger == 0.0f ? 0.0f : saturate(min(a.x, a.y) / larger);
-    float bulge = (((-0.926054f * slope + 3.15601f) * slope - 3.64122f) * slope + 1.26803f) * slope + 0.268531f;
-    float smooth = len + 1.0f - 1.0f / (1.0f - slope * slope * saturate(len) * bulge);
-    float round = length(max(float2(0.0f), a * 1.528665f - 0.528665f)) * 0.65416557f + 0.34583443f;
-    float corner = (mix(smooth, round, circle) - 1.0f) * reach;
+    float2 in = q + r * mix(SMOOTH_REACH, 1.0f, circle);
     float2 c = max(float2(0.0f), in);
     float c_len = length(c);
-    return GlassEdge { min(max(in.x, in.y), 0.0f) + corner, (c_len > 1e-5f ? c / c_len : flat) * side };
+    return GlassEdge { corner_edge(q, r, circle), (c_len > 1e-5f ? c / c_len : flat) * side };
 }
 
 // Pieces of one group grow into each other when they are less than half of this apart.
