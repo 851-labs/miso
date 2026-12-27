@@ -75,6 +75,7 @@
 - Look at your own repositories in Miso Git with `./b git --repo FOLDER`: files, changes, branches, commits and stashes. It is read-only until you allow changes, in the Metal prototype.
 - See the worktrees of a repository in Miso Git, in a tab beside its files, and press Space to open one in the same window, in the Metal prototype.
 - Allow changes in one of your own repositories in Miso Git with Allow Changes, and take it back with Make Read Only. Hooks and signing then find the programs that your terminal has, in the Metal prototype.
+- Fetch, pull and push in Miso Git with `f`, `p` and `P`, by the SSH keys and logins that git already uses. It never asks for a password, and never forces a push, in the Metal prototype.
 - See in Miso Git how much of what you discarded is still kept for Undo, and delete it with Empty Kept Files, in the Metal prototype.
 - Keep a commit in Miso Git when you quit while its hooks still run, and ask before quitting on it. Say when what shows can be out of date, in the Metal prototype.
 - Keep a new setting that follows a comment such as `/*/ size */` in `settings.json`, instead of writing it into the comment, in the Metal prototype.
