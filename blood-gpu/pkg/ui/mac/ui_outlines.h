@@ -9,6 +9,7 @@
 // down. A number at some weight is `at + step * weight`, where 0 is Regular and 1 is Black.
 typedef struct UiOutline UiOutline;
 typedef struct UiOutlineFade UiOutlineFade;
+typedef struct UiOutlineMesh UiOutlineMesh;
 struct UiOutline {
     const char *name;
     // x, y, width and height at Regular. The middle of the box goes to the middle of the icon.
@@ -29,12 +30,19 @@ struct UiOutline {
     const uint32_t *inks;
     // The layers that fade from color to color instead, up to one without stops.
     const UiOutlineFade *fades;
+    // The layers that blend colors in every direction, up to one without a side.
+    const UiOutlineMesh *meshes;
 };
 // From one point of the grid to the other. Beyond them the first and the last color go on.
 struct UiOutlineFade {
     uint8_t layer, count;
     float from[2], to[2];
     struct { float at; uint32_t ink; } stops[8];
+};
+// `side` times `side` colors in rows from the top left, spread evenly over the box and one step beyond it on all sides.
+struct UiOutlineMesh {
+    uint8_t layer, side;
+    const uint32_t *inks;
 };
 enum { UI_OUTLINE_EVEN_ODD = 0x80 };
 

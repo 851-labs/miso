@@ -6,10 +6,10 @@
 Everything is on a grid of 20, a unit for each point that a tile has in the list. Each tile is a rounded square with a
 light edge, and what it shows on top.
 """
-from math import atan2, cos, degrees, hypot, pi, radians, sin
+from math import atan2, cos, degrees, exp, radians, sin, tau
 from pathlib import Path
 
-from outlines import Fade, outline, path, table
+from outlines import Fade, Mesh, outline, path, table
 
 OUT = Path(__file__).resolve().parent.parent / "apps/code/page_icons/shapes.c"
 GRID = 20
@@ -49,65 +49,74 @@ def layer(shape: str, ink, cover=100, holes=False):
     return [path(shape), cover, holes, None, ink]
 
 
-def tile(edge: Fade, ground: Fade):
+def tile(edge, ground):
     return [layer(smooth(0, 0, 20, 20, 5.2), edge), layer(smooth(0.5, 0.5, 19, 19, 4.7), ground)]
 
 
-def inside(x, y) -> bool:
-    """Whether a point is in a tile. The formula is the one of `corner_edge` in the shaders."""
-    reach = 5.2 * 1.528665
-    a, b = (max(0.0, (abs(v - 10) - 10 + reach) / reach) for v in (x, y))
-    slope = min(a, b) / max(a, b, 1e-9)
-    bulge = (((-0.926054 * slope + 3.15601) * slope - 3.64122) * slope + 1.26803) * slope + 0.268531
-    return hypot(a, b) < 1 / (1 - slope * slope * min(1, hypot(a, b)) * bulge)
+def times(matrix, v):
+    return [sum(a * b for a, b in zip(row, v)) for row in matrix]
 
 
-def blob(x, y, r, wobble, turn, points=36) -> str:
-    """A drop with a wavy outline around a point of the tile. What would be outside of the tile is cut off."""
-    at = []
-    for i in range(points):
-        angle = 2 * pi * i / points
-        far = r * (1 + wobble * sin(2 * angle + turn) + 0.7 * wobble * sin(3 * angle + 1.7 * turn))
-        if not inside(x + far * cos(angle), y + far * sin(angle)):
-            near = 0.0
-            for _ in range(20):
-                middle = (near + far) / 2
-                if inside(x + middle * cos(angle), y + middle * sin(angle)):
-                    near = middle
-                else:
-                    far = middle
-        at.append((x + far * cos(angle), y + far * sin(angle)))
-    # Curves from the middle of one side to that of the next, each around the point between them.
-    middles = [((a + c) / 2, (b + e) / 2) for (a, b), (c, e) in zip(at, at[1:] + at[:1])]
-    out = f"M{middles[-1][0]:.3f} {middles[-1][1]:.3f}"
-    return out + "".join(f"Q{a:.3f} {b:.3f} {c:.3f} {e:.3f}" for (a, b), (c, e) in zip(at, middles)) + "Z"
+# Oklab, in which a mix of two colors is as vivid as they are: https://bottosson.github.io/posts/oklab/
+TO_CONES = ((0.4122214708, 0.5363325363, 0.0514459929), (0.2119034982, 0.6806995451, 0.1073969566),
+            (0.0883024619, 0.2817188376, 0.6299787005))
+TO_LAB = ((0.2104542553, 0.7936177850, -0.0040720468), (1.9779984951, -2.4285922050, 0.4505937099),
+          (0.0259040371, 0.7827717662, -0.8086757660))
+FROM_LAB = ((1, 0.3963377774, 0.2158037573), (1, -0.1055613458, -0.0638541728), (1, -0.0894841775, -1.2914855480))
+FROM_CONES = ((4.0767416621, -3.3077115913, 0.2309699292), (-1.2684380046, 2.6097574011, -0.3413193965),
+              (-0.0041960863, -0.7034186147, 1.7076147010))
+
+
+def lab(ink: int):
+    parts = [(ink >> shift & 255) / 255 for shift in (16, 8, 0)]
+    light = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in parts]
+    return times(TO_LAB, [c ** (1 / 3) for c in times(TO_CONES, light)])
+
+
+def vivid(color, pale) -> int:
+    """The most colorful ink of a lightness and hue, up to 1.6 times the color it has. `pale` is how much is white."""
+    def light(much):
+        return times(FROM_CONES, [c ** 3 for c in times(FROM_LAB, (color[0], color[1] * much, color[2] * much))])
+    low, high = 0.0, 1.6
+    for _ in range(18):
+        middle = (low + high) / 2
+        if all(-1e-4 <= c <= 1.0001 for c in light(middle)):
+            low = middle
+        else:
+            high = middle
+    out = 0
+    for c in light(low):
+        c = min(1, max(0, c))
+        c = 12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
+        out = out << 8 | round(255 * (c + (1 - c) * pale))
+    return out
+
+
+def glow(pale=lambda y: 0, side=42) -> Mesh:
+    """Violet, magenta and hot pink that flow into orange. Each color is strong around its place, x and y from 0 to 1."""
+    places = ((0, 0.05, 0.38, 0xFF1FA8), (0.6, 0, 0.34, 0xFF5A2A), (1, 0.1, 0.32, 0xFFC61A), (1, 0.75, 0.36, 0xFF2A6A),
+              (0.55, 1, 0.34, 0xA814FF), (0, 0.9, 0.38, 0x4A22FF))
+
+    def ink(x, y):
+        # Two waves bend the ground, so that nothing in it is straight.
+        u = x + 0.07 * sin(tau * (0.9 * y + 0.35)) + 0.035 * sin(tau * (0.7 * x + 1.1 * y + 0.7))
+        v = y + 0.07 * sin(tau * (0.8 * x + 0.65)) + 0.035 * cos(tau * (0.8 * y - x + 0.35))
+        parts = [(exp(-((u - px) ** 2 + (v - py) ** 2) / reach ** 2) + 1e-7, lab(c)) for px, py, reach, c in places]
+        whole = sum(much for much, _ in parts)
+        return vivid([sum(much * c[i] for much, c in parts) / whole for i in range(3)], pale(y))
+    at = [(i - 0.5) / (side - 2) for i in range(side)]
+    return Mesh([[ink(x, y) for x in at] for y in at])
 
 
 def palette():
-    """A painter's palette on large drops of paint, each with a glow in its middle and a shadow on what is under it."""
-    out = [layer(smooth(0, 0, 20, 20, 5.2), Fade((3, 0), (17, 20), [(0, 0x5A2BFF), (1, 0xB51BFF)]))]
-    drops = [
-        # Middle, radius, waves; the fade from one point to another; the glow.
-        ((2.6, 3.2, 8.4, 0.14, 0.3), Fade((0, 0), (9, 10), [(0, 0x25EAFF), (1, 0x2A7BFF)]), 0x5CFBFF),
-        ((17.4, 17, 9.2, 0.13, 1.2), Fade((9, 9), (20, 20), [(0, 0xFF1F8F), (1, 0xFF6A2B)]), None),
-        ((18.6, 18.4, 5.8, 0.16, 2.4), Fade((13, 13), (20, 20), [(0, 0xFFA01F), (1, 0xFFE43A)]), 0xFFF07A),
-        ((16.4, 2.4, 4.7, 0.18, 1.7), Fade((13, 0), (20, 7), [(0, 0xFF7AE0), (1, 0xFF2E93)]), 0xFF9AEC),
-        ((2.7, 17.1, 4.3, 0.18, 0.2), Fade((0, 13), (7, 20), [(0, 0x2BF5C0), (1, 0x12B5FF)]), 0x7CFFE0),
-    ]
-    for (x, y, r, wobble, turn), ink, glow in drops:
-        out.append(layer(blob(x, y + 0.35, r + 0.25, wobble, turn), 0x1A0060, cover=14))
-        out.append(layer(blob(x, y, r, wobble, turn), ink))
-        # Fades are straight, so the glow is many thin layers on top of each other.
-        out += [layer(blob(x, y, r * (0.92 - 0.8 * i / 15), wobble, turn), glow, cover=9) for i in range(16) if glow]
-    out.append(layer(smooth(0, 0, 20, 20, 5.2) + smooth(0.5, 0.5, 19, 19, 4.7), 0xFFFFFF, cover=28, holes=True))
+    """A painter's palette on a glow of colors, which its holes show too."""
     plate = ("M10 4.664C6.688 4.664 4.112 7.056 4.112 10.092C4.112 13.128 6.688 15.428 9.724 15.428"
              "C10.736 15.428 11.288 14.784 11.288 14.048C11.288 13.312 10.736 12.944 10.736 12.3"
              "C10.736 11.564 11.288 11.196 12.024 11.196H13.588C15.06 11.196 15.98 10.276 15.98 8.988"
              "C15.98 6.412 13.312 4.664 10 4.664Z")
-    shadow = [(kind, [v + 0.65 * (i % 2) for i, v in enumerate(at)]) for kind, at in path(plate)]
-    out += [[shadow, 24, False, None, 0x2A0070], layer(plate, down(0xFFFFFF, 0xF1F1FA, top=4, bottom=16))]
-    paints = ((6.6, 9.91, 0x1FB6FF), (8.07, 7.42, 0x7B4DFF), (10.92, 6.78, 0xFF2E93), (13.5, 8.34, 0xFF9A1F))
-    return out + [layer(dot(x, y, 1.03), ink) for x, y, ink in paints]
+    holes = "".join(dot(x, y, 0.97) for x, y in ((6.6, 9.91), (8.07, 7.42), (10.92, 6.78), (13.5, 8.34)))
+    edge = glow(pale=lambda y: 0.38 - 0.32 * min(1, max(0, y)))
+    return tile(edge, glow()) + [layer(plate + holes, down(0xFFFFFF, 0xF1F1FA, top=4, bottom=16), holes=True)]
 
 
 def code():

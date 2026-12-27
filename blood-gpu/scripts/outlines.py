@@ -171,28 +171,39 @@ class Fade:
     stops: list[tuple[float, int]]
 
 
+@dataclass
+class Mesh:
+    """Colors in rows from the top left that blend in every direction, over the grid and one step beyond it."""
+    rows: list[list[int]]
+
+
 def number(value: float) -> str:
     text = f"{value:.3f}".rstrip("0").rstrip(".").replace("-0.", "-.")
     return "0" if text in ("0", "-0") else text.removeprefix("0")
 
 
 def outline(name: str, box, parts) -> str:
-    """One entry of a C table. A layer with a fifth part, its color or its Fade, gives the outline colors of its own."""
+    """One entry of a C table. A layer with a fifth part, its color, Fade or Mesh, gives the outline colors of its own."""
     commands = "|".join("".join(c for c, _ in shape) for shape, *_ in parts)
     points = ",".join(number(n) for shape, *_ in parts for _, p in shape for n in p)
     covers = ",".join(f"{cover} | UI_OUTLINE_EVEN_ODD" if holes else f"{cover}" for _, cover, holes, *_ in parts)
     out = (f'    {{ "{name}", {{ 0, 0, {number(box[0])}, {number(box[1])} }}, 0, false, "{commands}",\n'
            f"      (const float[]){{ {points} }}, NULL, (const uint8_t[]){{ {covers} }}")
-    inks = [p[4] for p in parts if len(p) == 5 and isinstance(p[4], (int, Fade))]
+    inks = [p[4] for p in parts if len(p) == 5 and isinstance(p[4], (int, Fade, Mesh))]
     if inks:
-        out += f",\n      (const uint32_t[]){{ {','.join('0' if isinstance(i, Fade) else f'0x{i:06x}' for i in inks)} }}"
+        out += f",\n      (const uint32_t[]){{ {','.join(f'0x{i:06x}' if isinstance(i, int) else '0' for i in inks)} }}"
         fades = "".join(
             f" {{ {at}, {len(i.stops)}, {{ {number(i.start[0])}, {number(i.start[1])} }}, "
             f"{{ {number(i.end[0])}, {number(i.end[1])} }}, "
             f"{{ {', '.join(f'{{ {number(where)}, 0x{ink:06x} }}' for where, ink in i.stops)} }} }},"
             for at, i in enumerate(inks) if isinstance(i, Fade))
-        if fades:
+        meshes = "".join(
+            f" {{ {at}, {len(i.rows)}, (const uint32_t[]){{ {','.join(f'0x{ink:06x}' for row in i.rows for ink in row)} }} }},"
+            for at, i in enumerate(inks) if isinstance(i, Mesh))
+        if fades or meshes:
             out += f",\n      (const UiOutlineFade[]){{{fades} {{ 0 }} }}"
+        if meshes:
+            out += f",\n      (const UiOutlineMesh[]){{{meshes} {{ 0 }} }}"
     return out + " },\n"
 
 
