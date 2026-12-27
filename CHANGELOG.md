@@ -93,6 +93,7 @@
 - Try the File Explorer in a window with real files in a throwaway folder from `./b drive box`, in the Metal prototype. It still refuses your own folders.
 - Match the Finder’s side bar headings, light up toolbar buttons in one shape under the pointer, and make the File Explorer’s search field glass, in the Metal prototype.
 - Show one button for the four views in a narrow window of the File Explorer, and put the symbols of its side bar where the Finder has them, in the Metal prototype.
+- Center the steps in the path bar of the File Explorer in the Metal prototype.
 - See the menus of an app in a pane of Miso in the menu bar, drag files, text and pictures to and from it, and let VoiceOver read and use it, in the Metal prototype.
 - Show relative line numbers in Miso Code while Vim Mode is on, in the Metal prototype. `:set norelativenumber` turns them off until the app quits.
 - Make the forms, the pop-up buttons in them and the search over a sidebar look as in System Settings, in all apps of the Metal prototype.
