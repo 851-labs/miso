@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Puts the theme files of themes/ into the apps: writes pkg/kit/skins/built_in.blood.
+"""Puts the theme files of themes/ into the apps: writes pkg/kit/built_in.blood.
 
     python3 scripts/themes.py            write it
     python3 scripts/themes.py --check    say whether it is up to date
@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "pkg/kit/skins/built_in.blood"
+OUT = ROOT / "pkg/kit/built_in.blood"
 ORDER = ["aqua", "aero", "metro", "christmas", "horror"]
 
 
@@ -28,6 +28,6 @@ def built():
 
 if "--check" in sys.argv:
     if OUT.read_text() != built():
-        sys.exit("pkg/kit/skins/built_in.blood is old: run python3 scripts/themes.py")
+        sys.exit("pkg/kit/built_in.blood is old: run python3 scripts/themes.py")
 else:
     OUT.write_text(built())
