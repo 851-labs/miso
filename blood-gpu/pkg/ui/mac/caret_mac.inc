@@ -20,29 +20,32 @@ static void caret_stop(UiCaret *c) {
     c->timer = nil;
 }
 
-// Draws the last frame again with this much of its caret. Leaves it be when the GPU or the display is behind.
-static bool caret_draw(UiMetal *m, float lit) {
+// Draws the last frame again. The caller has a permit of `inflight`, which goes back in any case.
+static bool replay_frame(UiMetal *m) {
     const UiLastFrame *f = &m->last_frame;
-    if (!f->valid || f->caret_ix == UINT32_MAX || m->headless || !m->layer || !slot_is_gpu_idle(m, f->ri)) return false;
-    if (dispatch_semaphore_wait(m->inflight, DISPATCH_TIME_NOW) != 0) return false;
     @autoreleasepool {
         dispatch_semaphore_t sem = m->inflight;
-        m->layer.presentsWithTransaction = NO;
-        id<CAMetalDrawable> drawable = [m->layer nextDrawable];
-        id<MTLCommandBuffer> cb = drawable ? [m->queue commandBuffer] : nil;
+        id<CAMetalDrawable> drawable = nil;
+        id<MTLTexture> target = nil;
+        uint32_t shared = 0u;
+        if (m->share) {
+            target = share_next(m, &shared);
+        } else {
+            m->layer.presentsWithTransaction = NO;
+            drawable = [m->layer nextDrawable];
+            target = drawable.texture;
+        }
+        id<MTLCommandBuffer> cb = target ? [m->queue commandBuffer] : nil;
         if (!cb) {
             dispatch_semaphore_signal(sem);
             return false;
         }
-        QuadInst *quads = m->slots[f->ri].quads.items;
-        quads[f->caret_ix] = f->caret_quad;
-        quads[f->caret_ix].fill = f->caret_quad.fill * (_Float16)lit;
         pthread_mutex_lock(&m->post_pass_mu);
         bool post_pass_on = m->post_pass_fn != NULL;
         pthread_mutex_unlock(&m->post_pass_mu);
         m->encode_ri = f->ri;
         m->encode_pending = true;
-        bool ok = encode_frame_passes(m, cb, drawable.texture, f, post_pass_on);
+        bool ok = encode_frame_passes(m, cb, target, f, post_pass_on);
         m->encode_pending = false;
         if (!ok) {
             dispatch_semaphore_signal(sem);
@@ -59,10 +62,22 @@ static bool caret_draw(UiMetal *m, float lit) {
             dispatch_group_leave(slot_done);
             dispatch_semaphore_signal(sem);
         }];
-        [cb presentDrawable:drawable];
+        if (m->share) share_present(m, cb, shared);
+        else [cb presentDrawable:drawable];
         [cb commit];
     }
     return true;
+}
+
+// Draws the last frame again with this much of its caret. Leaves it be when the GPU or the display is behind.
+static bool caret_draw(UiMetal *m, float lit) {
+    const UiLastFrame *f = &m->last_frame;
+    if (!f->valid || f->caret_ix == UINT32_MAX || m->headless || (!m->layer && !m->share) || !slot_is_gpu_idle(m, f->ri)) return false;
+    if (dispatch_semaphore_wait(m->inflight, DISPATCH_TIME_NOW) != 0) return false;
+    QuadInst *quads = m->slots[f->ri].quads.items;
+    quads[f->caret_ix] = f->caret_quad;
+    quads[f->caret_ix].fill = f->caret_quad.fill * (_Float16)lit;
+    return replay_frame(m);
 }
 
 static void caret_tick(UiMetal *m);

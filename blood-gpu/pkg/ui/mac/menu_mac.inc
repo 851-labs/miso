@@ -247,11 +247,14 @@ static NSString *wire_text(Wire *w, size_t bytes) {
 
 // ---- Menus
 
+// To a window's app, or to the one in a pane.
 static void push_answer(uint64_t host, uint32_t kind, uint32_t id, uint32_t token) {
+    HostEvent answer = { .kind = UI_INBOX_EV_MENU, .mods = kind, .a = (int32_t)id, .b = (int32_t)token, .t_ns = shell_now_ns(NULL) };
+    if (tell_pane(host, answer)) return;
     {
         BORROW_SHELL(s, host);
         if (!s) return;
-        inbox_push(s, (HostEvent){ .kind = UI_INBOX_EV_MENU, .mods = kind, .a = (int32_t)id, .b = (int32_t)token, .t_ns = shell_now_ns(s) });
+        inbox_push(s, answer);
     }
     post_wakeup_event();
 }
@@ -272,7 +275,7 @@ static struct { NSMenu *menu; uint64_t host; uint32_t token; bool wanted, answer
 static void paint_menu_item(NSMenuItem *item, UiMenuPick *pick, bool red);
 
 static NSWindow *host_window(uint64_t host) {
-    BORROW_SHELL(s, host);
+    BORROW_SHELL(s, window_host(host));
     return s ? s->window : nil;
 }
 
@@ -502,11 +505,11 @@ static void sheet_opens(uint64_t host) {
     if (!watcher) watcher = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidEndSheetNotification object:nil queue:nil
         usingBlock:^(NSNotification *n) { (void)n; if (g_errands.count) post_wakeup_event(); }];
     if (!g_sheets) g_sheets = [NSMutableSet set];
-    [g_sheets addObject:@(host)];
+    [g_sheets addObject:@(window_host(host))];
 }
 
 static void sheet_answers(uint64_t host, uint32_t id, uint32_t token) {
-    [g_sheets removeObject:@(host)];
+    [g_sheets removeObject:@(window_host(host))];
     push_answer(host, UI_ANSWER_DIALOG, id, token);
 }
 
@@ -531,7 +534,7 @@ static void run_popup(void) {
 
 // The pointer moved while the menu had it.
 static void push_pointer(uint64_t host) {
-    BORROW_SHELL(s, host);
+    BORROW_SHELL(s, window_host(host));
     if (!s || !s->metal_view) return;
     NSPoint screen = NSEvent.mouseLocation;
     NSPoint pt = [s->metal_view convertPoint:s->window.mouseLocationOutsideOfEventStream fromView:nil];
@@ -547,7 +550,7 @@ static void open_popup(uint64_t host, uint32_t token, uint32_t style, NSRect at,
     NSView *view = nil;
     CGFloat scale = 1;
     {
-        BORROW_SHELL(s, host);
+        BORROW_SHELL(s, window_host(host));
         if (s) { view = s->metal_view; scale = s->ui_scale > 0.0f ? s->ui_scale : 1.0f; }
     }
     NSMenu *menu = view ? menu_from_wire(wire, host, UI_ANSWER_POPUP, token) : nil;
@@ -573,9 +576,9 @@ static void open_popup(uint64_t host, uint32_t token, uint32_t style, NSRect at,
     push_pointer(host);
 }
 
-uint64_t blood_ui_popup_menu(uint64_t host, uint64_t token, uint64_t style, float x, float y, float w, float h, const uint8_t *bytes, uint64_t len) {
+static bool popup_menu_for(uint64_t host, uint64_t token, uint64_t style, float x, float y, float w, float h, const uint8_t *bytes, uint64_t len) {
     {
-        BORROW_SHELL(s, host);
+        BORROW_SHELL(s, window_host(host));
         if (!s || s->headless || !s->window || !bytes || ![NSThread isMainThread] || g_popup.wanted || loop_is_shared()) return 0;
     }
     watch_menu_tracking();
@@ -585,8 +588,20 @@ uint64_t blood_ui_popup_menu(uint64_t host, uint64_t token, uint64_t style, floa
     return 1;
 }
 
+uint64_t blood_ui_popup_menu(uint64_t host, uint64_t token, uint64_t style, float x, float y, float w, float h, const uint8_t *bytes, uint64_t len) {
+    {
+        BORROW_SHELL(s, host);
+        if (s && s->in_pane && bytes && len <= PANE_BYTES - 4u * sizeof(float)) {
+            NSMutableData *all = [NSMutableData dataWithBytes:(float[]){ x, y, w, h } length:4u * sizeof(float)];
+            [all appendBytes:bytes length:(NSUInteger)len];
+            return guest_say((PaneSays){ .kind = PANE_POPUP, .a = (int64_t)token, .b = (int64_t)style }, all.bytes, all.length);
+        }
+    }
+    return popup_menu_for(host, token, style, x, y, w, h, bytes, len);
+}
+
 uint64_t blood_ui_pick_menu_item(uint64_t host, uint64_t number) {
-    if (![NSThread isMainThread] || !g_popup.menu || g_popup.host != host) return 0;
+    if (![NSThread isMainThread] || !g_popup.menu || window_host(g_popup.host) != host) return 0;
     NSMenuItem *item = number ? find_item(g_popup.menu, (uint32_t)number) : nil;
     if (item) [item.menu performActionForItemAtIndex:[item.menu indexOfItem:item]];
     [g_popup.menu cancelTracking];
@@ -651,6 +666,7 @@ static void set_menu_bar(uint64_t host, uint32_t token, NSData *wire) {
 static NSMutableDictionary<NSNumber *, NSMutableDictionary<NSNumber *, NSData *> *> *g_answers;
 
 static void keep_answer(uint64_t host, uint32_t token, NSData *paths) {
+    if (give_pane(host, token, paths)) return;
     BORROW_SHELL(s, host);
     if (!s) return;
     if (!g_answers) g_answers = [NSMutableDictionary dictionary];
@@ -726,9 +742,9 @@ static void open_files(uint64_t host, uint32_t token, NSData *wire) {
     }];
 }
 
-uint64_t blood_ui_ask(uint64_t host, uint64_t kind, uint64_t token, const uint8_t *bytes, uint64_t len) {
+static bool ask_for(uint64_t host, uint64_t kind, uint64_t token, const uint8_t *bytes, uint64_t len) {
     {
-        BORROW_SHELL(s, host);
+        BORROW_SHELL(s, window_host(host));
         if (!s || s->headless || !s->window || !bytes || ![NSThread isMainThread]) return 0;
     }
     if (kind == UI_ASK_SHEET) {
@@ -739,12 +755,20 @@ uint64_t blood_ui_ask(uint64_t host, uint64_t kind, uint64_t token, const uint8_
     }
     watch_menu_tracking();
     NSData *wire = [NSData dataWithBytes:bytes length:len];
-    add_errand(kind == UI_ASK_BAR ? 0 : host, ^{
+    add_errand(kind == UI_ASK_BAR ? 0 : window_host(host), ^{
         if (kind == UI_ASK_BAR) set_menu_bar(host, (uint32_t)token, wire);
         else if (kind == UI_ASK_ALERT) open_alert(host, (uint32_t)token, wire);
         else if (kind == UI_ASK_FILES) open_files(host, (uint32_t)token, wire);
     });
     return 1;
+}
+
+uint64_t blood_ui_ask(uint64_t host, uint64_t kind, uint64_t token, const uint8_t *bytes, uint64_t len) {
+    {
+        BORROW_SHELL(s, host);
+        if (s && s->in_pane && bytes) return guest_say((PaneSays){ .kind = PANE_ASK, .a = (int64_t)kind, .b = (int64_t)token }, bytes, (size_t)len);
+    }
+    return ask_for(host, kind, token, bytes, len);
 }
 
 uint64_t blood_ui_answers(uint64_t host, uint64_t token, uint8_t *out, uint64_t cap) {

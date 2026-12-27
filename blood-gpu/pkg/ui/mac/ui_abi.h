@@ -141,6 +141,12 @@ uint32_t ui_metal_frame(const UiMetal *m);
 void     ui_metal_rest(UiMetal *m);
 // Keeps the caret solid until it is let go.
 void     ui_metal_hold_caret(UiMetal *m, bool held, bool unseen);
+// Frames for a window of another process, see share_mac.inc. `fn` runs on any thread, once the GPU has finished one.
+typedef void (*UiSharedFrameFn)(void *ctx, uint32_t ix, void *surface);
+bool     ui_metal_share_frames(UiMetal *m, UiSharedFrameFn fn, void *ctx);
+void     ui_metal_share_took(UiMetal *m, uint32_t ix);
+bool     ui_metal_show_surface(UiMetal *m, uint32_t slot, void *surface);
+bool     ui_metal_draw_again(UiMetal *m);
 bool     ui_metal_register_material(UiMetal *m, uint32_t slot, const char *msl_src, size_t msl_len, const char *fn_name, size_t fn_len, char *err_buf, size_t err_cap);
 bool     ui_metal_reload_shaders_from_source(UiMetal *m, const char *msl_src, size_t len, char *err_buf, size_t err_cap);
 bool     ui_metal_reload_shaders_async(UiMetal *m, const uint8_t *msl_src, uint64_t len);

@@ -73,6 +73,10 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `a11y_parts_mac.h`, `a11y_actions_mac.inc`, `a11y_table_mac.inc`, `a11y_text_mac.inc` | what `a11y_mac.m` tells VoiceOver beyond upstream: actions and rotors, tables, and the text of fields |
 | `access_probe_mac.m` | a program that prints what VoiceOver is told, for `mac_access_tests.blood` |
 | `caret_mac.inc` | blinks the caret of a window at rest |
+| `pane_wire_mac.h` | the messages between a window and an app that draws into a pane of it |
+| `share_mac.inc` | frames in memory that the GPU reads from two processes |
+| `guest_mac.inc` | the app's end: its first window is the pane |
+| `panes_mac.inc` | the window's end: events, pictures, menus and focus of its panes |
 | `cover_mac.inc` | leaves out the frames of a window that nobody can see |
 | `drag_mac.inc` | the clipboard and drags, for `drop.blood` |
 | `file_drags_mac.inc` | drags of files by their paths, for `file_drop.blood` |

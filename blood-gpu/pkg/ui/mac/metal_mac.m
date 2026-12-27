@@ -458,6 +458,8 @@ struct UiMetal {
     uint64_t                   glass_host;
     uint32_t                   glass_idle_frames;
     CAMetalLayer              *layer;
+    // Set in place of a layer when a window of another process shows the frames.
+    struct UiShare            *share;
     // What the window shows where nothing is drawn. Glass sees it too.
     MTLClearColor              clear;
     UiCaret                    caret;
@@ -6081,6 +6083,8 @@ void ui_metal_test_reset_icon_atlas_idle(UiMetal *m) {
 }
 #endif
 
+static bool replay_frame(UiMetal *m);
+#include "share_mac.inc"
 #include "caret_mac.inc"
 
 // The host only borrows the input slices. Every submitted instance belongs
@@ -6285,7 +6289,7 @@ uint64_t ui_metal_render_frame(
         pthread_mutex_lock(&m->post_pass_mu);
         bool post_pass_on = m->post_pass_fn != NULL;
         pthread_mutex_unlock(&m->post_pass_mu);
-        if ((glass_n > 0u || post_pass_on) && !use_offscreen && m->layer.framebufferOnly) m->layer.framebufferOnly = NO;
+        if ((glass_n > 0u || post_pass_on) && !use_offscreen && m->layer && m->layer.framebufferOnly) m->layer.framebufferOnly = NO;
 
         // The frame's own clips take slots 0..fb_cn, the ones StrokeInst/TriInst meta[0] name; the
         // clips shaped below for IconRuns and TextRuns follow them, so neither overwrites the other.
@@ -6568,12 +6572,19 @@ uint64_t ui_metal_render_frame(
         memcpy(lf.glass_ix, glass_ix, glass_n * sizeof(glass_ix[0]));
         id<CAMetalDrawable> drawable = nil;
         id<MTLTexture> target_tex = nil;
+        uint32_t shared_ix = 0u;
         if (use_offscreen) {
             if (!ensure_offscreen_texture(m)) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
                 return drop_frame(m);
             }
             target_tex = m->offscreen_tex;
+        } else if (m->share) {
+            target_tex = share_next(m, &shared_ix);
+            if (!target_tex) {
+                if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
+                return drop_frame(m);
+            }
         } else {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
             probe_wait = ui_probe_wait_begin();
@@ -6690,7 +6701,10 @@ uint64_t ui_metal_render_frame(
         if (!use_offscreen) {
             release_windowed_offscreen(m, false);
             ui_probe_frame(cb, drawable);
-            if (sync_transaction) {
+            if (m->share) {
+                share_present(m, cb, shared_ix);
+                [cb commit];
+            } else if (sync_transaction) {
                 [cb commit];
                 uint64_t t_sc0 = tracing ? now_ns(m) : 0uLL;
                 [cb waitUntilScheduled];
@@ -7061,6 +7075,7 @@ void ui_metal_destroy(UiMetal *m) {
     for (uint32_t i = 0; i < UI_MAX_MATERIALS; i++) m->materials.state[i] = nil;
     m->materials.any = false;
     glass_release(m);
+    share_destroy(m);
     for (uint32_t i = 0; i < UI_MAX_EXTERNAL; i++) m->externals[i] = nil;
     m->layer = nil;
     m->offscreen_tex = nil;
