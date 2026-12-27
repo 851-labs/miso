@@ -90,6 +90,7 @@
 - Rebase, cherry-pick, revert and reset in Miso Git, and reword, squash, drop or move commits, by the keys of Lazygit, in the Metal prototype.
 - Open repositories from inside Miso Git with ⌘O, and the last ones with ⌃R. `./b git` opens the last one, in the Metal prototype.
 - Push over a remote branch in Miso Git after a rebase, which does nothing if somebody pushed since. Also push tags, delete branches of a remote, and choose which one a branch follows, in the Metal prototype.
+- Make and remove worktrees in Miso Git, ignore new files, open files in your text editor, and get, update and open submodules, in the Metal prototype.
 - See in Miso Git how much of what you discarded is still kept for Undo, and delete it with Empty Kept Files, in the Metal prototype.
 - Keep a commit in Miso Git when you quit while its hooks still run, and ask before quitting on it. Say when what shows can be out of date, in the Metal prototype.
 - Keep a new setting that follows a comment such as `/*/ size */` in `settings.json`, instead of writing it into the comment, in the Metal prototype.
