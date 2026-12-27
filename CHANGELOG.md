@@ -97,6 +97,7 @@
 - Center the steps in the path bar of the File Explorer in the Metal prototype.
 - Leave Shared and AirDrop out of the side bar of the File Explorer in the Metal prototype, as nothing could be shown there.
 - See the menus of an app in a pane of Miso in the menu bar, drag files, text and pictures to and from it, and let VoiceOver read and use it, in the Metal prototype.
+- Run your shell in a panel under the files of Miso Code with ⌃` or ⌘J, in the Metal prototype. It ends when you close the project or quit.
 - Show relative line numbers in Miso Code while Vim Mode is on, in the Metal prototype. `:set norelativenumber` turns them off until the app quits.
 - Make the forms, the pop-up buttons in them and the search over a sidebar look as in System Settings, in all apps of the Metal prototype.
 - Keep symbols in tight places round, such as the magnifying glass of a search field, in the Metal prototype.

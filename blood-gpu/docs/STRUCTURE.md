@@ -24,6 +24,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | One feature of the chat: accounts, server access, settings, files, the sidebar, places, decisions, changes | `apps/chat/NAME` |
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, and `pkg/settings/rows` for the rows of their window |
 | The files of a project, for Miso Code | `apps/code/project`. Its windows are `apps/code/screens` |
+| The terminal of Miso Code | `apps/code/screens/console.blood`, and `apps/code/shell` for the programs in it |
 | Messages that aren’t sent yet | `apps/chat/drafts` |
 | The composer, sending a message, stopping a turn | `apps/chat/sending` |
 | What the galleries show instead of a server | `apps/chat/samples`, and `samples` in each feature |
@@ -158,7 +159,7 @@ A package uses only those below it, and a folder in a package only those after i
 |---|---|---|
 | `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `file_explorer.browser.screens`, `block`, `replay`, `kit`, `file_explorer.pictures`, `file_explorer.browser.live`, `file_explorer.outside.live`, `file_explorer.drags`, `file_explorer.views.live`, `file_explorer.browser`, `file_explorer.outside`, `file_explorer.views`, `settings.rows`, `settings.files`, `settings`, `disk`, `quitting`, `trial`, `remote`, `worker`, `bell`, `ui` |
 | `apps/pixelbook` | Every part of the app on a page of its own | `chat.window.screens`, `replay`, `kit`, `chat.window`, `chat.conversation`, `chat.ids`, `chat.decisions`, `chat.drafts`, `chat.sidebar`, `chat.accounts`, `chat.server`, `chat.chrome`, `chat.changes.screens`, `chat.conversation.screens`, `chat.accounts.screens`, `chat.server.screens`, `chat.settings`, `chat.files`, `chat.settings.screens`, `chat.sidebar.screens`, `chat.sending.screens`, `chat.samples`, `chat.shortcuts`, `text`, `ui` |
-| `apps/code` | Miso Code, an editor for the files of one folder | `code.screens`, `replay`, `kit`, `code.project.live`, `code.definitions.live`, `settings.files`, `code.project`, `code.definitions`, `settings`, `disk`, `worker`, `bell`, `core`, `ui` |
+| `apps/code` | Miso Code, an editor for the files of one folder | `code.screens`, `replay`, `kit`, `code.project.live`, `code.definitions.live`, `code.shell.live`, `settings.files`, `code.project`, `code.definitions`, `code.shell`, `settings`, `disk`, `worker`, `bell`, `core`, `ui` |
 | `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `git.repository.live`, `git.repository.screens`, `block`, `disk`, `replay`, `trial`, `quitting`, `worker`, `core`, `bell`, `kit`, `git.repository`, `ui` |
 | `apps/miso` | Miso, a window whose panes are apps of other processes | `miso.panes`, `miso.layout.live`, `miso.layout`, `miso.installed.live`, `miso.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/miso/layout` | The tabs of Miso and the panes in them, as plain data | |

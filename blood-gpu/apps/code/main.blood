@@ -45,10 +45,11 @@ pub fn main() -> u8 {
             let named = std.sync.Mutex.new(code.definitions.samples.NamesWorld.new(world.texts()))
             let held = std.sync.Mutex.new(move world)
             let kept = std.sync.Mutex.new(settings.samples.SettingsWorld.new())
+            let typed = std.sync.Mutex.new(code.shell.Board.new())
             let r = ui.app.Runner.headless<code.screens.WinId, code.screens.Msg>(.Scale1x)
             provide {
                 code.project.samples.ProjectMock(held), settings.samples.SettingsMock(kept)
-                code.definitions.samples.NamesMock(named)
+                code.definitions.samples.NamesMock(named), code.shell.Shell.Test(typed)
             } {
                 while r.next(mut s, windows, draw_window, on, { (mut s, id, mut sh, mut w, move t) -> (bool, u64) =>
                     turn(id, mut s, mut sh, mut w, t)
@@ -58,6 +59,7 @@ pub fn main() -> u8 {
             let _ = std.sync.Mutex.into_inner(move held)
             let _ = std.sync.Mutex.into_inner(move kept)
             let _ = std.sync.Mutex.into_inner(move named)
+            let _ = std.sync.Mutex.into_inner(move typed)
             return s.tools.album.finish([p.name().to_owned() for p in Pose.values()])
         }
         if s.tools.open_unseen(std.sys.Env.var("TMPDIR") ?? "/tmp") is .Some(why) {
@@ -68,10 +70,19 @@ pub fn main() -> u8 {
         let data = s.data_folder()
         // On the first start it isn't there yet.
         s.screens.data = std.sys.Fs.resolve(data) ?? data.clone()
+        let opened = provide { std.sys.Poll.Live } { try code.shell.live.Hub.open() }
+        let hub = match move opened {
+            .Ok(h) => h
+            .Err(e) => {
+                std.sys.Stdio.eprintln("code: $e")
+                return 1
+            }
+        }
         let (line, way) = code.project.live.line()
         let (kept_line, kept_way) = settings.files.line()
         let (names_line, names_way) = code.definitions.live.line()
         let named = std.sync.Mutex.new(code.definitions.live.NamesLink.new(names_line))
+        s.screens.shell = own_shell(s.tools.unseen.on)
         for heard in settings.files.read_now(data) { s.screens.hear_first(heard) }
         s.tools.theme = s.screens.theme
         let r = if s.tools.unseen.on {
@@ -80,9 +91,10 @@ pub fn main() -> u8 {
         let unseen = s.tools.unseen.on
         provide {
             std.tasks.PoolTasks, bell.Mac, bell.Ringing, code.project.live.Native, code.project.live.MacDisk
-            disk.Native, disk.MacCalls, disk.Watching(.System)
+            disk.Native, disk.MacCalls, disk.Watching(.System), std.sys.Poll.Live, pty.PtySys
         } {
             scope {
+                let running = fork { code.shell.live.serve(hub) }
                 let work = fork {
                     if unseen { code.project.live.serve_unseen(way, data) } else { code.project.live.serve(way, data) }
                 }
@@ -94,13 +106,14 @@ pub fn main() -> u8 {
                 provide {
                     code.project.live.Files(code.project.live.ProjectLink.new(line))
                     settings.files.Settings(settings.files.SettingsLink.new(kept_line))
-                    code.definitions.live.Names(named)
+                    code.definitions.live.Names(named), code.shell.live.Programs(hub)
                 } {
                     while r.next(mut s, windows, draw_window, on, { (mut s, id, mut sh, mut w, move t) -> (bool, u64) =>
                         s.tools.awaits = code.project.live.Works.awaits()
                         turn(id, mut s, mut sh, mut w, t)
                     }) {}
                     r.close()
+                    hub.finish()
                     let until = worker.clock_millis() + core.LAST_SAVES_MS
                     // The windows are gone. Whoever is here has said to quit anyway, or was asked by nobody. Each has
                     // its turn, also when the other took too long.
@@ -111,7 +124,9 @@ pub fn main() -> u8 {
                         std.sys.Stdio.eprintln("code: the last changes of the settings may not be saved")
                     }
                 }
+                std.tasks.Task.join_ok(move running)
             }
+            hub.close()
         }
         line.close(move way)
         kept_line.close(move kept_way)
@@ -124,7 +139,7 @@ priv fn turn(
     id: code.screens.WinId, mut s: State, mut sh: ui.Window, mut w: ui.Scene<code.screens.Msg>, t: ui.Turn
 ) -> (bool, u64) needs {
         code.project.Look, code.project.Write, code.project.Trash, code.project.Recents, code.project.News
-        settings.Service, code.definitions.Service, ui.WindowHost, ui.ProbeHost, replay.drive.Socket
+        settings.Service, code.definitions.Service, code.shell.Shell, ui.WindowHost, ui.ProbeHost, replay.drive.Socket
         std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio
     } {
     let news = code.project.News.take()
@@ -142,6 +157,11 @@ priv fn turn(
         ui.dispatch_with(mut w, mut s, .Names(.Heard(move names)), { s, mut v => draw_window(id, s, mut v) }, on)
         return (false, 0)
     }
+    let wrote = code.shell.Shell.take()
+    if !wrote.is_empty() {
+        ui.dispatch_with(mut w, mut s, .Console(.Heard(move wrote)), { s, mut v => draw_window(id, s, mut v) }, on)
+        return (false, 0)
+    }
     if id is .Settings {
         w.set_dress(kit.THEMES[s.tools.theme].dress())
         s.tools.beside(sh, mut w)
@@ -152,4 +172,17 @@ priv fn turn(
     // The window beside this one tells again in its own turn.
     s.tools.other = .None
     did
+}
+/// The shell that the person chose for their account, as a login shell, as Terminal starts it. One that nobody sees has
+/// no business in the person's home.
+priv fn own_shell(unseen: bool) -> code.shell.Command needs { std.sys.Env } {
+    let chosen = std.sys.Env.var("SHELL") ?? ""
+    let set: Vec<(str, str)> = [("TERM_PROGRAM", "Miso_Code")]
+    // An app that the Finder opens has none, and programs would write only ASCII.
+    if std.sys.Env.var("LANG") is .None { set.push(("LANG", "en_US.UTF-8")) }
+    // `./b` gives the compiler another home.
+    let own = std.sys.Env.var("MISO_PERSON_HOME")
+    let home = if unseen { Option.Some(std.sys.Env.var("TMPDIR") ?? "/tmp") } else { own }
+    if home is .Some(folder) { set.push(("HOME", folder.clone())) }
+    code.shell.Command { program: if chosen.starts_with("/") { chosen } else { "/bin/zsh" }, args: ["-l"], set }
 }
