@@ -101,6 +101,7 @@ typedef struct MacShell {
     uint64_t           handle;
     bool               is_panel;
     bool               is_overlay;
+    bool               is_clear; // nothing lies behind its content
     bool               no_key;
     bool               ignores_mouse;
     bool               activating;
@@ -873,11 +874,11 @@ static void sync_metal_scale(MacShell *s) {
 }
 
 // Every frame starts from the content color, and the window has it behind for what it shows while it grows, before
-// Metal has drawn there. An overlay window stays clear.
+// Metal has drawn there. An overlay window stays clear, and so does the one for a menu.
 // The color behind the content. Glass shows it, so a window without a screen has it too, once its app has asked
 // for the look. Until then such a window stays clear.
 static void set_content_color(MacShell *s, NSColor *color) {
-    if (s->is_overlay || (!s->headless && !s->window)) return;
+    if (s->is_overlay || s->is_clear || (!s->headless && !s->window)) return;
     NSColor *c = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
     if (!c) return;
     s->window.contentView.layer.backgroundColor = c.CGColor;
@@ -1005,6 +1006,18 @@ static ptrdiff_t hotkey_slot(const MacShell *s, uint32_t id) {
     for (size_t i = 0; i < s->hotkeys_cap; i++) if (s->hotkeys[i].used && s->hotkeys[i].id == id) return (ptrdiff_t)i;
     return -1;
 }
+
+// The small window over another one that float_mac.inc is about: which, and where it is in that one's content.
+typedef struct { uint64_t host, under; bool menu; float x, y; } UiFloat;
+static UiFloat g_float;
+static NSWindow *float_window(uint64_t host);
+static void float_lost_key(uint64_t host);
+static void float_shown(uint64_t host);
+static void float_gone(uint64_t host);
+static bool float_takes(NSEvent *e);
+static uint64_t float_target(uint64_t host, uint32_t kind, int64_t *a, int64_t *b);
+static uint64_t float_room(uint64_t host);
+static uint64_t float_place(uint64_t host, uint64_t under, const uint8_t *bytes, uint64_t len);
 
 static OSStatus on_hotkey(EventHandlerCallRef next, EventRef ev, void *user_data) {
     (void)next;
@@ -2183,6 +2196,7 @@ static void sync_displays(void) {
             post_wakeup_event();
         }
     }
+    float_lost_key(self.shellHandle);
     if (resync) sync_close_menu_for_key_window(win);
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
@@ -2760,7 +2774,9 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
             set_display_link_active(s, false);
             [s->window orderOut:nil];
         } else if (s->no_key) {
-            [s->window orderFrontRegardless];
+            if (getenv("MISO_BACKGROUND") && g_float.host == host) [s->window orderWindow:NSWindowAbove relativeTo:float_window(g_float.under).windowNumber];
+            else [s->window orderFrontRegardless];
+            float_shown(host);
         } else if (s->is_panel && !s->activating) {
             [s->window orderFrontRegardless];
             if (!getenv("MISO_BACKGROUND")) [s->window makeKeyWindow];
@@ -2932,6 +2948,7 @@ static uint64_t headless_next_event(MacShell *s, HostEvent *ev_buf) {
 }
 
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
+    host = float_target(host, (uint32_t)kind, &a, &b);
     BORROW_SHELL(s, host);
     if (!s) return 0;
     HostEvent ev = { .kind = (uint32_t)kind, .mods = (uint32_t)mods, .a = (int32_t)a, .b = (int32_t)b, .t_ns = shell_now_ns(s) };
@@ -3184,7 +3201,7 @@ static uint64_t blood_ui_poll_impl(
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
         while (e) {
             NSEventType t = e.type;
-            if (t != NSEventTypeApplicationDefined) {
+            if (t != NSEventTypeApplicationDefined && !float_takes(e)) {
                 uint64_t dst_handle = 0uLL;
                 MacShell *dst __attribute__((cleanup(shell_borrow_cleanup))) =
                     borrow_shell_for_nswindow(e.window, &dst_handle);
@@ -5018,6 +5035,7 @@ static void finish_close_shell(MacShell *s) {
 }
 
 uint64_t blood_ui_close(uint64_t host) {
+    float_gone(host);
     bool wrong_thread = false;
     {
         BORROW_SHELL(s, host);
@@ -6552,6 +6570,7 @@ uint64_t blood_ui_capabilities(void) { return UI_CAP_MAC_ALL; }
 uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : shell_now_ns(NULL); }
 
 #include "place_mac.inc"
+#include "float_mac.inc"
 #include "look_mac.inc"
 #include "menu_mac.inc"
 #include "guest_mac.inc"

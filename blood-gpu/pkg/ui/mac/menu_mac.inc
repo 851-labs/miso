@@ -7,7 +7,7 @@
 // are on the main thread. Each side leaves its autorelease pools balanced before it switches.
 
 enum { UI_ANSWER_POPUP = 1u, UI_ANSWER_BAR = 2u, UI_ANSWER_DIALOG = 3u };
-enum { UI_ASK_BAR = 1u, UI_ASK_ALERT = 2u, UI_ASK_FILES = 3u, UI_ASK_SHEET = 4u };
+enum { UI_ASK_BAR = 1u, UI_ASK_ALERT = 2u, UI_ASK_FILES = 3u, UI_ASK_SHEET = 4u, UI_ASK_SYMBOLS = 5u, UI_ASK_ROOM = 6u, UI_ASK_FLOAT = 7u };
 
 // ---- Two stacks
 
@@ -773,6 +773,13 @@ static bool ask_for(uint64_t host, uint64_t kind, uint64_t token, const uint8_t 
 }
 
 uint64_t blood_ui_ask(uint64_t host, uint64_t kind, uint64_t token, const uint8_t *bytes, uint64_t len) {
+    if (kind == UI_ASK_SYMBOLS) {
+        BORROW_SHELL(s, host);
+        if (s && s->metal) ui_metal_set_symbols(s->metal, bytes, len);
+        return s != NULL;
+    }
+    if (kind == UI_ASK_ROOM) return float_room(host);
+    if (kind == UI_ASK_FLOAT) return bytes ? float_place(host, token, bytes, len) : 0;
     {
         BORROW_SHELL(s, host);
         if (s && s->in_pane && bytes) return guest_say((PaneSays){ .kind = PANE_ASK, .a = (int64_t)kind, .b = (int64_t)token }, bytes, (size_t)len);

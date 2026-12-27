@@ -39,7 +39,7 @@ static void covered_tick_later(MacShell *s) {
 
 // Whether to leave this frame out. `active` says that something still moves.
 static bool shell_leaves_out_frame(MacShell *s, bool active) {
-    if (!s->covered || !ui_shell_core_is_visible(&s->core)) return false;
+    if (!s->covered || s->is_clear || !ui_shell_core_is_visible(&s->core)) return false;
     s->cover_missed = true;
     s->paced = false;
     s->link_lingers = false;

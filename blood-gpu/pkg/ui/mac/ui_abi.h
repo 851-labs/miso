@@ -120,6 +120,8 @@ uint64_t ui_metal_render_frame(
     const ImageInst *images, uint32_t image_count, const ClipRect *clips, uint32_t clip_count,
     uint32_t flags
 );
+void     ui_metal_set_see_through(UiMetal *m);
+void     ui_metal_set_symbols(UiMetal *m, const uint8_t *folder, uint64_t len);
 bool     ui_metal_register_face(UiMetal *m, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 bool     ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *spec, uint64_t spec_len);
 uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, float size, uint64_t face, const uint64_t *bytes, uint64_t count, float *out, uint64_t cap);

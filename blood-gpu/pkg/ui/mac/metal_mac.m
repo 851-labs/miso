@@ -637,6 +637,9 @@ struct UiMetal {
     UiMetalPostPassFn          post_pass_fn;
     void                      *post_pass_ctx;
     void                     (*icon_ready_cb)(void *);
+    // A theme's pictures for the symbols of the system, and a number that keeps the two apart in the atlas.
+    NSString                  *symbol_folder;
+    uint64_t                   symbol_salt;
     void                      *icon_ready_ctx;
     dispatch_queue_t           atlas_wake_q;
     dispatch_group_t           atlas_wake_grp;
@@ -4117,6 +4120,37 @@ static uint64_t fnv1a_icon_key(uint8_t kind, uint8_t weight, uint16_t size_milli
     return h == 0 ? 1uLL : h;
 }
 
+#if TARGET_OS_IOS
+typedef UIImage UiSymbolImage;
+#else
+typedef NSImage UiSymbolImage;
+#endif
+void ui_metal_set_symbols(UiMetal *m, const uint8_t *folder, uint64_t len) {
+    if (!m) return;
+    NSString *to = folder && len > 0uLL ? [[NSString alloc] initWithBytes:folder length:(NSUInteger)len encoding:NSUTF8StringEncoding] : nil;
+    BOOL is_folder = NO;
+    if (![NSFileManager.defaultManager fileExistsAtPath:to ?: @"" isDirectory:&is_folder] || !is_folder) to = nil;
+    if (to == m->symbol_folder) return;
+    m->symbol_folder = to;
+    // The same folder can have other pictures by now, so every call counts.
+    static uint64_t calls;
+    m->symbol_salt = to ? ++calls * 1099511628211uLL : 0uLL;
+}
+// The theme's picture for the symbol called `name`, if it has one.
+static UiSymbolImage *own_symbol(UiMetal *m, NSString *name) {
+#if TARGET_OS_IOS
+    (void)m; (void)name;
+#else
+    if (!m->symbol_folder || [name containsString:@"/"]) return nil;
+    for (NSString *type in @[ @"svg", @"pdf", @"png" ]) {
+        NSString *path = [[m->symbol_folder stringByAppendingPathComponent:name] stringByAppendingPathExtension:type];
+        NSImage *img = [NSFileManager.defaultManager fileExistsAtPath:path] ? [[NSImage alloc] initWithContentsOfFile:path] : nil;
+        if (img && img.size.width > 0.0 && img.size.height > 0.0) return img;
+    }
+#endif
+    return nil;
+}
+
 // Align icon shelf origins to even texels with a 4 px zeroed gutter: _Float16 has 10 mantissa
 // bits, so 2k / 2048 = k / 1024 is bit-exact across 0..2048 whereas odd texels >= 1024 round +/-1 px.
 static bool icon_shelf_alloc(UiMetal *m, uint16_t w, uint16_t h, uint16_t *out_x, uint16_t *out_y) {
@@ -4667,6 +4701,7 @@ static const AtlasEntry *lookup_or_raster_icon(
     }
 
     uint64_t key = fnv1a_icon_key(kind, key_w, key_sm, pw, ph, bytes, len);
+    if (kind == UI_ICON_SYMBOL && (key ^= m->symbol_salt) == 0uLL) key = 1uLL;
     const bool large = (size_milli & UI_ICON_LARGE) != 0u;
     size_milli &= (uint16_t)~UI_ICON_LARGE;
     if (kind == UI_ICON_SYMBOL && size_milli > 0u && dst_w > 0u && dst_h > 0u && (dst_w != pw || dst_h != ph)) {
@@ -4698,10 +4733,11 @@ static const AtlasEntry *lookup_or_raster_icon(
     if (!icon_stage_fits(m, pw, ph)) return NULL;
     size_t bpr = (size_t)pw * 4u;
     memset(m->icon_raster_buf, 0, bpr * (size_t)ph);
+    UiSymbolImage *own = nil;
 
     if (kind == UI_ICON_EMOJI) {
         if (!raster_emoji_bgra(str, pw, ph, m->icon_raster_buf)) return NULL;
-    } else if (kind == UI_ICON_SYMBOL && outline_named(bytes, len)) {
+    } else if (kind == UI_ICON_SYMBOL && !(own = own_symbol(m, str)) && outline_named(bytes, len)) {
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGContextRef ctx = cs ? CGBitmapContextCreate(
             m->icon_raster_buf, pw, ph, 8, bpr, cs,
@@ -4725,8 +4761,14 @@ static const AtlasEntry *lookup_or_raster_icon(
         }
         UIImage *img = [UIImage systemImageNamed:str withConfiguration:cfg];
 #else
-        NSImage *img = nil;
-        if (@available(macOS 11.0, *)) {
+        NSImage *img = own;
+        if (own) {
+            // As large as a symbol of this size, whatever the picture says.
+            CGFloat side = (size_milli > 0u ? (CGFloat)size_milli / 16.0 : (CGFloat)ph / (CGFloat)m->scale * 0.82) * 1.25;
+            NSSize is = own.size;
+            CGFloat k = side / MAX(MAX(is.width, is.height), 1.0);
+            own.size = NSMakeSize(is.width * k, is.height * k);
+        } else if (@available(macOS 11.0, *)) {
             CGFloat pt = size_milli > 0u ? ((CGFloat)size_milli / 16.0) : ((CGFloat)ph / (CGFloat)m->scale * 0.82);
             NSImage *base = [NSImage imageWithSystemSymbolName:str accessibilityDescription:nil];
             if (!base) return NULL;
@@ -5290,6 +5332,12 @@ void ui_metal_set_clear(UiMetal *m, double r, double g, double b) {
     m->clear = MTLClearColorMake(r, g, b, 1.0);
     if (m->layer) m->layer.opaque = YES;
     atomic_store(&m->offscreen_fresh, false);
+}
+
+void ui_metal_set_see_through(UiMetal *m) {
+    if (!m) return;
+    m->clear = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    if (m->layer) m->layer.opaque = NO;
 }
 
 static void share_rest(UiMetal *m, uint32_t spare);
