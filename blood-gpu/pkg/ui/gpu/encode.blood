@@ -328,6 +328,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     let ax_run_clips: u64 = 0
     let grad_borders: u64 = 0
     let grad_shadows: u64 = 0
+    let coated: u64 = 0
     for i in 0..shown.id.len() {
         let has_rr = shown.clip_radii_at(i).any()
         if has_rr { rounded_clips += 1 }
@@ -338,8 +339,9 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
         }
         if i < shown.style.len() && has_gradient_border(shown.style[i]) { grad_borders += 1 }
         if i < shown.style.len() && has_gradient_shadow(shown.style[i]) { grad_shadows += 1 }
+        if i < shown.style.len() { coated += ui.style_quads(shown.style[i], decl.coats) }
     }
-    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + 1)
+    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + ui.coat_quads(decl) + coated + shown.field_paints.len() + 1)
     ui.engine.grow_vec(mut fb.live_targets, decl.live_boxes.len())
     let gt_from = shown.ghost_texts_from.to_u64()
     let gi_from = shown.ghost_icons_from.to_u64()
@@ -990,17 +992,22 @@ pub fn surface_reach(st: ui.Style, at: ui.Rect, alpha: f32, focus: FocusRing, bo
     reach
 }
 
+priv const COAT_GRAY: ui.Color = ui.Color.from_rgb(0x808080, 1.0)
+
 /// A live binding needs a body even when its initial fill is clear.
 /// The body always follows the optional keyboard focus ring.
 @inline
 @budget(max_heap_allocs: 0)
 priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_btn: bool,
-    keep_clear: bool, at: ui.Rect, clip: ui.Rect, clip_r: ui.engine.ClipCorners, alpha: f32, mut bands: DrawBands, mut fb: FrameBuffers, state: u8 = 0u8) -> bool {
+    keep_clear: bool, at: ui.Rect, clip: ui.Rect, clip_r: ui.engine.ClipCorners, alpha: f32, mut bands: DrawBands, mut fb: FrameBuffers, state: u8 = 0u8, coats: ui.Coats = ui.Coats {}) -> bool {
     // Zero-area or NaN bounds paint nothing (prevents 1 px squircle AA hairlines and bogus band/glass bits).
     if !(at.w > 0.0 && at.h > 0.0) { return false }
     let focus = shown.focus_anchor.to_u64() == i
     let lift = shown.lift_at(i)
-    if !touches_clip(at, clip, quad_reach(shown.style[i], focus) + (if lift > 0.0 { LIFT_REACH } else { 0.0 })) { return false }
+    // With a theme's coat the box has nothing of its own. Its color is there for the layers that ask for it.
+    let coat = shown.style[i].coat_in(state)
+    let coat_by = if coat > 0u16 { coat_reach(coat, coats) * shown.scale_at(i) } else { 0.0 }
+    if !touches_clip(at, clip, quad_reach(shown.style[i], focus) + coat_by + (if lift > 0.0 { LIFT_REACH } else { 0.0 })) { return false }
     let clear = ui.Color.clear()
     let overlay = shown.style[i].overlay
     let frost: f32 = shown.style[i].frost * alpha
@@ -1022,7 +1029,7 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
     if shown.style[i].gradient is .None {
         fill = resolve_quad_fill(shown.style[i], is_btn, state, theme)
         if lift > 0.0 && shown.style[i].lift_bg is .Some(top) { fill = fill.mix_srgb(top, lift) }
-        if !(frost > 0.0) && !keep_clear && !is_glass && !(fill.alpha() > 0.0) && !(border_w > 0.0) && !(shadow_alpha > 0.0) {
+        if coat == 0u16 && !(frost > 0.0) && !keep_clear && !is_glass && !(fill.alpha() > 0.0) && !(border_w > 0.0) && !(shadow_alpha > 0.0) {
             has_body = false
             if !draw_focus { return false }
         }
@@ -1032,6 +1039,7 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
     let asym = shown.style[i].radii is .Some(_)
     let reach = surface_reach(shown.style[i], at, alpha, if draw_focus { .On } else { .Off }, if has_body { .Present } else { .Absent })
     if lift > 0.0 && has_body { reach = reach.inset(-LIFT_REACH) }
+    if coat_by > 0.0 { reach = reach.inset(-coat_by) }
     let flags: u32 = (if eff_squircle { ui.engine.QUAD_SQUIRCLE } else { 0u32 })
         | quad_flags_for_band(if alpha > 0.0 { surface_band(mut bands, shown.style[i], reach, clip) } else { band_current(bands, overlay) }, overlay)
     if draw_focus {
@@ -1046,6 +1054,10 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
         fb.quads.push(apply_quad_clip(fq2, clip, clip_r, mut fb))
     }
     if !has_body { return false }
+    if coat > 0u16 {
+        emit_coat(coat, coats, at, eff_radius, if fill.alpha() > 0.0 { fill } else { COAT_GRAY }, shown.scale_at(i), clip, clip_r, flags, alpha, mut fb)
+        return true
+    }
     if frost > 0.0 || is_glass {
         fb.glass_layers |= if overlay { 2u8 } else { 1u8 }
     }
@@ -1384,7 +1396,7 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
         let clip_r = shown.clip_radii_at(i)
         let alpha = shown.alpha[i]
         if has_surface {
-            let _ = emit_surface(shown, theme, i, is_btn, false, at, clip, clip_r, alpha, mut bands, mut fb, state)
+            let _ = emit_surface(shown, theme, i, is_btn, false, at, clip, clip_r, alpha, mut bands, mut fb, state, decl.coats)
         }
         if is_run {
             let f = if live { decl.font[i] } else { ghost_ft.font }
@@ -1583,7 +1595,7 @@ fn encode_through(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
             let at = shown.presented[i]
             emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb)
             bands.up = shown.is_raised(i)
-            if at.w > 0.0 && at.h > 0.0 && emit_surface(shown, theme, i, false, true, at, safe_clip(shown.clip[i]), shown.clip_radii_at(i), shown.alpha[i], mut bands, mut fb, paint_state(shown.state[i], shown.focus_visible)) {
+            if at.w > 0.0 && at.h > 0.0 && emit_surface(shown, theme, i, false, true, at, safe_clip(shown.clip[i]), shown.clip_radii_at(i), shown.alpha[i], mut bands, mut fb, paint_state(shown.state[i], shown.focus_visible), decl.coats) {
                 record_live(mut fb, item, shown)
             }
             cur.row = i + 1
@@ -1671,7 +1683,7 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
         emit_sidecars_before(decl, shown, theme, gctx, target, mut bands, mut fb)
         bands.up = shown.is_raised(target)
         while pi < decl.paints.len() && decl.paints[pi].node.to_u64() == target {
-            emit_paint_rect(decl.paints[pi].mark, target, shown, false, mut bands, mut fb)
+            emit_paint_rect(decl.paints[pi].mark, decl.coats, target, shown, false, mut bands, mut fb)
             pi += 1
         }
         while fi < shown.field_paints.len() && shown.field_paints[fi].node.to_u64() == target {
@@ -1687,7 +1699,7 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
                 }
                 mark = ui.PaintRect { fill, ..mark }
             }
-            emit_paint_rect(mark, target, shown, true, mut bands, mut fb)
+            emit_paint_rect(mark, decl.coats, target, shown, true, mut bands, mut fb)
         }
         if ti < decl.paint_texts.len() && decl.paint_texts[ti].node.to_u64() == target {
             ti = emit_paint_texts_at(decl, shown, theme, target, ti, mut bands, mut fb)

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Pick a theme that changes how everything looks, in the Metal prototype: Aqua, Aero, Metro, Christmas and Horror paint every control themselves, and some have other tabs, switches and scroll bars. See them side by side under Themes in Miso UI. `docs/THEMES.md` says how to write one.
 - Remove the Swift Mac app. The Metal client in `blood-gpu` takes its place and doesn’t connect to a server yet. The downloads of 0.1.0 and 0.2.0 are gone. Installed copies keep working, without updates.
 - Lil Code is now Miso. It installs as a separate app with a fresh profile. Lil Code won’t update to it, and its chats and settings stay where they are.
 - Switch providers in Accounts while Miso checks for tools on your Mac.

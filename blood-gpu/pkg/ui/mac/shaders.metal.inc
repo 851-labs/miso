@@ -251,7 +251,8 @@ vertex QuadVOut quad_vs(
     float blur = float(q.shadow.x);
     float dy   = float(q.shadow.y);
     // Only a plain rect casts a shadow: a glass quad keeps its rim light in the shadow lanes.
-    float pad  = (q.kind == 0u && blur > 0.01f && float(q.shadow.w) > 0.001f) ? (blur * 2.4f + abs(dy) + 2.0f) : 1.5f;
+    bool casts = (q.kind == 0u && float(q.shadow.w) > 0.001f) || (q.kind == 7u && float(q.shadow.z) < 0.5f);
+    float pad  = (casts && blur > 0.01f) ? (blur * 2.4f + abs(dy) + 2.0f) : 1.5f;
 
     float x0 = q.rect.x - pad;
     float y0 = q.rect.y - pad;
@@ -271,6 +272,50 @@ vertex QuadVOut quad_vs(
     out.pt = pt;
     out.iid = iid;
     return out;
+}
+
+// The textures of a coat (coat.blood), as how much of the fill shows: rows, columns, stripes, brushed metal, grain,
+// drops that hang from the top edge, and snow that lies on it. `at` is the point in the box, in points.
+static inline float hash1(float n) { return fract(sin(n * 127.1f) * 43758.5453f); }
+static inline float smooth_noise(float x) {
+    float i = floor(x), f = fract(x);
+    return mix(hash1(i), hash1(i + 1.0f), f * f * (3.0f - 2.0f * f));
+}
+static inline float grain_at(float2 cell) { return fract(sin(dot(cell, float2(12.9898f, 78.233f))) * 43758.5453f); }
+
+// How far the drop in the column of `x` is from `at`, below 0 inside.
+static inline float drop_edge(float2 at, float longest) {
+    float wide = clamp(longest * 0.42f, 5.0f, 16.0f);
+    float d = at.y - longest * (0.10f + 0.10f * smooth_noise(at.x / (wide * 1.7f)));
+    float mine = floor(at.x / wide);
+    for (int k = -1; k <= 1; k++) {
+        float n = mine + float(k);
+        float r = hash1(n + 17.0f);
+        if (r < 0.35f) continue;
+        float half_w = wide * (0.16f + 0.16f * hash1(n + 5.0f));
+        float mid = (n + 0.5f + 0.35f * (hash1(n + 91.0f) - 0.5f)) * wide;
+        float len = longest * (0.25f + 0.75f * r * r) - half_w;
+        // A thread that ends in a drop, and widens where it leaves the edge.
+        float dx = abs(at.x - mid);
+        float swell = half_w * (0.62f + 0.38f * smoothstep(len * 0.55f, len, at.y) + 1.1f * exp(-at.y / (longest * 0.12f)));
+        float stem = max(dx - swell, at.y - len);
+        float drop = length(float2(dx, at.y - len)) - half_w;
+        float one = min(stem, drop);
+        float h = clamp(0.5f + 0.5f * (d - one) / 2.0f, 0.0f, 1.0f);
+        d = mix(d, one, h) - 2.0f * h * (1.0f - h);
+    }
+    return d;
+}
+static inline float snow_edge(float2 at, float deep) {
+    float d = at.y - deep * 0.45f;
+    float wide = max(deep * 1.5f, 6.0f), mine = floor(at.x / wide);
+    for (int k = -1; k <= 1; k++) {
+        float n = mine + float(k);
+        float r = wide * (0.42f + 0.34f * hash1(n + 3.0f));
+        float2 c = float2((n + 0.5f + 0.4f * (hash1(n + 41.0f) - 0.5f)) * wide, deep * (0.35f + 0.65f * hash1(n + 23.0f)) - r);
+        d = min(d, length(at - c) - r);
+    }
+    return d;
 }
 
 fragment QuadFOut quad_fs(
@@ -312,6 +357,19 @@ fragment QuadFOut quad_fs(
         ? ((pt.x >= q.rect.x && pt.x < q.rect.x + q.rect.z &&
             pt.y >= q.rect.y && pt.y < q.rect.y + q.rect.w) ? 1.0f : 0.0f)
         : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
+
+    // The shadow of a coat (kind 7), in the color of its fill: around the box, or with shadow.z on the inside of its
+    // edge. shadow.x is the blur and shadow.y how far down it lies.
+    if (q.kind == 7u) {
+        float2 sp = p - float2(0.0f, float(q.shadow.y));
+        float blur = max(float(q.shadow.x), 0.01f);
+        float sh = shadow_rounded_box(sp, half_sz, shadow_corner_radius(sp, q.radii, blur), blur, max_rad <= 0.01f);
+        sh = float(q.shadow.z) > 0.5f ? (1.0f - sh) * fill_cov : sh * (1.0f - fill_cov);
+        float4 out_col = fill * (sh * clip_cov);
+        if (out_col.a <= 0.0005f) discard_fragment();
+        out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
+        return quad_over(out_col);
+    }
 
     // Radial Gaussian glow (kind 4): rect = center/half-extents, fill = peak color, shadow.x = sigma.
     if (q.kind == 4u) {
@@ -402,7 +460,35 @@ fragment QuadFOut quad_fs(
     if (q.kind == 5u) {
         if (fill_cov <= 0.0005f) discard_fragment();
         // A dotted surface: 1.6 pt dots every 18 pt, none within 5 pt of the right and the bottom.
-        if (float(q.shadow.z) > 0.5f) {
+        float texture_kind = float(q.shadow.z);
+        if (texture_kind > 1.5f) {
+            float2 at = pt - q.rect.xy;
+            float step = max(float(q.shadow.w), 1.0f), wide = max(float(q.border.x), 0.5f);
+            float4 ink = fill;
+            float cov = fill_cov * clip_cov;
+            if (texture_kind < 3.5f) {
+                float along = fract((texture_kind < 2.5f ? at.y : at.x) / step) * step;
+                cov *= along < wide ? 1.0f : 0.0f;
+            } else if (texture_kind < 4.5f) {
+                float along = (at.x + at.y) * 0.70710678f;
+                float in_pair = abs(fract(along / (2.0f * step)) * 2.0f * step - step) - step * 0.5f;
+                ink = mix(fill, ink2, clamp(0.5f - in_pair / (2.0f * aa), 0.0f, 1.0f));
+            } else if (texture_kind < 5.5f) {
+                float row = floor(at.y * 2.0f);
+                float long_n = smooth_noise(at.x / 40.0f + hash1(row) * 300.0f), fine = smooth_noise(at.x / 7.0f + hash1(row + 9.0f) * 700.0f);
+                cov *= clamp(long_n * 0.65f + fine * 0.35f, 0.0f, 1.0f);
+            } else if (texture_kind < 6.5f) {
+                cov *= grain_at(floor(at * 2.0f / step));
+            } else {
+                float edge = texture_kind < 7.5f ? drop_edge(at, step) : snow_edge(at, step);
+                cov *= clamp(0.5f - edge / (2.0f * aa), 0.0f, 1.0f);
+                // Darker, or for snow bluer, toward its lower rim.
+                ink = mix(fill, ink2, clamp(1.0f + edge / max(step * 0.22f, 2.0f), 0.0f, 1.0f) * 0.8f);
+            }
+            if (cov <= 0.0005f) discard_fragment();
+            return quad_over(ink * cov);
+        }
+        if (texture_kind > 0.5f) {
             float2 at = pt - q.rect.xy;
             float2 dot_c = floor(at / 18.0f) * 18.0f + 9.0f;
             if (any(dot_c > q.rect.zw - 5.0f)) discard_fragment();

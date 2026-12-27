@@ -207,12 +207,12 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/chat/window/screens` | files, `setup` |
 | `pkg/settings` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
-| `pkg/kit` | `testing`, `composer`, `dock`, `panes`, `transcript`, `diff`, `markdown`, `vim`, `editor`, `terminal`, `navigation`, `strip`, `bars`, `panels`, `pages`, `toolbar`, `pickers`, `commands`, `overlays`, `viewer`, `images`, `gallery`, `columns`, `grid`, `tree`, `table`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
+| `pkg/kit` | `testing`, `composer`, `dock`, `panes`, `transcript`, `diff`, `markdown`, `vim`, `editor`, `terminal`, `navigation`, `strip`, `bars`, `panels`, `pages`, `toolbar`, `pickers`, `commands`, `overlays`, `viewer`, `images`, `gallery`, `columns`, `grid`, `tree`, `table`, `list`, `charts`, `display`, `controls`, `skins`, `symbols`, `scroll`, `reorder`, `cells`, files |
 | `apps/chat/desk` | files, `changes`, `conversation`, `decisions`, `sending`, `sidebar` |
 | `apps/chat/connection` | `view`, `link`, `sync`, `service`, files |
 | `apps/chat/window` | `samples`, files, `workspace` |
 
-In `apps/chat/window` and `pkg/kit` a folder is a namespace too, such as `chat.window.workspace` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
+In `apps/chat/window` and `pkg/kit` a folder is a namespace too, such as `chat.window.workspace` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `skins`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
 
 Blood has packages for four things that we do ourselves:
 

@@ -35,6 +35,7 @@ Blood, in `pkg/ui`:
 | File | What it does |
 | --- | --- |
 | `anchor.blood` | keeps a panel beside a control while that moves, and tells it of a press elsewhere |
+| `coat.blood`, `coat_quad` in the shaders | what a theme paints a part with: a few layers under one number |
 | `drop.blood` | files and pictures that are dropped on a node, pasted, or dragged out |
 | `file_drop.blood` | files that a browser of files takes by their paths, and lends |
 | `glass.blood` | glass and materials, declared as views |
