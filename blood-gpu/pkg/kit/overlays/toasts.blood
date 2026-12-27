@@ -1,5 +1,8 @@
-/// News in the corner of the window that goes away by itself: a few at a time, the others wait. The pointer over
-/// them, or the keyboard in them, stops the clock. VoiceOver says each as it comes.
+/// News in the corner of the window that goes away by itself. A new one comes in at the bottom and pushes the others
+/// up. The newest few show, and the older ones come back when there is room. The pointer over them, or the keyboard in
+/// them, stops the clock, and a swipe to the right takes one away. VoiceOver says each as it comes.
+///
+/// This is what they do. `toast_cards.blood` draws and moves them.
 ///
 /// ```blood
 /// // at the end of the window's root
@@ -39,167 +42,147 @@ pub enum ToastMsg {
     Act(u64)
     /// The pointer or the keyboard came to them or left.
     Hold(bool)
+    /// All up to this one were drawn once, so they can move in.
+    Came(u64)
+    /// It has moved out.
+    Gone(u64)
+    /// A hand has it `x` points right of its place, or let go of it.
+    Pull { post: u64, x: f32 }
+    Drop
 }
-/// Whether a person pressed something.
+/// Whether a person pressed something or took a toast away.
 pub fn ToastMsg.is_by_person(m: ToastMsg) -> bool {
-    match m { .Close(_) | .Act(_) => true, .Due { .. } | .Hold(_) => false }
+    match m {
+        .Close(_) | .Act(_) => true
+        .Due { .. } | .Hold(_) | .Came(_) | .Gone(_) | .Pull { .. } | .Drop => false
+    }
 }
 
-/// `turn` counts its clocks. 0 is one that waits its turn.
-priv struct Posted { post: u64, toast: Toast, turn: u64 = 0 }
+/// `turn` counts its clocks. 0 is one whose clock stands still. One that is `leaving` is only there to move out.
+struct Posted { post: u64, toast: Toast, turn: u64 = 0, leaving: bool = false }
 
 pub struct Toasts {
-    /// The oldest first. The first `TOASTS_SHOWN` are on screen.
+    /// The oldest first.
     priv all: Vec<Posted> = []
     priv last: u64 = 0
+    priv turns: u64 = 0
+    /// The newest that was drawn. A later one still has to move in.
+    priv came: u64 = 0
     priv held: bool = false
+    /// The one in a hand, and how far right of its place that is.
+    priv pulled: Option<(u64, f32)> = .None
 }
 /// One for each window, drawn by `toast_layer`.
 pub fn Toasts.new() -> Toasts { Toasts {} }
 
 /// How many show at once.
-priv const TOASTS_SHOWN: u64 = 3
+const TOASTS_SHOWN: u64 = 3
 /// How many there are at most, with those that wait.
 priv const TOASTS_KEPT: u64 = 20
 priv const TOAST_MS: i64 = 5000
 /// For one with a button or bad news.
 priv const TOAST_LONG_MS: i64 = 9000
-priv const TOAST_W: f32 = 340.0
-priv const TOAST_PAD: f32 = 12.0
-priv const TOAST_SYMBOL: f32 = 18.0
-/// The button that closes it.
-priv const TOAST_CLOSE: f32 = 20.0
 
 /// For news about something that is done. What needs an answer is a `dialog`.
 pub fn Toasts.show<Msg>(mut s: Toasts, move t: Toast, mut c: ui.Cmds<Msg>, send: ToastMsg -> Msg) {
     c.announce(if t.detail.is_empty() { t.text.clone() } else { "${t.text}. ${t.detail}" })
-    s.last += 1
     // News that repeats, such as an error at every try, shows once.
-    let at = s.all.find_index { o => o.toast.id == t.id && (!t.id.is_empty() || o.toast.same(t)) }
-    let posted = Posted { post: s.last, toast: move t }
-    if at is .Some(i) { s.all[i] = move posted } else { s.all.push(move posted) }
-    // The oldest one that nobody has seen.
-    if s.all.len() > TOASTS_KEPT {
-        let lost = s.all[TOASTS_SHOWN].post
-        s.all.retain { o => o.post != lost }
+    let at = s.all.find_index { o =>
+        !o.leaving && o.toast.id == t.id && (!t.id.is_empty() || o.toast.same(t))
+    }
+    if at is .Some(i) {
+        // It stays where it is, with its whole time again.
+        s.all[i].toast = move t
+        s.all[i].turn = 0
+    } else {
+        s.last += 1
+        s.all.push(Posted { post: s.last, toast: move t })
+    }
+    if s.count() > TOASTS_KEPT {
+        // The oldest goes, but one that waits for the person only if all of them do.
+        let lost = s.all.find_index { o => !o.leaving && !o.toast.stays } ?? 0
+        let post = s.all[lost].post
+        s.all.retain { o => o.post != post }
     }
     s.wind(mut c, send)
 }
 
 /// Takes the one with this id away.
 pub fn Toasts.clear<Msg>(mut s: Toasts, id: str, mut c: ui.Cmds<Msg>, send: ToastMsg -> Msg) {
-    s.all.retain { o => o.toast.id != id }
+    for o in mut s.all { if o.toast.id == id { o.leaving = true } }
     s.wind(mut c, send)
 }
 
-/// Gives the `id` of a toast whose button was pressed. The toast is gone by then.
+/// Gives the `id` of a toast whose button was pressed. The toast is on its way out by then.
 pub fn Toasts.on<Msg>(mut s: Toasts, m: ToastMsg, mut c: ui.Cmds<Msg>, send: ToastMsg -> Msg) -> Option<str> {
     let pressed: Option<str> = .None
     match m {
-        .Due { post, turn } => { if !s.held { s.all.retain { o => o.post != post || o.turn != turn } } }
-        .Close(post) => s.all.retain { o => o.post != post }
+        .Due { post, turn } => {
+            if s.held { return .None }
+            for o in mut s.all { if o.post == post && o.turn == turn { o.leaving = true } }
+        }
+        .Close(post) => s.leave(post)
         .Act(post) => {
-            for o in s.all { if o.post == post { pressed = .Some(o.toast.id.clone()) } }
-            s.all.retain { o => o.post != post }
+            // It can't be pressed twice while it leaves.
+            for o in s.all { if o.post == post && !o.leaving { pressed = .Some(o.toast.id.clone()) } }
+            s.leave(post)
         }
         .Hold(on) => {
             s.held = on
             // All of them get their whole time again.
             for o in mut s.all { o.turn = 0 }
         }
+        .Came(post) => { s.came = std.num.max(s.came, post); return .None }
+        .Gone(post) => { s.all.retain { o => o.post != post || !o.leaving }; return .None }
+        .Pull { post, x } => { s.pulled = .Some((post, x)); return .None }
+        .Drop => { s.pulled = .None; return .None }
     }
     s.wind(mut c, send)
     pressed
 }
+priv fn Toasts.leave(mut s: Toasts, post: u64) {
+    for o in mut s.all { if o.post == post { o.leaving = true } }
+}
 
-/// How many there are, with those that wait.
-fn Toasts.count(s: Toasts) -> u64 { s.all.len() }
+/// How far right of its place a hand has this one.
+fn Toasts.pulls(s: Toasts, post: u64) -> Option<f32> {
+    match s.pulled { .Some((held, x)) if held == post => .Some(x), _ => .None }
+}
+
+/// How many there are, with those that wait and without those that leave.
+fn Toasts.count(s: Toasts) -> u64 { s.all.count({ o => !o.leaving }) }
+/// The ones that show are among the newest. Says for each whether it does.
+fn Toasts.showing(s: Toasts) -> Vec<bool> {
+    let newer = s.count()
+    let out: Vec<bool> = []
+    for o in s.all {
+        if !o.leaving { newer -= 1 }
+        out.push(!o.leaving && newer < TOASTS_SHOWN)
+    }
+    out
+}
 /// Whether the toast with this id shows now.
 pub fn Toasts.on_screen(s: Toasts, id: str) -> bool {
-    for i in 0..std.num.min(s.all.len(), TOASTS_SHOWN) { if s.all[i].toast.id == id { return true } }
+    let shows = s.showing()
+    for i in 0..s.all.len() { if shows[i] && s.all[i].toast.id == id { return true } }
     false
 }
 
-/// Starts the clocks of those that came on screen.
+/// Starts the clocks of those that came on screen, and stops those of the ones that were pushed off it.
 priv fn Toasts.wind<Msg>(mut s: Toasts, mut c: ui.Cmds<Msg>, send: ToastMsg -> Msg) {
+    let shows = s.showing()
+    // One that left or was pushed off the screen is in no hand.
+    for i in 0..s.all.len() { if !shows[i] && s.pulls(s.all[i].post) is .Some(_) { s.pulled = .None } }
     // The last one can close under the pointer, and nobody says that it left then.
-    if s.all.is_empty() { s.held = false }
+    if s.count() == 0 { s.held = false }
     if s.held { return }
-    for i in 0..std.num.min(s.all.len(), TOASTS_SHOWN) {
-        if s.all[i].turn != 0 || s.all[i].toast.stays { continue }
-        s.last += 1
-        s.all[i].turn = s.last
+    for i in 0..s.all.len() {
+        if !shows[i] { s.all[i].turn = 0 }
+        if !shows[i] || s.all[i].turn != 0 || s.all[i].toast.stays { continue }
+        s.turns += 1
+        s.all[i].turn = s.turns
         let long = !s.all[i].toast.action.is_empty() || s.all[i].toast.news is .Warning | .Failure
         let ms = if long { TOAST_LONG_MS } else { TOAST_MS }
-        c.after(std.time.millis(ms), send(.Due { post: s.all[i].post, turn: s.last }))
+        c.after(std.time.millis(ms), send(.Due { post: s.all[i].post, turn: s.turns }))
     }
-}
-
-/// Goes at the end of the window's root, in every draw. Presses beside the toasts go through it.
-pub fn toast_layer<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, s: Toasts, p: Palette, send: ToastMsg -> Msg) {
-    let through = ui.Style { overlay: true, blocks_input: false }
-    let layer = v.open_col(
-        key,
-        ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(SPACE_L), style: v.style(through) }
-    )
-    let shown = std.num.min(s.all.len(), TOASTS_SHOWN)
-    let stack = v.open_col("stack", ui.Box { w: .Hug, h: .Hug, gap: SPACE_S, align: .End })
-    let id = v.scope_id()
-    for i in 0..shown { toast_card(mut v, s.all[i], p, send) }
-    if s.all.len() > shown {
-        let look = v.style(ui.Style { font: p.font(.Subheadline), color: .Some(p.secondary) })
-        v.text_box("more", "${s.all.len() - shown} more", .Hug, .Hug, look)
-    }
-    v.end(move stack)
-    v.end(move layer)
-    let over = shown > 0 && (v.hover_within(id) || v.focus_within(id))
-    if over != s.held { v.tell(send(.Hold(over))) }
-}
-
-priv fn News.mark(n: News, p: Palette) -> (Symbol, ui.Color) {
-    match n {
-        .Plain => (.InfoCircle, p.secondary), .Done => (.CheckmarkCircleFill, p.green)
-        .Warning => (.ExclamationmarkTriangleFill, p.orange), .Failure => (.XmarkCircleFill, p.red)
-    }
-}
-
-priv fn toast_card<Msg: std.Clone>(mut v: ui.View<Msg>, o: Posted, p: Palette, send: ToastMsg -> Msg) {
-    let t = o.toast
-    let m = p.motion()
-    let look = v.style(m.glide(ui.Style {
-        overlay: true, bg: .Some(raised(p, p.window)), radius: p.m.radii.panel, squircle: true, border_w: 0.5
-        border: .Some(p.separator), shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: p.shadow(0.22), fade_enter: true
-        fade_exit: true, enter_after: 0.001, enter_dy: if p.reduce_motion { 0.0 } else { 16.0 }
-    }))
-    let w = std.num.min(TOAST_W, v.vp().w - SPACE_L * 2.0)
-    let (symbol, ink) = t.news.mark(p)
-    v.row(
-        "toast-${o.post}", ui.Box { w: .Fixed(w), h: .Hug, gap: SPACE_S, pad: ui.Insets.all(TOAST_PAD), style: look }
-    ) { mut v =>
-        v.describe_name(t.text)
-        v.system_symbol("symbol", symbol.name(), TOAST_SYMBOL, 14.0, 0u8, .Color { color: ink })
-        v.decorative()
-        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: SPACE_XXS, pad: ui.Insets { top: 1.0 } }) { mut v =>
-            let title = v.style(ui.Style { font: p.weight(.Body, ui.FACE_MEDIUM), color: .Some(p.label) })
-            v.text_box("text", t.text, .Fill, .Hug, title)
-            if !t.detail.is_empty() {
-                let quiet = v.style(ui.Style { font: p.font(.Callout), color: .Some(p.secondary) })
-                v.text_box("detail", t.detail, .Fill, .Hug, quiet)
-            }
-            if !t.action.is_empty() {
-                v.row("action", ui.Box { h: .Hug, pad: ui.Insets { top: SPACE_XS } }) { mut v =>
-                    button(mut v, "act", t.action, Button {}, p, send(.Act(o.post)))
-                    v.on_key(.Escape, ui.Mods {}, send(.Close(o.post)))
-                }
-            }
-        }
-        let b = IconButton { role: .Ghost, side: TOAST_CLOSE, size: 10.0 }
-        v.stack("close", ui.Box { w: .Hug, h: .Hug }) { mut v =>
-            icon_button(mut v, "button", "Close", .Xmark, b, p, send(.Close(o.post)))
-        }
-    }
-    // Only for the pointer over it.
-    v.on_input() { move _e => .Pass }
-    v.skip_tab()
-    v.keep_focus()
 }
