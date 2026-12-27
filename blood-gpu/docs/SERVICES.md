@@ -102,6 +102,31 @@ A service of a list gives the whole state once, and then typed changes. The conn
 | `chat.decisions.Service` | answer an approval or a question | settled, or why not. What waits comes with its conversation |
 | `chat.changes.Service` | follow the conversations that windows show | the files each one changed, whenever that is news |
 
+## A worker in another process
+
+The File Explorer is two programs. The one with the windows starts `apps/file-explorer/backend`, which has the worker of `file_explorer.browser.live` and is the only one that touches the files. `pkg/remote` carries the line between them over a stream, so no service and no screen knows about it. The made-up home needs no backend, and the tests of the worker have it in their own process.
+
+- Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. `PROTOCOL` in `beyond.blood` goes up with every change of a question or an answer, and `beyond_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
+- The backend believes nothing about folders. It checks `--home`, `--data` and `--disk` with `pkg/trial` itself.
+- When the backend is lost, a job that ran ends with the trouble `Unknown` and is never begun again by itself. Questions fail with `Lost`. What the person looks at and the side bar are asked for again, with the same tickets. What Undo could take back is forgotten.
+- When the app goes, its stream closes. The backend stops its job as if the person had, and ends.
+- `./b crash-trials` ends either of the two in the middle of a copy and looks for losses.
+
+**What still takes both for the same Mac.** A backend on another one needs an answer for each of these:
+
+| What | Where it runs | What it needs |
+|---|---|---|
+| Quick Look | `outside/live/quick_look` in the app | Reads the file by its path |
+| Pictures of files, thumbnails and icons | `pictures` in the app | Read the file and its app by their paths |
+| Drags to other apps, and the clipboard | `drags` and `outside/live/clipboard` in the app | Give out paths |
+| Drops and pasted files from other apps | The app, which asks for a copy | The backend takes their paths for its own |
+| The share sheet | `outside/live/sharing` in the app | Gives out paths |
+| Opening files and the apps for them | `live/person`, in the backend | Would open them on the other Mac, with its apps |
+| Ejecting, the disks and the home in the side bar, Recents, tags | The backend | Are those of the Mac with the files. That is right, but the side bar doesn't say so |
+| How each folder is shown, and the settings | `views/live` and `settings.files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
+| The clock and the calendar for the headings of dates | Both | Rows are sorted under headings where the files are, by the time zone there |
+| Starting the backend | `remote.Program` in the app | Starts a program of this Mac. `remote.Stream.over` takes any connection, but nothing encrypts it or asks who is there, and only a closed stream counts as lost, not a silent one |
+
 ## An app on a server
 
 No app does this yet. Galleries provide the mocks. An app that shows a real server provides the live layers where it starts:

@@ -82,6 +82,7 @@ GALLERIES = {"pixelbook": "chat"}
 # What is in pkg/ although fewer than two apps need it, and why.
 ALONE = {
     "pkg/appkit": "only the kit's tests use it",
+    "pkg/remote": "the other apps have their workers inside, and nothing in it is about files",
     "pkg/file_icons": "a set of icons for any app, which Miso UI shows",
     "pkg/interface_icons": "symbols for any app, though only the File Explorer needs one so far",
 }
@@ -98,7 +99,8 @@ KINDS = {
     "pkg/brand": "screens",
     "pkg/interface_icons": "screens", "pkg/kit": "screens", "pkg/quitting": "screens", "pkg/tree_icons": "screens", "pkg/ui": "screens",
     "apps/chat/connection": "live", "apps/chat/desk": "live", "apps/file-explorer/crash-tester": "live",
-    "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live",
+    "apps/file-explorer/backend": "live", "pkg/trial": "live",
+    "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live", "pkg/remote": "live",
     "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/worker": "live",
 }
 MAY_USE = {"model": {"model"}, "screens": {"model", "screens"}, "live": {"model", "live"}}

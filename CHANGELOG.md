@@ -13,6 +13,7 @@
 - Follow changes in the Mac app as they happen, so a reply appears while it’s written and conversations aren’t read again after every change.
 - Pack an app of the Metal prototype into one file with `./b pack`, and install, list and remove such files with `miso install`, `miso list` and `miso remove`.
 - Start a prototype of the Mac app that draws its content with Metal, in the `blood-gpu` folder. It isn’t part of the release.
+- Let a program of its own touch the files for the File Explorer in the Metal prototype. If it ends, the window stays, says so and starts it again. A copy that it was in the middle of is never repeated by itself.
 - Run the apps of the Metal prototype without a window with `./b drive`, and read, use and photograph them from the command line.
 - Drag tabs and press buttons in the title bar without moving the window, in the Metal prototype.
 - Add Miso UI, a window in the Metal prototype with every control of the UI kit on one page.
