@@ -403,7 +403,13 @@ static NSMenuItem *standard_item(uint32_t command) {
 }
 
 // Reads the nodes up to the end of `w` or of this submenu.
+enum { MENUS_DEEP = 16 };
+
 static NSMenu *read_menu(Wire *w, NSString *title, uint64_t host, uint32_t kind, uint32_t token) {
+    // Every menu in a menu is a call, also in AppKit, and the bytes may come from an app in a pane.
+    static uint32_t depth;
+    if (depth >= MENUS_DEEP) { w->bad = true; return nil; }
+    depth++;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
     menu.delegate = menu_target();
     while (!w->bad && w->at < w->end) {
@@ -458,6 +464,7 @@ static NSMenu *read_menu(Wire *w, NSString *title, uint64_t host, uint32_t kind,
             if (item) [menu addItem:item]; else w->bad = true;
         } else w->bad = true;
     }
+    depth--;
     return menu;
 }
 
@@ -488,7 +495,8 @@ static NSMenuItem *find_item(NSMenu *menu, uint32_t number) {
 @end
 
 static NSMutableArray<UiErrand *> *g_errands;
-static NSMutableSet<NSNumber *> *g_sheets;  // Windows with a dialog that has not answered.
+// Windows with a dialog that has not answered, and who asked: the window's app or the one in a pane.
+static NSMutableDictionary<NSNumber *, NSNumber *> *g_sheets;
 static void (^g_open_popup)(void);
 
 static void add_errand(uint64_t sheet, void (^run)(void)) {
@@ -502,7 +510,7 @@ static void add_errand(uint64_t sheet, void (^run)(void)) {
 // A window shows one sheet at a time. AppKit drops a file panel asked for under another sheet.
 static bool sheet_must_wait(uint64_t host) {
     NSWindow *window = host ? host_window(host) : nil;
-    return window && (window.attachedSheet || [g_sheets containsObject:@(host)]);
+    return window && (window.attachedSheet || g_sheets[@(host)]);
 }
 
 static void sheet_opens(uint64_t host) {
@@ -510,12 +518,13 @@ static void sheet_opens(uint64_t host) {
     // The answer comes before the sheet is gone, so the next dialog waits for this.
     if (!watcher) watcher = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidEndSheetNotification object:nil queue:nil
         usingBlock:^(NSNotification *n) { (void)n; if (g_errands.count) post_wakeup_event(); }];
-    if (!g_sheets) g_sheets = [NSMutableSet set];
-    [g_sheets addObject:@(window_host(host))];
+    if (!g_sheets) g_sheets = [NSMutableDictionary dictionary];
+    g_sheets[@(window_host(host))] = @(host);
 }
 
 static void sheet_answers(uint64_t host, uint32_t id, uint32_t token) {
-    [g_sheets removeObject:@(window_host(host))];
+    // The pane may be gone by now, and nobody knows its window any more.
+    [g_sheets removeObjectsForKeys:[g_sheets allKeysForObject:@(host)]];
     push_answer(host, UI_ANSWER_DIALOG, id, token);
 }
 

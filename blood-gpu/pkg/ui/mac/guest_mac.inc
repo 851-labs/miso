@@ -12,6 +12,9 @@ typedef struct Guest {
     bool taken;    // Its pane has been given to a window.
     bool missed;   // No surface was free for a frame.
     bool closing;
+    bool wants_ticks, ticks_stale;
+    char *board;            // The clipboard that a test shares with its panes.
+    NSMutableData *answer;  // Files that were chosen, until the last of them is here.
 } Guest;
 
 static Guest g_guest;
@@ -21,30 +24,35 @@ static bool guest_say(PaneSays says, const void *bytes, size_t len) {
     return pane_send(g_guest.to_window, says, bytes, len, MACH_PORT_NULL, 1000u);
 }
 
-// Whether this process was started for a pane that no window of it has. MISO_PANE holds the size, the scale and the
-// look, so that the first frame is right. Neither it nor the port reaches what the app starts itself.
+// MISO_PANE holds the size, the scale and the look, so that the first frame is right. The program may start others
+// before it opens a window, so this comes before any of its own code: neither the variable nor the port reaches them.
+__attribute__((constructor)) static void guest_arrives(void) {
+    const char *given = getenv("MISO_PANE");
+    if (!given) return;
+    unsigned w = 0, h = 0, look = 0;
+    double scale = 0;
+    bool read = sscanf(given, "%u %u %lf %u", &w, &h, &scale, &look) == 4 && w > 0 && h > 0 && w <= 16384 && h <= 16384
+        && isfinite(scale) && scale >= 1.0 && scale <= 4.0;
+    unsetenv("MISO_PANE");
+    const char *board = getenv("MISO_PANE_BOARD");
+    if (read && board) g_guest.board = strdup(board);
+    unsetenv("MISO_PANE_BOARD");
+    if (!read) return;
+    mach_port_array_t ports = NULL;
+    mach_msg_type_number_t count = 0;
+    if (mach_ports_lookup(mach_task_self(), &ports, &count) != KERN_SUCCESS) return;
+    // The pane went before its app began. Without one the app would open a window of its own.
+    if (count > 0 && ports[0] == MACH_PORT_DEAD) _exit(0);
+    if (count > 0) g_guest.to_window = ports[0];
+    for (mach_msg_type_number_t i = 1; i < count; i++) pane_forget(ports[i]);
+    (void)vm_deallocate(mach_task_self(), (vm_address_t)ports, count * sizeof *ports);
+    (void)mach_ports_register(mach_task_self(), NULL, 0);
+    g_guest.w = w; g_guest.h = h; g_guest.scale = scale; g_guest.look = look; g_guest.hz = 60.0;
+}
+
+// Whether this process was started for a pane that no window of it has.
 static bool guest_waits(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *given = getenv("MISO_PANE");
-        unsigned w = 0, h = 0, look = 0;
-        double scale = 0;
-        bool read = given && sscanf(given, "%u %u %lf %u", &w, &h, &scale, &look) == 4 && w > 0 && h > 0 && w <= 16384 && h <= 16384
-            && isfinite(scale) && scale >= 1.0 && scale <= 4.0;
-        unsetenv("MISO_PANE");
-        const char *board = getenv("MISO_PANE_BOARD");
-        if (read && board) g_private_board = [NSPasteboard pasteboardWithName:@(board)];
-        unsetenv("MISO_PANE_BOARD");
-        if (!read) return;
-        mach_port_array_t ports = NULL;
-        mach_msg_type_number_t count = 0;
-        if (mach_ports_lookup(mach_task_self(), &ports, &count) != KERN_SUCCESS) return;
-        if (count > 0) g_guest.to_window = ports[0];
-        for (mach_msg_type_number_t i = 1; i < count; i++) pane_forget(ports[i]);
-        (void)vm_deallocate(mach_task_self(), (vm_address_t)ports, count * sizeof *ports);
-        (void)mach_ports_register(mach_task_self(), NULL, 0);
-        g_guest.w = w; g_guest.h = h; g_guest.scale = scale; g_guest.look = look; g_guest.hz = 60.0;
-    });
+    if (g_guest.board && !g_private_board) g_private_board = [NSPasteboard pasteboardWithName:@(g_guest.board)];
     return g_guest.to_window != MACH_PORT_NULL && !g_guest.taken;
 }
 
@@ -53,7 +61,10 @@ static void guest_lost(void) {
     if (g_guest.closing) return;
     g_guest.closing = true;
     BORROW_SHELL(s, g_guest.shell);
-    if (s) inbox_push_quit(s);
+    if (s) {
+        inbox_push_quit(s);
+        shell_set_covered(s, true);
+    }
     post_wakeup_event();
 }
 
@@ -108,7 +119,10 @@ static void guest_hear(const PaneMessage *m) {
         case PANE_SIZE: guest_resize(s, (uint32_t)says->a, (uint32_t)says->b, says->f); break;
         case PANE_LOOK:
             g_guest.look = (uint32_t)says->a;
-            s->lost_key = (g_guest.look & PANE_LOOK_KEY) == 0u;
+            if (s->lost_key != ((g_guest.look & PANE_LOOK_KEY) == 0u)) {
+                s->lost_key = !s->lost_key;
+                (void)inbox_push(s, (HostEvent){ .kind = s->lost_key ? UI_EV_BLUR : UI_EV_FOCUS, .t_ns = shell_now_ns(s) });
+            }
             shell_sync_caret(s);
             (void)inbox_push(s, (HostEvent){ .kind = UI_EV_LOOK, .t_ns = shell_now_ns(s) });
             break;
@@ -122,12 +136,14 @@ static void guest_hear(const PaneMessage *m) {
             if (g_guest.missed) { g_guest.missed = false; guest_repaint(s); }
             break;
         case PANE_COVERED:
-            s->covered = says->a != 0;
-            shell_sync_caret(s);
-            if (!s->covered && s->cover_missed) { s->cover_missed = false; guest_repaint(s); }
+            shell_set_covered(s, says->a != 0 || g_guest.closing);
             break;
         case PANE_ANSWER:
-            keep_answer(g_guest.shell, (uint32_t)says->a, [NSData dataWithBytes:m->bytes length:says->len]);
+            if (!g_guest.answer) g_guest.answer = [NSMutableData data];
+            [g_guest.answer appendBytes:m->bytes length:says->len];
+            if (says->b) break;
+            keep_answer(g_guest.shell, (uint32_t)says->a, g_guest.answer);
+            g_guest.answer = nil;
             break;
         case PANE_CLOSE: inbox_push_quit(s); break;
         case PANE_DRAG: case PANE_ARRIVAL: case PANE_LENT_END: guest_hear_drag(s, g_guest.shell, m); break;
@@ -137,15 +153,36 @@ static void guest_hear(const PaneMessage *m) {
     post_wakeup_event();
 }
 
-// On any thread, once the GPU has finished the picture.
-static void guest_frame(void *ctx, uint32_t ix, void *surface) {
+// On any thread, once the GPU has finished the picture. One that didn't get done or to the window is drawn again.
+static void guest_frame(void *ctx, uint32_t ix, uint64_t nth, void *surface) {
     (void)ctx;
-    IOSurfaceRef picture = (IOSurfaceRef)surface;
-    PaneSays says = { .kind = PANE_FRAME, .a = ix, .b = (int64_t)IOSurfaceGetWidth(picture), .c = (int64_t)IOSurfaceGetHeight(picture) };
-    (void)pane_send(g_guest.to_window, says, NULL, 0, IOSurfaceCreateMachPort(picture), 1000u);
+    PaneSays says = { .kind = PANE_FRAME, .a = ix, .b = (int64_t)nth };
+    if (surface && pane_send(g_guest.to_window, says, NULL, 0, IOSurfaceCreateMachPort((IOSurfaceRef)surface), 100u)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BORROW_SHELL(s, g_guest.shell);
+        if (!s || g_guest.closing) return;
+        ui_metal_share_took(s->metal, ix);
+        guest_missed();
+    });
 }
 
-static void guest_want_ticks(bool active) { (void)guest_say((PaneSays){ .kind = PANE_WANTS_TICKS, .a = active }, NULL, 0); }
+// Without this one the app would wait for refreshes that never come, so it is said until it is heard.
+static void guest_want_ticks(bool active) {
+    g_guest.wants_ticks = active;
+    if (g_guest.closing || g_guest.ticks_stale || guest_say((PaneSays){ .kind = PANE_WANTS_TICKS, .a = active }, NULL, 0)) return;
+    g_guest.ticks_stale = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        g_guest.ticks_stale = false;
+        guest_want_ticks(g_guest.wants_ticks);
+    });
+}
+
+// Where the letters are, when that is news. Of more than a message holds, the first.
+static void guest_spots(MacShell *s, const UiTextSpot *spots, size_t count) {
+    count = MIN(count, (size_t)PANE_BYTES / sizeof *spots);
+    if (count == s->text_spot_n && (count == 0 || memcmp(spots, s->text_spots, count * sizeof *spots) == 0)) return;
+    (void)guest_say((PaneSays){ .kind = PANE_SPOTS }, spots, count * sizeof *spots);
+}
 
 // Makes `s` the pane, once the app is set up. The caller frees it when this fails.
 static bool guest_open(MacShell *s, uint64_t handle) {
@@ -170,17 +207,19 @@ static bool guest_open(MacShell *s, uint64_t handle) {
     ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
     ui_metal_set_glass_cb(s->metal, on_glass_turned, handle);
 
-    g_guest.inbox = pane_inbox();
+    g_guest.inbox = pane_inbox(PANE_APP_QUEUE);
     if (g_guest.inbox == MACH_PORT_NULL) return false;
     mach_port_t inbox = g_guest.inbox;
     g_guest.heard = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, inbox, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(g_guest.heard, ^{
         static PaneMessage m;
-        while (pane_receive(inbox, &m)) {
+        for (PaneGot got; (got = pane_receive(inbox, &m)) != PANE_GOT_NONE;) {
+            if (got == PANE_GOT_JUNK) continue;
             @autoreleasepool { guest_hear(&m); }
             pane_forget(m.head.port.name);
         }
     });
+    dispatch_source_set_cancel_handler(g_guest.heard, ^{ pane_close_inbox(inbox); });
     dispatch_activate(g_guest.heard);
     g_guest.gone = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_SEND, g_guest.to_window, DISPATCH_MACH_SEND_DEAD, dispatch_get_main_queue());
     dispatch_source_set_event_handler(g_guest.gone, ^{ guest_lost(); });
@@ -189,7 +228,11 @@ static bool guest_open(MacShell *s, uint64_t handle) {
     mach_port_t mine = MACH_PORT_NULL;
     mach_msg_type_name_t type = 0;
     if (mach_port_extract_right(mach_task_self(), inbox, MACH_MSG_TYPE_MAKE_SEND, &mine, &type) != KERN_SUCCESS) return false;
-    return pane_send(g_guest.to_window, (PaneSays){ .kind = PANE_HELLO, .a = getpid() }, NULL, 0, mine, 1000u);
+    // A window that went meanwhile hears nothing, and the app closes as it does when the window goes later.
+    if (!pane_send(g_guest.to_window, (PaneSays){ .kind = PANE_HELLO, .a = getpid() }, NULL, 0, mine, 1000u)) {
+        dispatch_async(dispatch_get_main_queue(), ^{ guest_lost(); });
+    }
+    return true;
 }
 
 // The window hears that the app closed it, and nothing after that.
@@ -210,7 +253,7 @@ static double guest_hz(void) { return g_guest.hz; }
 // The next surface that the window lets go of brings another try. When it holds them for its GPU alone it says no more,
 // so there is one by the clock as well.
 static void guest_missed(void) {
-    if (g_guest.missed) return;
+    if (g_guest.missed || g_guest.closing) return;
     g_guest.missed = true;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         BORROW_SHELL(s, g_guest.shell);
@@ -221,7 +264,15 @@ static void guest_missed(void) {
     });
 }
 
+static UiLookObserver *g_guest_looks;
 
+// The app has read the look, and hears of the next change of the system's colors and options.
+static void guest_look_asked(uint64_t host) {
+    if (!g_guest_looks) g_guest_looks = [[UiLookObserver alloc] initWithShell:host window:nil];
+    g_guest_looks.pending = false;
+}
+
+// The window around the pane has the buttons that a window has.
 static uint32_t guest_look_flags(void) {
-    return ((g_guest.look & PANE_LOOK_KEY) ? LOOK_KEY : 0u) | ((g_guest.look & PANE_LOOK_ACTIVE) ? LOOK_ACTIVE : 0u);
+    return LOOK_NO_BUTTONS | ((g_guest.look & PANE_LOOK_KEY) ? LOOK_KEY : 0u) | ((g_guest.look & PANE_LOOK_ACTIVE) ? LOOK_ACTIVE : 0u);
 }

@@ -58,15 +58,12 @@ static void shell_sync_caret(MacShell *s) {
     if (held) trim_later(s);
 }
 
-static void shell_sync_covered(uint64_t host) {
-    BORROW_SHELL(s, host);
-    if (!s || s->headless || !s->window || covered_windows_draw()) return;
-    // The display link is silent for a window on no display, so its motion needs the slow ticks too.
-    bool covered = (s->window.occlusionState & NSWindowOcclusionStateVisible) == 0 || !s->window.screen;
+static void shell_set_covered(MacShell *s, bool covered) {
     if (covered == s->covered) return;
     s->covered = covered;
     s->cover_ticked = 0u;
     shell_sync_caret(s);
+    panes_sync_covered(s);
     if (covered) {
         // The display link may have stopped with the display, before a frame could ask for the slow ticks.
         if (s->link_running && !s->link_lingers) covered_tick_later(s);
@@ -78,6 +75,13 @@ static void shell_sync_covered(uint64_t host) {
     bool queued = shell_queue_repaint_locked(s);
     pthread_mutex_unlock(&s->mu);
     if (queued) post_wakeup_event();
+}
+
+static void shell_sync_covered(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || covered_windows_draw()) return;
+    // The display link is silent for a window on no display, so its motion needs the slow ticks too.
+    shell_set_covered(s, (s->window.occlusionState & NSWindowOcclusionStateVisible) == 0 || !s->window.screen);
 }
 
 // After the displays woke, came, went or changed. The display link follows its window to another display by itself,

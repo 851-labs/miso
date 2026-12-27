@@ -1089,6 +1089,8 @@ void ui_mac_a11y_place(UiMacA11y *a, void *container, float x, float y) {
     st.origin = NSMakePoint((CGFloat)x, (CGFloat)y);
 }
 
+uint64_t ui_mac_a11y_count(UiMacA11y *a) { return store_of(a).byId.count; }
+
 void ui_mac_a11y_set_away(UiMacA11y *a, bool away) { store_of(a).away = away; }
 
 void *ui_mac_a11y_focused_element(UiMacA11y *a) {

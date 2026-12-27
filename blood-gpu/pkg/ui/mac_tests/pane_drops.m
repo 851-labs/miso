@@ -1,5 +1,6 @@
 // Drags over the panes of a window, from one to the other and out of them. The board of the drag is one of the test,
 // and nothing moves the person's pointer.
+#include <signal.h>
 #include "panes.h"
 
 enum { OVER = 1u, LEAVE = 2u, LAND = 3u, AWAIT = 4u, ARRIVE = 5u, LENT = 6u, OWN = 8u, WITH_COPY = 16u, PROMISED = 256u };
@@ -76,6 +77,7 @@ static int run_app(bool files, NSString *folder) {
                     CHECK(blood_ui_send_parcel(host, 0.0f, 0.0f, 100.0f, 100.0f, 0.0f, g_out.at, g_out.size) == 1u);
                     [told appendString:@" lent"];
                 }
+                if (e.kind == GOT_KEY) kill(getpid(), SIGKILL);
                 if (e.kind != GOT_DROP) continue;
                 switch (e.mods & 7u) {
                     case OVER:
@@ -123,6 +125,12 @@ static void restart(uint64_t pane[2], NSString *folder) {
     SAYS(pane[0], @"ready");
     SAYS(pane[1], @"ready");
     g_told_n = 0u;
+}
+
+static void end_app(uint64_t pane) {
+    CHECK(blood_mac_pane_focus(g_host, pane) == 1u);
+    press(@"\r", kVK_Return, 0u);
+    CHECK(until(^bool { return blood_mac_pane_over(pane) == 2u; }));
 }
 
 int main(int argc, char **argv) {
@@ -206,6 +214,24 @@ int main(int argc, char **argv) {
         }
         SAYS(pane[0], @"ready over 150,40 promised await arrive 01Drawn.png");
         SAYS(pane[1], @"ready over 100,40 promised await arrive 01held Drawn.png");
+
+        // An app that crashes under a drag takes nothing, and what it lent lands without it.
+        restart(pane, folder);
+        CHECK(blood_ui_private_board((const uint8_t *)"public.file-url", 15u, address.bytes, address.length, 0u) == 1u);
+        CHECK(takes(0u, 150.0f, 60.0f, MOVES));
+        end_app(pane[0]);
+        CHECK(blood_ui_drag_private(g_host, OVER, 150.0f, 60.0f) == 0u);
+        CHECK(blood_ui_drag_private(g_host, OVER, 160.0f, 60.0f) == 0u);
+        CHECK(blood_ui_drag_private(g_host, LAND, 160.0f, 60.0f) == 0u);
+        CHECK(takes(0u, 300.0f, 100.0f, COPIES));
+        (void)blood_ui_drag_private(g_host, LEAVE, 0.0f, 0.0f);
+        restart(pane, folder);
+        press_at(100.0, 20.0);
+        SAYS(pane[0], @"ready lent");
+        end_app(pane[0]);
+        CHECK(takes(OWN, 300.0f, 100.0f, COPIES));
+        CHECK(blood_ui_drag_private(g_host, LAND | OWN, 300.0f, 100.0f) == 1u);
+        SAYS(pane[1], @"ready over 100,100 land 11one.txt 11two.txt");
 
         (void)blood_mac_pane_drop(pane[0]);
         (void)blood_mac_pane_drop(pane[1]);

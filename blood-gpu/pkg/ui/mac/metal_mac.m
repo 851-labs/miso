@@ -5133,11 +5133,15 @@ void ui_metal_set_clear(UiMetal *m, double r, double g, double b) {
     atomic_store(&m->offscreen_fresh, false);
 }
 
+static void share_rest(UiMetal *m, uint32_t spare);
+
 uint32_t ui_metal_frame(const UiMetal *m) { return m ? m->frame_ix : 0u; }
 
 void ui_metal_rest(UiMetal *m) {
+    if (!m) return;
+    if (m->share) share_rest(m, m->caret.timer ? 1u : 0u);
     // A blinking caret redraws the frame, glass and all. A command buffer keeps what it still reads.
-    if (!m || m->caret.timer) return;
+    if (m->caret.timer) return;
     glass_release(m);
     if (!m->layer) return;
     // The layer lets go of the drawables it doesn't show when their size changes, if only for a moment.

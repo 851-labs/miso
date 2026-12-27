@@ -4,7 +4,7 @@
 
 // Letters would go into the field.
 enum { CHANGE = NSF5FunctionKey, RESTART, LONG, NESTED };
-enum { GOT_LOOK = 20u, FIELD = 3u, BUTTON = 4u, VOLUME = 5u, MANY = 3000u, DEEP = 100000u };
+enum { GOT_LOOK = 20u, FIELD = 3u, BUTTON = 4u, VOLUME = 5u, MANY = 3000u, DEEP = 40000u };
 
 static NSMutableArray *g_heard;  // Pairs of an element and what was said of it.
 static NSMutableArray<NSString *> *g_spoken;

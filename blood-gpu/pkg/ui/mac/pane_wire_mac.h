@@ -5,7 +5,10 @@
 #pragma once
 #include <mach/mach.h>
 
-enum { PANE_VERSION = 1, PANE_BYTES = 60 * 1024, PANE_QUEUE = 1024 };
+enum { PANE_VERSION = 1, PANE_BYTES = 60 * 1024 };
+// How many messages wait for a window that is busy, and for an app. What an app that hangs misses after that is kept
+// and joined by panes_mac.inc.
+enum { PANE_WINDOW_QUEUE = 1024, PANE_APP_QUEUE = 64 };
 
 typedef enum PaneKind {
     // The window to the app.
@@ -18,7 +21,7 @@ typedef enum PaneKind {
     PANE_CLOSE,
     // The app to the window.
     PANE_HELLO = 64,   // The right to send to the app.
-    PANE_FRAME,        // A finished picture: surface a, b by c pixels, and the right to it.
+    PANE_FRAME,        // A finished picture: surface a, the b-th in all, and the right to it.
     PANE_WANTS_TICKS,  // Whether something moves, in a.
     PANE_TITLE,
     PANE_CURSOR,
@@ -26,7 +29,7 @@ typedef enum PaneKind {
     PANE_SPOTS,        // UiTextSpots.
     PANE_POPUP,        // A menu of token a and style b, at the rectangle that comes before its bytes.
     PANE_ASK,          // A question of kind a and token b.
-    PANE_ANSWER,       // The window to the app: the files that were chosen, for token a.
+    PANE_ANSWER,       // The window to the app: the files that were chosen, for token a. More of them follow if b is 1.
     PANE_BYE,          // The app closed its window.
     PANE_OWN_KEYS = 96,  // The Command chords that it answers before its menus do.
     // Drags, see pane_drops_mac.inc.
@@ -94,29 +97,33 @@ static bool pane_send(mach_port_t to, PaneSays says, const void *bytes, size_t l
     return ok;
 }
 
-// The next message that waits, whole and of our making. Whoever sent anything else is not listened to.
+typedef enum PaneGot { PANE_GOT_NONE, PANE_GOT_JUNK, PANE_GOT_ONE } PaneGot;
+
+// The next message that waits. Junk is anything that isn't whole and of our making, and nothing of it is left.
 // The right in head.port.name belongs to the caller.
-static bool pane_receive(mach_port_t from, PaneMessage *m) {
-    for (;;) {
-        kern_return_t kr = mach_msg(&m->head.mach, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof *m, from, 0, MACH_PORT_NULL);
-        if (kr == MACH_RCV_TOO_LARGE) continue;
-        if (kr != KERN_SUCCESS) return false;
-        const PaneHead *h = &m->head;
-        size_t size = h->mach.msgh_size;
-        bool whole = (h->mach.msgh_bits & MACH_MSGH_BITS_COMPLEX) && h->mach.msgh_id == PANE_VERSION && size >= sizeof *h
-            && h->body.msgh_descriptor_count == 1 && h->port.type == MACH_MSG_PORT_DESCRIPTOR
-            && (h->port.name == MACH_PORT_NULL || h->port.disposition == MACH_MSG_TYPE_PORT_SEND)
-            && h->says.len <= size - sizeof *h;
-        if (whole) return true;
-        mach_msg_destroy(&m->head.mach);
-    }
+static PaneGot pane_receive(mach_port_t from, PaneMessage *m) {
+    kern_return_t kr = mach_msg(&m->head.mach, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof *m, from, 0, MACH_PORT_NULL);
+    if (kr == MACH_RCV_TOO_LARGE) return PANE_GOT_JUNK;
+    if (kr != KERN_SUCCESS) return PANE_GOT_NONE;
+    PaneHead *h = &m->head;
+    size_t size = h->mach.msgh_size;
+    // Nobody answers by the port of a message, and one that is there would stay with us.
+    bool whole = (h->mach.msgh_bits & MACH_MSGH_BITS_COMPLEX) && h->mach.msgh_id == PANE_VERSION && size >= sizeof *h
+        && h->mach.msgh_remote_port == MACH_PORT_NULL
+        && h->body.msgh_descriptor_count == 1 && h->port.type == MACH_MSG_PORT_DESCRIPTOR
+        && (h->port.name == MACH_PORT_NULL || h->port.disposition == MACH_MSG_TYPE_PORT_SEND)
+        && h->says.len <= size - sizeof *h;
+    if (!whole) { mach_msg_destroy(&h->mach); return PANE_GOT_JUNK; }
+    // What it was the right to ended on the way.
+    if (h->port.name == MACH_PORT_DEAD) h->port.name = MACH_PORT_NULL;
+    return PANE_GOT_ONE;
 }
 
-// A port to be written to, with room for a burst of events.
-static mach_port_t pane_inbox(void) {
+// A port to be written to, with room for this many messages.
+static mach_port_t pane_inbox(uint32_t queue) {
     mach_port_t port = MACH_PORT_NULL;
     if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS) return MACH_PORT_NULL;
-    mach_port_limits_t room = { .mpl_qlimit = PANE_QUEUE };
+    mach_port_limits_t room = { .mpl_qlimit = queue };
     (void)mach_port_set_attributes(mach_task_self(), port, MACH_PORT_LIMITS_INFO, (mach_port_info_t)&room, MACH_PORT_LIMITS_INFO_COUNT);
     (void)mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND);
     return port;

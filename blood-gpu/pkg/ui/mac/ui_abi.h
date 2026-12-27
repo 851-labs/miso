@@ -82,6 +82,7 @@ void       ui_mac_a11y_sync_cursor_rects(UiMacA11y *a);
 void       ui_mac_a11y_place(UiMacA11y *a, void *container, float x, float y);
 // The keyboard is with another tree of the window, so nothing in this one has the focus.
 void       ui_mac_a11y_set_away(UiMacA11y *a, bool away);
+uint64_t   ui_mac_a11y_count(UiMacA11y *a);
 void      *ui_mac_a11y_root_children(UiMacA11y *a);
 void      *ui_mac_a11y_focused_element(UiMacA11y *a);
 // The text of the focused text area, or NULL.
@@ -145,11 +146,13 @@ uint32_t ui_metal_frame(const UiMetal *m);
 void     ui_metal_rest(UiMetal *m);
 // Keeps the caret solid until it is let go.
 void     ui_metal_hold_caret(UiMetal *m, bool held, bool unseen);
-// Frames for a window of another process, see share_mac.inc. `fn` runs on any thread, once the GPU has finished one.
-typedef void (*UiSharedFrameFn)(void *ctx, uint32_t ix, void *surface);
+// Frames for a window of another process, see share_mac.inc. `fn` runs on any thread, once the GPU has finished the
+// `nth`, or failed, without a surface.
+typedef void (*UiSharedFrameFn)(void *ctx, uint32_t ix, uint64_t nth, void *surface);
 bool     ui_metal_share_frames(UiMetal *m, UiSharedFrameFn fn, void *ctx);
 void     ui_metal_share_took(UiMetal *m, uint32_t ix);
 bool     ui_metal_show_surface(UiMetal *m, uint32_t slot, void *surface);
+bool     ui_metal_can_draw_again(const UiMetal *m);
 bool     ui_metal_draw_again(UiMetal *m);
 bool     ui_metal_register_material(UiMetal *m, uint32_t slot, const char *msl_src, size_t msl_len, const char *fn_name, size_t fn_len, char *err_buf, size_t err_cap);
 bool     ui_metal_reload_shaders_from_source(UiMetal *m, const char *msl_src, size_t len, char *err_buf, size_t err_cap);

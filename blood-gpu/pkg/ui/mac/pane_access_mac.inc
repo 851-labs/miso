@@ -5,6 +5,8 @@
 // back as events. Only the pane with the keyboard has a focus and is heard.
 
 enum { ACCESS_FOCUS = 1u, ACCESS_RESTART = 2u, ACCESS_BYTES = 16 * 1024 * 1024 };
+// What an app shows at once is a small part of this. Each is an object in the window's process.
+enum { ACCESS_NODES = 50000 };
 
 // Before the nodes, the ids of those that are gone, and the text.
 typedef struct AccessHead {
@@ -224,7 +226,7 @@ static void pane_hear_access(MacShell *s, Pane *p, const PaneSays *says, const u
     if (all.length < sizeof head) return;
     memcpy(&head, all.bytes, sizeof head);
     uint64_t node_bytes = (uint64_t)head.nodes * sizeof(UiA11yNode), removed_bytes = (uint64_t)head.removed * sizeof(uint64_t);
-    if (sizeof head + node_bytes + removed_bytes + head.text != all.length) return;
+    if (head.nodes > ACCESS_NODES || sizeof head + node_bytes + removed_bytes + head.text != all.length) return;
     if ((head.flags & ACCESS_RESTART) && p->a11y) {
         ui_mac_a11y_destroy(p->a11y);
         p->a11y = NULL;
@@ -233,4 +235,5 @@ static void pane_hear_access(MacShell *s, Pane *p, const PaneSays *says, const u
     const uint8_t *at = (const uint8_t *)all.bytes + sizeof head;
     (void)ui_mac_a11y_update(p->a11y, (const UiA11yNode *)(const void *)at, head.nodes, (const uint64_t *)(const void *)(at + node_bytes), head.removed,
                              at + node_bytes + removed_bytes, head.text, head.focus, (head.flags & ACCESS_FOCUS) != 0u);
+    if (ui_mac_a11y_count(p->a11y) > ACCESS_NODES) pane_access_end(p);
 }

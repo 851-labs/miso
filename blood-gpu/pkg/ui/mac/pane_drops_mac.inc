@@ -21,6 +21,13 @@ static void pane_drag_left(uint64_t shell) {
     g_drop.takes = UI_TAKES_NOT;
 }
 
+// The app ended with a drag over it, and takes nothing.
+static void pane_drag_ended(const Pane *p) {
+    if (g_over_pane.pane != p->handle) return;
+    g_over_pane.pane = 0uLL;
+    g_drop.takes = UI_TAKES_NOT;
+}
+
 // Whether a pane of the window is there, which then has the drag. `x` and `y` are sixteenths of a point.
 static bool pane_drag_over(uint64_t shell, NSPasteboard *board, id source, uint32_t how, NSInteger number, int32_t x, int32_t y) {
     Pane *p = pane_at(shell, x, y);
@@ -82,9 +89,14 @@ static bool pane_arrival(uint64_t pane, uint32_t phase, uint32_t number) {
         return true;
     }
     UiArrival *arrival = g_arrivals[@(number)];
-    NSData *files = arrived_parcels(number);
-    says.event.a = (int32_t)arrival.expected;
-    if (p && !p->over) (void)blob_send(p->to_app, says, files, 0u);
+    if (p && !p->over) {
+        says.event.a = (int32_t)arrival.expected;
+        // An app that is behind has yet to hear that they come.
+        if (p->later.count || !blob_send(p->to_app, says, arrived_parcels(number), 0u)) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ (void)pane_arrival(pane, phase, number); });
+            return true;
+        }
+    }
     [g_arrivals removeObjectForKey:@(number)];
     return true;
 }

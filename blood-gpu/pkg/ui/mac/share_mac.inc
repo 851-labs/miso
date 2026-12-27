@@ -15,7 +15,7 @@ struct UiShare {
     SharedSurface all[SHARED_SURFACES];
     UiSharedFrameFn fn;
     void *ctx;
-    uint32_t next;
+    uint64_t frames;
 };
 
 bool ui_metal_share_frames(UiMetal *m, UiSharedFrameFn fn, void *ctx) {
@@ -45,49 +45,69 @@ void ui_metal_share_took(UiMetal *m, uint32_t ix) {
     if (m && m->share && ix < SHARED_SURFACES) m->share->all[ix].lent = false;
 }
 
-// A surface that nobody looks at, in the size of the frame. Gives none while the window is behind.
+// Whether the window or its GPU still reads it.
+static bool shared_is_taken(const SharedSurface *s) { return s->lent || (s->surface && IOSurfaceIsInUse(s->surface)); }
+
+static bool shared_make(UiMetal *m, SharedSurface *s, uint32_t w, uint32_t h) {
+    s->surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4,
+        (id)kIOSurfaceBytesPerRow: @(IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)w * 4u)),
+        (id)kIOSurfacePixelFormat: @((uint32_t)kCVPixelFormatType_32BGRA),
+    });
+    if (!s->surface) return false;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:UI_TARGET_FORMAT width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = cpu_tex_storage_mode(m->device);
+    s->tex = [m->device newTextureWithDescriptor:td iosurface:s->surface plane:0];
+    if (!s->tex) shared_drop(s);
+    return s->tex != nil;
+}
+
+// A surface that nobody looks at, in the size of the frame. Gives none while the window is behind. There are only as
+// many as were needed at once, and none of another size.
 static id<MTLTexture> share_next(UiMetal *m, uint32_t *ix_out) {
     uint32_t w, h;
     offscreen_target_dims(m, &w, &h);
     if (w == 0u || h == 0u) return nil;
-    for (uint32_t k = 0; k < SHARED_SURFACES; k++) {
-        uint32_t ix = (m->share->next + k) % SHARED_SURFACES;
+    uint32_t empty = SHARED_SURFACES;
+    for (uint32_t ix = 0; ix < SHARED_SURFACES; ix++) {
         SharedSurface *s = &m->share->all[ix];
         if (s->lent) continue;
-        bool fits = s->tex && s->tex.width == w && s->tex.height == h;
-        if (fits && IOSurfaceIsInUse(s->surface)) continue;
-        if (!fits) {
-            shared_drop(s);
-            s->surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
-                (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4,
-                (id)kIOSurfaceBytesPerRow: @(IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)w * 4u)),
-                (id)kIOSurfacePixelFormat: @((uint32_t)kCVPixelFormatType_32BGRA),
-            });
-            if (!s->surface) return nil;
-            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:UI_TARGET_FORMAT width:w height:h mipmapped:NO];
-            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-            td.storageMode = cpu_tex_storage_mode(m->device);
-            s->tex = [m->device newTextureWithDescriptor:td iosurface:s->surface plane:0];
-            if (!s->tex) { shared_drop(s); return nil; }
+        if (s->tex && s->tex.width == w && s->tex.height == h) {
+            if (IOSurfaceIsInUse(s->surface)) continue;
+            *ix_out = ix;
+            return s->tex;
         }
-        *ix_out = ix;
-        return s->tex;
+        // The window keeps the one that it shows.
+        shared_drop(s);
+        if (empty == SHARED_SURFACES) empty = ix;
     }
-    return nil;
+    if (empty == SHARED_SURFACES || !shared_make(m, &m->share->all[empty], w, h)) return nil;
+    *ix_out = empty;
+    return m->share->all[empty].tex;
+}
+
+// Lets go of the surfaces that nobody looks at, but for `spare` of them.
+static void share_rest(UiMetal *m, uint32_t spare) {
+    for (uint32_t ix = 0; ix < SHARED_SURFACES; ix++) {
+        SharedSurface *s = &m->share->all[ix];
+        if (!s->surface || shared_is_taken(s)) continue;
+        if (spare > 0u) spare--;
+        else shared_drop(s);
+    }
 }
 
 // Lends the surface to the window once the GPU has finished it. Goes before `commit`.
 static void share_present(UiMetal *m, id<MTLCommandBuffer> cb, uint32_t ix) {
     SharedSurface *s = &m->share->all[ix];
     s->lent = true;
-    m->share->next = (ix + 1u) % SHARED_SURFACES;
     UiSharedFrameFn fn = m->share->fn;
     void *ctx = m->share->ctx;
+    uint64_t nth = ++m->share->frames;
     // The app may go before the GPU is done, and the block keeps the surface until then.
     id surface = (__bridge id)s->surface;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        (void)done;
-        fn(ctx, ix, (__bridge void *)surface);
+        fn(ctx, ix, nth, done.status == MTLCommandBufferStatusCompleted ? (__bridge void *)surface : NULL);
     }];
 }
 
@@ -96,11 +116,22 @@ static void share_present(UiMetal *m, id<MTLCommandBuffer> cb, uint32_t ix) {
 // Shows a finished picture in an external slot from the next frame on. The frame on screen stays good to draw again.
 bool ui_metal_show_surface(UiMetal *m, uint32_t slot, void *surface) {
     if (!m) return false;
+    // The app makes the surface, so any row may be too short and any size wrong. Metal ends the process over some.
+    IOSurfaceRef picture = (IOSurfaceRef)surface;
+    size_t w = IOSurfaceGetWidth(picture), h = IOSurfaceGetHeight(picture), row = IOSurfaceGetBytesPerRow(picture);
+    if (IOSurfaceGetPixelFormat(picture) != kCVPixelFormatType_32BGRA || IOSurfaceGetPlaneCount(picture) != 0u
+        || w == 0u || h == 0u || w > 16384u || h > 16384u || IOSurfaceGetBytesPerElement(picture) != 4u
+        || IOSurfaceGetElementWidth(picture) != 1u || IOSurfaceGetElementHeight(picture) != 1u
+        || row < w * 4u || row > 1u << 20 || row != IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, row)
+        || IOSurfaceGetAllocSize(picture) < row * h) return false;
     bool valid = m->last_frame.valid;
     bool ok = ui_metal_set_external(m, slot, ExternalSource_Surface, surface, UI_EXT_PREMULTIPLIED);
     m->last_frame.valid = valid;
     return ok;
 }
+
+// Whether the last frame can be drawn again. After a new size, for one, only the app can.
+bool ui_metal_can_draw_again(const UiMetal *m) { return m && m->last_frame.valid && !m->headless; }
 
 // The same frame with what the slots have now, without asking the app. False when there is none or the display is behind.
 bool ui_metal_draw_again(UiMetal *m) {

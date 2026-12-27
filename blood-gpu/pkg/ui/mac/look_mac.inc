@@ -7,7 +7,7 @@
 enum {
     LOOK_DARK = 1u, LOOK_CONTRAST = 2u, LOOK_REDUCE_MOTION = 4u, LOOK_REDUCE_TRANSPARENCY = 8u,
     LOOK_OVERLAY_SCROLLERS = 16u, LOOK_SCROLLER_JUMPS = 32u, LOOK_KEY = 64u, LOOK_ACTIVE = 128u,
-    LOOK_KEYBOARD_NAVIGATION = 256u, LOOK_DIFFERENTIATE = 512u, LOOK_FULL_SCREEN = 1024u,
+    LOOK_KEYBOARD_NAVIGATION = 256u, LOOK_DIFFERENTIATE = 512u, LOOK_NO_BUTTONS = 1024u,
     LOOK_READ = 1u << 31,
 };
 enum { LOOK_COLORS = 32 };
@@ -182,7 +182,11 @@ uint64_t blood_ui_look(uint64_t host, float *out, uint64_t count) {
         }
         // A window opened for captures stays behind and never has the keyboard. It shows as if it did.
         bool front = !win || (getenv("MISO_BACKGROUND") != NULL);
-        if (s->in_pane) { front = false; flags |= guest_look_flags(); }
+        if (s->in_pane) {
+            front = false;
+            flags |= guest_look_flags();
+            guest_look_asked(host);
+        }
         else if (look_forced("inactive")) front = false;
         else {
             if (win.isKeyWindow) flags |= LOOK_KEY;
@@ -190,7 +194,7 @@ uint64_t blood_ui_look(uint64_t host, float *out, uint64_t count) {
         }
         if (front) flags |= LOOK_KEY | LOOK_ACTIVE;
 
-        if ((win.styleMask & NSWindowStyleMaskFullScreen) || look_forced("full-screen")) flags |= LOOK_FULL_SCREEN;
+        if ((win.styleMask & NSWindowStyleMaskFullScreen) || look_forced("full-screen")) flags |= LOOK_NO_BUTTONS;
 
         // Without a screen every Mac looks the same.
         NSWorkspace *ws = s->headless ? nil : NSWorkspace.sharedWorkspace;

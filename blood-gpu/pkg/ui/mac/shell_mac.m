@@ -48,6 +48,9 @@
 #include "probe_mac.h"
 #include "pane_wire_mac.h"
 
+// On an EV_MOVE on its way to panes_take_locked, which takes it off.
+#define PANE_POINTER_FREE (1u << 30)
+
 #define INBOX_CAP 256
 #define BENCH_MAX 512
 #define MAX_HOTKEYS 32
@@ -277,6 +280,7 @@ static double guest_shows_at(void);
 static double guest_hz(void);
 static NSAppearanceName guest_appearance(void);
 static uint32_t guest_look_flags(void);
+static void guest_look_asked(uint64_t host);
 static void guest_missed(void);
 static bool guest_waits(void);
 static bool guest_open(MacShell *s, uint64_t handle);
@@ -287,10 +291,13 @@ static bool panes_leave_key(const MacShell *s, uint32_t key, uint32_t mods);
 static void panes_settle(MacShell *s);
 static void panes_tick(MacShell *s, double shows_at);
 static bool panes_move(const MacShell *s);
-static void panes_drew(MacShell *s);
+static void panes_drew(MacShell *s, bool shown);
 static void panes_close(MacShell *s);
-static bool pane_holds_pointer(const MacShell *s);
-static bool pane_holds_keys(const MacShell *s);
+static bool panes_keep_cursor(MacShell *s, uint32_t kind);
+static bool panes_keep_caret(MacShell *s, const UiImeCursor *cursor);
+static bool panes_keep_spots(MacShell *s, const UiTextSpot *spots, uint64_t count);
+static void panes_sync_covered(MacShell *s);
+static void guest_spots(MacShell *s, const UiTextSpot *spots, size_t count);
 static uint64_t window_host(uint64_t host);
 static bool tell_pane(uint64_t host, HostEvent ev);
 static bool give_pane(uint64_t host, uint32_t token, NSData *paths);
@@ -3215,7 +3222,9 @@ static uint64_t blood_ui_poll_impl(
                             if (dst->metal_view && !sibling_drag) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                // A menu or a move of the window can keep a release, so panes learn that no button is down.
+                                uint32_t free_mods = dst->panes && t == NSEventTypeMouseMoved ? PANE_POINTER_FREE : 0u;
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = free_mods, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             // Forward standard-window motion to AppKit (matching LeftMouseDown/Up and
                             // RightMouse*) so native resize-edge tracking, titlebar hover, and cursor
@@ -3638,7 +3647,7 @@ uint64_t blood_ui_present_frame(
 
     if (!offscreen_only && on_main) {
         if (s->in_pane && mus == 0uLL) guest_missed();
-        if (s->panes) panes_drew(s);
+        if (s->panes) panes_drew(s, mus > 0uLL);
     }
 
     uint64_t sync_flush_ns = 0uLL;
@@ -4176,7 +4185,7 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
     {
         BORROW_SHELL(s, host);
         if (!s) return 0u;
-        if (pane_holds_pointer(s)) return 1u;
+        if (panes_keep_cursor(s, kind)) return 1u;
         pthread_mutex_lock(&s->mu);
         uint32_t prev = atomic_load_explicit(&s->cursor_kind, memory_order_relaxed);
         bool changed = (prev != kind);
@@ -4428,7 +4437,7 @@ uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t tex
 uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint64_t count) {
     BORROW_SHELL(s, host);
     if (!s || !cursor || count == 0u) return 0u;
-    if (pane_holds_keys(s)) return 1u;
+    if (panes_keep_caret(s, cursor)) return 1u;
     if (s->in_pane && memcmp(&s->ime_sent, cursor, sizeof *cursor) != 0) {
         s->ime_sent = cursor[0];
         (void)guest_say((PaneSays){ .kind = PANE_CARET }, cursor, sizeof *cursor);
@@ -4497,8 +4506,8 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
 uint64_t blood_ui_set_text_spots(uint64_t host, const UiTextSpot *spots, uint64_t count) {
     BORROW_SHELL(s, host);
     if (!s || count > UINT32_MAX / sizeof(UiTextSpot) || (count > 0u && !spots)) return 0u;
-    if (pane_holds_keys(s)) return 1u;
-    if (s->in_pane) (void)guest_say((PaneSays){ .kind = PANE_SPOTS }, spots, (size_t)count * sizeof *spots);
+    if (panes_keep_spots(s, spots, count)) return 1u;
+    if (s->in_pane) guest_spots(s, spots, (size_t)count);
     pthread_mutex_lock(&s->mu);
     UiTextSpot *grown = count > 0u ? realloc(s->text_spots, (size_t)count * sizeof(UiTextSpot)) : NULL;
     if (grown) {
