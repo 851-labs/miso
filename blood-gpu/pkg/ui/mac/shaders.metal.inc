@@ -46,6 +46,24 @@ static inline float4 to_target(float4 c) {
     return float4(float3(txb_srgb_encode(l.r), txb_srgb_encode(l.g), txb_srgb_encode(l.b)) * c.a, c.a);
 }
 
+// Linear Display P3, as sRGB with values outside 0 to 1 for the colors that sRGB has no place for.
+static inline float3 p3_to_srgb(float3 c) {
+    return float3(1.2249401f * c.r - 0.2249402f * c.g, 1.0420571f * c.g - 0.0420569f * c.r,
+                  1.0982735f * c.b - 0.0196376f * c.r - 0.0786361f * c.g);
+}
+
+// The same for premultiplied P3. The curve goes on below 0 as it does above. A target of 8 bits cuts off what it
+// can't hold, and a wide one keeps it (UI_WIDE_FORMAT).
+static inline float4 p3_to_target(float4 c) {
+    if (c.a <= 0.0f) return c;
+    float3 l = p3_to_srgb(c.rgb / c.a), m = abs(l);
+    return float4(sign(l) * float3(txb_srgb_encode(m.r), txb_srgb_encode(m.g), txb_srgb_encode(m.b)) * c.a, c.a);
+}
+
+static inline float txb_srgb_decode(float e) {
+    return e <= 0.04045f ? e / 12.92f : pow((e + 0.055f) / 1.055f, 2.4f);
+}
+
 // Ink that moves what is under it by its strength, up for a light one and down for a dark one (Color.vibrant), as
 // words on glass do on the Mac. The pipeline for dark ink subtracts (dark_ink in metal_mac.m), and neither covers
 // anything.
@@ -660,7 +678,8 @@ fragment float4 color_glyph_fs(
 // One icon instance from the BGRA8 icon atlas (sRGB-premultiplied, sampled unorm so bilinear
 // filtering never applies sRGB decode to c_srgb * alpha), positioned by glyph_vs: positive color.a
 // tints an alpha-mask symbol; negative color.a scales a full-color
-// icon's opacity by -color.a; zero draws the texel at full opacity.
+// icon's opacity by -color.a; zero draws the texel at full opacity. Without a tint, a color.r of 1 says that the
+// texels are Display P3.
 fragment float4 icon_fs(
     GlyphVOut in                  [[stage_in]],
     constant FrameUniforms &u     [[buffer(1)]],
@@ -685,7 +704,12 @@ fragment float4 icon_fs(
         return (vibrant ? vibrant_ink(in.color) : to_target(tint)) * (tex.a * clip_cov);
     }
     float op = tint.a < -0.001f ? -tint.a : 1.0f;
-    return float4(min(tex.rgb, float3(tex.a)), tex.a) * (op * clip_cov);
+    float4 c = float4(min(tex.rgb, float3(tex.a)), tex.a);
+    if (tint.r > 0.5f) {
+        float3 e = c.rgb / c.a;
+        c = p3_to_target(float4(float3(txb_srgb_decode(e.r), txb_srgb_decode(e.g), txb_srgb_decode(e.b)) * c.a, c.a));
+    }
+    return c * (op * clip_cov);
 }
 
 // One stroke instance covers its curve's bounding box plus a point of feather; the fragment shader
@@ -947,7 +971,9 @@ vertex ImageVOut image_vs(
 }
 
 // The texture holds sRGB texels the sampler reads back linear, straight alpha unless bit 0 of
-// `texels` says an external texture's are premultiplied already: premultiply, then tint.
+// `texels` says an external texture's are premultiplied already: premultiply, then tint. Bit 1 says that they are
+// Display P3, which has the curve of sRGB. Bit 2 is for the frames of an app in a pane that shows wide color: they are
+// what a target holds, and go on as they are.
 fragment float4 image_fs(
     ImageVOut in                   [[stage_in]],
     device const ImageInst *images [[buffer(0)]],
@@ -971,7 +997,16 @@ fragment float4 image_fs(
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float4 c = tex.sample(s, in.uv);
     float4 pm = (texels & 1u) != 0u ? c : float4(c.rgb * c.a, c.a);
-    float4 out_col = to_target(pm * float4(m.tint)) * clip_cov;
+    float4 out_col;
+    if ((texels & 4u) != 0u) {
+        // Another process made them, and one that is no number would stay in everything that blends with it.
+        out_col = select(clamp(c, float4(-1.0f, -1.0f, -1.0f, 0.0f), float4(2.0f, 2.0f, 2.0f, 1.0f)), float4(0.0f), isnan(c))
+                  * float(m.tint.a);
+    } else {
+        pm *= float4(m.tint);
+        out_col = (texels & 2u) != 0u ? p3_to_target(pm) : to_target(pm);
+    }
+    out_col *= clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();
     return out_col;
 }

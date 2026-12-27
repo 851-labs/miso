@@ -113,6 +113,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - Round corners bend like those of macOS, as `corner_edge` in the shaders measures them, and do so unless `Style.squircle` is off. Upstream has quarter circles, and squarer corners that end at the radius where asked. Pills and circles are plain in both.
 - What a squircle clips is cut along the inside of its border (`ClipCorners.bend`, `ClipRect.bend`). Upstream cuts a round arc, which leaves the ground bare in the corners, and has a lint rule against it (`SquircleClip`) that we took out.
 - Targets hold encoded sRGB and blend it as it is, as Core Animation does. Upstream blends linear light and corrects its text for that; we don't need its correction.
+- Images, icons and thumbnails keep the colors of Display P3. Their texels stay 8 bits a color and are marked as P3 (`TEXELS_P3`, `AtlasEntry.p3`), and the shaders turn them into sRGB with values below 0 and above 1. Only a frame that shows one goes to a target of 16-bit floats (`UiLastFrame.wide`), which takes twice the memory; the layer and the surfaces of panes change with it. Captures are always sRGB. A painter gets a P3 bitmap from `ui_picture_context_for`, and an outline's mesh is always P3. The colors of styles are still sRGB, and so are the light and blur of glass. Upstream shows everything in sRGB.
 - Text has CoreGraphics' weight for its color, so light text is heavier, and each weight has its own glyphs in the atlas. Ascent and descent are whole points.
 - Text moves as a shift from where it rests. Icons are up to 256 pixels.
 - System colors come from `Look`: labels, selection, and a 3 point focus ring directly around the control. `ui.Theme` has our colors.
@@ -169,6 +170,7 @@ These are the edits in `shell_mac.m`, `metal_mac.m` and `a11y_mac.m` themselves,
 | --- | --- | --- |
 | Quitting asks the app, and answers yes or no | a logout must stop when a person cancels | has another way: it always answers that the app quits, so keep ours |
 | Committed text of up to 4 MB | dictation | has it, without a limit and for marked text too: take theirs and drop ours |
+| Display P3 in images and icons | photos look as in other Mac apps | no |
 | Encoded sRGB targets, CoreGraphics' weight of text, whole ascents | text and colors as in other Mac apps | no |
 | Glass, edges and pictures in the middle of a frame | see "Drawing" above | no |
 | Frames that nobody sees are left out, and drawables given back | battery and memory | no |

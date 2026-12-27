@@ -116,6 +116,11 @@ _Static_assert((size_t)GLYPH_MAX_PX * (size_t)GLYPH_MAX_PX * 4u <= LARGE_GLYPH_B
 // do (to_target in shaders.metal.inc). An _sRGB format would blend linear light instead: 10% white
 // over a dark gray comes out nearly twice too bright there.
 #define UI_TARGET_FORMAT MTLPixelFormatBGRA8Unorm
+// The target of a frame that shows something in Display P3. It holds the same values and blends them alike, but also
+// those below 0 and above 1, which are the colors outside sRGB. It takes twice the memory, so other frames do without.
+#define UI_WIDE_FORMAT   MTLPixelFormatRGBA16Float
+// What image_fs has to know about the texels of an image, and `ext_texels` of an external one.
+enum { TEXELS_PREMULTIPLIED = 1u, TEXELS_P3 = 2u, TEXELS_TARGET = 4u };
 #define QUAD_FROST       16u
 // The caret of the text that has the keyboard. shadow[2] is its beat: another one starts the blink anew.
 #define QUAD_CARET       128u
@@ -125,6 +130,7 @@ typedef struct {
     int16_t  bx, by;
     bool     used;
     bool     evicted;
+    bool     p3;      // An icon whose texels are Display P3.
     uint16_t texture; // GLYPH_COLOR_BIT marks BGRA8 color; low bits: 0 small atlas, 1..CAP dedicated, FALLBACK missing box.
 } AtlasEntry;
 
@@ -339,6 +345,9 @@ typedef struct {
     bool            has_mono_glyphs;
     bool            has_color_glyphs;
     bool            has_less_ink;
+    bool            has_p3_icons;
+    // It shows Display P3, so it goes to a target of UI_WIDE_FORMAT.
+    bool            wide;
     // The quads that are glass or a blur, in the order they are drawn.
     uint32_t        glass_n;
     uint32_t        glass_ix[MAX_GLASS];
@@ -357,10 +366,12 @@ typedef enum {
 typedef struct UiMetalPipelines {
     id<MTLLibrary> library;
     id<MTLRenderPipelineState> state[PIPE_COUNT];
+    id<MTLRenderPipelineState> wide[PIPE_COUNT]; // The same for UI_WIDE_FORMAT.
 } UiMetalPipelines;
 
 typedef struct {
     id<MTLRenderPipelineState> state[UI_MAX_MATERIALS];
+    id<MTLRenderPipelineState> wide[UI_MAX_MATERIALS];
     bool any;
 } UiMaterialPipelines;
 
@@ -469,6 +480,7 @@ struct UiMetal {
     id<MTLTexture>             offscreen_tex;
 #ifdef UI_METAL_TEST
     uint32_t                   test_offscreen_w;
+    bool                       test_wide_offscreen;
     uint32_t                   test_offscreen_h;
 #endif
     id<MTLTexture>             atlas_tex;
@@ -530,9 +542,9 @@ struct UiMetal {
     id<MTLTexture>             image_ring[MAX_IMAGES][RING_COUNT];
     uint8_t                    image_ring_mask[MAX_IMAGES][RING_COUNT];
     uint8_t                    image_active[MAX_IMAGES];
-    // externals[slot - 1], retained the same way; ext_premul says its texels are premultiplied.
+    // externals[slot - 1], retained the same way; ext_texels has the TEXELS_ of it.
     id<MTLTexture>             externals[UI_MAX_EXTERNAL];
-    bool                       ext_premul[UI_MAX_EXTERNAL];
+    uint8_t                    ext_texels[UI_MAX_EXTERNAL];
     uint32_t                   ring_ix;
     uint32_t                   encode_ri;
     bool                       encode_pending;
@@ -677,6 +689,7 @@ struct UiMetal {
     bool                       frame_atlas_reset;
     bool                       frame_saw_color_glyph;
     bool                       frame_saw_less_ink;
+    bool                       frame_saw_p3; // In an icon.
     bool                       immediate_wake_needed;
     uint8_t                    drop_retry_shift;
     uint32_t                   glyph_raster_n;
@@ -2016,7 +2029,7 @@ void ui_metal_release_image(UiMetal *m, uint32_t image) {
     m->image_active[slot] = 0u;
 }
 
-// A texture over the IOSurface `surf`, or nil when it is not one 8-bit BGRA or RGBA plane. The
+// A texture over the IOSurface `surf`, or nil when it is not one plane of 8-bit BGRA or RGBA, or of a wide frame. The
 // texture retains the surface, so the slot keeps it alive for as long as it is bound.
 static id<MTLTexture> surface_texture(UiMetal *m, IOSurfaceRef surf, bool linear) {
     if (!surf || IOSurfaceGetPlaneCount(surf) > 1) return nil;
@@ -2024,6 +2037,7 @@ static id<MTLTexture> surface_texture(UiMetal *m, IOSurfaceRef surf, bool linear
     MTLPixelFormat fmt;
     if (fourcc == kCVPixelFormatType_32BGRA) fmt = linear ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatBGRA8Unorm_sRGB;
     else if (fourcc == kCVPixelFormatType_32RGBA) fmt = linear ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA8Unorm_sRGB;
+    else if (fourcc == kCVPixelFormatType_64RGBAHalf) fmt = UI_WIDE_FORMAT;
     else return nil;
     size_t w = IOSurfaceGetWidth(surf);
     size_t h = IOSurfaceGetHeight(surf);
@@ -2073,7 +2087,8 @@ bool ui_metal_set_external(UiMetal *m, uint32_t slot, uint32_t kind, void *objec
     if (!tex) return false;
     invalidate_last_frame_for_image(m, UI_IMAGE_EXTERNAL | slot);
     m->externals[slot - 1] = tex;
-    m->ext_premul[slot - 1] = (flags & UI_EXT_PREMULTIPLIED) != 0;
+    bool wide = kind != ExternalSource_MetalTexture && tex.pixelFormat == UI_WIDE_FORMAT;
+    m->ext_texels[slot - 1] = wide ? TEXELS_TARGET : (flags & UI_EXT_PREMULTIPLIED) != 0 ? TEXELS_PREMULTIPLIED : 0u;
     return true;
 }
 
@@ -2099,7 +2114,7 @@ bool ui_metal_upload_external(UiMetal *m, uint32_t slot, const uint8_t *px, uint
     [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:(NSUInteger)row_bytes];
     invalidate_last_frame_for_image(m, UI_IMAGE_EXTERNAL | slot);
     m->externals[slot - 1] = tex;
-    m->ext_premul[slot - 1] = false;
+    m->ext_texels[slot - 1] = 0u;
     return true;
 }
 
@@ -2108,7 +2123,7 @@ bool ui_metal_clear_external(UiMetal *m, uint32_t slot) {
     bool had = m->externals[slot - 1] != nil;
     if (had) invalidate_last_frame_for_image(m, UI_IMAGE_EXTERNAL | slot);
     m->externals[slot - 1] = nil;
-    m->ext_premul[slot - 1] = false;
+    m->ext_texels[slot - 1] = 0u;
     return had;
 }
 
@@ -4698,11 +4713,14 @@ static const AtlasEntry *lookup_or_raster_icon(
     if (!icon_stage_fits(m, pw, ph)) return NULL;
     size_t bpr = (size_t)pw * 4u;
     memset(m->icon_raster_buf, 0, bpr * (size_t)ph);
+    bool p3 = false;
 
     if (kind == UI_ICON_EMOJI) {
         if (!raster_emoji_bgra(str, pw, ph, m->icon_raster_buf)) return NULL;
     } else if (kind == UI_ICON_SYMBOL && outline_named(bytes, len)) {
-        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        const UiOutline *outline = outline_named(bytes, len);
+        p3 = icon_is_multicolor(weight) && outline_is_p3(outline);
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(p3 ? kCGColorSpaceDisplayP3 : kCGColorSpaceSRGB);
         CGContextRef ctx = cs ? CGBitmapContextCreate(
             m->icon_raster_buf, pw, ph, 8, bpr, cs,
             (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst)
@@ -4711,7 +4729,7 @@ static const AtlasEntry *lookup_or_raster_icon(
         if (!ctx) return NULL;
         double real_w = dst_w > 0u ? dst_w : pw, real_h = dst_h > 0u ? dst_h : ph;
         double px = size_milli > 0u ? size_milli / 16.0 * m->scale : real_h * 0.82;
-        draw_outline(ctx, outline_named(bytes, len), icon_symbol_weight(weight), icon_is_multicolor(weight), px, pw, ph, real_w, real_h);
+        draw_outline(ctx, outline, icon_symbol_weight(weight), icon_is_multicolor(weight), px, pw, ph, real_w, real_h);
         CGContextRelease(ctx);
     } else if (kind == UI_ICON_SYMBOL) {
 #if TARGET_OS_IOS
@@ -4841,7 +4859,7 @@ static const AtlasEntry *lookup_or_raster_icon(
     uint16_t ax = 0, ay = 0;
     if (!icon_upload(m, pw, ph, m->icon_raster_buf, &ax, &ay)) return NULL;
     m->icon_map[insert_ix] = (AtlasEntry){
-        .key = key, .ax = ax, .ay = ay, .w = pw, .h = ph, .used = true, .evicted = false,
+        .key = key, .ax = ax, .ay = ay, .w = pw, .h = ph, .used = true, .evicted = false, .p3 = p3,
     };
     m->icon_key_hashes[insert_ix] = khash;
     return &m->icon_map[insert_ix];
@@ -5008,6 +5026,10 @@ static void shape_icons_to_insts(
         } else {
             inst->color = (blood_f16x4){ 0, 0, 0, 0 };
         }
+        if (e->p3) {
+            inst->color.r = 1;
+            m->frame_saw_p3 = true;
+        }
         inst->clip_ix = clip_ix;
         if (monochrome_symbol && (ir->size_milli & UI_ICON_VIBRANT)) {
             inst->clip_ix = (clip_ix & 0xFFFFu) | (SYMBOL_VIBRANT << INK_VIBRANT_SHIFT);
@@ -5037,11 +5059,21 @@ static inline void offscreen_target_dims(UiMetal *m, uint32_t *out_w, uint32_t *
     *out_h = ph;
 }
 
+// Captures are sRGB, whatever the window shows. Only a test looks at the wide target.
+static MTLPixelFormat offscreen_format(const UiMetal *m) {
+#ifdef UI_METAL_TEST
+    if (m->test_wide_offscreen && m->last_frame.wide) return UI_WIDE_FORMAT;
+#else
+    (void)m;
+#endif
+    return UI_TARGET_FORMAT;
+}
+
 static void create_offscreen_texture(UiMetal *m) {
     @autoreleasepool {
         uint32_t pw, ph;
         offscreen_target_dims(m, &pw, &ph);
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:UI_TARGET_FORMAT width:pw height:ph mipmapped:NO];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:offscreen_format(m) width:pw height:ph mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         td.storageMode = cpu_tex_storage_mode(m->device);
         m->offscreen_tex = [m->device newTextureWithDescriptor:td];
@@ -5060,7 +5092,8 @@ static void release_windowed_offscreen(UiMetal *m, bool gpu_idle) {
 static bool ensure_offscreen_texture(UiMetal *m) {
     uint32_t pw, ph;
     offscreen_target_dims(m, &pw, &ph);
-    if (m->offscreen_tex && m->offscreen_tex.width == pw && m->offscreen_tex.height == ph) return true;
+    if (m->offscreen_tex && m->offscreen_tex.width == pw && m->offscreen_tex.height == ph
+        && m->offscreen_tex.pixelFormat == offscreen_format(m)) return true;
     create_offscreen_texture(m);
     atomic_store(&m->offscreen_fresh, false);
     return m->offscreen_tex != nil;
@@ -5125,7 +5158,7 @@ static id<MTLLibrary> source_library(id<MTLDevice> dev, const char *msl_src, siz
 }
 
 // Startup, first use and live reload share the same entry points and blend contracts.
-static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, size_t cap) {
+static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, bool wide, char *diag, size_t cap) {
     static NSString *const names[PIPE_COUNT][2] = {
         [PIPE_QUAD]        = { @"quad_vs", @"quad_fs" },
         [PIPE_TRI]         = { @"tri_vs", @"tri_fs" },
@@ -5155,7 +5188,7 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
 
     MTLRenderPipelineColorAttachmentDescriptor *color = pd.colorAttachments[0];
     bool upload = pass == PIPE_UPLOAD_MASK || pass == PIPE_UPLOAD;
-    color.pixelFormat = pass == PIPE_UPLOAD_MASK ? MTLPixelFormatR8Unorm : upload ? MTLPixelFormatBGRA8Unorm : UI_TARGET_FORMAT;
+    color.pixelFormat = pass == PIPE_UPLOAD_MASK ? MTLPixelFormatR8Unorm : upload ? MTLPixelFormatBGRA8Unorm : wide ? UI_WIDE_FORMAT : UI_TARGET_FORMAT;
     bool blur = pass == PIPE_BLUR_FIRST || pass == PIPE_BLUR || pass == PIPE_LOOK;
     if (blur) color.pixelFormat = MTLPixelFormatRGB10A2Unorm;
     if (!blur && !upload) {
@@ -5175,9 +5208,11 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
     }
     if (pass == PIPE_LOOK) color.writeMask = MTLColorWriteMaskNone;
     NSError *err = nil;
-    p->state[pass] = [p->library.device newRenderPipelineStateWithDescriptor:pd error:&err];
-    if (!p->state[pass]) copy_shader_diag(err.localizedDescription.UTF8String, diag, cap);
-    return p->state[pass] != nil;
+    id<MTLRenderPipelineState> made = [p->library.device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (wide) p->wide[pass] = made;
+    else p->state[pass] = made;
+    if (!made) copy_shader_diag(err.localizedDescription.UTF8String, diag, cap);
+    return made != nil;
 }
 
 // No file or driver-cache prerequisite. A source edit made before regeneration, or
@@ -5192,7 +5227,7 @@ static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
         // Static bytes outlive the library; the empty destructor avoids a copy.
         dispatch_data_t data = dispatch_data_create(ui_metallib, sizeof(ui_metallib), NULL, ^{});
         if (data) p->library = [m->device newLibraryWithData:data error:NULL];
-        if (p->library && build_pipeline(p, PIPE_QUAD, diag, cap)) {
+        if (p->library && build_pipeline(p, PIPE_QUAD, false, diag, cap)) {
 #ifdef UI_METAL_TEST
             m->used_metallib = true;
 #endif
@@ -5201,7 +5236,7 @@ static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
     }
 #endif
     p->library = source_library(m->device, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, cap);
-    return p->library && build_pipeline(p, PIPE_QUAD, diag, cap);
+    return p->library && build_pipeline(p, PIPE_QUAD, false, diag, cap);
 }
 
 // Reload validates every stage, including effects the current window hasn't used.
@@ -5210,17 +5245,18 @@ static bool build_ui_pipelines(id<MTLDevice> dev, const char *src, size_t len,
     out->library = source_library(dev, src, len, diag, cap);
     if (!out->library) return false;
     for (UiPipeline i = 0; i < PIPE_COUNT; i++) {
-        if (!build_pipeline(out, i, diag, cap)) return false;
+        if (!build_pipeline(out, i, false, diag, cap)) return false;
     }
     return true;
 }
 
-static bool pipelines_for(UiMetal *m, const bool needed[PIPE_COUNT], UiMetalPipelines *out);
+static bool pipelines_for(UiMetal *m, const bool needed[PIPE_COUNT], bool wide, UiMetalPipelines *out);
 static void glass_release(UiMetal *m);
 static void glass_forget(UiMetal *m);
 static inline void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture> tex);
-static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, UiMetalPipelines *out) {
+static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool wide, UiMetalPipelines *out) {
     const bool needed[PIPE_COUNT] = {
+        [PIPE_QUAD] = true,
         [PIPE_TRI] = f->base_t_count || f->ov_t_count,
         [PIPE_GLYPH] = f->has_mono_glyphs,
         [PIPE_GLYPH_COLOR] = f->has_color_glyphs,
@@ -5235,10 +5271,16 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, UiMetalPipelines *
         [PIPE_EDGE] = f->glass_n,
         [PIPE_GLASS] = f->glass_n,
     };
-    return pipelines_for(m, needed, out);
+    return pipelines_for(m, needed, wide, out);
 }
 
-static bool pipelines_for(UiMetal *m, const bool needed[PIPE_COUNT], UiMetalPipelines *out) {
+// The blur and the uploads have targets of their own, which are the same for every frame.
+static bool draws_on_frame(UiPipeline i) {
+    return i != PIPE_BLUR_FIRST && i != PIPE_BLUR && i != PIPE_LOOK && i != PIPE_UPLOAD_MASK && i != PIPE_UPLOAD;
+}
+
+// `out->state` has the ones for the target that was asked for.
+static bool pipelines_for(UiMetal *m, const bool needed[PIPE_COUNT], bool wide, UiMetalPipelines *out) {
     pthread_mutex_lock(&m->pso_mu);
     *out = m->pipelines;
     uint64_t generation = m->shader_reload_gen;
@@ -5246,9 +5288,10 @@ static bool pipelines_for(UiMetal *m, const bool needed[PIPE_COUNT], UiMetalPipe
 
     bool added = false;
     for (UiPipeline i = 0; i < PIPE_COUNT; i++) {
-        if (!needed[i] || out->state[i]) continue;
+        bool own = wide && draws_on_frame(i);
+        if (!needed[i] || (own ? out->wide[i] : out->state[i])) continue;
         char diag[512];
-        if (!build_pipeline(out, i, diag, sizeof(diag))) {
+        if (!build_pipeline(out, i, own, diag, sizeof(diag))) {
             fprintf(stderr, "ui metal PSO error: %s\n", diag);
             return false;
         }
@@ -5261,6 +5304,7 @@ static bool pipelines_for(UiMetal *m, const bool needed[PIPE_COUNT], UiMetalPipe
         if (m->shader_reload_gen == generation) m->pipelines = *out;
         pthread_mutex_unlock(&m->pso_mu);
     }
+    for (UiPipeline i = 0; wide && i < PIPE_COUNT; i++) if (draws_on_frame(i)) out->state[i] = out->wide[i];
     return true;
 }
 
@@ -5323,6 +5367,7 @@ bool ui_metal_register_material(
     if (!msl_src || msl_len == 0) {
         pthread_mutex_lock(&m->pso_mu);
         m->materials.state[slot - 1u] = nil;
+        m->materials.wide[slot - 1u] = nil;
         bool any = false;
         for (uint32_t i = 0; i < UI_MAX_MATERIALS; i++) {
             if (m->materials.state[i]) { any = true; break; }
@@ -5394,12 +5439,15 @@ bool ui_metal_register_material(
         color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
         NSError *err = nil;
         id<MTLRenderPipelineState> pso = [m->device newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!pso) {
+        color.pixelFormat = UI_WIDE_FORMAT;
+        id<MTLRenderPipelineState> wide = pso ? [m->device newRenderPipelineStateWithDescriptor:pd error:&err] : nil;
+        if (!wide) {
             copy_shader_diag(err.localizedDescription.UTF8String, err_buf, err_cap);
             return false;
         }
         pthread_mutex_lock(&m->pso_mu);
         m->materials.state[slot - 1u] = pso;
+        m->materials.wide[slot - 1u] = wide;
         m->materials.any = true;
         atomic_store(&m->offscreen_fresh, false);
         pthread_mutex_unlock(&m->pso_mu);
@@ -5574,6 +5622,18 @@ static id<MTLDevice> ui_default_device(void) {
     return MTLCreateSystemDefaultDevice();
 }
 
+// Gives the next drawables of the layer the format for wide color, or the usual one. sRGB is tagged as such in both,
+// consistently with srgb_to_lin, the window's own background, uploaded sRGB images and Linux wgpu, so WindowServer
+// performs the exact transform to the gamut of the display.
+static void layer_widen(CAMetalLayer *layer, bool wide) {
+    MTLPixelFormat format = wide ? UI_WIDE_FORMAT : UI_TARGET_FORMAT;
+    if (layer.colorspace && layer.pixelFormat == format) return;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(wide ? kCGColorSpaceExtendedSRGB : kCGColorSpaceSRGB);
+    layer.pixelFormat = format;
+    layer.colorspace = space;
+    CGColorSpaceRelease(space);
+}
+
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
     UiMetal *m = calloc(1, sizeof(UiMetal));
     if (!m) return NULL;
@@ -5636,14 +5696,10 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     } else if (ca_metal_layer_or_null) {
         m->layer = (__bridge CAMetalLayer *)ca_metal_layer_or_null;
         m->layer.device = m->device;
-        m->layer.pixelFormat = UI_TARGET_FORMAT;
         // Framebuffer-only until a frame first has glass, whose blur reads the drawable.
         m->layer.framebufferOnly = YES;
         m->layer.opaque = NO;
-        // Tag sRGB consistently with srgb_to_lin, the window's own background, uploaded sRGB images,
-        // and Linux wgpu so WindowServer performs the exact sRGB -> display gamut transform.
-        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        if (srgb) { m->layer.colorspace = srgb; CGColorSpaceRelease(srgb); }
+        layer_widen(m->layer, false);
         m->layer.contentsScale = m->scale;
         m->layer.drawableSize = CGSizeMake(width_pt * m->scale, height_pt * m->scale);
         // Keep 3 on the main layer to match RING_COUNT for stall-free 120 Hz ProMotion triple buffering.
@@ -5689,19 +5745,32 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
 #include "glass_mac.inc"
 
 // The texture image id `img` names: an uploaded image, or IMAGE_EXTERNAL and a bound external slot.
-static id<MTLTexture> image_texture(UiMetal *m, uint32_t img, uint32_t *premul) {
-    *premul = 0u;
+static id<MTLTexture> image_texture(UiMetal *m, uint32_t img, uint32_t *texels) {
+    *texels = 0u;
     if ((img & (UI_IMAGE_EXTERNAL | UI_IMAGE_PICTURE)) == UI_IMAGE_PICTURE) {
-        *premul = 1u;
-        return picture_texture(m, img & ~UI_IMAGE_PICTURE);
+        return picture_texture(m, img & ~UI_IMAGE_PICTURE, texels);
     }
     if ((img & UI_IMAGE_EXTERNAL) != 0u) {
         uint32_t slot = img & ~UI_IMAGE_EXTERNAL;
         if (slot < 1 || slot > UI_MAX_EXTERNAL) return nil;
-        *premul = m->ext_premul[slot - 1] ? 1u : 0u;
+        *texels = m->ext_texels[slot - 1];
         return m->externals[slot - 1];
     }
     return (img >= 1 && img <= MAX_IMAGES) ? m->images[img - 1] : nil;
+}
+
+// Whether the frame has colors that only a wide target can show, with what its images are now. The pipelines of a post
+// pass are made for the usual one.
+static bool frame_is_wide(UiMetal *m, const UiLastFrame *f, bool post_pass_on) {
+    if (post_pass_on || f->has_p3_icons) return !post_pass_on;
+    const ImageInst *insts = m->slots[f->ri].images.items;
+    uint32_t count = f->base_i_count + f->ov_i_count;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (i > 0u && insts[i].image == insts[i - 1u].image) continue;
+        uint32_t texels = 0u;
+        if (image_texture(m, insts[i].image, &texels) && (texels & (TEXELS_P3 | TEXELS_TARGET)) != 0u) return true;
+    }
+    return false;
 }
 
 // Draws `count` image instances from `first` in `buf`, one draw per run of instances naming the
@@ -5720,8 +5789,8 @@ static void draw_images(UiMetal *m, id<MTLRenderPipelineState> image_pso, id<MTL
         uint32_t img = insts[i].image;
         uint32_t j = i + 1;
         while (j < end && insts[j].image == img) j++;
-        uint32_t premul = 0u;
-        id<MTLTexture> tex = image_texture(m, img, &premul);
+        uint32_t texels = 0u;
+        id<MTLTexture> tex = image_texture(m, img, &texels);
         if (tex) {
             if (img >= 1u && img <= MAX_IMAGES) {
                 uint32_t slot = img - 1u;
@@ -5735,7 +5804,7 @@ static void draw_images(UiMetal *m, id<MTLRenderPipelineState> image_pso, id<MTL
                 }
             }
             [enc setFragmentTexture:tex atIndex:0];
-            [enc setFragmentBytes:&premul length:sizeof(premul) atIndex:1];
+            [enc setFragmentBytes:&texels length:sizeof(texels) atIndex:1];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:j - i baseInstance:i]; ui_probe_draw();
         }
         i = j;
@@ -5929,11 +5998,13 @@ static bool encode_passes(
 
     UiMetalPipelines psos = {0};
     UiMaterialPipelines mats = {0};
-    if (!frame_pipelines(m, f, &psos)) return false;
+    bool wide = target_tex.pixelFormat == UI_WIDE_FORMAT;
+    if (!frame_pipelines(m, f, wide, &psos)) return false;
     if (m->pso_mu_init) {
         pthread_mutex_lock(&m->pso_mu);
         mats = m->materials;
         pthread_mutex_unlock(&m->pso_mu);
+        if (wide) for (uint32_t i = 0; i < UI_MAX_MATERIALS; i++) mats.state[i] = mats.wide[i];
     }
 
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -6249,6 +6320,7 @@ void ui_metal_test_reset_icon_atlas_idle(UiMetal *m) {
 #endif
 
 static bool replay_frame(UiMetal *m);
+static bool frame_is_wide(UiMetal *m, const UiLastFrame *f, bool post_pass_on);
 #include "share_mac.inc"
 #include "caret_mac.inc"
 
@@ -6399,6 +6471,7 @@ uint64_t ui_metal_render_frame(
         m->glyph_budget_short = false;
         m->frame_saw_color_glyph = false;
         m->frame_saw_less_ink = false;
+        m->frame_saw_p3 = false;
         m->glyph_raster_n = 0u;
         m->glyph_raster_ns = 0uLL;
         bool can_wake = atomic_load_explicit(&m->has_icon_ready_cb, memory_order_acquire);
@@ -6728,6 +6801,7 @@ uint64_t ui_metal_render_frame(
             .has_mono_glyphs = has_mono_glyphs,
             .has_color_glyphs = has_color_glyphs,
             .has_less_ink = m->frame_saw_less_ink,
+            .has_p3_icons = m->frame_saw_p3,
             .glass_n = glass_n,
             .caret_ix = caret_ix,
             .caret_quad = caret_quad,
@@ -6736,23 +6810,28 @@ uint64_t ui_metal_render_frame(
         if (base_max_band > 0u) memcpy(lf.base_band_mask, base_band_mask, sizeof(lf.base_band_mask));
         if (ov_max_band > 0u) memcpy(lf.ov_band_mask, ov_band_mask, sizeof(lf.ov_band_mask));
         memcpy(lf.glass_ix, glass_ix, glass_n * sizeof(glass_ix[0]));
+        lf.wide = frame_is_wide(m, &lf, post_pass_on);
         id<CAMetalDrawable> drawable = nil;
         id<MTLTexture> target_tex = nil;
         uint32_t shared_ix = 0u;
         if (use_offscreen) {
+#ifdef UI_METAL_TEST
+            m->last_frame.wide = lf.wide;
+#endif
             if (!ensure_offscreen_texture(m)) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
                 return drop_frame(m);
             }
             target_tex = m->offscreen_tex;
         } else if (m->share) {
-            target_tex = share_next(m, &shared_ix);
+            target_tex = share_next(m, lf.wide, &shared_ix);
             if (!target_tex) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
                 return drop_frame(m);
             }
         } else {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
+            layer_widen(m->layer, lf.wide);
             probe_wait = ui_probe_wait_begin();
             drawable = [m->layer nextDrawable];
             ui_probe_wait_end(probe_wait);

@@ -30,6 +30,9 @@ static const UiOutline *outline_named(const uint8_t *name, size_t len) {
     return NULL;
 }
 
+/// Whether its own colors go beyond sRGB. Such an icon needs a bitmap in Display P3 to keep them.
+static bool outline_is_p3(const UiOutline *k) { return k->meshes && k->meshes->side > 0; }
+
 /// How many pixels one unit is, with `px` pixels to a point size.
 static double outline_unit(const UiOutline *k, double px) {
     return k->layers ? px * 16.0 / 13.0 / k->view_box[3] : px * OUTLINE_SCALE / 100.0;
@@ -91,7 +94,7 @@ static void outline_mesh(CGContextRef ctx, const UiOutline *k, const UiOutlineMe
     const size_t side = mesh->side;
     CFDataRef bytes = CFDataCreate(NULL, (const uint8_t *)mesh->inks, (CFIndex)(side * side * sizeof *mesh->inks));
     CGDataProviderRef from = CGDataProviderCreateWithCFData(bytes);
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
     CGImageRef image = CGImageCreate(side, side, 8, 32, side * 4, space,
         (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst), from, NULL, true, kCGRenderingIntentDefault);
     double grow = side / (side - 2.0), w = k->view_box[2] * s * grow, h = k->view_box[3] * s * grow;
@@ -128,7 +131,9 @@ static void draw_layers(CGContextRef ctx, const UiOutline *k, bool colored, doub
         } else {
             CGFloat c[4] = { 0.0, 0.0, 0.0, cover };
             if (ink) outline_ink(ink[layer - k->layers], cover, c);
-            CGContextSetRGBFillColor(ctx, c[0], c[1], c[2], c[3]);
+            CGColorRef fill = CGColorCreateSRGB(c[0], c[1], c[2], c[3]);
+            CGContextSetFillColorWithColor(ctx, fill);
+            CGColorRelease(fill);
             if (even_odd) CGContextEOFillPath(ctx); else CGContextFillPath(ctx);
         }
         CGPathRelease(path);

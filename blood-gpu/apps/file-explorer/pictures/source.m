@@ -33,9 +33,9 @@ static void draw_image(CGContextRef c, NSImage *image, NSRect r) {
     NSGraphicsContext.currentContext = was;
 }
 
-/// A bitmap of the job's size that counts in points.
-static CGContextRef canvas(FileJob *j) {
-    CGContextRef c = ui_picture_context(j->width, j->height);
+/// A bitmap of the job's size that counts in points. For a photo it has the photo's range of colors.
+static CGContextRef canvas(FileJob *j, CGImageRef photo) {
+    CGContextRef c = photo ? ui_picture_context_for(photo, j->width, j->height) : ui_picture_context(j->width, j->height);
     if (c) CGContextScaleCTM(c, j->scale, j->scale);
     return c;
 }
@@ -94,7 +94,7 @@ static NSImage *icon_of_kind(FileJob *j) {
 }
 
 static void make_icon(FileJob *j) {
-    CGContextRef c = canvas(j);
+    CGContextRef c = canvas(j, NULL);
     if (!c) return;
     draw_image(c, j->any ? icon_of_kind(j) : [NSWorkspace.sharedWorkspace iconForFile:j->path], box_of(j));
     j->styled = !j->any && j->kind == KIND_FOLDER && is_styled(j);
@@ -103,7 +103,7 @@ static void make_icon(FileJob *j) {
 }
 
 static void show_thumbnail(FileJob *j, CGImageRef image, bool alias) {
-    CGContextRef c = canvas(j);
+    CGContextRef c = canvas(j, image);
     if (!c) return;
     NSRect box = box_of(j);
     double w = CGImageGetWidth(image), h = CGImageGetHeight(image), fit = MIN(box.size.width / w, box.size.height / h);
@@ -229,7 +229,7 @@ static void ask_samples(UiPictureJob job, const char *name, uint32_t width, uint
     if (!j) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
-            CGContextRef c = canvas(j);
+            CGContextRef c = canvas(j, NULL);
             if (c) {
                 file_sample_paint(c, j);
                 ui_picture_give(job, c);

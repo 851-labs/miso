@@ -30,6 +30,8 @@ void ui_picture_end(UiPictureJob job);
 void ui_picture_lapse(UiPictureJob job);
 /// An empty bitmap with the origin at the top left.
 CGContextRef ui_picture_context(uint32_t width, uint32_t height) CF_RETURNS_RETAINED;
+/// The same for a picture of `image`: in Display P3 if the image has colors outside sRGB, which the screen then shows.
+CGContextRef ui_picture_context_for(CGImageRef image, uint32_t width, uint32_t height) CF_RETURNS_RETAINED;
 
 /// Draws the first image of `source` over the whole context, for a painter that has the bytes of one.
 bool ui_picture_draw(CGContextRef context, CGImageSourceRef source, uint32_t width, uint32_t height);

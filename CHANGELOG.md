@@ -29,6 +29,7 @@
 - Round pop-up buttons and combo boxes all the way, like other buttons, in the Metal prototype.
 - Draw dialogs on glass, like the alerts of macOS, in the Metal prototype.
 - Put a glow of colors behind the palette in Miso Code’s settings, and balance the sign of its Keyboard Shortcuts, in the Metal prototype.
+- Show photos and icons in the full range of colors of a Display P3 screen in every app of the Metal prototype.
 - Draw round corners with the smooth curve of macOS in every app of the Metal prototype.
 - Draw toasts on glass, in the Metal prototype. A new one pushes the others up, a swipe to the right takes one away, and the ones above fall into its place.
 - Show every file and folder icon at once in Miso UI, without the samples of icon sizes and weights, in the Metal prototype.

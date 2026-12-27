@@ -36,6 +36,8 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
 @interface UiPixels : NSObject {
 @public
     id<MTLTexture> texture;
+    /// Whether it is Display P3 and not sRGB. Both have the same curve and take the same memory.
+    bool p3;
     uint64_t bytes;
     /// How much all of them take, in the window's pictures.
     UiPictures *all;
@@ -101,9 +103,10 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
 }
 @end
 
-static UiPixels *picture_pixels(UiPictures *all, id<MTLTexture> texture) {
+static UiPixels *picture_pixels(UiPictures *all, id<MTLTexture> texture, bool p3) {
     UiPixels *p = [UiPixels new];
     p->texture = texture;
+    p->p3 = p3;
     p->bytes = (uint64_t)texture.width * texture.height * 4u;
     p->all = all;
     atomic_fetch_add(&all->bytes, p->bytes);
@@ -132,32 +135,43 @@ static void picture_later(UiMetal *m, dispatch_block_t work) {
     });
 }
 
-bool ui_picture_draw(CGContextRef c, CGImageSourceRef source, uint32_t w, uint32_t h) {
+/// The first image of `source`, turned as it says and no larger than needed for `w` by `h`.
+static CGImageRef picture_decode(CGImageSourceRef source, uint32_t w, uint32_t h) {
     NSDictionary *how = @{ (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES, (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
         (id)kCGImageSourceThumbnailMaxPixelSize: @(MAX(w, h)) };
-    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)how);
-    if (!image) return false;
+    return CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)how);
+}
+
+static void picture_fill(CGContextRef c, CGImageRef image, uint32_t w, uint32_t h) {
     CGContextTranslateCTM(c, 0, h);
     CGContextScaleCTM(c, 1, -1);
     CGContextSetInterpolationQuality(c, kCGInterpolationHigh);
     CGContextDrawImage(c, CGRectMake(0, 0, w, h), image);
+}
+
+bool ui_picture_draw(CGContextRef c, CGImageSourceRef source, uint32_t w, uint32_t h) {
+    CGImageRef image = picture_decode(source, w, h);
+    if (!image) return false;
+    picture_fill(c, image, w, h);
     CGImageRelease(image);
     return true;
 }
 
-/// The file at `path`, as large as the context. Nothing of it is run or followed.
-static bool picture_file(CGContextRef c, const char *path, uint32_t w, uint32_t h) {
+/// A bitmap with the image in the file at `path`, or NULL. Nothing of it is run or followed.
+static CGContextRef picture_file(const char *path, uint32_t w, uint32_t h) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
     CGImageSourceRef file = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
     if (url) CFRelease(url);
-    if (!file) return false;
-    bool drawn = ui_picture_draw(c, file, w, h);
-    CFRelease(file);
-    return drawn;
+    CGImageRef image = file ? picture_decode(file, w, h) : NULL;
+    if (file) CFRelease(file);
+    CGContextRef c = image ? ui_picture_context_for(image, w, h) : NULL;
+    if (c) picture_fill(c, image, w, h);
+    CGImageRelease(image);
+    return c;
 }
 
-CGContextRef ui_picture_context(uint32_t w, uint32_t h) {
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+static CGContextRef picture_context(uint32_t w, uint32_t h, bool p3) {
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(p3 ? kCGColorSpaceDisplayP3 : kCGColorSpaceSRGB);
     CGContextRef c = CGBitmapContextCreate(NULL, w, h, 8, (size_t)w * 4u, space, (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | (CGBitmapInfo)kCGBitmapByteOrder32Little);
     CGColorSpaceRelease(space);
     if (!c) return NULL;
@@ -166,10 +180,19 @@ CGContextRef ui_picture_context(uint32_t w, uint32_t h) {
     return c;
 }
 
+CGContextRef ui_picture_context(uint32_t w, uint32_t h) { return picture_context(w, h, false); }
+
+CGContextRef ui_picture_context_for(CGImageRef image, uint32_t w, uint32_t h) {
+    CGColorSpaceRef space = CGImageGetColorSpace(image);
+    return picture_context(w, h, space && CGColorSpaceIsWideGamutRGB(space));
+}
+
+static bool picture_is_p3(CGContextRef c) { return CGColorSpaceIsWideGamutRGB(CGBitmapContextGetColorSpace(c)); }
+
 /// A bitmap with the picture `text` in it, or NULL if nothing paints it.
 static CGContextRef picture_bitmap(const char *text, uint32_t w, uint32_t h) {
-    UiPicturePainter paint = strncmp(text, "file:", 5) == 0 ? picture_file : NULL;
-    if (paint) text += 5;
+    if (strncmp(text, "file:", 5) == 0) return picture_file(text + 5, w, h);
+    UiPicturePainter paint = NULL;
     for (uint32_t i = 0; i < picture_painter_count && !paint; i++) {
         if (strncmp(text, picture_painters[i].prefix, strlen(picture_painters[i].prefix)) == 0) paint = picture_painters[i].paint;
     }
@@ -203,7 +226,7 @@ static void picture_paint(UiMetal *m, UiPicture *p, NSString *name) {
     CGContextRef c = picture_bitmap(name.UTF8String, w, h);
     if (!c) return;
     id<MTLTexture> texture = picture_upload(m->device, c);
-    @synchronized(m->pictures) { p->pixels = texture ? picture_pixels(m->pictures, texture) : nil; }
+    @synchronized(m->pictures) { p->pixels = texture ? picture_pixels(m->pictures, texture, picture_is_p3(c)) : nil; }
     CGContextRelease(c);
 }
 
@@ -223,13 +246,15 @@ static void picture_compile(UiMetal *m, int shader) {
 struct CGImage *ui_metal_picture_image(UiMetal *m, uint32_t number) {
     if (!m || !m->pictures) return NULL;
     id<MTLTexture> from = nil;
+    bool p3 = false;
     @synchronized(m->pictures) {
         UiPicture *p = m->pictures->all[@(number)];
         from = p && p->pixels ? p->pixels->texture : nil;
+        p3 = from && p->pixels->p3;
     }
     // The pixels of a shader stay on the GPU.
     if (from.storageMode == MTLStorageModePrivate) return NULL;
-    CGContextRef c = from ? ui_picture_context((uint32_t)from.width, (uint32_t)from.height) : NULL;
+    CGContextRef c = from ? picture_context((uint32_t)from.width, (uint32_t)from.height, p3) : NULL;
     if (!c) return NULL;
     [from getBytes:CGBitmapContextGetData(c) bytesPerRow:CGBitmapContextGetBytesPerRow(c) fromRegion:MTLRegionMake2D(0, 0, from.width, from.height) mipmapLevel:0];
     CGImageRef image = CGBitmapContextCreateImage(c);
@@ -333,7 +358,7 @@ static void pictures_encode(UiMetal *m, id<MTLCommandBuffer> cb) {
                 d.storageMode = MTLStorageModePrivate;
                 p->target = [m->device newTextureWithDescriptor:d];
                 id<MTLTexture> view = [p->target newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
-                p->pixels = view ? picture_pixels(m->pictures, view) : nil;
+                p->pixels = view ? picture_pixels(m->pictures, view, false) : nil;
             }
             if (!p->pixels) continue;
             MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -371,15 +396,17 @@ static void pictures_forget(UiMetal *m, bool all) {
     }
 }
 
-static id<MTLTexture> picture_texture(UiMetal *m, uint32_t id) {
+static id<MTLTexture> picture_texture(UiMetal *m, uint32_t id, uint32_t *texels) {
     if (!m->pictures) return nil;
     @synchronized(m->pictures) {
         UiPicture *p = m->pictures->all[@(id)];
         // Until a shader's first pass its target holds nothing.
         if (!p || (p->shader >= 0 && !p->painted)) return nil;
-        if (p->pixels || p->before) return (p->pixels ?: p->before)->texture;
         UiPicture *other = p->until ? m->pictures->all[@(p->until)] : nil;
-        return other && other->pixels ? other->pixels->texture : nil;
+        UiPixels *shown = p->pixels ?: p->before ?: (other ? other->pixels : nil);
+        if (!shown) return nil;
+        *texels = TEXELS_PREMULTIPLIED | (shown->p3 ? TEXELS_P3 : 0u);
+        return shown->texture;
     }
 }
 
