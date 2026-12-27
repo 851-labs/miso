@@ -7,6 +7,7 @@ cd blood-gpu
 ./b code [FOLDER]                   # Miso Code, on the files of a real folder
 ./b file-explorer                   # the File Explorer
 ./b git                             # Miso Git
+./b miso-terminal                   # Miso Terminal, with your own shell
 ./b pixelbook                       # Pixelbook, the pages of the chat
 ./b miso-ui                         # Miso UI, every control of the kit, live, on one long page
 ./b hot miso-ui                     # the same, loading every saved change; Pixelbook without a name

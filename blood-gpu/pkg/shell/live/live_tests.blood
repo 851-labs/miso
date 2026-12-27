@@ -1,0 +1,158 @@
+/// The service with harmless programs of the system, and its test layer.
+namespace shell.live
+
+/// Waits for the bell, but not for more than ten seconds. Whether it rang.
+priv shareable service Rung { fn wait() -> bool }
+priv layer Doorbell: worker.Wake, Rung {
+    let rung: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn ring() { rung.release(1) }
+    fn wait() -> bool { rung.acquire_timeout(1, std.time.seconds(10)) }
+}
+
+/// Takes events until the program ended. Answers what it wrote, and how it ended.
+priv fn finish(id: shell.Id, wrote: str) -> (str, Option<shell.Exit>) needs { shell.Shell, Rung } {
+    let out = wrote.clone()
+    loop {
+        for heard in shell.Shell.take() {
+            if heard.id != id { continue }
+            match heard.event {
+                .Output(bytes) => out.push(std.text.from_utf8_lossy(bytes))
+                .Dropped(_) | .Front(_) => ()
+                .Ended(exit) => return (move out, .Some(exit))
+                .Failed(why) => return ("failed: $why", .None)
+            }
+        }
+        if !Rung.wait() { break }
+    }
+    (move out, .None)
+}
+/// Takes output until `words` is in it.
+priv fn until(words: str) -> str needs { shell.Shell, Rung } {
+    let out = ""
+    loop {
+        for heard in shell.Shell.take() {
+            if heard.event is .Output(bytes) { out.push(std.text.from_utf8_lossy(bytes)) }
+        }
+        if out.contains(words) { break }
+        if !Rung.wait() { break }
+    }
+    out
+}
+priv fn command(program: str, args: Vec<str>) -> shell.Command {
+    shell.Command { program: program.clone(), args: args.clone(), folder: "/" }
+}
+priv const SMALL: shell.Size = shell.Size { cols: 40, rows: 10 }
+
+test "programs run on a terminal, hear what is typed and its size, and end" {
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live, Doorbell, pty.PtySys, Mac, std.os.Libc } {
+        let hub = Hub.open()?
+        scope {
+            let work = fork { serve(hub) }
+            provide { Programs(hub) } {
+                let echo = shell.Shell.open(command("/bin/echo", ["hello", "there"]), SMALL)
+                assert finish(echo, "") == ("hello there\r\n", .Some(.Code(0)))
+
+                // `stty` can only tell the size of a terminal.
+                let size = shell.Shell.open(command("/bin/stty", ["size"]), SMALL)
+                assert finish(size, "") == ("10 40\r\n", .Some(.Code(0)))
+
+                let cat = shell.Shell.open(command("/bin/cat", []), SMALL)
+                shell.Shell.write(cat, "a line\r")
+                let wrote = until("a line\r\na line\r\n")
+                shell.Shell.resize(cat, shell.Size { cols: 80, rows: 24 })
+                shell.Shell.write(cat, "\u{4}")
+                assert finish(cat, wrote) .1 == .Some(.Code(0)) && wrote.contains("a line\r\na line\r\n")
+
+                let gone = shell.Shell.open(command("/bin/cat", []), SMALL)
+                shell.Shell.close(gone)
+                assert finish(gone, "").1 == .Some(.Signal(1))
+
+                let none = shell.Shell.open(command("/nowhere/program", []), SMALL)
+                assert finish(none, "").0.starts_with("failed: ")
+
+                // More than fits between the two at once.
+                let many = shell.Shell.open(command("/usr/bin/seq", ["1", "100000"]), SMALL)
+                let (numbers, end) = finish(many, "")
+                assert end == .Some(.Code(0))
+                // The system writes some returns twice when the terminal is full.
+                let lines = numbers.replace("\r", "").split("\n")
+                assert lines.len() == 100_001
+                for i in 0..100_000 { assert lines[i] == "${i + 1}" }
+
+                // One that still runs ends with the hub.
+                let _ = shell.Shell.open(command("/bin/cat", []), SMALL)
+            }
+            hub.finish()
+            std.tasks.Task.join_ok(move work)
+        }
+        hub.close()
+    }
+}
+
+/// How many bytes were dropped, once some were.
+priv fn dropped() -> u64 needs { shell.Shell, Rung } {
+    loop {
+        for heard in shell.Shell.take() { if heard.event is .Dropped(bytes) { return bytes } }
+        if !Rung.wait() { return 0 }
+    }
+}
+test "programs end with the task that has them, also when nobody finished it" {
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live, Doorbell, pty.PtySys, Mac, std.os.Libc } {
+        let hub = Hub.open()?
+        let (begun, lost, told) = provide { Programs(hub) } {
+            // It ignores that its terminal closes, and reads nothing of what is typed. Unless the terminal is raw, the
+            // system itself drops what goes beyond a line, and rings the terminal's bell.
+            let id = shell.Shell.open(command("/bin/sh", ["-c", "trap '' HUP; stty raw; echo ready; exec sleep 100"]), SMALL)
+            let (begun, lost) = scope {
+                let work = fork { serve(hub) }
+                defer std.tasks.Task.cancel(move work)
+                let begun = until("ready")
+                shell.Shell.write(id, "x".repeat(MOST_TYPED - 1000))
+                // More than the terminal itself takes in.
+                shell.Shell.write(id, "y".repeat(1_000_000))
+                (begun, dropped())
+            }
+            (begun, lost, shell.Shell.take())
+        }
+        hub.close()
+        assert begun.contains("ready") && lost == 1_000_000
+        assert told.view_of().any({ h => h.event is .Ended(.Signal(9)) })
+    }
+}
+
+test "it tells which program has the terminal, and the folder of the shell" {
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live, Doorbell, pty.PtySys, std.os.Libc, Mac } {
+        let hub = Hub.open()?
+        scope {
+            let work = fork { serve(hub) }
+            provide { Programs(hub) } {
+                let sh = shell.Shell.open(command("/bin/sh", ["-i"]), SMALL)
+                shell.Shell.write(sh, "cd /usr/bin; echo rea''dy\r")
+                let _ = until("ready\r\n")
+                // The prompt comes a moment later.
+                assert settles(sh, { f => !f.is_busy && f.folder == "/usr/bin" })
+                shell.Shell.write(sh, "cat\r")
+                assert settles(sh, { f => f.is_busy && f.program == "cat" && f.folder == "/usr/bin" })
+                shell.Shell.write(sh, "\u{4}")
+                assert settles(sh, { f => !f.is_busy })
+                shell.Shell.close(sh)
+                let (_, exit) = finish(sh, "")
+                assert exit is .Some(_)
+                // Nobody answers for one that is over.
+                shell.Shell.look(sh)
+            }
+            hub.finish()
+            std.tasks.Task.join_ok(move work)
+        }
+        hub.close()
+    }
+}
+/// Looks until it is so, for some seconds.
+priv fn settles(id: shell.Id, is_so: shell.Front -> bool) -> bool needs { shell.Shell, Rung } {
+    for _ in 0..500 {
+        shell.Shell.look(id)
+        if !Rung.wait() { return false }
+        for heard in shell.Shell.take() { if heard.event is .Front(f) && is_so(f) { return true } }
+    }
+    false
+}

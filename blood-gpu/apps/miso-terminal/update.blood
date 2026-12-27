@@ -1,0 +1,270 @@
+/// What the window does with each message.
+namespace miso_terminal
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { shell.Shell } {
+    s.handle(move msg, mut cmds)
+    s.show_bar(mut cmds)
+    move cmds
+}
+/// How long after the first output it looks at what runs, and how long an answer may take.
+priv const SETTLE_MS: i64 = 300
+priv const LATE_MS: i64 = 1000
+
+priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+    match move msg {
+        .Start => if s.tabs.is_empty() {
+            s.open(if s.first.is_empty() { s.home.clone() } else { s.first.clone() }, mut cmds)
+        }
+        .Take => if std.mem.replace(mut s.wants, .None) is .Some(id) { cmds.focus(id) }
+        .Term(tab, m) => s.on_term(tab, move m, mut cmds)
+        .Heard(all) => for h in move all { s.hear(move h, mut cmds) }
+        .Settled(tab) => if s.at(tab) is .Some(i) {
+            s.tabs[i].settles = false
+            if s.tabs[i].run is .Runs(id) { shell.Shell.look(id) }
+        }
+        .Run(id) => if act_called(id) is .Some(a) { s.run(a, 0, mut cmds) }
+        .Key(m) => {
+            let run = s.strokes.on(m, s.map, [], mut cmds) { move m => .Key(m) }
+            if run is .Some(r) && act_called(r.command) is .Some(a) { s.run(a, r.nth, mut cmds) }
+        }
+        .Strip(m) => if move (s.strip.on(mut s.carry, move m, mut cmds)) is .Some(e) { s.on_strip(move e, mut cmds) }
+        .Carry(m) => s.carry.on(move m, mut cmds)
+        .Find(m) => match s.finder.on(move m) {
+            .Search => s.search(cmds.now())
+            .Next => s.find(true, cmds.now())
+            .Back => s.find(false, cmds.now())
+            .Close => s.end_find()
+            .Replace | .ReplaceAll | .Nothing => {}
+        }
+        .CloseTab(tab) => s.close([tab], mut cmds)
+        .CloseOthers(tab) => s.close([t.id for t in s.tabs if t.id != tab], mut cmds)
+        .Late(round) => if s.closing.round == round && !s.closing.waits.is_empty() {
+            // It may well do something, so the person has to say.
+            for tab in std.mem.take(mut s.closing.waits) { if s.at(tab) is .Some(i) { s.tabs[i].front.is_busy = true } }
+            s.go_on_closing(mut cmds)
+        }
+        .CloseAnyway(tabs) => s.drop(tabs, mut cmds)
+        .Keep => s.closing.tabs = []
+        .Look(look) => s.look = look
+        .ToggleHud => s.tools.toggle_hud()
+    }
+}
+
+/// `nth` says which of the keys of a command it was.
+priv fn State.run(mut s: State, a: Act, nth: u64, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+    let .Some(i) = s.at(s.shown) else { return }
+    let n = s.tabs.len()
+    match a {
+        // Where the shell is now, as far as it is known.
+        .NewTab => {
+            let folder = if s.tabs[i].front.folder.is_empty() { s.tabs[i].folder.clone() } else {
+                s.tabs[i].front.folder.clone()
+            }
+            s.open(folder, mut cmds)
+        }
+        .CloseTab => s.close([s.shown], mut cmds)
+        .NextTab => s.show(s.tabs[(i + 1) % n].id, mut cmds)
+        .PreviousTab => s.show(s.tabs[(i + n - 1) % n].id, mut cmds)
+        // The last key is for the last tab, as in browsers.
+        .GoToTab => if nth == 8 || nth < n { s.show(s.tabs[std.num.min(nth, n - 1)].id, mut cmds) }
+        .Find => {
+            s.finding = true
+            s.finder.start("", false)
+            s.search(cmds.now())
+            s.wants = .Some(find_id())
+        }
+        .FindNext => s.find(true, cmds.now())
+        .FindPrevious => s.find(false, cmds.now())
+        .Clear => s.on_term(s.shown, .Clear, mut cmds)
+        .CloseWindow | .Quit => s.close([t.id for t in s.tabs], mut cmds)
+    }
+}
+
+/// A new tab after the one that shows.
+priv fn State.open(mut s: State, folder: str, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+    let id = s.next
+    s.next += 1
+    let after = match s.at(s.shown) { .Some(i) => i + 1, .None => s.tabs.len() }
+    kit.reorder.put_item(mut s.tabs, after, Tab { id, folder: folder.clone(), screen: kit.terminal.State.new() })
+    s.show(id, mut cmds)
+}
+priv fn State.show(mut s: State, tab: u64, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+    let .Some(i) = s.at(tab) else { return }
+    if tab != s.shown {
+        if s.at(s.shown) is .Some(was) {
+            s.tabs[was].screen.search("")
+            // It is gone from the window, so nobody else tells its program.
+            if s.tabs[was].screen.focused { s.on_term(s.shown, .Focus(false), mut cmds) }
+        }
+        s.finding = false
+        s.found = .None
+    }
+    s.shown = tab
+    s.tabs[i].rang = false
+    s.wants = .Some(term_id(tab))
+}
+
+priv fn State.search(mut s: State, now: u64) {
+    let .Some(i) = s.at(s.shown) else { return }
+    s.tabs[i].screen.search(s.finder.wanted().text)
+    // The newest is what the person most likely means.
+    s.tabs[i].screen.unselect()
+    s.find(false, now)
+}
+priv fn State.find(mut s: State, down: bool, now: u64) {
+    let .Some(i) = s.at(s.shown) else { return }
+    if !s.finding { return }
+    s.found = s.tabs[i].screen.find(down, now)
+}
+/// What was found stays selected.
+priv fn State.end_find(mut s: State) {
+    s.finding = false
+    s.found = .None
+    if s.at(s.shown) is .Some(i) { s.tabs[i].screen.search("") }
+    s.wants = .Some(term_id(s.shown))
+}
+
+priv fn State.on_term(
+    mut s: State, tab: u64, move m: kit.terminal.Msg, mut cmds: ui.Cmds<Msg>
+) needs { shell.Shell } {
+    let .Some(i) = s.at(tab) else { return }
+    let starts = s.tabs[i].run is .Never
+    if m is .Sized { cols, rows, .. } && starts {
+        let command = shell.Command { folder: s.tabs[i].folder.clone(), ..s.command.clone() }
+        s.tabs[i].run = .Runs(shell.Shell.open(command, shell.Size { cols, rows }))
+    }
+    if m is .Text(_) | .Paste(_) | .Key(_, _) { s.tabs[i].typed = true }
+    let out = cmds.scope({ (move m: kit.terminal.Msg) -> Msg => .Term(tab, move m) }) { mut c =>
+        s.tabs[i].screen.on(move m, mut c)
+    }
+    match move out {
+        .Some(.Send(bytes)) => match s.tabs[i].run {
+            .Runs(id) => shell.Shell.write(id, bytes)
+            // Any key closes what is over.
+            .Over => if s.tabs[i].typed { s.drop([tab], mut cmds) }
+            .Never => {}
+        }
+        // One that only starts now got its size with that.
+        .Some(.Resize { cols, rows }) => if s.tabs[i].run is .Runs(id) && !starts {
+            shell.Shell.resize(id, shell.Size { cols, rows })
+        }
+        // A program can write any link. Those of the web go to the browser, and no others.
+        .Some(.Open(link)) => if link.starts_with("https://") || link.starts_with("http://") {
+            // It ends at once, and nobody waits for it.
+            let open = shell.Command { program: "/usr/bin/open", args: [link.clone()] }
+            let _ = shell.Shell.open(open, shell.Size { cols: 80, rows: 24 })
+        }
+        .None => {}
+    }
+}
+
+priv fn State.hear(mut s: State, move h: shell.Heard, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+    let .Some(i) = s.running(h.id) else { return }
+    let (tab, now) = (s.tabs[i].id, cmds.now())
+    match move h.event {
+        .Output(bytes) => {
+            s.tabs[i].wrote = true
+            let answer = s.tabs[i].screen.feed(bytes, now)
+            if !answer.is_empty() { shell.Shell.write(h.id, answer) }
+            for e in s.tabs[i].screen.take_events() {
+                match e {
+                    .Title(title) => s.tabs[i].title = title.clone()
+                    .Bell => if tab != s.shown { s.tabs[i].rang = true }
+                    // Whoever writes here can be another computer, so the clipboard stays the person's.
+                    .Copy(_) | .Folder(_) | .Notify { .. } => {}
+                }
+            }
+            if !std.mem.replace(mut s.tabs[i].settles, true) { cmds.after(std.time.millis(SETTLE_MS), .Settled(tab)) }
+        }
+        .Dropped(_) => s.tabs[i].rang = true
+        .Front(front) => {
+            s.tabs[i].front = move front
+            if s.closing.waits.contains(tab) {
+                s.closing.waits.retain({ t => t != tab })
+                if s.closing.waits.is_empty() { s.go_on_closing(mut cmds) }
+            }
+        }
+        // One that nobody ever used says why it ended. Otherwise the person ended it.
+        .Ended(_) => if s.tabs[i].typed || !s.tabs[i].wrote { s.drop([tab], mut cmds) } else {
+            s.finish(i, "The shell has ended. Press any key to close this tab.", now)
+        }
+        .Failed(why) => s.finish(i, "The shell couldn’t start: $why. Press any key to close this tab.", now)
+    }
+}
+priv fn State.finish(mut s: State, i: u64, words: str, now: u64) {
+    s.tabs[i].run = .Over
+    s.tabs[i].typed = false
+    let _ = s.tabs[i].screen.feed(std.bytes.of_str("\r\n$words\r\n").view_of(), now)
+}
+
+// Closing
+
+/// Asks first if something else than the shell runs in one of them.
+priv fn State.close(mut s: State, tabs: Vec<u64>, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+    s.closing = Closing { tabs: tabs.clone(), round: s.closing.round + 1 }
+    for tab in tabs {
+        let .Some(i) = s.at(tab) else { continue }
+        if s.tabs[i].run is .Runs(id) {
+            shell.Shell.look(id)
+            s.closing.waits.push(tab)
+        }
+    }
+    if s.closing.waits.is_empty() { s.go_on_closing(mut cmds) } else {
+        cmds.after(std.time.millis(LATE_MS), .Late(s.closing.round))
+    }
+}
+priv fn State.go_on_closing(mut s: State, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+    let tabs = s.closing.tabs.clone()
+    let busy: Vec<str> = []
+    for t in s.tabs {
+        if tabs.contains(t.id) && t.run is .Runs(_) && t.front.is_busy {
+            busy.push(if t.front.program.is_empty() { "a program" } else { "“${t.front.program}”" })
+        }
+    }
+    if busy.is_empty() { return s.drop(tabs, mut cmds) }
+    let title = if tabs.len() == s.tabs.len() { "Do you want to close the terminal?" } else if tabs.len() == 1 {
+        "Do you want to close this tab?"
+    } else { "Do you want to close these tabs?" }
+    let text = if busy.len() == 1 { "This ends ${busy[0]}, which is still running." } else {
+        "This ends ${busy.len()} programs that are still running."
+    }
+    // Answered late: "closing asks only when something else than the shell runs"
+    let a = ui.Alert.new<Msg>(title, text)
+    a.button("Close", .Destructive, .CloseAnyway(tabs))
+    a.button("Cancel", .Cancel, .Keep)
+    cmds.alert(move a)
+}
+/// Without a tab there is no window.
+priv fn State.drop(mut s: State, tabs: Vec<u64>, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+    s.closing.tabs.retain({ t => !tabs.contains(t) })
+    s.closing.waits.retain({ t => !tabs.contains(t) })
+    for tab in tabs {
+        let .Some(i) = s.at(tab) else { continue }
+        if s.tabs[i].run is .Runs(id) { shell.Shell.close(id) }
+        let _ = s.tabs.try_remove(i)
+        if tab == s.shown && !s.tabs.is_empty() { s.show(s.tabs[std.num.min(i, s.tabs.len() - 1)].id, mut cmds) }
+    }
+    if s.tabs.is_empty() { return cmds.quit() }
+    // The tab that had yet to answer ended by itself.
+    if !s.closing.tabs.is_empty() && s.closing.waits.is_empty() { s.go_on_closing(mut cmds) }
+}
+
+priv fn State.on_strip(mut s: State, move e: kit.strip.Event, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+    match move e {
+        .Select(id) => s.show(s.named(id), mut cmds)
+        .Close(id) => s.close([s.named(id)], mut cmds)
+        .Place { id, to } => if s.at(s.named(id)) is .Some(i) && s.tabs.try_remove(i) is .Some(t) {
+            kit.reorder.put_item(mut s.tabs, to, move t)
+        }
+        .Menu(id) => {
+            let tab = s.named(id)
+            let m = ui.Menu.new<Msg>()
+            m.item("New Tab", .Run(Act.NewTab.id()))
+            m.line()
+            m.item("Close Tab", .CloseTab(tab))
+            m.item("Close Other Tabs", .CloseOthers(tab))
+            m.enabled(s.tabs.len() > 1)
+            cmds.context_menu(move m)
+        }
+    }
+}

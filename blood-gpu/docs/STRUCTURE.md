@@ -11,6 +11,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
 | `apps/miso` | Miso, a window for the apps that you install in it |
+| `apps/miso-terminal` | Miso Terminal |
 | `apps/pixelbook` | The gallery of the chat, which may use the chat’s packages |
 | `apps/miso-ui` | The gallery of the kit |
 | `pkg` | What two or more apps use |
@@ -25,7 +26,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, and `pkg/settings/rows` for the rows of their window |
 | The files of a project, for Miso Code | `apps/code/project`. Its windows are `apps/code/screens` |
 | The tiles beside the pages of Miso Code’s settings | `scripts/page_icons.py`, which draws them for `apps/code/page_icons` |
-| The terminal of Miso Code | `apps/code/screens/console.blood`, and `apps/code/shell` for the programs in it |
+| Shells, and what runs in them | `pkg/shell`, and `pkg/shell/live` for this Mac |
+| The terminal of Miso Code | `apps/code/screens/console.blood` |
+| The windows of Miso Terminal | `apps/miso-terminal` |
 | Messages that aren’t sent yet | `apps/chat/drafts` |
 | The composer, sending a message, stopping a turn | `apps/chat/sending` |
 | What the galleries show instead of a server | `apps/chat/samples`, and `samples` in each feature |
@@ -160,11 +163,12 @@ A package uses only those below it, and a folder in a package only those after i
 |---|---|---|
 | `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `file_explorer.browser.screens`, `block`, `replay`, `kit`, `file_explorer.pictures`, `file_explorer.browser.live`, `file_explorer.outside.live`, `file_explorer.drags`, `file_explorer.panels`, `file_explorer.views.live`, `file_explorer.browser`, `file_explorer.outside`, `file_explorer.views`, `settings.rows`, `settings.files`, `settings`, `disk`, `quitting`, `trial`, `remote`, `worker`, `bell`, `ui` |
 | `apps/pixelbook` | Every part of the app on a page of its own | `chat.window.screens`, `replay`, `kit`, `chat.window`, `chat.conversation`, `chat.ids`, `chat.decisions`, `chat.drafts`, `chat.sidebar`, `chat.accounts`, `chat.server`, `chat.chrome`, `chat.changes.screens`, `chat.conversation.screens`, `chat.accounts.screens`, `chat.server.screens`, `chat.settings`, `chat.files`, `chat.settings.screens`, `chat.sidebar.screens`, `chat.sending.screens`, `chat.samples`, `chat.shortcuts`, `text`, `ui` |
-| `apps/code` | Miso Code, an editor for the files of one folder | `code.screens`, `replay`, `kit`, `code.project.live`, `code.definitions.live`, `code.shell.live`, `settings.files`, `code.project`, `code.definitions`, `code.shell`, `settings`, `disk`, `worker`, `bell`, `core`, `ui` |
+| `apps/code` | Miso Code, an editor for the files of one folder | `code.screens`, `replay`, `kit`, `code.project.live`, `code.definitions.live`, `shell.live`, `settings.files`, `code.project`, `code.definitions`, `shell`, `settings`, `disk`, `worker`, `bell`, `core`, `ui` |
 | `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `git.repository.live`, `git.repository.screens`, `block`, `disk`, `replay`, `trial`, `quitting`, `worker`, `core`, `bell`, `wording`, `kit`, `git.repository`, `ui` |
 | `apps/miso` | Miso, a window whose panes are apps of other processes | `miso.panes`, `miso.layout.live`, `miso.layout`, `miso.installed.live`, `miso.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/miso/layout` | The tabs of Miso and the panes in them, as plain data | |
 | `apps/miso/installed` | The apps that are installed in Miso, and the service that installs and removes them | `core` |
+| `apps/miso-terminal` | Miso Terminal, shells in tabs | `replay`, `kit`, `shell.live`, `shell`, `bell`, `wording`, `ui`, and `terminal` in tests |
 | `apps/miso-ui` | Every control of the kit on one page | `replay`, `terminal`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |
 | `pkg/replay` | The frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
@@ -176,6 +180,8 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/kit` | Our tokens and controls | `terminal`, `text`, `ui`, and `appkit` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
 | `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `private_files`, `core`, `disk`, `settings` |
+| `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | nothing |
+| `pkg/shell/live` | Those programs on this Mac | `shell`, `worker` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
 | `pkg/disk` | Moving files without taking the place of others, and the Trash | nothing |
 | `pkg/bell` | Wakes the window of an app from its workers | `worker` |

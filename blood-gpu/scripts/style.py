@@ -100,7 +100,7 @@ KINDS = {
     "apps/chat/connection": "live", "apps/chat/desk": "live", "apps/file-explorer/crash-tester": "live",
     "apps/file-explorer/backend": "live", "pkg/trial": "live",
     "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live", "pkg/remote": "live",
-    "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/worker": "live",
+    "pkg/shell": "model", "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/worker": "live",
 }
 MAY_USE = {"model": {"model"}, "screens": {"model", "screens"}, "live": {"model", "live"}}
 # The lines of blood lint that count.
