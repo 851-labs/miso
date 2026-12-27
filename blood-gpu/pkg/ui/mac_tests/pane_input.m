@@ -2,7 +2,7 @@
 // pane lets go.
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #include "shell_mac.m"
-#include "pane_apps.h"
+#include "panes.h"
 
 static uint64_t g_a, g_b;
 static UiMetalView *g_view;
@@ -98,6 +98,30 @@ static void pointer(void) {
     expect_panes(@" m30,30 m-1,-1", @"");
 }
 
+// What the window's app has over its panes gets the pointer, also when it opens under one that rests.
+static void own_places(void) {
+    float rects[2][4] = { { 190, 0, 20, 200 }, { 20, 20, 30, 30 } };
+    (void)heard(3u, @[ mouse(NSEventTypeMouseMoved, 40, 40) ]);
+    expect_panes(@" m40,40", @"");
+    CHECK(blood_mac_pane_own(g_host, (const uint8_t *)rects, sizeof rects) == 1u);
+    take(3u);
+    CHECK(g_count == 1u && g_got[0].a == 40 * 16 && g_got[0].b == 40 * 16);
+    CHECK(heard(3u, @[ mouse(NSEventTypeMouseMoved, 205, 100) ]) == 1u && g_got[0].a == 205 * 16);
+    // It has the whole drag, and a drag that began in a pane goes on over it.
+    CHECK(heard(3u, @[ mouse(NSEventTypeLeftMouseDown, 195, 100), mouse(NSEventTypeLeftMouseDragged, 100, 100) ]) == 1u);
+    CHECK(heard(5u, @[ mouse(NSEventTypeLeftMouseUp, 100, 100) ]) == 1u);
+    expect_panes(@" m-1,-1", @"");
+    CHECK(heard(3u, @[ mouse(NSEventTypeMouseMoved, 100, 100), mouse(NSEventTypeLeftMouseDown, 100, 100), mouse(NSEventTypeLeftMouseDragged, 200, 100),
+                       mouse(NSEventTypeLeftMouseUp, 200, 100) ]) <= 1u);
+    expect_panes(@" m100,100 d100,100 m200,100 l200,100", @"");
+    CHECK(blood_mac_pane_own(g_host, NULL, 0u) == 1u);
+    CHECK(blood_mac_pane_own(g_host, (const uint8_t *)rects, 7u) == 0u);
+    (void)heard(3u, @[ mouse(NSEventTypeMouseMoved, 30, 250) ]);
+    CHECK(blood_mac_pane_focus(g_host, 0u) == 1u);
+    // The other pane had the pointer in between, as it lies where that came to rest.
+    expect_panes(@" m-1,-1 b", @" m-1,-1");
+}
+
 static void words(void) {
     // Its own caret comes back when a pane lets go of the keyboard.
     CHECK(blood_mac_pane_focus(g_host, 0u) == 1u);
@@ -138,7 +162,7 @@ static void words(void) {
     CHECK(wait_for(^{ return [title_of(g_b) hasSuffix:@" pほ"]; }, 5.0));
     CHECK(blood_mac_pane_focus(g_host, g_a) == 1u);
     CHECK(!g_view.hasMarkedText && caret_now().active == 0u);
-    expect_panes(@" b f", @" f pに p c日 c#61440 c#61440 c#61440 c#15680 cx pほ p cほ b");
+    expect_panes(@" f", @" f pに p c日 c#61440 c#61440 c#61440 c#15680 cx pほ p cほ b");
     own.y = 99;
     (void)blood_ui_set_ime_cursor(g_host, &own, 1u);
     CHECK(caret_now().active == 0u);
@@ -174,12 +198,13 @@ int main(int argc, char **argv) {
         if (argc > 1) return echo_app();
         start();
         g_view = (UiMetalView *)g_window.firstResponder;
-        g_a = start_pane(g_host, 1u, 200u, 200u, "echo");
-        g_b = start_pane(g_host, 2u, 200u, 200u, "echo");
+        g_a = start_sized(g_host, 1u, 200u, 200u, "echo");
+        g_b = start_sized(g_host, 2u, 200u, 200u, "echo");
         blood_mac_pane_place(g_a, 0, 0, 200u, 200u, 1u);
         blood_mac_pane_place(g_b, 200, 0, 200u, 200u, 1u);
         expect_panes(@"", @"");
         pointer();
+        own_places();
         words();
         looks();
         blood_ui_close(g_host);

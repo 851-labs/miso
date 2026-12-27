@@ -94,6 +94,8 @@ static void guest_resize(MacShell *s, uint32_t w, uint32_t h, double scale) {
     s->scale = (float)scale;
     ui_metal_resize(s->metal, w, h, s->scale * s->ui_scale);
     shell_record_ev_size(s, (int32_t)(w * 16u), (int32_t)(h * 16u));
+    // The window waits for this one, so it doesn't wait for the display.
+    s->paced = false;
     (void)inbox_push(s, (HostEvent){ .kind = UI_INBOX_EV_RESIZE, .a = (int32_t)(w * 16u), .b = (int32_t)(h * 16u), .t_ns = shell_now_ns(s) });
 }
 

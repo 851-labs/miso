@@ -110,7 +110,6 @@ static NSRect in_view(id element) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        g_program = argv[0];
         if (argc > 1) return run_app(argv[1]);
         g_heard = [NSMutableArray array];
         g_spoken = [NSMutableArray array];

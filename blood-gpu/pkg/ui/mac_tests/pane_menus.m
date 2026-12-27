@@ -1,6 +1,32 @@
 // The menu bar of a window with two apps in panes, and where its shortcuts go.
 #include "panes.h"
 
+// ---- The wire of a menu bar (menu_host.blood)
+
+typedef struct Bar { uint8_t bytes[2048]; uint64_t size; } Bar;
+
+static void put(Bar *b, uint32_t value, int bytes) { for (int i = 0; i < bytes; i++) b->bytes[b->size++] = (uint8_t)(value >> (8 * i)); }
+static void put_text(Bar *b, const char *text) {
+    put(b, (uint32_t)strlen(text), 2);
+    for (; *text; text++) put(b, (uint8_t)*text, 1);
+}
+static void begin_menu(Bar *b, const char *title) {
+    if (b->size == 0u) put(b, 2u, 1);
+    put(b, 3u, 1);
+    put_text(b, title);
+    put_text(b, "");
+}
+static void end_menu(Bar *b) { put(b, 4u, 1); }
+static void standard(Bar *b, uint32_t command) { put(b, 6u, 1); put(b, command, 1); }
+// `flags`: 1 is on, 2 is checked, 32 works under a sheet.
+static void put_item(Bar *b, uint32_t flags, uint32_t number, const char *title, char key) {
+    put(b, 1u, 1);
+    put(b, flags | (key ? 4u : 0u), 1);
+    put(b, number, 4);
+    put_text(b, title);
+    if (key) { put(b, (uint8_t)key, 4); put(b, 8u, 2); }
+}
+
 enum { ASK_BAR = 1u, ASK_SHEET = 4u, GOT_MENU = 9u, ANSWER_BAR = 2u };
 enum { UNDO = 1, CUT = 3, COPY = 4, PASTE = 5, ALL = 6, HIDE = 7, QUIT = 10, CLOSE = 11, MINIMIZE = 12, ZOOM = 13, ABOUT = 16 };
 
@@ -116,7 +142,6 @@ static bool miso_chose(int32_t number) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        g_program = argv[0];
         if (argc > 1) return run_app(argv[1]);
         start_with_board();
         Bar b = { 0 };

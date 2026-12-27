@@ -7,7 +7,7 @@ static bool counted_draw(UiMetal *m);
 #define ui_metal_draw_again counted_draw
 #include "shell_mac.m"
 #undef ui_metal_draw_again
-#include "pane_apps.h"
+#include "panes.h"
 
 static int g_drawn;     // Frames that the window drew again for its panes.
 static bool counted_draw(UiMetal *m) {
@@ -40,7 +40,7 @@ static int moving_app(int most) {
         bool drew = draw_empty(most && n >= most ? 0u : 1u) != 0u;
         // Without a surface to draw into the frame is still to come.
         if (!drew) n--;
-        if (most ? n == most : n % 10 == 0) say([NSString stringWithFormat:@"%d", n]);
+        if (most ? n == most : n % 10 == 0) say(g_host, [NSString stringWithFormat:@"%d", n]);
     }
 }
 
@@ -60,7 +60,7 @@ static int heir_app(void) {
     bool blocked = sigismember(&mask, SIGUSR1), ignored = pipe.sa_handler == SIG_IGN;
     const char *keeps = getenv("PANE_TEST");
     g_host = open_window();
-    say([NSString stringWithFormat:@"env %d ports %u files %d blocked %d ignored %d keeps %s", env, real, open, blocked, ignored, keeps ?: "-"]);
+    say(g_host, [NSString stringWithFormat:@"env %d ports %u files %d blocked %d ignored %d keeps %s", env, real, open, blocked, ignored, keeps ?: "-"]);
     for (;;) @autoreleasepool {
         HostEvent some[64];
         uint64_t got = blood_ui_poll(g_host, 1000u, some, 64u);
@@ -72,7 +72,7 @@ static int heir_app(void) {
 static int crashing_app(uint32_t kind) {
     g_host = open_window();
     (void)draw_empty(0u);
-    say(@"ready");
+    say(g_host, @"ready");
     for (int left = 3;;) @autoreleasepool {
         HostEvent some[64];
         uint64_t got = blood_ui_poll(g_host, 1000u, some, 64u);
@@ -88,7 +88,7 @@ static pid_t pid_of(uint64_t pane) { return pane_of(pane)->pid; }
 static bool gone(pid_t pid) { return kill(pid, 0) != 0 && errno == ESRCH; }
 
 static uint64_t shown_pane(uint32_t slot, const char *role) {
-    uint64_t pane = start_pane(g_host, slot, 200u, 200u, role);
+    uint64_t pane = start_sized(g_host, slot, 200u, 200u, role);
     CHECK(pane != 0u);
     CHECK(blood_mac_pane_place(pane, (slot - 1) * 200, 0, 200u, 200u, 1u) == 1u);
     return pane;
@@ -274,6 +274,39 @@ static void covered(void) {
     CHECK(blood_mac_pane_drop(pane) == 1u);
 }
 
+// While the window's edge is dragged its frame has the new size of the pane in it, and an app that hangs costs that once.
+static void sizes(void) {
+    uint64_t pane = shown_pane(1u, "echo");
+    has_picture(pane);
+    BORROW_SHELL(s, g_host);
+    uint64_t scale = (uint64_t)(s->scale * s->ui_scale);
+    s->in_live_resize = true;
+    int fits = 0;
+    for (uint64_t i = 1; i <= 60u; i++) {
+        (void)blood_mac_pane_place(pane, 0, 0, 200u + i, 200u, 1u);
+        fits += blood_mac_pane_picture(pane) >> 32 == (200u + i) * scale;
+        draw_panes(1u);
+        (void)wait_for(^{ return false; }, 0.03);
+    }
+    CHECK(fits > 20, "%d of 60 in time", fits);
+    CHECK(kill(pid_of(pane), SIGSTOP) == 0);
+    double began = now();
+    for (uint64_t i = 1; i <= 100u; i++) (void)blood_mac_pane_place(pane, 0, 0, 300u + i, 200u, 1u);
+    double took = now() - began;
+    CHECK(took < 0.2, "%.0f ms", took * 1000);
+    CHECK(kill(pid_of(pane), SIGCONT) == 0);
+    CHECK(wait_for(^{ return (bool)(blood_mac_pane_picture(pane) >> 32 == 400u * scale); }, 5.0));
+    s->in_live_resize = false;
+    // The window came to a display with other pixels, and the pane has as many points as before.
+    float was = s->scale;
+    s->scale = was == 1.0f ? 2.0f : 1.0f;
+    uint64_t wide = (uint64_t)(400.0f * s->scale * s->ui_scale);
+    CHECK(blood_mac_pane_place(pane, 0, 0, 400u, 200u, 1u) == 1u);
+    CHECK(wait_for(^{ return (bool)(blood_mac_pane_picture(pane) >> 32 == wide); }, 5.0));
+    s->scale = was;
+    CHECK(blood_mac_pane_drop(pane) == 1u);
+}
+
 // Two windows with a pane each. The first closes with its app at work, and the other goes on.
 static void windows(void) {
     uint64_t second = open_window(), first = g_host;
@@ -319,6 +352,7 @@ int main(int argc, char **argv) {
         crashes();
         drops();
         covered();
+        sizes();
         windows();
         puts("ok");
     }

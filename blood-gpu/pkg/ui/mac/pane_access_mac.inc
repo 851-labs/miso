@@ -144,6 +144,10 @@ static NSArray *panes_access_children(MacShell *s) {
 }
 
 static id panes_access_hit(MacShell *s, NSPoint point) {
+    if (!s->panes || !s->window) return nil;
+    NSPoint at = [s->metal_view convertPoint:[s->window convertPointFromScreen:point] fromView:nil];
+    float zoom = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
+    if (panes_own_at(s, (float)at.x / zoom, (float)at.y / zoom)) return nil;
     for (id group in panes_access_children(s)) {
         id hit = [group accessibilityHitTest:point];
         if (hit) return hit;

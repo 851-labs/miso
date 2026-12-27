@@ -5,7 +5,7 @@
 // and a new picture draws the window's last frame again. So the window's app does nothing while someone scrolls or
 // types in a pane.
 
-enum { PANES_MAX = 32, PANE_KEYS_MAX = 128, PANE_ASKS_MAX = 8, PANE_BAR_MS = 200 };
+enum { PANES_MAX = 32, PANE_KEYS_MAX = 128, PANE_OWN_MAX = 64, PANE_ASKS_MAX = 8, PANE_BAR_MS = 200 };
 
 // A shortcut that the window keeps for itself: UI_MOD_* and the key as in an EV_KEY.
 typedef struct PaneKey { uint32_t mods, key; } PaneKey;
@@ -24,6 +24,7 @@ typedef struct Pane {
     float scale;                // The pixels of a point, as its app was told.
     uint32_t shot_w, shot_h;    // The size of its picture, in pixels.
     int64_t shot_nth;           // Which of the app's frames that is.
+    bool late;                  // It took too long to draw a new size, so nobody waits for the next.
     uint32_t cursor, asks;      // `asks`: questions that nobody has answered.
     int64_t look;
     bool ticks, over, shown;    // `over`: the process has ended or closed its window.
@@ -56,6 +57,12 @@ typedef struct ShellPanes {
     uint64_t scrolled;          // Where the scroll gesture began, which goes on there.
     uint64_t was_focused;       // `focused` when its caret was last shown.
     uint32_t buttons;           // A bit for each that is down.
+    // Places of the window's own app that lie over its panes, as x, y, width and height in points.
+    float own_at[PANE_OWN_MAX][4];
+    uint32_t own_at_n;
+    int32_t at_x, at_y;         // Where the pointer was last, in sixteenths of a point.
+    uint64_t size_wait_ns;      // When the window last began to wait for the new sizes of its panes.
+    bool sizing;
     bool drew, waits;           // The window was drawn since the last refresh, and has to be again.
     bool cursor_stale, look_stale, focus_stale;
     PaneKey keys[PANE_KEYS_MAX];
@@ -205,7 +212,19 @@ static bool give_pane(uint64_t host, uint32_t token, NSData *paths) {
     return true;
 }
 
+static bool panes_own_at(const MacShell *s, float x, float y) {
+    for (uint32_t i = 0; s && s->panes && i < s->panes->own_at_n; i++) {
+        const float *r = s->panes->own_at[i];
+        if (x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]) return true;
+    }
+    return false;
+}
+
 static Pane *pane_at(uint64_t shell, int32_t x16, int32_t y16) {
+    {
+        BORROW_SHELL(s, shell);
+        if (panes_own_at(s, (float)x16 / 16.0f, (float)y16 / 16.0f)) return NULL;
+    }
     for (uint32_t i = 0; i < PANES_MAX; i++) {
         Pane *p = g_panes[i];
         if (!p || p->shell != shell || !p->shown || p->over) continue;
@@ -280,6 +299,7 @@ static bool panes_take_locked(MacShell *s, HostEvent *ev) {
             ev->mods &= ~PANE_POINTER_FREE;
             all->buttons = 0u;
         }
+        if (placed) { all->at_x = ev->a; all->at_y = ev->b; }
         uint32_t button = 1u << (ev->mods >> 16u & 3u);
         Pane *p = all->buttons && placed ? pane_of(all->grabbed) : placed ? pane_at(s->handle, ev->a, ev->b) : pane_of(all->hovered);
         if (ev->kind == UI_INBOX_EV_SCROLL) {
@@ -432,6 +452,8 @@ static void panes_draw(MacShell *s) {
     ShellPanes *all = s->panes;
     if (s->covered) { all->waits = false; s->cover_missed = true; return; }
     // Without a frame to draw again the window's app has to make one, with the new pictures in it.
+    // The window is about to draw, with this picture in it.
+    if (all->sizing) { all->waits = true; return; }
     if (!ui_metal_can_draw_again(s->metal)) { all->waits = false; pane_repaint(s); return; }
     if (all->drew) { all->waits = true; return; }
     all->waits = !ui_metal_draw_again(s->metal);
@@ -447,6 +469,7 @@ static void pane_picture(MacShell *s, Pane *p, const PaneSays *says, mach_port_t
         bool ok = s->metal && ui_metal_show_surface(s->metal, p->slot, picture);
         CFRelease(picture);
         if (ok) p->shot_nth = says->b;
+        if (ok) p->late = false;
         if (ok && w == p->shot_w && h == p->shot_h) {
             if (p->shown) panes_draw(s);
             set_display_link_active(s, s->link_app);
@@ -515,6 +538,7 @@ static ShellPanes *panes_for(MacShell *s) {
     all->own_cursor = atomic_load_explicit(&s->cursor_kind, memory_order_relaxed);
     all->own_caret = s->ime_cursor;
     if (s->holds_keys) all->own_caret.active |= UI_IME_HOLDS_KEYS;
+    all->at_x = all->at_y = -16;
     s->panes = all;
     if (s->text_spot_n) (void)panes_keep_spots(s, s->text_spots, s->text_spot_n);
     return all;
@@ -728,6 +752,36 @@ static void pane_listen(uint64_t handle) {
     });
 }
 
+// While a person drags the edge of the window or a divider in it, its frame waits for the panes to draw their new size, so that they move
+// as one. All of them together get less than a refresh of a fast display, and an app that misses it gets no more until
+// it has caught up.
+enum { PANE_SIZE_WAIT_NS = 8 * 1000 * 1000 };
+
+static bool pane_fits(const MacShell *s, const Pane *p) {
+    double scale = (double)s->scale * (double)s->ui_scale;
+    return llabs(llround(p->w * scale) - (long long)p->shot_w) <= 1 && llabs(llround(p->h * scale) - (long long)p->shot_h) <= 1;
+}
+
+static void pane_await_size(MacShell *s, uint64_t handle) {
+    ShellPanes *all = s->panes;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - all->size_wait_ns >= PANE_SIZE_WAIT_NS) all->size_wait_ns = now;
+    uint64_t until = all->size_wait_ns + PANE_SIZE_WAIT_NS;
+    all->sizing = true;
+    for (;;) {
+        Pane *p = pane_of(handle);
+        if (!p || p->over || p->late || p->behind || p->tired || p->to_app == MACH_PORT_NULL || pane_fits(s, p)) break;
+        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        // Says whether a message is there, and leaves it.
+        mach_msg_header_t head;
+        kern_return_t kr = now >= until ? MACH_RCV_TIMED_OUT
+            : mach_msg(&head, MACH_RCV_MSG | MACH_RCV_LARGE | MACH_RCV_TIMEOUT, 0, sizeof head, p->inbox, (mach_msg_timeout_t)((until - now + 999999u) / 1000000u), MACH_PORT_NULL);
+        if (kr != MACH_RCV_TOO_LARGE) { p->late = kr == MACH_RCV_TIMED_OUT; break; }
+        pane_listen(handle);
+    }
+    all->sizing = false;
+}
+
 // Processes are watched until they have ended, also after their pane is gone, so none is left as a zombie.
 static NSMutableDictionary<NSNumber *, dispatch_source_t> *g_pane_processes;
 
@@ -850,6 +904,13 @@ uint64_t blood_mac_pane_place(uint64_t pane, int64_t x, int64_t y, uint64_t w, u
         pane_unhover(pane, (HostEvent){ .t_ns = shell_now_ns(s) });
         panes_settle(s);
     }
+    // A button that the window's own app has is on a divider, when a pane gets a new size.
+    bool dragged = s->in_live_resize || (s->panes->buttons && !s->panes->grabbed);
+    if (sized && p->shown && dragged && !s->headless) {
+        pane_await_size(s, pane);
+        p = pane_of(pane);
+        if (!p) return 1uLL;
+    }
     if (moved) pane_caret(s, p);
     if (sized || turned || moved) pane_access_moved(s, p);
     return 1uLL;
@@ -864,6 +925,27 @@ uint64_t blood_mac_pane_focus(uint64_t host, uint64_t pane) {
     s->panes->focused = pane;
     s->panes->focus_stale = true;
     panes_settle(s);
+    return 1uLL;
+}
+
+// The places of the window's own app that lie over its panes, for each its x, y, width and height as 4-byte floats, in
+// points. The pointer, drags and VoiceOver find the window's app there. They replace those from before.
+uint64_t blood_mac_pane_own(uint64_t host, const uint8_t *rects, uint64_t len) {
+    BORROW_SHELL(s, host);
+    float at[PANE_OWN_MAX][4];
+    if (!s || ![NSThread isMainThread] || len % sizeof at[0] != 0 || len > sizeof at || (len && !rects) || !panes_for(s)) return 0uLL;
+    if (len) memcpy(at, rects, (size_t)len);
+    ShellPanes *all = s->panes;
+    uint32_t n = (uint32_t)(len / sizeof at[0]);
+    if (n == all->own_at_n && memcmp(at, all->own_at, (size_t)len) == 0) return 1uLL;
+    if (len) memcpy(all->own_at, at, (size_t)len);
+    all->own_at_n = n;
+    // What is under a pointer that rests may be another now.
+    if (all->at_x < 0 || all->at_y < 0 || all->buttons) return 1uLL;
+    Pane *p = pane_at(host, all->at_x, all->at_y);
+    if ((p ? p->handle : 0uLL) == all->hovered) return 1uLL;
+    (void)inbox_push(s, (HostEvent){ .kind = UI_INBOX_EV_MOVE, .a = all->at_x, .b = all->at_y, .t_ns = shell_now_ns(s) });
+    post_wakeup_event();
     return 1uLL;
 }
 

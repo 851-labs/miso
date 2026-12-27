@@ -1,7 +1,7 @@
 // An app in a pane that lies, floods or hangs does no harm to the window or to the other panes.
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #include "shell_mac.m"
-#include "pane_apps.h"
+#include "panes.h"
 
 static uint32_t port_count(void) {
     mach_port_name_array_t names = NULL;
@@ -225,13 +225,13 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc > 1) return strcmp(argv[1], "echo") == 0 ? echo_app() : rogue(argv[1]);
         start();
-        uint64_t friend = start_pane(g_host, 1u, 200u, 200u, "echo");
+        uint64_t friend = start_sized(g_host, 1u, 200u, 200u, "echo");
         blood_mac_pane_place(friend, 0, 0, 200u, 200u, 1u);
         expect_title(friend, @"-");
         CHECK(wait_for(^{ return (bool)(blood_mac_pane_picture(friend) != 0u); }, 10.0));
         uint32_t ports = port_count();
 
-        uint64_t pane = start_pane(g_host, 2u, 200u, 200u, "junk");
+        uint64_t pane = start_sized(g_host, 2u, 200u, 200u, "junk");
         blood_mac_pane_place(pane, 200, 0, 200u, 200u, 1u);
         blood_mac_pane_focus(g_host, pane);
         expect_title(pane, @"done");
@@ -242,7 +242,7 @@ int main(int argc, char **argv) {
         kill(first, SIGKILL);
         CHECK(wait_for(^{ return gone(first); }, 5.0), "a zombie is left");
 
-        pane = start_pane(g_host, 2u, 200u, 200u, "surfaces");
+        pane = start_sized(g_host, 2u, 200u, 200u, "surfaces");
         blood_mac_pane_place(pane, 200, 0, 200u, 200u, 1u);
         for (int i = 0; i < 200 && ![title_of(pane) isEqualToString:@"done"]; i++) {
             HostEvent some[64];
@@ -257,7 +257,7 @@ int main(int argc, char **argv) {
         kill(second, SIGKILL);
 
         // The window and the other pane go on beside a flood.
-        pane = start_pane(g_host, 2u, 200u, 200u, "flood");
+        pane = start_sized(g_host, 2u, 200u, 200u, "flood");
         blood_mac_pane_place(pane, 200, 0, 200u, 200u, 1u);
         expect_title(pane, @"flood");
         blood_mac_pane_focus(g_host, friend);
@@ -282,7 +282,7 @@ int main(int argc, char **argv) {
 
         // One that says nothing, and one that has the window write to itself.
         for (int i = 0; i < 2; i++) {
-            pane = start_pane(g_host, 2u, 200u, 200u, i ? "mirror" : "wordless");
+            pane = start_sized(g_host, 2u, 200u, 200u, i ? "mirror" : "wordless");
             blood_mac_pane_place(pane, 200, 0, 200u, 200u, 1u);
             blood_mac_pane_focus(g_host, pane);
             for (int k = 0; k < 50; k++) press(@"\r", kVK_Return, 0u);
@@ -292,7 +292,7 @@ int main(int argc, char **argv) {
             CHECK(wait_for(^{ return (bool)(blood_mac_pane_over(pane) == 2u); }, 5.0));
             blood_mac_pane_drop(pane);
         }
-        CHECK(start_pane(g_host, 2u, 0u, 200u, "echo") == 0u && start_pane(77u, 2u, 200u, 200u, "echo") == 0u);
+        CHECK(start_sized(g_host, 2u, 0u, 200u, "echo") == 0u && start_sized(77u, 2u, 200u, 200u, "echo") == 0u);
         CHECK(blood_mac_pane_start(g_host, 2u, 9u, 9u, (const uint8_t *)"/none", 5u, NULL, 0u) == 0u);
         (void)wait_for(^{ return false; }, 0.3);
         uint32_t after = port_count();

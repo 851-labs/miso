@@ -118,7 +118,7 @@ static void restart(uint64_t pane[2], NSString *folder) {
         if (pane[i]) (void)blood_mac_pane_drop(pane[i]);
         char args[1024];
         int n = snprintf(args, sizeof args, "%s%c%s", names[i], 0, folder.UTF8String);
-        pane[i] = blood_mac_pane_start(g_host, (uint64_t)i + 1u, 200u, 300u, (const uint8_t *)g_program, strlen(g_program), (const uint8_t *)args, (uint64_t)n + 1u);
+        pane[i] = blood_mac_pane_start(g_host, (uint64_t)i + 1u, 200u, 300u, (const uint8_t *)program(), strlen(program()), (const uint8_t *)args, (uint64_t)n + 1u);
         // Below the second one is a strip that the window has for itself.
         CHECK(blood_mac_pane_place(pane[i], i * 200, 0, 200u, i ? 250u : 300u, 1u) == 1u);
     }
@@ -135,7 +135,6 @@ static void end_app(uint64_t pane) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        g_program = argv[0];
         if (argc > 2) return run_app(strcmp(argv[1], "files") == 0, @(argv[2]));
         NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"pane-drops-" stringByAppendingString:NSUUID.UUID.UUIDString]];
         CHECK([NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL]);

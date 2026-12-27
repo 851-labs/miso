@@ -1,11 +1,11 @@
 // The window's own shortcuts reach its app while a pane has the keyboard, and everything else reaches the pane.
-#include "pane_program.h"
+#include "panes.h"
 
 // Says every key it hears of.
 static int guest(void) {
     g_host = open_window();
     NSMutableString *heard = [NSMutableString stringWithString:@"-"];
-    say(heard);
+    say(g_host, heard);
     for (;;) @autoreleasepool {
         HostEvent some[64];
         uint64_t n = blood_ui_poll(g_host, 100u, some, 64u);
@@ -16,7 +16,7 @@ static int guest(void) {
             if (ev.kind == GOT_TEXT) [heard appendFormat:@" t%c", (char)ev.b];
             if (ev.kind == UI_EV_KEY_UP) [heard appendFormat:@" u%x", (unsigned)ev.a];
         }
-        if (n) say(heard);
+        if (n) say(g_host, heard);
     }
 }
 
@@ -43,7 +43,7 @@ int main(int argc, char **argv) {
         if (argc > 1) return guest();
         start();
         g_own = [NSMutableString string];
-        uint64_t pane = start_pane(g_host, 1u, 200u, 200u, "guest");
+        uint64_t pane = start_sized(g_host, 1u, 200u, 200u, "guest");
         CHECK(pane != 0u);
         expect_title(pane, @"-");
         CHECK(blood_mac_pane_place(pane, 0, 0, 200u, 200u, 1u) == 1u);
