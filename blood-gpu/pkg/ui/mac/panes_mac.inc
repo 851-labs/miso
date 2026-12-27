@@ -698,6 +698,14 @@ static void pane_hear(Pane *p, PaneMessage *m) {
         case PANE_POPUP: pane_popup(p, says, m->bytes); break;
         case PANE_ASK: pane_ask(p, says, m->bytes); break;
         case PANE_BYE: pane_over(p, 0); break;
+        // Only the app that has the keyboard may take it along to another window.
+        case PANE_FRONT:
+            if (NSApp.isActive && s->panes->focused == p->handle) {
+                NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:p->pid];
+                if (app) [NSApp yieldActivationToApplication:app];
+                (void)pane_say(p, (PaneSays){ .kind = PANE_FRONT }, NULL, 0);
+            }
+            break;
         case PANE_TAKES: case PANE_LEND_FILES: case PANE_LEND_ONE: pane_hear_drag(s, p, says, right); break;
         case PANE_SHARE: case PANE_PREVIEW: pane_hear_panel(s, p, says, right); break;
         case PANE_ACCESS: case PANE_ANNOUNCE: pane_hear_access(s, p, says, m->bytes, right); break;

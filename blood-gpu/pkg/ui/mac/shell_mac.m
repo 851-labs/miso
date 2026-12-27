@@ -285,6 +285,9 @@ static void guest_missed(void);
 static bool guest_waits(void);
 static bool guest_open(MacShell *s, uint64_t handle);
 static void guest_close(MacShell *s);
+static void guest_shows_window(void);
+static bool guest_asks_front(void);
+static void guest_window_gone(void);
 static bool guest_say(PaneSays says, const void *bytes, size_t len);
 static bool panes_take_locked(MacShell *s, HostEvent *ev);
 static bool panes_leave_key(const MacShell *s, uint32_t key, uint32_t mods);
@@ -2301,6 +2304,7 @@ static void detach_appkit(MacShell *s) {
         [s->window setFrameAutosaveName:@""];  // The next window of its kind takes the place.
         [s->window orderOut:nil];
         [s->window close];
+        guest_window_gone();
     }
     s->display_link = nil;
     s->delegate = nil;
@@ -2763,8 +2767,9 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
             s->window.animationBehavior = NSWindowAnimationBehaviorNone;
             [s->window orderBack:nil];
         } else {
+            guest_shows_window();
             [s->window makeKeyAndOrderFront:nil];
-            [NSApp activate];
+            if (!guest_asks_front()) [NSApp activate];
         }
         if (visible && !s->no_key && s->metal_view) [s->window makeFirstResponder:s->metal_view];
     }
@@ -4372,6 +4377,13 @@ int32_t blood_ui_launch_prev_pid(uint64_t host) {
     return s->launch_prev_pid;
 }
 
+// Lets another app come to the front, which macOS allows only when the one that is there agrees.
+static void bring_forward(NSRunningApplication *app) {
+    if (!app || app.terminated) return;
+    if (NSApp.isActive) [NSApp yieldActivationToApplication:app];
+    (void)[app activateWithOptions:0];
+}
+
 uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) {
     BORROW_SHELL(s, host);
     if (!s) return 0u;
@@ -4385,14 +4397,7 @@ uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) {
             ? [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid]
             : nil;
         if (target && !target.terminated && !target.isActive) {
-            if (NSApp.isActive) {
-                if (@available(macOS 14.0, *)) {
-                    if ([NSApp respondsToSelector:@selector(yieldActivationToApplication:)]) {
-                        [NSApp yieldActivationToApplication:target];
-                    }
-                }
-            }
-            (void)[target activateWithOptions:0];
+            bring_forward(target);
         } else if (s->is_panel && NSApp.isActive) {
             [NSApp hide:nil];
         }

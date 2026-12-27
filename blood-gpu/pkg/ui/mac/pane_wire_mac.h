@@ -31,6 +31,7 @@ typedef enum PaneKind {
     PANE_ASK,          // A question of kind a and token b.
     PANE_ANSWER,       // The window to the app: the files that were chosen, for token a. More of them follow if b is 1.
     PANE_BYE,          // The app closed its window.
+    PANE_FRONT,        // The app opened a window beside its pane, which wants the keyboard. The window says it back once it has let go of the front.
     PANE_OWN_KEYS = 96,  // The Command chords that it answers before its menus do.
     // Drags, see pane_drops_mac.inc.
     PANE_DRAG,         // The window to the app: phase a of the visit b, how in c, at the place of the event, and the name of the board.

@@ -149,6 +149,10 @@ static void guest_hear(const PaneMessage *m) {
             g_guest.answer = nil;
             break;
         case PANE_CLOSE: inbox_push_quit(s); break;
+        case PANE_FRONT:
+            (void)[NSRunningApplication.currentApplication
+                activateFromApplication:[NSRunningApplication runningApplicationWithProcessIdentifier:getppid()] options:0];
+            break;
         case PANE_DRAG: case PANE_ARRIVAL: case PANE_LENT_END: guest_hear_drag(s, g_guest.shell, m); break;
         case PANE_PANEL_NEWS: guest_panel_news(says); break;
         default: break;
@@ -247,6 +251,25 @@ static void guest_close(MacShell *s) {
     (void)guest_say((PaneSays){ .kind = PANE_BYE }, NULL, 0);
     if (g_guest.heard) dispatch_source_cancel(g_guest.heard);
     if (g_guest.gone) dispatch_source_cancel(g_guest.gone);
+}
+
+// ---- The windows that the app opens beside its pane, such as its settings
+
+static bool guest_is_one(void) { return g_guest.to_window != MACH_PORT_NULL && g_guest.taken && !getenv("MISO_BACKGROUND"); }
+
+// While it only draws into a pane macOS would never let it to the front. As an accessory it may, without a Dock icon.
+static void guest_shows_window(void) {
+    if (guest_is_one()) [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+}
+// The window with the pane has the front and has to let go of it. False when nobody has to be asked.
+static bool guest_asks_front(void) {
+    return guest_is_one() && !g_guest.closing && !NSApp.isActive && guest_say((PaneSays){ .kind = PANE_FRONT }, NULL, 0);
+}
+// With its last window closed the keyboard goes back to the pane.
+static void guest_window_gone(void) {
+    if (!guest_is_one() || !NSApp.isActive) return;
+    for (NSWindow *each in NSApp.windows) if (each.isVisible && each.canBecomeKeyWindow) return;
+    bring_forward([NSRunningApplication runningApplicationWithProcessIdentifier:getppid()]);
 }
 
 static bool guest_has_board(void) { return (g_guest.look & PANE_LOOK_BOARD) != 0u; }
