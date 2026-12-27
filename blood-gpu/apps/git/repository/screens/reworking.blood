@@ -1,0 +1,114 @@
+/// Rebases, cherry-picks, reverts, resets, and commits that are put another way.
+namespace git.repository.screens
+
+priv const STAY: str = "The old commits stay in the reflog."
+
+/// The commit that the keyboard is on, of the branch that is checked out, and its place in the list.
+priv fn State.own_commit(s: State) -> Option<u64> { if s.tab() == .Some(.Commits) { s.at(.Commits) } else { .None } }
+/// Whether git can do it to the commit here. No merge may be made once more.
+fn State.can_rewrite(s: State, a: Act) -> bool {
+    if !(s.status.doing is .Nothing) { return false }
+    let .Some(i) = s.own_commit() else { return false }
+    let takes_older = a is .Squash | .Fixup | .MoveDown
+    if a is .MoveUp && i == 0 || takes_older && i + 1 >= s.commits.len() { return false }
+    let last = if takes_older { i + 1 } else { i }
+    for n in 0..last + 1 { if s.commits[n].parents.len() > 1 { return false } }
+    true
+}
+/// Whether there is a commit for `C`, `t` or `g`.
+fn State.can_rework(s: State, a: Act) -> bool {
+    if !(s.status.doing is .Nothing) || s.status.head.at is .None { return false }
+    let (tab, here) = (s.tab(), s.commit_here())
+    if a is .Rebase && tab == .Some(.Local) { return s.branch() is .Some(b) && !b.is_head }
+    if a is .Rebase { return tab == .Some(.Remotes) && here is .Some(_) }
+    if a is .CherryPick { return tab is .Some(.Log | .Reflog) && here is .Some(_) }
+    if a is .Revert { return s.own_commit() is .Some(_) }
+    tab is .Some(.Commits | .Reflog) && here is .Some(id) && s.status.head.at != .Some(id)
+}
+/// A remote has this commit already, and refuses the branch once it is another one.
+priv fn State.is_shared(s: State, i: u64) -> bool {
+    s.status.head.track is .Some(t) && !t.is_gone && i >= t.ahead
+}
+priv fn State.warning(s: State, i: u64) -> str {
+    if s.status.head.track is .Some(t) && s.is_shared(i) {
+        " “${t.name}” has it already, and refuses a push after this."
+    } else { "" }
+}
+fn State.rework(mut s: State, what: git.repository.Rework, from: git.repository.Stand) needs { git.repository.Join } {
+    let .Some(r) = s.repo else { return }
+    let did = match what {
+        .Onto(_) => "Rebased", .Pick(id) => "Picked ${id.short()}", .Revert(id) => "Reverted ${id.short()}"
+        .Back { to, .. } => "Reset to ${to.short()}"
+        .Rewrite { commit, how } => match how {
+            .Reword(_) => "Reworded ${commit.short()}", .Squash | .Fixup => "Squashed ${commit.short()}"
+            .Drop => "Dropped ${commit.short()}", .Earlier | .Later => "Moved ${commit.short()}"
+        }
+    }
+    s.expect(git.repository.Join.rework(r, what, from), .Did(did))
+}
+fn State.ask_rework(mut s: State, a: Act, mut cmds: ui.Cmds<Msg>) needs { git.repository.Join } {
+    let here = s.status.head.title()
+    if a is .Rebase {
+        let (.Some((onto, _)), .Some(spot)) = (s.merge_words(), s.chosen_spot()) else { return }
+        let text = "The commits that only “$here” has are made once more on top of “$onto”, and get new IDs."
+        let title = "Do you want to rebase “$here” onto “$onto”?"
+        return s.ask_question(title, "$text $STAY", "Rebase", .Onto(spot), mut cmds)
+    }
+    let .Some(id) = s.commit_here() else { return }
+    if a is .CherryPick {
+        let title = "Do you want to cherry-pick ${id.short()} onto “$here”?"
+        s.ask_question(title, "What it changed becomes a new commit there.", "Cherry-Pick", .Pick(id), mut cmds)
+    } else if a is .Revert {
+        let title = "Do you want to revert ${id.short()}?"
+        s.ask_question(title, "A new commit takes back what it changed.", "Revert", .Revert(id), mut cmds)
+    } else if a is .Reset { s.ask_reset(id, mut cmds) } else { s.ask_rewrite(a, mut cmds) }
+}
+priv fn State.ask_question(
+    s: State, title: str, text: str, yes: str, what: git.repository.Rework, mut cmds: ui.Cmds<Msg>
+) {
+    // Answered late: "a yes to a rebase or so is only about the branch that the alert named"
+    let ask = ui.Alert.new<Msg>(title, text)
+    ask.button(yes, .Normal, .Rework { what: what.clone(), from: s.status.stand() })
+    ask.cancel("Cancel")
+    cmds.alert(move ask)
+}
+priv fn State.ask_reset(s: State, to: git.repository.Oid, mut cmds: ui.Cmds<Msg>) {
+    let here = s.status.head.title()
+    let text = "The commits that “$here” loses stay in the reflog. Their changes can stay here, staged, or go. Your own changes stay either way."
+    // Answered late: "a yes to a rebase or so is only about the branch that the alert named"
+    let ask = ui.Alert.new<Msg>("Do you want to reset “$here” to ${to.short()}?", text)
+    ask.button("Keep Changes", .Normal, .Rework { what: .Back { to: to.clone(), keeps: true }, from: s.status.stand() })
+    ask.button("Reset", .Destructive, .Rework { what: .Back { to: to.clone(), keeps: false }, from: s.status.stand() })
+    ask.cancel("Cancel")
+    cmds.alert(move ask)
+}
+/// Moving a commit that nobody else has asks nothing, as it can be moved back.
+priv fn State.ask_rewrite(mut s: State, a: Act, mut cmds: ui.Cmds<Msg>) needs { git.repository.Join } {
+    let .Some(i) = s.own_commit() else { return }
+    let c = s.commits[i].clone()
+    let name = "“${c.subject}”"
+    let how: git.repository.Rewrite = if a is .Squash { .Squash } else if a is .Fixup { .Fixup }
+        else if a is .DropCommit { .Drop } else if a is .MoveDown { .Earlier } else { .Later }
+    let what = git.repository.Rework.Rewrite { commit: c.id.clone(), how }
+    if a is .DropCommit {
+        let text = "Its changes go with it. $STAY${s.warning(i)}"
+        return s.ask_question("Do you want to drop $name?", text, "Drop", what, mut cmds)
+    }
+    if a is .Squash | .Fixup {
+        let words = if a is .Squash { "Its message is added to that one." } else { "Its message goes." }
+        let title = "Do you want to squash $name into “${s.commits[i + 1].subject}”?"
+        return s.ask_question(title, "$words $STAY${s.warning(i + 1)}", "Squash", what, mut cmds)
+    }
+    let lowest = if a is .MoveDown { i + 1 } else { i }
+    if s.is_shared(lowest) {
+        return s.ask_question("Do you want to move $name?", "$STAY${s.warning(lowest)}", "Move", what, mut cmds)
+    }
+    s.rework(what, s.status.stand())
+    // The choice goes with it.
+    s.lists[index(.Commits)].rows.picks.only(if a is .MoveDown { i + 1 } else { i - 1 })
+}
+fn State.open_reword(mut s: State) {
+    let .Some(i) = s.own_commit() else { return }
+    let c = s.commits[i].clone()
+    s.sheet.open_reword(c, s.status.stand(), s.warning(i))
+}

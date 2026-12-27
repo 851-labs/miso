@@ -1,0 +1,161 @@
+/// Rebases, cherry-picks, reverts and resets, and commits that are put another way. Git does each by its own steps, and
+/// `room.blood` looks at all of them beforehand. One that stops at a conflict goes on or ends as a merge does.
+namespace git.repository.live
+
+/// Each says what to do whatever the person's settings are, as the alert said it.
+priv const REBASE: [str; 6] = [
+    "rebase", "--merge", "--no-autostash", "--no-autosquash", "--no-update-refs", "--no-rebase-merges"
+]
+priv const HAS_IT: str = "What is checked out has all of that already."
+
+fn Shop.rework(mut s: Shop, what: git.repository.Rework, from: git.repository.Stand)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
+    s.ready()?
+    let now = s.status({ => true })?
+    if now.doing != .Nothing { fail fault(.Git, "Something else has to end first.") }
+    same(from.changed(now.stand()))?
+    if now.head.at is .None { fail fault(.Missing) }
+    let is_clean = !now.files.any({ f => !f.is_new })
+    match what {
+        .Onto(spot) => {
+            if !is_clean { fail not_clean() }
+            s.rebase(spot)?
+        }
+        .Rewrite { commit, how } => {
+            if !is_clean { fail not_clean() }
+            s.rewrite(commit, how)?
+        }
+        .Pick(id) => s.replay(id, false)?, .Revert(id) => s.replay(id, true)?
+        .Back { to, keeps } => {
+            // Git has no other place for a version that is only staged.
+            if !keeps && now.staged() > 0 { fail fault(.Git, "Commit, stash or unstage what is staged first.") }
+            s.reset(to, keeps)?
+        }
+    }
+}
+priv fn not_clean() -> git.repository.Fault { fault(.Git, "Commit or stash your changes first.") }
+
+/// A commit that is there, and those before it.
+priv struct Parented { id: str, parents: Vec<str> }
+priv fn Shop.known(mut s: Shop, words: Vec<str>) -> Vec<Parented>
+    needs { std.sys.Process, std.sys.Clock } fails { git.repository.Fault, Stopped } {
+    let all: Vec<str> = ["rev-list", "--parents"]
+    all.append_cloned(words)
+    all.push("--")
+    let a = s.look(move all, { => true })?
+    if a.code != 0 || a.cut { fail said(a) }
+    let out: Vec<Parented> = []
+    for line in std.text.from_utf8_lossy(a.out).lines() {
+        let ids = line.split(" ")
+        out.push(Parented { id: ids[0].clone(), parents: ids.slice(1, ids.len()) })
+    }
+    out
+}
+/// What the commit changed, as a step.
+priv fn Shop.pick_of(mut s: Shop, k: Parented) -> Pick
+    needs { std.sys.Process, std.sys.Clock } fails { git.repository.Fault, Stopped } {
+    Pick { base: if k.parents.is_empty() { s.empty_tree()? } else { k.parents[0].clone() }, theirs: k.id.clone() }
+}
+
+priv fn Shop.rebase(mut s: Shop, onto: git.repository.Spot)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
+    s.leads_there(onto)?
+    let word = tip_words(onto.tip)?[0].clone()
+    // Otherwise git would only take the merges out of the branch.
+    if s.known(["--max-count=1", word.clone(), "^HEAD"])?.is_empty() { fail fault(.Git, HAS_IT) }
+    let own = s.known(["--reverse", "--topo-order", "--no-merges", "--cherry-pick", "--right-only", "$word...HEAD"])?
+    s.must_have_room(.Some("HEAD"), word)?
+    s.must_have_room_for(word, [s.pick_of(k)? for k in own])?
+    let words = [one.clone() for one in REBASE]
+    words.push(word.clone())
+    let name = match onto.tip {
+        .Branch(n) | .Remote(n) | .Tag(n) => n.clone(), .At(id) => id.short(), .Head | .All => fail fault(.Missing)
+    }
+    let a = s.change(move words, [], ["rebase", name], .Agrees)?
+    s.went(a)?
+}
+/// Makes a commit of what another one changed, or of the opposite.
+priv fn Shop.replay(mut s: Shop, id: git.repository.Oid, backwards: bool)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
+    let hex = checked(id)?
+    if s.commit_of(hex)? is .None { fail fault(.Missing) }
+    let k = s.known(["--max-count=1", hex.clone()])?
+    if k.is_empty() { fail fault(.Missing) }
+    let there = s.pick_of(k[0])?
+    let step = if backwards { Pick { base: there.theirs, theirs: there.base } } else { there }
+    let result = s.merged(.Some(step.base), "HEAD", step.theirs)?
+    // Git would stop there, with nothing to decide.
+    let now = s.look(["rev-parse", "--verify", "HEAD^{tree}"], { => true })?
+    if !result.is_torn && std.text.from_utf8_lossy(now.out).trim() == result.tree { fail fault(.Git, HAS_IT) }
+    s.must_have_room(.Some("HEAD"), result.tree)?
+    let word = if backwards { "revert" } else { "cherry-pick" }
+    let words: Vec<str> = [word.clone(), "--no-edit"]
+    // Of a merge, what it brought into its own branch counts.
+    if k[0].parents.len() > 1 { words.push("--mainline=1") }
+    words.push(hex)
+    let a = s.change(move words, [], [word, id.short()], .Agrees)?
+    s.went(a)?
+}
+/// Git itself refuses when a changed file would have to go back.
+priv fn Shop.reset(mut s: Shop, to: git.repository.Oid, keeps: bool)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
+    let hex = checked(to)?
+    if s.commit_of(hex)? is .None { fail fault(.Missing) }
+    if !keeps { s.must_have_room(.Some("HEAD"), hex)? }
+    let how = if keeps { "--soft" } else { "--keep" }
+    let a = s.change(["reset", how.clone(), hex], [], ["reset", how, to.short()])?
+    if a.code != 0 { fail if a.err.contains("not uptodate") { fault(.InTheWay) } else { why(a) } }
+}
+/// Gives git the whole list of steps.
+priv fn Shop.rewrite(mut s: Shop, commit: git.repository.Oid, how: git.repository.Rewrite)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.repository.Fault, Stopped } {
+    let hex = checked(commit)?
+    if how is .Reword(m) && m.title.trim().is_empty() { fail fault(.BadName, "A commit needs a title.") }
+    let is_part = s.look(["merge-base", "--is-ancestor", hex.clone(), "HEAD"], { => true })?
+    if is_part.code != 0 { fail fault(.Missing) }
+    let above = s.known(["HEAD", "^$hex"])?.len()
+    let line = s.known(["--first-parent", "--max-count=${above + 2}", "HEAD"])?
+    if above >= line.len() || line[above].id != hex { fail merged_since() }
+    let ids = [git.repository.Oid { hex: k.id.clone() } for k in line]
+    let turns = how.turns(commit, ids) ?? fail fault(.Git, "There is no commit that it could go to.")
+    let oldest = how.oldest(commit, ids) ?? fail fault(.Missing)
+    let picks: Vec<Pick> = []
+    let base: Option<str> = .None
+    for t in turns {
+        let i = line.find_index({ k => k.id == t.at.hex }) ?? fail fault(.Missing)
+        if line[i].parents.len() > 1 { fail merged_since() }
+        if t.word != "drop" { picks.push(s.pick_of(line[i])?) }
+        if t.at == oldest && !line[i].parents.is_empty() { base = .Some(line[i].parents[0].clone()) }
+    }
+    let start = base ?? s.empty_tree()?
+    s.must_have_room(.Some("HEAD"), start)?
+    s.must_have_room_for(start, picks)?
+
+    let words = [one.clone() for one in REBASE]
+    words.push("--interactive")
+    let told: Vec<str> = ["rebase", "-i"]
+    match base {
+        .Some(b) => {
+            words.push(b.clone())
+            told.push(b[..std.num.min(b.len(), 7)].clone())
+        }
+        .None => {
+            words.push("--root")
+            told.push("--root")
+        }
+    }
+    let list = std.text.join(["${t.word} ${t.at.hex}\n" for t in turns], "")
+    let steps = s.note("steps", list)?
+    defer throw_away(steps)
+    let message = if how is .Reword(m) { s.note("message", "${m.whole()}\n")? } else { "" }
+    defer throw_away(message)
+    let a = s.change(move words, [], move told, .Writes { list: steps.clone(), message: message.clone() })?
+    s.went(a)?
+}
+priv fn Shop.note(s: Shop, what: str, text: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { git.repository.Fault } {
+    try { s.setup.note(what, text)? } catch { std.sys.IoError { .. } => fail fault(.Git, NO_PLACE) }
+}
+priv fn merged_since() -> git.repository.Fault {
+    fault(.Git, "A merge is among these commits, and it would be lost. Do that in a terminal.")
+}
