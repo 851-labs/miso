@@ -1,0 +1,165 @@
+/// The folder with the apps. Each is in `ID/VERSION`: `app.json` says what it is, and `files` has what came with it.
+/// Whatever has another name isn't an app yet, or not anymore.
+///
+/// A new one is complete and on the disk before it gets its name, so a Mac that stops in the middle has the old apps.
+namespace miso.installed.live
+
+priv const NOTE: str = "app.json"
+/// What is being put in or taken out. No app can have such a name. Whoever has the lock may remove what is left there.
+priv const NEW: str = ".new"
+priv const OLD: str = ".old"
+/// How long another Miso may take with a change of its own.
+priv const PATIENCE_S: i64 = 30
+
+/// Where the apps of a person are. Miso's server and Miso Code have folders of their own beside it.
+pub fn usual_folder(home: str) -> str { "$home/Library/Application Support/Miso Apps" }
+/// This kind of machine, as a description names it.
+pub fn this_machine() -> str {
+    let system = if std.os.macos() { "macos" } else { "linux" }
+    let chip = match std.os.host_arch_raw() { .Some(.X86_64) => "x86-64", .Some(.Aarch64) => "arm64", .None => "other" }
+    "$system-$chip"
+}
+
+/// What a file has in it, all of it checked.
+pub fn look(
+    folder: str, machine: str, file: str
+) -> miso.installed.Offer needs { std.sys.Fs } fails { miso.installed.Fault } {
+    let seen = go_through(file, machine, .None)?
+    let has = newest(folder, seen.description.about.id)
+    miso.installed.Offer {
+        file: file.clone(), about: seen.description.about.clone(), digest: seen.digest.clone(), size: seen.size
+        has: if has is .Some(app) { .Some(app.about.version) } else { .None }
+    }
+}
+
+/// Every app in its newest version, by their names.
+pub fn apps(folder: str) -> Vec<miso.installed.App> needs { std.sys.Fs } fails { miso.installed.Fault } {
+    let there = std.sys.Fs.exists(folder) ?? fail .Refused
+    if !there { return [] }
+    let out: Vec<miso.installed.App> = []
+    for e in std.sys.Fs.list(folder) ?? fail .Refused { if newest(folder, e.name) is .Some(app) { out.push(app.clone()) } }
+    out.sort_by({ a, b => std.text.cmp(sorted_as(a), sorted_as(b)) })
+    out
+}
+priv fn sorted_as(app: miso.installed.App) -> str { "${app.about.name.lower()}\0${app.about.id}" }
+/// An app that is damaged counts as none. It can be installed again.
+priv fn newest(folder: str, id: str) -> Option<miso.installed.App> needs { std.sys.Fs } {
+    if !miso.installed.is_id(id) { return .None }
+    let best: Option<miso.installed.App> = .None
+    // One that can't be read is as damaged.
+    for e in std.sys.Fs.list("$folder/$id") ?? [] {
+        let version = miso.installed.Version.of(e.name) ?? continue
+        if best is .Some(b) && !version.is_after(b.about.version) { continue }
+        if installed(folder, id, version) is .Some(app) { best = .Some(app.clone()) }
+    }
+    best
+}
+priv fn installed(
+    folder: str, id: str, version: miso.installed.Version
+) -> Option<miso.installed.App> needs { std.sys.Fs } {
+    let own = "$folder/$id/${version.text()}"
+    // Any failure here means the same: this isn't an app that could start.
+    let found: Option<Option<str>> = try private_files.read("$own/$NOTE", miso.installed.LONGEST_DESCRIPTION)
+    let .Some(.Some(text)) = found else { return .None }
+    let d = miso.installed.Description.read(std.bytes.of_str(text)) ?? return .None
+    if d.about.id != id || d.about.version != version || d.fronts.len() != 1 { return .None }
+    let program = "$own/files/${d.fronts[0].program}"
+    let it = std.sys.Fs.stat(program) ?? return .None
+    if !(it.kind is .File) { return .None }
+    .Some(miso.installed.App { about: d.about.clone(), program: move program, args: d.fronts[0].args.clone() })
+}
+
+/// Installs the file of an offer.
+pub fn install(
+    folder: str, machine: str, offer: miso.installed.Offer
+) -> miso.installed.App needs { std.sys.Fs, std.sys.Clock } fails { miso.installed.Fault } {
+    let lock = begin(folder)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let new = "$folder/$NEW"
+    let done = try {
+        let front = unpack_offer(new, machine, offer)?
+        let own = "$folder/${offer.about.id}"
+        settle(folder, new, own, offer, front)?
+        installed(folder, offer.about.id, offer.about.version) ?? fail .Refused
+    }
+    // What is left there is the version before or a part of the new one. If it stays, the next change removes it.
+    std.sys.Fs.remove_tree(new) ?? ()
+    done?
+}
+priv fn unpack_offer(
+    new: str, machine: str, offer: miso.installed.Offer
+) -> miso.installed.Front needs { std.sys.Fs } fails { miso.installed.Fault } {
+    for path in [new.clone(), "$new/files"] {
+        std.sys.Fs.create_dir_mode(path, 0x1c0) catch { std.sys.IoError { kind, .. } => fail fault_of(kind) }
+    }
+    let seen = go_through(offer.file, machine, .Some("$new/files")) catch {
+        why => fail since_the_offer(why)
+    }
+    if seen.digest != offer.digest || seen.description.about != offer.about { fail .Changed }
+    seen.front.clone()
+}
+/// It was an app for this machine when it was offered.
+priv fn since_the_offer(why: miso.installed.Fault) -> miso.installed.Fault {
+    match why {
+        .Broken | .TooNew | .OtherMachine | .Changed => .Changed
+        .Gone | .Full | .Refused => why
+    }
+}
+/// Gives it its place, in one step.
+priv fn settle(
+    folder: str, new: str, own: str, offer: miso.installed.Offer, front: miso.installed.Front
+) needs { std.sys.Fs } fails { miso.installed.Fault } {
+    let note = miso.installed.Description { about: offer.about.clone(), fronts: [front.clone()] }
+    let place = "$own/${offer.about.version.text()}"
+    try {
+        for path in folders_in(front) { sync_folder("$new/files$path")? }
+        // This one is synced for good, and what was written before it too.
+        private_files.write(new, NOTE, note.json())?
+        sync_folder(new)?
+        private_files.own_folder(own)?
+        // In one step also where this version is already: nobody ever sees neither. What has it open keeps it.
+        if std.sys.Fs.exists(place)? { std.sys.Fs.exchange(new, place)? } else { std.sys.Fs.rename(new, place)? }
+    } catch { std.sys.IoError { kind, .. } => fail fault_of(kind) }
+    // It is in its place. Should the Mac stop now, it can be gone again, but never be there in part.
+    sync_folder(own) ?? ()
+    sync_folder(folder) ?? ()
+}
+/// Every folder that the files of an app are in, with a `/` before it, and the one around all as an empty text.
+priv fn folders_in(front: miso.installed.Front) -> Vec<str> {
+    let all: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = all.insert("")
+    for f in front.files { for path in miso.installed.folders_of(f.path) { let _ = all.insert("/$path") } }
+    all.to_vec_cloned()
+}
+priv fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+}
+
+/// Takes an app out in all its versions, also a damaged one.
+pub fn remove(folder: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { miso.installed.Fault } {
+    if !miso.installed.is_id(id) { fail .Gone }
+    let there = std.sys.Fs.exists("$folder/$id") ?? fail .Refused
+    if !there { fail .Gone }
+    let lock = begin(folder)?
+    defer std.sys.Fs.Lock.release(move lock)
+    // All versions go in one step. A pane that runs keeps what it has open.
+    try { std.sys.Fs.rename("$folder/$id", "$folder/$OLD")? } catch {
+        // Another Miso was faster.
+        std.sys.IoError { kind: .NotFound, .. } => fail .Gone
+        std.sys.IoError { kind, .. } => fail fault_of(kind)
+    }
+    // It is no app anymore. If something of it stays, the next change removes it.
+    std.sys.Fs.remove_tree("$folder/$OLD") ?? ()
+}
+/// Makes the folder if it isn't there, waits for its lock, and removes what a change left that was cut off.
+priv fn begin(
+    folder: str
+) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { miso.installed.Fault } {
+    try {
+        private_files.own_folder(folder)?
+        let lock = std.sys.Fs.lock_path_within("$folder/changes", std.time.seconds(PATIENCE_S))?
+        errdefer std.sys.Fs.Lock.release(move lock)
+        for name in [NEW, OLD] { if std.sys.Fs.exists("$folder/$name")? { std.sys.Fs.remove_tree("$folder/$name")? } }
+        move lock
+    } catch { std.sys.IoError { kind, .. } => fail fault_of(kind) }
+}
