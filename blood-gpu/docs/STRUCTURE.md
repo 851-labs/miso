@@ -12,7 +12,6 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 | `apps/git` | Miso Git |
 | `apps/pixelbook` | The gallery of the chat, which may use the chat’s packages |
 | `apps/miso-ui` | The gallery of the kit |
-| `apps/file-trial` | Trials of the File Explorer’s work with files, which may use its packages |
 | `pkg` | What two or more apps use |
 
 A package in the folder of an app is for that app alone. When a second one needs it, move it to `pkg`, or only its general part. `./b style` checks both. The few exceptions are in `GALLERIES` and `ALONE` in `scripts/style.py`.
@@ -28,6 +27,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The composer, sending a message, stopping a turn | `apps/chat/sending` |
 | What the galleries show instead of a server | `apps/chat/samples`, and `samples` in each feature |
 | The files of the whole Mac, for the File Explorer | `apps/file-explorer/browser`, and `apps/file-explorer/outside` for Quick Look, the clipboard, sharing and drags out, which `apps/file-explorer/drags` does on the Mac. `apps/file-explorer/views` remembers how each folder is shown |
+| The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/file-explorer/crash-tester`. It has no window |
 | Branches, commits and changes of a git repository | `apps/git/repository` |
 | Conversations | `apps/chat/conversation`. The window around them is `apps/chat/window`, and what it draws is in `screens` there |
 | A control, a color, a font size | `pkg/kit` |
@@ -151,7 +151,6 @@ A package uses only those below it, and a folder in a package only those after i
 | Package | What it is | Uses |
 |---|---|---|
 | `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `file_explorer.browser.screens`, `block`, `replay`, `kit`, `file_explorer.pictures`, `file_explorer.browser.live`, `file_explorer.outside.live`, `file_explorer.drags`, `file_explorer.views.live`, `file_explorer.browser`, `file_explorer.outside`, `file_explorer.views`, `settings.rows`, `settings.files`, `settings`, `disk`, `quitting`, `trial`, `worker`, `bell`, `wording`, `ui` |
-| `apps/file-trial` | Does a list of jobs with the files of a throwaway folder, for `./b crash-trials` | `file_explorer.browser.live`, `file_explorer.browser`, `disk`, `worker`, `core` |
 | `apps/pixelbook` | Every part of the app on a page of its own | `chat.window.screens`, `replay`, `kit`, `chat.window`, `chat.conversation`, `chat.ids`, `chat.decisions`, `chat.drafts`, `chat.sidebar`, `chat.accounts`, `chat.server`, `chat.chrome`, `chat.changes.screens`, `chat.conversation.screens`, `chat.accounts.screens`, `chat.server.screens`, `chat.settings`, `chat.files`, `chat.settings.screens`, `chat.sidebar.screens`, `chat.sending.screens`, `chat.samples`, `chat.shortcuts`, `text`, `ui` |
 | `apps/code` | Miso Code, an editor for the files of one folder | `code.screens`, `replay`, `kit`, `code.project.live`, `code.definitions.live`, `settings.files`, `code.project`, `code.definitions`, `settings`, `disk`, `worker`, `bell`, `core`, `ui`, `interface_icons` |
 | `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `git.repository.live`, `git.repository.screens`, `block`, `disk`, `replay`, `trial`, `quitting`, `worker`, `core`, `bell`, `kit`, `git.repository`, `ui` |
@@ -184,7 +183,6 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/pixelbook` | files, `gallery`, `catalog`, `examples`, `benchmarks`, `stress`, `samples`, `story` |
 | `apps/code` | files |
 | `apps/file-explorer` | files |
-| `apps/file-trial` | files |
 | `apps/git` | files |
 | `apps/miso-ui` | files, `window`, `page`, `sections`, `parts` |
 | `apps/chat/samples` | `demo`, files |

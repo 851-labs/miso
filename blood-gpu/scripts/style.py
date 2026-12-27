@@ -77,8 +77,8 @@ NOT_OURS = ("pkg/ui/", "pkg/abi/")
 WIDEST = 120
 MOST_PARAMS = 8
 TOPS = ("apps", "pkg")
-# The gallery or the trials of an app may use that app's packages, and count as that app.
-GALLERIES = {"pixelbook": "chat", "file-trial": "file-explorer"}
+# The gallery of an app may use that app's packages, and counts as that app.
+GALLERIES = {"pixelbook": "chat"}
 # What is in pkg/ although fewer than two apps need it, and why.
 ALONE = {
     "pkg/appkit": "only the kit's tests use it",
@@ -96,7 +96,8 @@ KINDS = {
     "apps/file-explorer/drags": "screens", "apps/file-explorer/pictures": "screens", "pkg/block": "screens",
     "pkg/brand": "screens",
     "pkg/interface_icons": "screens", "pkg/kit": "screens", "pkg/quitting": "screens", "pkg/tree_icons": "screens", "pkg/ui": "screens",
-    "apps/chat/connection": "live", "apps/chat/desk": "live", "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live",
+    "apps/chat/connection": "live", "apps/chat/desk": "live", "apps/file-explorer/crash-tester": "live",
+    "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live",
     "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/worker": "live",
 }
 MAY_USE = {"model": {"model"}, "screens": {"model", "screens"}, "live": {"model", "live"}}
