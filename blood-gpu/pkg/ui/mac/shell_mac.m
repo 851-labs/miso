@@ -283,6 +283,7 @@ static bool guest_open(MacShell *s, uint64_t handle);
 static void guest_close(MacShell *s);
 static bool guest_say(PaneSays says, const void *bytes, size_t len);
 static bool panes_take_locked(MacShell *s, HostEvent *ev);
+static bool panes_leave_key(const MacShell *s, uint32_t key, uint32_t mods);
 static void panes_settle(MacShell *s);
 static void panes_tick(MacShell *s, double shows_at);
 static bool panes_move(const MacShell *s);
@@ -3362,8 +3363,10 @@ static uint64_t blood_ui_poll_impl(
                             // it leaves alone comes back through doCommandBySelector:. Then the app gets it as is.
                             bool composing = dst->ime_preedit_len > 0u;
                             bool offered = (mods & 1u) == 0 && (composing || !quotes_next_key(e));
-                            commands = (dst->ime_cursor.active & UI_IME_COMMANDS) != 0u;
-                            bool ime_on = dst->ime_cursor.active != 0u && !waits && !commands && (bound || offered);
+                            // The caret can be a pane's, whose input method doesn't get the window's shortcuts.
+                            bool own = !composing && panes_leave_key(dst, named != 0 ? (uint32_t)named : chord_key(e), mods);
+                            commands = !own && (dst->ime_cursor.active & UI_IME_COMMANDS) != 0u;
+                            bool ime_on = dst->ime_cursor.active != 0u && !waits && !commands && !own && (bound || offered);
                             // Default to true so candidate-panel navigation keys consumed silently by
                             // the IME without calling insertText:/setMarkedText:/doCommandBySelector:
                             // never leak through to the app; doCommandBySelector: clears it to false.

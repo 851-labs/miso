@@ -5,7 +5,11 @@
 // and a new picture draws the window's last frame again. So the window's app does nothing while someone scrolls or
 // types in a pane.
 
-enum { PANES_MAX = 32 };
+enum { PANES_MAX = 32, PANE_KEYS_MAX = 128 };
+
+// A shortcut that the window keeps for itself: UI_MOD_* and the key as in an EV_KEY.
+typedef struct PaneKey { uint32_t mods, key; } PaneKey;
+
 // Handles of panes where a window's could be. Those count up from one.
 #define PANE_HANDLE (1uLL << 63)
 
@@ -41,6 +45,10 @@ typedef struct ShellPanes {
     uint32_t moving;            // Panes that want a tick with every refresh.
     bool drew, waits;           // The window was drawn since the last refresh, and has to be again.
     bool cursor_stale, look_stale, focus_stale;
+    PaneKey keys[PANE_KEYS_MAX];
+    uint32_t key_n;
+    uint64_t held[2];           // The keys, by their hardware code, that went down for the window's own app.
+    uint64_t own_press_ns;      // When the last of them did.
 } ShellPanes;
 
 static Pane *g_panes[PANES_MAX];
@@ -113,6 +121,33 @@ static bool pointer_kind(uint32_t kind) {
     return kind == UI_INBOX_EV_MOVE || kind == UI_INBOX_EV_DOWN || kind == UI_INBOX_EV_UP || kind == UI_INBOX_EV_SCROLL || kind == UI_EV_PINCH;
 }
 
+static bool panes_leave_key(const MacShell *s, uint32_t key, uint32_t mods) {
+    const ShellPanes *all = s->panes;
+    if (!all) return false;
+    mods &= UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL;
+    for (uint32_t i = 0; i < all->key_n; i++) if (all->keys[i].key == key && all->keys[i].mods == mods) return true;
+    return false;
+}
+
+// Whether a key goes to the window's own app though a pane has the keyboard. The release goes where the press went,
+// and so does what the press typed.
+static bool pane_key_is_window(MacShell *s, const HostEvent *ev, bool in_pane) {
+    ShellPanes *all = s->panes;
+    uint64_t *held = &all->held[(uint32_t)ev->b / 64u % 2u], bit = 1uLL << ((uint32_t)ev->b % 64u);
+    if (ev->kind == UI_INBOX_EV_KEY) {
+        bool own = !in_pane || panes_leave_key(s, (uint32_t)ev->a, ev->mods);
+        if (own) { *held |= bit; all->own_press_ns = ev->t_ns; }
+        else *held &= ~bit;
+        return own;
+    }
+    if (ev->kind == UI_EV_KEY_UP) {
+        bool own = (*held & bit) != 0u;
+        *held &= ~bit;
+        return own;
+    }
+    return ev->kind == UI_INBOX_EV_TEXT && all->own_press_ns != 0uLL && ev->t_ns == all->own_press_ns;
+}
+
 // Whether a pane got the event, so that the window's app doesn't. The shell is locked. The event becomes the
 // pointer's leaving when it has just gone over a pane.
 static bool panes_take_locked(MacShell *s, HostEvent *ev) {
@@ -145,7 +180,7 @@ static bool panes_take_locked(MacShell *s, HostEvent *ev) {
     }
     if (ev->kind == UI_EV_BLUR || ev->kind == UI_EV_FOCUS || ev->kind == UI_EV_LOOK) all->look_stale = true;
     Pane *p = pane_of(all->focused);
-    if (!p || p->over) return false;
+    if (pane_key_is_window(s, ev, p && !p->over) || !p || p->over) return false;
     switch (ev->kind) {
         case UI_INBOX_EV_KEY: case UI_EV_KEY_UP: case UI_INBOX_EV_TEXT: case UI_EV_MODS: case UI_EV_SELECT:
             (void)pane_event(p, *ev, NULL, 0);
@@ -502,6 +537,18 @@ uint64_t blood_mac_pane_focus(uint64_t host, uint64_t pane) {
     s->panes->focused = pane;
     s->panes->focus_stale = true;
     panes_settle(s);
+    return 1uLL;
+}
+
+// The window's own shortcuts, which reach its app also while a pane has the keyboard: for each, its modifiers and its
+// key, as in an EV_KEY, 4 bytes each. They replace those from before.
+uint64_t blood_mac_pane_keys(uint64_t host, const uint8_t *bytes, uint64_t len) {
+    BORROW_SHELL(s, host);
+    if (!s || ![NSThread isMainThread] || len % sizeof(PaneKey) != 0 || len > sizeof(PaneKey) * PANE_KEYS_MAX || (len && !bytes)) return 0uLL;
+    if (!s->panes) s->panes = calloc(1, sizeof *s->panes);
+    if (!s->panes) return 0uLL;
+    if (len) memcpy(s->panes->keys, bytes, (size_t)len);
+    s->panes->key_n = (uint32_t)(len / sizeof(PaneKey));
     return 1uLL;
 }
 
