@@ -8,7 +8,6 @@ blood=$1
 root=$PWD
 work="$root/build/headers"
 mkdir -p "$work/pkg" "$work/app"
-# Without the tests, nothing in it comes from outside this repository.
 rsync -a --delete --exclude '*_tests.blood' pkg/ui pkg/abi "$work/pkg/"
 find "$work/pkg" -name package.blood -exec sed -i '' -e '/^ *c_sources:/d' -e '/^ *test_deps:/d' {} +
 {
@@ -34,6 +33,8 @@ fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 END
 cd "$work"
+# The engine takes a few packages from Blood.
+"$blood" pkg lock >/dev/null
 "$blood" run --release headers.main
 put() {
     if cmp -s "$1" "$root/$2"; then return; fi

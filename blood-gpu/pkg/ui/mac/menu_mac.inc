@@ -168,13 +168,13 @@ static void unshare_loop_for_resize(uint64_t host) {
 
 static bool g_control_press;
 
-// The modifiers of a press with its button in bits 16 and 17. A Control-click is a right click.
+// The modifiers of a press with its button (`UI_BUTTON_MASK`). A Control-click is a right click.
 static uint32_t press_mods(NSEvent *e) {
     uint32_t mods = translate_mods(e.modifierFlags);
-    if (e.type == NSEventTypeRightMouseDown) return mods | (1u << 16);
-    if (e.type == NSEventTypeOtherMouseDown) return mods | (2u << 16);
+    if (e.type == NSEventTypeRightMouseDown) return mods | (UI_BUTTON_RIGHT << UI_BUTTON_SHIFT);
+    if (e.type == NSEventTypeOtherMouseDown) return mods | (UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT);
     g_control_press = (mods & 8u) != 0;
-    return g_control_press ? mods | (1u << 16) : mods;
+    return g_control_press ? mods | (UI_BUTTON_RIGHT << UI_BUTTON_SHIFT) : mods;
 }
 
 // A Control-click opens its menu in a window behind too, as a right click does.
@@ -184,11 +184,11 @@ static uint32_t first_press_mods(NSEvent *e, bool first) {
 }
 
 static uint32_t release_mods(NSEvent *e) {
-    if (e.type == NSEventTypeRightMouseUp) return 1u << 16;
-    if (e.type == NSEventTypeOtherMouseUp) return 2u << 16;
+    if (e.type == NSEventTypeRightMouseUp) return UI_BUTTON_RIGHT << UI_BUTTON_SHIFT;
+    if (e.type == NSEventTypeOtherMouseUp) return UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT;
     bool right = g_control_press;
     g_control_press = false;
-    return right ? 1u << 16 : 0u;
+    return right ? UI_BUTTON_RIGHT << UI_BUTTON_SHIFT : 0u;
 }
 
 static void push_button(uint64_t host, NSView *view, NSEvent *e, uint32_t kind) {

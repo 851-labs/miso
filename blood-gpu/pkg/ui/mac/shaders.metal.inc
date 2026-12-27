@@ -360,10 +360,11 @@ fragment QuadFOut quad_fs(
             hi_tint = unpre / mx;
         }
 
-        float ny = clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0f), 0.0f, 1.0f);
         float4 out_col = fill * fill_cov;
         if (wash > 0.0005f) {
-            float sheen = exp(-ny * 5.2f) * wash * fill_cov;
+            // Cap the e-fold in points so a tall sheet is lit no deeper than a button.
+            float wash_span = min(max(q.rect.w, 1.0f) / 5.2f, 6.0f);
+            float sheen = exp(-max(pt.y - q.rect.y, 0.0f) / wash_span) * wash * fill_cov;
             out_col.rgb += hi_tint * sheen;
             out_col.a = clamp(out_col.a + sheen * 0.4f, 0.0f, 1.0f);
         }
