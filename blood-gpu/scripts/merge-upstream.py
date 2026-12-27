@@ -3,7 +3,7 @@
 
     python3 scripts/merge-upstream.py CLONE FROM TO [--write]
 
-CLONE is a git clone of github.com/anomalyco/blood that has both tags, such as v0.0.23 and v0.0.24. Without
+CLONE is a git clone of github.com/anomalyco/blood that has both tags, such as v0.0.25 and v0.0.26. Without
 --write it only reports. It ends with what the tables of our own files in docs/ENGINE.md have wrong.
 docs/ENGINE.md has the whole procedure.
 """

@@ -1,11 +1,11 @@
 # The engine and Blood upstream
 
-`pkg/ui` and `pkg/abi` are changed copies of the packages of the same name in [Blood](https://github.com/anomalyco/blood). **They hold everything up to v0.0.23**, the version of the compiler in `workspace.blood`. Upgrade both together.
+`pkg/ui` and `pkg/abi` are changed copies of the packages of the same name in [Blood](https://github.com/anomalyco/blood). **They hold everything up to v0.0.25**, the version of the compiler in `workspace.blood`. Upgrade both together.
 
 ## Merge a newer release
 
 1. Clone Blood somewhere outside this repository, with the tags of both releases.
-2. `python3 scripts/merge-upstream.py CLONE v0.0.23 vNEW` reports which files merge, conflict, are new or are gone. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
+2. `python3 scripts/merge-upstream.py CLONE v0.0.25 vNEW` reports which files merge, conflict, are new or are gone. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
 3. Resolve the conflicts. "What we do differently" below says which side wins. For a file that is `gone upstream`, `git log --diff-filter=D -- FILE` in the clone says where its contents went.
 4. Look at each `new upstream` file: take it with its test, or add it to the list of what we left out.
 5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
@@ -20,9 +20,11 @@ A file that only we have shows as `only ours`. Upstream can't conflict with it, 
 
 Where we differ on purpose, the test checks what we do and says why. When one fails after a merge, first ask whether upstream found a bug of ours.
 
-What we left out of v0.0.23:
+What we left out of v0.0.25:
 
 - `overscroll_*`: we have no stretch (see below).
+- What only Android needs: marks with further descriptions, the insets, scroll position and swipe of a field, stretched layers, `scale_xy`, group opacity, the tint of a focused control, languages in text runs, and text that snaps to where it would be without its scale.
+- The table of Kitty's placeholders in `pkg/ui/tokens`, for images in upstream's terminal.
 - Everything for Linux, Windows, Android, iOS, the web and terminals, and the parts of shared tests that read those sources.
 - The tests of `ui.kit`, `ui.app`, the examples, the live export, the inbox and the desktop package, which we don't hold. `kit_fixture_tests.blood` has the few controls of `ui.kit` that engine tests need.
 
@@ -167,7 +169,6 @@ These are the edits in `shell_mac.m`, `metal_mac.m` and `a11y_mac.m` themselves,
 | What | Why | Dev |
 | --- | --- | --- |
 | Quitting asks the app, and answers yes or no | a logout must stop when a person cancels | has another way: it always answers that the app quits, so keep ours |
-| The middle button is an event of its own | closing tabs | has it, with the right button and drags too: take theirs and drop ours |
 | Committed text of up to 4 MB | dictation | has it, without a limit and for marked text too: take theirs and drop ours |
 | Encoded sRGB targets, CoreGraphics' weight of text, whole ascents | text and colors as in other Mac apps | no |
 | Glass, edges and pictures in the middle of a frame | see "Drawing" above | no |
@@ -179,4 +180,4 @@ These are the edits in `shell_mac.m`, `metal_mac.m` and `a11y_mac.m` themselves,
 | Windows remember their place, and move by free parts of the title bar | as in other Mac apps | no |
 | More roles, actions, tables, rotors and text for VoiceOver | see "Accessibility" above | no |
 
-Dev also has fixes that we don't have and want with the next release: a glyph that found no room is tried again (`45de7cd1`), emoji are a little smaller (`cf9017fc`), and hotkeys have no fixed number (`7c0f8633`). It counts sizes of text in 64ths of a point and not in 16ths (`50211dde`), which our `size_milli` has to follow.
+Dev counts sizes of text in 64ths of a point and not in 16ths (`50211dde`), which our `size_milli` has to follow with the next release.
