@@ -169,6 +169,10 @@ pub struct Scene<Msg> {
     bindings: Vec<ui.engine.Bindings<Msg>>
     draft: View<Msg>
     staged: bool = false
+    /// How many messages of `View.tell_first` this input or frame has answered, and whether one goes to the app now that
+    /// only the frame asked for.
+    firsts: u8 = 0u8
+    is_first: bool = false
     pending: ui.engine.FrameKind
     later: Vec<ui.engine.Later<Msg>>
     priv cmd_buf: ui.Cmds<Msg>
@@ -1019,7 +1023,10 @@ pub fn Scene.drag_id<Msg>(w: Scene<Msg>) -> ui.Id {
 fn finish_refresh_live<Msg>(mut w: Scene<Msg>) {
     w.draft.finish_build()
     w.draft.prune_simple_fields()
-    w.draft.springs.commit(w.draft.now_ns)
+    // A draw that has to hear something first is made again, from where the springs were.
+    if w.firsts < MOST_FIRST && w.draft.told_first.contains(true) { w.draft.springs.undo() } else {
+        w.draft.springs.commit(w.draft.now_ns)
+    }
     let need = w.draft.decl.len()
     if need > w.slab.shown.ghost_cap {
         ensure_membership_capacity(mut w.authority, mut w.members, w.slab.shown.ghost_cap, need)
@@ -1171,6 +1178,27 @@ pub fn Scene.step_with<A, Msg: std.Storable, S: ui.engine.Backend, T: ui.engine.
     let kind = step_finish(mut w, mut shell, text, ctx)
     assert_measured(w)
     kind
+}
+
+/// `Scene.step` for an app that can be told something first (`View.tell_first`), as in a window.
+pub fn Scene.show<A: ui.App<Msg>, Msg: std.Clone, S: ui.engine.Backend, T: ui.engine.TextSystem>(
+    mut w: ui.Scene<Msg>, mut app: A, mut shell: S, text: T
+) -> ui.engine.FrameKind {
+    loop {
+        prepare_headless_measure(mut w)
+        let ctx = step_begin(mut w, mut shell)
+        if (ctx.flags & STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.App.draw(app, mut w.slab.v)
+            if step_pop_first(mut w, ctx.kind) is .Some(msg) {
+                dispatch(mut w, mut app, msg)
+                continue
+            }
+            step_end_draw(mut w, ctx.kind)
+        }
+        let kind = step_finish(mut w, mut shell, text, ctx)
+        assert_measured(w)
+        return kind
+    }
 }
 
 /// Runs the frame the inputs asked for, its phases in order, and returns it.
@@ -1380,6 +1408,8 @@ priv fn sync_scene_hover_sidecars<Msg>(mut w: ui.Scene<Msg>) {
 
 /// Queues what the draw now on screen told (`View.tell`).
 priv fn send_told<Msg>(mut w: ui.Scene<Msg>) {
+    w.firsts = 0u8
+    w.slab.v.told_first.clear()
     while !w.slab.v.told.is_empty() {
         let msg = try { w.slab.v.told.remove(0)? } catch { NotFound {} => { return } }
         w.later.push(ui.engine.Later<Msg> { due_ns: w.now_ns, msg: move msg })
@@ -1417,6 +1447,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             ui.engine.place_frame_with(w.slab.v.decl, w.slab.v.vw, w.slab.v.vh, text,
                 w.motion, w.now_ns, mut w.slab.sizes, mut w.slab.laid)
         }
+        if ui.engine.keep_in_sight(mut w) { w.scroll_moved = true }
         if w.eph.fit_scrolls(w.slab.v.decl, w.slab.laid, w.now_ns) { w.scroll_moved = true }
         if ui.engine.keep_held(mut w) { w.scroll_moved = true }
         w.slab.ran.push(ui.engine.Phase.Layout)
@@ -1696,7 +1727,8 @@ priv fn drain_sink<Msg>(mut sink: ui.Cmds<Msg>, mut dst: Vec<ui.Effect<Msg>>) {
 /// Internal to `pkg/ui`: marks a rebuild and takes the reusable `Cmds` sink before calling `on`.
 fn dispatch_prepare<Msg>(mut w: ui.Scene<Msg>) -> ui.Cmds<Msg> {
     w.hover_only_paint = false
-    w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
+    if !w.is_first { w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }) }
+    w.is_first = false
     let sink = move w.cmd_buf
     w.cmd_buf = ui.Cmds.new<Msg>()
     sink.answers = std.mem.replace(mut w.menus.answers, [])
@@ -1728,10 +1760,40 @@ fn dispatch_commit<Msg>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) {
     w.draft.clear_simple_field_rollback()
 }
 
-/// Internal to `pkg/ui`: runs non-`Send` effects above `floor` and returns the next `Send` message.
+/// How often in one frame a page can be told something first. One that never stops asking goes on in the next frame.
+priv const MOST_FIRST: u8 = 4u8
+
+/// What the staged draw has to hear before it shows (`View.tell_first`).
+priv fn pop_first<Msg>(mut w: ui.Scene<Msg>) -> Option<Msg> {
+    if !w.staged || w.firsts >= MOST_FIRST { return .None }
+    let msg = w.draft.take_first()?
+    w.firsts += 1u8
+    .Some(move msg)
+}
+
+/// `pop_first` for the draw that a step has just made in `w.slab.v`. If there is something, the draw is thrown away:
+/// the springs are where they were, and the step starts over once the message is answered.
+fn step_pop_first<Msg>(mut w: ui.Scene<Msg>, kind: ui.engine.FrameKind) -> Option<Msg> {
+    if w.firsts >= MOST_FIRST { return .None }
+    let msg = w.slab.v.take_first()?
+    w.firsts += 1u8
+    w.slab.v.finish_build()
+    w.slab.v.rollback_simple_fields()
+    w.slab.v.disarm_simple_fields()
+    w.slab.v.springs.undo()
+    w.staged = false
+    w.staged_measure_dropped = false
+    w.pending = w.pending.join(kind)
+    // Nobody but the frame asked for it, so what it moves is there at once.
+    w.is_first = true
+    .Some(move msg)
+}
+
+/// Internal to `pkg/ui`: runs non-`Send` effects above `floor` and returns the next `Send` message, or what the draw
+/// has to hear before it shows.
 fn pop_next_send<Msg>(mut w: ui.Scene<Msg>, floor: u64) -> Option<Msg> {
     loop {
-        if w.cmd_pending.len() <= floor { return .None }
+        if w.cmd_pending.len() <= floor { return pop_first(mut w) }
         let eff = try { w.cmd_pending.pop()? } catch { NotFound {} => { return .None } }
         match move eff {
             ui.Effect.Send { msg } => return .Some(move msg)
@@ -2839,6 +2901,7 @@ fn InputDriver.begin_input<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, s
 }
 
 fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, serial: u64, meta: InputMeta) -> (InputDriver, Pump<Msg>) {
+    w.firsts = 0u8
     // A letter that an editor's input method let through, although the window waits for a key.
     if ev is ui.Input.Commit { text, composed: false } && one_key(text) is .Some(key)
         && ui.bound_early_key_slot(w, key, ui.Mods {}) is .Some(_) {
