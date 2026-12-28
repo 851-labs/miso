@@ -1,0 +1,206 @@
+/// Claude Code, as `claude -p` speaks with `stream-json`: a line of JSON for each thing.
+namespace agents.server.harness
+
+fn claude_launch(order: Order) -> Launch {
+    let args: Vec<str> = [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"
+        "--include-partial-messages", "--dangerously-skip-permissions"
+    ]
+    if !order.model.is_empty() { args.append_cloned(["--model", order.model.clone()]) }
+    if !order.session.is_empty() { args.append_cloned(["--resume", order.session.clone()]) }
+    let text = std.json.encode(order.text)
+    let says = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":$text}]}}\n"
+    Launch { args, says, is_all: true }
+}
+
+/// What it said before that a later line needs.
+pub struct ClaudeTalk {
+    /// The message that it writes, and the block of it.
+    priv message: str = ""
+    priv block: u64 = 0
+    /// The calls whose result is still to come.
+    priv calls: Vec<(str, agents.shared.conversation.ToolCall)> = []
+    priv compactions: u64 = 0
+    priv is_compacting: bool = false
+}
+
+fn ClaudeTalk.hear(mut t: ClaudeTalk, n: std.json.DocNode) -> Word {
+    let w = Word {}
+    // What a helper of the agent does is the business of the call that started it.
+    if has(n, "parent_tool_use_id") { return w }
+    match text_at(n, "type") {
+        "system" => t.hear_system(n, mut w)
+        "stream_event" => if n.get("event") is .Some(event) { t.hear_piece(event, mut w) }
+        "assistant" => t.hear_message(n, mut w)
+        "user" => t.hear_results(n, mut w)
+        "result" => {
+            w.session = text_at(n, "session_id")
+            if is_at(n, "is_error") || text_at(n, "subtype") != "success" {
+                w.tell(.Failed(claude_failure(n)))
+            } else { w.tell(.Finished) }
+        }
+        _ => {}
+    }
+    w
+}
+priv fn claude_failure(n: std.json.DocNode) -> str {
+    let why = text_at(n, "result")
+    if !why.is_empty() { return why }
+    if n.get("errors") is .Some(all) && all.at(0) is .Some(first) {
+        return first.as_str() ?? "Claude Code ended with an error."
+    }
+    match text_at(n, "subtype") {
+        "error_max_turns" => "Claude Code reached its limit of steps."
+        _ => "Claude Code ended with an error."
+    }
+}
+
+priv fn ClaudeTalk.hear_system(mut t: ClaudeTalk, n: std.json.DocNode, mut w: Word) {
+    match text_at(n, "subtype") {
+        "init" => w.session = text_at(n, "session_id")
+        "status" => if text_at(n, "status") == "compacting" && !t.is_compacting {
+            t.is_compacting = true
+            t.compactions += 1
+            w.tell(.Compaction { id: t.compaction_id(), now: .Running })
+        }
+        "compact_boundary" => {
+            if !t.is_compacting { t.compactions += 1 }
+            t.is_compacting = false
+            w.tell(.Compaction { id: t.compaction_id(), now: .Completed })
+        }
+        _ => {}
+    }
+}
+/// Another turn has others, so the last message is in it.
+priv fn ClaudeTalk.compaction_id(t: ClaudeTalk) -> str { "compaction ${t.message} ${t.compactions}" }
+
+priv fn ClaudeTalk.hear_piece(mut t: ClaudeTalk, event: std.json.DocNode, mut w: Word) {
+    match text_at(event, "type") {
+        "message_start" => {
+            t.message = text_at(event, "message/id")
+            t.block = 0
+        }
+        "content_block_start" => t.block = number_at(event, "index") ?? 0
+        "content_block_delta" => if text_at(event, "delta/type") == "text_delta" {
+            w.tell(.Delta { id: t.text_id(), more: text_at(event, "delta/text") })
+        }
+        _ => {}
+    }
+}
+priv fn ClaudeTalk.text_id(t: ClaudeTalk) -> str { "${t.message}:${t.block}" }
+
+/// A whole block. It comes before the block that is being written is closed.
+priv fn ClaudeTalk.hear_message(mut t: ClaudeTalk, n: std.json.DocNode, mut w: Word) {
+    let id = text_at(n, "message/id")
+    // One that nobody announced, like a notice of the harness itself.
+    if id != t.message {
+        t.message = id
+        t.block = 0
+    }
+    let .Some(message) = n.get("message") else { return }
+    let .Some(content) = message.get("content") else { return }
+    let all = content.elems()
+    while all.next(content) is .Some(block) {
+        match text_at(block, "type") {
+            "text" => w.tell(.Text { id: t.text_id(), text: text_at(block, "text") })
+            "tool_use" => {
+                let .Some(input) = block.get("input") else { continue }
+                let known = claude_call(text_at(block, "name"), input)
+                let call = agents.shared.conversation.ToolCall { state: .Running, ..known }
+                w.call(text_at(block, "id"), call)
+                t.calls.push((text_at(block, "id"), move call))
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a tool of Claude Code does, in our words.
+priv fn claude_call(name: str, input: std.json.DocNode) -> agents.shared.conversation.ToolCall {
+    let path = text_at(input, "file_path")
+    let kind: agents.shared.conversation.ToolKind = match name {
+        "Read" => if is_picture(path) { picture(path, 0, 0) } else { .Read(path) }
+        "Edit" | "Write" | "MultiEdit" => .Edit(path)
+        "NotebookEdit" => .Edit(text_at(input, "notebook_path"))
+        "Bash" => .Command(text_at(input, "command"))
+        "Glob" | "Grep" => .SearchFiles(text_at(input, "pattern"))
+        "LS" => .List(.Some(text_at(input, "path")))
+        "WebSearch" => .SearchWeb(text_at(input, "query"))
+        "WebFetch" => .Other("Read ${text_at(input, "url")}")
+        "Task" | "Agent" => .Other("Asked a helper: ${text_at(input, "description")}")
+        "TodoWrite" | "TaskCreate" | "TaskUpdate" => .Other("Updated the plan")
+        _ => if name.starts_with("mcp__") {
+            let rest = name[5..].clone()
+            .Integration(rest[0..rest.find("__") ?? rest.len()].clone())
+        } else { .Other("Used $name") }
+    }
+    agents.shared.conversation.ToolCall { kind }
+}
+
+priv fn ClaudeTalk.hear_results(mut t: ClaudeTalk, n: std.json.DocNode, mut w: Word) {
+    let .Some(message) = n.get("message") else { return }
+    let .Some(content) = message.get("content") else { return }
+    let all = content.elems()
+    while all.next(content) is .Some(block) {
+        if text_at(block, "type") != "tool_result" { continue }
+        let id = text_at(block, "tool_use_id")
+        let i = t.calls.find_index({ c => c.0 == id }) ?? continue
+        let (_, call) = t.calls.try_remove(i) ?? continue
+        let call = move call
+        call.state = if is_at(block, "is_error") { .Failed } else { .Completed }
+        if n.get("tool_use_result") is .Some(result) { add_result(mut call, result) }
+        // A file that it read is in the project, so the transcript has no need of it.
+        let is_plain = call.kind.line() is .Read | .Images | .Edit
+        if !is_plain || call.state is .Failed { call.detail = shortened(output_of(block)) }
+        w.call(id, call)
+    }
+}
+priv fn output_of(block: std.json.DocNode) -> str {
+    let .Some(content) = block.get("content") else { return "" }
+    if content.as_str() is .Some(text) { return text }
+    let out = ""
+    let all = content.elems()
+    while all.next(content) is .Some(part) {
+        let more = text_at(part, "text")
+        if more.is_empty() { continue }
+        if !out.is_empty() { out.push("\n") }
+        out.push(more)
+    }
+    out
+}
+/// What the harness itself knows of the result: the lines of an edit, or the size of a picture.
+priv fn add_result(mut call: agents.shared.conversation.ToolCall, result: std.json.DocNode) {
+    if call.kind is .Edit(_) {
+        let edit = agents.shared.conversation.EditResult { created: text_at(result, "type") == "create" }
+        if edit.created {
+            edit.added = .Some(std.text.lines(text_at(result, "content")).len())
+            edit.removed = .Some(0)
+        } else if result.get("structuredPatch") is .Some(patch) {
+            edit.added = .Some(0)
+            edit.removed = .Some(0)
+            let hunks = patch.elems()
+            while hunks.next(patch) is .Some(hunk) {
+                let .Some(lines) = hunk.get("lines") else { continue }
+                let all = lines.elems()
+                while all.next(lines) is .Some(line) { count_lines(mut edit, line.as_str() ?? "") }
+            }
+        }
+        call.edit = edit
+    }
+    if call.kind is .Images(images) && images.len() == 1 {
+        let wide = number_at(result, "file/dimensions/originalWidth") ?? 0
+        let high = number_at(result, "file/dimensions/originalHeight") ?? 0
+        let path = images[0].id.clone()
+        call.kind = picture(path, wide, high)
+    }
+}
+
+/// The names that Claude Code has for the newest model of each kind.
+pub fn claude_models() -> Vec<agents.shared.conversation.Model> {
+    [
+        agents.shared.conversation.Model { id: "fable", name: "Fable" }
+        agents.shared.conversation.Model { id: "opus", name: "Opus" }
+        agents.shared.conversation.Model { id: "sonnet", name: "Sonnet" }
+        agents.shared.conversation.Model { id: "haiku", name: "Haiku" }
+    ]
+}

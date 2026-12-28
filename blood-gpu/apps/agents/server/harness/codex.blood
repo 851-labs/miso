@@ -1,0 +1,210 @@
+/// Codex, as `codex app-server` speaks: JSON-RPC, a line for each message, over its input and output.
+namespace agents.server.harness
+
+fn codex_launch() -> Launch {
+    let version = std.json.encode(agents.shared.conversation.VERSION)
+    let who = "{\"name\":\"miso_agents\",\"title\":\"Miso Agents\",\"version\":$version}"
+    let hello = "{\"id\":$HELLO,\"method\":\"initialize\",\"params\":{\"clientInfo\":$who}}"
+    Launch { args: ["app-server"], says: "$hello\n{\"method\":\"initialized\"}\n" }
+}
+
+/// The numbers of what it is asked.
+priv const HELLO: u64 = 1
+priv const THREAD: u64 = 2
+priv const TURN: u64 = 3
+
+pub struct CodexTalk {
+    priv folder: str
+    priv model: str
+    priv session: str
+    priv text: str
+}
+fn CodexTalk.new(order: Order) -> CodexTalk {
+    CodexTalk {
+        folder: order.folder.clone(), model: order.model.clone(), session: order.session.clone()
+        text: order.text.clone()
+    }
+}
+
+fn CodexTalk.hear(mut t: CodexTalk, n: std.json.DocNode) -> Word {
+    let w = Word {}
+    let method = text_at(n, "method")
+    if method.is_empty() {
+        t.hear_answer(n, mut w)
+        return w
+    }
+    if n.get("id") is .Some(id) {
+        w.answer = answer_to(method, id.encode())
+        return w
+    }
+    let .Some(params) = n.get("params") else { return w }
+    // Helpers have threads of their own, and their work is the business of the call that started them.
+    if text_at(params, "threadId") != t.session { return w }
+    match method {
+        "item/agentMessage/delta" => w.tell(.Delta { id: text_at(params, "itemId"), more: text_at(params, "delta") })
+        "item/started" => if params.get("item") is .Some(item) { hear_item(item, false, mut w) }
+        "item/completed" => if params.get("item") is .Some(item) { hear_item(item, true, mut w) }
+        "turn/completed" => match text_at(params, "turn/status") {
+            "completed" => w.tell(.Finished)
+            "interrupted" => w.tell(.Failed("Codex was interrupted."))
+            _ => w.tell(.Failed(or_else(text_at(params, "turn/error/message"), "Codex ended with an error.")))
+        }
+        _ => {}
+    }
+    w
+}
+priv fn or_else(text: str, other: str) -> str { if text.is_empty() { other.clone() } else { text.clone() } }
+
+/// Each answer brings the next question: first the thread, then the turn.
+priv fn CodexTalk.hear_answer(mut t: CodexTalk, n: std.json.DocNode, mut w: Word) {
+    let id = number_at(n, "id") ?? return
+    if has(n, "error") {
+        let why = or_else(text_at(n, "error/message"), "Codex refused the turn.")
+        return w.tell(.Failed(why))
+    }
+    let model = if t.model.is_empty() { "" } else { ",\"model\":${std.json.encode(t.model)}" }
+    match id {
+        HELLO => {
+            // It asks for nothing and may do everything.
+            let how = "\"cwd\":${std.json.encode(t.folder)},\"approvalPolicy\":\"never\",\"sandbox\":\"danger-full-access\"$model"
+            w.answer = if t.session.is_empty() {
+                "{\"id\":$THREAD,\"method\":\"thread/start\",\"params\":{$how}}\n"
+            } else {
+                "{\"id\":$THREAD,\"method\":\"thread/resume\",\"params\":{\"threadId\":${std.json.encode(t.session)},$how}}\n"
+            }
+        }
+        THREAD => {
+            t.session = text_at(n, "result/thread/id")
+            w.session = t.session.clone()
+            let input = "[{\"type\":\"text\",\"text\":${std.json.encode(t.text)}}]"
+            w.answer = "{\"id\":$TURN,\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(t.session)},\"input\":$input$model}}\n"
+        }
+        _ => {}
+    }
+}
+/// It was told not to ask. If it does all the same, it may, and what nobody here can answer is refused.
+priv fn answer_to(method: str, id: str) -> str {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            "{\"id\":$id,\"result\":{\"decision\":\"accept\"}}\n"
+        }
+        _ => "{\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Agents can’t do this\"}}\n"
+    }
+}
+
+priv fn state_of(item: std.json.DocNode, is_done: bool) -> agents.shared.conversation.ToolState {
+    match text_at(item, "status") {
+        "inProgress" => .Running, "failed" => .Failed, "declined" => .Declined
+        _ => if is_done { .Completed } else { .Running }
+    }
+}
+priv fn hear_item(item: std.json.DocNode, is_done: bool, mut w: Word) {
+    let (id, state) = (text_at(item, "id"), state_of(item, is_done))
+    let kind: agents.shared.conversation.ToolKind = match text_at(item, "type") {
+        "agentMessage" | "plan" => {
+            if is_done { w.tell(.Text { id, text: text_at(item, "text") }) }
+            return
+        }
+        "contextCompaction" => return w.tell(.Compaction { id, now: if is_done { .Completed } else { .Running } })
+        "commandExecution" => return hear_command(item, id, state, mut w)
+        "fileChange" => return hear_changes(item, id, state, mut w)
+        "mcpToolCall" => .Integration(text_at(item, "server"))
+        "dynamicToolCall" => .Other("Used ${text_at(item, "tool")}")
+        "webSearch" => .SearchWeb(text_at(item, "query"))
+        "imageView" => picture(text_at(item, "path"), 0, 0)
+        "imageGeneration" => {
+            let path = text_at(item, "savedPath")
+            if path.is_empty() { .Other("Made an image") } else { picture(path, 0, 0) }
+        }
+        "collabAgentToolCall" => match text_at(item, "tool") {
+            "spawnAgent" => .Other("Started a helper"), "wait" => .Other("Waited for its helpers")
+            _ => .Other("Spoke with a helper")
+        }
+        _ => return
+    }
+    let detail = if state is .Failed { text_at(item, "error/message") } else { "" }
+    w.call(id, agents.shared.conversation.ToolCall { kind, state, detail })
+}
+
+/// Codex reads and searches with commands, and says itself what each is for. Only what it can't tell is a command here.
+priv fn hear_command(item: std.json.DocNode, id: str, state: agents.shared.conversation.ToolState, mut w: Word) {
+    let kinds: Vec<agents.shared.conversation.ToolKind> = []
+    let plain = ""
+    if item.get("commandActions") is .Some(actions) {
+        let all = actions.elems()
+        while all.next(actions) is .Some(a) {
+            match text_at(a, "type") {
+                "read" => kinds.push(.Read(text_at(a, "path")))
+                "listFiles" => kinds.push(.List(.Some(text_at(a, "path"))))
+                "search" => kinds.push(.SearchFiles(text_at(a, "query")))
+                _ => plain = text_at(a, "command")
+            }
+        }
+        if actions.len() != 1 { plain = "" }
+        if kinds.len() != actions.len() { kinds.clear() }
+    }
+    let output = shortened(text_at(item, "aggregatedOutput"))
+    if kinds.is_empty() {
+        let command = if plain.is_empty() { without_shell(text_at(item, "command")) } else { plain }
+        return w.call(id, agents.shared.conversation.ToolCall { kind: .Command(command), state, detail: output })
+    }
+    for i in 0..kinds.len() {
+        let detail = if kinds[i] is .Read(_) && !(state is .Failed) { "" } else { output.clone() }
+        let own = part_id(id, i)
+        w.call(own, agents.shared.conversation.ToolCall { kind: kinds[i].clone(), state, detail })
+    }
+}
+/// "/bin/zsh -lc 'make'" is "make" to a person.
+priv fn without_shell(command: str) -> str {
+    let at = command.find(" -lc ") ?? return command.clone()
+    let inner = command[at + 5..].trim()
+    let quote = if inner.starts_with("'") { "'" } else if inner.starts_with("\"") { "\"" } else { return inner }
+    if inner.len() < 2 || !inner.ends_with(quote) { return inner }
+    inner[1..inner.len() - 1].clone()
+}
+
+/// An item of Codex can be several calls to a person. The first has its name.
+priv fn part_id(id: str, i: u64) -> str { if i == 0 { id.clone() } else { "$id:$i" } }
+
+priv fn hear_changes(item: std.json.DocNode, id: str, state: agents.shared.conversation.ToolState, mut w: Word) {
+    let .Some(changes) = item.get("changes") else { return }
+    let i: u64 = 0
+    let all = changes.elems()
+    while all.next(changes) is .Some(change) {
+        let edit = agents.shared.conversation.EditResult {
+            created: text_at(change, "kind/type") == "add", added: .Some(0), removed: .Some(0)
+        }
+        let is_patch = text_at(change, "kind/type") == "update"
+        for line in std.text.lines(text_at(change, "diff")) {
+            // A new file comes as it is, and one that is gone as it was.
+            count_lines(mut edit, if is_patch { line } else if edit.created { "+" } else { "-" })
+        }
+        let own = part_id(id, i)
+        w.call(own, agents.shared.conversation.ToolCall { kind: .Edit(text_at(change, "path")), state, edit })
+        i += 1
+    }
+}
+
+/// What `codex app-server` is asked for its models, and the number of that question.
+pub fn codex_question() -> str {
+    "${codex_launch().says}{\"id\":$MODELS,\"method\":\"model/list\",\"params\":{}}\n"
+}
+priv const MODELS: u64 = 4
+/// The models, if this line is the answer to that. The harness's own choice comes first.
+pub fn codex_models(line: str) -> Option<Vec<agents.shared.conversation.Model>> {
+    let doc = std.json.Doc.parse(line) ?? return .None
+    let n = doc.root()
+    if number_at(n, "id") != .Some(MODELS) { return .None }
+    let out: Vec<agents.shared.conversation.Model> = []
+    let .Some(result) = n.get("result") else { return .Some(out) }
+    let .Some(data) = result.get("data") else { return .Some(out) }
+    let all = data.elems()
+    while all.next(data) is .Some(m) {
+        if is_at(m, "hidden") { continue }
+        let id = text_at(m, "model")
+        if !id.is_empty() {
+            out.push(agents.shared.conversation.Model { name: or_else(text_at(m, "displayName"), id), id })
+        }
+    }
+    .Some(out)
+}
