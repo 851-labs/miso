@@ -1537,14 +1537,16 @@ static inline float3 lens_line(float3 c, float2 out) {
 
 // What a lens of height `tall` shows at `pt`: at its rim the light comes from further in, and all over it from further
 // out, so what lies under it looks smaller. Outside of it there is the line around it.
-static inline float3 lens_seen(float2 pt, float2 mid, float2 half_size, float radius, float px, float4 place, texture2d<float> sharp) {
+static inline float3 lens_seen(float2 pt, float2 mid, float2 half_size, float radius, float px, bool whole, float4 place, texture2d<float> sharp) {
     float tall = 2.0f * min(half_size.x, half_size.y);
     GlassEdge e = glass_edge(pt - mid, half_size, radius);
     float2 at = pt;
     if (e.d < 0.0f) {
         at -= e.out * glass_bend(-e.d, 0.1f * tall, 0.15f * tall);
-        GlassEdge f = glass_edge(at - mid, half_size, radius);
-        at += f.out * glass_bend(max(-f.d, 0.0f), tall, 0.25f * tall);
+        if (whole) {
+            GlassEdge f = glass_edge(at - mid, half_size, radius);
+            at += f.out * glass_bend(max(-f.d, 0.0f), tall, 0.25f * tall);
+        }
     }
     float3 c = sharp.sample(GLASS_SAMPLER, at * place.zw - place.xy).rgb;
     return mix(c, lens_line(c, float2(0.0f)), saturate(0.5f + e.d / px));
@@ -1561,8 +1563,16 @@ static inline QuadFOut glass_lens(
     float2 half_size = q.rect.zw * 0.5f, mid = q.rect.xy + half_size;
     float tall = 2.0f * a.half_min, radius = float(q.radii.x);
     float3 c = under;
+    if (a.look.x >= 2.0f) {
+        // The one under the words of tabs. The track has room to be drawn in by 9 points, and nothing else shows.
+        GlassEdge e = glass_edge(pt - mid, half_size, radius);
+        float2 at = pt + e.out * glass_bend(depth, 0.5f * tall + 2.0f, 9.0f * (a.look.x - 2.0f));
+        float k = a.clip * a.look.w * cov;
+        return QuadFOut { float4(sharp.sample(GLASS_SAMPLER, at * place.zw - place.xy).rgb * k, k), float4(0.0f, 0.0f, 0.0f, k) };
+    }
+    bool whole = a.look.x < 0.5f;
     if (cov > 0.0f) {
-        c = lens_seen(pt, mid, half_size, radius, px, place, sharp);
+        c = lens_seen(pt, mid, half_size, radius, px, whole, place, sharp);
         float edge = 1.0f - depth / (0.2f * tall);
         if (edge > 0.0f) {
             // The colors come apart along the rim: red from one side, blue from the other.
@@ -1571,7 +1581,7 @@ static inline QuadFOut glass_lens(
             for (int i = 0; i < 8; i++) {
                 float t = (float(i) - 3.5f) * 0.25f;
                 float3 part = float3(max(t, 0.0f), 1.0f - abs(t), max(-t, 0.0f));
-                sum += part * lens_seen(pt + apart * t, mid, half_size, radius, px, place, sharp);
+                sum += part * lens_seen(pt + apart * t, mid, half_size, radius, px, whole, place, sharp);
                 all += part;
             }
             c = mix(c, sum / all, edge);

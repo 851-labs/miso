@@ -174,13 +174,20 @@ int main(void) {
         for (int i = 0; i < 50 && !(told && neighbor); i++) usleep(1000);
         CHECK(told == 1u && neighbor == 1u, "a group of glass fell apart");
         // A lens makes what is under it smaller: AppKit's, 31 points tall, shows a track of 24 as a band of 17 or 18.
-        QuadInst drop[3] = { rect(0, 0, W, H, 1, 1, 1), rect(20, 24, 200, 24, 0.2f, 0.2f, 0.2f), glass(80, 20.5f, 50, 31, 1u) };
-        drop[2].radii = (blood_f16x4){ 15.5f, 15.5f, 15.5f, 15.5f };
-        drop[2].shadow[1] = 8;
-        show(m, drop, 3u);
-        uint32_t band = 0u;
-        for (uint32_t y = 22; y < 50u; y++) band += pixel(m, 105, y)[1] < 180u;
-        CHECK(band == 17u || band == 18u, "the lens shows a band of %u", band);
+        // Tabs have words on the track. The lens over them leaves the middle alone, and the one under them draws in
+        // the track, to 19 or 20.
+        const float parts[3] = { 0.0f, 1.0f, 3.0f };
+        const uint32_t least[3] = { 17u, 24u, 19u }, most[3] = { 18u, 24u, 20u };
+        for (int i = 0; i < 3; i++) {
+            QuadInst drop[3] = { rect(0, 0, W, H, 1, 1, 1), rect(20, 24, 200, 24, 0.2f, 0.2f, 0.2f), glass(80, 20.5f, 50, 31, 1u) };
+            drop[2].radii = (blood_f16x4){ 15.5f, 15.5f, 15.5f, 15.5f };
+            drop[2].border = (blood_f16x4){ parts[i], 0, 0, 1 };
+            drop[2].shadow[1] = 8;
+            show(m, drop, 3u);
+            uint32_t band = 0u;
+            for (uint32_t y = 22; y < 50u; y++) band += pixel(m, 105, y)[1] < 180u;
+            CHECK(band >= least[i] && band <= most[i], "lens %d shows a band of %u", i, band);
+        }
         // More glass than a frame has room for is plain.
         static QuadInst many[MANY];
         for (uint32_t i = 0; i < MANY; i++) many[i] = glass(0, 0, 10, 10, 1u);
