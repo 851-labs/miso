@@ -18,7 +18,7 @@ The loop of a part stays as [STRUCTURE.md](STRUCTURE.md) has it: `State`, `Msg`,
 
 `draw` has no `needs`, so it can't call a service. That is checked, not agreed.
 
-To see one whole path, read these in order: `apps/chat/accounts/service.blood` (the contract), `AccountSetup.perform` and `hear` in `apps/chat/accounts/account_setup.blood`, and `on` in `apps/pixelbook/examples/account_setup.blood`, which provides the mock around the same form that an app will show.
+To see one whole path, read these in order: `apps/chat/accounts/service.blood` (the contract), `AccountSetup.perform` and `hear` in `apps/chat/accounts/account_setup.blood`.
 
 ## Three layers
 

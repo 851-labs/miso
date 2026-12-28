@@ -318,7 +318,7 @@ def findings(folder):
     style.STRUCTURE = folder / "docs/STRUCTURE.md"
     engine_files.GUIDE = folder / "docs/ENGINE.md"
     engine_files.UPSTREAM = folder / "scripts/upstream-files.txt"
-    style.GALLERIES, style.ALONE = {}, {"pkg/ui": "the engine"}
+    style.ALONE = {"pkg/ui": "the engine"}
     style.KINDS = {"pkg/words": "model"}
     return [(rule, where, one) for (where, rule), all_ in style.findings(False).items() for one in all_]
 
@@ -438,7 +438,7 @@ def asked_mistakes():
             found = said("apps/a/screens/a.blood", f"fn a() {{\n    let b = 1\n    {above}\n    {alert}\n}}\n")
             if len(found) != bool(words) or words and words not in found[0]:
                 yield f"asks says {found} of {alert} under {above!r}, not {words}"
-        for free in ("apps/a/samples/a.blood", "apps/a/a_tests.blood", "apps/miso-ui/a.blood"):
+        for free in ("apps/a/samples/a.blood", "apps/a/a_tests.blood", "apps/pixelbook/a.blood"):
             if said(free, f"fn a() {{\n    {alert}\n}}\n"):
                 yield f"asks finds {alert} in {free}"
     for name, count in (("in the package", 0), ("a late yes", 1)):

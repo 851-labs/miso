@@ -26,8 +26,8 @@ COMMANDS = {
     ],
     "The looks": [
         ("drive start APP [...]", "run an app without a window and use it from here, see ./b drive help"),
-        ("pictures [NAME ...]", "compare sections, stories and Miso Code with the approved pictures"),
-        ("review [SECTION ...]", "capture sections of Miso UI in every look"),
+        ("pictures [NAME ...]", "compare sections and Miso Code with the approved pictures"),
+        ("review [SECTION ...]", "capture sections of Pixelbook in every look"),
         ("hot [APP]", "open a gallery and load every saved change into it"),
     ],
 }

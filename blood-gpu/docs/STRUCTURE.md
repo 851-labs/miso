@@ -6,17 +6,16 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 
 | Folder | What it is |
 |---|---|
-| `apps/chat` | Miso’s chat with agents. It has no main of its own yet: its parts run in Pixelbook, its gallery |
+| `apps/chat` | Miso’s chat with agents. It has no main and nothing shows it: a new app for agents is going to replace it |
 | `apps/code` | Miso Code |
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
 | `apps/miso` | Miso, a window for the apps that you install in it |
 | `apps/terminal` | Miso Terminal |
-| `apps/pixelbook` | The gallery of the chat, which may use the chat’s packages |
-| `apps/miso-ui` | The gallery of the kit. It also shows `apps/file-explorer/client/layouts` |
+| `apps/pixelbook` | The gallery of the kit. It also shows `apps/file-explorer/client/layouts` |
 | `pkg` | What two or more apps use |
 
-A package in the folder of an app is for that app alone. When a second one needs it, move it to `pkg`, or only its general part. `./b style` checks both. The few exceptions are in `GALLERIES`, `SHOWN` and `ALONE` in `scripts/style.py`.
+A package in the folder of an app is for that app alone. When a second one needs it, move it to `pkg`, or only its general part. `./b style` checks both. The few exceptions are in `SHOWN` and `ALONE` in `scripts/style.py`.
 
 ## Find it
 
@@ -57,7 +56,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | A shortcut | `apps/chat/shortcuts` |
 | How the app talks to the server | `apps/chat/connection`, and `apps/chat/protocol` for what the server sends |
 | Which window shows which project and account | `apps/chat/desk` |
-| A page of the gallery | `apps/pixelbook/examples`, and the group in `apps/miso-ui/sections` for the kit |
+| A page of the gallery | `apps/pixelbook/sections` |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
 
 An app that works with files, programs or the network has two ends, and a folder for each:
@@ -99,9 +98,9 @@ The owner joins a part with `v.scope(key, OwnerMsg.Part)` for drawing and `cmds.
 
 ## Add something
 
-- **A control or a token** that two screens need: `pkg/kit`, with a section in Miso UI.
+- **A control or a token** that two screens need: `pkg/kit`, with a section in Pixelbook.
 - **An app:** see below.
-- **A feature:** a folder in its app’s folder and, for the chat, a story in Pixelbook. If it has `screens` or `live`, `workspace.blood` gets a line for the folder. [SERVICES.md](SERVICES.md) has the pattern.
+- **A feature:** a folder in its app’s folder. If it has `screens` or `live`, `workspace.blood` gets a line for the folder. [SERVICES.md](SERVICES.md) has the pattern.
 - **A flag, a replay step or a number in the report:** `pkg/replay`.
 - **What every app needs** of layout, text, input or rendering: `pkg/ui`. It follows upstream, so keep changes there small.
 
@@ -180,14 +179,13 @@ A package uses only those below it, and a folder in a package only those after i
 | Package | What it is | Uses |
 |---|---|---|
 | `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `ui`, `kit`, `replay`, `file_explorer.shared.browser`, `file_explorer.client`, `file_explorer.client.connection`, `file_explorer.client.pictures`, `file_explorer.client.outside`, `file_explorer.client.outside.live`, `file_explorer.client.drags`, `file_explorer.client.panels`, `file_explorer.client.views`, `file_explorer.client.views.live`, `file_explorer.server.browser`, `remote`, `disk`, `settings`, `settings.files`, `worker`, `bell`, `trial` |
-| `apps/pixelbook` | Every part of the app on a page of its own | `chat.window.screens`, `replay`, `kit`, `chat.transcript`, `chat.composer`, `chat.window`, `chat.conversation`, `chat.ids`, `chat.decisions`, `chat.drafts`, `chat.sidebar`, `chat.accounts`, `chat.server`, `chat.chrome`, `chat.changes.screens`, `chat.conversation.screens`, `chat.accounts.screens`, `chat.server.screens`, `chat.settings`, `chat.files`, `chat.settings.screens`, `chat.sidebar.screens`, `chat.sending.screens`, `chat.samples`, `chat.shortcuts`, `text`, `ui` |
 | `apps/code` | Miso Code, an editor for the files of one folder | `ui`, `kit`, `core`, `replay`, `code.client.window`, `code.client.connection`, `code.shared.project`, `code.shared.definitions`, `shell`, `shell.live`, `settings`, `disk`, `code.server.project`, `code.server.definitions`, `settings.files`, `worker`, `bell` |
 | `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `ui`, `replay`, `git.client`, `git.client.connection`, `git.shared.repository`, `git.server.repository`, `disk`, `core`, `worker`, `bell`, `trial` |
 | `apps/miso` | Miso, a window whose panes are apps of other processes | `miso.panes`, `miso.layout.live`, `miso.layout`, `miso.installed.live`, `miso.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/miso/layout` | The tabs of Miso and the panes in them, as plain data | |
 | `apps/miso/installed` | The apps that are installed in Miso, and the service that installs and removes them | `core` |
 | `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.live`, `shell`, `bell`, `ui` |
-| `apps/miso-ui` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |
+| `apps/pixelbook` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |
 | `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
 | `pkg/tree_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit` |
@@ -218,11 +216,10 @@ A package uses only those below it, and a folder in a package only those after i
 
 | Package | Folders |
 |---|---|
-| `apps/pixelbook` | files, `gallery`, `catalog`, `examples`, `benchmarks`, `stress`, `samples`, `story` |
 | `apps/code` | files |
 | `apps/file-explorer` | files |
 | `apps/git` | files |
-| `apps/miso-ui` | files, `window`, `page`, `sections`, `parts` |
+| `apps/pixelbook` | files, `window`, `page`, `sections`, `parts` |
 | `apps/chat/samples` | `demo`, files |
 | `apps/chat/window/screens` | files, `setup` |
 | `pkg/settings` | `samples`, files |

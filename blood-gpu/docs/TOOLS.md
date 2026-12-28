@@ -10,17 +10,15 @@
 ./b map apps/git --deps      # what is in a package, and who uses whom
 ./b show git.State --callers # one name: its code, and who calls it
 ./b build git.main           # build an app and don't start it
-./b pixelbook [story] [flags] # build and open Pixelbook
-./b pixelbook --review [story ...]  # capture stories and each of their variants
-./b miso-ui [section] [flags] # build and open Miso UI
-./b miso-ui changes --bench   # replay an interaction and print a report as JSON
-./b pictures [name ...]       # compare sections, stories and Miso Code with the approved pictures
-./b review [section ...]      # capture sections of Miso UI in every look, into build/review/sheet.png
+./b pixelbook [section] [flags]  # build and open Pixelbook
+./b pixelbook changes --bench  # replay an interaction and print a report as JSON
+./b pictures [name ...]       # compare sections and Miso Code with the approved pictures
+./b review [section ...]      # capture sections of Pixelbook in every look, into build/review/sheet.png
 ./b file-explorer [FOLDER]    # the File Explorer, on your own files, where nothing is deleted. --samples for made-up ones
 ./b git                      # Miso Git. For now its repository is made up
 ./b pack file-explorer        # build an app into build/file-explorer.miso-app, a file that Miso installs
 ./b drive start code FOLDER   # run an app without a window and drive it from the command line, see below
-./b hot [miso-ui] [flags]     # open Pixelbook or Miso UI and load every saved change into it
+./b hot [flags]              # open Pixelbook and load every saved change into it
 python3 scripts/measure.py   # time clean and incremental builds, about a minute
 ./b headers                  # write the headers that the engine's C and Metal share with its Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
@@ -61,7 +59,7 @@ build/miso remove --apps /tmp/apps file-explorer
 
 - Each branch has its own preview of an app. `--name` gives it another name, for two at once. `build/miso list` shows them, and `build/miso remove preview/NAME` takes one away. After a week the next preview does.
 - It is the real app, with the person’s own settings and files. When a change could damage those, or needs an example, name a trial after `--`, as in `./b preview code -- --data /tmp/trial /tmp/project`. A pane takes only words without a `|`.
-- A change of the kit shows in `./b preview miso-ui`. One of Miso itself can’t be in a pane: `./b preview miso` opens a second window with tabs of its own, which does come to the front.
+- A change of the kit shows in `./b preview pixelbook`. One of Miso itself can’t be in a pane: `./b preview miso` opens a second window with tabs of its own, which does come to the front.
 - `./b install` puts an app into Miso for good. Raise the version in its `miso.json` first, or a pane that is open doesn’t notice.
 
 ## Miso.app
@@ -80,7 +78,7 @@ The apps in the panes need no such signature. Miso starts them, so macOS holds M
 
 ## Flags
 
-A story or a section can follow without `--page`.
+A section can follow without `--page`.
 
 | Flag | What it does |
 | --- | --- |
@@ -90,17 +88,14 @@ A story or a section can follow without `--page`.
 | `--script FILE` | replay events, then quit |
 | `--shot NAME` | capture the page at rest, then quit |
 | `--out FOLDER` | where captures go; `build/shots` without it |
-| `--list` | print the stories or sections |
+| `--list` | print the sections |
 | `--slow`, `--calm` | slow motion, and Reduce Motion for this window |
 | `--bench` | replay a script, print a report, then quit |
 | `--headless` | no window: see [Without a window](#without-a-window). It goes with `--script`, `--shot` and `--bench` |
 | `--size WxH`, `--scale 1` or `2` | the window of `--headless`, in points, and how many pixels a point has |
 | `--listen NAME` | take requests from `./b drive` under this name, only with `--headless` |
-| `--pictures [name ...]`, `--approve` | compare with the approved pictures, or replace them; `./b pictures` runs both galleries and Miso Code |
-| `--review [story ...]` | Pixelbook: capture stories, in `build/pixelbook-review/` without `--out` |
-| `--wide N` | Miso UI: how wide the window opens, 820 at least and 1240 without it |
-| `--benchmarks FOLDER` | Pixelbook: where the Benchmarks page keeps its reports |
-| `--transcript MODE` | Pixelbook: measure the frames of a transcript without the page. `MODE` is `quick`, `baseline`, `memory`, `verify` or `limits`. `--case`, `--repeat`, `--output`, `--revision` and `--against` can follow |
+| `--pictures [name ...]`, `--approve` | compare with the approved pictures, or replace them; `./b pictures` runs Pixelbook and Miso Code |
+| `--wide N` | Pixelbook: how wide the window opens, 820 at least and 1240 without it |
 
 `--light` and `--dark` hold that look. Without them the gallery follows the Mac.
 
@@ -118,7 +113,7 @@ For agents, and for everybody who wants to try an app without giving up the scre
 ./b drive stop
 ```
 
-`start` takes `code`, `file-explorer`, `git`, `pixelbook` or `miso-ui`, the app's own flags and `--name NAME`. The other commands mean the only app of this checkout, or the one after `--name`. `list` shows all, and `logs` prints what an app wrote to the terminal, also after its end. `stop --all` ends those that `start` started from this checkout. An app that nobody asks for anything ends after 30 minutes. Miso Code keeps its recent projects in a folder of its own that goes with `stop`, unless `--data` names one. The File Explorer has made-up files here, unless you give it real ones with `--home FOLDER --data FOLDER`, or with `--own --home FOLDER` to try a home as if it were your own: `./b drive box FOLDER` makes them, and the app refuses every folder that isn’t from there, is outside the temporary folders, or has to do with a real home. Miso Git shows a real repository with `--repo FOLDER`, which has to be in such a home: git uses the `.gitconfig` there.
+`start` takes `code`, `file-explorer`, `git`, or `pixelbook`, the app's own flags and `--name NAME`. The other commands mean the only app of this checkout, or the one after `--name`. `list` shows all, and `logs` prints what an app wrote to the terminal, also after its end. `stop --all` ends those that `start` started from this checkout. An app that nobody asks for anything ends after 30 minutes. Miso Code keeps its recent projects in a folder of its own that goes with `stop`, unless `--data` names one. The File Explorer has made-up files here, unless you give it real ones with `--home FOLDER --data FOLDER`, or with `--own --home FOLDER` to try a home as if it were your own: `./b drive box FOLDER` makes them, and the app refuses every folder that isn’t from there, is outside the temporary folders, or has to do with a real home. Miso Git shows a real repository with `--repo FOLDER`, which has to be in such a home: git uses the `.gitconfig` there.
 
 The tree has a line for each control. Groups that say nothing are left out, and long texts are cut without `--full`.
 
@@ -142,7 +137,7 @@ The app listens on a socket in `miso-drive` in the person's folder for temporary
 
 ## Pictures
 
-`./b pictures` draws every section of Miso UI, the stories of Pixelbook and a few windows of Miso Code, light and dark, and compares them with `pictures/`. It needs no window and no permission, and takes seconds. The clock moves by the same step in every frame, so the same code gives the same pixels. For what changed it writes the approved picture, the new one and the changed pixels in red side by side to `build/pictures/NAME.diff.png`, and fails. What has no approved picture yet is only listed, with its picture in `build/pictures`. Look at them, then run it with `--approve`. Names limit both to those sections and stories. `build/miso_ui --headless --pictures --size 580x4600` draws the sections as wide as a window of 820 shows them, to look at and not to approve. A story outside the main ones, like `markdown`, is drawn when it is named.
+`./b pictures` draws every section of Pixelbook and a few windows of Miso Code, light and dark, and compares them with `pictures/`. It needs no window and no permission, and takes seconds. The clock moves by the same step in every frame, so the same code gives the same pixels. For what changed it writes the approved picture, the new one and the changed pixels in red side by side to `build/pictures/NAME.diff.png`, and fails. What has no approved picture yet is only listed, with its picture in `build/pictures`. Look at them, then run it with `--approve`. Names limit both to those sections and stories. `build/pixelbook --headless --pictures --size 580x4600` draws the sections as wide as a window of 820 shows them, to look at and not to approve. A story outside the main ones, like `markdown`, is drawn when it is named.
 
 The accent color is always blue. What macOS draws isn't in them: menus and the title bar. For those, use `./b review`.
 
@@ -158,7 +153,7 @@ When the HUD is off, the hooks in the engine are one branch each.
 
 One line is a time in seconds and an action. The start of `pkg/replay/script.blood` lists them. `press Send` clicks what VoiceOver calls "Send", so a replay survives a new layout. `side press Accounts` does it in the window beside the main one, and `side shot NAME` captures that window. `shot NAME` stops the app's clock while it captures, which gives sharp pictures from the middle of an animation. It captures twice and keeps the second picture, because macOS brings a covered window up to date only when somebody looks at it. `scripts/shot.sh` does the same.
 
-`--bench` plays the script of its story or section in the `bench` folder of the app. Pixelbook has a general tour for stories without one, and Miso UI scrolls through its whole page when no section is named. The script stops after 14 s, also when it still waits for a page to settle. The report then says `cut_short`. With the rest around it, a bench window is gone after about 20 s.
+`--bench` plays the script of its section in the `bench` folder of the app. Pixelbook scrolls through its whole page when no section is named. The script stops after 14 s, also when it still waits for a page to settle. The report then says `cut_short`. With the rest around it, a bench window is gone after about 20 s.
 
 ## Report
 

@@ -14,7 +14,7 @@ scripts/style-allowance.json lets it have:
            names the live part, the live part that names a screen, or files, processes, the network, the clock, the
            environment, chance and tasks anywhere but in the live part, the apps and the replays. The compiler lets all of it pass. Tests don't count.
   layout   a package whose name isn't its path, a package outside apps/ and pkg/, a package in the folder of an app that something else uses, or one in pkg/
-           that fewer than two apps need. GALLERIES, SHOWN and ALONE have the exceptions.
+           that fewer than two apps need. SHOWN and ALONE have the exceptions.
   cases    a place that hides a new case of one of our enums: `!(x is .A | .B)`, a `_ =>` or `other =>` beside
            cases, and in a package a list of all the cases of an enum of three or more without values: derive
            `std.Variants` and use `values()`. Free are numbers, words, what the engine or the language names,
@@ -77,11 +77,9 @@ NOT_OURS = ("pkg/ui/", "pkg/abi/")
 WIDEST = 120
 MOST_PARAMS = 8
 TOPS = ("apps", "pkg")
-# The gallery of an app may use that app's packages, and counts as that app.
-GALLERIES = {"pixelbook": "chat"}
 # Single packages of an app that a gallery shows as well, and why.
 SHOWN = {
-    ("apps/miso-ui", "apps/file-explorer/client/layouts"): "its pages were made when these were in the kit, and nothing else shows them",
+    ("apps/pixelbook", "apps/file-explorer/client/layouts"): "its pages were made when these were in the kit, and nothing else shows them",
 }
 # What is in pkg/ although fewer than two apps need it, and why.
 ALONE = {
@@ -89,8 +87,8 @@ ALONE = {
     "pkg/remote": "the other apps have their workers inside, and nothing in it is about files",
     "pkg/interface_icons": "symbols for any app, though only the File Explorer needs one so far",
 }
-# The galleries: what their alerts ask about is made up.
-SHOWS = {"apps/miso-ui", "apps/pixelbook"}
+# The gallery: what its alerts ask about is made up.
+SHOWS = {"apps/pixelbook"}
 # Enums of which a place picks a few, like numbers or words: a new one changes nothing for the others.
 PICKED = {"HighlightRole", "Icon", "Key", "Language", "Symbol"}
 # What a package is, where its folder doesn't say it. In an app, `screens` and `live` do, and any other is a model.
@@ -575,8 +573,7 @@ def layout():
                 wrong[folder.name].append(f"{folder.name}/: packages are in apps/APP or in pkg/")
 
     def app(where):
-        name = where.split("/")[1] if where.startswith("apps/") else None
-        return GALLERIES.get(name, name)
+        return where.split("/")[1] if where.startswith("apps/") else None
 
     users = collections.defaultdict(set)
     for where, manifest in files.items():
