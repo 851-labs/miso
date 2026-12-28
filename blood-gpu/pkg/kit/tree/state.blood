@@ -40,6 +40,8 @@ pub struct State {
     priv name: str
     priv o: Options
     priv edit: Option<Edit> = .None
+    /// What folders took along that are just closing.
+    priv gone: Vec<Gone> = []
     /// The closed folder under what the hand holds, and which wait for it is on.
     priv aim: Option<Ref> = .None
     priv wait: u64 = 0
@@ -125,37 +127,17 @@ priv fn State.place(s: State, id: Option<str>) -> Option<u64> {
     match id { .Some(name) => s.nodes.find(name), .None => .Some(ROOT) }
 }
 
-/// Lays the rows out again. If the row of the keyboard is gone, `fallback` takes its place.
-priv fn State.relay(mut s: State, fallback: Option<u64>) {
-    let was = s.rows.picks.at()
-    let old = s.nodes.lines.clone()
-    s.nodes.lay()
-    let nodes: view Nodes = s.nodes
-    s.rows.lay(.Same { h: ROW, count: nodes.lines.len() }, { i => nodes.row_of(old[i].node) })
-    if was is .Some(row) && s.rows.picks.at() is .None {
-        let n = s.nodes.lines.len()
-        if fallback is .Some(f) && s.nodes.row_near(f) is .Some(to) {
-            s.rows.picks.only(to)
-        } else if n > 0 {
-            s.rows.picks.stand(std.num.min(row, n - 1))
-        }
-    }
-    // A name whose row went away can't be finished.
-    if s.edit is .Some(e) && s.nodes.row_of(e.node()) is .None {
-        s.edit = .None
-        s.nodes.draft = .None
-    }
-    s.nodes.settle()
-}
-
 // What the owner does
 
 /// What a folder holds, in any order: folders come first and names are sorted. Nodes that were there stay open.
-pub fn State.fill(mut s: State, parent: Option<str>, move nodes: Vec<Node>) {
+/// With the time, a folder that waited for this opens now.
+pub fn State.fill(mut s: State, parent: Option<str>, move nodes: Vec<Node>, now: u64 = 0) {
     let .Some(i) = s.place(parent) else { return }
+    let waited = i != ROOT && s.nodes.all[i].kids.is_empty() && s.nodes.all[i].open
     s.nodes.fill(i, move nodes)
     s.settle_edit()
-    s.relay(.None)
+    let turned: Vec<u64> = if waited { [i] } else { [] }
+    s.relay(.None, turned, now)
 }
 /// Puts one more node into a folder.
 pub fn State.add(mut s: State, parent: Option<str>, move node: Node) {
@@ -208,28 +190,37 @@ pub fn State.put(mut s: State, ids: [str], to: Option<str>) {
 pub fn State.set_mark(mut s: State, id: str, mark: Mark) {
     if s.nodes.find(id) is .Some(i) { s.nodes.set_mark(i, mark) }
 }
-/// Opens a folder whose content is here, or closes it.
-pub fn State.set_open(mut s: State, id: str, open: bool) {
+/// Opens a folder whose content is here, or closes it. It slides if it is told the time.
+pub fn State.set_open(mut s: State, id: str, open: bool, now: u64 = 0) {
     let .Some(i) = s.nodes.find(id) else { return }
     if !s.nodes.all[i].node.folder { return }
+    if s.nodes.all[i].open == open { return }
     s.nodes.all[i].open = open
-    s.relay(.Some(i))
+    s.relay(.Some(i), [i], now)
 }
 /// Closes every folder, for a button over the tree. What they hold stays known.
-pub fn State.close_all(mut s: State) {
+pub fn State.close_all(mut s: State, now: u64 = 0) {
+    let turned = [i for i in s.nodes.all[ROOT].kids if s.nodes.all[i].open]
     s.nodes.open_all(ROOT, false)
     let at = s.rows.picks.at()
     let last: Option<u64> = match at {
         .Some(row) => if s.nodes.lines[row].node == DRAFT { .None } else { .Some(s.nodes.lines[row].node) }
         .None => .None
     }
-    s.relay(last)
+    s.relay(last, turned, now)
 }
 /// Chooses a node and shows it, also in folders that are closed. Says whether it is here.
 pub fn State.choose(mut s: State, id: str, now: u64) -> bool {
     let .Some(i) = s.nodes.find(id) else { return false }
+    // The folder that shows takes those in it along.
+    let closed: Vec<u64> = []
+    let up = s.nodes.all[i].parent
+    while up != ROOT {
+        if !s.nodes.all[up].open { closed = [up] }
+        up = s.nodes.all[up].parent
+    }
     s.nodes.open_to(i)
-    s.relay(.None)
+    s.relay(.None, closed, now)
     if s.nodes.row_of(i) is .Some(row) { s.go(row, now) }
     true
 }
@@ -374,7 +365,7 @@ priv fn State.toggle(mut s: State, node: u64, deep: bool, mut cmds: ui.Cmds<Msg>
     let open = !s.nodes.all[node].open
     if deep { s.nodes.open_all(node, open) } else { s.nodes.all[node].open = open }
     let chosen = s.rows.picks.count()
-    s.relay(.Some(node))
+    s.relay(.Some(node), [node], cmds.now())
     if open && s.nodes.all[node].stock is .Unknown { return s.ask(node, mut cmds) }
     if s.rows.picks.count() != chosen { .Some(.Chose) } else { .None }
 }
@@ -413,13 +404,17 @@ pub fn State.on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out
                 let top = nodes.lines[i].top
                 top != DRAFT && kit.list.begins(nodes.all[top].node.name, letters)
             }
+            if s.rows.folds().is_empty() && !s.gone.is_empty() { s.gone = [] }
             let .Some(what) = move e else { return .None }
             return s.heed(move what, mut cmds)
         }
         .Toggle(r) => if s.nodes.at(r) is .Some(node) {
             let out = s.toggle(node, false, mut cmds)
-            // One that stayed in view would be gone when it closes.
-            if s.nodes.row_of(node) is .Some(row) { s.reveal(row, cmds.now()) }
+            // One that is open may stay at the top without its row.
+            let now = cmds.now()
+            if !s.nodes.all[node].open && s.nodes.row_of(node) is .Some(row) && s.is_under(row, now) {
+                s.reveal(row, now)
+            }
             return move out
         }
         .Rise(r) => if s.nodes.at(r) is .Some(node) && s.nodes.row_of(node) is .Some(row) {

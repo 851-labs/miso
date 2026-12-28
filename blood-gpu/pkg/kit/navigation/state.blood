@@ -14,12 +14,8 @@
 /// ```
 namespace kit.navigation
 
-/// A fold, a move and the scroll that keeps rows in place all take this long.
-const FOLD_NS: u64 = 215_000_000
 /// Content of a row that changes is mixed over this time.
 const MIX_NS: u64 = 140_000_000
-/// The first slice of a fold is in the frame that answers the click.
-priv const LEAD_NS: u64 = 8_333_333
 /// Letters typed within this time make one prefix.
 const TYPE_NS: u64 = 700_000_000
 
@@ -55,7 +51,8 @@ pub struct State {
     priv selection: Option<str> = .None
     /// A folder that has the keyboard while another row is selected.
     priv focus_group: Option<str> = .None
-    priv start: Option<u64> = .None
+    /// A fold, a move and the scroll that keeps rows in place, from 0 to 1.
+    priv fold: Option<ui.motion.Track> = .None
     /// The scroll that goes with the fold.
     priv slide: Option<(f32, f32)> = .None
     priv held: kit.scroll.Held = kit.scroll.Held.new()
@@ -73,6 +70,8 @@ pub struct State {
     /// The node around everything.
     priv box: ui.Id = ui.Id.none()
     priv calm: bool = false
+    /// How long the theme takes for what moves.
+    priv pace: f32 = 1.0
 }
 /// What a list starts with. See the fields of `State`.
 @derive(Copy) pub struct Options { pub top: f32 = 0.0, pub drags: bool = false, pub visits_headings: bool = false }
@@ -107,12 +106,24 @@ struct Rename { id: str, text: str, seen: bool = false }
 }
 
 fn State.pad(s: State) -> f32 { s.style.inset() }
-/// How far the fold is by the clock, eased, and as drawn: with Reduce Motion it is over at once.
+/// How far the fold is by the clock, and as drawn: with Reduce Motion it is over at once.
 fn State.clock(s: State, now: u64) -> f32 {
-    let .Some(start) = s.start else { return 1.0 }
-    if now >= start + FOLD_NS { return 1.0 }
-    let t = if now <= start { 0.0 } else { (now - start).to_f32() / FOLD_NS.to_f32() }
-    1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+    match s.fold { .Some(t) => ui.clamp01(t.sample(now).x), .None => 1.0 }
+}
+priv const SPEED_NS: u64 = 1_000_000
+/// How fast the end of the list moves, in points a second.
+priv fn State.speed(s: State, now: u64) -> f32 {
+    if s.fold is .None { return 0.0 }
+    let before = s.layout.height_at(s.progress(now.saturating_sub(SPEED_NS)))
+    (s.layout.height_at(s.progress(now)) - before) / (SPEED_NS.to_f32() / 1.0e9)
+}
+/// Starts a fold to the layout that was just set. One that goes the same way as the last goes on as fast.
+priv fn State.begin_fold(mut s: State, speed: f32, now: u64) {
+    let left = s.layout.target_origin(s.layout.slots.len()) - s.layout.height()
+    let v = if left.abs() > 1.0 { std.num.max(speed / left, 0.0) } else { 0.0 }
+    // Faster than this it would swing past the end.
+    let most = motion.TAU / (kit.UNFOLD.enter.duration * s.pace)
+    s.fold = .Some(kit.folding(motion.Pose { x: 0.0, v: std.num.min(v, most) }, 1.0, s.pace, now, 0.002))
 }
 fn State.progress(s: State, now: u64) -> f32 { if s.calm { 1.0 } else { s.clock(now) } }
 
@@ -123,13 +134,13 @@ pub fn State.above(s: State, now: u64) -> f32 { s.offset(now) }
 
 /// Everything the list scrolls over, in this moment.
 fn State.extent(s: State, now: u64) -> f32 {
-    let rows = if s.start.is_some() { s.layout.height_at(s.progress(now)) } else { s.layout.height() }
+    let rows = if s.fold.is_some() { s.layout.height_at(s.progress(now)) } else { s.layout.height() }
     s.top + std.f32.ceil(rows) + s.pad()
 }
 /// How far the rows are scrolled up in a window `h` tall.
 fn State.offset_in(s: State, now: u64, h: f32) -> f32 {
     let most = std.num.max(0.0, s.extent(now) - h)
-    if s.slide is .Some((from, to)) && s.start.is_some() {
+    if s.slide is .Some((from, to)) && s.fold.is_some() {
         return std.num.clamp(mix(from, to, s.progress(now)), 0.0, most)
     }
     let at = s.held.at(now)
@@ -190,20 +201,18 @@ priv fn State.change(
     if items != s.items {
         let at = s.offset(now)
         let view = std.num.max(0.0, s.held.view - s.top)
+        let speed = s.speed(now)
         s.layout.advance(s.progress(now))
         let anchor = s.anchor(at, view)
         if animated { s.keep_old(items, now) } else { s.mixes = [] }
         s.items = move items
         s.layout.held = s.carried()
         s.layout.set(s.items, animated, at, view)
-        s.start = if animated && s.layout.is_moving() {
-            .Some(if now > LEAD_NS { now - LEAD_NS } else { 0 })
-        } else {
-            .None
-        }
+        s.fold = .None
+        if animated && s.layout.is_moving() { s.begin_fold(speed, now) }
         s.slide = .None
         s.held.all = s.end()
-        if s.start.is_some() && at > 0.0 && anchor is .Some((id, key, origin))
+        if s.fold.is_some() && at > 0.0 && anchor is .Some((id, key, origin))
             && s.layout.index.get_cloned(id) is .Some(next) && s.layout.slots[next].key == key {
             let by = s.layout.target_origin(next) - origin
             if by != 0.0 {
@@ -211,7 +220,7 @@ priv fn State.change(
                 s.slide = .Some((at, at + by))
             }
         }
-        if s.start is .None && s.held.roll is .Rest { .. } { s.held.put(at) }
+        if s.fold is .None && s.held.roll is .Rest { .. } { s.held.put(at) }
         if s.drag is .Some(d) && !s.layout.index.contains(d.id) { s.drag = .None }
         if s.rename is .Some(r) && !s.layout.index.contains(r.id) { s.rename = .None }
     } else if pace is .AtOnce { s.finish() }
@@ -251,11 +260,11 @@ priv fn State.keep_old(mut s: State, items: Vec<Item>, now: u64) {
 }
 
 /// Ends a fold that has run out. Call it before anything that reads the layout.
-fn State.settle(mut s: State, now: u64) { if s.start.is_some() && s.clock(now) >= 1.0 { s.finish() } }
+fn State.settle(mut s: State, now: u64) { if s.fold.is_some() && s.clock(now) >= 1.0 { s.finish() } }
 /// Puts every row in its place at once.
 fn State.finish(mut s: State) {
-    if s.start is .None { return }
-    s.start = .None
+    if s.fold is .None { return }
+    s.fold = .None
     s.layout.advance(1.0)
     s.held.all = s.end()
     if s.slide is .Some((_, to)) {
@@ -292,7 +301,7 @@ pub fn State.reveal(mut s: State, id: str, now: u64) {
     let from = s.offset(now)
     let desired = if s.slide is .Some((_, to)) { to } else { from }
     let to = s.shown_at(i, desired, s.held.view)
-    if s.start is .None {
+    if s.fold is .None {
         if to != from { s.held.put(to) }
         return
     }
