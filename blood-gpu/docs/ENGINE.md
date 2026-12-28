@@ -41,8 +41,8 @@ Blood, in `pkg/ui`:
 | `file_drop.blood` | files that a browser of files takes by their paths, and lends |
 | `glass.blood` | glass and materials, declared as views |
 | `look.blood` | how the Mac looks now: appearance, accent, accessibility options, system colors |
-| `menu_host.blood` | the menu bar, context menus, alerts and file panels as data |
-| `menu_kept.blood` | the menus, alerts and file panels of a window without a screen, for a tool to answer |
+| `menu_host.blood` | the menu bar, context menus, alerts, file panels and the photo picker as data |
+| `menu_kept.blood` | the menus, alerts, file panels and photo pickers of a window without a screen, for a tool to answer |
 | `picture.blood` | pictures by name, which the renderer paints and keeps |
 | `touch.blood` | which control is pressed, held and for how long, dragged or focused, for `draw` |
 | `walk.blood` | a row of buttons that is one stop for Tab, with the arrow keys inside it |
@@ -82,6 +82,7 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `pane_menus_mac.inc` | the menu bar for the pane with the keyboard: the multiplexer's menus around those of its app |
 | `pane_drops_mac.inc`, `pane_blob_mac.h` | drags over panes and out of them, and more bytes for an app in a pane than a message holds |
 | `panels_mac.inc` | the share sheet and Quick Look for files, also for the apps in panes |
+| `photos_mac.inc` | the photo picker, which macOS runs beside the app, and the copies of what was chosen |
 | `pane_access_mac.inc` | what VoiceOver knows of the apps in panes: the window has a copy of their trees |
 | `cover_mac.inc` | leaves out the frames of a window that nobody can see |
 | `drag_mac.inc` | the clipboard and drags, for `drop.blood` |

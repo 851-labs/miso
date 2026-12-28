@@ -161,6 +161,7 @@ extern uint64_t blood_ui_pick_menu_item(uint64_t host, uint64_t id);
 extern uint64_t blood_ui_ask(uint64_t host, uint64_t kind, uint64_t token, const uint8_t *wire_ptr, uint64_t wire_len);
 extern uint64_t blood_ui_answers(uint64_t host, uint64_t token, uint8_t *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_parcels(uint64_t host, uint64_t from, uint8_t *out_ptr, uint64_t out_len);
+extern uint64_t blood_ui_look_at(const uint8_t *paths_ptr, uint64_t paths_len, uint8_t *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_answer_drop(uint64_t host, uint64_t takes);
 extern uint64_t blood_ui_send_parcel(uint64_t host, float x, float y, float w, float h, float radius, const uint8_t *parcel_ptr, uint64_t parcel_len);
 extern uint64_t blood_ui_lend_files(uint64_t host, uint64_t movable, const uint8_t *files_ptr, uint64_t files_len);

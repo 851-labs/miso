@@ -7,7 +7,7 @@
 // are on the main thread. Each side leaves its autorelease pools balanced before it switches.
 
 enum { UI_ANSWER_POPUP = 1u, UI_ANSWER_BAR = 2u, UI_ANSWER_DIALOG = 3u };
-enum { UI_ASK_BAR = 1u, UI_ASK_ALERT = 2u, UI_ASK_FILES = 3u, UI_ASK_SHEET = 4u };
+enum { UI_ASK_BAR = 1u, UI_ASK_ALERT = 2u, UI_ASK_FILES = 3u, UI_ASK_SHEET = 4u, UI_ASK_PHOTOS = 5u };
 
 // ---- Two stacks
 
@@ -522,9 +522,13 @@ static void sheet_opens(uint64_t host) {
     g_sheets[@(window_host(host))] = @(host);
 }
 
-static void sheet_answers(uint64_t host, uint32_t id, uint32_t token) {
+static void sheet_ends(uint64_t host) {
     // The pane may be gone by now, and nobody knows its window any more.
     [g_sheets removeObjectsForKeys:[g_sheets allKeysForObject:@(host)]];
+}
+
+static void sheet_answers(uint64_t host, uint32_t id, uint32_t token) {
+    sheet_ends(host);
     push_answer(host, UI_ANSWER_DIALOG, id, token);
 }
 
@@ -723,6 +727,18 @@ static void open_alert(uint64_t host, uint32_t token, NSData *wire) {
     }];
 }
 
+// Each path after its length.
+static NSData *paths_wire(NSArray<NSString *> *paths) {
+    NSMutableData *out = [NSMutableData data];
+    for (NSString *each in paths) {
+        NSData *path = [each dataUsingEncoding:NSUTF8StringEncoding];
+        uint32_t n = NSSwapHostIntToLittle((uint32_t)path.length);
+        [out appendBytes:&n length:4];
+        [out appendData:path];
+    }
+    return out;
+}
+
 static void open_files(uint64_t host, uint32_t token, NSData *wire) {
     Wire w = { .at = wire.bytes, .end = (const uint8_t *)wire.bytes + wire.length };
     uint32_t flags = wire_number(&w, 1);
@@ -751,18 +767,14 @@ static void open_files(uint64_t host, uint32_t token, NSData *wire) {
     [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse code) {
         if (code == NSModalResponseOK) {
             NSArray<NSURL *> *urls = [panel isKindOfClass:[NSOpenPanel class]] ? ((NSOpenPanel *)panel).URLs : panel.URL ? @[ panel.URL ] : @[];
-            NSMutableData *paths = [NSMutableData data];
-            for (NSURL *url in urls) {
-                NSData *path = [url.path dataUsingEncoding:NSUTF8StringEncoding];
-                uint32_t n = NSSwapHostIntToLittle((uint32_t)path.length);
-                [paths appendBytes:&n length:4];
-                [paths appendData:path];
-            }
-            keep_answer(host, token, paths);
+            keep_answer(host, token, paths_wire([urls valueForKey:@"path"]));
         }
         sheet_answers(host, code == NSModalResponseOK, token);
     }];
 }
+
+// photos_mac.inc
+static void open_photos(uint64_t host, uint32_t token, NSData *wire);
 
 static bool ask_for(uint64_t host, uint64_t kind, uint64_t token, const uint8_t *bytes, uint64_t len) {
     {
@@ -781,6 +793,7 @@ static bool ask_for(uint64_t host, uint64_t kind, uint64_t token, const uint8_t 
         if (kind == UI_ASK_BAR) set_menu_bar(host, (uint32_t)token, wire);
         else if (kind == UI_ASK_ALERT) open_alert(host, (uint32_t)token, wire);
         else if (kind == UI_ASK_FILES) open_files(host, (uint32_t)token, wire);
+        else if (kind == UI_ASK_PHOTOS) open_photos(host, (uint32_t)token, wire);
     });
     return 1;
 }

@@ -328,6 +328,25 @@ uint64_t blood_ui_parcels(uint64_t host, uint64_t from, uint8_t *out, uint64_t c
     }
 }
 
+// What the files at `paths` are, each after its length. Without `out` it looks at them and only returns the size.
+uint64_t blood_ui_look_at(const uint8_t *paths, uint64_t len, uint8_t *out, uint64_t cap) {
+    static NSData *looked;
+    @autoreleasepool {
+        if (cap == 0uLL) {
+            NSMutableData *all = [NSMutableData data];
+            Wire wire = { .at = paths, .end = paths + len };
+            for (uint32_t i = 0; i < PARCELS_MAX && wire.at < wire.end; i++) {
+                NSString *path = wire_text(&wire, 4);
+                if (wire.bad) break;
+                if (!path.absolutePath) continue;
+                put_parcel(all, look_at_file([NSURL fileURLWithPath:path], true), [@"file:" stringByAppendingString:path], path.lastPathComponent);
+            }
+            looked = all;
+        } else if (out && cap >= looked.length) memcpy(out, looked.bytes, looked.length);
+        return looked.length;
+    }
+}
+
 // ---- A drag over a window
 
 @class UiCarried, UiDragSource;
@@ -637,6 +656,16 @@ static void take_drops(NSView *view) {
 // The longest side of a picture that is painted for another app.
 #define CARRIED_SIDE 8192u
 
+// The name of an image as a file has it, without its ending.
+static NSString *image_stem(NSString *title, NSString *otherwise) {
+    if (!title) return otherwise;
+    NSString *name = [title stringByReplacingOccurrencesOfString:@"/" withString:@"-"];
+    name = [[name stringByReplacingOccurrencesOfString:@":" withString:@"-"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([[UTType typeWithFilenameExtension:name.pathExtension] conformsToType:UTTypeImage]) name = name.stringByDeletingPathExtension;
+    while ([name hasPrefix:@"."]) name = [name substringFromIndex:1];
+    return name.length ? name : otherwise;
+}
+
 // One file, picture or text on its way out. It keeps the bytes of a held one, which may be released before they are asked for.
 @interface UiCarried : NSObject <NSPasteboardItemDataProvider, NSFilePromiseProviderDelegate>
 @property NSString *source, *name;
@@ -687,11 +716,7 @@ static void take_drops(NSView *view) {
 - (NSString *)filePromiseProvider:(NSFilePromiseProvider *)provider fileNameForType:(NSString *)type {
     (void)provider;
     (void)type;
-    NSString *name = [self.name stringByReplacingOccurrencesOfString:@"/" withString:@"-"];
-    name = [[name stringByReplacingOccurrencesOfString:@":" withString:@"-"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if ([[UTType typeWithFilenameExtension:name.pathExtension] conformsToType:UTTypeImage]) name = name.stringByDeletingPathExtension;
-    while ([name hasPrefix:@"."]) name = [name substringFromIndex:1];
-    return [name.length ? name : @"Image" stringByAppendingPathExtension:@"png"];
+    return [image_stem(self.name, @"Image") stringByAppendingPathExtension:@"png"];
 }
 - (void)filePromiseProvider:(NSFilePromiseProvider *)provider writePromiseToURL:(NSURL *)url completionHandler:(void (^)(NSError *))done {
     (void)provider;
