@@ -1207,7 +1207,8 @@ fragment float4 fs_edge(
     float3 c;
     if (how.x > 0.5f) {
         // Under a bar. The mask runs from 1 at the edge of the window to less at the end of the bar.
-        float far = how.y > 0.0f ? pt.y - lo.y : hi.y - pt.y, h = q.rect.w;
+        bool left = how.y > 1.5f;
+        float far = left ? pt.x - lo.x : how.y > 0.0f ? pt.y - lo.y : hi.y - pt.y, h = left ? q.rect.z : q.rect.w;
         float ramp = min(32.0f, h * 0.5f);
         float t = saturate((far - h + 2.0f * ramp) / (2.0f * ramp));
         float mask = 1.0f - (1.0f - how.z) * (t < 0.5f ? 2.0f * t * t : 1.0f - 2.0f * (1.0f - t) * (1.0f - t));

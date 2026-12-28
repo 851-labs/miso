@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Code scrolls under the toolbar, the tabs and the lines that stay at the top in Agents, with one blur behind them all. Scrolled sideways, it goes on under the line numbers, in Miso Code too. The words of code in a text are in the middle of their chip, in the Metal prototype.
 - Switches and tabs move as on the Mac: the thumb grows into glass as it is pressed, gives a little as it crosses, and the words under it get larger. A segment shows a press at once, in the Metal prototype.
 - The blur under a toolbar and glass have the right brightness in apps that show in a pane of Miso, where they were too dark, and an app there can be light or dark by itself, in the Metal prototype.
 - Glass looks much closer to the Mac’s own: the light along its rim, how it bends and blurs what is under it, and the shadow of panels. A switch or a tab that you hold turns into the same drop of glass as in macOS. Dark glass is as bright and colorful as Apple’s, and dimmer for words with Increase Contrast, in the Metal prototype.
