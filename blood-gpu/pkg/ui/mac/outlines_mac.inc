@@ -33,13 +33,20 @@ static const UiOutline *outline_named(const uint8_t *name, size_t len) {
 /// Whether its own colors go beyond sRGB. Such an icon needs a bitmap in Display P3 to keep them.
 static bool outline_is_p3(const UiOutline *k) { return k->meshes && k->meshes->side > 0; }
 
+/// Whether it is drawn on a grid, at one weight.
+static bool outline_on_grid(const UiOutline *k) { return k->layers && !k->step; }
+
 /// How many pixels one unit is, with `px` pixels to a point size.
 static double outline_unit(const UiOutline *k, double px) {
-    return k->layers ? px * 16.0 / 13.0 / k->view_box[3] : px * OUTLINE_SCALE / 100.0;
+    return outline_on_grid(k) ? px * 16.0 / 13.0 / k->view_box[3] : px * OUTLINE_SCALE / 100.0;
 }
 
 /// Where the reading of an outline is, one layer after the other.
 typedef struct { const char *command; const float *at, *step; } OutlineCursor;
+
+/// Takes away the rounding of the artwork. An edge that is off a whole pixel by less than a thousandth can make Core
+/// Graphics fill one more row.
+static double outline_snap(double px) { return round(px * 256.0) / 256.0; }
 
 /// The next layer with the middle of the outline at (0, 0) and y going up, `s` pixels to a unit.
 static CGPathRef outline_path(const UiOutline *k, OutlineCursor *from, double weight, double s) {
@@ -55,6 +62,7 @@ static CGPathRef outline_path(const UiOutline *k, OutlineCursor *from, double we
             double x = a[0], y = a[1];
             if (d) { x += d[0] * weight; y += d[1] * weight; d += 2; }
             p[i] = CGPointMake((x - middle_x) * s, (middle_y - y) * s);
+            if (k->step) p[i] = CGPointMake(outline_snap(p[i].x), outline_snap(p[i].y));
         }
         if (*c == 'M') CGPathMoveToPoint(path, NULL, p[0].x, p[0].y);
         else if (*c == 'L') CGPathAddLineToPoint(path, NULL, p[0].x, p[0].y);
@@ -143,14 +151,19 @@ static void draw_layers(CGContextRef ctx, const UiOutline *k, bool colored, doub
 /// Fills a `w` by `h` bitmap that stands for `real_w` by `real_h` pixels, with `px` pixels to a point size.
 /// `colored` asks for the icon's own colors, if it has any.
 static void draw_outline(CGContextRef ctx, const UiOutline *k, uint8_t weight, bool colored, double px, double w, double h, double real_w, double real_h) {
-    if (k->layers) {
+    if (outline_on_grid(k)) {
         CGContextScaleCTM(ctx, w / real_w, h / real_h);
         draw_layers(ctx, k, colored, px, real_w, real_h);
         return;
     }
     OutlineCursor from = { k->commands, k->at, k->step };
-    CGPathRef path = outline_path(k, &from, outline_weights[weight < 9u ? weight : 0u], outline_unit(k, px));
-    CGRect ink = CGPathGetBoundingBox(path);
+    const double heavy = outline_weights[weight < 9u ? weight : 0u], s = outline_unit(k, px);
+    CGRect ink = CGRectNull;
+    while (*from.command) {
+        CGPathRef path = outline_path(k, &from, heavy, s);
+        ink = CGRectUnion(ink, CGPathGetBoundingBox(path));
+        CGPathRelease(path);
+    }
     // A box that is too small shrinks the symbol instead of cutting it off.
     double fit = fmin(1.0, fmin(real_w / fmax(ink.size.width, 0.01), real_h / fmax(ink.size.height, 0.01)));
     CGContextScaleCTM(ctx, w / real_w, h / real_h);
@@ -159,10 +172,15 @@ static void draw_outline(CGContextRef ctx, const UiOutline *k, uint8_t weight, b
     double y = round(real_h / 2.0 + ink.origin.y * fit) - ink.origin.y * fit;
     CGContextTranslateCTM(ctx, x, y);
     CGContextScaleCTM(ctx, fit, fit);
-    CGContextAddPath(ctx, path);
-    CGContextSetGrayFillColor(ctx, 0.0, 1.0);
-    if (k->even_odd) CGContextEOFillPath(ctx); else CGContextFillPath(ctx);
-    CGPathRelease(path);
+    from = (OutlineCursor){ k->commands, k->at, k->step };
+    for (const uint8_t *layer = k->layers; *from.command;) {
+        CGPathRef path = outline_path(k, &from, heavy, s);
+        CGContextAddPath(ctx, path);
+        const uint8_t cover = layer ? *layer++ : 100u;
+        CGContextSetGrayFillColor(ctx, 0.0, (cover & 0x7f) / 100.0);
+        if (k->even_odd || cover & UI_OUTLINE_EVEN_ODD) CGContextEOFillPath(ctx); else CGContextFillPath(ctx);
+        CGPathRelease(path);
+    }
 }
 
 #if !TARGET_OS_IOS
