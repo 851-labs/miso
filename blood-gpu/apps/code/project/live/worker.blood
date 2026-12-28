@@ -42,10 +42,20 @@ fn serve_with(
                 continue
             }
             let root = worker.turn(project).with { mut p => p.state.open.clone() }
-            if asked.job is .Names | .Branch && root is .Some(root) {
+            if asked.job is .Names | .Branch | .Ignored(_) && root is .Some(root) {
+                let about: About = if asked.job is .Ignored(folder) {
+                    let .Some(paths) = project.with({ p => p.state.paths_in(folder) }) else {
+                        worker.turn(project).with { mut p =>
+                            reply(p, asked, .Failed { path: folder.clone(), why: .Missing })
+                        }
+                        continue
+                    }
+                    .Ignored { folder: folder.clone(), paths }
+                } else if asked.job is .Names { .Names } else { .Branch }
                 // This task saves too, so it can't wait for room.
-                if questions.try_send(Question { ticket: asked.ticket, root, names: asked.job is .Names }) is .Err(_) {
-                    worker.turn(project).with { mut p => reply(p, asked, .Failed { path: "", why: .Busy }) }
+                if questions.try_send(Question { ticket: asked.ticket, root, about: move about }) is .Err(_) {
+                    let path = if asked.job is .Ignored(folder) { folder.clone() } else { "" }
+                    worker.turn(project).with { mut p => reply(p, asked, .Failed { path, why: .Busy }) }
                 }
                 continue
             }
@@ -99,25 +109,26 @@ fn join_news(old: code.project.Heard, mut new: code.project.Heard) -> bool {
     true
 }
 
-/// A folder, and whether it is about its names or its branch.
-priv struct Question { ticket: core.Ticket, root: str, names: bool }
+/// The project's folder, and what git is asked about it.
+priv struct Question { ticket: core.Ticket, root: str, about: About }
+priv enum About { Names, Branch, Ignored { folder: str, paths: Vec<str> } }
 priv fn find_names(
     questions: std.sync.Channel<Question>, project: std.sync.Mutex<worker.Ledger<Known, code.project.Heard>>
 ) needs { std.sys.Fs, std.sys.Process, worker.Wake } {
     while (try questions.recv()) is .Ok(q) {
-        if !q.names {
-            let found = branch_of(q.root, GIT)
-            worker.turn(project).with { mut p =>
-                p.post(code.project.Heard { ticket: .Some(q.ticket), event: .Branch(found) })
+        let event: code.project.Event = match q.about {
+            .Branch => .Branch(branch_of(q.root, GIT))
+            .Ignored { folder, paths } => .Ignored { folder: folder.clone(), paths: ignored(q.root, GIT, paths) }
+            .Names => {
+                let (files, more) = names(q.root, GIT) { =>
+                    // Nobody wants those of a project that was closed, and the next one waits.
+                    !std.tasks.scope_cancelled() && project.with({ p => p.state.open == .Some(q.root.clone()) })
+                }
+                .Names { files, more }
             }
-            continue
-        }
-        let (files, more) = names(q.root, GIT) { =>
-            // Nobody wants those of a project that was closed, and the next one waits.
-            !std.tasks.scope_cancelled() && project.with({ p => p.state.open == .Some(q.root.clone()) })
         }
         worker.turn(project).with { mut p =>
-            p.post(code.project.Heard { ticket: .Some(q.ticket), event: .Names { files, more } })
+            p.post(code.project.Heard { ticket: .Some(q.ticket), event })
         }
     }
 }
@@ -157,7 +168,10 @@ fn do_job(
         .LetGo(path) => worker.turn(project).with { mut p => p.state.let_go(path) }
         .Settle { .. } => ()
         // With a project open it went to `find_names`.
-        .Names | .Branch => worker.turn(project).with { mut p => reply(p, asked, .Failed { path: "", why: .Missing }) }
+        .Names | .Branch | .Ignored(_) => {
+            let path = if asked.job is .Ignored(folder) { folder.clone() } else { "" }
+            worker.turn(project).with { mut p => reply(p, asked, .Failed { path, why: .Missing }) }
+        }
         .Recents => {
             let all = recents(folder)
             worker.turn(project).with { mut p => reply(p, asked, .Recents(all)) }
@@ -259,7 +273,7 @@ priv fn in_project(
             .Trashed { path: path.clone() }
         }
         .Restore { root, trashed } => .Restored { path: o.restore(root, trashed)? }
-        .Open(_) | .Close | .LetGo(_) | .Names | .Branch | .Recents | .Forget(_) | .Settle { .. }
+        .Open(_) | .Close | .LetGo(_) | .Names | .Branch | .Ignored(_) | .Recents | .Forget(_) | .Settle { .. }
         | .Reveal { .. } => {
             fail code.project.Fault.Other
         }
