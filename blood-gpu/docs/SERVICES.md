@@ -115,6 +115,7 @@ What is lost with each, and what comes back, is in a `remote.Book` in `client/co
 In Agents:
 
 - `agents.server --attach` is what `pkg/remote` starts. It looks for `agents.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Agents`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
+- Folders and files are read by four tasks of the server, without its lock, so a slow disk holds up no message to an agent. The service is `agents.shared.files.Look`, and it only reads.
 - The server ends ten seconds after the last window closed and the last agent stopped. The next window starts the one of its own version. An older one that is still at work is not disturbed: the new window says so.
 - Each turn is a new run of the harness, which goes on with its own session. `apps/agents/server/harness` turns its lines into `Event`s, and needs no program for its tests. `apps/agents/server/runs` starts the programs, with the environment of the person’s login shell.
 - Claude Code and Codex talk over their input and output. OpenCode has a site on this Mac instead, one for each turn, with a password that only the server knows. It ends with the turn.

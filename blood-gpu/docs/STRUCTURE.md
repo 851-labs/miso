@@ -34,6 +34,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/file-explorer/server/crash-tester`. It has no window |
 | Branches, commits and changes of a git repository | `apps/git/shared/repository`, and `apps/git/server` for the program that runs git |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/agents/shared/conversation`. `book.blood` there has all of them |
+| What a window sees of the files on the Mac of the agents | `apps/agents/shared/files`, answered in `apps/agents/server/runs/looks.blood` |
 | What a harness is told and what its words mean, and how it is run | `apps/agents/server/harness`, and `apps/agents/server/runs` |
 | A control, a color, a font size | `pkg/kit` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |

@@ -17,10 +17,16 @@ pub struct Turn {
 /// A program that is there, or about to be.
 priv struct Running { number: u64, chat: agents.shared.conversation.ChatId, is_stopped: bool = false }
 
+/// A seat with somebody in it, and the last round of `worker.Line.settle` that they asked about.
+priv struct Taken { seat: u64, visit: u64, round: u64 = 0 }
+
 pub struct Hall {
     priv book: agents.shared.conversation.Book = agents.shared.conversation.Book.new()
-    /// The seats that are taken, and the last round of `worker.Line.settle` that each asked about.
-    priv seats: Vec<(u64, u64)> = []
+    priv seats: Vec<Taken> = []
+    /// How often somebody sat down.
+    priv visits: u64 = 0
+    /// What windows want to see of the disk.
+    priv looks: Vec<Question> = []
     priv running: Vec<Running> = []
     /// Turns that wait for the program of the last one to be gone. It may still write down the session.
     priv waiting: Vec<(agents.shared.conversation.ChatId, Turn)> = []
@@ -39,15 +45,22 @@ pub shareable service Bells {
     /// There is a turn to run. Each call lets one task go on.
     fn begin()
     fn wait_turn() -> bool
+    /// The same for what a window wants to see.
+    fn look()
+    fn wait_look() -> bool
 }
 pub layer Bells.New: Bells {
     let seats: Vec<std.sync.Channel<()>> = new_bells()
     let turns: std.sync.Channel<()> = std.sync.Channel.unbounded<()>()
-    defer end_bells(move seats, move turns)
+    // As many as questions can wait, see `MOST_LOOKS`.
+    let looks: std.sync.Channel<()> = std.sync.Channel.unbounded<()>()
+    defer end_bells(move seats, move turns, move looks)
     fn ring(seat: u64) { let _ = seats[seat].try_send(()) }
     fn wait(seat: u64) -> bool { (try seats[seat].recv()) is .Ok(_) }
     fn begin() { let _ = turns.try_send(()) }
     fn wait_turn() -> bool { (try turns.recv()) is .Ok(_) }
+    fn look() { let _ = looks.try_send(()) }
+    fn wait_look() -> bool { (try looks.recv()) is .Ok(_) }
 }
 priv fn new_bells() -> Vec<std.sync.Channel<()>> {
     let all = Vec.new_linear<std.sync.Channel<()>>()
@@ -56,10 +69,11 @@ priv fn new_bells() -> Vec<std.sync.Channel<()>> {
     move all
 }
 priv fn end_bells(
-    move seats: Vec<std.sync.Channel<()>>, move turns: std.sync.Channel<()>
+    move seats: Vec<std.sync.Channel<()>>, move turns: std.sync.Channel<()>, move looks: std.sync.Channel<()>
 ) {
     for bell in move seats { std.sync.Channel.release(move bell) }
     std.sync.Channel.release(move turns)
+    std.sync.Channel.release(move looks)
 }
 
 /// With the chats that were kept. It lives in a lock, and whoever changes it calls `tell` after that.
@@ -74,7 +88,7 @@ pub fn close(move hall: std.sync.Mutex<Hall>) { let _ = std.sync.Mutex.into_inne
 
 /// Tells everybody what came of a change in the book.
 priv fn tell(hall: std.sync.Mutex<Hall>) needs { Bells } {
-    let (turns, seats) = hall.with { mut r => (r.assign(), [s.0 for s in r.seats]) }
+    let (turns, seats) = hall.with { mut r => (r.assign(), [s.seat for s in r.seats]) }
     for _ in 0..turns { Bells.begin() }
     for s in seats { Bells.ring(s) }
 }
@@ -120,19 +134,38 @@ priv fn Hall.program(r: Hall, harness: agents.shared.conversation.Harness) -> st
 }
 priv fn Hall.run(r: Hall, run: u64) -> Option<u64> { r.running.find_index({ x => x.number == run }) }
 
+/// Whether nobody else took the seat since that visit.
+fn Hall.is_there(r: Hall, seat: u64, visit: u64) -> bool {
+    r.seats.any({ s => s.seat == seat && s.visit == visit })
+}
+
+/// Puts a question down for the tasks. False if there are too many already.
+fn Hall.wants(mut r: Hall, move q: Question) -> bool {
+    if r.looks.len() >= MOST_LOOKS { return false }
+    r.looks.push(move q)
+    true
+}
+fn Hall.next_look(mut r: Hall) -> Option<Question> { r.looks.try_remove(0) }
+/// The answer goes to whoever asked, if they are still there.
+fn Hall.show(mut r: Hall, q: Question, move answer: agents.shared.files.Answer) {
+    if r.is_there(q.seat, q.visit) { r.book.show(q.seat, q.ticket, move answer) }
+}
+
 // For the windows.
 
 pub fn join(hall: std.sync.Mutex<Hall>, seat: u64) needs { Bells } {
     hall.with { mut r =>
         r.book.join(seat)
-        r.seats.push((seat, 0))
+        r.visits += 1
+        r.seats.push(Taken { seat, visit: r.visits })
     }
     tell(hall)
 }
 pub fn leave(hall: std.sync.Mutex<Hall>, seat: u64) needs { Bells } {
     hall.with { mut r =>
         r.book.leave(seat)
-        r.seats.retain { s => s.0 != seat }
+        r.seats.retain { s => s.seat != seat }
+        r.looks.retain { q => q.seat != seat }
     }
     tell(hall)
 }
@@ -140,19 +173,25 @@ pub fn ask(
     hall: std.sync.Mutex<Hall>, seat: u64, move asked: agents.shared.conversation.Asked
 ) needs { std.sys.Clock, Bells } {
     let now = seconds()
-    hall.with { mut r =>
-        if asked.ask is .Settle(round) {
-            for i in 0..r.seats.len() { if r.seats[i].0 == seat { r.seats[i].1 = round } }
+    let looks = hall.with { mut r =>
+        let i = r.seats.find_index({ s => s.seat == seat }) ?? return false
+        if asked.ask is .Settle(round) { r.seats[i].round = round }
+        if asked.ask is .Look(ask) {
+            let (visit, ticket) = (r.seats[i].visit, asked.ticket)
+            if r.wants(Question { seat, visit, ticket, ask: ask.clone() }) { return true }
+            r.book.show(seat, ticket, .Failed { path: ask.path(), why: .Busy })
         }
         r.book.ask(seat, asked.clone(), now)
+        false
     }
+    if looks { Bells.look() }
     tell(hall)
 }
 /// The last round, and everything that this seat hasn't heard.
 pub fn take(hall: std.sync.Mutex<Hall>, seat: u64) -> (u64, Vec<agents.shared.conversation.Heard>) {
     hall.with { mut r =>
         let round: u64 = 0
-        for s in r.seats { if s.0 == seat { round = s.1 } }
+        for s in r.seats { if s.seat == seat { round = s.round } }
         (round, r.book.take(seat))
     }
 }
