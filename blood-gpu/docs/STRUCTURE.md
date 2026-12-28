@@ -6,7 +6,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 
 | Folder | What it is |
 |---|---|
-| `apps/agents` | Agents, a window for Claude Code, Codex and OpenCode. The agents in it are made up so far |
+| `apps/agents` | Agents, a window for Claude Code, Codex and OpenCode. The last one is still to come |
 | `apps/code` | Miso Code |
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
@@ -34,6 +34,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/file-explorer/server/crash-tester`. It has no window |
 | Branches, commits and changes of a git repository | `apps/git/shared/repository`, and `apps/git/server` for the program that runs git |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/agents/shared/conversation`. `book.blood` there has all of them |
+| What a harness is told and what its words mean, and how it is run | `apps/agents/server/harness`, and `apps/agents/server/runs` |
 | A control, a color, a font size | `pkg/kit` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
 | The view of changes in files, and patches | `pkg/diff` |
@@ -156,7 +157,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/miso` | Miso, a window whose panes are apps of other processes | `miso.panes`, `miso.layout.live`, `miso.layout`, `miso.installed.live`, `miso.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/miso/layout` | The tabs of Miso and the panes in them, as plain data | |
 | `apps/miso/installed` | The apps that are installed in Miso, and the service that installs and removes them | `core` |
-| `apps/agents` | Agents, a window for Claude Code, Codex and OpenCode | `agents.client`, `agents.shared.conversation`, `replay`, `ui` |
+| `apps/agents` | Agents, a window for Claude Code, Codex and OpenCode | `ui`, `replay`, `agents.client`, `agents.client.connection`, `agents.shared.conversation`, `remote`, `core`, `worker`, `bell` |
 | `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.far`, `shell`, `remote`, `worker`, `bell`, `ui` |
 | `apps/pixelbook` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |
 | `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |

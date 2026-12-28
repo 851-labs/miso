@@ -1,0 +1,220 @@
+/// Where everybody meets: the windows, which sit in seats, and the tasks that run the agents. The `Book` decides, and
+/// here is who has to hear of it.
+namespace agents.server.runs
+
+/// So many windows and other clients at once.
+pub const SEATS: u64 = 32
+
+/// A turn for one of the tasks that run them.
+pub struct Turn {
+    /// No other turn has this number.
+    pub run: u64
+    pub order: agents.server.harness.Order
+    pub program: str
+    pub env: Vec<str>
+}
+/// A program that is there, or about to be.
+priv struct Running { number: u64, chat: agents.shared.conversation.ChatId, is_stopped: bool = false }
+
+pub struct Hall {
+    priv book: agents.shared.conversation.Book = agents.shared.conversation.Book.new()
+    /// The seats that are taken, and the last round of `worker.Line.settle` that each asked about.
+    priv seats: Vec<(u64, u64)> = []
+    priv running: Vec<Running> = []
+    /// Turns that wait for the program of the last one to be gone. It may still write down the session.
+    priv waiting: Vec<(agents.shared.conversation.ChatId, Turn)> = []
+    priv found: Vec<agents.shared.conversation.Found> = []
+    priv env: Vec<str> = []
+    priv made: u64 = 0
+    /// Turns that the next free task takes.
+    priv ready: Vec<Turn> = []
+}
+/// What the tasks wait for.
+pub shareable service Bells {
+    /// There is news for this seat.
+    fn ring(seat: u64)
+    /// Each of these is false when its task was cancelled.
+    fn wait(seat: u64) -> bool
+    /// There is a turn to run. Each call lets one task go on.
+    fn begin()
+    fn wait_turn() -> bool
+}
+pub layer Bells.New: Bells {
+    let seats: Vec<std.sync.Channel<()>> = new_bells()
+    let turns: std.sync.Channel<()> = std.sync.Channel.unbounded<()>()
+    defer end_bells(move seats, move turns)
+    fn ring(seat: u64) { let _ = seats[seat].try_send(()) }
+    fn wait(seat: u64) -> bool { (try seats[seat].recv()) is .Ok(_) }
+    fn begin() { let _ = turns.try_send(()) }
+    fn wait_turn() -> bool { (try turns.recv()) is .Ok(_) }
+}
+priv fn new_bells() -> Vec<std.sync.Channel<()>> {
+    let all = Vec.new_linear<std.sync.Channel<()>>()
+    // One ring is enough for whoever looks after it.
+    for _ in 0..SEATS { all.push_linear(std.sync.Channel.new<()>(1)) }
+    move all
+}
+priv fn end_bells(
+    move seats: Vec<std.sync.Channel<()>>, move turns: std.sync.Channel<()>
+) {
+    for bell in move seats { std.sync.Channel.release(move bell) }
+    std.sync.Channel.release(move turns)
+}
+
+/// With the chats that were kept. It lives in a lock, and whoever changes it calls `tell` after that.
+pub fn Hall.new(move kept: Vec<agents.shared.conversation.Kept>) -> Hall needs { std.sys.Clock } {
+    let h = Hall {}
+    h.book.load(move kept, seconds())
+    h
+}
+fn seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+pub fn close(move hall: std.sync.Mutex<Hall>) { let _ = std.sync.Mutex.into_inner(move hall) }
+
+/// Tells everybody what came of a change in the book.
+priv fn tell(hall: std.sync.Mutex<Hall>) needs { Bells } {
+    let (turns, seats) = hall.with { mut r => (r.assign(), [s.0 for s in r.seats]) }
+    for _ in 0..turns { Bells.begin() }
+    for s in seats { Bells.ring(s) }
+}
+/// Makes turns of what the book wants to be done.
+/// Gives how many can begin.
+priv fn Hall.assign(mut r: Hall) -> u64 {
+    let begun: u64 = 0
+    for job in move r.book.take_jobs() {
+        match move job {
+            .Stop(chat) | .Forget(chat) => {
+                r.waiting.retain { w => w.0 != chat }
+                for i in 0..r.running.len() { if r.running[i].chat == chat { r.running[i].is_stopped = true } }
+            }
+            .Turn { chat, harness, folder, model, session, text } => {
+                r.made += 1
+                let order = agents.server.harness.Order { harness, folder, model, session, text }
+                let turn = Turn { run: r.made, order, program: r.program(harness), env: r.env.clone() }
+                r.waiting.push((chat.clone(), move turn))
+            }
+        }
+    }
+    let later: Vec<(agents.shared.conversation.ChatId, Turn)> = []
+    for w in move std.mem.take(mut r.waiting) {
+        let (chat, turn) = move w
+        if r.running.any({ x => x.chat == chat }) {
+            later.push((move chat, move turn))
+            continue
+        }
+        // The chat may have a session that the last turn found out.
+        let turn = move turn
+        turn.order.session = r.book.session(chat)
+        r.running.push(Running { number: turn.run, chat: move chat })
+        r.ready.push(move turn)
+        begun += 1
+    }
+    r.waiting = move later
+    begun
+}
+priv fn Hall.program(r: Hall, harness: agents.shared.conversation.Harness) -> str {
+    for f in r.found { if f.harness == harness { return f.program.clone() ?? "" } }
+    ""
+}
+priv fn Hall.run(r: Hall, run: u64) -> Option<u64> { r.running.find_index({ x => x.number == run }) }
+
+// For the windows.
+
+pub fn join(hall: std.sync.Mutex<Hall>, seat: u64) needs { Bells } {
+    hall.with { mut r =>
+        r.book.join(seat)
+        r.seats.push((seat, 0))
+    }
+    tell(hall)
+}
+pub fn leave(hall: std.sync.Mutex<Hall>, seat: u64) needs { Bells } {
+    hall.with { mut r =>
+        r.book.leave(seat)
+        r.seats.retain { s => s.0 != seat }
+    }
+    tell(hall)
+}
+pub fn ask(
+    hall: std.sync.Mutex<Hall>, seat: u64, move asked: agents.shared.conversation.Asked
+) needs { std.sys.Clock, Bells } {
+    let now = seconds()
+    hall.with { mut r =>
+        if asked.ask is .Settle(round) {
+            for i in 0..r.seats.len() { if r.seats[i].0 == seat { r.seats[i].1 = round } }
+        }
+        r.book.ask(seat, asked.clone(), now)
+    }
+    tell(hall)
+}
+/// The last round, and everything that this seat hasn't heard.
+pub fn take(hall: std.sync.Mutex<Hall>, seat: u64) -> (u64, Vec<agents.shared.conversation.Heard>) {
+    hall.with { mut r =>
+        let round: u64 = 0
+        for s in r.seats { if s.0 == seat { round = s.1 } }
+        (round, r.book.take(seat))
+    }
+}
+/// What `remote.attend_with` needs to serve a seat.
+pub layer Seat(seat: u64): worker.Wake, remote.Bell needs { Bells } {
+    fn ring() { Bells.ring(seat) }
+    fn wait() -> bool { Bells.wait(seat) }
+}
+
+// For the tasks.
+
+/// What is installed, and what the programs get.
+pub fn offer(hall: std.sync.Mutex<Hall>, found: Vec<agents.shared.conversation.Found>, env: Vec<str>) needs { Bells } {
+    hall.with { mut r =>
+        r.found = found.clone()
+        r.env = env.clone()
+        r.book.offer(found.clone())
+    }
+    tell(hall)
+}
+/// Waits for a turn. Nothing means that it's over.
+pub fn next_turn(hall: std.sync.Mutex<Hall>) -> Option<Turn> needs { Bells } {
+    if !Bells.wait_turn() { return .None }
+    hall.with { mut r => r.ready.try_remove(0) }
+}
+/// Whether anybody still wants this turn.
+pub fn goes_on(hall: std.sync.Mutex<Hall>, run: u64) -> bool {
+    hall.with { r => if r.run(run) is .Some(i) { !r.running[i].is_stopped } else { false } }
+}
+pub fn report(
+    hall: std.sync.Mutex<Hall>, run: u64, words: Vec<agents.server.harness.Word>
+) needs { std.sys.Clock, Bells } {
+    let now = seconds()
+    hall.with { mut r =>
+        let i = r.run(run) ?? return
+        let (chat, is_stopped) = (r.running[i].chat.clone(), r.running[i].is_stopped)
+        for w in words {
+            // The next turn goes on with it, also after one that was stopped.
+            if !w.session.is_empty() { r.book.name_session(chat, w.session) }
+            if is_stopped { continue }
+            for e in w.events { r.book.report(chat, e.clone(), now) }
+        }
+    }
+    tell(hall)
+}
+/// The program is gone. If its turn isn't over yet, it failed with `why`.
+pub fn ended(hall: std.sync.Mutex<Hall>, run: u64, why: str) needs { std.sys.Clock, Bells } {
+    let now = seconds()
+    hall.with { mut r =>
+        let i = r.run(run) ?? return
+        let Running { chat, is_stopped, .. } = r.running.try_remove(i) ?? return
+        // The book hears nothing of a turn that is over. The next one of this chat only begins after this.
+        if !why.is_empty() && !is_stopped { r.book.report(chat, .Failed(why.clone()), now) }
+    }
+    tell(hall)
+}
+/// The chats that are, each with what is to be kept of it. Nothing means that it was deleted.
+pub fn changed(
+    hall: std.sync.Mutex<Hall>
+) -> Vec<(agents.shared.conversation.ChatId, Option<agents.shared.conversation.Kept>)> {
+    hall.with { mut r => [(id.clone(), r.book.kept(id)) for id in r.book.take_changed()] }
+}
+/// Nobody is there, and nothing goes on.
+pub fn is_idle(hall: std.sync.Mutex<Hall>) -> bool { hall.with { r => r.seats.is_empty() && r.running.is_empty() } }
+/// No agent works, whoever watches.
+pub fn is_quiet(hall: std.sync.Mutex<Hall>) -> bool { hall.with { r => r.running.is_empty() } }
+pub fn guests(hall: std.sync.Mutex<Hall>) -> u64 { hall.with { r => r.seats.len() } }

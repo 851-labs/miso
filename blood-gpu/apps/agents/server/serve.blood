@@ -1,0 +1,121 @@
+/// The server that goes on without a window.
+namespace agents.server
+
+/// So many agents can work at once.
+priv const RUNS: u64 = 64
+/// How often the chats are written down while something happens in them.
+priv const SAVE_MS: i64 = 500
+/// It stays for a moment without a window, so that one that opens again finds it.
+priv const LINGER: u64 = 20
+
+fn serve(data: str, home: str) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.os.Libc
+    remote.Starter
+} {
+    if (try private_files.own_folder(data)) is .Err(e) { return gives_up("$data can’t be used: $e") }
+    // Of two that start at once, one goes on.
+    let lock = match move (try std.sys.Fs.try_lock_path("$data/server.lock")) {
+        .Ok(.Some(lock)) => move lock
+        .Ok(.None) => return 0
+        .Err(e) => return gives_up("$data can’t be locked: $e")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    // Whoever left it there is gone, or would have the lock.
+    let _ = try std.sys.Fs.remove(socket_of(data))
+    let hall = std.sync.Mutex.new(agents.server.runs.Hall.new(agents.server.runs.load_chats(data)))
+    defer agents.server.runs.close(move hall)
+    let listener = match move (try std.os.unix_listen_with_mode(socket_of(data), 64, 0o600)) {
+        .Ok(fd) => move fd
+        .Err(e) => return gives_up("nobody can connect: $e")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let is_old = std.sync.Atomic.new<bool>(false)
+    let place = agents.server.runs.Home {
+        folder: home.clone(), shell: std.sys.Env.var("SHELL") ?? "/bin/zsh", env: own_env()
+    }
+    provide { agents.server.runs.Bells.New } {
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            all.push_linear(fork { agents.server.runs.look_around(hall, place) })
+            for _ in 0..RUNS { all.push_linear(fork { agents.server.runs.run_turns(hall) }) }
+            for seat in 0..agents.server.runs.SEATS {
+                all.push_linear(fork { greet_guests(hall, listener, seat, is_old) })
+            }
+            keep(hall, data, is_old)
+            // The tasks wait for things that don't come any more.
+            std.sys.Process.exit(0)
+            for t in move all { std.tasks.Task.cancel(move t) }
+        }
+    }
+    0
+}
+priv fn gives_up(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("agents.server: $why")
+    1
+}
+/// What a login shell doesn't find out by itself.
+priv fn own_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in ["USER", "LOGNAME", "TMPDIR", "SSH_AUTH_SOCK", "LANG"] {
+        if std.sys.Env.var(name) is .Some(value) { out.push("$name=$value") }
+    }
+    out
+}
+
+/// Writes down the chats, until nobody needs this server any more.
+priv fn keep(
+    hall: std.sync.Mutex<agents.server.runs.Hall>, data: str, is_old: std.sync.Atomic<bool>
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let idle: u64 = 0
+    while idle < LINGER && !is_old.load(.SeqCst) {
+        std.tasks.sleep(std.time.millis(SAVE_MS)) ?? return
+        let was_idle = agents.server.runs.is_idle(hall)
+        let why = agents.server.runs.save_chats(data, agents.server.runs.changed(hall))
+        if !why.is_empty() { std.sys.Stdio.eprintln("agents.server: a chat wasn’t written: $why") }
+        idle = if was_idle { idle + 1 } else { 0 }
+    }
+}
+/// Serves one window after the other.
+priv fn greet_guests(
+    hall: std.sync.Mutex<agents.server.runs.Hall>, listener: std.os.Fd, seat: u64, is_old: std.sync.Atomic<bool>
+) needs {
+    std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.os.Libc, remote.Starter, agents.server.runs.Bells
+} {
+    while !std.tasks.scope_cancelled() {
+        let fd = match move (try std.os.unix_accept(listener)) {
+            .Ok(fd) => move fd
+            .Err(_) => {
+                // There may be too many files open for now.
+                std.tasks.sleep(std.time.millis(100)) ?? return
+                continue
+            }
+        }
+        match move (try remote.Stream.over(move fd, hello())) {
+            .Ok(stream) => {
+                agents.server.runs.join(hall, seat)
+                provide { agents.server.runs.Seat(seat) } {
+                    remote.attend_with(
+                        move stream, shorter
+                        { move asked =>
+                            agents.server.runs.ask(hall, seat, move asked)
+                            true
+                        }
+                        { => agents.server.runs.take(hall, seat) }
+                    )
+                }
+                agents.server.runs.leave(hall, seat)
+            }
+            // A newer app brings a newer server. Agents that work, and the windows of the old app, go first.
+            .Err(why) => if why is .OtherVersion { .. } && agents.server.runs.is_idle(hall) {
+                is_old.store(true, .SeqCst)
+            }
+        }
+    }
+}
+/// Instead of a conversation that is too long for the stream.
+priv fn shorter(h: agents.shared.conversation.Heard) -> agents.shared.conversation.Heard {
+    match h {
+        .Said { chat, .. } => .Said { chat: chat.clone(), news: .Gone }
+        .Chats(_) | .Harnesses(_) | .Started { .. } | .Refused { .. } | .Server(_) => .Server(.There)
+    }
+}

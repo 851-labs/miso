@@ -102,6 +102,7 @@ An app with a `server` folder is two programs. The one with the windows starts t
 | Miso Code | `apps/code/server` | Three of the same program: `files`, `definitions` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
 | Miso Git | `apps/git/server` | One, which alone runs git |
 | Miso Terminal | `apps/terminal/server` | One, with `shell.live` |
+| Agents | `apps/agents/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
 
 What is lost with each, and what comes back, is in a `remote.Book` in `client/connection`, and in `pkg/shell/far` for shells. For all of them:
 
@@ -110,6 +111,15 @@ What is lost with each, and what comes back, is in a `remote.Book` in `client/co
 - A save that was asked for before the app quits is done before the server ends. Shells end with either program.
 - `asked_tests.blood` beside each `PROTOCOL` keeps the number honest, with `remote.proof`.
 - `./b crash-trials` ends the servers and the apps while they work.
+
+In Agents:
+
+- `agents.server --attach` is what `pkg/remote` starts. It looks for `agents.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Agents`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
+- The server ends ten seconds after the last window closed and the last agent stopped. The next window starts the one of its own version. An older one that is still at work is not disturbed: the new window says so.
+- Each turn is a new run of the harness, which goes on with its own session. `apps/agents/server/harness` turns its lines into `Event`s, and needs no program for its tests. `apps/agents/server/runs` starts the programs, with the environment of the person’s login shell.
+- The agents may do everything without asking. So whoever can write to the socket can too, and it is in a folder that only the person can open.
+- When the server is lost, its turns fail with Retry. The chats are written twice a second at most, a file for each.
+- `./b agents --data FOLDER` has chats and a server of its own, with real agents.
 
 In the File Explorer:
 

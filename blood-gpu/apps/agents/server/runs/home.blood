@@ -1,0 +1,112 @@
+/// What is installed on this Mac, and with what it runs: the environment of the person's own terminal, where they set
+/// up the harnesses.
+namespace agents.server.runs
+
+pub struct Home {
+    /// The person's folder.
+    pub folder: str
+    pub shell: str = "/bin/zsh"
+    /// What the login shell itself gets, like "USER=sam". It adds the rest.
+    pub env: Vec<str> = []
+}
+/// What stands before the environment, after whatever the shell greets with.
+priv const MARK: str = "miso-agents-env"
+/// A shell that asks something never ends.
+priv const SHELL_NS: u64 = 10_000_000_000
+priv const ASK_MS: u64 = 15_000
+
+/// The environment of a terminal, as "NAME=value". When the shell doesn't tell, it is what a new one begins with.
+pub fn Home.terminal(h: Home) -> Vec<str> needs { std.sys.Process } {
+    let start = h.env.clone()
+    start.append_cloned(["HOME=${h.folder}", "SHELL=${h.shell}", "TERM=dumb", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"])
+    let cmd = std.sys.command(h.shell)
+    cmd.args = ["-ilc", "printf '%s\\0' $MARK; /usr/bin/env -0"]
+    cmd.cwd = h.folder.clone()
+    cmd.env = .Some(start.clone())
+    cmd.timeout_ns = SHELL_NS
+    let out = (try std.sys.Process.run_status(cmd)).ok() ?? return start
+    let all = environment(out.stdout)
+    if all.is_empty() { start } else { all }
+}
+priv fn environment(said: str) -> Vec<str> {
+    let at = said.find("$MARK\0") ?? return []
+    let rest = said[at + MARK.len() + 1..].clone()
+    [one.clone() for one in rest.split("\0") if one.contains("=")]
+}
+
+/// Where a harness is, in the folders where programs are and in those where their installers put them.
+pub fn Home.program(h: Home, env: [str], name: str) -> Option<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    for e in env {
+        if !e.starts_with("PATH=") { continue }
+        let all = e[5..].clone()
+        for f in all.split(":") { folders.push(f.clone()) }
+    }
+    folders.append_cloned([
+        "${h.folder}/.local/bin", "${h.folder}/.opencode/bin", "${h.folder}/.bun/bin", "/opt/homebrew/bin"
+        "/usr/local/bin"
+    ])
+    for f in folders {
+        if !f.starts_with("/") { continue }
+        let path = "$f/$name"
+        // By what a link leads to. A folder of this name is no program.
+        let s = std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? continue) ?? continue
+        if s.kind is .File && s.mode & 0o111 != 0 { return .Some(path) }
+    }
+    .None
+}
+/// What is there, without asking the programs anything.
+pub fn Home.look(h: Home, env: [str]) -> Vec<agents.shared.conversation.Found> needs { std.sys.Fs } {
+    [
+        agents.shared.conversation.Found {
+            harness: .Claude, program: h.program(env, "claude"), models: agents.server.harness.claude_models()
+        }
+        agents.shared.conversation.Found { harness: .Codex, program: h.program(env, "codex") }
+    ]
+}
+/// Asks Codex for its models. Without an answer there are none to choose from, and it still works with its own choice.
+pub fn Home.codex_models(
+    h: Home, program: str, env: [str]
+) -> Vec<agents.shared.conversation.Model> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["app-server"]
+    cmd.cwd = h.folder.clone()
+    cmd.env = .Some([e.clone() for e in env])
+    let how = std.sys.SpawnOptions { stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = (try std.sys.spawn_io(cmd, how)).ok() ?? return []
+    let child = move child
+    // One that doesn't listen doesn't answer either.
+    let _ = try child.write_all(agents.server.harness.codex_question())
+    let said = std.bytes.Bytes.new()
+    let until = worker.clock_millis() + ASK_MS
+    let models: Vec<agents.shared.conversation.Model> = []
+    while worker.clock_millis() < until && models.is_empty() {
+        match try child.read_stdout_within(mut said, 200_000_000) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if e.kind != .TimedOut { break }
+        }
+        for line in lines_of(mut said) {
+            if agents.server.harness.codex_models(line) is .Some(all) { models = all.clone() }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    models
+}
+/// Finds out what is there and tells the windows, first without the models that a program has to be asked for.
+pub fn look_around(hall: std.sync.Mutex<Hall>, h: Home) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, Bells } {
+    let env = h.terminal()
+    let found = h.look(env)
+    offer(hall, found, env)
+    for i in 0..found.len() {
+        if found[i].harness is .Codex && found[i].program is .Some(program) {
+            found[i].models = h.codex_models(program, env)
+        }
+    }
+    offer(hall, found, env)
+}
+
+test "the environment is what comes after the mark" {
+    let said = "Welcome back!\nA=no\nmiso-agents-env\0PATH=/a:/b\0TEXT=two\nlines\0\0"
+    assert environment(said) == ["PATH=/a:/b", "TEXT=two\nlines"]
+    assert environment("command not found").is_empty()
+}

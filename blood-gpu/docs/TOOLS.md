@@ -15,7 +15,7 @@
 ./b pictures [name ...]       # compare sections and Miso Code with the approved pictures
 ./b review [section ...]      # capture sections of Pixelbook in every look, into build/review/sheet.png
 ./b file-explorer [FOLDER]    # the File Explorer, on your own files, where nothing is deleted. --samples for made-up ones
-./b agents                   # Agents. For now its chats are made up
+./b agents                   # Agents, with Claude Code and Codex. --samples for made-up chats
 ./b git                      # Miso Git. For now its repository is made up
 ./b pack file-explorer        # build an app into build/file-explorer.miso-app, a file that Miso installs
 ./b drive start code FOLDER   # run an app without a window and drive it from the command line, see below
