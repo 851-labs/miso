@@ -1,5 +1,5 @@
 // The tiles of the settings' pages. Made by scripts/page_icons.py. Don't edit it.
-#include "../../../../pkg/ui/mac/ui_outlines.h"
+#include "../../ui/mac/ui_outlines.h"
 
 static const UiOutline shapes[] = {
     { "page.appearance", { 0, 0, 20, 20 }, 0, false, "MCCCLCCCLCCCLCCCZ|MCCCLCCCLCCCLCCCZ|MCCCCCLCCZMCCCCZMCCCCZMCCCCZMCCCCZ",

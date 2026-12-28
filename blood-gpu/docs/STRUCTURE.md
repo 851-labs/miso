@@ -21,9 +21,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 
 | You look for | It is in |
 |---|---|
-| What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, and `pkg/settings/rows` for the rows of their window |
+| What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/rows` for the rows of their window, and `pkg/settings/window` for a whole window with pages, a search and the keys |
 | The files of a project, for Miso Code | `apps/code/shared/project`, and `apps/code/server` for the program that reads and saves them. Its windows are `apps/code/client/window` |
-| The tiles beside the pages of Miso Code’s settings | `scripts/page_icons.py`, which draws them for `apps/code/client/page_icons` |
+| The tiles beside the pages of the settings | `scripts/page_icons.py`, which draws them for `pkg/settings/page_icons` |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, and `pkg/shell/far` for the app that shows them |
 | The terminal of Miso Code | `apps/code/client/window/console.blood` |
 | The windows of Miso Terminal | `apps/terminal/client`. `apps/terminal/server` is the program that has its shells |
@@ -33,6 +33,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The program that touches the files for the File Explorer | `apps/file-explorer/server`. It has no window, and `apps/file-explorer/shared/browser/asked.blood` is what both ends agree on |
 | The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/file-explorer/server/crash-tester`. It has no window |
 | Branches, commits and changes of a git repository | `apps/git/shared/repository`, and `apps/git/server` for the program that runs git |
+| The settings of Miso, and what each of them does | `apps/agents/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/agents/shared/conversation`. `book.blood` there has all of them |
 | What a window sees of the files on the Mac of the agents | `apps/agents/shared/files`, answered in `apps/agents/server/runs/looks.blood` |
 | What a harness is told and what its words mean, and how it is run | `apps/agents/server/harness`, and `apps/agents/server/runs` |
@@ -103,7 +104,7 @@ A folder in `apps` with a `main.blood` that uses `pkg/replay` is an app: `./b NA
 
 ### A setting
 
-In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Miso Code: an entry in `entries()` in `apps/code/client/window/settings/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Code also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Miso: the same in `apps/agents/client/settings.blood`. In Miso Code: an entry in `entries()` in `apps/code/client/window/settings/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Code also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 ### A service
 
@@ -154,12 +155,12 @@ A package uses only those below it, and a folder in a package only those after i
 | Package | What it is | Uses |
 |---|---|---|
 | `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `ui`, `kit`, `replay`, `file_explorer.shared.browser`, `file_explorer.client`, `file_explorer.client.connection`, `file_explorer.client.pictures`, `file_explorer.client.outside`, `file_explorer.client.outside.live`, `file_explorer.client.drags`, `file_explorer.client.panels`, `file_explorer.client.views`, `file_explorer.client.views.live`, `file_explorer.server.browser`, `remote`, `disk`, `settings`, `settings.files`, `worker`, `bell`, `trial` |
-| `apps/code` | Miso Code, an editor for the files of one folder | `ui`, `kit`, `core`, `replay`, `code.client.window`, `code.client.connection`, `code.shared.project`, `code.shared.definitions`, `shell`, `shell.far`, `settings`, `remote`, `disk`, `settings.files`, `worker`, `bell` |
+| `apps/code` | Miso Code, an editor for the files of one folder | `ui`, `kit`, `core`, `replay`, `code.client.window`, `code.client.connection`, `code.shared.project`, `code.shared.definitions`, `shell`, `shell.far`, `settings`, `settings.window`, `remote`, `disk`, `settings.files`, `worker`, `bell` |
 | `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `ui`, `replay`, `git.client`, `git.client.connection`, `git.shared.repository`, `remote`, `core`, `worker`, `bell`, `trial` |
 | `apps/multiplexer` | Miso Multiplexer, a window whose panes are apps of other processes | `multiplexer.panes`, `multiplexer.layout.live`, `multiplexer.layout`, `multiplexer.installed.live`, `multiplexer.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/multiplexer/layout` | The tabs of the multiplexer and the panes in them, as plain data | |
 | `apps/multiplexer/installed` | The apps that are installed in the multiplexer, and the service that installs and removes them | `core` |
-| `apps/agents` | Miso, a window for Claude Code, Codex and OpenCode | `ui`, `replay`, `agents.client`, `agents.client.connection`, `agents.shared.conversation`, `agents.shared.files`, `remote`, `core`, `worker`, `bell` |
+| `apps/agents` | Miso, a window for Claude Code, Codex and OpenCode | `ui`, `kit`, `replay`, `agents.client`, `agents.client.connection`, `agents.shared.conversation`, `agents.shared.files`, `settings`, `settings.files`, `disk`, `remote`, `core`, `worker`, `bell` |
 | `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.far`, `shell`, `remote`, `worker`, `bell`, `ui` |
 | `apps/pixelbook` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `pierre_icons`, `material_icons`, `text`, `ui` |
 | `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
@@ -173,6 +174,8 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `text`, `ui` |
 | `pkg/kit` | Our tokens and controls | `terminal`, `text`, `ui`, and `appkit` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
+| `pkg/settings/page_icons` | A small tile in colors of its own for each page of the settings of an app | `kit` |
+| `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
 | `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `private_files`, `core`, `disk`, `settings` |
 | `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.proof` in tests |
 | `pkg/shell/live` | Those programs on this Mac, and what they say into a stream | `shell`, `worker`, `remote` |
