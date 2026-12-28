@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A message with a picture or a file shows its words again in Miso, in the Metal prototype.
+- Messages of more than one line have a little more room over and under their words in Miso, in the Metal prototype.
 - Command-F finds words in a file that is open in Miso, in a row under its path. Command-G and Shift-Command-G go to the next and the previous match, also after the row is closed, in the Metal prototype.
 - The words of a settings page in the sidebar are in the middle of their row, level with the icon, in the Metal prototype.
 - Command-B shows and hides the sidebar of Miso, and Option-Command-B its inspector, in the Metal prototype.
