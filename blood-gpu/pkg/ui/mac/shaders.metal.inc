@@ -1537,12 +1537,13 @@ static inline float3 lens_line(float3 c, float2 out) {
 
 // What a lens of height `tall` shows at `pt`: at its rim the light comes from further in, and all over it from further
 // out, so what lies under it looks smaller. Outside of it there is the line around it.
-static inline float3 lens_seen(float2 pt, float2 mid, float2 half_size, float tall, float px, float4 place, texture2d<float> sharp) {
-    GlassEdge e = glass_edge(pt - mid, half_size, 0.5f * tall);
+static inline float3 lens_seen(float2 pt, float2 mid, float2 half_size, float radius, float px, float4 place, texture2d<float> sharp) {
+    float tall = 2.0f * min(half_size.x, half_size.y);
+    GlassEdge e = glass_edge(pt - mid, half_size, radius);
     float2 at = pt;
     if (e.d < 0.0f) {
         at -= e.out * glass_bend(-e.d, 0.1f * tall, 0.15f * tall);
-        GlassEdge f = glass_edge(at - mid, half_size, 0.5f * tall);
+        GlassEdge f = glass_edge(at - mid, half_size, radius);
         at += f.out * glass_bend(max(-f.d, 0.0f), tall, 0.25f * tall);
     }
     float3 c = sharp.sample(GLASS_SAMPLER, at * place.zw - place.xy).rgb;
@@ -1558,10 +1559,10 @@ static inline QuadFOut glass_lens(
     bool dark = a.night > 0.5f, contrast = (uint(lanes.y) & 4u) != 0u;
     float px = 1.0f / max(u.scale, 1.0f), depth = max(-a.d, 0.0f), cov = saturate(0.5f - a.d / px);
     float2 half_size = q.rect.zw * 0.5f, mid = q.rect.xy + half_size;
-    float tall = 2.0f * a.half_min;
+    float tall = 2.0f * a.half_min, radius = float(q.radii.x);
     float3 c = under;
     if (cov > 0.0f) {
-        c = lens_seen(pt, mid, half_size, tall, px, place, sharp);
+        c = lens_seen(pt, mid, half_size, radius, px, place, sharp);
         float edge = 1.0f - depth / (0.2f * tall);
         if (edge > 0.0f) {
             // The colors come apart along the rim: red from one side, blue from the other.
@@ -1570,7 +1571,7 @@ static inline QuadFOut glass_lens(
             for (int i = 0; i < 8; i++) {
                 float t = (float(i) - 3.5f) * 0.25f;
                 float3 part = float3(max(t, 0.0f), 1.0f - abs(t), max(-t, 0.0f));
-                sum += part * lens_seen(pt + apart * t, mid, half_size, tall, px, place, sharp);
+                sum += part * lens_seen(pt + apart * t, mid, half_size, radius, px, place, sharp);
                 all += part;
             }
             c = mix(c, sum / all, edge);
