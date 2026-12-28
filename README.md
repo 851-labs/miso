@@ -17,7 +17,7 @@ cd miso
 
 | Directory | What you’ll need | Run from that directory |
 | --- | --- | --- |
-| [Mac client](blood-gpu/), in progress | macOS 15 or later and Xcode’s command line tools | `./b code` or `./b pixelbook` |
+| [Mac client](blood-gpu/), in progress | macOS 15 or later and Xcode’s command line tools | `./b agents`, `./b code` or `./b pixelbook` |
 | [Server and CLI](server/) | [Rust build tools](server/README.md#development) | `cargo run --locked -- --help` |
 | [Documentation site](site/) | Node.js 24 or later and npm | `npm ci && npm run dev` |
 
