@@ -20,6 +20,7 @@ COMMANDS = {
         ("preview APP [--says TEXT] [-- WORDS]", "show your version of an app in the Miso that is open, for review"),
         ("install APP", "put an app into Miso, in place of the version that is there"),
         ("app [--install]", "make Miso.app, and put it into Applications"),
+        ("signing", "once for each Mac: a certificate for Miso.app, so macOS remembers what it may open"),
         ("headers", "write the headers that C and Metal share with Blood"),
         ("lint, map, show, build", "the compiler's own; the rest is in ./b --help"),
     ],

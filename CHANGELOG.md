@@ -9,6 +9,7 @@
 - Save a conversation as one ordered history of messages, tool calls, plans and answered questions. Tool calls keep their command and exit code, or the file and the lines changed. `thread.read` returns `entries` instead of `items`, and `interaction.read` is gone. This version needs a new profile: it won’t open one from an earlier version, and leaves it untouched.
 - Run your shell in Miso Terminal, a new app of the Metal prototype: tabs, search, links to the web, and a question before a program that still runs is closed.
 - Miso is an app for your Mac, built with `./b app --install`. It comes without other apps.
+- Keep the folders that you let Miso open when you update it. Run `./b signing` once before you install it. macOS asks one last time after that.
 - Close a Terminal together with Miso, also when Miso stops unexpectedly. Before, a program in it could go on out of sight. Miso Code asks in a window of its own whether to save.
 - Look at someone’s unfinished version of an app in a tab of Miso, beside the one you have, and reload it when there is a newer one.
 - Open Miso Code in a pane of Miso, in the Metal prototype. The settings window of an app in a pane takes the keyboard, and gives it back to the pane when it closes.

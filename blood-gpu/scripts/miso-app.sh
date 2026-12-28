@@ -3,6 +3,22 @@
 # Developer ID and Apple's notarization.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
+# By its SHA-1, so no other certificate is ever used.
+found=0
+signer=$(sh "$root/scripts/signing.sh" --find) || found=$?
+case "$found" in
+0) ;;
+3)
+    # Anybody can build and try it. One that is installed would lose what the person let the last one open.
+    if [ "${1:-}" = --install ]; then
+        echo "Not installed: this Mac has no certificate for Miso.app yet, so macOS would ask for every folder again" >&2
+        echo "after each update. Run ./b signing once, then this again." >&2
+        exit 1
+    fi
+    signer=-
+    ;;
+*) exit "$found" ;;
+esac
 version=$(cat "$root/apps/miso/VERSION")
 new=$root/build/Miso.app
 rm -rf "$new"
@@ -33,7 +49,18 @@ cat >"$new/Contents/Info.plist" <<EOF
 </plist>
 EOF
 plutil -lint -s "$new/Contents/Info.plist"
-codesign --force --sign - "$new"
+# The keychain is in the person's home, and b has one of its own.
+sign() { HOME="${MISO_PERSON_HOME:-$HOME}" codesign --force --timestamp=none --sign "$signer" "$@"; }
+# What is inside comes first: the signature of the app covers it.
+find "$new/Contents" -type f -perm +111 ! -path "$new/Contents/MacOS/miso" | while IFS= read -r inner; do
+    sign "$inner"
+done
+sign --identifier com.851labs.miso "$new"
+codesign --verify --strict "$new"
+if [ "$signer" = - ]; then
+    echo "WARNING: build/Miso.app has no lasting signature, so macOS forgets what it may open with the next build." >&2
+    echo "Run ./b signing once, then ./b app again." >&2
+fi
 echo "Made build/Miso.app $version"
 if [ "${1:-}" != --install ]; then exit 0; fi
 place=/Applications/Miso.app

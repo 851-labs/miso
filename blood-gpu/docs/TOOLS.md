@@ -67,11 +67,16 @@ build/miso remove --apps /tmp/apps file-explorer
 ## Miso.app
 
 ```sh
+./b signing          # once for each Mac, before the first install
 ./b app              # build/Miso.app
 ./b app --install    # and into Applications
 ```
 
 `apps/miso/VERSION` has its version. It is signed for this Mac only: giving it to others takes a Developer ID and Apple’s notarization, which nothing here does yet. A Miso that is open keeps running as it was until it is opened again. The apps, the previews and the layout are outside of it and stay.
+
+macOS remembers which folders an app may open by who signed it. `./b signing` makes a self-signed certificate, “Miso Local Development”, in the login keychain, so every later build counts as the same app. It adds no trust, and only `codesign` may use the key. Run again, it changes nothing. Without the certificate `./b app` still builds, with a warning, and `./b app --install` refuses. Don’t delete it: a new one is a new app to macOS, which then asks for everything once more.
+
+The apps in the panes need no such signature. Miso starts them, so macOS holds Miso responsible for what they open. One that is started from a terminal counts as the terminal.
 
 ## Flags
 
