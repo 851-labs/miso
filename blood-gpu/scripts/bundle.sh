@@ -8,11 +8,11 @@ app=${1:-}
 # `inside` are its programs in build/. The first is the app, and it looks for the others beside itself.
 case "$app" in
 multiplexer)
-    name="Miso Multiplexer" id=com.851labs.miso.multiplexer inside=multiplexer
+    name="Miso Multiplexer" id=com.dylanplayer.miso.multiplexer inside=multiplexer
     version=$(cat "$root/apps/multiplexer/VERSION")
     ;;
 agents)
-    name=Miso id=com.851labs.miso.agents inside="agents agents.server"
+    name=Miso id=com.dylanplayer.miso.agents inside="agents agents.server"
     version=$(plutil -extract version raw "$root/apps/agents/miso.json")
     ;;
 *) echo "Usage: ./b app [agents | multiplexer] [--install]" >&2; exit 2 ;;
@@ -64,13 +64,23 @@ cat >"$new/Contents/Info.plist" <<EOF
 </plist>
 EOF
 plutil -lint -s "$new/Contents/Info.plist"
-# The keychain is in the person's home, and b has one of its own.
-sign() { HOME="${MISO_PERSON_HOME:-$HOME}" codesign --force --timestamp=none --sign "$signer" "$@"; }
+# The keychain is in the person's home, and b has one of its own. With the certificate of our team, macOS knows the app
+# by the team, so it stays the same app when the certificate is renewed or is one of another kind.
+team=$(sh "$root/scripts/signing.sh" --team)
+sign() {
+    as=$1
+    shift
+    if [ -n "$team" ]; then
+        rule="designated => anchor apple generic and identifier \"$as\" and certificate leaf[subject.OU] = \"$team\""
+        set -- "-r=$rule" "$@"
+    fi
+    HOME="${MISO_PERSON_HOME:-$HOME}" codesign --force --timestamp=none --sign "$signer" --identifier "$as" "$@"
+}
 # What is inside comes first: the signature of the app covers it.
 for program in $inside; do
-    if [ "$program" != "$app" ]; then sign --identifier "$id.${program##*.}" "$new/Contents/MacOS/$program"; fi
+    if [ "$program" != "$app" ]; then sign "$id.${program##*.}" "$new/Contents/MacOS/$program"; fi
 done
-sign --identifier "$id" "$new"
+sign "$id" "$new"
 codesign --verify --deep --strict "$new"
 if [ "$signer" = - ]; then
     echo "WARNING: build/$name.app has no lasting signature, so macOS forgets what it may open with the next build." >&2
@@ -86,7 +96,7 @@ if [ -d "$place" ]; then
     "$app $id") ;;
     "agents com.851labs.miso")
         # The multiplexer, from when it was called Miso. It goes only when the new one is there.
-        if [ "$(id_of "/Applications/Miso Multiplexer.app")" != com.851labs.miso.multiplexer ]; then
+        if [ "$(id_of "/Applications/Miso Multiplexer.app")" != com.dylanplayer.miso.multiplexer ]; then
             echo "$place is still the multiplexer, so it stays. Run ./b app multiplexer --install first." >&2
             exit 1
         fi
