@@ -142,6 +142,15 @@ def page():
     return out + [layer(box(8.3, y, w, 1.1, 0.55), 0x5AA9FA) for y, w in ((10.6, 5.6), (13, 3.8))]
 
 
+def bubble():
+    """What somebody says, with three dots for what is still to come."""
+    out = tile(down(0x9DF0A8, 0x1FAE4B), down(0x5FE07A, 0x12A344))
+    # The tail is under the left end, and turns the same way as the rest.
+    tail = "M5.6 11.6H9.4C9 14 7.2 15.9 4.9 16.3C5.6 15.2 5.9 13.6 5.6 11.6Z"
+    out.append(layer(box(3.6, 4.4, 12.8, 9.4, 4.4) + tail, down(0xFFFFFF, 0xEAFBEF, top=4, bottom=16)))
+    return out + [layer(dot(x, 9.1, 0.95), 0x2DB957) for x in (7, 10, 13)]
+
+
 def command():
     """The sign on the Command key: a square whose sides go on into a loop at each corner."""
     out = tile(down(0xC3C7D0, 0x6D717C), down(0x9A9FAB, 0x5B5F6A))
@@ -159,7 +168,7 @@ def command():
     return out + [layer(sign, down(0xFFFFFF, 0xF0F1F5, top=5, bottom=15))]
 
 
-ICONS = {"appearance": palette, "editor": code, "files": page, "keys": command}
+ICONS = {"appearance": palette, "chats": bubble, "editor": code, "files": page, "keys": command}
 
 if __name__ == "__main__":
     text = table("// The tiles of the settings' pages. Made by scripts/page_icons.py. Don't edit it.\n",
