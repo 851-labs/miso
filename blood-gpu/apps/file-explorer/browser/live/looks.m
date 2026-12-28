@@ -282,10 +282,14 @@ void files_told(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t le
     }
 }
 
+// Whose files these are. The numbers of `worker.blood`.
+enum { BOX, KEPT_BOX, PERSON, AS_IF_PERSON };
 // 0 without folders to stay in. `hearing` is one of `HEAR_…`.
-uint64_t files_new(const uint8_t *folders, size_t length, uint64_t hearing) {
+uint64_t files_new(const uint8_t *folders, size_t length, uint64_t hearing, uint64_t whose) {
     @autoreleasepool {
-        NSMutableData *fence = fence_make(text_of(folders, length));
+        if (whose > AS_IF_PERSON) return 0;
+        NSString *named = text_of(folders, length);
+        NSMutableData *fence = whose < PERSON ? fence_make(named) : fence_make_own(named, whose == AS_IF_PERSON);
         if (!fence) return 0;
         // Each folder on the way down is held open, and an app from the Finder starts with 256 files.
         struct rlimit most;
@@ -296,6 +300,8 @@ uint64_t files_new(const uint8_t *folders, size_t length, uint64_t hearing) {
         MisoFiles *f = [MisoFiles new];
         f->fence = fence;
         f->shown = fence_make_shown();
+        f->keeps = whose != BOX;
+        f->whole = whose >= PERSON;
         f->hearing = hearing;
         f->rest = [NSCondition new];
         f->news = [NSMutableArray new];

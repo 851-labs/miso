@@ -1,6 +1,7 @@
 // Shared by the parts of `files.blood`'s native side. Nothing here is global: everything belongs to a `MisoFiles`.
 #pragma once
 #include <Foundation/Foundation.h>
+#include <errno.h>
 #include <stdint.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -64,6 +65,10 @@ enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_SHORT = 8, FLA
     NSMutableData *fence;
     // Those that may only be looked at, in the same way.
     NSMutableData *shown;
+    // Nothing in the fence is ever deleted, but for our own parts, and no Trash can be looked at or be filled.
+    bool keeps;
+    // The home is that of whoever runs this. They also work on their other disks, and see all that the Mac shows them.
+    bool whole;
     // Jobs read it while they work, without the lock of the news.
     _Atomic bool over;
 }
@@ -75,6 +80,10 @@ static inline MisoFiles *files_of(uint64_t handle) { return (__bridge MisoFiles 
 static inline NSString *text_of(const uint8_t *bytes, size_t length) {
     return [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding] ?: @"";
 }
+
+// Instead of EPERM where macOS said no and not the fence, as for a folder that it asks the person about.
+enum { REFUSED = 1000 };
+static inline int refused(int why) { return why == EPERM ? REFUSED : why; }
 
 // Whether an open file or folder is inside.
 bool fence_holds(MisoFiles *f, int file);
@@ -91,10 +100,18 @@ NSMutableData *fence_make_shown(void);
 // Opens a folder to read it. 0, or why not.
 int fence_open(MisoFiles *f, const char *path, int *folder);
 NSArray<NSString *> *fence_folders(MisoFiles *f);
+// Whether an open folder is the app's own or in it.
+bool fence_is_own(MisoFiles *f, int folder);
 // Whether something is a folder of the fence, or has one somewhere in it. It stays where it is, whoever asks.
 bool fence_needs(MisoFiles *f, const struct stat *it);
 // From folders with a 0 after each. nil if one of them isn't there or can't be used.
 NSMutableData *fence_make(NSString *folders);
+// Whether this is a folder of the person's home that macOS asks them about when somebody opens it. To list the home is
+// no reason for that.
+bool fence_asks(MisoFiles *f, int folder, const char *name);
+// For a person's own files: their home, and the app's folder in it. nil if it is another home. With `as_if`, for tests,
+// it has to be a throwaway folder instead, and never a home.
+NSMutableData *fence_make_own(NSString *folders, bool as_if);
 void fence_free(NSMutableData *fence);
 
 // Something in a folder that is held open. `name` points into the path that it was made from.

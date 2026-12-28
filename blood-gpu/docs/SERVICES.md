@@ -107,7 +107,7 @@ A service of a list gives the whole state once, and then typed changes. The conn
 The File Explorer is two programs. The one with the windows starts `apps/file-explorer/backend`, which has the worker of `file_explorer.browser.live` and is the only one that touches the files. `pkg/remote` carries the line between them over a stream, so no service and no screen knows about it. The made-up home needs no backend, and the tests of the worker have it in their own process.
 
 - Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. `PROTOCOL` in `beyond.blood` goes up with every change of a question or an answer, and `beyond_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
-- The backend believes nothing about folders. It checks `--home`, `--data` and `--disk` with `pkg/trial` itself.
+- The backend believes nothing about folders. It checks `--own`, `--home`, `--data` and `--disk` with `pkg/trial` itself. With `--own` they are the files of the person, and it deletes nothing: the jobs refuse it, and so does the C in `browser/live`, which looks for itself.
 - When the backend is lost, a job that ran ends with the trouble `Unknown` and is never begun again by itself. Questions fail with `Lost`. What the person looks at and the side bar are asked for again, with the same tickets. What Undo could take back is forgotten.
 - When the app goes, its stream closes. The backend stops its job as if the person had, and ends.
 - `./b crash-trials` ends either of the two in the middle of a copy and looks for losses.
@@ -175,7 +175,7 @@ Older messages come from `chat.conversation.Service.older`. No screen asks for t
 
 ## The real Trash
 
-`disk.MacTrash` moves files to the Trash of whoever runs the program, and `--home` doesn't change that. **A window of Miso Code uses it**: Delete there moves real files to the real Trash. In the File Explorer only `file_explorer.browser.live.serve` provides it, which no app calls.
+`disk.MacTrash` moves files to the Trash of whoever runs the program, and `--home` doesn't change that. **A window of Miso Code uses it**: Delete there moves real files to the real Trash. The File Explorer doesn't use it: on the person's own files it has no Trash, and refuses whatever needs one.
 
 It has no test, and nobody may try it, not even with files on a disk image: if macOS refuses the image's own Trash, the files could land in the person's. Tests and apps without a window use `disk.BoxTrash`, a folder of their own.
 

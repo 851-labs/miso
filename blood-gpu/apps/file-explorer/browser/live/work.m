@@ -501,6 +501,11 @@ int32_t files_write(uint64_t handle, const uint8_t *path, size_t length, const u
         Held h;
         int why = is_new ? hold_free(files_of(handle), at.UTF8String, &h) : hold(files_of(handle), at.UTF8String, &h);
         if (why) return why;
+        // Over what is there it writes only into a copy of ours.
+        if (!is_new && !item_is_ours(h.name)) {
+            let_go(&h);
+            return EPERM;
+        }
         int how = O_WRONLY | O_NOFOLLOW | O_CLOEXEC | (is_new ? O_CREAT | O_EXCL : O_TRUNC);
         int file = openat(h.folder, h.name, how, 0666);
         if (file < 0) why = errno;
@@ -545,7 +550,8 @@ int32_t files_clear(uint64_t handle, const uint8_t *path, size_t length) {
         Held h;
         int why = hold(files_of(handle), text_of(path, length).UTF8String, &h);
         if (why) return why;
-        if (unlinkat(h.folder, h.name, AT_REMOVEDIR) != 0) why = errno;
+        if (files_of(handle)->keeps && !fence_is_own(files_of(handle), h.folder)) why = EPERM;
+        else if (unlinkat(h.folder, h.name, AT_REMOVEDIR) != 0) why = errno;
         let_go(&h);
         return why;
     }
@@ -1002,12 +1008,14 @@ int32_t files_remove(uint64_t handle, uint64_t ticket, uint64_t how, const uint8
         NSString *at = text_of(path, length), *other = text_of(copy, copy_length);
         if (disk_wanted(&id, count) || how > GRAVE_MOVED || (how == GRAVE_MOVED) != (other.length > 0)) return EINVAL;
         MisoFiles *f = files_of(handle);
+        if (f->keeps && how != GRAVE_PART) return EPERM;
         Held h, beside = {.folder = -1};
         struct stat parent;
         struct statfs volume;
         int why = hold(f, at.UTF8String, &h);
         if (why) return why;
         bool made_up = held_makes_up(&h);
+        if (how == GRAVE_PART && !item_is_ours(h.name)) why = EPERM;
         if (id && (id[0] != (uint64_t)(uint32_t)h.it.st_dev || id[1] != number_of(&h.it, made_up))) why = ESTALE;
         if (why == 0 && (fstat(h.folder, &parent) != 0 || fstatfs(h.folder, &volume) != 0)) why = errno;
         // The app and the person need it, also if it was named in an alert.

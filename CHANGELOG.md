@@ -8,6 +8,7 @@
 - Switch providers in Accounts while Miso checks for tools on your Mac.
 - Save a reply about once a second while it’s being written instead of on every piece of text. If the server is killed, the last second of a reply can be lost.
 - Save a conversation as one ordered history of messages, tool calls, plans and answered questions. Tool calls keep their command and exit code, or the file and the lines changed. `thread.read` returns `entries` instead of `items`, and `interaction.read` is gone. This version needs a new profile: it won’t open one from an earlier version, and leaves it untouched.
+- Work with your own files and disks in the File Explorer, in the Metal prototype. It deletes nothing yet: Move to Trash, Delete Immediately and Empty Trash are off, and so are replacing a file, moving one to another disk and undoing a copy. A folder that macOS keeps from it says so.
 - Run your shell in Miso Terminal, a new app of the Metal prototype: tabs, search, links to the web, and a question before a program that still runs is closed.
 - Miso is an app for your Mac, built with `./b app --install`. It comes without other apps.
 - Keep the folders that you let Miso open when you update it. Run `./b signing` once before you install it. macOS asks one last time after that.

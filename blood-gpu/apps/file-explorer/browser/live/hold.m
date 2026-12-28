@@ -15,8 +15,10 @@ static int check_own(MisoFiles *f, const Held *h, Rule rule) {
     struct stat around;
     if (!S_ISDIR(h->it.st_mode) || fstat(h->folder, &around) != 0) return 0;
     if (around.st_dev == h->it.st_dev && strcmp(h->name, "..") != 0) return 0;
+    // To open a disk could make macOS ask the person, and all of them are shown.
+    if (f->whole && rule == fence_shows) return 0;
     int own = openat(h->folder, h->name, O_EVTONLY | O_DIRECTORY | O_CLOEXEC);
-    if (own < 0) return errno;
+    if (own < 0) return refused(errno);
     bool holds = rule(f, own);
     close(own);
     return holds ? 0 : EPERM;
@@ -32,7 +34,10 @@ static int hold_with(MisoFiles *f, const char *path, int links, Rule rule, Held 
     around[size] = 0;
     h->folder = open(around, O_SEARCH | O_DIRECTORY | O_CLOEXEC | links);
     // Nobody learns whether something is outside.
-    if (h->folder < 0) return errno == ELOOP ? ELOOP : fence_at(f, path) ?: ENOENT;
+    if (h->folder < 0) {
+        int why = errno;
+        return why == ELOOP ? ELOOP : fence_at(f, path) ?: why == EPERM ? REFUSED : ENOENT;
+    }
     if (rule(f, h->folder)) return 0;
     let_go(h);
     // The top of what is inside is in a folder outside, so it is held itself. `fence_needs` keeps it from going away.

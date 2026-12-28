@@ -183,6 +183,11 @@ static uint64_t date(struct timespec t) { return (uint64_t)((int64_t)t.tv_sec + 
 // What a link leads to. One that leads out leads nowhere.
 static uint64_t link_kind(MisoFiles *f, int folder, const char *name, const char *path) {
     struct stat target;
+    // To open it could make macOS ask the person.
+    if (f->whole) {
+        if (fstatat(folder, name, &target, 0) != 0) return KIND_LINK_NOTHING;
+        return S_ISDIR(target.st_mode) ? KIND_LINK_FOLDER : KIND_LINK_FILE;
+    }
     int file = openat(folder, name, O_EVTONLY | O_CLOEXEC | O_NONBLOCK);
     if (file < 0 || fstat(file, &target) != 0) {
         if (file >= 0) close(file);
@@ -204,7 +209,7 @@ static uint64_t size_of_app(const char *path) {
 static void add_item(MisoFiles *f, MisoNews *into, int folder, const char *at, const char *path, const char *name,
                      const Fact *it, bool made_up) {
     bool is_dir = it->type == VDIR, is_link = it->type == VLNK;
-    bool extras = !(it->more & EF_NO_XATTRS);
+    bool extras = !(it->more & EF_NO_XATTRS) && !fence_asks(f, folder, at);
     uint16_t finder = (uint16_t)(it->finder[8] << 8 | it->finder[9]);
     NSArray *class = class_of(f, name, is_dir, !is_dir && (it->mode & 0111));
     uint64_t kind = KIND_FILE;
@@ -406,7 +411,7 @@ int items_read(MisoFiles *f, uint64_t ticket, const char *folder, bool (^piece)(
     while (!why) {
         @autoreleasepool {
             int count = getattrlistbulk(dir, &list, buffer, room, FSOPT_ATTR_CMN_EXTENDED);
-            if (count < 0) why = errno;
+            if (count < 0) why = refused(errno);
             if (count <= 0) break;
             NSMutableData *facts = [NSMutableData new];
             const char *entry = buffer;

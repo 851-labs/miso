@@ -7,13 +7,48 @@ priv const JOBS_AT_ONCE: u64 = 4
 priv const WISHES_AT_ONCE: u64 = 64
 
 /// The folders that a worker stays in: a home, the app's own folder, and each disk that is named. A link, "..", or a
-/// disk that is mounted there without being named doesn't lead out. There is no worker without a fence, and for now
-/// none for the home of whoever runs the app.
-pub struct Fence { priv home: str, priv data: str, priv disks: Vec<str>, priv hearing: disk.Hearing }
+/// disk that is mounted there without being named doesn't lead out. There is no worker without a fence.
+pub struct Fence {
+    priv home: str, priv data: str, priv disks: Vec<str>, priv hearing: disk.Hearing
+    priv whose: Whose = .Box
+}
+/// Whose files are in it. The numbers are those of `looks.m`.
+@derive(Copy, Eq) enum Whose {
+    /// Nobody's: throwaway folders.
+    Box
+    /// The same, where nothing is ever deleted.
+    KeptBox
+    /// Those of whoever runs the app, where nothing is ever deleted either. Their other disks belong to it, and they
+    /// can look at all of the Mac.
+    Person
+    /// A throwaway home, as if it were that of the person.
+    AsIfPerson
+}
+priv const BOX: u64 = 0
+priv const KEPT_BOX: u64 = 1
+priv const PERSON: u64 = 2
+priv const AS_IF_PERSON: u64 = 3
+priv fn Whose.number(w: Whose) -> u64 {
+    match w { .Box => BOX, .KeptBox => KEPT_BOX, .Person => PERSON, .AsIfPerson => AS_IF_PERSON }
+}
 /// `hearing` says how its looks hear of changes.
 pub fn Fence.around(home: str, data: str, disks: Vec<str>, hearing: disk.Hearing) -> Fence {
     Fence { home: home.clone(), data: data.clone(), disks: disks.clone(), hearing }
 }
+/// The same, and what would delete something there is refused.
+pub fn Fence.keeping(home: str, data: str, disks: Vec<str>, hearing: disk.Hearing) -> Fence {
+    Fence { whose: .KeptBox, ..Fence.around(home, data, disks, hearing) }
+}
+/// Around the files of the person. It is none if this isn't their home, or `data` isn't in it. With `as_if`, for
+/// trials, it is one only for a throwaway home.
+pub fn Fence.of_person(home: str, data: str, as_if: bool, hearing: disk.Hearing) -> Fence {
+    Fence { whose: if as_if { .AsIfPerson } else { .Person }, ..Fence.around(home, data, [], hearing) }
+}
+/// What the app keeps for itself, in the person's home.
+pub fn own_data(home: str) -> str { "$home/Library/Application Support/Miso File Explorer" }
+/// Nothing in it is ever deleted, and nothing goes to a Trash.
+fn Fence.keeps(f: Fence) -> bool { !(f.whose is .Box) }
+fn Fence.is_whole(f: Fence) -> bool { f.whose is .Person | .AsIfPerson }
 /// Its folders, as they were named and as they are.
 priv fn Fence.folders(f: Fence) -> Vec<str> needs { std.sys.Fs } {
     let named: Vec<str> = [f.home.clone(), f.data.clone()]
@@ -26,7 +61,8 @@ priv fn Fence.folders(f: Fence) -> Vec<str> needs { std.sys.Fs } {
 fn Fence.files(f: Fence) -> MacFiles needs { Mac } {
     // One without a folder would only seem to be there.
     if f.home.is_empty() || f.data.is_empty() { return MacFiles {} }
-    MacFiles { handle: Mac.make("${f.home}\0${f.data}\0${std.text.join(f.disks, "\0")}\0", disk.hearing_number(f.hearing)) }
+    let folders = "${f.home}\0${f.data}\0${std.text.join(f.disks, "\0")}\0"
+    MacFiles { handle: Mac.make(folders, disk.hearing_number(f.hearing), f.whose.number()) }
 }
 
 /// Works until the line is closed, for a trial, with a window or without. The home in the fence is all it knows of a
@@ -37,17 +73,19 @@ pub fn serve_unseen(
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, Mac, Hands, Shovel, disk.Calls
 } {
     let data = std.sys.Fs.resolve(fence.data) ?? fence.data.clone()
-    let trash = "$data/trash"
+    // A volume without a Trash.
+    let trash = if fence.keeps() { "" } else { "$data/trash" }
     provide { BoxPerson(fence.home, trash), disk.BoxTrash(trash) } { serve_with(way, fence) }
 }
-/// The same for the person who runs the app and sees it, with their own Trash.
+/// The same for the person who runs the app and sees it, with their own files. For now it has no Trash: theirs was
+/// never tried, see "The real Trash" in docs/SERVICES.md.
 pub fn serve(
     way: std.sync.Channel<worker.Far<Asked, file_explorer.browser.Heard>>, fence: Fence
 ) needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, Mac, Hands, Shovel, disk.Calls
 } {
     let home = std.sys.Fs.resolve(fence.home) ?? fence.home.clone()
-    provide { MacIndex, MacPerson(home), disk.MacTrash } { serve_with(way, fence) }
+    provide { MacIndex, MacPerson(home), disk.BoxTrash("") } { serve_with(way, fence) }
 }
 fn serve_with(way: std.sync.Channel<worker.Far<Asked, file_explorer.browser.Heard>>, fence: Fence) needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, Mac, Hands, Shovel, Person
@@ -60,21 +98,21 @@ fn serve_with(way: std.sync.Channel<worker.Far<Asked, file_explorer.browser.Hear
     // From now on a link in its place is somebody else's.
     let data = std.sys.Fs.resolve(fence.data) ?? fence.data.clone()
     // The Trash of a trial. If it can't be made, listing it fails, and that is told.
-    let _ = try std.sys.Fs.make_dir_all("$data/trash")
+    if !fence.keeps() { let _ = try std.sys.Fs.make_dir_all("$data/trash") }
     let home = Person.home()
     let first: Vec<str> = [file_explorer.browser.APPS.clone(), "$home/Desktop", "$home/Documents", "$home/Downloads"]
     let (favorites, origins) = (try saved_favorites(data), try saved_origins(data))
     if favorites is .Err(why) { far.post(unreadable(std.path.join(data, PLACES), why)) }
     if origins is .Err(why) { far.post(unreadable(std.path.join(data, ORIGINS), why)) }
     let inside = fence.folders()
-    inside.push(file_explorer.browser.APPS.clone())
+    inside.push(if fence.is_whole() { "/" } else { file_explorer.browser.APPS.clone() })
     let looks = Looks {
         favorites: if favorites is .Ok(.Some(all)) { all.clone() } else { first }
-        inside
+        inside, keeps: fence.keeps()
     }
     let (process, times): (u32, [u64; 2]) = (std.sys.Process.pid(), [0u64; 2])
     Mac.began(process.to_u64(), mut times)
-    let s = Shop { files, data: data.clone(), process, turn: times[1] }
+    let s = Shop { files, data: data.clone(), process, turn: times[1], keeps: fence.keeps() }
     for t in s.clean() { far.post(unreadable(t.path, t.why)) }
     let (questions, memory) = worker.Far.share<Asked, file_explorer.browser.Heard, Memory>(move far, Memory {
         origins: Origins { notes: if origins is .Ok(all) { .of(all) } else { .of([]) } }

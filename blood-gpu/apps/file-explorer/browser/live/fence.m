@@ -31,8 +31,47 @@ static bool is_within(NSData *posts, int file) {
     }
     return false;
 }
-bool fence_holds(MisoFiles *f, int file) { return f && is_within(f->fence, file); }
-bool fence_shows(MisoFiles *f, int file) { return fence_holds(f, file) || (f && is_within(f->shown, file)); }
+// Whether a path goes through a Trash, that of a home or that of a disk.
+static bool is_in_trash(const char *path) {
+    for (const char *at = path; (at = strchr(at, '/')); at++) {
+        size_t size = strcspn(at + 1, "/");
+        if ((size == 6 && strncasecmp(at + 1, ".Trash", size) == 0) || (size == 8 && strncasecmp(at + 1, ".Trashes", size) == 0)) return true;
+    }
+    return false;
+}
+// Whether nobody may even look there. macOS empties a Trash by itself, so to move something into one is to delete it.
+static bool is_barred(MisoFiles *f, int file) {
+    char path[PATH_MAX];
+    return f->keeps && (fcntl(file, F_GETPATH, path) != 0 || is_in_trash(path));
+}
+// A disk of its own where disks are. The system's never are.
+static bool is_other_disk(int file) {
+    static const char *const DISKS = "/Volumes/";
+    struct statfs disk;
+    if (fstatfs(file, &disk) != 0 || disk.f_flags & MNT_ROOTFS) return false;
+    return strncmp(disk.f_mntonname, DISKS, strlen(DISKS)) == 0 && !strchr(disk.f_mntonname + strlen(DISKS), '/');
+}
+bool fence_holds(MisoFiles *f, int file) {
+    return f && !is_barred(f, file) && (is_within(f->fence, file) || (f->whole && is_other_disk(file)));
+}
+bool fence_shows(MisoFiles *f, int file) {
+    return fence_holds(f, file) || (f && !is_barred(f, file) && (f->whole || is_within(f->shown, file)));
+}
+bool fence_is_own(MisoFiles *f, int folder) {
+    NSData *own = [f->fence subdataWithRange:NSMakeRange(sizeof(Post), sizeof(Post))];
+    return is_within(own, folder);
+}
+bool fence_asks(MisoFiles *f, int folder, const char *name) {
+    static const char *const ASKED[] = {"Desktop", "Documents", "Downloads"};
+    struct stat it, home;
+    if (!f->whole) return false;
+    for (size_t i = 0; i < sizeof ASKED / sizeof *ASKED; i++) {
+        if (strcasecmp(name, ASKED[i]) != 0) continue;
+        int own = ((const Post *)f->fence.bytes)[0].folder;
+        return fstat(folder, &it) == 0 && fstat(own, &home) == 0 && it.st_dev == home.st_dev && it.st_ino == home.st_ino;
+    }
+    return false;
+}
 // The folder that something is in, with links followed. What isn't a folder has the place of the one that it is in: a
 // file with two names could tell the other one.
 static int check_around(MisoFiles *f, const char *path) {
@@ -55,6 +94,8 @@ static int check_around(MisoFiles *f, const char *path) {
 }
 int fence_at(MisoFiles *f, const char *path) {
     if (path[0] != '/') return EINVAL;
+    // Also where macOS lets nobody open it, and before it asks the person.
+    if (f && f->keeps && is_in_trash(path)) return EPERM;
     int file = open(path, O_EVTONLY | O_SYMLINK | O_CLOEXEC | O_NONBLOCK);
     struct stat it;
     if (file >= 0 && fstat(file, &it) == 0 && S_ISDIR(it.st_mode)) {
@@ -72,14 +113,28 @@ int fence_through(MisoFiles *f, const char *path) {
     return fence_at(f, real);
 }
 int fence_shows_through(MisoFiles *f, const char *path) {
+    if (f && f->whole) {
+        if (path[0] != '/') return EINVAL;
+        if (is_in_trash(path)) return EPERM;
+        int any = open(path, O_EVTONLY | O_CLOEXEC | O_NONBLOCK);
+        if (any < 0) return refused(errno);
+        bool sees = fence_shows(f, any);
+        close(any);
+        return sees ? 0 : EPERM;
+    }
     int file = path[0] == '/' ? open(path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC) : -1;
     bool shows = file >= 0 && fence_shows(f, file);
     if (file >= 0) close(file);
     return shows ? 0 : fence_through(f, path);
 }
 int fence_open(MisoFiles *f, const char *path, int *folder) {
+    *folder = -1;
+    if (f && f->keeps && is_in_trash(path)) return EPERM;
     *folder = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (*folder < 0) return fence_through(f, path) ?: errno ?: EIO;
+    if (*folder < 0) {
+        int why = refused(errno);
+        return (f && f->whole ? 0 : fence_through(f, path)) ?: why ?: EIO;
+    }
     if (fence_shows(f, *folder)) return 0;
     close(*folder);
     *folder = -1;
@@ -115,13 +170,16 @@ bool fence_needs(MisoFiles *f, const struct stat *it) {
     return false;
 }
 
-// For now nobody can work on a person's own files: the home of whoever runs this is refused, with all in it and around
-// it.
-static bool is_home(const char *folder) {
-    char room[4096], home[PATH_MAX];
+// The home of whoever runs this, by its real path.
+static bool find_home(char home[PATH_MAX]) {
+    char room[4096];
     struct passwd entry, *found = NULL;
-    if (getpwuid_r(getuid(), &entry, room, sizeof room, &found) != 0 || !found || !realpath(found->pw_dir, home)) return true;
-    return is_in(folder, home) || is_in(home, folder);
+    return getpwuid_r(getuid(), &entry, room, sizeof room, &found) == 0 && found && realpath(found->pw_dir, home);
+}
+// A trial never gets to a person's own files: their home is refused, with all in it and around it.
+static bool is_home(const char *folder) {
+    char home[PATH_MAX];
+    return !find_home(home) || is_in(folder, home) || is_in(home, folder);
 }
 // In a folder for temporary files, and not that folder itself. The rest of the disk belongs to the system or to people.
 static bool is_throwaway(const char *folder) {
@@ -131,12 +189,10 @@ static bool is_throwaway(const char *folder) {
     return in_own || strncmp(folder, "/private/tmp/", strlen("/private/tmp/")) == 0;
 }
 // What else may be named: a folder in the home, or a disk of its own where disks are, which the system's never are.
-static bool is_other_disk(int file, const char *folder, NSString *home) {
-    static const char *const DISKS = "/Volumes/";
+static bool may_be_named(int file, const char *folder, NSString *home) {
     struct statfs disk;
     if (home && is_in(folder, home.UTF8String)) return true;
-    if (strncmp(folder, DISKS, strlen(DISKS)) != 0 || strchr(folder + strlen(DISKS), '/')) return false;
-    return fstatfs(file, &disk) == 0 && !(disk.f_flags & MNT_ROOTFS) && strcmp(disk.f_mntonname, folder) == 0;
+    return is_other_disk(file) && fstatfs(file, &disk) == 0 && strcmp(disk.f_mntonname, folder) == 0;
 }
 // The home and the app's own folder come first.
 NSMutableData *fence_make(NSString *folders) {
@@ -154,12 +210,34 @@ NSMutableData *fence_make(NSString *folders) {
         }
         if (fstat(one.folder, &it) != 0 || fcntl(one.folder, F_GETPATH, real) != 0 || is_home(real)) good = false;
         else if (all.length < 2 * sizeof one) good = good && is_throwaway(real);
-        else good = good && is_other_disk(one.folder, real, home);
+        else good = good && may_be_named(one.folder, real, home);
         if (good && !home) home = @(real);
         one.disk = it.st_dev;
         [all appendBytes:&one length:sizeof one];
     }
     if (good && all.length) return all;
+    fence_free(all);
+    return nil;
+}
+NSMutableData *fence_make_own(NSString *folders, bool as_if) {
+    NSMutableArray<NSString *> *paths = [[folders componentsSeparatedByString:@"\0"] mutableCopy];
+    [paths removeObject:@""];
+    NSMutableData *all = [NSMutableData new];
+    char home[PATH_MAX], real[2][PATH_MAX];
+    bool good = paths.count == 2;
+    for (size_t i = 0; good && i < 2; i++) {
+        Post one = {.folder = open(paths[i].UTF8String, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)};
+        struct stat it;
+        if (one.folder < 0) {
+            good = false;
+            break;
+        }
+        good = fstat(one.folder, &it) == 0 && fcntl(one.folder, F_GETPATH, real[i]) == 0;
+        one.disk = it.st_dev;
+        [all appendBytes:&one length:sizeof one];
+    }
+    if (good) good = as_if ? is_throwaway(real[0]) && !is_home(real[0]) : find_home(home) && strcmp(home, real[0]) == 0;
+    if (good && is_in(real[1], real[0]) && strcmp(real[0], real[1]) != 0) return all;
     fence_free(all);
     return nil;
 }
