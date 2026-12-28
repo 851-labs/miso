@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Open Agents, a new app of the Metal prototype for Claude Code, Codex and OpenCode, with your chats by folder, the conversation, and the files that changed. The agents in it are made up so far. It takes the place of the old chat.
+- Show the names of files again that are one narrow letter, such as “i”, in Miso Git, in the Metal prototype.
 - Files, git and shells of Miso Code, Miso Git and Miso Terminal run in programs beside the app, in the Metal prototype. If one of them ends, the window and what you typed stay, and it starts again. A save or commit that was under way then is never repeated: the app says that it may be done or not. Shells in it are lost.
 - Pixelbook is now the gallery of the UI kit, which was called Miso UI. The old one, with the pages of the chat, is gone, in the Metal prototype.
 - See in the sidebar of Pixelbook which package each control comes from, and fold the packages, in the Metal prototype.
