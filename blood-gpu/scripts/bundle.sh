@@ -11,9 +11,13 @@ multiplexer)
     name="Miso Multiplexer" id=com.851labs.miso.multiplexer inside=multiplexer
     version=$(cat "$root/apps/multiplexer/VERSION")
     ;;
-*) echo "Usage: ./b app [multiplexer] [--install]" >&2; exit 2 ;;
+agents)
+    name=Miso id=com.851labs.miso.agents inside="agents agents.server"
+    version=$(plutil -extract version raw "$root/apps/agents/miso.json")
+    ;;
+*) echo "Usage: ./b app [agents | multiplexer] [--install]" >&2; exit 2 ;;
 esac
-case "${2:-}" in "" | --install) install=${2:-} ;; *) echo "Usage: ./b app [APP] [--install]" >&2; exit 2 ;; esac
+case "${2:-}" in "" | --install) install=${2:-} ;; *) echo "Usage: ./b app [agents | multiplexer] [--install]" >&2; exit 2 ;; esac
 # By its SHA-1, so no other certificate is ever used.
 found=0
 signer=$(sh "$root/scripts/signing.sh" --find) || found=$?
@@ -75,9 +79,20 @@ fi
 echo "Made build/$name.app $version"
 if [ -z "$install" ]; then exit 0; fi
 place=/Applications/$name.app
+id_of() { plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null || true; }
 if [ -d "$place" ]; then
-    there=$(plutil -extract CFBundleIdentifier raw "$place/Contents/Info.plist" 2>/dev/null || true)
-    if [ "$there" != "$id" ]; then echo "$place is another app, so it stays." >&2; exit 1; fi
+    there=$(id_of "$place")
+    case "$app $there" in
+    "$app $id") ;;
+    "agents com.851labs.miso")
+        # The multiplexer, from when it was called Miso. It goes only when the new one is there.
+        if [ "$(id_of "/Applications/Miso Multiplexer.app")" != com.851labs.miso.multiplexer ]; then
+            echo "$place is still the multiplexer, so it stays. Run ./b app multiplexer --install first." >&2
+            exit 1
+        fi
+        ;;
+    *) echo "$place is another app, so it stays." >&2; exit 1 ;;
+    esac
 fi
 # In place before the old one goes. One that is open keeps the version it began with.
 rm -rf "$place.new" "$place.old"

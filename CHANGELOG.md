@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- The app with tabs and panes for other apps is now Miso Multiplexer, built with `./b app --install`. Its tabs and installed apps stay. macOS asks once more for the folders it may open, since the app has a new identifier.
+- Agents is now Miso, an app of its own with a new icon. The app with tabs and panes, which was called Miso, is now Miso Multiplexer. `./b app --install` installs both, in the Metal prototype.
+- Your chats, tabs and installed apps stay. macOS asks once more for the folders that each app may open, since both have a new identifier, in the Metal prototype.
 - Code scrolls under the toolbar, the tabs and the lines that stay at the top in Agents, with one blur behind them all. Scrolled sideways, it goes on under the line numbers, in Miso Code too. The words of code in a text are in the middle of their chip, in the Metal prototype.
 - Switches and tabs move as on the Mac: the thumb grows into glass as it is pressed, gives a little as it crosses, and the words under it get larger. A segment shows a press at once, in the Metal prototype.
 - The blur under a toolbar and glass have the right brightness in apps that show in a pane of Miso, where they were too dark, and an app there can be light or dark by itself, in the Metal prototype.
