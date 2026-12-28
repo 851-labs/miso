@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The tabs of the inspector in Miso have icons and a row of their own under the toolbar, in line with the tabs of the chat and its files, in the Metal prototype.
 - The commands of Miso open with ⇧⌘P too, besides ⌘K, in the Metal prototype.
 - The bubbles around your messages in Miso are smaller, as dense as the rest of the window, in the Metal prototype.
 - Diffs scroll sideways under their line numbers, in Miso Git and Miso Code. A picture that is zoomed in and the file tree scroll under the bars of Miso. A selection takes only what is in sight, and a click on a line number no longer follows a link under it, in the Metal prototype.
