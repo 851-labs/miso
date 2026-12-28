@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- See the pictures that an agent looks at in Agents, as they were at that moment. The work of Codex folds away as soon as its answer begins, a light passes over “Thinking”, and code in a text has more room around it, in the Metal prototype.
 - Show the names of files again that are one narrow letter, such as “i”, in Miso Git, in the Metal prototype.
 - Work with Claude Code, Codex and OpenCode in Agents, a new app of the Metal prototype, with your chats by folder, the conversation, and the files that changed. They may do everything without asking, and go on when you close the window. It takes the place of the old chat.
 - Files, git and shells of Miso Code, Miso Git and Miso Terminal run in programs beside the app, in the Metal prototype. If one of them ends, the window and what you typed stay, and it starts again. A save or commit that was under way then is never repeated: the app says that it may be done or not. Shells in it are lost.
