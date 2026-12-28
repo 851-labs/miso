@@ -4,7 +4,7 @@
 /// ```blood
 /// let s = agents.client.files.State.new("/Work/Fieldbook")
 /// s.open("Sources/A.swift", false, now)       // a tab that the next one replaces
-/// if s.hear(ticket, answer, now) { … }        // it was the one who asked
+/// if s.hear(ticket, answer, mut cmds) { … }    // it was the one who asked
 /// match s.on(msg, mut cmds) { … }             // what the owner has to do
 /// ```
 namespace agents.client.files
@@ -26,6 +26,9 @@ pub struct State {
     priv print: Print = Print {}
     /// The id of the tab that shows. Empty for the conversation.
     priv shown: str = ""
+    /// The menus of the path over the file, and the folders that are read for them.
+    priv jump: kit.bars.Jump = kit.bars.Jump.new()
+    priv looks: Vec<Listing> = []
     priv strip: kit.strip.Strip = kit.strip.Strip.glass()
     priv carry: kit.reorder.Carry = kit.reorder.Carry.new()
     /// The files that were open lately, the last one first.
@@ -257,8 +260,20 @@ fn State.close_tab(mut s: State, id: str) -> Out needs { agents.shared.files.Loo
 }
 
 /// Takes an answer. False if somebody else has asked.
-pub fn State.hear(mut s: State, ticket: core.Ticket, answer: agents.shared.files.Answer, now: u64) -> bool
+pub fn State.hear(mut s: State, ticket: core.Ticket, answer: agents.shared.files.Answer, mut cmds: ui.Cmds<Msg>) -> bool
     needs { agents.shared.files.Look } {
+    if !s.hear_any(ticket, answer, mut cmds) { return false }
+    if !(answer is .Failed { why: .Busy, .. }) { s.jump.retry() }
+    s.look_for_jump()
+    true
+}
+priv fn State.hear_any(
+    mut s: State, ticket: core.Ticket, answer: agents.shared.files.Answer, mut cmds: ui.Cmds<Msg>
+) -> bool needs { agents.shared.files.Look } {
+    if s.looks.find_index({ w => w.ticket == ticket }) is .Some(i) {
+        if s.looks.try_remove(i) is .Some(asked) { s.fill_jump(asked.folder, answer, mut cmds) }
+        return true
+    }
     for f in mut s.files {
         if f.asked == .Some(ticket) {
             f.hear(answer, s.print)
@@ -268,7 +283,7 @@ pub fn State.hear(mut s: State, ticket: core.Ticket, answer: agents.shared.files
     let .Some(i) = s.waiting.find_index({ w => w.ticket == ticket }) else { return false }
     let .Some(asked) = s.waiting.try_remove(i) else { return false }
     match answer {
-        .Listed { entries, .. } => s.fill(asked.folder, entries, now)
+        .Listed { entries, .. } => s.fill(asked.folder, entries, cmds.now())
         // What the tree shows of it stays meanwhile.
         .Failed { why: .Busy | .Lost, .. } => {}
         .Failed { .. } | .Text { .. } | .Picture { .. } | .Gathered { .. } | .Found { .. } => {
@@ -278,12 +293,7 @@ pub fn State.hear(mut s: State, ticket: core.Ticket, answer: agents.shared.files
     }
     true
 }
-/// The tree's name for a folder.
-priv fn State.node(s: State, folder: str) -> Option<str> {
-    if folder == s.root { .None } else { .Some(folder.clone()) }
-}
-priv fn State.fill(mut s: State, folder: str, entries: Vec<agents.shared.files.Entry>, now: u64)
-    needs { agents.shared.files.Look } {
+priv fn nodes_of(folder: str, entries: Vec<agents.shared.files.Entry>) -> Vec<kit.tree.Node> {
     let nodes: Vec<kit.tree.Node> = []
     for one in entries {
         let path = agents.shared.files.join(folder, one.name)
@@ -291,7 +301,34 @@ priv fn State.fill(mut s: State, folder: str, entries: Vec<agents.shared.files.E
             kit.tree.Node.folder(path, one.name)
         } else { kit.tree.Node.file(path, one.name) })
     }
-    s.tree.fill(s.node(folder), move nodes, now)
+    nodes
+}
+/// Reads what the menus of the path need.
+priv fn State.look_for_jump(mut s: State) needs { agents.shared.files.Look } {
+    for folder in s.jump.wants() {
+        s.looks.push(Listing { ticket: agents.shared.files.Look.list(folder), folder: folder.clone() })
+    }
+}
+priv fn State.fill_jump(mut s: State, folder: str, answer: agents.shared.files.Answer, mut cmds: ui.Cmds<Msg>) {
+    let steps = s.steps()
+    let icons = s.print.icons.of_tree()
+    cmds.scope({ (move m: kit.bars.BarMsg) -> Msg => .Path(move m) }) { mut c =>
+        match answer {
+            .Listed { entries, .. } => s.jump.fill(folder, nodes_of(folder, entries), steps, icons, mut c)
+            .Failed { why: .Busy, .. } => s.jump.put_off(folder)
+            .Failed { .. } | .Text { .. } | .Picture { .. } | .Gathered { .. } | .Found { .. } => {
+                s.jump.lose(folder, steps, icons, mut c)
+            }
+        }
+    }
+}
+/// The tree's name for a folder.
+priv fn State.node(s: State, folder: str) -> Option<str> {
+    if folder == s.root { .None } else { .Some(folder.clone()) }
+}
+priv fn State.fill(mut s: State, folder: str, entries: Vec<agents.shared.files.Entry>, now: u64)
+    needs { agents.shared.files.Look } {
+    s.tree.fill(s.node(folder), nodes_of(folder, entries), now)
     if !s.seeks.is_empty() { s.reveal(s.seeks.clone(), now) }
 }
 /// Opens the folders around `path` in the tree and chooses it. It goes on with each folder that arrives.
@@ -336,15 +373,19 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Out need
         .Strip(m) => return s.on_strip(move m, mut cmds)
         .Carry(m) => s.carry.on(move m, mut cmds)
         .Nowhere => { let _ = s.carry.take() }
-        .Path(m) => match move kit.bars.answer(move m, mut cmds) {
-            .Some(.Item(path)) => {
-                s.reveal(path, now)
-                return .Tree
+        .Path(m) => {
+            let out = cmds.scope({ (move m: kit.bars.BarMsg) -> Msg => .Path(move m) }) { mut c =>
+                s.jump.on(move m, s.steps(), s.print.icons.of_tree(), mut c)
             }
-            .Some(.More(hidden)) => cmds.pull_down(
-                kit.bars.more_steps(s.steps(), hidden) { move path => .Reveal(path) }
-            )
-            .Some(.Menu(_)) | .None => {}
+            s.look_for_jump()
+            match move out {
+                .Some(.Open(path)) => s.open(path, false, now)
+                .Some(.Show(folder)) => {
+                    s.reveal(folder, now)
+                    return .Tree
+                }
+                .None => {}
+            }
         }
         .Reveal(path) => {
             s.reveal(path, now)
