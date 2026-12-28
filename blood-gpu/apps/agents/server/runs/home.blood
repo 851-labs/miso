@@ -14,6 +14,7 @@ priv const MARK: str = "miso-agents-env"
 /// A shell that asks something never ends.
 priv const SHELL_NS: u64 = 10_000_000_000
 priv const ASK_MS: u64 = 15_000
+priv const SETTLES_NS: u64 = 700_000_000
 
 /// The environment of a terminal, as "NAME=value". When the shell doesn't tell, it is what a new one begins with.
 pub fn Home.terminal(h: Home) -> Vec<str> needs { std.sys.Process } {
@@ -62,6 +63,7 @@ pub fn Home.look(h: Home, env: [str]) -> Vec<agents.shared.conversation.Found> n
             harness: .Claude, program: h.program(env, "claude"), models: agents.server.harness.claude_models()
         }
         agents.shared.conversation.Found { harness: .Codex, program: h.program(env, "codex") }
+        agents.shared.conversation.Found { harness: .OpenCode, program: h.program(env, "opencode") }
     ]
 }
 /// Asks Codex for its models. Without an answer there are none to choose from, and it still works with its own choice.
@@ -92,17 +94,64 @@ pub fn Home.codex_models(
     std.sys.IoChild.abort(move child)
     models
 }
+/// Asks OpenCode for the models that the person can use with it. That needs its site, for a moment.
+pub fn Home.opencode_models(h: Home, program: str, env: [str]) -> Vec<agents.shared.conversation.Model>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let password = new_password() ?? return []
+    let all = [e.clone() for e in env]
+    all.push(password_line(password))
+    let cmd = std.sys.command(program)
+    cmd.args = agents.server.harness.opencode_args()
+    cmd.cwd = h.folder.clone()
+    cmd.env = .Some(move all)
+    let how = std.sys.SpawnOptions { stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = (try std.sys.spawn_io(cmd, how)).ok() ?? return []
+    let child = move child
+    let said = std.bytes.Bytes.new()
+    let until = worker.clock_millis() + ASK_MS
+    let site: Option<Site> = .None
+    while worker.clock_millis() < until && site is .None {
+        match try child.read_stdout_within(mut said, 200_000_000) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if e.kind != .TimedOut { break }
+        }
+        for line in lines_of(mut said) {
+            if agents.server.harness.site_port(line) is .Some(port) {
+                site = .Some(Site { port, password: password.clone() })
+            }
+        }
+    }
+    let models: Vec<agents.shared.conversation.Model> = []
+    // At first it knows none, and then more than the person can use, so two answers have to be the same. Without them
+    // it works with its own choice.
+    let last = ""
+    while worker.clock_millis() < until && site is .Some(there) && models.is_empty() {
+        let answer = (try there.ask(agents.server.harness.opencode_question())).ok() ?? break
+        if answer.body == last { models = agents.server.harness.opencode_models(answer.body) }
+        last = answer.body
+        // Nothing is said here, so this only waits.
+        let _ = try child.read_stdout_within(mut said, SETTLES_NS)
+    }
+    std.sys.IoChild.abort(move child)
+    models
+}
 /// Finds out what is there and tells the windows, first without the models that a program has to be asked for.
-pub fn look_around(hall: std.sync.Mutex<Hall>, h: Home) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, Bells } {
+pub fn look_around(hall: std.sync.Mutex<Hall>, h: Home) needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, Bells
+} {
     let env = h.terminal()
     let found = h.look(env)
     offer(hall, found, env)
     for i in 0..found.len() {
-        if found[i].harness is .Codex && found[i].program is .Some(program) {
-            found[i].models = h.codex_models(program, env)
+        let program = found[i].program.clone() ?? continue
+        match found[i].harness {
+            // Those are known.
+            .Claude => continue
+            .Codex => found[i].models = h.codex_models(program, env)
+            .OpenCode => found[i].models = h.opencode_models(program, env)
         }
+        offer(hall, found, env)
     }
-    offer(hall, found, env)
 }
 
 test "the environment is what comes after the mark" {

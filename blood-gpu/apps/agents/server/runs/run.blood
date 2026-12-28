@@ -9,7 +9,9 @@ priv const LAST_MS: u64 = 4_000
 priv const MOST_LINE: u64 = 134_217_728
 
 /// Runs one turn after the other until they are cancelled. As many tasks do this as agents can work at once.
-pub fn run_turns(hall: std.sync.Mutex<Hall>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, Bells } {
+pub fn run_turns(hall: std.sync.Mutex<Hall>) needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, Bells
+} {
     while move next_turn(hall) is .Some(turn) {
         // It may have been stopped before it began.
         let why = if goes_on(hall, turn.run) { run_one(hall, turn) } else { "" }
@@ -20,7 +22,9 @@ pub fn run_turns(hall: std.sync.Mutex<Hall>) needs { std.sys.Process, std.sys.Cl
 /// Gives why the turn has no proper end, or an empty text.
 priv fn run_one(
     hall: std.sync.Mutex<Hall>, turn: Turn
-) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, Bells } {
+) -> str needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, Bells
+} {
     let name = turn.order.harness.title()
     if turn.program.is_empty() { return "$name isn’t installed on this Mac." }
     let is_there = if (try std.sys.Fs.stat(turn.order.folder)) is .Ok(s) { s.kind is .Dir | .Symlink } else { false }
@@ -29,7 +33,10 @@ priv fn run_one(
     let cmd = std.sys.command(turn.program)
     cmd.args = launch.args.clone()
     cmd.cwd = turn.order.folder.clone()
-    cmd.env = .Some(turn.env.clone())
+    let env = turn.env.clone()
+    let password = if launch.is_site { new_password() ?? return "$name can’t be given a password." } else { "" }
+    if launch.is_site { env.push(password_line(password)) }
+    cmd.env = .Some(move env)
     let how = std.sys.SpawnOptions { detached: true, reset_sigpipe: true, ..std.sys.SpawnOptions.piped() }
     let child = match move (try std.sys.spawn_io(cmd, how)) {
         .Ok(child) => move child
@@ -41,12 +48,17 @@ priv fn run_one(
     if launch.is_all { child.close_stdin() }
     let talk = agents.server.harness.Talk.new(turn.order)
     let (said, errors) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    // What a site says comes through this. Until then its program says where the site is.
+    let ears: Vec<Ear> = []
+    let site: Option<Site> = .None
     let is_over = false
     let until: u64 = 0
     let was_stopped = loop {
         if !goes_on(hall, turn.run) { break true }
         if is_over && worker.clock_millis() > until { break true }
-        let more = try child.read_stdout_within(mut said, SLICE_NS)
+        let more = if ears.len() > 0 { try hear_site(mut ears[0], mut said) } else {
+            try child.read_stdout_within(mut said, SLICE_NS)
+        }
         // It would stop at a full pipe if nobody read this.
         let _ = try child.read_stderr_within(mut errors, 1_000)
         if errors.len() > 2 * MOST_ERRORS { errors.consume(errors.len() - MOST_ERRORS) }
@@ -55,13 +67,25 @@ priv fn run_one(
             .Err(e) => if e.kind != .TimedOut { break false } else { continue }
         }
         let words: Vec<agents.server.harness.Word> = []
-        for line in lines_of(mut said) {
+        for all in lines_of(mut said) {
+            if launch.is_site && site is .None {
+                let port = agents.server.harness.site_port(all) ?? continue
+                let found = Site { port, password: password.clone() }
+                match move try found.listen() {
+                    .Ok(ear) => ears.push(move ear)
+                    .Err(_) => words.push(unreachable(name))
+                }
+                site = .Some(move found)
+                continue
+            }
+            let line = if site is .None { all.clone() } else { event_of(all) ?? continue }
             let w = talk.hear(line)
+            if site is .Some(there) && there.ask_all(w.calls, talk, name) is .Some(why) { words.push(move why) }
             // If it doesn't listen any more, it is about to end, and that is noticed.
             if !w.answer.is_empty() { let _ = try child.write_all(w.answer) }
-            if w.events.any({ e => e is .Finished | .Failed(_) }) { is_over = true }
             words.push(move w)
         }
+        if words.any({ w => w.events.any({ e => e is .Finished | .Failed(_) }) }) { is_over = true }
         report(hall, turn.run, words)
         if is_over && until == 0 {
             until = worker.clock_millis() + LAST_MS
@@ -69,12 +93,19 @@ priv fn run_one(
         }
         if said.len() > MOST_LINE { break true }
     }
+    for ear in move ears { Ear.close(move ear) }
     // With everything that it started, if it doesn't go by itself.
     if was_stopped { std.sys.IoChild.abort(move child) } else {
         while (try child.read_stderr_within(mut errors, SLICE_NS)) is .Ok(n) && n > 0 && errors.len() < MOST_ERRORS {}
         see_off(move child)
     }
     if is_over { "" } else { ended_early(name, errors) }
+}
+/// Like `read_stdout_within`, with what the site says: zero is the end.
+priv fn hear_site(
+    mut ear: Ear, mut said: std.bytes.Bytes
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if ear.more(mut said, SLICE_NS)? { 1 } else { 0 }
 }
 /// How much of its errors is kept.
 priv const MOST_ERRORS: u64 = 16_384

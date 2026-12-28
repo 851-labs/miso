@@ -1,0 +1,189 @@
+/// The site of a harness that is asked over HTTP. It is a program of ours on this Mac, so this knows no more of HTTP
+/// than that one needs.
+namespace agents.server.runs
+
+pub struct Site {
+    priv port: u16
+    priv password: str
+}
+priv const CHUNK: u64 = 65_536
+/// How long an answer may take.
+priv const ANSWER_MS: u64 = 30_000
+priv const TOO_LATE: u64 = 504
+priv const MOST_ANSWER: u64 = 67_108_864
+
+/// A password that only this program and the one that it starts know. Others on this Mac could use the site without it.
+fn new_password() -> Option<str> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(24) ?? return .None
+    .Some(std.enc.hex_str(bytes))
+}
+
+/// What tells the program which password its site asks for.
+fn password_line(password: str) -> str { "OPENCODE_SERVER_PASSWORD=$password" }
+
+struct Answer { status: u64, body: str }
+
+priv fn Site.head(s: Site, call: agents.server.harness.Call, stays: bool) -> str {
+    let who = std.enc.base64_str(std.bytes.of_str("opencode:${s.password}"), .Standard)
+    let more = if call.body.is_empty() { "" } else { "Content-Type: application/json\r\n" }
+    let how = if stays { "keep-alive" } else { "close" }
+    "${call.method} ${call.path} HTTP/1.1\r\nHost: 127.0.0.1:${s.port}\r\nAuthorization: Basic $who\r\nConnection: $how\r\n${more}Content-Length: ${call.body.len()}\r\n\r\n${call.body}"
+}
+/// Asks, and leaves the answer to be read.
+fn Site.open(s: Site, call: agents.server.harness.Call, stays: bool) -> std.os.Fd
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port), .None)?
+    if (try std.sys.Net.send(fd, std.bytes.of_str(s.head(call, stays)))) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+/// Asks and waits for the whole answer.
+fn Site.ask(s: Site, call: agents.server.harness.Call) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let ear = Ear.new(s.open(call, false)?)?
+    defer Ear.close(move ear)
+    let until = worker.clock_millis() + ANSWER_MS
+    let body = std.bytes.Bytes.new()
+    while ear.more(mut body, ANSWER_MS * 1_000_000)? {
+        if worker.clock_millis() > until || body.len() > MOST_ANSWER {
+            return Answer { status: TOO_LATE, body: "" }
+        }
+    }
+    Answer { status: ear.pieces.status, body: std.text.from_utf8_lossy(body.view_of()) }
+}
+
+/// Hears everything that is new, from now on.
+fn Site.listen(s: Site) -> Ear needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    Ear.new(s.open(agents.server.harness.Call { method: "GET", path: agents.server.harness.EVENTS }, true)?)?
+}
+/// Asks for one after the other, and gives what became of the turn if one of them isn't done.
+fn Site.ask_all(
+    s: Site, calls: [agents.server.harness.Call], talk: agents.server.harness.Talk, name: str
+) -> Option<agents.server.harness.Word> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for call in calls {
+        let answer = (try s.ask(call)).ok() ?? return .Some(unreachable(name))
+        if answer.status >= 400 { return .Some(talk.refused(answer.body)) }
+    }
+    .None
+}
+fn unreachable(name: str) -> agents.server.harness.Word {
+    agents.server.harness.Word { events: [.Failed("$name doesn’t answer.")] }
+}
+
+/// An answer that is still coming.
+struct Ear { fd: std.os.Fd, poll: std.sys.Poller, raw: std.bytes.Bytes, pieces: Pieces }
+fn Ear.new(move fd: std.os.Fd) -> Ear needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = match move try std.sys.Poll.open() {
+        .Ok(poll) => move poll
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let how = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, how)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    Ear { fd, poll, raw: std.bytes.Bytes.new(), pieces: Pieces {} }
+}
+fn Ear.close(move e: Ear) needs { std.sys.Net, std.sys.Poll } {
+    let e = move e
+    // Both are of this program alone, and end with it.
+    let _ = try std.sys.Poll.close(mut e.poll)
+    std.sys.Net.close_quiet(move e.fd)
+}
+/// Adds what has come to `out`, and waits up to `wait_ns` if there is nothing yet. False at the end.
+fn Ear.more(mut e: Ear, mut out: std.bytes.Bytes, wait_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut e.poll, mut ready, .Some(wait_ns))?
+    if ready.is_empty() { return true }
+    if std.sys.Net.recv_upto(e.fd, mut e.raw, CHUNK)? == 0 { return false }
+    e.pieces.take(mut e.raw, mut out)
+    !e.pieces.is_over
+}
+
+/// Takes the pieces of an answer apart.
+struct Pieces {
+    /// Zero until the head is there.
+    status: u64 = 0
+    is_over: bool = false
+    priv is_cut: bool = false
+    /// How much of the current piece is still to come, or of the whole.
+    priv left: Option<u64> = .None
+}
+fn Pieces.take(mut p: Pieces, mut raw: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    if p.status == 0 {
+        let end = std.bytes.find(raw, 0, raw.len(), std.bytes.of_str("\r\n\r\n"))
+        if end >= raw.len() { return }
+        p.read_head(std.text.lower(std.text.from_utf8_lossy(raw.view_range(0, end))))
+        raw.consume(end + 4)
+    }
+    while !p.is_over && raw.len() > 0 {
+        if p.left is .Some(left) && left > 0 {
+            let n = if left < raw.len() { left } else { raw.len() }
+            out.push_bytes(raw.view_range(0, n))
+            raw.consume(n)
+            p.left = .Some(left - n)
+            if left == n && !p.is_cut { p.is_over = true }
+            continue
+        }
+        if !p.is_cut {
+            // It goes on until the other side closes.
+            out.push_bytes(raw.view_of())
+            raw.consume(raw.len())
+            return
+        }
+        let end = std.bytes.find_byte(raw, 0, raw.len(), 10)
+        if end >= raw.len() { return }
+        let line = std.text.from_utf8_lossy(raw.view_range(0, end)).trim().clone()
+        raw.consume(end + 1)
+        // Each piece ends with an empty line.
+        if line.is_empty() { continue }
+        let size = std.num.parse_u64_radix(line, 16) ?? 0
+        p.left = .Some(size)
+        if size == 0 { p.is_over = true }
+    }
+}
+priv fn Pieces.read_head(mut p: Pieces, head: str) {
+    for line in std.text.lines(head) {
+        if p.status == 0 {
+            let words = std.text.split_whitespace(line)
+            p.status = if words.len() > 1 { std.num.parse_u64_radix(words[1], 10) ?? 500 } else { 500 }
+            continue
+        }
+        if line.starts_with("transfer-encoding:") && line.contains("chunked") { p.is_cut = true }
+        if line.starts_with("content-length:") {
+            let size = std.num.parse_u64_radix(line["content-length:".len()..].trim().clone(), 10) ?? 0
+            p.left = .Some(size)
+            if size == 0 { p.is_over = true }
+        }
+    }
+    if p.status == 204 { p.is_over = true }
+}
+/// The JSON in the lines of a stream of events. The others only say that it is still there.
+fn event_of(line: str) -> Option<str> { if line.starts_with("data:") { .Some(line[5..].trim().clone()) } else { .None } }
+
+priv fn heard(pieces: [str]) -> (u64, str, bool) {
+    let (p, raw, out) = (Pieces {}, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for piece in pieces {
+        raw.push_str(piece)
+        p.take(mut raw, mut out)
+    }
+    (p.status, std.text.from_utf8_lossy(out.view_of()), p.is_over)
+}
+test "an answer comes out whole, whatever pieces it came in" {
+    let cut = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nda\r\n:\r\nA\r\n0123456789\r\n0\r\n\r\n"
+    assert heard([cut.clone()]) == (200, "da\r\n:0123456789", true)
+    let one_by_one = [cut[i..i + 1].clone() for i in 0..cut.len()]
+    assert heard(one_by_one) == (200, "da\r\n:0123456789", true)
+    assert heard(["HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nno", "pe"]) == (404, "nope", true)
+    assert heard(["HTTP/1.1 204 No Content\r\n\r\n"]) == (204, "", true)
+    assert heard(["HTTP/1.1 200 OK\r\n\r\nand", " on"]) == (200, "and on", false)
+}
+test "only lines with data are events" {
+    assert event_of("data: {}") == .Some("{}") && event_of(": heartbeat") is .None && event_of("") is .None
+}

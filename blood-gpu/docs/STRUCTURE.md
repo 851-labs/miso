@@ -6,7 +6,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 
 | Folder | What it is |
 |---|---|
-| `apps/agents` | Agents, a window for Claude Code, Codex and OpenCode. The last one is still to come |
+| `apps/agents` | Agents, a window for Claude Code, Codex and OpenCode |
 | `apps/code` | Miso Code |
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
