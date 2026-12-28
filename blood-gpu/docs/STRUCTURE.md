@@ -56,7 +56,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | A shortcut | `apps/chat/shortcuts` |
 | How the app talks to the server | `apps/chat/connection`, and `apps/chat/protocol` for what the server sends |
 | Which window shows which project and account | `apps/chat/desk` |
-| A page of the gallery | `apps/pixelbook/sections` |
+| A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. `wiring.blood` there says which package a page is about, and the sidebar shows them in that order |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
 
 An app that works with files, programs or the network has two ends, and a folder for each:

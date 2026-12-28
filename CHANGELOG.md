@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Pixelbook is now the gallery of the UI kit, which was called Miso UI. The old one, with the pages of the chat, is gone, in the Metal prototype.
+- See in the sidebar of Pixelbook which package each control comes from, and fold the packages, in the Metal prototype.
 - Show files and folders that Git ignores in gray in the sidebar of Miso Code, in the Metal prototype.
 - Remove the Swift Mac app. The Metal client in `blood-gpu` takes its place and doesn’t connect to a server yet. The downloads of 0.1.0 and 0.2.0 are gone. Installed copies keep working, without updates.
 - Lil Code is now Miso. It installs as a separate app with a fresh profile. Lil Code won’t update to it, and its chats and settings stay where they are.
