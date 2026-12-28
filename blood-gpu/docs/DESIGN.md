@@ -4,7 +4,7 @@
 
 Everything is drawn in one Metal layer, glass and materials too. What a view declares later lies over what came before, and everything with `overlay: true` lies over the rest.
 
-- `kit.Palette.pane` and the other materials are solid tones from the tokens, because Metal can't see the desktop behind the window.
+- `kit.Palette.pane` and the other materials are solid tones from the tokens, because Metal can't see the desktop behind the window. Over something that the window itself drew, use `View.material_within` with the material that AppKit has there.
 - `v.glass_panel(…)` and `v.glass` show what the same frame drew under them, blurred, with a bent rim. The frame stops once for each level of glass and goes on with it (`pkg/ui/mac/glass_mac.inc`). A blur is kept until something under it changes, so glass over content that rests costs almost nothing.
 
 ## Rules
