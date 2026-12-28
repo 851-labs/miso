@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The selected row of every list is in the accent color while the list has the keyboard, and gray otherwise, as in Mail. A click on a chat in Miso leaves the keyboard in the list, and what you type there goes into the message, in the Metal prototype.
 - The sets of icons for files are called after who made them: Pierre Icons and Material Icons, which were Tree Icons and File Icons. Choose Material Icons again in the settings of Miso Code if you had File Icons, in the Metal prototype.
 - Agents is now Miso, an app of its own with a new icon. The app with tabs and panes, which was called Miso, is now Miso Multiplexer. `./b app --install` installs both, in the Metal prototype.
 - Your chats, tabs and installed apps stay. macOS asks once more for the folders that each app may open, since both have a new identifier, in the Metal prototype.
