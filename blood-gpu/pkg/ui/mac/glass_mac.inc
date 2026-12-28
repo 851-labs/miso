@@ -35,6 +35,7 @@ static bool is_glass_quad(const QuadInst *q) {
     return q->kind == QUAD_LIQUID || (q->flags & QUAD_FROST) != 0u;
 }
 
+static inline bool is_lens(const QuadInst *q) { return q->kind == QUAD_LIQUID && ((uint32_t)(float)q->shadow[1] & 8u); }
 static inline bool is_solid_glass(const QuadInst *q) { return q->kind == QUAD_LIQUID && ((uint32_t)(float)q->shadow[1] & 2u); }
 
 // How far around itself it looks. Large glass takes on the color of what lies around it (glass_body).
@@ -305,6 +306,37 @@ static bool glass_near(UiMetal *m, const GlassPass *p, const GlassCut *cut) {
     return true;
 }
 
+// A lens bends what is under it but doesn't blur it, so it needs every pixel of that: a copy of where the lenses are.
+static bool glass_sharp(UiMetal *m, const GlassPass *p, GlassCut *cut, uint32_t from, uint32_t to) {
+    const QuadInst *quads = m->slots[p->f->ri].quads.items;
+    simd_float4 box = { 0 };
+    for (uint32_t i = from; i < to; i++) {
+        const QuadInst *q = &quads[p->f->glass_ix[i]];
+        if (!is_lens(q)) continue;
+        simd_float4 one = box_grow(quad_box(q), 2.0f);
+        box = box.z > box.x ? box_join(box, one) : one;
+    }
+    float full_w = (float)p->target.width, full_h = (float)p->target.height;
+    float across = full_w / (float)m->width_pt, down = full_h / (float)m->height_pt;
+    float x0 = floorf(fmaxf(box.x * across, 0.0f)), y0 = floorf(fmaxf(box.y * down, 0.0f));
+    float x1 = ceilf(fminf(box.z * across, full_w)), y1 = ceilf(fminf(box.w * down, full_h));
+    if (!(x1 > x0) || !(y1 > y0)) return true;
+    NSUInteger w = (NSUInteger)(x1 - x0), h = (NSUInteger)(y1 - y0);
+    if (cut->sharp.width != w || cut->sharp.height != h || cut->sharp.pixelFormat != p->target.pixelFormat) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:p->target.pixelFormat width:w height:h mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        cut->sharp = [m->device newTextureWithDescriptor:td];
+    }
+    id<MTLBlitCommandEncoder> e = cut->sharp ? [p->cb blitCommandEncoder] : nil;
+    if (!e) return false;
+    [e copyFromTexture:p->target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake((NSUInteger)x0, (NSUInteger)y0, 0)
+            sourceSize:MTLSizeMake(w, h, 1) toTexture:cut->sharp destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [e endEncoding];
+    cut->sharp_at = (simd_float4){ x0 / (float)w, y0 / (float)h, across / (float)w, down / (float)h };
+    return true;
+}
+
 // Every level is drawn whole, so that none has a texel that was never set.
 static bool glass_blur(UiMetal *m, const GlassPass *p, const GlassCut *cut, const GlassWatches *w) {
     NSUInteger levels = cut->tex.mipmapLevelCount;
@@ -515,7 +547,7 @@ static id<MTLRenderCommandEncoder> glass_look(UiMetal *m, id<MTLRenderCommandEnc
     [enc endEncoding];
     if (bar && !film_blur(m, p, &cut->bars, bars, VEIL_BAR)) return nil;
     if (material && !film_blur(m, p, &cut->materials, materials, VEIL_MATERIAL)) return nil;
-    if (glass && (!glass_near(m, p, cut) || !glass_blur(m, p, cut, &w))) return nil;
+    if (glass && (!glass_near(m, p, cut) || !glass_blur(m, p, cut, &w) || !glass_sharp(m, p, cut, from, to))) return nil;
     if (glass && w.n && m->glass_seen[p->f->ri] && cut->tex.mipmapLevelCount > 1u) glass_tell(m, p, &w);
     MTLRenderPassDescriptor *op = [MTLRenderPassDescriptor renderPassDescriptor];
     op.colorAttachments[0].texture = p->target;
@@ -578,6 +610,7 @@ static id<MTLRenderCommandEncoder> glass_draw(UiMetal *m, id<MTLRenderCommandEnc
             box = box_join(box, quad_box(&quads[ix[k]]));
             lift = fmaxf(lift, (float)quads[ix[k]].border[2]);
         }
+        if (is_lens(q)) lift = fmaxf(lift, 0.25f);
         // Room for the shadow.
         if (glass) box = box_grow(box, 2.0f + (GLASS_SHADOW - 2.0f) * fminf(2.0f * lift, 1.0f));
         simd_float4 rect = { box.x, box.y, box.z - box.x, box.w - box.y };
@@ -598,7 +631,11 @@ static id<MTLRenderCommandEncoder> glass_draw(UiMetal *m, id<MTLRenderCommandEnc
             [enc setFragmentBytes:&place length:sizeof(place) atIndex:6];
         }
         [enc setFragmentTexture:look atIndex:0];
-        if (glass) [enc setFragmentTexture:cut->near atIndex:1];
+        if (glass) {
+            [enc setFragmentTexture:cut->near atIndex:1];
+            [enc setFragmentTexture:cut->sharp ?: cut->near atIndex:2];
+            [enc setFragmentBytes:&cut->sharp_at length:sizeof(cut->sharp_at) atIndex:6];
+        }
         [enc setRenderPipelineState:p->psos->state[pipe]];
         [enc setVertexBytes:&rect length:sizeof(rect) atIndex:0];
         [enc setFragmentBytes:ix length:sizeof(ix) atIndex:3];
