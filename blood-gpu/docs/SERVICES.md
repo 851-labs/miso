@@ -51,7 +51,7 @@ These are the exception, because taking turns with the files or a server is what
 
 - `code.server.project` and `settings.files` hold their ledger while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
 - `file_explorer.server.browser` holds `notes` while it writes down what is unfinished, as each version of that file has to have all of it.
-- `miso.installed.live` holds its ledger while it reads which apps there are, so that the older of two lists never comes last. Installing holds nothing.
+- `multiplexer.installed.live` holds its ledger while it reads which apps there are, so that the older of two lists never comes last. Installing holds nothing.
 
 - `code.server.project` has `minding`, for the two tasks that tell the watch what the app shows. Without it the older list could come last.
 
@@ -89,8 +89,8 @@ A service of a list gives the whole state once, and then typed changes. `agents.
 | `file_explorer.client.outside.Sharing` | offer the ways to share files | whether one was chosen |
 | `file_explorer.client.pictures.Service` | where pictures of files come from | the source, which every picture names when it is drawn |
 | `agents.shared.conversation.Service` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
-| `miso.installed.Shelf` | the installed apps, what is in the file of an app, install the one that was looked at, remove one | the apps whenever they change, the offer, installed, removed, or why not |
-| `miso.installed.News` | everything that the one above answers, once a turn | |
+| `multiplexer.installed.Shelf` | the installed apps, what is in the file of an app, install the one that was looked at, remove one | the apps whenever they change, the offer, installed, removed, or why not |
+| `multiplexer.installed.News` | everything that the one above answers, once a turn | |
 
 ## A worker in another process
 

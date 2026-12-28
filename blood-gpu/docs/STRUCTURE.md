@@ -10,7 +10,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 | `apps/code` | Miso Code |
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
-| `apps/miso` | Miso, a window for the apps that you install in it |
+| `apps/multiplexer` | Miso Multiplexer, a window whose tabs and panes are the apps that you install in it |
 | `apps/terminal` | Miso Terminal |
 | `apps/pixelbook` | The gallery of the kit. It also shows `apps/file-explorer/client/layouts` |
 | `pkg` | What two or more apps use |
@@ -50,9 +50,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The files of a chat, as a tree and as tabs | `apps/agents/client/files` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/agents/client/transcript`. It knows no conversation: `apps/agents/client/conversation` makes its rows |
 | How the composer looks, and its text, files and pickers | `apps/agents/client/composer` |
-| Installing an app in Miso, and the file that an app is | `apps/miso/installed`. `apps/miso/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
-| How the panes of Miso share its window | `apps/miso/layout` |
-| An app of another process in a pane | `apps/miso/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
+| Installing an app in the multiplexer, and the file that an app is | `apps/multiplexer/installed`. `apps/multiplexer/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
+| How the panes of the multiplexer share its window | `apps/multiplexer/layout` |
+| An app of another process in a pane | `apps/multiplexer/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
 | A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. `wiring.blood` there says which package a page is about, and the sidebar shows them in that order |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
 
@@ -156,9 +156,9 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `ui`, `kit`, `replay`, `file_explorer.shared.browser`, `file_explorer.client`, `file_explorer.client.connection`, `file_explorer.client.pictures`, `file_explorer.client.outside`, `file_explorer.client.outside.live`, `file_explorer.client.drags`, `file_explorer.client.panels`, `file_explorer.client.views`, `file_explorer.client.views.live`, `file_explorer.server.browser`, `remote`, `disk`, `settings`, `settings.files`, `worker`, `bell`, `trial` |
 | `apps/code` | Miso Code, an editor for the files of one folder | `ui`, `kit`, `core`, `replay`, `code.client.window`, `code.client.connection`, `code.shared.project`, `code.shared.definitions`, `shell`, `shell.far`, `settings`, `remote`, `disk`, `settings.files`, `worker`, `bell` |
 | `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `ui`, `replay`, `git.client`, `git.client.connection`, `git.shared.repository`, `remote`, `core`, `worker`, `bell`, `trial` |
-| `apps/miso` | Miso, a window whose panes are apps of other processes | `miso.panes`, `miso.layout.live`, `miso.layout`, `miso.installed.live`, `miso.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
-| `apps/miso/layout` | The tabs of Miso and the panes in them, as plain data | |
-| `apps/miso/installed` | The apps that are installed in Miso, and the service that installs and removes them | `core` |
+| `apps/multiplexer` | Miso Multiplexer, a window whose panes are apps of other processes | `multiplexer.panes`, `multiplexer.layout.live`, `multiplexer.layout`, `multiplexer.installed.live`, `multiplexer.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
+| `apps/multiplexer/layout` | The tabs of the multiplexer and the panes in them, as plain data | |
+| `apps/multiplexer/installed` | The apps that are installed in the multiplexer, and the service that installs and removes them | `core` |
 | `apps/agents` | Agents, a window for Claude Code, Codex and OpenCode | `ui`, `replay`, `agents.client`, `agents.client.connection`, `agents.shared.conversation`, `agents.shared.files`, `remote`, `core`, `worker`, `bell` |
 | `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.far`, `shell`, `remote`, `worker`, `bell`, `ui` |
 | `apps/pixelbook` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |

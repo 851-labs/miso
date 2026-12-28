@@ -1,5 +1,5 @@
 #!/bin/sh
-# Gives this Mac a certificate of its own to sign Miso.app with, for ./b signing. macOS remembers what an app may open
+# Gives this Mac a certificate of its own to sign our apps with, for ./b signing. macOS remembers what an app may open
 # by who signed it. Without a certificate every build is a new app to it, and it asks for each folder again.
 #
 # It is self-signed, in the login keychain, and nothing is made to trust it. Only codesign may use its key, and the key

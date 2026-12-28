@@ -1,7 +1,8 @@
 // The menu bar while an app in a pane has the keyboard. Included by shell_mac.m, after panes_mac.inc.
 //
-// It has the menu of Miso, then those of the app, then the other menus of Miso. An app keeps its Settings and About in a
-// menu with its own name, as Miso's is the one that hides and quits. Menus with the same title are one menu.
+// It has the menu of the multiplexer, then those of the app, then the other menus of the multiplexer. An app keeps its
+// Settings and About in a menu with its own name, as the multiplexer's is the one that hides and quits. Menus with the
+// same title are one menu.
 
 // The bar that the window's app set. Without one it is the standard bar of build_native_menus.
 static struct { uint64_t host; uint32_t token; NSData *wire; } g_own_bar;
@@ -103,7 +104,7 @@ static void move_items(NSMenu *from, NSMenu *to, NSInteger at) {
 @interface UiPaneItems : NSObject
 @end
 @implementation UiPaneItems
-// Closing the window of an app closes its pane. Miso's own window stays.
+// Closing the window of an app closes its pane. The multiplexer's own window stays.
 - (void)closePane:(NSMenuItem *)item { (void)blood_mac_pane_ask_close([item.representedObject unsignedLongLongValue]); }
 - (void)aboutPane:(NSMenuItem *)item {
     Pane *p = pane_of([item.representedObject unsignedLongLongValue]);
@@ -139,14 +140,14 @@ static void aim_at_pane(NSMenuItem *item, SEL action, uint64_t pane) {
 
 // Leaves only what the app itself does, or what macOS does for it and no menu of `own` offers.
 static void take_out_standard(NSMenu *menu, NSMenu *own, uint64_t pane) {
-    static NSSet<NSString *> *of_miso;
-    if (!of_miso) of_miso = [NSSet setWithArray:@[ @"hide:", @"hideOtherApplications:", @"unhideAllApplications:", @"cmdQuit:",
+    static NSSet<NSString *> *of_window;
+    if (!of_window) of_window = [NSSet setWithArray:@[ @"hide:", @"hideOtherApplications:", @"unhideAllApplications:", @"cmdQuit:",
         @"performMiniaturize:", @"performZoom:", @"arrangeInFront:" ]];
     __block bool fills_screen = false;
     each_item(own, ^(NSMenuItem *item) { fills_screen = fills_screen || item.action == @selector(toggleFullScreen:); });
     for (NSMenuItem *item in [menu.itemArray copy]) {
         NSString *action = item.action ? NSStringFromSelector(item.action) : @"";
-        bool gone = [of_miso containsObject:action] || item.tag == kServicesTag || (fills_screen && item.action == @selector(toggleFullScreen:));
+        bool gone = [of_window containsObject:action] || item.tag == kServicesTag || (fills_screen && item.action == @selector(toggleFullScreen:));
         if (gone) [menu removeItem:item];
         else if (item.submenu) take_out_standard(item.submenu, own, pane);
         else if (item.action == @selector(performClose:)) aim_at_pane(item, @selector(closePane:), pane);
@@ -178,16 +179,16 @@ static NSMenu *bar_with(Pane *p, NSMenu *own) {
     if (theirs.numberOfItems == 0 || own.numberOfItems == 0) return own;
     take_out_standard(theirs, own, p->handle);
     NSMenu *bar = [[NSMenu alloc] initWithTitle:@""];
-    NSMenuItem *miso = own.itemArray[0], *first = theirs.itemArray[0];
-    [own removeItem:miso];
+    NSMenuItem *own_first = own.itemArray[0], *first = theirs.itemArray[0];
+    [own removeItem:own_first];
     [theirs removeItem:first];
-    [bar addItem:miso];
+    [bar addItem:own_first];
     first = first.submenu ? menu_of_app(first, p->handle) : nil;
     if (first) [bar addItem:first];
 
     NSMutableArray<NSString *> *chords = [NSMutableArray array];
     void (^note)(NSMenuItem *) = ^(NSMenuItem *item) { NSString *chord = chord_of(item); if (chord) [chords addObject:chord]; };
-    each_item(miso.submenu, note);
+    each_item(own_first.submenu, note);
     // An app that copies more than text, as files, has a Copy of its own.
     __block bool edits = false;
     each_item(theirs, ^(NSMenuItem *item) { edits = edits || item.action == @selector(copy:) || is_chord(item, "c"); });

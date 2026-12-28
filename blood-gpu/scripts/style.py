@@ -96,7 +96,7 @@ KINDS = {
     "pkg/core": "model", "pkg/settings": "model", "pkg/terminal": "model", "pkg/text": "model",
     "pkg/wording": "model",
     "apps/file-explorer/client/outside": "model", "apps/file-explorer/client/views": "model",
-    "apps/miso/panes": "screens", "pkg/block": "screens",
+    "apps/multiplexer/panes": "screens", "pkg/block": "screens",
     "pkg/brand": "screens", "pkg/diff": "screens", "pkg/editor": "screens", "pkg/file_icons": "screens",
     "pkg/interface_icons": "screens", "pkg/kit": "screens", "pkg/quitting": "screens", "pkg/tree_icons": "screens", "pkg/ui": "screens",
     "apps/file-explorer/server/crash-tester": "live",
