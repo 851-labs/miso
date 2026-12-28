@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The tabs of Agents have a row of their own under the toolbar, as in Xcode and Safari, with the selected one of glass, so the name of the chat stays in the toolbar. The tabs of the inspector look as in Messages, in the Metal prototype.
 - Paste, drop or choose any files and folders for a message in Agents. Images show over the message and in the chat’s lightbox, and the agent gets them as images. Chats from earlier versions stay on disk but don’t show any more, in the Metal prototype.
 - The inspector of Agents has the tabs Changes, Files and Info, and a file opens as a tab beside the chat. One click only looks at it, and a double click keeps it, in the Metal prototype.
 - Click an image in a chat of Agents to see it over the whole window, and go through all images of the chat with the arrow keys, in the Metal prototype.
