@@ -4,6 +4,9 @@
 
 - A message with a picture or a file shows its words again in Miso, in the Metal prototype.
 - Messages of more than one line have a little more room over and under their words in Miso, in the Metal prototype.
+- The folder picker of a new chat in Miso shows only the names of the folders, in the Metal prototype.
+- Context menus and those of buttons show their icons on macOS 27 too, which hides them otherwise, in the Metal prototype.
+- Each new chat of Miso greets with one of six lines, never the same twice in a row, in the Metal prototype.
 - Command-F finds words in a file that is open in Miso, in a row under its path. Command-G and Shift-Command-G go to the next and the previous match, also after the row is closed, in the Metal prototype.
 - The words of a settings page in the sidebar are in the middle of their row, level with the icon, in the Metal prototype.
 - Command-B shows and hides the sidebar of Miso, and Option-Command-B its inspector, in the Metal prototype.
@@ -14,7 +17,7 @@
 - The commands of Miso open with ⇧⌘P too, besides ⌘K, in the Metal prototype.
 - The bubbles around your messages in Miso are smaller, as dense as the rest of the window, in the Metal prototype.
 - Miso has settings: press Command-comma, choose Settings… in its menu, or find them in the palette. Choose its appearance and theme there, and other keys for every command. They work at once and are kept beside your chats, in the Metal prototype.
-- The plus in the message box of Miso opens a menu: Photos… shows the Mac’s own photo picker, and Files… its file dialog, which takes folders too, in the Metal prototype.
+- The plus in the message box of Miso opens a menu: Photos shows the Mac’s own photo picker, and Files its file dialog, which takes folders too, in the Metal prototype.
 - Drag the edge of a pane or of a window, and everything in it is at its place in the same frame: tabs, the message you write, code and lists no longer swing after it, in the Metal prototype.
 - Diffs scroll sideways under their line numbers, in Miso Git and Miso Code. A picture that is zoomed in and the file tree scroll under the bars of Miso. A selection takes only what is in sight, and a click on a line number no longer follows a link under it, in the Metal prototype.
 - The marks of Claude Code and Codex are in color in Miso, in the sidebar, the tabs and the message box, as the icons of files are, in the Metal prototype.
