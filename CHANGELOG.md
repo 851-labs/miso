@@ -4,6 +4,7 @@
 
 - The settings of Miso have pages for chats and for files: who works in a new chat and where, whether Return or Command-Return sends, how large the text of a file is, and whether long lines break, in the Metal prototype.
 - The tabs of the inspector in Miso have icons and a row of their own under the toolbar, in line with the tabs of the chat and its files, in the Metal prototype.
+- ⌘P in Miso finds a file of the chat’s folder by a part of its name or path, with the ones that were open lately first. Miso Code ranks its files the same way, in the Metal prototype.
 - The commands of Miso open with ⇧⌘P too, besides ⌘K, in the Metal prototype.
 - The bubbles around your messages in Miso are smaller, as dense as the rest of the window, in the Metal prototype.
 - Miso has settings: press Command-comma, choose Settings… in its menu, or find them in the palette. Choose its appearance and theme there, and other keys for every command. They work at once and are kept beside your chats, in the Metal prototype.

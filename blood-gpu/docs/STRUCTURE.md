@@ -187,6 +187,8 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/remote` | A `worker.Line` whose worker is in another process, over a stream | `worker` |
 | `pkg/remote/proof` | For tests: what two processes say to each other, as bytes and back | nothing |
 | `pkg/trial` | Which folders an app may use while someone tries it out: throwaway ones, and never a real home | `wording` |
+| `pkg/file_names` | The files of a folder by name, and which ones a part of a name means | `wording` |
+| `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `wording` |
 | `pkg/wording` | Small text rules that several models share | nothing |
 | `pkg/private_files` | Files of an app that only this user can read or change | nothing |
 | `pkg/core` | Tickets, which bring the answer of a service back to what asked, and how long an app that quits waits | nothing |
@@ -213,4 +215,4 @@ Blood has packages for four things that we do ourselves:
 - **Pictures.** Its `image` writes PNG files without a palette, which keeps the approved pictures small, and brings every other format along. `pkg/replay` needs one format.
 - **Watching folders.** Its `watch` refuses a folder that isn't there yet, and tells of single files. `disk.Watch` waits for the folder, tells which folders to read again, and can be stopped from another thread.
 - **Comparing texts.** Its `diff` is as fast, and also tells more than 1500 changes apart, where ours calls everything between them new. But for its interface to C it asks for `allow_ffi` and ten callbacks, which the kit would have to grant.
-- **Searching in lists.** Its `fuzzy` takes letters in the order they were typed. `pkg/kit/overlays/matching.blood` takes words in any order, finds them in hints and keywords, ignores accents, and drops matches that are too scattered.
+- **Searching in lists.** Its `fuzzy` takes letters in the order they were typed. `pkg/kit/overlays/matching.blood` takes words in any order, finds them in hints and keywords, ignores accents, and drops matches that are too scattered. `pkg/file_names` knows paths: the name of a file counts more than its folders.
