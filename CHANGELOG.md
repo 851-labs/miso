@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Switches and tabs move as on the Mac: the thumb grows into glass as it is pressed, gives a little as it crosses, and the words under it get larger. A segment shows a press at once, in the Metal prototype.
 - The blur under a toolbar and glass have the right brightness in apps that show in a pane of Miso, where they were too dark, and an app there can be light or dark by itself, in the Metal prototype.
 - The tabs of Agents have a row of their own under the toolbar, as in Xcode and Safari, with the selected one of glass, so the name of the chat stays in the toolbar. The tabs of the inspector look as in Messages, in the Metal prototype.
 - Paste, drop or choose any files and folders for a message in Agents. Images show over the message and in the chat’s lightbox, and the agent gets them as images. Chats from earlier versions stay on disk but don’t show any more, in the Metal prototype.
