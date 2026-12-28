@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Move the window by the toolbar of Agents. The conversation goes on under the glass composer and fades out there, the button to its end is small and of glass, code is as large as the text around it and runs to the edges of its panel, and a selection covers code in a text, in the Metal prototype.
 - See the pictures that an agent looks at in Agents, as they were at that moment. The work of Codex folds away as soon as its answer begins, a light passes over “Thinking”, and code in a text has more room around it, in the Metal prototype.
 - Show the names of files again that are one narrow letter, such as “i”, in Miso Git, in the Metal prototype.
 - Work with Claude Code, Codex and OpenCode in Agents, a new app of the Metal prototype, with your chats by folder, the conversation, and the files that changed. They may do everything without asking, and go on when you close the window. It takes the place of the old chat.
