@@ -689,20 +689,33 @@ static void forget_answers(uint64_t host) { [g_answers removeObjectForKey:@(host
 void ui_shell_test_answer(uint64_t host, uint32_t token, NSData *paths) { keep_answer(host, token, paths); }
 #endif
 
-static void open_alert(uint64_t host, uint32_t token, NSData *wire) {
+// `alone` leaves the cancel buttons out and gets the number of the button that answers without anybody, or 0. The tag
+// of a button is its number. NULL when the bytes are wrong.
+static NSAlert *read_alert(NSData *wire, uint32_t *alone) {
     Wire w = { .at = wire.bytes, .end = (const uint8_t *)wire.bytes + wire.length };
     NSAlert *alert = [[NSAlert alloc] init];
+    uint32_t number = 0u;
     alert.alertStyle = wire_number(&w, 1) ? NSAlertStyleCritical : NSAlertStyleWarning;
     alert.messageText = wire_text(&w, 4);
     alert.informativeText = wire_text(&w, 4);
     while (!w.bad && w.at < w.end) {
         uint32_t role = wire_number(&w, 1);
-        NSButton *button = [alert addButtonWithTitle:wire_text(&w, 4)];
-        if (role == 1) button.keyEquivalent = @"\033";
-        button.hasDestructiveAction = role == 2;
+        NSString *title = wire_text(&w, 4);
+        number++;
+        if (alone && (role & 4u)) *alone = number;
+        if (alone && (role & 3u) == 1u) continue;
+        NSButton *button = [alert addButtonWithTitle:title];
+        button.tag = NSAlertFirstButtonReturn + number - 1;
+        if ((role & 3u) == 1u) button.keyEquivalent = @"\033";
+        button.hasDestructiveAction = (role & 3u) == 2u;
     }
+    return w.bad ? nil : alert;
+}
+
+static void open_alert(uint64_t host, uint32_t token, NSData *wire) {
+    NSAlert *alert = read_alert(wire, NULL);
     NSWindow *window = host_window(host);
-    if (w.bad || !window) { push_answer(host, UI_ANSWER_DIALOG, 0, token); return; }
+    if (!alert || !window) { push_answer(host, UI_ANSWER_DIALOG, 0, token); return; }
     alert.window.appearance = window.effectiveAppearance;
     sheet_opens(host);
     [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse code) {
@@ -775,6 +788,11 @@ static bool ask_for(uint64_t host, uint64_t kind, uint64_t token, const uint8_t 
 uint64_t blood_ui_ask(uint64_t host, uint64_t kind, uint64_t token, const uint8_t *bytes, uint64_t len) {
     {
         BORROW_SHELL(s, host);
+        if (s && s->in_pane && bytes && kind == UI_ASK_ALERT && guest_is_lost()) {
+            NSData *wire = [NSData dataWithBytes:bytes length:len];
+            add_errand(0, ^{ guest_asks_alone(host, (uint32_t)token, wire); });
+            return 1;
+        }
         if (s && s->in_pane && bytes) return guest_say((PaneSays){ .kind = PANE_ASK, .a = (int64_t)kind, .b = (int64_t)token }, bytes, (size_t)len);
     }
     return ask_for(host, kind, token, bytes, len);

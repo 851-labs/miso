@@ -290,6 +290,8 @@ static bool guest_open(MacShell *s, uint64_t handle);
 static void guest_close(MacShell *s);
 static void guest_shows_window(void);
 static bool guest_asks_front(void);
+static bool guest_is_lost(void);
+static void guest_asks_alone(uint64_t host, uint32_t token, NSData *wire);
 static void guest_window_gone(void);
 static bool guest_say(PaneSays says, const void *bytes, size_t len);
 static bool panes_take_locked(MacShell *s, HostEvent *ev);

@@ -81,6 +81,23 @@ static int crashing_app(uint32_t kind) {
     }
 }
 
+// Asks before it closes, as an app with work that isn't saved does.
+static int asking_app(void) {
+    static const uint8_t alert[] = { 0, 1, 0, 0, 0, '?', 0, 0, 0, 0, 1, 2, 0, 0, 0, 'N', 'o', 6, 3, 0, 0, 0, 'Y', 'e', 's' };
+    g_host = open_window();
+    (void)draw_empty(0u);
+    say(g_host, @"ready");
+    for (;;) @autoreleasepool {
+        HostEvent some[64];
+        uint64_t got = blood_ui_poll(g_host, 1000u, some, 64u);
+        for (uint64_t i = 0u; i < got; i++) {
+            if (some[i].kind == GOT_QUIT) CHECK(blood_ui_ask(g_host, UI_ASK_ALERT, 7u, alert, sizeof alert) == 1u);
+            // Its second button, and no other.
+            if (some[i].kind == UI_INBOX_EV_MENU && some[i].b == 7 && some[i].a == 2) { blood_ui_close(g_host); return 0; }
+        }
+    }
+}
+
 // ---- The window
 
 static double now(void) { return NSProcessInfo.processInfo.systemUptime; }
@@ -334,6 +351,21 @@ static void windows(void) {
     CHECK(gone(pid) && gone(hung), "a zombie is left");
 }
 
+// An app that would ask has nobody to ask once its pane is gone, and doesn't stay behind unseen.
+static void asks_nobody(void) {
+    uint64_t pane = shown_pane(1u, "asking");
+    SAYS(pane, @"ready");
+    pid_t pid = pid_of(pane);
+    CHECK(blood_mac_pane_drop(pane) == 1u);
+    CHECK(wait_for(^{ return gone(pid); }, 5.0), "the app waits for an answer");
+    // Without its cancel button an alert still answers with the numbers that the app gave.
+    static const uint8_t two[] = { 0, 1, 0, 0, 0, '?', 0, 0, 0, 0, 1, 2, 0, 0, 0, 'N', 'o', 2, 3, 0, 0, 0, 'Y', 'e', 's' };
+    uint32_t alone = 0u;
+    NSAlert *alert = read_alert([NSData dataWithBytes:two length:sizeof two], &alone);
+    CHECK(alone == 0u && alert.buttons.count == 1u && alert.buttons[0].tag == NSAlertFirstButtonReturn + 1);
+    CHECK(read_alert([NSData dataWithBytes:two length:sizeof two], NULL).buttons.count == 2u);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc > 1) {
@@ -342,6 +374,7 @@ int main(int argc, char **argv) {
             if (strcmp(role, "burst") == 0) return moving_app(40);
             if (strcmp(role, "moving") == 0) return moving_app(0);
             if (strcmp(role, "heir") == 0) return heir_app();
+            if (strcmp(role, "asking") == 0) return asking_app();
             return crashing_app(strcmp(role, "crash-size") == 0 ? 2u : 3u);
         }
         start();
@@ -353,6 +386,7 @@ int main(int argc, char **argv) {
         drops();
         covered();
         sizes();
+        asks_nobody();
         windows();
         puts("ok");
     }
