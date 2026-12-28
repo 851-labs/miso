@@ -184,18 +184,31 @@ static void draw_outline(CGContextRef ctx, const UiOutline *k, uint8_t weight, b
 }
 
 #if !TARGET_OS_IOS
-/// The symbol called `name` as a template image, for AppKit's menus. Nil for any other name.
-NSImage *ui_outline_image(NSString *name, CGFloat points) {
+/// The symbol called `name` for AppKit's menus: a template image, one all in `ink`, or with `painted` one in its own
+/// colors. Nil for any other name.
+NSImage *ui_outline_image(NSString *name, CGFloat points, NSColor *ink, bool painted) {
     const char *utf8 = name.UTF8String;
     const UiOutline *k = utf8 ? outline_named((const uint8_t *)utf8, strlen(utf8)) : NULL;
     if (!k) return nil;
     double s = outline_unit(k, points);
     double wide = ceil((k->view_box[2] + k->width_step * outline_weights[0]) * s), high = ceil(k->view_box[3] * s);
     NSImage *image = [NSImage imageWithSize:NSMakeSize(wide, high) flipped:NO drawingHandler:^BOOL(NSRect r) {
-        draw_outline(NSGraphicsContext.currentContext.CGContext, k, 0u, false, points, r.size.width, r.size.height, r.size.width, r.size.height);
+        CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
+        CGContextSaveGState(ctx);
+        CGContextBeginTransparencyLayer(ctx, NULL);
+        CGContextSaveGState(ctx);
+        draw_outline(ctx, k, 0u, painted, points, r.size.width, r.size.height, r.size.width, r.size.height);
+        CGContextRestoreGState(ctx);
+        if (ink) {
+            CGContextSetBlendMode(ctx, kCGBlendModeSourceIn);
+            CGContextSetFillColorWithColor(ctx, ink.CGColor);
+            CGContextFillRect(ctx, r);
+        }
+        CGContextEndTransparencyLayer(ctx);
+        CGContextRestoreGState(ctx);
         return YES;
     }];
-    image.template = YES;
+    image.template = !ink && !painted;
     return image;
 }
 #endif

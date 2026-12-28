@@ -640,6 +640,7 @@ static void pane_ask(Pane *p, const PaneSays *says, const uint8_t *bytes) {
         return;
     }
     if (says->a == UI_ASK_SHEET) { pane_set_sheet(p, says, bytes); return; }
+    if (says->a == UI_ASK_FILL) { (void)ask_for(p->handle, UI_ASK_FILL, (uint64_t)says->b, bytes, says->len); return; }
     // A person can answer one after the other, but not hundreds.
     p->asks++;
     if (p->asks > PANE_ASKS_MAX || !ask_for(p->handle, (uint64_t)says->a, (uint64_t)says->b, bytes, says->len)) push_answer(p->handle, UI_ANSWER_DIALOG, 0u, (uint32_t)says->b);

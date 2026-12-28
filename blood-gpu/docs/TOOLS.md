@@ -131,7 +131,7 @@ That is the number, the role, the name, `=` the value, `hint` and the help, the 
 
 `do` takes the actions of [replays](#replays) without a time. It answers once everything rests, and stops at the first line that fails: no control has that name (it gives the nearest ones), it is disabled or scrolled away, nothing has the keyboard, or a dialog is in the way. If something never stops moving, it says so after 3 s. `wait` waits for up to 10 s, also for files that are still being read.
 
-Menus, alerts and file dialogs of macOS don't open. The tree shows what they would, at the top. `do 'pick 2'` takes an item or button by its number, `pick 0` closes it, and `do 'choose /Projects/lamp'` answers a file dialog, or the photo picker with an image. `side press Accounts` works in the window that the tree calls `beside`.
+Menus, alerts and file dialogs of macOS don't open. The tree shows what they would, at the top. `do 'pick 2'` takes an item or button by its number, or fills a submenu that says `(opens)`, `pick 0` closes it, and `do 'choose /Projects/lamp'` answers a file dialog, or the photo picker with an image. `side press Accounts` works in the window that the tree calls `beside`.
 
 What it can't show or do: the title bar, the menu bar and its shortcuts that macOS handles itself, input methods, dragging files in, and VoiceOver. The clipboard is the app's own and starts empty. Pictures don't have what macOS draws. Links and Reveal in Finder do nothing, and Pixelbook's Benchmarks page needs a window. What Miso Code deletes goes to `trash` in its `--data` folder and not to the person's Trash. Undo brings it back while the app runs. After that the folder is gone, unless `--data` named it.
 
