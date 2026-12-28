@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Paste, drop or choose any files and folders for a message in Agents. Images show over the message and in the chat’s lightbox, and the agent gets them as images. Chats from earlier versions stay on disk but don’t show any more, in the Metal prototype.
 - The inspector of Agents has the tabs Changes, Files and Info, and a file opens as a tab beside the chat. One click only looks at it, and a double click keeps it, in the Metal prototype.
 - Click an image in a chat of Agents to see it over the whole window, and go through all images of the chat with the arrow keys, in the Metal prototype.
 - Move the window by the toolbar of Agents. The conversation goes on under the glass composer and fades out there, the button to its end is small and of glass, code is as large as the text around it and runs to the edges of its panel, and a selection covers code in a text, in the Metal prototype.

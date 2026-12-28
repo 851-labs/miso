@@ -960,6 +960,28 @@ static bool drag_carried(uint64_t host, UiCarried *what, NSRect at, CGFloat radi
 
 // Copies the parcel in `wire` (see carried_from), or with a `radius` of 0 or more starts
 // to drag it from the rect, in points. The Mac beeps if it can't be copied.
+// Writes a picture that has no file as a PNG, in a folder that only this person can open.
+uint64_t blood_ui_save_parcel(uint64_t id, const uint8_t *path, uint64_t len) {
+    @autoreleasepool {
+        UiCarried *what = [[UiCarried alloc] init];
+        what.data = held_data(id);
+        NSString *to = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
+        if (!what.data || !to.absolutePath) return 0;
+        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)what.data, NULL);
+        Parcel p = { 0 };
+        bool measured = measure_image(source, &p);
+        if (source) CFRelease(source);
+        if (!measured) return 0;
+        what.width = p.width;
+        what.height = p.height;
+        NSData *png = [what png];
+        NSDictionary *own = @{ NSFilePosixPermissions : @0700 };
+        NSFileManager *files = NSFileManager.defaultManager;
+        if (!png || ![files createDirectoryAtPath:to.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:own error:NULL]) return 0;
+        return [png writeToFile:to options:NSDataWritingAtomic error:NULL];
+    }
+}
+
 uint64_t blood_ui_send_parcel(uint64_t host, float x, float y, float w, float h, float radius, const uint8_t *bytes, uint64_t len) {
     if (![NSThread isMainThread]) return 0;
     @autoreleasepool {
