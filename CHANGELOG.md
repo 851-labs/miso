@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The commands of Miso open with ⇧⌘P too, besides ⌘K, in the Metal prototype.
+- The bubbles around your messages in Miso are smaller, as dense as the rest of the window, in the Metal prototype.
 - Diffs scroll sideways under their line numbers, in Miso Git and Miso Code. A picture that is zoomed in and the file tree scroll under the bars of Miso. A selection takes only what is in sight, and a click on a line number no longer follows a link under it, in the Metal prototype.
 - The marks of Claude Code and Codex are in color in Miso, in the sidebar, the tabs and the message box, as the icons of files are, in the Metal prototype.
 - Selected code in a chat has as much room above the letters as below, in the Metal prototype.
