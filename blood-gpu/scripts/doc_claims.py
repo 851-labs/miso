@@ -45,7 +45,7 @@ class Names:
                 self.homes[folder.replace("-", "_")].append(path)
 
     def has(self, name):
-        """Whether some code writes the end of `chat.Desk.show`, or the file or the package of the one has the other."""
+        """Whether some code writes the end of `git.Desk.show`, or the file or the package of the one has the other."""
         *_, holder, item = name.split(".")
         return (holder, item) in self.pairs or any(item in self.words[path] for path in self.homes[holder])
 

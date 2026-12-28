@@ -31,7 +31,7 @@ CLANG = {"asan": "address", "ubsan": "undefined", "tsan": "thread"}
 
 
 def paths():
-    found = {"apps/chat/connection"}
+    found = set()
     for top in ("apps", "pkg"):
         for file in [*(ROOT / top).rglob("*.m"), *(ROOT / top).rglob("*.c")]:
             where = file.parent.relative_to(ROOT).as_posix()
@@ -65,7 +65,7 @@ def main():
             began = time.monotonic()
             # Everything takes many times as long, tsan most of all.
             run = subprocess.run(
-                [blood, "test", where, f"--{tool}", "--timeout", "180", "--skip-tag", "real-server",
+                [blood, "test", where, f"--{tool}", "--timeout", "180",
                  "--skip-tag", "real-watch"],
                 cwd=ROOT, capture_output=True, text=True, env={**env, "MISO_SANITIZER": CLANG[tool]})
             text = run.stdout + run.stderr

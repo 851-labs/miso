@@ -95,13 +95,11 @@ PICKED = {"HighlightRole", "Icon", "Key", "Language", "Symbol"}
 KINDS = {
     "pkg/core": "model", "pkg/settings": "model", "pkg/terminal": "model", "pkg/text": "model",
     "pkg/wording": "model",
-    "apps/chat/chrome": "screens", "apps/chat/composer": "screens", "apps/chat/samples": "screens",
-    "apps/chat/shortcuts": "screens", "apps/chat/transcript": "screens",
     "apps/file-explorer/client/outside": "model", "apps/file-explorer/client/views": "model",
     "apps/miso/panes": "screens", "pkg/block": "screens",
     "pkg/brand": "screens", "pkg/diff": "screens", "pkg/editor": "screens", "pkg/file_icons": "screens",
     "pkg/interface_icons": "screens", "pkg/kit": "screens", "pkg/quitting": "screens", "pkg/tree_icons": "screens", "pkg/ui": "screens",
-    "apps/chat/connection": "live", "apps/chat/desk": "live", "apps/file-explorer/server/crash-tester": "live",
+    "apps/file-explorer/server/crash-tester": "live",
     "pkg/trial": "live",
     "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live", "pkg/remote": "live",
     "pkg/shell": "model", "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/worker": "live",
@@ -150,12 +148,7 @@ def side(where):
     if where == "apps/file-explorer/server/crash-tester":
         return None
     first = where.split("/")[2] if in_feature(where) else None
-    return first if first in SIDES and app_has_sides(where) else None
-
-
-def app_has_sides(where):
-    """The chat has a feature that is called `server`, and no sides: what it is a client of is Miso's own server."""
-    return where.split("/")[1] != "chat"
+    return first if first in SIDES else None
 
 
 def kind(where):

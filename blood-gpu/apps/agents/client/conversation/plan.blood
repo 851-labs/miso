@@ -1,0 +1,173 @@
+/// What a transcript shows, as a tree: work and groups have what they fold inside them. Which are open belongs to the
+/// view. Everything follows from the order of the entries, never from the words in them, so every harness reads alike.
+namespace agents.client.conversation
+
+/// Names a row across every redraw: one entry can have several rows. `turn` is the entry that starts the turn.
+@derive(Eq, Hash) pub struct NodeId { pub turn: str, pub entry: str, pub part: NodePart = NodePart.Content }
+@derive(Copy, Eq, Hash) pub enum NodePart { Content, Work, Group, Call, Detail, Images, Actions }
+priv fn node_id(turn: str, entry: str, part: NodePart) -> NodeId {
+    NodeId { turn: turn.clone(), entry: entry.clone(), part }
+}
+
+@derive(Eq) pub struct Line {
+    pub title: str
+    pub kind: agents.shared.conversation.LineKind = agents.shared.conversation.LineKind.Plain
+    /// The path to show an icon for, or empty.
+    pub file: str = ""
+}
+@derive(Eq) pub enum NodeBody {
+    Message(agents.shared.conversation.Block)
+    Line(Line)
+    Detail(str)
+    Images(Vec<agents.shared.conversation.ViewedImage>)
+    /// The buttons under an answer, with the text they copy.
+    Actions(str)
+}
+pub struct Node {
+    pub id: NodeId
+    pub body: NodeBody
+    pub children: Vec<Node> = []
+    pub initially_open: bool = false
+}
+
+pub struct Plan {
+    pub nodes: Vec<Node> = []
+    /// The opening entries of turns that the person stopped.
+    pub stopped_turns: Vec<str> = []
+}
+pub fn Plan.of(c: agents.shared.conversation.Conversation) -> Plan {
+    let plan = Plan {}
+    let start: u64 = 0
+    let all = c.entries.view_of()
+    for i in 1..all.len() {
+        if !all[i].starts_turn() { continue }
+        plan.add_turn(all[start..i], .Idle)
+        start = i
+    }
+    if !all.is_empty() { plan.add_turn(all[start..], c.phase) }
+    plan
+}
+/// Grows the last text without touching any other row. False means that the plan has to be made again.
+pub fn Plan.update_tail(mut plan: Plan, entry: agents.shared.conversation.Entry) -> bool {
+    if plan.nodes.is_empty() || !(entry.block is .Reply(_)) { return false }
+    let last = plan.nodes.len() - 1
+    if plan.nodes[last].id.entry != entry.id || !(plan.nodes[last].body is .Message(.Reply(_))) { return false }
+    plan.nodes[last].body = .Message(entry.block.clone())
+    true
+}
+
+priv fn Plan.add_turn(
+    mut plan: Plan, entries: [agents.shared.conversation.Entry], phase: agents.shared.conversation.Phase
+) {
+    let start = entries[0]
+    let turn = start.id.clone()
+    plan.nodes.push(Node { id: node_id(turn, turn, .Content), body: .Message(start.block.clone()) })
+    let record = start.turn.clone() ?? agents.shared.conversation.TurnRecord {
+        outcome: if phase is .Idle { .Completed } else { .Running }
+    }
+    let time = if record.elapsed is .Some(s) { agents.shared.conversation.duration(s) } else { "" }
+    let end = entries.len()
+    let stopped = false
+    if record.outcome is .Stopped { notice } {
+        stopped = true
+        plan.stopped_turns.push(turn.clone())
+        if end > 1 && entries[end - 1].id == notice { end -= 1 }
+        let title = if time.is_empty() { "You stopped" } else { "You stopped after $time" }
+        plan.nodes.push(Node { id: node_id(turn, notice, .Content), body: .Line(Line { title }) })
+    }
+
+    // The answer is what the agent wrote after the last thing it did. What it wrote on the way belongs to the work.
+    let answer = end
+    while answer > 1 && entries[answer - 1].block is .Reply(_) { answer -= 1 }
+    let work = work_nodes(entries[1..answer], turn)
+    let completed = record.outcome is .Completed
+    if completed && !work.is_empty() && answer < end {
+        let title = if time.is_empty() { "Work details" } else { "Worked for $time" }
+        plan.nodes.push(Node { id: node_id(turn, turn, .Work), body: .Line(Line { title }), children: work })
+    } else {
+        plan.nodes.append_move(work)
+    }
+    plan.nodes.append_move(work_nodes(entries[answer..end], turn))
+    // The last turn has a card that says why.
+    if record.outcome is .Failed && phase is .Idle {
+        plan.nodes.push(Node {
+            id: node_id(turn, turn, .Work), body: .Line(Line { title: "Turn failed", kind: .Failure })
+        })
+    }
+    if !completed && !stopped { return }
+    let copied = said(entries[answer..end])
+    if copied.is_empty() && stopped { copied = last_words(entries[1..end]) }
+    if !copied.is_empty() { plan.nodes.push(Node { id: node_id(turn, turn, .Actions), body: .Actions(copied) }) }
+}
+
+/// The answer as Markdown.
+priv fn said(entries: [agents.shared.conversation.Entry]) -> str {
+    let parts: Vec<str> = []
+    for e in entries { if e.block is .Reply(text) { parts.push(text.clone()) } }
+    std.text.join(parts, "\n\n")
+}
+priv fn last_words(entries: [agents.shared.conversation.Entry]) -> str {
+    let last = ""
+    for e in entries { if e.block is .Reply(text) { last = text.clone() } }
+    last
+}
+
+/// Rows for a stretch of work. Neighboring tool calls fold into one.
+priv fn work_nodes(entries: [agents.shared.conversation.Entry], turn: str) -> Vec<Node> {
+    let nodes: Vec<Node> = []
+    let group = ToolGroup {}
+    for entry in entries {
+        if entry.block is .Call(call) {
+            if !group.accepts(call) { nodes.append_move(group.nodes(turn)); group = ToolGroup {} }
+            group.members.push(ToolMember { id: entry.id.clone(), call: call.clone() })
+            continue
+        }
+        // A notice that was dismissed is no row, and parts nothing.
+        if entry.block is .Compaction(.Dismissed) { continue }
+        nodes.append_move(group.nodes(turn))
+        group = ToolGroup {}
+        nodes.push(plain_node(entry, turn))
+    }
+    nodes.append_move(group.nodes(turn))
+    nodes
+}
+priv fn plain_node(entry: agents.shared.conversation.Entry, turn: str) -> Node {
+    let id = node_id(turn, entry.id, .Content)
+    match entry.block {
+        .Compaction(phase) => Node { id, body: .Line(Line { title: phase.label(), kind: .Compaction }) }
+        .Call(_) | .Prompt(_) | .Reply(_) | .Status(_) => Node { id, body: .Message(entry.block.clone()) }
+    }
+}
+priv fn detail_node(turn: str, entry: str, text: str) -> Vec<Node> {
+    if text.is_empty() { return [] }
+    [Node { id: node_id(turn, entry, .Detail), body: .Detail(text.clone()) }]
+}
+
+priv fn ToolGroup.nodes(g: ToolGroup, turn: str) -> Vec<Node> {
+    if g.members.is_empty() { return [] }
+    let id = node_id(turn, g.members[0].id, .Group)
+    let images = g.images()
+    if !images.is_empty() {
+        let kind = agents.shared.conversation.ToolKind.Images(images.clone())
+        let strip = Node { id: NodeId { part: .Images, ..id.clone() }, body: .Images(images) }
+        // What the agent looked at is worth seeing without a click.
+        return [Node {
+            id, body: .Line(Line { title: kind.label(), kind: kind.line() }), children: [strip], initially_open: true
+        }]
+    }
+    let calls = [m.node(turn) for m in g.members]
+    if g.members.len() == 1 { return calls }
+    let summary = g.summary()
+    [Node { id, body: .Line(Line { title: summary.title.clone(), kind: summary.kind }), children: calls }]
+}
+priv fn ToolMember.node(m: ToolMember, turn: str) -> Node {
+    Node {
+        id: node_id(turn, m.id, .Call)
+        body: .Line(Line {
+            title: m.call.label(), kind: m.call.kind.line()
+            // A title of its own can say anything. Only "Read" and the file's name can link to it.
+            file: if m.call.kind is .Read(path) && m.call.title.is_empty() { path.clone() } else { "" }
+        })
+        children: detail_node(turn, m.id, m.call.detail)
+    }
+}

@@ -1,0 +1,217 @@
+/// Every chat, and who wants to know what about them. It decides everything that no program and no disk is needed for,
+/// so the server and the samples answer alike. Whoever has it runs the agents: it takes the `jobs`, and brings what
+/// the harnesses report.
+namespace agents.shared.conversation
+
+/// What to do with the agent of a chat.
+@derive(Eq) pub enum Job {
+    /// Runs a turn. `session` is the harness's own name for the chat, or empty for a new one.
+    Turn { chat: ChatId, harness: Harness, folder: str, model: str, session: str, text: str }
+    Stop(ChatId)
+    /// The chat is gone.
+    Forget(ChatId)
+}
+
+/// A chat with all that is kept of it.
+@derive(Eq, bind.Pack) pub struct Kept { pub chat: Chat, pub session: str = "", pub entries: Vec<Entry> = [] }
+
+priv struct Room { chat: Chat, session: str = "", talk: Conversation }
+/// Somebody with windows.
+priv struct Client { number: u64, follows: Vec<ChatId> = [], news: Vec<Heard> = [], lists: bool = true }
+
+pub struct Book {
+    priv rooms: Vec<Room> = []
+    priv clients: Vec<Client> = []
+    priv found: Vec<Found> = []
+    priv jobs: Vec<Job> = []
+    priv made: u64 = 0
+    /// What has to be written down again.
+    priv changed: Vec<ChatId> = []
+}
+pub fn Book.new() -> Book { Book {} }
+
+/// Puts in what was kept. A turn that ran when the server ended isn't running any more.
+pub fn Book.load(mut b: Book, move kept: Vec<Kept>, now: u64) {
+    for k in move kept {
+        let talk = Conversation { id: k.chat.id.clone(), entries: k.entries.clone() }
+        let chat = k.chat.clone()
+        if chat.standing is .Working {
+            talk.phase = .Working
+            talk.receive(.Failed("Agents quit while this was going on."), now)
+            chat.standing = .Failed
+            b.changed.push(chat.id.clone())
+        } else if chat.standing is .Failed { chat.standing = .Idle }
+        b.rooms.push(Room { chat, session: k.session.clone(), talk })
+    }
+}
+pub fn Book.kept(b: Book, id: ChatId) -> Option<Kept> {
+    let i = b.place(id) ?? return .None
+    let r = b.rooms[i]
+    .Some(Kept { chat: r.chat.clone(), session: r.session.clone(), entries: r.talk.entries.clone() })
+}
+/// The chats that are different from what was kept. One that isn't there any more was deleted.
+pub fn Book.take_changed(mut b: Book) -> Vec<ChatId> { std.mem.take(mut b.changed) }
+pub fn Book.take_jobs(mut b: Book) -> Vec<Job> { std.mem.take(mut b.jobs) }
+pub fn Book.is_busy(b: Book) -> bool { b.rooms.any({ r => r.talk.phase is .Working }) }
+
+pub fn Book.join(mut b: Book, client: u64) {
+    b.clients.push(Client { number: client, news: [.Server(.There), .Harnesses(b.found.clone())] })
+}
+pub fn Book.leave(mut b: Book, client: u64) { b.clients.retain { c => c.number != client } }
+pub fn Book.offer(mut b: Book, move found: Vec<Found>) {
+    for i in 0..b.clients.len() { b.clients[i].news.push(.Harnesses(found.clone())) }
+    b.found = move found
+}
+
+priv fn Book.place(b: Book, id: ChatId) -> Option<u64> { b.rooms.find_index({ r => r.chat.id == id }) }
+priv fn Book.client(b: Book, number: u64) -> Option<u64> { b.clients.find_index({ c => c.number == number }) }
+
+/// Something in the list is different.
+priv fn Book.list_again(mut b: Book) { for i in 0..b.clients.len() { b.clients[i].lists = true } }
+priv fn Book.mark(mut b: Book, id: ChatId) { if !b.changed.contains(id) { b.changed.push(id.clone()) } }
+
+pub fn Book.ask(mut b: Book, client: u64, move asked: Asked, now: u64) {
+    let ticket = asked.ticket
+    match move asked.ask {
+        .Start(how) => {
+            let why = b.refusal(how)
+            let answer: Heard = if why.is_empty() {
+                .Started { ticket, chat: b.start(how, now) }
+            } else { .Refused { ticket, why } }
+            if b.client(client) is .Some(i) { b.clients[i].news.push(move answer) }
+        }
+        .Send { chat, text } => if b.place(chat) is .Some(i) && !text.trim().is_empty() {
+            if b.rooms[i].talk.phase is .Working { b.rooms[i].talk.wait_with(text) } else { b.turn(i, text, now) }
+        }
+        .Stop(chat) => if b.place(chat) is .Some(i) && b.rooms[i].talk.phase is .Working {
+            b.jobs.push(.Stop(chat.clone()))
+            b.rooms[i].talk.stop(now)
+            b.ended(i, now)
+        }
+        .Rename { chat, title } => if b.place(chat) is .Some(i) && !title.trim().is_empty() {
+            b.rooms[i].chat.title = title.trim()
+            b.mark(chat)
+            b.list_again()
+        }
+        .Delete(chat) => if b.place(chat) is .Some(i) {
+            b.jobs.push(.Forget(chat.clone()))
+            // There is one: `place` just found it.
+            let _ = try b.rooms.remove(i)
+            for c in 0..b.clients.len() {
+                if !b.clients[c].follows.contains(chat) { continue }
+                b.clients[c].follows.retain { id => id != chat }
+                b.clients[c].news.push(.Said { chat: chat.clone(), news: .Gone })
+            }
+            b.mark(chat)
+            b.list_again()
+        }
+        .Follow(chats) => b.follow(client, move chats)
+    }
+}
+priv fn Book.refusal(b: Book, how: Start) -> str {
+    if how.text.trim().is_empty() { return "There is no message." }
+    if !b.found.any({ f => f.harness == how.harness && f.program is .Some(_) }) {
+        return "${how.harness.title()} isn’t installed on this Mac."
+    }
+    ""
+}
+priv fn Book.start(mut b: Book, how: Start, now: u64) -> ChatId {
+    b.made += 1
+    // The time tells it from those of an earlier run.
+    let id = ChatId.new("$now-${b.made}")
+    let chat = Chat {
+        id: id.clone(), harness: how.harness, folder: how.folder.clone(), title: title_of(how.text)
+        model: how.model.clone()
+    }
+    b.rooms.push(Room { chat, talk: Conversation { id: id.clone() } })
+    b.turn(b.rooms.len() - 1, how.text, now)
+    id
+}
+priv fn Book.turn(mut b: Book, i: u64, text: str, now: u64) {
+    b.rooms[i].talk.begin(text, now)
+    b.rooms[i].chat.standing = .Working
+    b.rooms[i].chat.changed = now
+    let c = b.rooms[i].chat.clone()
+    b.jobs.push(.Turn {
+        chat: c.id.clone(), harness: c.harness, folder: c.folder.clone(), model: c.model.clone()
+        session: b.rooms[i].session.clone(), text: text.clone()
+    })
+    b.mark(c.id)
+    b.list_again()
+}
+/// A turn is over. What the person wrote meanwhile is next.
+priv fn Book.ended(mut b: Book, i: u64, now: u64) {
+    let id = b.rooms[i].chat.id.clone()
+    b.rooms[i].chat.standing = b.rooms[i].talk.phase.standing()
+    b.rooms[i].chat.changed = now
+    b.rooms[i].chat.unread = !b.clients.any({ c => c.follows.contains(id) })
+    b.mark(id)
+    b.list_again()
+    if b.rooms[i].talk.take_waiting() is .Some(next) { b.turn(i, next, now) }
+}
+
+/// What the harness reports about the turn that runs in a chat.
+pub fn Book.report(mut b: Book, chat: ChatId, move event: Event, now: u64) {
+    let i = b.place(chat) ?? return
+    if !(b.rooms[i].talk.phase is .Working) { return }
+    b.rooms[i].talk.receive(move event, now)
+    if !(b.rooms[i].talk.phase is .Working) { b.ended(i, now) }
+}
+/// The harness's own name for a chat, with which it goes on later.
+pub fn Book.name_session(mut b: Book, chat: ChatId, session: str) {
+    let i = b.place(chat) ?? return
+    if b.rooms[i].session == session { return }
+    b.rooms[i].session = session.clone()
+    b.mark(chat)
+}
+
+priv fn Book.follow(mut b: Book, client: u64, move chats: Vec<ChatId>) {
+    let at = b.client(client) ?? return
+    // Those that follow already must not hear twice what is new.
+    b.pass_on()
+    let before = std.mem.take(mut b.clients[at].follows)
+    for id in chats {
+        let .Some(i) = b.place(id) else {
+            b.clients[at].news.push(.Said { chat: id.clone(), news: .Gone })
+            continue
+        }
+        b.clients[at].follows.push(id.clone())
+        if !before.contains(id) {
+            b.clients[at].news.push(.Said { chat: id.clone(), news: b.rooms[i].talk.whole() })
+        }
+        if b.rooms[i].chat.unread {
+            b.rooms[i].chat.unread = false
+            b.mark(id)
+            b.list_again()
+        }
+    }
+}
+/// Gives what is new in each conversation to those who follow it.
+priv fn Book.pass_on(mut b: Book) {
+    for i in 0..b.rooms.len() {
+        let .Some(news) = b.rooms[i].talk.take_news() else { continue }
+        let id = b.rooms[i].chat.id.clone()
+        for c in 0..b.clients.len() {
+            if b.clients[c].follows.contains(id) {
+                b.clients[c].news.push(.Said { chat: id.clone(), news: news.clone() })
+            }
+        }
+    }
+}
+/// The chats, the last changed first.
+pub fn Book.chats(b: Book) -> Vec<Chat> {
+    let all = [r.chat.clone() for r in b.rooms]
+    all.sort_by { x, y => y.changed.cmp(x.changed) }
+    all
+}
+/// Everything that this client hasn't heard.
+pub fn Book.take(mut b: Book, client: u64) -> Vec<Heard> {
+    b.pass_on()
+    let i = b.client(client) ?? return []
+    let news = std.mem.take(mut b.clients[i].news)
+    if b.clients[i].lists {
+        b.clients[i].lists = false
+        news.push(.Chats(b.chats()))
+    }
+    news
+}

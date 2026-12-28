@@ -1,10 +1,9 @@
 # Services
 
-A screen asks for things in the words of the app: find this tool, sign in, connect. A **service** lists what can be asked and what can come back. A **layer** does it. The compiler knows which services a function uses, because its `needs` row names them, and refuses a call that nobody provided a layer for.
+A screen asks for things in the words of the app: open this folder, copy these files, start an agent. A **service** lists what can be asked and what can come back. A **layer** does it. The compiler knows which services a function uses, because its `needs` row names them, and refuses a call that nobody provided a layer for.
 
-Accounts, server access, settings, files, the edits of the sidebar, answers to approvals and questions, conversations, changed files, sending, and where a window goes are built this way.
 
-A package’s name is its path, so `chat.accounts.Service` is in `apps/chat/accounts`, its samples are in `samples` there, and its live layer is `chat.accounts.live`, in `live`.
+A package’s name is its path, so `git.shared.repository.Look` is in `apps/git/shared/repository`, its samples are in `samples` there, and its live layer is in `apps/git/client/connection`, which asks `apps/git/server/repository`.
 
 ## The shape
 
@@ -18,21 +17,21 @@ The loop of a part stays as [STRUCTURE.md](STRUCTURE.md) has it: `State`, `Msg`,
 
 `draw` has no `needs`, so it can't call a service. That is checked, not agreed.
 
-To see one whole path, read these in order: `apps/chat/accounts/service.blood` (the contract), `AccountSetup.perform` and `hear` in `apps/chat/accounts/account_setup.blood`.
+To see one whole path, read `apps/git/shared/repository/service.blood` (the contract) and `apps/git/client/connection`.
 
 ## Three layers
 
 | Layer | Where | What it does |
 |---|---|---|
-| Live | `layer.blood` in the feature's `live`, or in `apps/chat/desk` if it only follows the connection | Turns calls into jobs for a worker of its own, and the answers into the app's events. Only live packages know the server's protocol |
+| Live | The app's `client/connection`, or the feature's `live` | Turns calls into jobs for a worker, and the answers into the app's events |
 | Mock | `samples` in the feature | A small believable world, for the galleries |
 | Test | `samples` in the feature | Notes each call, and answers what the test says |
 
-Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `ServerWorld.at` tells it the time, `take` gives what is due, and `wait` says when to come back with `cmds.after`.
+Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `World.at` in `apps/agents/shared/conversation/samples` tells it the time, and `take` gives what is due.
 
 A layer can also own its data: it takes it by value, `pub layer Own(move start: Notes): Pad`, and its first line puts it in a lock of its own, `let held: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `code.shared.project`, `settings`, `file_explorer.shared.browser` and `file_explorer.client.views` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, `Works`, which no window has in its `needs` row.
 
-Live and Mock run the same contract, such as `apps/chat/accounts/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
+Live and Mock run the same contract, such as `apps/file-explorer/shared/browser/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
 
 ## What waits between threads
 
@@ -46,7 +45,7 @@ One rule for every channel and every list that one thread fills and another empt
 
 What a task tells the app is posted under the lock that it was made under: `worker.Far.share` gives a worker's tasks a `Ledger`, which has their state and is their only way to speak. Otherwise another task can get in between, and the app ends with the older news. Answers that only one task gives, or that the app compares by their ticket, need no state in it.
 
-A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/chat/connection/link/notes.blood` and `apps/code/server/definitions/room.blood` are examples of both.
+A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/code/server/definitions/room.blood` is an example of both.
 
 These are the exception, because taking turns with the files or a server is what they are for:
 
@@ -55,7 +54,6 @@ These are the exception, because taking turns with the files or a server is what
 - `miso.installed.live` holds its ledger while it reads which apps there are, so that the older of two lists never comes last. Installing holds nothing.
 
 - `code.server.project` has `minding`, for the two tasks that tell the watch what the app shows. Without it the older list could come last.
-- `chat.connection.sync.LinkConfig` has a `door` for starting, replacing and joining the server of this Mac, so that two tasks never start two, and `saving` for changes of the saved accounts and projects.
 
 No window waits for any of them. Only the workers' own tasks do.
 
@@ -63,13 +61,11 @@ No window waits for any of them. Only the workers' own tasks do.
 
 A `needs` row says what a function can do, so what reads, what changes and what deletes for good are services of their own in `file_explorer.shared.browser` and `code.shared.project`. The five layers of the browser over one world share their tickets, and two worlds can run beside each other. The project has one layer that gives all five of its services.
 
-A service of a list gives the whole state once, and then typed changes. The connection reads the workspace once and follows the server's stream of changes for every feature, so the live layers of the sidebar, of conversations, of decisions, of changes and of sending have no worker of their own. Drafts have a worker, `chat.drafts.live`, but no service: only the desk asks for them, and a gallery has no disk.
+A service of a list gives the whole state once, and then typed changes. `agents.shared.conversation.Service` does it for each conversation that a window follows.
 
 | Service | Asks | Hears |
 |---|---|---|
-| `chat.accounts.Service` | find a tool, sign in, cancel, load, name and save keys, connect, stop a server | found, keys, sign-in needed or ended, connected, failed |
 | `settings.Service` | follow the files with settings and keys, change entries of one, replace its text | the text of a file, also when another program wrote it, or why a change failed |
-| `chat.files.Service` | choose a folder or files, open a link | what was chosen |
 | `code.shared.project.Look` | open a project folder, list and read in it, the names of its files. It only reads | entries, texts, names, or why not |
 | `code.shared.project.Write` | save, rename and make in it, put something back from the Trash | saved, moved, made, restored, or why not |
 | `code.shared.project.Trash` | delete in it, into the Trash | trashed, or why not |
@@ -92,15 +88,9 @@ A service of a list gives the whole state once, and then typed changes. The conn
 | `file_explorer.client.outside.Drags` | lift files off a window | how each drag ended |
 | `file_explorer.client.outside.Sharing` | offer the ways to share files | whether one was chosen |
 | `file_explorer.client.pictures.Service` | where pictures of files come from | the source, which every picture names when it is drawn |
+| `agents.shared.conversation.Service` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 | `miso.installed.Shelf` | the installed apps, what is in the file of an app, install the one that was looked at, remove one | the apps whenever they change, the offer, installed, removed, or why not |
 | `miso.installed.News` | everything that the one above answers, once a turn | |
-| `chat.server.Service` | review, update or stop a server, answer its request | the report, or why not and the report |
-| `chat.sidebar.Service` | pin, rename, order and archive conversations, make sections | the lists whenever they change, and whether an edit was taken |
-| `chat.conversation.Service` | follow the conversations that windows show, read older messages | each conversation once, then new text and activity in order |
-| `chat.sending.Service` | send a message, stop a turn | accepted with its conversation, or refused with a reason |
-| `chat.places.Service` | where a conversation belongs, add a folder as a project | its project and account, the new project, or why not |
-| `chat.decisions.Service` | answer an approval or a question | settled, or why not. What waits comes with its conversation |
-| `chat.changes.Service` | follow the conversations that windows show | the files each one changed, whenever that is news |
 
 ## A worker in another process
 
@@ -126,46 +116,6 @@ The File Explorer is two programs. The one with the windows starts `apps/file-ex
 | How each folder is shown, and the settings | `views/live` and `settings.files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
 | The clock and the calendar for the headings of dates | Both | Rows are sorted under headings where the files are, by the time zone there |
 | Starting the backend | `remote.Program` in the app | Starts a program of this Mac. `remote.Stream.over` takes any connection, but nothing encrypts it or asks who is there, and only a closed stream counts as lost, not a silent one |
-
-## An app on a server
-
-No app does this yet. Galleries provide the mocks. An app that shows a real server provides the live layers where it starts:
-
-1. **Lines.** `chat.connection.link.pair()` and `chat.connection.link.serve` are the one connection. `chat.accounts.live`, `chat.drafts.live`, `chat.places.live`, `settings.files`, `chat.files.live` and `chat.server.live` each have a `line()`, a `worker.Line`, and a `serve` that runs in the background. In Miso Code, Miso Git and the File Explorer, `client.connection` has the lines, and each package in `server` has its `serve`. `worker.Wake.ring` comes from those threads, and tells the app's thread to look. `chat.desk.Lines` holds the four that the desk uses.
-2. **Links.** `chat.desk.Links.new(lines)` holds what the services of changes, conversations, decisions, places, sending and the sidebar know. Lend each through its layer. Those of accounts, settings, files, server and project are made one by one, each in a `Mutex`: `AccountsLink.new`, `FilesLink.new`, `ServerLink.new` and so on. The program that opens links is `chat.files.live.OPEN`.
-3. **State for all windows.** One `Desk.new`, one `chat.sidebar.Lists`, one `chat.conversation.Transcripts`, one `chat.changes.Reviews.new`. The app's own settings are one `Kept.load`, which hears its service with `Kept.hear` and saves with `Kept.save`.
-
-**When it wakes**
-
-1. Call `Links.take`, which passes the updates of the connection on to all of them, and give every `News` to `Desk.hear`. Run its errands with `Lines.run`, and carry out its deliveries.
-2. Call `take()` of every service, and pass on what comes:
-
-| Heard from | Goes to |
-|---|---|
-| Decisions, sending, places | Every window, as `Decided`, `Sent` and `Placed`. Each knows its own ticket |
-| Conversations, changes | `Transcripts.hear` and `Reviews.hear`, and never a window. Show the windows with that conversation again |
-| The sidebar | `Lists.hear`. Show every window again. The ticket of a refused edit belongs to the window that asked, which says `chat.sidebar.NOT_ARRANGED` with `Sidebar.say` |
-| Accounts, settings, files, server, project | The part that asked |
-
-3. Call `Links.run`, which has the connection do what the services asked for. Do that after every call of a service too. Show each of `FilesLink.panels()`, and give the paths to `FilesLink.chose`.
-
-**When a window opens:** `Desk.open` gives its ID and `chat.desk.new_app` its state. `Desk.bind` puts in the drafts that a delivery brings. `Desk.reopen` is for unsent text of a window that was closed, if `Desk.can_reopen`. When it closes, run the errands of `Desk.close`.
-
-**When a window is shown:** call `Desk.show`, run its errands, set `ConnectedState.transcript` and `ConnectedState.changes` of the selected conversation from `Transcripts.of` and `Reviews.of`, and then call `App.apply`. The desk leaves both empty. After each `show` and `close`, give `Desk.open_threads()` to `Transcripts.follow` and `Reviews.follow`. When a window comes to the front, run the errands of `Desk.front`, which ask for its branches again. After an action, `chat.desk.changes_view` says whether to show the window again.
-
-**When a window wants something,** give each effect to `Desk.handle` first, and run its errands before anything else, so that drafts are saved before a message goes. What it returns as `rest` is for a service:
-
-| Effect | Call |
-|---|---|
-| `Post`, `Decide`, `Find` | `app.sending.post`, `app.decisions.settle`, `app.places.find` |
-| `AddFolder` | `chat.files.Service.choose`, and `app.places.picked` with the answer, also when it was cancelled |
-| `Send(.Organize(edit))` | `Lists.arrange` |
-
-Older messages come from `chat.conversation.Service.older`. No screen asks for them yet.
-
-**The accounts form** can ask for a guide: open `LocalProvider.installation_guide` with `chat.files.Service`. When it has connected an account, call `Desk.use_account`, and when it goes away, `AccountSetup.close`.
-
-**When the app quits:** close every window and run the errands. Wait with `chat.drafts.live.Line.settle` and `chat.accounts.live.Line.settle` until what was asked is done, and then close the links with `Links.close` and every line.
 
 ## What the language doesn't allow
 

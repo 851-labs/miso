@@ -4,13 +4,13 @@
 
 Everything is drawn in one Metal layer, glass and materials too. What a view declares later lies over what came before, and everything with `overlay: true` lies over the rest.
 
-- `v.pane(…, .Sidebar, …)` and the other materials are solid tones from the tokens, because Metal can't see the desktop behind the window.
+- `kit.Palette.pane` and the other materials are solid tones from the tokens, because Metal can't see the desktop behind the window.
 - `v.glass_panel(…)` and `v.glass` show what the same frame drew under them, blurred, with a bent rim. The frame stops once for each level of glass and goes on with it (`pkg/ui/mac/glass_mac.inc`). A blur is kept until something under it changes, so glass over content that rests costs almost nothing.
 
 ## Rules
 
 - Look like a Mac app at rest: its metrics, colors, type and wording. Be bolder in motion.
-- A sent message flies from the composer to its bubble (`apps/chat/transcript/flight.blood`).
+- A sent message flies from the composer to its bubble (`apps/agents/client/transcript/flight.blood`).
 - Every animation is a spring that can be interrupted and keeps its velocity. Reduce Motion replaces movement with a fade.
 - Colors, sizes and springs come from `pkg/kit`. A view never invents a number that a token has.
 - An idle window draws nothing. A blinking caret only sends the last frame again, and nothing is laid out for it.

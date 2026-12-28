@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Remove the chat from the Metal prototype. A new app, Agents, takes its place, with Claude Code, Codex and OpenCode.
 - Pixelbook is now the gallery of the UI kit, which was called Miso UI. The old one, with the pages of the chat, is gone, in the Metal prototype.
 - See in the sidebar of Pixelbook which package each control comes from, and fold the packages, in the Metal prototype.
 - Show files and folders that Git ignores in gray in the sidebar of Miso Code, in the Metal prototype.
