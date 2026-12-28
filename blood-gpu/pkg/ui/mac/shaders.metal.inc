@@ -10,8 +10,8 @@
 //   glow and an inner specular rim lit from above and at the corners.
 // - Instanced 64-byte ImageInst: an uploaded RGBA8 texture or an external texture slot stretched over
 //   a rect, clipped and tinted.
-// - Glass (kind 6) and blurs (QUAD_FROST): what was drawn before them, through the levels of one blurred
-//   texture (fs_blur, fs_glass, fs_edge).
+// - Glass (kind 6), what was drawn before it through the levels of one blurred texture (fs_blur, fs_glass), and
+//   bars and materials (QUAD_FROST), which blur only what is under them (fs_film, fs_edge).
 // QuadInst, GlyphInst, StrokeInst, ImageInst and FrameUniforms, with their layout asserts,
 // are ui_types.metal.inc, derived from libs/ui/gpu_abi.blood with the same layouts as ui_types.h.
 #ifndef UI_TYPES_METAL
@@ -1025,7 +1025,7 @@ vertex FullscreenVOut vs_fullscreen(uint vid [[vertex_id]]) {
     return out;
 }
 
-// The blurs of glass and frost are the levels of one texture. A texel of the first is 2 points wide, and each
+// The blurs of glass are the levels of one texture. A texel of the first is 2 points wide, and each
 // level is a wider blur of the one before, at half its size. From ZeroKit, as is fs_glass: see there.
 fragment float4 fs_blur_first(
     FullscreenVOut in            [[stage_in]],
@@ -1037,17 +1037,21 @@ fragment float4 fs_blur_first(
         + src.sample(s, in.uv + float2(half_pt.x, -half_pt.y)) + src.sample(s, in.uv + float2(-half_pt.x, half_pt.y)));
 }
 
-fragment float4 fs_blur(FullscreenVOut in [[stage_in]], texture2d<float> src [[texture(0)]]) {
-    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+static inline float4 blur_13(texture2d<float> src, sampler s, float2 uv) {
     float2 texel = 1.0f / float2(src.get_width(), src.get_height());
     float2 a = texel * 1.960085f, b = texel * 3.920676f;
-    float4 cross = src.sample(s, in.uv - float2(a.x, 0.0f)) + src.sample(s, in.uv + float2(a.x, 0.0f))
-        + src.sample(s, in.uv - float2(0.0f, a.y)) + src.sample(s, in.uv + float2(0.0f, a.y));
-    float4 corners = src.sample(s, in.uv - a) + src.sample(s, in.uv + a)
-        + src.sample(s, in.uv + float2(a.x, -a.y)) + src.sample(s, in.uv + float2(-a.x, a.y));
-    float4 far = src.sample(s, in.uv - float2(b.x, 0.0f)) + src.sample(s, in.uv + float2(b.x, 0.0f))
-        + src.sample(s, in.uv - float2(0.0f, b.y)) + src.sample(s, in.uv + float2(0.0f, b.y));
-    return src.sample(s, in.uv) * 0.105497f + cross * 0.090186f + corners * 0.077098f + far * 0.056341f;
+    float4 cross = src.sample(s, uv - float2(a.x, 0.0f)) + src.sample(s, uv + float2(a.x, 0.0f))
+        + src.sample(s, uv - float2(0.0f, a.y)) + src.sample(s, uv + float2(0.0f, a.y));
+    float4 corners = src.sample(s, uv - a) + src.sample(s, uv + a)
+        + src.sample(s, uv + float2(a.x, -a.y)) + src.sample(s, uv + float2(-a.x, a.y));
+    float4 far = src.sample(s, uv - float2(b.x, 0.0f)) + src.sample(s, uv + float2(b.x, 0.0f))
+        + src.sample(s, uv - float2(0.0f, b.y)) + src.sample(s, uv + float2(0.0f, b.y));
+    return src.sample(s, uv) * 0.105497f + cross * 0.090186f + corners * 0.077098f + far * 0.056341f;
+}
+
+fragment float4 fs_blur(FullscreenVOut in [[stage_in]], texture2d<float> src [[texture(0)]]) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    return blur_13(src, s, in.uv);
 }
 
 // How bright it is under each watched piece of glass, 0..1 as sRGB has it: what glass_tell reads. It draws nothing.
@@ -1091,8 +1095,83 @@ static inline float glass_clip(device const QuadInst &q, device const ClipRect *
     return slot < 16384u ? clip_coverage(clips[slot], pt, aa) : 0.0f;
 }
 
-// A blur under a bar (Style.frost). Measured on macOS 27: half of it is a 2.3 pt Gaussian, so words still
-// show as words, and half a 26 pt one. The fill lies over it, mixed in encoded sRGB as AppKit does.
+// The blurs of bars and materials. AppKit's see only what is inside their own box, so each box has a place of its own
+// on a sheet, with nothing around it. Alpha counts how much of the blur fell on the box, and divides it out again.
+struct FilmBox {
+    float4 to;   // on the sheet, in texels
+    float4 from; // in the window, in points
+};
+
+struct FilmVOut {
+    float4 pos [[position]];
+    float2 pt;
+    float4 from [[flat]];
+};
+
+// `sheet` is its size in texels, how many texels to draw around each box, and how many points a texel has.
+vertex FilmVOut vs_film(uint vid [[vertex_id]], uint iid [[instance_id]], constant FilmBox *boxes [[buffer(0)]], constant float4 &sheet [[buffer(1)]]) {
+    FilmBox b = boxes[iid];
+    float2 at = b.to.xy - sheet.z + (b.to.zw + 2.0f * sheet.z) * float2(float(vid & 1u), float(vid >> 1u));
+    FilmVOut out;
+    out.pos = float4(to_ndc_pt(at, sheet.xy), 0.0f, 1.0f);
+    out.pt = b.from.xy + (at - b.to.xy) * sheet.w;
+    out.from = b.from;
+    return out;
+}
+
+constexpr sampler FILM_SAMPLER(mag_filter::linear, min_filter::linear, mip_filter::linear, address::clamp_to_zero);
+
+// `look` is the size of the window in points, the size of a texel, and how many samples across it hit every pixel once.
+fragment float4 fs_film_first(FilmVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant float4 &look [[buffer(0)]]) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    uint n = uint(look.w);
+    float4 sum = float4(0.0f);
+    for (uint i = 0u; i < n * n; i++) {
+        float2 pt = in.pt + look.z * ((float2(float(i % n), float(i / n)) + 0.5f) / float(n) - 0.5f);
+        if (any(pt < in.from.xy) || any(pt >= in.from.xy + in.from.zw)) continue;
+        sum += float4(clamp(src.sample(s, pt / look.xy).rgb, 0.0f, 1.0f), 1.0f);
+    }
+    return sum / float(n * n);
+}
+
+// The 13 samples of ZeroKit's blur, in the order that fs_blur has them.
+fragment float4 fs_film(FullscreenVOut in [[stage_in]], texture2d<float> src [[texture(0)]]) {
+    return blur_13(src, FILM_SAMPLER, in.uv);
+}
+
+// The blur of a material, one direction at a time: a real Gaussian of 29 points. AppKit asks for 30, and what comes out
+// is closest to 29.
+fragment float4 fs_film_wide(FilmVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant float2 &step [[buffer(0)]]) {
+    float2 size = float2(src.get_width(), src.get_height());
+    float2 uv = in.pos.xy / size, d = step / size;
+    float4 sum = src.sample(FILM_SAMPLER, uv, level(0.0f));
+    float total = 1.0f;
+    for (float i = 1.0f; i < 24.0f; i += 2.0f) {
+        // A texel is 4 points. Two of them are one sample between them.
+        float a = exp(-i * i / 105.1f), b = exp(-(i + 1.0f) * (i + 1.0f) / 105.1f);
+        float2 off = d * (i + b / (a + b));
+        sum += (a + b) * (src.sample(FILM_SAMPLER, uv + off, level(0.0f)) + src.sample(FILM_SAMPLER, uv - off, level(0.0f)));
+        total += 2.0f * (a + b);
+    }
+    return sum / total;
+}
+
+// The level of the 13-sample blur that looks like a blur of `radius`.
+static inline float film_level(float radius) {
+    float r = radius * 0.8f;
+    return log2(r < 2.0f ? r * 0.5f + 1.0f : r) + 0.03f;
+}
+
+static inline float3 film_blur(texture2d<float> sheet, float2 uv, float lod) {
+    float4 c = sheet.sample(FILM_SAMPLER, uv, level(lod));
+    return c.rgb / max(c.a, 1.0e-3f);
+}
+
+static inline float3 saturated(float3 c, float by) { return mix(float3(dot(c, float3(0.2126f, 0.7152f, 0.0722f))), c, by); }
+
+// What macOS 27 draws under a bar and as a material (Style.frost, ui.Veil), step by step as its layers have it.
+// mac_tests/native.m measures the two against each other. All colors are encoded sRGB, as they are in AppKit.
+// second_ink.x says which of the VEIL_ kinds it is.
 fragment float4 fs_edge(
     GlassVOut in                   [[stage_in]],
     device const QuadInst *quads   [[buffer(0)]],
@@ -1100,7 +1179,8 @@ fragment float4 fs_edge(
     device const ClipRect *clips   [[buffer(2)]],
     constant uint &quad_ix         [[buffer(3)]],
     constant float2 &target_px     [[buffer(4)]],
-    texture2d<float> blur          [[texture(0)]]
+    constant float4 &place         [[buffer(6)]], // where a point of the window is on the sheet: offset, then scale
+    texture2d<float> sheet         [[texture(0)]]
 ) {
     device const QuadInst &q = quads[quad_ix];
     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
@@ -1115,23 +1195,40 @@ fragment float4 fs_edge(
     float shown = clamp(float(q.border.w), 0.0f, 1.0f);
     float k = cov * shown * glass_clip(q, clips, pt, aa);
     if (k <= 0.0005f) discard_fragment();
-    float2 uv = pt / max(u.viewport_pt, float2(1.0f));
-    // Nine samples of the first level make the narrow one, which lies between two levels.
-    float4 near = float4(0.0f);
-    float2 step = 2.9f / max(u.viewport_pt, float2(1.0f));
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            near += (x ? 0.26f : 0.48f) * (y ? 0.26f : 0.48f) * blur.sample(GLASS_SAMPLER, uv + step * float2(x, y), level(0.0f));
-        }
-    }
-    float4 b = mix(near, blur.sample(GLASS_SAMPLER, uv, level(3.57f)), 0.5f);
+    float4 how = q.kind == 0u ? float4(q.second_ink) : float4(0.0f);
+    // A vibrant color: a part of what is under it, and a little light more or less. The pipeline adds or takes it.
+    if (how.x > 1.5f) return float4(float3(abs(how.z)), 1.0f - how.y) * k;
     // The opacity of the box is in both the fill and `shown`.
-    float4 fill = q.kind == 0u ? float4(q.fill) : float4(0.0f);
-    float4 tint = to_target(fill) / max(shown, 0.004f);
-    float4 c = b * (1.0f - saturate(tint.a)) + tint;
+    float4 tint = q.kind == 0u ? to_target(float4(q.fill)) / max(shown, 0.004f) : float4(0.0f);
+    tint.a = saturate(tint.a);
+    // Without a place on the sheet there is only the tint.
+    if (!(place.z > 0.0f)) return tint * k;
+    float2 uv = place.xy + pt * place.zw;
+    float3 c;
+    if (how.x > 0.5f) {
+        // Under a bar. The mask runs from 1 at the edge of the window to less at the end of the bar.
+        float far = how.y > 0.0f ? pt.y - lo.y : hi.y - pt.y, h = q.rect.w;
+        float ramp = min(32.0f, h * 0.5f);
+        float t = saturate((far - h + 2.0f * ramp) / (2.0f * ramp));
+        float mask = 1.0f - (1.0f - how.z) * (t < 0.5f ? 2.0f * t * t : 1.0f - 2.0f * (1.0f - t) * (1.0f - t));
+        float radius = clamp(2.0f + (h - 52.0f) / 76.0f, 2.0f, 2.5f);
+        float3 near = film_blur(sheet, uv, film_level(2.0f * radius * mask)) * (1.0f - tint.a) + tint.rgb;
+        float3 wide = film_blur(sheet, uv, film_level(32.0f)) * (1.0f - tint.a) + tint.rgb;
+        // Some of the wide blur, more where it is darker or lighter than the narrow one.
+        c = mix(near, min(near, wide), float(q.shadow.x));
+        c = mix(c, max(c, wide), float(q.shadow.y));
+        c = mix(c, wide, float(q.shadow.z));
+        c = saturated(c, 1.25f) + 0.03f;
+        // Ours: a bar without a line at its end fades out over its last points.
+        if (how.w > 0.0f) k *= 1.0f - smoothstep(h - how.w, h, far);
+    } else {
+        // A material: more color, its fill, and no darker or no lighter than its tone.
+        c = saturate(saturated(film_blur(sheet, uv, 0.0f), 1.0f + how.y));
+        c = c * (1.0f - tint.a) + tint.rgb;
+        c = how.z < 0.0f ? min(c, -how.z) : max(c, how.z);
+    }
     // The wide blur moves less than one 8-bit step over many points; noise keeps it from banding.
-    c.rgb = max(c.rgb + ign_dither(in.pos.xy) * c.a, float3(0.0f));
-    return c * k;
+    return float4(clamp(c + ign_dither(in.pos.xy), 0.0f, 1.0f), 1.0f) * k;
 }
 
 // The optics below are a port of the Liquid Glass of ZeroKit (github.com/OskarGroth/ZeroKit), whose author

@@ -3,6 +3,8 @@
 // The encoder puts them first in their draw band, so a frame stops at most once in a band (glass_draw).
 // There it closes the pass, blurs all that is drawn so far and goes on. When every place that glass can see
 // looks as it did in the last frame, the blur is kept and the pass isn't closed at all.
+//
+// Glass shares one blur of the whole window. A bar or a material blurs only what is under it (FilmSheet).
 
 // The blur, like the shaders of glass, is from ZeroKit (github.com/OskarGroth/ZeroKit), Copyright (c) 2026
 // Oskar Groth / Cindori, MIT License. Every program carries the notice, however it is packaged.
@@ -37,8 +39,7 @@ static inline bool is_solid_glass(const QuadInst *q) { return q->kind == QUAD_LI
 
 // How far around itself it looks. Large glass takes on the color of what lies around it (glass_body).
 static inline float glass_sight(const QuadInst *q) {
-    if (is_solid_glass(q)) return 0.0f;
-    if (q->kind != QUAD_LIQUID) return 60.0f;
+    if (is_solid_glass(q) || q->kind != QUAD_LIQUID) return 0.0f;
     return fminf(q->rect[2], q->rect[3]) > 40.0f ? 140.0f : 40.0f;
 }
 
@@ -57,7 +58,7 @@ static void glass_flatten(QuadInst *q) {
 }
 
 static void glass_forget(UiMetal *m) {
-    for (uint32_t i = 0; i < GLASS_CUTS; i++) m->glass[i].places = 0u;
+    for (uint32_t i = 0; i < GLASS_CUTS; i++) m->glass[i].places = m->glass[i].bars.n = m->glass[i].materials.n = 0u;
 }
 
 // A command buffer keeps what it still reads.
@@ -142,7 +143,7 @@ static uint64_t glass_key(UiMetal *m, const GlassPass *p, GlassUnder n, simd_flo
     for (uint32_t i = 0; i < n.quads; i++) {
         QuadInst q = quads[i];
         float around = 2.0f;
-        if (q.kind == 0u && (float)q.shadow[3] > 0.0f) around += (float)q.shadow[0] * 2.5f + fabsf((float)q.shadow[1]);
+        if (q.kind == 0u && !(q.flags & QUAD_FROST) && (float)q.shadow[3] > 0.0f) around += (float)q.shadow[0] * 2.5f + fabsf((float)q.shadow[1]);
         if (q.kind == QUAD_LIQUID) around = GLASS_SHADOW;
         if (!boxes_meet(box_grow(quad_box(&q), around), place)) continue;
         if (q.flags & UI_FLAG_CLIP_INDEX) {
@@ -209,7 +210,7 @@ static uint32_t glass_places(const UiMetal *m, const GlassPass *p, uint32_t from
     uint32_t n = 0u;
     for (uint32_t i = from; i < to; i++) {
         const QuadInst *q = &quads[p->f->glass_ix[i]];
-        if (is_solid_glass(q)) continue;
+        if (is_solid_glass(q) || q->kind != QUAD_LIQUID) continue;
         simd_float4 box = box_grow(quad_box(q), glass_sight(q));
         box = (simd_float4){ fmaxf(box.x, 0.0f), fmaxf(box.y, 0.0f), fminf(box.z, window.z), fminf(box.w, window.w) };
         if (!(box.z > box.x) || !(box.w > box.y)) continue;
@@ -320,13 +321,147 @@ static bool glass_blur(UiMetal *m, const GlassPass *p, const GlassCut *cut, cons
     return true;
 }
 
-// Makes the blur for the glass in [from, to). Closes and reopens the pass only when something changed.
-static id<MTLRenderCommandEncoder> glass_look(UiMetal *m, id<MTLRenderCommandEncoder> enc, const GlassPass *p, GlassCut *cut,
-    uint32_t from, uint32_t to, GlassUnder under) {
+// What fs_edge does with a frosted quad: second_ink[0].
+enum { VEIL_MATERIAL, VEIL_BAR, VEIL_VIBRANT };
+
+static inline uint32_t veil_kind(const QuadInst *q) { return q->kind == 0u ? (uint32_t)(float)q->second_ink[0] : VEIL_MATERIAL; }
+
+// What a frame has of each. Vibrant colors count as materials.
+static void glass_kinds(const UiMetal *m, const UiLastFrame *f, bool *glass, bool *bar, bool *material) {
+    *glass = *bar = *material = false;
+    const QuadInst *quads = m->slots[f->ri].quads.items;
+    for (uint32_t i = 0; i < f->glass_n; i++) {
+        const QuadInst *q = &quads[f->glass_ix[i]];
+        if (q->kind == QUAD_LIQUID) *glass = true;
+        else if (veil_kind(q) == VEIL_BAR) *bar = true;
+        else *material = true;
+    }
+}
+
+// The boxes of one kind and their places on a sheet. A place doesn't depend on what else is there, so a blur looks the
+// same when another box comes or goes.
+typedef struct { simd_float4 to, from; } FilmBox;
+typedef struct {
+    uint32_t n;
+    uint32_t w, h;
+    float    step; // How many points a texel has.
+    FilmBox  box[FILMS];
+    int8_t   of[MAX_GLASS]; // The box of a piece of glass in the list, or -1.
+} FilmPlan;
+
+static void film_plan(const UiMetal *m, const GlassPass *p, uint32_t from, uint32_t to, uint32_t kind, FilmPlan *plan) {
+    // Bars start on a texel of the smallest level. The gaps are wider than the blurs reach.
+    uint32_t grid = kind == VEIL_BAR ? 32u : 1u, gap = kind == VEIL_BAR ? 64u : 24u;
+    const QuadInst *quads = m->slots[p->f->ri].quads.items;
+    plan->n = 0u;
+    plan->step = kind == VEIL_BAR ? 1.0f : 4.0f;
+    plan->w = ((uint32_t)ceilf((float)m->width_pt / plan->step) + 5u * gap + 31u) & ~31u;
+    uint32_t x = gap, y = gap, row = 0u;
+    for (uint32_t i = from; i < to; i++) {
+        const QuadInst *q = &quads[p->f->glass_ix[i]];
+        plan->of[i] = -1;
+        if (q->kind == QUAD_LIQUID || veil_kind(q) != kind || plan->n == FILMS) continue;
+        simd_float4 box = quad_box(q);
+        box = (simd_float4){ fmaxf(box.x, 0.0f), fmaxf(box.y, 0.0f), fminf(box.z, (float)m->width_pt), fminf(box.w, (float)m->height_pt) };
+        if (!(box.z > box.x) || !(box.w > box.y)) continue;
+        uint32_t w = (uint32_t)ceilf((box.z - box.x) / plan->step), h = (uint32_t)ceilf((box.w - box.y) / plan->step);
+        if (x > gap && x + w + gap > plan->w) {
+            x = gap;
+            y = (y + row + gap + grid - 1u) / grid * grid;
+            row = 0u;
+        }
+        if (y + h + gap > 4096u) continue;
+        plan->of[i] = (int8_t)plan->n;
+        plan->box[plan->n++] = (FilmBox){ { (float)x, (float)y, (float)w, (float)h }, { box.x, box.y, box.z - box.x, box.w - box.y } };
+        x = (x + w + gap + grid - 1u) / grid * grid;
+        row = MAX(row, h);
+    }
+    plan->h = (y + row + gap + 31u) & ~31u;
+}
+
+static bool film_texture(UiMetal *m, FilmSheet *s, const FilmPlan *plan, uint32_t kind) {
+    if (s->tex && s->tex.width == plan->w && s->tex.height >= plan->h && s->tex.height <= plan->h * 2u) return true;
+    *s = (FilmSheet){ 0 };
+    // Floats, because dividing by the alpha needs more than the two bits that the sheet of glass has for it.
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:plan->w height:plan->h mipmapped:NO];
+    if (kind == VEIL_BAR) td.mipmapLevelCount = GLASS_LEVELS;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex = [m->device newTextureWithDescriptor:td];
+    if (kind == VEIL_MATERIAL) s->level[0] = [m->device newTextureWithDescriptor:td];
+    for (NSUInteger i = 0; kind == VEIL_BAR && i < GLASS_LEVELS; i++) {
+        s->level[i] = [tex newTextureViewWithPixelFormat:td.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(i, 1u) slices:NSMakeRange(0u, 1u)];
+        if (!s->level[i]) return false;
+    }
+    if (!tex || !s->level[0]) return false;
+    s->tex = tex;
+    return true;
+}
+
+// Whether the sheet has to be drawn again. It takes note of what it will have then.
+static bool film_changed(UiMetal *m, const GlassPass *p, FilmSheet *s, const FilmPlan *plan, uint32_t kind, GlassUnder under) {
+    if (plan->n == 0u || p->target.framebufferOnly || !film_texture(m, s, plan, kind)) return false;
+    bool same = s->n == plan->n;
+    for (uint32_t i = 0; i < plan->n; i++) {
+        simd_float4 r = plan->box[i].from;
+        uint64_t key = glass_key(m, p, under, (simd_float4){ r.x, r.y, r.x + r.z, r.y + r.w });
+        same &= key && s->key[i] == key && simd_equal(s->box[i], r);
+        s->key[i] = key;
+        s->box[i] = r;
+    }
+    s->n = plan->n;
+    return !same;
+}
+
+static id<MTLRenderCommandEncoder> film_pass(const GlassPass *p, id<MTLTexture> to, UiPipeline pipe, id<MTLTexture> from) {
+    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+    d.colorAttachments[0].texture = to;
+    d.colorAttachments[0].loadAction = pipe == PIPE_FILM ? MTLLoadActionDontCare : MTLLoadActionClear;
+    d.colorAttachments[0].storeAction = MTLStoreActionStore;
+    d.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    id<MTLRenderCommandEncoder> e = [p->cb renderCommandEncoderWithDescriptor:d];
+    [e setRenderPipelineState:p->psos->state[pipe]];
+    [e setFragmentTexture:from atIndex:0];
+    return e;
+}
+
+static bool film_blur(UiMetal *m, const GlassPass *p, const FilmSheet *s, const FilmPlan *plan, uint32_t kind) {
+    float sheet[4] = { (float)s->tex.width, (float)s->tex.height, 0.0f, plan->step };
+    float look[4] = { (float)m->width_pt, (float)m->height_pt, plan->step, plan->step };
+    id<MTLRenderCommandEncoder> e = film_pass(p, kind == VEIL_BAR ? s->level[0] : s->tex, PIPE_FILM_FIRST, p->target);
+    if (!e) return false;
+    [e setVertexBytes:plan->box length:plan->n * sizeof(FilmBox) atIndex:0];
+    [e setVertexBytes:sheet length:sizeof(sheet) atIndex:1];
+    [e setFragmentBytes:look length:sizeof(look) atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:plan->n]; ui_probe_draw();
+    [e endEncoding];
+    for (uint32_t i = 1u; kind == VEIL_BAR && i < GLASS_LEVELS; i++) {
+        e = film_pass(p, s->level[i], PIPE_FILM, s->level[i - 1u]);
+        if (!e) return false;
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; ui_probe_draw();
+        [e endEncoding];
+    }
+    // Across, then down. A texel more on each side, so that the last one of the box mixes with one that was drawn.
+    sheet[2] = 1.0f;
+    for (uint32_t i = 0u; kind == VEIL_MATERIAL && i < 2u; i++) {
+        float step[2] = { i ? 0.0f : 1.0f, i ? 1.0f : 0.0f };
+        e = film_pass(p, i ? s->tex : s->level[0], PIPE_FILM_WIDE, i ? s->level[0] : s->tex);
+        if (!e) return false;
+        [e setVertexBytes:plan->box length:plan->n * sizeof(FilmBox) atIndex:0];
+        [e setVertexBytes:sheet length:sizeof(sheet) atIndex:1];
+        [e setFragmentBytes:step length:sizeof(step) atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:plan->n]; ui_probe_draw();
+        [e endEncoding];
+    }
+    return true;
+}
+
+// Whether the glass in [from, to) needs its blur anew. The cut takes note of what it will have then.
+static bool glass_changed(UiMetal *m, const GlassPass *p, GlassCut *cut, uint32_t from, uint32_t to, GlassUnder under, GlassWatches *w) {
     simd_float4 place[GLASS_PLACES];
     uint64_t key[GLASS_PLACES];
     uint32_t n = glass_places(m, p, from, to, place);
-    if (n == 0u || p->target.framebufferOnly || !glass_texture(m, cut)) return enc;
+    if (n == 0u || p->target.framebufferOnly || !glass_texture(m, cut)) return false;
     bool same = true;
     for (uint32_t i = 0; i < n; i++) {
         key[i] = glass_key(m, p, under, place[i]);
@@ -336,23 +471,35 @@ static id<MTLRenderCommandEncoder> glass_look(UiMetal *m, id<MTLRenderCommandEnc
         }
         same &= kept;
     }
-    GlassWatches w;
-    glass_watches(m->slots[p->f->ri].quads.items, p->f->glass_ix, from, to, &w);
+    glass_watches(m->slots[p->f->ri].quads.items, p->f->glass_ix, from, to, w);
     GlassSum sum = { 1u };
-    glass_add(&sum, w.slot, w.n * sizeof(w.slot[0]));
-    glass_add(&sum, w.known, w.n * sizeof(w.known[0]));
-    glass_add(&sum, w.box, w.n * sizeof(w.box[0]));
-    if (same && cut->watched == sum.hash) return enc;
+    glass_add(&sum, w->slot, w->n * sizeof(w->slot[0]));
+    glass_add(&sum, w->known, w->n * sizeof(w->known[0]));
+    glass_add(&sum, w->box, w->n * sizeof(w->box[0]));
+    if (same && cut->watched == sum.hash) return false;
     cut->watched = sum.hash;
     memcpy(cut->place, place, n * sizeof(place[0]));
     memcpy(cut->key, key, n * sizeof(key[0]));
     cut->places = n;
+    return true;
+}
+
+// Makes the blurs for the glass, bars and materials in [from, to). Closes and reopens the pass only when something changed.
+static id<MTLRenderCommandEncoder> glass_look(UiMetal *m, id<MTLRenderCommandEncoder> enc, const GlassPass *p, GlassCut *cut,
+    uint32_t from, uint32_t to, GlassUnder under, const FilmPlan *bars, const FilmPlan *materials) {
+    GlassWatches w;
+    bool glass = glass_changed(m, p, cut, from, to, under, &w);
+    bool bar = film_changed(m, p, &cut->bars, bars, VEIL_BAR, under);
+    bool material = film_changed(m, p, &cut->materials, materials, VEIL_MATERIAL, under);
+    if (!glass && !bar && !material) return enc;
 #ifdef UI_METAL_TEST
     m->test_glass_blurs++;
 #endif
     [enc endEncoding];
-    if (!glass_blur(m, p, cut, &w)) return nil;
-    if (w.n && m->glass_seen[p->f->ri] && cut->tex.mipmapLevelCount > 1u) glass_tell(m, p, &w);
+    if (bar && !film_blur(m, p, &cut->bars, bars, VEIL_BAR)) return nil;
+    if (material && !film_blur(m, p, &cut->materials, materials, VEIL_MATERIAL)) return nil;
+    if (glass && !glass_blur(m, p, cut, &w)) return nil;
+    if (glass && w.n && m->glass_seen[p->f->ri] && cut->tex.mipmapLevelCount > 1u) glass_tell(m, p, &w);
     MTLRenderPassDescriptor *op = [MTLRenderPassDescriptor renderPassDescriptor];
     op.colorAttachments[0].texture = p->target;
     op.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -391,14 +538,16 @@ static id<MTLRenderCommandEncoder> glass_draw(UiMetal *m, id<MTLRenderCommandEnc
     while (to < f->glass_n && f->glass_ix[to] < q_to) to++;
     if (from == to) return enc;
     GlassCut *cut = &m->glass[MIN(cut_ix, GLASS_CUTS - 1u)];
-    enc = glass_look(m, enc, p, cut, from, to, under);
+    FilmPlan bars, materials;
+    film_plan(m, p, from, to, VEIL_BAR, &bars);
+    film_plan(m, p, from, to, VEIL_MATERIAL, &materials);
+    enc = glass_look(m, enc, p, cut, from, to, under, &bars, &materials);
     if (!enc) return nil;
     const InstanceSlot *slot = &m->slots[f->ri];
     [enc setVertexBytes:&f->uniforms length:sizeof(f->uniforms) atIndex:1];
     [enc setFragmentBuffer:slot->quads.buffer offset:0 atIndex:0];
     [enc setFragmentBytes:&f->uniforms length:sizeof(f->uniforms) atIndex:1];
     [enc setFragmentBuffer:slot->clips.buffer offset:0 atIndex:2];
-    [enc setFragmentTexture:cut->tex atIndex:0];
     uint64_t drawn = 0u;
     for (uint32_t i = from; i < to; i++) {
         if (drawn & (1uLL << i)) continue;
@@ -415,7 +564,24 @@ static id<MTLRenderCommandEncoder> glass_draw(UiMetal *m, id<MTLRenderCommandEnc
         // Room for the shadow.
         if (glass) box = box_grow(box, 2.0f + 38.0f * lift);
         simd_float4 rect = { box.x, box.y, box.z - box.x, box.w - box.y };
-        [enc setRenderPipelineState:p->psos->state[glass ? PIPE_GLASS : PIPE_EDGE]];
+        UiPipeline pipe = glass ? PIPE_GLASS : PIPE_EDGE;
+        id<MTLTexture> look = cut->tex;
+        if (!glass) {
+            uint32_t kind = veil_kind(q);
+            if (kind == VEIL_VIBRANT && (float)q->second_ink[2] < 0.0f) pipe = PIPE_EDGE_LESS;
+            const FilmPlan *plan = kind == VEIL_BAR ? &bars : &materials;
+            look = kind == VEIL_BAR ? cut->bars.tex : cut->materials.tex;
+            simd_float4 place = { 0 };
+            if (kind != VEIL_VIBRANT && plan->of[i] >= 0 && look && !p->target.framebufferOnly) {
+                const FilmBox *b = &plan->box[plan->of[i]];
+                simd_float2 size = { (float)look.width, (float)look.height };
+                place.xy = (b->to.xy - b->from.xy / plan->step) / size;
+                place.zw = 1.0f / (plan->step * size);
+            }
+            [enc setFragmentBytes:&place length:sizeof(place) atIndex:6];
+        }
+        [enc setFragmentTexture:look atIndex:0];
+        [enc setRenderPipelineState:p->psos->state[pipe]];
         [enc setVertexBytes:&rect length:sizeof(rect) atIndex:0];
         [enc setFragmentBytes:ix length:sizeof(ix) atIndex:3];
         [enc setFragmentBytes:&n length:sizeof(n) atIndex:5];
