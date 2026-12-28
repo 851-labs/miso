@@ -347,6 +347,14 @@ static NSImage *menu_symbol(NSString *name, NSColor *color) {
     return color ? [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:color]] : image;
 }
 
+// macOS 27 leaves out the images of all items that don't ask for theirs. The menu bar goes by the Mac.
+static void show_menu_image(NSMenuItem *item, uint32_t kind) {
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
+    if (kind == UI_ANSWER_BAR || !item.image) return;
+    if (@available(macOS 27.0, *)) item.preferredImageVisibility = NSMenuItemImageVisibilityVisible;
+#endif
+}
+
 static void paint_menu_item(NSMenuItem *item, UiMenuPick *pick, bool red) {
     red = red && pick.enabled;
     item.attributedTitle = red ? [[NSAttributedString alloc] initWithString:item.title attributes:@{
@@ -438,12 +446,14 @@ static NSMenu *read_menu(Wire *w, NSString *title, uint64_t host, uint32_t kind,
             }
             item.representedObject = pick;
             paint_menu_item(item, pick, pick.destructive);
+            show_menu_image(item, kind);
             [menu addItem:item];
         } else if (tag == 2) {
             [menu addItem:[NSMenuItem separatorItem]];
         } else if (tag == 3) {
             NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:wire_text(w, 2) action:nil keyEquivalent:@""];
             item.image = menu_symbol(wire_text(w, 2), nil);
+            show_menu_image(item, kind);
             bool names_app = kind == UI_ANSWER_BAR && window_host(host) == host && title.length == 0 && menu.numberOfItems == 0;
             if (names_app) g_declared_name = item.title;
             item.submenu = read_menu(w, item.title, host, kind, token);
