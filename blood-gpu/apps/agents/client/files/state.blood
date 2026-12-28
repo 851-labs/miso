@@ -1,0 +1,330 @@
+/// The files of one chat. The owner tells it when the agent has done something, and draws its parts where they belong:
+/// the tree in the inspector, the tabs in the toolbar, and the file in place of the conversation.
+///
+/// ```blood
+/// let s = agents.client.files.State.new("/Work/Fieldbook")
+/// s.open("Sources/A.swift", false, now)       // a tab that the next one replaces
+/// if s.hear(ticket, answer, now) { … }        // it was the one who asked
+/// match s.on(msg, mut cmds) { … }             // what the owner has to do
+/// ```
+namespace agents.client.files
+
+pub struct State {
+    /// The folder that the agent works in.
+    priv root: str
+    priv tree: kit.tree.State
+    /// The folders whose entries are known, so that they can be read again.
+    priv listed: Vec<str> = []
+    priv waiting: Vec<Listing> = []
+    /// The path to choose once the folders around it are there.
+    priv seeks: str = ""
+    priv files: Vec<File> = []
+    /// The path of the file that shows. Empty for the conversation.
+    priv shown: str = ""
+    priv strip: kit.strip.Strip = kit.strip.Strip.new()
+    priv carry: kit.reorder.Carry = kit.reorder.Carry.new()
+    /// The file that was last pressed, and when, to tell a double click.
+    priv pressed: Option<(str, u64)> = .None
+    /// The text of the file should have the keyboard.
+    priv wants: bool = false
+}
+/// The id of the conversation in the strip. Those of the files begin with a slash.
+const CHAT: str = "chat"
+priv struct Listing { ticket: core.Ticket, folder: str }
+
+pub enum Msg {
+    Tree(kit.tree.Msg), Strip(kit.strip.TabMsg), Carry(kit.reorder.CarryMsg), Path(kit.bars.BarMsg)
+    /// A tab was dropped where nothing takes it.
+    Nowhere
+    CloseAll
+    Copy(str), Reveal(str)
+    /// The text is on screen, and takes the keyboard.
+    Take(ui.Id)
+    At(str, FileMsg)
+}
+pub enum FileMsg { Text(editor.Msg), Zoom(kit.viewer.ZoomMsg), Close, CloseOthers, Keep, Retry }
+
+/// What the owner has to do.
+@derive(Eq) pub enum Out {
+    Nothing
+    /// The person went to the conversation. Without `keys` its composer takes the keyboard.
+    Chat { keys: bool }
+    /// The tree should show.
+    Tree
+}
+
+/// `root` is the folder that the agent works in.
+pub fn State.new(root: str) -> State {
+    let o = kit.tree.Options { many: false, edits: false, drags: false }
+    State { root: root.clone(), tree: kit.tree.State.new("Files", o) }
+}
+/// Whether there are tabs, one for the conversation and one for each file.
+pub fn State.has_tabs(s: State) -> bool { !s.files.is_empty() }
+/// Whether a file shows in place of the conversation.
+pub fn State.shows_file(s: State) -> bool { !s.shown.is_empty() }
+
+/// The names on the tabs of the files, and which of them is only looked at.
+pub fn State.names(s: State) -> Vec<str> {
+    [if f.preview { "${f.name}, preview" } else { f.name.clone() } for f in s.files]
+}
+
+/// The tree shows, so it needs what is in the folder.
+pub fn State.begin(mut s: State) needs { agents.shared.files.Look } {
+    if !s.root.is_empty() && !s.listed.contains(s.root) { s.list(s.root.clone()) }
+}
+priv fn State.list(mut s: State, folder: str) needs { agents.shared.files.Look } {
+    if !s.listed.contains(folder) { s.listed.push(folder.clone()) }
+    // An answer from before says less than the one to come.
+    s.waiting.retain { w => w.folder != folder }
+    s.waiting.push(Listing { ticket: agents.shared.files.Look.list(folder), folder: folder.clone() })
+}
+/// The agent has done something, so all that shows is read again.
+pub fn State.refresh(mut s: State) needs { agents.shared.files.Look } {
+    for folder in s.listed.clone() { s.list(folder) }
+    if s.at(s.shown) is .Some(i) { s.files[i].ask() }
+}
+
+fn State.at(s: State, path: str) -> Option<u64> { s.files.find_index({ f => f.path == path }) }
+/// Opens a file, or goes to its tab. One that isn't to `keep` is only looked at, and the next takes its place. The
+/// second of two quick presses keeps it. An agent may name a file from its folder.
+pub fn State.open(mut s: State, name: str, keep: bool, now: u64) needs { agents.shared.files.Look } {
+    let path = agents.shared.files.whole(name, s.root)
+    if path.is_empty() { return }
+    let keeps = s.press(path, now) || keep
+    if s.at(path) is .Some(i) {
+        if keeps { s.files[i].preview = false }
+        s.show(path)
+        return
+    }
+    let file = File.new(path, !keeps)
+    if s.files.find_index({ f => f.preview }) is .Some(i) { s.files[i] = move file } else {
+        let i = if s.at(s.shown) is .Some(i) { i + 1 } else { s.files.len() }
+        s.files.push(move file)
+        let last = s.files.len() - 1
+        kit.reorder.move_item(mut s.files, last, i)
+    }
+    s.show(path)
+}
+/// Whether this is the second press of a double click.
+priv fn State.press(mut s: State, id: str, now: u64) -> bool {
+    let twice = s.pressed is .Some((was, at)) && was == id && now - at <= ui.DOUBLE_CLICK_NS
+    s.pressed = .Some((id.clone(), now))
+    twice
+}
+/// Brings a tab to the front. A file is read again each time, since nobody tells when it changes.
+priv fn State.show(mut s: State, path: str) needs { agents.shared.files.Look } {
+    s.shown = path.clone()
+    s.tree.mark_current(path)
+    if s.at(path) is .Some(i) { s.files[i].ask() }
+}
+/// Goes to the next tab or the one before, around the ends. The first is the conversation.
+pub fn State.step(mut s: State, on: bool) -> Out needs { agents.shared.files.Look } {
+    let n = s.files.len() + 1
+    let at = if s.at(s.shown) is .Some(i) { i + 1 } else { 0 }
+    let to = (at + if on { 1 } else { n - 1 }) % n
+    s.go(if to == 0 { "" } else { s.files[to - 1].path.clone() })
+}
+/// Goes to a tab, and its content takes the keyboard.
+priv fn State.go(mut s: State, path: str) -> Out needs { agents.shared.files.Look } {
+    s.show(path)
+    s.wants = !path.is_empty()
+    if path.is_empty() { .Chat { keys: false } } else { .Nothing }
+}
+/// Closes the file that shows. The tab after it comes to the front, or the one before.
+pub fn State.close(mut s: State) -> Out needs { agents.shared.files.Look } { s.close_tab(s.shown.clone()) }
+priv fn State.close_tab(mut s: State, path: str) -> Out needs { agents.shared.files.Look } {
+    let .Some(i) = s.at(path) else { return .Nothing }
+    let _ = s.files.try_remove(i)
+    if s.shown != path { return .Nothing }
+    if s.files.is_empty() { return s.go("") }
+    s.go(s.files[std.num.min(i, s.files.len() - 1)].path.clone())
+}
+
+/// Takes an answer. False if somebody else has asked.
+pub fn State.hear(mut s: State, ticket: core.Ticket, answer: agents.shared.files.Answer, now: u64) -> bool
+    needs { agents.shared.files.Look } {
+    for f in mut s.files {
+        if f.asked == .Some(ticket) {
+            f.hear(answer)
+            return true
+        }
+    }
+    let .Some(i) = s.waiting.find_index({ w => w.ticket == ticket }) else { return false }
+    let .Some(asked) = s.waiting.try_remove(i) else { return false }
+    match answer {
+        .Listed { entries, .. } => s.fill(asked.folder, entries, now)
+        // What the tree shows of it stays meanwhile.
+        .Failed { why: .Busy | .Lost, .. } => {}
+        .Failed { .. } | .Text { .. } | .Picture { .. } => {
+            s.listed.retain { f => f != asked.folder }
+            s.tree.fill(s.node(asked.folder), [])
+        }
+    }
+    true
+}
+/// The tree's name for a folder.
+priv fn State.node(s: State, folder: str) -> Option<str> {
+    if folder == s.root { .None } else { .Some(folder.clone()) }
+}
+priv fn State.fill(mut s: State, folder: str, entries: Vec<agents.shared.files.Entry>, now: u64)
+    needs { agents.shared.files.Look } {
+    let nodes: Vec<kit.tree.Node> = []
+    for one in entries {
+        let path = agents.shared.files.join(folder, one.name)
+        nodes.push(if one.is_folder {
+            kit.tree.Node.folder(path, one.name)
+        } else { kit.tree.Node.file(path, one.name) })
+    }
+    s.tree.fill(s.node(folder), move nodes)
+    if !s.seeks.is_empty() { s.reveal(s.seeks.clone(), now) }
+}
+/// Opens the folders around `path` in the tree and chooses it. It goes on with each folder that arrives.
+priv fn State.reveal(mut s: State, path: str, now: u64) needs { agents.shared.files.Look } {
+    s.seeks = ""
+    let top = agents.shared.files.join(s.root, "")
+    if !path.starts_with(top) { return }
+    s.seeks = path.clone()
+    let folder = s.root.clone()
+    let rest = "${path[top.len()..]}"
+    let parts = rest.split("/")
+    for i in 0..parts.len() {
+        if !s.listed.contains(folder) { s.list(folder) }
+        let next = agents.shared.files.join(folder, parts[i])
+        // Its folder hasn't come yet, or it is gone.
+        if s.tree.name_of(next) is .None { return }
+        if i + 1 < parts.len() && !s.tree.is_open(next) { s.tree.set_open(next, true) }
+        folder = next
+    }
+    s.seeks = ""
+    let _ = s.tree.choose(path, now)
+}
+
+pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Out needs { agents.shared.files.Look } {
+    let now = cmds.now()
+    match move msg {
+        .Tree(m) => {
+            let out = cmds.scope({ (move m: kit.tree.Msg) -> Msg => .Tree(move m) }) { mut c =>
+                s.tree.on(move m, mut c)
+            }
+            match move out {
+                // The keyboard stays in the tree, so that the arrows go on from there.
+                .Some(.Opened { id, keep }) => s.open(id, keep, now)
+                .Some(.Load(folder)) => s.list(folder)
+                .Some(.Menu(.Some(id))) => cmds.context_menu(s.row_menu(id))
+                // Nothing is edited or dragged in this tree.
+                .Some(
+                    .Menu(.None) | .Chose | .Renamed { .. } | .Made { .. } | .Remove | .Carry(_) | .Dropped { .. }
+                ) | .None => {}
+            }
+        }
+        .Strip(m) => return s.on_strip(move m, mut cmds)
+        .Carry(m) => s.carry.on(move m, mut cmds)
+        .Nowhere => { let _ = s.carry.take() }
+        .Path(m) => match move kit.bars.answer(move m, mut cmds) {
+            .Some(.Item(path)) => {
+                s.reveal(path, now)
+                return .Tree
+            }
+            .Some(.More(hidden)) => cmds.pull_down(
+                kit.bars.more_steps(s.steps(), hidden) { move path => .Reveal(path) }
+            )
+            .Some(.Menu(_)) | .None => {}
+        }
+        .Reveal(path) => {
+            s.reveal(path, now)
+            return .Tree
+        }
+        .CloseAll => {
+            s.files = []
+            return s.go("")
+        }
+        .Copy(words) => cmds.copy_text(move words)
+        .Take(id) => {
+            s.wants = false
+            cmds.focus(id)
+        }
+        .At(path, m) => return s.on_file(path, move m, mut cmds)
+    }
+    .Nothing
+}
+priv fn State.on_file(mut s: State, path: str, move msg: FileMsg, mut cmds: ui.Cmds<Msg>) -> Out
+    needs { agents.shared.files.Look } {
+    let .Some(i) = s.at(path) else { return .Nothing }
+    match move msg {
+        .Text(m) => {
+            let _ = cmds.scope({ (move m: editor.Msg) -> Msg => .At(path.clone(), .Text(move m)) }) { mut c =>
+                s.files[i].text.on(move m, mut c)
+            }
+            // Whoever selects something works with the file, so it stays.
+            if s.files[i].preview && !s.files[i].text.selected().is_empty() { s.files[i].preview = false }
+        }
+        .Zoom(m) => if s.files[i].body is .Picture(was) {
+            let next = was
+            next.zoom.on(m, cmds.now())
+            s.files[i].body = .Picture(next)
+        }
+        .Close => return s.close_tab(path)
+        .CloseOthers => {
+            s.files.retain { f => f.path == path }
+            return s.go(path)
+        }
+        .Keep => s.files[i].preview = false
+        .Retry => s.files[i].ask()
+    }
+    .Nothing
+}
+priv fn State.on_strip(mut s: State, move m: kit.strip.TabMsg, mut cmds: ui.Cmds<Msg>) -> Out
+    needs { agents.shared.files.Look } {
+    let walks = m is .Walk { .. }
+    match move s.strip.on(mut s.carry, move m, mut cmds) {
+        .Some(.Select(id)) => {
+            let twice = !walks && s.press(id, cmds.now())
+            if twice && s.at(id) is .Some(i) { s.files[i].preview = false }
+            let out = s.go(if id == CHAT { "" } else { id })
+            if !walks { return out }
+            // The arrows go on along the tabs.
+            s.wants = false
+            if out is .Chat { .. } { return .Chat { keys: true } }
+        }
+        .Some(.Close(id)) => return s.close_tab(id)
+        .Some(.Menu(id)) => cmds.context_menu(s.tab_menu(id))
+        .Some(.Place { id, to }) => if s.at(id) is .Some(i) {
+            s.files[i].preview = false
+            // The conversation stays the first.
+            kit.reorder.move_item(mut s.files, i, if to > 0 { to - 1 } else { 0 })
+            return s.go(id)
+        }
+        .None => {}
+    }
+    .Nothing
+}
+
+/// `path` as it is called from the folder of the agent.
+fn State.short(s: State, path: str) -> str {
+    let top = agents.shared.files.join(s.root, "")
+    if path.starts_with(top) { path[top.len()..].clone() } else { path.clone() }
+}
+priv fn State.tab_menu(s: State, path: str) -> ui.Menu<Msg> {
+    let m = ui.Menu.new<Msg>()
+    let .Some(i) = s.at(path) else {
+        m.item("Close All Files", .CloseAll)
+        return move m
+    }
+    m.item("Close", .At(path.clone(), .Close))
+    m.item("Close Others", .At(path.clone(), .CloseOthers))
+    m.enabled(s.files.len() > 1)
+    if s.files[i].preview { m.item("Keep Open", .At(path.clone(), .Keep)) }
+    m.line()
+    m.item("Show in Files", .Reveal(path.clone()))
+    s.copy_rows(mut m, path)
+    m
+}
+priv fn State.row_menu(s: State, path: str) -> ui.Menu<Msg> {
+    let m = ui.Menu.new<Msg>()
+    s.copy_rows(mut m, path)
+    m
+}
+priv fn State.copy_rows(s: State, mut m: ui.Menu<Msg>, path: str) {
+    m.item("Copy Path", .Copy(path.clone()))
+    m.item("Copy Relative Path", .Copy(s.short(path)))
+}
