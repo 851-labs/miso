@@ -1,0 +1,183 @@
+/// The window with the settings and the keys: what it remembers, and what happens to it. `draw_settings` draws it.
+namespace code.client.window
+
+/// A page. Each has one row in the list to its left: a group of settings, or the keys of all commands.
+@derive(Eq) enum Sheet { Group(str), Keys }
+priv fn first_sheet() -> Sheet { .Group(LOOK.clone()) }
+priv fn Sheet.id(s: Sheet) -> str { match s { .Group(name) => name.clone(), .Keys => KEYS_ROW.clone() } }
+fn Sheet.title(s: Sheet) -> str { match s { .Group(name) => name.clone(), .Keys => KEYS_TITLE.clone() } }
+priv fn Sheet.item(s: Sheet) -> kit.navigation.Item {
+    let icon: code.client.page_icons.Icon = match s { .Group(name) => icon_of_group(name), .Keys => .Keys }
+    let row = kit.navigation.Item.new(s.id(), s.title(), icon.symbol())
+    kit.navigation.Item { symbol_size: code.client.page_icons.SIZE, height: 32.0, ..row }
+}
+
+pub enum DeskMsg {
+    /// It is on screen for the first time.
+    Opened
+    /// What waited for the keyboard is on screen.
+    Take
+    Close
+    /// Clears the search, and closes the window if there is none.
+    Escape
+    List(kit.navigation.Msg)
+    /// From the search field to what it found.
+    ToList
+    Search(str)
+    Row(settings.rows.Msg)
+    /// For the command with this id.
+    Record(str, kit.RecorderMsg)
+    OpenFile(settings.Place)
+}
+
+struct Desk {
+    open: bool = false
+    /// Counts how often somebody asked for it.
+    raised: u64 = 0
+    sheet: Sheet = first_sheet()
+    rows: settings.rows.Rows = settings.rows.Rows.new()
+    query: str = ""
+    /// The pages.
+    list: kit.navigation.State = kit.navigation.State.new("Settings", top: kit.navigation.UNDER_SEARCH)
+    recorder: kit.Recorder = kit.Recorder {}
+    walk: Walk = Walk {}
+    /// Gets the keyboard once it is on screen.
+    wants: Option<ui.Id> = .None
+}
+
+priv const KEYS_ROW: str = "keyboard shortcuts"
+priv const KEYS_TITLE: str = "Keyboard Shortcuts"
+pub const SETTINGS_SIZE: ui.Size = ui.Size { w: 860.0, h: 640.0 }
+priv const LEAST: ui.Size = ui.Size { w: 660.0, h: 420.0 }
+
+fn State.settings_spec(s: State) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        size: SETTINGS_SIZE, least: LEAST, look: s.look, kind: "Settings", auxiliary: true, faces: kit.code_faces()
+    }
+}
+/// Opens it, or brings it to the front. Without a `sheet` it stays on the page it is on.
+fn State.open_settings(mut s: State, sheet: Option<Sheet>, mut cmds: ui.Cmds<Msg>) {
+    if !s.desk.open {
+        s.desk = Desk { raised: s.desk.raised }
+        s.desk.open = true
+    }
+    s.desk.raised += 1
+    if sheet is .Some(one) && s.desk.sheet != one {
+        s.desk.sheet = one.clone()
+        s.desk.query = ""
+    }
+    s.desk.wants = .Some(search_id())
+    s.fill_desk(cmds.now())
+}
+
+/// The settings of a group that the search finds.
+fn State.found(s: State, group: str) -> Vec<u64> {
+    let all = s.settings.entries()
+    [i for i in 0..all.len() if all[i].group == group && all[i].matches(s.desk.query)]
+}
+priv fn State.sheets(s: State) -> Vec<Sheet> {
+    let all = [Sheet.Group(g.clone()) for g in settings.groups(s.settings.entries())]
+    all.push(.Keys)
+    all
+}
+/// Whether the search finds something on the page.
+fn State.finds(s: State, sheet: Sheet) -> bool {
+    match sheet { .Group(name) => !s.found(name).is_empty(), .Keys => !s.found_commands().is_empty() }
+}
+priv fn State.found_sheets(s: State) -> Vec<Sheet> { [one.clone() for one in s.sheets() if s.finds(one)] }
+/// The commands that the search finds.
+fn State.found_commands(s: State) -> Vec<kit.commands.Command> {
+    let words = std.text.split_whitespace(std.text.lower(s.desk.query))
+    let all = commands()
+    all.retain({ c =>
+        let text = std.text.lower("$KEYS_TITLE ${c.title} ${c.id} ${s.map.label(c.id)}")
+        words.all({ word => text.contains(word) })
+    })
+    all
+}
+
+/// The rows of the list, and the numbers as they are now.
+fn State.fill_desk(mut s: State, now: u64) {
+    let rows = [one.item() for one in s.found_sheets()]
+    let id = s.desk.sheet.id()
+    let chosen: Option<str> = if rows.any({ r => r.id == id }) { .Some(move id) } else { .None }
+    s.desk.list.apply(move rows, move chosen, .None, now)
+    s.desk.rows.fill(s.settings)
+}
+priv fn icon_of_group(name: str) -> code.client.page_icons.Icon {
+    if name == EDITOR { .Editor } else if name == FILES { .Files } else { .Appearance }
+}
+fn State.on_desk(
+    mut s: State, move msg: DeskMsg, mut cmds: ui.Cmds<Msg>
+) needs { code.shared.project.Look, settings.Service } {
+    match move msg {
+        .Opened => s.fill_desk(cmds.now())
+        .Take => if std.mem.replace(mut s.desk.wants, .None) is .Some(id) { cmds.focus(id) }
+        .Close => s.desk.open = false
+        .Escape => if s.desk.query.is_empty() { s.desk.open = false } else { s.look_for("", mut cmds) }
+        .List(.Type(text)) if s.has_vim() => for step in s.desk.walk.type(text) {
+            for key in step.keys() { s.on_list(.Key(key), mut cmds) }
+        }
+        .List(m) => s.on_list(move m, mut cmds)
+        .ToList => cmds.focus(s.desk.list.focus_id())
+        .Search(query) => s.look_for(query, mut cmds)
+        .Row(m) => {
+            let change = cmds.scope({ (move m: settings.rows.Msg) -> Msg => .Desk(.Row(move m)) }) { mut c =>
+                s.desk.rows.on(s.settings, move m, mut c)
+            }
+            if move change is .Some(c) {
+                let settings.Change { key, to } = move c
+                s.choose(key, move to)
+            }
+        }
+        .Record(id, m) => match s.desk.recorder.on(m, mut cmds) {
+            .Set(keys) => s.choose_keys(id, [keys.text()])
+            .Clear => s.choose_keys(id, [])
+            .Nothing => {}
+        }
+        .OpenFile(place) => s.open_file(place, mut cmds)
+    }
+    s.fill_desk(cmds.now())
+}
+
+priv fn State.on_list(mut s: State, move m: kit.navigation.Msg, mut cmds: ui.Cmds<Msg>) {
+    let out = cmds.scope({ (move m: kit.navigation.Msg) -> Msg => .Desk(.List(move m)) }) { mut c =>
+        s.desk.list.on(move m, mut c)
+    }
+    if out is .Some(.Selected { id, .. }) { s.turn_to(id, mut cmds) }
+}
+/// Searches all pages. One without a match gives way to the first that has some.
+priv fn State.look_for(mut s: State, query: str, mut cmds: ui.Cmds<Msg>) {
+    s.desk.query = query.clone()
+    let found = s.found_sheets()
+    if !found.is_empty() && !found.contains(s.desk.sheet) { s.desk.sheet = found[0].clone() }
+    s.to_top(mut cmds)
+}
+/// The search stays, as it is for all pages.
+priv fn State.turn_to(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
+    let sheet = s.sheets().find({ one => one.id() == id }) ?? return
+    if s.desk.sheet == sheet { return }
+    s.desk.sheet = move sheet
+    s.to_top(mut cmds)
+}
+priv fn State.to_top(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.desk.recorder = kit.Recorder {}
+    cmds.scroll(page_view(), .Start, false)
+}
+priv fn State.choose_keys(mut s: State, id: str, move keys: Vec<str>) needs { settings.Service } {
+    s.keys.change([settings.Change { key: id.clone(), to: .Some(.Words(move keys)) }])
+    s.use_keys()
+}
+/// How the keys of a command get in the way of others, or nothing.
+fn State.clash(s: State, command: str) -> str {
+    for keys in s.map.keys_of(command) {
+        for c in s.map.conflicts(command, keys) {
+            return match c.clash {
+                .Same => "“${c.title}” has ${keys.label()} too."
+                .Begins => "Waits for the next key, as “${c.title}” is ${c.keys.label()}."
+                .Follows => "Can’t be reached, as “${c.title}” is ${c.keys.label()}."
+            }
+        }
+    }
+    ""
+}

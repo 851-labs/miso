@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draws the small tiles beside the pages of Miso Code's settings: apps/code/page_icons/shapes.c.
+"""Draws the small tiles beside the pages of Miso Code's settings: apps/code/client/page_icons/shapes.c.
 
     python3 scripts/page_icons.py
 
@@ -11,7 +11,7 @@ from pathlib import Path
 
 from outlines import Fade, Mesh, outline, path, table
 
-OUT = Path(__file__).resolve().parent.parent / "apps/code/page_icons/shapes.c"
+OUT = Path(__file__).resolve().parent.parent / "apps/code/client/page_icons/shapes.c"
 GRID = 20
 
 
@@ -65,6 +65,7 @@ TO_LAB = ((0.2104542553, 0.7936177850, -0.0040720468), (1.9779984951, -2.4285922
 FROM_LAB = ((1, 0.3963377774, 0.2158037573), (1, -0.1055613458, -0.0638541728), (1, -0.0894841775, -1.2914855480))
 FROM_CONES = ((4.0767416621, -3.3077115913, 0.2309699292), (-1.2684380046, 2.6097574011, -0.3413193965),
               (-0.0041960863, -0.7034186147, 1.7076147010))
+TO_P3 = ((0.8224621, 0.1775380, 0), (0.0331941, 0.9668058, 0), (0.0170827, 0.0723974, 0.9105199))
 
 
 def lab(ink: int):
@@ -74,9 +75,11 @@ def lab(ink: int):
 
 
 def vivid(color, pale) -> int:
-    """The most colorful ink of a lightness and hue, up to 1.6 times the color it has. `pale` is how much is white."""
+    """The most colorful ink of Display P3 with a lightness and hue, up to 1.6 times the color it has. `pale` is how
+    much is white."""
     def light(much):
-        return times(FROM_CONES, [c ** 3 for c in times(FROM_LAB, (color[0], color[1] * much, color[2] * much))])
+        cones = [c ** 3 for c in times(FROM_LAB, (color[0], color[1] * much, color[2] * much))]
+        return times(TO_P3, times(FROM_CONES, cones))
     low, high = 0.0, 1.6
     for _ in range(18):
         middle = (low + high) / 2
@@ -93,7 +96,8 @@ def vivid(color, pale) -> int:
 
 
 def glow(pale=lambda y: 0, side=42) -> Mesh:
-    """Violet, magenta and hot pink that flow into orange. Each color is strong around its place, x and y from 0 to 1."""
+    """In Display P3, as every mesh is. Violet, magenta and hot pink that flow into orange. Each color is strong
+    around its place, x and y from 0 to 1."""
     places = ((0, 0.05, 0.38, 0xFF1FA8), (0.6, 0, 0.34, 0xFF5A2A), (1, 0.1, 0.32, 0xFFC61A), (1, 0.75, 0.36, 0xFF2A6A),
               (0.55, 1, 0.34, 0xA814FF), (0, 0.9, 0.38, 0x4A22FF))
 
@@ -162,4 +166,4 @@ if __name__ == "__main__":
                  [outline(f"page.{name}", (GRID, GRID), draw()) for name, draw in ICONS.items()],
                  "__attribute__((constructor)) static void add_shapes(void) "
                  "{ ui_add_outlines(shapes, sizeof shapes / sizeof shapes[0]); }\n")
-    OUT.write_text(text.replace('"../ui/mac', '"../../../pkg/ui/mac'))
+    OUT.write_text(text.replace('"../ui/mac', '"../../../../pkg/ui/mac'))

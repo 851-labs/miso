@@ -48,14 +48,15 @@ void ui_metal_share_took(UiMetal *m, uint32_t ix) {
 // Whether the window or its GPU still reads it.
 static bool shared_is_taken(const SharedSurface *s) { return s->lent || (s->surface && IOSurfaceIsInUse(s->surface)); }
 
-static bool shared_make(UiMetal *m, SharedSurface *s, uint32_t w, uint32_t h) {
+static bool shared_make(UiMetal *m, SharedSurface *s, uint32_t w, uint32_t h, bool wide) {
+    size_t texel = wide ? 8u : 4u;
     s->surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
-        (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4,
-        (id)kIOSurfaceBytesPerRow: @(IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)w * 4u)),
-        (id)kIOSurfacePixelFormat: @((uint32_t)kCVPixelFormatType_32BGRA),
+        (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @(texel),
+        (id)kIOSurfaceBytesPerRow: @(IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)w * texel)),
+        (id)kIOSurfacePixelFormat: @((uint32_t)(wide ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA)),
     });
     if (!s->surface) return false;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:UI_TARGET_FORMAT width:w height:h mipmapped:NO];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:wide ? UI_WIDE_FORMAT : UI_TARGET_FORMAT width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = cpu_tex_storage_mode(m->device);
     s->tex = [m->device newTextureWithDescriptor:td iosurface:s->surface plane:0];
@@ -63,9 +64,10 @@ static bool shared_make(UiMetal *m, SharedSurface *s, uint32_t w, uint32_t h) {
     return s->tex != nil;
 }
 
-// A surface that nobody looks at, in the size of the frame. Gives none while the window is behind. There are only as
+// A surface that nobody looks at, in the size and format of the frame. Gives none while the window is behind. There are only as
 // many as were needed at once, and none of another size.
-static id<MTLTexture> share_next(UiMetal *m, uint32_t *ix_out) {
+static id<MTLTexture> share_next(UiMetal *m, bool wide, uint32_t *ix_out) {
+    MTLPixelFormat format = wide ? UI_WIDE_FORMAT : UI_TARGET_FORMAT;
     uint32_t w, h;
     offscreen_target_dims(m, &w, &h);
     if (w == 0u || h == 0u) return nil;
@@ -73,7 +75,7 @@ static id<MTLTexture> share_next(UiMetal *m, uint32_t *ix_out) {
     for (uint32_t ix = 0; ix < SHARED_SURFACES; ix++) {
         SharedSurface *s = &m->share->all[ix];
         if (s->lent) continue;
-        if (s->tex && s->tex.width == w && s->tex.height == h) {
+        if (s->tex && s->tex.width == w && s->tex.height == h && s->tex.pixelFormat == format) {
             if (IOSurfaceIsInUse(s->surface)) continue;
             *ix_out = ix;
             return s->tex;
@@ -82,7 +84,7 @@ static id<MTLTexture> share_next(UiMetal *m, uint32_t *ix_out) {
         shared_drop(s);
         if (empty == SHARED_SURFACES) empty = ix;
     }
-    if (empty == SHARED_SURFACES || !shared_make(m, &m->share->all[empty], w, h)) return nil;
+    if (empty == SHARED_SURFACES || !shared_make(m, &m->share->all[empty], w, h, wide)) return nil;
     *ix_out = empty;
     return m->share->all[empty].tex;
 }
@@ -119,10 +121,12 @@ bool ui_metal_show_surface(UiMetal *m, uint32_t slot, void *surface) {
     // The app makes the surface, so any row may be too short and any size wrong. Metal ends the process over some.
     IOSurfaceRef picture = (IOSurfaceRef)surface;
     size_t w = IOSurfaceGetWidth(picture), h = IOSurfaceGetHeight(picture), row = IOSurfaceGetBytesPerRow(picture);
-    if (IOSurfaceGetPixelFormat(picture) != kCVPixelFormatType_32BGRA || IOSurfaceGetPlaneCount(picture) != 0u
-        || w == 0u || h == 0u || w > 16384u || h > 16384u || IOSurfaceGetBytesPerElement(picture) != 4u
+    OSType format = IOSurfaceGetPixelFormat(picture);
+    size_t texel = format == kCVPixelFormatType_64RGBAHalf ? 8u : 4u;
+    if ((texel == 4u && format != kCVPixelFormatType_32BGRA) || IOSurfaceGetPlaneCount(picture) != 0u
+        || w == 0u || h == 0u || w > 16384u || h > 16384u || IOSurfaceGetBytesPerElement(picture) != texel
         || IOSurfaceGetElementWidth(picture) != 1u || IOSurfaceGetElementHeight(picture) != 1u
-        || row < w * 4u || row > 1u << 20 || row != IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, row)
+        || row < w * texel || row > 1u << 20 || row != IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, row)
         || IOSurfaceGetAllocSize(picture) < row * h) return false;
     bool valid = m->last_frame.valid;
     bool ok = ui_metal_set_external(m, slot, ExternalSource_Surface, surface, UI_EXT_PREMULTIPLIED);

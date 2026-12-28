@@ -6,17 +6,16 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 
 | Folder | What it is |
 |---|---|
-| `apps/chat` | Miso’s chat with agents. It has no main of its own yet: its parts run in Pixelbook, its gallery |
+| `apps/chat` | Miso’s chat with agents. It has no main and nothing shows it: a new app for agents is going to replace it |
 | `apps/code` | Miso Code |
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
 | `apps/miso` | Miso, a window for the apps that you install in it |
-| `apps/miso-terminal` | Miso Terminal |
-| `apps/pixelbook` | The gallery of the chat, which may use the chat’s packages |
-| `apps/miso-ui` | The gallery of the kit |
+| `apps/terminal` | Miso Terminal |
+| `apps/pixelbook` | The gallery of the kit. It also shows `apps/file-explorer/client/layouts` |
 | `pkg` | What two or more apps use |
 
-A package in the folder of an app is for that app alone. When a second one needs it, move it to `pkg`, or only its general part. `./b style` checks both. The few exceptions are in `GALLERIES` and `ALONE` in `scripts/style.py`.
+A package in the folder of an app is for that app alone. When a second one needs it, move it to `pkg`, or only its general part. `./b style` checks both. The few exceptions are in `SHOWN` and `ALONE` in `scripts/style.py`.
 
 ## Find it
 
@@ -24,36 +23,54 @@ A package in the folder of an app is for that app alone. When a second one needs
 |---|---|
 | One feature of the chat: accounts, server access, settings, files, the sidebar, places, decisions, changes | `apps/chat/NAME` |
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, and `pkg/settings/rows` for the rows of their window |
-| The files of a project, for Miso Code | `apps/code/project`. Its windows are `apps/code/screens` |
-| The tiles beside the pages of Miso Code’s settings | `scripts/page_icons.py`, which draws them for `apps/code/page_icons` |
+| The files of a project, for Miso Code | `apps/code/shared/project`. Its windows are `apps/code/client/window` |
+| The tiles beside the pages of Miso Code’s settings | `scripts/page_icons.py`, which draws them for `apps/code/client/page_icons` |
 | Shells, and what runs in them | `pkg/shell`, and `pkg/shell/live` for this Mac |
-| The terminal of Miso Code | `apps/code/screens/console.blood` |
-| The windows of Miso Terminal | `apps/miso-terminal` |
+| The terminal of Miso Code | `apps/code/client/window/console.blood` |
+| The windows of Miso Terminal | `apps/terminal/client` |
 | Messages that aren’t sent yet | `apps/chat/drafts` |
 | The composer, sending a message, stopping a turn | `apps/chat/sending` |
 | What the galleries show instead of a server | `apps/chat/samples`, and `samples` in each feature |
-| The files of the whole Mac, for the File Explorer | `apps/file-explorer/browser`, and `apps/file-explorer/outside` for Quick Look, the clipboard, sharing and drags out. `apps/file-explorer/panels` and `apps/file-explorer/drags` do what needs the window. `apps/file-explorer/views` remembers how each folder is shown |
-| The program that touches the files for the File Explorer | `apps/file-explorer/backend`. It has no window, and `apps/file-explorer/browser/live/beyond.blood` is what both ends agree on |
-| The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/file-explorer/crash-tester`. It has no window |
-| Branches, commits and changes of a git repository | `apps/git/repository` |
+| The files of the whole Mac, for the File Explorer | `apps/file-explorer/shared/browser`, and `apps/file-explorer/client/outside` for Quick Look, the clipboard, sharing and drags out. `apps/file-explorer/client/panels` and `apps/file-explorer/client/drags` do what needs the window. `apps/file-explorer/client/views` remembers how each folder is shown |
+| The list, the icon grid, the columns and the gallery of the File Explorer | `apps/file-explorer/client/layouts` draws them for any names. `apps/file-explorer/client/browser` fills them with files |
+| The program that touches the files for the File Explorer | `apps/file-explorer/server`. It has no window, and `apps/file-explorer/shared/browser/asked.blood` is what both ends agree on |
+| The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/file-explorer/server/crash-tester`. It has no window |
+| Branches, commits and changes of a git repository | `apps/git/shared/repository` |
 | Conversations | `apps/chat/conversation`. The window around them is `apps/chat/window`, and what it draws is in `screens` there |
 | A control, a color, a font size | `pkg/kit` |
+| The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
+| The view of changes in files, and patches | `pkg/diff` |
+| Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, `pkg/kit/gutter.blood` and `pkg/kit/code_ink.blood` |
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the tickets of answers |
+| How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/replay/start.blood` |
 | A worker in another process | `pkg/remote`: the stream to it, the greeting, and what happens when it is lost |
 | What every app does when it is asked to quit | `pkg/quitting` |
 | The guard before an app that is tried out gets to real files | `pkg/trial` |
 | Files that only this user can read | `pkg/private_files` |
 | What several screens draw alike | `apps/chat/chrome` |
+| How a transcript looks, and how it is read, selected and scrolled | `apps/chat/transcript`. It knows no conversation: `apps/chat/conversation/screens` makes its rows |
+| How the composer looks, and its text, files and pickers | `apps/chat/composer`. It knows no account: `apps/chat/sending/screens` fills it in |
 | Installing an app in Miso, and the file that an app is | `apps/miso/installed`. `apps/miso/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
 | How the panes of Miso share its window | `apps/miso/layout` |
 | An app of another process in a pane | `apps/miso/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
 | A shortcut | `apps/chat/shortcuts` |
 | How the app talks to the server | `apps/chat/connection`, and `apps/chat/protocol` for what the server sends |
 | Which window shows which project and account | `apps/chat/desk` |
-| A page of the gallery | `apps/pixelbook/examples`, and the group in `apps/miso-ui/sections` for the kit |
+| A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. `wiring.blood` there says which package a page is about, and the sidebar shows them in that order |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
 
-A feature is one folder with up to three small packages:
+An app that works with files, programs or the network has two ends, and a folder for each:
+
+| Folder | Holds |
+|---|---|
+| `apps/NAME` | How it starts: `main.blood`, `args.blood`, `package.blood` and `miso.json`. It gives the client what it runs on |
+| `apps/NAME/client` | What a person sees and touches, and what only the Mac in front of them has: the clipboard, drags, Quick Look. `client/connection` asks the server |
+| `apps/NAME/server` | What reads and changes files and runs programs. It has no window |
+| `apps/NAME/shared` | What both know: the questions and answers between them, the types in these, the services, and samples of them. Keep it small |
+
+The client and the server never use each other, only `shared`: so they can be two programs, on two computers. Those of the File Explorer are two already, and in Miso Code and Miso Git the server still runs in the background of the app. Miso Terminal has only a client, as its shells run in `pkg/shell/live`, which Miso Code has too. Inside each folder there is a folder for each feature that keeps its own state and can be drawn or tested without the rest. The rest stays together. `./b style` checks the sides.
+
+The chat is a client of Miso’s own server, and has one folder for each feature, with up to three small packages:
 
 | Folder | Package | Holds |
 |---|---|---|
@@ -65,7 +82,7 @@ A feature has a `live` only when that has a worker or system calls of its own. F
 
 `./b style` checks that a model uses only models, that screens never use a live package, and that no packages go in a circle.
 
-**The name of a package is its path** without `apps` or `pkg`, with a dot for each `/` and `_` for `-`: `apps/file-explorer/browser/live` is `file_explorer.browser.live`, and `pkg/settings/files` is `settings.files`. So a name says where to look. `./b style` checks that too.
+**The name of a package is its path** without `apps` or `pkg`, with a dot for each `/` and `_` for `-`: `apps/file-explorer/server/browser` is `file_explorer.server.browser`, and `pkg/settings/files` is `settings.files`. So a name says where to look. `./b style` checks that too.
 
 ## A part of the screen
 
@@ -81,9 +98,9 @@ The owner joins a part with `v.scope(key, OwnerMsg.Part)` for drawing and `cmds.
 
 ## Add something
 
-- **A control or a token** that two screens need: `pkg/kit`, with a section in Miso UI.
+- **A control or a token** that two screens need: `pkg/kit`, with a section in Pixelbook.
 - **An app:** see below.
-- **A feature:** a folder in its app’s folder and, for the chat, a story in Pixelbook. If it has `screens` or `live`, `workspace.blood` gets a line for the folder. [SERVICES.md](SERVICES.md) has the pattern.
+- **A feature:** a folder in its app’s folder. If it has `screens` or `live`, `workspace.blood` gets a line for the folder. [SERVICES.md](SERVICES.md) has the pattern.
 - **A flag, a replay step or a number in the report:** `pkg/replay`.
 - **What every app needs** of layout, text, input or rendering: `pkg/ui`. It follows upstream, so keep changes there small.
 
@@ -92,14 +109,14 @@ The owner joins a part with `v.scope(key, OwnerMsg.Part)` for drawing and `cmds.
 A folder in `apps` with a `main.blood` that uses `pkg/replay` is an app: `./b NAME`, `./b drive start NAME` and `./b help` find it by themselves. `apps/git` is the one to look at.
 
 1. `apps/NAME/package.blood`: the name, `entry`, `caps`, and what it uses, with `ui`, `kit` and `replay` among it. Its first line is what `./b help` says of the app. Keep the empty `ffi` of `apps/git/package.blood`, which `./b drive` needs.
-2. `apps/NAME/main.blood`: `State` with a `replay.tools.Tools`, `Msg`, `windows`, `draw_window`, `on` and `main`. In `apps/git` they are in `state.blood`, `window.blood`, `update.blood` and `main.blood`. Take over the half of `main` that shows samples, and of `configure` in `args.blood` what reads the options.
-3. Its first feature, as below, in `apps/NAME/FEATURE`. `workspace.blood` gets the line `"apps/NAME/*"`, and `"apps/NAME/FEATURE/*"` for its `screens`.
+2. `apps/NAME/client`: `State` with a `replay.tools.Tools`, `Msg`, `windows`, `draw_window` and `on`. In `apps/git/client` they are in `state.blood`, `window.blood` and `update.blood`. `apps/NAME/main.blood` has `main`, which joins the ends. Take over the half of it that shows samples, and of `configure` in `args.blood` what reads the options. `pkg/replay/start.blood` has what every `main` begins with.
+3. Its first feature: what it knows and asks for in `apps/NAME/shared/FEATURE`, what it draws in `apps/NAME/client/FEATURE`, and what does the work in `apps/NAME/server/FEATURE`. `apps/NAME/client/connection` joins the last two. `workspace.blood` gets `"apps/NAME/*"`, and `"apps/NAME/client/*"` and the like for the folders in them.
 4. On this page: a row in the first table, one with what it uses and one with its folders.
 5. `./b check` and `./b style` say what is still missing.
 
 ### A setting
 
-In the File Explorer: an entry in `entries()` in `apps/file-explorer/settings.blood`, and the line that reads it. In Miso Code: an entry in `entries()` in `apps/code/screens/settings/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Code also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Miso Code: an entry in `entries()` in `apps/code/client/window/settings/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Code also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 In the chat, with the same `settings.Settings` below:
 
@@ -113,13 +130,13 @@ In the feature's folder:
 
 1. `service.blood`: what can be asked, and what comes back.
 2. `samples`: the mock, and one contract that every working layer has to keep.
-3. `live`: the layer, if it has work of its own, with a `worker.Line` for its jobs and a worker that does them. `apps/file-explorer/views/live` is the shortest one.
+3. `live`: the layer, if it has work of its own, with a `worker.Line` for its jobs and a worker that does them. `apps/file-explorer/client/views/live` is the shortest one.
 
 ### A transcript row
 
 1. What the server or a sample says is a `Block` in `apps/chat/conversation/conversation.blood`. `transcript_plan.blood` beside it decides where the block goes in its turn.
-2. `row_of` in `apps/chat/conversation/screens/rows.blood` turns it into a `kit.transcript.Row`. Use one of the shapes there are, if one fits.
-3. A new look is a `Shape` with a constructor in `pkg/kit/transcript/rows/rows.blood`. The compiler then asks for its text in `Row.read`, its height in `layout.blood` and its drawing in `view.blood`.
+2. `row_of` in `apps/chat/conversation/screens/rows.blood` turns it into a `chat.transcript.Row`. Use one of the shapes there are, if one fits.
+3. A new look is a `Shape` with a constructor in `apps/chat/transcript/rows/rows.blood`. The compiler then asks for its text in `Row.read`, its height in `layout.blood` and its drawing in `view.blood`.
 
 ### A server command
 
@@ -161,22 +178,23 @@ A package uses only those below it, and a folder in a package only those after i
 
 | Package | What it is | Uses |
 |---|---|---|
-| `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `file_explorer.browser.screens`, `block`, `replay`, `kit`, `file_explorer.pictures`, `file_explorer.browser.live`, `file_explorer.outside.live`, `file_explorer.drags`, `file_explorer.panels`, `file_explorer.views.live`, `file_explorer.browser`, `file_explorer.outside`, `file_explorer.views`, `settings.rows`, `settings.files`, `settings`, `disk`, `quitting`, `trial`, `remote`, `worker`, `bell`, `ui` |
-| `apps/pixelbook` | Every part of the app on a page of its own | `chat.window.screens`, `replay`, `kit`, `chat.window`, `chat.conversation`, `chat.ids`, `chat.decisions`, `chat.drafts`, `chat.sidebar`, `chat.accounts`, `chat.server`, `chat.chrome`, `chat.changes.screens`, `chat.conversation.screens`, `chat.accounts.screens`, `chat.server.screens`, `chat.settings`, `chat.files`, `chat.settings.screens`, `chat.sidebar.screens`, `chat.sending.screens`, `chat.samples`, `chat.shortcuts`, `text`, `ui` |
-| `apps/code` | Miso Code, an editor for the files of one folder | `code.screens`, `replay`, `kit`, `code.project.live`, `code.definitions.live`, `shell.live`, `settings.files`, `code.project`, `code.definitions`, `shell`, `settings`, `disk`, `worker`, `bell`, `core`, `ui` |
-| `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `git.repository.live`, `git.repository.screens`, `block`, `disk`, `replay`, `trial`, `quitting`, `worker`, `core`, `bell`, `wording`, `kit`, `git.repository`, `ui` |
+| `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `ui`, `kit`, `replay`, `file_explorer.shared.browser`, `file_explorer.client`, `file_explorer.client.connection`, `file_explorer.client.pictures`, `file_explorer.client.outside`, `file_explorer.client.outside.live`, `file_explorer.client.drags`, `file_explorer.client.panels`, `file_explorer.client.views`, `file_explorer.client.views.live`, `file_explorer.server.browser`, `remote`, `disk`, `settings`, `settings.files`, `worker`, `bell`, `trial` |
+| `apps/code` | Miso Code, an editor for the files of one folder | `ui`, `kit`, `core`, `replay`, `code.client.window`, `code.client.connection`, `code.shared.project`, `code.shared.definitions`, `shell`, `shell.live`, `settings`, `disk`, `code.server.project`, `code.server.definitions`, `settings.files`, `worker`, `bell` |
+| `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `ui`, `replay`, `git.client`, `git.client.connection`, `git.shared.repository`, `git.server.repository`, `disk`, `core`, `worker`, `bell`, `trial` |
 | `apps/miso` | Miso, a window whose panes are apps of other processes | `miso.panes`, `miso.layout.live`, `miso.layout`, `miso.installed.live`, `miso.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/miso/layout` | The tabs of Miso and the panes in them, as plain data | |
 | `apps/miso/installed` | The apps that are installed in Miso, and the service that installs and removes them | `core` |
-| `apps/miso-terminal` | Miso Terminal, shells in tabs | `replay`, `kit`, `shell.live`, `shell`, `bell`, `wording`, `ui`, and `terminal` in tests |
-| `apps/miso-ui` | Every control of the kit on one page | `replay`, `terminal`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |
-| `pkg/replay` | The frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
+| `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.live`, `shell`, `bell`, `ui` |
+| `apps/pixelbook` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |
+| `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
 | `pkg/tree_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit` |
 | `pkg/file_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit` |
 | `pkg/interface_icons` | A few symbols of our own, for what no SF Symbol shows | `kit` and `ui` in tests |
 | `pkg/quitting` | Quitting an app that still has something to do: it waits a little, then asks | `core`, `ui` |
 | `pkg/block` | What a tool that fills a pane says to the app around it: its name, commands, toolbar and wishes | `kit`, `ui` |
+| `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `kit`, `text`, `ui` |
+| `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `text`, `ui` |
 | `pkg/kit` | Our tokens and controls | `terminal`, `text`, `ui`, and `appkit` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
 | `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `private_files`, `core`, `disk`, `settings` |
@@ -198,21 +216,21 @@ A package uses only those below it, and a folder in a package only those after i
 
 | Package | Folders |
 |---|---|
-| `apps/pixelbook` | files, `gallery`, `catalog`, `examples`, `benchmarks`, `stress`, `samples`, `story` |
 | `apps/code` | files |
 | `apps/file-explorer` | files |
 | `apps/git` | files |
-| `apps/miso-ui` | files, `window`, `page`, `sections`, `parts` |
+| `apps/pixelbook` | files, `window`, `page`, `sections`, `parts` |
 | `apps/chat/samples` | `demo`, files |
 | `apps/chat/window/screens` | files, `setup` |
 | `pkg/settings` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
-| `pkg/kit` | `testing`, `composer`, `dock`, `panes`, `transcript`, `diff`, `markdown`, `vim`, `editor`, `terminal`, `navigation`, `strip`, `bars`, `panels`, `pages`, `toolbar`, `pickers`, `commands`, `overlays`, `viewer`, `images`, `gallery`, `columns`, `grid`, `tree`, `table`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
+| `pkg/editor` | `vim`, files |
+| `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `strip`, `bars`, `panels`, `pages`, `toolbar`, `pickers`, `commands`, `overlays`, `viewer`, `images`, `tree`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
 | `apps/chat/desk` | files, `changes`, `conversation`, `decisions`, `sending`, `sidebar` |
 | `apps/chat/connection` | `view`, `link`, `sync`, `service`, files |
 | `apps/chat/window` | `samples`, files, `workspace` |
 
-In `apps/chat/window` and `pkg/kit` a folder is a namespace too, such as `chat.window.workspace` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
+In `apps/chat/window`, `apps/file-explorer/client/layouts` and `pkg/kit` a folder is a namespace too, such as `chat.window.workspace`, `file_explorer.client.layouts.grid` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
 
 Blood has packages for four things that we do ourselves:
 

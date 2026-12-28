@@ -12,6 +12,7 @@ typedef struct Guest {
     bool taken;    // Its pane has been given to a window.
     bool missed;   // No surface was free for a frame.
     bool closing;
+    bool lost;     // The window went, and not because the app closed it.
     bool wants_ticks, ticks_stale;
     char *board;            // The clipboard that a test shares with its panes.
     NSMutableData *answer;  // Files that were chosen, until the last of them is here.
@@ -60,12 +61,35 @@ static bool guest_waits(void) {
 static void guest_lost(void) {
     if (g_guest.closing) return;
     g_guest.closing = true;
+    g_guest.lost = true;
     BORROW_SHELL(s, g_guest.shell);
     if (s) {
         inbox_push_quit(s);
         shell_set_covered(s, true);
     }
     post_wakeup_event();
+}
+
+static bool guest_is_lost(void) { return g_guest.lost; }
+
+// Such as whether to save. It is a window of its own, because the one it would slide out of is gone. An app that still
+// runs after the answer, because it couldn't save, is asked to quit again: nobody could see or end it otherwise.
+static void guest_asks_alone(uint64_t host, uint32_t token, NSData *wire) {
+    uint32_t alone = 0u;
+    NSAlert *alert = read_alert(wire, &alone);
+    if (alert && !alone && !getenv("MISO_BACKGROUND")) {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp activateIgnoringOtherApps:YES];
+        alone = (uint32_t)([alert runModal] - NSAlertFirstButtonReturn + 1);
+    }
+    push_answer(host, UI_ANSWER_DIALOG, alone, token);
+    if (getenv("MISO_BACKGROUND")) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        BORROW_SHELL(s, host);
+        if (!s) return;
+        inbox_push_quit(s);
+        post_wakeup_event();
+    });
 }
 
 static void guest_text(MacShell *s, HostEvent ev, const uint8_t *bytes, size_t len) {

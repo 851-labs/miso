@@ -39,7 +39,8 @@ struct UiOutlineFade {
     float from[2], to[2];
     struct { float at; uint32_t ink; } stops[8];
 };
-// `side` times `side` colors in rows from the top left, spread evenly over the box and one step beyond it on all sides.
+// `side` times `side` colors in rows from the top left, spread evenly over the box and one step beyond it on all
+// sides. They are Display P3, unlike all other colors here.
 struct UiOutlineMesh {
     uint8_t layer, side;
     const uint32_t *inks;

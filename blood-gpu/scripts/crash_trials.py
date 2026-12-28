@@ -23,7 +23,7 @@ MARK = b"org.miso.trial"
 FOLDERS = ["a", "a/deep", "b", "b/deep", "c"]
 FILES = ["a/x.txt", "a/deep/x.txt", "a/deep/y.txt", "b/x.txt", "b/deep/x.txt", "c/z.txt", "x.txt"]
 BIG = "a/deep/y.txt"
-# What the app writes itself, as in apps/file-explorer/crash-tester.
+# What the app writes itself, as in apps/file-explorer/server/crash-tester.
 WRITTEN = b"written by the app\n" * 5_000
 libc = ctypes.CDLL(None, use_errno=True)
 

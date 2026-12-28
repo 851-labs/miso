@@ -17,13 +17,17 @@ COMMANDS = {
         ("sanitize [asan|ubsan|tsan] [PATH ...]", "memory errors, undefined behavior and data races in our C"),
         ("crash-trials [--lists N] [--kinds ...]", "end file jobs in the middle and look for losses, on throwaway disks"),
         ("pack APP", "build an app into build/APP.miso-app, a file that miso install takes"),
+        ("preview APP [--says TEXT] [-- WORDS]", "show your version of an app in the Miso that is open, for review"),
+        ("install APP", "put an app into Miso, in place of the version that is there"),
+        ("app [--install]", "make Miso.app, and put it into Applications"),
+        ("signing", "once for each Mac: a certificate for Miso.app, so macOS remembers what it may open"),
         ("headers", "write the headers that C and Metal share with Blood"),
         ("lint, map, show, build", "the compiler's own; the rest is in ./b --help"),
     ],
     "The looks": [
         ("drive start APP [...]", "run an app without a window and use it from here, see ./b drive help"),
-        ("pictures [NAME ...]", "compare sections, stories and Miso Code with the approved pictures"),
-        ("review [SECTION ...]", "capture sections of Miso UI in every look"),
+        ("pictures [NAME ...]", "compare sections and Miso Code with the approved pictures"),
+        ("review [SECTION ...]", "capture sections of Pixelbook in every look"),
         ("hot [APP]", "open a gallery and load every saved change into it"),
     ],
 }
@@ -40,9 +44,9 @@ def apps(root=ROOT):
     return found
 
 
-def package(app):
-    """A package can't have a dash in its name."""
-    return app.replace("-", "_")
+def package(app, root=ROOT):
+    """As the package calls itself: a name can't have a dash, and `terminal` is the one that Miso Terminal draws with."""
+    return re.search(r'^    name: "(\w+)"', (root / "apps" / app / "package.blood").read_text(), re.M)[1]
 
 
 def help_text():

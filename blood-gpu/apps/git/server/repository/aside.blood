@@ -1,0 +1,356 @@
+/// Discards changes, and brings them back. The files themselves are put aside, by another path on the same disk, so
+/// nothing of them can be lost on the way, and nothing that a program writes in the meantime is taken for them.
+///
+/// Each time gets a folder in git's own one: `miso-kept/NAME`, with the files as `files/0`, `files/1` and so on, their
+/// staged versions in `staged`, and a `note` that says where they belong and what the index had. The note is written
+/// before anything happens.
+namespace git.server.repository
+
+const KEPT: str = "miso-kept"
+priv const PRIVATE: u32 = 0o700
+/// The longest note, for a million files.
+priv const LONGEST_NOTE: u64 = 268_435_456
+
+/// What the index has for a path. Nothing there is an empty id.
+@derive(Eq) struct Entry { mode: str = "", id: str = "" }
+/// One path that is discarded.
+@derive(Eq) struct Item {
+    path: str
+    /// The index before and after.
+    before: Entry
+    after: Entry
+    /// It has a file aside. Otherwise there was none.
+    has_file: bool = false
+    /// Only some lines went or were decided, and the file that stayed has this seal. The index stayed too, but for
+    /// `sides`.
+    left: str = ""
+    /// It was in conflict, with these versions in the index, and the repository was at `at`.
+    sides: Vec<Version> = []
+    at: str = ""
+}
+
+fn Shop.discard(mut s: Shop, files: Vec<git.shared.repository.Change>, what: Part) -> git.shared.repository.Kept
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls } fails { git.shared.repository.Fault, Stopped } {
+    s.ready()?
+    same(s.status({ => true })?.has_all(files))?
+    for f in files {
+        if f.conflict is .Some(_) { fail fault(.Git, "“${f.path}” is in conflict. Nothing was discarded.") }
+        if f.path.ends_with("/") { fail fault(.Git, "“${f.path}” is a repository of its own. $STAYS") }
+        // Git knows only their names, so there is no version to go back to.
+        let is_promised = f.unstaged is .Renamed | .Copied || f.unstaged is .Added && !f.is_new
+        if is_promised { fail fault(.Git, "Stage “${f.path}” first. $STAYS") }
+        if !git.server.repository.reading.is_exact(f.path) { fail fault(.Git, "This Mac has no file of that name. $STAYS") }
+    }
+    let items = s.items(files, what)?
+    let place = s.new_place()?
+    let .Some(o) = s.open else { fail fault(.NoRepository) }
+    let root = o.places.root.clone()
+    for i in mut items { i.has_file = is_file(root, i.path)? }
+    written(try std.sys.Fs.write("$place/note", note_of(items)))?
+    let name = std.path.file_name(place) ?? fail fault(.Git)
+    try { s.keep_versions(place, items)? } catch {
+        git.shared.repository.Fault { kind, text } => {
+            // It holds copies and nothing else, and without them nothing is discarded.
+            let _ = try std.sys.Fs.remove_tree(place)
+            fail fault(kind, text)
+        }
+        Stopped {} => fail Stopped {}
+    }
+    let kept = git.shared.repository.Kept.Work { place: name.clone(), paths: [f.path.clone() for f in files] }
+    try { s.put_aside(root, place, items)? } catch {
+        git.shared.repository.Fault { kind, text } => {
+            // Whatever is aside by now goes back. What can't is still there, and the person learns where.
+            let back: Option<()> = try s.bring_back(name)
+            if back is .Some(_) { fail fault(kind, text) }
+            fail fault(.Git, "Not everything could be discarded. What is missing is in “$place”.")
+        }
+        Stopped {} => fail Stopped {}
+    }
+    kept
+}
+@derive(Copy, Eq) enum Part {
+    /// Back to the last commit.
+    All
+    /// Back to what is staged.
+    Unstaged
+}
+const STAYS: str = "Nothing was discarded."
+
+/// The paths that this is about, each with what the index has and what it is to have.
+priv fn Shop.items(mut s: Shop, files: Vec<git.shared.repository.Change>, what: Part) -> Vec<Item>
+    needs { std.sys.Process, std.sys.Clock } fails { git.shared.repository.Fault, Stopped } {
+    let paths: Vec<str> = []
+    // A path can be there twice: git lets go of the file, and it is still there as a new one.
+    let seen: Set<str> = Set.new()
+    for f in files {
+        if seen.insert(f.path.clone()) { paths.push(f.path.clone()) }
+        if what is .All && f.staged is .Renamed && seen.insert(f.was.clone()) { paths.push(f.was.clone()) }
+    }
+    let before = s.entries(paths)?
+    let last = if what is .All { s.staged_changes()? } else { Map.new() }
+    let out: Vec<Item> = []
+    for i in 0..paths.len() {
+        // What isn't staged is in the index as in the last commit.
+        let after = last.get_view(paths[i])
+        out.push(Item {
+            path: paths[i].clone(), before: before[i].clone()
+            after: match after { .Some(e) => e.to_owned(), .None => before[i].clone() }
+        })
+    }
+    out
+}
+/// The index, for these paths.
+fn Shop.entries(mut s: Shop, paths: Vec<str>) -> Vec<Entry>
+    needs { std.sys.Process, std.sys.Clock } fails { git.shared.repository.Fault, Stopped } {
+    let (out, torn) = s.index_of(paths)?
+    for p in paths { if torn.contains(p) { fail fault(.Git, "“$p” is in conflict.") } }
+    out
+}
+/// Also says which of them are in conflict. They have no entry.
+priv fn Shop.index_of(mut s: Shop, paths: Vec<str>) -> (Vec<Entry>, Set<str>)
+    needs { std.sys.Process, std.sys.Clock } fails { git.shared.repository.Fault, Stopped } {
+    let torn: Set<str> = Set.new()
+    let a = s.look(["ls-files", "--stage", "-z", "--full-name"], { => true })?
+    if a.code != 0 || a.cut { fail said(a) }
+    let wanted: Map<str, u64> = Map.new()
+    for i in 0..paths.len() { wanted.insert(paths[i].clone(), i) }
+    let out = [Entry {} for _ in paths]
+    let index = git.server.repository.reading.index_entries(a.out) ?? fail fault(.Git, NO_SENSE)
+    for e in index {
+        let .Some(i) = wanted.lookup(e.path) else { continue }
+        if e.stage != 0 { let _ = torn.insert(e.path.clone()) } else {
+            out[i] = Entry { mode: e.mode.clone(), id: e.id.clone() }
+        }
+    }
+    (out, torn)
+}
+/// What the last commit has for each path that is staged as something else.
+priv fn Shop.staged_changes(mut s: Shop) -> Map<str, Entry>
+    needs { std.sys.Process, std.sys.Clock } fails { git.shared.repository.Fault, Stopped } {
+    // Before the first commit everything is new.
+    let base = s.head_tree()?
+    let a = s.look(["diff-index", "--cached", "--raw", "--no-renames", "--no-abbrev", "-z", base, "--"], { => true })?
+    if a.code != 0 || a.cut { fail said(a) }
+    let out: Map<str, Entry> = Map.new()
+    let changes = git.server.repository.reading.raw_changes(a.out) ?? fail fault(.Git, NO_SENSE)
+    for e in changes { out.insert(e.path.clone(), Entry { mode: e.mode.clone(), id: e.id.clone() }) }
+    out
+}
+
+fn Shop.new_place(s: Shop) -> str needs { std.sys.Fs, std.sys.Clock } fails { git.shared.repository.Fault } {
+    let .Some(o) = s.open else { fail fault(.NoRepository) }
+    let top = "${o.places.git}/$KEPT"
+    let made = try {
+        if !std.sys.Fs.exists(top)? { std.sys.Fs.create_dir_mode(top, PRIVATE)? }
+        std.sys.Fs.resolve(top)?
+    } catch { std.sys.IoError { .. } => fail fault(.Git, NO_PLACE) }
+    // A link would lead elsewhere.
+    if made != top { fail fault(.Git, NO_PLACE) }
+    let place = "$top/${std.sys.Clock.now()}"
+    written(try std.sys.Fs.create_dir_mode(place, PRIVATE))?
+    for name in PARTS { written(try std.sys.Fs.create_dir_mode("$place/$name", PRIVATE))? }
+    place
+}
+/// `new` has a file on its way to its place, and `course` what git knew of a merge.
+const PARTS: [str; 5] = ["files", "since", "staged", "new", "course"]
+const NO_PLACE: str = "There is no place to put the changes aside. Nothing was discarded."
+fn written(r: Result<(), std.sys.IoError>) fails { git.shared.repository.Fault } {
+    if r is .Err(_) { fail fault(.Git, NO_PLACE) }
+}
+
+/// The index first, then the files out of the way, and then git writes its versions. It writes over nothing.
+priv fn Shop.put_aside(mut s: Shop, root: str, place: str, items: Vec<Item>)
+    needs { std.sys.Process, std.sys.Clock, disk.Calls, std.sys.Fs } fails { git.shared.repository.Fault, Stopped } {
+    let moves = [(i.path.clone(), i.before.clone(), i.after.clone()) for i in items if i.before != i.after]
+    s.set_index(moves)?
+    for i in 0..items.len() {
+        if !items[i].has_file { continue }
+        if (try disk.rename("$root/${items[i].path}", "$place/files/$i")) is .Err(why) {
+            fail moved_badly(items[i].path, why)
+        }
+    }
+    let wanted = [i.path.clone() for i in items if !i.after.id.is_empty()]
+    if wanted.is_empty() { return }
+    let told: Vec<str> = ["restore", "--"]
+    told.append_cloned(wanted)
+    s.must(["checkout-index", "-u", "-z", "--stdin"], git.server.repository.reading.path_list(wanted), move told)?
+}
+fn moved_badly(path: str, why: disk.Refusal) -> git.shared.repository.Fault {
+    let words = match why {
+        .OtherVolume => "it is on another disk than the repository"
+        .Taken => "something is there already"
+        .Replaced => "another program has just replaced it"
+        .NoTrash => "its disk has no Trash"
+        .System(code) => "macOS doesn’t let anybody move it ($code)"
+    }
+    fault(.Git, "“$path” stays, because $words.")
+}
+/// From one entry to another. Those that go are first, so that a folder can come where a file was.
+fn Shop.set_index(mut s: Shop, moves: Vec<(str, Entry, Entry)>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.Fault, Stopped } {
+    if moves.is_empty() { return }
+    let input: Vec<u8> = []
+    for (path, was, e) in moves { if e.id.is_empty() {
+        input.append_move(std.bytes.of_str("0 ${std.text.repeat("0", was.id.len())}\t"))
+        input.append_move(git.server.repository.reading.path_list([path.clone()]))
+    } }
+    for (path, _was, e) in moves { if !e.id.is_empty() {
+        input.append_move(std.bytes.of_str("${e.mode} ${e.id}\t"))
+        input.append_move(git.server.repository.reading.path_list([path.clone()]))
+    } }
+    s.must(["update-index", "-z", "--index-info"], move input)?
+}
+
+/// Tells the index again that a file is in conflict.
+priv fn Shop.tear(mut s: Shop, path: str, sides: Vec<Version>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.Fault, Stopped } {
+    let end = git.server.repository.reading.path_list([path.clone()])
+    let input = std.bytes.of_str("0 ${std.text.repeat("0", sides[0].entry.id.len())}\t")
+    input.append_cloned(end)
+    for v in sides {
+        input.append_move(std.bytes.of_str("${v.entry.mode} ${v.entry.id} ${v.stage}\t"))
+        input.append_cloned(end)
+    }
+    s.must(["update-index", "-z", "--index-info"], move input)?
+}
+
+/// What is at a path, without following a link that is there. Trouble isn't the same as nothing.
+fn on_disk(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { git.shared.repository.Fault } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(found) => .Some(found.kind)
+        .Err(e) => {
+            if e.kind is .NotFound | .NotDir { return .None }
+            fail fault(.Git, "Nobody can look at “$path”.")
+        }
+    }
+}
+/// Whether there is a file, or a link, that belongs to the repository. A folder in its place, or a way there that
+/// leads out of the repository, is trouble.
+fn is_file(root: str, path: str) -> bool needs { std.sys.Fs } fails { git.shared.repository.Fault } {
+    let whole = "$root/$path"
+    let .Some(kind) = on_disk(whole)? else { return false }
+    let around = std.path.parent(whole) ?? root.clone()
+    let is_ours = match try std.sys.Fs.resolve(around) { .Ok(real) => real == around, .Err(_) => false }
+    let is_kept = kind is .File | .Symlink
+    if !is_ours || !is_kept { fail fault(.Git, "“$path” is no file of this repository. $STAYS") }
+    true
+}
+
+/// Whether the folders around a file are there, or can be made.
+fn has_way(root: str, path: str) -> bool needs { std.sys.Fs } fails { git.shared.repository.Fault } {
+    let at = "$root/$path"
+    while at.len() > root.len() {
+        at = std.path.parent(at) ?? return false
+        // A folder whose real path nobody knows is no way.
+        if on_disk(at)? is .Some(kind) { return kind is .Dir && (std.sys.Fs.resolve(at) ?? "") == at }
+    }
+    false
+}
+
+/// Brings everything back, if nothing was changed in the meantime.
+fn Shop.bring_back(mut s: Shop, name: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls } fails { git.shared.repository.Fault, Stopped } {
+    if !is_place(name) { fail fault(.Missing) }
+    s.ready()?
+    let .Some(o) = s.open else { fail fault(.NoRepository) }
+    let (root, place) = (o.places.root.clone(), "${o.places.git}/$KEPT/$name")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$place/note", LONGEST_NOTE) ?? fail fault(.Missing)
+    let items = read_note(bytes) ?? fail fault(.Missing)
+    let paths = [i.path.clone() for i in items]
+    let ((index, torn), now) = (s.index_of(paths)?, s.status({ => true })?)
+    let changed: Set<str> = Set.new()
+    for f in now.files { if f.has_unstaged() { let _ = changed.insert(f.path.clone()) } }
+    let still: Vec<bool> = []
+    let there: Vec<bool> = []
+    for i in 0..items.len() {
+        let it: view Item = items[i]
+        // After trouble halfway, some of it never went.
+        let went = !it.has_file || on_disk("$place/files/$i")? is .Some(_)
+        let is_here = is_file(root, it.path)?
+        still.push(!went)
+        there.push(is_here)
+        if !it.sides.is_empty() && s.whereabouts()? != it.at || it.left.is_empty() && torn.contains(it.path) {
+            fail fault(.InTheWay)
+        }
+        if !it.left.is_empty() {
+            let is_ours = !is_here || git.shared.repository.seal_of(read_whole("$root/${it.path}")?) == it.left
+            if !is_ours || it.has_file && !has_way(root, it.path)? { fail fault(.InTheWay) }
+            continue
+        }
+        if index[i] != it.after && index[i] != it.before { fail fault(.InTheWay) }
+        if !went { continue }
+        // Here is either nothing, or just what git has.
+        let is_missing = !index[i].id.is_empty() && !is_here
+        let is_clean = if index[i].id.is_empty() { !is_here } else { is_missing || !changed.contains(it.path) }
+        if !is_clean || s.unsure.contains(it.path) { fail fault(.InTheWay) }
+        if it.has_file && !has_way(root, it.path)? { fail fault(.InTheWay) }
+    }
+    s.know_versions(place, items)?
+    for i in 0..items.len() {
+        if still[i] || !there[i] { continue }
+        if (try disk.rename("$root/${items[i].path}", "$place/since/$i")) is .Err(why) {
+            fail moved_badly(items[i].path, why)
+        }
+    }
+    s.set_index([
+        (items[i].path.clone(), index[i].clone(), items[i].before.clone()) for i in 0..items.len()
+        if items[i].left.is_empty() && index[i] != items[i].before
+    ])?
+    for i in items { if !i.sides.is_empty() { s.tear(i.path, i.sides)? } }
+    for i in 0..items.len() {
+        if still[i] || !items[i].has_file { continue }
+        let to = "$root/${items[i].path}"
+        if (try std.path.parent(to)) is .Ok(around) {
+            let made = try std.sys.Fs.make_dir_all(around)
+            // The same goes for one that can't be made.
+            let is_ours = made is .Ok(_) && (std.sys.Fs.resolve(around) ?? "") == around
+            if !is_ours { fail fault(.Git, "The folder of “${items[i].path}” is gone. Its file is in “$place”.") }
+        }
+        if (try disk.rename("$place/files/$i", to)) is .Err(why) {
+            fail fault(.Git, "${moved_badly(items[i].path, why).text} The other version is in “$place”.")
+        }
+    }
+    // Everything is back, and what a leftover still holds is in git too. It only takes room, and bringing it back a
+    // second time is refused, because its files are gone.
+    let _ = try std.sys.Fs.remove_tree(place)
+}
+
+/// The fields of each path, with a zero after each.
+fn note_of(items: Vec<Item>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in items {
+        let file = if i.has_file { "file" } else { "" }
+        out.append_move(git.server.repository.reading.path_list([
+            i.path.clone(), i.before.mode.clone(), i.before.id.clone(), i.after.mode.clone(), i.after.id.clone()
+            file, i.left.clone(), sides_text(i.sides), i.at.clone()
+        ]))
+    }
+    out
+}
+/// Nothing if it isn't whole.
+priv fn read_note(d: [u8]) -> Option<Vec<Item>> {
+    let all = git.server.repository.reading.paths_in(d)
+    if all.is_empty() || all.len() % 9 != 0 { return .None }
+    .Some([
+        Item {
+            path: all[n * 9].clone(), before: Entry { mode: all[n * 9 + 1].clone(), id: all[n * 9 + 2].clone() }
+            after: Entry { mode: all[n * 9 + 3].clone(), id: all[n * 9 + 4].clone() }
+            has_file: all[n * 9 + 5] == "file", left: all[n * 9 + 6].clone(), sides: sides_in(all[n * 9 + 7])?
+            at: all[n * 9 + 8].clone()
+        } for n in 0..all.len() / 9
+    ])
+}
+fn sides_text(all: Vec<Version>) -> str {
+    std.text.join(["${v.stage} ${v.entry.mode} ${v.entry.id}" for v in all], ",")
+}
+priv fn sides_in(text: str) -> Option<Vec<Version>> {
+    let out: Vec<Version> = []
+    if text.is_empty() { return .Some(out) }
+    for one in text.split(",") {
+        let parts = one.split(" ")
+        if parts.len() != 3 { return .None }
+        let stage: u8 = match parts[0] { "1" => 1, "2" => 2, "3" => 3, _ => return .None }
+        out.push(Version { stage, entry: Entry { mode: parts[1].clone(), id: parts[2].clone() } })
+    }
+    .Some(out)
+}

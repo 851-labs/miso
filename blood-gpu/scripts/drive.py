@@ -24,7 +24,7 @@ READY_S, ANSWER_S, STOP_S = 30, 60, 8
 
 HELP = """Runs an app without a window, a Dock icon or a permission, and drives it from separate commands.
 
-  ./b drive start code FOLDER [--name NAME] [flags]   or pixelbook STORY, miso-ui SECTION, file-explorer FOLDER, or
+  ./b drive start code FOLDER [--name NAME] [flags]   or pixelbook SECTION, file-explorer FOLDER, or
                                         any other app of ./b help
   ./b drive box FOLDER                  a new throwaway home and data folder, for file-explorer --home --data
   ./b drive tree [--json] [--full]      what is there, with a number for every control

@@ -1,0 +1,676 @@
+/// What the window does with each message and each answer.
+namespace code.client.window
+
+/// The mock has its answers at once. The live service rings for them, and `turn` brings them.
+pub fn on(
+    mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>
+) -> ui.Cmds<Msg> needs {
+        code.shared.project.Look, code.shared.project.Write, code.shared.project.Trash, code.shared.project.Recents,
+        code.shared.project.News
+        settings.Service, code.shared.definitions.Service, shell.Shell
+    } {
+    s.handle(move msg, mut cmds)
+    loop {
+        for heard in settings.Service.take() { s.hear_settings(heard, mut cmds) }
+        let news = code.shared.project.News.take()
+        if news.is_empty() { break }
+        for heard in move news { s.hear(move heard, mut cmds) }
+    }
+    s.feed_own()
+    s.run_names(mut cmds)
+    s.run_console()
+    if s.desk.open { s.fill_desk(cmds.now()) } else { s.front = .Main }
+    let locked = s.is_moving()
+    for i in 0..s.project.files.len() {
+        let closes = s.closes(s.project.files[i].path)
+        s.project.files[i].text.options.read_only = locked || closes
+        s.project.files[i].follow_vim(s.vim)
+    }
+    s.project.explorer.tree.mark_current(s.project.shown)
+    // What it has is of another folder.
+    if s.quick.root != s.project.root { s.quick.close(mut cmds) }
+    s.show_bar(mut cmds)
+    move cmds
+}
+
+fn State.handle(
+    mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>
+) needs {
+    code.shared.project.Look, code.shared.project.Write, code.shared.project.Trash, code.shared.project.Recents,
+    settings.Service
+} {
+    if s.project.doing is .Some(_) && msg.waits() {
+        s.project.after.push(move msg)
+        return
+    }
+    match move msg {
+        .Start => {
+            s.settings.follow(.None)
+            let _ = code.shared.project.Recents.recents()
+            s.wants = .Some(s.chooser.focus_id())
+            if !s.first.is_empty() { s.open(s.first.clone(), mut cmds) }
+        }
+        .Size(w) => {
+            s.wide = w
+            s.slide.put(s.side_widths())
+        }
+        .Heard(all) => for heard in move all { s.hear(move heard, mut cmds) }
+        .Settings(all) => for heard in all { s.hear_settings(heard, mut cmds) }
+        .Desk(m) => s.on_desk(move m, mut cmds)
+        .InFront(id) => s.front = id
+        .SaveSoon(edit) => if edit == s.edits { s.save_all() }
+        .Awake(on) => {
+            s.awake = on
+            if on { s.ask_branch() }
+            if !on && s.auto_save() == .OnFocusChange { s.save_all() }
+        }
+        .Do(act) => s.act(act, mut cmds)
+        .Key(m) => {
+            let run = s.strokes.on(m, s.map, s.places(), mut cmds) { move m => .Key(m) }
+            if run is .Some(r) {
+                if r.command == TAB_BY_NUMBER { s.go_to_tab(r.nth, mut cmds) }
+                if act_called(r.command) is .Some(act) { s.handle(.Do(act), mut cmds) }
+            }
+        }
+        .Quick(m) => match move s.quick.on(move m, mut cmds) {
+            .Some(.File(path)) => s.show(path, true, mut cmds)
+            .Some(.Command(act)) => s.handle(.Do(act), mut cmds)
+            .None => {}
+        }
+        .Take => if std.mem.replace(mut s.wants, .None) is .Some(id) {
+            if id == places_id() { s.names.is_new = false }
+            cmds.focus(id)
+        }
+        .Names(m) => s.on_names(move m, mut cmds)
+        .Console(m) => if s.has_project() { s.on_console(move m, mut cmds) }
+        .Slow(t) => if s.waits_for(.Some(t)) && std.mem.replace(mut s.opening, .None) is .Some(o) {
+            s.opening = .Some(Opening { slow: true, ..o })
+        }
+        .Recents(m) => {
+            let out = cmds.scope({ (move m: kit.list.Msg) -> Msg => .Recents(move m) }) { mut c =>
+                s.chooser.on(move m, mut c)
+            }
+            s.chose(move out, mut cmds)
+        }
+        .Picked => {
+            let paths = cmds.paths().to_vec()
+            if !paths.is_empty() { s.handle(.OpenFolder(paths[0].clone()), mut cmds) }
+        }
+        .OpenFolder(root) => s.leave(.Open(move root), mut cmds)
+        .Forget(root) => {
+            let _ = code.shared.project.Recents.forget(root)
+            if s.problem is .Some(b) && b.root == root { s.problem = .None }
+        }
+        .Grip(m) => match s.grip.on(m) {
+            .Some(.To(w)) => {
+                s.side_width = w
+                s.slide.put(s.side_widths())
+            }
+            .Some(.Reset) => {
+                s.side_width = SIDE_WIDTH
+                s.slide.go(s.side_widths(), cmds.now())
+            }
+            .None => {}
+        }
+        .Answer(choice, round) => if s.leaving is .Some(l) && l.round == round { s.answer(choice, mut cmds) }
+        .Copy(text) => cmds.copy_text(move text)
+        .Look(look) => s.choose("window.appearance", .Some(.Word(kit.look_word(look))))
+        .ToggleHud => {}
+        .End(m) => s.on_end(m, mut cmds)
+        .In(m) => if s.has_project() { s.in_project(move m, mut cmds) }
+    }
+}
+
+priv fn State.in_project(
+    mut s: State, move msg: ProjectMsg, mut cmds: ui.Cmds<Msg>
+) needs {
+    code.shared.project.Look, code.shared.project.Write, code.shared.project.Trash, code.shared.project.Recents,
+    settings.Service
+} {
+    match move msg {
+        .Tree(.Rows(.Type(text))) if s.has_vim() && !s.project.explorer.tree.is_naming() => s.walk_files(text, mut cmds)
+        .Tree(m) => s.on_tree(move m, mut cmds)
+        .Front(on) => {
+            s.project.explorer.front = on
+            s.project.explorer.walk = Walk {}
+        }
+        .Strip(m) => s.on_strip(move m, mut cmds)
+        .Carry(m) => s.project.carry.on(move m, mut cmds)
+        .Nowhere => { let _ = s.project.carry.take() }
+        .Path(m) => match move kit.bars.answer(move m, mut cmds) {
+            .Some(.Item(path)) => s.step_to(path, mut cmds)
+            .Some(.More(hidden)) => cmds.pull_down(
+                kit.bars.more_steps(s.project.steps(s.icons()), hidden) { move path => Msg.at(path, .Reveal) }
+            )
+            .Some(.Menu(_)) | .None => {}
+        }
+        .Rename { from, to } => s.rename(from, to, mut cmds)
+        .At(path, m) => s.at(path, move m, mut cmds)
+    }
+}
+priv fn State.at(
+    mut s: State, path: str, move msg: PathMsg, mut cmds: ui.Cmds<Msg>
+) needs {
+    code.shared.project.Look, code.shared.project.Write, code.shared.project.Trash, code.shared.project.Recents,
+    settings.Service
+} {
+    match move msg {
+        .Do(act) => s.act_on(act, path, mut cmds)
+        .Make(what) => s.make(path, what)
+        .Trash { undoes } => if !s.is_moving() { s.leave(.Trash { path: path.clone(), undoes }, mut cmds) }
+        .Show => s.show(path, true, mut cmds)
+        .Reveal => s.step_to(path, mut cmds)
+        .Close => s.leave(.Tab(path.clone()), mut cmds)
+        .CloseOthers => s.close_others(path, mut cmds)
+        .Edit(m) => s.edit(path, move m, mut cmds)
+        .Find(m) => s.find(path, move m, mut cmds)
+        .Zoom(m) => if s.project.at(path) is .Some(i) && s.project.files[i].body is .Picture(was) {
+            let now = was
+            now.zoom.on(m, cmds.now())
+            s.project.files[i].body = .Picture(now)
+        }
+        .Keep => if s.project.at(path) is .Some(i) { s.project.files[i].preview = false }
+        .KeepMine => if s.project.at(path) is .Some(i) {
+            s.project.files[i].keep_mine()
+            s.wants = .Some(code_id(path))
+        }
+        .ReadAgain => if s.project.at(path) is .Some(i) {
+            s.project.files[i].take_theirs()
+            s.wants = .Some(code_id(path))
+        }
+        .SaveAnew => if !s.is_moving() && s.project.at(path) is .Some(i) {
+            s.project.files[i].save(s.project.root)
+        }
+        .SaveCopy => if !s.is_moving() && s.project.at(path) is .Some(i) { s.save_copy(i, 1) }
+        .Retry => if s.project.at(path) is .Some(i) { s.project.files[i].ask() }
+    }
+}
+fn State.on_tree(
+    mut s: State, move m: kit.tree.Msg, mut cmds: ui.Cmds<Msg>
+) needs {
+    code.shared.project.Look, code.shared.project.Write, code.shared.project.Trash, code.shared.project.Recents,
+    settings.Service
+} {
+    let out = cmds.scope({ (move m: kit.tree.Msg) -> Msg => .In(.Tree(move m)) }) { mut c =>
+        s.project.explorer.tree.on(move m, mut c)
+    }
+    match move out {
+        .Some(.Opened { id, keep }) => s.show(id, keep, mut cmds)
+        .Some(.Load(folder)) => s.project.explorer.list(folder)
+        .Some(.Menu(id)) => {
+            // The keys go on from the row that the menu is about.
+            s.wants = .Some(s.project.explorer.tree.focus_id())
+            cmds.context_menu(s.row_menu(id ?? ""))
+        }
+        .Some(.Renamed { id, name }) => {
+            let to = code.shared.project.join(wording.folder_of(id), name)
+            s.handle(.In(.Rename { from: move id, to }), mut cmds)
+        }
+        .Some(.Made { parent, name, folder }) => s.handle(
+            Msg.at(code.shared.project.join(parent ?? "", name), .Make(if folder { .Folder } else { .File }))
+            mut cmds
+        )
+        .Some(.Remove) => s.handle(.Do(.Delete), mut cmds)
+        // Nothing can be dragged in this tree.
+        .Some(.Chose | .Carry(_) | .Dropped { .. }) | .None => {}
+    }
+}
+priv fn State.on_strip(
+    mut s: State, move m: kit.strip.TabMsg, mut cmds: ui.Cmds<Msg>
+) needs {
+    code.shared.project.Look, code.shared.project.Write, code.shared.project.Trash, code.shared.project.Recents,
+    settings.Service
+} {
+    let walks = m is .Walk { .. }
+    match move s.project.strip.on(mut s.project.carry, move m, mut cmds) {
+        .Some(.Select(id)) => {
+            // A second click keeps the file, as on its row.
+            let now = cmds.now()
+            let twice = s.pressed is .Some((was, at)) && was == id && now - at <= ui.DOUBLE_CLICK_NS
+            if twice && s.project.at(id) is .Some(i) { s.project.files[i].preview = false }
+            s.pressed = .Some((id.clone(), now))
+            s.show(id, false, mut cmds)
+            // The arrows go on along the tabs, and after a click the text has the keyboard.
+            if !walks { s.wants = .Some(code_id(id)) }
+        }
+        .Some(.Close(id)) => s.handle(Msg.at(id, .Close), mut cmds)
+        .Some(.Menu(id)) => cmds.context_menu(s.project.tab_menu(id))
+        .Some(.Place { id, to }) => if s.project.at(id) is .Some(i) {
+            s.project.files[i].preview = false
+            kit.reorder.move_item(mut s.project.files, i, to)
+            s.show(id, true, mut cmds)
+        }
+        .None => {}
+    }
+}
+priv fn State.close_others(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) needs { code.shared.project.Look } {
+    for i in 0..s.project.files.len() {
+        let f: view File = s.project.files[i]
+        if f.path == path || f.is_changed() { continue }
+        code.shared.project.Look.let_go(f.path)
+        s.project.closed.push((f.path.clone(), i))
+    }
+    s.project.files.retain({ f => f.path == path || f.is_changed() })
+    s.show(path, true, mut cmds)
+}
+
+fn State.act(mut s: State, act: Act, mut cmds: ui.Cmds<Msg>) needs {
+        code.shared.project.Look, code.shared.project.Write, code.shared.project.Trash, code.shared.project.Recents,
+        settings.Service
+    } {
+    if !s.can(act) { return }
+    if s.front is .Settings {
+        if act is .Find { cmds.focus(search_id()) }
+        if act is .CloseTab | .CloseWindow { s.desk.open = false }
+        if act is .Find | .CloseTab | .CloseWindow { return }
+    }
+    match act {
+        .Settings => s.open_settings(.None, mut cmds)
+        .Shortcuts => s.open_settings(.Some(.Keys), mut cmds)
+        .SettingsFile => s.open_file(.Person, mut cmds)
+        .ShortcutsFile => s.open_file(.Keys, mut cmds)
+        .OpenFolder => cmds.open_files(
+            ui.FilePanel { message: "Choose a folder to work in", prompt: "Open", files: false, folders: true }, .Picked
+        )
+        .CloseFolder => s.leave(.Folder, mut cmds)
+        .Definition => s.names.asks = true
+        .Back => s.travel(true, 1, mut cmds)
+        .Forward => s.travel(false, 1, mut cmds)
+        .Search => s.look_up(.All, mut cmds)
+        .GoToFile => s.look_up(.Files, mut cmds)
+        .Commands => s.look_up(.Commands, mut cmds)
+        .Save => if s.shown_at() is .Some((_, i)) { s.project.files[i].save(s.project.root) }
+        // Without a tab it is the window's, as in other apps with tabs.
+        .CloseTab => {
+            if s.console.is_front() {
+                s.hide_console()
+                return
+            }
+            let what: Leaving = if s.shown() is .Some(f) { .Tab(f.path.clone()) } else { .App {} }
+            s.leave(move what, mut cmds)
+        }
+        .ReopenTab => s.reopen_tab(mut cmds)
+        .CloseWindow | .Quit => s.leave(.App {}, mut cmds)
+        .Find | .Replace => s.open_finder(act is .Replace, mut cmds)
+        .FindNext | .FindPrevious => {
+            let back = act is .FindPrevious
+            if s.shown() is .Some(f) { s.find(f.path.clone(), if back { .Back } else { .Next }, mut cmds) }
+        }
+        .Sidebar => s.toggle_side(mut cmds)
+        .Explorer => {
+            if !s.side { s.toggle_side(mut cmds) }
+            s.wants = .Some(s.project.explorer.tree.focus_id())
+        }
+        .Terminal => s.toggle_console()
+        .NextTab => s.step_tab(true, mut cmds)
+        .PreviousTab => s.step_tab(false, mut cmds)
+        .TakeBack => s.take_back(mut cmds)
+        .NewFile | .NewFolder | .Rename | .Delete | .CopyPath | .CopyRelativePath | .Reveal => {
+            s.act_on(act, s.target(), mut cmds)
+        }
+    }
+}
+/// Opens the palette. The same keys again close it.
+priv fn State.look_up(mut s: State, what: Scope, mut cmds: ui.Cmds<Msg>) needs { code.shared.project.Look } {
+    if s.quick.palette.is_open() && s.quick.scope == what {
+        s.quick.close(mut cmds)
+        return
+    }
+    let open = [f.path.clone() for f in s.project.files]
+    let recent = [path.clone() for path in s.project.visited]
+    // Return goes back to the file before this one.
+    recent.retain({ path => path != s.project.shown && open.contains(path) && own_at(path) is .None })
+    if s.shown() is .Some(f) && f.own is .None { recent.push(f.path.clone()) }
+    for path in s.project.visited { if !open.contains(path) && own_at(path) is .None { recent.push(path.clone()) } }
+    s.quick.icons = s.icons()
+    s.quick.open(what, s.project.root, move recent, s.offers(), mut cmds)
+}
+fn State.toggle_side(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.side = !s.side
+    s.slide.go(s.side_widths(), cmds.now())
+    if !s.side && s.shown() is .Some(f) && f.body is .Code { s.wants = .Some(code_id(f.path)) }
+}
+priv fn State.step_tab(mut s: State, ahead: bool, mut cmds: ui.Cmds<Msg>) needs { code.shared.project.Look } {
+    let .Some((n, i)) = s.shown_at() else { return }
+    s.go_to(if ahead { (i + 1) % n } else { (i + n - 1) % n }, mut cmds)
+}
+/// `nth` counts from 0. The last of the nine keys is for the last tab.
+priv fn State.go_to_tab(mut s: State, nth: u64, mut cmds: ui.Cmds<Msg>) needs { code.shared.project.Look } {
+    let n = s.project.files.len()
+    if n > 0 && (nth < n || nth == 8) { s.go_to(if nth == 8 { n - 1 } else { nth }, mut cmds) }
+}
+priv fn State.go_to(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { code.shared.project.Look } {
+    let path = s.project.files[i].path.clone()
+    s.show(path, false, mut cmds)
+    s.wants = .Some(code_id(path))
+}
+/// Opens the tab that was closed last where it was. One that is open again since then is passed over.
+priv fn State.reopen_tab(mut s: State, mut cmds: ui.Cmds<Msg>) needs { code.shared.project.Look } {
+    loop {
+        let (path, i) = s.project.closed.pop() catch { std.NotFound {} => return }
+        if s.project.at(path) is .Some(_) { continue }
+        let f = File.new(path, false)
+        f.ask()
+        kit.reorder.put_item(mut s.project.files, std.num.min(i, s.project.files.len()), move f)
+        s.show(path, true, mut cmds)
+        return
+    }
+}
+
+/// How many files are open, and which one shows.
+fn State.shown_at(s: State) -> Option<(u64, u64)> {
+    let .Some(i) = s.project.at(s.project.shown) else { return .None }
+    .Some((s.project.files.len(), i))
+}
+fn State.shown(s: State) -> Option<view File> from { s } {
+    let .Some(i) = s.project.at(s.project.shown) else { return .None }
+    .Some(s.project.files[i])
+}
+
+/// Brings a file to the front. One that isn't open takes the place of the one that is only looked at. With `keep` it
+/// stays, and gets the keyboard.
+fn State.show(mut s: State, path: str, keep: bool, mut cmds: ui.Cmds<Msg>) needs { code.shared.project.Look } {
+    if !s.has_project() { return }
+    if s.project.at(path) is .Some(i) {
+        if keep { s.project.files[i].preview = false }
+    } else {
+        let f = File.new(path, !keep)
+        f.ask()
+        let after = match s.project.at(s.project.shown) { .Some(i) => i + 1, .None => s.project.files.len() }
+        if s.project.files.find_index({ f => f.preview }) is .Some(i) {
+            code.shared.project.Look.let_go(s.project.files[i].path)
+            s.project.files[i] = move f
+        } else { kit.reorder.put_item(mut s.project.files, after, move f) }
+    }
+    s.project.shown = path.clone()
+    s.project.visited.retain({ one => one != path })
+    kit.reorder.put_item(mut s.project.visited, 0, path.clone())
+    if own_at(path) is .None { s.project.explorer.reveal(path, cmds.now()) }
+    if keep { s.wants = .Some(code_id(path)) }
+}
+/// A folder on the path is chosen in the tree, a file gets the keyboard.
+priv fn State.step_to(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) needs { code.shared.project.Look } {
+    if s.project.at(path) is .Some(_) {
+        s.wants = .Some(code_id(path))
+        return
+    }
+    if !path.is_empty() { s.project.explorer.reveal(path, cmds.now()) }
+    s.wants = .Some(s.project.explorer.tree.focus_id())
+    if !s.side { s.toggle_side(mut cmds) }
+}
+/// Closes a tab. The next one comes to the front, or the one before.
+fn State.drop_file(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) needs { code.shared.project.Look } {
+    if !s.has_project() { return }
+    let .Some(i) = s.project.at(path) else { return }
+    code.shared.project.Look.let_go(path)
+    let _ = s.project.files.remove(i) catch { std.NotFound {} => return }
+    s.project.closed.push((path.clone(), i))
+    if s.project.shown != path { return }
+    s.project.shown = ""
+    if s.project.files.is_empty() {
+        s.wants = .Some(s.project.explorer.tree.focus_id())
+        return
+    }
+    let next = s.project.files[std.num.min(i, s.project.files.len() - 1)].path.clone()
+    s.show(next, false, mut cmds)
+    s.wants = .Some(code_id(next))
+}
+
+priv fn State.edit(mut s: State, path: str, move m: editor.Msg, mut cmds: ui.Cmds<Msg>) needs {
+        code.shared.project.Look, code.shared.project.Write, code.shared.project.Trash, code.shared.project.Recents,
+        settings.Service
+    } {
+    let .Some(i) = s.project.at(path) else { return }
+    let out = cmds.scope({ (move m: editor.Msg) -> Msg => Msg.at(path, .Edit(move m)) }) { mut c =>
+        s.project.files[i].edit(mut s.vim, move m, mut c)
+    }
+    if out is .Follow(_) { s.names.asks = true }
+    if out is .Edited {
+        s.project.files[i].preview = false
+        s.plan_save(mut cmds)
+    }
+    s.obey_vim(path, mut cmds)
+}
+
+priv fn State.open_finder(mut s: State, replacing: bool, mut cmds: ui.Cmds<Msg>) {
+    let .Some((_, i)) = s.shown_at() else { return }
+    if !s.has_project() { return }
+    let path = s.project.files[i].path.clone()
+    let words = s.project.files[i].text.selected()
+    // More than a line is what to look in, not what to look for.
+    s.project.files[i].finder.start(if words.contains("\n") { "" } else { words }, replacing)
+    s.project.files[i].finding = true
+    s.project.files[i].look()
+    s.wants = .Some(find_id(path))
+}
+/// Finds what the bar has.
+priv fn File.look(mut f: File) {
+    let query = f.finder.wanted().query()
+    f.text.find(if !f.finding || query.words.is_empty() { .None } else { .Some(move query) })
+}
+priv fn State.find(mut s: State, path: str, move m: kit.FindMsg, mut cmds: ui.Cmds<Msg>) {
+    if !s.has_project() { return }
+    let .Some(i) = s.project.at(path) else { return }
+    let act = s.project.files[i].finder.on(move m)
+    let with = s.project.files[i].finder.replacement()
+    let edited = cmds.scope({ (move m: editor.Msg) -> Msg => Msg.at(path, .Edit(move m)) }) { mut c =>
+        match act {
+            .Next => { let _ = s.project.files[i].text.run(.FindNext, mut c); false }
+            .Back => { let _ = s.project.files[i].text.run(.FindPrevious, mut c); false }
+            .Replace => s.project.files[i].text.replace(with, mut c) is .Edited
+            .ReplaceAll => s.project.files[i].text.replace_all(with) > 0
+            .Nothing | .Search | .Close => false
+        }
+    }
+    if edited {
+        s.project.files[i].preview = false
+        s.plan_save(mut cmds)
+    }
+    if act is .Search { s.project.files[i].look() }
+    if act is .Close {
+        s.project.files[i].finding = false
+        s.project.files[i].look()
+        s.wants = .Some(code_id(path))
+    }
+}
+
+priv fn State.hear(mut s: State, move heard: code.shared.project.Heard, mut cmds: ui.Cmds<Msg>) needs {
+        code.shared.project.Look, code.shared.project.Write, code.shared.project.Trash, code.shared.project.Recents,
+        settings.Service
+    } {
+    let code.shared.project.Heard { ticket, event } = move heard
+    if event is .Recents(_) || event is .Opened(_) || s.waits_for(ticket) {
+        s.hear_folder(ticket, move event, mut cmds)
+        return
+    }
+    if !s.has_project() { return }
+    let now = cmds.now()
+    let .Some(t) = ticket else {
+        if event is .Changed { folders, files } {
+            if s.project.doing is .Some(d) {
+                // It may be about a path that is an old one in a moment.
+                let d = d.clone()
+                for f in folders { d.folders.push(f.clone()) }
+                for f in files { d.files.push(f.clone()) }
+                s.project.doing = .Some(move d)
+                return
+            }
+            s.ask_branch()
+            for folder in folders { if s.project.explorer.listed.contains(folder) { s.project.explorer.list(folder) } }
+            for f in mut s.project.files { if files.contains(f.path) { f.ask() } }
+        }
+        if event is .NotShown { path, why } {
+            cmds.alert(not_shown(if path.is_empty() { s.project.root } else { path }, why))
+        }
+        return
+    }
+    // One answer is here, so one more question has room.
+    if !(event is .Failed { why: .Busy, .. }) { s.project.explorer.catch_up() }
+    if s.project.doing is .Some(d) && d.ticket == t {
+        s.finish(move event, mut cmds)
+        return
+    }
+    if s.project.git.asked == .Some(t) {
+        s.hear_branch(event)
+        return
+    }
+    if s.quick.asked == .Some(t) {
+        s.quick.asked = .None
+        if event is .Names { files, more } { s.quick.fill(files, more, mut cmds) }
+        return
+    }
+    if s.project.explorer.asked == .Some(t) {
+        s.project.explorer.hear_ignored(event)
+        return
+    }
+    if s.project.explorer.hears(t) {
+        match event {
+            .Listed { folder, entries } => s.project.explorer.fill(folder, entries, now)
+            .Failed { path, why } => if why is .Busy { s.project.explorer.put_off(path) } else {
+                s.project.explorer.lose(path)
+            }
+            .Opened(_) | .Read { .. } | .Picture { .. } | .Saved { .. } | .Moved { .. } | .Made { .. }
+            | .Trashed { .. } | .Restored { .. } | .Names { .. } | .Branch(_)
+            | .Ignored { .. } | .Recents(_) | .Changed { .. }
+            | .NotShown { .. } => {}
+        }
+        return
+    }
+    let .Some(i) = s.project.files.find_index({ f =>
+        f.own is .None && (f.asked == .Some(t) || match f.saving { .Some(w) => w.ticket == t, .None => false })
+    }) else { return }
+    let path = s.project.files[i].path.clone()
+    match move event {
+        .Read { contents, stamp, .. } => {
+            s.project.files[i].read(move contents, stamp)
+            s.dress(i)
+        }
+        .Picture { width, height, stamp, .. } => s.project.files[i].read_picture(width, height, stamp)
+        .Saved { stamp, .. } => {
+            if s.project.files[i].saving is .Some(w) && w.copy > 0 { s.become_copy(i, path) }
+            s.project.files[i].saved(s.project.root, stamp)
+            s.go_on(mut cmds)
+        }
+        .Failed { why, .. } => if s.project.files[i].asked == .Some(t) { s.project.files[i].fail_read(why) } else {
+            let copy = match s.project.files[i].saving { .Some(w) => w.copy, .None => 0 }
+            s.project.files[i].saving = .None
+            // Something has that name.
+            if why is .Changed && copy > 0 && copy < COPIES && !s.is_moving() {
+                s.save_copy(i, copy + 1)
+                return
+            }
+            s.leaving = .None
+            // The bar over the text asks what to do then.
+            let news = copy == 0 && (why is .Changed || why is .Missing && s.project.files[i].disk is .Same)
+            if news { s.project.files[i].ask() } else { cmds.alert(refusal(path, why)) }
+            s.show(path, true, mut cmds)
+        }
+        .Opened(_) | .Listed { .. } | .Moved { .. } | .Made { .. } | .Trashed { .. } | .Restored { .. }
+        | .Names { .. } | .Branch(_) | .Ignored { .. } | .Recents(_) | .Changed { .. }
+        | .NotShown { .. } => {}
+    }
+}
+/// Writes the text of a file that can't be saved any more to a new one beside it.
+priv fn State.save_copy(mut s: State, i: u64, from: u64) needs { code.shared.project.Write } {
+    let number = from
+    while s.project.at(copy_path(s.project.files[i].path, number)) is .Some(_) { number += 1 }
+    s.project.files[i].save_copy(s.project.root, number)
+}
+/// The tab is that of the copy from now on.
+priv fn State.become_copy(mut s: State, i: u64, path: str) needs { code.shared.project.Look } {
+    let .Some(w) = s.project.files[i].saving else { return }
+    let copy = copy_path(path, w.copy)
+    code.shared.project.Look.let_go(path)
+    s.project.files[i].name = wording.file_name(copy)
+    s.project.files[i].path = copy.clone()
+    s.project.files[i].asked = .None
+    if s.project.shown == path {
+        s.project.shown = copy.clone()
+        s.wants = .Some(code_id(copy))
+    }
+}
+/// Nobody has as many of one file.
+priv const COPIES: u64 = 50
+fn refusal(path: str, why: code.shared.project.Fault) -> ui.Alert<Msg> {
+    let name = wording.file_name(path)
+    let title = if why is .Aside(_) { "“$name” replaced what another app saved" } else { "“$name” couldn’t be saved" }
+    let text = match why {
+        .Aside(n) => "The other version couldn’t be put back. It is in the same folder, in the hidden file “${
+            code.shared.project.aside_name(n)}”."
+        .Missing => "The folder it was in is gone."
+        .NoPermission => "You don’t have permission to change it."
+        .NoRoom => "The disk is full, or it can’t be written."
+        .Busy => "There is too much to do already. Your changes are still in the editor."
+        .Outside | .WrongKind | .Binary | .NotUtf8 | .TooLarge | .Changed | .Exists | .BadName | .NoTrash | .Other => {
+            "Your changes are still in the editor."
+        }
+    }
+    // Only tells.
+    let a = ui.Alert.new<Msg>(title, text)
+    a.cancel("OK")
+    a
+}
+
+/// Answers about folders as a whole.
+priv fn State.hear_folder(
+    mut s: State, ticket: Option<core.Ticket>, move event: code.shared.project.Event, mut cmds: ui.Cmds<Msg>
+) needs { code.shared.project.Look, code.shared.project.Recents, settings.Service } {
+    match move event {
+        .Recents(all) => {
+            s.recents = move all
+            s.list_recents(cmds.now())
+        }
+        .Opened(p) => if s.waits_for(ticket) {
+            s.opening = .None
+            s.problem = .None
+            if p.root == s.project.root { s.look_again() } else { s.enter(move p) }
+            s.go_to_file(mut cmds)
+            let _ = code.shared.project.Recents.recents()
+        }
+        .Failed { path, why } => {
+            s.opening = .None
+            s.awaited = .None
+            if s.has_project() {
+                // Only tells.
+                let a = ui.Alert.new<Msg>("“${wording.file_name(path)}” couldn’t be opened", folder_words(why))
+                a.cancel("OK")
+                cmds.alert(move a)
+                // The service may have lost the project that is still on screen.
+                if why is .Other && path != s.project.root { s.open(s.project.root.clone(), mut cmds) }
+            } else { s.problem = .Some(Problem { root: move path, why }) }
+            let _ = code.shared.project.Recents.recents()
+        }
+        .Listed { .. } | .Read { .. } | .Picture { .. } | .Saved { .. } | .Moved { .. } | .Made { .. }
+        | .Trashed { .. } | .Restored { .. } | .Names { .. } | .Branch(_) | .Ignored { .. } | .Changed { .. }
+        | .NotShown { .. } => {}
+    }
+}
+/// The project is open anew, and nobody told what changed meanwhile.
+priv fn State.look_again(mut s: State) needs { code.shared.project.Look } {
+    s.project.explorer.refresh()
+    s.ask_branch()
+    for f in mut s.project.files { f.ask() }
+}
+priv fn State.enter(
+    mut s: State, move p: code.shared.project.Project
+) needs { code.shared.project.Look, settings.Service } {
+    s.put_away()
+    let at = s.shelf.find_index({ kept => kept.0 == p.root })
+    let explorer = if at is .Some(i) {
+        match move (try s.shelf.remove(i)) { .Ok(kept) => kept.1, .Err(_) => Explorer {} }
+    } else { Explorer {} }
+    let explorer = move explorer
+    explorer.hidden = s.settings.is_on("explorer.hiddenFiles")
+    explorer.refresh()
+    s.wants = .Some(explorer.tree.focus_id())
+    s.project = Project { root: p.root.clone(), name: p.name.clone(), explorer: move explorer }
+    s.ask_branch()
+    s.settings.follow(.Some(p.root.clone()))
+    s.use_settings()
+}
+/// Leaves the project. Its tree stays as it is for the next time.
+fn State.put_away(mut s: State) {
+    if !s.has_project() { return }
+    let Project { root, explorer, .. } = std.mem.replace(mut s.project, Project {})
+    s.shelf.push((move root, move explorer))
+}

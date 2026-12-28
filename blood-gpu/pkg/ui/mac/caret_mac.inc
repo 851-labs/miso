@@ -24,14 +24,20 @@ static void caret_stop(UiCaret *c) {
 static bool replay_frame(UiMetal *m) {
     const UiLastFrame *f = &m->last_frame;
     @autoreleasepool {
+        pthread_mutex_lock(&m->post_pass_mu);
+        bool post_pass_on = m->post_pass_fn != NULL;
+        pthread_mutex_unlock(&m->post_pass_mu);
+        // The app in a pane may have begun to show wide color, or be done with it.
+        m->last_frame.wide = frame_is_wide(m, f, post_pass_on);
         dispatch_semaphore_t sem = m->inflight;
         id<CAMetalDrawable> drawable = nil;
         id<MTLTexture> target = nil;
         uint32_t shared = 0u;
         if (m->share) {
-            target = share_next(m, &shared);
+            target = share_next(m, f->wide, &shared);
         } else {
             m->layer.presentsWithTransaction = NO;
+            layer_widen(m->layer, f->wide);
             drawable = [m->layer nextDrawable];
             target = drawable.texture;
         }
@@ -40,9 +46,6 @@ static bool replay_frame(UiMetal *m) {
             dispatch_semaphore_signal(sem);
             return false;
         }
-        pthread_mutex_lock(&m->post_pass_mu);
-        bool post_pass_on = m->post_pass_fn != NULL;
-        pthread_mutex_unlock(&m->post_pass_mu);
         m->encode_ri = f->ri;
         m->encode_pending = true;
         bool ok = encode_frame_passes(m, cb, target, f, post_pass_on);

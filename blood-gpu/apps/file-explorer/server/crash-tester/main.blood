@@ -1,0 +1,188 @@
+/// The jobs of the File Explorer without a window, so that scripts/crash_trials.py can end them at any moment. It works
+/// only inside the folders that it is given, and the live layer refuses the home of whoever runs it.
+///
+///     file_explorer.server.crash_tester HOME DATA DISK LIST [BACKEND]
+///
+/// Each line of the list is a choice for all questions, a work, and what it is about, with tabs between them. An empty
+/// list only starts the layer, which cleans up after the last one. "look" says how many milliseconds a folder takes
+/// until its first rows are there, and all of them.
+///
+/// With the program of the File Explorer's backend all of it goes through that, as in the app. That one wants a home
+/// and a data folder with markers, as `./b drive box` makes them.
+namespace file_explorer.server.crash_tester
+
+shareable service Bell { fn wait() }
+/// The tasks ring here, and `main` waits for it.
+layer Doorbell: worker.Wake, Bell {
+    let rung: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn ring() { rung.release(1) }
+    fn wait() { let _ = rung.acquire_timeout(1, std.time.seconds(5)) }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, Doorbell, file_explorer.server.browser.Mac,
+        file_explorer.server.browser.Hands,
+        file_explorer.server.browser.Shovel
+        disk.Native, disk.MacCalls, remote.StartCalls, remote.Processes
+    } {
+        let args = std.os.args()
+        if args.len() != 4 && args.len() != 5 {
+            std.sys.Stdio.eprintln("Usage: file_explorer.server.crash_tester HOME DATA DISK LIST [BACKEND]")
+            return 2
+        }
+        let list = std.sys.Fs.read_text(args[3]) ?? {
+            std.sys.Stdio.eprintln("file_explorer.server.crash_tester: no list")
+            return 2
+        }
+        let is_apart = args.len() == 5
+        let words: Vec<str> = ["--home", args[0].clone(), "--data", args[1].clone()]
+        // An empty one is no disk.
+        if !args[2].is_empty() { words.append_move(["--disk", args[2].clone()]) }
+        let backend = remote.Program { path: if is_apart { args[4].clone() } else { "" }, args: move words }
+        let first = std.sync.Channel.new<remote.Stream>(1)
+        if is_apart && (try backend.open_into(file_explorer.client.connection.hello(), first)) is .Err(why) {
+            std.sys.Stdio.eprintln("file_explorer.server.crash_tester: ${why.words("the backend")}")
+            remote.let_go(move first)
+            return 1
+        }
+        let (line, way) = file_explorer.client.connection.line()
+        let is_done = scope {
+            let work = fork {
+                if is_apart { file_explorer.client.connection.reach(way, backend, first) } else {
+                    file_explorer.server.browser.serve_unseen(way, .around(args[0], args[1], [args[2].clone()], .Looks))
+                }
+            }
+            defer std.tasks.Task.cancel(move work)
+            provide { file_explorer.client.connection.Files(file_explorer.client.connection.FilesLink.new(line)) } {
+                do_all(list.lines())
+            }
+        }
+        line.close(move way)
+        remote.let_go(move first)
+        if is_done { 0 } else { 1 }
+    }
+}
+/// False if one of them had no answer.
+priv fn do_all(lines: Vec<str>) -> bool needs {
+    file_explorer.shared.browser.Folders, file_explorer.shared.browser.Jobs, file_explorer.shared.browser.News, Bell,
+    std.sys.Stdio,
+    std.sys.Clock
+} {
+    let done: Vec<core.Ticket> = []
+    // The first answer comes after the cleaning.
+    let all: Vec<str> = ["skip\ttrash"]
+    all.append_cloned(lines)
+    for line in all {
+        let words = line.split("\t")
+        if words.len() < 2 { continue }
+        if words[1] == "look" && words.len() == 3 {
+            time_look(words[2])
+            continue
+        }
+        let rest = words.slice(2, words.len())
+        let work = if words[1] == "rewrite" && !rest.is_empty() { rewriting(rest[0]) } else {
+            work_of(words[1], rest, done)
+        }
+        let job = file_explorer.shared.browser.Jobs.begin(work, [])
+        let o = finish(job, choice_of(words[0])) ?? return false
+        done.push(job)
+        for t in o.troubles { std.sys.Stdio.eprintln("${words[1]} ${t.why}") }
+    }
+    true
+}
+priv fn time_look(folder: str) needs {
+    file_explorer.shared.browser.Folders, file_explorer.shared.browser.News, Bell, std.sys.Stdio, std.sys.Clock
+} {
+    let began = worker.clock_millis()
+    let look = file_explorer.shared.browser.Folders.look(.Folder(folder.clone()), file_explorer.shared.browser.Order {})
+    let (first, pieces, items): (Option<u64>, u64, u64) = (.None, 0, 0)
+    loop {
+        let news = file_explorer.shared.browser.News.take()
+        if news.is_empty() { Bell.wait() }
+        for h in news {
+            if h.ticket != .Some(look) { continue }
+            if h.event is .Failed { why, .. } {
+                std.sys.Stdio.eprintln("look $why")
+                return
+            }
+            let .Listed { items: more, whole, .. } = h.event else { continue }
+            let ms = worker.clock_millis() - began
+            pieces += 1
+            items += more.len()
+            if first is .None { first = .Some(ms) }
+            if whole {
+                std.sys.Stdio.eprintln("look first ${first ?? 0} ms, all $ms ms, $items items in $pieces pieces")
+                file_explorer.shared.browser.Folders.leave(look)
+                return
+            }
+        }
+    }
+}
+priv fn finish(
+    job: core.Ticket, choice: file_explorer.shared.browser.Choice
+) -> Option<file_explorer.shared.browser.Outcome> needs {
+    file_explorer.shared.browser.Jobs, file_explorer.shared.browser.News, Bell
+} {
+    let quiet: u64 = 0
+    while quiet < 12 {
+        let news = file_explorer.shared.browser.News.take()
+        if news.is_empty() {
+            Bell.wait()
+            quiet += 1
+        } else { quiet = 0 }
+        for h in news {
+            if h.ticket != .Some(job) { continue }
+            if h.event is .Finished(o) { return .Some(o.clone()) }
+            if h.event is .Asks(_) { file_explorer.shared.browser.Jobs.settle(job, choice, true) }
+        }
+    }
+    .None
+}
+/// Other contents for a file as it is now.
+priv fn rewriting(path: str) -> file_explorer.shared.browser.Work needs {
+    file_explorer.shared.browser.Folders, file_explorer.shared.browser.News, Bell
+} {
+    let asked = file_explorer.shared.browser.Folders.details(path)
+    let it = file_explorer.shared.browser.Item { path: path.clone(), title: "" }
+    let is_heard = false
+    while !is_heard {
+        let news = file_explorer.shared.browser.News.take()
+        if news.is_empty() { Bell.wait() }
+        for h in news {
+            if h.ticket != .Some(asked) { continue }
+            is_heard = true
+            if h.event is .Details(d) { it = d.item.clone() }
+        }
+    }
+    .Rewrite { path: path.clone(), id: it.id, stamp: it.stamp, bytes: written() }
+}
+/// What scripts/crash_trials.py knows as `WRITTEN`.
+priv fn written() -> Vec<u8> { std.bytes.of_str("written by the app\n".repeat(5_000)) }
+priv fn choice_of(word: str) -> file_explorer.shared.browser.Choice {
+    match word { "replace" => .Replace, "both" => .KeepBoth, "merge" => .Merge, _ => .Skip }
+}
+/// `rest` is paths, after the folder that they go into if the work has one.
+priv fn work_of(word: str, rest: Vec<str>, done: Vec<core.Ticket>) -> file_explorer.shared.browser.Work {
+    if rest.is_empty() { return .Trash([]) }
+    let first = rest[0].clone()
+    let items = rest.slice(1, rest.len())
+    match word {
+        "copy" => .Copy { items, into: first }
+        "move" => .Move { items, into: first }
+        "duplicate" => .Duplicate(rest.clone())
+        "alias" => .Alias { items, into: first }
+        "compress" => .Compress(rest.clone())
+        "folder" => .NewFolder { into: first, name: "new", holding: items }
+        "write" => .Write { into: first, name: "x.txt", bytes: written() }
+        "rename" => .Rename([(rest[i * 2].clone(), rest[i * 2 + 1].clone()) for i in 0..rest.len() / 2])
+        "tag" => .Tag([
+            file_explorer.shared.browser.Retag.adding(
+                path, [file_explorer.shared.browser.Tag { name: "Red", color: .Red }]
+            )
+            for path in rest
+        ])
+        "undo" => .Undo(done[std.num.min(std.num.parse_u64(first) ?? 0, done.len() - 1)])
+        _ => .Trash(rest.clone())
+    }
+}

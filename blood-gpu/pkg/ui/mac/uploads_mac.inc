@@ -80,7 +80,7 @@ static bool upload_encode(UiMetal *m, id<MTLCommandBuffer> cb, uint32_t ri) {
     bool needed[PIPE_COUNT] = { [PIPE_UPLOAD] = m->icon_upload_n > 0 };
     for (uint32_t i = 0; i < m->glyph_blit_n; i++) needed[m->glyph_blits[i].color ? PIPE_UPLOAD : PIPE_UPLOAD_MASK] = true;
     UiMetalPipelines psos = {0};
-    return pipelines_for(m, needed, &psos)
+    return pipelines_for(m, needed, false, &psos)
         && upload_icons(m, cb, ri, psos.state[PIPE_UPLOAD])
         && upload_glyphs(m, cb, ri, false, psos.state[PIPE_UPLOAD_MASK])
         && upload_glyphs(m, cb, ri, true, psos.state[PIPE_UPLOAD]);

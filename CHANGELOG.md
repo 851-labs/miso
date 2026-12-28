@@ -2,13 +2,21 @@
 
 ## Unreleased
 
-- Pick a theme that changes how everything looks, in the Metal prototype: Aqua, Aero, Metro, Christmas and Blood paint every control themselves, their windows, menus and alerts too, and some have other tabs, switches and scroll bars. Christmas brings snow, lights, pointers and sounds, and in Blood it drips from the top onto buttons, fields and cards, spreads along their edges, runs down their sides and drips off again, and it splashes when you flick a switch, confirm or let go of a slider. Put a theme of your own, with fonts and icons, in `~/Library/Application Support/Miso Themes`. See them side by side under Themes in Miso UI. `docs/THEMES.md` says how to write one.
+- Pick a theme that changes how everything looks, in the Metal prototype: Aqua, Aero, Metro, Christmas and Blood paint every control themselves, their windows, menus and alerts too, and some have other tabs, switches and scroll bars. Christmas brings snow, lights, pointers and sounds, and in Blood it drips from the top onto buttons, fields and cards, spreads along their edges, runs down their sides and drips off again, and it splashes when you flick a switch, confirm or let go of a slider. Put a theme of your own, with fonts and icons, in `~/Library/Application Support/Miso Themes`. See them side by side under Themes in Pixelbook. `docs/THEMES.md` says how to write one.
+- Pixelbook is now the gallery of the UI kit, which was called Miso UI. The old one, with the pages of the chat, is gone, in the Metal prototype.
+- See in the sidebar of Pixelbook which package each control comes from, and fold the packages, in the Metal prototype.
+- Show files and folders that Git ignores in gray in the sidebar of Miso Code, in the Metal prototype.
 - Remove the Swift Mac app. The Metal client in `blood-gpu` takes its place and doesn’t connect to a server yet. The downloads of 0.1.0 and 0.2.0 are gone. Installed copies keep working, without updates.
 - Lil Code is now Miso. It installs as a separate app with a fresh profile. Lil Code won’t update to it, and its chats and settings stay where they are.
 - Switch providers in Accounts while Miso checks for tools on your Mac.
 - Save a reply about once a second while it’s being written instead of on every piece of text. If the server is killed, the last second of a reply can be lost.
 - Save a conversation as one ordered history of messages, tool calls, plans and answered questions. Tool calls keep their command and exit code, or the file and the lines changed. `thread.read` returns `entries` instead of `items`, and `interaction.read` is gone. This version needs a new profile: it won’t open one from an earlier version, and leaves it untouched.
+- Work with your own files and disks in the File Explorer, in the Metal prototype. It deletes nothing yet: Move to Trash, Delete Immediately and Empty Trash are off, and so are replacing a file, moving one to another disk and undoing a copy. A folder that macOS keeps from it says so.
 - Run your shell in Miso Terminal, a new app of the Metal prototype: tabs, search, links to the web, and a question before a program that still runs is closed.
+- Miso is an app for your Mac, built with `./b app --install`. It comes without other apps.
+- Keep the folders that you let Miso open when you update it. Run `./b signing` once before you install it. macOS asks one last time after that.
+- Close a Terminal together with Miso, also when Miso stops unexpectedly. Before, a program in it could go on out of sight. Miso Code asks in a window of its own whether to save.
+- Look at someone’s unfinished version of an app in a tab of Miso, beside the one you have, and reload it when there is a newer one.
 - Open Miso Code in a pane of Miso, in the Metal prototype. The settings window of an app in a pane takes the keyboard, and gives it back to the pane when it closes.
 - Share files and look at them with Quick Look from the File Explorer in a pane of Miso, in the Metal prototype.
 - Give every pane of Miso a rounded card with its name and buttons to split, move, zoom and close it, and show the tabs as pills with the icon of their app, in the Metal prototype.
@@ -27,6 +35,7 @@
 - Round pop-up buttons and combo boxes all the way, like other buttons, in the Metal prototype.
 - Draw dialogs on glass, like the alerts of macOS, in the Metal prototype.
 - Put a glow of colors behind the palette in Miso Code’s settings, and balance the sign of its Keyboard Shortcuts, in the Metal prototype.
+- Show photos and icons in the full range of colors of a Display P3 screen in every app of the Metal prototype.
 - Draw round corners with the smooth curve of macOS in every app of the Metal prototype.
 - Draw toasts on glass, in the Metal prototype. A new one pushes the others up, a swipe to the right takes one away, and the ones above fall into its place.
 - Show every file and folder icon at once in Miso UI, without the samples of icon sizes and weights, in the Metal prototype.

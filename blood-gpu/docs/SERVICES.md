@@ -18,7 +18,7 @@ The loop of a part stays as [STRUCTURE.md](STRUCTURE.md) has it: `State`, `Msg`,
 
 `draw` has no `needs`, so it can't call a service. That is checked, not agreed.
 
-To see one whole path, read these in order: `apps/chat/accounts/service.blood` (the contract), `AccountSetup.perform` and `hear` in `apps/chat/accounts/account_setup.blood`, and `on` in `apps/pixelbook/examples/account_setup.blood`, which provides the mock around the same form that an app will show.
+To see one whole path, read these in order: `apps/chat/accounts/service.blood` (the contract), `AccountSetup.perform` and `hear` in `apps/chat/accounts/account_setup.blood`.
 
 ## Three layers
 
@@ -30,7 +30,7 @@ To see one whole path, read these in order: `apps/chat/accounts/service.blood` (
 
 Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `ServerWorld.at` tells it the time, `take` gives what is due, and `wait` says when to come back with `cmds.after`.
 
-A layer can also own its data: it takes it by value, `pub layer Own(move start: Notes): Pad`, and its first line puts it in a lock of its own, `let held: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `code.project`, `settings`, `file_explorer.browser` and `file_explorer.views` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, `Works`, which no window has in its `needs` row.
+A layer can also own its data: it takes it by value, `pub layer Own(move start: Notes): Pad`, and its first line puts it in a lock of its own, `let held: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `code.shared.project`, `settings`, `file_explorer.shared.browser` and `file_explorer.client.views` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, `Works`, which no window has in its `needs` row.
 
 Live and Mock run the same contract, such as `apps/chat/accounts/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
 
@@ -46,22 +46,22 @@ One rule for every channel and every list that one thread fills and another empt
 
 What a task tells the app is posted under the lock that it was made under: `worker.Far.share` gives a worker's tasks a `Ledger`, which has their state and is their only way to speak. Otherwise another task can get in between, and the app ends with the older news. Answers that only one task gives, or that the app compares by their ticket, need no state in it.
 
-A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/chat/connection/link/notes.blood` and `apps/code/definitions/live/room.blood` are examples of both.
+A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/chat/connection/link/notes.blood` and `apps/code/server/definitions/room.blood` are examples of both.
 
 These are the exception, because taking turns with the files or a server is what they are for:
 
-- `code.project.live` and `settings.files` hold their ledger while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
-- `file_explorer.browser.live` holds `notes` while it writes down what is unfinished, as each version of that file has to have all of it.
+- `code.server.project` and `settings.files` hold their ledger while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
+- `file_explorer.server.browser` holds `notes` while it writes down what is unfinished, as each version of that file has to have all of it.
 - `miso.installed.live` holds its ledger while it reads which apps there are, so that the older of two lists never comes last. Installing holds nothing.
 
-- `code.project.live` has `minding`, for the two tasks that tell the watch what the app shows. Without it the older list could come last.
+- `code.server.project` has `minding`, for the two tasks that tell the watch what the app shows. Without it the older list could come last.
 - `chat.connection.sync.LinkConfig` has a `door` for starting, replacing and joining the server of this Mac, so that two tasks never start two, and `saving` for changes of the saved accounts and projects.
 
 No window waits for any of them. Only the workers' own tasks do.
 
 ## The services
 
-A `needs` row says what a function can do, so what reads, what changes and what deletes for good are services of their own in `file_explorer.browser` and `code.project`. The five layers of the browser over one world share their tickets, and two worlds can run beside each other. The project has one layer that gives all five of its services.
+A `needs` row says what a function can do, so what reads, what changes and what deletes for good are services of their own in `file_explorer.shared.browser` and `code.shared.project`. The five layers of the browser over one world share their tickets, and two worlds can run beside each other. The project has one layer that gives all five of its services.
 
 A service of a list gives the whole state once, and then typed changes. The connection reads the workspace once and follows the server's stream of changes for every feature, so the live layers of the sidebar, of conversations, of decisions, of changes and of sending have no worker of their own. Drafts have a worker, `chat.drafts.live`, but no service: only the desk asks for them, and a gallery has no disk.
 
@@ -70,28 +70,28 @@ A service of a list gives the whole state once, and then typed changes. The conn
 | `chat.accounts.Service` | find a tool, sign in, cancel, load, name and save keys, connect, stop a server | found, keys, sign-in needed or ended, connected, failed |
 | `settings.Service` | follow the files with settings and keys, change entries of one, replace its text | the text of a file, also when another program wrote it, or why a change failed |
 | `chat.files.Service` | choose a folder or files, open a link | what was chosen |
-| `code.project.Look` | open a project folder, list and read in it, the names of its files. It only reads | entries, texts, names, or why not |
-| `code.project.Write` | save, rename and make in it, put something back from the Trash | saved, moved, made, restored, or why not |
-| `code.project.Trash` | delete in it, into the Trash | trashed, or why not |
-| `code.project.Recents` | the projects opened last, and take one off the list | the list |
-| `code.project.News` | everything that the four above answer, and what other programs change, once a turn | |
-| `code.definitions.Service` | read a project's code, what a name in it means, where it is used | the places, and whether it can only be those |
-| `file_explorer.browser.Folders` | look at any folder, the Trash or a search, find out about a file, the side bar. It only reads | items in pieces and in order, news of them, sizes, details, places |
-| `file_explorer.browser.Jobs` | copy, move, rename, trash, put back, tag, and take a job back | how far a job is, its questions and its end |
-| `file_explorer.browser.Erase` | empty the Trash, delete for good what an alert named | the same, without questions |
-| `file_explorer.browser.Opener` | open files, eject a disk, choose the favorites | opened, ejected, or why not |
-| `file_explorer.browser.News` | everything that the four above answer, once a turn | |
-| `git.repository.Look` | open a repository, its files, branches, commits, stashes and patches. It only reads | one answer each, and `Moved` when something changes |
-| `git.repository.Stage`, `Record`, `Names`, `Shelf` | put changes in the index, commit them, make and check out branches and tags, stash. None of it loses work | done, or why not |
-| `git.repository.Join` | merge a branch, decide a file in conflict, and go on with what git stopped at | done, which can mean stopped at a conflict, or why not |
-| `git.repository.Lose` | give up the changes, the stash, the branch or the tag that an alert named, and bring it back | done, with what brings it back |
-| `git.repository.News` | everything that the seven above answer, once a turn, and each command that git ran | |
-| `file_explorer.views.Service` | how a place is shown, keep another view for it, the usual one | the kept views were read, or can't be saved |
-| `file_explorer.outside.QuickLook` | show files, other files, close | an arrow pressed there, the file it went to, its end |
-| `file_explorer.outside.Clipboard` | copy files, find out whether there are some to paste, and which | |
-| `file_explorer.outside.Drags` | lift files off a window | how each drag ended |
-| `file_explorer.outside.Sharing` | offer the ways to share files | whether one was chosen |
-| `file_explorer.pictures.Service` | where pictures of files come from | the source, which every picture names when it is drawn |
+| `code.shared.project.Look` | open a project folder, list and read in it, the names of its files. It only reads | entries, texts, names, or why not |
+| `code.shared.project.Write` | save, rename and make in it, put something back from the Trash | saved, moved, made, restored, or why not |
+| `code.shared.project.Trash` | delete in it, into the Trash | trashed, or why not |
+| `code.shared.project.Recents` | the projects opened last, and take one off the list | the list |
+| `code.shared.project.News` | everything that the four above answer, and what other programs change, once a turn | |
+| `code.shared.definitions.Service` | read a project's code, what a name in it means, where it is used | the places, and whether it can only be those |
+| `file_explorer.shared.browser.Folders` | look at any folder, the Trash or a search, find out about a file, the side bar. It only reads | items in pieces and in order, news of them, sizes, details, places |
+| `file_explorer.shared.browser.Jobs` | copy, move, rename, trash, put back, tag, and take a job back | how far a job is, its questions and its end |
+| `file_explorer.shared.browser.Erase` | empty the Trash, delete for good what an alert named | the same, without questions |
+| `file_explorer.shared.browser.Opener` | open files, eject a disk, choose the favorites | opened, ejected, or why not |
+| `file_explorer.shared.browser.News` | everything that the four above answer, once a turn | |
+| `git.shared.repository.Look` | open a repository, its files, branches, commits, stashes and patches. It only reads | one answer each, and `Moved` when something changes |
+| `git.shared.repository.Stage`, `Record`, `Names`, `Shelf` | put changes in the index, commit them, make and check out branches and tags, stash. None of it loses work | done, or why not |
+| `git.shared.repository.Join` | merge a branch, decide a file in conflict, and go on with what git stopped at | done, which can mean stopped at a conflict, or why not |
+| `git.shared.repository.Lose` | give up the changes, the stash, the branch or the tag that an alert named, and bring it back | done, with what brings it back |
+| `git.shared.repository.News` | everything that the seven above answer, once a turn, and each command that git ran | |
+| `file_explorer.client.views.Service` | how a place is shown, keep another view for it, the usual one | the kept views were read, or can't be saved |
+| `file_explorer.client.outside.QuickLook` | show files, other files, close | an arrow pressed there, the file it went to, its end |
+| `file_explorer.client.outside.Clipboard` | copy files, find out whether there are some to paste, and which | |
+| `file_explorer.client.outside.Drags` | lift files off a window | how each drag ended |
+| `file_explorer.client.outside.Sharing` | offer the ways to share files | whether one was chosen |
+| `file_explorer.client.pictures.Service` | where pictures of files come from | the source, which every picture names when it is drawn |
 | `miso.installed.Shelf` | the installed apps, what is in the file of an app, install the one that was looked at, remove one | the apps whenever they change, the offer, installed, removed, or why not |
 | `miso.installed.News` | everything that the one above answers, once a turn | |
 | `chat.server.Service` | review, update or stop a server, answer its request | the report, or why not and the report |
@@ -104,10 +104,10 @@ A service of a list gives the whole state once, and then typed changes. The conn
 
 ## A worker in another process
 
-The File Explorer is two programs. The one with the windows starts `apps/file-explorer/backend`, which has the worker of `file_explorer.browser.live` and is the only one that touches the files. `pkg/remote` carries the line between them over a stream, so no service and no screen knows about it. The made-up home needs no backend, and the tests of the worker have it in their own process.
+The File Explorer is two programs. The one with the windows starts `apps/file-explorer/server`, which has the worker of `file_explorer.server.browser` and is the only one that touches the files. `pkg/remote` carries the line between them over a stream, so no service and no screen knows about it. The made-up home needs no backend, and the tests of the worker have it in their own process.
 
-- Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. `PROTOCOL` in `beyond.blood` goes up with every change of a question or an answer, and `beyond_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
-- The backend believes nothing about folders. It checks `--home`, `--data` and `--disk` with `pkg/trial` itself.
+- Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. `PROTOCOL` in `apps/file-explorer/shared/browser/asked.blood` goes up with every change of a question or an answer, and `asked_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
+- The backend believes nothing about folders. It checks `--own`, `--home`, `--data` and `--disk` with `pkg/trial` itself. With `--own` they are the files of the person, and it deletes nothing: the jobs refuse it, and so does the C in `browser/live`, which looks for itself.
 - When the backend is lost, a job that ran ends with the trouble `Unknown` and is never begun again by itself. Questions fail with `Lost`. What the person looks at and the side bar are asked for again, with the same tickets. What Undo could take back is forgotten.
 - When the app goes, its stream closes. The backend stops its job as if the person had, and ends.
 - `./b crash-trials` ends either of the two in the middle of a copy and looks for losses.
@@ -131,7 +131,7 @@ The File Explorer is two programs. The one with the windows starts `apps/file-ex
 
 No app does this yet. Galleries provide the mocks. An app that shows a real server provides the live layers where it starts:
 
-1. **Lines.** `chat.connection.link.pair()` and `chat.connection.link.serve` are the one connection. `chat.accounts.live`, `chat.drafts.live`, `chat.places.live`, `settings.files`, `chat.files.live`, `chat.server.live`, `code.project.live`, `code.definitions.live` and `file_explorer.browser.live` each have a `line()`, a `worker.Line`, and a `serve` that runs in the background. `worker.Wake.ring` comes from those threads, and tells the app's thread to look. `chat.desk.Lines` holds the four that the desk uses.
+1. **Lines.** `chat.connection.link.pair()` and `chat.connection.link.serve` are the one connection. `chat.accounts.live`, `chat.drafts.live`, `chat.places.live`, `settings.files`, `chat.files.live` and `chat.server.live` each have a `line()`, a `worker.Line`, and a `serve` that runs in the background. In Miso Code, Miso Git and the File Explorer, `client.connection` has the lines, and each package in `server` has its `serve`. `worker.Wake.ring` comes from those threads, and tells the app's thread to look. `chat.desk.Lines` holds the four that the desk uses.
 2. **Links.** `chat.desk.Links.new(lines)` holds what the services of changes, conversations, decisions, places, sending and the sidebar know. Lend each through its layer. Those of accounts, settings, files, server and project are made one by one, each in a `Mutex`: `AccountsLink.new`, `FilesLink.new`, `ServerLink.new` and so on. The program that opens links is `chat.files.live.OPEN`.
 3. **State for all windows.** One `Desk.new`, one `chat.sidebar.Lists`, one `chat.conversation.Transcripts`, one `chat.changes.Reviews.new`. The app's own settings are one `Kept.load`, which hears its service with `Kept.hear` and saves with `Kept.save`.
 
@@ -175,7 +175,7 @@ Older messages come from `chat.conversation.Service.older`. No screen asks for t
 
 ## The real Trash
 
-`disk.MacTrash` moves files to the Trash of whoever runs the program, and `--home` doesn't change that. **A window of Miso Code uses it**: Delete there moves real files to the real Trash. In the File Explorer only `file_explorer.browser.live.serve` provides it, which no app calls.
+`disk.MacTrash` moves files to the Trash of whoever runs the program, and `--home` doesn't change that. **A window of Miso Code uses it**: Delete there moves real files to the real Trash. The File Explorer doesn't use it: on the person's own files it has no Trash, and refuses whatever needs one.
 
 It has no test, and nobody may try it, not even with files on a disk image: if macOS refuses the image's own Trash, the files could land in the person's. Tests and apps without a window use `disk.BoxTrash`, a folder of their own.
 

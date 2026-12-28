@@ -1,0 +1,290 @@
+/// The tasks behind the layer. One does the jobs, and one waits for what other programs change: they take turns with
+/// the open project, so that a save is never seen half done. The third runs git and looks for names, which can take
+/// seconds, so that no save waits for it.
+namespace code.server.project
+
+/// So many searches for names wait. One can take seconds, and nobody needs two of the same project.
+priv const MOST_SEARCHES: u64 = 8
+
+/// Does jobs in their order until the line is closed. `folder` is the app's own.
+pub fn serve(
+    way: std.sync.Channel<worker.Far<code.shared.project.Asked, code.shared.project.Heard>>
+    folder: str
+) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, Disk, disk.Calls, disk.Watches } {
+    provide { MacFinder, disk.MacTrash } { serve_with(way, folder) }
+}
+/// The same for an app without a window. What it deletes goes to `trash` in its own folder, so that nobody finds it in
+/// their Trash.
+pub fn serve_unseen(
+    way: std.sync.Channel<worker.Far<code.shared.project.Asked, code.shared.project.Heard>>
+    folder: str
+) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, Disk, disk.Calls, disk.Watches } {
+    provide { NoFinder, disk.BoxTrash("$folder/trash") } { serve_with(way, folder) }
+}
+/// The same with another Trash.
+fn serve_with(
+    way: std.sync.Channel<worker.Far<code.shared.project.Asked, code.shared.project.Heard>>
+    folder: str
+) needs {
+    std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, Disk, Finder, disk.Calls, disk.Watches, disk.Trash
+} {
+    let far = way.recv() ?? return
+    let watch = disk.Watch.new()
+    let (jobs, project) =
+        worker.Far.share<code.shared.project.Asked, code.shared.project.Heard, Known>(move far, Known {})
+    let questions = std.sync.Channel.new<Question>(MOST_SEARCHES)
+    let minding = std.sync.Mutex.new(())
+    scope {
+        let watching = fork { tell_changes(watch, project, minding) }
+        let naming = fork { find_names(questions, project) }
+        while jobs.next() is .Some(asked) {
+            if asked.job is .Settle { round } {
+                jobs.settle(round)
+                continue
+            }
+            let root = worker.turn(project).with { mut p => p.state.open.clone() }
+            if asked.job is .Names | .Branch | .Ignored(_) && root is .Some(root) {
+                let about: About = if asked.job is .Ignored(folder) {
+                    let .Some(paths) = project.with({ p => p.state.paths_in(folder) }) else {
+                        worker.turn(project).with { mut p =>
+                            reply(p, asked, .Failed { path: folder.clone(), why: .Missing })
+                        }
+                        continue
+                    }
+                    .Ignored { folder: folder.clone(), paths }
+                } else if asked.job is .Names { .Names } else { .Branch }
+                // This task saves too, so it can't wait for room.
+                if questions.try_send(Question { ticket: asked.ticket, root, about: move about }) is .Err(_) {
+                    let path = if asked.job is .Ignored(folder) { folder.clone() } else { "" }
+                    worker.turn(project).with { mut p => reply(p, asked, .Failed { path, why: .Busy }) }
+                }
+                continue
+            }
+            do_job(asked, watch, folder, project)
+            mind_shown(watch, project, minding)
+        }
+        watch.stop()
+        std.sync.Channel.close(questions)
+        std.tasks.Task.join_ok(move watching)
+        std.tasks.Task.cancel(move naming)
+    }
+    std.sync.Channel.release(move questions)
+    std.sync.Mutex.into_inner(move minding)
+    disk.Watch.free(move watch)
+    worker.close_ledger<Known, code.shared.project.Heard>(move project)
+    worker.Queue.hang_up<code.shared.project.Asked, code.shared.project.Heard>(move jobs)
+}
+
+/// Says which files and folders the app shows by now. The watch looks at each, so nobody holds the project meanwhile.
+/// The two tasks that do this take turns, or the older list could come last. Nobody else waits for `minding`.
+priv fn mind_shown(
+    watch: disk.Watch, project: std.sync.Mutex<worker.Ledger<Known, code.shared.project.Heard>>,
+    minding: std.sync.Mutex<()>
+) needs { disk.Watches } {
+    minding.with { _ =>
+        let shown = project.with { p => p.state.shown() }
+        watch.mind(shown)
+    }
+}
+priv fn tell_changes(
+    watch: disk.Watch, project: std.sync.Mutex<worker.Ledger<Known, code.shared.project.Heard>>,
+    minding: std.sync.Mutex<()>
+) needs { std.sys.Fs, disk.Watches, worker.Wake } {
+    while watch.next() is .Some(moved) {
+        worker.turn(project).with { mut p =>
+            let (folders, files) = p.state.news(moved)
+            if folders.is_empty() && files.is_empty() { return }
+            p.tell(
+                code.shared.project.Heard { event: .Changed { folders, files } },
+                { old, new => join_news(old, mut new) }
+            )
+        }
+        // A file that was replaced is another one now.
+        mind_shown(watch, project, minding)
+    }
+}
+
+/// Puts what the app was told and hasn't heard yet into the newer news.
+fn join_news(old: code.shared.project.Heard, mut new: code.shared.project.Heard) -> bool {
+    let .Changed { folders, files } = old.event else { return false }
+    let .Changed { folders: more, files: others } = new.event else { return false }
+    let (all, both) = (folders.clone(), files.clone())
+    for f in more { if !all.contains(f) { all.push(f.clone()) } }
+    for f in others { if !both.contains(f) { both.push(f.clone()) } }
+    new.event = .Changed { folders: move all, files: move both }
+    true
+}
+
+/// The project's folder, and what git is asked about it.
+priv struct Question { ticket: core.Ticket, root: str, about: About }
+priv enum About { Names, Branch, Ignored { folder: str, paths: Vec<str> } }
+priv fn find_names(
+    questions: std.sync.Channel<Question>, project: std.sync.Mutex<worker.Ledger<Known, code.shared.project.Heard>>
+) needs { std.sys.Fs, std.sys.Process, worker.Wake } {
+    while (try questions.recv()) is .Ok(q) {
+        let event: code.shared.project.Event = match q.about {
+            .Branch => .Branch(branch_of(q.root, GIT))
+            .Ignored { folder, paths } => .Ignored { folder: folder.clone(), paths: ignored(q.root, GIT, paths) }
+            .Names => {
+                let (files, more) = names(q.root, GIT) { =>
+                    // Nobody wants those of a project that was closed, and the next one waits.
+                    !std.tasks.scope_cancelled() && project.with({ p => p.state.open == .Some(q.root.clone()) })
+                }
+                .Names { files, more }
+            }
+        }
+        worker.turn(project).with { mut p =>
+            p.post(code.shared.project.Heard { ticket: .Some(q.ticket), event })
+        }
+    }
+}
+
+/// Answers before anybody else can change the project.
+fn do_job(
+    asked: code.shared.project.Asked, watch: disk.Watch, folder: str
+    project: std.sync.Mutex<worker.Ledger<Known, code.shared.project.Heard>>
+) needs { std.sys.Fs, worker.Wake, Disk, Finder, disk.Calls, disk.Watches, disk.Trash } {
+    match asked.job {
+        .Open(root) => {
+            let real = match move (try folder_at(root)) {
+                .Ok(real) => move real
+                .Err(why) => {
+                    worker.turn(project).with { mut p => reply(p, asked, .Failed { path: root.clone(), why }) }
+                    return
+                }
+            }
+            // Before anything is read, so that no change is missed.
+            let is_open = watch.open([real.clone()])
+            if is_open { remember(folder, real) }
+            worker.turn(project).with { mut p =>
+                if !is_open {
+                    // Nobody would hear about changes in the project before, whose watch has ended.
+                    p.state = Known {}
+                    reply(p, asked, .Failed { path: root.clone(), why: .Other })
+                    return
+                }
+                p.state.follow_to(real)
+                let name = wording.file_name(real)
+                reply(p, asked, .Opened(code.shared.project.Project { root: real.clone(), name }))
+            }
+        }
+        .Close => {
+            watch.close()
+            worker.turn(project).with { mut p => p.state = Known {} }
+        }
+        .LetGo(path) => worker.turn(project).with { mut p => p.state.let_go(path) }
+        .Settle { .. } => ()
+        // With a project open it went to `find_names`.
+        .Names | .Branch | .Ignored(_) => {
+            let path = if asked.job is .Ignored(folder) { folder.clone() } else { "" }
+            worker.turn(project).with { mut p => reply(p, asked, .Failed { path, why: .Missing }) }
+        }
+        .Recents => {
+            let all = recents(folder)
+            worker.turn(project).with { mut p => reply(p, asked, .Recents(all)) }
+        }
+        .Forget(root) => {
+            forget(folder, root)
+            let all = recents(folder)
+            worker.turn(project).with { mut p => reply(p, asked, .Recents(all)) }
+        }
+        .Reveal { root, path } => {
+            let at = worker.turn(project).with { mut p => try p.state.shown_at(root, path) }
+            match move at {
+                .Ok(real) => Finder.reveal(real)
+                .Err(why) => worker.turn(project).with { mut p =>
+                    p.post(code.shared.project.Heard { event: .NotShown { path: path.clone(), why } })
+                }
+            }
+        }
+        .List(path) | .Read(path) | .Save { path, .. } | .Create { path, .. }
+        | .Make { path, .. } | .Trash { path, .. } => answer(project, asked, path)
+        .Rename { by, .. } => answer(project, asked, by.from)
+        .Restore { trashed, .. } => {
+            let path = worker.turn(project).with { mut p => p.state.path_of(trashed) }
+            answer(project, asked, path)
+        }
+    }
+}
+/// Does a job in the project and says how it went, in one turn.
+priv fn answer(
+    project: std.sync.Mutex<worker.Ledger<Known, code.shared.project.Heard>>, asked: code.shared.project.Asked
+    path: str
+) needs { std.sys.Fs, worker.Wake, Disk, disk.Calls, disk.Trash } {
+    worker.turn(project).with { mut p =>
+        let event = p.state.answer(asked, path)
+        reply(p, asked, move event)
+    }
+}
+priv fn reply(
+    p: worker.Ledger<Known, code.shared.project.Heard>, asked: code.shared.project.Asked
+    move event: code.shared.project.Event
+) needs { worker.Wake } { p.post(code.shared.project.Heard { ticket: .Some(asked.ticket), event: move event }) }
+priv fn Known.answer(
+    mut o: Known, asked: code.shared.project.Asked, path: str
+) -> code.shared.project.Event needs { std.sys.Fs, Disk, disk.Calls, disk.Trash } {
+    match move (try in_project(mut o, asked)) {
+        .Ok(event) => move event
+        .Err(why) => .Failed { path: path.clone(), why }
+    }
+}
+/// Another project, or the same folder again: then what went to the Trash can still come back.
+priv fn Known.follow_to(mut o: Known, real: str) {
+    let kept = if o.open == .Some(real.clone()) { std.mem.replace(mut o.trashed, []) } else { [] }
+    o = Known.of(real)
+    o.trashed = move kept
+}
+/// The real path of a folder that can be listed.
+priv fn folder_at(root: str) -> str needs { std.sys.Fs } fails { code.shared.project.Fault } {
+    if !root.starts_with("/") { fail code.shared.project.Fault.Missing }
+    try {
+        let real = std.sys.Fs.resolve(root)?
+        if !(std.sys.Fs.stat(real)?.kind is .Dir) { fail code.shared.project.Fault.WrongKind }
+        let _ = std.sys.Fs.list_lossless(real)?
+        real
+    } catch {
+        std.sys.IoError { kind, .. } => fail fault_of(kind)
+        _ => ?
+    }
+}
+priv fn in_project(
+    mut o: Known, asked: code.shared.project.Asked
+) -> code.shared.project.Event needs { std.sys.Fs, Disk, disk.Calls, disk.Trash } fails { code.shared.project.Fault } {
+    match asked.job {
+        .List(folder) => .Listed { folder: folder.clone(), entries: o.list(folder)? }
+        .Read(path) => {
+            let (event, stamp) = read_any(o.root()?, path)?
+            o.hold(path, stamp)
+            event
+        }
+        .Save { root, path, contents, stamp } => {
+            o.must_be(root)?
+            let saved = save_file(root, path, contents, stamp)?
+            if o.holds(path) { o.hold(path, saved) }
+            .Saved { path: path.clone(), stamp: saved }
+        }
+        .Create { root, path, contents } => {
+            o.must_be(root)?
+            let saved = create_file(root, path, contents)?
+            o.hold(path, saved)
+            .Saved { path: path.clone(), stamp: saved }
+        }
+        .Rename { root, by } => {
+            o.rename(root, by)?
+            .Moved { from: by.from.clone(), to: by.to.clone() }
+        }
+        .Make { root, path, what } => {
+            o.must_be(root)?
+            .Made { path: path.clone(), what, top: make_at(root, path, what)? }
+        }
+        .Trash { root, path } => {
+            o.trash(asked.ticket, root, path)?
+            .Trashed { path: path.clone() }
+        }
+        .Restore { root, trashed } => .Restored { path: o.restore(root, trashed)? }
+        .Open(_) | .Close | .LetGo(_) | .Names | .Branch | .Ignored(_) | .Recents | .Forget(_) | .Settle { .. }
+        | .Reveal { .. } => {
+            fail code.shared.project.Fault.Other
+        }
+    }
+}

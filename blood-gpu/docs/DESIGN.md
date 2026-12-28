@@ -10,7 +10,7 @@ Everything is drawn in one Metal layer, glass and materials too. What a view dec
 ## Rules
 
 - Look like a Mac app at rest: its metrics, colors, type and wording. Be bolder in motion.
-- A sent message flies from the composer to its bubble (`pkg/kit/transcript/flight.blood`).
+- A sent message flies from the composer to its bubble (`apps/chat/transcript/flight.blood`).
 - Every animation is a spring that can be interrupted and keeps its velocity. Reduce Motion replaces movement with a fade.
 - Colors, sizes and springs come from `pkg/kit`. A view never invents a number that a token has.
 - An idle window draws nothing. A blinking caret only sends the last frame again, and nothing is laid out for it.
@@ -27,6 +27,6 @@ Everything is drawn in one Metal layer, glass and materials too. What a view dec
 
 ## Checking
 
-`./b pictures [NAME ...]` compares what the galleries draw with the approved pictures in `pictures/` and shows each difference in `build/pictures`. After looking at them, `./b pictures [NAME ...] --approve` keeps the new ones.
+`./b pictures [NAME ...]` compares what Pixelbook and Miso Code draw with the approved pictures in `pictures/` and shows each difference in `build/pictures`. After looking at them, `./b pictures [NAME ...] --approve` keeps the new ones.
 
-[TOOLS.md](TOOLS.md) has the rest. To see a page as the screen shows it, run `build/miso_ui SECTION` and then `scripts/shot.sh PID out.png`. Set `MISO_BACKGROUND=1` first and the window opens behind everything without taking the keyboard.
+[TOOLS.md](TOOLS.md) has the rest. To see a page as the screen shows it, run `build/pixelbook SECTION` and then `scripts/shot.sh PID out.png`. Set `MISO_BACKGROUND=1` first and the window opens behind everything without taking the keyboard.

@@ -4,10 +4,10 @@ A theme changes how everything looks: colors, sizes, fonts, how each part is pai
 
 The built-in ones are in [`themes`](../themes). `python3 scripts/themes.py` puts them into the apps. Mac isn’t there. It is what every other theme changes.
 
-See all of them side by side under Themes in Miso UI:
+See all of them side by side under Themes in Pixelbook:
 
 ```bash
-./b miso-ui themes
+./b pixelbook themes
 ```
 
 ## Your own
@@ -17,7 +17,7 @@ Every folder in `~/Library/Application Support/Miso Themes` is a theme in all ap
 While you write one, start an app with its folder. It is read again whenever you save, and what is wrong with it is said in the terminal, with the line:
 
 ```bash
-./b miso-ui themes --theme ~/my-theme
+./b pixelbook themes --theme ~/my-theme
 ```
 
 A folder `icons` has pictures for symbols, named after SF Symbols, such as `trash.svg`. PDF and PNG work too. They are shapes in one color, and get the color of the words beside them. Symbols without a picture stay as they are.

@@ -59,10 +59,11 @@ bool ui_picture_wanted(UiPictureJob job) {
     @synchronized(j->all) { return !j->all->closed && j->picture->scale == j->scale && j->picture->frame + 1 >= j->all->frame; }
 }
 
+/// The same bytes are another picture in another color space.
 static uint64_t picture_hash(CGContextRef c) {
     const uint64_t *at = CGBitmapContextGetData(c);
     size_t n = CGBitmapContextGetBytesPerRow(c) * CGBitmapContextGetHeight(c) / 8u;
-    uint64_t hash = 0x9E3779B97F4A7C15uLL ^ (CGBitmapContextGetWidth(c) << 32 | CGBitmapContextGetHeight(c));
+    uint64_t hash = 0x9E3779B97F4A7C15uLL ^ (CGBitmapContextGetWidth(c) << 32 | CGBitmapContextGetHeight(c)) ^ (uint64_t)picture_is_p3(c) << 63;
     for (size_t i = 0; i < n; i++) {
         hash = (hash ^ at[i]) * 0xFF51AFD7ED558CCDuLL;
         hash ^= hash >> 32;
@@ -81,7 +82,7 @@ void ui_picture_give(UiPictureJob job, CGContextRef bitmap) {
     if (!pixels) {
         id<MTLTexture> texture = picture_upload(j->device, bitmap);
         if (!texture) return;
-        pixels = picture_pixels(j->all, texture);
+        pixels = picture_pixels(j->all, texture, picture_is_p3(bitmap));
     }
     @synchronized(j->all) {
         if (j->all->closed || j->picture->scale != j->scale) return;

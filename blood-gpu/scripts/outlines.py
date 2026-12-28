@@ -173,7 +173,8 @@ class Fade:
 
 @dataclass
 class Mesh:
-    """Colors in rows from the top left that blend in every direction, over the grid and one step beyond it."""
+    """Colors in rows from the top left that blend in every direction, over the grid and one step beyond it. They are
+    Display P3, unlike the other colors."""
     rows: list[list[int]]
 
 

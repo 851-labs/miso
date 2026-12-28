@@ -58,9 +58,10 @@ int main(void) {
         frame(m, 20u, 8u, 8u, 100u);
         CHECK(g_jobs == before + 2);
         answer(g_asked[before]);
-        CHECK(!picture_texture(m, 20u));
+        uint32_t texels = 0u;
+        CHECK(!picture_texture(m, 20u, &texels));
         answer(g_asked[before + 1]);
-        CHECK(picture_texture(m, 20u));
+        CHECK(picture_texture(m, 20u, &texels));
 
         // Too much memory: what the last frame showed stays, and what is older goes.
         frame(m, 30u, 8u, 8u, 100u);

@@ -1,0 +1,418 @@
+/// What keys, the pointer and the input method do.
+namespace editor
+
+/// What a menu or a command palette can ask for. The keys are the ones VS Code has on a Mac.
+@derive(Copy, Eq, Show, std.Variants) pub enum Command {
+    Undo, Redo, SelectAll, SelectLine
+    IndentLines, OutdentLines, ToggleComment
+    MoveLinesUp, MoveLinesDown, CopyLinesUp, CopyLinesDown, DeleteLines, OpenLineAbove, OpenLineBelow
+    AddCaretAbove, AddCaretBelow
+    /// Selects the word, and then one more place with the same words. `SelectSame` takes all of them.
+    AddNext, SelectSame
+    /// The next match of `State.find`.
+    FindNext, FindPrevious
+    /// The other bracket of the pair at the caret.
+    GoToBracket
+    Fold, Unfold, FoldAll, UnfoldAll
+}
+
+/// Whether it changes the text.
+priv fn Command.edits(c: Command) -> bool {
+    match c {
+        .Undo | .Redo | .IndentLines | .OutdentLines | .ToggleComment | .DeleteLines => true
+        .MoveLinesUp | .MoveLinesDown | .CopyLinesUp | .CopyLinesDown | .OpenLineAbove | .OpenLineBelow => true
+        .SelectAll | .SelectLine | .AddCaretAbove | .AddCaretBelow | .AddNext | .SelectSame => false
+        .FindNext | .FindPrevious | .GoToBracket | .Fold | .Unfold | .FoldAll | .UnfoldAll => false
+    }
+}
+
+pub fn State.run(mut s: State, does: Command, mut cmds: ui.Cmds<Msg>) -> Out {
+    let edits = does.edits()
+    if edits && s.options.read_only { return .Nothing }
+    s.unmark()
+    match does {
+        .Undo => s.travel(s.history.undo(mut s.buffer))
+        .Redo => s.travel(s.history.redo(mut s.buffer))
+        .SelectAll => s.set_points([Point { caret: text.Caret { anchor: 0, head: s.buffer.len() } }], 0)
+        .SelectLine => s.select_lines()
+        .IndentLines => s.shift_lines(true)
+        .OutdentLines => s.shift_lines(false)
+        .ToggleComment => s.toggle_comment()
+        .MoveLinesUp => s.move_lines(false)
+        .MoveLinesDown => s.move_lines(true)
+        .CopyLinesUp => s.copy_lines_beside(false)
+        .CopyLinesDown => s.copy_lines_beside(true)
+        .DeleteLines => s.delete_lines()
+        .OpenLineAbove => s.open_line(true)
+        .OpenLineBelow => s.open_line(false)
+        .AddCaretAbove => s.add_caret(false)
+        .AddCaretBelow => s.add_caret(true)
+        .AddNext => s.add_next()
+        .SelectSame => s.select_same()
+        .FindNext => s.find_next(false)
+        .FindPrevious => s.find_next(true)
+        .GoToBracket => s.go_to_bracket()
+        .Fold => s.fold_here(false)
+        .Unfold => s.fold_here(true)
+        .FoldAll => s.fold_all()
+        .UnfoldAll => s.unfold_all()
+    }
+    s.history.part()
+    if does != .SelectAll { s.reveal(cmds.now()) }
+    s.read()
+    if edits { .Edited } else { .Nothing }
+}
+priv fn command_of(key: ui.KeyIn, m: ui.Mods) -> Option<Command> {
+    if m.ctrl { return .None }
+    if m.opt && (key is .Up | .Down) {
+        let down = key is .Down
+        if m.cmd { return if m.shift { .None } else { .Some(if down { .AddCaretBelow } else { .AddCaretAbove }) } }
+        if m.shift { return .Some(if down { .CopyLinesDown } else { .CopyLinesUp }) }
+        return .Some(if down { .MoveLinesDown } else { .MoveLinesUp })
+    }
+    if m.cmd && m.opt && key is .Char { ch } {
+        // Option makes other characters of the brackets on some keyboards.
+        if ch == '[' || ch == 0x201c { return .Some(.Fold) }
+        if ch == ']' || ch == 0x2018 { return .Some(.Unfold) }
+    }
+    if !m.cmd || m.opt { return .None }
+    if key is .Enter { return .Some(if m.shift { .OpenLineAbove } else { .OpenLineBelow }) }
+    let ui.KeyIn.Char { ch } = key else { return .None }
+    let c = if ch >= 'A' && ch <= 'Z' { ch + 32u32 } else { ch }
+    if m.shift {
+        return if c == 'z' { .Some(.Redo) }
+            else if c == 'l' { .Some(.SelectSame) }
+            else if c == 'k' { .Some(.DeleteLines) }
+            else if c == 'g' { .Some(.FindPrevious) }
+            else if c == '\\' || c == '|' { .Some(.GoToBracket) }
+            else { .None }
+    }
+    if c == 'z' { return .Some(.Undo) }
+    if c == 'a' { return .Some(.SelectAll) }
+    if c == 'l' { return .Some(.SelectLine) }
+    if c == 'd' { return .Some(.AddNext) }
+    if c == 'g' { return .Some(.FindNext) }
+    if c == '/' { return .Some(.ToggleComment) }
+    if c == ']' { return .Some(.IndentLines) }
+    if c == '[' { return .Some(.OutdentLines) }
+    .None
+}
+/// Where a key takes the carets, by the table every text field has and what it leaves to those with many lines.
+priv fn go_of(key: ui.KeyIn, m: ui.Mods) -> Option<Go> {
+    if m.ctrl {
+        let ui.KeyIn.Char { ch } = key else { return .None }
+        if ch == 'p' { return .Some(.Up) }
+        if ch == 'n' { return .Some(.Down) }
+        return if ch == 'v' { .Some(.PageDown) } else { .None }
+    }
+    match key {
+        .Up => if m.opt { .None } else { .Some(if m.cmd { .Top } else { .Up }) }
+        .Down => if m.opt { .None } else { .Some(if m.cmd { .Bottom } else { .Down }) }
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .Home => if m.cmd { .Some(.Top) } else { .None }
+        .End => if m.cmd { .Some(.Bottom) } else { .None }
+        _ => .None
+    }
+}
+priv fn go_for(unit: ui.CaretUnit, right: bool) -> Go {
+    match unit {
+        .Grapheme => if right { .Right } else { .Left }
+        .Word => if right { .WordRight } else { .WordLeft }
+        .Line => if right { .LineEnd } else { .LineStart }
+    }
+}
+/// Whether the editor does something with a key. What it leaves alone is for the window around it.
+fn State.takes(s: State, key: ui.KeyIn, m: ui.Mods) -> bool {
+    // What leads has all keys but the shortcuts of the Mac, and those that switch tabs.
+    if s.lead is .Some(_) && !m.cmd { return !(key is .F { .. } | .Hotkey { .. } || key is .Tab && m.ctrl) }
+    if command_of(key, m) is .Some(does) {
+        // Without anything to find, the keys for it go to the window.
+        return !(does == Command.FindNext || does == .FindPrevious) || s.search is .Some(_)
+    }
+    if go_of(key, m) is .Some(_) { return true }
+    match ui.edit_key(key, m) {
+        .Pass => match key {
+            .Enter | .Space => !m.cmd && !m.ctrl
+            .Tab => !m.cmd && !m.ctrl && !m.opt && !s.options.read_only
+            .Escape => s.points.len() > 1 || !s.points[0].caret.is_empty()
+            .Char { .. } => !m.cmd && !m.ctrl && !m.opt
+            _ => false
+        }
+        _ => true
+    }
+}
+fn State.key(mut s: State, key: ui.KeyIn, m: ui.Mods, mut cmds: ui.Cmds<Msg>) -> Out {
+    if command_of(key, m) is .Some(does) { return s.run(does, mut cmds) }
+    if go_of(key, m) is .Some(go) {
+        s.go(go, m.shift)
+        return .Nothing
+    }
+    let locked = s.options.read_only
+    match ui.edit_key(key, m) {
+        .Move { unit, right, extend } => {
+            s.go(go_for(unit, right), extend)
+            return .Nothing
+        }
+        .Delete { unit, right } => {
+            if locked { return .Nothing }
+            s.erase(go_for(unit, right))
+            return .Edited
+        }
+        .Copy | .Cut => {
+            // An input method's text isn't in the file yet.
+            if s.marked is .Some(_) { return .Nothing }
+            let empty = !s.points.any({ p => !p.caret.is_empty() })
+            let words = s.to_copy()
+            s.copied = if empty { words.clone() } else { "" }
+            if key is .Char { ch } && (ch == 'c' || ch == 'C') || locked {
+                cmds.copy_text(move words)
+            } else {
+                s.cut = .Some(Cut { step: s.history.version(), points: s.points.clone(), main: s.main })
+                cmds.cut_text(move words, .CutTaken)
+            }
+            return .Nothing
+        }
+        .Command { does } => {
+            s.obey(does)
+            return .Nothing
+        }
+        .SelectAll | .Paste | .Undo | .Redo => return .Nothing
+        .Pass => ()
+    }
+    if key is .Escape {
+        let c = s.points[s.main].caret
+        s.set_points([if s.points.len() > 1 { s.points[s.main] } else { Point.at(c.head) }], 0)
+        return .Nothing
+    }
+    if locked { return .Nothing }
+    match key {
+        .Enter => s.new_line()
+        .Space => s.type_text(if m.opt { "\u{a0}" } else { " " })
+        .Tab => if m.shift { s.shift_lines(false) } else { s.tab() }
+        .Char { ch } => s.type_text(std.text.from_scalar(ch))
+        _ => return .Nothing
+    }
+    .Edited
+}
+/// Takes out what was cut. After an edit or while an input method writes, the places may be others, so it stays.
+priv fn State.finish_cut(mut s: State) -> Out {
+    let .Some(cut) = std.mem.replace(mut s.cut, .None) else { return .Nothing }
+    if s.marked is .Some(_) || s.history.version() != cut.step || s.options.read_only { return .Nothing }
+    s.set_points(cut.points, cut.main)
+    // Without a selection the lines went to the clipboard.
+    if s.points.any({ p => !p.caret.is_empty() }) {
+        s.put([Put.of(p.caret.lo(), p.caret.hi(), "") for p in s.points], .Alone)
+    } else {
+        s.delete_lines()
+    }
+    .Edited
+}
+/// The system's own commands for text that make sense in code.
+priv fn State.obey(mut s: State, does: ui.TextCommand) {
+    match does {
+        .SelectLine | .SelectParagraph => s.select_lines()
+        .SelectWord => s.select_words()
+        .DeleteToParagraphStart => if !s.options.read_only { s.erase(.LineStart) }
+        .Uppercase | .Lowercase | .Capitalize => ()
+    }
+}
+priv fn State.go_to_bracket(mut s: State) {
+    let at = s.points[s.main].caret.head
+    let to: Option<u64> = if s.pair_at(at) is .Some(pair) { .Some(pair.1) } else { s.open_before(at) }
+    if to is .Some(to) { s.set_points([Point.at(to)], 0) }
+}
+
+/// Does what `m` says. `Edited` says that the text changed.
+pub fn State.on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Out {
+    let now = cmds.now()
+    let locked = s.options.read_only
+    let out: Out = .Nothing
+    match move m {
+        .Shaped(frame) => {
+            s.shape(frame)
+            return .Nothing
+        }
+        .Wheel { dx, dy, precise, phase, momentum, at_ns } => {
+            if phase is .MayBegin | .Began { s.sway = .Free }
+            if s.sway == .Free && precise && (dx != 0.0 || dy != 0.0) {
+                if dy.abs() > 2.0 * dx.abs() { s.sway = .Down } else if dx.abs() > 2.0 * dy.abs() { s.sway = .Across }
+            }
+            s.follows = false
+            s.aim.over = .None
+            if s.sway != .Across { s.held.on(.Wheel { by: dy, precise, phase, momentum, at_ns }, now) }
+            if s.sway != .Down { s.slide.on(.Wheel { by: dx, precise, phase, momentum, at_ns }, now) }
+            if phase is .None && momentum is .None || momentum is .Ended | .Cancelled { s.sway = .Free }
+            s.read()
+            return .Nothing
+        }
+        .Roll(m) => {
+            s.follows = false
+            s.held.on(m, now)
+            s.read()
+            return .Nothing
+        }
+        .Slide(m) => {
+            s.slide.on(m, now)
+            return .Nothing
+        }
+        .Long(lines) => {
+            s.keep_long(lines)
+            return .Nothing
+        }
+        .Read => {
+            s.read()
+            if s.follows && !s.reading { s.uncover() }
+            return .Nothing
+        }
+        .Down(hit) => {
+            s.keep_marked()
+            s.pressed(hit)
+            return .Nothing
+        }
+        .Drag { at, up, x, y } => {
+            let .Some(press) = s.press else { return .Nothing }
+            let pulls = s.pull_of(press) != (0.0, 0.0)
+            s.press = .Some(Press { x, y, ..press })
+            s.dragged(at, up)
+            if !pulls { s.pull_on(mut cmds) }
+            return .Nothing
+        }
+        .Pull => {
+            let .Some(press) = s.press else { return .Nothing }
+            let (x, y) = s.pull_of(press)
+            if x == 0.0 && y == 0.0 { return .Nothing }
+            s.follows = false
+            s.held.put(s.held.at(now) + y)
+            s.slide.put(s.slide.at(now) + x)
+            let p = s.near(press.x, press.y, now)
+            s.dragged(p.caret.head, p.up)
+            s.pull_on(mut cmds)
+            s.read()
+            return .Nothing
+        }
+        .Fold(line) => {
+            s.toggle_fold(line)
+            s.read()
+            return .Nothing
+        }
+        .Head(line) => {
+            s.go_to_head(line)
+            return .Nothing
+        }
+        .FoldHead(line) => {
+            s.fold_head(line)
+            return .Nothing
+        }
+        .AtGutter(on) => {
+            s.at_gutter = on
+            return .Nothing
+        }
+        .Aim(aim) => {
+            s.aim = aim
+            return .Nothing
+        }
+        .Follow(at) => {
+            s.follow(at)
+            return .Follow(at)
+        }
+        .Up => {
+            s.press = .None
+            return .Nothing
+        }
+        .Focus => {
+            s.focused = true
+            s.beat += 1
+            return .Nothing
+        }
+        .Blur => {
+            s.focused = false
+            s.press = .None
+            s.aim = Aim {}
+            if s.marked is .None { return .Nothing }
+            s.keep_marked()
+            return .Edited
+        }
+        .Menu { at } => {
+            if at is .Some((lo, hi)) {
+                s.keep_marked()
+                s.set_points([Point { caret: text.Caret { anchor: lo, head: hi } }], 0)
+            }
+            cmds.context_menu(menu(locked))
+            return .Nothing
+        }
+        .Key(key, mods) => out = s.key(key, mods, mut cmds)
+        .Text(words) => {
+            if locked { return .Nothing }
+            s.unmark()
+            if words == "\n" { s.new_line() } else { s.type_text(words) }
+            out = .Edited
+        }
+        .CutTaken => return s.finish_cut()
+        .Clipboard => return .Nothing
+        .Paste(words) => {
+            if locked { return .Nothing }
+            s.unmark()
+            s.paste(words)
+            out = .Edited
+        }
+        .Compose { words, from, to } => {
+            if locked {
+                if !words.is_empty() { s.epoch += 1 }
+                return .Nothing
+            }
+            s.compose(words, from, to)
+            out = .Edited
+        }
+        .Select { lo, hi } => {
+            s.keep_marked()
+            s.set_points([Point { caret: text.Caret { anchor: lo, head: hi } }], 0)
+        }
+    }
+    s.reveal(now)
+    s.read()
+    out
+}
+priv fn menu(locked: bool) -> ui.Menu<Msg> {
+    let menu = ui.Menu.new<Msg>()
+    if !locked { menu.standard(.Cut) }
+    menu.standard(.Copy)
+    if !locked { menu.standard(.Paste) }
+    menu.line()
+    menu.standard(.SelectAll)
+    move menu
+}
+/// Another size, or another font.
+priv fn State.shape(mut s: State, frame: Frame) {
+    let cols = s.cols()
+    let row = s.top_row(0)
+    let (line, within) = s.rows.at(row)
+    s.frame = frame
+    if s.cols() == cols {
+        s.measure()
+        s.read()
+        return
+    }
+    s.lay_out()
+    // The line at the top stays there.
+    let row_now = s.rows.first(line) + std.num.min(within, s.rows.of_line(line) - 1)
+    if row > 0 { s.held.put(row_now.to_f32() * s.line() + PAD_Y) }
+    s.read()
+}
+/// How far a press past an edge scrolls each time: more the farther it is.
+priv fn State.pull_of(s: State, press: Press) -> (f32, f32) {
+    if press.grip == .Lift { return (0.0, 0.0) }
+    let left = s.gutter()
+    let x = if s.slide.most() > 0.0 { kit.cells.pull(press.x, left, s.frame.w) } else { 0.0 }
+    (x, if s.held.most() > 0.0 { kit.cells.pull(press.y, 0.0, s.frame.h) } else { 0.0 })
+}
+priv fn State.pull_on(s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.press is .Some(press) && s.pull_of(press) != (0.0, 0.0) { cmds.after(std.time.millis(16), .Pull) }
+}
+/// The place nearest a point of the box, by columns.
+priv fn State.near(s: State, x: f32, y: f32, now: u64) -> Point {
+    let y = std.num.clamp(y, 0.0, s.frame.h - 1.0) + s.held.at(now) - PAD_Y
+    let row = std.num.min((std.num.max(y, 0.0) / s.line()).to_u64(), s.rows.total - 1)
+    let x = std.num.clamp(x, s.gutter(), s.frame.w) - s.gutter() + s.slide.at(now)
+    s.on_row(row, (std.num.max(x, 0.0) / s.frame.letter + 0.5).to_u64())
+}

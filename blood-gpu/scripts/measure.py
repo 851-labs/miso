@@ -10,9 +10,9 @@ runs = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 toolchain = (root / ".toolchain").resolve()
 compiler = subprocess.check_output(["sh", root / "scripts/toolchain.sh"], text=True).strip()
 env = {**os.environ, "HOME": str(toolchain / "home"), "BLOOD_TOOLCHAIN": "local"}
-release = ["build", "miso_ui.main", "-o", "gallery"]
+release = ["build", "pixelbook.main", "-o", "gallery"]
 dev = [*release[:-1], "gallery-dev", "--dev"]
-image = ["build", "miso_ui.hot_reload", "--dev", "--emit", "dylib", "--state-type", "miso_ui.State", "-o", "image.dylib"]
+image = ["build", "pixelbook.hot_reload", "--dev", "--emit", "dylib", "--state-type", "pixelbook.State", "-o", "image.dylib"]
 
 
 def blood(folder, *arguments):
@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as folder:
     for command in [["check"], release, dev, image]:
         blood(folder, *command)
     report("Build, nothing changed", [blood(folder, *release) for _ in range(runs)])
-    for file in ["apps/miso-ui/sections/foundations/motion.blood", "pkg/kit/motion.blood"]:
+    for file in ["apps/pixelbook/sections/kit/foundations/motion.blood", "pkg/kit/motion.blood"]:
         name = file.split("/")[1]
         for number, (what, command) in enumerate([("check", ["check"]), ("build", release), ("dev build", dev), ("hot image", image)]):
             times = []

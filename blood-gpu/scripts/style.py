@@ -14,7 +14,7 @@ scripts/style-allowance.json lets it have:
            names the live part, the live part that names a screen, or files, processes, the network, the clock, the
            environment, chance and tasks anywhere but in the live part, the apps and the replays. The compiler lets all of it pass. Tests don't count.
   layout   a package whose name isn't its path, a package outside apps/ and pkg/, a package in the folder of an app that something else uses, or one in pkg/
-           that fewer than two apps need. GALLERIES and ALONE have the exceptions.
+           that fewer than two apps need. SHOWN and ALONE have the exceptions.
   cases    a place that hides a new case of one of our enums: `!(x is .A | .B)`, a `_ =>` or `other =>` beside
            cases, and in a package a list of all the cases of an enum of three or more without values: derive
            `std.Variants` and use `values()`. Free are numbers, words, what the engine or the language names,
@@ -77,31 +77,38 @@ NOT_OURS = ("pkg/ui/", "pkg/abi/")
 WIDEST = 120
 MOST_PARAMS = 8
 TOPS = ("apps", "pkg")
-# The gallery of an app may use that app's packages, and counts as that app.
-GALLERIES = {"pixelbook": "chat"}
+# Single packages of an app that a gallery shows as well, and why.
+SHOWN = {
+    ("apps/pixelbook", "apps/file-explorer/client/layouts"): "its pages were made when these were in the kit, and nothing else shows them",
+}
 # What is in pkg/ although fewer than two apps need it, and why.
 ALONE = {
     "pkg/appkit": "only the kit's tests use it",
     "pkg/remote": "the other apps have their workers inside, and nothing in it is about files",
     "pkg/interface_icons": "symbols for any app, though only the File Explorer needs one so far",
 }
-# The galleries: what their alerts ask about is made up.
-SHOWS = {"apps/miso-ui", "apps/pixelbook"}
+# The gallery: what its alerts ask about is made up.
+SHOWS = {"apps/pixelbook"}
 # Enums of which a place picks a few, like numbers or words: a new one changes nothing for the others.
 PICKED = {"HighlightRole", "Icon", "Key", "Language", "Symbol"}
 # What a package is, where its folder doesn't say it. In an app, `screens` and `live` do, and any other is a model.
 KINDS = {
     "pkg/core": "model", "pkg/settings": "model", "pkg/terminal": "model", "pkg/text": "model",
     "pkg/wording": "model",
-    "apps/chat/chrome": "screens", "apps/chat/samples": "screens", "apps/chat/shortcuts": "screens",
-    "apps/file-explorer/drags": "screens", "apps/file-explorer/panels": "screens", "apps/file-explorer/pictures": "screens", "apps/miso/panes": "screens", "pkg/block": "screens",
-    "pkg/brand": "screens", "apps/code/page_icons": "screens", "pkg/file_icons": "screens",
+    "apps/chat/chrome": "screens", "apps/chat/composer": "screens", "apps/chat/samples": "screens",
+    "apps/chat/shortcuts": "screens", "apps/chat/transcript": "screens",
+    "apps/file-explorer/client/outside": "model", "apps/file-explorer/client/views": "model",
+    "apps/miso/panes": "screens", "pkg/block": "screens",
+    "pkg/brand": "screens", "pkg/diff": "screens", "pkg/editor": "screens", "pkg/file_icons": "screens",
     "pkg/interface_icons": "screens", "pkg/kit": "screens", "pkg/quitting": "screens", "pkg/tree_icons": "screens", "pkg/ui": "screens",
-    "apps/chat/connection": "live", "apps/chat/desk": "live", "apps/file-explorer/crash-tester": "live",
-    "apps/file-explorer/backend": "live", "pkg/trial": "live",
+    "apps/chat/connection": "live", "apps/chat/desk": "live", "apps/file-explorer/server/crash-tester": "live",
+    "pkg/trial": "live",
     "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live", "pkg/remote": "live",
     "pkg/shell": "model", "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/worker": "live",
 }
+# The sides of an app, by the first folder in it. The two ends only know what is in `shared`, so that they can be two
+# programs, and even on two computers.
+SIDES = {"client": {"client", "shared"}, "server": {"server", "shared"}, "shared": {"shared"}}
 MAY_USE = {"model": {"model"}, "screens": {"model", "screens"}, "live": {"model", "live"}}
 # The lines of blood lint that count.
 COUNTED = re.compile(r": (?:warning lint\[|advice lint\[(?:unused_needs|unused_fails)\])")
@@ -138,8 +145,28 @@ def is_app(where):
     return where.startswith("apps/") and where.count("/") == 1
 
 
+def side(where):
+    """`client`, `server` or `shared`, for a package in one of these folders of an app. The crash tester is of both ends."""
+    if where == "apps/file-explorer/server/crash-tester":
+        return None
+    first = where.split("/")[2] if in_feature(where) else None
+    return first if first in SIDES and app_has_sides(where) else None
+
+
+def app_has_sides(where):
+    """The chat has a feature that is called `server`, and no sides: what it is a client of is Miso's own server."""
+    return where.split("/")[1] != "chat"
+
+
 def kind(where):
     last = where.split("/")[-1]
+    if side(where) and where not in KINDS:
+        if side(where) == "client":
+            # The window of the app, with everything in it, is as free as the app.
+            if where.endswith("/client"):
+                return None
+            return "live" if last in ("connection", "live") else "screens"
+        return "live" if side(where) == "server" else "model"
     if in_feature(where):
         return last if last in ("screens", "live") else KINDS.get(where, "model")
     return KINDS.get(where)
@@ -532,9 +559,13 @@ def layout():
     where_is = {called(file): where for where, file in files.items()}
     for where, file in files.items():
         name = where.split("/", 1)[1].replace("/", ".").replace("-", "_")
+        # pkg/terminal has that name: Miso Terminal draws with it.
+        if where.startswith("apps/terminal"):
+            name = "miso_" + name
         if called(file) != name:
             wrong[where].append(f"{where} is called `{called(file)}`: its path makes it `{name}`")
-        if where.startswith("apps/") and where.count("/") > 2 and where.split("/")[-1] not in ("screens", "live"):
+        if where.startswith("apps/") and where.count("/") > 2 and not side(where) and where not in KINDS \
+                and where.split("/")[-1] not in ("screens", "live"):
             wrong[where].append(f"{where}: a feature has only `screens` and `live` in it, and its model beside them")
     for folder in sorted(ROOT.iterdir()):
         if folder.is_dir() and folder.name not in (*TOPS, "build") and not folder.name.startswith("."):
@@ -542,8 +573,7 @@ def layout():
                 wrong[folder.name].append(f"{folder.name}/: packages are in apps/APP or in pkg/")
 
     def app(where):
-        name = where.split("/")[1] if where.startswith("apps/") else None
-        return GALLERIES.get(name, name)
+        return where.split("/")[1] if where.startswith("apps/") else None
 
     users = collections.defaultdict(set)
     for where, manifest in files.items():
@@ -553,7 +583,7 @@ def layout():
             {where_is[name] for name in declared(text, field) if name in where_is} for field in ("deps", "test_deps")
         )
         for target in sorted(deps | tests):
-            if app(target) not in (None, app(where)):
+            if app(target) not in (None, app(where)) and (where, target) not in SHOWN:
                 wrong[where].append(f"{where} uses {target}, which belongs to {app(target)}")
         for target in deps:
             users[target].add(where)
@@ -666,6 +696,9 @@ def uses():
         for name in sorted(targets):
             if crosses(kind(where), kind(where_is[name])):
                 crossed[where].append(f"{where} is a {kind(where)} package and uses `{name}`")
+            there = side(where_is[name])
+            if side(where) and there and there not in SIDES[side(where)]:
+                crossed[where].append(f"{where} is of the {side(where)} and uses `{name}`, which is of the {there}")
     for circle in circles({name_of[where]: targets for where, targets in used.items()}):
         crossed[where_is[circle[0]]].append(f"packages use each other: {', '.join(circle)}")
     return wrong, crossed
