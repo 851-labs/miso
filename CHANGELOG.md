@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Command-T in Miso opens a new tab that turns into the file you choose there, and Command-W closes tabs without ever closing the window while there are some, in the Metal prototype.
 - A message with a picture or a file shows its words again in Miso, in the Metal prototype.
 - Messages of more than one line have a little more room over and under their words in Miso, in the Metal prototype.
 - The folder picker of a new chat in Miso shows only the names of the folders, in the Metal prototype.
