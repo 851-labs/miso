@@ -53,8 +53,6 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/controls/fields.blood"
 , 0,
-#embed "../sections/file_marks.blood"
-, 0,
 #embed "../sections/kit/controls/find.blood"
 , 0,
 #embed "../sections/kit/display/folding.blood"
@@ -75,6 +73,8 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/content/markdown.blood"
 , 0,
+#embed "../sections/material_marks.blood"
+, 0,
 #embed "../sections/kit/window/materials.blood"
 , 0,
 #embed "../sections/kit/overlays/menus.blood"
@@ -92,6 +92,8 @@ static const unsigned char all[] = {
 #embed "../sections/kit/overlays/palette.blood"
 , 0,
 #embed "../sections/kit/window/panes.blood"
+, 0,
+#embed "../sections/pierre_marks.blood"
 , 0,
 #embed "../sections/kit/display/plots.blood"
 , 0,
@@ -126,8 +128,6 @@ static const unsigned char all[] = {
 #embed "../sections/kit/overlays/toasts.blood"
 , 0,
 #embed "../sections/kit/window/toolbar.blood"
-, 0,
-#embed "../sections/tree_marks.blood"
 , 0,
 #embed "../sections/kit/content/trees.blood"
 , 0,

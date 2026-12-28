@@ -1,4 +1,4 @@
-"""Turns Material Icon Theme's icons into the outlines and lists of names of pkg/file_icons. icons.py runs it."""
+"""Turns Material Icon Theme's icons into the outlines and lists of names of pkg/material_icons. icons.py runs it."""
 import json
 import math
 import re
@@ -7,7 +7,7 @@ from pathlib import Path
 
 from outlines import Fade, camel, outline, path, table, wrapped
 
-FILES = Path(__file__).resolve().parents[1] / "pkg/file_icons"
+FILES = Path(__file__).resolve().parents[1] / "pkg/material_icons"
 
 # The icons that OpenCode and Rune Kit chose out of about 1100. Every folder comes open and closed.
 CHOSEN = """
@@ -238,7 +238,7 @@ def write(theme: dict[str, str]) -> None:
         for look in ("", "-open") if icon.startswith("folder") else ("",):
             assert pale == (f"icons/{icon}{look}_light.svg" in theme), icon
             for shade in ("", "_light") if pale else ("",):
-                name = f"file.{icon}{look}".replace("_", "-") + shade.replace("_", ".")
+                name = f"material.{icon}{look}".replace("_", "-") + shade.replace("_", ".")
                 entries.append(outline(name, (GRID, GRID), layers(theme[f"icons/{icon}{look}{shade}.svg"])))
         called = icon.replace("_", "-")
         rows.append(f'        .{camel(icon)} => Facts {{ name: "{called}"' + (", pale: true" if pale else "") + " }\n")
@@ -262,7 +262,7 @@ def write(theme: dict[str, str]) -> None:
         "{ ui_add_outlines(shapes, sizeof shapes / sizeof shapes[0]); }\n"))
     cases = wrapped([camel(i) for i in icons], "    ", ", ")
     (FILES / "catalog.blood").write_text(
-        "/// Made by scripts/icons.py from Material Icon Theme 5.27.0. Don't edit it.\nnamespace file_icons\n\n"
+        "/// Made by scripts/icons.py from Material Icon Theme 5.27.0. Don't edit it.\nnamespace material_icons\n\n"
         f"@derive(Copy, Eq, Show, std.Variants)\npub enum Icon {{\n{cases}\n}}\n\n"
         "/// What an icon is called, and whether it has other colors for a light background.\n"
         "struct Facts { name: str, pale: bool = false }\n"
@@ -272,7 +272,7 @@ def write(theme: dict[str, str]) -> None:
         + lookup("NAMES", "Whole names of files.", of["fileNames"])
         + lookup("ENDINGS", "What follows a dot in the name of a file.", of["fileExtensions"])
         + lookup("FOLDERS", "Names of folders, without what `folder_icon` takes off.", bare))
-    print(f"{len(entries)} file icons, {(FILES / 'shapes.c').stat().st_size // 1024} KB, "
+    print(f"{len(entries)} of Material's icons, {(FILES / 'shapes.c').stat().st_size // 1024} KB, "
           f"{len(of['fileNames'])} names, {len(of['fileExtensions'])} endings, {len(bare)} folders")
 
 

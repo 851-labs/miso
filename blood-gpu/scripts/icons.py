@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turns SVG icons into the outlines that pkg/tree_icons and pkg/file_icons embed.
+"""Turns SVG icons into the outlines that pkg/pierre_icons and pkg/material_icons embed.
 
 Run it after a change to the lists below: python3 scripts/icons.py FOLDER
 
@@ -12,11 +12,11 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-import file_icons
+import material_icons
 from outlines import camel, outline, package, path, table, wrapped
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ROOT / "pkg/tree_icons"
+FILES = ROOT / "pkg/pierre_icons"
 # Drawings that are taken from the older version. 0.0.13 drew the whale of Docker anew, without its containers.
 OLDER = ["docker"]
 
@@ -141,19 +141,19 @@ def files(pierre: dict[str, str], other: dict[str, str]) -> None:
         box, parts = layers(dark)
         _, pale = layers(light)
         name = slug(icon)
-        entries.append(outline(f"tree.{name}", box, parts))
+        entries.append(outline(f"pierre.{name}", box, parts))
         ink = [next(p[3] for p in reversed(one) if p[3]) for one in (pale, parts)]
         under = [re.search(r"\.bg\{fill:(#\w+)\}", svg) for svg in (light, dark)]
         if under[0]:
             back, front = ([p for p in parts if (p[4] == "bg") == b] for b in (True, False))
             assert parts == back + front, icon
-            entries += [outline(f"tree.{name}.back", box, back), outline(f"tree.{name}.front", box, front)]
+            entries += [outline(f"pierre.{name}.back", box, back), outline(f"pierre.{name}.front", box, front)]
         facts[icon] = (name, ink, [m[1] for m in under] if under[0] else None)
     for icon, (ink, parts) in OWN.items():
-        entries.append(outline(f"tree.{icon}", (16, 16), [[path(d), cover, holes] for d, cover, holes in parts]))
+        entries.append(outline(f"pierre.{icon}", (16, 16), [[path(d), cover, holes] for d, cover, holes in parts]))
         facts[icon] = (icon, ink, None)
     box, parts = layers(other["svg/IconLock.svg"])
-    entries.append(outline("tree.lock", box, parts))
+    entries.append(outline("pierre.lock", box, parts))
     facts["lock"] = ("lock", GRAY, None)
 
     names, endings = {}, {}
@@ -193,12 +193,12 @@ def files(pierre: dict[str, str], other: dict[str, str]) -> None:
         "__attribute__((constructor)) static void add_shapes(void) "
         "{ ui_add_outlines(shapes, sizeof shapes / sizeof shapes[0]); }\n"))
     (FILES / "catalog.blood").write_text(
-        "/// Made by scripts/icons.py from Pierre's vscode-icons 0.0.14. Don't edit it.\nnamespace tree_icons\n\n"
+        "/// Made by scripts/icons.py from Pierre's vscode-icons 0.0.14. Don't edit it.\nnamespace pierre_icons\n\n"
         f"@derive(Copy, Eq, Show, std.Variants)\npub enum Icon {{\n{cases}\n}}\n\n"
         "/// What an icon is called, its color, and that of its other layer if it has two.\n"
         "struct Facts { name: str, ink: kit.Shades, under: Option<kit.Shades> = .None }\n"
         f"fn Icon.facts(i: Icon) -> Facts {{\n    match i {{\n{rows}    }}\n}}\n\n" + "\n".join(lookups))
-    print(f"{len(facts)} tree icons, {(FILES / 'shapes.c').stat().st_size // 1024} KB")
+    print(f"{len(facts)} of Pierre's icons, {(FILES / 'shapes.c').stat().st_size // 1024} KB")
 
 
 def main() -> None:
@@ -213,7 +213,7 @@ def main() -> None:
             assert svg in ours
             ours[svg] = older[svg]
     files(ours, other)
-    file_icons.write(package(folder, "material-icon-theme-5.27.0.tgz"))
+    material_icons.write(package(folder, "material-icon-theme-5.27.0.tgz"))
 
 
 if __name__ == "__main__":

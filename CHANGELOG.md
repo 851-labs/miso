@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The sets of icons for files are called after who made them: Pierre Icons and Material Icons, which were Tree Icons and File Icons. Choose Material Icons again in the settings of Miso Code if you had File Icons, in the Metal prototype.
 - Agents is now Miso, an app of its own with a new icon. The app with tabs and panes, which was called Miso, is now Miso Multiplexer. `./b app --install` installs both, in the Metal prototype.
 - Your chats, tabs and installed apps stay. macOS asks once more for the folders that each app may open, since both have a new identifier, in the Metal prototype.
 - Code scrolls under the toolbar, the tabs and the lines that stay at the top in Agents, with one blur behind them all. Scrolled sideways, it goes on under the line numbers, in Miso Code too. The words of code in a text are in the middle of their chip, in the Metal prototype.
