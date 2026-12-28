@@ -50,6 +50,29 @@ build/miso remove --apps /tmp/apps file-explorer
 
 `install` checks the whole file and prints what it says of itself with its SHA-256. Nobody signs these files yet. `--apps` names a folder for a trial: without it the apps go to `Library/Application Support/Miso Apps` in the home of whoever runs it. A command ends with 1 when something didn’t work and with 2 when it wasn’t understood. `build/miso pack DESCRIPTION.json OUT` packs any other program.
 
+### Show a change to the person who asked for it
+
+```sh
+./b preview code --says "The headers of functions stay in sight"   # your version, beside the installed one
+./b install code                                                   # once it is approved and on main
+```
+
+`./b preview` builds the app from your checkout and brings it into the Miso that is open. It comes in a tab behind the one that shows, with a dot, so it takes neither the keyboard nor the window. The installed app stays as it is. `--says` is one line on what to look at: the header of the pane and the list of apps show it. Without it that is the last commit. Run it again after a change, and the pane asks whether to reload.
+
+- Each branch has its own preview of an app. `--name` gives it another name, for two at once. `build/miso list` shows them, and `build/miso remove preview/NAME` takes one away. After a week the next preview does.
+- It is the real app, with the person’s own settings and files. When a change could damage those, or needs an example, name a trial after `--`, as in `./b preview code -- --data /tmp/trial /tmp/project`. A pane takes only words without a `|`.
+- A change of the kit shows in `./b preview miso-ui`. One of Miso itself can’t be in a pane: `./b preview miso` opens a second window with tabs of its own, which does come to the front.
+- `./b install` puts an app into Miso for good. Raise the version in its `miso.json` first, or a pane that is open doesn’t notice.
+
+## Miso.app
+
+```sh
+./b app              # build/Miso.app
+./b app --install    # and into Applications
+```
+
+`apps/miso/VERSION` has its version. It is signed for this Mac only: giving it to others takes a Developer ID and Apple’s notarization, which nothing here does yet. A Miso that is open keeps running as it was until it is opened again. The apps, the previews and the layout are outside of it and stay.
+
 ## Flags
 
 A story or a section can follow without `--page`.

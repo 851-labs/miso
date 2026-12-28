@@ -8,6 +8,8 @@
 - Save a reply about once a second while it’s being written instead of on every piece of text. If the server is killed, the last second of a reply can be lost.
 - Save a conversation as one ordered history of messages, tool calls, plans and answered questions. Tool calls keep their command and exit code, or the file and the lines changed. `thread.read` returns `entries` instead of `items`, and `interaction.read` is gone. This version needs a new profile: it won’t open one from an earlier version, and leaves it untouched.
 - Run your shell in Miso Terminal, a new app of the Metal prototype: tabs, search, links to the web, and a question before a program that still runs is closed.
+- Miso 0.1.0 is an app for your Mac, built with `./b app --install`. It comes without other apps.
+- Look at someone’s unfinished version of an app in a tab of Miso, beside the one you have, and reload it when there is a newer one.
 - Open Miso Code in a pane of Miso, in the Metal prototype. The settings window of an app in a pane takes the keyboard, and gives it back to the pane when it closes.
 - Share files and look at them with Quick Look from the File Explorer in a pane of Miso, in the Metal prototype.
 - Give every pane of Miso a rounded card with its name and buttons to split, move, zoom and close it, and show the tabs as pills with the icon of their app, in the Metal prototype.
