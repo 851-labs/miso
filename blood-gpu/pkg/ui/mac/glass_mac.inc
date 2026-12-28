@@ -18,7 +18,7 @@ __attribute__((used)) static const char ui_third_party_notices[] = {
 #define GLASS_SEEN 64u
 
 // How far the shadow of raised glass goes.
-#define GLASS_SHADOW 40.0f
+#define GLASS_SHADOW 46.0f
 
 // How much of each kind the frame has drawn so far. The base layer comes first in every array.
 typedef struct { uint32_t quads, tris, images, strokes, icons, glyphs; } GlassUnder;
@@ -194,12 +194,15 @@ static bool glass_texture(UiMetal *m, GlassCut *cut) {
     td.mipmapLevelCount = MIN(td.mipmapLevelCount, GLASS_LEVELS);
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModePrivate;
-    *cut = (GlassCut){ .tex = [m->device newTextureWithDescriptor:td] };
+    MTLTextureDescriptor *near = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:td.pixelFormat width:w * 2u height:h * 2u mipmapped:NO];
+    near.usage = td.usage;
+    near.storageMode = td.storageMode;
+    *cut = (GlassCut){ .tex = [m->device newTextureWithDescriptor:td], .near = [m->device newTextureWithDescriptor:near] };
     for (NSUInteger i = 0; i < td.mipmapLevelCount; i++) {
         cut->level[i] = [cut->tex newTextureViewWithPixelFormat:td.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(i, 1u) slices:NSMakeRange(0u, 1u)];
         if (!cut->level[i]) { *cut = (GlassCut){ 0 }; return false; }
     }
-    return cut->tex != nil;
+    return cut->tex != nil && cut->near != nil;
 }
 
 // The places that the glass in [from, to) of the list can see, apart from each other.
@@ -247,7 +250,7 @@ static void glass_watches(const QuadInst *quads, const uint32_t *ix, uint32_t fr
         if (!slot || slot >= GLASS_SEEN) continue;
         w->box[w->n] = quad_box(q);
         w->slot[w->n] = slot;
-        w->known[w->n] = (uint32_t)(float)q->shadow[0] >> 8u;
+        w->known[w->n] = (uint32_t)(float)q->shadow[0] >> 8u & 3u;
         w->dark[w->n] = w->known[w->n] ? w->known[w->n] == 2u : (uint32_t)(float)q->shadow[1] & 1u;
         w->group[w->n] = (uint32_t)(float)q->shadow[0] & 255u;
         w->n++;
@@ -285,9 +288,25 @@ static void glass_tell(UiMetal *m, const GlassPass *p, const GlassWatches *w) {
     }];
 }
 
+// What is under the glass with a texel for each point, which is how AppKit's glass sees it.
+static bool glass_near(UiMetal *m, const GlassPass *p, const GlassCut *cut) {
+    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+    d.colorAttachments[0].texture = cut->near;
+    d.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    d.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [p->cb renderCommandEncoderWithDescriptor:d];
+    if (!e) return false;
+    float half_pt[2] = { 0.25f / (float)m->width_pt, 0.25f / (float)m->height_pt };
+    [e setRenderPipelineState:p->psos->state[PIPE_BLUR_FIRST]];
+    [e setFragmentTexture:p->target atIndex:0];
+    [e setFragmentBytes:half_pt length:sizeof(half_pt) atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; ui_probe_draw();
+    [e endEncoding];
+    return true;
+}
+
 // Every level is drawn whole, so that none has a texel that was never set.
 static bool glass_blur(UiMetal *m, const GlassPass *p, const GlassCut *cut, const GlassWatches *w) {
-    float scale = p->f->uniforms.scale;
     NSUInteger levels = cut->tex.mipmapLevelCount;
     __strong id<MTLBuffer> *seen = &m->glass_seen[p->f->ri];
     if (w->n && !*seen) *seen = [m->device newBufferWithLength:GLASS_SEEN * sizeof(float) options:MTLResourceStorageModeShared];
@@ -298,10 +317,8 @@ static bool glass_blur(UiMetal *m, const GlassPass *p, const GlassCut *cut, cons
         bp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> be = [p->cb renderCommandEncoderWithDescriptor:bp];
         if (!be) return false;
-        [be setRenderPipelineState:p->psos->state[i ? PIPE_BLUR : PIPE_BLUR_FIRST]];
-        [be setFragmentTexture:i ? cut->level[i - 1u] : p->target atIndex:0];
-        float half_pt[2] = { 0.5f * scale / (float)p->target.width, 0.5f * scale / (float)p->target.height };
-        if (i == 0u) [be setFragmentBytes:half_pt length:sizeof(half_pt) atIndex:0];
+        [be setRenderPipelineState:p->psos->state[PIPE_BLUR]];
+        [be setFragmentTexture:i ? cut->level[i - 1u] : cut->near atIndex:0];
         [be drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; ui_probe_draw();
         // One pixel in the pass of the last level looks at the ones before it.
         if (w->n && *seen && i > 0u && i + 1u == levels) {
@@ -498,7 +515,7 @@ static id<MTLRenderCommandEncoder> glass_look(UiMetal *m, id<MTLRenderCommandEnc
     [enc endEncoding];
     if (bar && !film_blur(m, p, &cut->bars, bars, VEIL_BAR)) return nil;
     if (material && !film_blur(m, p, &cut->materials, materials, VEIL_MATERIAL)) return nil;
-    if (glass && !glass_blur(m, p, cut, &w)) return nil;
+    if (glass && (!glass_near(m, p, cut) || !glass_blur(m, p, cut, &w))) return nil;
     if (glass && w.n && m->glass_seen[p->f->ri] && cut->tex.mipmapLevelCount > 1u) glass_tell(m, p, &w);
     MTLRenderPassDescriptor *op = [MTLRenderPassDescriptor renderPassDescriptor];
     op.colorAttachments[0].texture = p->target;
@@ -562,7 +579,7 @@ static id<MTLRenderCommandEncoder> glass_draw(UiMetal *m, id<MTLRenderCommandEnc
             lift = fmaxf(lift, (float)quads[ix[k]].border[2]);
         }
         // Room for the shadow.
-        if (glass) box = box_grow(box, 2.0f + 38.0f * lift);
+        if (glass) box = box_grow(box, 2.0f + (GLASS_SHADOW - 2.0f) * fminf(2.0f * lift, 1.0f));
         simd_float4 rect = { box.x, box.y, box.z - box.x, box.w - box.y };
         UiPipeline pipe = glass ? PIPE_GLASS : PIPE_EDGE;
         id<MTLTexture> look = cut->tex;
@@ -581,6 +598,7 @@ static id<MTLRenderCommandEncoder> glass_draw(UiMetal *m, id<MTLRenderCommandEnc
             [enc setFragmentBytes:&place length:sizeof(place) atIndex:6];
         }
         [enc setFragmentTexture:look atIndex:0];
+        if (glass) [enc setFragmentTexture:cut->near atIndex:1];
         [enc setRenderPipelineState:p->psos->state[pipe]];
         [enc setVertexBytes:&rect length:sizeof(rect) atIndex:0];
         [enc setFragmentBytes:ix length:sizeof(ix) atIndex:3];

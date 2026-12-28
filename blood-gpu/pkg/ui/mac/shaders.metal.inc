@@ -1240,7 +1240,7 @@ struct GlassEdge {
     float2 out;
 };
 
-// The continuous corners of Core Animation, which turn into a plain circle on pills.
+// The continuous corners of Core Animation, which turn into a plain circle where there is no room for them.
 static inline GlassEdge glass_edge(float2 p, float2 half_size, float radius) {
     float most = max(min(half_size.x, half_size.y), 0.5f);
     float r = clamp(radius, 0.0f, most);
@@ -1248,8 +1248,11 @@ static inline GlassEdge glass_edge(float2 p, float2 half_size, float radius) {
     float2 q = abs(p) - half_size;
     float2 flat = q.x > q.y ? float2(1.0f, 0.0f) : float2(0.0f, 1.0f);
     if (r < 0.25f) return GlassEdge { length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f), flat * side };
-    float circle = smoothstep(most * 0.65f, most * 0.98f, r);
-    float2 in = q + r * mix(SMOOTH_REACH, 1.0f, circle);
+    // A capsule has room for the smooth way into the curve along its sides, and none at its ends.
+    float2 full = smoothstep(half_size * 0.65f, half_size * 0.98f, float2(r)), arc = max(q + r, 0.0f);
+    float circle = mix(full.x, full.y, arc.x / max(arc.x + arc.y, 1e-4f));
+    // Which way is out turns at once on a capsule, as if its end was a plain half circle.
+    float2 in = q + r * mix(SMOOTH_REACH, 1.0f, max(full.x, full.y));
     float2 c = max(float2(0.0f), in);
     float c_len = length(c);
     return GlassEdge { corner_edge(q, r, circle), (c_len > 1e-5f ? c / c_len : flat) * side };
@@ -1265,9 +1268,8 @@ struct GlassAt {
     float4 look;
     float4 tint;
     float4 solid;
-    // Half the shorter side, and how much the piece is a card and how much a bar. Large glass bends light over
-    // a wider rim and blurs more. A button is neither.
-    float half_min, card, bar;
+    // Half the shorter side, and how much of a card the piece is: 0 for buttons and bars. Large glass blurs more.
+    float half_min, card;
     float clip;
     float2 slope;
     // From the light look at 0 to the dark one at 1.
@@ -1279,13 +1281,13 @@ static inline GlassAt glass_piece(float2 pt, device const QuadInst &q, device co
     float2 p = pt - (q.rect.xy + half_size);
     GlassEdge e = glass_edge(p, half_size, quad_corner_radius(p, q.radii));
     float half_min = max(min(half_size.x, half_size.y), 1.0f);
-    float card = smoothstep(22.0f, 64.0f, half_min), bar = smoothstep(20.0f, 28.0f, half_min);
+    float card = smoothstep(26.0f, 80.0f, half_min);
     // The rim of large glass faces a little towards its middle.
     float2 oval = float2(p.x, p.y * half_size.x / max(half_size.y, 1.0f));
     float oval_len = length(oval);
-    if (oval_len > 1e-4f) e.out = mix(e.out, oval / oval_len, 0.5f * float(q.border.x) * max(card, bar * 0.25f));
+    if (oval_len > 1e-4f) e.out = mix(e.out, oval / oval_len, 0.5f * float(q.border.x) * card);
     return GlassAt {
-        e.d, e.out, float4(q.border), to_target(float4(q.fill)), to_target(float4(q.second_ink)), half_min, card, bar,
+        e.d, e.out, float4(q.border), to_target(float4(q.fill)), to_target(float4(q.second_ink)), half_min, card,
         glass_clip(q, clips, pt, aa), float2(0.0f),
         (uint(q.shadow.y) & 2u) != 0u ? float(uint(q.shadow.y) & 1u) : float(q.second_ink.w)
     };
@@ -1304,7 +1306,6 @@ static inline GlassAt glass_at(float2 pt, device const QuadInst *quads, constant
         a.solid = mix(a.solid, b.solid, t);
         a.half_min = mix(a.half_min, b.half_min, t);
         a.card = mix(a.card, b.card, t);
-        a.bar = mix(a.bar, b.bar, t);
         a.clip = mix(a.clip, b.clip, t);
         a.night = mix(a.night, b.night, t);
     }
@@ -1368,26 +1369,32 @@ static inline float3 glass_dim(float3 c, float frost) {
     return c * sqrt(kept / light);
 }
 
+// Large glass takes more of bright things away.
+static inline float glass_press(float half_min) { return mix(0.4f, 0.65f, saturate((half_min - 32.0f) / 20.0f)); }
+
 // The tone of glass over `c`. `press` is how much of bright things it takes away where it is dark. Without frost
 // it is the same in light and dark: a veil of light, measured on macOS 27.2.
-static inline float3 glass_tone(float3 c, float frost, float press, bool dark) {
-    float3 veil = glass_grade(c, 1.081f, 0.125f, 0.956f);
+static inline float3 glass_tone(float3 c, float frost, float press, bool dark, bool plain) {
+    // Between clear and regular, strong colors would come too close to the words on them.
+    float3 veil = glass_grade(c, 1.081f, 0.125f, plain ? 1.066f : mix(1.066f, 0.956f, smoothstep(0.0f, 0.3f, frost)));
     if (frost <= 0.0f) return veil;
-    float3 full = dark ? glass_dim(glass_grade(glass_press_bright(c, press), 1.125f, 0.125f, 1.3f), frost)
+    float3 full = dark ? glass_grade(glass_press_bright(c, press), 1.125f, 0.125f, 1.3f)
         : glass_grade(glass_press_bright(c, 0.06f), 1.03f, 0.4f, 1.2f) * 0.8f + 0.2f;
+    if (dark && !plain) full = glass_dim(full, frost);
     float3 out = mix(veil, full, frost);
-    if (dark) return out;
+    if (dark || plain) return out;
     // Less frosted, light glass over something dark needs some more light for dark words. The Mac's has it already.
     float light = sqrt(glass_luma(out * out));
     return mix(out, float3(1.0f), max(mix(0.55f, 0.51f, saturate((frost - 0.7f) / 0.3f)) - light, 0.0f) / (1.0f - light) * smoothstep(0.3f, 0.7f, frost));
 }
 
-// The color that light along the rim has over `c`.
-static inline float3 glass_shine(float3 c) {
-    return clamp(float3(
+// The color that light along the rim has over `c`. Clear glass has more of it.
+static inline float3 glass_shine(float3 c, float frost) {
+    float3 full = float3(
         dot(c, float3(1.1202f, -0.1894f, -0.0190f)),
         dot(c, float3(-0.0563f, 0.9871f, -0.0191f)),
-        dot(c, float3(-0.0563f, -0.1893f, 1.1574f))) + 0.1471f, -0.75f, 1.0f);
+        dot(c, float3(-0.0563f, -0.1893f, 1.1574f))) + 0.1471f;
+    return clamp(mix(1.337f * c - 0.075f * glass_luma(c) + 0.2f, full, frost), -0.75f, 1.0f);
 }
 
 // About 1 - the integral of a Gaussian, from -2 to 2.
@@ -1395,6 +1402,9 @@ static inline float glass_fall(float x) {
     float t = clamp(x, -2.0f, 2.0f), t2 = t * t;
     return ((((0.00295448f * t2 - 0.0344543f) * t2 + 0.168213f) * t2 - 0.560546f) * t) + 0.5f;
 }
+
+// How far the shadow of raised glass has come away from it, 0..1.
+static inline float glass_drop(float lift) { return clamp(2.0f * lift, 0.01f, 1.0f); }
 
 // Light that comes from `facing` = 1, on what `spread` still faces it.
 static inline float glass_lit(float facing, float spread) { return saturate((facing - spread) / (1.0f - spread)); }
@@ -1410,37 +1420,41 @@ static inline float3 glass_tinted(float3 c, float4 tint, bool dark) {
     return mix(c, mix(mix(t, cover, smoothstep(0.35f, 0.75f, tint.a)), through, strength), tint.a);
 }
 
-// What is seen through the glass at `pt`, before any light on it. `sharp` is what is right under this pixel.
-static inline float3 glass_body(float2 pt, GlassAt a, float frost, bool dark, float3 sharp, float2 viewport, texture2d<float> blur) {
+// The blurs of glass are steps: `near` has a texel for each point, and each level of `blur` is wider than the one
+// before. Between two of them it is a mix, also in AppKit.
+static inline float3 glass_seen(texture2d<float> near, texture2d<float> blur, float2 uv, float lod) {
+    float3 wide = blur.sample(GLASS_SAMPLER, uv, level(max(lod - 1.0f, 0.0f))).rgb;
+    return lod >= 1.0f ? wide : mix(near.sample(GLASS_SAMPLER, uv).rgb, wide, max(lod, 0.0f));
+}
+
+// What is seen through the glass at `pt`, before any light on it.
+static inline float3 glass_body(float2 pt, GlassAt a, float frost, bool dark, bool plain, float2 viewport, texture2d<float> blur, texture2d<float> near) {
     float2 uv = pt / viewport, out = a.out / viewport;
     float depth = -a.d;
-    float large = mix(saturate(a.half_min / 40.0f), max(a.card, a.bar * 0.34f), frost), finer = 1.0f - max(a.card, a.bar * 0.85f);
     // The blur changes with how deep under the glass the light comes from.
     float deep = 0.8f * a.card, shallow = 0.4f * a.card;
-    float inner = glass_bend(depth, mix(6.0f, 20.0f, large), mix(-12.0f, -60.0f, large));
-    float outer = glass_bend(depth, mix(16.0f, 39.2f, large), mix(16.0f, 49.0f, large));
+    // The rim is as wide and bends as much as half the height of the glass says, clear glass more, up to a limit.
+    float inner = -glass_bend(depth, min(20.0f, mix(0.72f, 0.5f, frost) * a.half_min), min(60.0f, mix(1.3f, 1.0f, frost) * a.half_min));
+    float outer = glass_bend(depth, mix(16.0f, 30.0f, a.card), mix(16.0f, 32.0f, a.card));
     float2 from = float2(inner, outer) - depth;
     float2 radius = mix(float2(deep), float2(shallow), saturate((from + a.half_min) / max(a.half_min - 1.0f, 1e-4f)));
-    radius = mix(float2(0.5f), 5.0f * mix(radius, float2(0.5f), saturate(from + 1.0f)), frost);
-    float2 lod = max(float2(glass_level(radius.x), glass_level(radius.y)) - finer, 0.0f);
+    radius = mix(mix(float2(1.5f), float2(0.75f), saturate((from + a.half_min) / a.half_min)), 10.0f * mix(radius, float2(0.5f), saturate(from + 1.0f)), frost);
+    float2 lod = float2(glass_level(radius.x), glass_level(radius.y));
 
-    float3 seen = blur.sample(GLASS_SAMPLER, uv + inner * out, level(lod.x)).rgb;
-    // The finest level is a little blurred. What isn't bent or blurred at all is taken from under this pixel.
-    seen = mix(sharp, seen, max(smoothstep(0.1f, 0.6f, radius.x), smoothstep(0.1f, 1.0f, abs(inner))));
+    float3 seen = glass_seen(near, blur, uv + inner * out, lod.x);
     // The same place again, blurred and not bent, darkens it on dark glass and lightens it on light.
-    float soft_lod = max(glass_level(8.0f) - finer, 0.0f);
-    float2 off = soft_lod * 0.25f / float2(blur.get_width(), blur.get_height());
-    float3 soft = 0.5f * (blur.sample(GLASS_SAMPLER, uv + off, level(soft_lod)).rgb + blur.sample(GLASS_SAMPLER, uv - off, level(soft_lod)).rgb);
+    float soft_lod = glass_level(16.0f);
+    float3 soft = glass_seen(near, blur, uv, soft_lod);
     float3 c = mix(mix(seen, dark ? min(seen, soft) : max(seen, soft), 0.9f * frost), soft, 0.5f * frost);
     // The very edge shows what lies around the glass.
-    c = mix(c, blur.sample(GLASS_SAMPLER, uv + outer * out, level(lod.y)).rgb, 0.6f * saturate(a.d + 1.0f));
-    c = glass_tone(c, frost, mix(0.4f, 0.65f, saturate((a.half_min - 32.0f) / 20.0f)), dark);
+    c = mix(c, glass_seen(near, blur, uv + outer * out, lod.y), 0.6f * frost * saturate(a.d + 1.0f));
+    c = glass_tone(c, frost, glass_press(a.half_min), dark, plain);
 
     // Large glass takes on the color of all that is around it.
-    float bleed = mix(0.0f, dark ? 0.8f : 0.5f, max(a.card, a.bar * 0.42f)) * frost;
+    float bleed = mix(0.0f, dark ? 0.8f : 0.5f, a.card) * frost;
     if (bleed > 0.001f) {
         float far = glass_bend(depth, 68.6f, 68.6f);
-        float3 around = blur.sample(GLASS_SAMPLER, uv + far * out, level(glass_level(68.6f))).rgb;
+        float3 around = glass_seen(near, blur, uv + far * out, glass_level(68.6f));
         around = dark ? glass_grade(around, 0.5f, 0.125f, 1.0f) : glass_grade(around, 1.0f, 0.9f, 1.2f);
         float luma = saturate(glass_luma(c)), room = dark ? 1.0f - luma : luma;
         float part = room * room * saturate(1.0f - a.d);
@@ -1452,21 +1466,21 @@ static inline float3 glass_body(float2 pt, GlassAt a, float frost, bool dark, fl
 // Glass: see glass_body. Light runs along its rim, and a thin dark line and a soft shadow lie around it.
 // `under` is what the pixel shows without the glass, when the GPU can read it.
 static inline QuadFOut glass_draw(
-    bool dark, float4 pos, float2 pt, float3 under, GlassAt a, float2 shadows, float4 lanes, constant FrameUniforms &u, texture2d<float> blur
+    bool dark, float4 pos, float2 pt, float3 under, GlassAt a, float2 shadows, float4 lanes, constant FrameUniforms &u, texture2d<float> blur, texture2d<float> near
 ) {
     uint tone = uint(lanes.y);
-    bool solid = (tone & 2u) != 0u, contrast = (tone & 4u) != 0u;
+    bool solid = (tone & 2u) != 0u, contrast = (tone & 4u) != 0u, plain = (uint(lanes.x) & 1024u) != 0u;
     float px = 1.0f / max(u.scale, 1.0f), aa = 0.5f * px;
     float frost = a.look.x, press = a.look.y, lift = a.look.z, shade = lanes.z, shine = lanes.w;
     float cov = saturate(0.5f - a.d / px), depth = -a.d;
 
     float3 face = a.solid.rgb;
     if (!solid && cov > 0.0f) {
-        face = glass_body(pt + a.slope * 40.0f, a, frost, dark, under, max(u.viewport_pt, float2(1.0f)), blur);
+        face = glass_body(pt + a.slope * 40.0f, a, frost, dark, plain, max(u.viewport_pt, float2(1.0f)), blur, near);
         face = saturate(face - a.slope.y * 0.5f);
         // A faint shadow of the upper rim on the inside.
         float ring = shadows.y / 5.0f;
-        face *= 1.0f - 0.06f * saturate(glass_fall(ring * 0.7071f) - glass_fall((ring + 0.8f) * 0.7071f));
+        face *= 1.0f - 0.06f * frost * saturate(glass_fall(ring * 0.7071f) - glass_fall((ring + 0.8f) * 0.7071f));
     }
     if (cov > 0.0f) {
         face = solid ? face * (1.0f - a.tint.a) + a.tint.rgb : glass_tinted(face, a.tint, dark);
@@ -1479,7 +1493,7 @@ static inline QuadFOut glass_draw(
         float spread = dark ? 0.258819f : -0.275637f;
         float k = (1.0f - cov) * saturate((0.5f - a.d) / px + 0.5f);
         float l = glass_lit(a.out.x, spread) * k, r = glass_lit(-a.out.x, spread) * k;
-        line = (l / (1.5f - 0.5f * l) + r / (1.5f - 0.5f * r)) * min(shine, 1.0f);
+        line = (l / (1.5f - 0.5f * l) + r / (1.5f - 0.5f * r)) * 0.95f * min(shine, 1.0f);
     }
     // Light falls on the rim from above and leaves it at the bottom: a bright line, and a glow behind it.
     float light = 0.0f;
@@ -1489,26 +1503,26 @@ static inline QuadFOut glass_draw(
         float edge = depth < 1.0f ? (1.0f - 0.75f * saturate(depth)) * in * saturate((1.0f - depth) / px + 0.5f) : 0.0f;
         float glow = (1.0f - saturate(depth / 8.0f)) * in;
         float top = glass_lit(-a.out.y, wide) * glow, bottom = glass_lit(a.out.y, wide) * glow;
-        light = saturate(shine * ((glass_lit(-a.out.y, narrow) + glass_lit(a.out.y, narrow)) * edge
-            + top / (12.3333f - 11.3333f * top) + bottom / (12.3333f - 11.3333f * bottom)));
+        // The line is brighter than the color it goes to: it can be over 1.
+        light = shine * ((glass_lit(-a.out.y, narrow) + glass_lit(a.out.y, narrow)) * edge
+            + top / (12.3333f - 11.3333f * top) + bottom / (12.3333f - 11.3333f * bottom));
     }
 
     float3 c = face;
     float hidden = cov;
     if (cov < 1.0f) {
-        float3 toned = min(glass_tone(under, 1.0f, 0.65f, dark), under);
+        float3 toned = min(glass_tone(under, frost, glass_press(a.half_min), dark, plain), under);
         c = face * cov + mix(under, toned, line) * (1.0f - cov);
         c = saturate(c * (1.0f - 0.25f * line * (3.0f - 2.0f * c)));
-        hidden = cov + (1.0f - cov) * max(line, light);
+        hidden = cov + (1.0f - cov) * min(max(line, light), 1.0f);
     }
-    c = saturate(c * (1.0f - light) + glass_shine(c) * light) - under * (1.0f - hidden);
+    c = saturate(c * (1.0f - light) + glass_shine(c, frost) * light) - under * (1.0f - hidden);
     if (solid || contrast) {
         float edge = saturate(1.0f + (a.d + aa) / max(px, 0.5f)) * cov;
         c = mix(c, float3(dark ? hidden : 0.0f), edge * (contrast ? 0.7f : 0.12f));
     }
-    // What floats has a shadow on what is under it.
-    float fall = saturate(1.0f - max(shadows.x, 0.0f) / mix(8.0f, 30.0f, lift));
-    float shadow = saturate((dark ? 0.24f : 0.16f) * lift * fall * fall * shade);
+    // What floats has a shadow on what is under it: a Gaussian of 17 points. AppKit's large glass has that of a lift of 0.5.
+    float shadow = saturate((dark ? 0.358f : 0.24f) * lift * glass_fall(shadows.x / (24.0f * glass_drop(lift))) * shade);
     c = max(c + ign_dither(pos.xy) * hidden, float3(0.0f));
 
     float k = a.clip * a.look.w;
@@ -1574,11 +1588,12 @@ static inline QuadFOut glass_lens(
     constant uint *ix              [[buffer(3)]], \
     constant float2 &target_px     [[buffer(4)]], \
     constant uint &count           [[buffer(5)]], \
-    texture2d<float> blur          [[texture(0)]]
+    texture2d<float> blur          [[texture(0)]], \
+    texture2d<float> near          [[texture(1)]]
 
 static inline QuadFOut glass_pixel(
     float4 pos, float3 under, device const QuadInst *quads, constant FrameUniforms &u, device const ClipRect *clips,
-    constant uint *ix, float2 target_px, uint count, texture2d<float> blur
+    constant uint *ix, float2 target_px, uint count, texture2d<float> blur, texture2d<float> near
 ) {
     float2 pt = frag_pt(pos, u.viewport_pt, target_px, u.scale);
     float aa = 0.5f / max(u.scale, 1.0f);
@@ -1587,25 +1602,27 @@ static inline QuadFOut glass_pixel(
     a.slope = glass_ripples(pt, quads, ix, count);
     a.out = normalize(a.out + a.slope + float2(1e-5f, 0.0f));
     float2 shadows = float2(1e3f);
-    if (a.d > -1.0f && a.look.z > 0.0f) shadows.x = glass_at(pt - float2(0.0f, 8.0f * a.look.z), quads, ix, count, clips, aa).d;
     float4 lanes = float4(quads[ix[0]].shadow);
-    if ((uint(lanes.y) & 8u) != 0u) return glass_lens(pos, pt, under, a, shadows.x, lanes, u, blur);
+    bool lens = (uint(lanes.y) & 8u) != 0u;
+    float drop = 8.0f * (lens ? a.look.z : glass_drop(a.look.z));
+    if (a.d > -1.0f && a.look.z > 0.0f) shadows.x = glass_at(pt - float2(0.0f, drop), quads, ix, count, clips, aa).d;
+    if (lens) return glass_lens(pos, pt, under, a, shadows.x, lanes, u, blur);
     if (a.d < 1.0f) shadows.y = glass_at(pt - float2(0.0f, 8.0f), quads, ix, count, clips, aa).d;
-    if (a.night <= 0.0f || a.night >= 1.0f) return glass_draw(a.night > 0.5f, pos, pt, under, a, shadows, lanes, u, blur);
+    if (a.night <= 0.0f || a.night >= 1.0f) return glass_draw(a.night > 0.5f, pos, pt, under, a, shadows, lanes, u, blur, near);
     // On its way from one look to the other.
-    QuadFOut day = glass_draw(false, pos, pt, under, a, shadows, lanes, u, blur);
-    QuadFOut night = glass_draw(true, pos, pt, under, a, shadows, lanes, u, blur);
+    QuadFOut day = glass_draw(false, pos, pt, under, a, shadows, lanes, u, blur, near);
+    QuadFOut night = glass_draw(true, pos, pt, under, a, shadows, lanes, u, blur, near);
     return QuadFOut { mix(day.color, night.color, a.night), mix(day.mask, night.mask, a.night) };
 }
 
 fragment QuadFOut fs_glass(GLASS_ARGS, float4 under [[color(0)]]) {
-    return glass_pixel(in.pos, under.rgb, quads, u, clips, ix, target_px, count, blur);
+    return glass_pixel(in.pos, under.rgb, quads, u, clips, ix, target_px, count, blur, near);
 }
 
 // For GPUs that can't read what they draw on.
 fragment QuadFOut fs_glass_plain(GLASS_ARGS) {
     float3 under = blur.sample(GLASS_SAMPLER, in.pos.xy / target_px, level(0.0f)).rgb;
-    return glass_pixel(in.pos, under, quads, u, clips, ix, target_px, count, blur);
+    return glass_pixel(in.pos, under, quads, u, clips, ix, target_px, count, blur, near);
 }
 
 // One new glyph or icon, drawn into its atlas from the staging buffer (uploads_mac.inc).

@@ -9,11 +9,16 @@
 #include "harness.h"
 #include "metal_mac.m"
 
-enum { W = 1000, H = 700, SCALE = 2, PW = W * SCALE, PH = H * SCALE, FIELDS = 26, PICTURES = 4 };
+enum { W = 1000, H = 700, SCALE = 2, PW = W * SCALE, PH = H * SCALE, FIELDS = 27, PICTURES = 4 };
 enum { BAR = 1000, GLASS = 2000 }; // Sorts below BAR are values of NSVisualEffectMaterial, those from GLASS on glass styles.
 
 typedef struct { const char *name; int sort; bool dark, active; QuadInst quad; } Case;
 typedef struct { double most, sum, n; } Off;
+
+// How far around glass counts too, in points: its shadow lies there.
+#define AROUND 12.0f
+#define GLASS_MEAN 0.9
+#define GLASS_MOST 125.0
 
 static bool g_active;
 @interface QuietWindow : NSWindow
@@ -191,11 +196,11 @@ static void draw_ours(UiMetal *m, const Case *cases, int n) {
     CHECK(ui_metal_read_pixels(m, ours, sizeof(ours)) == sizeof(ours));
 }
 
-static Off compare(const QuadInst *q) {
+static Off compare(const QuadInst *q, float around) {
     Off off = { 0 };
-    int x0 = (int)(q->rect[0] * SCALE), y0 = (int)(q->rect[1] * SCALE);
-    for (int y = y0; y < y0 + (int)(q->rect[3] * SCALE); y++) {
-        for (int x = x0; x < x0 + (int)(q->rect[2] * SCALE); x++) {
+    int x0 = (int)((q->rect[0] - around) * SCALE), y0 = (int)((q->rect[1] - around) * SCALE);
+    for (int y = y0; y < y0 + (int)((q->rect[3] + 2.0f * around) * SCALE); y++) {
+        for (int x = x0; x < x0 + (int)((q->rect[2] + 2.0f * around) * SCALE); x++) {
             const uint8_t *a = native + (y * PW + x) * 4, *b = ours + (y * PW + x) * 4;
             // Our target is BGRA.
             for (int k = 0; k < 3; k++) {
@@ -233,7 +238,7 @@ int main(int argc, char **argv) {
                 c->quad.fill[k] = (_Float16)f[15 + k];
                 c->quad.second_ink[k] = (_Float16)f[19 + k];
             }
-            for (int k = 0; k < 3; k++) c->quad.shadow[k] = (_Float16)f[23 + k];
+            for (int k = 0; k < 4; k++) c->quad.shadow[k] = (_Float16)f[23 + k];
         }
         bool good = true;
         for (int from = 0, to; from < n; from = to) {
@@ -248,7 +253,7 @@ int main(int argc, char **argv) {
                     draw_ours(m, cases + from, to - from);
                 }
                 for (int i = from; i < to; i++) {
-                    Off one = compare(&cases[i].quad);
+                    Off one = compare(&cases[i].quad, cases[i].sort >= GLASS ? AROUND : 0.0f);
                     all[i - from].most = fmax(all[i - from].most, one.most);
                     all[i - from].sum += one.sum;
                     all[i - from].n += one.n;
@@ -259,8 +264,8 @@ int main(int argc, char **argv) {
                 bool glass = cases[i].sort >= GLASS;
                 printf("%-22s %-5s %-8s largest %3.0f  mean %.2f\n", cases[i].name, cases[i].dark ? "dark" : "light",
                        cases[i].active ? "active" : "inactive", most, mean);
-                // Out of 255. AppKit's own noise is up to 2.
-                if (!glass && (mean > 1.0 || most > 14.0)) {
+                // Out of 255. AppKit's own noise is up to 2. Along the rim of glass, a line of one pixel can differ a lot.
+                if (mean > (glass ? GLASS_MEAN : 1.0) || most > (glass ? GLASS_MOST : 14.0)) {
                     fprintf(stderr, "%s, %s, %s: %g at most and %g on average\n", cases[i].name, cases[i].dark ? "dark" : "light",
                             cases[i].active ? "active" : "inactive", most, mean);
                     good = false;

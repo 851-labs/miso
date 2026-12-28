@@ -325,6 +325,7 @@ typedef struct {
 typedef struct {
     id<MTLTexture> tex;
     id<MTLTexture> level[GLASS_LEVELS];
+    id<MTLTexture> near;                // What is under the glass, not blurred, with a texel for each point.
     uint32_t       places;
     simd_float4    place[GLASS_PLACES];
     uint64_t       key[GLASS_PLACES];
