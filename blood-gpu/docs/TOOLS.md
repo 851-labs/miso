@@ -5,7 +5,7 @@
 ```sh
 ./b check                    # type-check everything, with the tests and as an app is built
 ./b test pkg/disk            # the tests of a package, a folder or a file; without a path all of them
-./b crash-trials             # end file jobs of the File Explorer in the middle, on throwaway disks, and look for losses
+./b crash-trials             # end the servers of the apps, and file jobs of the File Explorer, in the middle, and look for losses
 ./b lint                     # what the compiler advises
 ./b map apps/git --deps      # what is in a package, and who uses whom
 ./b show git.State --callers # one name: its code, and who calls it

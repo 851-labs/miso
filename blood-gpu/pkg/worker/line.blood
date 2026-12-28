@@ -29,6 +29,8 @@ priv struct Inbox<Event: std.Storable> {
     events: Vec<Event> = []
     /// The last round of `settle` that the worker got to.
     settled: u64 = 0
+    /// The last round that the app waits for.
+    awaited: u64 = 0
 }
 
 pub struct Line<Job: std.Storable, Event: std.Storable> { priv ends: u64 }
@@ -59,6 +61,7 @@ pub linear struct Queue<Job: std.Storable, Event: std.Storable> { priv far: Far<
 pub linear struct Ledger<State: std.Portable, Event: std.Storable> {
     pub state: State
     priv inbox: Shared<Mutex<Inbox<Event>>>
+    priv bell: std.sync.Sink<()>
 }
 
 pub fn line<Job: std.Storable, Event: std.Storable>() -> (Line<Job, Event>, std.sync.Channel<Far<Job, Event>>) {
@@ -146,6 +149,7 @@ pub fn Near.settle<Job: std.Storable, Event: std.Storable>(
 ) -> bool needs { std.sys.Clock } {
     n.rounds += 1
     n.late.push(last(n.rounds))
+    n.inbox.with_mutex() { q => q.awaited = n.rounds }
     loop {
         n.catch_up()
         // An earlier round that was given up on can still come in.
@@ -155,6 +159,11 @@ pub fn Near.settle<Job: std.Storable, Event: std.Storable>(
         let wait = if n.late.is_empty() { until - now } else { std.num.min(until - now, STEP_MS) }
         if n.bell.recv_timeout(wait * 1_000_000) is .Err(.Closed) { return false }
     }
+}
+
+/// The last round that the worker got to, for a task that tells it to whoever is far away.
+pub fn Near.settled<Job: std.Storable, Event: std.Storable>(n: Near<Job, Event>) -> u64 {
+    n.inbox.with_mutex() { q => q.settled }
 }
 
 /// Queues a job. Without room for it nothing begins, and `take` gives what `refused` makes of it.
@@ -214,10 +223,12 @@ pub fn Far.post<Job: std.Storable, Event: std.Storable>(f: Far<Job, Event>, move
     f.inbox.with_mutex() { q => q.events.push(move event) }
     Wake.ring()
 }
-pub fn Far.settle<Job: std.Storable, Event: std.Storable>(f: Far<Job, Event>, round: u64) {
+pub fn Far.settle<Job: std.Storable, Event: std.Storable>(f: Far<Job, Event>, round: u64) needs { Wake } {
     f.inbox.with_mutex() { q => q.settled = round }
     // Full means that it rings already.
     let _ = f.bell.try_send(())
+    // The app can be in another process, and then a task has to tell it.
+    Wake.ring()
 }
 pub fn Far.hang_up<Job: std.Storable, Event: std.Storable>(move f: Far<Job, Event>) {
     let Far { jobs, inbox, bell } = move f
@@ -230,7 +241,9 @@ pub fn Far.hang_up<Job: std.Storable, Event: std.Storable>(move f: Far<Job, Even
 pub fn Far.share<Job: std.Storable, Event: std.Storable, State: std.Portable>(
     move f: Far<Job, Event>, move state: State
 ) -> (Queue<Job, Event>, std.sync.Mutex<Ledger<State, Event>>) {
-    let ledger = std.sync.Mutex.new(Ledger<State, Event> { state: move state, inbox: f.inbox.share() })
+    let ledger = std.sync.Mutex.new(Ledger<State, Event> {
+        state: move state, inbox: f.inbox.share(), bell: f.bell.share()
+    })
     (Queue<Job, Event> { far: move f }, move ledger)
 }
 pub fn Queue.next<Job: std.Storable, Event: std.Storable>(q: Queue<Job, Event>) -> Option<Job> { q.far.next() }
@@ -239,7 +252,9 @@ pub fn Queue.try_next<Job: std.Storable, Event: std.Storable>(q: Queue<Job, Even
 pub fn Queue.post<Job: std.Storable, Event: std.Storable>(q: Queue<Job, Event>, move event: Event) needs { Wake } {
     q.far.post(move event)
 }
-pub fn Queue.settle<Job: std.Storable, Event: std.Storable>(q: Queue<Job, Event>, round: u64) { q.far.settle(round) }
+pub fn Queue.settle<Job: std.Storable, Event: std.Storable>(q: Queue<Job, Event>, round: u64) needs { Wake } {
+    q.far.settle(round)
+}
 pub fn Queue.hang_up<Job: std.Storable, Event: std.Storable>(move q: Queue<Job, Event>) {
     let Queue { far } = move q
     Far.hang_up<Job, Event>(move far)
@@ -262,9 +277,15 @@ pub fn Ledger.post<State: std.Portable, Event: std.Storable>(
 pub fn Ledger.put<State: std.Portable, Event: std.Storable>(l: Ledger<State, Event>, move event: Event) {
     l.inbox.with_mutex() { q => q.events.push(move event) }
 }
-/// How many events the app hasn't taken yet, for a worker that can hold back.
+/// `Far.settle` for a task that only has the ledger, because it hears from far away what the worker got to.
+pub fn Ledger.settle<State: std.Portable, Event: std.Storable>(l: Ledger<State, Event>, round: u64) {
+    l.inbox.with_mutex() { q => q.settled = round }
+    let _ = l.bell.try_send(())
+}
+/// How many events the app hasn't taken yet, for a worker that can hold back. None while the app is in `settle`: it
+/// takes nothing then, and would wait for a worker that waits for it.
 pub fn Ledger.waiting<State: std.Portable, Event: std.Storable>(l: Ledger<State, Event>) -> u64 {
-    l.inbox.with_mutex() { q => q.events.len() }
+    l.inbox.with_mutex() { q => if q.settled < q.awaited { 0 } else { q.events.len() } }
 }
 /// Posts news that nobody asked for. Each event that still waits goes through `join`, which can put it into the new one
 /// and says whether it did. So an app that is busy finds the news once, however long it took.
@@ -282,11 +303,14 @@ pub fn Ledger.tell<State: std.Portable, Event: std.Storable>(
 pub fn open_ledger<State: std.Portable, Event: std.Storable>(
     move state: State
 ) -> std.sync.Mutex<Ledger<State, Event>> {
-    std.sync.Mutex.new(
-        Ledger<State, Event> { state: move state, inbox: Shared.new_mutex<Inbox<Event>>(Inbox<Event> {}) }
-    )
+    let bell = std.sync.Channel.new<()>(1)
+    let ring = bell.sink()
+    std.sync.Channel.release(move bell)
+    let inbox = Shared.new_mutex<Inbox<Event>>(Inbox<Event> {})
+    std.sync.Mutex.new(Ledger<State, Event> { state: move state, inbox: move inbox, bell: move ring })
 }
 pub fn close_ledger<State: std.Portable, Event: std.Storable>(move ledger: std.sync.Mutex<Ledger<State, Event>>) {
-    let Ledger { state: _, inbox } = std.sync.Mutex.into_inner(move ledger)
+    let Ledger { state: _, inbox, bell } = std.sync.Mutex.into_inner(move ledger)
+    std.sync.Sink.release(move bell)
     Shared.release_mutex(move inbox)
 }

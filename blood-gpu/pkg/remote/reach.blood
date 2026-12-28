@@ -15,7 +15,8 @@
 /// started again. Nothing that was sent is ever sent again, except what the book gives for it. What wasn't sent yet
 /// goes to the new one. A program that ends again and again is only started when there is something to do.
 ///
-/// `worker.Line.settle` doesn't work over a stream.
+/// `worker.Line.settle` waits for the other end too. A book that gives its last job once more in `again` lets it end
+/// also when the program is lost meanwhile.
 namespace remote
 
 /// Why a job has no real answer.
@@ -49,8 +50,10 @@ priv const SHORT_MS: u64 = 5_000
 /// So many of those in a row are started again by themselves, the first at once.
 priv const TRIES: u64 = 4
 priv const PAUSE_MS: u64 = 500
-/// While so many events wait for the app, nothing more is read. The other end then waits too, and joins its news.
+/// While so many events wait for the app, and they had so many bytes, nothing more is read. The other end then waits
+/// too, and joins its news. Many small ones, like what a program prints line by line, are nothing to wait for.
 priv const MOST_WAITING: u64 = 64
+priv const MOST_BYTES: u64 = 1_000_000
 priv const LOOK_MS: i64 = 4
 
 /// Works until the line is closed or the task is cancelled. The stream is closed then, which ends the program.
@@ -93,7 +96,11 @@ priv fn reopen<Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack, B
         if short < TRIES {
             // Cancelled: the app is done.
             if short > 1 { std.tasks.sleep(std.time.millis((PAUSE_MS * short).to_i64())) ?? return .None }
-        } else { asked.push(line.next() ?? return .None) }
+        } else {
+            asked.push(line.next() ?? return .None)
+            // Whoever is told that it is lost can ask at once, and it can end at once.
+            std.tasks.sleep(std.time.millis(PAUSE_MS.to_i64())) ?? return .None
+        }
         match move (try program.open(hello)) {
             .Ok(stream) => {
                 let ahead = desk.with { d => d.state.book.again() }
@@ -173,13 +180,24 @@ priv fn hear_events<Job: std.Storable, Event: std.Storable + bind.Pack, B: Book<
     fd: std.os.Fd, start: Inlet, desk: std.sync.Mutex<worker.Ledger<Desk<B>, Event>>
 ) needs { std.sys.Net, std.tasks.Tasks, worker.Wake } {
     let inlet = start.clone()
+    // Since the app had taken everything.
+    let bytes: u64 = 0
     loop {
         while move (inlet.next() ?? return) is .Some(m) {
+            if m.kind is .Settled {
+                let round = m.read<u64>() ?? return
+                desk.with { d => d.settle(round) }
+                continue
+            }
             if !(m.kind is .Last) { return }
             let could = desk.with { mut d => pass_on<Job, Event, B>(mut d, m) }
             if !could { return }
             worker.Wake.ring()
-            while desk.with({ d => d.waiting() }) >= MOST_WAITING {
+            bytes += m.bytes.len()
+            loop {
+                let waiting = desk.with { d => d.waiting() }
+                if waiting <= 1 { bytes = m.bytes.len() }
+                if waiting < MOST_WAITING || bytes < MOST_BYTES { break }
                 std.tasks.sleep(std.time.millis(LOOK_MS)) ?? return
             }
         }

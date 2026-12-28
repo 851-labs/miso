@@ -94,13 +94,29 @@ A service of a list gives the whole state once, and then typed changes. `agents.
 
 ## A worker in another process
 
-The File Explorer is two programs. The one with the windows starts `apps/file-explorer/server`, which has the worker of `file_explorer.server.browser` and is the only one that touches the files. `pkg/remote` carries the line between them over a stream, so no service and no screen knows about it. The made-up home needs no backend, and the tests of the worker have it in their own process.
+An app with a `server` folder is two programs. The one with the windows starts the other, which has the workers and is the only one that touches the files, the repository or the shells. `pkg/remote` carries the line between them over a stream, so no service and no screen knows about it. Made-up samples need no server, and the tests of a worker have it in their own process.
 
-- Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. `PROTOCOL` in `apps/file-explorer/shared/browser/asked.blood` goes up with every change of a question or an answer, and `asked_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
+| App | Its server | Processes |
+|---|---|---|
+| File Explorer | `apps/file-explorer/server` | One, which the rest of this chapter calls the backend |
+| Miso Code | `apps/code/server` | Three of the same program: `files`, `definitions` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
+| Miso Git | `apps/git/server` | One, which alone runs git |
+| Miso Terminal | `apps/terminal/server` | One, with `shell.live` |
+
+What is lost with each, and what comes back, is in a `remote.Book` in `client/connection`, and in `pkg/shell/far` for shells. For all of them:
+
+- Nothing that changes something is asked twice. If the server ends in the middle of it, the answer is `Unknown`, and the app says that it may be done or not. What only reads fails with `Lost`, or is asked again where nobody would notice.
+- The server starts again by itself, a few times at most, and then when something is asked. It is told what the first one knew, such as the open project.
+- A save that was asked for before the app quits is done before the server ends. Shells end with either program.
+- `asked_tests.blood` beside each `PROTOCOL` keeps the number honest, with `remote.proof`.
+- `./b crash-trials` ends the servers and the apps while they work.
+
+In the File Explorer:
+
+- Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. The other apps leave the version out. `PROTOCOL` in `apps/file-explorer/shared/browser/asked.blood` goes up with every change of a question or an answer, and `asked_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
 - The backend believes nothing about folders. It checks `--own`, `--home`, `--data` and `--disk` with `pkg/trial` itself. With `--own` they are the files of the person, and it deletes nothing: the jobs refuse it, and so does the C in `browser/live`, which looks for itself.
 - When the backend is lost, a job that ran ends with the trouble `Unknown` and is never begun again by itself. Questions fail with `Lost`. What the person looks at and the side bar are asked for again, with the same tickets. What Undo could take back is forgotten.
 - When the app goes, its stream closes. The backend stops its job as if the person had, and ends.
-- `./b crash-trials` ends either of the two in the middle of a copy and looks for losses.
 
 **What still takes both for the same Mac.** A backend on another one needs an answer for each of these:
 

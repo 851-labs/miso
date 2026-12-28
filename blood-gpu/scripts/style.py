@@ -84,7 +84,7 @@ SHOWN = {
 # What is in pkg/ although fewer than two apps need it, and why.
 ALONE = {
     "pkg/appkit": "only the kit's tests use it",
-    "pkg/remote": "the other apps have their workers inside, and nothing in it is about files",
+    "pkg/remote/proof": "only tests use it, of every app with a server",
     "pkg/interface_icons": "symbols for any app, though only the File Explorer needs one so far",
 }
 # The gallery: what its alerts ask about is made up.
@@ -101,8 +101,8 @@ KINDS = {
     "pkg/interface_icons": "screens", "pkg/kit": "screens", "pkg/quitting": "screens", "pkg/tree_icons": "screens", "pkg/ui": "screens",
     "apps/file-explorer/server/crash-tester": "live",
     "pkg/trial": "live",
-    "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live", "pkg/remote": "live",
-    "pkg/shell": "model", "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/worker": "live",
+    "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live", "pkg/remote": "live", "pkg/remote/proof": "model",
+    "pkg/shell": "model", "pkg/shell/far": "live", "pkg/shell/live": "live", "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/worker": "live",
 }
 # The sides of an app, by the first folder in it. The two ends only know what is in `shared`, so that they can be two
 # programs, and even on two computers.

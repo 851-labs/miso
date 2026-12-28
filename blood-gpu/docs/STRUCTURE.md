@@ -22,17 +22,17 @@ A package in the folder of an app is for that app alone. When a second one needs
 | You look for | It is in |
 |---|---|
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, and `pkg/settings/rows` for the rows of their window |
-| The files of a project, for Miso Code | `apps/code/shared/project`. Its windows are `apps/code/client/window` |
+| The files of a project, for Miso Code | `apps/code/shared/project`, and `apps/code/server` for the program that reads and saves them. Its windows are `apps/code/client/window` |
 | The tiles beside the pages of Miso Code’s settings | `scripts/page_icons.py`, which draws them for `apps/code/client/page_icons` |
-| Shells, and what runs in them | `pkg/shell`, and `pkg/shell/live` for this Mac |
+| Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, and `pkg/shell/far` for the app that shows them |
 | The terminal of Miso Code | `apps/code/client/window/console.blood` |
-| The windows of Miso Terminal | `apps/terminal/client` |
+| The windows of Miso Terminal | `apps/terminal/client`. `apps/terminal/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature |
 | The files of the whole Mac, for the File Explorer | `apps/file-explorer/shared/browser`, and `apps/file-explorer/client/outside` for Quick Look, the clipboard, sharing and drags out. `apps/file-explorer/client/panels` and `apps/file-explorer/client/drags` do what needs the window. `apps/file-explorer/client/views` remembers how each folder is shown |
 | The list, the icon grid, the columns and the gallery of the File Explorer | `apps/file-explorer/client/layouts` draws them for any names. `apps/file-explorer/client/browser` fills them with files |
 | The program that touches the files for the File Explorer | `apps/file-explorer/server`. It has no window, and `apps/file-explorer/shared/browser/asked.blood` is what both ends agree on |
 | The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/file-explorer/server/crash-tester`. It has no window |
-| Branches, commits and changes of a git repository | `apps/git/shared/repository` |
+| Branches, commits and changes of a git repository | `apps/git/shared/repository`, and `apps/git/server` for the program that runs git |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/agents/shared/conversation`. `book.blood` there has all of them |
 | A control, a color, a font size | `pkg/kit` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
@@ -62,7 +62,7 @@ An app that works with files, programs or the network has two ends, and a folder
 | `apps/NAME/server` | What reads and changes files and runs programs. It has no window |
 | `apps/NAME/shared` | What both know: the questions and answers between them, the types in these, the services, and samples of them. Keep it small |
 
-The client and the server never use each other, only `shared`: so they can be two programs, on two computers. Those of the File Explorer are two already, and in Miso Code and Miso Git the server still runs in the background of the app. Miso Terminal has only a client, as its shells run in `pkg/shell/live`, which Miso Code has too. Inside each folder there is a folder for each feature that keeps its own state and can be drawn or tested without the rest. The rest stays together. `./b style` checks the sides.
+The client and the server never use each other, only `shared`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it through a stream, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the servers of Miso Code and Miso Terminal both have them. Inside each folder there is a folder for each feature that keeps its own state and can be drawn or tested without the rest. The rest stays together. `./b style` checks the sides.
 
 `./b style` checks that a model uses only models, that screens never use a live package, and that no packages go in a circle.
 
@@ -151,12 +151,12 @@ A package uses only those below it, and a folder in a package only those after i
 | Package | What it is | Uses |
 |---|---|---|
 | `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `ui`, `kit`, `replay`, `file_explorer.shared.browser`, `file_explorer.client`, `file_explorer.client.connection`, `file_explorer.client.pictures`, `file_explorer.client.outside`, `file_explorer.client.outside.live`, `file_explorer.client.drags`, `file_explorer.client.panels`, `file_explorer.client.views`, `file_explorer.client.views.live`, `file_explorer.server.browser`, `remote`, `disk`, `settings`, `settings.files`, `worker`, `bell`, `trial` |
-| `apps/code` | Miso Code, an editor for the files of one folder | `ui`, `kit`, `core`, `replay`, `code.client.window`, `code.client.connection`, `code.shared.project`, `code.shared.definitions`, `shell`, `shell.live`, `settings`, `disk`, `code.server.project`, `code.server.definitions`, `settings.files`, `worker`, `bell` |
-| `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `ui`, `replay`, `git.client`, `git.client.connection`, `git.shared.repository`, `git.server.repository`, `disk`, `core`, `worker`, `bell`, `trial` |
+| `apps/code` | Miso Code, an editor for the files of one folder | `ui`, `kit`, `core`, `replay`, `code.client.window`, `code.client.connection`, `code.shared.project`, `code.shared.definitions`, `shell`, `shell.far`, `settings`, `remote`, `disk`, `settings.files`, `worker`, `bell` |
+| `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `ui`, `replay`, `git.client`, `git.client.connection`, `git.shared.repository`, `remote`, `core`, `worker`, `bell`, `trial` |
 | `apps/miso` | Miso, a window whose panes are apps of other processes | `miso.panes`, `miso.layout.live`, `miso.layout`, `miso.installed.live`, `miso.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/miso/layout` | The tabs of Miso and the panes in them, as plain data | |
 | `apps/miso/installed` | The apps that are installed in Miso, and the service that installs and removes them | `core` |
-| `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.live`, `shell`, `bell`, `ui` |
+| `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.far`, `shell`, `remote`, `worker`, `bell`, `ui` |
 | `apps/pixelbook` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |
 | `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
@@ -170,13 +170,15 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/kit` | Our tokens and controls | `terminal`, `text`, `ui`, and `appkit` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
 | `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `private_files`, `core`, `disk`, `settings` |
-| `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | nothing |
-| `pkg/shell/live` | Those programs on this Mac | `shell`, `worker` |
+| `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.proof` in tests |
+| `pkg/shell/live` | Those programs on this Mac, and what they say into a stream | `shell`, `worker`, `remote` |
+| `pkg/shell/far` | The app’s end of that stream | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
 | `pkg/disk` | Moving files without taking the place of others, and the Trash | nothing |
 | `pkg/bell` | Wakes the window of an app from its workers | `worker` |
 | `pkg/worker` | A queue to a worker in the background, and what comes back from it | nothing |
 | `pkg/remote` | A `worker.Line` whose worker is in another process, over a stream | `worker` |
+| `pkg/remote/proof` | For tests: what two processes say to each other, as bytes and back | nothing |
 | `pkg/trial` | Which folders an app may use while someone tries it out: throwaway ones, and never a real home | `wording` |
 | `pkg/wording` | Small text rules that several models share | nothing |
 | `pkg/private_files` | Files of an app that only this user can read or change | nothing |
