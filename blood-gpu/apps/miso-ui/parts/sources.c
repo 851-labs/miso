@@ -31,8 +31,6 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/panels/commands.blood"
 , 0,
-#embed "../sections/content/composer.blood"
-, 0,
 #embed "../sections/conversation/console.blood"
 , 0,
 #embed "../sections/controls/dates.blood"
@@ -126,8 +124,6 @@ static const unsigned char all[] = {
 #embed "../sections/panels/toasts.blood"
 , 0,
 #embed "../sections/window/toolbar.blood"
-, 0,
-#embed "../sections/conversation/transcript.blood"
 , 0,
 #embed "../sections/content/tree_icons.blood"
 , 0,

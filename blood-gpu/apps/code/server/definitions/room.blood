@@ -1,0 +1,178 @@
+/// What the tasks share: the names of the project, and what is known of its files. Whoever holds the room reads nothing
+/// from the disk meanwhile, since the others wait for it.
+namespace code.server.definitions
+
+struct Room {
+    /// The real path of the project's folder, or nothing.
+    root: str = ""
+    /// Which `follow` this is. What a task began for another one is of no use.
+    turn: u64 = 0
+    shelf: code.shared.definitions.Shelf
+    is_reading: bool = false
+    files: std.BTreeMap<str, Look>
+    gaps: Gaps = .Nothing
+    /// The folders of the files, by their paths in the project.
+    folders: std.BTreeSet<str>
+    /// Folders that git leaves out, such as those of a build. News of them mean nothing.
+    skipped: std.BTreeSet<str>
+    /// Questions that a name of a file not read yet could answer.
+    waiting: Vec<code.shared.definitions.Asked> = []
+    /// What to read next. Nobody has begun with it.
+    due: Option<Task> = .None
+    /// The last question for uses, and the question itself until somebody begins with it.
+    uses: core.Ticket = core.Ticket.new(0)
+    search: Option<code.shared.definitions.Asked> = .None
+}
+/// What the last reading of the project left out.
+@derive(Copy, Eq) enum Gaps {
+    Nothing
+    /// There are more files than anyone lists.
+    Rest
+    /// Files or folders that couldn't be read.
+    Shut
+}
+/// What there is to read: the whole project, or what changed in these folders.
+struct Task { turn: u64, news: Option<disk.Moved> = .None }
+/// News of more folders than this are news of the whole project.
+const MOST_FOLDERS: u64 = 1000
+/// Enough to see that a file has changed.
+@derive(Copy, Eq) struct Look { inode: u64, size: u64, modified: i64 }
+
+fn Room.new(root: str, turn: u64) -> Room {
+    Room {
+        root: root.clone(), turn, shelf: .new(), is_reading: !root.is_empty(), files: std.BTreeMap.new<str, Look>()
+        folders: std.BTreeSet.new<str>(), skipped: std.BTreeSet.new<str>()
+    }
+}
+/// Where the project has files, by the real paths.
+fn Room.real_folders(r: Room) -> Vec<str> {
+    let all = r.folders.to_vec_cloned()
+    [if folder.is_empty() { r.root.clone() } else { std.path.join(r.root, folder) } for folder in all]
+}
+/// What is at a path. `Shut` says nothing about what is there, so whatever is known of it stays.
+enum Seen { There(Look), Gone, Shut }
+fn look_at(path: str) -> Seen needs { std.sys.Fs } {
+    match move (try std.sys.Fs.stat(path)) {
+        .Ok(s) => if s.kind is .File {
+            .There(Look { inode: s.inode, size: s.len, modified: s.modified.ns })
+        } else { .Gone }
+        .Err(e) => if e.kind is .NotFound | .NotDir { .Gone } else { .Shut }
+    }
+}
+/// A file of the project, with what it looked like just before it was read.
+enum File {
+    Text(Look, str)
+    Large(Look)
+    /// It has other bytes than text.
+    Strange(Look)
+    /// Also what a path that leads out of the project names.
+    Gone
+    /// It may be readable the next time.
+    Shut
+}
+/// The text of a file of the project, if it can be had.
+fn text_at(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if file_at(root, path) is .Text(_, words) { .Some(words.clone()) } else { .None }
+}
+fn file_at(root: str, path: str) -> File needs { std.sys.Fs } {
+    if root.is_empty() || !code.shared.project.is_inside(path) { return .Gone }
+    let at = "$root/$path"
+    let look = match look_at(at) {
+        .There(look) => look
+        .Gone => return .Gone
+        .Shut => return .Shut
+    }
+    if look.size > code.shared.definitions.LARGEST { return .Large(look) }
+    let words = try { std.sys.Fs.read_text(at)? } catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound | .NotDir { .Gone } else { .Shut }
+        std.Malformed { .. } => return .Strange(look)
+    }
+    .Text(look, move words)
+}
+
+/// Adds news to those that wait. Without any, the whole project is to be read.
+fn Room.plan(mut r: Room, move news: Option<disk.Moved>) {
+    if r.due is .Some(before) {
+        if before.news is .Some(.Folders(old)) && news is .Some(.Folders(new)) {
+            let all = old.clone()
+            for folder in new { if all.len() <= MOST_FOLDERS && !all.contains(folder) { all.push(folder.clone()) } }
+            if all.len() <= MOST_FOLDERS {
+                r.due = .Some(Task { turn: r.turn, news: .Some(.Folders(move all)) })
+                return
+            }
+        }
+        r.due = .Some(Task { turn: r.turn })
+        return
+    }
+    r.due = .Some(Task { turn: r.turn, news })
+}
+
+/// The answer to a question, unless it has to wait for the rest of the project, or another one is followed by now.
+/// `read` gives the text of a file, by the folder of the project and its path in there.
+fn answer(
+    room: std.sync.Mutex<Room>, asked: code.shared.definitions.Asked, turn: u64
+    read: (str, str) -> Option<str> from { read }
+) -> Option<code.shared.definitions.Event> {
+    let .Find(at) = asked.job else { return .None }
+    let (root, kept) = room.with { r => (r.root.clone(), r.shelf.words(at.path)) }
+    let words = kept ?? read(root, at.path) ?? return .Some(.Outdated)
+    let (event, texts) = room.with({ mut r => r.look_up(asked, turn, words) })?
+    .Some(code.shared.definitions.with_lines(move event, texts) { path => read(root, path) })
+}
+/// What it is, without the lines, and the texts that editors have of its files.
+priv fn Room.look_up(
+    mut r: Room, asked: code.shared.definitions.Asked, turn: u64, words: str
+) -> Option<(code.shared.definitions.Event, Vec<(str, str)>)> {
+    let .Find(at) = asked.job else { return .None }
+    if r.turn != turn { return .None }
+    let (event, texts) = r.shelf.look_up(at, words.clone())
+    // A local is what it is. All else could still be somewhere else as well.
+    let is_early = r.is_reading && event is .Found(a) && !a.word.is_empty() && !a.is_home
+        && !a.places.any({ p => p.kind == .Local })
+    if is_early {
+        r.waiting.push(asked.clone())
+        return .None
+    }
+    .Some((move event, move texts))
+}
+/// An editor has the same text as the disk again. `read` gives what is there now. If that can't be read, the names stay
+/// until somebody tries again.
+fn let_go(room: std.sync.Mutex<Room>, path: str, read: (str, str) -> File from { read }) {
+    let of: Option<str> = room.with { mut r =>
+        if !r.shelf.let_go(path) { return .None }
+        // Until the text is back, `read_all` takes the file for one it doesn't know.
+        let _ = r.files.remove(path)
+        Option.Some(r.root.clone())
+    }
+    let root = of ?? return
+    let found: File = if code.shared.definitions.is_code(path) { read(root, path) } else { .Gone }
+    let sheet: Option<code.shared.definitions.Sheet> = .None
+    if found is .Text(_, words) { sheet = .Some(code.shared.definitions.read(path, words.clone())) }
+    room.with { mut r =>
+        // It was faster, and hears of whatever changes after it looked.
+        if r.files.contains(path) { return }
+        if found is .Shut {
+            if !r.root.is_empty() { r.plan(.None) }
+            return
+        }
+        if move sheet is .Some(s) {
+            r.shelf.put(move s)
+            if found is .Text(look, _) { r.files.insert(path.clone(), look) }
+        } else { r.shelf.drop(path) }
+    }
+}
+/// Where a folder of the news is in the project.
+fn Room.path_of(r: Room, folder: str) -> Option<str> {
+    let start = "${r.root}/"
+    if folder == r.root { .Some("") }
+    else if folder.starts_with(start) { .Some(folder[start.len()..].clone()) }
+    else { .None }
+}
+/// Whether news of these folders, by their real paths, can be about code.
+fn Room.minds(r: Room, folders: [str]) -> bool {
+    for folder in folders {
+        let path = r.path_of(folder) ?? continue
+        if path != ".git" && !path.starts_with(".git/") && !r.skipped.contains(path) { return true }
+    }
+    false
+}

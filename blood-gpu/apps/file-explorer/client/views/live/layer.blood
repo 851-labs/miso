@@ -1,0 +1,158 @@
+/// The service of views with a file behind it. Provide it on the thread that has the windows:
+///
+///     let (line, way) = file_explorer.client.views.live.line()
+///     provide { file_explorer.client.views.live.Views(file_explorer.client.views.live.ViewsLink.new(line)) } { .. }
+///
+/// `file_explorer.client.views.live.serve(way, folder)` runs in the background meanwhile. `line.close(move way)` ends
+/// it.
+namespace file_explorer.client.views.live
+
+/// What the task with the file is told.
+pub enum Job {
+    Load, Save(file_explorer.client.views.Kept)
+    /// The app quits: says when everything before this is done.
+    Settle { round: u64 }
+}
+/// What it says to that.
+pub enum Answer {
+    Loaded(file_explorer.client.views.Kept)
+    /// Nobody can read what is in the file. The next change replaces it.
+    Damaged
+    /// The file may be fine, but it can't be read now. Nothing replaces it until it was read.
+    Unread
+    Saved, NotSaved
+}
+
+/// The two ends: one for `ViewsLink.new`, the other for `serve`.
+pub fn line() -> (worker.Line<Job, Answer>, std.sync.Channel<worker.Far<Job, Answer>>) {
+    worker.line<Job, Answer>()
+}
+
+/// All views are in memory, so an answer never waits. The file follows, at most one save at a time.
+pub struct ViewsLink {
+    priv line: worker.Line<Job, Answer>
+    priv kept: file_explorer.client.views.Kept = file_explorer.client.views.Kept {}
+    /// Nothing is written before the file was read, or old views would be lost.
+    priv file: File = .Asked
+    priv changed: bool = false
+    priv usual_changed: bool = false
+    priv saves: bool = false
+    /// The last save failed, and nothing has changed since.
+    priv failed: bool = false
+}
+/// `Refused`: it couldn't be read. The next change tries again.
+@derive(Copy, Eq) priv enum File { Asked, Refused, Known }
+pub fn ViewsLink.new(line: worker.Line<Job, Answer>) -> ViewsLink {
+    line.send(.Load, { _ => .Unread })
+    ViewsLink { line: line.clone() }
+}
+priv fn ViewsLink.save(mut a: ViewsLink) {
+    if !a.changed || a.saves || a.file is .Asked { return }
+    if a.file is .Refused {
+        a.file = .Asked
+        a.line.send(.Load, { _ => .Unread })
+        return
+    }
+    a.changed = false
+    a.failed = false
+    a.saves = true
+    a.line.send(.Save(a.kept.clone()), { _ => .NotSaved })
+}
+priv fn ViewsLink.take(mut a: ViewsLink) -> Vec<file_explorer.client.views.News> {
+    let out: Vec<file_explorer.client.views.News> = []
+    for answer in move a.line.take() {
+        match move answer {
+            .Loaded(old) => {
+                a.file = .Known
+                a.kept.under(move old, a.usual_changed)
+                out.push(.Loaded)
+            }
+            .Damaged => {
+                a.file = .Known
+                out.push(.Loaded)
+            }
+            .Unread => {
+                a.file = .Refused
+                if a.changed {
+                    a.changed = false
+                    a.failed = true
+                    out.push(.NotSaved)
+                }
+            }
+            .Saved => {
+                a.saves = false
+                out.push(.Saved)
+            }
+            .NotSaved => {
+                a.saves = false
+                a.failed = true
+                out.push(.NotSaved)
+            }
+        }
+    }
+    a.save()
+    out
+}
+priv fn ViewsLink.saving(a: ViewsLink) -> file_explorer.client.views.Saving {
+    if a.changed || a.saves { .Waits } else if a.failed { .Failed } else { .Done }
+}
+priv fn ViewsLink.settle(mut a: ViewsLink, until: u64) -> bool needs { std.sys.Clock } {
+    if !a.line.settle(until, { round => .Settle { round } }) { return false }
+    // What was read or written until now is in, and what changed meanwhile goes out. Nobody is left to hear the news.
+    let _ = a.take()
+    // The file may have to be read once more before it is written.
+    for _ in 0..2 {
+        if !a.changed && !a.saves { break }
+        if !a.line.settle(until, { round => .Settle { round } }) { return false }
+        let _ = a.take()
+    }
+    a.saving() is .Done
+}
+
+/// For whoever runs the app, and for no window.
+pub service Works {
+    /// Waits until every change so far is saved, but not after `until`, in the clock's milliseconds. Returns whether it
+    /// is.
+    fn settle(until: u64) -> bool
+}
+
+pub layer Views(move start: ViewsLink): file_explorer.client.views.Service, Works needs { std.sys.Clock } {
+    let held: Mutex<ViewsLink> = std.sync.Mutex.new(move start)
+    fn of(at: file_explorer.shared.browser.Spot) -> Option<file_explorer.client.views.View> {
+        held.with { mut a => a.kept.of(at) }
+    }
+    fn usual() -> file_explorer.client.views.View { held.with { mut a => a.kept.usual.clone() } }
+    fn keep(at: file_explorer.shared.browser.Spot, view: file_explorer.client.views.View) {
+        held.with { mut a =>
+            a.kept.keep(at, view)
+            a.changed = true
+        }
+    }
+    fn set_usual(view: file_explorer.client.views.View) {
+        held.with { mut a =>
+            a.kept.usual = view.clone()
+            a.changed = true
+            a.usual_changed = true
+        }
+    }
+    fn seats(at: file_explorer.shared.browser.Spot) -> Vec<file_explorer.client.views.Seat> {
+        held.with { mut a => a.kept.seats(at) }
+    }
+    fn seat(at: file_explorer.shared.browser.Spot, seats: Vec<file_explorer.client.views.Seat>) {
+        held.with { mut a =>
+            a.kept.seat(at, seats)
+            a.changed = true
+        }
+    }
+    fn moved(by: file_explorer.shared.browser.Outcome) {
+        held.with { mut a =>
+            let before = a.kept.clone()
+            a.kept.moved(by)
+            if a.kept != before { a.changed = true }
+        }
+    }
+    fn take() -> Vec<file_explorer.client.views.News> { held.with { mut a => a.take() } }
+    fn saving() -> file_explorer.client.views.Saving { held.with { mut a => a.saving() } }
+    fn save_again() { held.with { mut a => if a.failed { a.changed = true } } }
+    fn settle(until: u64) -> bool { held.with { mut a => a.settle(until) } }
+}

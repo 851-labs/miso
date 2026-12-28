@@ -1,0 +1,214 @@
+/// Conflicts that are decided through us end as those that somebody decides by hand, and every step can be taken back.
+namespace git.server.repository
+
+/// What there is of a repository: its commits by their files and parents, the index, the folder and git's own notes.
+priv const ALL_OF_IT: str = """
+    git log -1 --format='%T %s%n%b' || true; git log --format=%s --topo-order; git ls-files -s; git status --porcelain
+    git symbolic-ref -q HEAD || echo detached
+    for f in a b c; do [ ! -e $$f ] || { ls -l $$f | cut -c1-4; xxd $$f; }; done
+    for f in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge; do [ ! -e .git/$$f ] || echo "in $$f"; done
+"""
+/// Decides the conflicts of the file `$1` as `$2` says, a letter for each: o, t, b, or `-` to leave it.
+priv const DECIDE: str = r#"
+    awk -v picks="$2" '
+        /^<<<<<<< / { n++; how = substr(picks, n, 1); side = "o"; if (how == "-") print; next }
+        side && /^=======\r?$/ { side = "t"; if (how == "-") print; next }
+        side && /^>>>>>>> / { side = ""; if (how == "-") print; next }
+        !side || how == "-" || how == "b" || how == side { print }
+    ' "$1" > ../decided
+    cat ../decided > "$1"
+"#
+priv fn lines_of(mut rng: std.rand.Rng, was: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in was {
+        match rng.below(7) {
+            0 => {}
+            1 => out.push("line ${rng.below(9)}")
+            2 => {
+                out.push(l.clone())
+                out.push("more ${rng.below(9)}")
+            }
+            _ => out.push(l.clone())
+        }
+    }
+    out
+}
+/// Two branches that both changed some of three files, or deleted them.
+priv fn grow(mut rng: std.rand.Rng, folders: Vec<str>, c: Camp, end: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let base = [["line $n" for n in 0..rng.below(12) + 2] for _ in 0..3]
+    let steps: Vec<(str, Vec<Option<Vec<str>>>)> = [("git init -q -b main", [.Some(b.clone()) for b in base])]
+    for start in ["git switch -q -c side", "git switch -q main"] {
+        for n in 0..2 {
+            let files: Vec<Option<Vec<str>>> = [
+                if rng.below(8) == 0 { .None } else { .Some(lines_of(mut rng, b)) } for b in base
+            ]
+            steps.push((if n == 0 { start.clone() } else { "true" }, files))
+        }
+    }
+    for i in 0..steps.len() {
+        for folder in folders {
+            assert !c.sh(folder, steps[i].0).starts_with("failed")
+            for f in 0..3 {
+                let path = "$folder/${["a", "b", "c"][f]}"
+                match steps[i].1[f] {
+                    .Some(lines) => std.sys.Fs.write(path, std.bytes.of_str(std.text.join(["$l$end" for l in lines], "")))?
+                    .None => { let _ = c.sh(folder, "[ ! -e $path ] || unlink $path") }
+                }
+            }
+            // At the same time, so that both have the same names for them. Git writes these into files and messages.
+            let time = "export GIT_AUTHOR_DATE='${1_700_000_000 + i} +0000' GIT_COMMITTER_DATE='${1_700_000_000 + i} +0000'"
+            assert !c.sh(folder, "$time; git add -A; git commit -q --allow-empty -m 'Step $i'").starts_with("failed")
+        }
+    }
+}
+/// What was reached, to know that a search looked at all of it.
+priv struct Went {
+    merges: u64 = 0, blocks: u64 = 0, wholes: u64 = 0, undone: u64 = 0, aborted: u64 = 0, ended: u64 = 0
+}
+
+priv fn same_conflicts(seed: u64, end: str) -> Went
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, disk.Calls }
+    fails { std.sys.IoError, Outside, git.shared.repository.Fault, Stopped } {
+    let dir = std.r#test.TempDir.with_prefix("miso-git")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let c = pitch(dir.path())?
+    let there = "${c.top}/there"
+    std.sys.Fs.make_dir_all(there)?
+    std.sys.Fs.write("${c.top}/decide.sh", std.bytes.of_str(DECIDE))?
+    let rng = std.rand.seeded(seed)
+    grow(mut rng, [c.repo.clone(), there.clone()], c, end)?
+    let shop = c.shop()?
+    let _ = shop.open(c.repo, always)?
+    let went = Went {}
+    // The way that git gets into conflicts, and the word that it goes on with.
+    let (begin, word) = match rng.below(5) {
+        0 => ("git cherry-pick side~1 side", "cherry-pick"), 1 => ("git rebase side", "rebase")
+        2 => ("git revert --no-edit HEAD~1", "revert"), _ => ("", "merge")
+    }
+    let _ = c.sh(there, if begin.is_empty() { "git merge --no-edit side" } else { begin.clone() })
+    if begin.is_empty() { assert shop.does(shop.merging("side")) == "" } else { let _ = c.sh(c.repo, begin) }
+    for _ in 0..30 {
+        let (us, them) = (c.sh(c.repo, ALL_OF_IT), c.sh(there, ALL_OF_IT))
+        if us != them { assert "$word\n$us" == them }
+        let now = shop.status(always)?
+        if !now.doing.is_course() { break }
+        went.merges += 1
+        if rng.below(12) == 0 || now.conflicts() == 0 && rng.below(5) == 0 {
+            // Given up and taken up again it is what it was, and then it can be given up for good.
+            let kept = shop.give_up(now.stand())?
+            assert c.sh(there, "cp -Rp . ../spare; git $word --abort") == ""
+            let (us, them) = (c.sh(c.repo, ALL_OF_IT), c.sh(there, ALL_OF_IT))
+            if us != them { assert "given up: $us" == them }
+            went.aborted += 1
+            if rng.below(3) == 0 { break }
+            assert shop.does(.Restore(kept)) == ""
+            assert c.sh(c.top, "rm -rf there; mv spare there") == ""
+            continue
+        }
+        if now.conflicts() == 0 {
+            // A commit that is empty now is no work that git goes on with.
+            let theirs = c.sh(there, "GIT_EDITOR=true git -c commit.cleanup=strip $word --continue >/dev/null 2>&1 || echo stopped")
+            let ours = shop.does(.GoOn(now.basis()))
+            if ours != "" { assert theirs == "stopped" }
+            if ours != "" && now.conflicts() == 0 { break }
+            went.ended += 1
+            continue
+        }
+        let all = [f.clone() for f in now.files if f.conflict is .Some(_)]
+        let path = all[rng.below(all.len())].path.clone()
+        let clash = shop.clash(path, always)?
+        let n = clash.conflicts()
+        let before = c.sh(c.repo, ALL_OF_IT)
+        let how = if n > 0 && rng.below(4) > 0 {
+            let letters = [["o", "t", "b", "-"][rng.below(4)].clone() for _ in 0..n]
+            let picks: Vec<(u64, git.shared.repository.Take)> = []
+            for i in 0..n {
+                match letters[i] {
+                    "o" => picks.push((i, .Ours)), "t" => picks.push((i, .Theirs)), "b" => picks.push((i, .Both)), _ => {}
+                }
+            }
+            let adds = if picks.len() == n { "; git add -A -- $path" } else { "" }
+            assert c.sh(there, "sh ../decide.sh $path ${std.text.join(letters, "")}$adds") == ""
+            went.blocks += 1
+            git.shared.repository.Picks.Some(picks)
+        } else {
+            let (side, name, stage) = if rng.below(2) == 0 { (git.shared.repository.Side.Ours, "ours", "2") }
+                else { (git.shared.repository.Side.Theirs, "theirs", "3") }
+            let script = "if git rev-parse -q --verify :$stage:$path >/dev/null; then git checkout -q --$name -- $path; else [ ! -e $path ] || unlink $path; fi; git add -A -- $path 2>/dev/null || git rm -q --cached -- $path"
+            assert c.sh(there, script) == ""
+            went.wholes += 1
+            git.shared.repository.Picks.Whole(side)
+        }
+        let solution = git.shared.repository.Solution { path, seal: clash.seal.clone(), picks: how }
+        let kept = shop.solve(solution)?
+        if rng.below(3) == 0 {
+            let after = c.sh(c.repo, ALL_OF_IT)
+            assert shop.does(.Restore(kept)) == ""
+            let back = c.sh(c.repo, ALL_OF_IT)
+            if back != before { assert "undone: $back" == before }
+            let _ = shop.solve(solution)?
+            assert c.sh(c.repo, ALL_OF_IT) == after
+            went.undone += 1
+        }
+    }
+    went
+}
+/// Searches with one seed after the other until one gets to this kind of step.
+priv fn gets_to(count: Went -> u64) -> bool
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, disk.Calls }
+    fails { std.sys.IoError, Outside, git.shared.repository.Fault, Stopped } {
+    for seed in 1..9 { if count(same_conflicts(seed, "\n")?) > 0 { return true } }
+    false
+}
+test "the search for conflicts gets to merges that stop" {
+    provide { std.sys.Host, disk.Native, disk.MacCalls } { assert gets_to({ w => w.merges })? }
+}
+test "the search for conflicts gets to single conflicts" {
+    provide { std.sys.Host, disk.Native, disk.MacCalls } { assert gets_to({ w => w.blocks })? }
+}
+test "the search for conflicts gets to whole sides" {
+    provide { std.sys.Host, disk.Native, disk.MacCalls } { assert gets_to({ w => w.wholes })? }
+}
+test "the search for conflicts gets to taking a decision back" {
+    provide { std.sys.Host, disk.Native, disk.MacCalls } { assert gets_to({ w => w.undone })? }
+}
+test "the search for conflicts gets to giving up" {
+    provide { std.sys.Host, disk.Native, disk.MacCalls } { assert gets_to({ w => w.aborted })? }
+}
+test "the search for conflicts gets to going on to the end" {
+    provide { std.sys.Host, disk.Native, disk.MacCalls } { assert gets_to({ w => w.ended })? }
+}
+test "conflicts end as if they were decided by hand" (seed: u64) {
+    provide { std.sys.Host, disk.Native, disk.MacCalls } { let _ = same_conflicts(seed, "\n")? }
+}
+test "so do those in files with line ends of Windows" (seed: u64) {
+    provide { std.sys.Host, disk.Native, disk.MacCalls } { let _ = same_conflicts(seed, "\r\n")? }
+}
+test "nothing is decided in a file that isn't what the person saw, and nothing comes back elsewhere" {
+    provide { std.sys.Host, disk.Native, disk.MacCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = pitch(dir.path())?
+        let make = "git init -q -b main; echo one > a; git add -A; git commit -q -m One; git switch -q -c side; echo two > a; git commit -q -a -m Two; git switch -q main; echo three > a; git commit -q -a -m Three"
+        assert c.sh(c.repo, make) == ""
+        let s = c.shop()?
+        let _ = s.open(c.repo, always)?
+        assert s.does(s.merging("side")) == ""
+        let clash = s.clash("a", always)?
+        assert clash.parts == [.Apart { ours: ["three"], theirs: ["two"] }] && clash.theirs == "side"
+        let how = git.shared.repository.Solution { path: "a", seal: clash.seal.clone(), picks: .Whole(.Theirs) }
+        assert s.does(.GoOn(s.now().basis())).contains("in conflict")
+        assert c.sh(c.repo, "cp a ../a; echo mine >> a") == ""
+        assert s.does(.Solve(how.clone())).contains("a moment ago") && c.sh(c.repo, "tail -1 a") == "mine"
+        assert c.sh(c.repo, "cat ../a > a") == ""
+        let kept = s.solve(how)?
+        assert c.sh(c.repo, "cat a; git status --porcelain") == "two\nM  a"
+        // The merge that this belonged to is over, so its conflict can't come back.
+        let merge = s.give_up(s.now().stand())?
+        assert s.does(.Restore(kept.clone())).contains("in the way") && c.sh(c.repo, "cat a") == "three"
+        assert c.sh(c.repo, "echo new > a") == "" && s.does(.Restore(merge.clone())).contains("in the way")
+        assert c.sh(c.repo, "cat a; echo three > a") == "new" && s.does(.Restore(merge)) == ""
+        assert s.does(.Restore(kept)) == "" && c.sh(c.repo, "git status --porcelain") == "UU a"
+    }
+}

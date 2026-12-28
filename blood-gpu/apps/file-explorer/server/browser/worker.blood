@@ -1,0 +1,326 @@
+/// The tasks behind the layers. One takes the questions and one the news of the disk. Some more do the jobs, so that a
+/// long copy holds up nothing else.
+namespace file_explorer.server.browser
+
+priv const JOBS_AT_ONCE: u64 = 4
+/// As many as a person can ask for while a very large folder is sorted.
+priv const WISHES_AT_ONCE: u64 = 64
+
+/// The folders that a worker stays in: a home, the app's own folder, and each disk that is named. A link, "..", or a
+/// disk that is mounted there without being named doesn't lead out. There is no worker without a fence.
+pub struct Fence {
+    priv home: str, priv data: str, priv disks: Vec<str>, priv hearing: disk.Hearing
+    priv whose: Whose = .Box
+}
+/// Whose files are in it. The numbers are those of `looks.m`.
+@derive(Copy, Eq) enum Whose {
+    /// Nobody's: throwaway folders.
+    Box
+    /// The same, where nothing is ever deleted.
+    KeptBox
+    /// Those of whoever runs the app, where nothing is ever deleted either. Their other disks belong to it, and they
+    /// can look at all of the Mac.
+    Person
+    /// A throwaway home, as if it were that of the person.
+    AsIfPerson
+}
+priv const BOX: u64 = 0
+priv const KEPT_BOX: u64 = 1
+priv const PERSON: u64 = 2
+priv const AS_IF_PERSON: u64 = 3
+priv fn Whose.number(w: Whose) -> u64 {
+    match w { .Box => BOX, .KeptBox => KEPT_BOX, .Person => PERSON, .AsIfPerson => AS_IF_PERSON }
+}
+/// `hearing` says how its looks hear of changes.
+pub fn Fence.around(home: str, data: str, disks: Vec<str>, hearing: disk.Hearing) -> Fence {
+    Fence { home: home.clone(), data: data.clone(), disks: disks.clone(), hearing }
+}
+/// The same, and what would delete something there is refused.
+fn Fence.keeping(home: str, data: str, disks: Vec<str>, hearing: disk.Hearing) -> Fence {
+    Fence { whose: .KeptBox, ..Fence.around(home, data, disks, hearing) }
+}
+/// Around the files of the person. It is none if this isn't their home, or `data` isn't in it. With `as_if`, for
+/// trials, it is one only for a throwaway home.
+pub fn Fence.of_person(home: str, data: str, as_if: bool, hearing: disk.Hearing) -> Fence {
+    Fence { whose: if as_if { .AsIfPerson } else { .Person }, ..Fence.around(home, data, [], hearing) }
+}
+/// What the app keeps for itself, in the person's home.
+pub fn own_data(home: str) -> str { "$home/Library/Application Support/Miso File Explorer" }
+/// Nothing in it is ever deleted, and nothing goes to a Trash.
+priv fn Fence.keeps(f: Fence) -> bool { !(f.whose is .Box) }
+priv fn Fence.is_whole(f: Fence) -> bool { f.whose is .Person | .AsIfPerson }
+/// Its folders, as they were named and as they are.
+priv fn Fence.folders(f: Fence) -> Vec<str> needs { std.sys.Fs } {
+    let named: Vec<str> = [f.home.clone(), f.data.clone()]
+    named.append_cloned(f.disks)
+    let real = [std.sys.Fs.resolve(folder) ?? folder.clone() for folder in named]
+    named.append_cloned(real)
+    named
+}
+/// The files behind it, if it can be.
+fn Fence.files(f: Fence) -> MacFiles needs { Mac } {
+    // One without a folder would only seem to be there.
+    if f.home.is_empty() || f.data.is_empty() { return MacFiles {} }
+    let folders = "${f.home}\0${f.data}\0${std.text.join(f.disks, "\0")}\0"
+    MacFiles { handle: Mac.make(folders, disk.hearing_number(f.hearing), f.whose.number()) }
+}
+
+/// Works until the line is closed, for a trial, with a window or without. The home in the fence is all it knows of a
+/// person, and the Trash is a folder in `data`, the app's own.
+pub fn serve_unseen(
+    way: std.sync.Channel<worker.Far<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>>,
+    fence: Fence
+) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, Mac, Hands, Shovel, disk.Calls
+} {
+    let data = std.sys.Fs.resolve(fence.data) ?? fence.data.clone()
+    // A volume without a Trash.
+    let trash = if fence.keeps() { "" } else { "$data/trash" }
+    provide { BoxPerson(fence.home, trash), disk.BoxTrash(trash) } { serve_with(way, fence) }
+}
+/// The same for the person who runs the app and sees it, with their own files. For now it has no Trash: theirs was
+/// never tried, see "The real Trash" in docs/SERVICES.md.
+pub fn serve(
+    way: std.sync.Channel<worker.Far<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>>,
+    fence: Fence
+) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, Mac, Hands, Shovel, disk.Calls
+} {
+    let home = std.sys.Fs.resolve(fence.home) ?? fence.home.clone()
+    provide { MacIndex, MacPerson(home), disk.BoxTrash("") } { serve_with(way, fence) }
+}
+fn serve_with(
+    way: std.sync.Channel<worker.Far<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>>,
+    fence: Fence
+) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, Mac, Hands, Shovel, Person
+    disk.Calls, disk.Trash
+} {
+    let far = way.recv() ?? return
+    // Before anything is read or written.
+    let files = fence.files()
+    if !files.is_there() { return refuse(move far) }
+    // From now on a link in its place is somebody else's.
+    let data = std.sys.Fs.resolve(fence.data) ?? fence.data.clone()
+    // The Trash of a trial. If it can't be made, listing it fails, and that is told.
+    if !fence.keeps() { let _ = try std.sys.Fs.make_dir_all("$data/trash") }
+    let home = Person.home()
+    let first: Vec<str> = [file_explorer.shared.browser.APPS.clone(), "$home/Desktop", "$home/Documents", "$home/Downloads"]
+    let (favorites, origins) = (try saved_favorites(data), try saved_origins(data))
+    if favorites is .Err(why) { far.post(unreadable(std.path.join(data, PLACES), why)) }
+    if origins is .Err(why) { far.post(unreadable(std.path.join(data, ORIGINS), why)) }
+    let inside = fence.folders()
+    inside.push(if fence.is_whole() { "/" } else { file_explorer.shared.browser.APPS.clone() })
+    let looks = Looks {
+        favorites: if favorites is .Ok(.Some(all)) { all.clone() } else { first }
+        inside, keeps: fence.keeps()
+    }
+    let (process, times): (u32, [u64; 2]) = (std.sys.Process.pid(), [0u64; 2])
+    Mac.began(process.to_u64(), mut times)
+    let s = Shop { files, data: data.clone(), process, turn: times[1], keeps: fence.keeps() }
+    for t in s.clean() { far.post(unreadable(t.path, t.why)) }
+    let (questions, memory) = worker.Far.share<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard,
+    Memory>(move far, Memory {
+        origins: Origins { notes: if origins is .Ok(all) { .of(all) } else { .of([]) } }
+    })
+    let notes = std.sync.Mutex.new(Unfinished {})
+    let m = Common { memory, notes }
+    // Each ring is for a worker that sleeps. More of them than workers would wake nobody else.
+    let bell = std.sync.Channel.new<()>(JOBS_AT_ONCE)
+    let wishes = std.sync.Channel.new<Wish>(WISHES_AT_ONCE)
+    let started = std.sync.Channel.new<Looks>(1)
+    // There is room for it: it is the only one.
+    let _ = started.try_send(move looks)
+    scope {
+        let telling = fork { tell_news(s, m, started, wishes) }
+        let working = fork {
+            std.tasks.par_for([n for n in 0..JOBS_AT_ONCE]) { _ => m.do_jobs(bell) { move j => run(s, m, move j) } }
+        }
+        while questions.next() is .Some(asked) {
+            for h in move s.ask(m, asked, bell, wishes) { worker.turn(memory).with { l => l.post(move h) } }
+        }
+        Mac.stop(s.files)
+        std.sync.Channel.close(bell)
+        std.tasks.Task.join_ok(move working)
+        std.tasks.Task.join_ok(move telling)
+    }
+    std.sync.Channel.release(move bell)
+    std.sync.Channel.release(move wishes)
+    std.sync.Channel.release(move started)
+    Mac.free(s.files)
+    let _ = std.sync.Mutex.into_inner(move notes)
+    worker.close_ledger<Memory, file_explorer.shared.browser.Heard>(move memory)
+    worker.Queue.hang_up<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>(move questions)
+}
+/// Something that the app had written down, which nobody asked about.
+priv fn unreadable(path: str, why: file_explorer.shared.browser.Fault) -> file_explorer.shared.browser.Heard {
+    file_explorer.shared.browser.Heard { event: .Failed { path: path.clone(), why } }
+}
+/// There is no fence, so nothing may be done. Whoever asks hears that.
+priv fn refuse(
+    move far: worker.Far<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>
+) needs { worker.Wake, Person } {
+    let no = file_explorer.shared.browser.Fault.NoPermission
+    while far.next() is .Some(asked) {
+        let ticket = asked.ticket
+        match asked.ask {
+            .Look {
+                at, ..
+            } => far.post(
+                file_explorer.shared.browser.failed(ticket, if at is .Folder(path) { path.clone() } else { "" }, no)
+            )
+            .Resolve { path, .. } | .Details(path) | .Saved(path) | .Measure(path) | .Apps(path)
+            | .Eject(path) => {
+                far.post(file_explorer.shared.browser.failed(ticket, path, no))
+            }
+            .Open {
+                paths, ..
+            } => far.post(
+                file_explorer.shared.browser.failed(ticket, if paths.is_empty() { "" } else { paths[0].clone() }, no)
+            )
+            .Begin { .. } | .Erase(_) => {
+                let troubles: Vec<file_explorer.shared.browser.Trouble> = [
+                    file_explorer.shared.browser.Trouble { path: "", why: no }
+                ]
+                far.post(
+                    file_explorer.shared.browser.heard(
+                        ticket, .Finished(file_explorer.shared.browser.Outcome { troubles })
+                    )
+                )
+            }
+            .Places => far.post(
+                file_explorer.shared.browser.Heard { event: .Places { places: [], homes: homes(Person.home()) } }
+            )
+            .Favor(_) => far.post(unreadable("", no))
+            // They are about something that was refused.
+            .Arrange { .. } | .Leave(_) | .Settle { .. } | .Stop(_) => ()
+        }
+    }
+    worker.Far.hang_up<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>(move far)
+}
+/// The looks come through `started`, and nobody else has them after that. So all news of a listing are from here, in
+/// their order.
+priv fn tell_news(
+    s: Shop, m: Common, started: std.sync.Channel<Looks>, wishes: std.sync.Channel<Wish>
+) needs { Mac, Person, worker.Wake } {
+    let looks = started.recv() ?? Looks {}
+    while next_news(s.files) is .Some(n) {
+        // First, as `n` can be the answer to one of them.
+        let all: Vec<Wish> = []
+        while move wishes.try_recv() is .Ok(w) { all.push(move w) }
+        for h in move looks.grant(s.files, all) { worker.turn(m.memory).with { l => l.post(move h) } }
+        if n.kind == .Copied {
+            copied(m, n)
+            continue
+        }
+        for h in move looks.hear(n, s.files, m) { worker.turn(m.memory).with { l => l.post(move h) } }
+    }
+}
+/// Whoever is awake takes jobs until there are none. A closed bell still gives the rings from before.
+fn Common.do_jobs(m: Common, bell: std.sync.Channel<()>, run: (move Job) -> ()) {
+    while (try bell.recv()) is .Ok(_) { while move m.next_job() is .Some(j) { run(move j) } }
+}
+
+/// Waits for room if there is none. That is soon: whoever takes them out waits for nobody.
+priv fn Shop.wish(s: Shop, wishes: std.sync.Channel<Wish>, move w: Wish) needs { Mac } {
+    let _ = wishes.send(move w)
+    Mac.nudge(s.files)
+}
+/// Passes a question on. What is known already comes back at once.
+priv fn Shop.ask(
+    s: Shop, m: Common, asked: file_explorer.shared.browser.Asked, bell: std.sync.Channel<()>,
+    wishes: std.sync.Channel<Wish>
+) -> Vec<file_explorer.shared.browser.Heard> needs { std.sys.Fs, Mac, Person } {
+    let (ticket, n) = (asked.ticket, asked.ticket.number)
+    match asked.ask {
+        .Look { at, order } => {
+            let trashes = if at is .Trash { Person.trashes(s.files) } else { [] }
+            s.wish(wishes, .Look { ticket, at: at.clone(), order, trashes })
+        }
+        .Arrange { look, order } => s.wish(wishes, .Arrange { look, order })
+        .Leave(look) => s.wish(wishes, .Leave(look))
+        .Resolve { path, from } => Mac.resolve(s.files, n, full_path(path, from))
+        .Details(path) => Mac.details(s.files, n, path)
+        .Saved(path) => Mac.saved(s.files, n, path)
+        .Measure(path) => {
+            s.wish(wishes, .Measure { ticket, path: path.clone() })
+            Mac.measure(s.files, n, path)
+        }
+        .Apps(path) => Mac.apps(s.files, n, path)
+        .Places => {
+            Mac.volumes(s.files, Person.disks_in())
+            s.wish(wishes, .Places { has_cloud: sees_cloud(s.files) })
+        }
+        .Favor(folders) => {
+            let done = try {
+                s.has_data()?
+                save_favorites(s.data, folders)?
+            }
+            s.wish(wishes, .Favor(folders.clone()))
+            if done is .Err(why) { return [unreadable(std.path.join(s.data, PLACES), why)] }
+        }
+        .Begin { work, seen } => if m.refuses(.of(ticket, work, seen), bell) is .Some(h) { return [h.clone()] }
+        .Erase(doomed) => if m.refuses(Job.new(ticket, .Erase(doomed.clone())), bell) is .Some(h) { return [h.clone()] }
+        .Settle { job, choice, all } => s.take_up(m, job, .Some((choice, all)), bell)
+        .Stop(job) => {
+            Mac.leave(s.files, job.number)
+            s.take_up(m, job, .None, bell)
+        }
+        .Open { paths, app } => {
+            if !Person.open(s.files, n, "${std.text.join(paths, "\0")}\0", app ?? "") {
+                return [file_explorer.shared.browser.heard(ticket, .Opened)]
+            }
+        }
+        .Eject(path) => {
+            s.wish(wishes, .Eject { ticket, path: path.clone() })
+            Mac.eject(s.files, n, path)
+        }
+    }
+    []
+}
+/// Queues a new job, or gives the answer to one that finds no room. Nothing of that one was done.
+fn Common.refuses(m: Common, move j: Job, bell: std.sync.Channel<()>) -> Option<file_explorer.shared.browser.Heard> {
+    let ticket = j.ticket
+    let has_room = m.memory.with { mut a =>
+        if a.state.works.waiting.len() >= worker.MOST_JOBS { return false }
+        a.state.works.waiting.push(move j)
+        true
+    }
+    if !has_room {
+        let troubles: Vec<file_explorer.shared.browser.Trouble> = [
+            file_explorer.shared.browser.Trouble { path: "", why: .Crowded }
+        ]
+        return .Some(
+            file_explorer.shared.browser.heard(ticket, .Finished(file_explorer.shared.browser.Outcome { troubles }))
+        )
+    }
+    // Full means that everybody who sleeps is about to wake.
+    let _ = bell.try_send(())
+    .None
+}
+/// The next one to do.
+fn Common.next_job(m: Common) -> Option<Job> { m.memory.with { mut a => a.state.works.waiting.try_remove(0) } }
+/// A job that was put aside goes on, with an answer or because it was stopped. It has begun, so it goes before those
+/// that wait and is never refused.
+fn Shop.take_up(
+    s: Shop, m: Common, job: core.Ticket, answer: Option<(file_explorer.shared.browser.Choice, bool)>
+    bell: std.sync.Channel<()>
+) {
+    let j = s.unpark(m, job) ?? return
+    if answer is .Some((choice, all)) && j.stage is .Waits(c) {
+        let clash = c.clone()
+        if all { j.always.keep(clash.meeting, choice) }
+        j.stage = .Answered { clash: move clash, choice }
+    }
+    m.memory.with { mut a =>
+        // The start of a list is always a place in it.
+        let _ = try a.state.works.waiting.insert(0, move j)
+    }
+    // Full means that everybody who sleeps is about to wake.
+    let _ = bell.try_send(())
+}
+/// "~" is the home, and what doesn't start with "/" is in `from`.
+priv fn full_path(path: str, from: str) -> str needs { Person } {
+    if path == "~" || path.starts_with("~/") { return "${Person.home()}${path[1..path.len()]}" }
+    if path.starts_with("/") { path.clone() } else { file_explorer.shared.browser.join(from, path) }
+}

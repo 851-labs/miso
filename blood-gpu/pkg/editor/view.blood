@@ -1,0 +1,504 @@
+/// Draws the rows in sight, and turns input into messages.
+namespace editor
+
+/// A row in sight, of a line that is `len` bytes long and starts at byte `start` of the file.
+struct Seen {
+    line: u64
+    start: u64
+    len: u64
+    /// The row starts and ends its line.
+    first: bool
+    last: bool
+    /// The top of the row in the box.
+    y: f32
+    run: kit.cells.Run
+}
+
+/// Lays out what shows with the text scrolled by `down` and `across`.
+fn State.look<Msg2>(s: State, mut v: ui.View<Msg2>, down: f32, across: f32) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    let row = (std.num.max(down - PAD_Y, 0.0) / s.line()).to_u64()
+    let y = PAD_Y - down + row.to_f32() * s.line()
+    let (line, skip) = s.rows.at(row)
+    let (cols, tab) = (s.cols(), s.options.tab)
+    let seen = s.window(across)
+    let bottom = s.frame.h
+    while line < s.buffer.line_count() && y < bottom {
+        if s.rows.of_line(line) == 0 {
+            line += 1
+            continue
+        }
+        let start = s.buffer.line_start(line)
+        if s.long_at(line) is .Some(k) {
+            for i in skip..s.long[k].measured.rows.starts.len() {
+                if y >= bottom { break }
+                out.push(s.lay_long(mut v, k, i, y, seen))
+                y += s.line()
+            }
+            skip = 0
+            line += 1
+            continue
+        }
+        // A folded line ends the run, and a long one. The next one that shows starts another.
+        s.colors.each_to(s.buffer, line, s.long_after(line + 1)) { at, words, spans =>
+            line = at
+            if s.rows.of_line(at) == 0 { return false }
+            let m = kit.cells.Measured.of(words, cols, tab)
+            for i in skip..m.rows.starts.len() {
+                if y >= bottom { break }
+                out.push(lay_row(mut v, words, m, spans, Row { line: at, start, i, y }, seen))
+                y += s.line()
+            }
+            skip = 0
+            start += words.len() + 1
+            line = at + 1
+            y < bottom
+        }
+    }
+    move out
+}
+/// What shows of the text.
+fn State.window(s: State, across: f32) -> kit.cells.Window {
+    kit.cells.Window { across, w: s.frame.w, letter: s.frame.letter, tab: s.options.tab, face: s.face() }
+}
+/// Row `i` of a line that starts at byte `start`, at `y`.
+@derive(Copy) struct Row { line: u64, start: u64, i: u64, y: f32 }
+fn lay_row<Msg2>(
+    mut v: ui.View<Msg2>, words: str, m: kit.cells.Measured, spans: [text.LineSpan], r: Row, seen: kit.cells.Window
+) -> Seen {
+    let p = m.part(r.i, seen)
+    let run = kit.cells.Run.lay(mut v, words[p.from.at..p.to], p, spans, seen)
+    Seen {
+        line: r.line, start: r.start, len: m.len, first: r.i == 0, last: r.i + 1 == m.rows.starts.len(), y: r.y
+        run: move run
+    }
+}
+/// Lays out row `i` of `s.long[k]`, without looking at the rest of the line.
+fn State.lay_long<Msg2>(s: State, mut v: ui.View<Msg2>, k: u64, i: u64, y: f32, seen: kit.cells.Window) -> Seen {
+    let x: view Long = s.long[k]
+    let start = s.buffer.line_start(x.line)
+    let p = x.measured.part(i, seen)
+    let words = s.buffer.slice(start + p.from.at, start + p.to)
+    let run = kit.cells.Run.lay(mut v, words, p, x.spans, seen)
+    let last = i + 1 == x.measured.rows.starts.len()
+    Seen { line: x.line, start, len: x.measured.len, first: i == 0, last, y, run: move run }
+}
+/// Asks to keep the long lines that show, if some aren't kept.
+priv fn State.ask_for_long(s: State, mut v: ui.View<Msg>, rows: Vec<Seen>, heads: Vec<Head>) {
+    let lines = [h.line for h in heads if s.is_long(h.line)]
+    for r in rows { if r.len > kit.cells.LONG && !lines.contains(r.line) { lines.push(r.line) } }
+    if lines.any({ x => s.long_at(x) is .None }) { v.tell(.Long(lines)) }
+}
+
+/// The place nearest a point: the byte, and whether the caret stays at the end of a wrapped row. `x` counts from
+/// the left of what scrolls.
+priv fn hit(rows: Vec<Seen>, x: f32, y: f32) -> (u64, bool) {
+    let i = row_at(rows, y)
+    let r = rows[i]
+    let at = r.run.hit(x)
+    (r.start + at, at == r.run.hi && at > r.run.lo && !r.last)
+}
+/// The byte of the letter under a point, for a double-click.
+fn under(rows: Vec<Seen>, x: f32, y: f32) -> u64 {
+    let r = rows[row_at(rows, y)]
+    r.start + r.run.under(x)
+}
+priv fn row_at(rows: Vec<Seen>, y: f32) -> u64 {
+    let i: u64 = 0
+    while i + 1 < rows.len() && rows[i + 1].y <= y { i += 1 }
+    i
+}
+
+/// Where a selection is on a row.
+fn band(r: Seen, lo: u64, hi: u64, letter: f32) -> Option<ui.Rect> {
+    let from = std.num.max(lo, r.start + r.run.lo)
+    let to = std.num.min(hi, r.start + r.run.hi)
+    if from > to || lo == hi { return .None }
+    let x = r.run.x_of(from - r.start)
+    let end = r.run.x_of(to - r.start)
+    // The line break is as wide as a letter.
+    if r.last && hi > r.start + r.run.hi { end += letter }
+    if end > x { .Some(ui.Rect.new(x, r.y, end - x, r.run.face.line)) } else { .None }
+}
+
+/// Draws the editor, `w` by `h`, in the open container.
+pub fn State.draw(s: State, p: kit.Palette, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let now = v.now_ns
+    let frame = Frame { w, h, letter: s.face().letter(mut v) }
+    if frame != s.frame { v.tell(.Shaped(frame)) }
+    if s.reading { v.tell(.Read) }
+    if s.held.busy(now) || s.slide.busy(now) { v.keep_moving() }
+    let down = ui.engine.on_pixels(s.held.at(now))
+    let across = ui.engine.on_pixels(s.slide.at(now))
+    let rows = s.look(mut v, down, across)
+    let heads = s.heads(down)
+    s.ask_for_long(mut v, rows, heads)
+    let top = if heads.is_empty() { 0.0 } else { heads[heads.len() - 1].y + s.line() }
+    let gutter = s.gutter()
+    let clip = v.style(ui.Style { clip_children: true })
+    s.aim_again(mut v, rows, heads, across)
+    let g = v.open_stack("editor", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip })
+    let code = v.open_stack("code", ui.Box { w: .Fill, h: .Fill })
+    s.paint_rows(mut v, p, Band { key: "rows", top, h: h - top }, mut rows, across)
+    if !heads.is_empty() { s.paint_heads(mut v, p, heads, across) }
+    v.end(move code)
+    v.pointer(if s.aim.over is .Some(_) { .Pointer } else { .Text })
+    v.on_input { move e => s.reply(move e, rows, heads, across) }
+    v.always_tab()
+    s.describe(mut v, rows, across)
+    let zone = ui.Rect.new(0.0, 0.0, w, h)
+    if s.held.knob(zone, s.held.all, down, now, v.scrollers_take_room) is .Some(k) {
+        s.held.draw_knob(mut v, k, p, { (m: kit.scroll.HeldMsg) -> Msg => .Roll(m) })
+    }
+    let under = ui.Rect.new(gutter, 0.0, w - gutter, h)
+    if s.slide.knob_across(under, s.slide.all, across, now, v.scrollers_take_room) is .Some(k) {
+        s.slide.draw_knob(mut v, k, p, { (m: kit.scroll.HeldMsg) -> Msg => .Slide(m) })
+    }
+    v.end(move g)
+}
+
+/// Command went down, or the text moved, under a pointer that rests.
+priv fn State.aim_again(s: State, mut v: ui.View<Msg>, rows: Vec<Seen>, heads: Vec<Head>, across: f32) {
+    if !s.aim.on || s.aim.over is .Some(_) || s.press is .Some(_) { return }
+    let id = v.scope_id().child("editor").child("code")
+    let .Some(at) = v.place_of(id) else { return }
+    let (px, py) = v.pointer_now()
+    let (x, y) = (px - at.rect.x, py - at.rect.y)
+    if x < s.gutter() || y < 0.0 || !at.rect.contains(px, py) || head_at(heads, y, s.line()) is .Some(_) { return }
+    let over = s.link_under(rows, x - s.gutter() + across, y)
+    if over is .Some(_) { v.tell(.Aim(Aim { on: true, over })) }
+}
+
+/// A part of the box from `top` on. What sticks out of it doesn't show.
+priv struct Band { key: str, top: f32, h: f32 }
+priv fn State.paint_rows(s: State, mut v: ui.View<Msg>, p: kit.Palette, b: Band, mut rows: Vec<Seen>, across: f32) {
+    let clip = v.style(ui.Style { clip_children: true })
+    for i in 0..rows.len() { rows[i].y -= b.top }
+    let at = v.open_stack(b.key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: b.top } })
+    let part = v.open_stack("part", ui.Box { w: .Fill, h: .Fixed(b.h), style: clip })
+    s.paint_gutter(mut v, p, rows)
+    let inset = v.open_stack("inset", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: s.gutter() } })
+    let view = v.open_stack("text", ui.Box { w: .Fill, h: .Fill, style: clip })
+    s.paint_text(mut v, p, rows, across)
+    if b.key == "rows" { s.paint_carets(mut v, p, rows, across) }
+    v.end(move view)
+    v.end(move inset)
+    v.end(move part)
+    v.end(move at)
+    for i in 0..rows.len() { rows[i].y += b.top }
+}
+/// How far the shadow of the lines that stay reaches.
+priv const SHADE: f32 = 6.0
+/// The lines that stay at the top, over nothing, so they look right on any ground.
+priv fn State.paint_heads(s: State, mut v: ui.View<Msg>, p: kit.Palette, heads: Vec<Head>, across: f32) {
+    let n = heads.len() - 1
+    let end = heads[n].y + s.line()
+    // The last one goes behind those above it when the next block pushes it up.
+    let above = n.to_f32() * s.line()
+    let last = s.look_at_heads(mut v, heads[n..], across)
+    if n > 0 {
+        let rows = s.look_at_heads(mut v, heads[0..n], across)
+        s.paint_rows(mut v, p, Band { key: "heads", top: 0.0, h: above }, mut rows, across)
+    }
+    s.paint_rows(mut v, p, Band { key: "head", top: above, h: end - above }, mut last, across)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, end, s.frame.w, 1.0), fill: p.separator })
+    let black = ui.Color.from_rgb(0, if p.dark { 0.3 } else { 0.07 })
+    let shade = ui.Gradient { from: black, to: black.with_alpha(0.0), vertical: true }
+    let look = ui.Style { gradient: .Some(shade), blocks_input: false }
+    kit.ornament(mut v, "shade", ui.Rect.new(0.0, end, s.frame.w, SHADE), look) { mut _v => }
+}
+
+/// How large the arrow of a fold is beside the letters.
+priv const ARROW: f32 = 0.78
+
+priv fn State.paint_gutter(s: State, mut v: ui.View<Msg>, p: kit.Palette, rows: Vec<Seen>) {
+    let here = s.buffer.line_of(s.stands_at().0)
+    let lone = s.points.len() == 1 && s.points[0].caret.is_empty()
+    let gutter = s.gutter()
+    let far = s.options.numbers && s.options.relative
+    let hidden = if far { s.hidden_lines() } else { [] }
+    for r in rows {
+        let active = r.line == here
+        if s.options.current_line && active && lone && s.focused {
+            let at = ui.Rect.new(gutter, r.y, s.frame.w - gutter, s.line())
+            let _ = v.paint_rect(ui.PaintRect { at, fill: p.fill_weak })
+        }
+        kit.gutter_row(mut v, kit.GutterRow {
+            y: r.y, w: gutter, h: s.line(), pad: AFTER, font: s.font()
+            ink: if active { p.label } else { p.tertiary }
+            number: if !r.first || !s.options.numbers { .None } else if far && !active {
+                .Some(steps_between(here, r.line, hidden))
+            } else { .Some(r.line + 1) }
+            mark: s.change_of(r.line)
+        }, p)
+    }
+    // What is painted comes before anything else in a group.
+    for r in rows {
+        if !r.first { continue }
+        let folded = s.is_folded(r.line)
+        if !folded && !(s.at_gutter && s.folds_at(r.line)) { continue }
+        let at = ui.Rect.new(gutter - AFTER, r.y, AFTER, s.line())
+        let ink = if folded { p.secondary } else { p.tertiary }
+        let symbol: kit.Symbol = if folded { .ChevronRight } else { .ChevronDown }
+        kit.ornament(mut v, "arrow ${r.line}", at, ui.Style { blocks_input: false }) { mut v =>
+            kit.symbol_at(mut v, "symbol", symbol, AFTER / 2.0, s.options.size * ARROW, ui.SYMBOL_SEMIBOLD, ink)
+        }
+    }
+}
+
+/// The matches of something that was looked for. `main` stands out.
+priv fn paint_hits(
+    mut v: ui.View<Msg>, p: kit.Palette, rows: Vec<Seen>, across: f32, hits: Vec<text.Match>, main: Option<text.Match>
+) {
+    for r in rows {
+        let i = first_from(hits, r.start + r.run.lo)
+        // One that started on the row before can reach into this one.
+        if i > 0 && hits[i - 1].hi > r.start + r.run.lo { i -= 1 }
+        while i < hits.len() && hits[i].lo < r.start + r.run.hi {
+            if band(r, hits[i].lo, hits[i].hi, 0.0) is .Some(at) {
+                let at = ui.Rect { x: at.x - across, ..at }
+                let strong = if main == .Some(hits[i]) { 0.8 } else { 0.35 }
+                let _ = v.paint_rect(ui.PaintRect { at, fill: p.find.scale_alpha(strong), radius: 3.0 })
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn State.paint_text(s: State, mut v: ui.View<Msg>, p: kit.Palette, rows: Vec<Seen>, across: f32) {
+    if s.search is .Some(found) { paint_hits(mut v, p, rows, across, found.hits, .None) }
+    paint_hits(mut v, p, rows, across, s.lights, s.light)
+    let ink = if p.key { p.text_selection } else { p.text_selection_quiet }
+    for r in rows {
+        for q in s.points {
+            if band(r, q.caret.lo(), q.caret.hi(), s.frame.letter) is .Some(at) {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: at.x - across, ..at }, fill: ink })
+            }
+        }
+    }
+    s.paint_pair(mut v, p, rows, across)
+    if s.marked is .Some(m) {
+        for r in rows {
+            let all = band(r, m.lo, m.lo + m.len, 0.0)
+            // The clause that is being converted, if it isn't all of it.
+            let clause = m.to > m.from && m.to - m.from < m.len
+            let part: Option<ui.Rect> = if clause { band(r, m.lo + m.from, m.lo + m.to, 0.0) } else { .None }
+            if all is .Some(at) {
+                let line = ui.Rect.new(at.x - across, at.y + s.line() - 2.5, at.w, 1.0)
+                let _ = v.paint_rect(ui.PaintRect { at: line, fill: p.label.scale_alpha(0.6) })
+            }
+            if part is .Some(at) {
+                let line = ui.Rect.new(at.x - across, at.y + s.line() - 3.0, at.w, 2.0)
+                let _ = v.paint_rect(ui.PaintRect { at: line, fill: p.label })
+            }
+        }
+    }
+    s.paint_marks(mut v, p, rows, across)
+    for r in rows { r.run.paint(mut v, p, 0.0 - across, r.y) }
+    s.paint_link(mut v, p, rows, across)
+    for r in rows {
+        if !r.last || !s.is_folded(r.line) { continue }
+        let at = s.dots(r, across)
+        let _ = v.paint_rect(ui.PaintRect { at, fill: p.fill, radius: 4.0 })
+        let words = ui.Rect.new(at.x + s.frame.letter * 0.5, r.y, at.w, s.line())
+        let _ = v.paint_text("…", ui.PaintText { at: words, color: p.secondary, font: s.font() })
+    }
+}
+priv fn State.paint_carets(s: State, mut v: ui.View<Msg>, p: kit.Palette, rows: Vec<Seen>, across: f32) {
+    if s.lead is .Some(lead) && lead.look != .Bar { return s.paint_led(mut v, p, lead.look, rows, across) }
+    if !s.focused || !p.key { return }
+    for q in s.points {
+        if !q.caret.is_empty() { continue }
+        if caret_at(rows, q) is .Some((x, y)) {
+            // At the start of a line it would lose its left half.
+            let left = x - across
+            let at = ui.Rect.new(if left > -1.0 { std.num.max(left - 0.5, 0.0) } else { left }, y, 1.5, s.line())
+            let _ = v.paint_rect(ui.PaintRect { at, fill: p.label, radius: 0.5, beat: s.beat })
+        }
+    }
+}
+/// What stands for the lines that are folded, after the one that shows.
+priv fn State.dots(s: State, r: Seen, across: f32) -> ui.Rect {
+    ui.Rect.new(r.run.x_of(r.run.hi) - across + s.frame.letter, r.y + 3.0, 2.0 * s.frame.letter, s.line() - 6.0)
+}
+/// Dots under the text that a mark is about.
+priv fn State.paint_marks(s: State, mut v: ui.View<Msg>, p: kit.Palette, rows: Vec<Seen>, across: f32) {
+    for m in s.marks {
+        for r in rows {
+            // An empty place has the width of a letter.
+            let here = m.lo == m.hi && m.lo >= r.start + r.run.lo && m.lo <= r.start + r.run.hi
+            let wide = if here {
+                Option.Some(ui.Rect.new(r.run.x_of(m.lo - r.start), r.y, s.frame.letter, s.line()))
+            } else {
+                band(r, m.lo, m.hi, s.frame.letter)
+            }
+            let .Some(at) = wide else { continue }
+            let x = std.num.max(at.x - across, 0.0)
+            let end = std.num.min(at.x - across + at.w, s.frame.w)
+            while x < end {
+                let dot = ui.Rect.new(x, r.y + s.line() - 3.5, 2.0, 2.0)
+                let _ = v.paint_rect(ui.PaintRect { at: dot, fill: m.kind.ink(p), radius: 1.0 })
+                x += 4.0
+            }
+        }
+    }
+}
+/// The top left of a caret, if its row is in sight.
+fn caret_at(rows: Vec<Seen>, q: Point) -> Option<(f32, f32)> {
+    let at = q.caret.head
+    for r in rows {
+        if at < r.start + r.run.lo || at > r.start + r.run.hi { continue }
+        // The end of a wrapped row is the start of the next.
+        if at == r.start + r.run.hi && !r.last && !q.up { continue }
+        return .Some((r.run.x_of(at - r.start), r.y))
+    }
+    .None
+}
+/// A frame around the bracket at the caret and the one that belongs to it.
+priv fn State.paint_pair(s: State, mut v: ui.View<Msg>, p: kit.Palette, rows: Vec<Seen>, across: f32) {
+    if !s.focused || !s.options.pairs { return }
+    let .Some((a, b)) = s.pair else { return }
+    for at in [a, b] {
+        for r in rows {
+            if at < r.start + r.run.lo || at >= r.start + r.run.hi { continue }
+            let x = r.run.x_of(at - r.start)
+            let wide = r.run.x_of(at + 1 - r.start) - x
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(x - across, r.y + 1.0, wide, s.line() - 2.0), fill: p.fill
+                radius: 3.0, border_w: 1.0, border_color: p.quaternary
+            })
+        }
+    }
+}
+
+priv fn State.reply(s: State, move e: ui.InputEvent, rows: Vec<Seen>, heads: Vec<Head>, across: f32) -> ui.Reply<Msg> {
+    let composing = s.marked is .Some(_)
+    let gutter = s.gutter()
+    let head = head_at(heads, e.y, s.line())
+    let x = e.x - gutter + across
+    if ui.engine.asks_for_menu(e, false) && !(composing && e.kind is .Key { .. }) {
+        if e.kind is .Key { .. } || head is .Some(_) { return .Menu(.Menu { at: .None }) }
+        // A press outside the selections selects the word it is on, as the Mac's text views do.
+        let at = under(rows, x, e.y)
+        if s.points.any({ q => at >= q.caret.lo() && at < q.caret.hi() }) { return .Menu(.Menu { at: .None }) }
+        return .Menu(.Menu { at: .Some(s.word_at(at)) })
+    }
+    let wheel = kit.scroll.takes_wheel(s.held, s.slide, e)
+    match move e.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            if head is .Some(line) {
+                let folds = e.x >= gutter - AFTER && e.x < gutter && s.folds_at(line)
+                return .Send(if folds { .FoldHead(line) } else { .Head(line) })
+            }
+            let r = rows[row_at(rows, e.y)]
+            if e.x >= gutter - AFTER && e.x < gutter && r.first && (s.is_folded(r.line) || s.folds_at(r.line)) {
+                return .Send(.Fold(r.line))
+            }
+            if r.last && s.is_folded(r.line) && s.dots(r, across).contains(e.x - gutter, e.y) {
+                return .Send(.Fold(r.line))
+            }
+            let plain = clicks == 1 && e.mods.cmd && !e.mods.shift && !e.mods.opt && !e.mods.ctrl
+            if plain && s.link_under(rows, x, e.y) is .Some(_) { return .Send(.Follow(under(rows, x, e.y))) }
+            let (at, up) = hit(rows, x, e.y)
+            // A press on a line's number selects the line.
+            let clicks = if e.x < gutter { 3u32 } else { clicks }
+            if clicks == 2 { at = under(rows, x, e.y) }
+            .Send(.Down(Hit { at, up, x: e.x, y: e.y, clicks, mods: e.mods }))
+        }
+        .Move => {
+            let on = e.x < gutter
+            if s.press is .None {
+                if on != s.at_gutter { return .Send(.AtGutter(on)) }
+                let leads = e.mods.cmd && head is .None && !on
+                let over: Option<(u64, u64)> = if leads { s.link_under(rows, x, e.y) } else { .None }
+                let aim = Aim { on: e.mods.cmd, over }
+                return if aim == s.aim { .Pass } else { .Send(.Aim(aim)) }
+            }
+            let (at, up) = hit(rows, x, e.y)
+            .Send(.Drag { at, up, x: e.x, y: e.y })
+        }
+        .Up { .. } | .Cancel => if s.press is .None { .Pass } else { .Send(.Up) }
+        .Wheel { dx, dy, precise, phase, momentum } => if wheel {
+            .Send(.Wheel { dx, dy, precise, phase, momentum, at_ns: e.time_ns })
+        } else { .Pass }
+        .Key { key, .. } => {
+            // The input method has the keyboard until its text is finished.
+            if composing { return .Take }
+            if s.takes(key, e.mods) { .Send(.Key(key, e.mods)) } else { .Pass }
+        }
+        .Text { text } => .Send(.Text(move text))
+        .Paste { text } => if composing { .Take } else { .Send(.Paste(move text)) }
+        .Composing { text, caret, from } => .Send(.Compose { words: move text, from, to: caret })
+        .Select { lo, hi } => {
+            if composing { return .Take }
+            let base = s.buffer.units_at(s.told(rows).0)
+            .Send(.Select {
+                lo: s.buffer.byte_at_units(base + lo.to_u64()), hi: s.buffer.byte_at_units(base + hi.to_u64())
+            })
+        }
+        // The pointer didn't move, so the next frame looks where it is.
+        .Mods => if e.mods.cmd == s.aim.on { .Pass } else { .Send(.Aim(Aim { on: e.mods.cmd })) }
+        .Leave => if s.at_gutter { .Send(.AtGutter(false)) }
+            else if s.aim.is_off() { .Pass } else { .Send(.Aim(Aim {})) }
+        .Focus => .Send(.Focus)
+        .Blur => .Send(.Blur)
+        _ => .Pass
+    }
+}
+
+/// The part of the file that assistive apps and input methods hear about: all of a small one, and of a large one
+/// what is around the rows in sight. They get the text again in every frame, so 100,000 lines would be too much.
+priv const TOLD: u64 = 64 * 1024
+priv const TOLD_LINES: u64 = 100
+priv fn State.told(s: State, rows: Vec<Seen>) -> (u64, u64) {
+    if s.buffer.len() <= TOLD || rows.is_empty() { return (0, s.buffer.len()) }
+    let first = rows[0].line
+    let last = rows[rows.len() - 1].line
+    let lo = s.buffer.line_start(first - std.num.min(first, TOLD_LINES))
+    let hi = std.num.max(lo, s.buffer.line_end(last + TOLD_LINES))
+    if hi - lo <= 4 * TOLD { return (lo, hi) }
+    // Long lines. Around the caret if it shows, and else around the first row.
+    let head = s.points[s.main].caret.head
+    let i = rows.find_index({ r => head >= r.start + r.run.lo && head <= r.start + r.run.hi }) ?? 0
+    let at = rows[i].start + rows[i].run.lo
+    (s.buffer.floor(std.num.max(lo, at.saturating_sub(TOLD))), s.buffer.floor(std.num.min(hi, at + 2 * TOLD)))
+}
+/// The UTF-16 unit of a byte in the part that is told, or the end of it that is nearer.
+priv fn State.unit_in(s: State, told: (u64, u64), at: u64) -> u32 {
+    (s.buffer.units_at(std.num.clamp(at, told.0, told.1)) - s.buffer.units_at(told.0)).to_u32()
+}
+priv fn State.describe(s: State, mut v: ui.View<Msg>, rows: Vec<Seen>, across: f32) {
+    let told = s.told(rows)
+    let c = s.points[s.main].caret
+    let start = match s.marked { .Some(m) => m.lo, .None => c.lo() }
+    let end = if s.marked is .Some(_) { start } else { c.hi() }
+    // The candidates line up with the start of the clause.
+    let spot = match s.marked { .Some(m) => Point.at(m.lo + std.num.min(m.from, m.to)), .None => s.points[s.main] }
+    let gutter = s.gutter()
+    let (x, y) = caret_at(rows, spot) ?? (0.0, 0.0 - s.line())
+    let at = ui.Rect.new(gutter + x - across, y, 1.0, s.line())
+    v.text_input(at, s.unit_in(told, start), s.unit_in(told, end), "", s.epoch)
+    v.text_copies()
+    if s.options.read_only { v.text_read_only() } else { v.text_history(s.history.can_undo(), s.history.can_redo()) }
+    if s.lead is .Some(lead) && !lead.types { v.text_commands() }
+    if s.focused {
+        for r in rows {
+            if r.start + r.run.lo < told.0 || r.start + r.run.hi > told.1 { continue }
+            let words = s.buffer.slice(r.start + r.run.lo, r.start + r.run.hi)
+            let bytes: [u8] = words
+            let at: u64 = 0
+            let unit = s.unit_in(told, r.start + r.run.lo)
+            loop {
+                v.text_spot(unit, r.run.x_of(r.run.lo + at) - x, r.y - y)
+                if at >= bytes.len() { break }
+                let next = ui.next_utf8_cluster(bytes, at, bytes.len())
+                unit += ui.edit_utf16(bytes, at, next - at, next - at)
+                at = next
+            }
+        }
+    }
+    v.describe_role(.TextArea)
+    v.describe_name(s.options.name)
+    v.describe(if s.options.read_only { ui.READ_ONLY } else { 0u8 }, s.buffer.slice(told.0, told.1))
+}

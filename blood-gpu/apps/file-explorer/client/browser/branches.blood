@@ -1,0 +1,185 @@
+/// Folders that are open inside the list, with what is in them below them.
+namespace file_explorer.client.browser
+
+/// A row of the list while a folder is open in it: the file at `item` of the folder at `deep`, or of the place itself.
+/// With `head` it is the heading of the group `item`.
+@derive(Copy) struct Line { deep: Option<u64>, item: u64, depth: u64, head: bool = false }
+/// Before the title of a heading in the names of the list's rows. No path begins like this.
+const GROUP: str = "group "
+/// So many folders open at once with everything in them. The next ones stay closed.
+priv const MOST_OPEN: u64 = 300
+
+/// An app is one file here, and a link could lead back to where it is.
+priv fn unfolds(i: file_explorer.shared.browser.Item) -> bool { i.kind is .Folder | .Volume }
+
+/// The rows of a group: its first one, and the first one after it.
+fn group_rows(r: file_explorer.shared.browser.Rows, n: u64) -> (u64, u64) {
+    (r.groups[n].from, if n + 1 < r.groups.len() { r.groups[n + 1].from } else { r.order.len() })
+}
+/// Shows what is in a group, or only its heading.
+fn State.turn_group(mut s: State, title: str, open: bool, now: u64) {
+    s.closed.retain({ t => t != title })
+    if !open { s.closed.push(title.clone()) }
+    s.show_files(now)
+}
+
+/// Puts the rows together, each open folder before what is in it. Without one the listing's own order is enough.
+fn State.lay_lines(mut s: State) {
+    s.lines = []
+    let .Some(root) = s.listing else { return }
+    // Under headings no folder opens, as in the Finder.
+    if !root.rows.groups.is_empty() {
+        let icons = s.look is .Icons
+        if icons && s.closed.is_empty() { return }
+        for n in 0..root.rows.groups.len() {
+            if !icons { s.lines.push(Line { deep: .None, item: n, depth: 0, head: true }) }
+            if s.closed.contains(root.rows.groups[n].title) { continue }
+            let rows = group_rows(root.rows, n)
+            for row in rows.0..rows.1 { s.lines.push(Line { deep: .None, item: root.rows.order[row], depth: 0 }) }
+        }
+        return
+    }
+    if s.deep.is_empty() { return }
+    let places = std.BTreeMap.new<str, u64>()
+    for i in 0..s.deep.len() { places.insert(s.deep[i].path.clone(), i) }
+    // The folders that are being gone through, and the next row of each.
+    let way: Vec<(Option<u64>, u64)> = [(.None, 0)]
+    while !way.is_empty() {
+        let depth = way.len() - 1
+        let (deep, row) = way[depth]
+        let l: view file_explorer.shared.browser.Listing = if deep is .Some(d) { s.deep[d].listing } else { root }
+        if row >= l.rows.order.len() {
+            let _ = way.try_pop()
+            continue
+        }
+        way[depth] = (deep, row + 1)
+        let item = l.rows.order[row]
+        if item >= l.items.len() { continue }
+        s.lines.push(Line { deep, item, depth })
+        if unfolds(l.items[item]) && places.get_cloned(l.items[item].path) is .Some(d) { way.push((.Some(d), 0)) }
+    }
+}
+/// The file in this row of the list.
+fn line_item(
+    listing: Option<file_explorer.shared.browser.Listing>, deep: Vec<Deep>, lines: Vec<Line>, row: u64
+) -> Option<view file_explorer.shared.browser.Item> {
+    let .Some(l) = listing else { return .None }
+    if lines.is_empty() {
+        if row >= l.rows.order.len() || l.rows.order[row] >= l.items.len() { return .None }
+        return .Some(l.items[l.rows.order[row]])
+    }
+    if row >= lines.len() { return .None }
+    let at = lines[row]
+    if at.head { return .None }
+    if at.deep is .Some(d) {
+        if d >= deep.len() || at.item >= deep[d].listing.items.len() { return .None }
+        return .Some(deep[d].listing.items[at.item])
+    }
+    if at.item < l.items.len() { .Some(l.items[at.item]) } else { .None }
+}
+fn State.line(s: State, row: u64) -> Option<view file_explorer.shared.browser.Item> {
+    line_item(s.listing, s.deep, s.lines, row)
+}
+/// The words of a cell, and in the first column those of a heading.
+fn line_words(
+    listing: Option<file_explorer.shared.browser.Listing>, deep: Vec<Deep>, lines: Vec<Line>
+    days: Days, weights: Weights, row: u64, column: u64
+) -> str {
+    if row < lines.len() && lines[row].head {
+        let .Some(l) = listing else { return "" }
+        let named = column == 0 && lines[row].item < l.rows.groups.len()
+        return if named { l.rows.groups[lines[row].item].title.clone() } else { "" }
+    }
+    cell_words(line_item(listing, deep, lines, row), days, weights, column)
+}
+/// How many files the list has, also those in closed groups. Headings don't count.
+fn State.count_files(s: State) -> u64 {
+    if s.listing is .Some(l) && !l.rows.groups.is_empty() { l.rows.order.len() } else { s.count_lines() }
+}
+fn State.count_lines(s: State) -> u64 {
+    if !s.lines.is_empty() { return s.lines.len() }
+    if s.listing is .Some(l) { l.rows.order.len() } else { 0 }
+}
+/// Gives the list its rows. What is chosen stays chosen.
+fn State.show_lines(mut s: State) {
+    s.lay_lines()
+    s.weights.look_again()
+    let (ids, targets, branches): (Vec<str>, Vec<bool>, Vec<file_explorer.client.layouts.table.Branch>) = ([], [], [])
+    let open: std.BTreeSet<str> = std.BTreeSet.new()
+    for d in s.deep { let _ = open.insert(d.path.clone()) }
+    // What was found lies in many folders, so none of them opens there.
+    let grouped = s.listing is .Some(l) && !l.rows.groups.is_empty()
+    let folds = !grouped && s.spot is .Folder(_) | .Computer
+    let heads: Vec<u64> = []
+    let opened: Vec<bool> = []
+    for row in 0..s.count_lines() {
+        if row < s.lines.len() && s.lines[row].head {
+            heads.push(ids.len())
+            let title = line_words(s.listing, s.deep, s.lines, s.days(), s.weights, row, 0)
+            opened.push(!s.closed.contains(title))
+            ids.push("$GROUP$title")
+            targets.push(false)
+            continue
+        }
+        let .Some(i) = s.line(row) else { continue }
+        ids.push(i.path.clone())
+        targets.push(i.kind.opens())
+        if !folds { continue }
+        let is: Option<bool> = if unfolds(i) { .Some(open.contains(i.path)) } else { .None }
+        branches.push(file_explorer.client.layouts.table.Branch {
+            depth: if row < s.lines.len() { s.lines[row].depth } else { 0 }, open: is
+        })
+    }
+    s.list.show(move ids)
+    s.list.set_targets(move targets)
+    s.list.set_heads(move heads, move opened)
+    s.list.set_branches(move branches)
+}
+/// Opens folders in the list, or closes them with everything in them.
+fn State.fold(mut s: State, rows: Vec<str>, open: bool, all: bool) needs { file_explorer.shared.browser.Folders } {
+    if !(s.look is .List) { return }
+    for path in rows { if open { s.unfold(path, all) } else { s.close_in(path) } }
+    s.show_lines()
+}
+priv fn State.unfold(mut s: State, path: str, all: bool) needs { file_explorer.shared.browser.Folders } {
+    if !(s.item(path) is .Some(i) && unfolds(i)) || all && s.deep.len() >= MOST_OPEN { return }
+    if s.deep.find_index({ d => d.path == path }) is .Some(at) {
+        if !all { return }
+        s.deep[at].all = true
+        return for one in folders_of(s.deep[at].listing) { s.unfold(one, true) }
+    }
+    let ticket = file_explorer.shared.browser.Folders.look(.Folder(path.clone()), s.sorting())
+    s.deep.push(Deep { path: path.clone(), listing: file_explorer.shared.browser.Listing.new(ticket), all })
+}
+priv fn folders_of(l: file_explorer.shared.browser.Listing) -> Vec<str> {
+    [i.path.clone() for i in l.items if unfolds(i)]
+}
+priv fn State.close_in(mut s: State, path: str) needs { file_explorer.shared.browser.Folders } {
+    for d in s.deep {
+        if wording.is_in(d.path, path) { file_explorer.shared.browser.Folders.leave(d.listing.ticket) }
+    }
+    s.deep.retain({ d => !wording.is_in(d.path, path) })
+}
+/// Something in an open folder is different. What it still has to open is up to a message, because this can't ask.
+fn State.hear_branch(mut s: State, at: u64, h: file_explorer.shared.browser.Heard, mut cmds: ui.Cmds<Msg>) {
+    if h.event is .Went(to) { s.deep[at].path = to.clone() }
+    if s.deep[at].all && h.event is .Listed { whole: true, .. } {
+        let more = folders_of(s.deep[at].listing)
+        if !more.is_empty() { cmds.send(.Unfold(move more)) }
+    }
+    s.show_lines()
+}
+/// Lets go of open folders that aren't in the list any more.
+fn State.prune(mut s: State) needs { file_explorer.shared.browser.Folders } {
+    if !(s.look is .List) || s.deep.is_empty() { return }
+    if s.order.group is .Some(_) {
+        s.drop_deep()
+        return s.show_lines()
+    }
+    let gone: Option<str> = .None
+    for d in s.deep { if !(s.item(d.path) is .Some(i) && unfolds(i)) { gone = .Some(d.path.clone()) } }
+    let .Some(path) = gone else { return }
+    s.close_in(path)
+    s.show_lines()
+    s.prune()
+}

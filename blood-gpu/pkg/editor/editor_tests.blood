@@ -1,0 +1,872 @@
+/// The code editor in a window nobody sees, driven by keys and the pointer.
+namespace editor
+
+const W: f32 = 700.0
+const H: f32 = 400.0
+/// The height of a row, unless a test chooses another.
+const LINE: f32 = kit.cells.LINE
+
+struct Page { s: State, copied: str = "", outs: u64 = 0 }
+impl ui.App<Msg> for Page {
+    fn draw(a: Page, mut v: ui.View<Msg>) { a.s.draw(kit.palette_of(v.look()), mut v, W, H) }
+    fn on(mut a: Page, m: Msg, mut cmds: ui.Cmds<Msg>) {
+        if a.s.on(m.clone(), mut cmds) == .Edited { a.outs += 1 }
+    }
+}
+const CMD: ui.Mods = ui.Mods { cmd: true }
+const SHIFT: ui.Mods = ui.Mods { shift: true }
+const OPT: ui.Mods = ui.Mods { opt: true }
+
+/// An editor that has the keyboard, with the caret at the start.
+fn desk(source: str, move options: Options) -> kit.testing.Desk<Page, Msg> {
+    let page = Page { s: State.open(source, move options) }
+    let d = kit.testing.Desk.open(W, H, move page, kit.testing.QUICK_FRAME)
+    d.click_at(place(d.page.s, 0, 0).0, place(d.page.s, 0, 0).1)
+    d.wait(600)
+    move d
+}
+fn swift(source: str) -> kit.testing.Desk<Page, Msg> { desk(source, Options { language: "swift" }) }
+/// The left edge of a column in a row, in the middle of the row.
+fn place(s: State, row: u64, col: u64) -> (f32, f32) {
+    let x = s.gutter() - s.slide.at(0) + col.to_f32() * s.frame.letter
+    (x + 0.5, PAD_Y + (row.to_f32() + 0.5) * LINE - s.held.at(0))
+}
+/// A click with Option down.
+fn option_click(mut d: kit.testing.Desk<Page, Msg>, x: f32, y: f32) {
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        d.host(ui.engine.HostEvent {
+            kind, mods: ui.engine.mac_mod_bits(OPT), t_ns: d.scene.now_ns
+            a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32()
+        })
+    }
+}
+fn all(d: kit.testing.Desk<Page, Msg>) -> str { d.page.s.buffer.to_str() }
+/// The carets as "line:byte", and "from-to" for a selection.
+fn carets(d: kit.testing.Desk<Page, Msg>) -> str {
+    let b = d.page.s.buffer
+    let parts: Vec<str> = []
+    for c in d.page.s.carets() {
+        let (la, lh) = (b.line_of(c.anchor), b.line_of(c.head))
+        let head = "$lh:${c.head - b.line_start(lh)}"
+        parts.push(if c.is_empty() { head } else { "$la:${c.anchor - b.line_start(la)}-$head" })
+    }
+    std.text.join(parts, " ")
+}
+
+test "typing, a new line and erasing" {
+    let d = swift("one\ntwo")
+    d.kind("a")
+    d.kind("é")
+    d.key(.Enter)
+    assert all(d) == "aé\none\ntwo" && carets(d) == "1:0"
+    d.key(.Backspace)
+    d.key(.Backspace)
+    assert all(d) == "aone\ntwo"
+    d.key(.Char { ch: 'z' }, CMD)
+    assert all(d) == "aé\none\ntwo"
+    d.key(.Down)
+    d.key(.End)
+    d.kind("!")
+    assert all(d) == "aé\none\ntwo!" && d.page.outs > 0
+}
+test "brackets and quotes close themselves, and typing the closer goes past it" {
+    let d = swift("")
+    for c in ["f", "(", "[", "\"", "a", "\"", "]", ")"] { d.kind(c) }
+    assert all(d) == "f([\"a\"])" && carets(d) == "0:8"
+    d.kind("(")
+    d.key(.Backspace)
+    assert all(d) == "f([\"a\"])"
+    // An apostrophe in a word stays alone.
+    d.kind(" don'")
+    d.kind("t")
+    assert all(d) == "f([\"a\"]) don't"
+    d.key(.Char { ch: 'a' }, CMD)
+    d.kind("{")
+    assert all(d) == "{f([\"a\"]) don't}" && carets(d) == "0:1-0:15"
+}
+test "a new line keeps the indentation, goes deeper after a bracket and comes back at the closing one" {
+    let d = swift("  if a ")
+    d.key(.End)
+    d.kind("{")
+    d.key(.Enter)
+    d.kind("b")
+    assert all(d) == "  if a {\n    b\n  }" && carets(d) == "1:5"
+    let e = swift("func a() {\n    b()\n    ")
+    e.key(.Down, CMD)
+    e.kind("}")
+    assert all(e) == "func a() {\n    b()\n}"
+    let f = desk("def a():", Options { language: "py" })
+    f.key(.End)
+    f.key(.Enter)
+    f.kind("x")
+    assert all(f) == "def a():\n    x"
+}
+test "Tab fills up to a stop and Backspace takes a stop back, and a selection moves as lines" {
+    let d = desk("a\n\nbc", Options { indent: .Some(.Spaces(4)) })
+    d.key(.Tab)
+    assert all(d) == "    a\n\nbc"
+    d.key(.Right)
+    d.key(.Tab)
+    assert all(d) == "    a   \n\nbc"
+    d.key(.Home)
+    assert carets(d) == "0:4"
+    d.key(.Backspace)
+    assert all(d) == "a   \n\nbc"
+    d.key(.Char { ch: 'a' }, CMD)
+    d.key(.Tab)
+    assert all(d) == "    a   \n\n    bc" && carets(d) == "0:4-2:6"
+    d.key(.Tab, SHIFT)
+    assert all(d) == "a   \n\nbc"
+}
+test "Up and Down keep their column through short lines and tabs" {
+    let d = desk("abcdefgh\nab\n\tcdefgh\n日本語日本語", Options {})
+    for _ in 0..6 { d.key(.Right) }
+    d.key(.Down)
+    assert carets(d) == "1:2"
+    d.key(.Down)
+    assert carets(d) == "2:3"
+    d.key(.Down)
+    assert carets(d) == "3:9"
+    d.key(.Up, SHIFT)
+    assert carets(d) == "3:9-2:3"
+}
+test "Home goes to the code and then to the edge, and words go by the shared rules" {
+    let d = swift("    let don't = main.rs\nnext")
+    d.key(.Right, OPT)
+    assert carets(d) == "0:7"
+    d.key(.Right, OPT)
+    assert carets(d) == "0:13"
+    d.key(.Left, CMD)
+    assert carets(d) == "0:4"
+    d.key(.Left, CMD)
+    assert carets(d) == "0:0"
+    d.key(.Right, CMD)
+    d.key(.Right, OPT)
+    assert carets(d) == "1:4"
+    d.key(.Left, OPT)
+    d.key(.Left, OPT)
+    assert carets(d) == "0:16"
+}
+test "a click places the caret where the letters are, and more clicks select" {
+    let d = swift("let alpha = 1\nlet beta = 2")
+    let (x, y) = place(d.page.s, 1, 6)
+    d.click_at(x, y)
+    assert carets(d) == "1:6"
+    d.send(.Down { x, y })
+    d.send(.Up { x, y })
+    assert carets(d) == "1:4-1:8"
+    d.wait(800)
+    // On a number.
+    d.click_at(20.0, y - LINE)
+    assert carets(d) == "0:0-1:0"
+    d.wait(800)
+    let (x2, y2) = place(d.page.s, 0, 4)
+    d.send(.Down { x: x2, y: y2 })
+    d.send(.Move { x, y })
+    d.send(.Up { x, y })
+    assert carets(d) == "0:4-1:6"
+}
+test "several carets type together" {
+    let d = swift("ab\nab\nab")
+    let (x, y) = place(d.page.s, 1, 1)
+    option_click(mut d, x, y)
+    d.wait(800)
+    assert carets(d) == "0:0 1:1"
+    d.kind("(")
+    d.kind("x")
+    assert all(d) == "(xab\na(xb\nab"
+    d.key(.Char { ch: 'z' }, CMD)
+    d.key(.Char { ch: 'z' }, CMD)
+    assert all(d) == "ab\nab\nab" && carets(d) == "0:0 1:1"
+    d.key(.Escape)
+    assert carets(d) == "1:1"
+}
+/// How line `line` wraps, counted again.
+fn State.wrapped(s: State, line: u64) -> kit.cells.Wrapped {
+    kit.cells.wrap(s.buffer.line(line), s.cols(), s.options.tab)
+}
+test "long lines wrap at words, and the caret walks their rows" {
+    let words = std.text.repeat("word ", 60)
+    let d = desk("  $words\nend", Options { wrap: .On })
+    let s = d.page.s.clone()
+    assert s.rows.total > 4
+    let row = s.wrapped(0)
+    assert row.hang == 2
+    for x in row.starts { assert x.at == 0 || s.buffer.slice(x.at - 1, x.at + 1) == " w" }
+    d.key(.Down)
+    assert carets(d) == "0:${row.starts[1].at}"
+    d.key(.Right, CMD)
+    assert carets(d) == "0:${row.starts[2].at}" && d.page.s.points[0].up
+    d.key(.Left, CMD)
+    assert carets(d) == "0:${row.starts[1].at}"
+    d.kind("x")
+    assert d.page.s.rows.total == d.page.s.wrapped(0).starts.len() + 1
+}
+test "an input method's text shows in place and leaves no trace" {
+    let d = swift("ab")
+    d.key(.Right)
+    d.send(.Preedit { text: "にほ", cursor_start: 0u32, cursor_end: 6u32 })
+    assert all(d) == "aにほb"
+    d.send(.Preedit { text: "日本", cursor_start: 0u32, cursor_end: 6u32 })
+    assert all(d) == "a日本b"
+    d.kind("日本")
+    assert all(d) == "a日本b" && carets(d) == "0:7"
+    d.key(.Char { ch: 'z' }, CMD)
+    assert all(d) == "ab" && !d.page.s.is_changed()
+}
+test "a read-only editor moves and selects, and nothing changes it" {
+    let d = desk("let a = (1)", Options { read_only: true })
+    d.kind("x")
+    d.key(.Enter)
+    d.key(.Backspace)
+    d.key(.Char { ch: 'x' }, CMD)
+    d.key(.Char { ch: ']' }, CMD)
+    assert all(d) == "let a = (1)"
+    d.key(.Right, ui.Mods { shift: true, opt: true })
+    assert carets(d) == "0:0-0:3"
+}
+test "only the rows in sight are laid out in a file of 100,000 lines" {
+    let source = ""
+    for i in 0..100_000u64 { source.push("let value$i = compute(\"$i\", in: scope) // number $i\n") }
+    let d = swift(source)
+    let rows = (H / LINE).to_u64() + 2
+    assert d.shows("Editor")
+    d.key(.Down, CMD)
+    d.frames(40)
+    assert carets(d) == "100000:0" && d.page.s.held.at(0) == d.page.s.held.most()
+    d.kind("/")
+    d.key(.Up)
+    d.kind("x")
+    assert d.page.s.buffer.line(99_999).starts_with("lx") || d.page.s.buffer.line(99_999).starts_with("x")
+    assert !d.page.s.reading && rows < 30
+}
+test "a caret out of sight is scrolled to, down and across" {
+    let d = swift("${std.text.repeat("abcdefghi ", 40)}\n${std.text.repeat("x\n", 60)}")
+    d.key(.End)
+    let s = d.page.s
+    let left = s.spot(400, false).1.to_f32() * s.frame.letter - s.slide.at(0)
+    assert left > 0.0 && left < s.slide.view && s.slide.at(0) > 1000.0
+    d.key(.Down, CMD)
+    assert d.page.s.slide.at(0) == 0.0 && d.page.s.held.at(0) == d.page.s.held.most()
+}
+test "the caret on a bracket finds the other one past strings and comments" {
+    let d = swift("f(\")\", /* ) */ [1, (2)])")
+    let s = d.page.s
+    let end = s.buffer.len()
+    assert s.pair_at(1) == .Some((1, end - 1)) && s.pair_at(end) == .Some((end - 1, 1))
+    d.key(.Right)
+    d.key(.Char { ch: '\\' }, ui.Mods { cmd: true, shift: true })
+    assert carets(d) == "0:${end - 1}"
+}
+
+/// Carets and selections from lines and bytes, as if they were made by Option-clicks.
+fn select(mut d: kit.testing.Desk<Page, Msg>, carets: Vec<(u64, u64)>) {
+    d.page.s.set_points([Point { caret: text.Caret { anchor: a, head: b } } for (a, b) in carets], 0)
+}
+test "words that end a block go a step back, once they are whole" {
+    let d = desk("def a():\n    if b:\n        c", Options { language: "py" })
+    d.key(.Down, CMD)
+    d.key(.Enter)
+    for c in ["e", "l", "s", "e"] { d.kind(c) }
+    assert all(d).ends_with("c\n        else")
+    d.kind(":")
+    assert all(d).ends_with("c\n    else:")
+    d.key(.Enter)
+    d.kind("d")
+    assert all(d).ends_with("    else:\n        d")
+    let e = desk("if a\n  b", Options { language: "rb", indent: .Some(.Spaces(2)) })
+    e.key(.Down, CMD)
+    e.key(.Enter)
+    for c in ["e", "n", "d"] { e.kind(c) }
+    e.key(.Enter)
+    e.kind("x")
+    assert all(e) == "if a\n  b\nend\nx"
+}
+test "lines go in comments and out again" {
+    let d = swift("if a {\n    b\n\n        c\n}")
+    select(mut d, [(8, 22)])
+    d.key(.Char { ch: '/' }, CMD)
+    assert all(d) == "if a {\n    // b\n\n    //     c\n}"
+    d.key(.Char { ch: '/' }, CMD)
+    assert all(d) == "if a {\n    b\n\n        c\n}" && carets(d) == "1:1-3:8"
+    let css = desk("a { }", Options { language: "css" })
+    css.key(.Char { ch: '/' }, CMD)
+    assert all(css) == "/* a { } */"
+    css.key(.Char { ch: '/' }, CMD)
+    assert all(css) == "a { }"
+    // `/*/` only starts a comment, and an empty one has a single space for both sides.
+    for (before, after) in [("/*/", "/* /*/ */"), ("/* */", ""), ("/**/", ""), ("/*  */", "")] {
+        let one = desk(before, Options { language: "css" })
+        one.key(.Char { ch: '/' }, CMD)
+        assert all(one) == after
+    }
+    // A space that is no indentation stands before the marks.
+    let wide = swift("\u{3000}// a")
+    wide.key(.Char { ch: '/' }, CMD)
+    assert all(wide) == "// \u{3000}// a"
+    wide.key(.Char { ch: '/' }, CMD)
+    assert all(wide) == "\u{3000}// a"
+    let plain = desk("a", Options {})
+    plain.key(.Char { ch: '/' }, CMD)
+    assert all(plain) == "a"
+}
+test "lines move and are copied with their carets" {
+    let d = swift("aa\nbb\ncc\ndd")
+    select(mut d, [(1, 1), (4, 4)])
+    d.key(.Down, OPT)
+    assert all(d) == "cc\naa\nbb\ndd" && carets(d) == "1:1 2:1"
+    d.key(.Down, OPT)
+    d.key(.Down, OPT)
+    assert all(d) == "cc\ndd\naa\nbb" && carets(d) == "2:1 3:1"
+    d.key(.Up, OPT)
+    assert all(d) == "cc\naa\nbb\ndd"
+    select(mut d, [(1, 1)])
+    d.key(.Down, ui.Mods { opt: true, shift: true })
+    assert all(d) == "cc\ncc\naa\nbb\ndd" && carets(d) == "1:1"
+    d.key(.Up, ui.Mods { opt: true, shift: true })
+    assert all(d) == "cc\ncc\ncc\naa\nbb\ndd" && carets(d) == "1:1"
+    d.key(.Enter, CMD)
+    d.kind("x")
+    assert all(d).starts_with("cc\ncc\nx\ncc\n")
+    d.key(.Enter, ui.Mods { cmd: true, shift: true })
+    d.kind("y")
+    assert all(d).starts_with("cc\ncc\ny\nx\ncc\n")
+    select(mut d, [(0, 0)])
+    d.key(.Enter, ui.Mods { cmd: true, shift: true })
+    assert all(d).starts_with("\ncc") && carets(d) == "0:0"
+}
+test "lines that touch are deleted and cut together" {
+    let d = swift("aa\nbb")
+    select(mut d, [(1, 1), (4, 4)])
+    d.key(.Char { ch: 'x' }, CMD)
+    assert all(d) == "" && d.page.s.copied == "aa\nbb\n" && d.scene.clipboard == "aa\nbb\n"
+    let e = swift("aa\nbb")
+    select(mut e, [(0, 1), (4, 4)])
+    e.key(.Char { ch: 'c' }, CMD)
+    assert all(e) == "aa\nbb" && e.scene.clipboard == "a"
+    e.key(.Char { ch: 'x' }, CMD)
+    assert all(e) == "a\nbb"
+    let f = swift("a\nb\nc\nd")
+    select(mut f, [(0, 0), (6, 6)])
+    f.key(.Char { ch: 'K' }, ui.Mods { cmd: true, shift: true })
+    assert all(f) == "b\nc"
+}
+test "a cut takes the text out only once the clipboard has it" {
+    for typed in [false, true] {
+        let s = State.open("one two", Options {})
+        s.set_points([Point { caret: text.Caret { anchor: 0, head: 4 } }], 0)
+        let cmds = ui.Cmds.new<Msg>()
+        assert s.key(.Char { ch: 'x' }, CMD, mut cmds) == .Nothing && s.buffer.to_str() == "one two"
+        if typed { s.type_text("a ") } else { s.go(.Bottom, false) }
+        // It took what was selected then. An edit since has other places.
+        assert s.on(.CutTaken, mut cmds) == if typed { .Nothing } else { .Edited }
+        assert s.buffer.to_str() == if typed { "a two" } else { "two" }
+        assert s.on(.CutTaken, mut cmds) == .Nothing
+    }
+}
+/// An editor without a window, with these selections.
+priv fn open(words: str, carets: [(u64, u64)]) -> State {
+    let s = State.open(words, Options { indent: .Some(.Spaces(4)) })
+    s.set_points([Point { caret: text.Caret { anchor: c.0, head: c.1 } } for c in carets], carets.len() - 1)
+    move s
+}
+test "Replace takes only a match, all of them, and nothing in a file that can't be edited" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = open("ab a", [(1, 2)])
+    s.find(.Some(text.Query { words: "a" }))
+    assert s.replace("x", mut cmds) == .Nothing && s.buffer.to_str() == "ab a"
+    assert s.replace("x", mut cmds) == .Edited && s.buffer.to_str() == "ab x"
+    s.options.read_only = true
+    assert s.replace_all("y") == 0 && s.replace("y", mut cmds) == .Nothing && s.buffer.to_str() == "ab x"
+    let many = open("a ".repeat(MATCHES + 5), [(0, 0)])
+    many.find(.Some(text.Query { words: "a" }))
+    assert many.replace_all("b") == MATCHES + 5 && many.buffer.to_str() == "b ".repeat(MATCHES + 5)
+}
+test "a step out takes one tab, and tidying keeps a caret with its letters" {
+    let s = open("\t\ta", [(0, 0)])
+    s.shift_lines(false)
+    assert s.buffer.to_str() == "\ta"
+    let t = open("a  \nb  \ncd", [(9, 9)])
+    t.tidy(Tidy { blanks: true })
+    assert t.buffer.to_str() == "a\nb\ncd" && t.carets() == [text.Caret.at(5)]
+}
+test "a selection inside another goes into it" {
+    assert open("0123456789", [(0, 9), (2, 5)]).carets() == [text.Caret { anchor: 0, head: 9 }]
+}
+test "an input method writes at the main caret alone, and typing takes the place of what it had" {
+    let s = open("ab", [(0, 0), (1, 1)])
+    s.compose("に", 3, 3)
+    assert s.buffer.to_str() == "aにb" && s.carets().len() == 1
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = s.on(.Text("日"), mut cmds)
+    assert s.buffer.to_str() == "a日b"
+    s.compose("に", 3, 3)
+    assert s.to_save().0 == "a日にb"
+}
+test "a cut waits for no input method" {
+    let s = State.open("one two", Options {})
+    s.set_points([Point { caret: text.Caret { anchor: 0, head: 4 } }], 0)
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = s.key(.Char { ch: 'x' }, CMD, mut cmds)
+    s.go(.Bottom, false)
+    s.compose("に", 3, 3)
+    assert s.on(.CutTaken, mut cmds) == .Nothing && s.buffer.to_str() == "one twoに"
+}
+test "lines go one to each caret only if there are as many" {
+    for (words, want) in [("1\n2", "1a\n2b"), ("1\n2\n3", "1\n2\n3a\n1\n2\n3b"), ("1", "1a\n1b")] {
+        let s = State.open("a\nb", Options {})
+        s.set_points([Point.at(0), Point.at(2)], 0)
+        s.paste(words)
+        assert s.buffer.to_str() == want
+    }
+}
+test "Backspace takes only the closer that belongs to the bracket" {
+    let d = swift("")
+    d.kind("(")
+    d.kind("[")
+    d.key(.Delete)
+    assert all(d) == "([)"
+    d.key(.Backspace)
+    assert all(d) == "()"
+    d.key(.Backspace)
+    assert all(d) == ""
+}
+test "a drag goes no further once the text has changed" {
+    let d = swift("aa bbbb")
+    let (x, y) = place(d.page.s, 0, 5)
+    d.click_at(x, y)
+    d.send(.Down { x, y })
+    assert carets(d) == "0:3-0:7"
+    d.key(.Backspace)
+    d.send(.Move { x: x + 20.0, y })
+    d.kind("c")
+    assert all(d) == "aa c"
+}
+test "Command-D takes the word and then the next ones, around the end" {
+    let d = swift("row rows\nRow row")
+    select(mut d, [(14, 14)])
+    let next: ui.KeyIn = .Char { ch: 'd' }
+    d.key(next, CMD)
+    assert carets(d) == "1:4-1:7"
+    d.key(next, CMD)
+    d.key(next, CMD)
+    d.key(next, CMD)
+    assert carets(d) == "0:0-0:3 0:4-0:7 1:4-1:7"
+    d.kind("a")
+    assert all(d) == "a as\nRow a"
+    d.key(.Char { ch: 'z' }, CMD)
+    d.key(.Escape)
+    d.key(.Char { ch: 'L' }, ui.Mods { cmd: true, shift: true })
+    assert d.page.s.carets().len() == 3
+}
+test "carets above and below keep the column" {
+    let d = swift("abcd\nab\nabcd")
+    select(mut d, [(3, 3)])
+    d.key(.Down, ui.Mods { cmd: true, opt: true })
+    d.key(.Down, ui.Mods { cmd: true, opt: true })
+    assert carets(d) == "0:3 1:2 2:3"
+}
+test "matches are counted, walked through and replaced" {
+    let d = swift("a b a\nA c")
+    d.page.s.find(.Some(text.Query { words: "a" }))
+    assert d.page.s.matches() == (.None, 3)
+    d.key(.Char { ch: 'g' }, CMD)
+    assert d.page.s.matches() == (.Some(0), 3) && carets(d) == "0:0-0:1"
+    d.key(.Char { ch: 'g' }, CMD)
+    d.key(.Char { ch: 'G' }, ui.Mods { cmd: true, shift: true })
+    d.key(.Char { ch: 'G' }, ui.Mods { cmd: true, shift: true })
+    assert d.page.s.matches() == (.Some(2), 3)
+    d.kind("x")
+    assert d.page.s.matches() == (.None, 2)
+    assert d.page.s.replace_all("aa") == 2 && all(d) == "aa b aa\nx c" && d.page.s.matches().1 == 4
+    d.key(.Char { ch: 'z' }, CMD)
+    assert all(d) == "a b a\nx c"
+    d.page.s.find(.None)
+    assert d.page.s.matches() == (.None, 0)
+}
+
+const NEST: str = "a {\n  b {\n    c\n  }\n\n  d\n}\ne"
+test "a block folds, and what goes into it opens it" {
+    let d = swift(NEST)
+    select(mut d, [(10, 10)])
+    d.key(.Char { ch: '[' }, ui.Mods { cmd: true, opt: true })
+    assert d.page.s.rows.total == 7 && carets(d) == "1:5"
+    d.key(.Char { ch: '[' }, ui.Mods { cmd: true, opt: true })
+    assert d.page.s.rows.total == 3 && carets(d) == "0:3"
+    d.key(.Down)
+    assert carets(d) == "6:1"
+    // The one inside stays folded.
+    let (_, y) = place(d.page.s, 0, 0)
+    d.click_at(d.page.s.gutter() - AFTER + 6.0, y)
+    assert d.page.s.rows.total == 7 && d.page.s.is_folded(1)
+    d.key(.Up, CMD)
+    d.kind("x")
+    d.key(.Enter)
+    assert d.page.s.is_folded(2) && d.page.s.rows.total == 8
+    select(mut d, [(11, 11)])
+    d.key(.Right)
+    assert carets(d) == "3:0" && d.page.s.rows.total == 9 && d.page.s.folds.is_empty()
+}
+test "deleting around a fold and folding everything keep the rows right" {
+    let d = swift(NEST)
+    d.page.s.fold_all()
+    assert d.page.s.rows.total == 3
+    d.key(.Char { ch: 'a' }, CMD)
+    assert d.page.s.rows.total == 3
+    d.key(.Char { ch: '/' }, CMD)
+    assert d.page.s.rows.total == 8 && d.page.s.folds.is_empty()
+    d.page.s.fold_all()
+    d.key(.Char { ch: 'a' }, CMD)
+    d.key(.Backspace)
+    assert all(d) == "" && d.page.s.rows.total == 1
+    d.key(.Char { ch: 'z' }, CMD)
+    assert d.page.s.rows.total == 8
+}
+test "marks move with the text and go with it" {
+    let d = swift("let a = b\nlet c")
+    d.page.s.set_marks([Mark { lo: 8, hi: 9, words: "no b" }, Mark { lo: 10, hi: 13, kind: .Warning }])
+    d.kind("x")
+    assert d.page.s.marks_at(9)[0].words == "no b" && d.page.s.marks[1].lo == 11
+    d.key(.Right, CMD)
+    d.key(.Backspace)
+    assert d.page.s.marks.len() == 1 && d.page.s.marks[0].lo == 10 && d.page.s.marks[0].hi == 13
+}
+test "lines that are edited get a mark until the text is as it was" {
+    let d = swift("a\nb\nc")
+    d.page.s.set_changes([Change { line: 2, mark: .Added }])
+    d.kind("x")
+    d.key(.Enter)
+    let marks = [d.page.s.change_of(i) for i in 0..4u64]
+    assert marks == [kit.GutterMark.Changed, .Added, .None, .Added]
+    d.key(.Char { ch: 'z' }, CMD)
+    d.key(.Char { ch: 'z' }, CMD)
+    assert !d.page.s.is_changed() && d.page.s.changes == [Change { line: 2, mark: .Added }]
+}
+
+test "selections stay on the text when it gets shorter under them" {
+    let d = swift("aa\nbb")
+    select(mut d, [(0, 3)])
+    d.key(.Down, OPT)
+    assert all(d) == "bb\naa" && carets(d) == "1:0-1:2"
+    d.kind("x")
+    assert all(d) == "bb\nx"
+    let e = swift("abc abc")
+    select(mut e, [(1, 1)])
+    e.page.s.find(.Some(text.Query { words: "abc" }))
+    assert e.page.s.replace_all("é") == 2 && all(e) == "é é" && carets(e) == "0:0"
+    for (language, words) in [("css", "/*/"), ("html", "<!-->")] {
+        let f = desk(words.clone(), Options { language: language.clone() })
+        f.key(.Char { ch: '/' }, CMD)
+        assert all(f).len() > words.len()
+        f.key(.Char { ch: '/' }, CMD)
+        assert all(f) == words
+    }
+}
+test "an editor that nobody touches draws no frames" {
+    let d = swift(NEST)
+    d.kind("(")
+    d.wait(2000)
+    assert d.scene.pending is .Idle
+}
+test "Fold leaves a block alone that the caret isn't in" {
+    let d = swift("fn a() {\n    one\n}\nlet x = 1\n")
+    select(mut d, [(20, 20)])
+    d.key(.Char { ch: '[' }, ui.Mods { cmd: true, opt: true })
+    assert d.page.s.folds.is_empty()
+}
+const BLOCKS: str = "a {\n  b {\n    c\n\n    c\n  }\n  d {\n    e\n  }\n}\nf {\n\n  g\n}\n"
+/// What Fold does with a caret in each of these lines.
+priv fn folded_at(lines: [u64]) -> str {
+    let s = State.open(BLOCKS, Options {})
+    s.set_points([Point.at(s.buffer.line_start(line)) for line in lines], 0)
+    s.fold_here(false)
+    std.text.join(["${f.line}-${f.last}" for f in s.folds], " ")
+}
+test "Fold with many carets folds the block of each once, and Unfold shows those at a caret" {
+    // Two in one block, one on a blank line of it, and one on the line that heads a block.
+    assert folded_at([2, 3, 4]) == "1-4" && folded_at([1]) == "1-4" && folded_at([5]) == "0-8" && folded_at([2, 7]) == "1-4 6-7"
+    assert folded_at([0, 2]) == "1-4 0-8" && folded_at([10]) == "10-12" && folded_at([11]) == "10-12" && folded_at([9, 13]) == ""
+    let s = State.open(BLOCKS, Options {})
+    s.toggle_fold(1)
+    s.toggle_fold(6)
+    s.toggle_fold(10)
+    s.set_points([Point.at(0), Point.at(s.buffer.line_start(6)), Point.at(s.buffer.line_start(10))], 0)
+    s.fold_here(true)
+    assert s.folds == [Fold { line: 1, last: 4 }]
+    // The one that is folded already isn't the block that a caret at it is in.
+    s.set_points([Point.at(s.buffer.line_start(1))], 0)
+    s.fold_here(false)
+    assert s.folds == [Fold { line: 1, last: 4 }, Fold { line: 0, last: 8 }]
+}
+test "a mark between two letters stays, and only goes with what is around it" {
+    let d = swift("one\ntwo\n")
+    d.page.s.set_marks([Mark { lo: 7, hi: 7, words: "expected }" }])
+    d.kind("a")
+    assert d.page.s.marks[0].lo == 8 && d.page.s.marks[0].hi == 8
+    select(mut d, [(7, 9)])
+    d.key(.Backspace)
+    assert d.page.s.marks.is_empty()
+}
+test "changes that come while there are edits aren't those of the saved file" {
+    let d = swift("a\nb")
+    d.page.s.set_changes([])
+    d.kind("x")
+    d.page.s.set_changes([Change { line: 0, mark: .Changed }])
+    assert d.page.s.change_of(0) == .Changed
+    d.key(.Char { ch: 'z' }, CMD)
+    assert !d.page.s.is_changed() && d.page.s.change_of(0) == .None
+}
+/// Every line in no fold has a row.
+fn none_lost(d: kit.testing.Desk<Page, Msg>) -> bool {
+    let s = d.page.s
+    for line in 0..s.buffer.line_count() {
+        if s.rows.of_line(line) == 0 && !s.folds.any({ f => line > f.line && line <= f.last }) { return false }
+    }
+    true
+}
+test "a line is as many steps away as j takes, and a closed fold is one of them" {
+    let s = open("a\n  b\n    c\n  d\ne\nf", [(0, 0)])
+    assert steps_between(0, 5, s.hidden_lines()) == 5
+    // One in the other, which hides no line twice.
+    s.toggle_fold(1)
+    s.toggle_fold(0)
+    assert s.hidden_lines() == [(1, 3)]
+    assert steps_between(0, 5, s.hidden_lines()) == 2 && steps_between(5, 0, s.hidden_lines()) == 2
+    assert steps_between(4, 5, s.hidden_lines()) == 1 && steps_between(0, 0, s.hidden_lines()) == 0
+}
+test "no line stays hidden once its fold is gone" {
+    let d = swift("a\n\n  b")
+    select(mut d, [(3, 5)])
+    d.say(.Paste("  c\n  d\n  e\n  f"))
+    d.page.s.toggle_fold(0)
+    d.key(.Char { ch: 'z' }, CMD)
+    assert none_lost(d)
+    let e = swift("\n  b")
+    e.kind("a")
+    e.page.s.toggle_fold(0)
+    e.key(.Char { ch: 'z' }, CMD)
+    e.page.s.fold_all()
+    assert none_lost(e)
+}
+test "a caret leaves a fold whose own line another fold hides" {
+    let d = swift("a\n  b\n  c\nd")
+    // As it is after an edit has made the lines of a fold less deep.
+    d.page.s.folds = [Fold { line: 1, last: 3 }]
+    d.page.s.points = [Point.at(d.page.s.buffer.len())]
+    d.page.s.toggle_fold(0)
+    assert carets(d) == "0:1"
+}
+test "saving keeps an input method's unfinished text" {
+    let d = swift("ab")
+    d.send(.Preedit { text: "に", cursor_start: 3u32, cursor_end: 3u32 })
+    let before = d.page.s.epoch
+    d.page.s.saved()
+    // The input method lets go of it, or it would write the text again.
+    assert d.page.s.epoch != before
+    d.send(.Preedit { text: "", cursor_start: 0u32, cursor_end: 0u32 })
+    assert all(d) == "にab" && !d.page.s.is_changed()
+}
+test "a letter that changed on disk is taken whole" {
+    for (old, new) in [("aé", "aè"), ("é", "é日"), ("日é", "本é"), ("é", "e"), ("aéb", "aĩb"), ("👩🏾‍💻", "👩🏽‍💻")] {
+        let s = State.open(old, Options {})
+        s.read_again(new)
+        assert s.buffer.to_str() == new && s.step_back(false) is .Some(_) && s.buffer.to_str() == old
+    }
+}
+test "Copy has the caret's line before anything has moved" {
+    assert State.open("ab\nc", Options {}).to_copy() == "ab\n"
+}
+
+test "text that another program wrote keeps the carets, and Undo brings the old text back" {
+    let d = swift("one\ntwö\nthree")
+    d.key(.Down)
+    d.key(.End)
+    d.page.s.read_again("zero\none\ntwé\nthree")
+    d.redraw()
+    assert all(d) == "zero\none\ntwé\nthree" && carets(d) == "2:4" && !d.page.s.is_changed()
+    d.kind("!")
+    assert all(d) == "zero\none\ntwé!\nthree" && d.page.s.is_changed()
+    d.key(.Char { ch: 'z' }, CMD)
+    assert !d.page.s.is_changed()
+    d.key(.Char { ch: 'z' }, CMD)
+    assert all(d) == "one\ntwö\nthree" && d.page.s.is_changed()
+    // A shorter one leaves the caret at its end. Other line breaks are no other text.
+    d.page.s.read_again("a\r\nb\r\n")
+    assert carets(d) == "1:1" && d.page.s.buffer.saved() == "a\r\nb\r\n" && !d.page.s.is_changed()
+}
+
+/// An editor in a page that scrolls.
+struct Around { page: Page }
+impl ui.App<Msg> for Around {
+    fn draw(a: Around, mut v: ui.View<Msg>) {
+        v.scroll("page", ui.Box { w: .Fixed(W), h: .Fixed(H) }) { mut v =>
+            v.col("all", ui.Box { w: .Fixed(W), h: .Hug }) { mut v =>
+                v.stack("well", ui.Box { w: .Fixed(W), h: .Fixed(H) }) { mut v => a.page.draw(mut v) }
+                v.stack("rest", ui.Box { w: .Fixed(W), h: .Fixed(2000.0) }) { _ => () }
+            }
+        }
+    }
+    fn on(mut a: Around, m: Msg, mut cmds: ui.Cmds<Msg>) { a.page.on(m.clone(), mut cmds) }
+}
+test "a mouse wheel goes on to the page once the editor is at its end" {
+    let page = Page { s: State.open(std.text.repeat("a\n", 40), Options {}) }
+    let d = kit.testing.Desk.open(W, H, Around { page: move page }, kit.testing.QUICK_FRAME)
+    let wheel = ui.Input.Wheel { x: 300.0, y: 200.0, dx: 0.0, dy: 160.0 }
+    let page_at = ui.key("page")
+    for _ in 0..4 {
+        d.send(wheel)
+        d.wait(50)
+    }
+    // The steps that follow at once stay with it.
+    assert d.page.page.s.held.target() == d.page.page.s.held.most() && d.scene.scroll_of(page_at) == 0.0
+    d.wait(400)
+    d.send(wheel)
+    d.wait(300)
+    assert d.scene.scroll_of(page_at) > 0.0
+}
+
+test "a text that is typed back to what is on disk counts as unchanged" {
+    let d = swift("ab")
+    d.kind("x")
+    assert d.page.s.is_changed()
+    d.key(.Backspace)
+    assert all(d) == "ab" && !d.page.s.is_changed()
+    d.key(.Delete)
+    d.kind("b")
+    // As long as the file, but another text.
+    assert all(d) == "bb" && d.page.s.is_changed()
+}
+test "what is typed while a save is on its way stays unsaved" {
+    let d = swift("")
+    d.kind("a")
+    let (words, version) = d.page.s.to_save()
+    d.kind("b")
+    d.page.s.saved_as(version)
+    assert words == "a" && all(d) == "ab" && d.page.s.is_changed()
+    d.key(.Char { ch: 'z' }, CMD)
+    assert all(d) == "a" && !d.page.s.is_changed()
+    d.key(.Char { ch: 'z' }, CMD)
+    assert all(d) == "" && d.page.s.is_changed()
+}
+
+/// Two files in one place of the window, as tabs show them.
+struct Tabs { files: Vec<State>, shown: u64 = 0 }
+impl ui.App<Msg> for Tabs {
+    fn draw(a: Tabs, mut v: ui.View<Msg>) { a.files[a.shown].draw(kit.palette_of(v.look()), mut v, W, H) }
+    fn on(mut a: Tabs, m: Msg, mut cmds: ui.Cmds<Msg>) { let _ = a.files[a.shown].on(m.clone(), mut cmds) }
+}
+test "a tab that comes back has its caret, its scroll position and its undo" {
+    let long = "line\n".repeat(200)
+    let page = Tabs { files: [State.open(long, Options {}), State.open("short", Options {})] }
+    let d = kit.testing.Desk.open(W, H, move page, kit.testing.QUICK_FRAME)
+    let (x, y) = place(d.page.files[0], 0, 0)
+    d.click_at(x, y)
+    d.kind("a")
+    d.key(.Down, CMD)
+    d.wait(600)
+    let (carets, top) = (d.page.files[0].carets(), d.page.files[0].held.at(d.scene.now_ns))
+    assert top > 1000.0
+    d.page.shown = 1
+    d.wait(600)
+    let (near, _) = place(d.page.files[1], 0, 0)
+    d.click_at(near, y)
+    d.kind("b")
+    d.page.shown = 0
+    d.wait(600)
+    assert d.page.files[0].carets() == carets && d.page.files[0].held.at(d.scene.now_ns) == top
+    d.click_at(x, y)
+    d.key(.Char { ch: 'z' }, CMD)
+    assert d.page.files[0].buffer.to_str() == long && d.page.files[1].buffer.to_str() == "bshort"
+}
+test "another name with another language keeps the text, its history and the carets" {
+    let d = swift("let a = 1\nlet b = 2")
+    d.key(.Down)
+    d.kind("x")
+    let was = carets(d)
+    d.page.s.renamed("b.py", "python")
+    d.frames(2)
+    assert all(d) == "let a = 1\nxlet b = 2" && carets(d) == was && d.page.s.options.language == "python"
+    d.key(.Char { ch: 'z' }, CMD)
+    assert all(d) == "let a = 1\nlet b = 2"
+}
+
+test "what a person chooses shows at once, and the text, the carets and the line at the top stay" {
+    let source = std.text.join(["fn f$i() {\n    go($i)\n}" for i in 0..100], "\n")
+    let d = desk(source, Options { language: "rust", name: "a.rs" })
+    d.key(.Down)
+    d.page.s.fold_all()
+    let was = carets(d)
+    let folded = d.page.s.rows.total
+    d.page.s.choose(Options { size: 18.0, line: 30.0, tab: 2, numbers: false, folding: false, wrap: .On })
+    d.scene.invalidate()
+    d.frames(4)
+    let s: view State = d.page.s
+    assert carets(d) == was && all(d) == source && s.rows.total == 300 && folded == 200
+    assert s.options.language == "rust" && s.options.name == "a.rs" && !s.is_changed()
+    assert s.frame.letter > 10.0 && s.gutter() == 34.0
+    d.page.s.held.put(150.0 * 30.0 + PAD_Y)
+    d.page.s.choose(Options {})
+    d.scene.invalidate()
+    d.frames(4)
+    assert d.page.s.top_row(d.scene.now_ns) == 150
+    // A click lands on the row that shows there.
+    d.page.s.choose(Options { size: 11.0, line: 16.0 })
+    d.page.s.held.put(0.0)
+    d.scene.invalidate()
+    d.frames(4)
+    d.click_at(60.0, PAD_Y + 16.0 * 4.5)
+    assert carets(d).starts_with("4:")
+}
+
+test "Tab puts in what a person chose, or what the file has" {
+    let d = desk("a", Options {})
+    d.page.s.choose(Options { indent: .Some(.Tab) })
+    d.key(.Tab)
+    assert all(d) == "\ta"
+    d.page.s.choose(Options { tab: 2 })
+    assert d.page.s.unit() == "\t"
+    let empty = desk("", Options {})
+    empty.page.s.choose(Options { tab: 2 })
+    assert empty.page.s.unit() == "  "
+}
+
+/// One event of a trackpad.
+fn swipe(mut d: kit.testing.Desk<Page, Msg>, dx: f32, phase: ui.ScrollPhase) {
+    d.send(ui.Input.Wheel { x: 300.0, y: 60.0, dx, dy: 0.0, precise: true, phase })
+    d.wait(8)
+}
+test "swipes sideways end where a text is too short to scroll down" {
+    let d = desk(std.text.repeat("wide ", 60), Options {})
+    let most = d.page.s.slide.most()
+    assert d.page.s.held.most() == 0.0 && most > 0.0
+    for (by, end) in [(-400.0f32, 0.0f32), (400.0f32, most)] {
+        // Fingers that lift send no movement. Each swipe has to come back, and none may add to the last.
+        for _ in 0..6 {
+            swipe(mut d, 0.0, .Began)
+            for _ in 0..20 { swipe(mut d, by, .Changed) }
+            swipe(mut d, 0.0, .Ended)
+        }
+        d.wait(2000)
+        assert d.page.s.slide.at(d.scene.now_ns) == end
+    }
+}
+
+test "tidying takes blanks from the ends of lines and ends the last one, and the carets stay" {
+    let d = desk("a  \n\tb\t\n  \nc ", Options {})
+    d.key(.End)
+    d.page.s.tidy(Tidy { blanks: true, last_break: true, around: true })
+    assert all(d) == "a  \n\tb\n\nc\n" && carets(d) == "0:3"
+    d.page.s.tidy(Tidy { blanks: true, last_break: true })
+    assert all(d) == "a\n\tb\n\nc\n" && carets(d) == "0:1"
+    d.page.s.tidy(Tidy { blanks: true, last_break: true })
+    d.key(.Char { ch: 'z' }, CMD)
+    assert all(d) == "a  \n\tb\n\nc\n"
+    // At the very end the caret doesn't go to the new line.
+    let end = desk("ab", Options {})
+    end.key(.End)
+    end.page.s.tidy(Tidy { last_break: true })
+    assert all(end) == "ab\n" && carets(end) == "0:2"
+    let empty = desk("", Options {})
+    empty.page.s.tidy(Tidy { blanks: true, last_break: true })
+    assert all(empty) == ""
+}

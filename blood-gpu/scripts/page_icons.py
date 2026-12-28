@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draws the small tiles beside the pages of Miso Code's settings: apps/code/page_icons/shapes.c.
+"""Draws the small tiles beside the pages of Miso Code's settings: apps/code/client/page_icons/shapes.c.
 
     python3 scripts/page_icons.py
 
@@ -11,7 +11,7 @@ from pathlib import Path
 
 from outlines import Fade, Mesh, outline, path, table
 
-OUT = Path(__file__).resolve().parent.parent / "apps/code/page_icons/shapes.c"
+OUT = Path(__file__).resolve().parent.parent / "apps/code/client/page_icons/shapes.c"
 GRID = 20
 
 
@@ -166,4 +166,4 @@ if __name__ == "__main__":
                  [outline(f"page.{name}", (GRID, GRID), draw()) for name, draw in ICONS.items()],
                  "__attribute__((constructor)) static void add_shapes(void) "
                  "{ ui_add_outlines(shapes, sizeof shapes / sizeof shapes[0]); }\n")
-    OUT.write_text(text.replace('"../ui/mac', '"../../../pkg/ui/mac'))
+    OUT.write_text(text.replace('"../ui/mac', '"../../../../pkg/ui/mac'))
