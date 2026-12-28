@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- All images of a chat in Miso are in a row under the large one, as in the Finder’s gallery: click one, or scroll through them. The window shows through behind them, blurred, and the buttons to zoom an image are of glass, in Miso Code too, in the Metal prototype.
 - Folders in the file tree slide open and closed, in Miso and in Miso Code. Chats, the steps of an answer and folders all open with the same motion, which turns around where it is, in the Metal prototype.
 - The selected row of every list is in the accent color while the list has the keyboard, and gray otherwise, as in Mail. A click on a chat in Miso leaves the keyboard in the list, and what you type there goes into the message, in the Metal prototype.
 - The sets of icons for files are called after who made them: Pierre Icons and Material Icons, which were Tree Icons and File Icons. Choose Material Icons again in the settings of Miso Code if you had File Icons, in the Metal prototype.
