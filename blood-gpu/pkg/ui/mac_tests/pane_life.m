@@ -4,9 +4,12 @@
 #include <fcntl.h>
 #include "ui_abi.h"
 static bool counted_draw(UiMetal *m);
+static bool seen_picture(UiMetal *m, uint32_t slot, IOSurfaceRef picture);
 #define ui_metal_draw_again counted_draw
+#define ui_metal_show_surface seen_picture
 #include "shell_mac.m"
 #undef ui_metal_draw_again
+#undef ui_metal_show_surface
 #include "panes.h"
 
 static int g_drawn;     // Frames that the window drew again for its panes.
@@ -16,10 +19,35 @@ static bool counted_draw(UiMetal *m) {
     return ok;
 }
 
+static uint32_t g_middle;   // The pixel in the middle of the last picture, as 0xAARRGGBB.
+static bool seen_picture(UiMetal *m, uint32_t slot, IOSurfaceRef picture) {
+    if (IOSurfaceGetBytesPerElement(picture) == 4u && IOSurfaceLock(picture, kIOSurfaceLockReadOnly, NULL) == 0) {
+        const uint8_t *all = IOSurfaceGetBaseAddress(picture);
+        size_t y = IOSurfaceGetHeight(picture) / 2u, x = IOSurfaceGetWidth(picture) / 2u;
+        memcpy(&g_middle, all + y * IOSurfaceGetBytesPerRow(picture) + x * 4u, 4u);
+        IOSurfaceUnlock(picture, kIOSurfaceLockReadOnly, NULL);
+    }
+    return ui_metal_show_surface(m, slot, picture);
+}
+
 // ---- The apps
 
 static uint64_t draw_empty(uint64_t flags) {
     return blood_ui_present_frame(g_host, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, flags);
+}
+
+// Draws nothing of its own on its page, and again when the look changes. `mode` is the look that it wants.
+static int bare_app(uint64_t mode) {
+    g_host = open_window();
+    if (mode) CHECK(blood_ui_set_appearance(g_host, mode) == 1u);
+    for (;;) @autoreleasepool {
+        float colors[LOOK_COLORS * 4u];
+        CHECK(blood_ui_look(g_host, colors, LOOK_COLORS * 4u) != 0u);
+        (void)draw_empty(0u);
+        HostEvent some[64];
+        uint64_t got = blood_ui_poll(g_host, 200u, some, 64u);
+        for (uint64_t i = 0u; i < got; i++) if (some[i].kind == GOT_QUIT) { blood_ui_close(g_host); return 0; }
+    }
 }
 
 // Draws with every refresh, for as many frames as it is told or for ever.
@@ -138,6 +166,23 @@ static void inherits(void) {
     CHECK(wait_for(^{ return (bool)(blood_mac_pane_over(pane) != 0u && gone(pid)); }, 5.0));
     CHECK(blood_mac_pane_drop(pane) == 1u);
     close(file);
+}
+
+// An app's empty page has the color of its look and hides what is under the pane. A blur over it reads that color too.
+static void page_color(void) {
+    CHECK(blood_ui_set_appearance(g_host, 1u) == 1u);
+    g_middle = 0u;
+    uint64_t pane = shown_pane(1u, "bare");
+    CHECK(wait_for(^{ return (bool)(g_middle == 0xFFFFFFFFu); }, 5.0), "%08x in light", g_middle);
+    CHECK(blood_ui_set_appearance(g_host, 2u) == 1u);
+    CHECK(wait_for(^{ return (bool)(g_middle == 0xFF1E1E1Eu); }, 5.0), "%08x in dark", g_middle);
+    CHECK(blood_mac_pane_drop(pane) == 1u);
+    // One that wants to be light stays light.
+    g_middle = 0u;
+    pane = shown_pane(1u, "bare-light");
+    CHECK(wait_for(^{ return (bool)(g_middle == 0xFFFFFFFFu); }, 5.0), "%08x in an app that is light", g_middle);
+    CHECK(blood_mac_pane_drop(pane) == 1u);
+    CHECK(blood_ui_set_appearance(g_host, 1u) == 1u);
 }
 
 // The last frame shows, though the app never draws again.
@@ -371,6 +416,8 @@ int main(int argc, char **argv) {
         if (argc > 1) {
             const char *role = argv[1];
             if (strcmp(role, "echo") == 0) return echo_app();
+            if (strcmp(role, "bare") == 0) return bare_app(0u);
+            if (strcmp(role, "bare-light") == 0) return bare_app(1u);
             if (strcmp(role, "burst") == 0) return moving_app(40);
             if (strcmp(role, "moving") == 0) return moving_app(0);
             if (strcmp(role, "heir") == 0) return heir_app();
@@ -380,6 +427,7 @@ int main(int argc, char **argv) {
         start();
         { BORROW_SHELL(s, g_host); shell_set_covered(s, false); }
         inherits();
+        page_color();
         last_frame();
         hangs();
         crashes();

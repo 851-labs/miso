@@ -217,6 +217,7 @@ uint64_t blood_ui_set_appearance(uint64_t host, uint64_t mode) {
         NSAppearance *own = mode == 0uLL ? nil : [NSAppearance appearanceNamed:mode == 1uLL ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
         NSWindow *win = s->headless ? nil : s->window;
         if (!win) {
+            if (s->in_pane) guest_wants_look(mode);
             if (mode != 0uLL) s->theme_light = mode == 1uLL;
             (void)inbox_push(s, (HostEvent){ .kind = UI_EV_LOOK, .t_ns = shell_now_ns(s) });
             return 1;

@@ -8,6 +8,7 @@ typedef struct Guest {
     dispatch_source_t heard, gone;
     uint64_t shell;
     uint32_t w, h, look;
+    uint32_t own_look; // What the app asked for: 0 for that of the window, 1 for light, 2 for dark.
     double scale, hz, shows_at;
     bool taken;    // Its pane has been given to a window.
     bool missed;   // No surface was free for a frame.
@@ -298,7 +299,12 @@ static void guest_window_gone(void) {
 
 static bool guest_has_board(void) { return (g_guest.look & PANE_LOOK_BOARD) != 0u; }
 static double guest_shows_at(void) { return g_guest.shows_at; }
-static NSAppearanceName guest_appearance(void) { return (g_guest.look & PANE_LOOK_DARK) ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua; }
+// The look of the window around it, unless the app wants one of its own (blood_ui_set_appearance).
+static NSAppearanceName guest_appearance(void) {
+    bool dark = g_guest.own_look ? g_guest.own_look == 2u : (g_guest.look & PANE_LOOK_DARK) != 0u;
+    return dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+}
+static void guest_wants_look(uint64_t mode) { g_guest.own_look = (uint32_t)mode; }
 static double guest_hz(void) { return g_guest.hz; }
 
 // The next surface that the window lets go of brings another try. When it holds them for its GPU alone it says no more,

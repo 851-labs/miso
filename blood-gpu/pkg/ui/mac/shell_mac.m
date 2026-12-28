@@ -282,6 +282,7 @@ static void guest_want_ticks(bool active);
 static double guest_shows_at(void);
 static double guest_hz(void);
 static NSAppearanceName guest_appearance(void);
+static void guest_wants_look(uint64_t mode);
 static uint32_t guest_look_flags(void);
 static void guest_look_asked(uint64_t host);
 static void guest_missed(void);
@@ -876,10 +877,10 @@ static void sync_metal_scale(MacShell *s) {
 
 // Every frame starts from the content color, and the window has it behind for what it shows while it grows, before
 // Metal has drawn there. An overlay window stays clear.
-// The color behind the content. Glass shows it, so a window without a screen has it too, once its app has asked
-// for the look. Until then such a window stays clear.
+// The color behind the content. Glass shows it, so a window without a screen and an app in a pane have it too, once
+// the app has asked for the look. Until then such a window stays clear.
 static void set_content_color(MacShell *s, NSColor *color) {
-    if (s->is_overlay || (!s->headless && !s->window)) return;
+    if (s->is_overlay || (!s->headless && !s->window && !s->in_pane)) return;
     NSColor *c = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
     if (!c) return;
     s->window.contentView.layer.backgroundColor = c.CGColor;
