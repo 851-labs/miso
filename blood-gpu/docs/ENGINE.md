@@ -38,7 +38,8 @@ Blood, in `pkg/ui`:
 | --- | --- |
 | `anchor.blood` | keeps a panel beside a control while that moves, and tells it of a press elsewhere |
 | `coat.blood` | what a theme paints a part with: a few layers under one number |
-| `liquid.blood` | rain that lands on boxes, splashes, gathers there and runs off their sides (`View.rain`) |
+| `liquid.blood` | rain that lands on boxes, splashes and drips off them again (`View.rain`) |
+| `liquid_film.blood` | how the liquid on a box spreads along its edges, runs down its sides and gathers under it |
 | `drop.blood` | files and pictures that are dropped on a node, pasted, or dragged out |
 | `file_drop.blood` | files that a browser of files takes by their paths, and lends |
 | `flair.blood` | the pointers and the sounds of a theme |

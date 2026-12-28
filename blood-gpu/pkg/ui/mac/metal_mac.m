@@ -5222,7 +5222,7 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
         color.destinationRGBBlendFactor = MTLBlendFactorOne;
     }
     if (pass == PIPE_DROP) {
-        color.pixelFormat = MTLPixelFormatRG16Float;
+        color.pixelFormat = MTLPixelFormatRGBA16Float;
         color.destinationRGBBlendFactor = MTLBlendFactorOne;
     }
     if (pass == PIPE_LOOK) color.writeMask = MTLColorWriteMaskNone;

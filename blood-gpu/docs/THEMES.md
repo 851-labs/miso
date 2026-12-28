@@ -82,8 +82,8 @@ A part has layers, from the lowest up. At most 24.
 | `rows COLOR COLOR WIDTH STEP`, `columns` | thin lines |
 | `stripes COLOR COLOR WIDTH` | as on candy |
 | `brushed COLOR`, `grain COLOR` | metal, and fine noise |
-| `pool DEPTH RUNS` | what `decor blood` rains lies on the part up to `DEPTH`, runs over its front as far as `RUNS`, and drips from its sides. `pool 0 0` is for a bar that the page scrolls under, and hides what lies on the page |
-| `splash DROPS` | throws that many drops when the part comes or goes, such as `[switch-on]` when a switch is flicked. Without `decor blood` there are none |
+| `pool DEPTH RUNS` | what `decor blood` rains lies on the part up to `DEPTH`, spreads along its edges, runs down its sides and drips from below. A little runs over its front, as far as `RUNS`. `pool 0 0` is for a bar that the page scrolls under, and hides what lies on the page |
+| `splash DROPS` | throws that many drops when the part comes or goes, such as `[switch-on]` when a switch is flicked. In a `press` state, such as `[primary press]` or `[thumb press]`, it does so when the part is let go. Without `decor blood` there are none |
 | `drips COLOR LENGTH`, `snow COLOR HEIGHT` | hangs from the top edge, or lies on it |
 
 After it come options, in any order. `at LEFT TOP RIGHT BOTTOM` puts a layer somewhere else than all over the part: `12`, `50%` or `100%-2`. `in N` moves all edges in. `radius N` and `corners top`, `bottom` or `none` change its corners.

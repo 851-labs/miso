@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Pick a theme that changes how everything looks, in the Metal prototype: Aqua, Aero, Metro, Christmas and Blood paint every control themselves, their windows, menus and alerts too, and some have other tabs, switches and scroll bars. Christmas brings snow, lights, pointers and sounds, and in Blood it drips from the top, splashes on buttons, fields and cards, gathers there and runs down their sides, and a switch splatters when you flick it. Put a theme of your own, with fonts and icons, in `~/Library/Application Support/Miso Themes`. See them side by side under Themes in Miso UI. `docs/THEMES.md` says how to write one.
+- Pick a theme that changes how everything looks, in the Metal prototype: Aqua, Aero, Metro, Christmas and Blood paint every control themselves, their windows, menus and alerts too, and some have other tabs, switches and scroll bars. Christmas brings snow, lights, pointers and sounds, and in Blood it drips from the top onto buttons, fields and cards, spreads along their edges, runs down their sides and drips off again, and it splashes when you flick a switch, confirm or let go of a slider. Put a theme of your own, with fonts and icons, in `~/Library/Application Support/Miso Themes`. See them side by side under Themes in Miso UI. `docs/THEMES.md` says how to write one.
 - Remove the Swift Mac app. The Metal client in `blood-gpu` takes its place and doesn’t connect to a server yet. The downloads of 0.1.0 and 0.2.0 are gone. Installed copies keep working, without updates.
 - Lil Code is now Miso. It installs as a separate app with a fresh profile. Lil Code won’t update to it, and its chats and settings stay where they are.
 - Switch providers in Accounts while Miso checks for tools on your Mac.

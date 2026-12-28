@@ -1601,11 +1601,14 @@ fragment float4 upload_fs(
 }
 
 // What rains on the window (liquid.blood, liquid_mac.inc). A drop is a stroke from rect.xy to rect.zw whose ends have
-// the radii border.xy. A pool is a piece of a surface from rect.xy to rect.zw, border.xy deep at its two sides. Each
-// adds how much liquid there is to a texture: 1 in the middle, a half at its edge, and nothing a little farther out.
+// the radii border.xy. A film is a piece of an outline from rect.xy to rect.zw, border.xy deep at its two ends, where
+// shadow.xy and shadow.zw say which way is out. It laps second_ink.xy over the edge. Each adds how much liquid there is
+// to a texture: 1 in the middle, a half at its edge, and nothing a little farther out.
 struct DropVOut {
     float4 pos [[position]];
     float2 pt;
+    // How far along a film, from 0 to 1, and how far out.
+    float2 on;
     uint iid [[flat]];
 };
 
@@ -1618,19 +1621,20 @@ vertex DropVOut drop_vs(
     device const QuadInst &q = quads[iid];
     float2 a = q.rect.xy, b = q.rect.zw;
     float most = max(float(q.border.x), float(q.border.y));
-    float2 lo, hi;
+    bool right = vid == 1u || vid == 3u || vid == 4u, down = vid == 2u || vid == 4u || vid == 5u;
+    DropVOut out;
+    float2 pt;
     if (q.border.z < 0.5h) {
         float r = most * LIQUID_REACH * (q.border.w > 0.5h ? 1.7f : 1.0f) + 1.5f;
-        lo = min(a, b) - r;
-        hi = max(a, b) + r;
+        float2 lo = min(a, b) - r, hi = max(a, b) + r;
+        pt = float2(right ? hi.x : lo.x, down ? hi.y : lo.y);
+        out.on = float2(0.0f);
     } else {
-        // The pieces of a pool meet, so that no place is counted twice.
-        uint ends = uint(q.border.w);
-        lo = float2(a.x - ((ends & 1u) != 0u ? 3.0f : 0.0f), min(a.y, b.y) - most - 5.0f);
-        hi = float2(b.x + ((ends & 2u) != 0u ? 3.0f : 0.0f), max(a.y, b.y) + max(float(q.radii.y), float(q.radii.z)) + 5.0f);
+        // The pieces of a film meet, so that no place is counted twice.
+        float far = down ? most + 5.0f : -max(float(q.second_ink.x), float(q.second_ink.y)) - 5.0f;
+        pt = right ? b + float2(q.shadow.zw) * far : a + float2(q.shadow.xy) * far;
+        out.on = float2(right ? 1.0f : 0.0f, far);
     }
-    float2 pt = float2((vid == 1u || vid == 3u || vid == 4u) ? hi.x : lo.x, (vid == 2u || vid == 4u || vid == 5u) ? hi.y : lo.y);
-    DropVOut out;
     out.pos = float4(to_ndc_pt(pt, u.viewport_pt), 0.0f, 1.0f);
     out.pt = pt;
     out.iid = iid;
@@ -1647,6 +1651,8 @@ fragment float4 drop_fs(DropVOut in [[stage_in]], device const QuadInst *quads [
     float2 p = in.pt;
     if (p.x < q.clip.x || p.y < q.clip.y || p.x > q.clip.x + q.clip.z || p.y > q.clip.y + q.clip.w) discard_fragment();
     float2 a = q.rect.xy, b = q.rect.zw;
+    // Light from above doesn't get to where a film hangs from an edge.
+    float gloss = 1.0f;
     float much;
     if (q.border.z < 0.5h) {
         float2 way = b - a;
@@ -1663,21 +1669,17 @@ fragment float4 drop_fs(DropVOut in [[stage_in]], device const QuadInst *quads [
         }
         much = liquid_falloff(length(off), max(r, 0.05f));
     } else {
-        float t = saturate((p.x - a.x) / max(b.x - a.x, 1e-3f));
-        float edge = mix(a.y, b.y, t);
-        float deep = mix(float(q.border.x), float(q.border.y), t);
-        float foot = mix(float(q.radii.y), float(q.radii.z), t);
-        float half_deep = clamp((deep + foot) * 0.5f, 0.05f, 5.5f);
-        float over = edge - deep + half_deep - p.y;
-        float under = p.y - (edge + foot - half_deep);
+        float deep = mix(float(q.border.x), float(q.border.y), in.on.x);
+        float lap = mix(float(q.second_ink.x), float(q.second_ink.y), in.on.x);
+        gloss = 1.0f - 0.85f * saturate(mix(float(q.shadow.y), float(q.shadow.w), in.on.x) * 1.4f);
+        float half_deep = clamp((deep + lap) * 0.5f, 0.05f, 4.5f);
+        float over = in.on.y - (deep - half_deep);
+        float under = -in.on.y - (lap - half_deep);
         much = liquid_falloff(max(over, 0.0f), half_deep) * liquid_falloff(max(under, 0.0f), half_deep);
-        uint ends = uint(q.border.w);
-        if ((ends & 1u) != 0u) much *= saturate((p.x - a.x + 3.0f) / 4.5f);
-        if ((ends & 2u) != 0u) much *= saturate((b.x + 3.0f - p.x) / 4.5f);
     }
     much *= float(q.radii.x);
     // How bright it is goes along, for what a dialog dims.
-    return float4(much, much * float(q.radii.w), 0.0f, 0.0f);
+    return float4(much, much * float(q.radii.w), much * gloss, 0.0f);
 }
 
 // The body of it, with a shadow under it and a light from the top left.
@@ -1688,7 +1690,7 @@ fragment float4 fs_pour(
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float2 px = 1.0f / float2(much.get_width(), much.get_height());
     float2 pt = px * max(u.scale, 1.0f);
-    float2 here = much.sample(s, in.uv).rg;
+    float3 here = much.sample(s, in.uv).rgb;
     float d = here.r;
     float cast = much.sample(s, in.uv - pt * float2(0.7f, 2.0f)).r;
     if (d < 0.02f && cast < 0.1f) discard_fragment();
@@ -1701,20 +1703,24 @@ fragment float4 fs_pour(
     float body = smoothstep(0.5f - soft, 0.5f + soft, d);
     float shade = smoothstep(0.2f, 0.75f, cast) * 0.42f * (1.0f - body);
 
-    // It is round at its edge and flat where there is much.
+    // It is round at its edge and flat where there is much. `tilt` is how far it leans there, out_way where to.
     float in_by = saturate((d - 0.5f) * 2.0f);
     float2 out_way = steep > 1e-5f ? -slope / steep : float2(0.0f);
-    float tilt = (1.0f - in_by) * saturate(steep * u.scale * 12.0f);
-    float3 n = normalize(float3(out_way * tilt, sqrt(max(1.0f - tilt * tilt, 0.02f))));
-    float3 light = normalize(float3(-0.42f, -0.72f, 0.62f));
-    float lit = saturate(dot(n, light));
-    float3 back = reflect(-light, n);
-    float gleam = pow(saturate(back.z), 26.0f);
-    float rim = pow(saturate(dot(n, normalize(float3(0.5f, 0.75f, 0.35f)))), 5.0f);
+    float tilt = (1.0f - in_by) * saturate(steep * u.scale * 14.0f);
+    float up = dot(out_way, float2(-0.36f, -0.93f)) * tilt;
+    // A bright window above shows in it, a little way in from the edge, and what is below gives some light back.
+    float gleam = smoothstep(0.22f, 0.42f, up) * (1.0f - smoothstep(0.62f, 0.9f, up));
+    float glint = smoothstep(0.4f, 0.5f, up) * (1.0f - smoothstep(0.54f, 0.66f, up));
+    float back = smoothstep(0.3f, 0.75f, -up);
 
+    float gloss = here.b / max(d, 1e-3f);
+    gleam *= gloss;
+    glint *= gloss;
     float3 ink = float3(quads[0].fill.rgb);
     // Dark where it is thick, and red where the light comes through.
-    float3 c = ink * mix(0.55f, 0.24f, in_by) + ink * lit * 1.15f + ink * rim * 1.1f + float3(1.0f, 0.84f, 0.8f) * gleam;
+    float thin = 1.0f - in_by;
+    float3 c = ink * mix(0.5f, 1.05f, thin * thin) + ink * back * 0.75f;
+    c = mix(c, float3(1.0f, 0.5f, 0.45f) * 0.5f, gleam * 0.55f) + float3(1.0f, 0.86f, 0.82f) * glint * 0.42f;
     c *= here.g / max(d, 1e-3f);
     float4 over = to_target(float4(c * body, body));
     return over + float4(0.0f, 0.0f, 0.0f, shade);

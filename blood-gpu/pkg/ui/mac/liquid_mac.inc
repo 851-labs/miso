@@ -14,7 +14,7 @@ static uint32_t liquid_count(const QuadInst *quads, uint32_t n) {
 
 static bool liquid_texture(UiMetal *m, id<MTLTexture> target) {
     if (m->liquid_tex && m->liquid_tex.width == target.width && m->liquid_tex.height == target.height) return true;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
         width:target.width height:target.height mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModePrivate;
