@@ -4,6 +4,8 @@
 
 - Diffs scroll sideways under their line numbers, in Miso Git and Miso Code. A picture that is zoomed in and the file tree scroll under the bars of Miso. A selection takes only what is in sight, and a click on a line number no longer follows a link under it, in the Metal prototype.
 - The marks of Claude Code and Codex are in color in Miso, in the sidebar, the tabs and the message box, as the icons of files are, in the Metal prototype.
+- Selected code in a chat has as much room above the letters as below, in the Metal prototype.
+- Code in files and changes has the size of the code in chats, 12 points, in Miso, Miso Code and Miso Git. Font Size in the settings of Miso Code still changes it there, in the Metal prototype.
 - All images of a chat in Miso are in a row under the large one, as in the Finder’s gallery: click one, or scroll through them. The window shows through behind them, blurred, and the buttons to zoom an image are of glass, in Miso Code too, in the Metal prototype.
 - Folders in the file tree slide open and closed, in Miso and in Miso Code. Chats, the steps of an answer and folders all open with the same motion, which turns around where it is, in the Metal prototype.
 - The selected row of every list is in the accent color while the list has the keyboard, and gray otherwise, as in Mail. A click on a chat in Miso leaves the keyboard in the list, and what you type there goes into the message, in the Metal prototype.
