@@ -57,7 +57,7 @@ build/miso remove --apps /tmp/apps file-explorer
 ./b install code                                                   # once it is approved and on main
 ```
 
-`./b preview` builds the app from your checkout and brings it into the Miso that is open. It comes in a tab behind the one that shows, with a dot, so it takes neither the keyboard nor the window. The installed app stays as it is. `--says` is one line on what to look at: the header of the pane and the list of apps show it. Without it that is the last commit. Run it again after a change, and the pane asks whether to reload.
+`./b preview` builds the app from your checkout and brings it into the Miso that is open. It comes in a tab behind the one that shows, with a dot, so it takes neither the keyboard nor the window. The installed app stays as it is. `--says` is one line on what to look at: the list of apps shows it, and VoiceOver reads it with the tab. Without it that is the last commit. Run it again after a change, and the pane asks whether to reload.
 
 - Each branch has its own preview of an app. `--name` gives it another name, for two at once. `build/miso list` shows them, and `build/miso remove preview/NAME` takes one away. After a week the next preview does.
 - It is the real app, with the person’s own settings and files. When a change could damage those, or needs an example, name a trial after `--`, as in `./b preview code -- --data /tmp/trial /tmp/project`. A pane takes only words without a `|`.

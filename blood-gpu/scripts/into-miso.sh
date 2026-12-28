@@ -27,6 +27,8 @@ if [ "$app" = miso ] && [ "$what" = preview ]; then
     exec "$root/b" miso --data "${TMPDIR:-/tmp}/miso-preview"
 fi
 "$root/b" pack "$app" >&2
+# b has a home of its own for the compiler. The apps are in the person's.
+export HOME="${MISO_PERSON_HOME:-$HOME}"
 if [ "$what" = install ]; then
     exec "$root/build/miso" install "$root/build/$app.miso-app" ${apps:+--apps "$apps"}
 fi
