@@ -118,6 +118,7 @@ In Agents:
 - The server ends ten seconds after the last window closed and the last agent stopped. The next window starts the one of its own version. An older one that is still at work is not disturbed: the new window says so.
 - Each turn is a new run of the harness, which goes on with its own session. `apps/agents/server/harness` turns its lines into `Event`s, and needs no program for its tests. `apps/agents/server/runs` starts the programs, with the environment of the person’s login shell.
 - Claude Code and Codex talk over their input and output. OpenCode has a site on this Mac instead, one for each turn, with a password that only the server knows. It ends with the turn.
+- Images that an agent looks at are copied into `pictures` in that folder, one folder for each chat, since the next screenshot often goes over the last one. They go with the chat.
 - The agents may do everything without asking. So whoever can write to the socket can too, and it is in a folder that only the person can open.
 - When the server is lost, its turns fail with Retry. The chats are written twice a second at most, a file for each.
 - `./b agents --data FOLDER` has chats and a server of its own, with real agents.
