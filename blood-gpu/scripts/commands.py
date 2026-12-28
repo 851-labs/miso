@@ -43,9 +43,9 @@ def apps(root=ROOT):
     return found
 
 
-def package(app):
-    """A package can't have a dash in its name."""
-    return app.replace("-", "_")
+def package(app, root=ROOT):
+    """As the package calls itself: a name can't have a dash, and `terminal` is the one that Miso Terminal draws with."""
+    return re.search(r'^    name: "(\w+)"', (root / "apps" / app / "package.blood").read_text(), re.M)[1]
 
 
 def help_text():

@@ -11,7 +11,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
 | `apps/miso` | Miso, a window for the apps that you install in it |
-| `apps/miso-terminal` | Miso Terminal |
+| `apps/terminal` | Miso Terminal |
 | `apps/pixelbook` | The gallery of the chat, which may use the chat’s packages |
 | `apps/miso-ui` | The gallery of the kit |
 | `pkg` | What two or more apps use |
@@ -28,7 +28,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The tiles beside the pages of Miso Code’s settings | `scripts/page_icons.py`, which draws them for `apps/code/page_icons` |
 | Shells, and what runs in them | `pkg/shell`, and `pkg/shell/live` for this Mac |
 | The terminal of Miso Code | `apps/code/screens/console.blood` |
-| The windows of Miso Terminal | `apps/miso-terminal` |
+| The windows of Miso Terminal | `apps/terminal` |
 | Messages that aren’t sent yet | `apps/chat/drafts` |
 | The composer, sending a message, stopping a turn | `apps/chat/sending` |
 | What the galleries show instead of a server | `apps/chat/samples`, and `samples` in each feature |
@@ -168,7 +168,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/miso` | Miso, a window whose panes are apps of other processes | `miso.panes`, `miso.layout.live`, `miso.layout`, `miso.installed.live`, `miso.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/miso/layout` | The tabs of Miso and the panes in them, as plain data | |
 | `apps/miso/installed` | The apps that are installed in Miso, and the service that installs and removes them | `core` |
-| `apps/miso-terminal` | Miso Terminal, shells in tabs | `replay`, `kit`, `shell.live`, `shell`, `bell`, `wording`, `ui`, and `terminal` in tests |
+| `apps/terminal` | Miso Terminal, shells in tabs | `replay`, `kit`, `shell.live`, `shell`, `bell`, `wording`, `ui`, and `terminal` in tests |
 | `apps/miso-ui` | Every control of the kit on one page | `replay`, `terminal`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |
 | `pkg/replay` | The frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |

@@ -532,6 +532,9 @@ def layout():
     where_is = {called(file): where for where, file in files.items()}
     for where, file in files.items():
         name = where.split("/", 1)[1].replace("/", ".").replace("-", "_")
+        # pkg/terminal has that name: Miso Terminal draws with it.
+        if where == "apps/terminal":
+            name = "miso_terminal"
         if called(file) != name:
             wrong[where].append(f"{where} is called `{called(file)}`: its path makes it `{name}`")
         if where.startswith("apps/") and where.count("/") > 2 and where.split("/")[-1] not in ("screens", "live"):
