@@ -1,0 +1,233 @@
+/// What the window does with each message, and with what the service tells.
+namespace agents.client
+
+/// A mock has its answers at once. A live service rings for them, and `main` brings them.
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
+    needs { agents.shared.conversation.Service } {
+    s.handle(move msg, mut cmds)
+    loop {
+        let news = agents.shared.conversation.Service.take()
+        if news.is_empty() { break }
+        for h in move news { s.hear(move h, mut cmds) }
+    }
+    s.show_bar(mut cmds)
+    move cmds
+}
+
+priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { agents.shared.conversation.Service } {
+    let now = cmds.now()
+    match move msg {
+        .Start => {
+            for id in s.pictures { let _ = s.talk.view.assets.pictures.insert(id.clone()) }
+            s.wants = true
+        }
+        .Heard(news) => {
+            for h in move news { s.hear(move h, mut cmds) }
+            if s.is_aged() { s.show_list(now) }
+        }
+        .Run(id) => if act_called(id) is .Some(a) { s.run(a, 0, mut cmds) }
+        .Key(m) => {
+            let run = s.strokes.on(m, s.map, [], mut cmds) { move m => .Key(m) }
+            if run is .Some(r) && act_called(r.command) is .Some(a) { s.run(a, r.nth, mut cmds) }
+        }
+        .Quick(m) => {
+            let ran = s.quick.on(move m, s.actions, mut cmds) { move m => .Quick(move m) }
+            if ran is .Some(id) && act_called(id) is .Some(a) { s.run(a, 0, mut cmds) }
+        }
+        .Side(m) => s.on_side(move m, mut cmds)
+        .Files(m) => {
+            let _ = cmds.scope({ (move m: kit.navigation.Msg) -> Msg => .Files(move m) }) { mut c =>
+                s.files.on(move m, mut c)
+            }
+        }
+        .Talk(m) => {
+            let out = cmds.scope({ (move m: agents.client.conversation.Msg) -> Msg => .Talk(move m) }) { mut c =>
+                s.talk.on(move m, mut c)
+            }
+            match out {
+                .Retry => s.retry()
+                .Open(link) => if link.starts_with("https://") || link.starts_with("http://") {
+                    s.links.push(link)
+                }
+                .Speak(_) | .Quiet => s.talk.view.hush()
+                .Nothing => {}
+            }
+        }
+        .Box(m) => s.on_box(move m, mut cmds)
+        .Place(m) => s.on_place(move m, mut cmds)
+        .Picked => {
+            let paths = cmds.paths().to_vec()
+            if !paths.is_empty() { s.fresh.folder = paths[0].clone() }
+            s.wants = true
+        }
+        .Grip(pane, m) => if s.panes.grip(pane, m) is .Some(slides) { s.arrange(slides, now) }
+        .Tip(m) => s.tips.on(move m, mut cmds) { move m => .Tip(move m) }
+        .Rename(id) => s.rename(id, mut cmds)
+        .Ask(id) => s.ask_delete(id, mut cmds)
+        .Delete(id) => agents.shared.conversation.Service.delete(id)
+        .Keep => {}
+        .Here(w) => {
+            s.wide = w
+            s.panes.arrange(w, .None)
+        }
+        .Typed(from) => s.typed = .Some(from)
+        .Take => {
+            s.wants = false
+            cmds.focus(box_id())
+        }
+        .Appear(look) => s.look = look
+        .ToggleHud => s.tools.toggle_hud()
+    }
+}
+priv fn State.arrange(mut s: State, slides: bool, now: u64) {
+    s.panes.arrange(s.wide, if slides { .Some(now) } else { .None })
+}
+
+/// `nth` says which of the keys of a command it was.
+priv fn State.run(mut s: State, a: Act, nth: u64, mut cmds: ui.Cmds<Msg>)
+    needs { agents.shared.conversation.Service } {
+    if !s.can(a) { return }
+    let now = cmds.now()
+    match a {
+        .New => { s.select(.None, now); s.wants = true }
+        .Folder => s.choose_folder(mut cmds)
+        .Rename => if s.open.clone() is .Some(id) { s.rename(id, mut cmds) }
+        .Delete => if s.open is .Some(id) { s.ask_delete(id, mut cmds) }
+        .Stop => s.stop()
+        .Previous | .Next => {
+            let all = s.in_order()
+            if all.is_empty() { return }
+            let n = all.len()
+            let at: Option<u64> = if s.open is .Some(id) { all.find_index({ one => one == id }) } else { .None }
+            let to = match at {
+                .Some(i) => if a is .Next { (i + 1) % n } else { (i + n - 1) % n }
+                .None => if a is .Next { 0 } else { n - 1 }
+            }
+            s.select(.Some(all[to].clone()), now)
+        }
+        .Nth => {
+            let all = s.in_order()
+            if nth < all.len() { s.select(.Some(all[nth].clone()), now); s.wants = true }
+        }
+        .Commands => {
+            if s.quick.is_open() { return s.quick.dismiss(mut cmds) }
+            let all: Vec<kit.commands.Command> = []
+            for one in Act.values() {
+                // These two mean nothing in the palette.
+                if one == .Nth || one == .Commands || !s.can(one) { continue }
+                all.push(one.command())
+            }
+            s.actions = kit.commands.palette_actions(all, s.map)
+            let _ = s.quick.on(.Open { query: "" }, s.actions, mut cmds) { move m => .Quick(move m) }
+        }
+        .Sidebar | .Inspector => {
+            s.panes.toggle(if a is .Sidebar { .Side } else { .Info }, s.wide)
+            s.arrange(true, now)
+        }
+        // The agents go on without a window.
+        .Close | .Quit => cmds.quit()
+    }
+}
+
+/// Brings a chat to the front, or a new one.
+fn State.select(mut s: State, move id: Option<agents.shared.conversation.ChatId>, now: u64)
+    needs { agents.shared.conversation.Service } {
+    if id == s.open { return }
+    let was = s.open is .None
+    let name = s.draft_name()
+    let next = if id is .Some(to) { to.text.clone() } else { "" }
+    let editor = s.drafts.remove(next) ?? ui.TextArea {}
+    let old = std.mem.replace(mut s.box.editor, ui.TextArea {})
+    editor.take_over(mut old)
+    s.box.editor = move editor
+    let _ = s.drafts.insert(name, move old)
+    s.open = move id
+    s.refused = ""
+    s.flying = .None
+    if was != (s.open is .None) { s.turned = .Some(now) }
+    if s.open is .None && s.panes.info {
+        s.panes.info = false
+        s.arrange(false, now)
+    }
+    agents.shared.conversation.Service.follow(if s.open is .Some(to) { [to.clone()] } else { [] })
+    if s.open.clone() is .Some(to) {
+        if s.known_at(to) is .None {
+            s.known.push(agents.shared.conversation.Conversation { id: to })
+            // The oldest comes again when it is opened.
+            if s.known.len() > KNOWN { let _ = s.known.try_remove(0) }
+        }
+        s.show_talk(now)
+    }
+    s.show_list(now)
+}
+/// So many conversations are there at once when they are opened again.
+priv const KNOWN: u64 = 12
+
+/// Shows the conversation as it is known now.
+priv fn State.show_talk(mut s: State, now: u64) {
+    let .Some(id) = s.open else { return }
+    let i = s.known_at(id) ?? return
+    if s.harness() is .Some(h) { s.talk.agent = h.title() }
+    s.talk.update(s.known[i], now)
+    if s.flying is .Some(sent) && last_prompt(s.known[i]) == .Some(sent.text.trim()) {
+        if sent.from is .Some(from) { s.talk.view.fly(sent.text, from, now) }
+        s.flying = .None
+    }
+    s.show_files(now)
+}
+priv fn last_prompt(c: agents.shared.conversation.Conversation) -> Option<str> {
+    for i in 0..c.entries.len() {
+        if c.entries[c.entries.len() - 1 - i].block is .Prompt(text) { return .Some(text.trim()) }
+    }
+    .None
+}
+
+priv fn State.hear(mut s: State, move h: agents.shared.conversation.Heard, mut cmds: ui.Cmds<Msg>)
+    needs { agents.shared.conversation.Service } {
+    let now = cmds.now()
+    match move h {
+        .Chats(chats) => {
+            s.chats = move chats
+            s.show_list(now)
+        }
+        .Harnesses(found) => s.found = move found
+        .Started { ticket, chat } => {
+            let .Some(sent) = std.mem.replace(mut s.starting, .None) else { return }
+            if sent.ticket != ticket { return s.starting = .Some(move sent) }
+            // Whoever went elsewhere meanwhile stays there.
+            if s.open is .Some(_) { let _ = s.drafts.remove(""); return }
+            s.box.editor.reset("")
+            s.select(.Some(chat), now)
+            s.flying = .Some(move sent)
+            s.wants = true
+        }
+        .Refused { ticket, why } => if s.starting is .Some(sent) && sent.ticket == ticket {
+            s.starting = .None
+            s.refused = why
+        }
+        .Said { chat, news } => {
+            if news is .Gone {
+                s.known.retain { c => c.id != chat }
+                let _ = s.drafts.remove(chat.text)
+                if s.open == .Some(chat) { s.select(.None, now) }
+                return
+            }
+            let i = s.known_at(chat) ?? return
+            s.known[i].hear(move news)
+            if s.open == .Some(chat) {
+                let was = s.talk.view.last_answer()
+                s.show_talk(now)
+                // VoiceOver reads the answer once all of it is there.
+                if s.known[i].phase is .Idle && s.talk.view.last_answer() != was {
+                    cmds.announce(s.talk.view.last_answer())
+                }
+            }
+        }
+        .Server(reach) => {
+            s.reach = move reach
+            // A server that is new knows nothing of who follows what.
+            if s.reach is .There && s.open.clone() is .Some(id) { agents.shared.conversation.Service.follow([id]) }
+        }
+    }
+}

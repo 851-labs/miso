@@ -6,7 +6,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 
 | Folder | What it is |
 |---|---|
-| `apps/agents` | Agents, for Claude Code, Codex and OpenCode. It has no window yet |
+| `apps/agents` | Agents, a window for Claude Code, Codex and OpenCode. The agents in it are made up so far |
 | `apps/code` | Miso Code |
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
@@ -156,6 +156,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/miso` | Miso, a window whose panes are apps of other processes | `miso.panes`, `miso.layout.live`, `miso.layout`, `miso.installed.live`, `miso.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/miso/layout` | The tabs of Miso and the panes in them, as plain data | |
 | `apps/miso/installed` | The apps that are installed in Miso, and the service that installs and removes them | `core` |
+| `apps/agents` | Agents, a window for Claude Code, Codex and OpenCode | `agents.client`, `agents.shared.conversation`, `replay`, `ui` |
 | `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.far`, `shell`, `remote`, `worker`, `bell`, `ui` |
 | `apps/pixelbook` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `tree_icons`, `file_icons`, `text`, `ui` |
 | `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |

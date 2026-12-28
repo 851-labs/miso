@@ -1,0 +1,152 @@
+/// What the composer offers, and what happens with what it sends.
+namespace agents.client
+
+/// The height of the button for the folder, under the composer of a new chat.
+const PLACE_H: f32 = 29.0
+/// In the list of folders, what opens the panel of macOS.
+priv const OTHER: str = "…"
+/// The model that a harness takes by itself.
+priv const USUAL: str = "-"
+
+fn State.setup(s: State) -> agents.client.composer.Setup {
+    let working = s.is_working()
+    let empty = !agents.client.composer.has_message(s.box.editor.shown())
+    let is_new = s.open is .None
+    let harness = s.harness()
+    agents.client.composer.Setup {
+        prompt: if is_new { "Ask anything…" } else { "Ask a follow-up…" }
+        harness: s.harness_pick(harness), model: s.model_pick(harness), notice: s.notice()
+        // What is written while the agent works waits for its turn.
+        primary: if working && empty { .Stop } else { .Send }
+        allowed: s.reach is .There && s.starting is .None && harness is .Some(_)
+        keys: agents.client.composer.Keys { send: "↩", stop: s.map.label(Act.Stop.id()) }, attach: false
+    }
+}
+priv fn State.harness_pick(
+    s: State, now: Option<agents.shared.conversation.Harness>
+) -> agents.client.composer.Pick {
+    let options = [kit.ComboOption {
+        id: f.harness.word(), title: f.harness.title(), symbol: agents.client.chrome.harness(f.harness)
+    } for f in s.found if f.program is .Some(_)]
+    let (title, symbol, selected) = match now {
+        .Some(h) => (h.title(), agents.client.chrome.harness(h), h.word())
+        .None => ("No Harness", kit.Symbol.ExclamationmarkTriangle, "")
+    }
+    agents.client.composer.Pick {
+        title, symbol, enabled: s.open is .None && !options.is_empty(), spoken: "Harness"
+        help: if s.open is .None { "Choose who works" } else { "A chat stays with its harness" }
+        menu: kit.ComboMenu { options, selected }
+    }
+}
+priv fn State.model_pick(
+    s: State, now: Option<agents.shared.conversation.Harness>
+) -> Option<agents.client.composer.Pick> {
+    let h = now?
+    let i = s.found.find_index({ f => f.harness == h })?
+    if s.found[i].models.is_empty() { return .None }
+    let model = s.model()
+    let options: Vec<kit.ComboOption> = [kit.ComboOption { id: USUAL.clone(), title: "Default" }]
+    let title = if model.is_empty() { "Default" } else { model.clone() }
+    for m in s.found[i].models {
+        if m.id == model { title = m.name.clone() }
+        options.push(kit.ComboOption { id: m.id.clone(), title: m.name.clone(), keywords: m.id.clone() })
+    }
+    .Some(agents.client.composer.Pick {
+        title, help: "Choose a model", spoken: "Model"
+        menu: kit.ComboMenu { options, selected: if model.is_empty() { USUAL.clone() } else { model } }
+    })
+}
+priv fn State.notice(s: State) -> Option<agents.client.composer.Notice> {
+    let words = if s.reach is .Lost(_) { "The agents can’t be reached" } else if !s.refused.is_empty() {
+        s.refused.clone()
+    } else if s.conversation() is .Some(c) && !c.waiting.is_empty() {
+        let n = c.waiting.len()
+        if n == 1 { "Next: ${wording.prefix(std.text.replace(c.waiting[0], "\n", " "), 60)}" } else { "$n messages are next" }
+    } else { return .None }
+    .Some(agents.client.composer.Notice { title: words, inline: true })
+}
+
+fn State.on_box(mut s: State, move m: agents.client.composer.Msg, mut cmds: ui.Cmds<Msg>)
+    needs { agents.shared.conversation.Service } {
+    let setup = s.setup()
+    let out = cmds.scope({ (move m: agents.client.composer.Msg) -> Msg => .Box(move m) }) { mut c =>
+        agents.client.composer.on(mut s.box, setup, move m, mut c)
+    }
+    match move out {
+        .Edited => s.refused = ""
+        .Send => s.send(mut cmds)
+        .Stop => s.stop()
+        .Chose { which, id } => {
+            if which is .Harness {
+                s.fresh.harness = agents.shared.conversation.Harness.find(id)
+                s.fresh.model = ""
+            } else if which is .Model {
+                let model = if id == USUAL { "" } else { id }
+                if s.open is .Some(chat) { agents.shared.conversation.Service.choose(chat, model) } else {
+                    s.fresh.model = model
+                }
+            }
+            s.wants = true
+        }
+        // Files can't go with a message yet.
+        .Files(_) | .Remove(_) | .Attach | .Notice | .Nothing => {}
+    }
+}
+fn State.stop(s: State) needs { agents.shared.conversation.Service } {
+    if s.open is .Some(id) { agents.shared.conversation.Service.stop(id) }
+}
+fn State.send(mut s: State, mut cmds: ui.Cmds<Msg>) needs { agents.shared.conversation.Service } {
+    let text = s.box.editor.text.clone()
+    if !s.setup().allowed || !agents.client.composer.has_message(text) { return }
+    let from = s.typed
+    s.refused = ""
+    if s.open is .Some(id) {
+        let waits = s.is_working()
+        agents.shared.conversation.Service.send(id, text)
+        // One that waits has no row to fly to.
+        if !waits { s.flying = .Some(Sent { ticket: .new(0), text, from }) }
+        s.box.editor.reset("")
+        return
+    }
+    let folder = s.folder()
+    // An agent changes files where it works, so nobody else than the person says where that is.
+    if folder.is_empty() { return s.choose_folder(mut cmds) }
+    let harness = s.harness() ?? return
+    let ticket = agents.shared.conversation.Service.start(agents.shared.conversation.Start {
+        harness, folder, model: s.fresh.model.clone(), text: text.clone()
+    })
+    s.starting = .Some(Sent { ticket, text, from })
+}
+/// Sends the last message of a turn that failed again.
+fn State.retry(mut s: State) needs { agents.shared.conversation.Service } {
+    let .Some(c) = s.conversation() else { return }
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        if c.entries[i].block is .Prompt(text) {
+            let (id, again) = (c.id.clone(), text.clone())
+            return agents.shared.conversation.Service.send(id, again)
+        }
+    }
+}
+
+fn State.choose_folder(s: State, mut cmds: ui.Cmds<Msg>) {
+    let message = "Choose the folder that the agent works in. It can change everything there."
+    cmds.open_files(ui.FilePanel { message, prompt: "Choose", files: false, folders: true }, .Picked)
+}
+fn State.places(s: State) -> kit.ComboMenu {
+    let folders = s.folders()
+    if !s.fresh.folder.is_empty() && !folders.contains(s.fresh.folder) { folders.push(s.fresh.folder.clone()) }
+    let options = [kit.ComboOption {
+        id: f.clone(), title: wording.file_name(f), symbol: .Folder, detail: wording.folder_of(f)
+    } for f in folders]
+    options.push(kit.ComboOption { id: OTHER.clone(), title: "Choose Folder…", symbol: .FolderBadgePlus })
+    kit.ComboMenu { options, selected: s.folder() }
+}
+fn State.on_place(mut s: State, move m: kit.ComboMsg, mut cmds: ui.Cmds<Msg>) {
+    let menu = s.places()
+    let .Some(pick) = s.place.on(move m, menu, mut cmds) else { return }
+    if pick.id == OTHER { return s.choose_folder(mut cmds) }
+    s.fresh.folder = pick.id.clone()
+    s.wants = true
+}
