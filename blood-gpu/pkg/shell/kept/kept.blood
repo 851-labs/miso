@@ -1,0 +1,211 @@
+/// The shells that are open, and the windows. Each shell has a terminal here that knows what is on its screen, for
+/// windows that open later and for those that can't keep up. It also answers what programs ask of their terminal, so
+/// they get one answer however many windows there are.
+namespace shell.kept
+
+/// So many at once, in all rooms.
+priv const MOST_SHELLS: u64 = 100
+/// So many rows above the screen are kept of each.
+priv const ROWS_KEPT: u64 = 5_000
+/// A window that is this many bytes behind gets the screen instead.
+priv const MOST_BEHIND: u64 = 2_000_000
+/// Forgets the rows above the screen.
+priv const CLEAR: [u8; 4] = [0x1b, 0x5b, 0x33, 0x4a]
+
+priv struct Kept {
+    id: shell.Id
+    room: str
+    screen: terminal.Terminal
+    /// The seat of the window that was used last. The shell has its size.
+    owner: Option<u64>
+}
+/// What the window in a seat has yet to hear.
+priv struct Watcher {
+    seat: u64
+    watches: Vec<str> = []
+    news: Vec<News> = []
+    /// Bytes of output in `news`.
+    unread: u64 = 0
+    /// These get their screen, which has all that they wrote until then.
+    behind: Vec<shell.Id> = []
+    /// How much room it has for each shell that it showed.
+    fits: Vec<(shell.Id, Fit)> = []
+}
+/// It lives in a lock of its own. Programs can write a lot, and nobody who asks for something else waits for that.
+pub struct Shells { priv open: Vec<Kept> = [], priv watchers: Vec<Watcher> = [] }
+pub fn Shells.new() -> Shells { Shells {} }
+pub fn Shells.is_empty(s: Shells) -> bool { s.open.is_empty() }
+
+fn Shells.at(s: Shells, id: shell.Id) -> Option<u64> { s.open.find_index({ k => k.id == id }) }
+priv fn Shells.all(s: Shells, room: str) -> Vec<shell.Id> { [k.id for k in s.open if k.room == room] }
+/// Tells every seat that watches the room, but not `except`.
+priv fn Shells.tell(mut s: Shells, room: str, except: Option<u64>, news: News) {
+    for w in mut s.watchers {
+        if w.watches.contains(room) && except != .Some(w.seat) { w.news.push(news.clone()) }
+    }
+}
+
+/// A window comes, in a seat of its own.
+pub fn Shells.join(mut s: Shells, seat: u64) { s.watchers.push(Watcher { seat }) }
+pub fn Shells.leave(mut s: Shells, seat: u64) needs { shell.Shell } {
+    s.watchers.retain { w => w.seat != seat }
+    for i in 0..s.open.len() { s.release(i, seat) }
+}
+/// The window in this seat doesn't show the shell any more. If it had that one's size, another window has it now.
+priv fn Shells.release(mut s: Shells, i: u64, seat: u64) needs { shell.Shell } {
+    if s.open[i].owner != .Some(seat) { return }
+    let id = s.open[i].id
+    s.open[i].owner = .None
+    for w in s.watchers { if w.fit(id) is .Some(_) { s.open[i].owner = .Some(w.seat) } }
+    s.resize(i)
+}
+priv fn Watcher.fit(w: Watcher, id: shell.Id) -> Option<Fit> {
+    if w.fits.find_index({ r => r.0 == id }) is .Some(i) { .Some(w.fits[i].1) } else { .None }
+}
+/// Gives the shell the size and the colors of the window that it belongs to.
+priv fn Shells.resize(mut s: Shells, i: u64) needs { shell.Shell } {
+    let (id, room) = (s.open[i].id, s.open[i].room.clone())
+    let owner = s.open[i].owner ?? return
+    let at = s.watchers.find_index({ w => w.seat == owner }) ?? return
+    let fit = s.watchers[at].fit(id) ?? return
+    s.open[i].screen.set_colors(fit.colors)
+    if (s.open[i].screen.cols(), s.open[i].screen.rows()) == (fit.size.cols, fit.size.rows) { return }
+    s.open[i].screen.resize(fit.size.cols, fit.size.rows)
+    shell.Shell.resize(id, fit.size)
+    s.tell(room, .None, .Resized { room: room.clone(), id, size: fit.size })
+}
+
+priv fn Shells.watch(mut s: Shells, seat: u64, rooms: Vec<str>) needs { shell.Shell } {
+    let .Some(i) = s.watchers.find_index({ w => w.seat == seat }) else { return }
+    let before = std.mem.replace(mut s.watchers[i].watches, rooms.clone())
+    for room in rooms {
+        if before.contains(room) { continue }
+        let ids = s.all(room)
+        for id in ids { if !s.watchers[i].behind.contains(id) { s.watchers[i].behind.push(id) } }
+        s.watchers[i].news.push(.All { room: room.clone(), ids })
+    }
+    for k in 0..s.open.len() {
+        if rooms.contains(s.open[k].room) { continue }
+        let id = s.open[k].id
+        s.watchers[i].fits.retain { r => r.0 != id }
+        s.release(k, seat)
+    }
+}
+/// The window in this seat asks for something.
+pub fn Shells.ask(mut s: Shells, seat: u64, ticket: core.Ticket, ask: Ask) needs { shell.Shell } {
+    match ask {
+        .Open { room, command, over } => {
+            let .Terminal(fit) = over else {
+                return s.refuse(seat, ticket, room, "it can’t run programs without a terminal yet")
+            }
+            if s.open.len() >= MOST_SHELLS { return s.refuse(seat, ticket, room, "$MOST_SHELLS are open already") }
+            let .Some(i) = s.watchers.find_index({ w => w.seat == seat }) else { return }
+            let id = shell.Shell.open(command, fit.size)
+            let screen = terminal.Terminal.new(fit.size.cols, fit.size.rows, ROWS_KEPT)
+            screen.set_colors(fit.colors)
+            s.open.push(Kept { id, room: room.clone(), screen: move screen, owner: .Some(seat) })
+            s.watchers[i].fits.push((id, fit))
+            s.watchers[i].news.push(.Opened { ticket, room: room.clone(), id })
+            s.watchers[i].news.push(.Resized { room: room.clone(), id, size: fit.size })
+            s.tell(room, .Some(seat), .All { room: room.clone(), ids: s.all(room) })
+        }
+        .Write { id, text } => if s.at(id) is .Some(_) { shell.Shell.write(id, text) }
+        .Fit { id, fit } => if s.at(id) is .Some(i) {
+            let w = s.watchers.find_index({ w => w.seat == seat }) ?? return
+            s.watchers[w].fits.retain { r => r.0 != id }
+            s.watchers[w].fits.push((id, fit))
+            if s.open[i].owner is .None { s.open[i].owner = .Some(seat) }
+            if s.open[i].owner == .Some(seat) { s.resize(i) }
+        }
+        .Claim(id) => if s.at(id) is .Some(i) && s.open[i].owner != .Some(seat) {
+            s.open[i].owner = .Some(seat)
+            s.resize(i)
+        }
+        .Clear(id) => if s.at(id) is .Some(i) {
+            s.open[i].screen.feed(CLEAR)
+            let room = s.open[i].room.clone()
+            // The window that asked has done it already.
+            for w in mut s.watchers {
+                if w.seat != seat && w.watches.contains(room) { w.output(room, id, CLEAR.to_vec()) }
+            }
+        }
+        .Close(id) => if s.at(id) is .Some(i) {
+            let room = s.open[i].room.clone()
+            s.end(id)
+            s.tell(room, .None, .All { room: room.clone(), ids: s.all(room) })
+        }
+        .Look(id) => if s.at(id) is .Some(_) { shell.Shell.look(id) }
+        .Watch(rooms) => s.watch(seat, rooms)
+    }
+}
+/// Answers one that wants to open a shell. `why` is the end of a sentence, without its point.
+pub fn Shells.refuse(mut s: Shells, seat: u64, ticket: core.Ticket, room: str, why: str) {
+    for w in mut s.watchers {
+        if w.seat == seat { w.news.push(.Refused { ticket, room: room.clone(), why: why.clone() }) }
+    }
+}
+priv fn Shells.end(mut s: Shells, id: shell.Id) needs { shell.Shell } {
+    shell.Shell.close(id)
+    s.forget(id)
+}
+priv fn Shells.forget(mut s: Shells, id: shell.Id) {
+    s.open.retain { k => k.id != id }
+    for w in mut s.watchers {
+        w.behind.retain { b => b != id }
+        w.fits.retain { r => r.0 != id }
+    }
+}
+/// Ends all that runs in a room.
+pub fn Shells.end_room(mut s: Shells, room: str) needs { shell.Shell } { for id in s.all(room) { s.end(id) } }
+
+/// One of the programs did something, which `shell.Shell.take` gave.
+pub fn Shells.hear(mut s: Shells, move h: shell.Heard) needs { shell.Shell } {
+    let .Some(i) = s.at(h.id) else { return }
+    let room = s.open[i].room.clone()
+    if h.event is .Output(bytes) {
+        s.open[i].screen.feed(bytes)
+        let _ = s.open[i].screen.take_events()
+        let answer = s.open[i].screen.take_replies()
+        if !answer.is_empty() { shell.Shell.write(h.id, std.text.from_utf8_lossy(answer.view_of())) }
+        for w in mut s.watchers { if w.watches.contains(room) { w.output(room, h.id, bytes) } }
+        return
+    }
+    let ends = h.event is .Ended(_) | .Failed(_) | .Lost
+    if ends { for k in 0..s.watchers.len() { s.catch_up(k, .Some(h.id)) } }
+    s.tell(room, .None, .Did { room: room.clone(), id: h.id, event: h.event.clone() })
+    if ends { s.forget(h.id) }
+}
+priv fn Watcher.output(mut w: Watcher, room: str, id: shell.Id, bytes: Vec<u8>) {
+    if w.behind.contains(id) { return }
+    w.unread += bytes.len()
+    w.news.push(.Did { room: room.clone(), id, event: .Output(bytes.clone()) })
+    if w.unread <= MOST_BEHIND { return }
+    w.unread = 0
+    for n in w.news {
+        if n is .Did { id, event: .Output(_), .. } && !w.behind.contains(id) { w.behind.push(id) }
+    }
+    w.news.retain { n => !(n is .Did { event: .Output(_), .. }) }
+}
+/// Puts the screens there for a window that is behind, of one shell or of all.
+priv fn Shells.catch_up(mut s: Shells, watcher: u64, only: Option<shell.Id>) {
+    for id in s.watchers[watcher].behind.clone() {
+        if only is .Some(one) && one != id { continue }
+        let .Some(i) = s.at(id) else { continue }
+        let screen: view terminal.Terminal = s.open[i].screen
+        let size = shell.Size { cols: screen.cols(), rows: screen.rows() }
+        let bytes = screen.rewritten().view_of().to_vec()
+        s.watchers[watcher].news.push(.Screen { room: s.open[i].room.clone(), id, size, bytes })
+        s.watchers[watcher].behind.retain { b => b != id }
+    }
+}
+/// The seats with something to `take`.
+pub fn Shells.waiting(s: Shells) -> Vec<u64> {
+    [w.seat for w in s.watchers if !w.news.is_empty() || !w.behind.is_empty()]
+}
+/// What the window in this seat has to hear.
+pub fn Shells.take(mut s: Shells, seat: u64) -> Vec<News> {
+    let .Some(i) = s.watchers.find_index({ w => w.seat == seat }) else { return [] }
+    s.catch_up(i, .None)
+    s.watchers[i].unread = 0
+    std.mem.take(mut s.watchers[i].news)
+}

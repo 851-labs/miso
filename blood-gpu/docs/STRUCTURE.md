@@ -24,7 +24,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/rows` for the rows of their window, and `pkg/settings/window` for a whole window with pages, a search and the keys |
 | The files of a project, for Miso Code | `apps/code/shared/project`, and `apps/code/server` for the program that reads and saves them. Its windows are `apps/code/client/window` |
 | The tiles beside the pages of the settings | `scripts/page_icons.py`, which draws them for `pkg/settings/page_icons` |
-| Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/far` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
+| Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/kept` where they outlive a window, `pkg/shell/far` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
 | The terminal of Miso Code | `apps/code/client/window/console.blood` |
 | The windows of Miso Terminal | `apps/terminal/client`. `apps/terminal/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature |
@@ -36,7 +36,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The settings of Miso, and what each of them does | `apps/build-app/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/build-app/shared/conversation`. `book.blood` there has all of them |
 | What a window sees of the files on the Mac of the agents | `apps/build-app/shared/files`, answered in `apps/build-app/server/runs/looks.blood` |
-| The terminals of Miso | `apps/build-app/client/files/terms.blood` for the tabs, `apps/build-app/shared/shells` for what both ends say, and `apps/build-app/server/runs/shells.blood`, which keeps their screens |
+| The terminals of Miso | `apps/build-app/client/files/terms.blood` for the tabs, `apps/build-app/shared/shells` for what a window can do with them, and `pkg/shell/kept` for what both ends say and for their screens |
 | What a turn changed on the disk, and undoing it | `apps/build-app/server/changes`, with the only calls that write into a project in its `files.c`. `apps/build-app/server/runs/changes.blood` asks it around each turn |
 | Forks of a chat, going back in it, and turns that run again | `apps/build-app/shared/conversation/branches.blood` |
 | What a harness is told and what its words mean, and how it is run | `apps/build-app/server/harness`, and `apps/build-app/server/runs` |
@@ -208,6 +208,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.proof` in tests |
 | `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `terminal`, `kit`, `ui`, `wording` |
 | `pkg/shell/live` | Those programs on this Mac, and what they say into a stream | `shell`, `worker`, `remote` |
+| `pkg/shell/kept` | Shells that a server keeps for windows that come and go: what they ask and hear, and what is on each screen | `core`, `shell`, `terminal` |
 | `pkg/shell/far` | The app’s end of that stream | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
 | `pkg/disk` | Moving files without taking the place of others, and the Trash | nothing |
