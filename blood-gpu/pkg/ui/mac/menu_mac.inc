@@ -455,6 +455,17 @@ static NSColor *wire_color(Wire *w) {
     return [NSColor colorWithSRGBRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:1];
 }
 
+// What VoiceOver says for a title with the signs of keys: "Command-Return" for "⌘↩". Nil if it has none.
+static NSString *spoken_title(NSString *title) {
+    static NSString *const words[][2] = {
+        { @"⌃", @"Control-" }, { @"⌥", @"Option-" }, { @"⇧", @"Shift-" }, { @"⌘", @"Command-" }, { @"↩", @"Return" },
+    };
+    NSString *spoken = title;
+    for (size_t i = 0; i < sizeof words / sizeof *words; i++) {
+        spoken = [spoken stringByReplacingOccurrencesOfString:words[i][0] withString:words[i][1]];
+    }
+    return [spoken isEqualToString:title] ? nil : spoken;
+}
 static NSMenu *read_menu(Wire *w, NSString *title, uint64_t host, uint32_t kind, uint32_t token) {
     // Every menu in a menu is a call, also in AppKit, and the bytes may come from an app in a pane.
     static uint32_t depth;
@@ -472,6 +483,8 @@ static NSMenu *read_menu(Wire *w, NSString *title, uint64_t host, uint32_t kind,
             pick.host = host; pick.kind = kind; pick.token = token; pick.number = number;
             pick.enabled = (flags & 1) != 0; pick.destructive = (flags & 16) != 0;
             pick.app_wide = (flags & 32) != 0;
+            NSString *spoken = spoken_title(item.title);
+            if (spoken) item.accessibilityLabel = spoken;
             item.target = menu_target();
             item.tag = number;
             item.state = (flags & 2) ? NSControlStateValueOn : NSControlStateValueOff;
