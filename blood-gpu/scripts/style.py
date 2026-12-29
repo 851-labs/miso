@@ -104,7 +104,7 @@ KINDS = {
     "pkg/trial": "live",
     "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live", "pkg/remote": "live", "pkg/remote/proof": "model",
     "pkg/file_names": "model", "pkg/file_names/live": "live",
-    "pkg/shell": "model", "pkg/shell/far": "live", "pkg/shell/live": "live", "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/settings/window": "screens", "pkg/settings/page_icons": "screens", "pkg/worker": "live",
+    "pkg/shell": "model", "pkg/shell/far": "live", "pkg/shell/live": "live", "pkg/shell/tab": "screens", "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/settings/window": "screens", "pkg/settings/page_icons": "screens", "pkg/worker": "live",
 }
 # The sides of an app, by the first folder in it. The two ends only know what is in `shared`, so that they can be two
 # programs, and even on two computers.
