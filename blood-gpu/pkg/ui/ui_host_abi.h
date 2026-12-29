@@ -44,6 +44,11 @@
 #define UI_CURSOR_TEXT      2u
 #define UI_CURSOR_RESIZE_EW 3u
 #define UI_CURSOR_RESIZE_NS 4u
+#define UI_CURSOR_RESIZE_LEFT  5u
+#define UI_CURSOR_RESIZE_RIGHT 6u
+#define UI_CURSOR_RESIZE_UP    7u
+#define UI_CURSOR_RESIZE_DOWN  8u
+#define UI_CURSOR_LAST         UI_CURSOR_RESIZE_DOWN
 
 // blood_ui_present_frame flag bits: synchronous subview transaction, or offscreen-only render.
 #ifndef UI_PRESENT_SYNC_TX
@@ -187,6 +192,8 @@
 // Set on EV_DOWN (kind == 4) when the press also gave its window the keyboard. The app then only takes it on
 // scrollers and pane edges.
 #define UI_PRESS_FIRST 0x00040000u
+// Set on EV_MOVE (kind == 3) while no button is down. A menu or a drag to another app can keep a release.
+#define UI_MOVE_FREE 0x40000000u
 // EV_DOWN / EV_UP pointer button encoding in HostEvent.mods (bits 16..17; matches
 // ui.engine.BUTTON_SHIFT / BUTTON_MASK in pkg/ui/window/core.blood). Bits 16..17 are disjoint
 // from UI_MOD_* bits 0..4; the host distinguishes them by HostEvent.kind from EV_SCROLL

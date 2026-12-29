@@ -856,6 +856,7 @@ static bool copy_carried(NSPasteboard *board, UiCarried *what) {
 - (void)draggingSession:(NSDraggingSession *)session willBeginAtPoint:(NSPoint)at {
     (void)session;
     (void)at;
+    g_cursor_dragged_out = true;
     share_loop();
 }
 - (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)at operation:(NSDragOperation)operation {
@@ -864,6 +865,8 @@ static bool copy_carried(NSPasteboard *board, UiCarried *what) {
     end_lent((operation & NSDragOperationDelete) ? UI_LENT_DELETE : (operation & (NSDragOperationMove | NSDragOperationGeneric)) ? UI_TAKES_MOVE
         : (operation & NSDragOperationLink) ? UI_TAKES_LINK : (operation & NSDragOperationCopy) ? UI_TAKES_COPY : UI_TAKES_NOT);
     unshare_loop();
+    g_cursor_dragged_out = false;
+    cursor_apply_soon();
     push_pointer(self.host);
     // A promise may still be written: its provider holds what it needs.
     self.carried = nil;

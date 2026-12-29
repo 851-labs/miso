@@ -56,6 +56,7 @@ Blood, in `pkg/ui`:
 | `inspect/access_lint.blood` | finds controls that a screen reader can't name |
 | `inspect/outline.blood` | what a screen reader finds, as data for tools |
 | `motion/roll.blood` | how scrolled content moves by itself, with AppKit's numbers |
+| `routing/cursor.blood` | which cursor the pointer has, from what lies under it (`View.cursor`, `View.cursor_in`) |
 | `routing/first_press.blood` | the press that brings a window forward, which presses nothing but scrollers and the edges of panes |
 | `routing/scroll_input.blood` | wheels, trackpads and keys on scroll views |
 | `routing/scrollers.blood` | scrollers: their size, fade, and drags on them |
@@ -84,6 +85,7 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `panels_mac.inc` | the share sheet and Quick Look for files, also for the apps in panes |
 | `photos_mac.inc` | the photo picker, which macOS runs beside the app, and the copies of what was chosen |
 | `pane_access_mac.inc` | what VoiceOver knows of the apps in panes: the window has a copy of their trees |
+| `cursor_mac.inc` | the one place that sets the cursor of the Mac |
 | `cover_mac.inc` | leaves out the frames of a window that nobody can see |
 | `drag_mac.inc` | the clipboard and drags, for `drop.blood` |
 | `file_drags_mac.inc` | drags of files by their paths, for `file_drop.blood` |
@@ -142,7 +144,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - The menu bar comes from the app (`mac/menu_mac.inc`). Context menus carry symbols, headers, destructive items and standard commands (wire version 2). A submenu can be filled when it opens (`Menu.later`, `Cmds.fill_menu`): AppKit tracks a menu on a stack of its own, so the app goes on and its answer changes the open menu. `Cmds.menu_over` opens one with an item on the words of its control. macOS 27 hides the images of menu items, except those with a color of their own, which we ask it to show. Undo and Redo are on only when they would do something, and Hide and Quit name the app. While the window has a sheet, one of macOS or one it draws (`has_sheet`), its items are off, except those marked `Menu.app_wide`, and so are Close and Full Screen.
 - While a pane has the keyboard, the menu bar is the multiplexer's menu, one with the name of its app, the app's other menus and the rest of the multiplexer's (`mac/pane_menus_mac.inc`). Menus with the same title become one. Of two items with the same shortcut the multiplexer's keeps it, and Close Window of the app closes its pane.
 - Files and pictures come from the clipboard and from drags (`drop.blood`, `mac/drag_mac.inc`). Every text field takes dropped text and links, and selected text can be dragged to move or copy it. Over a pane its app takes the drag, and one that begins there is the window's, which macOS asks for (`mac/pane_drops_mac.inc`).
-- Dividers show macOS 15's cursors for columns and rows.
+- The cursor belongs to what lies under the pointer (`routing/cursor.blood`). A node has one by its role, with `View.cursor`, or in places with `View.cursor_in`; what can be pressed has the arrow. Each frame asks the nodes on screen, also when nothing is drawn, and a press keeps its cursor until the button is up. Upstream's `View.cursor` field is gone. On the Mac only `mac/cursor_mac.inc` sets the cursor, again after each event of the mouse if something else changed it, and there are no cursor rects. It leaves the edges of the window, menus, sheets and drags to AppKit. Dividers have macOS 15's cursors for columns and rows, with one arrow where they only go one way.
 - The button under a mouse's wheel arrives as `Middle`. Further buttons do nothing.
 - One committed text can be long, for dictation (`ui_ime.h`). Clicks count up within half a second.
 - A gesture that ends over a view that takes the wheel still lets go of stretched content.

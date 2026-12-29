@@ -75,9 +75,6 @@ bool       ui_mac_a11y_update(
     uint64_t focus_id, bool focus_changed
 );
 bool       ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text_len, bool polite);
-void       ui_mac_a11y_reset_cursor_rects(UiMacA11y *a);
-void       ui_mac_a11y_set_cursor_override(UiMacA11y *a, bool active);
-void       ui_mac_a11y_sync_cursor_rects(UiMacA11y *a);
 // For a tree that has only a part of the view: what holds its roots, and where in the view it begins, in points.
 void       ui_mac_a11y_place(UiMacA11y *a, void *container, float x, float y);
 // The keyboard is with another tree of the window, so nothing in this one has the focus.
