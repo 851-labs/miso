@@ -1,0 +1,304 @@
+namespace agents.server.changes
+
+/// A project, and a folder of the app beside it.
+priv struct Place { data: str, root: str }
+priv fn Place.new(dir: str, is_repo: bool) -> Place needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let top = std.sys.Fs.resolve(dir)?
+    let p = Place { data: "$top/data", root: "$top/project" }
+    std.sys.Fs.make_dir_all(p.root)?
+    if is_repo { p.git(["init", "-q"])? }
+    p
+}
+priv fn Place.git(
+    p: Place, words: [str]
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let _ = p.sh("${find_git()} -c user.name=a -c user.email=a@b.c ${std.text.join(words.to_vec(), " ")}")?
+}
+/// What an agent does with a command.
+priv fn Place.sh(p: Place, line: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", line.clone()]
+    cmd.cwd = p.root.clone()
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, "$line: ${out.stderr}") }
+    out.stdout.clone()
+}
+priv fn Place.store(p: Place) -> Store needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    open(p.data, p.root, "/nobody", ["PATH=/usr/bin:/bin"])?
+}
+/// What a turn that runs these lines changes.
+priv fn Place.turn(
+    p: Place, line: str
+) -> agents.shared.conversation.TurnChanges needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { Trouble, std.sys.IoError } {
+    let s = p.store()?
+    let before = s.before({ => true })?
+    let _ = p.sh(line)?
+    s.since(before)?
+}
+/// Every path in the project with what it is and what is in it, but not what git has there.
+priv fn Place.all(p: Place) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let each = "if [ -L \"$$f\" ]; then readlink \"$$f\"; elif [ -d \"$$f\" ]; then echo dir; else stat -f %Lp \"$$f\"; shasum < \"$$f\"; fi"
+    p.sh("find . -name .git -prune -o -print | sort | while IFS= read -r f; do echo \"$$f\"; $each; done")?
+}
+priv fn everything() -> agents.shared.conversation.Picked {
+    agents.shared.conversation.Picked { chat: .new("c"), turn: "entry-1" }
+}
+priv fn only(path: str) -> agents.shared.conversation.Picked {
+    agents.shared.conversation.Picked { paths: [path.clone()], ..everything() }
+}
+priv fn named(s: agents.shared.conversation.Side) -> str {
+    match s.look { .Nothing => "Nothing", .Plain => "Plain", .Program => "Program", .Link => "Link" }
+}
+priv fn told(c: agents.shared.conversation.TurnChanges) -> Vec<str> {
+    [
+        "${if f.was.is_empty() { "" } else { "${f.was} > " }}${f.path} ${named(f.before)}-${named(f.after)}" for f in c.files
+    ]
+}
+priv fn same(got: Vec<str>, want: Vec<str>) needs { std.test.Asserts } {
+    std.r#test.assert_eq_str("lines", std.text.join(got, "\n"), std.text.join(want, "\n"))
+}
+priv fn mark(mut c: agents.shared.conversation.TurnChanges, u: Undone, again: bool) {
+    for f in mut c.files { if u.done.contains(f.path) { f.is_undone = !again } }
+}
+priv const MANY: [str; 14] = [
+    "seq 1 30 > edit.txt", "seq 1 30 > gone.txt", "seq 50 90 > old.txt", "printf 'a\\0b' > data.bin"
+    "echo '#!/bin/sh' > run.sh", "ln -s edit.txt link", "mkdir -p deep/er", "echo 1 > deep/er/one", "echo f > shape"
+    "printf '*.log\\nbuild/\\n' > .gitignore", "echo secret > a.log", "mkdir build", "echo b > build/out"
+    "echo x > 'with \"quote\" and é.txt'"
+]
+priv const WORK: [str; 15] = [
+    "echo new > new.txt", "sed -i '' 's/^7$$/seven/' edit.txt", "rm gone.txt", "mv old.txt moved.txt"
+    "printf 'a\\0c' > data.bin", "chmod +x run.sh", "rm link", "ln -s run.sh link", "rm -r deep", "rm shape"
+    "mkdir shape", "echo in > shape/in", "echo more >> a.log", "echo c > build/out"
+    "echo y > 'with \"quote\" and é.txt'"
+]
+test "a turn is told with everything that its commands changed, and goes back and forth as a whole" {
+    provide { std.sys.Host, FileCalls } {
+        for is_repo in [true, false] {
+            let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let p = Place.new(dir.path(), is_repo)?
+            let _ = p.sh(std.text.join(MANY.to_vec(), "\n"))?
+            if is_repo {
+                p.git(["add", "edit.txt", "gone.txt", "link"])?
+                p.git(["commit", "-qm", "one"])?
+                let _ = p.sh("echo half >> gone.txt")?
+            }
+            let index = if is_repo { p.sh("shasum .git/index; ls -R .git | shasum")? } else { "" }
+            let first = p.all()?
+            let c = p.turn(std.text.join(WORK.to_vec(), "\n"))?
+            let second = p.all()?
+            same(told(c), [
+                "data.bin Plain-Plain", "deep/er/one Plain-Nothing", "edit.txt Plain-Plain", "gone.txt Plain-Nothing"
+                "link Link-Link", "old.txt > moved.txt Plain-Plain", "new.txt Nothing-Plain", "run.sh Plain-Program"
+                "shape Plain-Nothing", "shape/in Nothing-Plain", "with \"quote\" and é.txt Plain-Plain"
+            ])
+            assert c.note == "" && c.files[2].added == .Some(1) && c.files[2].removed == .Some(1)
+            assert c.files[0].added.is_none()
+            let s = p.store()?
+            let would = s.try_undo(c, everything(), false)
+            assert would.left.is_empty() && would.done.len() == 11 && p.all()? == second
+            let did = s.undo(c, everything(), false)?
+            assert did.left.is_empty() && did.done.len() == 11
+            mark(mut c, did, false)
+            // What git leaves out isn't followed.
+            let ignored = "echo secret > a.log; echo b > build/out"
+            assert p.sh("$ignored; true")? == "" && p.all()? == first
+            assert s.undo(c, everything(), false)?.done.is_empty()
+            let redone = s.undo(c, everything(), true)?
+            assert redone.left.is_empty() && redone.done.len() == 11
+            let _ = p.sh("echo more >> a.log; echo c > build/out")?
+            assert p.all()? == second
+            // Nothing in the project's own repository moved.
+            if is_repo { assert p.sh("shasum .git/index; ls -R .git | shasum")? == index }
+            assert p.sh("find . -name '.miso*'")? == "" && !std.sys.Fs.exists("${s.place}/$JOURNAL")?
+        }
+    }
+}
+test "a file that changed after the turn stays, and is told" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        let _ = p.sh(std.text.join(MANY.to_vec(), "\n"))?
+        let c = p.turn(std.text.join(WORK.to_vec(), "\n"))?
+        // By hand, or by a later turn: in each of the ways that a turn itself can.
+        let more = "rm moved.txt; rm link; echo file > link; mkdir -p deep/er/one; echo more >> run.sh"
+        let later = p.turn("echo mine >> edit.txt; echo back > gone.txt; echo mine >> new.txt; $more")?
+        let now = p.all()?
+        let s = p.store()?
+        let names = ["edit.txt", "gone.txt", "link", "moved.txt", "new.txt", "run.sh", "deep/er/one"].to_vec()
+        for name in names {
+            let would = s.try_undo(c, only(name), false)
+            same([l.path.clone() for l in would.left], [name.clone()])
+            let did = s.undo(c, only(name), false)?
+            assert did.done.is_empty() && did.left[0].why.len() > 10
+        }
+        assert p.all()? == now
+        // The others go, and these still stay.
+        let did = s.undo(c, everything(), false)?
+        assert did.done == ["data.bin", "shape/in", "shape", "with \"quote\" and é.txt"] || did.done.len() == 4
+        assert did.left.len() == 7 && p.sh("tail -1 edit.txt; cat gone.txt shape")? == "mine\nback\nf\n"
+        // First the later turn, then the first one.
+        mark(mut c, did, false)
+        assert s.undo(later, everything(), false)?.left.is_empty()
+        // No turn has an empty folder, so that is still in the way.
+        same([l.path.clone() for l in s.try_undo(c, everything(), false).left], ["deep/er/one"])
+        let _ = p.sh("rmdir deep/er/one")?
+        let rest = s.undo(c, everything(), false)?
+        assert rest.left.is_empty() && rest.done.len() == 7
+        assert p.sh("cat gone.txt | wc -l; ls old.txt deep/er/one; readlink link")? == "      30\ndeep/er/one\nold.txt\nedit.txt\n"
+    }
+}
+test "one file goes back alone" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), true)?
+        let _ = p.sh("mkdir a; echo 1 > a/x; echo 1 > a/y; chmod 640 a/x; xattr -w tag red a/x")?
+        let c = p.turn("echo 2 > a/x; echo 2 > a/y; mkdir -p n/m; echo n > n/m/o")?
+        let s = p.store()?
+        assert s.undo(c, only("a/x"), false)?.done == ["a/x"]
+        assert p.sh("cat a/x a/y; stat -f %Lp a/x; xattr -p tag a/x")? == "1\n2\n640\nred\n"
+        // Folders that only the turn made go with it.
+        assert s.undo(c, only("n/m/o"), false)?.done == ["n/m/o"] && p.sh("ls")? == "a\n"
+        // Somebody undid it by hand already.
+        let _ = p.sh("echo 1 > a/y")?
+        assert s.undo(c, only("a/y"), false)?.done == ["a/y"]
+    }
+}
+test "no path leads out of the project" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        let _ = p.sh("mkdir in; echo 1 > in/a; echo 1 > in/b; mkdir ../out; echo 2 > ../out/a")?
+        let c = p.turn("echo 2 > in/a; rm in/b")?
+        // The folder becomes a link to another one, where the file reads as the turn left it.
+        let _ = p.sh("rm -r in; ln -s ../out in")?
+        let s = p.store()?
+        let did = s.undo(c, everything(), false)?
+        assert did.done.is_empty() && did.left.len() == 2 && did.left[0].why.contains("out of the project")
+        assert p.sh("cat ../out/a; ls ../out")? == "2\na\n"
+        // Neither does one in a chat that somebody made up.
+        for path in ["../out/a", "/etc/hosts", "in/../../out/a", ".git/config", ".GIT/config", "./x", ""] {
+            let f = agents.shared.conversation.FileChange { path: path.clone(), ..c.files[0].clone() }
+            let bad = agents.shared.conversation.TurnChanges { files: [f] }
+            assert s.undo(bad, everything(), false)?.done.is_empty()
+            let new = agents.shared.conversation.FileChange {
+                path: path.clone(), before: c.files[0].before.clone(), after: agents.shared.conversation.Side {}
+            }
+            let bad = agents.shared.conversation.TurnChanges { files: [new] }
+            assert s.undo(bad, everything(), false)?.done.is_empty()
+        }
+        assert p.sh("cat ../out/a; ls -A ../out; ls -A ..")? == "2\na\ndata\nout\nproject\n"
+    }
+}
+test "after Miso ended in the middle, each file is as before or as after, and the next start says which" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        let _ = p.sh("echo 1 > a; echo 1 > b; echo 1 > c; seq 9 > old; echo 1 > d; echo 1 > e; echo 1 > h")?
+        let c = p.turn("for f in a b c d e h; do echo 2 > $$f; done; mv old new")?
+        let s = p.store()?
+        let steps = steps_of(c, everything(), false, "seed", mut Undone {})
+        let plan = Journal { chat: "c", turn: "entry-1", again: false, steps: steps.clone() }
+        std.sys.Fs.write("${s.place}/$JOURNAL", std.bytes.of_str(std.json.encode(plan)))?
+        // While the journal is there nobody starts another one.
+        assert (try s.undo(c, only("e"), false)) is .Err(_)
+        priv_line(p, steps, "a", "echo 1 > @; mv @ a")?
+        // The new one was only half there.
+        priv_line(p, steps, "b", "printf 1 > @")?
+        // They had changed places, and the old one wasn't cleared away.
+        priv_line(p, steps, "c", "echo 2 > @; echo 1 > c")?
+        // Somebody wrote to the old one just before it was taken away.
+        priv_line(p, steps, "d", "echo mine > @; echo 1 > d")?
+        // Somebody wrote to it after that, and what lies beside it is known to nobody.
+        priv_line(p, steps, "h", "echo what > @; echo mine > h")?
+        // Only the new name had gone.
+        let _ = p.sh("rm new")?
+        let all = recover(p.data)
+        assert all.len() == 1 && all[0].chat == "c" && all[0].turn == "entry-1" && !all[0].again
+        assert all[0].done == ["a", "c"] && all[0].left == ["h"]
+        assert p.sh("cat a b c d e h; wc -l < new; ls")? == "1\n2\n1\nmine\n2\nmine\n       9\na\nb\nc\nd\ne\nh\nnew\n"
+        assert p.sh("cat .miso-undo-*")? == "what\n" && recover(p.data).is_empty()
+        assert s.undo(c, only("new"), false)?.done == ["new"]
+    }
+}
+/// Runs `line` with the name that a step has for the moment in between in the place of "@".
+priv fn priv_line(
+    p: Place, steps: [Step], file: str, line: str
+) needs { std.sys.Process } fails { std.sys.IoError } {
+    for s in steps { if s.path == file { let _ = p.sh(line.replace("@", s.part))? } }
+}
+test "a large file is told but not kept, and one that git left out before is not told as new" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), true)?
+        let _ = p.sh("echo out > .gitignore; echo mine > out; mkfile -n 70m same; echo s > grows; mkfifo pipe")?
+        let c = p.turn("echo > .gitignore; mkfile -n 65m big; mkfile -n 65m grows; echo 2 > small")?
+        assert [f.path.clone() for f in c.files] == [".gitignore", "big", "grows", "small"]
+        assert !c.files[1].is_kept() && !c.files[2].is_kept() && c.files[3].is_kept() && !c.note.is_empty()
+        let s = p.store()?
+        let did = s.undo(c, everything(), false)?
+        assert did.done == [".gitignore", "small"] || did.done == ["small", ".gitignore"]
+        assert did.left.len() == 2 && p.sh("cat out .gitignore; ls")? == "mine\nout\nbig\ngrows\nout\npipe\nsame\n"
+    }
+}
+test "a repository in the project is a part of it, and its own files are left alone" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), true)?
+        let _ = p.sh("mkdir in; cd in; ${find_git()} init -q; echo 1 > a; echo x > .gitignore; echo 1 > x")?
+        let c = p.turn("echo 2 > in/a; echo 2 > in/x; echo odd >> in/.git/config")?
+        same(told(c), ["in/a Plain-Plain"])
+        let s = p.store()?
+        assert s.undo(c, everything(), false)?.done == ["in/a"] && p.sh("cat in/a in/x; tail -1 in/.git/config")? == "1\n2\nodd\n"
+    }
+}
+test "the patch has the lines of what is picked" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        let _ = p.sh("echo one > a; echo one > '*'")?
+        let c = p.turn("echo two > a; echo two > '*'")?
+        let s = p.store()?
+        let all = s.patch(c, everything())?
+        assert all.contains("+++ b/a\n") && all.contains("-one\n+two\n") && all.contains("+++ b/*\n")
+        // A name is never a pattern.
+        assert !s.patch(c, only("*"))?.contains("b/a")
+        assert s.patch(agents.shared.conversation.TurnChanges {}, everything())? == ""
+    }
+}
+test "a folder that is everything the person has isn't kept, and copies go with the last chat of a folder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        assert (try open(p.data, p.root, p.root, [])) is .Err(_) && (try open(p.data, "/", p.root, [])) is .Err(_)
+        assert (try open(p.data, std.sys.Fs.resolve(dir.path())?, p.root, [])) is .Err(_)
+        assert (try open(p.data, "${p.root}/none", "/nobody", [])) is .Err(_)
+        let s = p.store()?
+        assert std.sys.Fs.stat(s.place)?.mode & 0x3f == 0
+        forget(p.data, [p.root])
+        assert std.sys.Fs.exists(s.place)?
+        forget(p.data, ["/elsewhere"])
+        assert !std.sys.Fs.exists(s.place)?
+    }
+}
+test "a stopped turn doesn't wait until everything is read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        let _ = p.sh("echo 1 > a")?
+        let s = p.store()?
+        assert (try s.before({ => false })) is .Err(e) && e.why == STOPPED
+        assert s.before({ => true })?.tree.len() == 40
+    }
+}

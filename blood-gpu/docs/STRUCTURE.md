@@ -37,6 +37,8 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The chats with agents, and everything about them that needs no program and no disk | `apps/agents/shared/conversation`. `book.blood` there has all of them |
 | What a window sees of the files on the Mac of the agents | `apps/agents/shared/files`, answered in `apps/agents/server/runs/looks.blood` |
 | The terminals of Miso | `apps/agents/client/files/terms.blood` for the tabs, `apps/agents/shared/shells` for what both ends say, and `apps/agents/server/runs/shells.blood`, which keeps their screens |
+| What a turn changed on the disk, and undoing it | `apps/agents/server/changes`, with the only calls that write into a project in its `files.c`. `apps/agents/server/runs/changes.blood` asks it around each turn |
+| Forks of a chat, going back in it, and turns that run again | `apps/agents/shared/conversation/branches.blood` |
 | What a harness is told and what its words mean, and how it is run | `apps/agents/server/harness`, and `apps/agents/server/runs` |
 | A control, a color, a font size | `pkg/kit` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
