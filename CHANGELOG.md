@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Characters that can’t be seen, or that turn the text around them, have an orange mark with their number in the code editor and in diffs, so code can’t read differently from what it does
 - Links in chats, consoles and terminals open only when they say openly where they lead: not with a user name before the host, or with characters that turn text around. Titles that programs give a terminal lose such characters too, in the Metal prototype.
 - What waits for an agent of Miso stands over the message box: edit it, remove it, drag it to another place, or send it now to the agent that works. Shift-Command-Return sends what you type that way at once, with Claude Code, Codex and OpenCode, in the Metal prototype.
 - The cursor fits what it is over: an I-beam over text, a hand over links, arrows over dividers, with only one where a divider can’t go further, and an arrow over everything else. It no longer stays an I-beam after a file closes, or an arrow over text, in the Metal prototype.
