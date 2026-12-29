@@ -51,6 +51,16 @@ void ui_probe_frame(id<MTLCommandBuffer> cb, id<MTLDrawable> drawable) {
     }];
 }
 
+// The record is there already, so it takes the time itself.
+void ui_probe_waited(uint64_t since) {
+    if (!since) return;
+    uint64_t waited = ui_probe_clock() - since;
+    os_unfair_lock_lock(&g_lock);
+    Record *r = record_of(g_seq);
+    if (r) r->frame.wait_ns += waited;
+    os_unfair_lock_unlock(&g_lock);
+}
+
 // Starts or stops the records.
 void blood_ui_probe_enable(uint64_t on) { g_ui_probe_on = on != 0; }
 

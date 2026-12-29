@@ -7184,6 +7184,7 @@ uint64_t ui_metal_render_frame(
         if (tracing) tf.ph[TRACE_PH_ENCODE] = trace_ns_to_us(trace_ns_diff(t_sub1, t_tr_dr));
         if (use_offscreen) {
             bool completed = false;
+            uint64_t probe_gpu = m->headless ? ui_probe_wait_begin() : 0;
             if (done_sem) {
                 if (dispatch_semaphore_wait(done_sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS)) == 0) {
                     completed = cb.status == MTLCommandBufferStatusCompleted;
@@ -7194,6 +7195,7 @@ uint64_t ui_metal_render_frame(
                 [cb waitUntilCompleted];
                 completed = cb.status == MTLCommandBufferStatusCompleted;
             }
+            ui_probe_waited(probe_gpu);
             atomic_store(&m->offscreen_fresh, completed);
             if (tracing) {
                 uint64_t te = now_ns(m);

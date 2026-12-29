@@ -36,4 +36,6 @@ static inline void ui_probe_wait_end(uint64_t since) { if (since) g_ui_probe_wai
 #import <Metal/Metal.h>
 // Call right before the command buffer is committed or the drawable presented.
 void ui_probe_frame(id<MTLCommandBuffer> cb, id<MTLDrawable> drawable);
+// The CPU waited since `since` for the picture of that frame.
+void ui_probe_waited(uint64_t since);
 #endif

@@ -18,6 +18,7 @@
 ./b code                     # Miso Code, with Claude Code, Codex and OpenCode. --samples for made-up chats
 ./b drive start text FOLDER   # run an app without a window and drive it from the command line, see below
 ./b hot [flags]              # open Pixelbook and load every saved change into it
+./b speed [blocks|code|text]  # how fast and how large the apps are, against the baseline, about a minute each
 sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b headers                  # write the headers that the engine's C and Metal share with its Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
@@ -121,7 +122,7 @@ Menus, alerts and file dialogs of macOS don't open. The tree shows what they wou
 
 What it can't show or do: the title bar, the menu bar and its shortcuts that macOS handles itself, input methods, dragging files in, and VoiceOver. The clipboard is the app's own and starts empty. Pictures don't have what macOS draws. Links and Reveal in Finder do nothing, and Pixelbook's Benchmarks page needs a window. What Miso Text deletes goes to `trash` in its `--data` folder and not to the person's Trash. Undo brings it back while the app runs. After that the folder is gone, unless `--data` named it.
 
-The app listens on a socket in `miso-drive` in the person's folder for temporary files, which nobody else can open. `pkg/replay/drive.blood` has the requests. A bench without a window doesn’t wait for pictures, unless its script has a `shot`: like in a window, they come some frames later. Everything else without a window waits, so captures are complete. In the report of `--headless --bench`, `present` includes the wait for the GPU, a timer makes the gaps, and nothing was shown. Compare its CPU times only with those of other headless runs.
+The app listens on a socket in `miso-drive` in the person's folder for temporary files, which nobody else can open. `pkg/replay/drive.blood` has the requests. A bench without a window doesn’t wait for pictures, unless its script has a `shot`: like in a window, they come some frames later. Everything else without a window waits, so captures are complete. In the report of `--headless --bench` a timer makes the gaps, and nothing was shown. Compare its CPU times only with those of other headless runs.
 
 ## Pictures
 
@@ -146,6 +147,25 @@ One line is a time in seconds and an action. The start of `pkg/replay/script.blo
 ## Report
 
 Everything is in milliseconds. `with_a_gap` in `frames` says how many frames had one to follow. If it's 0, nothing moved and nothing was measured. `frames_with_too_much_work` counts frames whose CPU work alone took longer than a refresh. If gaps come without those, look at the GPU time or at what else the Mac is doing. `idle.frames` must be 0, also where a caret blinks: that sends the last frame again and isn't counted. Gaps count as over 8.3 or 16.7 ms when they are over by more than 1 ms. `gaps_timed_by` says how gaps were timed. `display` is when a frame was shown. macOS doesn't tell for a window that others cover, so `submission` is when the frame was handed over. That includes the app's own delays but not the window server's. A busy Mac causes gaps of its own: repeat a run before believing one.
+
+`first_frame_at_ns` is when the first frame was there, in nanoseconds since 1970. A script can say `mark scroll`: what follows is then a part called `scroll` in `parts`, up to the next mark. `ms` is how long the part took until nothing moved, and `cpu_sum` the CPU time of its frames together.
+
+## Speed and size
+
+`./b speed` builds Miso Blocks, Miso Code and Miso Text, plays `speed/APP.txt` in each without a window, and compares the numbers with `speed/baseline.json`. It ends with 1 and a line for everything that got clearly slower or larger. It only sees data that it makes: a project with a large file, the made-up chats with a very long one (`--long`), and for the panes of Miso Blocks a `/bin/sh` in an empty home.
+
+| Number | What it is |
+| --- | --- |
+| `first_frame_ms` | from the start of the program to its first frame |
+| `frame_p50_ms`, `frame_p95_ms` | CPU time of a frame over the whole script |
+| `open_ms`, `open_cpu_ms` | opening the large file, the long chat or a terminal: until nothing moves, and the CPU time of its frames |
+| `type_`, `scroll_`, `stream_`, `switch_`, `drag_` | the same for the frames of these parts of the script |
+| `memory_mb`, `memory_open_mb` | the app with its servers and plugins, at rest after its start, and with that open |
+| `size_mb` | the programs that `scripts/bundle.sh` packs, before they are signed |
+
+It refuses to measure while other programs keep the Mac busy. `--busy` goes on anyway. It only compares numbers from Macs with the same chip. `tools/speed/metrics.blood` has the limits and how they were found.
+
+`./b speed --save-baseline` makes what it measures the new baseline. Do that when a change is worth what it costs, or when a script changed, and say why in the commit. `--record` adds a line for each app to `speed/history.tsv`, which each release does. It is no part of `./b check`, and nothing runs it by itself.
 
 ## Review
 

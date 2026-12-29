@@ -1,7 +1,7 @@
 #!/bin/sh
 # Makes an app of the Mac from what is built, for ./b app: build/NAME.app. It is signed for this Mac only. What
 # others get is made as docs/RELEASES.md says.
-# Usage: scripts/bundle.sh APP [--install]
+# Usage: scripts/bundle.sh APP [--install | --programs]
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 app=${1:-}
@@ -20,6 +20,8 @@ text)
     ;;
 *) echo "Usage: ./b app [blocks | code | text] [--install]" >&2; exit 2 ;;
 esac
+# For ./b speed, which adds up their sizes.
+if [ "${2:-}" = --programs ]; then echo "$inside"; exit 0; fi
 main=${inside%% *}
 version=$(cat "$root/apps/$app/VERSION")
 case "${2:-}" in "" | --install) install=${2:-} ;; *) echo "Usage: ./b app [blocks | code | text] [--install]" >&2; exit 2 ;; esac
