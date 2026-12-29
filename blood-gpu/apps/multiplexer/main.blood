@@ -20,13 +20,13 @@ pub fn main() -> u8 {
     provide {
         std.sys.Host, ui.WindowHost, ui.ProbeHost, ui.PaneArrival, ui.MacPaneHost
         ui.PrivateBoard, replay.drive.Socket, std.os.Libc
-        bell.Mac, panes.MacGuests
+        bell.Mac, client.panes.MacGuests
     } {
         let args = std.os.args()
         if run_command(args) is .Some(code) { return code }
         if replay.start.helps(args, USAGE) { return 0 }
         let start = Start.new(std.sys.Env.var("HOME") ?? "")
-        let s = State.new()
+        let s = client.State.new()
         let problem = start.read(mut s, args)
         if problem.len > 0 { return replay.start.refuse("multiplexer", problem) }
         if s.tools.open_unseen(replay.start.temporary()) is .Some(why) { return replay.start.refuse("multiplexer", why) }
@@ -34,24 +34,24 @@ pub fn main() -> u8 {
         let data = start.folder(s.tools)
         if data is .Some(folder) {
             // One that can't be read is replaced by the next change. It only says where panes were.
-            match try layout.live.read_now(folder) {
+            match try client.layout.live.read_now(folder) {
                 .Ok(.Some(l)) => s.layout = move l
                 .Ok(.None) => {}
                 .Err(why) => std.sys.Stdio.eprintln("multiplexer: the last layout can't be read: ${why.why}")
             }
         }
-        s.begin(start)
+        s.begin(start.file, start.tried())
         let apps: Option<str> = .None
         if start.apps_folder(s.tools) is .Some(folder) {
             let found = whole(folder)
             if found is .None { return replay.start.refuse("multiplexer", "can’t find the folder $folder") }
             apps = move found
         }
-        let r = replay.start.runner<WinId, Msg>(s.tools)
+        let r = replay.start.runner<client.WinId, client.Msg>(s.tools)
         provide { std.tasks.PoolTasks, bell.Ringing, disk.Native, disk.Watching(.System) } {
-            let (line, way) = layout.live.line()
+            let (line, way) = client.layout.live.line()
             scope {
-                let work = fork { layout.live.serve(way, data ?? "") }
+                let work = fork { client.layout.live.serve(way, data ?? "") }
                 defer std.tasks.Task.cancel(move work)
                 if apps is .Some(folder) {
                     let (apps_line, apps_way) = installed.live.line()
@@ -64,7 +64,7 @@ pub fn main() -> u8 {
                         defer std.tasks.Task.cancel(move shelf)
                         let link = installed.live.AppsLink.new(apps_line)
                         provide { installed.live.Apps(link) } {
-                            while r.next(mut s, windows, draw_window, on, {
+                            while r.next(mut s, client.windows, client.draw_window, client.on, {
                                 (mut s, _id, mut sh, mut w, move t) -> (bool, u64) =>
                                 if data is .Some(_) { keep_layout(mut s, line) }
                                 turn(mut s, mut sh, mut w, t)
@@ -73,12 +73,14 @@ pub fn main() -> u8 {
                     }
                     apps_line.close(move apps_way)
                 } else {
-                    let cellar = if start.samples { samples() } else { installed.samples.Cellar.new() }
+                    let cellar = if start.samples { installed.samples.Cellar.stocked() } else {
+                        installed.samples.Cellar.new()
+                    }
                     let held = std.sync.Mutex.new(move cellar)
                     provide {
                         installed.samples.ShelfMock(held), installed.samples.NewsMock(held)
                     } {
-                        while r.next(mut s, windows, draw_window, on, {
+                        while r.next(mut s, client.windows, client.draw_window, client.on, {
                             (mut s, _id, mut sh, mut w, move t) -> (bool, u64) =>
                             if data is .Some(_) { keep_layout(mut s, line) }
                             turn(mut s, mut sh, mut w, t)
@@ -87,7 +89,7 @@ pub fn main() -> u8 {
                     let _ = std.sync.Mutex.into_inner(move held)
                 }
                 r.close()
-                if !layout.live.settle(line, worker.clock_millis() + core.LAST_SAVES_MS) {
+                if !client.layout.live.settle(line, worker.clock_millis() + core.LAST_SAVES_MS) {
                     std.sys.Stdio.eprintln("multiplexer: the layout may not be kept")
                 }
             }
@@ -96,32 +98,21 @@ pub fn main() -> u8 {
         0
     }
 }
-priv fn keep_layout(mut s: State, line: worker.Line<layout.live.Job, layout.live.NotKept>)
+priv fn keep_layout(mut s: client.State, line: worker.Line<client.layout.live.Job, client.layout.live.NotKept>)
     needs { std.sys.Stdio } {
-    if s.news_to_keep() is .Some(text) { layout.live.keep(line, text) }
+    if s.news_to_keep() is .Some(text) { client.layout.live.keep(line, text) }
     for not in line.take() { std.sys.Stdio.eprintln("multiplexer: the layout wasn't kept: ${not.why}") }
 }
-priv fn turn(mut s: State, mut sh: ui.Window, mut w: ui.Scene<Msg>, t: ui.Turn) -> (bool, u64)
-    needs {
-        installed.Shelf, installed.News, panes.Guests
+priv fn turn(
+    mut s: client.State, mut sh: ui.Window, mut w: ui.Scene<client.Msg>, t: ui.Turn
+) -> (bool, u64) needs {
+        installed.News, installed.Shelf, client.panes.Guests
         ui.WindowHost, ui.ProbeHost, replay.drive.Socket, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio
     } {
-    let heard = installed.News.take()
-    if !heard.is_empty() {
-        ui.dispatch_with(mut w, mut s, .Heard(move heard), framed, on)
+    if s.news(sh, w) is .Some(news) {
+        ui.dispatch_with(mut w, mut s, move news, client.framed, client.on)
         return (false, 0)
     }
-    let size = ui.Size { w: w.slab.v.vw, h: w.slab.v.vh }
-    let scale = if size.w > 0.0 { sh.pixel_size().w.to_f32() / size.w } else { 0.0 }
-    if size.w > 0.0 && (size != s.size || scale > 0.0 && (scale - s.scale).abs() > 0.01) {
-        ui.dispatch_with(mut w, mut s, .Sized { size, scale: if scale > 0.0 { scale } else { s.scale } }, framed, on)
-        return (false, 0)
-    }
-    let news = s.crew.tend(sh.host_handle(), s.spots(), s.own(), s.wanted())
-    if !news.is_empty() {
-        ui.dispatch_with(mut w, mut s, .Crew(move news), framed, on)
-        return (false, 0)
-    }
-    s.tools.awaits = s.job is .Some(_) || s.starts()
+    s.tools.awaits = s.awaits()
     replay.tools.turn(mut s.tools, mut sh, mut w, t)
 }
