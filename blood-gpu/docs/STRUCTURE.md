@@ -50,6 +50,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the tickets of answers |
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/replay/start.blood` |
 | A worker in another process | `pkg/remote`: the stream to it, the greeting, and what happens when it is lost |
+| Random tests, and how a failure gets short | `pkg/chance`, and “Random steps” below |
 | What every app does when it is asked to quit | `pkg/quitting` |
 | The guard before an app that is tried out gets to real files | `pkg/trial` |
 | Files that only this user can read | `pkg/private_files` |
@@ -187,6 +188,30 @@ Add it to `Symbol` and `Symbol.info` in `pkg/kit/symbols/symbol.blood`. `swift s
 
 Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end of the file they test instead. They are in the namespace of the code they test. In `kit` itself, whose folders share one namespace, a test file has its own, named after the file: `kit.forms_tests`. They run a real `ui.Scene` and find things by key or by accessible name. `kit.testing.Desk` opens a page in a window that nobody sees, and clicks, types and waits in it.
 
+### Random steps
+
+`pkg/chance` runs a test many times with random steps, from a fixed seed. When one goes wrong, it takes out steps and makes numbers smaller for as long as the same thing still goes wrong, and the test fails with what is left:
+
+```
+editor: mark
+    text:   b {\n    a(b)
+    did: type a
+    did: mark 3 0
+    did: read again a)
+    seed 871, with 17 of 72 draws
+    MISO_REPLAY=bt1_6_editor_5496500031892354270_0_2_4_5_3_z2_15_0_3_0_15_5_14_z3
+```
+
+First the name of the test and what is wrong, then where it began and each step. To take exactly these steps again, put the last line before the command: `MISO_REPLAY=bt1_… ./b test pkg/editor/any_tests.blood`. Only the test with that name replays. Once the mistake is gone, it says `editor: nothing is wrong in this replay`. A token is of the test as it is now: after a change to what a step draws, take a new one.
+
+To write such a test:
+
+- `chance.check_trials` gives each trial a tape, and its body answers with what is wrong, or `""`. Say it with a return, because an `assert` or a stop in the middle ends everything before a shorter way is found. A test that stops that way names no steps.
+- What comes before a colon is the name of the failure, as in `rows: line 3`. A shorter trial counts only if it fails by the same name, so what differs from time to time goes after the colon.
+- Take the steps with `chance.steps`, and lists with `t.vec`: then one of them can be left out without a change to the others. A step draws all its numbers from the tape, and does nothing when it can’t be taken now.
+- Say each step with `t.show`.
+- `tries` limits how often a failure runs again. Set it lower where one trial takes long.
+
 ## The packages
 
 A package uses only those below it, and a folder in a package only those after it. `files` are those beside `package.blood`, and those in a folder that has no namespace of its own and no place in the table. `./b style` compares both tables with the code, so change them together. The packages in `apps` need no row: their kind says what they may use, their `package.blood` lists it, and `./b tree` prints them.
@@ -201,7 +226,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/interface_icons` | A few symbols of our own, for what no SF Symbol shows | `kit` and `ui` in tests |
 | `pkg/quitting` | Quitting an app that still has something to do: it waits a little, then asks | `core`, `ui` |
 | `pkg/block` | What a tool that fills a pane says to the app around it: its name, commands, toolbar and wishes | `kit`, `ui` |
-| `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `kit`, `text`, `ui` |
+| `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `kit`, `text`, `ui`, and `chance` in tests |
 | `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `text`, `ui` |
 | `pkg/kit` | Our tokens and controls | `terminal`, `text`, `ui`, and `appkit` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
@@ -224,6 +249,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/worker` | A queue to a worker in the background, and what comes back from it | nothing |
 | `pkg/remote` | A `worker.Line` whose worker is in another process, over a stream | `worker` |
 | `pkg/remote/lasting` | A server that goes on without the app that started it, and the way to it | `remote`, `worker`, `private_files` |
+| `pkg/chance` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
 | `pkg/remote/proof` | For tests: what two processes say to each other, as bytes and back | nothing |
 | `pkg/trial` | Which folders an app may use while someone tries it out: throwaway ones, and never a real home | `wording` |
 | `pkg/file_names` | The files of a folder by name, and which ones a part of a name means | `wording` |

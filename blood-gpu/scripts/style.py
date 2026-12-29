@@ -99,6 +99,7 @@ SHOWN = {
 ALONE = {
     "pkg/appkit": "only the kit's tests use it",
     "pkg/remote/proof": "only tests use it, of every app with a server",
+    "pkg/chance": "only tests use it, of whatever takes random steps",
     "pkg/shell/far": "the way to shells that end with their app, beside the one to those that go on",
     "pkg/shell/live": "the server for all apps runs its shells with it too",
     "pkg/shell/server": "a program, which apps start and none uses",
@@ -116,7 +117,7 @@ KINDS = {
     "pkg/block": "screens",
     "pkg/brand": "screens", "pkg/diff": "screens", "pkg/editor": "screens", "pkg/material_icons": "screens",
     "pkg/interface_icons": "screens", "pkg/file_icons": "screens", "pkg/kit": "screens", "pkg/quitting": "screens", "pkg/pierre_icons": "screens", "pkg/ui": "screens",
-    "pkg/trial": "live",
+    "pkg/trial": "live", "pkg/chance": "live",
     "pkg/updates": "model", "pkg/updates/live": "live", "pkg/updates/notice": "screens",
     "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live", "pkg/remote": "live", "pkg/remote/proof": "model",
     "pkg/remote/lasting": "live",
