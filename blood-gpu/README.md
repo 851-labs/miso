@@ -9,7 +9,7 @@ cd blood-gpu
 ./b file-explorer                   # the File Explorer
 ./b git                             # Miso Git
 ./b terminal                        # Miso Terminal, with your own shell
-./b multiplexer                     # Miso Multiplexer, a window whose tabs and panes are other apps
+./b blocks                          # Miso Blocks, a window whose tabs and panes are other apps
 ./b pixelbook                       # Pixelbook, every control of the kit, live, on one long page
 ./b hot                             # the same, loading every saved change
 ./b check                           # type-check everything, with the tests and as an app is built
@@ -25,7 +25,7 @@ It needs Apple silicon, macOS 15 or later and Xcode's command line tools. It has
 | Miso Text | An editor for the files of one folder | Real files. It saves for real |
 | File Explorer | Folders and files, with what the Finder does | Made-up files. Real ones only without a window, in a throwaway folder |
 | Miso Git | A git repository, with Lazygit's panels and keys | A made-up repository. Real ones only without a window, in a throwaway folder |
-| Miso Multiplexer | Tabs and panes of other apps, each installed from a file | Your installed apps |
+| Miso Blocks | Tabs and panes of other apps, each installed from a file | Your installed apps |
 
 Pixelbook, the gallery, shows every control of the kit with all its states, and how glass, rows and cards move.
 

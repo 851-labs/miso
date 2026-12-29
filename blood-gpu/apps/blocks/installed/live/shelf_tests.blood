@@ -1,0 +1,284 @@
+/// Every test has a folder of its own in the temporary directory, and touches nothing else.
+namespace miso_blocks.installed.live
+
+const MACHINE: str = "test-machine"
+priv fn write(path: str, words: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(words))?
+}
+/// Packs a lamp: a program that others may read, and two files in folders. `top` gets what it is made of.
+priv fn lamp(
+    top: str, version: str, words: str
+) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, Unpacked } {
+    write("$top/lamp.sh", "#!/bin/sh\necho $words\n")?
+    write("$top/note.txt", words)?
+    let _ = std.sys.Process.run(std.sys.Command { args: ["0755", "$top/lamp.sh"], ..std.sys.command("/bin/chmod") })?
+    write("$top/lamp.json", """
+{"id": "lamp", "name": "Lamp", "version": "$version", "says": "Gives light", "needs": ["files"],
+ "front": [{"machine": "$MACHINE", "program": "bin/lamp", "args": ["--on"], "files": [
+   {"path": "bin/lamp", "from": "lamp.sh"}, {"path": "share/deep/note", "from": "note.txt"}]}]}
+""")?
+    let out = "$top/lamp-$version.miso-app"
+    let _ = pack("$top/lamp.json", out)?
+    out
+}
+priv struct Yard { top: str, apps: str, file: str, bytes: Vec<u8> }
+priv fn yard(
+    dir: str
+) -> Yard needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, Unpacked } {
+    let top = std.sys.Fs.resolve(dir)?
+    let file = lamp(top, "0.1.0", "one")?
+    let bytes = std.sys.Fs.read(file)?
+    Yard { apps: "$top/apps", top: move top, file: move file, bytes: move bytes }
+}
+/// Everything in the folder of the apps, with modes: "drwx------ ./lamp".
+priv fn tree(y: Yard) -> str needs { std.sys.Process } {
+    let script = "find . ! -name '.changes.lock' -print0 | sort -z | xargs -0 stat -f '%Sp %N'"
+    let command = std.sys.Command {
+        program: "/bin/sh", args: ["-c", script], cwd: y.apps.clone(), stdout: .Capture, stderr: .Capture
+        timeout_ns: 60_000_000_000
+    }
+    let out: Option<std.sys.Output> = try std.sys.Process.run(command)
+    if out is .Some(o) { o.stdout.clone() } else { "nothing" }
+}
+priv const LAMP: str = """
+drwx------ .
+drwx------ ./lamp
+drwx------ ./lamp/0.1.0
+-rw------- ./lamp/0.1.0/app.json
+drwx------ ./lamp/0.1.0/files
+drwx------ ./lamp/0.1.0/files/bin
+-rwx------ ./lamp/0.1.0/files/bin/lamp
+drwx------ ./lamp/0.1.0/files/share
+drwx------ ./lamp/0.1.0/files/share/deep
+-rw------- ./lamp/0.1.0/files/share/deep/note
+
+"""
+
+test "an app comes out of its file as it went in, for this user only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-apps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let y = yard(dir.path())?
+        assert apps(y.apps)?.is_empty() && !std.sys.Fs.exists(y.apps)?
+        let offer = look(y.apps, MACHINE, y.file)?
+        assert offer.about.name == "Lamp" && offer.size == y.bytes.len() && offer.has == .None
+        assert offer.digest == std.enc.hex_32(std.crypto.sha256(y.bytes))
+        let app = install(y.apps, MACHINE, offer)?
+        assert app.program == "${y.apps}/lamp/0.1.0/files/bin/lamp" && app.args == ["--on"] && app.about == offer.about
+        assert tree(y) == LAMP.trim_start()
+        assert std.sys.Process.run(std.sys.Command { stdout: .Capture, ..std.sys.command(app.program) })?.stdout == "one\n"
+        assert apps(y.apps)? == [app.clone()] && look(y.apps, MACHINE, y.file)?.has == .Some(app.about.version)
+        // The same files make the same file.
+        assert std.sys.Fs.read(lamp(y.top, "0.1.0", "one")?)? == y.bytes
+        assert (try look(y.apps, "other-machine", y.file)) == .Err(.OtherMachine)
+    }
+}
+test "a file that is damaged anywhere is none" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-apps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let y = yard(dir.path())?
+        let bad = "${y.top}/bad"
+        for n in 0..y.bytes.len() {
+            std.sys.Fs.write(bad, y.bytes.view_of()[0..n].to_vec())?
+            assert (try look(y.apps, MACHINE, bad)) == .Err(.Broken)
+        }
+        let long = y.bytes.clone()
+        long.push(0u8)
+        std.sys.Fs.write(bad, long)?
+        assert (try look(y.apps, MACHINE, bad)) == .Err(.Broken)
+        // One bit each. In a name it can make another app, which is then what the person sees.
+        for at in 0..y.bytes.len() {
+            let other = y.bytes.clone()
+            other[at] = other[at] ^ 1u8
+            std.sys.Fs.write(bad, other)?
+            match move (try look(y.apps, MACHINE, bad)) {
+                .Ok(offer) => assert offer.digest != std.enc.hex_32(std.crypto.sha256(y.bytes))
+                .Err(why) => assert why is .Broken | .TooNew | .OtherMachine
+            }
+        }
+        for path in ["${y.top}/none", ""] { assert (try look(y.apps, MACHINE, path)) == .Err(.Gone) }
+        assert (try look(y.apps, MACHINE, y.top)) is .Err(_)
+        assert !std.sys.Fs.exists(y.apps)?
+    }
+}
+test "only the file of the offer is installed, and a failure leaves nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-apps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let y = yard(dir.path())?
+        let offer = look(y.apps, MACHINE, y.file)?
+        let app = install(y.apps, MACHINE, offer)?
+        // The last byte is one of the note, so the program is written by then.
+        let other = y.bytes.clone()
+        let last = other.len() - 1
+        other[last] = 'x'
+        let short = y.bytes.view_of()[0..last].to_vec()
+        for bytes in [move other, move short, std.bytes.of_str("no app"), []] {
+            std.sys.Fs.write(y.file, bytes.clone())?
+            assert (try install(y.apps, MACHINE, offer)) == .Err(.Changed)
+        }
+        let _ = lamp(y.top, "0.1.0", "two")?
+        assert (try install(y.apps, MACHINE, offer)) == .Err(.Changed)
+        let lie = look(y.apps, MACHINE, y.file)?
+        lie.about.says = "Something else"
+        assert (try install(y.apps, MACHINE, lie)) == .Err(.Changed)
+        std.sys.Fs.remove(y.file)?
+        assert (try install(y.apps, MACHINE, offer)) == .Err(.Gone)
+        assert tree(y) == LAMP.trim_start() && apps(y.apps)? == [app.clone()]
+        assert std.sys.Fs.read_text(app.program)? == "#!/bin/sh\necho one\n"
+    }
+}
+test "the same version is replaced whole, and other versions stay" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-apps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let y = yard(dir.path())?
+        let app = install(y.apps, MACHINE, look(y.apps, MACHINE, y.file)?)?
+        // Something that the new one doesn't have.
+        write("${y.apps}/lamp/0.1.0/files/old", "")?
+        let running = std.sys.Fs.open(app.program, .Read)?
+        defer std.sys.close_quiet(move running)
+        let _ = lamp(y.top, "0.1.0", "two")?
+        let _ = install(y.apps, MACHINE, look(y.apps, MACHINE, y.file)?)?
+        assert tree(y) == LAMP.trim_start() && std.sys.Fs.read_text(app.program)? == "#!/bin/sh\necho two\n"
+        // Whoever has the old one open keeps it.
+        let before = std.sys.Fs.read_exact_at(running, 0, 19)?
+        assert before == std.bytes.of_str("#!/bin/sh\necho one\n")
+        for version in ["0.10.0", "0.9.0"] {
+            let _ = install(y.apps, MACHINE, look(y.apps, MACHINE, lamp(y.top, version, version)?)?)?
+        }
+        assert apps(y.apps)?.len() == 1 && apps(y.apps)?[0].about.version.text() == "0.10.0"
+        assert std.sys.Fs.list("${y.apps}/lamp")?.len() == 3
+        remove(y.apps, "lamp")?
+        assert apps(y.apps)?.is_empty() && tree(y) == "drwx------ .\n"
+        for id in ["lamp", "", "..", "../lamp", ".changes.lock"] { assert (try remove(y.apps, id)) == .Err(.Gone) }
+        assert std.sys.Fs.exists(y.file)?
+    }
+}
+test "what was cut off is no app, and goes with the next change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-apps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let y = yard(dir.path())?
+        let offer = look(y.apps, MACHINE, y.file)?
+        let app = install(y.apps, MACHINE, offer)?
+        for name in [".new", ".old"] {
+            std.sys.Fs.make_dir_all("${y.apps}/$name/files/bin")?
+            write("${y.apps}/$name/files/bin/lamp", "ha")?
+        }
+        assert apps(y.apps)? == [app.clone()]
+        let _ = install(y.apps, MACHINE, offer)?
+        assert tree(y) == LAMP.trim_start()
+        // Folders without a whole app in them, and one that says it is another.
+        std.sys.Fs.make_dir_all("${y.apps}/empty/1.0.0/files")?
+        std.sys.Fs.make_dir_all("${y.apps}/Not an id/1.0.0")?
+        std.sys.Fs.rename("${y.apps}/lamp", "${y.apps}/torch")?
+        assert apps(y.apps)?.is_empty()
+        std.sys.Fs.rename("${y.apps}/torch", "${y.apps}/lamp")?
+        std.sys.Fs.rename("${y.apps}/lamp/0.1.0", "${y.apps}/lamp/0.2.0")?
+        assert apps(y.apps)?.is_empty()
+        // It can be installed again, and a damaged one can be taken out.
+        let _ = install(y.apps, MACHINE, offer)?
+        std.sys.Fs.remove(app.program)?
+        assert apps(y.apps)?.is_empty()
+        remove(y.apps, "lamp")?
+        assert (try remove(y.apps, "lamp")) == .Err(.Gone)
+    }
+}
+test "nothing is installed where others can write, or through a link" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-apps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let y = yard(dir.path())?
+        let offer = look(y.apps, MACHINE, y.file)?
+        std.sys.Fs.create_dir_mode("${y.top}/real", 0x1c0)?
+        std.sys.Fs.symlink("${y.top}/real", y.apps)?
+        assert (try install(y.apps, MACHINE, offer)) == .Err(.Refused)
+        std.sys.Fs.remove(y.apps)?
+        std.sys.Fs.create_dir_mode(y.apps, 0x1c0)?
+        std.sys.Fs.symlink("${y.top}/real", "${y.apps}/lamp")?
+        assert (try install(y.apps, MACHINE, offer)) == .Err(.Refused)
+        assert std.sys.Fs.list("${y.top}/real")?.is_empty()
+        std.sys.Fs.remove("${y.apps}/lamp")?
+        let _ = std.sys.Process.run(std.sys.Command { args: ["0777", y.apps.clone()], ..std.sys.command("/bin/chmod") })?
+        assert (try install(y.apps, MACHINE, offer)) == .Err(.Refused)
+    }
+}
+/// A disk that is full after one piece.
+layer Small: std.sys.Fs needs { std.sys.Fs } {
+    let pieces: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if pieces.fetch_add(1, .SeqCst) >= 1 { fail std.sys.io(.Other { code: 28 }, "") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+test "a full disk says so and keeps the app that was there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-apps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let y = yard(dir.path())?
+        let app = install(y.apps, MACHINE, look(y.apps, MACHINE, y.file)?)?
+        let _ = lamp(y.top, "0.1.0", "two")?
+        let offer = look(y.apps, MACHINE, y.file)?
+        provide { Small } { assert (try install(y.apps, MACHINE, offer)) == .Err(.Full) }
+        assert tree(y) == LAMP.trim_start() && std.sys.Fs.read_text(app.program)? == "#!/bin/sh\necho one\n"
+    }
+}
+test "a maker hears what is wrong with a description" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-apps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let y = yard(dir.path())?
+        let (recipe, out) = ("${y.top}/lamp.json", "${y.top}/out")
+        let good = std.sys.Fs.read_text(recipe)?
+        for (from, to, expected) in [
+            ("\"lamp\"", "\"La mp\"", Unpacked.Wrong(.Id)), ("0.1.0", "1", .Wrong(.Version)), ("[\"files\"]", "[\"all\"]", .Wrong(.Needs))
+            ("share/deep/note", "../note", .Wrong(.Path("../note"))), ("share/deep/note", "BIN/note", .Wrong(.Path("BIN/note")))
+            ("\"program\": \"bin/lamp\"", "\"program\": \"lamp\"", .Wrong(.Program("lamp")))
+            ("note.txt", "none.txt", .Unreadable("${y.top}/none.txt")), ("note.txt", ".", .Unreadable("${y.top}/."))
+        ] {
+            write(recipe, good.replace(from, to))?
+            let said = try pack(recipe, out)
+            assert said is .Err(why) && why == expected && !why.words().is_empty()
+        }
+        for text in ["", "{", good.replace("\"says\"", "\"sais\"")] {
+            write(recipe, text)?
+            assert (try pack(recipe, out)) is .Err(.Json(_))
+        }
+        assert (try pack("${y.top}/none", out)) == .Err(.Unreadable("${y.top}/none")) && !std.sys.Fs.exists(out)?
+        write(recipe, good)?
+        assert (try pack(recipe, "${y.top}/none/out")) == .Err(.NotWritten("${y.top}/none/out"))
+        // Nothing beside it either.
+        assert std.sys.Fs.list(y.top)?.len() == 4
+    }
+}
+test "a preview stands beside the installed app, and a newer one takes the place of the last" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-apps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let y = yard(dir.path())?
+        let app = install(y.apps, MACHINE, look(y.apps, MACHINE, y.file)?)?
+        let what = Preview { id: "lamp-dimmer", says: "It can be dimmed", args: .Some(["--dim"]) }
+        let first = add_preview(y.apps, MACHINE, pack_preview(y.apps, "${y.top}/lamp.json", what)?)?
+        assert first.key() == "preview/lamp-dimmer" && first.about.name == "Lamp" && first.about.says == what.says
+        assert first.args == ["--dim"] && apps(y.apps)? == [app.clone(), first.clone()]
+        let second = add_preview(y.apps, MACHINE, pack_preview(y.apps, "${y.top}/lamp.json", what)?)?
+        assert second.program != first.program && apps(y.apps)? == [app.clone(), second.clone()]
+        // Neither the version before nor the file that it came in is left.
+        let own = previews_folder(y.apps)
+        assert std.sys.Fs.list("$own/lamp-dimmer")?.len() == 1 && !std.sys.Fs.exists(first.program)?
+        assert !std.sys.Fs.list(own)?.any({ e => e.name.starts_with(PARCEL) })
+        let _ = std.sys.Process.run(std.sys.Command {
+            args: ["-t", "202001010000", "$own/lamp-dimmer"], ..std.sys.command("/usr/bin/touch")
+        })?
+        let other = Preview { id: "lamp-red", says: "It is red" }
+        let red = add_preview(y.apps, MACHINE, pack_preview(y.apps, "${y.top}/lamp.json", other)?)?
+        assert red.args == ["--on"] && apps(y.apps)? == [app.clone(), red.clone()]
+        let bad = Preview { id: "Lamp!", says: "x" }
+        assert (try pack_preview(y.apps, "${y.top}/lamp.json", bad)) == .Err(.Wrong(.Id))
+        remove(y.apps, red.key())?
+        assert (try remove(y.apps, red.key())) == .Err(.Gone) && apps(y.apps)? == [app.clone()]
+    }
+}

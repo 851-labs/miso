@@ -17,7 +17,7 @@
 ./b file-explorer [FOLDER]    # the File Explorer, on your own files, where nothing is deleted. --samples for made-up ones
 ./b code                     # Miso Code, with Claude Code, Codex and OpenCode. --samples for made-up chats
 ./b git                      # Miso Git. For now its repository is made up
-./b pack file-explorer        # build an app into build/file-explorer.miso-app, a file that Miso Multiplexer installs
+./b pack file-explorer        # build an app into build/file-explorer.miso-app, a file that Miso Blocks installs
 ./b drive start text FOLDER   # run an app without a window and drive it from the command line, see below
 ./b hot [flags]              # open Pixelbook and load every saved change into it
 python3 scripts/measure.py   # time clean and incremental builds, about a minute
@@ -37,18 +37,18 @@ python3 scripts/measure.py   # time clean and incremental builds, about a minute
 
 `./b style` checks the rules at the start of `scripts/style.py`: long lines, open names, who uses whom, whether what these documents name exists, and more. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. Before that, `scripts/style_tests.py` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example there. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
 
-## Apps for Miso Multiplexer
+## Apps for Miso Blocks
 
-Miso Multiplexer is a window whose tabs and panes are other apps: `./b multiplexer`. An app for it is one file, `NAME.miso-app`. `apps/NAME/miso.json` describes it: its id, name and version, the SF Symbol that stands for it, what it says of itself and needs, and the files for each kind of machine. `./b pack NAME` builds the app and packs it. `apps/multiplexer/installed/format.blood` has the format and its limits.
+Miso Blocks is a window whose tabs and panes are other apps: `./b blocks`. An app for it is one file, `NAME.miso-app`. `apps/NAME/miso.json` describes it: its id, name and version, the SF Symbol that stands for it, what it says of itself and needs, and the files for each kind of machine. `./b pack NAME` builds the app and packs it. `apps/blocks/installed/format.blood` has the format and its limits.
 
 ```sh
 ./b pack file-explorer
-build/multiplexer install --apps /tmp/apps build/file-explorer.miso-app
-build/multiplexer list --apps /tmp/apps
-build/multiplexer remove --apps /tmp/apps file-explorer
+build/miso_blocks install --apps /tmp/apps build/file-explorer.miso-app
+build/miso_blocks list --apps /tmp/apps
+build/miso_blocks remove --apps /tmp/apps file-explorer
 ```
 
-`install` checks the whole file and prints what it says of itself with its SHA-256. Nobody signs these files yet. `--apps` names a folder for a trial: without it the apps go to `Library/Application Support/Miso Apps` in the home of whoever runs it. A command ends with 1 when something didn’t work and with 2 when it wasn’t understood. `build/multiplexer pack DESCRIPTION.json OUT` packs any other program.
+`install` checks the whole file and prints what it says of itself with its SHA-256. Nobody signs these files yet. `--apps` names a folder for a trial: without it the apps go to `Library/Application Support/Miso Blocks/Apps` in the home of whoever runs it. A command ends with 1 when something didn’t work and with 2 when it wasn’t understood. `build/miso_blocks pack DESCRIPTION.json OUT` packs any other program.
 
 ### Show a change to the person who asked for it
 
@@ -57,27 +57,27 @@ build/multiplexer remove --apps /tmp/apps file-explorer
 ./b install text                                                   # once it is approved and on main
 ```
 
-`./b preview` builds the app from your checkout and brings it into the Miso Multiplexer that is open. It comes in a tab behind the one that shows, with a dot, so it takes neither the keyboard nor the window. The installed app stays as it is. `--says` is one line on what to look at: the list of apps shows it, and VoiceOver reads it with the tab. Without it that is the last commit. Run it again after a change, and the pane asks whether to reload.
+`./b preview` builds the app from your checkout and brings it into the Miso Blocks that is open. It comes in a tab behind the one that shows, with a dot, so it takes neither the keyboard nor the window. The installed app stays as it is. `--says` is one line on what to look at: the list of apps shows it, and VoiceOver reads it with the tab. Without it that is the last commit. Run it again after a change, and the pane asks whether to reload.
 
-- Each branch has its own preview of an app. `--name` gives it another name, for two at once. `build/multiplexer list` shows them, and `build/multiplexer remove preview/NAME` takes one away. After a week the next preview does.
+- Each branch has its own preview of an app. `--name` gives it another name, for two at once. `build/miso_blocks list` shows them, and `build/miso_blocks remove preview/NAME` takes one away. After a week the next preview does.
 - It is the real app, with the person’s own settings and files. When a change could damage those, or needs an example, name a trial after `--`, as in `./b preview text -- --data /tmp/trial /tmp/project`. A pane takes only words without a `|`.
-- A change of the kit shows in `./b preview pixelbook`. One of the multiplexer itself can’t be in a pane: `./b preview multiplexer` opens a second window with tabs of its own, which does come to the front.
-- `./b install` puts an app into the multiplexer for good. Raise the version in its `miso.json` first, or a pane that is open doesn’t notice.
+- A change of the kit shows in `./b preview pixelbook`. One of Miso Blocks itself can’t be in a pane: `./b preview blocks` opens a second window with tabs of its own, which does come to the front.
+- `./b install` puts an app into Miso Blocks for good. Raise the version in its `miso.json` first, or a pane that is open doesn’t notice.
 
-## Miso Code.app and Miso Multiplexer.app
+## Miso Code.app and Miso Blocks.app
 
 ```sh
 ./b signing                 # once for each Mac, before the first install
-./b app                     # build/Miso Multiplexer.app and build/Miso Code.app
-./b app code                # only Miso Code.app. The other one is multiplexer
+./b app                     # build/Miso Blocks.app and build/Miso Code.app
+./b app code                # only Miso Code.app. The other one is blocks
 ./b app --install           # and into Applications
 ```
 
-Miso Code.app is `apps/code`, with its server beside it. As a pane of the multiplexer it has the same chats and the same server. The version comes from its `miso.json`, and that of the multiplexer from `apps/multiplexer/VERSION`. Neither is ready to be given to others: that takes a Developer ID and Apple’s notarization, which nothing here does yet. One that is open keeps running as it was until it is opened again. What they keep is outside of them and stays, in `Library/Application Support`: the layout of the multiplexer in `Miso`, its apps and previews in `Miso Apps`, and the chats in `Miso Code`. The first name is older than that of the app.
+Miso Code.app is `apps/code`, with its server beside it. As a pane of Miso Blocks it has the same chats and the same server. The version comes from its `miso.json`, and that of Miso Blocks from `apps/blocks/VERSION`. Neither is ready to be given to others: that takes a Developer ID and Apple’s notarization, which nothing here does yet. One that is open keeps running as it was until it is opened again. What they keep is outside of them and stays, in `Library/Application Support`: the layout of Miso Blocks in `Miso Blocks`, with its apps and previews in `Apps`, and the chats in `Miso Code`.
 
 macOS remembers which folders an app may open by who signed it. The apps are signed with the certificate of our Apple developer team, `C4M7D4G7LG`, if this Mac has it, and macOS knows them by the team. On any other Mac `./b signing` makes a self-signed certificate, “Miso Local Development”, in the login keychain, so every later build counts as the same app there. It adds no trust, and only `codesign` may use the key. Run again, it changes nothing. Without the certificate `./b app` still builds, with a warning, and `./b app --install` refuses. Don’t delete it: a new one is a new app to macOS, which then asks for everything once more.
 
-The apps in the panes need no such signature. The multiplexer starts them, so macOS holds it responsible for what they open. One that is started from a terminal counts as the terminal.
+The apps in the panes need no such signature. Miso Blocks starts them, so macOS holds it responsible for what they open. One that is started from a terminal counts as the terminal.
 
 ## Flags
 

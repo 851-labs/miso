@@ -1,0 +1,77 @@
+/// The two tasks behind the layer: one does the jobs, and one waits for what others change in the folder, as
+/// `miso_blocks install` in a terminal does.
+namespace miso_blocks.installed.live
+
+/// What the app was told last. Nothing before it has asked.
+priv struct Known { folder: str, follows: bool = false, told: Option<miso_blocks.installed.Event> = .None }
+
+/// Does jobs in their order until the line is closed.
+pub fn serve(
+    way: std.sync.Channel<worker.Far<Asked, miso_blocks.installed.Heard>>, folder: str, machine: str
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, worker.Wake, disk.Watches } {
+    let far = way.recv() ?? return
+    let watch = disk.Watch.new()
+    let start = Known { folder: folder.clone() }
+    let (jobs, known) = worker.Far.share<Asked, miso_blocks.installed.Heard, Known>(move far, move start)
+    scope {
+        let watching = fork { tell_changes(watch, known) }
+        while jobs.next() is .Some(asked) {
+            if asked.job is .Follow {
+                // The watch begins first, so that no change is missed. Without one the app still hears of its own.
+                let _ = watch.open([std.sys.Fs.resolve(folder) ?? folder.clone()])
+                worker.turn(known).with { mut k =>
+                    k.state.follows = true
+                    k.state.told = .None
+                }
+            }
+            let answer = do_job(folder, machine, asked)
+            // What there is now comes before the answer, as whoever hears that may look for the app.
+            look_again(known)
+            if move answer is .Some(heard) { worker.turn(known).with { mut k => k.post(move heard) } }
+        }
+        watch.stop()
+        std.tasks.Task.join_ok(move watching)
+    }
+    disk.Watch.free(move watch)
+    worker.close_ledger<Known, miso_blocks.installed.Heard>(move known)
+    worker.Queue.hang_up<Asked, miso_blocks.installed.Heard>(move jobs)
+}
+priv fn do_job(
+    folder: str, machine: str, asked: Asked
+) -> Option<miso_blocks.installed.Heard> needs { std.sys.Fs, std.sys.Clock } {
+    let done: Result<miso_blocks.installed.Event, miso_blocks.installed.Fault> = try {
+        match asked.job {
+            .Follow => return .None
+            .Look(file) => miso_blocks.installed.Event.Offer(look(folder, machine, file)?)
+            .Install(offer) => miso_blocks.installed.Event.Installed(install(folder, machine, offer)?)
+            .Remove(id) => {
+                remove(folder, id)?
+                miso_blocks.installed.Event.Removed(id.clone())
+            }
+        }
+    }
+    .Some(match move done {
+        .Ok(event) => miso_blocks.installed.Heard { ticket: .Some(asked.ticket), event: move event }
+        .Err(why) => asked.failed(why)
+    })
+}
+priv fn tell_changes(
+    watch: disk.Watch, known: std.sync.Mutex<worker.Ledger<Known, miso_blocks.installed.Heard>>
+) needs { std.sys.Fs, disk.Watches, worker.Wake } {
+    while watch.next() is .Some(_) { look_again(known) }
+}
+/// Tells which apps there are, if that is news. The folder is read in the turn, so that no older list comes last.
+priv fn look_again(
+    known: std.sync.Mutex<worker.Ledger<Known, miso_blocks.installed.Heard>>
+) needs { std.sys.Fs, worker.Wake } {
+    worker.turn(known).with { mut k =>
+        if !k.state.follows { return }
+        let now: miso_blocks.installed.Event = match move (try apps(k.state.folder)) {
+            .Ok(all) => .Apps(move all)
+            .Err(why) => .Failed { file: k.state.folder.clone(), why }
+        }
+        if k.state.told == .Some(now.clone()) { return }
+        k.state.told = .Some(now.clone())
+        k.tell(miso_blocks.installed.Heard { event: move now }, { old, _ => old.ticket is .None })
+    }
+}

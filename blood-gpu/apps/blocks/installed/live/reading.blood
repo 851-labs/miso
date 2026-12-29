@@ -1,0 +1,97 @@
+/// Reads the file of an app once, from its start to its end. What gets checked are the same bytes that get written, so
+/// nobody can change the file between the two.
+namespace miso_blocks.installed.live
+
+/// So much of a file is in memory at a time.
+const PIECE: u64 = 1_048_576
+
+/// What a whole file had in it.
+struct Seen {
+    description: miso_blocks.installed.Description
+    front: miso_blocks.installed.Front
+    digest: str
+    size: u64
+}
+priv struct Reader { at: u64 = 0, whole: std.crypto.Sha256 }
+priv fn Reader.next(
+    mut r: Reader, fd: std.os.Fd, length: u64
+) -> Vec<u8> needs { std.sys.Fs } fails { miso_blocks.installed.Fault } {
+    let bytes = try { std.sys.Fs.read_exact_at(fd, r.at, length)? } catch {
+        // Somebody cut it off meanwhile.
+        std.sys.IoError { kind: .UnexpectedEof, .. } => fail .Broken
+        std.sys.IoError { .. } => fail .Gone
+    }
+    r.at += length
+    r.whole.update(bytes)
+    bytes
+}
+
+/// Checks everything that a file says of itself. With `into`, the files for this machine are written there, a folder
+/// that is new. They are worth nothing before this has returned.
+fn go_through(
+    file: str, machine: str, into: Option<str>
+) -> Seen needs { std.sys.Fs } fails { miso_blocks.installed.Fault } {
+    // A pipe with nobody at its other end would hold this up for good.
+    let fd = std.sys.Fs.open(file, .ReadNonBlock) ?? fail .Gone
+    defer std.sys.close_quiet(move fd)
+    let it = std.sys.Fs.stat_fd(fd) ?? fail .Gone
+    if !(it.kind is .File) || it.len < miso_blocks.installed.START { fail .Broken }
+    let r = Reader { whole: std.crypto.Sha256.new() }
+    let length = miso_blocks.installed.description_length(r.next(fd, miso_blocks.installed.START)?)?
+    if length > it.len - r.at { fail .Broken }
+    let d = miso_blocks.installed.Description.read(r.next(fd, length)?)?
+    // Neither less than it says, nor anything after that.
+    if d.contents() != it.len - r.at { fail .Broken }
+    let front = d.front(machine) ?? fail .OtherMachine
+    for f in d.fronts {
+        let goes = f.machine == machine
+        for e in f.files {
+            let to: Option<str> = if goes && into is .Some(folder) { .Some("$folder/${e.path}") } else { .None }
+            unpack(mut r, fd, e, to)?
+        }
+    }
+    Seen { description: move d, front: move front, digest: std.enc.hex_32(r.whole.finish()), size: r.at }
+}
+priv fn unpack(
+    mut r: Reader, fd: std.os.Fd, e: miso_blocks.installed.File, to: Option<str>
+) needs { std.sys.Fs } fails { miso_blocks.installed.Fault } {
+    let own = std.crypto.Sha256.new()
+    let out: Option<std.os.Fd> = if to is .Some(path) {
+        .Some(try { create(path, e.path, e.executable)? } catch { std.sys.IoError { kind, .. } => fail fault_of(kind) })
+    } else { .None }
+    let done = try {
+        let left = e.size
+        while left > 0 {
+            let bytes = r.next(fd, std.num.min(left, PIECE))?
+            own.update(bytes)
+            if out is .Some(o) { put(o, bytes)? }
+            left -= bytes.len()
+        }
+        if std.enc.hex_32(own.finish()) != e.digest { fail .Broken }
+        // In order is enough here: the last file that is written goes to the disk for good, with all before it.
+        if out is .Some(o) {
+            std.sys.Fs.sync(o, .Ordered) catch { std.sys.IoError { kind, .. } => fail fault_of(kind) }
+        }
+    }
+    // The bytes were synced, so closing can't lose any.
+    if move out is .Some(o) { std.sys.close_quiet(move o) }
+    done?
+}
+priv fn put(to: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { miso_blocks.installed.Fault } {
+    std.sys.Fs.write_all(to, bytes) catch { std.sys.IoError { kind, .. } => fail fault_of(kind) }
+}
+/// A new file for this user only, with the folders around it. `path` ends with `within`.
+priv fn create(
+    path: str, within: str, executable: bool
+) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let top: view str = path[0..path.len() - within.len()]
+    for folder in miso_blocks.installed.folders_of(within) {
+        if !std.sys.Fs.exists("$top$folder")? { std.sys.Fs.create_dir_mode("$top$folder", 0x1c0)? }
+    }
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, if executable { 0x1c0 } else { 0x180 })?
+}
+/// Why something can't be written.
+fn fault_of(kind: std.sys.IoKind) -> miso_blocks.installed.Fault {
+    // No space, and no more than this user may have.
+    if kind is .Other { code } && (code == 28 || code == 69) { .Full } else { .Refused }
+}

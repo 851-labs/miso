@@ -10,7 +10,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 | `apps/text` | Miso Text |
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
-| `apps/multiplexer` | Miso Multiplexer, a window whose tabs and panes are the apps that you install in it |
+| `apps/blocks` | Miso Blocks, a window whose tabs and panes are the apps that you install in it |
 | `apps/terminal` | Miso Terminal |
 | `apps/pixelbook` | The gallery of the kit. It also shows `apps/file-explorer/client/layouts` |
 | `pkg` | What two or more apps use |
@@ -58,9 +58,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What is typed for a chat and not sent, from one start to the next | `apps/code/client/writing/unsent.blood` says when, and `apps/code/client/drafts/live` has the file |
 | The messages that wait over the composer | `apps/code/client/queue`, and `apps/code/client/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/composer` |
-| Installing an app in the multiplexer, and the file that an app is | `apps/multiplexer/installed`. `apps/multiplexer/client/installing` asks before, `apps/multiplexer/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
-| How the panes of the multiplexer share its window | `apps/multiplexer/client/layout` |
-| An app of another process in a pane | `apps/multiplexer/client/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
+| Installing an app in Miso Blocks, and the file that an app is | `apps/blocks/installed`. `apps/blocks/client/installing` asks before, `apps/blocks/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
+| How the panes of Miso Blocks share its window | `apps/blocks/client/layout` |
+| An app of another process in a pane | `apps/blocks/client/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
 | A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
 

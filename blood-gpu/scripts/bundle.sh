@@ -7,18 +7,18 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 app=${1:-}
 # `inside` are its programs in build/. The first is the app, and it looks for the others beside itself.
 case "$app" in
-multiplexer)
-    name="Miso Multiplexer" id=com.dylanplayer.miso.multiplexer inside=multiplexer
-    version=$(cat "$root/apps/multiplexer/VERSION")
+blocks)
+    name="Miso Blocks" id=com.dylanplayer.miso.blocks inside=miso_blocks
+    version=$(cat "$root/apps/blocks/VERSION")
     ;;
 code)
     name="Miso Code" id=com.dylanplayer.miso.code inside="miso_code miso_code.server shell.server"
     version=$(plutil -extract version raw "$root/apps/code/miso.json")
     ;;
-*) echo "Usage: ./b app [code | multiplexer] [--install]" >&2; exit 2 ;;
+*) echo "Usage: ./b app [blocks | code] [--install]" >&2; exit 2 ;;
 esac
 main=${inside%% *}
-case "${2:-}" in "" | --install) install=${2:-} ;; *) echo "Usage: ./b app [code | multiplexer] [--install]" >&2; exit 2 ;; esac
+case "${2:-}" in "" | --install) install=${2:-} ;; *) echo "Usage: ./b app [blocks | code] [--install]" >&2; exit 2 ;; esac
 # By its SHA-1, so no other certificate is ever used.
 found=0
 signer=$(sh "$root/scripts/signing.sh" --find) || found=$?

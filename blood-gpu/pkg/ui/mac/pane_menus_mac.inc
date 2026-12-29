@@ -1,7 +1,7 @@
 // The menu bar while an app in a pane has the keyboard. Included by shell_mac.m, after panes_mac.inc.
 //
-// It has the menu of the multiplexer, then those of the app, then the other menus of the multiplexer. An app keeps its
-// Settings and About in a menu with its own name, as the multiplexer's is the one that hides and quits. Menus with the
+// It has the menu of Miso Blocks, then those of the app, then the other menus of Miso Blocks. An app keeps its
+// Settings and About in a menu with its own name, as Miso Blocks' is the one that hides and quits. Menus with the
 // same title are one menu.
 
 // The bar that the window's app set. Without one it is the standard bar of build_native_menus.
@@ -104,7 +104,7 @@ static void move_items(NSMenu *from, NSMenu *to, NSInteger at) {
 @interface UiPaneItems : NSObject
 @end
 @implementation UiPaneItems
-// Closing the window of an app closes its pane. The multiplexer's own window stays.
+// Closing the window of an app closes its pane. Miso Blocks' own window stays.
 - (void)closePane:(NSMenuItem *)item { (void)blood_mac_pane_ask_close([item.representedObject unsignedLongLongValue]); }
 - (void)aboutPane:(NSMenuItem *)item {
     Pane *p = pane_of([item.representedObject unsignedLongLongValue]);

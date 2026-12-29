@@ -132,7 +132,7 @@ static NSMenuItem *item_named(NSString *title) {
 
 static void type(NSString *text, uint16_t code, uint32_t mods) { [NSApp postEvent:key_event(NSEventTypeKeyDown, text, code, mods) atStart:NO]; }
 
-static bool multiplexer_chose(int32_t number) {
+static bool blocks_chose(int32_t number) {
     g_told_n = 0u;
     return until(^bool {
         for (uint64_t i = 0u; i < g_told_n; i++) if (g_told[i].kind == GOT_MENU && g_told[i].mods == ANSWER_BAR && g_told[i].a == number) return true;
@@ -145,7 +145,7 @@ int main(int argc, char **argv) {
         if (argc > 1) return run_app(argv[1]);
         start_with_board();
         Bar b = { 0 };
-        begin_menu(&b, "Miso Multiplexer");
+        begin_menu(&b, "Miso Blocks");
         put_item(&b, 1u, 1u, "Settings…", ',');
         standard(&b, QUIT);
         end_menu(&b);
@@ -160,17 +160,17 @@ int main(int argc, char **argv) {
         standard(&b, ZOOM);
         end_menu(&b);
         CHECK(blood_ui_ask(g_host, ASK_BAR, 1u, b.bytes, b.size) == 1u);
-        BAR(@"Miso Multiplexer|Edit|Pane|Window");
+        BAR(@"Miso Blocks|Edit|Pane|Window");
 
         uint64_t one = start_pane(1u, "One", 0), two = start_pane(2u, "Two", 200);
         SAYS(one, @"ready");
         SAYS(two, @"ready");
-        BAR(@"Miso Multiplexer|Edit|Pane|Window");
+        BAR(@"Miso Blocks|Edit|Pane|Window");
 
         CHECK(blood_mac_pane_focus(g_host, one) == 1u);
-        BAR(@"Miso Multiplexer|One|File|Edit|Pane|Window");
-        ITEMS(0, @"Settings… ,|Quit Miso Multiplexer q");
-        // The multiplexer has the same shortcut for its Settings and for a new pane.
+        BAR(@"Miso Blocks|One|File|Edit|Pane|Window");
+        ITEMS(0, @"Settings… ,|Quit Miso Blocks q");
+        // Miso Blocks has the same shortcut for its Settings and for a new pane.
         ITEMS(1, @"About One|Settings…");
         ITEMS(2, @"Save s|New Tab|Close Window w");
         ITEMS(4, @"New Pane t");
@@ -197,26 +197,26 @@ int main(int argc, char **argv) {
         type(@"v", kVK_ANSI_V, CMD);
         SAYS(two, @"ready pasted One");
         CHECK(blood_mac_pane_focus(g_host, one) == 1u);
-        BAR(@"Miso Multiplexer|One|File|Edit|Pane|Window");
+        BAR(@"Miso Blocks|One|File|Edit|Pane|Window");
 
         type(@"t", kVK_ANSI_T, CMD);
-        CHECK(multiplexer_chose(2));
+        CHECK(blocks_chose(2));
         type(@",", kVK_ANSI_Comma, CMD);
-        CHECK(multiplexer_chose(1));
+        CHECK(blocks_chose(1));
         SAYS(one, @"ready a #3 b 1+a 1+k copied");
 
-        // From one app to the other the bar never is the multiplexer's alone.
+        // From one app to the other the bar never is Miso Blocks' alone.
         NSMutableSet *bars = [NSMutableSet set];
         __block int alone = 0;
         MenuWatch *watch = [[MenuWatch alloc] init];
-        watch.changed = ^{ [bars addObject:NSApp.mainMenu]; alone += [titles() isEqualToString:@"Miso Multiplexer|Edit|Pane|Window"]; };
+        watch.changed = ^{ [bars addObject:NSApp.mainMenu]; alone += [titles() isEqualToString:@"Miso Blocks|Edit|Pane|Window"]; };
         [NSApp addObserver:watch forKeyPath:@"mainMenu" options:0 context:NULL];
         CHECK(blood_mac_pane_focus(g_host, two) == 1u);
-        BAR(@"Miso Multiplexer|Two|File|Edit|Pane|Window");
+        BAR(@"Miso Blocks|Two|File|Edit|Pane|Window");
         CHECK(bars.count == 1u && alone == 0, "%lu %d", (unsigned long)bars.count, alone);
         [NSApp removeObserver:watch forKeyPath:@"mainMenu"];
 
-        // A sheet of the app stops its own menus, and the multiplexer's go on.
+        // A sheet of the app stops its own menus, and Miso Blocks' go on.
         NSMenuItem *tab = item_named(@"New Tab");
         [tab.menu performActionForItemAtIndex:[tab.menu indexOfItem:tab]];
         SAYS(two, @"ready pasted One #4");
@@ -224,21 +224,21 @@ int main(int argc, char **argv) {
         CHECK(item_named(@"New Pane").enabled);
 
         CHECK(blood_mac_pane_focus(g_host, 0u) == 1u);
-        BAR(@"Miso Multiplexer|Edit|Pane|Window");
-        CHECK([item_named(@"Quit Miso Multiplexer").target respondsToSelector:@selector(applicationShouldTerminate:)]);
+        BAR(@"Miso Blocks|Edit|Pane|Window");
+        CHECK([item_named(@"Quit Miso Blocks").target respondsToSelector:@selector(applicationShouldTerminate:)]);
 
-        // Close Window closes the app in the pane, and then the menus are the multiplexer's.
+        // Close Window closes the app in the pane, and then the menus are Miso Blocks'.
         CHECK(blood_mac_pane_focus(g_host, one) == 1u);
-        BAR(@"Miso Multiplexer|One|File|Edit|Pane|Window");
+        BAR(@"Miso Blocks|One|File|Edit|Pane|Window");
         type(@"w", kVK_ANSI_W, CMD);
         CHECK(until(^bool { return blood_mac_pane_over(one) == 1u; }));
-        BAR(@"Miso Multiplexer|Edit|Pane|Window");
+        BAR(@"Miso Blocks|Edit|Pane|Window");
         CHECK(blood_mac_pane_over(two) == 0u && g_window.visible);
         (void)blood_mac_pane_drop(one);
 
         uint64_t three = start_pane(3u, "Three", 0);
         CHECK(blood_mac_pane_focus(g_host, three) == 1u);
-        BAR(@"Miso Multiplexer|Three|File|Edit|Pane|Window");
+        BAR(@"Miso Blocks|Three|File|Edit|Pane|Window");
         CHECK([items_of(3) hasPrefix:@"Copy c|"] && [items_of(3) componentsSeparatedByString:@"Copy"].count == 2u, "%s", items_of(3).UTF8String);
         type(@"c", kVK_ANSI_C, CMD);
         SAYS(three, @"ready #6");

@@ -1,5 +1,5 @@
 // Draws the icon of the app where you talk to coding agents, in every size: Miso the cat as a speech bubble. It has the
-// tile and the colors of the multiplexer's icon, the other way round.
+// tile and the colors of Miso Blocks' icon, the other way round.
 // Usage: swift scripts/icon-code.swift FOLDER.iconset
 import AppKit
 

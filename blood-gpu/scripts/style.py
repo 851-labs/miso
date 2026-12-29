@@ -557,8 +557,8 @@ def layout():
     where_is = {called(file): where for where, file in files.items()}
     for where, file in files.items():
         name = where.split("/", 1)[1].replace("/", ".").replace("-", "_")
-        # pkg/terminal and pkg/text have those names, and `code` is what many a variable is called.
-        if where.startswith(("apps/terminal", "apps/text", "apps/code")):
+        # pkg/terminal and pkg/text have those names, and `code` and `blocks` are what many a variable is called.
+        if where.startswith(("apps/terminal", "apps/text", "apps/code", "apps/blocks")):
             name = "miso_" + name
         if called(file) != name:
             wrong[where].append(f"{where} is called `{called(file)}`: its path makes it `{name}`")
