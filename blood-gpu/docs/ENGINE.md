@@ -1,11 +1,11 @@
 # The engine and Blood upstream
 
-`pkg/ui` and `pkg/abi` are changed copies of the packages of the same name in [Blood](https://github.com/anomalyco/blood). **They hold everything up to v0.0.25**, the version of the compiler in `workspace.blood`. Upgrade both together.
+`pkg/ui` and `pkg/abi` are changed copies of the packages of the same name in [Blood](https://github.com/anomalyco/blood). **They hold everything up to v0.0.26**, the version of the compiler in `workspace.blood`. Upgrade both together.
 
 ## Merge a newer release
 
 1. Clone Blood somewhere outside this repository, with the tags of both releases.
-2. `python3 scripts/merge-upstream.py CLONE v0.0.25 vNEW` reports which files merge, conflict, are new or are gone. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
+2. `python3 scripts/merge-upstream.py CLONE v0.0.26 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
 3. Resolve the conflicts. "What we do differently" below says which side wins. For a file that is `gone upstream`, `git log --diff-filter=D -- FILE` in the clone says where its contents went.
 4. Look at each `new upstream` file: take it with its test, or add it to the list of what we left out.
 5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
@@ -20,10 +20,11 @@ A file that only we have shows as `only ours`. Upstream can't conflict with it, 
 
 Where we differ on purpose, the test checks what we do and says why. When one fails after a merge, first ask whether upstream found a bug of ours.
 
-What we left out of v0.0.25:
+What we left out of v0.0.26:
 
 - `overscroll_*`: we have no stretch (see below).
-- What only Android needs: marks with further descriptions, the insets, scroll position and swipe of a field, stretched layers, `scale_xy`, group opacity, the tint of a focused control, languages in text runs, and text that snaps to where it would be without its scale.
+- What only Android needs: marks with further descriptions (radio buttons, images, ranges), the insets, scroll position and swipe of a field, stretched layers, `scale_xy`, group opacity and the cards it is drawn in (`CardSlot`), the tint of a focused control, languages in text runs, bands of content that is kept free, hints about the frame rate, and text that snaps to where it would be without its scale.
+- Glyphs that go straight into an atlas in shared memory, and atlases that start at 256 KiB: `uploads_mac.inc` has our way.
 - The table of Kitty's placeholders in `pkg/ui/tokens`, for images in upstream's terminal.
 - Everything for Linux, Windows, Android, iOS, the web and terminals, and the parts of shared tests that read those sources.
 - The tests of `ui.kit`, `ui.app`, the examples, the live export, the inbox and the desktop package, which we don't hold. `kit_fixture_tests.blood` has the few controls of `ui.kit` that engine tests need.
@@ -123,6 +124,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - Text moves as a shift from where it rests. Icons are up to 256 pixels.
 - System colors come from `Look`: labels, selection, and a 3 point focus ring directly around the control. `ui.Theme` has our colors.
 - There are raised rows with a shadow, and dotted surfaces.
+- A spring ends a hundredth of a point before its target (`eps_of`). Upstream ends it a quarter of a point before, as Android does, which is a jump of half a pixel here.
 - A frosted box (`Style.frost`) says in `Style.veil` how it blurs what is under it, and `fs_edge` does it step by step as AppKit's layers do on macOS 27.2. A scroll edge (`Veil.Bar`) is a narrow blur that gets narrower towards the end of the bar, with some of a wide one. Each box sees only what is inside it, as in AppKit, so each has a place of its own on a sheet with nothing around it (`FilmSheet` in `mac/glass_mac.inc`), and is blurred again only when something under it changes. The texels of a bar's sheet are 1 point: with wider ones, or with few samples far apart, words under a bar turn into a grid that jumps while they scroll.
 - Materials are those of `NSVisualEffectView`, one a line in the table in `glass.blood`, with the numbers of AppKit's own layers. `View.material_within` shows what the window drew under it: a Gaussian of 29 points, more color, a fill, and a lightest or darkest tone. In a window that isn't active, and with Reduce Transparency, it is a plain color. `View.material` is for what lies directly on the window. It is always plain, because Metal can't see the desktop behind the window. For the same reason materials lack the tint of about 5 % that macOS takes from the desktop picture.
 - `mac_tests/native.m` draws every bar and material with AppKit and with our shaders over the same pictures, and fails when they differ by more than 1 of 255 on average or by more than 14 anywhere. Glass is judged with `legible` off and may differ by 125 in a single pixel, because its rim is a line of one pixel. It can print the numbers, as the head of the file says. After an update of macOS they say what Apple changed. It has AppKit's layers drawn into a texture by `CARenderer`; the apps don't, because the layers inside are private.
@@ -177,7 +179,6 @@ These are the edits in `shell_mac.m`, `metal_mac.m` and `a11y_mac.m` themselves,
 | What | Why | Dev |
 | --- | --- | --- |
 | Quitting asks the app, and answers yes or no | a logout must stop when a person cancels | has another way: it always answers that the app quits, so keep ours |
-| Committed text of up to 4 MB | dictation | has it, without a limit and for marked text too: take theirs and drop ours |
 | Display P3 in images and icons | photos look as in other Mac apps | no |
 | Encoded sRGB targets, CoreGraphics' weight of text, whole ascents | text and colors as in other Mac apps | no |
 | Glass, edges and pictures in the middle of a frame | see "Drawing" above | no |
@@ -189,4 +190,4 @@ These are the edits in `shell_mac.m`, `metal_mac.m` and `a11y_mac.m` themselves,
 | Windows remember their place, and move by free parts of the title bar | as in other Mac apps | no |
 | More roles, actions, tables, rotors and text for VoiceOver | see "Accessibility" above | no |
 
-Dev counts sizes of text in 64ths of a point and not in 16ths (`50211dde`), which our `size_milli` has to follow with the next release.
+Sizes of text and symbols are in 64ths of a point (`size_milli`). Those of symbols have our two flags in the top bits, so a symbol is at most 256 points large.

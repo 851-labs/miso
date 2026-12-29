@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Links in chats, consoles and terminals open only when they say openly where they lead: not with a user name before the host, or with characters that turn text around. Titles that programs give a terminal lose such characters too, in the Metal prototype.
+- What waits for an agent of Miso stands over the message box: edit it, remove it, drag it to another place, or send it now to the agent that works. Shift-Command-Return sends what you type that way at once, with Claude Code, Codex and OpenCode, in the Metal prototype.
 - The cursor fits what it is over: an I-beam over text, a hand over links, arrows over dividers, with only one where a divider can’t go further, and an arrow over everything else. It no longer stays an I-beam after a file closes, or an arrow over text, in the Metal prototype.
 - Messages that you send in Miso while an agent works are kept on disk with their files, so they are still there after a crash or an update. After Stop, a failure or a restart they wait until you press Resume, and none goes out twice by itself, in the Metal prototype.
 - Archive chats in Miso with the button in their row or ⌃⌘A, find them again under Archived at the end of the sidebar, and pin chats to its top, in the Metal prototype.
@@ -11,6 +13,7 @@
 - A picture that you zoom in Miso grows to the edges of the window, under its title and glass buttons, in the Metal prototype.
 - The path over a file starts at the first folder in the project, without the project itself, in Miso and in Miso Code, in the Metal prototype.
 - Icons in menus take the color of the words on the row that is chosen, as in lists, in the Metal prototype.
+- Give an action several keyboard shortcuts in the settings of Miso and Miso Code, each in a field of its own with a menu to change, remove or reset it, in the Metal prototype.
 - Pierre’s folders in the file trees of Miso and Miso Code open and close bit by bit, together with their arrow and the rows below, in the Metal prototype.
 - The button that closes a round tab is a circle under the pointer, in the Metal prototype.
 - Code in a text that goes on in the next line has the same room around both parts, and a flag such as `--force` stays whole, in the Metal prototype.

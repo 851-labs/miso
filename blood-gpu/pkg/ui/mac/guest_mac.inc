@@ -103,13 +103,10 @@ static void guest_text(MacShell *s, HostEvent ev, const uint8_t *bytes, size_t l
         ev.a = (int32_t)ui_ime_commit_queue_push(&s->ime_commits, bytes, len);
         if (ev.a > 0 && !inbox_push_locked(s, ev)) ui_ime_commit_queue_unpush(&s->ime_commits);
     } else {
-        size_t n = ui_utf8_clamp(bytes, len, UI_IME_BUF_CAP - 1u);
-        if (n) memcpy(s->ime_preedit, bytes, n);
-        s->ime_preedit[n] = '\0';
-        s->ime_preedit_len = (uint32_t)n;
+        ui_ime_buf_set(&s->ime_preedit, bytes, len);
         s->ime_preedit_sel_start = (uint32_t)MAX(ev.a, 0);
         s->ime_preedit_sel_end = (uint32_t)MAX(ev.b, 0);
-        ev.mods = (uint32_t)n;
+        ev.mods = s->ime_preedit.len;
         inbox_drop_stale_preedit_locked(s);
         (void)inbox_push_locked(s, ev);
     }

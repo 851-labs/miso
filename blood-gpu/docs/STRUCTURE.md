@@ -52,6 +52,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The files of a chat, as a tree and as tabs | `apps/agents/client/files` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/agents/client/transcript`. It knows no conversation: `apps/agents/client/conversation` makes its rows |
 | What is typed for a chat and not sent, from one start to the next | `apps/agents/client/unsent.blood` says when, and `apps/agents/client/drafts/live` has the file |
+| The messages that wait over the composer | `apps/agents/client/queue`, and `apps/agents/client/waiting.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/agents/client/composer` |
 | Installing an app in the multiplexer, and the file that an app is | `apps/multiplexer/installed`. `apps/multiplexer/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
 | How the panes of the multiplexer share its window | `apps/multiplexer/layout` |
@@ -70,7 +71,7 @@ An app that works with files, programs or the network has two ends, and a folder
 
 The client and the server never use each other, only `shared`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it through a stream, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the servers of Miso Code and Miso Terminal both have them. Inside each folder there is a folder for each feature that keeps its own state and can be drawn or tested without the rest. The rest stays together. `./b style` checks the sides.
 
-`./b style` checks that a model uses only models, that screens never use a live package, and that no packages go in a circle.
+`./b style` checks that a model uses only models, and that screens never use a live package. The compiler refuses packages that go in a circle.
 
 **The name of a package is its path** without `apps` or `pkg`, with a dot for each `/` and `_` for `-`: `apps/file-explorer/server/browser` is `file_explorer.server.browser`, and `pkg/settings/files` is `settings.files`. So a name says where to look. `./b style` checks that too.
 

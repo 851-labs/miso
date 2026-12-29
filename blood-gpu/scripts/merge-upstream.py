@@ -32,6 +32,12 @@ def files_at(clone, tag):
     return found
 
 
+def moves(clone, old, new):
+    """Where upstream moved files, from the old path to the new one."""
+    lines = git(clone, "diff", "-M45%", "--diff-filter=R", "--name-status", old, new, "--", *PACKAGES).decode()
+    return {row[1]: row[2] for row in (line.split("\t") for line in lines.splitlines())}
+
+
 def merge(ours, base, theirs):
     """The three-way merge and its number of conflicts."""
     with tempfile.TemporaryDirectory() as folder:
@@ -56,26 +62,32 @@ def main():
     listed = subprocess.run(["git", "ls-files", *PACKAGES], cwd=ROOT, capture_output=True, check=True, text=True)
     held = set(listed.stdout.splitlines())
 
+    moved = {a: b for a, b in moves(options.clone, options.old, options.new).items() if a in held and b not in held}
+
     for path in sorted(held):
         if path not in old and path not in new:
             print(f"only ours    {path}")
     for path in sorted(held & old.keys()):
-        if path not in new:
+        target = moved.get(path, path)
+        if target not in new:
             print(f"gone upstream  {path}")
             continue
-        if old[path] == new[path]:
+        if old[path] == new[target] and target == path:
             continue
         if path in BUILT:
             print(f"build again  {path}")
             continue
         ours = (ROOT / path).read_bytes()
         base = git(options.clone, "cat-file", "blob", old[path])
-        theirs = git(options.clone, "cat-file", "blob", new[path])
+        theirs = git(options.clone, "cat-file", "blob", new[target])
         merged, conflicts = (theirs, 0) if ours == base else merge(ours, base, theirs)
-        print(f"{f'{conflicts} conflicts' if conflicts else 'merged':<12} {path}")
+        print(f"{f'{conflicts} conflicts' if conflicts else 'merged':<12} {path}{'' if target == path else f' -> {target}'}")
         if options.write:
-            (ROOT / path).write_bytes(merged)
-    for path in sorted(new.keys() - old.keys()):
+            (ROOT / target).parent.mkdir(parents=True, exist_ok=True)
+            (ROOT / target).write_bytes(merged)
+            if target != path:
+                (ROOT / path).unlink()
+    for path in sorted(new.keys() - old.keys() - set(moved.values())):
         print(f"{'both added' if path in held else 'new upstream':<12} {path}")
     if options.write:
         engine_files.remember(new)

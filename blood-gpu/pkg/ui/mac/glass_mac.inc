@@ -28,6 +28,7 @@ typedef struct {
     id<MTLTexture>          target;
     const UiLastFrame      *f;
     const UiMetalPipelines *psos;
+    const FrameUniforms    *u;
 } GlassPass;
 
 static bool is_glass_quad(const QuadInst *q) {
@@ -554,7 +555,7 @@ static id<MTLRenderCommandEncoder> glass_look(UiMetal *m, id<MTLRenderCommandEnc
     op.colorAttachments[0].loadAction = MTLLoadActionLoad;
     op.colorAttachments[0].storeAction = MTLStoreActionStore;
     enc = [p->cb renderCommandEncoderWithDescriptor:op];
-    if (enc) bind_target_px(enc, p->target);
+    if (enc) bind_target_px(enc, p->target, p->u);
     return enc;
 }
 
