@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- An agent of Miso goes on when the program that runs the chats crashes or is replaced by a newer one, and the chat goes on with everything that the agent said meanwhile. No message is sent twice. A turn of OpenCode still ends then.
 - The lines that stay at the top of the editor of Miso Code have the text blurred behind them, as in Miso.
 - The bar that finds text is a capsule of glass over the text, with round fields.
 - The line under a link is there as soon as the pointer is, and goes with it, without growing.

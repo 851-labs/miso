@@ -1,0 +1,146 @@
+/// The program of an agent, with a keeper: a process of its own that has nothing else to do. So the server can crash,
+/// or a newer one can take its place, while the agent works.
+///
+/// The two meet only in a folder, which is the turn's own:
+///
+///     in       what the server says to the program, a line of JSON for each `Order`. Only it writes there
+///     out      what the program says, as it came
+///     err      its errors
+///     end      is there once the program is gone, with why it couldn't be started if that is so
+///     keeper   the keeper has a lock on it for as long as it is there
+///
+/// Nothing in the files is ever changed, only added to. So a server that comes later reads all of it from the start,
+/// and sees what the last one has said already.
+namespace build_app.server.held
+
+/// What a line of `in` asks for.
+@derive(Eq, std.Json) enum Order {
+    /// Says this to the program. No two have the same `key`.
+    Say { key: str, text: str }
+    /// There is nothing more to say. The program has a moment to end by itself.
+    Finish
+    /// It ends now, with everything that it started.
+    Kill
+    /// The same, and nobody wants to know anything of it.
+    Forget
+}
+fn Order.line(o: Order) -> str { "${std.json.encode(o)}\n" }
+
+/// How long to wait before looking for something new, after so long without any: a harness and its server ask each
+/// other a few things at the start, and later nobody notices a moment.
+pub fn pause_ms(quiet_ms: u64) -> u64 { if quiet_ms < 2_000 { 4 } else { 25 } }
+/// How long a program has to end by itself. A harness writes down its session meanwhile.
+pub const LAST_MS: u64 = 4_000
+
+/// What to run. Without an environment and a folder it gets those of its keeper.
+@derive(std.Json) pub struct Program {
+    pub path: str
+    pub args: Vec<str> = []
+    pub env: Option<Vec<str>> = .None
+    pub folder: str = ""
+}
+/// Is the keeper of the folder until the program ends.
+pub fn keep(dir: str, program: Program) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    // Two at once would run the program twice.
+    let lock = match move (try std.sys.Fs.try_lock_path("$dir/keeper")) {
+        .Ok(.Some(l)) => move l, .Ok(.None) | .Err(_) => return
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    // A server that waited in vain for this one took that away, and began anew elsewhere.
+    let orders = Tail.open("$dir/in") ?? return
+    defer Tail.close(move orders)
+    let cmd = std.sys.command(program.path)
+    cmd.args = program.args.clone()
+    cmd.env = program.env.clone()
+    cmd.cwd = program.folder.clone()
+    let how = std.sys.SpawnOptions {
+        stdout: .File { path: "$dir/out", append: true }, stderr: .File { path: "$dir/err", append: true }
+        detached: true, reset_sigpipe: true, ..std.sys.SpawnOptions.piped()
+    }
+    let child = match move (try std.sys.spawn_io(cmd, how)) {
+        .Ok(child) => move child
+        .Err(e) => return say_end(dir, "$e")
+    }
+    match attend(mut child, mut orders) {
+        // What it leaves running goes on, such as a server that the person asked for.
+        .Itself => { let _ = try std.sys.IoChild.close_exit(move child) }
+        .Forced => std.sys.IoChild.abort(move child)
+        .Forgotten => {
+            std.sys.IoChild.abort(move child)
+            return remove(dir)
+        }
+    }
+    say_end(dir, "")
+}
+@derive(Copy, Eq) priv enum End { Itself, Forced, Forgotten }
+/// Does what the server asks for until the program is gone, or has to go.
+priv fn attend(mut child: std.sys.IoChild, mut orders: Tail) -> End
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let until: Option<u64> = .None
+    let last = worker.clock_millis()
+    loop {
+        for line in orders.lines() {
+            last = worker.clock_millis()
+            // A line that a server wrote only half of is written again by the next one.
+            match std.json.decode<Order>(line) ?? continue {
+                // One that ends at once closes its input, and says why itself.
+                .Say { text, .. } => { let _ = try child.write_all(std.bytes.of_str(text)) }
+                .Finish => if until is .None {
+                    child.close_stdin()
+                    until = .Some(last + LAST_MS)
+                }
+                .Kill => return .Forced
+                .Forget => return .Forgotten
+            }
+        }
+        let now = worker.clock_millis()
+        match try child.wait_within(pause_ms(now - last) * 1_000_000) {
+            .Ok(.Some(_)) => return .Itself
+            .Ok(.None) => if until is .Some(t) && now > t { return .Forced }
+            .Err(_) => return .Forced
+        }
+    }
+}
+priv fn say_end(dir: str, why: str) needs { std.sys.Fs } {
+    // Without it the server sees that the lock is free.
+    let _ = try private_files.replace("$dir/end", why, 0o600)
+}
+
+/// What somebody else adds to a file, as far as it has been read.
+struct Tail { fd: std.os.Fd, at: u64 = 0, rest: std.bytes.Bytes = std.bytes.Bytes.new() }
+priv const CHUNK: u64 = 1_048_576
+fn Tail.open(path: str) -> Tail needs { std.sys.Fs } fails { std.sys.IoError } {
+    Tail { fd: std.sys.Fs.open(path, .Read)? }
+}
+fn Tail.close(move t: Tail) needs { std.sys.Fs } {
+    let Tail { fd, .. } = move t
+    // It was only read.
+    let _ = try std.sys.Fs.close(move fd)
+}
+/// Adds what is new to `into`, up to a megabyte. Gives how much that was.
+fn Tail.more(mut t: Tail, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
+    let n = std.sys.Fs.read_at(t.fd, t.at, CHUNK, mut into) ?? 0
+    t.at += n
+    n
+}
+/// The whole lines that are new.
+fn Tail.lines(mut t: Tail) -> Vec<str> needs { std.sys.Fs } {
+    let rest = std.mem.replace(mut t.rest, std.bytes.Bytes.new())
+    while t.more(mut rest) > 0 {}
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(rest, at, rest.len(), 10)
+        if end >= rest.len() { break }
+        out.push(std.text.from_utf8_lossy(rest.view_range(at, end)))
+        at = end + 1
+    }
+    rest.consume(at)
+    t.rest = move rest
+    out
+}
+/// Removes the folder of a program that is gone, once everybody is done with it.
+pub fn remove(dir: str) needs { std.sys.Fs } {
+    // What stays by mistake is only in the way.
+    let _ = try std.sys.Fs.remove_tree(dir)
+}

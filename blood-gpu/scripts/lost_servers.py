@@ -16,7 +16,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 wrong = []
 # What `./b drive` calls an app, where that is something else.
-NAMES = {"build": "build-app"}
+NAMES = {"build": "build-app", "agents": "build-app"}
 
 
 def drive(*words):
@@ -281,12 +281,107 @@ def shells_beside(app, folder, data, keeper):
     app.stop()
 
 
+# In place of Claude Code. It works for about ten seconds, and writes down what it hears.
+CLAUDE = """#!/usr/bin/python3
+import json, os, sys, time
+if "--replay-user-messages" not in sys.argv:
+    sys.exit(1)
+def say(**one):
+    print(json.dumps(one), flush=True)
+def heard(line):
+    with open("asked", "a") as f:
+        f.write(line)
+heard(sys.stdin.readline())
+with open("agents", "a") as f:
+    f.write(f"{os.getpid()}\\n")
+say(type="system", subtype="init", session_id="s1")
+for n in range(100):
+    say(type="assistant", message={"id": f"m{n}", "content": [{"type": "text", "text": f"Step {n}."}]})
+    time.sleep(0.1)
+say(type="assistant", message={"id": "n", "content": [{"type": "text", "text": "All done."}]})
+say(type="result", subtype="success", is_error=False, session_id="s1")
+for line in sys.stdin:
+    heard(line)
+with open("ends", "a") as f:
+    f.write("end\\n")
+"""
+
+
+def agents(top):
+    """An agent of Miso, whose server ends again and again while it works, and then the app too."""
+    folder, data, home = top / "lamp", top / "data", top / "home"
+    for one in (folder, data / "chats", home / "programs"):
+        one.mkdir(parents=True)
+    data.chmod(0o700)
+    chat = {"id": {"text": "1"}, "harness": "Claude", "folder": str(folder), "title": "Lamp work", "changed": int(time.time())}
+    (data / "chats/1.chat").write_text("Miso Agents 3\n" + json.dumps({"chat": chat}))
+    # These come before any real ones, so that no real agent ever runs here.
+    for name in ("claude", "codex", "opencode"):
+        program = home / "programs" / name
+        program.write_text(CLAUDE if name == "claude" else "#!/bin/sh\nexit 1\n")
+        program.chmod(0o700)
+    for file in (".zprofile", ".zshrc", ".profile", ".bash_profile"):
+        (home / file).write_text(f"export PATH='{home}/programs':$PATH\n")
+    os.environ["MISO_PERSON_HOME"] = str(home)
+    chats = lambda: int((data / "server.pid").read_text()) if (data / "server.pid").exists() else 0
+    try:
+        agent_goes_on(App("build-app", "--data", data), folder, data, chats)
+    finally:
+        del os.environ["MISO_PERSON_HOME"]
+        if is_running(chats()):
+            os.kill(chats(), signal.SIGTERM)
+
+
+def chat_in(data):
+    return json.loads((data / "chats/1.chat").read_text().split("\n", 1)[1])
+
+
+def said(data):
+    """The answers in the chat."""
+    blocks = [e["block"] for e in chat_in(data).get("entries", [])]
+    return [b["Reply"]["0"] for b in blocks if "Reply" in b]
+
+
+def agent_goes_on(app, folder, data, chats):
+    lines = lambda name: (folder / name).read_text().splitlines() if (folder / name).exists() else []
+    check("the chat of the agent is there", app.shows("Lamp work"), app.said)
+    app.do("press Lamp work, Claude Code", "type Hello lamp", "key enter")
+    if not check("the agent works", until(lambda: lines("agents")), app.tree):
+        return
+    agent = int(lines("agents")[0])
+    check("what it says is written down", until(lambda: "Step 3." in said(data)), said(data))
+    # After four quick ends the app would wait for the person.
+    for wait in (0, 0.05, 0.9):
+        time.sleep(wait)
+        was = chats()
+        os.kill(was, signal.SIGKILL)
+        check("the chats get another server", until(lambda: chats() not in (0, was) and is_running(chats())), app.tree)
+    check("the agent goes on", is_running(agent) and not lines("ends"))
+    os.kill(app.pid, signal.SIGKILL)
+    until(lambda: not is_running(app.pid))
+    drive("stop", app.name)
+    os.kill(chats(), signal.SIGKILL)
+    check("it goes on when nothing of Miso is there", until(lambda: lines("ends"), 1) or is_running(agent))
+    time.sleep(1)
+    app = App("build-app", "--data", data)
+    check("the next window hears of its end", app.shows("Lamp work, Claude Code, unread", 20), app.tree)
+    app.do("press Lamp work, Claude Code, unread")
+    check("it shows what the agent said last", app.shows("All done."), app.tree)
+    check("the turn is over", until(lambda: chat_in(data)["runs"] == []))
+    texts = said(data)
+    check("everything that it said is there once", texts == [f"Step {n}." for n in range(100)] + ["All done."], texts)
+    check("it was asked once", len(lines("asked")) == 1 and "Hello lamp" in lines("asked")[0], lines("asked"))
+    check("one agent ran, to its own end", len(lines("agents")) == 1 and lines("ends") == ["end"])
+    check("nothing is left of it", not list((data / "turns").iterdir()) and not is_running(agent))
+    app.stop()
+
+
 def in_terminal(app):
     return any('text entry area "Terminal"' in line and "(focused)" in line for line in app.tree().splitlines())
 
 
 def main():
-    for part in (code, git, terminal, build):
+    for part in (code, git, terminal, build, agents):
         top = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix=f"miso-lost-{os.getpid()}-")))
         try:
             part(top)

@@ -1,0 +1,121 @@
+/// Servers that end in the middle of a turn, one after the other. The keepers stay, as they would.
+namespace build_app.server.runs
+
+/// Says a little every few milliseconds, and takes one message on the way.
+priv const SLOW: str = """
+echo '{"type":"system","subtype":"init","session_id":"s1"}'
+for n in 1 2 3 4 5 6 7 8; do
+  echo '{"type":"assistant","message":{"id":"m'$$n'","content":[{"type":"text","text":"Step '$$n'."}]}}'
+  sleep 0.05
+done
+read -r line
+echo "$$line" >> asked
+id=$$(echo "$$line" | cut -d '"' -f 8)
+echo '{"type":"user","uuid":"'$$id'","message":{"content":[]}}'
+sleep 0.05
+echo '{"type":"assistant","message":{"id":"n","content":[{"type":"text","text":"Done."}]}}'
+echo made > made
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}'
+while read -r line; do echo "$$line" >> asked; done
+echo end >> ends
+"""
+
+/// Runs the chats of `root` for so many milliseconds, or until the only one is done. Nothing is written down at the
+/// end, as after a crash.
+priv fn serve_for(
+    root: str, ms: u64, found: Vec<build_app.shared.conversation.Found>
+    first: Option<build_app.shared.conversation.Start>, saves: bool
+) needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, Bells
+    PictureCalls, build_app.server.held.Keepers
+} {
+    let hall = std.sync.Mutex.new(Hall.new(load_chats(root)))
+    defer close(move hall)
+    let pen = std.sync.Mutex.new(Pen.new(root))
+    defer close_pen(move pen)
+    scope {
+        let running = fork { run_turns(hall, pen, "/nobody") }
+        defer std.tasks.Task.cancel(move running)
+        tell(hall)
+        offer(hall, found, ["PATH=/usr/bin:/bin"])
+        if first is .Some(start) {
+            join(hall, 0)
+            ask(hall, 0, asked(1, .Start(start.clone())))
+            let chat = hall.with { r => r.book.chats()[0].id.clone() }
+            let message = build_app.shared.conversation.Message { text: "Also" }
+            ask(hall, 0, asked(2, .Send { chat, message, now: true }))
+            leave(hall, 0)
+            let _ = write_down(hall, pen)
+        }
+        let until = worker.clock_millis() + ms
+        while worker.clock_millis() < until && !is_idle(hall) {
+            if saves { let _ = write_down(hall, pen) }
+            pause()
+        }
+    }
+}
+
+test "whenever the servers end, the next one ends the turn as if there had been only one" {
+    // How long each server is there. Every other time it also writes down what the agent says meanwhile.
+    let lives: Vec<Vec<u64>> = [
+        [], [1], [30], [90, 1, 70], [150, 150], [260, 40, 40], [420, 5, 5, 5], [500, 3], [560, 20]
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, Bells.New, PictureCalls, build_app.server.held.Tasks } {
+        for n in 0..lives.len() {
+            let dir = std.r#test.TempDir.with_prefix("miso-build")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.sys.Fs.resolve(dir.path())?
+            let stage = staged(root, SLOW)?
+            let work = "$root/work"
+            std.sys.Fs.make_dir_all(work)?
+            stage.order.folder = work.clone()
+            scope {
+                let keepers = fork { while build_app.server.held.keep_next() {} }
+                defer std.tasks.Task.cancel(move keepers)
+                let first: Option<build_app.shared.conversation.Start> = .Some(stage.order.clone())
+                for ms in lives[n] {
+                    serve_for(root, ms, stage.found(), first, n % 2 == 0)
+                    first = .None
+                }
+                serve_for(root, 20_000, stage.found(), first, true)
+            }
+            let kept = load_chats(root)[0].clone()
+            let all: Vec<str> = ["> Hi"]
+            for i in 1..9 { all.push("Step $i.") }
+            all.append_cloned([">> Also", "Done."])
+            assert story(kept) == all
+            assert kept.chat.standing is .Idle && kept.runs.is_empty() && kept.queue.is_empty() && kept.session == "s1"
+            // Everything was said once, and one program ran, to its own end.
+            let lines = std.text.lines(std.sys.Fs.read_text("$work/asked")?)
+            assert lines.len() == 2 && lines[0].contains("\"Hi\"") && lines[1].contains("\"Also\"")
+            assert std.sys.Fs.read_text("$work/ends")? == "end\n"
+            // Also what the turn did to the folder is known.
+            let .Some(record) = kept.entries[0].turn else { fail std.NotFound {} }
+            let .Some(changes) = record.changes else { fail std.NotFound {} }
+            assert changes.files.any({ f => f.path == "made" }) && changes.note.is_empty()
+            assert (std.sys.Fs.list(turns_folder(root)) ?? []).is_empty()
+        }
+    }
+}
+test "a turn that was stopped as the server ended has no program afterwards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Bells.New, PictureCalls, build_app.server.held.Tasks } {
+        let dir = std.r#test.TempDir.with_prefix("miso-build")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let stage = staged(root, "sleep 60; echo late >> asked")?
+        scope {
+            let keepers = fork { while build_app.server.held.keep_next() {} }
+            defer std.tasks.Task.cancel(move keepers)
+            serve_for(root, 1_000, stage.found(), .Some(stage.order.clone()), true)
+            let kept = load_chats(root)[0].clone()
+            assert kept.runs.len() == 1 && !kept.runs[0].name.is_empty()
+            // The person stopped it, and that is all that was written.
+            kept.chat.standing = .Idle
+            assert save_chats(root, [(kept.chat.id.clone(), .Some(kept.clone()))]).is_empty()
+            let since = worker.clock_millis()
+            serve_for(root, 10_000, stage.found(), .None, true)
+            assert worker.clock_millis() - since < 9_000 && load_chats(root)[0].runs.is_empty()
+            assert (std.sys.Fs.list(turns_folder(root)) ?? []).is_empty()
+        }
+    }
+}

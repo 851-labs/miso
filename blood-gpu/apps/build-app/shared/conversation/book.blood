@@ -7,10 +7,29 @@ namespace build_app.shared.conversation
 @derive(Eq) pub enum Job {
     /// Runs the turn that the entry `turn` opens. The session of the harness is in `Book.base` once it begins.
     Turn { chat: ChatId, turn: str, harness: Harness, folder: str, model: str, effort: str, message: Message }
+    /// Goes on with the turn `turn`, whose program an earlier server started. One that `is_over` only has to be left
+    /// tidy.
+    Resume { chat: ChatId, turn: str, harness: Harness, folder: str, run: Run, is_over: bool }
     Stop(ChatId)
     /// The chat is gone.
     Forget(ChatId)
 }
+
+/// The program of a turn, so that another server can go on with it.
+@derive(Eq, bind.Pack, std.Json) pub struct Run {
+    /// The entry that opens the turn.
+    pub turn: str
+    /// What the server calls it. Empty as long as nothing was started.
+    pub name: str = ""
+    /// So many bytes of what it said are in the entries.
+    pub read: u64 = 0
+    /// Another agent worked in the same folder meanwhile.
+    pub is_shared: bool = false
+    /// So many servers have taken it over.
+    pub taken: u64 = 0
+}
+/// One that was taken over more often may be what ends the servers.
+priv const MOST_TAKEN: u64 = 20
 
 /// A chat with all that is kept of it. It goes to the disk by the names of its fields. So a new one, here or in what is
 /// in it, needs a default, or older chats can’t be read any more, and none may get another name.
@@ -23,11 +42,15 @@ namespace build_app.shared.conversation
     pub at: str = ""
     pub entries: Vec<Entry> = []
     pub queue: Queue = Queue {}
+    /// Of the turns that aren't over, and of those whose program isn't gone yet.
+    pub runs: Vec<Run> = []
 }
 /// What the next turn goes on from.
 @derive(Eq) pub struct Base { pub session: str = "", pub forks: bool = false, pub at: str = "" }
 
-priv struct Room { chat: Chat, session: str = "", forks: bool = false, at: str = "", talk: Conversation }
+priv struct Room {
+    chat: Chat, session: str = "", forks: bool = false, at: str = "", talk: Conversation, runs: Vec<Run> = []
+}
 /// Somebody with windows.
 priv struct Client {
     number: u64
@@ -77,19 +100,95 @@ pub struct Book {
 }
 pub fn Book.new() -> Book { Book {} }
 
-/// Puts in what was kept. A turn that ran when the server ended isn't running any more.
+/// Puts in what was kept. A turn that ran when the server ended goes on, if its program can be found again.
 pub fn Book.load(mut b: Book, move kept: Vec<Kept>, now: u64) {
     for k in move kept {
-        let talk = Conversation { id: k.chat.id.clone(), entries: k.entries.clone(), queue: k.queue.woken() }
+        let talk = Conversation { id: k.chat.id.clone(), entries: k.entries.clone() }
         let chat = k.chat.clone()
-        if chat.standing is .Working {
+        let open = if chat.standing is .Working && talk.turn_start() is .Some(i) { talk.entries[i].id.clone() } else {
+            ""
+        }
+        let runs = [Run { taken: r.taken + 1, ..r.clone() } for r in k.runs if r.taken < MOST_TAKEN]
+        // Without a name nothing was started, and only the turn that is open still has to be.
+        runs.retain { r => !r.name.is_empty() || r.turn == open }
+        let goes_on = !open.is_empty() && runs.any({ r => r.turn == open })
+        talk.queue = if goes_on { k.queue.clone() } else { k.queue.woken() }
+        if goes_on {
             talk.phase = .Working
-            talk.receive(.Failed("Miso quit while this was going on."), now)
+            talk.receive(.Reading(false), now)
+        } else if chat.standing is .Working {
+            talk.phase = .Working
+            talk.receive(.Failed(CUT_OFF), now)
             chat.standing = .Failed
-            b.changed.push(chat.id.clone())
         } else if chat.standing is .Failed { chat.standing = .Idle }
-        b.rooms.push(Room { chat, session: k.session.clone(), forks: k.forks, at: k.at.clone(), talk })
+        if !runs.is_empty() || k.chat.standing is .Working { b.mark(chat.id) }
+        let harness = chat.harness
+        for run in runs {
+            if run.name.is_empty() { continue }
+            b.jobs.push(.Resume {
+                chat: chat.id.clone(), turn: run.turn.clone(), harness, folder: chat.folder.clone(), run: run.clone()
+                is_over: run.turn != open
+            })
+        }
+        b.rooms.push(Room { chat, session: k.session.clone(), forks: k.forks, at: k.at.clone(), talk, runs })
+        // After what still ends in this chat.
+        if goes_on && b.run(k.chat.id, open) is .Some(r) && r.name.is_empty() { b.begin_again(k.chat.id, open) }
     }
+}
+/// What a turn says whose program nobody finds any more.
+pub const CUT_OFF: str = "Miso quit while this was going on."
+/// Has a turn started from the beginning, of which no program ever began.
+pub fn Book.begin_again(mut b: Book, chat: ChatId, turn: str) {
+    let i = b.place(chat) ?? return
+    let e = b.rooms[i].talk.entries.find_index({ e => e.id == turn }) ?? return
+    let is_open = b.rooms[i].talk.phase is .Working && b.rooms[i].talk.turn_start() == .Some(e)
+    let .Prompt(text) = b.rooms[i].talk.entries[e].block.clone() else { return b.end_run(chat, turn) }
+    if !is_open { return b.end_run(chat, turn) }
+    let files = b.rooms[i].talk.entries[e].files.clone()
+    b.wants_turn(i, turn, Message { text, files })
+}
+priv fn Book.wants_turn(mut b: Book, i: u64, turn: str, message: Message) {
+    let c = b.rooms[i].chat.clone()
+    let taken = if b.run(c.id, turn) is .Some(r) { r.taken } else { 0 }
+    b.rooms[i].runs.retain { r => r.turn != turn }
+    b.rooms[i].runs.push(Run { turn: turn.clone(), taken })
+    b.jobs.push(.Turn {
+        chat: c.id.clone(), turn: turn.clone(), harness: c.harness, folder: c.folder.clone(), model: c.model.clone()
+        effort: b.effort_of(c), message: message.clone()
+    })
+    b.mark(c.id)
+}
+pub fn Book.run(b: Book, chat: ChatId, turn: str) -> Option<Run> {
+    let i = b.place(chat) ?? return .None
+    let r = b.rooms[i].runs.find_index({ r => r.turn == turn }) ?? return .None
+    .Some(b.rooms[i].runs[r].clone())
+}
+/// Changes what is known of the program of a turn.
+pub fn Book.change_run(mut b: Book, chat: ChatId, turn: str, change: (mut Run) -> ()) {
+    let i = b.place(chat) ?? return
+    let r = b.rooms[i].runs.find_index({ r => r.turn == turn }) ?? return
+    change(mut b.rooms[i].runs[r])
+    b.mark(chat)
+}
+/// The program of this turn is gone, and all that it said is in the entries.
+pub fn Book.end_run(mut b: Book, chat: ChatId, turn: str) {
+    let i = b.place(chat) ?? return
+    b.rooms[i].runs.retain { r => r.turn != turn }
+    b.mark(chat)
+}
+/// The names of all programs that may still be there.
+pub fn Book.run_names(b: Book) -> Vec<str> {
+    let out: Vec<str> = []
+    for room in b.rooms { for r in room.runs { if !r.name.is_empty() { out.push(r.name.clone()) } } }
+    out
+}
+/// Of the messages that were on their way when the last server ended, the agent has these. The others are still to be
+/// given to it.
+pub fn Book.has_given(mut b: Book, chat: ChatId, had: [u64]) {
+    let i = b.place(chat) ?? return
+    b.rooms[i].talk.touch_queue()
+    b.rooms[i].talk.queue.has_given(had)
+    b.mark(chat)
 }
 /// Puts in how the chats were arranged.
 pub fn Book.load_sidebar(mut b: Book, move sidebar: Sidebar) { b.sidebar = move sidebar }
@@ -104,6 +203,7 @@ pub fn Book.kept(b: Book, id: ChatId) -> Option<Kept> {
     .Some(Kept {
         chat: r.chat.clone(), session: r.session.clone(), forks: r.forks, at: r.at.clone()
         entries: r.talk.entries.clone(), queue: r.talk.queue.clone()
+        runs: r.runs.clone()
     })
 }
 /// Where the agent of a chat works, if there is such a chat.
@@ -256,13 +356,8 @@ fn Book.turn(mut b: Book, i: u64, message: Message, now: u64) {
     b.rooms[i].talk.begin(message, now)
     b.rooms[i].chat.standing = .Working
     b.rooms[i].chat.changed = now
-    let c = b.rooms[i].chat.clone()
     let turn = b.rooms[i].talk.entries[b.rooms[i].talk.entries.len() - 1].id.clone()
-    b.jobs.push(.Turn {
-        chat: c.id.clone(), turn, harness: c.harness, folder: c.folder.clone(), model: c.model.clone()
-        effort: b.effort_of(c), message: message.clone()
-    })
-    b.mark(c.id)
+    b.wants_turn(i, turn, message)
     b.list_again()
 }
 /// A turn is over. What the person wrote meanwhile is next.
