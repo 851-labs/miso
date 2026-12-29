@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Characters that can’t be seen, or that turn the text around them, have an orange mark with their number in the code editor and in diffs, so code can’t read differently from what it does
 - Links in chats, consoles and terminals open only when they say openly where they lead: not with a user name before the host, or with characters that turn text around. Titles that programs give a terminal lose such characters too, in the Metal prototype.
 - What waits for an agent of Miso stands over the message box: edit it, remove it, drag it to another place, or send it now to the agent that works. Shift-Command-Return sends what you type that way at once, with Claude Code, Codex and OpenCode, in the Metal prototype.
 - The cursor fits what it is over: an I-beam over text, a hand over links, arrows over dividers, with only one where a divider can’t go further, and an arrow over everything else. It no longer stays an I-beam after a file closes, or an arrow over text, in the Metal prototype.
@@ -9,6 +10,7 @@
 - Archive chats in Miso with the button in their row or ⌃⌘A, find them again under Archived at the end of the sidebar, and pin chats to its top, in the Metal prototype.
 - Make sections of your own in the sidebar of Miso, and drag chats and sections to where you want them, in the Metal prototype.
 - Choose in Miso beside the model how hard it thinks, for models that say what they take, and a default for new chats in the settings, in the Metal prototype.
+- In Miso you can go on from any turn in a new chat, go back to before a message with its text and files in the box again, and retry a turn that failed or was stopped, in the Metal prototype.
 - Miso has terminals: Command-T opens one beside a chat, in its folder, and its shell goes on when you close the window, in the Metal prototype.
 - A picture that you zoom in Miso grows to the edges of the window, under its title and glass buttons, in the Metal prototype.
 - The path over a file starts at the first folder in the project, without the project itself, in Miso and in Miso Code, in the Metal prototype.

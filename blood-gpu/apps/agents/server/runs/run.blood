@@ -5,6 +5,8 @@ namespace agents.server.runs
 priv const SLICE_NS: u64 = 40_000_000
 /// How long a harness has to end by itself after its last word. It writes down the session meanwhile.
 priv const LAST_MS: u64 = 4_000
+/// A person who stops an agent waits for this if they wrote something else already.
+priv const FAREWELL_MS: u64 = 1_500
 /// The longest line. A picture that an agent looks at is one.
 priv const MOST_LINE: u64 = 134_217_728
 
@@ -41,6 +43,7 @@ priv fn run_one(
         order.files = given
         report(hall, turn.run, [agents.server.harness.Word { events: [.Kept(kept)] }])
     }
+    order.name = new_name()
     let launch = agents.server.harness.launch(order)
     let cmd = std.sys.command(turn.program)
     cmd.args = launch.args.clone()
@@ -64,8 +67,17 @@ priv fn run_one(
     let site: Option<Site> = .None
     let is_over = false
     let until: u64 = 0
+    // Once the person stopped it, the harness has until then to write down how far it got.
+    let farewell: u64 = 0
     let was_stopped = loop {
-        if !goes_on(hall, turn.run) { break true }
+        if farewell == 0 && !goes_on(hall, turn.run) {
+            let last = talk.farewell()
+            if is_over || last.answer.is_empty() && last.calls.is_empty() { break true }
+            farewell = worker.clock_millis() + FAREWELL_MS
+            if site is .Some(there) { let _ = there.ask_all(last.calls, mut talk) }
+            if (try child.write_all(last.answer)) is .Err(_) { break true }
+        }
+        if farewell > 0 && worker.clock_millis() > farewell { break true }
         if is_over && worker.clock_millis() > until { break true }
         if !is_over && talk.can_steer() {
             for one in hand_over(hall, turn.run) {
@@ -80,11 +92,15 @@ priv fn run_one(
                     // If this fails the program has ended, which is found out below, and the message is unsure.
                     let _ = try child.write_all(word.answer)
                 }
-                if site is .Some(there) && there.ask_all(word.calls, talk, name) is .Some(no) {
+                let words = [word.clone()].to_vec()
+                if site is .Some(there) {
+                    let came = there.ask_all(word.calls, mut talk)
                     // Without an answer it may have it all the same.
-                    word = if no.is_refusal { talk.declined(one.id) } else { no.word.clone() }
+                    if came.end is .Refused(_) { words = [talk.declined(one.id)] }
+                    if came.end is .Silent { words.push(unreachable(name)) }
+                    words.append_move(came.words)
                 }
-                report(hall, turn.run, [word])
+                report(hall, turn.run, words)
             }
         }
         let more = if ears.len() > 0 { try hear_site(mut ears[0], mut said) } else {
@@ -111,12 +127,18 @@ priv fn run_one(
             }
             let line = if site is .None { all.clone() } else { event_of(all) ?? continue }
             let w = talk.hear(line)
-            if site is .Some(there) && there.ask_all(w.calls, talk, name) is .Some(no) {
-                words.push(no.word.clone())
-            }
             // If it doesn't listen any more, it is about to end, and that is noticed.
             if !w.answer.is_empty() { let _ = try child.write_all(w.answer) }
+            let calls = w.calls.clone()
             words.push(move w)
+            if site is .Some(there) {
+                let came = there.ask_all(calls, mut talk)
+                words.append_move(came.words)
+                match came.end {
+                    .Done => {}, .Refused(why) => words.push(talk.refused(why))
+                    .Silent => words.push(unreachable(name))
+                }
+            }
         }
         // The next turn of the chat may have begun already, and nothing late belongs to that.
         if is_over { for i in 0..words.len() { words[i].events.clear() } }
@@ -151,6 +173,14 @@ priv fn steered(
     order.files = given
     keep_files(hall, .new(turn.chat), one.id, kept)
     .Some(order)
+}
+/// A UUID, or nothing where there is no chance to be had.
+priv fn new_name() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) ?? return ""
+    b[6] = b[6] & 0x0f | 0x40
+    b[8] = b[8] & 0x3f | 0x80
+    let h = std.enc.hex_str(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
 }
 /// Like `read_stdout_within`, with what the site says: zero is the end.
 priv fn hear_site(

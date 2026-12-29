@@ -17,8 +17,17 @@ priv fn cell(line: [u8], at: u64, col: u64, tab: u64) -> Cell {
     let b = line[at]
     if b == '\t' { return Cell { at, end: at + 1, col, wide: tab - col % tab } }
     if b < 0x80 && (at + 1 == line.len() || line[at + 1] < 0x80) { return Cell { at, end: at + 1, col, wide: 1 } }
-    let (cp, _) = ui.utf8_scalar(line, at, line.len())
-    Cell { at, end: ui.next_utf8_cluster(line, at, line.len()), col, wide: if is_wide(cp) { 2 } else { 1 } }
+    let (cp, n) = ui.utf8_scalar(line, at, line.len())
+    let end = ui.next_utf8_cluster(line, at, line.len())
+    let wide: u64 = if is_hidden(cp) && is_marked(line, at, col) { mark_wide(cp) } else if is_wide(cp) { 2 } else { 1 }
+    // What belongs to a letter and can't be seen has a mark after it.
+    let i = at + n
+    while i < end {
+        let (c, n) = ui.utf8_scalar(line, i, end)
+        if is_hidden(c) && is_marked(line, i, col) { wide += mark_wide(c) }
+        i += n
+    }
+    Cell { at, end, col, wide }
 }
 
 /// The column that byte `at` starts in.
@@ -98,61 +107,81 @@ pub fn wrap(line: [u8], cols: Option<u64>, tab: u64) -> Wrapped {
     }
     Wrapped { starts: move starts, hang }
 }
-/// Whether a line surely needs one row. No character has fewer bytes than columns, but for a tab.
-priv fn fits(line: [u8], cols: u64) -> bool { line.len() <= cols && std.bytes.count_byte(line, '\t') == 0 }
-
-/// A stretch of a line as it is drawn: tabs are spaces, and characters that can't be seen have a picture.
-struct Drawn {
-    text: str
-    /// The bytes after each character that was replaced, in the line and in `text`.
-    priv jumps: Vec<(u64, u64)> = []
+/// Whether a line surely needs one row.
+priv fn fits(line: [u8], cols: u64) -> bool { std.bytes.count_byte(line, '\t') == 0 && most_columns(line, 1) <= cols }
+/// At least as many columns as a line has, without going through its characters.
+pub fn most_columns(line: [u8], tab: u64) -> u64 {
+    let n = line.len() + std.bytes.count_byte(line, '\t') * (tab - 1)
+    // Only a mark is wider than the bytes it stands for, at most three times.
+    if has_wide_marks(line) { n + 2 * line.len() } else { n }
 }
+
+/// A character that is drawn as something else: its bytes in the stretch, and those of what is drawn.
+@derive(Copy) struct Jump {
+    from: u64
+    to: u64
+    text_from: u64
+    text_to: u64
+    /// What a caret steps over at once: the character, and the one it belongs to.
+    whole: (u64, u64)
+    /// It is a mark for a character that can't be seen, not a tab.
+    mark: bool
+}
+/// A stretch of a line as it is drawn: tabs are spaces, and characters that can't be seen have a mark.
+struct Drawn { text: str, jumps: Vec<Jump> = [] }
 /// `line[lo..hi]` as it is drawn. The stretch starts in column `col`.
 fn drawn(line: str, lo: u64, hi: u64, col: u64, tab: u64) -> Drawn {
     let bytes: [u8] = line
     let d = Drawn { text: "" }
     let from = lo
-    let here = col
+    // The last place whose column is known.
+    let known = Stop { at: lo, col }
     for at in lo..hi {
         let b = bytes[at]
-        if b >= 0x20 && b != 0x7f { continue }
+        if b >= 0x20 && b < 0x7f || b != '\t' && !(may_hide(b) && is_marked(bytes[lo..hi], at - lo, col)) { continue }
         d.text.push(line[from..at])
+        let text_from = d.text.len()
+        let to = at + 1
+        let whole = (at - lo, to - lo)
         if b == '\t' {
-            here = column_from(bytes, from, here, at, tab)
+            let here = column_from(bytes, known.at, known.col, at, tab)
             let wide = tab - here % tab
             for _ in 0..wide { d.text.push(" ") }
-            here += wide
+            known = Stop { at: to, col: here + wide }
         } else {
-            here = column_from(bytes, from, here, at + 1, tab)
-            d.text.push(std.text.from_scalar(if b == 0x7f { 0x2421u32 } else { 0x2400u32 + b.to_u32() }))
+            let (c, n) = ui.utf8_scalar(bytes, at, hi)
+            to = at + n
+            d.text.push(mark_of(c))
+            let n = d.jumps.len()
+            if n > 0 && d.jumps[n - 1].whole.1 >= to - lo { whole = d.jumps[n - 1].whole } else {
+                let start = ui.prev_utf8_cluster(bytes, lo, to)
+                whole = (start - lo, ui.next_utf8_cluster(bytes, start, hi) - lo)
+            }
         }
-        from = at + 1
-        d.jumps.push((from - lo, d.text.len()))
+        from = to
+        d.jumps.push(Jump { from: at - lo, to: to - lo, text_from, text_to: d.text.len(), whole, mark: b != '\t' })
     }
     d.text.push(line[from..hi])
     move d
 }
-/// The byte of `text` for a byte of the stretch, and back. Inside a tab it's the nearer side.
+/// A letter as it is drawn alone.
+pub fn letter_drawn(letter: str) -> str { drawn(letter, 0, letter.len(), 1, 1).text }
+/// The byte of `text` for a byte of the stretch, and back. Inside a character that was replaced it's the nearer side.
 fn Drawn.to_text(d: Drawn, at: u64) -> u64 {
-    let (a, b): (u64, u64) = (0, 0)
-    for j in d.jumps {
-        if j.0 > at { break }
-        a = j.0
-        b = j.1
-    }
-    b + (at - a)
+    let n = std.slice.partition_point(d.jumps, { j => j.to <= at })
+    if n == 0 { at } else { d.jumps[n - 1].text_to + (at - d.jumps[n - 1].to) }
 }
 fn Drawn.from_text(d: Drawn, at: u64) -> u64 {
-    let (a, b): (u64, u64) = (0, 0)
-    for j in d.jumps {
-        if j.1 > at {
-            // Up to the character that was replaced, or in it.
-            let before = b + (j.0 - 1 - a)
-            if at <= before { break }
-            return if (at - before) * 2 >= j.1 - before { j.0 } else { j.0 - 1 }
-        }
-        a = j.0
-        b = j.1
+    let n = std.slice.partition_point(d.jumps, { j => j.text_to <= at })
+    let out = if n == 0 { at } else { d.jumps[n - 1].to + (at - d.jumps[n - 1].text_to) }
+    if n < d.jumps.len() && at > d.jumps[n].text_from {
+        let j = d.jumps[n]
+        out = if (at - j.text_from) * 2 >= j.text_to - j.text_from { j.to } else { j.from }
     }
-    a + (at - b)
+    // A caret never stands between a letter and a mark that belongs to it.
+    for i in std.num.max(n, 1) - 1..std.num.min(n + 1, d.jumps.len()) {
+        let (lo, hi) = d.jumps[i].whole
+        if lo < out && out < hi { return if at - d.to_text(lo) < d.to_text(hi) - at { lo } else { hi } }
+    }
+    out
 }
