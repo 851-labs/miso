@@ -12,13 +12,13 @@
 ./b build git.main           # build an app and don't start it
 ./b pixelbook [section] [flags]  # build and open Pixelbook
 ./b pixelbook changes --bench  # replay an interaction and print a report as JSON
-./b pictures [name ...]       # compare sections and Miso Code with the approved pictures
+./b pictures [name ...]       # compare sections and Miso Text with the approved pictures
 ./b review [section ...]      # capture sections of Pixelbook in every look, into build/review/sheet.png
 ./b file-explorer [FOLDER]    # the File Explorer, on your own files, where nothing is deleted. --samples for made-up ones
 ./b build-app                # Miso, with Claude Code, Codex and OpenCode. --samples for made-up chats
 ./b git                      # Miso Git. For now its repository is made up
 ./b pack file-explorer        # build an app into build/file-explorer.miso-app, a file that Miso Multiplexer installs
-./b drive start code FOLDER   # run an app without a window and drive it from the command line, see below
+./b drive start text FOLDER   # run an app without a window and drive it from the command line, see below
 ./b hot [flags]              # open Pixelbook and load every saved change into it
 python3 scripts/measure.py   # time clean and incremental builds, about a minute
 ./b headers                  # write the headers that the engine's C and Metal share with its Blood
@@ -53,14 +53,14 @@ build/multiplexer remove --apps /tmp/apps file-explorer
 ### Show a change to the person who asked for it
 
 ```sh
-./b preview code --says "The headers of functions stay in sight"   # your version, beside the installed one
-./b install code                                                   # once it is approved and on main
+./b preview text --says "The headers of functions stay in sight"   # your version, beside the installed one
+./b install text                                                   # once it is approved and on main
 ```
 
 `./b preview` builds the app from your checkout and brings it into the Miso Multiplexer that is open. It comes in a tab behind the one that shows, with a dot, so it takes neither the keyboard nor the window. The installed app stays as it is. `--says` is one line on what to look at: the list of apps shows it, and VoiceOver reads it with the tab. Without it that is the last commit. Run it again after a change, and the pane asks whether to reload.
 
 - Each branch has its own preview of an app. `--name` gives it another name, for two at once. `build/multiplexer list` shows them, and `build/multiplexer remove preview/NAME` takes one away. After a week the next preview does.
-- It is the real app, with the person’s own settings and files. When a change could damage those, or needs an example, name a trial after `--`, as in `./b preview code -- --data /tmp/trial /tmp/project`. A pane takes only words without a `|`.
+- It is the real app, with the person’s own settings and files. When a change could damage those, or needs an example, name a trial after `--`, as in `./b preview text -- --data /tmp/trial /tmp/project`. A pane takes only words without a `|`.
 - A change of the kit shows in `./b preview pixelbook`. One of the multiplexer itself can’t be in a pane: `./b preview multiplexer` opens a second window with tabs of its own, which does come to the front.
 - `./b install` puts an app into the multiplexer for good. Raise the version in its `miso.json` first, or a pane that is open doesn’t notice.
 
@@ -99,7 +99,7 @@ A section can follow without `--page`.
 | `--headless` | no window: see [Without a window](#without-a-window). It goes with `--script`, `--shot` and `--bench` |
 | `--size WxH`, `--scale 1` or `2` | the window of `--headless`, in points, and how many pixels a point has |
 | `--listen NAME` | take requests from `./b drive` under this name, only with `--headless` |
-| `--pictures [name ...]`, `--approve` | compare with the approved pictures, or replace them; `./b pictures` runs Pixelbook and Miso Code |
+| `--pictures [name ...]`, `--approve` | compare with the approved pictures, or replace them; `./b pictures` runs Pixelbook and Miso Text |
 | `--wide N` | Pixelbook: how wide the window opens, 820 at least and 1240 without it |
 
 `--light` and `--dark` hold that look. Without them the gallery follows the Mac.
@@ -108,17 +108,17 @@ A section can follow without `--page`.
 
 ## Without a window
 
-For agents, and for everybody who wants to try an app without giving up the screen. The app has its normal state and its real files, but no window, no Dock icon and no menu bar. It needs no permission. Give Miso Code a folder that you made for this: it saves for real.
+For agents, and for everybody who wants to try an app without giving up the screen. The app has its normal state and its real files, but no window, no Dock icon and no menu bar. It needs no permission. Give Miso Text a folder that you made for this: it saves for real.
 
 ```sh
-./b drive start code /Projects/lamp --light   # builds, starts, waits until it rests, prints the name: code-1
+./b drive start text /Projects/lamp --light   # builds, starts, waits until it rests, prints the name: text-1
 ./b drive tree                                # what a screen reader finds
 ./b drive do 'press README.md' 'key cmd+down' 'type Hello ' 'key cmd+s'
 ./b drive shot lamp.png
 ./b drive stop
 ```
 
-`start` takes `agents`, `code`, `file-explorer`, `git`, or `pixelbook`, the app's own flags and `--name NAME`. The other commands mean the only app of this checkout, or the one after `--name`. `list` shows all, and `logs` prints what an app wrote to the terminal, also after its end. `stop --all` ends those that `start` started from this checkout. An app that nobody asks for anything ends after 30 minutes. Miso Code keeps its recent projects in a folder of its own that goes with `stop`, unless `--data` names one. The File Explorer has made-up files here, unless you give it real ones with `--home FOLDER --data FOLDER`, or with `--own --home FOLDER` to try a home as if it were your own: `./b drive box FOLDER` makes them, and the app refuses every folder that isn’t from there, is outside the temporary folders, or has to do with a real home. Miso Git shows a real repository with `--repo FOLDER`, which has to be in such a home: git uses the `.gitconfig` there.
+`start` takes `build-app`, `text`, `file-explorer`, `git`, or `pixelbook`, the app's own flags and `--name NAME`. The other commands mean the only app of this checkout, or the one after `--name`. `list` shows all, and `logs` prints what an app wrote to the terminal, also after its end. `stop --all` ends those that `start` started from this checkout. An app that nobody asks for anything ends after 30 minutes. Miso Text keeps its recent projects in a folder of its own that goes with `stop`, unless `--data` names one. The File Explorer has made-up files here, unless you give it real ones with `--home FOLDER --data FOLDER`, or with `--own --home FOLDER` to try a home as if it were your own: `./b drive box FOLDER` makes them, and the app refuses every folder that isn’t from there, is outside the temporary folders, or has to do with a real home. Miso Git shows a real repository with `--repo FOLDER`, which has to be in such a home: git uses the `.gitconfig` there.
 
 The tree has a line for each control. Groups that say nothing are left out, and long texts are cut without `--full`.
 
@@ -136,13 +136,13 @@ That is the number, the role, the name, `=` the value, `hint` and the help, the 
 
 Menus, alerts and file dialogs of macOS don't open. The tree shows what they would, at the top. `do 'pick 2'` takes an item or button by its number, or fills a submenu that says `(opens)`, `pick 0` closes it, and `do 'choose /Projects/lamp'` answers a file dialog, or the photo picker with an image. `side press Accounts` works in the window that the tree calls `beside`.
 
-What it can't show or do: the title bar, the menu bar and its shortcuts that macOS handles itself, input methods, dragging files in, and VoiceOver. The clipboard is the app's own and starts empty. Pictures don't have what macOS draws. Links and Reveal in Finder do nothing, and Pixelbook's Benchmarks page needs a window. What Miso Code deletes goes to `trash` in its `--data` folder and not to the person's Trash. Undo brings it back while the app runs. After that the folder is gone, unless `--data` named it.
+What it can't show or do: the title bar, the menu bar and its shortcuts that macOS handles itself, input methods, dragging files in, and VoiceOver. The clipboard is the app's own and starts empty. Pictures don't have what macOS draws. Links and Reveal in Finder do nothing, and Pixelbook's Benchmarks page needs a window. What Miso Text deletes goes to `trash` in its `--data` folder and not to the person's Trash. Undo brings it back while the app runs. After that the folder is gone, unless `--data` named it.
 
 The app listens on a socket in `miso-drive` in the person's folder for temporary files, which nobody else can open. `pkg/replay/drive.blood` has the requests. A bench without a window doesn’t wait for pictures, unless its script has a `shot`: like in a window, they come some frames later. Everything else without a window waits, so captures are complete. In the report of `--headless --bench`, `present` includes the wait for the GPU, a timer makes the gaps, and nothing was shown. Compare its CPU times only with those of other headless runs.
 
 ## Pictures
 
-`./b pictures` draws every section of Pixelbook and a few windows of Miso Code, light and dark, and compares them with `pictures/`. It needs no window and no permission, and takes seconds. The clock moves by the same step in every frame, so the same code gives the same pixels. For what changed it writes the approved picture, the new one and the changed pixels in red side by side to `build/pictures/NAME.diff.png`, and fails. What has no approved picture yet is only listed, with its picture in `build/pictures`. Look at them, then run it with `--approve`. Names limit both to those sections and stories. `build/pixelbook --headless --pictures --size 580x4600` draws the sections as wide as a window of 820 shows them, to look at and not to approve. A story outside the main ones, like `markdown`, is drawn when it is named.
+`./b pictures` draws every section of Pixelbook and a few windows of Miso Text, light and dark, and compares them with `pictures/`. It needs no window and no permission, and takes seconds. The clock moves by the same step in every frame, so the same code gives the same pixels. For what changed it writes the approved picture, the new one and the changed pixels in red side by side to `build/pictures/NAME.diff.png`, and fails. What has no approved picture yet is only listed, with its picture in `build/pictures`. Look at them, then run it with `--approve`. Names limit both to those sections and stories. `build/pixelbook --headless --pictures --size 580x4600` draws the sections as wide as a window of 820 shows them, to look at and not to approve. A story outside the main ones, like `markdown`, is drawn when it is named.
 
 The accent color is always blue. What macOS draws isn't in them: menus and the title bar. For those, use `./b review`.
 

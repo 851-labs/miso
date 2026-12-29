@@ -1,0 +1,200 @@
+/// Asking where a name comes from, and what the answers do.
+namespace miso_text.client.definitions
+
+/// Most answers are there sooner, and words that only flash would be in the way.
+priv const LATE_MS: i64 = 400
+priv const HUSH_MS: i64 = 1800
+
+/// Gives the place that the person goes to.
+pub fn State.on(
+    mut n: State, now: Now, tabs: miso_text.client.tabs.State, move m: Msg, mut cmds: ui.Cmds<Msg>
+) -> Option<miso_text.client.document.Stop> {
+    match move m {
+        .Heard(all) => n.news.append_move(move all)
+        .Slow(t) => if n.seek is .Some(q) && q.ticket == t && is_waiting(q, now, tabs) {
+            n.say("Reading the project…", .None, mut cmds)
+        }
+        .Hush(said) => if n.said == said { n.close(mut cmds) }
+        .Pop(m) => cmds.scope({ (move m: kit.PopMsg) -> Msg => .Pop(m) }) { mut c => n.pop.on(m, mut c) }
+        .List(m) => {
+            let out = cmds.scope({ (move m: kit.list.Msg) -> Msg => .List(move m) }) { mut c =>
+                n.list.on(move m, mut c)
+            }
+            let .Some(.Opened(id)) = move out else { return .None }
+            let i = std.num.parse_u64(id) ?? return .None
+            if i >= n.places.len() { return .None }
+            let to = stop_at(n.places[i])
+            n.pop = .Closed
+            return .Some(n.jump(tabs, to))
+        }
+    }
+    .None
+}
+priv fn stop_at(p: miso_text.shared.definitions.Place) -> miso_text.client.document.Stop {
+    miso_text.client.document.Stop { path: p.path.clone(), line: p.span.line.to_u64(), col: p.span.start.to_u64() }
+}
+
+/// Nothing else happened since the question.
+priv fn is_waiting(q: Seek, now: Now, tabs: miso_text.client.tabs.State) -> bool {
+    stop(tabs) is .Some(at) && at == q.from && now.edits == q.edits && now.is_free
+}
+/// The caret is still where the words are about it.
+priv fn State.is_under(n: State, tabs: miso_text.client.tabs.State) -> bool {
+    let u: view miso_text.client.document.Stop = n.under
+    stop(tabs) is .Some(now) && now.path == u.path && now.line == u.line && now.col >= u.col
+        && now.col <= u.col + n.wide
+}
+/// Asks and hears, once everything else of a message is done. Gives the place that an answer leads to. When the window
+/// has gone there, `settle` follows.
+pub fn State.run(
+    mut n: State, now: Now, root: str, mut tabs: miso_text.client.tabs.State, mut cmds: ui.Cmds<Msg>
+) -> Option<miso_text.client.document.Stop> needs { miso_text.shared.definitions.Service } {
+    if n.root != root {
+        let (said, versions, round) = (n.said, n.versions, n.round + 1)
+        n = State { root: root.clone(), said, versions, round }
+        miso_text.shared.definitions.Service.follow(root)
+    }
+    n.follow_edits(mut tabs)
+    if std.mem.replace(mut n.asks, false) { n.ask(now, tabs, mut cmds) }
+    let goes: Option<miso_text.client.document.Stop> = .None
+    loop {
+        let news = std.mem.replace(mut n.news, [])
+        news.append_move(miso_text.shared.definitions.Service.take())
+        if news.is_empty() { break }
+        // Once one leads somewhere, nothing is asked any more.
+        for heard in news { if n.hear(now, tabs, heard, mut cmds) is .Some(to) { goes = .Some(move to) } }
+    }
+    goes
+}
+/// Brings the texts and the panel up to date with what is on screen now. Tells whether the list in the panel should
+/// have the keyboard.
+pub fn State.settle(mut n: State, mut tabs: miso_text.client.tabs.State, mut cmds: ui.Cmds<Msg>) -> bool {
+    tabs.arrive({ f => has_names(f) }, cmds.now())
+    // Words about a name that isn't at the caret any more.
+    if n.pop.is_open() && n.places.is_empty() && !n.is_under(tabs) { n.close(mut cmds) }
+    n.note_stop(tabs)
+    n.pin_stops(mut tabs)
+    n.pop.is_open() && n.is_new
+}
+/// The keyboard went to `id`.
+pub fn State.took(mut n: State, id: ui.Id) { if id == places_id() { n.is_new = false } }
+
+priv fn State.ask(
+    mut n: State, now: Now, tabs: miso_text.client.tabs.State, mut cmds: ui.Cmds<Msg>
+) needs { miso_text.shared.definitions.Service } {
+    let .Some(from) = stop(tabs) else { return }
+    let .Some(i) = tabs.shown_at() else { return }
+    if !has_names(tabs.files()[i]) { return }
+    n.keep_texts(tabs)
+    let word = ""
+    let at = tabs.files()[i].text().here()
+    n.under = from.clone()
+    n.wide = 1
+    if tabs.files()[i].text().name_at(at) is .Some((lo, hi)) {
+        word = tabs.files()[i].text().buffer.slice(lo, hi)
+        n.under.col = from.col - (at - lo)
+        n.wide = hi - lo
+    }
+    let version = if n.kept.find_index({ k => k.0 == from.path }) is .Some(k) { n.kept[k].1 } else { 0 }
+    let ticket = miso_text.shared.definitions.Service.find(
+        miso_text.shared.definitions.Spot { path: from.path.clone(), version, at }
+    )
+    n.seek = .Some(Seek { ticket, from: move from, word: move word, edits: now.edits })
+    cmds.after(std.time.millis(LATE_MS), .Slow(ticket))
+}
+/// Gives the service the texts that aren't those on the disk, and takes back those that are again.
+priv fn State.keep_texts(mut n: State, tabs: miso_text.client.tabs.State) needs {
+    miso_text.shared.definitions.Service
+} {
+    let old = std.mem.take(mut n.kept)
+    let kept: Vec<(str, u64, str)> = []
+    for f in tabs.files() {
+        if !has_names(f) { continue }
+        let b: view text.Buffer = f.text().buffer
+        // One with other line ends has its names at other bytes, too.
+        if !f.is_changed() && (b.ending == .Lf || b.line_count() == 1) { continue }
+        if old.find_index({ k => k.0 == f.path() }) is .Some(i) {
+            let (path, version, words) = old.swap_remove(i) ?? continue
+            if b.is_text(words) {
+                kept.push((path, version, words))
+                continue
+            }
+        }
+        n.versions += 1
+        let words = b.to_str()
+        miso_text.shared.definitions.Service.keep(f.path().to_owned(), n.versions, words)
+        kept.push((f.path().to_owned(), n.versions, words))
+    }
+    for (path, _, _) in old { miso_text.shared.definitions.Service.let_go(path) }
+    n.kept = move kept
+}
+
+priv fn State.hear(
+    mut n: State, now: Now, tabs: miso_text.client.tabs.State, heard: miso_text.shared.definitions.Heard
+    mut cmds: ui.Cmds<Msg>
+) -> Option<miso_text.client.document.Stop> needs { miso_text.shared.definitions.Service } {
+    if !(n.seek is .Some(q) && q.ticket == heard.ticket) { return .None }
+    let .Some(q) = std.mem.replace(mut n.seek, .None) else { return .None }
+    if !is_waiting(q, now, tabs) { return .None }
+    match heard.event {
+        .Outdated => n.close(mut cmds)
+        .Busy => n.say("Too much to do already. Try again in a moment.", .Some(HUSH_MS), mut cmds)
+        .Found(a) => {
+            if a.places.is_empty() || a.word != q.word {
+                let words = if q.word.is_empty() { "No name here" } else { "No definition found for “${q.word}”" }
+                n.say(words, .Some(HUSH_MS), mut cmds)
+            } else if a.is_home {
+                let ticket = miso_text.shared.definitions.Service.uses(a.word, a.places[0])
+                n.seek = .Some(Seek { ticket, of: .Uses, ..q })
+                cmds.after(std.time.millis(LATE_MS), .Slow(ticket))
+            } else if a.places.len() == 1 && a.is_sure {
+                n.pop = .Closed
+                return .Some(n.jump(tabs, stop_at(a.places[0])))
+            } else { n.show_places(counted(a.places.len(), "definition", q.word), a.places, now.icons, mut cmds) }
+        }
+        .Uses { places, missing } => {
+            let len = places.len()
+            let title = match missing {
+                .Nothing => counted(len, "use", q.word)
+                .More => "The first $len uses of “${q.word}”"
+                .Unread => "${counted(len, "use", q.word)}. Some files couldn’t be read."
+            }
+            if len > 0 { n.show_places(title, places, now.icons, mut cmds) }
+            else if missing == .Unread { n.say(title, .Some(HUSH_MS), mut cmds) }
+            else { n.close(mut cmds) }
+        }
+    }
+    .None
+}
+priv fn counted(n: u64, what: str, word: str) -> str { "$n $what${if n == 1 { "" } else { "s" }} of “$word”" }
+
+/// Opens the panel under the name. One that is there stays where it is.
+priv fn State.open(mut n: State) {
+    if !n.pop.is_open() { n.pop = .Opening { anchor: under_id() } }
+    n.said += 1
+}
+priv fn State.say(mut n: State, words: str, hush: Option<i64>, mut cmds: ui.Cmds<Msg>) {
+    n.open()
+    n.title = words.clone()
+    n.places = []
+    n.is_new = false
+    if hush is .Some(ms) { cmds.after(std.time.millis(ms), .Hush(n.said)) }
+}
+priv fn State.show_places(
+    mut n: State, title: str, places: Vec<miso_text.shared.definitions.Place>, icons: file_icons.Icons
+    mut cmds: ui.Cmds<Msg>
+) {
+    n.open()
+    n.title = title.clone()
+    n.places = places.clone()
+    n.is_new = true
+    n.list.show([
+        kit.list.Item {
+            id: "$i", title: "${wording.file_name(places[i].path)}:${places[i].span.line + 1}"
+            detail: wording.folder_of(places[i].path), note: places[i].text.clone()
+            symbol: icons.icon_of(wording.file_name(places[i].path))
+        } for i in 0..places.len()
+    ])
+    n.list.choose("0", cmds.now())
+}
+priv fn State.close(mut n: State, mut cmds: ui.Cmds<Msg>) { n.pop.dismiss(mut cmds) }

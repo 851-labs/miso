@@ -1,0 +1,212 @@
+/// What a file has to do with the disk: its text is read, saved and asked about, and other programs change it too.
+namespace miso_text.client.document
+
+/// `text` is what goes to the disk, as the editor's `version`. `again` is for a second wish to save meanwhile.
+/// It goes to that `copy` of the file, or with 0 to the file.
+/// `auto` is as in `State.save`.
+struct Saving {
+    ticket: core.Ticket, text: str, version: editor.Version, again: bool = false, copy: u64 = 0, auto: bool = false
+}
+
+pub enum Answer {
+    Nothing
+    /// It has a text now, which gets its looks with `dress`.
+    Read
+    /// Its text is on the disk. After `SaveCopy` it is the copy from now on, and no longer the file that it `was`.
+    Saved { was: Option<str> }
+    /// Something is already at the place for this copy.
+    Taken(u64)
+    /// It couldn't be saved. Without a reason the bar over the text asks what to do.
+    Refused(Option<miso_text.shared.project.Fault>)
+}
+/// Whether an answer with this ticket is about it. The service for settings answers about files of the person's own.
+pub fn State.waits_for(f: State, ticket: core.Ticket) -> bool {
+    f.own is .None && (f.asked == .Some(ticket) || f.is_saved_by(ticket))
+}
+fn State.is_saved_by(f: State, ticket: core.Ticket) -> bool {
+    match f.saving { .Some(w) => w.ticket == ticket, .None => false }
+}
+/// Takes an answer of the service for the project.
+pub fn State.hear(
+    mut f: State, root: str, ticket: core.Ticket, move event: miso_text.shared.project.Event
+) -> Answer needs { miso_text.shared.project.Look, miso_text.shared.project.Write, settings.Service } {
+    match move event {
+        .Read { contents, stamp, .. } => {
+            f.read(move contents, stamp)
+            .Read
+        }
+        .Picture { width, height, stamp, .. } => {
+            f.read_picture(width, height, stamp)
+            .Nothing
+        }
+        .Saved { stamp, .. } => {
+            let copy = f.copy_number()
+            let was: Option<str> = if copy > 0 { .Some(f.path.clone()) } else { .None }
+            if copy > 0 { f.become_copy(copy) }
+            f.saved(root, stamp)
+            .Saved { was }
+        }
+        .Failed { why, .. } => if f.asked == .Some(ticket) {
+            f.fail_read(why)
+            .Nothing
+        } else {
+            let copy = f.copy_number()
+            f.saving = .None
+            if why is .Changed && copy > 0 && copy < COPIES { return .Taken(copy) }
+            // The bar over the text asks what to do then.
+            let news = copy == 0 && (why is .Changed || why is .Missing && f.disk is .Same)
+            if news { f.ask() }
+            .Refused(if news { .None } else { .Some(why) })
+        }
+        .Opened(_) | .Listed { .. } | .Moved { .. } | .Made { .. } | .Trashed { .. } | .Restored { .. }
+        | .Names { .. } | .Branch(_) | .Ignored { .. } | .Recents(_) | .Changed { .. }
+        | .NotShown { .. } | .Again => .Nothing
+    }
+}
+/// The number of the copy that is on its way, or 0.
+priv fn State.copy_number(f: State) -> u64 { match f.saving { .Some(w) => w.copy, .None => 0 } }
+/// The tab is that of the copy from now on.
+priv fn State.become_copy(mut f: State, number: u64) needs { miso_text.shared.project.Look } {
+    let copy = copy_path(f.path, number)
+    miso_text.shared.project.Look.let_go(f.path)
+    f.name = wording.file_name(copy)
+    f.path = move copy
+    f.asked = .None
+}
+/// Nobody has as many of one file.
+priv const COPIES: u64 = 50
+
+/// Reads it. A file with the person's settings gets its text from `feed`.
+pub fn State.ask(mut f: State) needs { miso_text.shared.project.Look } {
+    if f.own is .None { f.asked = .Some(miso_text.shared.project.Look.read(f.path)) }
+}
+
+/// Takes the answer to `ask`. Edits of the person's own stay until they decide.
+pub fn State.read(
+    mut f: State, move contents: miso_text.shared.project.Contents, stamp: miso_text.shared.project.Stamp
+) {
+    f.asked = .None
+    if f.body is .Code {
+        // Its own save, which is answered in a moment.
+        if f.saving is .Some(s) && s.text == contents.text { return }
+        if f.stamp == .Some(stamp) {
+            f.disk = .Same
+            return
+        }
+        if f.is_changed() && f.text.buffer.saved() != contents.text {
+            f.disk = .Other { contents: move contents, stamp }
+            return
+        }
+        f.text.read_again(contents.text)
+        f.kept = false
+    } else {
+        f.body = .Code
+        f.text = editor.State.open(contents.text, editor.Options {
+            language: text.Language.of_file(f.path).name(), name: f.name.clone()
+        })
+    }
+    f.disk = .Same
+    f.stamp = .Some(stamp)
+    f.encoding = contents.encoding
+}
+/// It couldn't be read. Text that is there stays.
+pub fn State.fail_read(mut f: State, why: miso_text.shared.project.Fault) {
+    f.asked = .None
+    if f.body is .Code {
+        f.disk = .Lost(why)
+    } else {
+        f.body = .Excuse(why)
+    }
+}
+/// It is an image. A new one at the same place keeps the zoom only if it is as large.
+priv fn State.read_picture(mut f: State, width: u32, height: u32, stamp: miso_text.shared.project.Stamp) {
+    f.asked = .None
+    if f.body is .Code {
+        f.disk = .Lost(.WrongKind)
+        return
+    }
+    let next = Picture { zoom: kit.viewer.Zoom.new(.Never), width, height }
+    if f.body is .Picture(was) {
+        if f.stamp == .Some(stamp) { return }
+        next.turn = was.turn + 1
+        if (was.width, was.height) == (width, height) { next.zoom = was.zoom }
+    }
+    f.body = .Picture(next)
+    f.stamp = .Some(stamp)
+}
+/// The text of the disk in place of the person's own.
+fn State.take_theirs(mut f: State) {
+    let .Other { contents, stamp } = std.mem.replace(mut f.disk, .Same) else { return }
+    f.text.read_again(contents.text)
+    f.kept = false
+    f.stamp = .Some(stamp)
+    f.encoding = contents.encoding
+}
+/// The person's own text stays, and the next save replaces what is on disk.
+fn State.keep_mine(mut f: State) {
+    let .Other { stamp, .. } = std.mem.replace(mut f.disk, .Same) else { return }
+    f.stamp = .Some(stamp)
+    f.kept = true
+}
+
+/// Whether there is something to write and nothing to decide first. A file that was deleted is written anew.
+pub fn State.may_save(f: State) -> bool {
+    match f.disk { .Same => f.is_changed(), .Lost(why) => why is .Missing, .Other { .. } => false }
+}
+/// `root` is the project it belongs to. With `auto` nobody asked for it, and lines being worked on stay as they are.
+pub fn State.save(mut f: State, root: str, auto: bool = false) needs {
+    miso_text.shared.project.Write, settings.Service
+} {
+    if !f.may_save() || f.is_saving() { return }
+    if std.mem.replace(mut f.saving, .None) is .Some(s) {
+        f.saving = .Some(Saving { again: true, auto, ..s })
+        return
+    }
+    let .Some(stamp) = f.stamp else { return }
+    if f.tidy.blanks || f.tidy.last_break { f.text.tidy(editor.Tidy { around: auto, ..f.tidy }) }
+    let (text, version) = f.text.to_save()
+    let contents = miso_text.shared.project.Contents { text: text.clone(), encoding: f.encoding }
+    let ticket = if f.own is .Some(o) {
+        settings.Service.write(o.place, text, o.was)
+    } else if f.disk is .Same {
+        miso_text.shared.project.Write.save(root, f.path, contents, stamp)
+    } else { miso_text.shared.project.Write.create(root, f.path, contents) }
+    f.saving = .Some(Saving { ticket, text: move text, version })
+}
+/// Its text goes to a new file. The answer is `Changed` if there is one already.
+pub fn State.save_copy(mut f: State, root: str, number: u64) needs { miso_text.shared.project.Write } {
+    if f.saving is .Some(_) { return }
+    let (text, version) = f.text.to_save()
+    let ticket = miso_text.shared.project.Write.create(
+        root, copy_path(f.path, number), miso_text.shared.project.Contents { text: text.clone(), encoding: f.encoding }
+    )
+    f.saving = .Some(Saving { ticket, text: move text, version, copy: number })
+}
+/// "src/a.rs" as "src/a copy.rs", "src/a copy 2.rs" and so on.
+pub fn copy_path(path: str, number: u64) -> str {
+    let name = wording.file_name(path)
+    let end = match try name.rfind(".") { .Ok(at) => if at > 0 { at } else { name.len() }, .Err(_) => name.len() }
+    let mark = if number == 1 { "copy" } else { "copy $number" }
+    miso_text.shared.project.join(wording.folder_of(path), "${name[0..end]} $mark${name[end..name.len()]}")
+}
+fn State.saved(
+    mut f: State, root: str, stamp: miso_text.shared.project.Stamp
+) needs { miso_text.shared.project.Write, settings.Service } {
+    let .Some(s) = std.mem.replace(mut f.saving, .None) else { return }
+    f.stamp = .Some(stamp)
+    f.disk = .Same
+    f.text.saved_as(s.version)
+    f.text.buffer.was_mixed = false
+    f.kept = false
+    if s.again { f.save(root, s.auto) }
+}
+
+/// It has another path now. The text, its edits and the carets stay.
+pub fn State.follow(mut f: State, from: str, to: str) needs { miso_text.shared.project.Look } {
+    let .Some(path) = miso_text.shared.project.moved(f.path, from, to) else { return }
+    f.name = wording.file_name(path)
+    f.path = move path
+    if f.body is .Code { f.text.renamed(f.name, text.Language.of_file(f.path).name()) }
+    // An answer about the old path says nothing, and another ending can make something else of it.
+    if f.asked is .Some(_) || !(f.body is .Code) { f.ask() }
+}

@@ -29,7 +29,7 @@ To see one whole path, read `apps/git/shared/repository/service.blood` (the cont
 
 Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `World.at` in `apps/build-app/shared/book/samples` tells it the time, and `take` gives what is due.
 
-A layer can also own its data: it takes it by value, `pub layer Own(move start: Notes): Pad`, and its first line puts it in a lock of its own, `let held: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `code.shared.project`, `settings`, `file_explorer.shared.browser` and `file_explorer.client.views` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, `Works`, which no window has in its `needs` row.
+A layer can also own its data: it takes it by value, `pub layer Own(move start: Notes): Pad`, and its first line puts it in a lock of its own, `let held: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `miso_text.shared.project`, `settings`, `file_explorer.shared.browser` and `file_explorer.client.views` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, `Works`, which no window has in its `needs` row.
 
 Live and Mock run the same contract, such as `apps/file-explorer/shared/browser/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
 
@@ -45,33 +45,33 @@ One rule for every channel and every list that one thread fills and another empt
 
 What a task tells the app is posted under the lock that it was made under: `worker.Far.share` gives a worker's tasks a `Ledger`, which has their state and is their only way to speak. Otherwise another task can get in between, and the app ends with the older news. Answers that only one task gives, or that the app compares by their ticket, need no state in it.
 
-A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/code/server/definitions/room.blood` is an example of both.
+A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/text/server/definitions/room.blood` is an example of both.
 
 These are the exception, because taking turns with the files or a server is what they are for:
 
-- `code.server.project` and `settings.files` hold their ledger while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
+- `miso_text.server.project` and `settings.files` hold their ledger while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
 - `file_explorer.server.browser` holds `notes` while it writes down what is unfinished, as each version of that file has to have all of it.
 - `multiplexer.installed.live` holds its ledger while it reads which apps there are, so that the older of two lists never comes last. Installing holds nothing.
 
-- `code.server.project` has `minding`, for the two tasks that tell the watch what the app shows. Without it the older list could come last.
+- `miso_text.server.project` has `minding`, for the two tasks that tell the watch what the app shows. Without it the older list could come last.
 
 No window waits for any of them. Only the workers' own tasks do.
 
 ## The services
 
-A `needs` row says what a function can do, so what reads, what changes and what deletes for good are services of their own in `file_explorer.shared.browser` and `code.shared.project`. The five layers of the browser over one world share their tickets, and two worlds can run beside each other. The project has one layer that gives all five of its services.
+A `needs` row says what a function can do, so what reads, what changes and what deletes for good are services of their own in `file_explorer.shared.browser` and `miso_text.shared.project`. The five layers of the browser over one world share their tickets, and two worlds can run beside each other. The project has one layer that gives all five of its services.
 
 A service of a list gives the whole state once, and then typed changes. `build_app.shared.conversation.Service` does it for each conversation that a window follows.
 
 | Service | Asks | Hears |
 |---|---|---|
 | `settings.Service` | follow the files with settings and keys, change entries of one, replace its text | the text of a file, also when another program wrote it, or why a change failed |
-| `code.shared.project.Look` | open a project folder, list and read in it, the names of its files. It only reads | entries, texts, names, or why not |
-| `code.shared.project.Write` | save, rename and make in it, put something back from the Trash | saved, moved, made, restored, or why not |
-| `code.shared.project.Trash` | delete in it, into the Trash | trashed, or why not |
-| `code.shared.project.Recents` | the projects opened last, and take one off the list | the list |
-| `code.shared.project.News` | everything that the four above answer, and what other programs change, once a turn | |
-| `code.shared.definitions.Service` | read a project's code, what a name in it means, where it is used | the places, and whether it can only be those |
+| `miso_text.shared.project.Look` | open a project folder, list and read in it, the names of its files. It only reads | entries, texts, names, or why not |
+| `miso_text.shared.project.Write` | save, rename and make in it, put something back from the Trash | saved, moved, made, restored, or why not |
+| `miso_text.shared.project.Trash` | delete in it, into the Trash | trashed, or why not |
+| `miso_text.shared.project.Recents` | the projects opened last, and take one off the list | the list |
+| `miso_text.shared.project.News` | everything that the four above answer, and what other programs change, once a turn | |
+| `miso_text.shared.definitions.Service` | read a project's code, what a name in it means, where it is used | the places, and whether it can only be those |
 | `file_explorer.shared.browser.Folders` | look at any folder, the Trash or a search, find out about a file, the side bar. It only reads | items in pieces and in order, news of them, sizes, details, places |
 | `file_explorer.shared.browser.Jobs` | copy, move, rename, trash, put back, tag, and take a job back | how far a job is, its questions and its end |
 | `file_explorer.shared.browser.Erase` | empty the Trash, delete for good what an alert named | the same, without questions |
@@ -99,7 +99,7 @@ An app with a `server` folder is two programs. The one with the windows starts t
 | App | Its server | Processes |
 |---|---|---|
 | File Explorer | `apps/file-explorer/server` | One for all windows, which the rest of this chapter calls the backend. It goes on until its last job has ended. And a small one for each app that leads there |
-| Miso Code | `apps/code/server` | Three of the same program: `files`, `definitions` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
+| Miso Text | `apps/text/server` | Three of the same program: `files`, `definitions` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
 | Miso Git | `apps/git/server` | One, which alone runs git |
 | Miso Terminal | `pkg/shell/server` | One for all windows, which has the shells and goes on when they close, and a small one for each window that leads there |
 | Miso | `apps/build-app/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
@@ -108,7 +108,7 @@ What is lost with each, and what comes back, is in a `remote.Book` in `client/co
 
 - Nothing that changes something is asked twice. If the server ends in the middle of it, the answer is `Unknown`, and the app says that it may be done or not. What only reads fails with `Lost`, or is asked again where nobody would notice.
 - The server starts again by itself, a few times at most, and then when something is asked. It is told what the first one knew, such as the open project.
-- A save that was asked for before the app quits is done before the server ends. The shells of Miso Code end with either program, those of Miso Terminal and Miso only with their server.
+- A save that was asked for before the app quits is done before the server ends. The shells of Miso Text end with either program, those of Miso Terminal and Miso only with their server.
 - `asked_tests.blood` beside each `PROTOCOL` keeps the number honest, with `remote.proof`.
 - `./b crash-trials` ends the servers and the apps while they work.
 
@@ -170,7 +170,7 @@ In the File Explorer:
 
 ## The real Trash
 
-`disk.MacTrash` moves files to the Trash of whoever runs the program, and `--home` doesn't change that. **A window of Miso Code uses it**: Delete there moves real files to the real Trash. The File Explorer doesn't use it: on the person's own files it has no Trash, and refuses whatever needs one.
+`disk.MacTrash` moves files to the Trash of whoever runs the program, and `--home` doesn't change that. **A window of Miso Text uses it**: Delete there moves real files to the real Trash. The File Explorer doesn't use it: on the person's own files it has no Trash, and refuses whatever needs one.
 
 It has no test, and nobody may try it, not even with files on a disk image: if macOS refuses the image's own Trash, the files could land in the person's. Tests and apps without a window use `disk.BoxTrash`, a folder of their own.
 

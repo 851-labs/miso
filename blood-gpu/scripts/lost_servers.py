@@ -1,4 +1,4 @@
-"""Ends the servers of Miso, Miso Code, Miso Git and Miso Terminal, and the apps, in the middle of their
+"""Ends the servers of Miso, Miso Text, Miso Git and Miso Terminal, and the apps, in the middle of their
 work, and looks for what is lost or left behind. ./b crash-trials runs it.
 
 The apps have no window, and everything happens in a new folder in the temporary directory.
@@ -83,12 +83,12 @@ class App:
         return drive("stop", self.name)
 
 
-def code(top):
+def text(top):
     folder, data = top / "lamp", top / "data"
     folder.mkdir()
     data.mkdir()
     (folder / "a.txt").write_text("one\n")
-    app = App("code", folder, "--data", data)
+    app = App("text", folder, "--data", data)
     check("the project is there", app.shows("a.txt"), app.said)
     app.do("press a.txt", "key cmd+down", "type two", "key cmd+s")
     check("a save arrives", until(lambda: "two" in (folder / "a.txt").read_text()))
@@ -131,7 +131,7 @@ def code(top):
     check("what was saved right before the end is there", "five" in (folder / "a.txt").read_text())
     check("no server stays", until(lambda: not any(map(is_running, everybody))))
 
-    app = App("code", folder, "--data", data)
+    app = App("text", folder, "--data", data)
     everybody = list(children(app.pid))
     os.kill(app.pid, signal.SIGKILL)
     check("three servers end when the app is lost", len(everybody) == 3 and until(lambda: not any(map(is_running, everybody))))
@@ -381,7 +381,7 @@ def in_terminal(app):
 
 
 def main():
-    for part in (code, git, terminal, build, agents):
+    for part in (text, git, terminal, build, agents):
         top = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix=f"miso-lost-{os.getpid()}-")))
         try:
             part(top)

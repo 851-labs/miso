@@ -24,7 +24,7 @@ READY_S, ANSWER_S, STOP_S = 30, 60, 8
 
 HELP = """Runs an app without a window, a Dock icon or a permission, and drives it from separate commands.
 
-  ./b drive start code FOLDER [--name NAME] [flags]   or pixelbook SECTION, file-explorer FOLDER, or
+  ./b drive start text FOLDER [--name NAME] [flags]   or pixelbook SECTION, file-explorer FOLDER, or
                                         any other app of ./b help
   ./b drive box FOLDER                  a new throwaway home and data folder, for file-explorer --home --data
   ./b drive tree [--json] [--full]      what is there, with a number for every control
@@ -159,7 +159,7 @@ def start(args, rest):
     if name in apps or alive(name):
         raise Problem(f"an app called {name} is running already")
     # The list of recent projects of the person stays as it is.
-    if args.app == "code" and "--data" not in rest:
+    if args.app == "text" and "--data" not in rest:
         rest = [*rest, "--data", str(FOLDER / f"{name}.data")]
     command = [str(ROOT / "build" / commands.package(args.app)), *rest, "--headless", "--listen", name]
     log = FOLDER / f"{name}.log"

@@ -557,8 +557,8 @@ def layout():
     where_is = {called(file): where for where, file in files.items()}
     for where, file in files.items():
         name = where.split("/", 1)[1].replace("/", ".").replace("-", "_")
-        # pkg/terminal has that name: Miso Terminal draws with it.
-        if where.startswith("apps/terminal"):
+        # pkg/terminal and pkg/text have those names: Miso Terminal and Miso Text draw with them.
+        if where.startswith(("apps/terminal", "apps/text")):
             name = "miso_" + name
         if called(file) != name:
             wrong[where].append(f"{where} is called `{called(file)}`: its path makes it `{name}`")

@@ -1,0 +1,355 @@
+/// Every test has a folder of its own in the temporary directory, and touches nothing else.
+namespace miso_text.server.definitions
+
+priv fn put(path: str, words: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/") ?? return
+    std.sys.Fs.write(path, std.bytes.of_str(words)) ?? return
+}
+
+test "the live layer of definitions keeps the contract" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.Doorbell, disk.Native, disk.MacCalls, disk.Watching(.Looks) } {
+        let dir = std.r#test.TempDir.with_prefix("miso-names")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for (path, words) in miso_text.shared.names.samples.contract_files() { put("${dir.path()}/$path", words) }
+        let (line, way) = miso_text.client.connection.names_line()
+        let held = std.sync.Mutex.new(miso_text.client.connection.NamesLink.new(line))
+        let told = scope {
+            let serving = fork { serve(way) }
+            defer std.tasks.Task.cancel(move serving)
+            provide { miso_text.client.connection.Names(held) } {
+                miso_text.shared.names.samples.names_story(dir.path()) { => worker.Bell.wait() }
+            }
+        }
+        line.close(move way)
+        let _ = std.sync.Mutex.into_inner(move held)
+        for i in 0..told.len() { assert told[i] == miso_text.shared.names.samples.NAMES_STORY[i] }
+    }
+}
+
+/// Where `b` is in a call of `a.b`, by asking until it is `wanted`, as news of the disk take a moment.
+priv fn until(wanted: str) -> str needs { miso_text.shared.definitions.Service, worker.Bell, std.sys.Clock } {
+    let last = "nothing"
+    // On a busy Mac news of the disk have taken 8 s.
+    for _ in 0..1500 {
+        let ticket = miso_text.shared.definitions.Service.find(miso_text.shared.definitions.Spot {
+            path: "main.blood", at: 23
+        })
+        let answer: Option<miso_text.shared.definitions.Event> = .None
+        while answer is .None {
+            for heard in miso_text.shared.definitions.Service.take() {
+                if heard.ticket == ticket { answer = .Some(heard.event.clone()) }
+            }
+            if answer is .None { worker.Bell.wait() }
+        }
+        last = match answer {
+            .Some(.Found(a)) => std.text.join(["${p.path}:${p.span.line}" for p in a.places], " ")
+            .Some(.Uses { .. } | .Outdated | .Busy) | .None => "other"
+        }
+        if last == wanted { return last }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    last
+}
+priv fn set_mode(path: str, mode: str) needs { std.sys.Process } {
+    let asked = std.sys.Command { args: [mode.clone(), path.clone()], ..std.sys.command("/bin/chmod") }
+    let _ = std.sys.Process.run(asked) ?? return
+}
+/// Changes the project in one way after another, and says where the name was found after each.
+priv fn changes(top: str) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, miso_text.shared.definitions.Service, worker.Bell
+} fails { std.sys.IoError } {
+    miso_text.shared.definitions.Service.follow(top)
+    let told: Vec<str> = [until("src/a.blood:1")]
+    put("$top/src/a.blood", "namespace a\n\n\nfn bb() {}")
+    told.push(until("src/a.blood:3"))
+    std.sys.Fs.make_dir_all("$top/deep/er")?
+    std.sys.Fs.rename("$top/src/a.blood", "$top/deep/er/c.blood")?
+    told.push(until("deep/er/c.blood:3"))
+    std.sys.Fs.remove("$top/deep/er/c.blood")?
+    told.push(until(""))
+    // Too large to be written by a person.
+    let long = "namespace a\nfn bb() {}\n${" ".repeat(miso_text.shared.definitions.LARGEST)}"
+    put("$top/src/long.blood", long)
+    put("$top/src/d.blood", "namespace a\nfn bb() {}")
+    told.push(until("src/d.blood:1"))
+    // It looks the same once it can be read again.
+    std.sys.Fs.remove("$top/src/d.blood")?
+    told.push(until(""))
+    put("$top/shut/e.txt", "namespace a\nfn bb() {}")
+    set_mode("$top/shut/e.txt", "000")
+    std.sys.Fs.rename("$top/shut/e.txt", "$top/shut/e.blood")?
+    put("$top/src/f.blood", "namespace a\n\n\n\nfn bb() {}")
+    told.push(until("src/f.blood:4"))
+    set_mode("$top/shut/e.blood", "644")
+    std.sys.Fs.remove("$top/src/f.blood")?
+    told.push(until("shut/e.blood:1"))
+    told
+}
+/// Whether each of these changes is heard of.
+priv fn is_followed() needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, worker.Bell, disk.Watches
+} fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("miso-names")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let top = std.sys.Fs.resolve(dir.path())?
+    put("$top/main.blood", "namespace m\nfn f() { a.bb() }")
+    put("$top/src/a.blood", "namespace a\nfn bb() {}")
+    let (line, way) = miso_text.client.connection.names_line()
+    let held = std.sync.Mutex.new(miso_text.client.connection.NamesLink.new(line))
+    let told = scope {
+        let serving = fork { serve(way) }
+        defer std.tasks.Task.cancel(move serving)
+        provide { miso_text.client.connection.Names(held) } { try changes(top) }
+    }
+    line.close(move way)
+    let _ = std.sync.Mutex.into_inner(move held)
+    assert told? == [
+        "src/a.blood:1", "src/a.blood:3", "deep/er/c.blood:3", "", "src/d.blood:1", "", "src/f.blood:4", "shut/e.blood:1"
+    ]
+}
+test "what other programs write, move and delete is followed, and a huge file isn't read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.Doorbell, disk.Native, disk.MacCalls, disk.Watching(.Looks) } {
+        is_followed()?
+    }
+}
+test "what other programs do is followed also while macOS loses the news" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.Doorbell, disk.Native, disk.MacCalls, disk.Watching(.Nothing)
+    } { is_followed()? }
+}
+test "folders of a build are asked about once" {
+    let r = Room.new("/p", 1)
+    r.folders.insert("src")
+    assert r.minds(["/p/src"]) && r.minds(["/p"]) && r.minds(["/p/out/a"]) && !r.minds(["/p/.git/refs", "/q"])
+    let build = Task { turn: 1, news: .Some(.Folders(["/p/out/a"])) }
+    assert r.strangers(build) == ["out/a"]
+    assert !r.skip(build, ["out/a"]) && !r.minds(["/p/out/a"]) && r.minds(["/p/out/a", "/p/src"])
+    let ours = Task { turn: 1, news: .Some(.Folders(["/p/src"])) }
+    assert r.strangers(ours).is_empty() && r.skip(ours, []) && r.minds(["/p/out/a"])
+}
+/// A text of the project, and one more in `free` if the room is.
+priv fn read_free(room: std.sync.Mutex<Room>, free: std.sync.Atomic<u64>, path: str) -> Option<str> {
+    if !room.is_locked() { let _ = free.fetch_add(1, .SeqCst) }
+    .Some(if path == "a.blood" { "namespace a\nfn bb() {}" } else { "namespace m\nfn f() { a.bb() }" })
+}
+test "nobody holds the names while a file is read, and a change that comes meanwhile isn’t lost" {
+    let room = std.sync.Mutex.new(Room.new("/p", 1))
+    room.with { mut r =>
+        r.is_reading = false
+        r.shelf.put(miso_text.shared.names.read("a.blood", "namespace a\nfn bb() {}"))
+        r.shelf.keep("main.blood", 1, "namespace m\nfn f() {}")
+    }
+    let free = std.sync.Atomic.new<u64>(0)
+    let asked = miso_text.shared.definitions.Asked {
+        ticket: .new(1), job: .Find(miso_text.shared.definitions.Spot { path: "other.blood", at: 23 })
+    }
+    let event = answer(room, asked, 1, { _, path => read_free(room, free, path) })
+    // The file with the question, and the one with the answer.
+    assert event is .Some(.Found(a)) && a.places.len() == 1 && a.places[0].text == "fn bb() {}"
+    assert free.load(.SeqCst) == 2
+    assert answer(room, asked, 2, { _, path => read_free(room, free, path) }) is .None
+
+    // While the text is read, the task that reads the project comes first with a newer one.
+    let newer = Look { inode: 1, size: 9, modified: 9 }
+    let_go(room, "main.blood") { _, path =>
+        room.with { mut r =>
+            r.files.insert(path.clone(), newer)
+            r.shelf.put(miso_text.shared.names.read(path, "namespace m\nfn newer() {}"))
+        }
+        .Text(Look { inode: 1, size: 1, modified: 1 }, "namespace m\nfn older() {}")
+    }
+    let find = miso_text.shared.definitions.Asked {
+        ticket: .new(2), job: .Find(miso_text.shared.definitions.Spot { path: "a.blood", at: 2 })
+    }
+    let known = answer(room, find, 1, { _, _ => .Some("m.newer()") })
+    assert known is .Some(.Found(a)) && a.places.len() == 1 && a.places[0].path == "main.blood"
+    assert room.with({ r => r.files.get_cloned("main.blood") }) == .Some(newer)
+    let _ = std.sync.Mutex.into_inner(move room)
+}
+test "news that nobody has read yet become one task, however many there are" {
+    let r = Room.new("/p", 3)
+    r.plan(.Some(.Folders(["/p/a"])))
+    r.plan(.Some(.Folders(["/p/b", "/p/a"])))
+    assert r.due is .Some(task) && task.turn == 3 && task.news is .Some(.Folders(all)) && all == ["/p/a", "/p/b"]
+    for i in 0..MOST_FOLDERS { r.plan(.Some(.Folders(["/p/$i"]))) }
+    assert r.due is .Some(task) && task.news is .None
+    // The whole project has every folder in it.
+    r.plan(.Some(.Folders(["/p/a"])))
+    assert r.due is .Some(task) && task.news is .None
+}
+
+/// The rings, which stand for everything that the tasks say.
+priv shareable service Rings {
+    /// Whether one came, now or within some seconds.
+    fn wait() -> bool
+    fn is_there() -> bool
+}
+priv layer Counted: worker.Wake, Rings {
+    let rung: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn ring() { rung.release(1) }
+    fn wait() -> bool { rung.acquire_timeout(1, std.time.seconds(5)) }
+    fn is_there() -> bool { rung.try_acquire(1) }
+}
+
+test "whenever it is closed, all tasks end and say nothing more" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Counted, disk.Native, disk.MacCalls, disk.Watching(.Looks) } {
+        let dir = std.r#test.TempDir.with_prefix("miso-names")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        for i in 0..200 { put("$top/src/f$i.blood", "namespace a\nfn bb$i() {}") }
+        let (said, late): (u64, u64) = (0, 0)
+        for round in 0..12 {
+            let (line, way) = miso_text.client.connection.names_line()
+            let held = std.sync.Mutex.new(miso_text.client.connection.NamesLink.new(line))
+            scope {
+                let serving = fork { serve(way) }
+                defer std.tasks.Task.cancel(move serving)
+                provide { miso_text.client.connection.Names(held) } {
+                    miso_text.shared.definitions.Service.follow(top)
+                    for i in 0..20 {
+                        let at = miso_text.shared.definitions.Spot { path: "src/f$i.blood", at: 16 }
+                        let _ = miso_text.shared.definitions.Service.find(at)
+                        let home = miso_text.shared.definitions.Place {
+                            path: "src/f$i.blood", span: miso_text.shared.definitions.Span { line: 1, start: 3, end: 6 }
+                            kind: .Function, text: ""
+                        }
+                        let _ = miso_text.shared.definitions.Service.uses("bb$i", home)
+                    }
+                }
+                // From before it begins until most is answered.
+                for _ in 0..round { if Rings.wait() { said += 1 } }
+            }
+            while Rings.is_there() {}
+            put("$top/src/f0.blood", "namespace a\nfn after$round() {}")
+            line.close(move way)
+            let _ = std.sync.Mutex.into_inner(move held)
+            if Rings.is_there() { late += 1 }
+        }
+        assert said == 66 && late == 0
+    }
+}
+
+/// How many files have names, whether the reading was whole, and what the uses of `one` say.
+priv fn look_again(room: std.sync.Mutex<Room>) -> (Vec<str>, bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let is_whole = read_all(room, Task { turn: 1 })
+    let home = miso_text.shared.definitions.Place {
+        path: "b.rs", span: miso_text.shared.definitions.Span { line: 0, start: 3, end: 6 }, kind: .Function, text: ""
+    }
+    let asked = miso_text.shared.definitions.Asked { ticket: .new(1), job: .Uses { word: "one", home } }
+    room.with { mut r => r.uses = asked.ticket }
+    let said = match uses_of(room, asked) {
+        .Some(.Uses { places, missing }) => {
+            let rest = match missing { .Nothing => "all", .More => "more", .Unread => "unread" }
+            "${std.text.join([p.path.clone() for p in places], " ")} $rest"
+        }
+        _ => "other"
+    }
+    (room.with({ r => r.shelf.paths() }), is_whole, said)
+}
+test "what can't be read keeps its names, and the uses say so until it can be" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-names")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        put("$top/b.rs", "fn one() {}\nfn four() { one() }")
+        put("$top/sub/a.rs", "fn two() { one() }")
+        put("$top/sub/c.rs", "fn three() {}")
+        let room = std.sync.Mutex.new(Room.new(top, 1))
+        room.with { mut r => r.is_reading = false }
+        let all: Vec<str> = ["b.rs", "sub/a.rs", "sub/c.rs"]
+        let before = look_again(room)
+        set_mode("$top/sub", "000")
+        let shut = look_again(room)
+        set_mode("$top/sub", "700")
+        // One file alone. Another program has written it since, so it was to be read again.
+        put("$top/sub/a.rs", "fn two() { one(); one() }")
+        set_mode("$top/sub/a.rs", "000")
+        let alone = look_again(room)
+        // An editor lets go of it meanwhile.
+        room.with { mut r => r.shelf.keep("sub/a.rs", 1, "fn mine() { one() }") }
+        let kept = look_again(room)
+        let_go(room, "sub/a.rs") { root, path => file_at(root, path) }
+        let is_planned = room.with { mut r => std.mem.replace(mut r.due, .None) is .Some(_) }
+        let left = look_again(room)
+        set_mode("$top/sub/a.rs", "600")
+        let open = look_again(room)
+        let _ = try std.sys.Fs.remove("$top/sub/a.rs")
+        let gone = look_again(room)
+        let _ = std.sync.Mutex.into_inner(move room)
+        assert before == (all.clone(), true, "b.rs sub/a.rs all")
+        assert shut == (all.clone(), false, "b.rs unread")
+        assert alone == (all.clone(), false, "b.rs unread")
+        assert kept.0 == all && kept.2.starts_with("b.rs sub/a.rs")
+        assert is_planned && left == (all.clone(), false, "b.rs unread")
+        assert open == (all.clone(), true, "b.rs sub/a.rs sub/a.rs all")
+        assert gone == (["b.rs", "sub/c.rs"], true, "b.rs all")
+    }
+}
+test "what couldn't be read is tried again after a while, but not forever" {
+    assert wait_before(0) is .None && wait_before(1) == .Some(1_000_000_000) && wait_before(3) == .Some(4_000_000_000)
+    assert wait_before(TRIES) is .Some(_) && wait_before(TRIES + 1) is .None
+    let room = std.sync.Mutex.new(Room.new("/p", 1))
+    let tasks = std.sync.Channel.new<()>(1)
+    // Nothing is said, so it is the time that makes the task.
+    let is_again = next_task(room, tasks, 1)
+    let is_planned = room.with { r => r.due is .Some(_) }
+    std.sync.Channel.close(tasks)
+    let is_open = next_task(room, tasks, 1)
+    std.sync.Channel.release(move tasks)
+    let _ = std.sync.Mutex.into_inner(move room)
+    assert is_again && is_planned && !is_open
+}
+
+test "a question for uses waits until the project has been read" {
+    let r = Room.new("/p", 1)
+    let home = miso_text.shared.definitions.Place {
+        path: "b.rs", span: miso_text.shared.definitions.Span { line: 0, start: 3, end: 6 }, kind: .Function, text: ""
+    }
+    let asked = miso_text.shared.definitions.Asked { ticket: .new(1), job: .Uses { word: "one", home: home.clone() } }
+    r.uses = asked.ticket
+    assert !r.has_to_wait(asked, miso_text.shared.definitions.Place { kind: .Local, ..home.clone() })
+        && r.search is .None
+    assert r.has_to_wait(asked, home) && r.search is .Some(a) && a.ticket == asked.ticket
+    // A newer question isn't replaced by the one that waited.
+    let newer = miso_text.shared.definitions.Asked { ticket: .new(2), job: .Uses { word: "two", home: home.clone() } }
+    r.uses = newer.ticket
+    r.search = .Some(newer.clone())
+    assert r.has_to_wait(asked, home) && r.search is .Some(a) && a.ticket == newer.ticket
+    r.is_reading = false
+    assert !r.has_to_wait(newer, home)
+}
+test "uses asked for right after opening are all there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.Doorbell, disk.Native, disk.MacCalls, disk.Watching(.Looks) } {
+        let dir = std.r#test.TempDir.with_prefix("miso-names")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        put("$top/a.rs", "fn one() {}")
+        for i in 0..100 { put("$top/z$i.rs", "fn f$i() { one() }") }
+        let (line, way) = miso_text.client.connection.names_line()
+        let held = std.sync.Mutex.new(miso_text.client.connection.NamesLink.new(line))
+        let home = miso_text.shared.definitions.Place {
+            path: "a.rs", span: miso_text.shared.definitions.Span { line: 0, start: 3, end: 6 }, kind: .Function, text: ""
+        }
+        let found: Option<u64> = .None
+        scope {
+            let serving = fork { serve(way) }
+            defer std.tasks.Task.cancel(move serving)
+            provide { miso_text.client.connection.Names(held) } {
+                miso_text.shared.definitions.Service.follow(top)
+                let ticket = miso_text.shared.definitions.Service.uses("one", home)
+                for _ in 0..1500 {
+                    for heard in miso_text.shared.definitions.Service.take() {
+                        if heard.ticket == ticket && heard.event is .Uses { places, missing: .Nothing } {
+                            found = .Some(places.len())
+                        }
+                    }
+                    if found.is_some() { break }
+                    worker.Bell.wait()
+                }
+            }
+        }
+        line.close(move way)
+        let _ = std.sync.Mutex.into_inner(move held)
+        assert found == .Some(100)
+    }
+}

@@ -1,0 +1,291 @@
+/// Reading and saving one file.
+namespace miso_text.server.project
+
+priv const MARK: [u8; 3] = [0xefu8, 0xbbu8, 0xbfu8]
+priv const IMAGES: [str; 13] = [
+    "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "ico", "icns", "avif"
+]
+
+fn fault_of(kind: std.sys.IoKind) -> miso_text.shared.project.Fault {
+    match kind {
+        .NotFound => .Missing
+        .Denied | .NotPermitted => .NoPermission
+        .NotDir | .IsDir | .Invalid => .WrongKind
+        .Other { code } => fault_of_code(code)
+        .Exists | .NotEmpty => .Exists
+        .TimedOut | .BrokenPipe | .UnexpectedEof | .WouldBlock => .Other
+    }
+}
+/// The same for a number of the system, from `errno.h`.
+priv fn fault_of_code(code: i32) -> miso_text.shared.project.Fault {
+    match code {
+        2 => .Missing
+        1 | 13 => .NoPermission
+        // A full disk, a used up quota, and a volume that can only be read.
+        28 | 69 | 30 => .NoRoom
+        17 | 66 => .Exists
+        20 | 21 => .WrongKind
+        // Too long, or letters that the disk doesn't know.
+        63 | 92 => .BadName
+        _ => .Other
+    }
+}
+fn fault_of_refusal(why: disk.Refusal) -> miso_text.shared.project.Fault {
+    match why {
+        .Taken => .Exists
+        .Replaced => .Changed
+        .NoTrash => .NoTrash
+        .OtherVolume => .Other
+        .System(code) => fault_of_code(code)
+    }
+}
+fn stamp_of(bytes: [u8]) -> miso_text.shared.project.Stamp {
+    let hasher = std.hash.Blake3.new()
+    hasher.update(bytes)
+    let sum = hasher.finish()
+    let high: u64 = 0
+    let low: u64 = 0
+    for i in 0..8 {
+        high = high << 8 | sum[i].to_u64()
+        low = low << 8 | sum[i + 8].to_u64()
+    }
+    miso_text.shared.project.Stamp.new(bytes.len(), high, low)
+}
+
+/// The real path of something in the project, with every link followed.
+fn locate(root: str, path: str) -> str needs { std.sys.Fs } fails { miso_text.shared.project.Fault } {
+    if !miso_text.shared.project.is_inside(path) { fail miso_text.shared.project.Fault.Outside }
+    let real = try { std.sys.Fs.resolve(std.path.join(root, path))? } catch {
+        std.sys.IoError { kind, .. } => fail fault_of(kind)
+    }
+    if !wording.is_in(real, root) { fail miso_text.shared.project.Fault.Outside }
+    real
+}
+/// The bytes of a file at a real path.
+fn bytes_at(real: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { miso_text.shared.project.Fault } {
+    try {
+        let found = std.sys.Fs.stat(real)?
+        if !(found.kind is .File) { fail miso_text.shared.project.Fault.WrongKind }
+        if found.len > miso_text.shared.project.LARGEST { fail miso_text.shared.project.Fault.TooLarge }
+        std.sys.Fs.read_regular_bounded_nofollow(real, miso_text.shared.project.LARGEST)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail fault_of(kind)
+        _ => ?
+    }
+}
+/// What the file at `path` is, for the app.
+fn read_any(
+    root: str, path: str
+) -> (miso_text.shared.project.Event, miso_text.shared.project.Stamp) needs { std.sys.Fs, Disk } fails {
+    miso_text.shared.project.Fault
+} {
+    let real = locate(root, path)?
+    if !is_image(real) {
+        let (contents, stamp) = read_file(root, path)?
+        return (.Read { path: path.clone(), contents, stamp }, stamp)
+    }
+    let bytes = bytes_at(real)?
+    let size: [u32; 2] = [0u32; 2]
+    if !Disk.picture_size(bytes, mut size) { fail miso_text.shared.project.Fault.Other }
+    let stamp = stamp_of(bytes)
+    (.Picture { path: path.clone(), width: size[0], height: size[1], stamp }, stamp)
+}
+fn read_file(
+    root: str, path: str
+) -> (miso_text.shared.project.Contents, miso_text.shared.project.Stamp) needs { std.sys.Fs } fails {
+    miso_text.shared.project.Fault
+} {
+    let bytes = bytes_at(locate(root, path)?)?
+    let stamp = stamp_of(bytes)
+    (contents_of(bytes)?, stamp)
+}
+priv fn is_image(path: str) -> bool {
+    let name = std.text.lower(wording.file_name(path))
+    IMAGES.any({ ending => name.ends_with(".$ending") })
+}
+priv fn contents_of(bytes: [u8]) -> miso_text.shared.project.Contents fails { miso_text.shared.project.Fault } {
+    // Text in 16 bits has zeros too, and a mark that says so.
+    if bytes.starts_with([0xffu8, 0xfeu8]) || bytes.starts_with([0xfeu8, 0xffu8]) {
+        fail miso_text.shared.project.Fault.NotUtf8
+    }
+    if std.bytes.count_byte(bytes, 0) > 0 { fail miso_text.shared.project.Fault.Binary }
+    let marked = bytes.starts_with(MARK)
+    let from: u64 = if marked { 3 } else { 0 }
+    let rest = bytes[from..bytes.len()]
+    let text = rest.to_str() ?? fail miso_text.shared.project.Fault.NotUtf8
+    miso_text.shared.project.Contents { text, encoding: if marked { .Utf8Mark } else { .Utf8 } }
+}
+priv fn bytes_of(c: miso_text.shared.project.Contents) -> Vec<u8> {
+    let text: [u8] = c.text
+    let all: Vec<u8> = if c.encoding == .Utf8Mark { MARK.to_vec() } else { [] }
+    all.append_cloned(text.to_vec())
+    all
+}
+
+/// Replaces the text of a file that is still what `stamp` says. The new version is complete beside the old one before
+/// it takes its place, so that a crash leaves one or the other.
+fn save_file(
+    root: str, path: str, contents: miso_text.shared.project.Contents, stamp: miso_text.shared.project.Stamp
+) -> miso_text.shared.project.Stamp needs { std.sys.Fs, Disk, disk.Calls } fails { miso_text.shared.project.Fault } {
+    let real = locate(root, path)?
+    if stamp_of(bytes_at(real)?) != stamp { fail miso_text.shared.project.Fault.Changed }
+    let bytes = bytes_of(contents)
+    let mine = stamp_of(bytes)
+    if mine == stamp { return mine }
+    let refused = Disk.can_write(real)
+    if refused != 0 && is_still(real, stamp) { fail fault_of_code(refused) }
+    let part = match move (try write_part(std.path.parent(real) ?? "/", .Some(real.clone()), bytes)) {
+        .Ok(part) => move part
+        // The file can be replaced while its permissions are copied. That is the better answer then.
+        .Err(why) => fail if is_still(real, stamp) { why } else { miso_text.shared.project.Fault.Changed }
+    }
+    swap(part, real, stamp, mine)?
+}
+/// Writes a file where nothing is. A file that turns up meanwhile stays as it is.
+fn create_file(
+    root: str, path: str, contents: miso_text.shared.project.Contents
+) -> miso_text.shared.project.Stamp needs { std.sys.Fs, disk.Calls } fails { miso_text.shared.project.Fault } {
+    if path.is_empty() || !miso_text.shared.project.is_inside(path) { fail miso_text.shared.project.Fault.Outside }
+    let folder = locate(root, wording.folder_of(path))?
+    let real = std.path.join(folder, wording.file_name(path))
+    let bytes = bytes_of(contents)
+    let part = write_part(folder, .None, bytes)?
+    // Unlike a rename, a second name for the file is refused when something has that name.
+    let (from, to) = (std.path.OsPath.from_str(part), std.path.OsPath.from_str(real))
+    let linked = try std.sys.Fs.link_os(from, to)
+    if linked is .Err(std.sys.IoError { kind: .Other { code: 45 }, .. }) {
+        // A volume without second names. An empty file holds the place, and the whole one goes over it.
+        linked = try hold_and_rename(part, real)
+        if linked is .Ok(_) { return stamp_of(bytes) }
+    }
+    drop_part(part)
+    if linked is .Err(e) {
+        fail if e.kind == .Exists { miso_text.shared.project.Fault.Changed } else { fault_of(e.kind) }
+    }
+    stamp_of(bytes)
+}
+/// Without leaving the empty file behind if the whole one can't go there.
+priv fn hold_and_rename(part: str, real: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(real), .CreateNew, 0x1b6)?
+    let held = try std.sys.Fs.stat_fd(fd)
+    std.sys.Fs.close(move fd)?
+    let done = try std.sys.Fs.rename(part, real)
+    if done is .Err(_) && held is .Ok(mine) && (try std.sys.Fs.stat(real)) is .Ok(now)
+        && now.inode == mine.inode && now.dev == mine.dev && now.len == 0 {
+        // The rename's own error is the one to tell. If this fails too, the empty file stays.
+        let _ = try std.sys.Fs.remove(real)
+    }
+    done?
+}
+priv fn is_still(real: str, stamp: miso_text.shared.project.Stamp) -> bool needs { std.sys.Fs } {
+    match move (try bytes_at(real)) { .Ok(bytes) => stamp_of(bytes) == stamp, .Err(_) => false }
+}
+/// Writes a new version in `folder`, with the permissions of `old`, and returns where.
+priv fn write_part(
+    folder: str, old: Option<str>, bytes: [u8]
+) -> str needs { std.sys.Fs, disk.Calls } fails { miso_text.shared.project.Fault } {
+    // What the user's mask leaves of these is what a new file has. An old one can be private until its own are copied.
+    let mode: u32 = if old is .None { 0x1b6 } else { 0x180 }
+    // One that is there already is left from a crash, and can hold the only copy of something.
+    for n in 0u8..100u8 {
+        let part = std.path.join(folder, miso_text.shared.project.aside_name(n))
+        let fd = match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, mode)) {
+            .Ok(fd) => move fd
+            .Err(e) => {
+                if e.kind == .Exists { continue }
+                fail fault_of(e.kind)
+            }
+        }
+        let written = try std.sys.Fs.write_all(fd, bytes)
+        if old is .Some(real) && written is .Ok(_) && (try disk.copy_facts(real, part)) is .Err(why) {
+            std.sys.Fs.close_quiet(move fd)
+            drop_part(part)
+            fail fault_of_refusal(why)
+        }
+        if written is .Ok(_) { written = try std.sys.Fs.sync(fd, .Stable) }
+        let closed = try std.sys.Fs.close(move fd)
+        if written is .Err(e) {
+            drop_part(part)
+            fail fault_of(e.kind)
+        }
+        if closed is .Err(e) {
+            drop_part(part)
+            fail fault_of(e.kind)
+        }
+        return part
+    }
+    fail miso_text.shared.project.Fault.Other
+}
+/// What stays there does no harm, and there is nobody to tell.
+priv fn drop_part(part: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(part) }
+
+/// Puts `part` in the place of `real` and looks at what was there. If another program wrote in between, its version
+/// goes back.
+priv fn swap(
+    part: str, real: str, stamp: miso_text.shared.project.Stamp, mine: miso_text.shared.project.Stamp
+) -> miso_text.shared.project.Stamp needs { std.sys.Fs, disk.Calls } fails { miso_text.shared.project.Fault } {
+    let expected: Option<miso_text.shared.project.Stamp> = .Some(stamp)
+    let placed: Option<miso_text.shared.project.Stamp> = .Some(mine)
+    loop {
+        if (try std.sys.Fs.exchange(part, real)) is .Err(e) {
+            if placed != .Some(mine) {
+                // `part` is what the other program wrote.
+                if put_back(part, real, mine, e.kind) { continue }
+                fail if is_gone(part) { miso_text.shared.project.Fault.Changed } else { aside(part) }
+            }
+            if e.kind == .NotFound {
+                drop_part(part)
+                fail miso_text.shared.project.Fault.Missing
+            }
+            return replace(part, real, stamp, mine)?
+        }
+        // Nothing when it isn't a file that can be read, so it isn't ours either.
+        let out: Option<miso_text.shared.project.Stamp> = match move (try bytes_at(part)) {
+            .Ok(bytes) => .Some(stamp_of(bytes))
+            .Err(_) => .None
+        }
+        if out is .Some(_) && out == expected {
+            drop_part(part)
+            if placed != .Some(mine) { fail miso_text.shared.project.Fault.Changed }
+            return mine
+        }
+        expected = placed
+        placed = out
+    }
+}
+/// Gives another program's text its place again, after an exchange didn't. True if a newer file is there by now, which
+/// is for another exchange.
+priv fn put_back(
+    part: str, real: str, mine: miso_text.shared.project.Stamp, why: std.sys.IoKind
+) -> bool needs { std.sys.Fs, disk.Calls } {
+    if why == .NotFound { return (try disk.rename(part, real)) == .Err(.Taken) }
+    // Ours may go: the person still has it in the editor. Whoever calls this looks whether it went well.
+    if is_still(real, mine) { let _ = try std.sys.Fs.rename(part, real) }
+    false
+}
+priv fn is_gone(path: str) -> bool needs { std.sys.Fs } {
+    match move (try std.sys.Fs.stat(path)) { .Ok(_) => false, .Err(e) => e.kind == .NotFound }
+}
+/// Says which of our names has another program's text.
+priv fn aside(part: str) -> miso_text.shared.project.Fault {
+    for n in 0u8..100u8 {
+        if part.ends_with("/${miso_text.shared.project.aside_name(n)}") {
+            return miso_text.shared.project.Fault.Aside(n)
+        }
+    }
+    .Other
+}
+/// For a volume that can't exchange two files.
+priv fn replace(
+    part: str, real: str, stamp: miso_text.shared.project.Stamp, mine: miso_text.shared.project.Stamp
+) -> miso_text.shared.project.Stamp needs { std.sys.Fs } fails { miso_text.shared.project.Fault } {
+    if !is_still(real, stamp) {
+        drop_part(part)
+        fail miso_text.shared.project.Fault.Changed
+    }
+    if (try std.sys.Fs.rename(part, real)) is .Err(e) {
+        drop_part(part)
+        fail fault_of(e.kind)
+    }
+    mine
+}

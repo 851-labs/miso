@@ -7,7 +7,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 | Folder | What it is |
 |---|---|
 | `apps/build-app` | Miso, a window for Claude Code, Codex and OpenCode |
-| `apps/code` | Miso Code |
+| `apps/text` | Miso Text |
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
 | `apps/multiplexer` | Miso Multiplexer, a window whose tabs and panes are the apps that you install in it |
@@ -22,12 +22,12 @@ A package in the folder of an app is for that app alone. When a second one needs
 | You look for | It is in |
 |---|---|
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/rows` for the rows of their window, and `pkg/settings/window` for a whole window with pages, a search and the keys |
-| The files of a project, for Miso Code | `apps/code/shared/project`, and `apps/code/server` for the program that reads and saves them. Its windows are `apps/code/client` |
+| The files of a project, for Miso Text | `apps/text/shared/project`, and `apps/text/server` for the program that reads and saves them. Its windows are `apps/text/client` |
 | The tiles beside the pages of the settings | `scripts/page_icons.py`, which draws them for `pkg/settings/page_icons` |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/kept` where they outlive a window, `pkg/shell/far` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
-| The terminal of Miso Code | `apps/code/client/console` |
-| Going to where a name comes from in Miso Code, and back | `apps/code/client/definitions`, which asks with `apps/code/shared/definitions`. `apps/code/shared/names` reads the code and knows the answers |
-| An open file of Miso Code: its text, its picture, saving it | `apps/code/client/document`. `apps/code/client/tabs` has all that are open, and `apps/code/client/crumbs` the path over them |
+| The terminal of Miso Text | `apps/text/client/console` |
+| Going to where a name comes from in Miso Text, and back | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/names` reads the code and knows the answers |
+| An open file of Miso Text: its text, its picture, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/crumbs` the path over them |
 | The windows of Miso Terminal | `apps/terminal/client`. `pkg/shell/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature |
 | The files of the whole Mac, for the File Explorer | `apps/file-explorer/shared/browser`, and `apps/file-explorer/client/outside` for Quick Look, the clipboard, sharing and drags out. `apps/file-explorer/client/panels` and `apps/file-explorer/client/drags` do what needs the window. `apps/file-explorer/client/views` remembers how each folder is shown |
@@ -73,7 +73,7 @@ An app that works with files, programs or the network has two ends, and a folder
 | `apps/NAME/server` | What reads and changes files and runs programs. It has no window |
 | `apps/NAME/shared` | What both know: the questions and answers between them, the types in these, the services, and samples of them. Keep it small |
 
-The client and the server never use each other, only `shared`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it through a stream, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the servers of Miso Code and Miso Terminal both have them. Inside each folder are packages, as the next part says. `./b style` checks the sides.
+The client and the server never use each other, only `shared`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it through a stream, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the servers of Miso Text and Miso Terminal both have them. Inside each folder are packages, as the next part says. `./b style` checks the sides.
 
 In `pkg`, `./b style` checks that a model uses only models, and that screens never use a live package. The compiler refuses packages that go in a circle.
 
@@ -142,7 +142,7 @@ A folder in `apps` with a `main.blood` that uses `pkg/replay` is an app: `./b NA
 
 ### A setting
 
-In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Miso: the same in `apps/build-app/client/settings.blood`. In Miso Code: an entry in `entries()` in `apps/code/client/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Code also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Miso: the same in `apps/build-app/client/settings.blood`. In Miso Text: an entry in `entries()` in `apps/text/client/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 ### A service
 
