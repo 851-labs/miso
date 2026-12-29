@@ -59,7 +59,10 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .Finder(m) => {
             if m is .Key(chord) { return s.handle(.Key(.Press(chord)), mut cmds) }
-            if s.finder.on(move m, mut cmds) is .Some(picked) { s.open_picked(picked, mut cmds) }
+            let picked = cmds.scope({ (move m: kit.PaletteMsg) -> Msg => .Finder(move m) }) { mut c =>
+                s.finder.on(move m, mut c)
+            }
+            if picked is .Some(picked) { s.open_picked(picked, mut cmds) }
         }
         .Side(m) => s.on_side(move m, mut cmds)
         .Changes(m) => {
@@ -97,13 +100,10 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             let files = cmds.parcels().to_vec()
             s.give_to(draft, files, mut cmds)
         }
-        .Grip(pane, m) => if s.panes.grip(pane, m) is .Some(slides) { s.arrange(slides, now) }
+        .Panes(m) => s.panes.on(m, now)
         .Tip(m) => s.tips.on(move m, mut cmds) { move m => .Tip(move m) }
         .Paused => s.on_pause(mut cmds)
-        .Here(w) => {
-            s.wide = w
-            s.panes.arrange(w, .None)
-        }
+        .Here(w) => s.panes.resize(w)
         .Typed(from) => s.typed = .Some(from)
         .Take => {
             s.wants = false
@@ -116,10 +116,6 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .ToggleHud => s.tools.toggle_hud()
     }
 }
-fn State.arrange(mut s: State, slides: bool, now: u64) {
-    s.panes.arrange(s.wide, if slides { .Some(now) } else { .None })
-}
-
 /// `nth` says which of the keys of a command it was.
 fn State.run(mut s: State, a: Act, nth: u64, mut cmds: ui.Cmds<Msg>)
     needs { build_app.shared.conversation.Service, build_app.shared.files.Look } {
@@ -169,7 +165,7 @@ fn State.run(mut s: State, a: Act, nth: u64, mut cmds: ui.Cmds<Msg>)
         }
         .Commands => {
             if s.quick.is_open() { return s.quick.dismiss(mut cmds) }
-            s.finder.close(mut cmds)
+            s.close_finder(mut cmds)
             let all: Vec<kit.commands.Command> = []
             for one in Act.values() {
                 // These two mean nothing in the palette.
@@ -180,19 +176,21 @@ fn State.run(mut s: State, a: Act, nth: u64, mut cmds: ui.Cmds<Msg>)
             let _ = s.quick.on(.Open { query: "" }, s.actions, mut cmds) { move m => .Quick(move m) }
         }
         .GoToFile | .NewTab => {
-            let step: Step = if a is .NewTab { .Kinds } else { .Files }
+            let step: finder.Step = if a is .NewTab { .Kinds } else { .Files }
             // The same keys close it again. The other ones go to what they are for.
-            if s.finder.palette.is_open() && s.finder.is_from(step) { return s.finder.close(mut cmds) }
+            if s.finder.is_open() && s.finder.is_from(step) { return s.close_finder(mut cmds) }
             if s.quick.is_open() { s.quick.dismiss(mut cmds) }
             if s.desk_at() is .Some(i) {
-                let kinds = if a is .NewTab { s.kinds(s.desks[i].files.put_away()) } else { [] }
-                s.finder.open(step, s.folder(), s.desks[i].files.recent(), move kinds, mut cmds)
+                let at = finder.Place {
+                    folder: s.folder(), recent: s.desks[i].files.recent(), put_away: s.desks[i].files.put_away()
+                    to_file: s.map.label(Act.GoToFile.id()), to_chat: s.map.label(Act.New.id())
+                }
+                cmds.scope({ (move m: kit.PaletteMsg) -> Msg => .Finder(move m) }) { mut c =>
+                    s.finder.open(step, move at, mut c)
+                }
             }
         }
-        .Sidebar | .Inspector => {
-            s.panes.toggle(if a is .Sidebar { .Side } else { .Info }, s.wide)
-            s.arrange(true, now)
-        }
+        .Sidebar | .Inspector => s.panes.toggle(if a is .Sidebar { .Side } else { .Info }, now)
         .NextTab | .PreviousTab => if s.desk_at() is .Some(i) {
             let out = s.desks[i].files.step(a is .NextTab)
             s.after_desk(out, mut cmds)
@@ -223,6 +221,10 @@ fn State.run(mut s: State, a: Act, nth: u64, mut cmds: ui.Cmds<Msg>)
     }
 }
 
+priv fn State.close_finder(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    cmds.scope({ (move m: kit.PaletteMsg) -> Msg => .Finder(move m) }) { mut c => s.finder.close(mut c) }
+}
+
 /// Brings a chat to the front, or a new one.
 fn State.select(mut s: State, move id: Option<build_app.shared.conversation.ChatId>, now: u64)
     needs { build_app.shared.conversation.Service, build_app.shared.files.Look } {
@@ -243,10 +245,7 @@ fn State.select(mut s: State, move id: Option<build_app.shared.conversation.Chat
     s.flying = .None
     if was != (s.open is .None) { s.turned = .Some(now) }
     if s.open is .None { s.greet(now) }
-    if s.open is .None && s.panes.info {
-        s.panes.info = false
-        s.arrange(false, now)
-    }
+    if s.open is .None { s.panes.close_info() }
     build_app.shared.conversation.Service.follow(if s.open is .Some(to) { [to.clone()] } else { [] })
     if s.open.clone() is .Some(to) {
         if s.known_at(to) is .None {
@@ -282,12 +281,12 @@ priv fn State.show_talk(mut s: State, now: u64) needs { build_app.shared.files.L
 }
 /// The chats changed, or how they are shown.
 fn State.show_side(mut s: State, now: u64) {
-    let (icons, is_seen) = (s.icons(), s.panes.is_side(s.wide))
+    let (icons, is_seen) = (s.icons(), s.panes.is_side())
     s.side.show(sidebar.Now { chats: s.chats, open: s.open.clone(), icons, time: s.now, is_seen }, now)
 }
 priv fn State.on_side(mut s: State, move m: sidebar.Msg, mut cmds: ui.Cmds<Msg>)
     needs { build_app.shared.conversation.Service, build_app.shared.files.Look } {
-    let (icons, is_seen) = (s.icons(), s.panes.is_side(s.wide))
+    let (icons, is_seen) = (s.icons(), s.panes.is_side())
     let out = cmds.scope({ (move m: sidebar.Msg) -> Msg => .Side(move m) }) { mut c =>
         s.side.on(sidebar.Now { chats: s.chats, open: s.open.clone(), icons, time: s.now, is_seen }, move m, mut c)
     }
@@ -325,7 +324,7 @@ priv fn State.hear(mut s: State, move h: build_app.shared.conversation.Heard, mu
             s.show_side(now)
         }
         .Sidebar(order) => {
-            let (icons, is_seen) = (s.icons(), s.panes.is_side(s.wide))
+            let (icons, is_seen) = (s.icons(), s.panes.is_side())
             cmds.scope({ (move m: sidebar.Msg) -> Msg => .Side(move m) }) { mut c =>
                 let known = sidebar.Now { chats: s.chats, open: s.open.clone(), icons, time: s.now, is_seen }
                 s.side.hear(known, move order, mut c)
@@ -402,7 +401,10 @@ priv fn State.hear(mut s: State, move h: build_app.shared.conversation.Heard, mu
         .Returned { chat, message, .. } => s.edit_again(chat, move message, mut cmds)
         // It may be for a chat that was left meanwhile.
         .Seen { ticket, answer } => {
-            if s.finder.hear(ticket, answer, mut cmds) is .Some(picked) {
+            let ran = cmds.scope({ (move m: kit.PaletteMsg) -> Msg => .Finder(move m) }) { mut c =>
+                s.finder.hear(ticket, answer, mut c)
+            }
+            if ran is .Some(picked) {
                 if picked is .Some(picked) { s.open_picked(picked, mut cmds) }
                 return
             }
