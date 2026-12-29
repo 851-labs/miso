@@ -26,7 +26,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The tiles beside the pages of the settings | `scripts/page_icons.py`, which draws them for `pkg/settings/page_icons` |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/kept` where they outlive a window, `pkg/shell/far` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
 | The terminal of Miso Code | `apps/code/client/console` |
-| Going to where a name comes from in Miso Code, and back | `apps/code/client/definitions`, which asks `apps/code/shared/definitions` |
+| Going to where a name comes from in Miso Code, and back | `apps/code/client/definitions`, which asks with `apps/code/shared/definitions`. `apps/code/shared/names` reads the code and knows the answers |
 | An open file of Miso Code: its text, its picture, saving it | `apps/code/client/document`. `apps/code/client/tabs` has all that are open, and `apps/code/client/crumbs` the path over them |
 | The windows of Miso Terminal | `apps/terminal/client`. `pkg/shell/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature |
