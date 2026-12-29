@@ -156,7 +156,7 @@ In the File Explorer:
 | Drags to other apps, and the clipboard | `client/drags` and `client/outside/live` in the app | Give out paths |
 | Drops and pasted files from other apps | The app, which asks for a copy | The backend takes their paths for its own |
 | The share sheet | `client/panels` in the app | Gives out paths |
-| Opening files and the apps for them | `server/browser/mac/person.blood`, in the backend | Would open them on the other Mac, with its apps |
+| Opening files and the apps for them | `apps/file-explorer/server/browser/mac/person.blood`, in the backend | Would open them on the other Mac, with its apps |
 | Ejecting, the disks and the home in the side bar, Recents, tags | The backend | Are those of the Mac with the files. That is right, but the side bar doesn't say so |
 | How each folder is shown, and the settings | `client/views/live` and `pkg/settings/files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
 | The clock and the calendar for the headings of dates | Both | Rows are sorted under headings where the files are, by the time zone there |

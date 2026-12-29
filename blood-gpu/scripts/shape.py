@@ -22,6 +22,8 @@ FIRST = re.compile(r"/// (" + "|".join(MAY_USE) + r"): \S")
 MOST_FILES, MOST_LINES, MOST_FIELDS, MOST_FLOWS, MOST_ARGUMENTS = 10, 400, 30, 3, 3
 # With the fields of the structs of the joint that its State holds, so that a struct is no way around MOST_FIELDS.
 MOST_HELD = 60
+# The galleries have a file for each page, and the sidebar shows a folder as one group: more files there are more pages.
+GALLERIES = "apps/pixelbook/sections/"
 # The files that a joint has beside its flows. `main` and the three after it are those of a whole app.
 OF_JOINT = {"state", "update", "window", "draw", "commands", "menus", "settings", "layout",
             "main", "args", "ending", "pictures"}
@@ -93,7 +95,7 @@ def room(sources, package):
             if lines > MOST_LINES:
                 yield package(path), f"{path} has {lines} lines, more than {MOST_LINES}"
     for folder, n in sorted(beside.items()):
-        if n > MOST_FILES:
+        if n > MOST_FILES and not folder.startswith(GALLERIES):
             yield package(folder + "/x"), f"{folder} has {n} files side by side, more than {MOST_FILES}"
         elif folder.rsplit("/", 1)[1] != "tests" and tests[folder] > 3 and n + tests[folder] > MOST_FILES:
             yield package(folder + "/x"), f"{folder} has {tests[folder]} files of tests among the others: put them in tests/"
@@ -106,6 +108,7 @@ def joints(sources, files):
             continue
         below = {other[len(where) + 1:].split("/")[0].replace("-", "_") for other in files if other.startswith(where + "/")}
         own = {path[len(where) + 1:]: code for path, code in sources.items() if path.rsplit("/", 1)[0] == where}
+        code_of = [code for path, code in sources.items() if home(path, files) == where and not path.endswith("_tests.blood")]
         flows = sorted(
             name for name in own
             if name != "package.blood" and not name.endswith("_tests.blood") and name[:-6] not in OF_JOINT | below
@@ -117,9 +120,26 @@ def joints(sources, files):
             fields = re.findall(r"^    (?:pub |priv )?\w+: ", state[1], re.M) if state else []
             if len(fields) > MOST_FIELDS:
                 yield where, f"{where}/{name}: State has {len(fields)} fields, more than {MOST_FIELDS}"
-            held = len(fields) + sum(fields_of(one, own.values()) for one in structs_in(state[1])) if state else 0
+            held = len(fields) + sum(fields_of(one, code_of) for one in structs_in(state[1])) if state else 0
             if held > MOST_HELD:
                 yield where, f"{where}/{name}: State holds {held} fields with those of its own structs, more than {MOST_HELD}"
+
+
+def pokes(sources, files, called):
+    """Lines of a joint that write into the state of a part, which only the part may change: once for each field and file."""
+    kinds = {called(file): kind(file) for where, file in files.items() if in_app(where)}
+    for where, manifest in files.items():
+        if not in_app(where) or kind(manifest) != "Joint":
+            continue
+        own = {path: code for path, code in sources.items() if home(path, files) == where and "_tests.blood" not in path}
+        state = re.search(r"^pub struct State \{(.*?)^\}", "\n".join(own.values()), re.S | re.M)
+        for field, theirs in re.findall(r"^    (?:pub |priv )?(\w+): ([\w.]+)\.State\b", state[1], re.M) if state else ():
+            whose = kinds.get(theirs) or kinds.get(f"{called(manifest)}.{theirs}")
+            if whose in (None, "Joint"):
+                continue
+            for path, code in own.items():
+                for name in sorted(set(re.findall(rf"(?<![\w.])s\.{field}\.([\w.]+) [-+*/]?= ", code))):
+                    yield where, f"{path} writes `{field}.{name}`: a part changes its own state, so give it a method that says what is meant"
 
 
 def structs_in(fields):

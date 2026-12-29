@@ -60,7 +60,8 @@ scripts/style-allowance.json lets it have:
   room     in apps/, a folder with more than 10 files side by side, a file of more than 400 lines, or more than three files
            of tests among the others of a full folder. Tests don't count otherwise.
   joint    a window, a block or a `main` with more than three flows beside the files that each joint has, or whose `State`
-           has more than 30 fields, or 60 with those of the structs of the joint that it holds. scripts/shape.py lists these files.
+           has more than 30 fields, or 60 with those of the structs of the joint that it holds, or a
+           line there that writes into the state of a part. scripts/shape.py lists these files.
   near     a package below that a file names in full: in `build_app.client` it is `changes.State`. Once for each file.
   docs     a file, command, option, environment variable or name in the code that README.md or docs/ mentions and
            that doesn't exist, a command of ./b that ./b help or docs/TOOLS.md leaves out, or a block of Blood code there, which nothing compiles: name a file instead
@@ -810,7 +811,7 @@ def findings(with_reach):
     whole = {path: texts[path] for path in inside}
     for rule, wrong in (
         ("kinds", [*shape.packages(files, named), *shape.hidden(files, called), *shape.told(inside, files)]), ("room", shape.room(whole, package)),
-        ("joint", shape.joints(inside, files)), ("near", shape.far_names(inside, files, called, package)),
+        ("joint", [*shape.joints(inside, files), *shape.pokes(inside, files, called)]), ("near", shape.far_names(inside, files, called, package)),
     ):
         for where, line in wrong:
             found[where, rule].append(line)

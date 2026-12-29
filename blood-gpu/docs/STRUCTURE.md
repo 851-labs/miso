@@ -100,7 +100,7 @@ Packages in `pkg` are for all of them, and tests may use anything.
 3. **What is known has one owner.** The model has the answers, and nothing that a person chose. What is chosen belongs to the part with the list. Arguments are single fields of the joint, as in `s.changes.on(s.known, move m, mut c)`, never a method of the whole joint, which Blood refuses, and never copies. Or they are one struct such as `Now` in `apps/build-app/client/sidebar/state.blood`, made in the call, with a `view` of whatever is long.
 4. **A joint has the same files everywhere:** `state`, `update` with an arm for each message and what each `Out` means, `window` or `draw`, `commands`, `menus`, `settings`, `layout` for where things are, and flows. A flow goes through several parts and has a file with its name, such as `send`. More than three flows go to `flows/`. What only a flow remembers is one struct in its file, and one field of the `State`.
 5. **A file is named for what it holds.** What shows has a file for each thing on screen, with its drawing and its messages, such as `list` and `sheet`. A small package is one file with its own name.
-6. **Room:** at most 10 files side by side and 400 lines in one, without tests. More than three files of tests go to `tests/`.
+6. **Room:** at most 10 files side by side and 400 lines in one, without tests. More than three files of tests go to `tests/`. Only the galleries in `apps/pixelbook/sections` may have more files, one for each page.
 7. **One thing has one name on every side,** and no package in an app is called like one in `pkg`, which it would hide.
 8. **Near names are short.** In `build_app.client` it is `changes.State`. This works for packages below, and not for those beside or above.
 9. **Tests live with what they test.** Tests of a joint see a part by what shows, or through a `pub fn` whose comment says that it is for tests.
@@ -108,7 +108,7 @@ Packages in `pkg` are for all of them, and tests may use anything.
 
 **When not to cut.** A cut is right if one sentence says what the package is, its `on` takes at most three things from the joint or one struct, and the joint gets shorter by more than the glue is long. Otherwise it stays a file or a flow, and that is no fault. This beats the numbers.
 
-`./b style` checks the kinds, who uses whom, that words are only words and an `on` takes little, the room, the files of joints and near names. `scripts/shape.py` has these rules.
+`./b style` checks the kinds, who uses whom, that words are only words and an `on` takes little, the room, the files of joints, that no joint writes into the state of a part, and near names. `scripts/shape.py` has these rules.
 
 ## A part of the screen
 
