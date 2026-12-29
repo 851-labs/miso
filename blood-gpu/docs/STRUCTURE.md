@@ -56,7 +56,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What is typed for a chat and not sent, from one start to the next | `apps/build-app/client/writing/unsent.blood` says when, and `apps/build-app/client/drafts/live` has the file |
 | The messages that wait over the composer | `apps/build-app/client/queue`, and `apps/build-app/client/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/build-app/client/composer` |
-| Installing an app in the multiplexer, and the file that an app is | `apps/multiplexer/installed`. `apps/multiplexer/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
+| Installing an app in the multiplexer, and the file that an app is | `apps/multiplexer/installed`. `apps/multiplexer/client/installing` asks before, `apps/multiplexer/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
 | How the panes of the multiplexer share its window | `apps/multiplexer/client/layout` |
 | An app of another process in a pane | `apps/multiplexer/client/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
 | A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. `wiring.blood` there says which package a page is about, and the sidebar shows them in that order |
