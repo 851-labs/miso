@@ -190,4 +190,4 @@ These are the edits in `shell_mac.m`, `metal_mac.m` and `a11y_mac.m` themselves,
 | Windows remember their place, and move by free parts of the title bar | as in other Mac apps | no |
 | More roles, actions, tables, rotors and text for VoiceOver | see "Accessibility" above | no |
 
-Sizes of text and symbols are in 64ths of a point (`size_milli`). Those of symbols have our two flags in the top bits, so a symbol is at most 256 points large.
+Sizes of text and symbols are in 64ths of a point (`size_milli`). Those of symbols have our three flags in the top bits, so a symbol is at most 128 points large.
