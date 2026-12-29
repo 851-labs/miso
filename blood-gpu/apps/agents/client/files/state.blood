@@ -2,7 +2,7 @@
 /// the tree in the inspector, the tabs under the toolbar, and what a tab shows in place of the conversation.
 ///
 /// ```blood
-/// let s = agents.client.files.State.new("/Work/Fieldbook")
+/// let s = agents.client.files.State.new("/Work/Fieldbook", chat, home)
 /// s.open("Sources/A.swift", false, now)       // a tab that the next one replaces
 /// if s.hear(ticket, answer, mut cmds) { … }    // it was the one who asked
 /// match s.on(msg, mut cmds) { … }             // what the owner has to do
@@ -10,8 +10,11 @@
 namespace agents.client.files
 
 pub struct State {
-    /// The folder that the agent works in.
-    priv root: str
+    /// The folder that the agent works in, and the name of its chat.
+    pub root: str
+    pub chat: str
+    /// The person's home, which has a short name.
+    pub home: str
     priv tree: kit.tree.State
     /// The folders whose entries are known, so that they can be read again.
     priv listed: Vec<str> = []
@@ -20,10 +23,11 @@ pub struct State {
     priv seeks: str = ""
     priv files: Vec<File> = []
     /// The ids of the tabs after the conversation, as they stand. That of a file is its path.
-    priv order: Vec<str> = []
+    pub order: Vec<str> = []
+    pub terms: Terms = Terms {}
     priv print: Print = Print {}
     /// The id of the tab that shows. Empty for the conversation.
-    priv shown: str = ""
+    pub shown: str = ""
     /// The menus of the path over the file, and the folders that are read for them.
     priv jump: kit.bars.Jump = kit.bars.Jump.new()
     priv looks: Vec<Listing> = []
@@ -63,6 +67,14 @@ pub enum Msg {
     /// The text is on screen, and takes the keyboard.
     Take(ui.Id)
     At(str, FileMsg)
+    /// For the terminal in the tab with this number.
+    Term(u64, kit.terminal.Msg)
+    /// A moment after the program in it wrote something: another one may be in front, or the folder changed.
+    Settled(u64)
+    /// Nobody said for too long what runs in the tabs of this round.
+    Late(u64)
+    /// The answers to whether these terminals may close although something runs in them.
+    CloseAnyway(Vec<u64>), KeepOpen
 }
 pub enum FileMsg { Text(editor.Msg), Find(kit.FindMsg), Zoom(kit.viewer.ZoomMsg), Keep, Retry }
 
@@ -75,12 +87,14 @@ pub enum FileMsg { Text(editor.Msg), Find(kit.FindMsg), Zoom(kit.viewer.ZoomMsg)
     Tree
     /// The person wants a new tab, and has yet to say of what.
     NewTab
+    /// A page of the web, for the browser.
+    Browse(str)
 }
 
 /// `root` is the folder that the agent works in.
-pub fn State.new(root: str) -> State {
+pub fn State.new(root: str, chat: str, home: str) -> State {
     let o = kit.tree.Options { many: false, edits: false, drags: false }
-    State { root: root.clone(), tree: kit.tree.State.new("Files", o) }
+    State { root: root.clone(), chat: chat.clone(), home: home.clone(), tree: kit.tree.State.new("Files", o) }
 }
 pub fn State.read_with(mut s: State, o: Print) {
     s.print = o
@@ -100,7 +114,7 @@ pub fn State.shows_tab(s: State) -> bool { !s.shown.is_empty() }
 pub fn State.names(s: State) -> Vec<str> {
     [match s.at(id) {
         .Some(i) => if s.files[i].preview { "${s.files[i].name}, preview" } else { s.files[i].name.clone() }
-        .None => ""
+        .None => if s.term_at(id) is .Some(i) { s.terms.tabs[i].name(s.home) } else { "" }
     } for id in s.order]
 }
 
@@ -147,7 +161,7 @@ pub fn State.open(mut s: State, name: str, keep: bool, now: u64) needs { agents.
     s.show(path)
 }
 /// Where the next tab goes: after the one that shows, or at the end from the conversation.
-priv fn State.next_place(s: State) -> u64 {
+fn State.next_place(s: State) -> u64 {
     let .Some(i) = s.order.find_index({ id => id == s.shown }) else { return s.order.len() }
     i + 1
 }
@@ -178,7 +192,9 @@ priv fn State.press(mut s: State, id: str, now: u64) -> bool {
 }
 /// Brings a tab to the front. A file is read again each time, since nobody tells when it changes.
 priv fn State.show(mut s: State, path: str) needs { agents.shared.files.Look } {
+    if path != s.shown { s.rest() }
     s.shown = path.clone()
+    if s.term_at(path) is .Some(i) { s.terms.tabs[i].rang = false }
     s.tree.mark_current(if s.at(path) is .Some(_) { path } else { "" })
     if s.at(path) is .Some(i) { s.files[i].ask() }
 }
@@ -190,9 +206,9 @@ pub fn State.step(mut s: State, on: bool) -> Out needs { agents.shared.files.Loo
     s.go(if to == 0 { "" } else { s.order[to - 1].clone() })
 }
 /// Goes to a tab, and its content takes the keyboard.
-priv fn State.go(mut s: State, path: str) -> Out needs { agents.shared.files.Look } {
+fn State.go(mut s: State, path: str) -> Out needs { agents.shared.files.Look } {
     s.show(path)
-    s.wants = if s.at(path) is .Some(_) { .Text } else { .Nothing }
+    s.wants = if s.at(path) is .Some(_) || s.term_at(path) is .Some(_) { .Text } else { .Nothing }
     if path.is_empty() { .Chat { keys: false } } else { .Nothing }
 }
 /// Goes to the conversation, whose composer takes the keyboard.
@@ -223,11 +239,19 @@ pub fn State.find_next(mut s: State, back: bool, mut cmds: ui.Cmds<Msg>) {
         s.files[i].find.step(mut s.files[i].text, back, mut c)
     }
 }
-/// Closes the tab that shows. The one after it comes to the front, or the one before.
-pub fn State.close(mut s: State) -> Out needs { agents.shared.files.Look } { s.close_tab(s.shown.clone()) }
-fn State.close_tab(mut s: State, id: str) -> Out needs { agents.shared.files.Look } {
+/// Closes the tab that shows. The one after it comes to the front, or the one before. A terminal
+/// in which something runs asks first.
+pub fn State.close(mut s: State, mut cmds: ui.Cmds<Msg>) -> Out needs { agents.shared.files.Look } {
+    s.close_tab(s.shown.clone(), mut cmds)
+}
+fn State.close_tab(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) -> Out needs { agents.shared.files.Look } {
+    if s.term_at(id) is .Some(i) { s.close_terms([s.terms.tabs[i].id], mut cmds) } else { s.take_out(id) }
+}
+/// Without asking.
+fn State.take_out(mut s: State, id: str) -> Out needs { agents.shared.files.Look } {
     let .Some(i) = s.order.find_index({ one => one == id }) else { return .Nothing }
     s.drop_file(id)
+    if s.term_at(id) is .Some(i) { let _ = s.terms.tabs.try_remove(i) }
     if s.shown != id { return .Nothing }
     s.go(if s.order.is_empty() { "" } else { s.order[std.num.min(i, s.order.len() - 1)].clone() })
 }
@@ -365,15 +389,14 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Out need
             return .Tree
         }
         .NewTab => return .NewTab
-        .CloseTab(id) => return s.close_tab(id)
-        .CloseOthers(id) => {
-            for one in s.order.clone() { if one != id { let _ = s.close_tab(one) } }
-            return s.go(id)
-        }
-        .CloseAll => {
-            for one in [f.path.clone() for f in s.files] { s.drop_file(one) }
-            return s.go("")
-        }
+        .CloseTab(id) => return s.close_tab(id, mut cmds)
+        .CloseOthers(id) => return s.close_but(id, mut cmds)
+        .CloseAll => return s.close_but("", mut cmds)
+        .Term(tab, m) => return s.on_term(tab, move m, mut cmds)
+        .Settled(tab) => s.settled(tab)
+        .Late(round) => return s.late(round, mut cmds)
+        .CloseAnyway(tabs) => return s.drop_terms(tabs, mut cmds)
+        .KeepOpen => s.stop_closing()
         .Copy(words) => cmds.copy_text(move words)
         .Take(id) => {
             s.wants = .Nothing
@@ -382,6 +405,17 @@ pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Out need
         .At(path, m) => return s.on_file(path, move m, mut cmds)
     }
     .Nothing
+}
+/// Closes the other tabs. Terminals in which something runs ask first, all at once.
+priv fn State.close_but(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) -> Out needs { agents.shared.files.Look } {
+    let terms: Vec<u64> = []
+    for one in s.order.clone() {
+        if one == id { continue }
+        if s.term_at(one) is .Some(i) { terms.push(s.terms.tabs[i].id) } else { let _ = s.take_out(one) }
+    }
+    let went = s.go(id)
+    let out = s.close_terms(terms, mut cmds)
+    if out is .Nothing { went } else { out }
 }
 priv fn State.on_file(mut s: State, path: str, move msg: FileMsg, mut cmds: ui.Cmds<Msg>) -> Out
     needs { agents.shared.files.Look } {
@@ -431,7 +465,7 @@ priv fn State.on_strip(mut s: State, move m: kit.strip.TabMsg, mut cmds: ui.Cmds
             s.wants = .Nothing
             if out is .Chat { .. } { return .Chat { keys: true } }
         }
-        .Some(.Close(id)) => return s.close_tab(id)
+        .Some(.Close(id)) => return s.close_tab(id, mut cmds)
         .Some(.Menu(id)) => cmds.context_menu(s.tab_menu(id))
         .Some(.Place { id, to }) => if s.order.find_index({ one => one == id }) is .Some(i) {
             if s.at(id) is .Some(file) { s.files[file].preview = false }
@@ -454,8 +488,8 @@ priv fn State.tab_menu(s: State, path: str) -> ui.Menu<Msg> {
     m.item("New Tab…", .NewTab)
     m.line()
     if path == CHAT {
-        m.item("Close All Files", .CloseAll)
-        m.enabled(!s.files.is_empty())
+        m.item("Close Other Tabs", .CloseAll)
+        m.enabled(!s.order.is_empty())
         return move m
     }
     m.item("Close", .CloseTab(path.clone()))

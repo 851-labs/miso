@@ -13,6 +13,7 @@ priv const LINGER: u64 = 20
 fn serve(data: str, home: str) -> u8 needs {
     std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio
     std.tasks.Tasks, std.os.Libc, remote.Starter, agents.server.runs.PictureCalls
+    pty.PtySys, shell.live.Mac
 } {
     if (try private_files.own_folder(data)) is .Err(e) { return gives_up("$data can’t be used: $e") }
     // Of two that start at once, one goes on.
@@ -28,6 +29,16 @@ fn serve(data: str, home: str) -> u8 needs {
     defer agents.server.runs.close(move hall)
     let names = std.sync.Mutex.new(agents.server.runs.Names.new())
     defer agents.server.runs.close_names(move names)
+    let own = shell.live.own()
+    own.set.push(("TERM_PROGRAM", "Miso"))
+    let shells = std.sync.Mutex.new(agents.server.runs.Shells.new(own))
+    defer agents.server.runs.close_shells(move shells)
+    // The time tells them from those of an earlier server, which a window may still have.
+    let hub = match move (try shell.live.Hub.open((std.sys.Clock.wall().ns / 1_000_000).to_u64())) {
+        .Ok(hub) => move hub
+        .Err(e) => return gives_up("shells can’t run: $e")
+    }
+    defer shell.live.Hub.close(move hub)
     let listener = match move (try std.os.unix_listen_with_mode(socket_of(data), 64, 0o600)) {
         .Ok(fd) => move fd
         .Err(e) => return gives_up("nobody can connect: $e")
@@ -44,9 +55,11 @@ fn serve(data: str, home: str) -> u8 needs {
             for _ in 0..RUNS { all.push_linear(fork { agents.server.runs.run_turns(hall, data) }) }
             for _ in 0..LOOKERS { all.push_linear(fork { agents.server.runs.answer_looks(hall, names) }) }
             for seat in 0..agents.server.runs.SEATS {
-                all.push_linear(fork { greet_guests(hall, listener, seat, is_old) })
+                all.push_linear(fork { greet_guests(hall, shells, hub, listener, seat, is_old) })
             }
-            keep(hall, data, is_old)
+            all.push_linear(fork { provide { agents.server.runs.Output } { shell.live.serve(hub) } })
+            all.push_linear(fork { hear_shells(hub, shells) })
+            keep(hall, shells, data, is_old)
             // The tasks wait for things that don't come any more.
             std.sys.Process.exit(0)
             for t in move all { std.tasks.Task.cancel(move t) }
@@ -67,14 +80,15 @@ priv fn own_env() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-/// Writes down the chats, until nobody needs this server any more.
+/// Writes down the chats, until nobody needs this server any more. Shells are left open to be found again.
 priv fn keep(
-    hall: std.sync.Mutex<agents.server.runs.Hall>, data: str, is_old: std.sync.Atomic<bool>
+    hall: std.sync.Mutex<agents.server.runs.Hall>, shells: std.sync.Mutex<agents.server.runs.Shells>, data: str
+    is_old: std.sync.Atomic<bool>
 ) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let idle: u64 = 0
     while idle < LINGER && !is_old.load(.SeqCst) {
         std.tasks.sleep(std.time.millis(SAVE_MS)) ?? return
-        let was_idle = agents.server.runs.is_idle(hall)
+        let was_idle = agents.server.runs.is_idle(hall) && !agents.server.runs.has_shells(shells)
         let why = agents.server.runs.save_chats(data, agents.server.runs.changed(hall))
         if !why.is_empty() { std.sys.Stdio.eprintln("agents.server: a chat wasn’t written: $why") }
         idle = if was_idle { idle + 1 } else { 0 }
@@ -82,7 +96,8 @@ priv fn keep(
 }
 /// Serves one window after the other.
 priv fn greet_guests(
-    hall: std.sync.Mutex<agents.server.runs.Hall>, listener: std.os.Fd, seat: u64, is_old: std.sync.Atomic<bool>
+    hall: std.sync.Mutex<agents.server.runs.Hall>, shells: std.sync.Mutex<agents.server.runs.Shells>
+    hub: shell.live.Hub, listener: std.os.Fd, seat: u64, is_old: std.sync.Atomic<bool>
 ) needs {
     std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.os.Libc, remote.Starter, agents.server.runs.Bells
 } {
@@ -97,25 +112,37 @@ priv fn greet_guests(
         }
         match move (try remote.Stream.over(move fd, hello())) {
             .Ok(stream) => {
-                agents.server.runs.join(hall, seat)
+                agents.server.runs.join(hall, shells, seat)
                 provide { agents.server.runs.Seat(seat) } {
                     remote.attend_with(
                         move stream, shorter
                         { move asked =>
+                            ask_shells(hub, shells, hall, seat, asked)
                             agents.server.runs.ask(hall, seat, move asked)
                             true
                         }
-                        { => agents.server.runs.take(hall, seat) }
+                        { => agents.server.runs.take(hall, shells, seat) }
                     )
                 }
-                agents.server.runs.leave(hall, seat)
+                agents.server.runs.leave(hall, shells, seat)
             }
             // A newer app brings a newer server. Agents that work, and the windows of the old app, go first.
+            // Shells don't hold it up: nobody could reach them any more to close them.
             .Err(why) => if why is .OtherVersion { .. } && agents.server.runs.is_idle(hall) {
                 is_old.store(true, .SeqCst)
             }
         }
     }
+}
+priv fn hear_shells(hub: shell.live.Hub, shells: std.sync.Mutex<agents.server.runs.Shells>)
+    needs { agents.server.runs.Bells } {
+    provide { shell.live.Programs(hub) } { agents.server.runs.pass_on(shells) }
+}
+priv fn ask_shells(
+    hub: shell.live.Hub, shells: std.sync.Mutex<agents.server.runs.Shells>
+    hall: std.sync.Mutex<agents.server.runs.Hall>, seat: u64, asked: agents.shared.conversation.Asked
+) needs { agents.server.runs.Bells } {
+    provide { shell.live.Programs(hub) } { agents.server.runs.ask_shells(shells, hall, seat, asked) }
 }
 /// Instead of a conversation that is too long for the stream.
 priv fn shorter(h: agents.shared.conversation.Heard) -> agents.shared.conversation.Heard {
@@ -124,6 +151,7 @@ priv fn shorter(h: agents.shared.conversation.Heard) -> agents.shared.conversati
         .Seen { ticket, answer } => .Seen {
             ticket, answer: .Failed { path: answer.path(), why: .TooLarge }
         }
-        .Chats(_) | .Harnesses(_) | .Started { .. } | .Refused { .. } | .Server(_) => .Server(.There)
+        .Shell(.Screen { chat, id, size, .. }) => .Shell(.Screen { chat: chat.clone(), id: id, size: size, bytes: [] })
+        .Shell(_) | .Chats(_) | .Harnesses(_) | .Started { .. } | .Refused { .. } | .Server(_) => .Server(.There)
     }
 }

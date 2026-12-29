@@ -24,7 +24,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/rows` for the rows of their window, and `pkg/settings/window` for a whole window with pages, a search and the keys |
 | The files of a project, for Miso Code | `apps/code/shared/project`, and `apps/code/server` for the program that reads and saves them. Its windows are `apps/code/client/window` |
 | The tiles beside the pages of the settings | `scripts/page_icons.py`, which draws them for `pkg/settings/page_icons` |
-| Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, and `pkg/shell/far` for the app that shows them |
+| Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/far` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
 | The terminal of Miso Code | `apps/code/client/window/console.blood` |
 | The windows of Miso Terminal | `apps/terminal/client`. `apps/terminal/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature |
@@ -36,6 +36,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The settings of Miso, and what each of them does | `apps/agents/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/agents/shared/conversation`. `book.blood` there has all of them |
 | What a window sees of the files on the Mac of the agents | `apps/agents/shared/files`, answered in `apps/agents/server/runs/looks.blood` |
+| The terminals of Miso | `apps/agents/client/files/terms.blood` for the tabs, `apps/agents/shared/shells` for what both ends say, and `apps/agents/server/runs/shells.blood`, which keeps their screens |
 | What a harness is told and what its words mean, and how it is run | `apps/agents/server/harness`, and `apps/agents/server/runs` |
 | A control, a color, a font size | `pkg/kit` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
@@ -161,7 +162,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/multiplexer` | Miso Multiplexer, a window whose panes are apps of other processes | `multiplexer.panes`, `multiplexer.layout.live`, `multiplexer.layout`, `multiplexer.installed.live`, `multiplexer.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/multiplexer/layout` | The tabs of the multiplexer and the panes in them, as plain data | |
 | `apps/multiplexer/installed` | The apps that are installed in the multiplexer, and the service that installs and removes them | `core` |
-| `apps/agents` | Miso, a window for Claude Code, Codex and OpenCode | `ui`, `kit`, `replay`, `agents.client`, `agents.client.connection`, `agents.client.drafts`, `agents.client.drafts.live`, `agents.shared.conversation`, `agents.shared.files`, `settings`, `settings.files`, `disk`, `remote`, `core`, `worker`, `bell` |
+| `apps/agents` | Miso, a window for Claude Code, Codex and OpenCode | `ui`, `kit`, `replay`, `agents.client`, `agents.client.connection`, `agents.client.drafts`, `agents.client.drafts.live`, `agents.shared.conversation`, `agents.shared.files`, `agents.shared.shells`, `settings`, `settings.files`, `disk`, `remote`, `core`, `worker`, `bell` |
 | `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.far`, `shell`, `remote`, `worker`, `bell`, `ui` |
 | `apps/pixelbook` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `pierre_icons`, `material_icons`, `text`, `ui` |
 | `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
@@ -180,6 +181,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
 | `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `private_files`, `core`, `disk`, `settings` |
 | `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.proof` in tests |
+| `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `terminal`, `kit`, `ui`, `wording` |
 | `pkg/shell/live` | Those programs on this Mac, and what they say into a stream | `shell`, `worker`, `remote` |
 | `pkg/shell/far` | The app’s end of that stream | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
