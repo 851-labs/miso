@@ -5,6 +5,7 @@
 - Code in a text that goes on in the next line has the same room around both parts, and a flag such as `--force` stays whole, in the Metal prototype.
 - Show the keys that send a message as ↩ and ⌘↩ in the settings of Miso, in the Metal prototype.
 - The mark of Codex in Miso has the colors of its maker, from lavender at the top to deep blue at the bottom, in the Metal prototype.
+- Thin lines stand between the tabs of glass that aren't chosen, as in Safari, in the Metal prototype.
 - Agents of Miso keep working when Miso is updated under them. Their server crashed at the next picture before, in the Metal prototype.
 - What you typed in Miso and haven’t sent is still there after it quits, crashes or is updated, for each chat and for a new one, with the files beside it, in the Metal prototype.
 - The path over a file has menus, as in Xcode: click a folder or the file in it, or right-click, to see what lies beside it, go into any folder from there and open a file, in Miso and in Miso Code, in the Metal prototype.
