@@ -1,0 +1,234 @@
+/// A conversation on screen. The owner tells it what the model says now; it keeps folds, wrapped code,
+/// the selection and the reader's place, for every conversation it has shown.
+///
+/// ```blood
+/// let s = build_app.client.conversation.State.new() s.agent = "Codex" s.update(conversation, now)
+/// // after every change in the model s.draw(p, mut v, w, h)                         // the transcript, w by h
+/// s.draw_over(p, mut v)                          // last, over the whole window match s.on(msg, mut cmds) { … }
+/// // what the owner has to do
+/// ```
+namespace build_app.client.conversation
+
+pub struct State {
+    /// The rows. Set `top` and `bottom` to what bars and the composer cover.
+    pub view: build_app.client.transcript.State = new_page()
+    /// Who works, as in "Codex couldn’t finish".
+    pub agent: str = ""
+    /// Whether the owner can open any file that the agent has read, see `Out.File`.
+    pub opens_files: bool = false
+    /// The icons of files that go with a message. Choose them with `use_icons` once a conversation shows.
+    pub icons: file_icons.Icons = .Pierre
+    /// What covers the window: a file or an image.
+    pub sheet: Sheet = .None
+    priv stage: Stage = .Opening
+    priv thread: Option<build_app.shared.conversation.ChatId> = .None
+    priv phase: build_app.shared.conversation.Phase = build_app.shared.conversation.Phase.Idle
+    priv plan: Option<Plan> = .None
+    priv entries: u64 = 0
+    priv revision: u64 = 0
+    priv kept: Map<build_app.shared.conversation.ChatId, build_app.client.transcript.Memory> = Map.new()
+}
+pub fn State.new() -> State { State {} }
+
+pub enum Msg { View(build_app.client.transcript.Msg), Sheet(SheetMsg) }
+
+/// What the owner has to do about a message. Copying is done already.
+pub enum Out {
+    Nothing
+    /// Do this with the turn that this entry opens.
+    Turn { turn: str, deed: Deed }
+    /// Open a web page.
+    Open(str)
+    /// Open this file, which may be named from the folder of the agent.
+    File(str)
+    /// Read this aloud, and call `view.hush()` at the end.
+    Speak(str)
+    /// Stop reading.
+    Quiet
+}
+
+/// A state that shows `c`, with its end in view.
+pub fn State.of(c: build_app.shared.conversation.Conversation, agent: str, now: u64) -> State {
+    let s = State { agent: agent.clone() }
+    s.update(c, now)
+    move s
+}
+
+/// Shows `c` as it is now. Only what changed is read again; another conversation comes up as it was left.
+pub fn State.update(mut s: State, c: build_app.shared.conversation.Conversation, now: u64) {
+    if s.thread == .Some(c.id.clone()) && s.grew(c, now) { return }
+    s.show(c, true, now)
+}
+/// Shows `c`, the conversation that is open, with other icons.
+pub fn State.use_icons(mut s: State, icons: file_icons.Icons, c: build_app.shared.conversation.Conversation, now: u64) {
+    if s.icons == icons { return }
+    s.icons = icons
+    s.show(c, false, now)
+}
+/// `keeps` the rows that say the same as before, or reads all of them again.
+priv fn State.show(mut s: State, c: build_app.shared.conversation.Conversation, keeps: bool, now: u64) {
+    let next = Plan.of(c)
+    // It was opened before its messages were read, so only now can it come up as it was left.
+    let arrives = s.entries == 0 && !c.entries.is_empty() && s.kept.contains(c.id)
+    let same = s.thread == .Some(c.id.clone()) && s.plan is .Some(_) && !arrives
+    let rows = s.rows_for(next, c, same && keeps)
+    if same { s.view.sync(move rows, now) } else {
+        s.leave()
+        let left: Option<build_app.client.transcript.Memory> = if c.entries.is_empty() {
+            .None
+        } else { s.kept.remove(c.id) }
+        let memory = left ?? build_app.client.transcript.Memory.new()
+        s.view.recall_place(move memory, move rows, now)
+        if s.thread is .Some(_) { s.view.fade_in(now) }
+    }
+    s.thread = .Some(c.id.clone())
+    s.phase = c.phase.clone()
+    s.plan = .Some(next)
+    s.entries = c.entries.len()
+    s.revision = c.revision
+}
+
+/// The usual change while an answer is written: its last reply got longer.
+priv fn State.grew(mut s: State, c: build_app.shared.conversation.Conversation, now: u64) -> bool {
+    if !(s.phase is .Working) || !(c.phase is .Working) || c.entries.len() != s.entries
+        || c.revision != s.revision || s.entries == 0 {
+        return false
+    }
+    let last = c.entries[s.entries - 1]
+    let .Reply(text) = last.block else { return false }
+    // Out and in again, so that the plan of a long conversation isn't copied for a few words.
+    let .Some(plan) = std.mem.replace(mut s.plan, .None) else { return false }
+    let n = plan.nodes.len()
+    // The first words of an answer add a row.
+    let grows = n > 0 && plan.nodes[n - 1].body is .Message(.Reply(_)) && plan.update_tail(last)
+    let id: Option<build_app.client.transcript.RowId> = if grows { .Some(row_id(plan.nodes[n - 1].id)) } else { .None }
+    s.plan = .Some(move plan)
+    let .Some(row) = id else { return false }
+    s.view.rewrite(row, text, now)
+}
+
+/// Every row for `plan`. One that shows the same as before is only named.
+priv fn State.rows_for(
+    s: State, plan: Plan, c: build_app.shared.conversation.Conversation, same: bool
+) -> Vec<build_app.client.transcript.Next> {
+    let before: Map<build_app.client.transcript.RowId, u64> = Map.new()
+    let live = c.phase is .Working
+    let was = s.phase is .Working
+    if same && s.plan is .Some(old) { for i in 0..old.nodes.len() { before.insert(row_id(old.nodes[i].id), i) } }
+    let out: Vec<build_app.client.transcript.Next> = []
+    let n = plan.nodes.len()
+    for i in 0..n {
+        let node = plan.nodes[i]
+        let id = row_id(node.id)
+        let writing = live && i + 1 == n && is_writing(c)
+        // The last row's look depends on the turn, so it is made again when that ends.
+        if !writing && !(was && i + 2 >= n) && before.lookup(id) is .Some(k) && s.plan is .Some(old)
+            && same_node(old.nodes[k], node) {
+            out.push(.Keep(id))
+            continue
+        }
+        let turn: TurnState = if writing { .Writing }
+            else if plan.stopped_turns.contains(node.id.turn) { .Stopped }
+            else { .Over }
+        out.push(.Row(row_of(node, s.view.assets, s.opens_files, s.icons, turn)))
+    }
+    if foot_of(c, s.agent) is .Some(row) { out.push(.Row(row)) }
+    out
+}
+
+priv fn new_page() -> build_app.client.transcript.State {
+    let page = build_app.client.transcript.State.new()
+    page.rest = 25.0
+    move page
+}
+/// Remembers how the conversation was left, and clears the page. One without messages may not be read yet, and then
+/// what was remembered still counts.
+priv fn State.leave(mut s: State) {
+    if s.thread is .Some(id) && s.entries > 0 { s.kept.insert(id.clone(), s.view.memory()) }
+    s.view.clear()
+}
+
+/// Grants the files and images that this conversation may open, also ones that arrive while it shows. Its links and
+/// images follow, and the page stays where it is.
+pub fn State.grant(
+    mut s: State, move assets: kit.markdown.Assets, c: build_app.shared.conversation.Conversation, now: u64
+) {
+    s.view.assets = move assets
+    s.show(c, false, now)
+}
+
+pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Out {
+    match move msg {
+        .View(m) => {
+            let ask: Option<build_app.client.transcript.Ask> = cmds.scope(
+                { (move m: build_app.client.transcript.Msg) -> Msg => .View(move m) },
+            ) { mut c =>
+                s.view.on(move m, mut c)
+            }
+            if move ask is .Some(ask) { s.answer(move ask) } else { .Nothing }
+        }
+        .Sheet(m) => {
+            s.on_sheet(move m, mut cmds)
+            .Nothing
+        }
+    }
+}
+
+priv fn State.answer(mut s: State, move ask: build_app.client.transcript.Ask) -> Out {
+    match move ask {
+        .Open(link) => .Open(link)
+        .Speak(words) => .Speak(words)
+        .Quiet => .Quiet
+        .File(path) => {
+            if s.view.assets.files.get_cloned(path) is .Some(source) {
+                s.open_sheet(Sheet.file(path, source))
+                return .Nothing
+            }
+            .File(path)
+        }
+        .Picture(id) => {
+            s.open_sheet(.Pictures(s.gallery(id)))
+            .Nothing
+        }
+        // The card is about the last turn.
+        .Accept => if s.phase is .Failed(_) { .Turn { turn: "", deed: .Retry } } else { .Nothing }
+        .Extra { row, key } => {
+            let .Some(plan) = s.plan else { return .Nothing }
+            for n in plan.nodes {
+                if row_id(n.id) != row { continue }
+                for d in Deed.values() { if d.key() == key { return .Turn { turn: n.id.turn.clone(), deed: d } } }
+            }
+            .Nothing
+        }
+        .Decline => .Nothing
+    }
+}
+/// Draws the conversation in the open container, which has to be `w` by `h`.
+pub fn State.draw(s: State, p: kit.Palette, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let _ = s.draw_under(p, mut v, w, h, s.view.bottom)
+}
+
+/// The same under something that is `cover` tall in this frame. Answers how much of the conversation is above
+/// the window.
+pub fn State.draw_under(s: State, p: kit.Palette, mut v: ui.View<Msg>, w: f32, h: f32, cover: f32) -> f32 {
+    let gone: f32 = 0.0
+    v.scope("transcript", { (move m: build_app.client.transcript.Msg) -> Msg => .View(move m) }) { mut v =>
+        gone = s.view.draw_under(p, mut v, w, h, cover)
+    }
+    gone
+}
+
+/// Draws what covers the whole window: the open sheet, or else the name of what the pointer rests on. It
+/// belongs last at the window's root, in the scope `draw` runs in.
+pub fn State.draw_over(s: State, p: kit.Palette, mut v: ui.View<Msg>) {
+    if s.sheet.is_open() {
+        s.draw_sheet(p, mut v)
+        return
+    }
+    v.scope("transcript", { (move m: build_app.client.transcript.Msg) -> Msg => .View(move m) }) { mut v =>
+        s.view.draw_tips(p, mut v)
+    }
+}
+
+/// Opens or closes a row of the plan.
+pub fn State.fold(mut s: State, id: NodeId, open: bool) { s.view.fold(row_id(id), open) }

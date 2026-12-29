@@ -1,0 +1,96 @@
+/// The way from a window to the server that goes on.
+namespace build_app.server
+
+/// How long a server has to come up. It reads all the chats first.
+priv const START_MS: u64 = 10_000
+priv const LOOK_MS: i64 = 15
+/// When nobody has answered for so long, it is started again. The last one may have been about to end.
+priv const AGAIN_MS: u64 = 1_000
+priv const CHUNK: u64 = 1_048_576
+
+fn attach(data: str) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, remote.Starter
+} {
+    let said = std.bytes.Bytes.new()
+    let server = match move (try find_server(data, mut said)) {
+        .Ok(fd) => move fd
+        .Err(NoServer { why }) => {
+            // The window says why. Without a stream there is none, and then the terminal has to know.
+            match move (try remote.Stream.taken(hello(), why)) {
+                .Ok(stream) => stream.close()
+                .Err(trouble) => if trouble is .Lost { std.sys.Stdio.eprintln("build_app.server: $why") }
+            }
+            return 1
+        }
+    }
+    let raw = remote.Starter.taken()
+    if raw < 0 {
+        std.sys.Net.close_quiet(move server)
+        std.sys.Stdio.eprintln("build_app.server: only Build starts this")
+        return 1
+    }
+    let app = std.os.from_raw(raw)
+    scope {
+        let up = fork {
+            pass_on(app, server, std.bytes.Bytes.new())
+            // The server then lets go of this window, and ends the other direction.
+            let _ = try std.sys.Net.shutdown_write(server)
+        }
+        pass_on(server, app, move said)
+        // Without the server there is nothing left to do, and the window sees it end.
+        std.sys.Process.exit(0)
+        std.tasks.Task.cancel(move up)
+    }
+    std.sys.Net.close_quiet(move app)
+    std.sys.Net.close_quiet(move server)
+    0
+}
+priv fn pass_on(from: std.os.Fd, to: std.os.Fd, move first: std.bytes.Bytes) needs { std.sys.Net } {
+    let bytes = move first
+    loop {
+        if !bytes.is_empty() && (try std.sys.Net.send(to, bytes)) is .Err(_) { return }
+        bytes.clear()
+        // An end that broke is one too.
+        if (std.sys.Net.recv_upto(from, mut bytes, CHUNK) ?? 0) == 0 { return }
+    }
+}
+
+@derive(Show) priv struct NoServer { why: str }
+/// A connection to one that has begun to greet, which is in `said`. One that is about to end can still take a
+/// connection, so nothing of the window goes to it before that.
+priv fn find_server(data: str, mut said: std.bytes.Bytes) -> std.os.Fd needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.tasks.Tasks, std.os.Libc
+} fails { NoServer } {
+    if (try private_files.own_folder(data)) is .Err(e) { fail NoServer { why: "$data can’t be used: $e" } }
+    let begun = worker.clock_millis()
+    let started: Option<u64> = .None
+    while worker.clock_millis() - begun < START_MS {
+        if move (try std.os.unix_connect(socket_of(data))) is .Ok(fd) {
+            // A server that ends says nothing, and then there is a new one.
+            if (std.sys.Net.recv_upto(fd, mut said, CHUNK) ?? 0) > 0 { return move fd }
+            std.sys.Net.close_quiet(move fd)
+        }
+        let now = worker.clock_millis()
+        if started is .None || started is .Some(at) && now - at > AGAIN_MS {
+            started = .Some(now)
+            start_server(data) catch { e => fail NoServer { why: "it can’t be started: $e" } }
+        }
+        std.tasks.sleep(std.time.millis(LOOK_MS)) ?? break
+    }
+    fail NoServer { why: "it doesn’t come up. What it said is in $data/server.log" }
+}
+/// Starts one that has nothing to do with the window any more.
+priv fn start_server(data: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let log = std.sys.Stream.File { path: "$data/server.log", append: true }
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = ["--serve", "--data", data.clone()]
+    cmd.cwd = "/"
+    let how = std.sys.SpawnOptions {
+        stdin: .Null, stdout: log.clone(), stderr: log, own_group: true, reset_sigpipe: true, detached: true
+    }
+    if move std.sys.IoChild.detach(std.sys.spawn_io(cmd, how)?) is .Err(e) {
+        // Only Windows has this.
+        let std.sys.IoDetachError { child, .. } = move e
+        std.sys.IoChild.abort(move child)
+    }
+}

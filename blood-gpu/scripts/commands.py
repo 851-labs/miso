@@ -19,7 +19,7 @@ COMMANDS = {
         ("pack APP", "build an app into build/APP.miso-app, a file that multiplexer install takes"),
         ("preview APP [--says TEXT] [-- WORDS]", "show your version of an app in the Miso Multiplexer that is open, for review"),
         ("install APP", "put an app into Miso Multiplexer, in place of the version that is there"),
-        ("app [APP] [--install]", "make Miso.app and Miso Multiplexer.app, and put them into Applications"),
+        ("app [APP] [--install]", "make Build.app and Miso Multiplexer.app, and put them into Applications"),
         ("signing", "once for each Mac: a certificate for our apps, so macOS remembers what it may open"),
         ("headers", "write the headers that C and Metal share with Blood"),
         ("lint, map, show, build", "the compiler's own; the rest is in ./b --help"),

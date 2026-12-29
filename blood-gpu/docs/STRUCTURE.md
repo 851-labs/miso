@@ -6,7 +6,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 
 | Folder | What it is |
 |---|---|
-| `apps/agents` | Miso, a window for Claude Code, Codex and OpenCode |
+| `apps/build-app` | Build, a window for Claude Code, Codex and OpenCode |
 | `apps/code` | Miso Code |
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
@@ -33,13 +33,13 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The program that touches the files for the File Explorer | `apps/file-explorer/server`. It has no window, and `apps/file-explorer/shared/browser/asked.blood` is what both ends agree on |
 | The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/file-explorer/server/crash-tester`. It has no window |
 | Branches, commits and changes of a git repository | `apps/git/shared/repository`, and `apps/git/server` for the program that runs git |
-| The settings of Miso, and what each of them does | `apps/agents/client/settings.blood` |
-| The chats with agents, and everything about them that needs no program and no disk | `apps/agents/shared/conversation`. `book.blood` there has all of them |
-| What a window sees of the files on the Mac of the agents | `apps/agents/shared/files`, answered in `apps/agents/server/runs/looks.blood` |
-| The terminals of Miso | `apps/agents/client/files/terms.blood` for the tabs, `apps/agents/shared/shells` for what both ends say, and `apps/agents/server/runs/shells.blood`, which keeps their screens |
-| What a turn changed on the disk, and undoing it | `apps/agents/server/changes`, with the only calls that write into a project in its `files.c`. `apps/agents/server/runs/changes.blood` asks it around each turn |
-| Forks of a chat, going back in it, and turns that run again | `apps/agents/shared/conversation/branches.blood` |
-| What a harness is told and what its words mean, and how it is run | `apps/agents/server/harness`, and `apps/agents/server/runs` |
+| The settings of Build, and what each of them does | `apps/build-app/client/settings.blood` |
+| The chats with agents, and everything about them that needs no program and no disk | `apps/build-app/shared/conversation`. `book.blood` there has all of them |
+| What a window sees of the files on the Mac of the agents | `apps/build-app/shared/files`, answered in `apps/build-app/server/runs/looks.blood` |
+| The terminals of Build | `apps/build-app/client/files/terms.blood` for the tabs, `apps/build-app/shared/shells` for what both ends say, and `apps/build-app/server/runs/shells.blood`, which keeps their screens |
+| What a turn changed on the disk, and undoing it | `apps/build-app/server/changes`, with the only calls that write into a project in its `files.c`. `apps/build-app/server/runs/changes.blood` asks it around each turn |
+| Forks of a chat, going back in it, and turns that run again | `apps/build-app/shared/conversation/branches.blood` |
+| What a harness is told and what its words mean, and how it is run | `apps/build-app/server/harness`, and `apps/build-app/server/runs` |
 | A control, a color, a font size | `pkg/kit` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
 | The view of changes in files, and patches | `pkg/diff` |
@@ -50,12 +50,12 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What every app does when it is asked to quit | `pkg/quitting` |
 | The guard before an app that is tried out gets to real files | `pkg/trial` |
 | Files that only this user can read | `pkg/private_files` |
-| What the screens of Miso draw alike | `apps/agents/client/chrome` |
-| The files of a chat, as a tree and as tabs | `apps/agents/client/files` |
-| How a transcript looks, and how it is read, selected and scrolled | `apps/agents/client/transcript`. It knows no conversation: `apps/agents/client/conversation` makes its rows |
-| What is typed for a chat and not sent, from one start to the next | `apps/agents/client/unsent.blood` says when, and `apps/agents/client/drafts/live` has the file |
-| The messages that wait over the composer | `apps/agents/client/queue`, and `apps/agents/client/waiting.blood` for what happens with them |
-| How the composer looks, and its text, files and pickers | `apps/agents/client/composer` |
+| What the screens of Build draw alike | `apps/build-app/client/chrome` |
+| The files of a chat, as a tree and as tabs | `apps/build-app/client/files` |
+| How a transcript looks, and how it is read, selected and scrolled | `apps/build-app/client/transcript`. It knows no conversation: `apps/build-app/client/conversation` makes its rows |
+| What is typed for a chat and not sent, from one start to the next | `apps/build-app/client/unsent.blood` says when, and `apps/build-app/client/drafts/live` has the file |
+| The messages that wait over the composer | `apps/build-app/client/queue`, and `apps/build-app/client/waiting.blood` for what happens with them |
+| How the composer looks, and its text, files and pickers | `apps/build-app/client/composer` |
 | Installing an app in the multiplexer, and the file that an app is | `apps/multiplexer/installed`. `apps/multiplexer/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
 | How the panes of the multiplexer share its window | `apps/multiplexer/layout` |
 | An app of another process in a pane | `apps/multiplexer/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
@@ -109,7 +109,7 @@ A folder in `apps` with a `main.blood` that uses `pkg/replay` is an app: `./b NA
 
 ### A setting
 
-In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Miso: the same in `apps/agents/client/settings.blood`. In Miso Code: an entry in `entries()` in `apps/code/client/window/settings/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Code also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Build: the same in `apps/build-app/client/settings.blood`. In Miso Code: an entry in `entries()` in `apps/code/client/window/settings/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Code also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 ### A service
 
@@ -121,9 +121,9 @@ In the feature's folder:
 
 ### A transcript row
 
-1. What an agent does is an `Event` in `apps/agents/shared/conversation/events.blood`, and what is kept of it a `Block` in `conversation.blood` beside it. `apps/agents/client/conversation/plan.blood` decides where the block goes in its turn.
-2. `row_of` in `apps/agents/client/conversation/rows.blood` turns it into a `Row` of `apps/agents/client/transcript`. Use one of the shapes there are, if one fits.
-3. A new look is a `Shape` with a constructor in `apps/agents/client/transcript/rows/rows.blood`. The compiler then asks for its text in `Row.read`, its height in `layout.blood` and its drawing in `view.blood`.
+1. What an agent does is an `Event` in `apps/build-app/shared/conversation/events.blood`, and what is kept of it a `Block` in `conversation.blood` beside it. `apps/build-app/client/conversation/plan.blood` decides where the block goes in its turn.
+2. `row_of` in `apps/build-app/client/conversation/rows.blood` turns it into a `Row` of `apps/build-app/client/transcript`. Use one of the shapes there are, if one fits.
+3. A new look is a `Shape` with a constructor in `apps/build-app/client/transcript/rows/rows.blood`. The compiler then asks for its text in `Row.read`, its height in `layout.blood` and its drawing in `view.blood`.
 
 ### A host function
 
@@ -165,7 +165,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/multiplexer` | Miso Multiplexer, a window whose panes are apps of other processes | `multiplexer.panes`, `multiplexer.layout.live`, `multiplexer.layout`, `multiplexer.installed.live`, `multiplexer.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/multiplexer/layout` | The tabs of the multiplexer and the panes in them, as plain data | |
 | `apps/multiplexer/installed` | The apps that are installed in the multiplexer, and the service that installs and removes them | `core` |
-| `apps/agents` | Miso, a window for Claude Code, Codex and OpenCode | `ui`, `kit`, `replay`, `agents.client`, `agents.client.connection`, `agents.client.drafts`, `agents.client.drafts.live`, `agents.shared.conversation`, `agents.shared.files`, `agents.shared.shells`, `settings`, `settings.files`, `disk`, `remote`, `core`, `worker`, `bell` |
+| `apps/build-app` | Build, a window for Claude Code, Codex and OpenCode | `ui`, `kit`, `replay`, `build_app.client`, `build_app.client.connection`, `build_app.client.drafts`, `build_app.client.drafts.live`, `build_app.shared.conversation`, `build_app.shared.files`, `build_app.shared.shells`, `settings`, `settings.files`, `disk`, `remote`, `core`, `worker`, `bell` |
 | `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.far`, `shell`, `remote`, `worker`, `bell`, `ui` |
 | `apps/pixelbook` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `pierre_icons`, `material_icons`, `text`, `ui` |
 | `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |

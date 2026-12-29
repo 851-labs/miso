@@ -1,0 +1,183 @@
+/// The server that goes on without a window.
+namespace build_app.server
+
+/// So many agents can work at once.
+priv const RUNS: u64 = 64
+/// So many folders and files are read at once.
+priv const LOOKERS: u64 = 4
+/// How often the chats are written down while something happens in them.
+priv const SAVE_MS: i64 = 500
+/// It stays for a moment without a window, so that one that opens again finds it.
+priv const LINGER: u64 = 20
+
+fn serve(data: str, home: str) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio
+    std.tasks.Tasks, std.os.Libc, remote.Starter, build_app.server.runs.PictureCalls
+    pty.PtySys, shell.live.Mac, build_app.server.changes.FileCalls
+} {
+    if (try private_files.own_folder(data)) is .Err(e) { return gives_up("$data can’t be used: $e") }
+    // Of two that start at once, one goes on.
+    let lock = match move (try std.sys.Fs.try_lock_path("$data/server.lock")) {
+        .Ok(.Some(lock)) => move lock
+        .Ok(.None) => return 0
+        .Err(e) => return gives_up("$data can’t be locked: $e")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    // Whoever left it there is gone, or would have the lock.
+    let _ = try std.sys.Fs.remove(socket_of(data))
+    let first = build_app.server.runs.Hall.new(
+        build_app.server.runs.load_chats(data), build_app.server.runs.load_sidebar(data)
+    )
+    build_app.server.runs.clear_up(mut first, data)
+    let hall = std.sync.Mutex.new(move first)
+    defer build_app.server.runs.close(move hall)
+    let pen = std.sync.Mutex.new(build_app.server.runs.Pen.new(data))
+    defer build_app.server.runs.close_pen(move pen)
+    let names = std.sync.Mutex.new(build_app.server.runs.Names.new())
+    defer build_app.server.runs.close_names(move names)
+    let own = shell.live.own()
+    own.set.push(("TERM_PROGRAM", "Build"))
+    let shells = std.sync.Mutex.new(build_app.server.runs.Shells.new(own))
+    defer build_app.server.runs.close_shells(move shells)
+    // The time tells them from those of an earlier server, which a window may still have.
+    let hub = match move (try shell.live.Hub.open((std.sys.Clock.wall().ns / 1_000_000).to_u64())) {
+        .Ok(hub) => move hub
+        .Err(e) => return gives_up("shells can’t run: $e")
+    }
+    defer shell.live.Hub.close(move hub)
+    let listener = match move (try std.os.unix_listen_with_mode(socket_of(data), 64, 0o600)) {
+        .Ok(fd) => move fd
+        .Err(e) => return gives_up("nobody can connect: $e")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let is_old = std.sync.Atomic.new<bool>(false)
+    let place = build_app.server.runs.Home {
+        folder: home.clone(), shell: std.sys.Env.var("SHELL") ?? "/bin/zsh", env: own_env()
+    }
+    provide { build_app.server.runs.Bells.New } {
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            all.push_linear(fork { build_app.server.runs.look_around(hall, place) })
+            for _ in 0..RUNS { all.push_linear(fork { build_app.server.runs.run_turns(hall, pen, home) }) }
+            all.push_linear(fork { build_app.server.runs.look_ahead(hall, data, home) })
+            for _ in 0..LOOKERS {
+                all.push_linear(fork { build_app.server.runs.answer_looks(hall, names, data, home) })
+            }
+            for seat in 0..build_app.server.runs.SEATS {
+                all.push_linear(fork { greet_guests(hall, shells, hub, listener, seat, is_old) })
+            }
+            all.push_linear(fork { provide { build_app.server.runs.Output } { shell.live.serve(hub) } })
+            all.push_linear(fork { hear_shells(hub, shells) })
+            keep(hall, shells, pen, is_old)
+            // The tasks wait for things that don't come any more.
+            std.sys.Process.exit(0)
+            for t in move all { std.tasks.Task.cancel(move t) }
+        }
+    }
+    0
+}
+priv fn gives_up(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("build_app.server: $why")
+    1
+}
+/// What a login shell doesn't find out by itself.
+priv fn own_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in ["USER", "LOGNAME", "TMPDIR", "SSH_AUTH_SOCK", "LANG"] {
+        if std.sys.Env.var(name) is .Some(value) { out.push("$name=$value") }
+    }
+    out
+}
+
+/// Writes down the chats and how they are arranged. Gives what went wrong.
+priv fn write_all(
+    hall: std.sync.Mutex<build_app.server.runs.Hall>, pen: std.sync.Mutex<build_app.server.runs.Pen>
+) -> str needs { std.sys.Fs, build_app.server.runs.Bells, build_app.server.runs.PictureCalls } {
+    let failed = [f.1.clone() for f in build_app.server.runs.write_down(hall, pen)]
+    if build_app.server.runs.write_sidebar(hall, pen) is .Some(why) { failed.push(why) }
+    std.text.join(failed, ", ")
+}
+/// Writes down the chats, until nobody needs this server any more. Shells are left open to be found again.
+priv fn keep(
+    hall: std.sync.Mutex<build_app.server.runs.Hall>, shells: std.sync.Mutex<build_app.server.runs.Shells>
+    pen: std.sync.Mutex<build_app.server.runs.Pen>, is_old: std.sync.Atomic<bool>
+) needs {
+    std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, build_app.server.runs.Bells, build_app.server.runs.PictureCalls
+} {
+    let idle: u64 = 0
+    let last = ""
+    while idle < LINGER && !is_old.load(.SeqCst) {
+        std.tasks.sleep(std.time.millis(SAVE_MS)) ?? return
+        let was_idle = build_app.server.runs.is_idle(hall) && !build_app.server.runs.has_shells(shells)
+        let why = write_all(hall, pen)
+        // It is tried again and again, and said once.
+        if !why.is_empty() && why != last { std.sys.Stdio.eprintln("build_app.server: not written: $why") }
+        last = why
+        idle = if was_idle { idle + 1 } else { 0 }
+    }
+    let _ = write_all(hall, pen)
+}
+/// Serves one window after the other.
+priv fn greet_guests(
+    hall: std.sync.Mutex<build_app.server.runs.Hall>, shells: std.sync.Mutex<build_app.server.runs.Shells>
+    hub: shell.live.Hub, listener: std.os.Fd, seat: u64, is_old: std.sync.Atomic<bool>
+) needs {
+    std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.os.Libc, remote.Starter, build_app.server.runs.Bells
+} {
+    while !std.tasks.scope_cancelled() {
+        let fd = match move (try std.os.unix_accept(listener)) {
+            .Ok(fd) => move fd
+            .Err(_) => {
+                // There may be too many files open for now.
+                std.tasks.sleep(std.time.millis(100)) ?? return
+                continue
+            }
+        }
+        match move (try remote.Stream.over(move fd, hello())) {
+            .Ok(stream) => {
+                build_app.server.runs.join(hall, shells, seat)
+                provide { build_app.server.runs.Seat(seat) } {
+                    remote.attend_with(
+                        move stream, shorter
+                        { move asked =>
+                            ask_shells(hub, shells, hall, seat, asked)
+                            build_app.server.runs.ask(hall, seat, move asked)
+                            true
+                        }
+                        { => build_app.server.runs.take(hall, shells, seat) }
+                    )
+                }
+                build_app.server.runs.leave(hall, shells, seat)
+            }
+            // A newer app brings a newer server. Agents that work, and the windows of the old app, go first.
+            // Shells don't hold it up: nobody could reach them any more to close them.
+            .Err(why) => if why is .OtherVersion { .. } && build_app.server.runs.is_idle(hall) {
+                is_old.store(true, .SeqCst)
+            }
+        }
+    }
+}
+priv fn hear_shells(hub: shell.live.Hub, shells: std.sync.Mutex<build_app.server.runs.Shells>)
+    needs { build_app.server.runs.Bells } {
+    provide { shell.live.Programs(hub) } { build_app.server.runs.pass_on(shells) }
+}
+priv fn ask_shells(
+    hub: shell.live.Hub, shells: std.sync.Mutex<build_app.server.runs.Shells>
+    hall: std.sync.Mutex<build_app.server.runs.Hall>, seat: u64, asked: build_app.shared.conversation.Asked
+) needs { build_app.server.runs.Bells } {
+    provide { shell.live.Programs(hub) } { build_app.server.runs.ask_shells(shells, hall, seat, asked) }
+}
+/// Instead of a conversation that is too long for the stream.
+priv fn shorter(h: build_app.shared.conversation.Heard) -> build_app.shared.conversation.Heard {
+    match h {
+        .Said { chat, .. } => .Said { chat: chat.clone(), news: .Gone }
+        .Seen { ticket, answer } => .Seen {
+            ticket, answer: .Failed { path: answer.path(), why: .TooLarge }
+        }
+        .Changed { ticket, .. } => .Changed { ticket, answer: .Failed("There is too much of it to show.") }
+        .Shell(.Screen { chat, id, size, .. }) => .Shell(.Screen { chat: chat.clone(), id: id, size: size, bytes: [] })
+        .Shell(_) | .Chats(_) | .Sidebar(_) | .Harnesses(_) | .Started { .. } | .Rewound { .. } | .Refused { .. }
+        | .Returned { .. }
+        | .Server(_) => .Server(.There)
+    }
+}

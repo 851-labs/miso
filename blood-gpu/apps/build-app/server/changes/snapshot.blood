@@ -1,0 +1,444 @@
+/// How a folder is at one moment, and what is different between two of them.
+///
+/// A file counts if the git of the project has it or would add it. Without a repository all count but those that its
+/// `.gitignore` files name. The index of the store knows the size and the time of each, so after the first time only a
+/// file that was written to is read.
+namespace build_app.server.changes
+
+pub struct Snapshot {
+    /// What the store calls all the files together.
+    pub tree: str
+    /// Files that are too large to keep, each with words that change when it does.
+    priv large: std.Map<str, str>
+    /// What isn't kept, such as what the project leaves out, a folder as a whole with a "/" at its end. A file of these
+    /// that counts later was there before.
+    priv left_out: Vec<str> = []
+    /// The same by what the disk calls them, which stays when they get another name.
+    priv left_ids: std.Set<u64> = std.Set.new<u64>()
+    /// Folders without a file, with a "/" at the end.
+    priv hollow: Vec<str> = []
+    /// Who can read a file, for those that aren't as usual.
+    priv rights: std.Map<str, u32>
+}
+/// A larger file isn't kept: it would take seconds, and as much of the disk each time.
+priv const LARGEST: u64 = 67_108_864
+/// More than that at once isn't the work of an agent, and no agent waits until it is read.
+priv const MOST_FILES: u64 = 200_000
+priv const MOST_BYTES: u64 = 2_147_483_648
+/// Git gets so much at once.
+const PART_FILES: u64 = 4_000
+priv const PART_BYTES: u64 = 134_217_728
+/// Folders in a project that have a repository of their own, one in the other.
+priv const DEEPEST: u64 = 4
+
+/// Keeps how the folder is now. Whoever has the store locked calls it.
+fn Store.take(
+    s: Store, until: u64, goes_on: () -> bool from { goes_on }
+) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    let known = std.Set.new<str>()
+    let names = split(s.ask(["ls-files", "-z"])?)
+    for p in names { let _ = known.insert(p.clone()) }
+    let listed: Vec<str> = []
+    s.list("", 0, mut listed)?
+    if listed.len() > MOST_FILES { fail Trouble { why: SLOW } }
+    if !goes_on() { fail Trouble { why: STOPPED } }
+    let large = std.Map.new<str, str>()
+    let adds: Vec<str> = []
+    // Where git writes down what it has so far. Whoever goes on after a stop begins there.
+    let cuts: Vec<u64> = []
+    let (from, since): (u64, u64) = (0, 0)
+    let drops: Vec<str> = []
+    let bytes: u64 = 0
+    let seen = std.Set.new<str>()
+    let rights = s.known_rights()
+    let had = rights.len()
+    let is_new = false
+    // Git doesn't look at the case of a name that it knows.
+    let low = std.Map.new<str, str>()
+    for p in names { low.insert(std.text.lower(p), p.clone()) }
+    for path in listed {
+        if known.contains(path) || !seen.insert(path.clone()) { continue }
+        // The repository may name one that isn't there any more.
+        let now = std.sys.Fs.lstat("${s.root}/$path") ?? continue
+        match now.kind { .File | .Symlink => {}, .Dir | .Other => continue }
+        if now.len > LARGEST {
+            large.insert(path.clone(), stamp(now))
+            continue
+        }
+        if low.get_cloned(std.text.lower(path)) is .Some(was) {
+            let old = try std.sys.Fs.lstat("${s.root}/$was")
+            if old is .Ok(o) && o.inode == now.inode { drops.push(was) }
+        }
+        if note_rights(mut rights, path, .Some(now)) { is_new = true }
+        bytes += now.len
+        since += now.len
+        adds.push(path.clone())
+        if since >= PART_BYTES || adds.len() - from >= PART_FILES {
+            from = adds.len()
+            cuts.push(from)
+            since = 0
+        }
+    }
+    if bytes > MOST_BYTES { fail Trouble { why: SLOW } }
+    for path in split(s.ask(["diff-files", "-z", "--name-only", "--no-ext-diff"])?) {
+        // It has other letters now, by which the disk finds it too.
+        if drops.contains(path) { continue }
+        let found = (try std.sys.Fs.lstat("${s.root}/$path")).ok()
+        if note_rights(mut rights, path, found) { is_new = true }
+        if found is .Some(now) && now.kind is .File && now.len > LARGEST {
+            large.insert(path.clone(), stamp(now))
+            drops.push(path.clone())
+        } else { adds.push(path.clone()) }
+    }
+    if is_new || rights.len() != had { s.keep_rights(rights)? }
+    let _ = s.tell(["update-index", "-z", "--force-remove", "--stdin"], drops, until, { => goes_on() })?
+    let words: [str; 6] = ["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]
+    cuts.push(adds.len())
+    from = 0
+    for to in cuts {
+        let part = adds[from..to]
+        from = to
+        if s.tell(words, part, until, { => goes_on() })? { continue }
+        // It gives up at the first file that it can't read, so each has its own turn. The rest is told as too large.
+        for path in s.unread(part, until, { => goes_on() })? { large.insert(path.clone(), "unread") }
+    }
+    let tree = s.ask(["write-tree"])?.trim()
+    Snapshot { tree, large, rights }
+}
+/// Tells git the paths in halves, until only those are left that it can't read.
+priv fn Store.unread(
+    s: Store, paths: [str], until: u64, goes_on: () -> bool from { goes_on }
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    let words: [str; 6] = ["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]
+    let bad: Vec<str> = []
+    let left: Vec<(u64, u64)> = [(0, paths.len())]
+    while (try left.pop()) is .Ok(part) {
+        if s.tell(words, paths[part.0..part.1], until, { => goes_on() })? { continue }
+        if part.1 - part.0 == 1 {
+            bad.push(paths[part.0].clone())
+            if bad.len() > MOST_UNREAD { fail Trouble { why: "Build can’t read the files in this folder." } }
+            continue
+        }
+        let middle = part.0 + (part.1 - part.0) / 2
+        left.push((part.0, middle))
+        left.push((middle, part.1))
+    }
+    bad
+}
+priv const MOST_UNREAD: u64 = 50
+priv fn stamp(s: std.sys.Stat) -> str { "${s.len}-${s.modified.ns}-${s.changed.ns}-${s.inode}" }
+
+/// The files in `folder`, which is "" or ends with "/", with their paths from the top. One that has a repository of its
+/// own is a single name for the one around it.
+priv fn Store.list(
+    s: Store, folder: str, depth: u64, mut out: Vec<str>
+) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let words: [str; 5] = ["ls-files", "-z", "-co", "--exclude-standard", "--deduplicate"]
+    let said = s.ask_project("${s.root}/$folder", words) ?? ""
+    let own = split(said)
+    // The top may be no repository, or one that another leaves out.
+    if own.is_empty() && depth == 0 { own = split(s.ask(["ls-files", "-z", "-o", "--exclude-standard"])?) }
+    let inner: Vec<str> = []
+    for name in own {
+        if name.ends_with("/") { inner.push("$folder$name") } else { out.push("$folder$name") }
+    }
+    if depth == 0 || !own.is_empty() {
+        let kept = s.ask_project("${s.root}/$folder", ["ls-files", "-z", "-s"]) ?? ""
+        for line in split(kept) {
+            // Mode 160000 is another repository.
+            if line.starts_with("160000 ") && (try line.find("\t")) is .Ok(tab) {
+                inner.push("$folder${line[tab + 1..]}/")
+            }
+        }
+    }
+    if depth + 1 >= DEEPEST { return }
+    for one in inner {
+        // One that isn't checked out is an empty folder, and git would answer for the one around it.
+        if std.sys.Fs.exists("${s.root}/$one.git") ?? false { s.list(one, depth + 1, mut out)? }
+    }
+}
+/// Finds out what is there but isn't kept.
+priv fn Store.look_beside(
+    s: Store, mut to: Snapshot
+) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    for name in split(s.ask(["ls-files", "-z", "-o", "--directory"])?) {
+        if name.ends_with("/") && is_hollow("${s.root}/$name", 0) {
+            to.hollow.push(name.clone())
+            continue
+        }
+        // One that is gone by now can't come back as another.
+        if (try std.sys.Fs.lstat("${s.root}/${name.strip_suffix("/") ?? name}")) is .Ok(now) {
+            let _ = to.left_ids.insert(now.inode)
+        }
+        to.left_out.push(name.clone())
+    }
+}
+/// Whether there is nothing but folders in it. One that can't be read isn't known to be.
+priv fn is_hollow(folder: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > DEEPEST_HOLLOW { return false }
+    // Without an answer it isn't known to be empty.
+    for e in std.sys.Fs.list(folder) ?? return false {
+        if !(e.kind is .Dir) || e.name == ".git" || !is_hollow("$folder${e.name}/", depth + 1) { return false }
+    }
+    true
+}
+priv const DEEPEST_HOLLOW: u64 = 16
+
+/// Keeps in mind who can read the file, if that isn't as for most. Git has no word for it. True if that is news.
+priv fn note_rights(mut all: std.Map<str, u32>, path: str, now: Option<std.sys.Stat>) -> bool {
+    let mode = if now is .Some(s) && s.kind is .File { s.mode.to_u32() & 0x1ff } else { 0x1a4 }
+    // 644 and 755.
+    if mode == 0x1a4 || mode == 0x1ed { return all.remove(path) is .Some(_) }
+    if all.get_cloned(path) == .Some(mode) { return false }
+    all.insert(path.clone(), mode)
+    true
+}
+priv fn usual(look: build_app.shared.conversation.Look) -> u32 {
+    match look { .Plain => 0x1a4, .Program => 0x1ed, .Nothing | .Link => 0 }
+}
+priv const RIGHTS: str = "rights"
+/// Without them a file that comes back is as any new one.
+priv fn Store.known_rights(s: Store) -> std.Map<str, u32> needs { std.sys.Fs } {
+    let out = std.Map.new<str, u32>()
+    // There is none before the first file with rights of its own.
+    let said = std.sys.Fs.read_text("${s.place}/$RIGHTS") ?? return out
+    for one in split(said) {
+        // We wrote it, so each has both.
+        let at = one.find(" ") ?? continue
+        out.insert(one[at + 1..].clone(), std.num.parse_u32(one[..at]) ?? 0)
+    }
+    out
+}
+priv fn Store.keep_rights(s: Store, all: std.Map<str, u32>) needs { std.sys.Fs } fails { Trouble } {
+    let lines = ["${all.get_cloned(p) ?? 0} $p" for p in all.keys_view()]
+    if (try private_files.replace("${s.place}/$RIGHTS", std.text.join(lines, "\0"), 0x180)) is .Err(e) {
+        fail Trouble { why: "Build can’t keep copies of what changes: $e" }
+    }
+}
+
+priv const A_DAY: i64 = 86_400_000_000_000
+/// How the folder is before an agent begins.
+pub fn Store.before(
+    s: Store, goes_on: () -> bool from { goes_on }
+) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    if s.is_slow() is .Some(_) { fail Trouble { why: SLOW } }
+    let lock = s.lock({ => goes_on() })?
+    let done = try {
+        let taken = s.take(std.sys.Clock.now() + PATIENCE, { => goes_on() })?
+        s.look_beside(mut taken)?
+        taken
+    }
+    std.sys.Fs.Lock.release(move lock)
+    if done is .Err(e) && e.why == SLOW { s.note_slow(BY_TIME) }
+    done?
+}
+/// Reads what is new before anybody waits for it. It makes way for everything else on this Mac, and ends when `goes_on`
+/// says so. What it read until then stays, and `before` looks again in any case.
+pub fn Store.ahead(
+    s: Store, goes_on: () -> bool from { goes_on }
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    // What only took too long can be done here, where nobody waits.
+    if s.is_slow() is .Some(why) && why != BY_TIME { fail Trouble { why: SLOW } }
+    let lock = s.lock({ => goes_on() })?
+    let done = try s.quiet().take(std.sys.Clock.now() + 20 * PATIENCE, { => goes_on() })
+    std.sys.Fs.Lock.release(move lock)
+    match done {
+        .Ok(_) => {
+            // Without a note there is nothing to take away.
+            let _ = try std.sys.Fs.remove("${s.place}/$NOTE")
+        }
+        .Err(e) => {
+            if e.why == SLOW { s.note_slow("size") }
+            fail e.clone()
+        }
+    }
+}
+/// A folder that took too long would do it again before each turn, so for a day this says why it isn't read.
+priv const NOTE: str = "slow"
+const BY_TIME: str = "time"
+priv fn Store.is_slow(s: Store) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let was = (try std.sys.Fs.lstat("${s.place}/$NOTE")).ok()?
+    if std.sys.Clock.wall().ns - was.modified.ns >= A_DAY { return .None }
+    // One that can't be read says nothing, and the folder isn't read for a day either.
+    .Some(std.sys.Fs.read_text("${s.place}/$NOTE") ?? "")
+}
+fn Store.note_slow(s: Store, why: str) needs { std.sys.Fs } {
+    // Without the note it only takes as long again.
+    let _ = try private_files.replace("${s.place}/$NOTE", why, 0x180)
+}
+/// What is different from then, now that the agent is done.
+pub fn Store.since(
+    s: Store, before: Snapshot
+) -> build_app.shared.conversation.TurnChanges needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    let lock = s.lock({ => true })?
+    let done = try s.take(std.sys.Clock.now() + PATIENCE, { => true })
+    std.sys.Fs.Lock.release(move lock)
+    s.compare(before, done?)?
+}
+priv fn Store.compare(
+    s: Store, before: Snapshot, after: Snapshot
+) -> build_app.shared.conversation.TurnChanges needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let out = build_app.shared.conversation.TurnChanges { before: before.tree.clone(), after: after.tree.clone() }
+    let notes: Vec<str> = []
+    if before.tree != after.tree {
+        let words = ["diff-tree", "-r", "-z", "-M", "--no-ext-diff", "--no-textconv"].to_vec()
+        let trees: Vec<str> = [before.tree.clone(), after.tree.clone()]
+        let raw = words.clone()
+        raw.push("--raw")
+        raw.append_cloned(trees)
+        words.push("--numstat")
+        words.append_cloned(trees)
+        out.files = changes_in(s.ask(raw)?)
+        count(mut out.files, s.ask(words)?)
+    }
+    let were = out.files.len()
+    let moved = std.Map.new<str, bool>()
+    let old = std.Set.new<str>()
+    for f in out.files {
+        if !(f.before.look is .Nothing) || is_large(before, f.path) { continue }
+        if is_in(before.left_out, f.path) || s.is_moved(before.left_ids, f.path, mut moved) {
+            let _ = old.insert(f.path.clone())
+        }
+    }
+    out.files.retain { f => !old.contains(f.path) }
+    if out.files.len() < were {
+        notes.push("Files that git left out before the turn aren’t shown.")
+    }
+    let now = std.Set.new<str>()
+    for f in out.files { if !(f.after.look is .Nothing) { let _ = now.insert(std.text.lower(f.path)) } }
+    for f in mut out.files {
+        let was = if f.was.is_empty() { f.path.clone() } else { f.was.clone() }
+        f.before.rights = before.rights.get_cloned(was) ?? 0
+        f.after.rights = after.rights.get_cloned(f.path) ?? 0
+        // Usual ones count as well where the others aren't.
+        if f.before.rights != f.after.rights {
+            if f.before.rights == 0 { f.before.rights = usual(f.before.look) }
+            if f.after.rights == 0 { f.after.rights = usual(f.after.look) }
+        }
+        f.had_folder = before.hollow.any({ one => f.path.starts_with(one) })
+        // With the same name in other letters the folder may be the one of that.
+        f.has_folder = (f.after.look is .Nothing || !f.was.is_empty()) && !now.contains(std.text.lower(was))
+            && (try std.sys.Fs.lstat("${s.root}/${std.path.parent(was) ?? ""}")).ok() is .Some(_)
+    }
+    // A file that wasn't kept on one side at least is told without its lines.
+    for path in both(before.large, after.large) {
+        let (was, now) = (before.large.get_cloned(path), after.large.get_cloned(path))
+        if was == now { continue }
+        let at = out.files.find_index({ f => f.path == path })
+        let other: Option<build_app.shared.conversation.FileChange> = if at is .Some(i) {
+            out.files.try_remove(i)
+        } else {
+            .None
+        }
+        let change = build_app.shared.conversation.FileChange { path: path.clone() }
+        if other is .Some(o) {
+            change.before = o.before.clone()
+            change.after = o.after.clone()
+        }
+        let unkept = build_app.shared.conversation.Side { look: .Plain }
+        if was is .Some(_) { change.before = unkept.clone() }
+        if now is .Some(_) { change.after = unkept }
+        out.files.push(change)
+    }
+    out.files.sort_by { a, b => wording.compare_names(a.path, b.path) }
+    let most = build_app.shared.conversation.MOST_CHANGES
+    if out.files.len() > most {
+        notes.push("${out.files.len() - most} more files changed.")
+        out.files.truncate(most)
+    }
+    out.note = std.text.join(notes, " ")
+    out
+}
+/// Whether the file, or a folder that it is in, was there before under a name that isn't kept.
+priv fn Store.is_moved(
+    s: Store, ids: std.Set<u64>, path: str, mut known: std.Map<str, bool>
+) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || ids.is_empty() { return false }
+    if known.get_cloned(path) is .Some(told) { return told }
+    let own = (try std.sys.Fs.lstat("${s.root}/$path")) is .Ok(now) && ids.contains(now.inode)
+    let any = own || s.is_moved(ids, std.path.parent(path) ?? "", mut known)
+    known.insert(path.clone(), any)
+    any
+}
+priv fn is_large(s: Snapshot, path: str) -> bool { s.large.contains(path) }
+priv fn is_in(left_out: [str], path: str) -> bool {
+    left_out.any({ one => if one.ends_with("/") { path.starts_with(one) } else { path == one } })
+}
+priv fn both(a: std.Map<str, str>, b: std.Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = [k.clone() for k in a.keys_view()]
+    for k in b.keys_view() { if !a.contains(k) { out.push(k.clone()) } }
+    out.sort()
+    out
+}
+
+/// Reads `--raw -z`: ":100644 100755 <id> <id> M", then one path, or two for a new name.
+priv fn changes_in(said: str) -> Vec<build_app.shared.conversation.FileChange> {
+    let out: Vec<build_app.shared.conversation.FileChange> = []
+    let parts = said.split("\0")
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let words = parts[i].split(" ")
+        if words.len() != 5 || !parts[i].starts_with(":") { break }
+        let change = build_app.shared.conversation.FileChange {
+            path: parts[i + 1].clone(), before: side(words[0][1..].clone(), words[2]), after: side(words[1], words[3])
+        }
+        i += 2
+        if words[4].starts_with("R") && i < parts.len() {
+            change.was = change.path.clone()
+            change.path = parts[i].clone()
+            i += 1
+        }
+        out.push(change)
+    }
+    out
+}
+priv fn side(mode: str, id: str) -> build_app.shared.conversation.Side {
+    let look: build_app.shared.conversation.Look = if mode == "100644" { .Plain } else if mode == "100755" { .Program }
+        else if mode == "120000" { .Link } else { .Nothing }
+    build_app.shared.conversation.Side { look, id: if look is .Nothing { "" } else { id.clone() } }
+}
+/// Reads `--numstat -z`: "3\t1\tpath", or "3\t1\t" and then both paths. "-" stands for a file without lines.
+fn count(mut files: Vec<build_app.shared.conversation.FileChange>, said: str) {
+    let lines = std.Map.new<str, (Option<u64>, Option<u64>)>()
+    let parts = said.split("\0")
+    let i: u64 = 0
+    while i < parts.len() {
+        let words = parts[i].split("\t")
+        i += 1
+        if words.len() < 3 { continue }
+        let path = std.text.join(words[2..].to_vec(), "\t")
+        if path.is_empty() && i + 1 < parts.len() {
+            path = parts[i + 1].clone()
+            i += 2
+        }
+        lines.insert(path, (number(words[0]), number(words[1])))
+    }
+    for f in mut files {
+        if lines.get_cloned(f.path) is .Some(n) {
+            f.added = n.0
+            f.removed = n.1
+        }
+    }
+}
+priv fn number(word: str) -> Option<u64> { (try std.num.parse_u64(word)).ok() }
+
+/// The lines that changed in these files, as a patch.
+pub fn Store.patch(
+    s: Store, changes: build_app.shared.conversation.TurnChanges, picked: build_app.shared.conversation.Picked
+) -> str needs { std.sys.Process } fails { Trouble } {
+    if changes.before.is_empty() || changes.before == changes.after { return "" }
+    let words = [
+        "--literal-pathspecs", "diff-tree", "-r", "-p", "-M", "--no-ext-diff", "--no-textconv", "--full-index"
+        changes.before.clone(), changes.after.clone(), "--"
+    ].to_vec()
+    for f in changes.files {
+        if picked.paths.is_empty() || !picked.has(f.path) { continue }
+        words.push(f.path.clone())
+        if !f.was.is_empty() { words.push(f.was.clone()) }
+    }
+    let said = s.ask(words)?
+    if said.len() > MOST_PATCH { fail Trouble { why: "These changes are too many to show at once. Open one file." } }
+    said
+}
+/// Nobody reads more, and it has to go to the window.
+priv const MOST_PATCH: u64 = 8_388_608

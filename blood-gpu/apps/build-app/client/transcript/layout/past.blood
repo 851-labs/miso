@@ -1,0 +1,185 @@
+/// Rows that are gone, for as long as they still show.
+///
+/// The page never drops a row from one frame to the next. Rows that went stay with a neighbor as its past, and one
+/// clock moves both: what goes gives up its room as what comes takes it. So the page is as tall in the first frame as
+/// it was before the change, and nothing below has to jump.
+namespace build_app.client.transcript
+
+/// What everything in the transcript moves by, so that all of it moves together.
+const FLOW: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.42, bounce: 0.0 }, exit: motion.Spring { duration: 0.42, bounce: 0.0 }
+}
+
+/// How rows go.
+@derive(Copy, Eq) enum Exit {
+    /// They fold up under the title of the row that has them now.
+    Fold
+    /// Another row comes in their place.
+    Trade
+    /// Nothing takes their place. They close under the row that was above them.
+    Close
+}
+struct Past {
+    /// The rows, as a page of their own.
+    page: State
+    exit: Exit
+    /// From 0, when they were still there, to 1.
+    way: ui.motion.Track
+    /// The window was at the end, so only the last ones can show. Otherwise only the first ones can.
+    from_end: bool
+    /// Rows above these were out of the window already, and the space above the first is the page's own.
+    is_part: bool = false
+}
+/// So many of them at most. A window has room for fewer.
+priv const MOST_PAST: u64 = 100
+
+fn flow(now: u64) -> ui.motion.Track {
+    let t = ui.motion.Track.rest(0.0)
+    t.retarget(1.0, .Spring(FLOW.enter), now)
+    t
+}
+
+/// The past that `rows` make. The first of them was `gap` below the one above it.
+fn State.past_of(s: State, move rows: Vec<Row>, exit: Exit, gap: f32, is_part: bool, now: u64) -> Past {
+    let from_end = s.at is .End
+    let cut = is_part
+    if rows.len() > MOST_PAST {
+        if from_end {
+            let extra = rows.len() - MOST_PAST
+            let kept: Vec<Row> = []
+            let i: u64 = 0
+            for row in move rows {
+                if i >= extra { kept.push(move row) }
+                i += 1
+            }
+            rows = move kept
+            cut = true
+        } else { rows.truncate(MOST_PAST) }
+    }
+    for row in mut rows { row.prepare(s.assets) }
+    let page = State {
+        rows: move rows, page: Page { top: gap, ..s.page }, assets: s.assets.clone(), opened: s.opened.clone()
+        wrapped: s.wrapped.clone(), wraps: s.wraps, slid: s.slid.clone(), speaks: s.speaks
+    }
+    Past { page: move page, exit, way: flow(now), from_end, is_part: cut }
+}
+
+/// The past of a row in one frame.
+struct Gone {
+    /// Which one of the row.
+    index: u64
+    plan: Plan
+    /// Its top in the row, and how much of it shows.
+    y: f32
+    h: f32
+    alpha: f32
+}
+
+/// Adds what is left of the row's past to `shown`, which is laid out without it.
+fn lay_past<Msg>(mut v: ui.View<Msg>, s: State, f: Frame, mut shown: Shown) {
+    let row = s.rows[shown.row]
+    if !(v.springs.pref is .Full) { return }
+    for i in 0..row.past.len() {
+        let past = row.past[i]
+        if !past.way.is_active(v.now_ns) { continue }
+        v.keep_moving()
+        shown.laid.busy = true
+        let t = ui.clamp01(past.way.sample(v.now_ns).x)
+        let above: Option<u64> = if past.exit is .Close { .Some(shown.row) }
+            else if shown.row > 0 { .Some(shown.row - 1) }
+            else { .None }
+        let (plan, tall) = past.lay(mut v, s, f, above)
+        let own = shown.h
+        let gone = match past.exit {
+            .Fold => {
+                // Both have the same space above them. It stays, so the title opens where the work began.
+                let has_top = !past.is_part && !plan.rows.is_empty() && plan.rows[0].row == 0
+                let space = if has_top { std.num.min(plan.rows[0].gap, shown.gap) } else { 0.0 }
+                let head = space + (own - space) * t
+                let rest = (tall - space) * (1.0 - t)
+                shown.h = head + rest
+                shown.own = .Some(head)
+                shown.alpha *= ui.clamp01(t * 1.6)
+                Gone { index: i, plan: move plan, y: head - space, h: space + rest, alpha: ui.clamp01(1.0 - t * 1.3) }
+            }
+            .Trade => {
+                shown.h = tall + (own - tall) * t
+                shown.own = .Some(shown.h)
+                shown.alpha *= ui.clamp01(t * 2.0 - 0.5)
+                let h = std.num.min(tall, shown.h)
+                Gone { index: i, plan: move plan, y: 0.0, h, alpha: ui.clamp01(1.0 - t * 2.5) }
+            }
+            .Close => {
+                shown.h = own + tall * (1.0 - t)
+                Gone { index: i, plan: move plan, y: own, h: tall * (1.0 - t), alpha: ui.clamp01(1.0 - t * 1.6) }
+            }
+        }
+        if !(past.exit is .Close) && shown.h < own - 0.1 { shown.cut_at(shown.h - shown.gap) }
+        shown.past.push(move gone)
+    }
+}
+/// Lays out the ones that can show, one under the other from 0, and answers how tall they are.
+priv fn Past.lay<Msg>(past: Past, mut v: ui.View<Msg>, s: State, f: Frame, above: Option<u64>) -> (Plan, f32) {
+    let plan = Plan { f }
+    let n = past.page.rows.len()
+    let tall: f32 = 0.0
+    for k in 0..n {
+        if tall >= f.h { break }
+        let index = if past.from_end { n - 1 - k } else { k }
+        let one = lay_row(mut v, past.page, f, index)
+        if index == 0 && !past.is_part && above is .Some(at) {
+            let more = gap_under(mut v, s.rows[at], past.page.rows[0].shape, f.m) - one.gap
+            one.gap += more
+            one.h += more
+        }
+        tall += one.h
+        plan.rows.push(move one)
+    }
+    if past.from_end { plan.rows.reverse() }
+    let y: f32 = 0.0
+    for one in mut plan.rows {
+        one.y = y
+        y += one.h
+    }
+    (move plan, tall)
+}
+
+/// Tells the rows of the past where they are in the window, once that is known.
+fn Shown.place_past(mut shown: Shown) {
+    for gone in mut shown.past {
+        for one in mut gone.plan.rows {
+            one.y += shown.y + gone.y
+            one.place_past()
+        }
+    }
+}
+
+/// Draws the past of a row over it. Nobody can read or reach it any more.
+fn draw_past(mut v: ui.View<Msg>, g: Ground, row: Row, shown: Shown) {
+    for gone in shown.past {
+        if gone.h <= 0.0 || gone.alpha <= 0.0 { continue }
+        let at = kit.open_at(mut v, "past${gone.index}", 0.0, gone.y)
+        let style = v.style(ui.Style { clip_children: true, opacity: gone.alpha })
+        let room = v.open_col("rows", ui.Box { w: .Fill, h: .Fixed(gone.h), style })
+        v.decorative()
+        let ground = Ground {
+            s: row.past[gone.index].page, plan: gone.plan, p: g.p, now: g.now, full: g.full, selection: .None
+            select: g.select
+        }
+        for one in gone.plan.rows { draw_row(mut v, ground, one) }
+        v.end(move room)
+        v.end(move at)
+    }
+}
+
+/// Whether some past in the window is over, so that the page can let go of it.
+fn Plan.has_settled(plan: Plan, s: State, now: u64) -> bool {
+    plan.rows.any({ shown => s.rows[shown.row].past.any({ p => !p.way.is_active(now) }) })
+}
+/// Lets go of every past that is over. The window stays where it is: `rest` is the top of it.
+fn State.forget_past(mut s: State, rest: Option<Hold>, now: u64) {
+    for row in mut s.rows { row.past.retain { p => p.way.is_active(now) } }
+    if s.at is .Row { .. } && rest is .Some(at) && s.row_of(at.row) is .Some(row) {
+        s.at = .Row { row, within: at.within }
+    }
+}

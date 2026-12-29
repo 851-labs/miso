@@ -1,0 +1,236 @@
+/// Runs the program of a harness for one turn, and passes on what it says.
+namespace build_app.server.runs
+
+/// How often it is looked whether the turn still goes on.
+priv const SLICE_NS: u64 = 40_000_000
+/// How long a harness has to end by itself after its last word. It writes down the session meanwhile.
+priv const LAST_MS: u64 = 4_000
+/// A person who stops an agent waits for this if they wrote something else already.
+priv const FAREWELL_MS: u64 = 1_500
+/// The longest line. A picture that an agent looks at is one.
+priv const MOST_LINE: u64 = 134_217_728
+
+/// Runs one turn after the other until they are cancelled. As many tasks do this as agents can work at once.
+/// `home` is the person's, of which no copies are made.
+pub fn run_turns(hall: std.sync.Mutex<Hall>, pen: std.sync.Mutex<Pen>, home: str) needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, Bells, PictureCalls
+} {
+    while move next_turn(hall) is .Some(turn) {
+        // It may have been stopped before it began.
+        let why = if goes_on(hall, turn.run) {
+            let eve = look_before(hall, turn, pen.with({ p => p.folder() }), home)
+            let why = if goes_on(hall, turn.run) { run_one(hall, turn, pen) } else { "" }
+            look_after(hall, turn.run, eve)
+            why
+        } else { "" }
+        ended(hall, turn.run, why)
+    }
+}
+
+/// Gives why the turn has no proper end, or an empty text.
+priv fn run_one(
+    hall: std.sync.Mutex<Hall>, turn: Turn, pen: std.sync.Mutex<Pen>
+) -> str needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, Bells, PictureCalls
+} {
+    let name = turn.order.harness.title()
+    if turn.program.is_empty() { return "$name isn’t installed on this Mac." }
+    let is_there = if (try std.sys.Fs.stat(turn.order.folder)) is .Ok(s) { s.kind is .Dir | .Symlink } else { false }
+    if !is_there { return "The folder ${turn.order.folder} isn’t there." }
+    // Its message must not wait any more when the agent gets it, also if this program ends a moment later.
+    if unwritten(hall, pen, turn.chat) is .Some(why) { return "The chat can’t be saved: $why" }
+    let data = pen.with { p => p.folder() }
+    let order = turn.order.clone()
+    if !turn.files.is_empty() {
+        let (kept, given) = match try give(data, turn.chat, turn.files, order.harness) {
+            .Ok(both) => both
+            .Err(e) => return "The pasted image isn’t there any more: $e"
+        }
+        order.files = given
+        report(hall, turn.run, [build_app.server.harness.Word { events: [.Kept(kept)] }])
+    }
+    order.name = new_name()
+    let launch = build_app.server.harness.launch(order)
+    let cmd = std.sys.command(turn.program)
+    cmd.args = launch.args.clone()
+    cmd.cwd = turn.order.folder.clone()
+    let env = turn.env.clone()
+    let password = if launch.is_site { new_password() ?? return "$name can’t be given a password." } else { "" }
+    if launch.is_site { env.push(password_line(password)) }
+    cmd.env = .Some(move env)
+    let how = std.sys.SpawnOptions { detached: true, reset_sigpipe: true, ..std.sys.SpawnOptions.piped() }
+    let child = match move (try std.sys.spawn_io(cmd, how)) {
+        .Ok(child) => move child
+        .Err(e) => return "$name can’t be started: $e"
+    }
+    let child = move child
+    // One that ends at once closes its input, and says why itself.
+    let _ = try child.write_all(launch.says)
+    let talk = build_app.server.harness.Talk.new(order)
+    let (said, errors) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    // What a site says comes through this. Until then its program says where the site is.
+    let ears: Vec<Ear> = []
+    let site: Option<Site> = .None
+    let is_over = false
+    let until: u64 = 0
+    // Once the person stopped it, the harness has until then to write down how far it got.
+    let farewell: u64 = 0
+    let was_stopped = loop {
+        if farewell == 0 && !goes_on(hall, turn.run) {
+            let last = talk.farewell()
+            if is_over || last.answer.is_empty() && last.calls.is_empty() { break true }
+            farewell = worker.clock_millis() + FAREWELL_MS
+            if site is .Some(there) { let _ = there.ask_all(last.calls, mut talk) }
+            if (try child.write_all(last.answer)) is .Err(_) { break true }
+        }
+        if farewell > 0 && worker.clock_millis() > farewell { break true }
+        if is_over && worker.clock_millis() > until { break true }
+        if !is_over && talk.can_steer() {
+            for one in hand_over(hall, turn.run) {
+                let word = match steered(hall, pen, turn, one) {
+                    .None => talk.declined(one.id)
+                    .Some(order) => {
+                        let chance = new_password() ?? ""
+                        if chance.is_empty() { talk.declined(one.id) } else { talk.steer(one.id, order, chance) }
+                    }
+                }
+                if !word.answer.is_empty() {
+                    // If this fails the program has ended, which is found out below, and the message is unsure.
+                    let _ = try child.write_all(word.answer)
+                }
+                let words = [word.clone()].to_vec()
+                if site is .Some(there) {
+                    let came = there.ask_all(word.calls, mut talk)
+                    // Without an answer it may have it all the same.
+                    if came.end is .Refused(_) { words = [talk.declined(one.id)] }
+                    if came.end is .Silent { words.push(unreachable(name)) }
+                    words.append_move(came.words)
+                }
+                report(hall, turn.run, words)
+            }
+        }
+        let more = if ears.len() > 0 { try hear_site(mut ears[0], mut said) } else {
+            try child.read_stdout_within(mut said, SLICE_NS)
+        }
+        // It would stop at a full pipe if nobody read this.
+        let _ = try child.read_stderr_within(mut errors, 1_000)
+        if errors.len() > 2 * MOST_ERRORS { errors.consume(errors.len() - MOST_ERRORS) }
+        match more {
+            .Ok(n) => if n == 0 { break false }
+            .Err(e) => if e.kind != .TimedOut { break false } else { continue }
+        }
+        let words: Vec<build_app.server.harness.Word> = []
+        for all in lines_of(mut said) {
+            if launch.is_site && site is .None {
+                let port = build_app.server.harness.site_port(all) ?? continue
+                let found = Site { port, password: password.clone() }
+                match move try found.listen() {
+                    .Ok(ear) => ears.push(move ear)
+                    .Err(_) => words.push(unreachable(name))
+                }
+                site = .Some(move found)
+                continue
+            }
+            let line = if site is .None { all.clone() } else { event_of(all) ?? continue }
+            let w = talk.hear(line)
+            // If it doesn't listen any more, it is about to end, and that is noticed.
+            if !w.answer.is_empty() { let _ = try child.write_all(w.answer) }
+            let calls = w.calls.clone()
+            words.push(move w)
+            if site is .Some(there) {
+                let came = there.ask_all(calls, mut talk)
+                words.append_move(came.words)
+                match came.end {
+                    .Done => {}, .Refused(why) => words.push(talk.refused(why))
+                    .Silent => words.push(unreachable(name))
+                }
+            }
+        }
+        // The next turn of the chat may have begun already, and nothing late belongs to that.
+        if is_over { for i in 0..words.len() { words[i].events.clear() } }
+        if words.any({ w => w.events.any({ e => e is .Finished | .Failed(_) }) }) { is_over = true }
+        keep_pictures(data, turn.chat, mut words)
+        report(hall, turn.run, words)
+        if is_over && until == 0 {
+            until = worker.clock_millis() + LAST_MS
+            // It would go on with what it hasn't read yet.
+            if talk.owes() { break true }
+            child.close_stdin()
+        }
+        if said.len() > MOST_LINE { break true }
+    }
+    for ear in move ears { Ear.close(move ear) }
+    // With everything that it started, if it doesn't go by itself.
+    if was_stopped { std.sys.IoChild.abort(move child) } else {
+        while (try child.read_stderr_within(mut errors, SLICE_NS)) is .Ok(n) && n > 0 && errors.len() < MOST_ERRORS {}
+        see_off(move child)
+    }
+    if is_over { "" } else { ended_early(name, errors) }
+}
+/// A message for the turn that runs, ready for the agent. Nothing if it can't have it now.
+priv fn steered(
+    hall: std.sync.Mutex<Hall>, pen: std.sync.Mutex<Pen>, turn: Turn, one: build_app.shared.conversation.Waiting
+) -> Option<build_app.server.harness.Order> needs { std.sys.Fs, Bells, PictureCalls } {
+    if unwritten(hall, pen, turn.chat) is .Some(_) { return .None }
+    let order = build_app.server.harness.Order { text: one.message.text.clone(), files: [], ..turn.order.clone() }
+    if one.message.files.is_empty() { return .Some(order) }
+    let data = pen.with { p => p.folder() }
+    let (kept, given) = (try give(data, turn.chat, one.message.files, order.harness)).ok() ?? return .None
+    order.files = given
+    keep_files(hall, .new(turn.chat), one.id, kept)
+    .Some(order)
+}
+/// A UUID, or nothing where there is no chance to be had.
+priv fn new_name() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) ?? return ""
+    b[6] = b[6] & 0x0f | 0x40
+    b[8] = b[8] & 0x3f | 0x80
+    let h = std.enc.hex_str(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+/// Like `read_stdout_within`, with what the site says: zero is the end.
+priv fn hear_site(
+    mut ear: Ear, mut said: std.bytes.Bytes
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if ear.more(mut said, SLICE_NS)? { 1 } else { 0 }
+}
+/// How much of its errors is kept.
+priv const MOST_ERRORS: u64 = 16_384
+
+/// Waits for its end, for a moment.
+priv fn see_off(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match try child.wait_within(LAST_MS * 1_000_000) {
+        // It is gone, so this only cleans up.
+        .Ok(.Some(_)) => { let _ = try std.sys.IoChild.close_exit(move child) }
+        .Ok(.None) | .Err(_) => std.sys.IoChild.abort(move child)
+    }
+}
+priv fn ended_early(name: str, errors: std.bytes.Bytes) -> str {
+    let last = ""
+    for line in std.text.lines(std.text.from_utf8_lossy(errors.view_of())) {
+        if !line.trim().is_empty() { last = line.trim() }
+    }
+    if last.is_empty() { "$name ended before it was done." } else { "$name ended: ${wording.prefix(last, 300)}" }
+}
+/// Takes the whole lines out of what came so far.
+fn lines_of(mut said: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(said, at, said.len(), 10)
+        if end >= said.len() { break }
+        out.push(std.text.from_utf8_lossy(said.view_range(at, end)))
+        at = end + 1
+    }
+    said.consume(at)
+    out
+}
+
+test "lines come out whole, whatever pieces they came in" {
+    let said = std.bytes.Bytes.new()
+    said.push_str("one\ntw")
+    assert lines_of(mut said) == ["one"]
+    said.push_str("o\n\nthree")
+    assert lines_of(mut said) == ["two", ""] && said.len() == 5
+    assert lines_of(mut said).is_empty()
+}

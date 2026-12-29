@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Miso, the app for Claude Code, Codex and OpenCode, is now called Build. It keeps its chats in `Miso Build` in Application Support.
 - Miso: a program that takes the whole terminal, like OpenCode or lazygit, fills it to the edges.
 - Miso: going to another chat shows its tabs at once, without the ones of the last chat gliding over.
 - A chat in Miso moves as one piece: finished work folds up into “Worked for”, new steps open their own room, and nothing jumps or vanishes, in the Metal prototype.

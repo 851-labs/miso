@@ -11,13 +11,14 @@ multiplexer)
     name="Miso Multiplexer" id=com.dylanplayer.miso.multiplexer inside=multiplexer
     version=$(cat "$root/apps/multiplexer/VERSION")
     ;;
-agents)
-    name=Miso id=com.dylanplayer.miso.agents inside="agents agents.server"
-    version=$(plutil -extract version raw "$root/apps/agents/miso.json")
+build-app)
+    name=Build id=com.dylanplayer.miso.build inside="build_app build_app.server"
+    version=$(plutil -extract version raw "$root/apps/build-app/miso.json")
     ;;
-*) echo "Usage: ./b app [agents | multiplexer] [--install]" >&2; exit 2 ;;
+*) echo "Usage: ./b app [build-app | multiplexer] [--install]" >&2; exit 2 ;;
 esac
-case "${2:-}" in "" | --install) install=${2:-} ;; *) echo "Usage: ./b app [agents | multiplexer] [--install]" >&2; exit 2 ;; esac
+main=${inside%% *}
+case "${2:-}" in "" | --install) install=${2:-} ;; *) echo "Usage: ./b app [build-app | multiplexer] [--install]" >&2; exit 2 ;; esac
 # By its SHA-1, so no other certificate is ever used.
 found=0
 signer=$(sh "$root/scripts/signing.sh" --find) || found=$?
@@ -48,7 +49,7 @@ cat >"$new/Contents/Info.plist" <<EOF
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
     <key>CFBundleDisplayName</key><string>$name</string>
-    <key>CFBundleExecutable</key><string>$app</string>
+    <key>CFBundleExecutable</key><string>$main</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIdentifier</key><string>$id</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
@@ -78,7 +79,7 @@ sign() {
 }
 # What is inside comes first: the signature of the app covers it.
 for program in $inside; do
-    if [ "$program" != "$app" ]; then sign "$id.${program##*.}" "$new/Contents/MacOS/$program"; fi
+    if [ "$program" != "$main" ]; then sign "$id.${program##*.}" "$new/Contents/MacOS/$program"; fi
 done
 sign "$id" "$new"
 codesign --verify --deep --strict "$new"
@@ -92,15 +93,8 @@ place=/Applications/$name.app
 id_of() { plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null || true; }
 if [ -d "$place" ]; then
     there=$(id_of "$place")
-    case "$app $there" in
-    "$app $id") ;;
-    "agents com.851labs.miso")
-        # The multiplexer, from when it was called Miso. It goes only when the new one is there.
-        if [ "$(id_of "/Applications/Miso Multiplexer.app")" != com.dylanplayer.miso.multiplexer ]; then
-            echo "$place is still the multiplexer, so it stays. Run ./b app multiplexer --install first." >&2
-            exit 1
-        fi
-        ;;
+    case "$there" in
+    "$id") ;;
     *) echo "$place is another app, so it stays." >&2; exit 1 ;;
     esac
 fi
