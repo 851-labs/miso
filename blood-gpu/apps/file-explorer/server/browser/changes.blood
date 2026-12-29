@@ -1,0 +1,293 @@
+/// What else a step does: to the Trash and back, new words, folders, names and archives.
+namespace file_explorer.server.browser
+
+fn Shop.trash(s: Shop, m: Common, mut j: Job, path: str, id: file_explorer.shared.browser.Id) needs {
+    std.sys.Fs, mac.Mac, mac.Person, disk.Trash
+} fails { file_explorer.shared.browser.Fault } {
+    if s.keeps { fail file_explorer.shared.browser.Fault.Kept }
+    let it = mac.item_at(s.files, path)?
+    if it.id != id { fail file_explorer.shared.browser.Fault.Changed }
+    let real = s.itself(path)?
+    // The Trash of another disk can be one that nobody may look at. That is no reason to keep this here.
+    let holds = mac.Person.trashes(s.files).any(
+        { trash => wording.is_in(trash, real) || (try resolve(trash)) is .Ok(at) && wording.is_in(at, real) }
+    )
+    if it.kind is .Volume || holds || mac.Mac.stays(s.files, real) {
+        fail file_explorer.shared.browser.Fault.NoPermission
+    }
+    if it.flags.locked { fail file_explorer.shared.browser.Fault.Locked }
+    let found = match move (try disk.Trash.put(real, mac.only(id))) {
+        .Ok(place) => move place
+        .Err(why) => fail mac.fault_of_refusal(why)
+    }
+    j.did(path, found ?? "")
+    // Nobody can say where it is, so nobody can take it back. It is in the Trash.
+    let .Some(place) = found else { return }
+    j.backs.push(.Moved { from: path.clone(), to: place.clone(), id: it.id })
+    m.memory.with { mut a =>
+        let origin = kept.Origin { place: place.clone(), file: it.id.file, from: path.clone() }
+        a.state.origins.notes.put(origin)
+        a.state.origins.fresh.push(origin)
+    }
+}
+/// What was replaced gets its place back, because nothing came there.
+fn Shop.untrash(s: Shop, mut j: Job, path: str) needs { std.sys.Fs, mac.Mac, mac.Hands, disk.Calls } {
+    let last = j.backs.pop() catch { std.NotFound {} => return }
+    // The last thing that can be taken back is something else if nobody could say where this went.
+    if last is .Moved { from, to, id } && from == path
+        && (try s.move_to(mac.only(id), to, s.itself(from) ?? from.clone())) is .Ok(_) {
+        let _ = j.out.changes.pop() catch { std.NotFound {} => return }
+        return
+    }
+    j.backs.push(last)
+}
+
+/// Fills a part, or drops it.
+fn Shop.fill(s: Shop, j: Job, part: str, bytes: Vec<u8>, is_new: bool) needs {
+    mac.Hands, mac.Person, mac.Shovel
+} fails { file_explorer.shared.browser.Fault } {
+    let code = mac.Hands.write(s.files, part, bytes, is_new)
+    if code == 0 { return }
+    s.drop_part(j, part)
+    fail mac.fault_of(code)
+}
+/// Gives a file other contents, and leaves it its tags, permissions and the day it was made.
+fn Shop.rewrite(
+    s: Shop, m: Common, mut j: Job, path: str, id: file_explorer.shared.browser.Id, stamp: u64, bytes: Vec<u8>
+) needs {
+    std.sys.Fs, mac.Mac, mac.Hands, mac.Shovel, mac.Person, disk.Calls, disk.Trash
+} fails { file_explorer.shared.browser.Fault } {
+    s.is_as_seen(path, id, stamp)?
+    let real = s.itself(path)?
+    let part = s.part(m, mut j, file_explorer.shared.browser.folder_of(real))?
+    let copied: [u64; 2] = [0u64; 2]
+    let code = mac.Hands.copy(s.files, j.ticket.number, real, part, mut copied)
+    if code != 0 {
+        s.drop_part(j, part)
+        fail mac.fault_of(code)
+    }
+    s.fill(j, part, bytes, false)?
+    // Somebody may have written into it meanwhile.
+    let gone = try s.is_as_seen(path, id, stamp)
+    if gone is .Ok(_) { gone = try s.trash(m, mut j, path, id) }
+    if gone is .Err(why) {
+        s.drop_part(j, part)
+        fail why
+    }
+    if (try s.move_to(.Any, part, real)) is .Err(why) {
+        s.drop_part(j, part)
+        s.untrash(mut j, path)
+        fail why
+    }
+    let olds: Vec<str> = [to.clone() for b in j.backs if b is .Moved { from, to, .. } && from == path]
+    s.made(mut j, path)?
+    // Its rules come last, since they could have forbidden the new name.
+    if !olds.is_empty() { check(mac.Hands.finish(s.files, olds[olds.len() - 1], real))? }
+}
+/// Whether a file is still what somebody saw.
+priv fn Shop.is_as_seen(
+    s: Shop, path: str, id: file_explorer.shared.browser.Id, stamp: u64
+) needs { mac.Mac } fails { file_explorer.shared.browser.Fault } {
+    let it = mac.item_at(s.files, path)?
+    if it.id != id || it.stamp != stamp { fail file_explorer.shared.browser.Fault.Changed }
+    if !(it.kind is .File) { fail file_explorer.shared.browser.Fault.WrongKind }
+    if it.flags.locked { fail file_explorer.shared.browser.Fault.Locked }
+}
+fn Shop.make_folder(s: Shop, mut j: Job, into: str, name: str, holding: Vec<str>) needs {
+    std.sys.Fs, mac.Mac, mac.Hands
+} fails { file_explorer.shared.browser.Fault } {
+    let wanted = if name.is_empty() { "untitled folder" } else { name.clone() }
+    let _ = file_explorer.shared.browser.disk_name(file_explorer.shared.browser.typed(wanted))?
+    let folder = s.target(into)?
+    for _ in 0..1000 {
+        let real = free_path(folder, wanted, .Next)
+        match mac.Hands.folder(s.files, real, false) {
+            0 => {
+                let path = file_explorer.shared.browser.join(into, wording.file_name(real))
+                s.made(mut j, path)?
+                let last_first = holding.clone()
+                last_first.reverse()
+                for from in last_first {
+                    let to = file_explorer.shared.browser.join(path, wording.file_name(from))
+                    j.steps.push(.Bring(Bring { from: from.clone(), to, copies: false }))
+                    j.tally.of_items += 1
+                }
+                return
+            }
+            code => {
+                let why = mac.fault_of(code)
+                if why != .Exists { fail why }
+            }
+        }
+    }
+    fail file_explorer.shared.browser.Fault.Exists
+}
+/// Removes a folder whose contents were merged into another one.
+fn Shop.clear(s: Shop, m: Common, mut j: Job, path: str, id: file_explorer.shared.browser.Id) needs {
+    std.sys.Fs, mac.Mac, mac.Hands, mac.Person, disk.Trash
+} fails { file_explorer.shared.browser.Fault } {
+    // The empty folder stays.
+    if s.keeps { return }
+    let real = s.itself(path)?
+    if mac.item_at(s.files, real)?.id != id { fail file_explorer.shared.browser.Fault.Changed }
+    let left = try { std.sys.Fs.list(real)? } catch {
+        std.sys.IoError { kind, .. } => fail mac.fault_of(disk.code_of(kind))
+    }
+    // What was skipped stays, with its folder.
+    if left.any({ e => e.name != STORE }) { return }
+    for e in left {
+        let rest = file_explorer.shared.browser.join(path, e.name)
+        let id = mac.item_at(s.files, rest)?.id
+        s.trash(m, mut j, rest, id)?
+    }
+    let shells = "${s.data}/$SHELLS"
+    // If it isn't there then, `shell` says why.
+    let _ = try std.sys.Fs.make_dir_all(shells)
+    let shell = "$shells/${s.process}-${s.turn}-${m.count()}"
+    check(mac.Hands.shell(s.files, real, shell))?
+    check(mac.Hands.clear(s.files, real))?
+    j.backs.push(.Cleared { path: path.clone(), shell })
+    j.did(path, "")
+}
+
+/// All of them get their names or none. So that two can change places, all of them step aside first.
+fn Shop.rename(s: Shop, m: Common, mut j: Job, names: Vec<Name>) needs {
+    std.sys.Fs, mac.Mac, mac.Hands, disk.Calls
+} {
+    let ways: Vec<Name> = []
+    let steps_aside = false
+    // The names that get free and the new ones, in small letters.
+    let (leave, come) = (std.BTreeSet.new<str>(), std.BTreeSet.new<str>())
+    let froms: Vec<str> = []
+    for n in names {
+        match move (try s.itself(n.from)) {
+            .Ok(from) => {
+                leave.insert(std.text.lower(from))
+                froms.push(move from)
+            }
+            .Err(why) => return j.trouble(n.from, why)
+        }
+    }
+    for i in 0..names.len() {
+        let n = names[i].clone()
+        let done = try {
+            let (from, to) = (froms[i].clone(), s.itself(n.to)?)
+            let _ = file_explorer.shared.browser.disk_name(file_explorer.shared.browser.typed(wording.file_name(to)))?
+            let it = mac.item_at(s.files, from)?
+            let _ = s.source(j, n.from)?
+            if (n.id ?? it.id) != it.id { fail file_explorer.shared.browser.Fault.Missing }
+            if it.flags.locked { fail file_explorer.shared.browser.Fault.Locked }
+            if come.contains(std.text.lower(to)) { fail file_explorer.shared.browser.Fault.Exists }
+            come.insert(std.text.lower(to))
+            if is_there(to) && !(file_explorer.shared.browser.is_same_name(from, to) && id_at(s.files, to)? == it.id) {
+                if !leave.contains(std.text.lower(to)) { fail file_explorer.shared.browser.Fault.Exists }
+                steps_aside = true
+            }
+            ways.push(Name { from, to, id: .Some(it.id) })
+        }
+        if done is .Err(why) {
+            j.trouble(n.from, why)
+            return
+        }
+    }
+    if steps_aside {
+        if (try s.change_places(m, ways)) is .Err(why) {
+            j.trouble(names[0].from, why)
+            return
+        }
+    } else {
+        for i in 0..ways.len() {
+            let done = try s.move_to(mac.only(ways[i].id ?? continue), ways[i].from, ways[i].to)
+            let .Err(why) = done else { continue }
+            // Whoever took the old name meanwhile keeps it. Then the file is under its new one, which is no secret.
+            for back in 0..i {
+                let way = ways[i - 1 - back].clone()
+                // As above: the file is there under its new name.
+                let _ = try s.move_to(mac.only(way.id ?? continue), way.to, way.from)
+            }
+            j.trouble(names[i].from, why)
+            return
+        }
+    }
+    let backs: Vec<Name> = []
+    for i in 0..names.len() {
+        j.did(names[i].from, names[i].to)
+        backs.push(Name { from: names[i].from.clone(), to: names[i].to.clone(), id: ways[i].id })
+    }
+    j.backs.push(.Names(backs))
+}
+priv fn Shop.change_places(s: Shop, m: Common, ways: Vec<Name>) needs {
+    std.sys.Fs, mac.Mac, mac.Hands, disk.Calls
+} fails { file_explorer.shared.browser.Fault } {
+    let files: Vec<(str, file_explorer.shared.browser.Id)> = []
+    for w in ways { files.push((w.from.clone(), w.id ?? continue)) }
+    let asides = s.step_aside(m, files)?
+    for i in 0..ways.len() {
+        let done = try s.move_to(.Any, asides[i].at, ways[i].to)
+        let .Err(why) = done else { continue }
+        // Aside once more, so that all of the old names are free.
+        for done in 0..i {
+            // One that can't go has its new name, and nothing is lost.
+            let _ = try s.move_to(.Any, ways[done].to, asides[done].at)
+        }
+        s.step_back(m, asides)
+        fail why
+    }
+    s.forget_asides(m, asides)
+}
+
+/// Makes one archive beside the first item.
+fn Shop.pack(s: Shop, m: Common, mut j: Job, items: Vec<str>) needs {
+    std.sys.Fs, mac.Mac, mac.Hands, mac.Shovel, mac.Person, disk.Calls
+} fails { file_explorer.shared.browser.Fault } {
+    let into = file_explorer.shared.browser.folder_of(items[0])
+    let folder = s.target(into)?
+    // A link goes in as a link, and `ditto` would pack what it leads to.
+    let is_one = items.len() == 1 && !(mac.item_at(s.files, items[0])?.kind is .Link(_))
+    let source = s.itself(items[0])?
+    let _ = stat_at(source)?
+    if !is_one {
+        // Side by side in a folder of their own, wherever they are from. On most disks these copies take no room.
+        source = s.part(m, mut j, folder)?
+        check(mac.Hands.folder(s.files, source, true))?
+        for path in items {
+            let copied: [u64; 2] = [0u64; 2]
+            let to = free_path(source, wording.file_name(path), .Next)
+            let code = mac.Hands.copy(s.files, j.ticket.number, s.itself(path)?, to, mut copied)
+            if code != 0 {
+                s.drop_part(j, source)
+                fail mac.fault_of(code)
+            }
+        }
+    }
+    let part = s.part(m, mut j, folder)?
+    let code = mac.Hands.pack(s.files, j.ticket.number, source, is_one, part)
+    if !is_one { s.drop_part(j, source) }
+    if code != 0 {
+        s.drop_part(j, part)
+        fail mac.fault_of(code)
+    }
+    let name = if items.len() == 1 { "${wording.file_name(items[0])}.zip" } else { "Archive.zip" }
+    s.settle(mut j, part, folder, name, .Next, into)?
+}
+/// Gives a part that is whole the next free name in `folder`, which the person calls `into`.
+fn Shop.settle(
+    s: Shop, mut j: Job, part: str, folder: str, name: str, how: file_explorer.shared.browser.Naming, into: str
+) needs {
+    std.sys.Fs, mac.Mac, mac.Hands, mac.Shovel, mac.Person, disk.Calls
+} fails { file_explorer.shared.browser.Fault } {
+    for _ in 0..1000 {
+        let to = free_path(folder, name, how)
+        match try s.move_to(.Any, part, to) {
+            .Ok(_) => ()
+            .Err(.Exists) => continue
+            .Err(why) => {
+                s.drop_part(j, part)
+                fail why
+            }
+        }
+        return s.made(mut j, file_explorer.shared.browser.join(into, wording.file_name(to)))?
+    }
+    s.drop_part(j, part)
+    fail file_explorer.shared.browser.Fault.Exists
+}
