@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Pierre’s folders in the file trees of Miso and Miso Code open and close bit by bit, together with their arrow and the rows below, in the Metal prototype.
 - The button that closes a round tab is a circle under the pointer, in the Metal prototype.
 - Code in a text that goes on in the next line has the same room around both parts, and a flag such as `--force` stays whole, in the Metal prototype.
 - Show the keys that send a message as ↩ and ⌘↩ in the settings of Miso, in the Metal prototype.
