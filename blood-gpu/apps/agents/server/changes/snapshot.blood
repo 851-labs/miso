@@ -10,9 +10,15 @@ pub struct Snapshot {
     pub tree: str
     /// Files that are too large to keep, each with words that change when it does.
     priv large: std.Map<str, str>
-    /// What the project leaves out, a folder as a whole with a "/" at its end. A file of these that counts later was
-    /// there before.
+    /// What isn't kept, such as what the project leaves out, a folder as a whole with a "/" at its end. A file of these
+    /// that counts later was there before.
     priv left_out: Vec<str> = []
+    /// The same by what the disk calls them, which stays when they get another name.
+    priv left_ids: std.Set<u64> = std.Set.new<u64>()
+    /// Folders without a file, with a "/" at the end.
+    priv hollow: Vec<str> = []
+    /// Who can read a file, for those that aren't as usual.
+    priv rights: std.Map<str, u32>
 }
 /// A larger file isn't kept: it would take seconds, and as much of the disk each time.
 priv const LARGEST: u64 = 67_108_864
@@ -37,6 +43,9 @@ fn Store.take(
     let drops: Vec<str> = []
     let bytes: u64 = 0
     let seen = std.Set.new<str>()
+    let rights = s.known_rights()
+    let had = rights.len()
+    let is_new = false
     // Git doesn't look at the case of a name that it knows.
     let low = std.Map.new<str, str>()
     for p in names { low.insert(std.text.lower(p), p.clone()) }
@@ -53,16 +62,22 @@ fn Store.take(
             let old = try std.sys.Fs.lstat("${s.root}/$was")
             if old is .Ok(o) && o.inode == now.inode { drops.push(was) }
         }
+        if note_rights(mut rights, path, .Some(now)) { is_new = true }
         bytes += now.len
         adds.push(path.clone())
     }
     if bytes > MOST_BYTES { fail Trouble { why: SLOW } }
     for path in split(s.ask(["diff-files", "-z", "--name-only", "--no-ext-diff"])?) {
-        if (try std.sys.Fs.lstat("${s.root}/$path")) is .Ok(now) && now.kind is .File && now.len > LARGEST {
+        // It has other letters now, by which the disk finds it too.
+        if drops.contains(path) { continue }
+        let found = (try std.sys.Fs.lstat("${s.root}/$path")).ok()
+        if note_rights(mut rights, path, found) { is_new = true }
+        if found is .Some(now) && now.kind is .File && now.len > LARGEST {
             large.insert(path.clone(), stamp(now))
             drops.push(path.clone())
         } else { adds.push(path.clone()) }
     }
+    if is_new || rights.len() != had { s.keep_rights(rights)? }
     let _ = s.tell(["update-index", "-z", "--force-remove", "--stdin"], drops, { => goes_on() })?
     let words: [str; 6] = ["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]
     if !s.tell(words, adds, { => goes_on() })? {
@@ -70,7 +85,7 @@ fn Store.take(
         for path in s.unread(adds, { => goes_on() })? { large.insert(path.clone(), "unread") }
     }
     let tree = s.ask(["write-tree"])?.trim()
-    Snapshot { tree, large }
+    Snapshot { tree, large, rights }
 }
 /// Tells git the paths in halves, until only those are left that it can't read.
 priv fn Store.unread(
@@ -124,11 +139,63 @@ priv fn Store.list(
         if std.sys.Fs.exists("${s.root}/$one.git") ?? false { s.list(one, depth + 1, mut out)? }
     }
 }
-/// What the project leaves out now.
-priv fn Store.left_out(s: Store) -> Vec<str> needs { std.sys.Process } {
-    let words: [str; 6] = ["ls-files", "-z", "-oi", "--exclude-standard", "--directory", "--no-empty-directory"]
-    let said = s.ask_project(s.root, words) ?? (s.ask(words) ?? "")
-    split(said)
+/// Finds out what is there but isn't kept.
+priv fn Store.look_beside(
+    s: Store, mut to: Snapshot
+) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    for name in split(s.ask(["ls-files", "-z", "-o", "--directory"])?) {
+        if name.ends_with("/") && is_hollow("${s.root}/$name", 0) {
+            to.hollow.push(name.clone())
+            continue
+        }
+        // One that is gone by now can't come back as another.
+        if (try std.sys.Fs.lstat("${s.root}/${name.strip_suffix("/") ?? name}")) is .Ok(now) {
+            let _ = to.left_ids.insert(now.inode)
+        }
+        to.left_out.push(name.clone())
+    }
+}
+/// Whether there is nothing but folders in it. One that can't be read isn't known to be.
+priv fn is_hollow(folder: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > DEEPEST_HOLLOW { return false }
+    // Without an answer it isn't known to be empty.
+    for e in std.sys.Fs.list(folder) ?? return false {
+        if !(e.kind is .Dir) || e.name == ".git" || !is_hollow("$folder${e.name}/", depth + 1) { return false }
+    }
+    true
+}
+priv const DEEPEST_HOLLOW: u64 = 16
+
+/// Keeps in mind who can read the file, if that isn't as for most. Git has no word for it. True if that is news.
+priv fn note_rights(mut all: std.Map<str, u32>, path: str, now: Option<std.sys.Stat>) -> bool {
+    let mode = if now is .Some(s) && s.kind is .File { s.mode.to_u32() & 0x1ff } else { 0x1a4 }
+    // 644 and 755.
+    if mode == 0x1a4 || mode == 0x1ed { return all.remove(path) is .Some(_) }
+    if all.get_cloned(path) == .Some(mode) { return false }
+    all.insert(path.clone(), mode)
+    true
+}
+priv fn usual(look: agents.shared.conversation.Look) -> u32 {
+    match look { .Plain => 0x1a4, .Program => 0x1ed, .Nothing | .Link => 0 }
+}
+priv const RIGHTS: str = "rights"
+/// Without them a file that comes back is as any new one.
+priv fn Store.known_rights(s: Store) -> std.Map<str, u32> needs { std.sys.Fs } {
+    let out = std.Map.new<str, u32>()
+    // There is none before the first file with rights of its own.
+    let said = std.sys.Fs.read_text("${s.place}/$RIGHTS") ?? return out
+    for one in split(said) {
+        // We wrote it, so each has both.
+        let at = one.find(" ") ?? continue
+        out.insert(one[at + 1..].clone(), std.num.parse_u32(one[..at]) ?? 0)
+    }
+    out
+}
+priv fn Store.keep_rights(s: Store, all: std.Map<str, u32>) needs { std.sys.Fs } fails { Trouble } {
+    let lines = ["${all.get_cloned(p) ?? 0} $p" for p in all.keys_view()]
+    if (try private_files.replace("${s.place}/$RIGHTS", std.text.join(lines, "\0"), 0x180)) is .Err(e) {
+        fail Trouble { why: "Miso can’t keep copies of what changes: $e" }
+    }
 }
 
 priv const A_DAY: i64 = 86_400_000_000_000
@@ -141,13 +208,15 @@ pub fn Store.before(
     let now = std.sys.Clock.wall().ns
     if (try std.sys.Fs.lstat(note)) is .Ok(was) && now - was.modified.ns < A_DAY { fail Trouble { why: SLOW } }
     let lock = s.lock()?
-    let done = try s.take({ => goes_on() })
+    let done = try {
+        let taken = s.take({ => goes_on() })?
+        s.look_beside(mut taken)?
+        taken
+    }
     std.sys.Fs.Lock.release(move lock)
     // Without the note it only takes as long again.
     if done is .Err(e) && e.why == SLOW { let _ = try private_files.replace(note, "", 0x180) }
-    let taken = done?
-    taken.left_out = s.left_out()
-    taken
+    done?
 }
 /// What is different from then, now that the agent is done.
 pub fn Store.since(
@@ -160,7 +229,7 @@ pub fn Store.since(
 }
 priv fn Store.compare(
     s: Store, before: Snapshot, after: Snapshot
-) -> agents.shared.conversation.TurnChanges needs { std.sys.Process } fails { Trouble } {
+) -> agents.shared.conversation.TurnChanges needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
     let out = agents.shared.conversation.TurnChanges { before: before.tree.clone(), after: after.tree.clone() }
     let notes: Vec<str> = []
     if before.tree != after.tree {
@@ -175,11 +244,33 @@ priv fn Store.compare(
         count(mut out.files, s.ask(words)?)
     }
     let were = out.files.len()
-    out.files.retain { f =>
-        !(f.before.look is .Nothing) || !is_in(before.left_out, f.path) || is_large(before, f.path)
+    let moved = std.Map.new<str, bool>()
+    let old = std.Set.new<str>()
+    for f in out.files {
+        if !(f.before.look is .Nothing) || is_large(before, f.path) { continue }
+        if is_in(before.left_out, f.path) || s.is_moved(before.left_ids, f.path, mut moved) {
+            let _ = old.insert(f.path.clone())
+        }
     }
+    out.files.retain { f => !old.contains(f.path) }
     if out.files.len() < were {
         notes.push("Files that git left out before the turn aren’t shown.")
+    }
+    let now = std.Set.new<str>()
+    for f in out.files { if !(f.after.look is .Nothing) { let _ = now.insert(std.text.lower(f.path)) } }
+    for f in mut out.files {
+        let was = if f.was.is_empty() { f.path.clone() } else { f.was.clone() }
+        f.before.rights = before.rights.get_cloned(was) ?? 0
+        f.after.rights = after.rights.get_cloned(f.path) ?? 0
+        // Usual ones count as well where the others aren't.
+        if f.before.rights != f.after.rights {
+            if f.before.rights == 0 { f.before.rights = usual(f.before.look) }
+            if f.after.rights == 0 { f.after.rights = usual(f.after.look) }
+        }
+        f.had_folder = before.hollow.any({ one => f.path.starts_with(one) })
+        // With the same name in other letters the folder may be the one of that.
+        f.has_folder = (f.after.look is .Nothing || !f.was.is_empty()) && !now.contains(std.text.lower(was))
+            && (try std.sys.Fs.lstat("${s.root}/${std.path.parent(was) ?? ""}")).ok() is .Some(_)
     }
     // A file that wasn't kept on one side at least is told without its lines.
     for path in both(before.large, after.large) {
@@ -207,6 +298,17 @@ priv fn Store.compare(
     }
     out.note = std.text.join(notes, " ")
     out
+}
+/// Whether the file, or a folder that it is in, was there before under a name that isn't kept.
+priv fn Store.is_moved(
+    s: Store, ids: std.Set<u64>, path: str, mut known: std.Map<str, bool>
+) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || ids.is_empty() { return false }
+    if known.get_cloned(path) is .Some(told) { return told }
+    let own = (try std.sys.Fs.lstat("${s.root}/$path")) is .Ok(now) && ids.contains(now.inode)
+    let any = own || s.is_moved(ids, std.path.parent(path) ?? "", mut known)
+    known.insert(path.clone(), any)
+    any
 }
 priv fn is_large(s: Snapshot, path: str) -> bool { s.large.contains(path) }
 priv fn is_in(left_out: [str], path: str) -> bool {

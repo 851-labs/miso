@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -22,6 +23,8 @@ enum { DONE = 0, CHANGED = 1, OUTSIDE = 2, LEFT = 3 };
 typedef struct {
     int look;
     uint8_t id[CC_SHA1_DIGEST_LENGTH];
+    // As it was when its bytes had been read.
+    struct stat then;
 } State;
 
 static State state_of(int32_t look, const uint8_t *id) {
@@ -33,9 +36,22 @@ static bool same(State a, State b) {
     return a.look == b.look && (a.look == NOTHING || (a.look != OTHER && memcmp(a.id, b.id, sizeof a.id) == 0));
 }
 
+// Whether the disk has `name` in letters of another case. It finds a file by any of them.
+static bool is_alias(int dir, const char *name) {
+    struct attrlist want = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_NAME};
+    struct {
+        uint32_t len;
+        attrreference_t at;
+        char room[NAME_MAX * 3 + 1];
+    } __attribute__((packed, aligned(4))) got;
+    if (getattrlistat(dir, name, &want, &got, sizeof got, FSOPT_NOFOLLOW) != 0) return false;
+    const char *real = (const char *)&got.at + got.at.attr_dataoffset;
+    return strcmp(real, name) != 0 && strcasecmp(real, name) == 0;
+}
+
 // The folder that `path` is in, and the name there. -1 with ENOENT if a folder is missing, and with ELOOP if one is
 // something else.
-static int parent(int root, const char *path, bool makes, char name[NAME_MAX + 1]) {
+static int parent(int root, const char *path, bool makes, bool *alias, char name[NAME_MAX + 1]) {
     int at = fcntl(root, F_DUPFD_CLOEXEC, 0);
     while (at >= 0) {
         const char *end = strchr(path, '/');
@@ -51,6 +67,7 @@ static int parent(int root, const char *path, bool makes, char name[NAME_MAX + 1
         memcpy(name, path, n);
         name[n] = 0;
         if (!end) return at;
+        if (alias && is_alias(at, name)) *alias = true;
         int how = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
         int next = openat(at, name, how);
         if (next < 0 && errno == ENOENT && makes && (mkdirat(at, name, 0777) == 0 || errno == EEXIST)) {
@@ -71,6 +88,11 @@ static void begin(CC_SHA1_CTX *hash, uint64_t size) {
     int n = snprintf(head, sizeof head, "blob %llu", (unsigned long long)size);
     CC_SHA1_Init(hash);
     CC_SHA1_Update(hash, head, (CC_LONG)n + 1);
+}
+static bool is_untouched(const struct stat *a, const struct stat *b) {
+    return a->st_ino == b->st_ino && a->st_size == b->st_size && a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec &&
+           a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec && a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec &&
+           a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;
 }
 static int look_at(int dir, const char *name, State *out) {
     struct stat s;
@@ -98,16 +120,19 @@ static int look_at(int dir, const char *name, State *out) {
             }
         }
         int why = errno;
+        struct stat now;
+        bool rests = fstat(fd, &now) == 0 && is_untouched(&s, &now);
         free(room);
         close(fd);
         if (n < 0) return why ? -why : -EIO;
-        // It grew or shrank meanwhile, so it is no state that anybody knows.
-        out->look = all == (uint64_t)s.st_size ? (s.st_mode & S_IXUSR ? PROGRAM : PLAIN) : OTHER;
+        // Somebody wrote to it meanwhile, so it is no state that anybody knows.
+        out->look = rests && all == (uint64_t)s.st_size ? (s.st_mode & S_IXUSR ? PROGRAM : PLAIN) : OTHER;
     } else {
         out->look = OTHER;
         return 0;
     }
     CC_SHA1_Final(out->id, &hash);
+    out->then = s;
     return 0;
 }
 
@@ -119,7 +144,8 @@ static int root_of(const uint8_t *root, uint64_t len) {
     }
     memcpy(path, root, len);
     path[len] = 0;
-    return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    // It has no link in it, so one that is there now leads to another folder.
+    return open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
 }
 static bool text_of(const uint8_t *from, uint64_t len, char to[PATH_MAX]) {
     if (len == 0 || len >= PATH_MAX || memchr(from, 0, len)) return false;
@@ -128,20 +154,23 @@ static bool text_of(const uint8_t *from, uint64_t len, char to[PATH_MAX]) {
     return true;
 }
 
-// `id` gets 20 bytes, and `look` the kind of what is at `path` in the folder `root`.
+// `id` gets 20 bytes, and `look` the kind of what is at `path` in the folder `root`. The second of `look` is 1 if a
+// name on the way has letters of another case there.
 int32_t agents_file_look(const uint8_t *root, uint64_t root_len, const uint8_t *path, uint64_t path_len, uint32_t *look,
                          uint64_t look_len, uint8_t *id, uint64_t id_len) {
     char whole[PATH_MAX], name[NAME_MAX + 1];
     State s = {0};
-    if (look_len < 1 || id_len < sizeof s.id || !text_of(path, path_len, whole)) return -EINVAL;
+    if (look_len < 2 || id_len < sizeof s.id || !text_of(path, path_len, whole)) return -EINVAL;
     int top = root_of(root, root_len);
     if (top < 0) return -errno;
-    int dir = parent(top, whole, false, name);
+    bool alias = false;
+    int dir = parent(top, whole, false, &alias, name);
     int why = dir < 0 ? errno : 0;
     close(top);
     int32_t r = DONE;
     if (dir >= 0) {
         r = look_at(dir, name, &s);
+        alias = alias || is_alias(dir, name);
         close(dir);
     } else if (why == ELOOP) {
         r = OUTSIDE;
@@ -149,6 +178,7 @@ int32_t agents_file_look(const uint8_t *root, uint64_t root_len, const uint8_t *
         r = -why;
     }
     look[0] = (uint32_t)s.look;
+    look[1] = alias;
     memcpy(id, s.id, sizeof s.id);
     return r;
 }
@@ -163,14 +193,22 @@ static int write_all(int fd, const uint8_t *data, uint64_t len) {
     }
     return 0;
 }
-// Writes the new file beside the old one, with the rights and the tags that the old one has.
-static int put_beside(int dir, const char *name, const char *part, int look, const uint8_t *data, uint64_t len) {
+// While it is written the new file has a name of its own, so that what is in `part` is always whole.
+static bool half_of(const char *part, char half[NAME_MAX + 1]) {
+    return snprintf(half, NAME_MAX + 1, "%s-half", part) <= NAME_MAX;
+}
+// Writes the new file beside the old one, with the rights and the tags that the old one has. `rights` are those that it
+// had itself, or zero.
+static int put_beside(int dir, const char *name, const char *part, int look, uint32_t rights, const uint8_t *data,
+                      uint64_t len) {
     if (look == LINK) {
         char to[PATH_MAX];
         if (!text_of(data, len, to)) return -EINVAL;
         return symlinkat(to, dir, part) == 0 ? 0 : -errno;
     }
-    int fd = openat(dir, part, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+    char half[NAME_MAX + 1];
+    if (!half_of(part, half)) return -ENAMETOOLONG;
+    int fd = openat(dir, half, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, rights ? 0600 : 0666);
     if (fd < 0) return -errno;
     struct stat s;
     mode_t mode = 0644;
@@ -184,10 +222,11 @@ static int put_beside(int dir, const char *name, const char *part, int look, con
         }
         close(old);
     }
-    mode = look == PROGRAM ? mode | S_IXUSR | (mode & 0044) >> 2 : mode & ~0111;
+    mode = rights ? rights & 0777 : look == PROGRAM ? mode | S_IXUSR | (mode & 0044) >> 2 : mode & ~0111;
     int r = write_all(fd, data, len) == 0 && fchmod(fd, mode) == 0 && fsync(fd) == 0 ? 0 : -errno;
     close(fd);
-    if (r != 0) unlinkat(dir, part, 0);
+    if (r == 0 && renameatx_np(dir, half, dir, part, RENAME_EXCL) != 0) r = -errno;
+    if (r != 0) unlinkat(dir, half, 0);
     return r;
 }
 
@@ -196,7 +235,7 @@ static void tidy(int top, char *path) {
     char *cut, name[NAME_MAX + 1];
     while ((cut = strrchr(path, '/'))) {
         *cut = 0;
-        int dir = parent(top, path, false, name);
+        int dir = parent(top, path, false, NULL, name);
         if (dir < 0) return;
         int gone = unlinkat(dir, name, AT_REMOVEDIR);
         close(dir);
@@ -204,6 +243,21 @@ static void tidy(int top, char *path) {
     }
 }
 
+// Whether what was read there is still the same. Only the moment until it goes is left then.
+static bool rests(int dir, const char *name, const State *was) {
+    struct stat now;
+    return fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) == 0 && is_untouched(&was->then, &now);
+}
+// Puts what is in `part` where it was, in the place of `to`. If somebody has written to that too, both stay.
+static int give_back(int dir, const char *name, const char *part, State to) {
+    State now;
+    if (to.look == NOTHING) return renameatx_np(dir, part, dir, name, RENAME_EXCL) == 0 ? CHANGED : LEFT;
+    if (look_at(dir, name, &now) != 0 || !same(now, to)) return LEFT;
+    if (renameatx_np(dir, part, dir, name, RENAME_SWAP) != 0) return LEFT;
+    if (look_at(dir, part, &now) != 0 || !same(now, to) || !rests(dir, part, &now)) return LEFT;
+    unlinkat(dir, part, 0);
+    return CHANGED;
+}
 static int exchange(int dir, const char *name, const char *part, State from, State to) {
     State was;
     if (from.look == NOTHING) {
@@ -221,26 +275,24 @@ static int exchange(int dir, const char *name, const char *part, State from, Sta
     }
     // The old one is in `part` now, and nobody finds it there.
     int r = look_at(dir, part, &was);
-    if (r == 0 && same(was, from)) return unlinkat(dir, part, 0) == 0 ? DONE : -errno;
-    if (renameatx_np(dir, part, dir, name, how) != 0) return LEFT;
-    if (to.look != NOTHING) unlinkat(dir, part, 0);
-    return r != 0 ? r : CHANGED;
+    if (r == 0 && same(was, from) && rests(dir, part, &was)) return unlinkat(dir, part, 0) == 0 ? DONE : LEFT;
+    return give_back(dir, name, part, to);
 }
 
 // Puts `data` in the place of what is at `path`, if that is still `from`. `part` is a name that nothing there has, for
-// the moment in between.
+// the moment in between. `how` has the kind of the new one, its rights or zero, and 1 if folders go that are empty then.
 int32_t agents_file_put(const uint8_t *root, uint64_t root_len, const uint8_t *path, uint64_t path_len,
                         const uint8_t *part, uint64_t part_len, uint32_t from_look, const uint8_t *from_id,
-                        uint64_t from_len, uint32_t to_look, const uint8_t *data, uint64_t len) {
+                        uint64_t from_len, const uint32_t *how, uint64_t how_len, const uint8_t *data, uint64_t len) {
     char whole[PATH_MAX], beside[PATH_MAX], name[NAME_MAX + 1];
     if (from_len < CC_SHA1_DIGEST_LENGTH || !text_of(path, path_len, whole) || !text_of(part, part_len, beside)) {
         return -EINVAL;
     }
-    if (strchr(beside, '/') || from_look > LINK || to_look > LINK) return -EINVAL;
-    State from = state_of((int32_t)from_look, from_id), to = {.look = (int)to_look}, now;
+    if (strchr(beside, '/') || from_look > LINK || how_len < 3 || how[0] > LINK) return -EINVAL;
+    State from = state_of((int32_t)from_look, from_id), to = {.look = (int)how[0]}, now;
     int top = root_of(root, root_len);
     if (top < 0) return -errno;
-    int dir = parent(top, whole, to.look != NOTHING && from.look == NOTHING, name);
+    int dir = parent(top, whole, to.look != NOTHING && from.look == NOTHING, NULL, name);
     if (dir < 0) {
         int why = errno;
         close(top);
@@ -248,11 +300,18 @@ int32_t agents_file_put(const uint8_t *root, uint64_t root_len, const uint8_t *p
     }
     int r = look_at(dir, name, &now);
     if (r == 0 && !same(now, from)) r = CHANGED;
-    if (r == 0 && to.look != NOTHING) r = put_beside(dir, name, beside, to.look, data, len);
+    if (r == 0 && to.look != NOTHING) r = put_beside(dir, name, beside, to.look, how[1], data, len);
+    if (r == 0 && to.look != NOTHING) {
+        // What came of the bytes, to know it again.
+        State made;
+        r = look_at(dir, beside, &made);
+        memcpy(to.id, made.id, sizeof to.id);
+        if (r != 0) unlinkat(dir, beside, 0);
+    }
     if (r == 0) r = exchange(dir, name, beside, from, to);
     if (r == 0) (void)fsync(dir);
     close(dir);
-    if (r == 0 && to.look == NOTHING) tidy(top, whole);
+    if (r == 0 && to.look == NOTHING && how[2]) tidy(top, whole);
     close(top);
     return r;
 }
@@ -270,25 +329,22 @@ int32_t agents_file_settle(const uint8_t *root, uint64_t root_len, const uint8_t
     State from = state_of((int32_t)from_look, from_id), to = state_of((int32_t)to_look, to_id), now, aside;
     int top = root_of(root, root_len);
     if (top < 0) return -errno;
-    int dir = parent(top, whole, false, name);
+    int dir = parent(top, whole, false, NULL, name);
     int why = errno;
     close(top);
     // Without the folder nothing is left in it.
     if (dir < 0) return why == ENOENT || why == ELOOP ? DONE : -why;
+    char half[NAME_MAX + 1];
+    if (half_of(beside, half)) unlinkat(dir, half, 0);
     int r = look_at(dir, beside, &aside);
     if (r == 0) r = look_at(dir, name, &now);
     if (r == 0 && aside.look != NOTHING) {
         // The old one, which is kept elsewhere, or the new one before it was in its place.
-        bool known = same(aside, from) || same(aside, to);
-        // Half of the new one.
-        bool half = same(now, from) && to.look != NOTHING;
-        if (known || half) {
+        if ((same(aside, from) || same(aside, to)) && rests(dir, beside, &aside)) {
             r = unlinkat(dir, beside, 0) == 0 ? DONE : -errno;
         } else if (same(now, to)) {
             // Somebody had written to the old one, and it never got back.
-            unsigned how = to.look == NOTHING ? RENAME_EXCL : RENAME_SWAP;
-            r = renameatx_np(dir, beside, dir, name, how) == 0 ? DONE : LEFT;
-            if (r == DONE && to.look != NOTHING) unlinkat(dir, beside, 0);
+            r = give_back(dir, name, beside, to) == LEFT ? LEFT : DONE;
         } else {
             r = LEFT;
         }
