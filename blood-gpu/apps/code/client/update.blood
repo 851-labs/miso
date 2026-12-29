@@ -27,8 +27,7 @@ pub fn on(
         s.project.files[i].follow_vim(s.vim)
     }
     s.project.explorer.tree.mark_current(s.project.shown)
-    // What it has is of another folder.
-    if s.quick.root != s.project.root { s.quick.close(mut cmds) }
+    s.quick.keep_to(s.project.root, mut cmds)
     s.show_bar(mut cmds)
     move cmds
 }
@@ -72,10 +71,15 @@ fn State.handle(
                 if act_called(r.command) is .Some(act) { s.handle(.Do(act), mut cmds) }
             }
         }
-        .Quick(m) => match move s.quick.on(move m, mut cmds) {
-            .Some(.File(path)) => s.show(path, true, mut cmds)
-            .Some(.Command(act)) => s.handle(.Do(act), mut cmds)
-            .None => {}
+        .Quick(m) => {
+            let out = cmds.scope({ (move m: kit.PaletteMsg) -> Msg => .Quick(move m) }) { mut c =>
+                s.quick.on(move m, mut c)
+            }
+            match move out {
+                .Some(.File(path)) => s.show(path, true, mut cmds)
+                .Some(.Command(id)) => if act_called(id) is .Some(act) { s.handle(.Do(act), mut cmds) }
+                .None => {}
+            }
         }
         .Take => if std.mem.replace(mut s.wants, .None) is .Some(id) {
             if id == places_id() { s.names.is_new = false }
@@ -95,21 +99,21 @@ fn State.handle(
         .Slow(t) => if s.waits_for(.Some(t)) && std.mem.replace(mut s.opening, .None) is .Some(o) {
             s.opening = .Some(Opening { slow: true, ..o })
         }
-        .Recents(m) => {
-            let out = cmds.scope({ (move m: kit.list.Msg) -> Msg => .Recents(move m) }) { mut c =>
+        .Chooser(m) => {
+            let out = cmds.scope({ (move m: chooser.Msg) -> Msg => .Chooser(move m) }) { mut c =>
                 s.chooser.on(move m, mut c)
             }
-            s.chose(move out, mut cmds)
+            match move out {
+                .Some(.Ask) => s.handle(.Do(.OpenFolder), mut cmds)
+                .Some(.Open(root)) => s.handle(.OpenFolder(root), mut cmds)
+                .None => {}
+            }
         }
         .Picked => {
             let paths = cmds.paths().to_vec()
             if !paths.is_empty() { s.handle(.OpenFolder(paths[0].clone()), mut cmds) }
         }
         .OpenFolder(root) => s.leave(.Open(move root), mut cmds)
-        .Forget(root) => {
-            let _ = code.shared.project.Recents.forget(root)
-            if s.problem is .Some(b) && b.root == root { s.problem = .None }
-        }
         .Grip(m) => match s.grip.on(m) {
             .Some(.To(w)) => {
                 s.side_width = w
@@ -329,20 +333,22 @@ fn State.act(mut s: State, act: Act, mut cmds: ui.Cmds<Msg>) needs {
         }
     }
 }
-/// Opens the palette. The same keys again close it.
-priv fn State.look_up(mut s: State, what: Scope, mut cmds: ui.Cmds<Msg>) needs { code.shared.project.Look } {
-    if s.quick.palette.is_open() && s.quick.scope == what {
-        s.quick.close(mut cmds)
-        return
-    }
+/// Opens the palette, or closes it.
+priv fn State.look_up(mut s: State, what: quick.Scope, mut cmds: ui.Cmds<Msg>) needs { code.shared.project.Look } {
     let open = [f.path.clone() for f in s.project.files]
     let recent = [path.clone() for path in s.project.visited]
     // Return goes back to the file before this one.
     recent.retain({ path => path != s.project.shown && open.contains(path) && own_at(path) is .None })
     if s.shown() is .Some(f) && f.own is .None { recent.push(f.path.clone()) }
     for path in s.project.visited { if !open.contains(path) && own_at(path) is .None { recent.push(path.clone()) } }
-    s.quick.icons = s.icons()
-    s.quick.open(what, s.project.root, move recent, s.offers(), mut cmds)
+    let (icons, offers) = (s.icons(), s.offers())
+    cmds.scope({ (move m: kit.PaletteMsg) -> Msg => .Quick(move m) }) { mut c =>
+        s.quick.open(what, s.project.root, icons, move recent, move offers, mut c)
+    }
+}
+/// Looks at the branch of the project again.
+priv fn State.ask_branch(mut s: State) needs { code.shared.project.Look } {
+    if s.has_project() && !s.is_moving() { s.project.status.ask() }
 }
 /// The keyboard goes to the file on screen, or to the explorer without one.
 priv fn State.back_to_files(mut s: State) {
@@ -538,15 +544,14 @@ priv fn State.hear(mut s: State, move heard: code.shared.project.Heard, mut cmds
         s.finish(move event, mut cmds)
         return
     }
-    if s.project.git.asked == .Some(t) {
-        s.hear_branch(event)
+    if s.project.status.waits_for(t) {
+        if s.project.status.hear(event) { s.ask_branch() }
         return
     }
-    if s.quick.asked == .Some(t) {
-        s.quick.asked = .None
-        if event is .Names { files, more } { s.quick.fill(files, more, mut cmds) }
-        return
+    let is_for_quick = cmds.scope({ (move m: kit.PaletteMsg) -> Msg => .Quick(move m) }) { mut c =>
+        s.quick.hear(t, event, mut c)
     }
+    if is_for_quick { return }
     if s.project.looks.find_index({ one => one.0 == t }) is .Some(i) {
         if s.project.looks.try_remove(i) is .Some((_, folder)) { s.fill_jump(folder, event, mut cmds) }
         return
@@ -636,12 +641,11 @@ priv fn State.hear_folder(
 ) needs { code.shared.project.Look, code.shared.project.Recents, settings.Service } {
     match move event {
         .Recents(all) => {
-            s.recents = move all
-            s.list_recents(cmds.now())
+            s.chooser.show(move all, cmds.now())
         }
         .Opened(p) => if s.waits_for(ticket) {
             s.opening = .None
-            s.problem = .None
+            s.chooser.clear()
             if p.root == s.project.root { s.look_again() } else { s.enter(move p) }
             s.go_to_file(mut cmds)
             let _ = code.shared.project.Recents.recents()
@@ -651,12 +655,12 @@ priv fn State.hear_folder(
             s.awaited = .None
             if s.has_project() {
                 // Only tells.
-                let a = ui.Alert.new<Msg>("“${wording.file_name(path)}” couldn’t be opened", folder_words(why))
+                let a = ui.Alert.new<Msg>("“${wording.file_name(path)}” couldn’t be opened", chooser.folder_words(why))
                 a.cancel("OK")
                 cmds.alert(move a)
                 // The service may have lost the project that is still on screen.
                 if why is .Other && path != s.project.root { s.open(s.project.root.clone(), mut cmds) }
-            } else { s.problem = .Some(Problem { root: move path, why }) }
+            } else { s.chooser.fail(path, why) }
             let _ = code.shared.project.Recents.recents()
         }
         .Listed { .. } | .Read { .. } | .Picture { .. } | .Saved { .. } | .Moved { .. } | .Made { .. }
