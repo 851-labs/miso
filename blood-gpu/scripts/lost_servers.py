@@ -1,7 +1,7 @@
 """Ends the servers of Miso Code, Miso Text, Miso Git and Miso Terminal, and the apps, in the middle of their
 work, and looks for what is lost or left behind. ./b crash-trials runs it.
 
-The apps have no window, and everything happens in a new folder in the temporary directory.
+The apps have no window, and everything happens in a new folder in /tmp.
 """
 import json
 import os
@@ -382,7 +382,8 @@ def in_terminal(app):
 
 def main():
     for part in (text, git, terminal, code, agents):
-        top = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix=f"miso-lost-{os.getpid()}-")))
+        # The path of a socket has room for 104 characters, and the person's own temporary folder takes half of them.
+        top = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix=f"miso-lost-{os.getpid()}-", dir="/tmp")))
         try:
             part(top)
         finally:
