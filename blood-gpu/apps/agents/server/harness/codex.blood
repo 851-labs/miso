@@ -18,6 +18,9 @@ const STEERS: u64 = 1_000
 pub struct CodexTalk {
     priv folder: str
     priv model: str
+    /// What it takes without one.
+    priv own: str
+    priv effort: str
     priv session: str
     /// The parts of the message, as JSON.
     priv input: str
@@ -32,7 +35,8 @@ fn CodexTalk.steer(t: CodexTalk, order: Order, id: u64, name: str) -> str {
 }
 fn CodexTalk.new(order: Order) -> CodexTalk {
     CodexTalk {
-        folder: order.folder.clone(), model: order.model.clone(), session: order.session.clone()
+        folder: order.folder.clone(), model: order.model.clone(), own: order.own.clone()
+        effort: order.effort.clone(), session: order.session.clone()
         input: codex_input(order)
     }
 }
@@ -73,30 +77,37 @@ fn CodexTalk.hear(mut t: CodexTalk, n: std.json.DocNode) -> Word {
 }
 fn or_else(text: str, other: str) -> str { if text.is_empty() { other.clone() } else { text.clone() } }
 
+priv fn CodexTalk.model_words(t: CodexTalk) -> str {
+    if t.model.is_empty() { "" } else { ",\"model\":${std.json.encode(t.model)}" }
+}
+/// It asks for nothing and may do everything.
+priv fn CodexTalk.thread_question(t: CodexTalk) -> str {
+    let how = "\"cwd\":${std.json.encode(t.folder)},\"approvalPolicy\":\"never\",\"sandbox\":\"danger-full-access\"${t.model_words()}"
+    if t.session.is_empty() { return "{\"id\":$THREAD,\"method\":\"thread/start\",\"params\":{$how}}\n" }
+    "{\"id\":$THREAD,\"method\":\"thread/resume\",\"params\":{\"threadId\":${std.json.encode(t.session)},$how}}\n"
+}
 /// Each answer brings the next question: first the thread, then the turn.
 priv fn CodexTalk.hear_answer(mut t: CodexTalk, n: std.json.DocNode, mut w: Word) {
     let id = number_at(n, "id") ?? return
     // `Talk.notice` reads those.
     if id >= STEERS { return }
-    if has(n, "error") {
+    // One that knows nothing of this question goes on without it.
+    if id == CONFIG { t.model = or_else(text_at(n, "result/config/model"), t.own) } else if has(n, "error") {
         let why = or_else(text_at(n, "error/message"), "Codex refused the turn.")
         return w.tell(.Failed(why))
     }
-    let model = if t.model.is_empty() { "" } else { ",\"model\":${std.json.encode(t.model)}" }
     match id {
-        HELLO => {
-            // It asks for nothing and may do everything.
-            let how = "\"cwd\":${std.json.encode(t.folder)},\"approvalPolicy\":\"never\",\"sandbox\":\"danger-full-access\"$model"
-            w.answer = if t.session.is_empty() {
-                "{\"id\":$THREAD,\"method\":\"thread/start\",\"params\":{$how}}\n"
-            } else {
-                "{\"id\":$THREAD,\"method\":\"thread/resume\",\"params\":{\"threadId\":${std.json.encode(t.session)},$how}}\n"
-            }
-        }
+        // A thread keeps the model and the effort of its last turn. Only a model by its name brings both back to what
+        // the person set up.
+        HELLO => if t.model.is_empty() && !t.session.is_empty() {
+            w.answer = "{\"id\":$CONFIG,\"method\":\"config/read\",\"params\":{\"cwd\":${std.json.encode(t.folder)}}}\n"
+        } else { w.answer = t.thread_question() }
+        CONFIG => w.answer = t.thread_question()
         THREAD => {
             t.session = text_at(n, "result/thread/id")
             w.session = t.session.clone()
-            w.answer = "{\"id\":$TURN,\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(t.session)},\"input\":${t.input}$model}}\n"
+            let effort = if t.effort.is_empty() { "" } else { ",\"effort\":${std.json.encode(t.effort)}" }
+            w.answer = "{\"id\":$TURN,\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(t.session)},\"input\":${t.input}${t.model_words()}$effort}}\n"
         }
         TURN => t.turn = text_at(n, "result/turn/id")
         _ => {}
@@ -206,26 +217,47 @@ priv fn hear_changes(item: std.json.DocNode, id: str, state: agents.shared.conve
     }
 }
 
-/// What `codex app-server` is asked for its models, and the number of that question.
+/// What `codex app-server` is asked for its models, and for the one that the person set up.
 pub fn codex_question() -> str {
-    "${codex_launch().says}{\"id\":$MODELS,\"method\":\"model/list\",\"params\":{}}\n"
+    "${codex_launch().says}{\"id\":$MODELS,\"method\":\"model/list\",\"params\":{}}\n{\"id\":$CONFIG,\"method\":\"config/read\",\"params\":{}}\n"
+}
+/// How many answers that has, and whether a line is one of them.
+pub const CODEX_ANSWERS: u64 = 2
+pub fn codex_answers(line: str) -> bool {
+    let doc = std.json.Doc.parse(line) ?? return false
+    if number_at(doc.root(), "id") is .Some(id) { id == MODELS || id == CONFIG } else { false }
 }
 priv const MODELS: u64 = 4
-/// The models, if this line is the answer to that. The harness's own choice comes first.
-pub fn codex_models(line: str) -> Option<Vec<agents.shared.conversation.Model>> {
-    let doc = std.json.Doc.parse(line) ?? return .None
-    let n = doc.root()
-    if number_at(n, "id") != .Some(MODELS) { return .None }
-    let out: Vec<agents.shared.conversation.Model> = []
-    let .Some(result) = n.get("result") else { return .Some(out) }
-    let .Some(data) = result.get("data") else { return .Some(out) }
-    let all = data.elems()
-    while all.next(data) is .Some(m) {
-        if is_at(m, "hidden") { continue }
-        let id = text_at(m, "model")
-        if !id.is_empty() {
-            out.push(agents.shared.conversation.Model { name: or_else(text_at(m, "displayName"), id), id })
+priv const CONFIG: u64 = 5
+/// The models out of the answers, in the order that the harness has them.
+pub fn codex_models(lines: [str]) -> Choices {
+    let out = Choices {}
+    let set = ""
+    for line in lines {
+        let doc = std.json.Doc.parse(line) ?? continue
+        let n = doc.root()
+        if number_at(n, "id") == .Some(CONFIG) { set = text_at(n, "result/config/model") }
+        if number_at(n, "id") != .Some(MODELS) { continue }
+        let .Some(result) = n.get("result") else { continue }
+        let .Some(data) = result.get("data") else { continue }
+        let all = data.elems()
+        while all.next(data) is .Some(m) {
+            let id = text_at(m, "model")
+            if is_at(m, "hidden") || id.is_empty() { continue }
+            let efforts: Vec<str> = []
+            if m.get("supportedReasoningEfforts") is .Some(levels) {
+                let each = levels.elems()
+                while each.next(levels) is .Some(one) { efforts.push(text_at(one, "reasoningEffort")) }
+            }
+            let name = or_else(text_at(m, "displayName"), id)
+            let model = agents.shared.conversation.Model { id, name, efforts }
+            if is_at(m, "isDefault") { out.own = model.clone() }
+            out.models.push(move model)
         }
     }
-    .Some(out)
+    if !set.is_empty() && set != out.own.id {
+        out.own = agents.shared.conversation.Model { id: set.clone(), name: set.clone() }
+        for m in out.models { if m.id == set { out.own = m.clone() } }
+    }
+    out
 }
