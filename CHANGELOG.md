@@ -9,6 +9,7 @@
 - The folder picker of a new chat in Miso shows only the names of the folders, in the Metal prototype.
 - Context menus and those of buttons show their icons on macOS 27 too, which hides them otherwise, in the Metal prototype.
 - Each new chat of Miso greets with one of six lines, never the same twice in a row, in the Metal prototype.
+- The symbols beside the steps of an agent in Miso have their own size and sharp lines, in the Metal prototype.
 - Command-F finds words in a file that is open in Miso, in a row under its path. Command-G and Shift-Command-G go to the next and the previous match, also after the row is closed, in the Metal prototype.
 - The words of a settings page in the sidebar are in the middle of their row, level with the icon, in the Metal prototype.
 - Command-B shows and hides the sidebar of Miso, and Option-Command-B its inspector, in the Metal prototype.
