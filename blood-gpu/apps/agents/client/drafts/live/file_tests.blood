@@ -1,0 +1,102 @@
+/// Every test has a folder of its own in the temporary directory, and touches nothing else.
+namespace agents.client.drafts.live
+
+priv fn draft(chat: str, text: str) -> agents.client.drafts.Draft {
+    agents.client.drafts.Draft { chat: chat.clone(), text: text.clone() }
+}
+/// One run of the app with a file in `folder`, which keeps these. Says how often that didn't work.
+priv fn keeps(folder: str, all: Vec<agents.client.drafts.Draft>) -> u64 needs {
+    std.sys.Fs, std.sys.Clock, std.tasks.Tasks, worker.Wake
+} {
+    let (line, way) = line()
+    let failed: u64 = 0
+    scope {
+        let work = fork { serve(way, folder) }
+        defer std.tasks.Task.cancel(move work)
+        for d in all { keep(line, d) }
+        assert settle(line, worker.clock_millis() + 10_000)
+        failed = line.take().len()
+    }
+    line.close(move way)
+    failed
+}
+
+test "drafts are there at the next start, in a file that only this user can read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.Doorbell } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = "${std.sys.Fs.resolve(dir.path())?}/new"
+        assert read_now(folder).is_empty()
+        assert keeps(folder, [draft("", "New"), draft("a", "One"), draft("a", "Two")]) == 0
+        assert read_now(folder) == [draft("", "New"), draft("a", "Two")]
+        assert std.sys.Fs.stat("$folder/$NAME")?.mode & 0x1ff == 0x180
+        // What was sent, or emptied, leaves no trace.
+        assert keeps(folder, [draft("a", ""), draft("", "")]) == 0
+        assert read_now(folder).is_empty() && std.sys.Fs.read_text("$folder/$NAME")? == "{\"drafts\":[]}"
+        assert std.sys.Fs.list(folder)?.len() == 1
+    }
+}
+test "a file that is damaged, cut off or open to others counts as none, and the next draft takes its place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.Doorbell } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        let whole = agents.client.drafts.written([draft("a", "Old")])
+        for bytes in [std.bytes.of_str(whole[0..whole.len() - 3]), std.bytes.of_str(""), [0xffu8, 0x00u8]] {
+            private_files.write(folder, NAME, "")?
+            std.sys.Fs.write("$folder/$NAME", bytes)?
+            assert read_now(folder).is_empty() && keeps(folder, [draft("b", "New")]) == 0
+            assert read_now(folder) == [draft("b", "New")]
+        }
+        std.sys.Fs.remove("$folder/$NAME")?
+        private_files.replace("$folder/$NAME", whole, 0x1a4)?
+        assert read_now(folder).is_empty() && keeps(folder, [draft("b", "New")]) == 0
+        assert read_now(folder) == [draft("b", "New")]
+    }
+}
+test "two apps on one folder leave each other's drafts alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.Doorbell } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        let known: Vec<agents.client.drafts.Draft> = []
+        write(folder, mut known, [draft("a", "One")])?
+        assert keeps(folder, [draft("b", "Two")]) == 0
+        write(folder, mut known, [draft("a", "Three")])?
+        assert read_now(folder) == [draft("a", "Three"), draft("b", "Two")]
+    }
+}
+test "files come back while they are on the disk, and what is left of those that are gone goes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.Doorbell } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.write("$folder/a.txt", [])?
+        let there = agents.client.drafts.File { path: "$folder/a.txt", name: "a.txt", kind: "file" }
+        let gone = agents.client.drafts.File { path: "$folder/b.txt", name: "b.txt", kind: "file" }
+        let both = agents.client.drafts.Draft { chat: "a", text: "Look", files: [there.clone(), gone.clone()] }
+        assert keeps(folder, [both.clone(), agents.client.drafts.Draft { chat: "b", files: [gone] }]) == 0
+        let left = agents.client.drafts.Draft { files: [there], ..both }
+        assert read_now(folder) == [left.clone()]
+        assert keeps(folder, []) == 0 && found(folder) == .Some([left])
+    }
+}
+test "a draft that can't be written says why, and not what is in it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.Doorbell } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // A file is where the folder should be.
+        let folder = "${dir.path()}/file"
+        std.sys.Fs.write(folder, [])?
+        let (line, way) = line()
+        let why = scope {
+            let work = fork { serve(way, folder) }
+            defer std.tasks.Task.cancel(move work)
+            keep(line, draft("a", "Secret"))
+            assert settle(line, worker.clock_millis() + 10_000)
+            [n.why.clone() for n in line.take()]
+        }
+        line.close(move way)
+        assert why.len() == 1 && !why[0].contains("Secret")
+    }
+}

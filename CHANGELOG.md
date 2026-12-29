@@ -2,12 +2,20 @@
 
 ## Unreleased
 
+- Pierre’s folders in the file trees of Miso and Miso Code open and close bit by bit, together with their arrow and the rows below, in the Metal prototype.
+- The button that closes a round tab is a circle under the pointer, in the Metal prototype.
+- Code in a text that goes on in the next line has the same room around both parts, and a flag such as `--force` stays whole, in the Metal prototype.
+- Show the keys that send a message as ↩ and ⌘↩ in the settings of Miso, in the Metal prototype.
+- The lines that stay at the top of the code editor end in a thin line, where nothing lies over the code, in the Metal prototype.
+- Scroll bars and the fades at the ends of a row of tabs no longer flicker while something scrolls under the pointer, in the Metal prototype.
 - The mark of Codex in Miso has the colors of its maker, from lavender at the top to deep blue at the bottom, in the Metal prototype.
+- Thin lines stand between the tabs of glass that aren't chosen, as in Safari, in the Metal prototype.
 - Agents of Miso keep working when Miso is updated under them. Their server crashed at the next picture before, in the Metal prototype.
+- What you typed in Miso and haven’t sent is still there after it quits, crashes or is updated, for each chat and for a new one, with the files beside it, in the Metal prototype.
 - The path over a file has menus, as in Xcode: click a folder or the file in it, or right-click, to see what lies beside it, go into any folder from there and open a file, in Miso and in Miso Code, in the Metal prototype.
 - All that an agent wrote between its steps shows in Miso when the steps are open, not only the first of it, in the Metal prototype.
 - OpenCode has its own mark in Miso, in the sidebar, the tabs, the message box and the menu to choose who works, in the Metal prototype.
-- Command-T in Miso opens a new tab that turns into the file you choose there, and Command-W closes tabs without ever closing the window while there are some, in the Metal prototype.
+- Command-T in Miso asks in a palette what a new tab is to hold, and makes it once you have chosen. Command-W closes tabs without ever closing the window while there are some, in the Metal prototype.
 - The steps of an agent in Miso have no tooltips that repeat them, in the Metal prototype.
 - A message with a picture or a file shows its words again in Miso, in the Metal prototype.
 - Messages of more than one line have a little more room over and under their words in Miso, in the Metal prototype.

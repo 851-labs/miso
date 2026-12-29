@@ -48,8 +48,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The guard before an app that is tried out gets to real files | `pkg/trial` |
 | Files that only this user can read | `pkg/private_files` |
 | What the screens of Miso draw alike | `apps/agents/client/chrome` |
-| The files of a chat, as a tree and as tabs, and the other tabs beside them | `apps/agents/client/files` |
+| The files of a chat, as a tree and as tabs | `apps/agents/client/files` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/agents/client/transcript`. It knows no conversation: `apps/agents/client/conversation` makes its rows |
+| What is typed for a chat and not sent, from one start to the next | `apps/agents/client/unsent.blood` says when, and `apps/agents/client/drafts/live` has the file |
 | How the composer looks, and its text, files and pickers | `apps/agents/client/composer` |
 | Installing an app in the multiplexer, and the file that an app is | `apps/multiplexer/installed`. `apps/multiplexer/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
 | How the panes of the multiplexer share its window | `apps/multiplexer/layout` |
@@ -160,12 +161,12 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/multiplexer` | Miso Multiplexer, a window whose panes are apps of other processes | `multiplexer.panes`, `multiplexer.layout.live`, `multiplexer.layout`, `multiplexer.installed.live`, `multiplexer.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/multiplexer/layout` | The tabs of the multiplexer and the panes in them, as plain data | |
 | `apps/multiplexer/installed` | The apps that are installed in the multiplexer, and the service that installs and removes them | `core` |
-| `apps/agents` | Miso, a window for Claude Code, Codex and OpenCode | `ui`, `kit`, `replay`, `agents.client`, `agents.client.connection`, `agents.shared.conversation`, `agents.shared.files`, `settings`, `settings.files`, `disk`, `remote`, `core`, `worker`, `bell` |
+| `apps/agents` | Miso, a window for Claude Code, Codex and OpenCode | `ui`, `kit`, `replay`, `agents.client`, `agents.client.connection`, `agents.client.drafts`, `agents.client.drafts.live`, `agents.shared.conversation`, `agents.shared.files`, `settings`, `settings.files`, `disk`, `remote`, `core`, `worker`, `bell` |
 | `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.far`, `shell`, `remote`, `worker`, `bell`, `ui` |
 | `apps/pixelbook` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `pierre_icons`, `material_icons`, `text`, `ui` |
 | `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
-| `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit` |
+| `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
 | `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit` |
 | `pkg/file_icons` | The sets of icons that a person can choose for files and folders | `pierre_icons`, `material_icons`, `kit` |
 | `pkg/interface_icons` | A few symbols of our own, for what no SF Symbol shows | `kit` and `ui` in tests |
