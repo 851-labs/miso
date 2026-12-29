@@ -179,8 +179,17 @@ def git(top):
 def terminal(top):
     home = top / "home"
     home.mkdir()
+    data = home / ".miso-shells"
+    keeper = lambda: int((data / "server.pid").read_text()) if (data / "server.pid").exists() else 0
     app = App("terminal", home, "--home", home)
-    shells = server(app.pid)
+    try:
+        lost_shells(app, home, keeper)
+    finally:
+        subprocess.run([ROOT / "build/shell.server", "--end", "--data", data])
+
+
+def lost_shells(app, home, keeper):
+    shells = keeper()
     check("the shell runs", until(lambda: children(shells)), app.said)
     app.do("type echo one > said", "key enter")
     check("it hears what is typed", until((home / "said").exists))
@@ -188,13 +197,25 @@ def terminal(top):
     os.kill(shells, signal.SIGKILL)
     check("a lost shell is told", app.shows("The shell is gone"), app.tree)
     app.do("key cmd+t")
-    again = server(app.pid)
-    check("the next one runs", again != shells and until(lambda: children(again)), app.tree)
+    check("the next one runs", until(lambda: keeper() != shells and children(keeper())), app.tree)
+    again = keeper()
     app.do("type echo two > again", "key enter")
     check("it hears what is typed too", until((home / "again").exists), app.tree)
-    everybody = [shell, again, *children(again)]
+    check("a shell ends with its server", until(lambda: not is_running(shell)))
+    app.do("type i=0; while sleep 0.1; do i=$((i+1)); echo $i > count; echo \"\x1b[31mcount $i\"; done", "key enter")
+    count = lambda: int((home / "count").read_text().strip() or 0) if (home / "count").exists() else 0
+    check("a counter runs", until(lambda: count() > 3), app.tree)
     os.kill(app.pid, signal.SIGKILL)
-    check("the shells end when the app is lost", until(lambda: not any(map(is_running, everybody))))
+    until(lambda: not is_running(app.pid))
+    was = count()
+    check("it goes on when the app is lost", until(lambda: count() > was + 5))
+    drive("stop", app.name)
+    app = App("terminal", "--home", home)
+    check("the next window has it, and what it wrote before", app.shows(f"count {was}"), app.tree)
+    check("the server is the same", keeper() == again)
+    app.do("key ctrl+c", "type echo three > third", "key enter")
+    check("it hears what is typed there", until((home / "third").exists), app.tree)
+    app.stop()
 
 
 def main():

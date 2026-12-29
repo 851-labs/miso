@@ -1,22 +1,22 @@
 /// What the window does with each message.
 namespace miso_terminal.client
 
-pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { shell.Shell } {
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { shell.kept.Keeper } {
     s.handle(move msg, mut cmds)
     s.show_bar(mut cmds)
     move cmds
 }
-priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { shell.kept.Keeper } {
     match move msg {
-        .Start => if s.tabs.is_empty() {
-            s.open(if s.first.is_empty() { s.home.clone() } else { s.first.clone() }, mut cmds)
-        }
+        // Those of a window that is gone go on here.
+        .Start => shell.kept.Keeper.adopt(s.room, ROOMS)
+        .IsPane => s.is_pane = true
         .Take => if std.mem.replace(mut s.wants, .None) is .Some(id) { cmds.focus(id) }
         .Term(tab, m) => s.on_term(tab, move m, mut cmds)
         .Heard(all) => for h in move all { s.hear(move h, mut cmds) }
         .Settled(tab) => if s.at(tab) is .Some(i) {
             s.tabs[i].settled()
-            if s.tabs[i].run is .Runs(id) { shell.Shell.look(id) }
+            if s.tabs[i].run is .Runs(id) { shell.kept.Keeper.look(id) }
         }
         .Run(id) => if act_called(id) is .Some(a) { s.run(a, 0, mut cmds) }
         .Key(m) => {
@@ -43,7 +43,13 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs 
 }
 
 /// `nth` says which of the keys of a command it was.
-priv fn State.run(mut s: State, a: Act, nth: u64, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+priv fn State.run(mut s: State, a: Act, nth: u64, mut cmds: ui.Cmds<Msg>) needs { shell.kept.Keeper } {
+    if a is .CloseWindow | .Quit | .QuitAll {
+        // The shells go on, and the next window has them. A pane can't tell yet whether the person closes it or quits
+        // the app around it, so there they end as they always did.
+        if s.tabs.is_empty() || !(a is .QuitAll) && !s.is_pane { return cmds.quit() }
+        return s.close([t.id for t in s.tabs], mut cmds)
+    }
     let .Some(i) = s.at(s.shown) else { return }
     let n = s.tabs.len()
     match a {
@@ -63,19 +69,22 @@ priv fn State.run(mut s: State, a: Act, nth: u64, mut cmds: ui.Cmds<Msg>) needs 
         .FindNext => s.find(true, cmds.now())
         .FindPrevious => s.find(false, cmds.now())
         .Clear => s.on_term(s.shown, .Clear, mut cmds)
-        .CloseWindow | .Quit => s.close([t.id for t in s.tabs], mut cmds)
+        .CloseWindow | .Quit | .QuitAll => {}
     }
 }
 
 /// A new tab after the one that shows.
-priv fn State.open(mut s: State, folder: str, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+priv fn State.open(mut s: State, folder: str, mut cmds: ui.Cmds<Msg>) needs { shell.kept.Keeper } {
+    let after = match s.at(s.shown) { .Some(i) => i + 1, .None => s.tabs.len() }
+    s.show(s.add(folder, after), mut cmds)
+}
+priv fn State.add(mut s: State, folder: str, at: u64) -> u64 {
     let id = s.next
     s.next += 1
-    let after = match s.at(s.shown) { .Some(i) => i + 1, .None => s.tabs.len() }
-    kit.reorder.put_item(mut s.tabs, after, shell.tab.Tab.new(id, folder))
-    s.show(id, mut cmds)
+    kit.reorder.put_item(mut s.tabs, at, shell.tab.Tab.new(id, folder))
+    id
 }
-priv fn State.show(mut s: State, tab: u64, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+priv fn State.show(mut s: State, tab: u64, mut cmds: ui.Cmds<Msg>) needs { shell.kept.Keeper } {
     let .Some(i) = s.at(tab) else { return }
     if tab != s.shown {
         if s.at(s.shown) is .Some(was) {
@@ -113,50 +122,98 @@ priv fn State.end_find(mut s: State) {
 
 priv fn State.on_term(
     mut s: State, tab: u64, move m: kit.terminal.Msg, mut cmds: ui.Cmds<Msg>
-) needs { shell.Shell } {
+) needs { shell.kept.Keeper } {
     let .Some(i) = s.at(tab) else { return }
     let orders = cmds.scope({ (move m: kit.terminal.Msg) -> Msg => .Term(tab, move m) }) { mut c =>
         s.tabs[i].on(move m, mut c)
     }
+    s.obey(tab, move orders, mut cmds)
+}
+/// Passes on what the shell of a tab has to hear.
+priv fn State.obey(
+    mut s: State, tab: u64, move orders: Vec<shell.tab.Order>, mut cmds: ui.Cmds<Msg>
+) needs { shell.kept.Keeper } {
     for order in move orders {
+        let .Some(i) = s.at(tab) else { return }
+        let run = s.tabs[i].run
         match move order {
-            .Start(size) => {
+            .Start(fit) => {
                 let command = shell.Command { folder: s.tabs[i].folder.clone(), ..s.command.clone() }
-                // It just told its size, and nothing was typed.
-                let _ = s.tabs[i].runs(shell.Shell.open(command, size))
+                s.waiting.push((shell.kept.Keeper.open(s.room, command, .Terminal(fit)), tab))
             }
-            .Write(bytes) => if s.tabs[i].run is .Runs(id) { shell.Shell.write(id, bytes) }
-            .Resize(size) => if s.tabs[i].run is .Runs(id) { shell.Shell.resize(id, size) }
-            .Browse(link) => {
-                // It ends at once, and nobody waits for it.
-                let open = shell.Command { program: "/usr/bin/open", args: [move link] }
-                let _ = shell.Shell.open(open, shell.Size { cols: 80, rows: 24 })
-            }
+            .Write(text) => if run is .Runs(id) { shell.kept.Keeper.write(id, text) }
+            .Fit(fit) => if run is .Runs(id) { shell.kept.Keeper.fit(id, fit) }
+            .Claim => if run is .Runs(id) { shell.kept.Keeper.claim(id) }
+            .Clear => if run is .Runs(id) { shell.kept.Keeper.clear(id) }
+            .Look => if run is .Runs(id) { shell.kept.Keeper.look(id) }
+            .Browse(link) => s.links.push(move link)
             .Drop => return s.drop([tab], mut cmds)
         }
     }
 }
 
-priv fn State.hear(mut s: State, move h: shell.Heard, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
-    let .Some(i) = s.running(h.id) else { return }
-    let tab = s.tabs[i].id
-    let did = s.tabs[i].hear(move h.event, tab == s.shown, cmds.now())
-    if !did.answer.is_empty() { shell.Shell.write(h.id, did.answer) }
-    if did.settles { cmds.after(std.time.millis(shell.tab.SETTLE_MS), .Settled(tab)) }
-    if did.told && s.closing.told(tab) { s.go_on_closing(mut cmds) }
-    if did.ended { s.drop([tab], mut cmds) }
+priv fn State.hear(mut s: State, move news: shell.kept.News, mut cmds: ui.Cmds<Msg>) needs { shell.kept.Keeper } {
+    match move news {
+        .All { ids, .. } => s.has_shells(ids, mut cmds)
+        .Opened { ticket, id, .. } => {
+            let .Some(i) = s.answered(ticket) else {
+                // Its tab was closed meanwhile.
+                return shell.kept.Keeper.close(id)
+            }
+            let orders = s.tabs[i].runs(id)
+            s.obey(s.tabs[i].id, move orders, mut cmds)
+        }
+        .Refused { ticket, why, .. } => if s.answered(ticket) is .Some(i) {
+            let _ = s.tabs[i].hear(.Failed(move why), true, cmds.now())
+        }
+        .Screen { id, size, bytes, .. } => if s.running(id) is .Some(i) {
+            let orders = s.tabs[i].is_now(size, bytes, cmds.now())
+            s.obey(s.tabs[i].id, move orders, mut cmds)
+        }
+        .Resized { id, size, .. } => if s.running(id) is .Some(i) {
+            s.tabs[i].screen.resized(size.cols, size.rows, cmds.now())
+        }
+        .Did { id, event, .. } => {
+            let .Some(i) = s.running(id) else { return }
+            let tab = s.tabs[i].id
+            let did = s.tabs[i].hear(move event, tab == s.shown, cmds.now())
+            if did.settles { cmds.after(std.time.millis(shell.tab.SETTLE_MS), .Settled(tab)) }
+            if did.told && s.closing.told(tab) { s.go_on_closing(mut cmds) }
+            if did.ended { s.drop([tab], mut cmds) }
+        }
+    }
+}
+/// The tab that this is the answer for.
+priv fn State.answered(mut s: State, ticket: core.Ticket) -> Option<u64> {
+    let i = s.waiting.find_index({ w => w.0 == ticket })?
+    let (_, tab) = s.waiting.try_remove(i)?
+    s.at(tab)
+}
+/// These are all the shells of this window.
+priv fn State.has_shells(mut s: State, ids: Vec<shell.Id>, mut cmds: ui.Cmds<Msg>) needs { shell.kept.Keeper } {
+    let gone = [t.id for t in s.tabs if t.run is .Runs(id) && !ids.contains(id)]
+    if !gone.is_empty() { s.drop(gone, mut cmds) }
+    for id in ids {
+        if s.running(id) is .Some(_) { continue }
+        let tab = s.add(s.home, s.tabs.len())
+        if s.at(tab) is .Some(i) { let _ = s.tabs[i].runs(id) }
+    }
+    if s.is_known { return }
+    s.is_known = true
+    if !s.first.is_empty() { return s.open(s.first, mut cmds) }
+    if s.tabs.is_empty() { s.open(s.home, mut cmds) } else { s.show(s.tabs[s.tabs.len() - 1].id, mut cmds) }
 }
 
 // Closing
 
 /// Asks first if something else than the shell runs in one of them.
-priv fn State.close(mut s: State, tabs: Vec<u64>, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
-    for id in s.closing.begin(tabs, s.tabs) { shell.Shell.look(id) }
+priv fn State.close(mut s: State, tabs: Vec<u64>, mut cmds: ui.Cmds<Msg>) needs { shell.kept.Keeper } {
+    for id in s.closing.begin(tabs, s.tabs) { shell.kept.Keeper.look(id) }
     if s.closing.is_ready() { s.go_on_closing(mut cmds) } else {
         cmds.after(std.time.millis(shell.tab.LATE_MS), .Late(s.closing.round()))
     }
 }
-priv fn State.go_on_closing(mut s: State, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+priv fn State.go_on_closing(mut s: State, mut cmds: ui.Cmds<Msg>) needs { shell.kept.Keeper } {
     let tabs = s.closing.tabs()
     match s.closing.question(s.tabs, tabs.len() == s.tabs.len(), Msg.CloseAnyway(tabs.clone()), Msg.Keep) {
         .Some(a) => cmds.alert(move a)
@@ -164,12 +221,12 @@ priv fn State.go_on_closing(mut s: State, mut cmds: ui.Cmds<Msg>) needs { shell.
     }
 }
 /// Without a tab there is no window.
-priv fn State.drop(mut s: State, tabs: Vec<u64>, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+priv fn State.drop(mut s: State, tabs: Vec<u64>, mut cmds: ui.Cmds<Msg>) needs { shell.kept.Keeper } {
     // One that had yet to answer may have ended by itself.
     let goes_on = s.closing.gone(tabs)
     for tab in tabs {
         let .Some(i) = s.at(tab) else { continue }
-        if s.tabs[i].run is .Runs(id) { shell.Shell.close(id) }
+        if s.tabs[i].run is .Runs(id) { shell.kept.Keeper.close(id) }
         let _ = s.tabs.try_remove(i)
         if tab == s.shown && !s.tabs.is_empty() { s.show(s.tabs[std.num.min(i, s.tabs.len() - 1)].id, mut cmds) }
     }
@@ -177,7 +234,7 @@ priv fn State.drop(mut s: State, tabs: Vec<u64>, mut cmds: ui.Cmds<Msg>) needs {
     if goes_on { s.go_on_closing(mut cmds) }
 }
 
-priv fn State.on_strip(mut s: State, move e: kit.strip.Event, mut cmds: ui.Cmds<Msg>) needs { shell.Shell } {
+priv fn State.on_strip(mut s: State, move e: kit.strip.Event, mut cmds: ui.Cmds<Msg>) needs { shell.kept.Keeper } {
     match move e {
         .Select(id) => s.show(s.named(id), mut cmds)
         .Close(id) => s.close([s.named(id)], mut cmds)

@@ -97,8 +97,9 @@ SHOWN = {
 ALONE = {
     "pkg/appkit": "only the kit's tests use it",
     "pkg/remote/proof": "only tests use it, of every app with a server",
-    "pkg/shell/kept": "Miso Terminal is about to use it as well",
-    "pkg/shell/client": "Miso Terminal is about to use it",
+    "pkg/shell/client": "Miso is about to use it as well",
+    "pkg/shell/far": "the way to shells that end with their app, beside the one to those that go on",
+    "pkg/shell/live": "the server for all apps runs its shells with it too",
     "pkg/shell/server": "a program, which apps start and none uses",
     "pkg/remote/lasting": "the servers of Miso Terminal and the File Explorer are about to use it as well",
     "pkg/interface_icons": "symbols for any app, though only the File Explorer needs one so far",

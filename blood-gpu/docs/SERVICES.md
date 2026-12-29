@@ -101,16 +101,22 @@ An app with a `server` folder is two programs. The one with the windows starts t
 | File Explorer | `apps/file-explorer/server` | One for all windows, which the rest of this chapter calls the backend. It goes on until its last job has ended. And a small one for each app that leads there |
 | Miso Code | `apps/code/server` | Three of the same program: `files`, `definitions` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
 | Miso Git | `apps/git/server` | One, which alone runs git |
-| Miso Terminal | `apps/terminal/server` | One, with `shell.live` |
+| Miso Terminal | `pkg/shell/server` | One for all windows, which has the shells and goes on when they close, and a small one for each window that leads there |
 | Miso | `apps/build-app/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
 
-What is lost with each, and what comes back, is in a `remote.Book` in `client/connection`, and in `pkg/shell/far` for shells. For all of them:
+What is lost with each, and what comes back, is in a `remote.Book` in `client/connection`, and in `pkg/shell/far` and `pkg/shell/client` for shells. For all of them:
 
 - Nothing that changes something is asked twice. If the server ends in the middle of it, the answer is `Unknown`, and the app says that it may be done or not. What only reads fails with `Lost`, or is asked again where nobody would notice.
 - The server starts again by itself, a few times at most, and then when something is asked. It is told what the first one knew, such as the open project.
-- A save that was asked for before the app quits is done before the server ends. Shells end with either program.
+- A save that was asked for before the app quits is done before the server ends. The shells of Miso Code end with either program, those of Miso Terminal and Miso only with their server.
 - `asked_tests.blood` beside each `PROTOCOL` keeps the number honest, with `remote.proof`.
 - `./b crash-trials` ends the servers and the apps while they work.
+
+In Miso Terminal:
+
+- `pkg/shell/server` runs shells and knows nothing of what they are for, so it rarely changes. Each window has a room, and the shells are in rooms. A new window moves the shells of rooms that no window watches into its own (`Ask.Adopt`), and gets the screen of each with its history (`News.Screen`).
+- Its place is `~/Library/Application Support/Miso Shells`, which only the person can open. It ends ten seconds after the last shell and the last window. `shell.server --end` ends it with all that it runs, whichever version it is.
+- Quit and closing the window leave the shells. Closing a tab ends its shell, and so does Quit and End Shells. In a pane of the multiplexer they end with the pane, since it can’t tell yet whether the person closes it or quits.
 
 In Miso:
 

@@ -1,9 +1,11 @@
-/// One tab with a shell. The owner has the way to the shells, so it is told what they have to hear:
+/// One tab with a shell that a server keeps, so another window may show it too. The owner has the way to the shells,
+/// and is told what they have to hear:
 ///
 /// ```blood
 /// for order in s.tabs[i].on(move m, mut c) { … }          // from the person
 /// let did = s.tabs[i].hear(event, shows, cmds.now())      // from the shell
-/// for order in s.tabs[i].runs(id) { … }                   // the shell that `.Start` asked for is there
+/// for order in s.tabs[i].runs(id) { … }                   // the shell is there
+/// for order in s.tabs[i].is_now(size, bytes, now) { … }   // all that is on its screen
 /// ```
 namespace shell.tab
 
@@ -30,16 +32,23 @@ pub struct Tab {
     priv settles: bool = false
     /// Typed before the shell was there.
     priv early: str = ""
-    /// What the shell knows of its size.
-    priv size: shell.Size = shell.Size { cols: 0, rows: 0 }
+    /// What the shell was told of the room here.
+    priv told: Option<shell.kept.Fit> = .None
 }
 pub fn Tab.new(id: u64, folder: str) -> Tab {
-    Tab { id, folder: folder.clone(), screen: kit.terminal.State.new() }
+    let t = Tab { id, folder: folder.clone(), screen: kit.terminal.State.new() }
+    t.screen.shared = true
+    t
 }
 
 /// What the shell has to be told.
 @derive(Eq, Show) pub enum Order {
-    Start(shell.Size), Write(str), Resize(shell.Size)
+    Start(shell.kept.Fit), Write(str), Fit(shell.kept.Fit)
+    /// Somebody uses it here, so it gets the size of this window.
+    Claim
+    Clear
+    /// Ask what runs in it.
+    Look
     /// A page of the web, for the browser.
     Browse(str)
     /// A key was pressed in a tab whose shell is over, so it can go.
@@ -53,13 +62,23 @@ pub const LATE_MS: i64 = 1000
 
 pub fn Tab.on(mut t: Tab, move m: kit.terminal.Msg, mut cmds: ui.Cmds<kit.terminal.Msg>) -> Vec<Order> {
     let out: Vec<Order> = []
-    if m is .Sized { cols, rows, .. } && t.run is .Never {
-        t.run = .Starts
-        t.size = shell.Size { cols, rows }
-        out.push(.Start(t.size))
-    }
+    let is_first = m is .Sized { .. } && t.run is .Never
+    let (clears, recolors) = (m is .Clear, m is .Colors(_))
+    let is_used = m is .Focus(true) | .Press { .. } | .Mouse { kind: .Press(_), .. } | .Key(_, _) | .Text(_) | .Paste(_)
     if m is .Text(_) | .Paste(_) | .Key(_, _) { t.typed = true }
-    match move t.screen.on(move m, mut cmds) {
+    let wants = t.screen.on(move m, mut cmds)
+    if is_first {
+        t.run = .Starts
+        let fit = t.fit()
+        t.told = .Some(fit)
+        out.push(.Start(fit))
+    }
+    if t.run is .Runs(_) {
+        if recolors { t.refit(mut out) }
+        if is_used && t.screen.is_elsewhere() { out.push(.Claim) }
+        if clears { out.push(.Clear) }
+    }
+    match move wants {
         .Some(.Send(bytes)) => match t.run {
             .Runs(_) => out.push(.Write(move bytes))
             .Starts => t.early.push(bytes)
@@ -68,10 +87,7 @@ pub fn Tab.on(mut t: Tab, move m: kit.terminal.Msg, mut cmds: ui.Cmds<kit.termin
             .Never => {}
         }
         // One that only starts now gets its size once it is there.
-        .Some(.Resize { cols, rows }) => if t.run is .Runs(_) {
-            t.size = shell.Size { cols, rows }
-            out.push(.Resize(t.size))
-        }
+        .Some(.Resize { .. }) => if t.run is .Runs(_) { t.refit(mut out) }
         // A program can write any link. Those of the web go to the browser, and no others.
         .Some(.Open(link)) => if kit.is_web_page(link) {
             out.push(.Browse(move link))
@@ -84,25 +100,33 @@ pub fn Tab.on(mut t: Tab, move m: kit.terminal.Msg, mut cmds: ui.Cmds<kit.termin
 pub fn Tab.runs(mut t: Tab, id: shell.Id) -> Vec<Order> {
     t.run = .Runs(id)
     let out: Vec<Order> = []
-    let size = t.has_size()
-    if size != t.size {
-        t.size = size
-        out.push(.Resize(size))
-    }
+    if t.told != .Some(t.fit()) { t.refit(mut out) }
     let early = std.mem.take(mut t.early)
     if !early.is_empty() { out.push(.Write(move early)) }
     out
 }
-priv fn Tab.has_size(t: Tab) -> shell.Size {
-    let screen = t.screen.screen()
-    let (cols, rows) = if t.screen.shared { t.screen.room() } else { (screen.cols(), screen.rows()) }
-    shell.Size { cols, rows }
+/// This is on its screen, from a server that may never have heard of this window.
+pub fn Tab.is_now(mut t: Tab, size: shell.Size, bytes: [u8], now: u64) -> Vec<Order> {
+    t.screen.take_over(size.cols, size.rows, bytes, now)
+    t.wrote = true
+    t.see_events(true)
+    let out: Vec<Order> = [.Look]
+    t.refit(mut out)
+    out
+}
+priv fn Tab.fit(t: Tab) -> shell.kept.Fit {
+    let (cols, rows) = t.screen.room()
+    shell.kept.Fit { size: shell.Size { cols, rows }, colors: t.screen.screen().colors() }
+}
+/// Nothing before it is known how much room there is.
+priv fn Tab.refit(mut t: Tab, mut out: Vec<Order>) {
+    if t.screen.room() == (0, 0) { return }
+    t.told = .Some(t.fit())
+    out.push(.Fit(t.fit()))
 }
 
 /// What came of something that the shell did.
 @derive(Eq) pub struct Did {
-    /// What the program gets back for what it asked the terminal.
-    pub answer: str = ""
     /// Look what runs in it, `SETTLE_MS` from now: another program may be in front, or the folder changed. Call
     /// `settled` then.
     pub settles: bool = false
@@ -117,7 +141,8 @@ pub fn Tab.hear(mut t: Tab, move event: shell.Event, shows: bool, now: u64) -> D
     match move event {
         .Output(bytes) => {
             t.wrote = true
-            did.answer = t.screen.feed(bytes, now)
+            // The server has answered what it asked the terminal.
+            let _ = t.screen.feed(bytes, now)
             t.see_events(shows)
             did.settles = !std.mem.replace(mut t.settles, true)
         }

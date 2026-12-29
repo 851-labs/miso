@@ -28,7 +28,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The terminal of Miso Code | `apps/code/client/console` |
 | Going to where a name comes from in Miso Code, and back | `apps/code/client/definitions`, which asks `apps/code/shared/definitions` |
 | An open file of Miso Code: its text, its picture, saving it | `apps/code/client/document`. `apps/code/client/tabs` has all that are open, and `apps/code/client/crumbs` the path over them |
-| The windows of Miso Terminal | `apps/terminal/client`. `apps/terminal/server` is the program that has its shells |
+| The windows of Miso Terminal | `apps/terminal/client`. `pkg/shell/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature |
 | The files of the whole Mac, for the File Explorer | `apps/file-explorer/shared/browser`, and `apps/file-explorer/client/outside` for Quick Look, the clipboard, sharing and drags out. `apps/file-explorer/client/panels` and `apps/file-explorer/client/drags` do what needs the window. `apps/file-explorer/client/views` remembers how each folder is shown |
 | The list, the icon grid, the columns and the gallery of the File Explorer | `apps/file-explorer/client/layouts` draws them for any names. `apps/file-explorer/client/browser` fills them with files |
@@ -208,7 +208,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
 | `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `private_files`, `core`, `disk`, `settings` |
 | `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.proof` in tests |
-| `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `terminal`, `kit`, `ui`, `wording` |
+| `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `shell.kept`, `terminal`, `kit`, `ui`, `wording` |
 | `pkg/shell/live` | Those programs on this Mac, and what they say into a stream | `shell`, `worker`, `remote` |
 | `pkg/shell/kept` | Shells that a server keeps for windows that come and go: what they ask and hear, and what is on each screen | `core`, `shell`, `terminal`, `remote.proof` in tests |
 | `pkg/shell/client` | The app’s end of the way to them | `core`, `shell`, `shell.kept`, `worker`, `remote`, `terminal` in tests |
