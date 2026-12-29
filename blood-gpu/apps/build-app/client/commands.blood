@@ -71,7 +71,7 @@ fn State.command(s: State, a: Act) -> kit.commands.Command {
     c
 }
 /// The entry that opens the last turn of the chat that shows.
-fn State.last_turn(s: State) -> Option<str> {
+priv fn State.last_turn(s: State) -> Option<str> {
     let .Some(c) = s.conversation() else { return .None }
     let i = c.turn_start()?
     .Some(c.entries[i].id.clone())
@@ -107,4 +107,113 @@ fn State.can(s: State, a: Act) -> bool {
         .CloseTab => s.front is .Settings || s.shows_tab() || !s.has_tabs()
         .New | .Commands | .Sidebar | .Close | .Settings | .Quit => true
     }
+}
+
+/// `nth` says which of the keys of a command it was.
+fn State.run(mut s: State, a: Act, nth: u64, mut cmds: ui.Cmds<Msg>)
+    needs { build_app.shared.conversation.Service, build_app.shared.files.Look } {
+    if !s.can(a) { return }
+    let now = cmds.now()
+    if s.front is .Settings && a is .Find { return cmds.focus(settings.window.search_id()) }
+    if s.front is .Settings && a is .CloseTab | .Close {
+        s.prefs.board.open = false
+        return
+    }
+    match a {
+        .New => { s.select(.None, now); s.wants = true }
+        .Folder => s.choose_folder(mut cmds)
+        .Rename => if s.open is .Some(id) { s.on_side(.Rename(id.clone()), mut cmds) }
+        .Delete => if s.open is .Some(id) { s.on_side(.Ask(id.clone()), mut cmds) }
+        .Pin => if s.open.clone() is .Some(id) {
+            let how: build_app.shared.conversation.Arrange = if s.side.order().is_pinned(id) { .Unpin(id) } else {
+                .Pin { chat: id, before: .None }
+            }
+            s.on_side(.Arrange(how), mut cmds)
+        }
+        .Archive => if s.open.clone() is .Some(id) {
+            s.on_side(.Arrange(if s.side.order().is_archived(id) { .Unarchive(id) } else { .Archive(id) }), mut cmds)
+        }
+        .Section => s.on_side(.NewSection(.None), mut cmds)
+        .Steer => s.steer(mut cmds)
+        .Stop => s.stop()
+        .Changed => if s.last_turn() is .Some(turn) { s.on_turn(turn, .Changes) }
+        .Undo => if s.last_turn() is .Some(turn) { s.on_turn(turn, .Undo) }
+        .Retry | .Fork | .Rewind => if s.last_turn() is .Some(turn) {
+            s.on_turn(turn, if a is .Retry { .Retry } else if a is .Fork { .Fork } else { .Rewind })
+        }
+        .Previous | .Next => {
+            let all = s.side.in_order()
+            if all.is_empty() { return }
+            let n = all.len()
+            let at: Option<u64> = if s.open is .Some(id) { all.find_index({ one => one == id }) } else { .None }
+            let to = match at {
+                .Some(i) => if a is .Next { (i + 1) % n } else { (i + n - 1) % n }
+                .None => if a is .Next { 0 } else { n - 1 }
+            }
+            s.select(.Some(all[to].clone()), now)
+        }
+        .Nth => {
+            let all = s.side.in_order()
+            if nth < all.len() { s.select(.Some(all[nth].clone()), now); s.wants = true }
+        }
+        .Commands => {
+            if s.commands.quick.is_open() { return s.commands.quick.dismiss(mut cmds) }
+            s.close_finder(mut cmds)
+            let all: Vec<kit.commands.Command> = []
+            for one in Act.values() {
+                // These two mean nothing in the palette.
+                if one == .Nth || one == .Commands || !s.can(one) { continue }
+                all.push(s.command(one))
+            }
+            s.commands.actions = kit.commands.palette_actions(all, s.commands.map)
+            let _ = s.commands.quick.on(.Open { query: "" }, s.commands.actions, mut cmds) { move m => .Quick(move m) }
+        }
+        .GoToFile | .NewTab => {
+            let step: finder.Step = if a is .NewTab { .Kinds } else { .Files }
+            // The same keys close it again. The other ones go to what they are for.
+            if s.finder.is_open() && s.finder.is_from(step) { return s.close_finder(mut cmds) }
+            if s.commands.quick.is_open() { s.commands.quick.dismiss(mut cmds) }
+            if s.desk_at() is .Some(i) {
+                let at = finder.Place {
+                    folder: s.folder(), recent: s.desks[i].files.recent(), put_away: s.desks[i].files.put_away()
+                    to_file: s.commands.map.label(Act.GoToFile.id()), to_chat: s.commands.map.label(Act.New.id())
+                }
+                cmds.scope({ (move m: kit.PaletteMsg) -> Msg => .Finder(move m) }) { mut c =>
+                    s.finder.open(step, move at, mut c)
+                }
+            }
+        }
+        .Sidebar | .Inspector => s.panes.toggle(if a is .Sidebar { .Side } else { .Info }, now)
+        .NextTab | .PreviousTab => if s.desk_at() is .Some(i) {
+            let out = s.desks[i].files.step(a is .NextTab)
+            s.after_desk(out, mut cmds)
+        }
+        .ReopenTab => if s.desk_at() is .Some(i) {
+            let out = s.desks[i].files.reopen()
+            s.after_desk(out, mut cmds)
+        }
+        .Find => if s.desk_at() is .Some(i) { s.desks[i].files.find(now) }
+        .FindNext | .FindPrevious => if s.desk_at() is .Some(i) {
+            cmds.scope({ (move m: files.Msg) -> Msg => .Desk(move m) }) { mut c =>
+                s.desks[i].files.find_next(a is .FindPrevious, mut c)
+            }
+        }
+        // Without other tabs it is the window's, as in other apps with tabs.
+        .CloseTab => if s.shows_tab() && s.desk_at() is .Some(i) {
+            let chat = s.desks[i].chat.clone()
+            let out = cmds.scope({ (move m: files.Msg) -> Msg =>
+                .DeskOf(chat.clone(), move m)
+            }) { mut c =>
+                s.desks[i].files.close(mut c)
+            }
+            s.after_desk(out, mut cmds)
+        } else { cmds.quit() }
+        .Settings => s.open_settings(now)
+        // The agents go on without a window.
+        .Close | .Quit => cmds.quit()
+    }
+}
+
+priv fn State.close_finder(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    cmds.scope({ (move m: kit.PaletteMsg) -> Msg => .Finder(move m) }) { mut c => s.finder.close(mut c) }
 }
