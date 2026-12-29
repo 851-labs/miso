@@ -79,7 +79,7 @@ static uint32_t draw_words(UiMetal *m, float wide) {
     static const char words[] = "MMMMMM";
     QuadInst quads[2] = { rect(0, 0, W, H, 0, 0, 0), glass(20, 20, 60, 60, 1u) };
     ClipRect clip = { .rect = { 0, 0, wide, H } };
-    TextRun run = { .rect = { 22, 40, 60, 20 }, .byte_len = sizeof(words) - 1u, .size_milli = 13u * 16u,
+    TextRun run = { .rect = { 22, 40, 60, 20 }, .byte_len = sizeof(words) - 1u, .size_milli = 13u * 64u,
                     .align = UI_RUN_CLIP_INDEX | UI_RUN_ON_DARK, .rgba = { 255, 255, 255, 255 } };
     uint32_t first = 0u;
     memcpy(&run.clip, &first, sizeof(first));

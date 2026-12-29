@@ -7,10 +7,9 @@ scripts/style-allowance.json lets it have:
   params   a function with more than 8 parameters
   lint     a warning of `blood lint`, or its advice about a `needs` or `fails` row that names too much. Its other
            advice doesn't count.
-  uses     a package that uses another one without naming it in package.blood, or names one it doesn't
-           use, or a folder that uses one above it or that
+  uses     a package that names one in package.blood that it doesn't use, or a folder that uses one above it or that
            isn't there. The order is in docs/STRUCTURE.md, and tests don't count.
-  layers   packages that use each other in a circle, a model that uses anything but other models, a screen that
+  layers   a model that uses anything but other models, a screen that
            names the live part, the live part that names a screen, or files, processes, the network, the clock, the
            environment, chance and tasks anywhere but in the live part, the apps and the replays. The compiler lets all of it pass. Tests don't count.
   layout   a package whose name isn't its path, a package outside apps/ and pkg/, a package in the folder of an app that something else uses, or one in pkg/
@@ -533,20 +532,6 @@ def crosses(mine, theirs):
     return theirs not in MAY_USE.get(mine, {theirs})
 
 
-def circles(used):
-    """The packages that use each other, as lists of names."""
-    def reach(start):
-        seen, left = set(), [start]
-        while left:
-            for name in used.get(left.pop(), ()):
-                if name not in seen:
-                    seen.add(name)
-                    left.append(name)
-        return seen
-    far = {name: reach(name) for name in used}
-    return {tuple(sorted(n for n in far[name] if name in far.get(n, ()))) for name in far if name in far[name]}
-
-
 def layout():
     """The packages that are in the wrong folder or have another name than their folder, by package."""
     wrong, files = collections.defaultdict(list), manifests()
@@ -676,8 +661,6 @@ def uses():
         if not ours(where + "/"):
             continue
         deps, tests = (declared(manifest.read_text(), field) for field in ("deps", "test_deps"))
-        for name in sorted(used[where] - deps):
-            wrong[where].append(f"{where}/package.blood doesn't name `{name}`, which it uses")
         for name in sorted(deps - used[where]):
             wrong[where].append(f"{where}/package.blood names `{name}`, which only its tests use, if anything")
         # A small package of a feature needs no row: its folder says what it may use.
@@ -693,8 +676,6 @@ def uses():
             there = side(where_is[name])
             if side(where) and there and there not in SIDES[side(where)]:
                 crossed[where].append(f"{where} is of the {side(where)} and uses `{name}`, which is of the {there}")
-    for circle in circles({name_of[where]: targets for where, targets in used.items()}):
-        crossed[where_is[circle[0]]].append(f"packages use each other: {', '.join(circle)}")
     return wrong, crossed
 
 

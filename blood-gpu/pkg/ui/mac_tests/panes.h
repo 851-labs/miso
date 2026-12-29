@@ -109,7 +109,7 @@ __attribute__((unused)) static int echo_app(void) {
         for (uint64_t i = 0u; i < n; i++) {
             HostEvent ev = some[i];
             int x = ev.a / 16, y = ev.b / 16;
-            uint8_t text[UI_IME_BUF_CAP];
+            uint8_t text[4096];
             switch (ev.kind) {
                 case GOT_QUIT: blood_ui_close(g_host); return 0;
                 case GOT_KEY: [heard appendFormat:@" k%u:%x", ev.mods, (unsigned)ev.a]; break;

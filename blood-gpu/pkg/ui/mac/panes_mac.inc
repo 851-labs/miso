@@ -351,7 +351,7 @@ static bool panes_take_locked(MacShell *s, HostEvent *ev) {
             (void)pane_event(p, *ev, NULL, 0);
             return true;
         case UI_EV_COMMIT: {
-            size_t n = ui_ime_commit_queue_peek_len(&s->ime_commits);
+            size_t n = ui_ime_commit_queue_pop(&s->ime_commits, NULL, 0); // Only says how long it is.
             uint8_t *bytes = n ? malloc(n) : NULL;
             if (!bytes) return true;
             n = ui_ime_commit_queue_pop(&s->ime_commits, bytes, n);
@@ -360,7 +360,7 @@ static bool panes_take_locked(MacShell *s, HostEvent *ev) {
             return true;
         }
         case UI_EV_PREEDIT:
-            p->marked = ev->mods && s->ime_preedit_len ? [NSData dataWithBytes:s->ime_preedit length:s->ime_preedit_len] : nil;
+            p->marked = ev->mods && s->ime_preedit.len ? [NSData dataWithBytes:ui_ime_buf_data(&s->ime_preedit) length:s->ime_preedit.len] : nil;
             (void)pane_event(p, *ev, p->marked.bytes, p->marked.length);
             return true;
         default: return false;
@@ -400,9 +400,9 @@ static void panes_move_caret(MacShell *s) {
         (void)pane_event(was, (HostEvent){ .kind = UI_EV_PREEDIT, .t_ns = t }, NULL, 0);
         pane_commit(was, (HostEvent){ .kind = UI_EV_COMMIT, .mods = UI_COMMIT_COMPOSED, .t_ns = t }, text.bytes, text.length);
     }
-    if (all->was_focused == 0uLL && s->ime_preedit_len > 0u) {
+    if (all->was_focused == 0uLL && s->ime_preedit.len > 0u) {
         pthread_mutex_lock(&s->mu);
-        uint32_t n = ui_ime_commit_queue_push(&s->ime_commits, (const uint8_t *)s->ime_preedit, s->ime_preedit_len);
+        uint32_t n = ui_ime_commit_queue_push(&s->ime_commits, (const uint8_t *)ui_ime_buf_data(&s->ime_preedit), s->ime_preedit.len);
         all->own_commit_ns = t;
         if (n && !inbox_push_locked(s, (HostEvent){ .kind = UI_EV_COMMIT, .mods = UI_COMMIT_COMPOSED, .a = (int32_t)n, .t_ns = t })) ui_ime_commit_queue_unpush(&s->ime_commits);
         pthread_mutex_unlock(&s->mu);
