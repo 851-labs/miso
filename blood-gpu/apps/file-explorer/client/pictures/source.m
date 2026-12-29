@@ -215,9 +215,18 @@ static FileJob *read_job(UiPictureJob job, const char *name, uint32_t width, uin
     return j;
 }
 
+static void begin(void) {
+    control = dispatch_queue_create("file.pictures", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    waiting = [NSMutableArray array];
+    running = [NSMutableArray array];
+    busy = [NSCountedSet set];
+}
+
 static void ask_mac(UiPictureJob job, const char *name, uint32_t width, uint32_t height, float scale) {
     FileJob *j = read_job(job, name, width, height, scale);
     if (!j) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ begin(); });
     dispatch_async(control, ^{
         [waiting addObject:j];
         pump();
@@ -240,11 +249,5 @@ static void ask_samples(UiPictureJob job, const char *name, uint32_t width, uint
     });
 }
 
-__attribute__((constructor)) static void offer(void) {
-    control = dispatch_queue_create("file.pictures", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
-    waiting = [NSMutableArray array];
-    running = [NSMutableArray array];
-    busy = [NSCountedSet set];
-    ui_picture_source("file-mac:", ask_mac);
-    ui_picture_source("file-samples:", ask_samples);
-}
+UI_PICTURE_SOURCE(mac_source, "file-mac:", ask_mac);
+UI_PICTURE_SOURCE(sample_source, "file-samples:", ask_samples);

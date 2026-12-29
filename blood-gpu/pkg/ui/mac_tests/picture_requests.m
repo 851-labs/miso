@@ -30,10 +30,11 @@ static void answer(UiPictureJob job) {
     ui_picture_end(job);
 }
 
+UI_PICTURE_SOURCE(late_source, "late:", ask);
+
 int main(void) {
     @autoreleasepool {
         atomic_store(&g_ui_pictures_late, true);
-        ui_picture_source("late:", ask);
         UiMetal *m = ui_metal_create(NULL, 8, 8, 1, true);
         CHECK(m);
 

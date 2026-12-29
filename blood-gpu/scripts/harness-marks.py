@@ -25,7 +25,7 @@ static const UiOutline marks[] = {
 """
 TAIL = """};
 
-__attribute__((constructor)) static void add_marks(void) { ui_add_outlines(marks, sizeof marks / sizeof marks[0]); }
+UI_OUTLINES(marks);
 """
 # How far a drawing may be off the straight line, in units of a hundredth of a point.
 TOLERANCE = 0.002

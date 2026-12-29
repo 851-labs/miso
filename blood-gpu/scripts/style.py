@@ -52,6 +52,9 @@ scripts/style-allowance.json lets it have:
   caps     a package.blood without `caps`, with one that neither its code names nor a package it uses has, or that
            gives a package more than that one asks for. What only tests need belongs in `test_caps`.
   numbers  a number or name that C and Blood both have and that isn't the same in both: scripts/shared_numbers.py
+  cached   C that Blood keeps no test result for: assembly, or code that runs before `main`. Every test of every package
+           that links it runs again after any change. pkg/ui/mac/offers_mac.h and stacks_mac.c show how to do without.
+           Programs of tests don't count.
   docs     a file, command, option, environment variable or name in the code that README.md or docs/ mentions and
            that doesn't exist, a command of ./b that ./b help or docs/TOOLS.md leaves out, or a block of Blood code there, which nothing compiles: name a file instead
 
@@ -68,6 +71,8 @@ import doc_claims
 import engine_files
 import reach
 import shared_numbers
+
+UNCACHED = re.compile(r"^(?!\s*//).*(\b_?_?asm(?:__)?\b|__attribute__\(\((?:constructor|destructor)|\+\s*\(void\)\s*(?:load|initialize)\b)", re.M)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STRUCTURE = ROOT / "docs/STRUCTURE.md"
@@ -782,6 +787,15 @@ def findings(with_reach):
         found[where, "caps"].append(line)
     for path, line in shared_numbers.wrong(ROOT, TOPS, package, enums):
         found[package(path), "numbers"].append(line)
+    for top in TOPS:
+        for file in sorted((ROOT / top).rglob("*")):
+            path = file.relative_to(ROOT).as_posix()
+            if file.suffix not in shared_numbers.SUFFIXES or shared_numbers.TESTS.search(path):
+                continue
+            text = file.read_text()
+            for m in UNCACHED.finditer(text):
+                line = text.count("\n", 0, m.start(1)) + 1
+                found[package(path), "cached"].append(f"{path}:{line}: with `{m[1]}` no test that links it is cached")
     if with_reach:
         told = reach.promised((ROOT / "docs/SERVICES.md").read_text())
         for where, line in reach.wrong(ROOT, sources, package, is_app, engine, told):

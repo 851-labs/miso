@@ -74,6 +74,7 @@ static int moving_app(int most) {
 
 // Says what it was started with, and what the programs that it starts get.
 static int heir_app(void) {
+    blood_mac_pane_arrive();
     bool env = getenv("MISO_PANE") != NULL;
     mach_port_array_t ports = NULL;
     mach_msg_type_number_t n = 0, real = 0;

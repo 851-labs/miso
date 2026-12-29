@@ -1,4 +1,4 @@
-// Pictures that somebody else makes in its own time (`ui_picture_source`). Included by pictures_mac.inc.
+// Pictures that somebody else makes in its own time (`UI_PICTURE_SOURCE`). Included by pictures_mac.inc.
 
 /// How long a frame waits for a picture, where it must be there.
 #define PICTURE_WAIT_NS (10uLL * NSEC_PER_SEC)
@@ -16,16 +16,11 @@
 @implementation UiJob
 @end
 
-void ui_picture_source(const char *prefix, UiPictureSource ask) {
-    if (picture_source_count < PICTURE_SOURCES) {
-        picture_sources[picture_source_count].prefix = prefix;
-        picture_sources[picture_source_count++].ask = ask;
-    }
-}
-
 static int picture_source_of(const char *name) {
-    for (uint32_t i = 0; i < picture_source_count; i++) {
-        if (strncmp(name, picture_sources[i].prefix, strlen(picture_sources[i].prefix)) == 0) return (int)i;
+    size_t sources = 0;
+    const UiSourceOffer *all = ui_offers("ui_sources", sizeof *all, &sources);
+    for (size_t i = 0; i < sources; i++) {
+        if (strncmp(name, all[i].prefix, strlen(all[i].prefix)) == 0) return (int)i;
     }
     return -1;
 }
@@ -44,7 +39,9 @@ static void picture_ask(UiMetal *m, UiPicture *p, NSString *name) {
     if (job->done) [m->pictures->waited addObject:job];
     // View.picture counts two pixels to a point.
     uint32_t w = MAX(1u, (uint32_t)lroundf(p->width * m->scale / 2.0f)), h = MAX(1u, (uint32_t)lroundf(p->height * m->scale / 2.0f));
-    picture_sources[p->source].ask(CFBridgingRetain(job), name.UTF8String, w, h, m->scale);
+    size_t sources = 0;
+    const UiSourceOffer *all = ui_offers("ui_sources", sizeof *all, &sources);
+    all[p->source].ask(CFBridgingRetain(job), name.UTF8String, w, h, m->scale);
 }
 
 /// Waits for what this frame asked for, if anything has to be there. Without the lock, which the answers need.

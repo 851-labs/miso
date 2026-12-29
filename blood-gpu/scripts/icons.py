@@ -193,8 +193,7 @@ def files(pierre: dict[str, str], other: dict[str, str]) -> None:
     (FILES / "shapes.c").write_text(table(
         "// Icons for files and folders, as symbols that the engine draws. Made by scripts/icons.py from Pierre's\n"
         "// vscode-icons 0.0.14, Docker's from 0.0.12, with three more. Don't edit it. THIRD_PARTY_NOTICES.md has the license.\n", entries,
-        "__attribute__((constructor)) static void add_shapes(void) "
-        "{ ui_add_outlines(shapes, sizeof shapes / sizeof shapes[0]); }\n"))
+        "UI_OUTLINES(shapes);\n"))
     (FILES / "catalog.blood").write_text(
         "/// Made by scripts/icons.py from Pierre's vscode-icons 0.0.14. Don't edit it.\nnamespace pierre_icons\n\n"
         f"@derive(Copy, Eq, Show, std.Variants)\npub enum Icon {{\n{cases}\n}}\n\n"

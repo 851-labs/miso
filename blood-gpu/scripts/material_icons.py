@@ -258,8 +258,7 @@ def write(theme: dict[str, str]) -> None:
     (FILES / "shapes.c").write_text(table(
         "// Icons for files and folders in many colors, as symbols that the engine draws. Made by scripts/icons.py from\n"
         "// Material Icon Theme 5.27.0. Don't edit it. THIRD_PARTY_NOTICES.md has the license.\n", entries,
-        "__attribute__((constructor)) static void add_shapes(void) "
-        "{ ui_add_outlines(shapes, sizeof shapes / sizeof shapes[0]); }\n"))
+        "UI_OUTLINES(shapes);\n"))
     cases = wrapped([camel(i) for i in icons], "    ", ", ")
     (FILES / "catalog.blood").write_text(
         "/// Made by scripts/icons.py from Material Icon Theme 5.27.0. Don't edit it.\nnamespace material_icons\n\n"

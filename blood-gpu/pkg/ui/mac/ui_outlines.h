@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "offers_mac.h"
 
 // 100 units are one point size at the small scale. x starts at the left margin and y 0 is the baseline, with y going
 // down. A number at some weight is `at + step * weight`, where 0 is Regular and 1 is Black.
@@ -48,6 +49,6 @@ struct UiOutlineMesh {
 };
 enum { UI_OUTLINE_EVEN_ODD = 0x80 };
 
-// Adds symbols for all windows of the process. The table has to stay. Call it before the first window opens, such as
-// from a constructor.
-void ui_add_outlines(const UiOutline *outlines, size_t count);
+typedef struct UiOutlineTable { const UiOutline *outlines; size_t count; } UiOutlineTable;
+// Adds the array `table` of symbols for all windows of the program.
+#define UI_OUTLINES(table) UI_OFFER("ui_outlines") UiOutlineTable table##_offer = { table, sizeof table / sizeof table[0] }

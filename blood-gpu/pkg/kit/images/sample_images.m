@@ -113,7 +113,5 @@ static bool paint_study(CGContextRef c, const char *name, uint32_t w, uint32_t h
     return true;
 }
 
-__attribute__((constructor)) static void offer_studies(void) {
-    ui_picture_painter("ridge-", paint_study);
-    ui_picture_painter("window-", paint_study);
-}
+UI_PICTURE_PAINTER(ridge_painter, "ridge-", paint_study);
+UI_PICTURE_PAINTER(window_painter, "window-", paint_study);

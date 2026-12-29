@@ -1,25 +1,28 @@
-// Pictures a program paints itself and names in `View.picture`. Register them before the window opens, for
-// example in a constructor. `metal_mac.m` holds the pixels, see `pictures_mac.inc`.
+// Pictures a program paints itself and names in `View.picture`. `metal_mac.m` holds the pixels, see
+// `pictures_mac.inc`.
 #pragma once
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include "offers_mac.h"
 
 /// Paints `name` into a context `width` by `height` pixels large with the origin at the top left. It runs away from
 /// the main thread. False leaves the picture empty.
 typedef bool (*UiPicturePainter)(CGContextRef context, const char *name, uint32_t width, uint32_t height);
 
-/// `paint` answers for every picture whose name starts with `prefix`.
-void ui_picture_painter(const char *prefix, UiPicturePainter paint);
+typedef struct UiPainterOffer { const char *prefix; UiPicturePainter paint; } UiPainterOffer;
+/// `paint` answers for every picture whose name starts with `prefix`. `name` is only for the compiler.
+#define UI_PICTURE_PAINTER(name, prefix, paint) UI_OFFER("ui_painters") UiPainterOffer name = { prefix, paint }
 
 /// A picture that somebody else makes in its own time, such as macOS the icon of a file.
 typedef const void *UiPictureJob;
 /// Asks for the picture `name` in `width` by `height` pixels, `scale` of them to a point. It is called while a frame is
 /// made, so it only takes a note. Every job ends with `ui_picture_end` or `ui_picture_lapse`, from any thread.
 typedef void (*UiPictureSource)(UiPictureJob job, const char *name, uint32_t width, uint32_t height, float scale);
-/// `ask` answers for every picture whose name starts with `prefix`.
-void ui_picture_source(const char *prefix, UiPictureSource ask);
+typedef struct UiSourceOffer { const char *prefix; UiPictureSource ask; } UiSourceOffer;
+/// `ask` answers for every picture whose name starts with `prefix`. `name` is only for the compiler.
+#define UI_PICTURE_SOURCE(name, prefix, ask) UI_OFFER("ui_sources") UiSourceOffer name = { prefix, ask }
 /// Whether the last frame still showed it. Ask before the work starts, and drop what scrolled away.
 bool ui_picture_wanted(UiPictureJob job);
 /// Shows `bitmap`, one of `ui_picture_context`. A job can give a better one later. Equal ones share their memory.

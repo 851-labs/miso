@@ -25,4 +25,4 @@ static const UiOutline shapes[] = {
       (const UiOutlineFade[]){ { 0, 2, { 0, .5 }, { 0, 19.5 }, { { 0, 0xc3c7d0 }, { 1, 0x6d717c } } }, { 1, 2, { 0, .5 }, { 0, 19.5 }, { { 0, 0x9a9fab }, { 1, 0x5b5f6a } } }, { 2, 2, { 0, 5 }, { 0, 15 }, { { 0, 0xffffff }, { 1, 0xf0f1f5 } } }, { 0 } } },
 };
 
-__attribute__((constructor)) static void add_shapes(void) { ui_add_outlines(shapes, sizeof shapes / sizeof shapes[0]); }
+UI_OUTLINES(shapes);

@@ -97,7 +97,7 @@ static bool paint_held(CGContextRef c, const char *name, uint32_t w, uint32_t h)
     return painted;
 }
 
-__attribute__((constructor)) static void offer_held(void) { ui_picture_painter("held:", paint_held); }
+UI_PICTURE_PAINTER(held_painter, "held:", paint_held);
 
 // 0 if there is no room for it.
 static uint64_t hold_data(NSData *data) {

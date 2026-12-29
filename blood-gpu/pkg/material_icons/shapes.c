@@ -1000,4 +1000,4 @@ static const UiOutline shapes[] = {
       (const uint32_t[]){ 0x2196f3,0xbbdefb } },
 };
 
-__attribute__((constructor)) static void add_shapes(void) { ui_add_outlines(shapes, sizeof shapes / sizeof shapes[0]); }
+UI_OUTLINES(shapes);

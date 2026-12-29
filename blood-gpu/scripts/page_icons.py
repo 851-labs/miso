@@ -173,6 +173,5 @@ ICONS = {"appearance": palette, "chats": bubble, "editor": code, "files": page, 
 if __name__ == "__main__":
     text = table("// The tiles of the settings' pages. Made by scripts/page_icons.py. Don't edit it.\n",
                  [outline(f"page.{name}", (GRID, GRID), draw()) for name, draw in ICONS.items()],
-                 "__attribute__((constructor)) static void add_shapes(void) "
-                 "{ ui_add_outlines(shapes, sizeof shapes / sizeof shapes[0]); }\n")
+                 "UI_OUTLINES(shapes);\n")
     OUT.write_text(text.replace('"../ui/mac', '"../../ui/mac'))

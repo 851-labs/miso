@@ -11,45 +11,15 @@ enum { UI_ASK_BAR = 1u, UI_ASK_ALERT = 2u, UI_ASK_FILES = 3u, UI_ASK_SHEET = 4u,
 
 // ---- Two stacks
 
+#include "stacks_mac.h"
+
 static struct {
-    void *caller_sp, *own_sp;
+    bool made;     // The second stack is there.
     bool running;  // AppKit's stack is the current one.
     bool busy;     // A pump has started and has not returned.
     void (^pump)(void);
     uint64_t until;
 } g_appkit;
-
-#if defined(__arm64__)
-// Saves what the calling convention says survives a call, then continues on the other stack.
-__attribute__((naked, noinline)) static void switch_stack(void **save, void *to) {
-    __asm__ volatile(
-        "sub sp, sp, #160\n"
-        "stp x19, x20, [sp, #0]\n"
-        "stp x21, x22, [sp, #16]\n"
-        "stp x23, x24, [sp, #32]\n"
-        "stp x25, x26, [sp, #48]\n"
-        "stp x27, x28, [sp, #64]\n"
-        "stp x29, x30, [sp, #80]\n"
-        "stp d8, d9, [sp, #96]\n"
-        "stp d10, d11, [sp, #112]\n"
-        "stp d12, d13, [sp, #128]\n"
-        "stp d14, d15, [sp, #144]\n"
-        "mov x9, sp\n"
-        "str x9, [x0]\n"
-        "mov sp, x1\n"
-        "ldp x19, x20, [sp, #0]\n"
-        "ldp x21, x22, [sp, #16]\n"
-        "ldp x23, x24, [sp, #32]\n"
-        "ldp x25, x26, [sp, #48]\n"
-        "ldp x27, x28, [sp, #64]\n"
-        "ldp x29, x30, [sp, #80]\n"
-        "ldp d8, d9, [sp, #96]\n"
-        "ldp d10, d11, [sp, #112]\n"
-        "ldp d12, d13, [sp, #128]\n"
-        "ldp d14, d15, [sp, #144]\n"
-        "add sp, sp, #160\n"
-        "ret\n");
-}
 
 static void appkit_stack_main(void) {
     for (;;) {
@@ -62,21 +32,13 @@ static void appkit_stack_main(void) {
             @catch (NSException *e) { NSLog(@"%@\n%@", e, e.callStackSymbols); abort(); }
         }
         g_appkit.busy = false;
-        switch_stack(&g_appkit.own_sp, g_appkit.caller_sp);
+        ui_stack_leave();
     }
 }
 
 static bool make_appkit_stack(void) {
-    if (g_appkit.own_sp) return true;
-    size_t size = 8u << 20, guard = (size_t)getpagesize();
-    uint8_t *base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (base == MAP_FAILED) return false;
-    (void)mprotect(base, guard, PROT_NONE);
-    uint64_t *frame = (uint64_t *)(void *)(base + size - 160);
-    memset(frame, 0, 160);
-    frame[11] = (uint64_t)(uintptr_t)appkit_stack_main;  // x30: where the first switch returns to
-    g_appkit.own_sp = frame;
-    return true;
+    if (!g_appkit.made) g_appkit.made = ui_stack_make(appkit_stack_main);
+    return g_appkit.made;
 }
 
 // Runs `pump`, or continues the one that a menu holds. Returns early only while a menu is open.
@@ -85,20 +47,16 @@ static void run_appkit_pump(uint64_t wait_ms, void (^pump)(void)) {
     if (!g_appkit.busy) { g_appkit.pump = pump; g_appkit.busy = true; }
     g_appkit.until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + wait_ms * 1000000uLL;
     g_appkit.running = true;
-    switch_stack(&g_appkit.caller_sp, g_appkit.own_sp);
+    ui_stack_enter();
     g_appkit.running = false;
 }
 
 static void yield_to_caller(void) {
     if (!g_appkit.running || tl_live_poll.in_callback) return;
     bool in_send = tl_live_poll.in_appkit_send;
-    switch_stack(&g_appkit.own_sp, g_appkit.caller_sp);
+    ui_stack_leave();
     tl_live_poll.in_appkit_send = in_send;
 }
-#else
-static void run_appkit_pump(uint64_t wait_ms, void (^pump)(void)) { (void)wait_ms; pump(); }
-static void yield_to_caller(void) {}
-#endif
 
 // ---- Tracking
 

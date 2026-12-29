@@ -258,6 +258,8 @@ BAD = [
         ('Dep { name: "words" }', 'Dep { name: "words", caps: [.Fs] }')),
     ("numbers", "pkg/words", "MARK_THREE has no `const` in native.blood", "pkg/words/native.c",
         ("MARK_TWO }", "MARK_TWO, MARK_THREE }")),
+    ("cached", "pkg/words", "no test that links it is cached", "pkg/words/native.c",
+     ("// The numbers of", "__attribute__((constructor)) static void f(void) {}\n// The numbers of")),
     ("numbers", "pkg/words", "the cases of `Tone`", "pkg/words/native.c",
         ("TONE_LOUD, TONE_ODD", "TONE_ODD, TONE_LOUD")),
     ("numbers", "pkg/words", "the cases of `Fault`", "pkg/words/native.c", ("FAULT_FULL", "FAULT_FULL = 5")),

@@ -1,19 +1,7 @@
 // Draws the symbols of ui_outlines.h from their outlines at the size and weight that is asked for, as AppKit draws a
 // symbol set.
 #include "ui_outlines.h"
-
-enum { UI_OUTLINE_TABLES = 8 };
-static struct { const UiOutline *outlines; size_t count; } g_outline_tables[UI_OUTLINE_TABLES];
-static size_t g_outline_table_count;
-
-void ui_add_outlines(const UiOutline *outlines, size_t count) {
-    if (g_outline_table_count == UI_OUTLINE_TABLES) {
-        fprintf(stderr, "ui: more than %d tables of outline symbols\n", UI_OUTLINE_TABLES);
-        abort();
-    }
-    g_outline_tables[g_outline_table_count].outlines = outlines;
-    g_outline_tables[g_outline_table_count++].count = count;
-}
+#include "offers_mac.inc"
 
 // Symbols come at the medium scale: larger, and a little lighter to make up for it. Measured from AppKit on macOS 27,
 // in the order of the weights in `ui.IconSpec`: Regular, Medium, Semibold, Bold, Heavy, Black, Light, Thin, Ultralight.
@@ -21,9 +9,11 @@ void ui_add_outlines(const UiOutline *outlines, size_t count) {
 static const double outline_weights[9] = { -0.1816, 0.0164, 0.1684, 0.3692, 0.6614, 0.9206, -0.478, -0.8682, -1.0679 };
 
 static const UiOutline *outline_named(const uint8_t *name, size_t len) {
-    for (size_t t = 0; t < g_outline_table_count; t++) {
-        for (size_t i = 0; i < g_outline_tables[t].count; i++) {
-            const UiOutline *k = &g_outline_tables[t].outlines[i];
+    size_t tables = 0;
+    const UiOutlineTable *all = ui_offers("ui_outlines", sizeof *all, &tables);
+    for (size_t t = 0; t < tables; t++) {
+        for (size_t i = 0; i < all[t].count; i++) {
+            const UiOutline *k = &all[t].outlines[i];
             if (strlen(k->name) == len && memcmp(k->name, name, len) == 0) return k;
         }
     }

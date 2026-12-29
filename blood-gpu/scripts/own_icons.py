@@ -109,7 +109,7 @@ def main():
     OUT.write_text(
         "// Our own symbols, by names that macOS doesn't know. Made by scripts/own_icons.py. Don't edit it.\n"
         '#include "../ui/mac/ui_outlines.h"\n\nstatic const UiOutline own[] = {\n' + "".join(rows) + "};\n\n"
-        "__attribute__((constructor)) static void add_own(void) { ui_add_outlines(own, sizeof own / sizeof own[0]); }\n")
+        "UI_OUTLINES(own);\n")
 
 
 if __name__ == "__main__":

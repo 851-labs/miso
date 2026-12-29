@@ -93,13 +93,15 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `keys_mac.inc` | what a key press means: a shortcut, text, or a command of the person's own key bindings |
 | `look_mac.inc` | reads the system for `look.blood` |
 | `menu_mac.inc` | AppKit's menus, alerts and panels, for `menu_host.blood` |
+| `offers_mac.inc`, `offers_mac.h` | tables that packages bring along, such as symbols and painters, found without code that runs at the start |
 | `outlines_mac.inc`, `ui_outlines.h` | symbols that a package brings along as outlines, in one or more layers that can have colors or a lighter tone of their own; `pkg/brand`, `pkg/pierre_icons` and `pkg/material_icons` do |
-| `pictures_mac.inc`, `ui_pictures.h` | paints and keeps the pictures of `picture.blood`; programs register painters |
+| `pictures_mac.inc`, `ui_pictures.h` | paints and keeps the pictures of `picture.blood`; programs offer painters |
 | `picture_sources_mac.inc` | the pictures that a program makes in its own time, such as thumbnails |
 | `place_mac.inc` | puts a window where the last one of its kind was |
 | `probe_mac.h`, `probe_mac.m` | the frame records behind `window/probe.blood` |
 | `probe_shell_mac.inc` | what a capture needs to know about a window |
 | `quit_mac.inc` | answers another program that asks the app to quit, such as the Dock or a logout, with yes or no |
+| `stacks_mac.c`, `stacks_mac.h` | the second stack that AppKit's menus run on, for `menu_mac.inc` |
 | `uploads_mac.inc` | draws new glyphs and icons into the atlases, which takes less memory than copying |
 
 ## What we do differently
