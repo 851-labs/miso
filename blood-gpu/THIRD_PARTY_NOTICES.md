@@ -54,7 +54,7 @@ SOFTWARE.
 
 ## Material Icon Theme
 
-The larger set of icons for files and folders (`pkg/material_icons/shapes.c`), their colors and the list of the names they belong to (`pkg/material_icons/catalog.blood`) come from `material-icon-theme` 5.27.0, https://github.com/material-extensions/vscode-material-icon-theme. They are a choice of its icons. We changed them: `scripts/icons.py` converted the SVG files to outlines on one grid. The package has no NOTICE file.
+The larger set of icons for files and folders (`pkg/material_icons/shapes.c` and `turns.c`), their colors and the list of the names they belong to (`pkg/material_icons/catalog.blood`) come from `material-icon-theme` 5.27.0, https://github.com/material-extensions/vscode-material-icon-theme. They are a choice of its icons. We changed them: `scripts/icons.py` converted the SVG files to outlines on one grid, and `scripts/material_turns.py` made the drawings between its closed and open folders. The package has no NOTICE file.
 
 The MIT License (MIT)
 Copyright (c) 2025 Material Extensions

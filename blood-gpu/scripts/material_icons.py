@@ -5,6 +5,7 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import material_turns
 from outlines import Fade, camel, outline, path, table, wrapped
 
 FILES = Path(__file__).resolve().parents[1] / "pkg/material_icons"
@@ -273,6 +274,7 @@ def write(theme: dict[str, str]) -> None:
         + lookup("FOLDERS", "Names of folders, without what `folder_icon` takes off.", bare))
     print(f"{len(entries)} of Material's icons, {(FILES / 'shapes.c').stat().st_size // 1024} KB, "
           f"{len(of['fileNames'])} names, {len(of['fileExtensions'])} endings, {len(bare)} folders")
+    material_turns.write()
 
 
 def bare_name(folder: str) -> str:

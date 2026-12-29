@@ -171,7 +171,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
 | `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
-| `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit` |
+| `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
 | `pkg/file_icons` | The sets of icons that a person can choose for files and folders | `pierre_icons`, `material_icons`, `kit` |
 | `pkg/interface_icons` | A few symbols of our own, for what no SF Symbol shows | `kit` and `ui` in tests |
 | `pkg/quitting` | Quitting an app that still has something to do: it waits a little, then asks | `core`, `ui` |

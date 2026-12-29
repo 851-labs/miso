@@ -34,6 +34,8 @@ struct UiOutline {
     const UiOutlineFade *fades;
     // The layers that blend colors in every direction, up to one without a side.
     const UiOutlineMesh *meshes;
+    // For one on a grid that is between two drawings: each point is at `at + step * along`. It has no weights then.
+    float along;
 };
 // From one point of the grid to the other. Beyond them the first and the last color go on.
 struct UiOutlineFade {

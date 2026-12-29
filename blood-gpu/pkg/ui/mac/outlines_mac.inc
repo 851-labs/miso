@@ -24,7 +24,7 @@ static const UiOutline *outline_named(const uint8_t *name, size_t len) {
 static bool outline_is_p3(const UiOutline *k) { return k->meshes && k->meshes->side > 0; }
 
 /// Whether it is drawn on a grid, at one weight.
-static bool outline_on_grid(const UiOutline *k) { return k->layers && !k->step; }
+static bool outline_on_grid(const UiOutline *k) { return k->layers && (!k->step || k->along > 0.0f); }
 
 /// How many pixels one unit is, with `px` pixels to a point size.
 static double outline_unit(const UiOutline *k, double px) {
@@ -135,9 +135,9 @@ static void draw_layers(CGContextRef ctx, const UiOutline *k, bool colored, doub
     // The box starts on a whole pixel, so what is sharp in the grid stays sharp.
     double left = round((real_w - k->view_box[2] * s) / 2.0), low = round((real_h - k->view_box[3] * s) / 2.0);
     CGContextTranslateCTM(ctx, left + k->view_box[2] * s / 2.0, low + k->view_box[3] * s / 2.0);
-    OutlineCursor from = { k->commands, k->at, NULL };
+    OutlineCursor from = { k->commands, k->at, k->step };
     for (uint8_t at = 0; *from.command; at++) {
-        CGPathRef path = outline_path(k, &from, 0.0, s);
+        CGPathRef path = outline_path(k, &from, k->along, s);
         CGContextAddPath(ctx, path);
         outline_fill(ctx, k, at, colored, s);
         CGPathRelease(path);

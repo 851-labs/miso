@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ("asan", "ubsan", "tsan")
-TABLES = ("shapes.c", "own.c", "marks.c", "sources.c")
+TABLES = ("shapes.c", "turns.c", "own.c", "marks.c", "sources.c")
 # A block that goes to dispatch_apply or to Metal is copied on the way, where tsan sees no order between that copy and
 # the thread that runs it. Only the copy itself is left out, and not what the block does.
 QUIET = "race:__copy_helper_block_\n"
