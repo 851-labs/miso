@@ -3531,8 +3531,8 @@ static void *poster_thread(void *raw) {
 extern void ui_shell_test_seed_flags(uint64_t host, uint8_t drag_owner, bool in_live_resize, bool sync_next, bool shadow_dirty);
 extern uint32_t ui_shell_test_flags(uint64_t host);
 extern uint32_t ui_shell_test_pack_wheel_mods(uint64_t flags, uint64_t phase, uint64_t momentum_phase, bool precise);
-extern void ui_shell_test_set_cursor_view(uint64_t host, void *window_or_null, void *view_or_null, UiMacA11y *a11y_or_null);
 extern uint32_t ui_shell_test_cursor_kind(uint64_t host);
+extern void ui_shell_test_set_theme_views(uint64_t host, void *window_or_null, void *metal_view_or_null, bool headless);
 extern void *ui_shell_test_nscursor(uint32_t kind);
 extern bool ui_shell_test_async_wakes(void);
 extern bool ui_shell_test_icon_ready_wake(void);
@@ -3584,7 +3584,7 @@ static bool verify_fullscreen_toolbar_delegate(void) {
         [del windowWillEnterFullScreen:enterNote];
         ok = ok && (id)win.toolbar == tb;
 
-        ui_shell_test_set_cursor_view(h, (__bridge void *)win, NULL, NULL);
+        ui_shell_test_set_theme_views(h, (__bridge void *)win, NULL, true);
         SmokeFakeWindow *other = [[SmokeFakeWindow alloc] init];
         other.toolbar = (NSToolbar *)(id)tb;
         NSNotification *otherNote = [NSNotification notificationWithName:NSWindowWillEnterFullScreenNotification object:other];
@@ -3653,7 +3653,7 @@ static bool verify_fullscreen_toolbar_delegate(void) {
             SmokeFakeWindow *cw = [[SmokeFakeWindow alloc] init];
             cw.frame = base;
             cw.toolbar = (NSToolbar *)(id)tb;
-            ui_shell_test_set_cursor_view(hClose, (__bridge void *)cw, NULL, NULL);
+            ui_shell_test_set_theme_views(hClose, (__bridge void *)cw, NULL, true);
             del.shellHandle = hClose;
             __block BOOL closeSawRestored = NO;
             __block uint64_t pendingClose = hClose;
@@ -3665,7 +3665,7 @@ static bool verify_fullscreen_toolbar_delegate(void) {
                 closeSawRestored = ((id)cw.toolbar == tb);
                 uint64_t target = pendingClose;
                 pendingClose = 0uLL;
-                ui_shell_test_set_cursor_view(target, NULL, NULL, NULL);
+                ui_shell_test_set_theme_views(target, NULL, NULL, true);
                 blood_ui_close(target);
             }];
             [del windowWillEnterFullScreen:[NSNotification notificationWithName:NSWindowWillEnterFullScreenNotification object:cw]];
@@ -3696,11 +3696,11 @@ static bool verify_fullscreen_toolbar_delegate(void) {
             UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON);
         ok = ok && hPlain != 0uLL;
         if (hPlain != 0uLL) {
-            ui_shell_test_set_cursor_view(hPlain, (__bridge void *)other, NULL, NULL);
+            ui_shell_test_set_theme_views(hPlain, (__bridge void *)other, NULL, true);
             del.shellHandle = hPlain;
             [del windowWillEnterFullScreen:otherNote];
             ok = ok && (id)other.toolbar == tb;
-            ui_shell_test_set_cursor_view(hPlain, NULL, NULL, NULL);
+            ui_shell_test_set_theme_views(hPlain, NULL, NULL, true);
             blood_ui_close(hPlain);
         }
 
@@ -3720,11 +3720,11 @@ static bool verify_fullscreen_toolbar_delegate(void) {
             UI_WINDOW_FLOATING_PANEL | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_UNIFIED_TOOLBAR);
         ok = ok && hPanel != 0uLL;
         if (hPanel != 0uLL) {
-            ui_shell_test_set_cursor_view(hPanel, (__bridge void *)other, NULL, NULL);
+            ui_shell_test_set_theme_views(hPanel, (__bridge void *)other, NULL, true);
             del.shellHandle = hPanel;
             [del windowWillEnterFullScreen:otherNote];
             ok = ok && (id)other.toolbar == tb;
-            ui_shell_test_set_cursor_view(hPanel, NULL, NULL, NULL);
+            ui_shell_test_set_theme_views(hPanel, NULL, NULL, true);
             blood_ui_close(hPanel);
         }
 
@@ -3777,7 +3777,7 @@ static bool verify_fullscreen_toolbar_delegate(void) {
             [del windowWillEnterFullScreen:enterNote];
             ok = ok && win.toolbar == nil;
             del.shellHandle = 0uLL;
-            ui_shell_test_set_cursor_view(h, NULL, NULL, NULL);
+            ui_shell_test_set_theme_views(h, NULL, NULL, true);
             blood_ui_close(h);
         }
         ok = ok && win.toolbar == nil && weakTb == nil;
@@ -3981,96 +3981,11 @@ static bool verify_scroll_phase_encoding(void) {
     return ok;
 }
 
-@interface SmokeFakeCursorWindow : NSObject
-@property (nonatomic, assign) uint32_t invalidations;
-@property (nonatomic, unsafe_unretained) id lastView;
-- (void)invalidateCursorRectsForView:(NSView *)view;
-@end
-
-@implementation SmokeFakeCursorWindow
-- (void)invalidateCursorRectsForView:(NSView *)view {
-    self.invalidations++;
-    self.lastView = view;
-}
-@end
-
-@interface SmokeFakeCursorView : NSView
-@property (nonatomic, strong) SmokeFakeCursorWindow *fakeWindow;
-@property (nonatomic, assign) NSRect fakeVisibleRect;
-@property (nonatomic, assign) uint32_t rectCount;
-@property (nonatomic, assign) NSRect lastRect;
-@property (nonatomic, unsafe_unretained) NSCursor *lastCursor;
-- (void)clearRecordedRects;
-@end
-
-@implementation SmokeFakeCursorView
-- (BOOL)isFlipped { return YES; }
-- (NSWindow *)window { return (NSWindow *)(id)self.fakeWindow; }
-- (NSRect)visibleRect { return self.fakeVisibleRect; }
-- (void)clearRecordedRects {
-    self.rectCount = 0u;
-    self.lastRect = NSZeroRect;
-    self.lastCursor = nil;
-}
-- (void)addCursorRect:(NSRect)rect cursor:(NSCursor *)object {
-    self.rectCount++;
-    self.lastRect = rect;
-    self.lastCursor = object;
-}
-@end
-
-@interface NSView (SmokeCursorMetalHandle)
+@interface NSView (SmokeMetalHandle)
 @property (nonatomic, assign) uint64_t shellHandle;
 @end
 
 #ifdef UI_METAL_TEST
-typedef struct {
-    __unsafe_unretained SmokeFakeCursorWindow *win;
-    NSRect visible;
-    uint32_t rect_count;
-    NSRect last_rect;
-    __unsafe_unretained NSCursor *last_cursor;
-} SmokeMetalCursorProbe;
-
-static SmokeMetalCursorProbe g_smoke_mv_probe;
-
-static id smoke_mv_window(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    return g_smoke_mv_probe.win;
-}
-
-static NSRect smoke_mv_visible_rect(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    return g_smoke_mv_probe.visible;
-}
-
-static void smoke_mv_add_cursor_rect(id self, SEL _cmd, NSRect rect, NSCursor *cursor) {
-    (void)self; (void)_cmd;
-    g_smoke_mv_probe.rect_count++;
-    g_smoke_mv_probe.last_rect = rect;
-    g_smoke_mv_probe.last_cursor = cursor;
-}
-
-static void smoke_mv_discard_cursor_rects(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-}
-
-static Class smoke_cursor_metal_view_class(void) {
-    static Class sub = Nil;
-    if (sub) return sub;
-    Class base = NSClassFromString(@"UiMetalView");
-    if (!base) return Nil;
-    Class cls = objc_allocateClassPair(base, "SmokeCursorMetalView", 0);
-    if (!cls) return NSClassFromString(@"SmokeCursorMetalView");
-    class_addMethod(cls, @selector(window), (IMP)smoke_mv_window, "@@:");
-    class_addMethod(cls, @selector(visibleRect), (IMP)smoke_mv_visible_rect, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
-    class_addMethod(cls, @selector(addCursorRect:cursor:), (IMP)smoke_mv_add_cursor_rect, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}@");
-    class_addMethod(cls, @selector(discardCursorRects), (IMP)smoke_mv_discard_cursor_rects, "v@:");
-    objc_registerClassPair(cls);
-    sub = cls;
-    return sub;
-}
-
 typedef struct {
     uint64_t host;
     uint32_t kind;
@@ -4085,207 +4000,27 @@ static void *cursor_setter_thread(void *raw) {
 
 #endif
 
-static UiA11yNode make_ax_box(uint64_t id, uint64_t parent, uint8_t role, uint8_t flags,
-                              float x, float y, float w, float h) {
-    return (UiA11yNode){
-        .id = id, .parent = parent,
-        .x = x, .y = y, .w = w, .h = h,
-        .role = role, .flags = flags,
-    };
-}
-
-// Exercises pointer cursor mapping, idempotency, UiMetalView resetCursorRects/cursorUpdate:,
-// and a11y_mac cursor-rect churn filtering without touching WindowServer.
-static bool verify_pointer_cursor_and_a11y_rects(void) {
+// The shapes, and what a window without a screen keeps of them. mac_tests/cursor.m has the rest.
+static bool verify_pointer_cursor(void) {
     @autoreleasepool {
         bool ok = true;
-
-        // 1. a11y_mac quantized visible cursor-rect churn filtering.
-        SmokeFakeCursorWindow *win = [[SmokeFakeCursorWindow alloc] init];
-        SmokeFakeCursorView *view = [[SmokeFakeCursorView alloc] initWithFrame:NSMakeRect(0, 0, 200, 100)];
-        view.fakeWindow = nil;
-        view.fakeVisibleRect = NSMakeRect(0, 0, 200, 100);
-        UiMacA11y *ax = ui_mac_a11y_create((__bridge void *)view, NULL, NULL);
-        if (!ax) return false;
-
-        // Detached (window == nil) never invalidates, and when a window attaches later it starts fresh.
-        UiA11yNode field = make_ax_box(10, 0, UI_A11Y_ROLE_TEXT_FIELD, 0u, 10.0f, 20.0f, 80.0f, 24.0f);
-        ok = ok && ui_mac_a11y_update(ax, &field, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 0u;
-        uint64_t rem10 = 10;
-        ok = ok && ui_mac_a11y_update(ax, NULL, 0, &rem10, 1, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 0u;
-
-        view.fakeWindow = win;
-        // Non-field, empty field, off-screen field, off-screen move, disabled field: 0 invalidations.
-        UiA11yNode noise[] = {
-            make_ax_box(1, 0, UI_A11Y_ROLE_GROUP, 0u, 0.0f, 0.0f, 200.0f, 100.0f),
-            make_ax_box(2, 1, UI_A11Y_ROLE_BUTTON, 0u, 5.0f, 5.0f, 40.0f, 20.0f),
-            make_ax_box(3, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 10.0f, 10.0f, 0.0f, 20.0f),
-            make_ax_box(4, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 10.0f, -100.0f, 80.0f, 20.0f),
-            make_ax_box(5, 1, UI_A11Y_ROLE_TEXT_FIELD, UI_A11Y_FLAG_DISABLED, 10.0f, 50.0f, 80.0f, 20.0f),
-        };
-        ok = ok && ui_mac_a11y_update(ax, noise, 5, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 0u;
-
-        UiA11yNode off_moved = make_ax_box(4, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 10.0f, -200.0f, 80.0f, 20.0f);
-        ok = ok && ui_mac_a11y_update(ax, &off_moved, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 0u;
-
-        // Visible enabled field added: 1 invalidation.
-        UiA11yNode vis = make_ax_box(6, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 10.0f, 20.0f, 80.0f, 24.0f);
-        ok = ok && ui_mac_a11y_update(ax, &vis, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 1u && win.lastView == view;
-
-        // Repeat identical rect with label/flag (non-disabled) changes: still 1 invalidation.
-        const uint8_t txt[] = "hello";
-        UiA11yNode vis_meta = make_ax_box(6, 1, UI_A11Y_ROLE_TEXT_FIELD, UI_A11Y_FLAG_SELECTED | UI_A11Y_FLAG_CHECKED,
-                                          10.0f, 20.0f, 80.0f, 24.0f);
-        vis_meta.value_at = 0u;
-        vis_meta.value_len = 5u;
-        ok = ok && ui_mac_a11y_update(ax, &vis_meta, 1, NULL, 0, txt, 5, 0, false);
-        ok = ok && win.invalidations == 1u;
-
-        // Sub-pixel jitter snapping to the exact same integral rect (10, 20, 80, 24): still 1.
-        UiA11yNode vis_jitter = make_ax_box(6, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 10.1f, 20.2f, 80.0f, 23.9f);
-        ok = ok && ui_mac_a11y_update(ax, &vis_jitter, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 1u;
-
-        // Unrelated sibling button move: still 1.
-        UiA11yNode btn_moved = make_ax_box(2, 1, UI_A11Y_ROLE_BUTTON, 0u, 12.0f, 5.0f, 40.0f, 20.0f);
-        ok = ok && ui_mac_a11y_update(ax, &btn_moved, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 1u;
-
-        // Visible move by 4pt: 2 invalidations.
-        UiA11yNode vis_moved = make_ax_box(6, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 14.0f, 20.0f, 80.0f, 24.0f);
-        ok = ok && ui_mac_a11y_update(ax, &vis_moved, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 2u;
-
-        // Explicit cursor override suppresses invalidations while fields move/are added.
-        ui_mac_a11y_set_cursor_override(ax, true);
-        UiA11yNode ov_nodes[] = {
-            make_ax_box(6, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 30.0f, 20.0f, 80.0f, 24.0f),
-            make_ax_box(7, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 30.0f, 60.0f, 60.0f, 20.0f),
-        };
-        ok = ok && ui_mac_a11y_update(ax, ov_nodes, 2, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 2u;
-
-        // Clearing override + syncing snapshots the new rects without bumping invalidations.
-        ui_mac_a11y_set_cursor_override(ax, false);
-        ui_mac_a11y_sync_cursor_rects(ax);
-        ok = ok && win.invalidations == 2u;
-        ok = ok && ui_mac_a11y_update(ax, ov_nodes, 2, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 2u;
-
-        [view clearRecordedRects];
-        ui_mac_a11y_reset_cursor_rects(ax);
-        ok = ok && view.rectCount == 2u && view.lastCursor == [NSCursor IBeamCursor]
-            && NSEqualRects(view.lastRect, NSMakeRect(30, 60, 60, 20));
-
-        // Parent group scroll shifts child fields visibly: 3 invalidations.
-        UiA11yNode grp_moved = make_ax_box(1, 0, UI_A11Y_ROLE_GROUP, 0u, 0.0f, 10.0f, 200.0f, 100.0f);
-        ok = ok && ui_mac_a11y_update(ax, &grp_moved, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 3u;
-
-        // Disabling a visible field invalidates (4); removing the disabled field does not (still 4).
-        UiA11yNode f7_dis = make_ax_box(7, 1, UI_A11Y_ROLE_TEXT_FIELD, UI_A11Y_FLAG_DISABLED, 30.0f, 60.0f, 60.0f, 20.0f);
-        ok = ok && ui_mac_a11y_update(ax, &f7_dis, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 4u;
-        uint64_t rem7 = 7;
-        ok = ok && ui_mac_a11y_update(ax, NULL, 0, &rem7, 1, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 4u;
-
-        // Removing the remaining visible field invalidates (5).
-        uint64_t rem6 = 6;
-        ok = ok && ui_mac_a11y_update(ax, NULL, 0, &rem6, 1, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 5u;
-
-        ui_mac_a11y_destroy(ax);
-        view.fakeWindow = nil;
-
 #ifdef UI_METAL_TEST
-        // 2. NSCursor mapping, invalid-value rejection/clamping, idempotency, and UiMetalView resetCursorRects.
         ok = ok && ui_shell_test_nscursor(UI_CURSOR_DEFAULT) == (__bridge void *)[NSCursor arrowCursor];
         ok = ok && ui_shell_test_nscursor(UI_CURSOR_POINTER) == (__bridge void *)[NSCursor pointingHandCursor];
         ok = ok && ui_shell_test_nscursor(UI_CURSOR_TEXT) == (__bridge void *)[NSCursor IBeamCursor];
-        ok = ok && ui_shell_test_nscursor(UI_CURSOR_RESIZE_EW) == (__bridge void *)[NSCursor columnResizeCursor];
-        ok = ok && ui_shell_test_nscursor(UI_CURSOR_RESIZE_NS) == (__bridge void *)[NSCursor rowResizeCursor];
-        ok = ok && ui_shell_test_nscursor(5u) == (__bridge void *)[NSCursor arrowCursor];
+        for (uint32_t kind = UI_CURSOR_RESIZE_EW; kind <= UI_CURSOR_LAST; kind++) {
+            ok = ok && ui_shell_test_nscursor(kind) != ui_shell_test_nscursor(UI_CURSOR_DEFAULT);
+            ok = ok && ui_shell_test_nscursor(kind) == ui_shell_test_nscursor(kind);
+        }
         ok = ok && ui_shell_test_nscursor(999u) == (__bridge void *)[NSCursor arrowCursor];
 
         static const char ctitle[] = "Cursor";
         uint64_t h = blood_ui_open(200u, 100u, (const uint8_t *)ctitle, sizeof(ctitle) - 1,
             UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
-        Class mvCls = smoke_cursor_metal_view_class();
-        ok = ok && h != 0uLL && mvCls != Nil;
-        if (h != 0uLL && mvCls != Nil) {
-            SmokeFakeCursorWindow *mwin = [[SmokeFakeCursorWindow alloc] init];
-            g_smoke_mv_probe = (SmokeMetalCursorProbe){ 0 };
-            NSView *mv = [[mvCls alloc] initWithFrame:NSMakeRect(0, 0, 200, 100)];
-            g_smoke_mv_probe.win = mwin;
-            g_smoke_mv_probe.visible = NSMakeRect(0, 0, 200, 100);
-            mv.shellHandle = h;
-            UiMacA11y *mv_ax = ui_mac_a11y_create((__bridge void *)mv, NULL, NULL);
-            ui_shell_test_set_cursor_view(h, (__bridge void *)mwin, (__bridge void *)mv, mv_ax);
-
-            UiA11yNode mf = make_ax_box(1, 0, UI_A11Y_ROLE_TEXT_FIELD, 0u, 12.0f, 16.0f, 70.0f, 22.0f);
-            ok = ok && blood_ui_a11y_update(h, &mf, 1, NULL, 0, NULL, 0, 0, 0uLL) == 1uLL;
-            ok = ok && mwin.invalidations == 1u;
-            mwin.invalidations = 0u;
-
-            // Default -> Default: no-op (0 invalidations); invalid handle / kind rejected without state change.
-            ok = ok && blood_ui_set_cursor(0uLL, UI_CURSOR_POINTER) == 0uLL;
-            ok = ok && blood_ui_set_cursor(h, UI_CURSOR_DEFAULT) == 1uLL && mwin.invalidations == 0u;
-            ok = ok && blood_ui_set_cursor(h, 5u) == 0uLL && ui_shell_test_cursor_kind(h) == UI_CURSOR_DEFAULT && mwin.invalidations == 0u;
-            ok = ok && blood_ui_set_cursor(h, UINT32_MAX) == 0uLL && mwin.invalidations == 0u;
-
-            // Default -> Pointer (1), repeated Pointer (still 1), invalid keeps Pointer (still 1).
-            ok = ok && blood_ui_set_cursor(h, UI_CURSOR_POINTER) == 1uLL && mwin.invalidations == 1u;
-            ok = ok && ui_shell_test_cursor_kind(h) == UI_CURSOR_POINTER;
-            ok = ok && blood_ui_set_cursor(h, UI_CURSOR_POINTER) == 1uLL && mwin.invalidations == 1u;
-            ok = ok && blood_ui_set_cursor(h, 77u) == 0uLL && ui_shell_test_cursor_kind(h) == UI_CURSOR_POINTER && mwin.invalidations == 1u;
-
-            // While Pointer is active, moving the text field does NOT invalidate cursor rects.
-            UiA11yNode mf2 = make_ax_box(1, 0, UI_A11Y_ROLE_TEXT_FIELD, 0u, 40.0f, 30.0f, 70.0f, 22.0f);
-            ok = ok && blood_ui_a11y_update(h, &mf2, 1, NULL, 0, NULL, 0, 0, 0uLL) == 1uLL;
-            ok = ok && mwin.invalidations == 1u;
-
-            // resetCursorRects installs pointingHandCursor over bounds (not a11y IBeamCursor).
-            g_smoke_mv_probe.rect_count = 0u;
-            g_smoke_mv_probe.last_cursor = nil;
-            [mv resetCursorRects];
-            ok = ok && g_smoke_mv_probe.rect_count == 1u
-                && g_smoke_mv_probe.last_cursor == [NSCursor pointingHandCursor]
-                && NSEqualRects(g_smoke_mv_probe.last_rect, NSMakeRect(0, 0, 200, 100));
-
-            // cursorUpdate: applies pointingHandCursor without crashing headless.
-            id nil_ev = nil;
-            [mv cursorUpdate:nil_ev];
-
-            // ResizeEW -> ResizeNS -> Default.
-            ok = ok && blood_ui_set_cursor(h, UI_CURSOR_RESIZE_EW) == 1uLL && mwin.invalidations == 2u;
-            g_smoke_mv_probe.rect_count = 0u;
-            [mv resetCursorRects];
-            ok = ok && g_smoke_mv_probe.rect_count == 1u
-                && g_smoke_mv_probe.last_cursor == [NSCursor columnResizeCursor];
-
-            ok = ok && blood_ui_set_cursor(h, UI_CURSOR_RESIZE_NS) == 1uLL && mwin.invalidations == 3u;
-            ok = ok && blood_ui_set_cursor(h, UI_CURSOR_DEFAULT) == 1uLL && mwin.invalidations == 4u;
-
-            // Back at Default: a11y rect already synced to mf2 (no spurious invalidation on repeat)
-            // and resetCursorRects delegates to a11y IBeamCursor at mf2.
-            ok = ok && blood_ui_a11y_update(h, &mf2, 1, NULL, 0, NULL, 0, 0, 0uLL) == 1uLL;
-            ok = ok && mwin.invalidations == 4u;
-            g_smoke_mv_probe.rect_count = 0u;
-            [mv resetCursorRects];
-            ok = ok && g_smoke_mv_probe.rect_count == 1u
-                && g_smoke_mv_probe.last_cursor == [NSCursor IBeamCursor]
-                && NSEqualRects(g_smoke_mv_probe.last_rect, NSMakeRect(40, 30, 70, 22));
-
-            mv.shellHandle = 0uLL;
-            ui_shell_test_set_cursor_view(h, NULL, NULL, NULL);
-            g_smoke_mv_probe = (SmokeMetalCursorProbe){ 0 };
-        }
+        ok = ok && h != 0uLL && blood_ui_set_cursor(0uLL, UI_CURSOR_POINTER) == 0uLL;
+        ok = ok && blood_ui_set_cursor(h, UI_CURSOR_POINTER) == 1uLL && ui_shell_test_cursor_kind(h) == UI_CURSOR_POINTER;
+        ok = ok && blood_ui_set_cursor(h, UI_CURSOR_LAST + 1u) == 0uLL && blood_ui_set_cursor(h, UINT32_MAX) == 0uLL;
+        ok = ok && ui_shell_test_cursor_kind(h) == UI_CURSOR_POINTER;
         if (h != 0uLL) blood_ui_close(h);
 
         // Off-main-thread call on a windowless headless shell updates cursor safely.
@@ -4568,7 +4303,7 @@ static bool verify_hooks_headless(const char *png, int frames_arg) {
     ok = ok && verify_a11y_headless();
     ok = ok && verify_fullscreen_fail_delegate();
     ok = ok && verify_scroll_phase_encoding();
-    ok = ok && verify_pointer_cursor_and_a11y_rects();
+    ok = ok && verify_pointer_cursor();
     ok = ok && verify_edit_menu_actions();
 
     // Custom material slot registration, rendering, and clearing + document vs panel ui_scale clamp.

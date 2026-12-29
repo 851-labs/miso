@@ -50,8 +50,6 @@
 #include "probe_mac.h"
 #include "pane_wire_mac.h"
 
-// On an EV_MOVE on its way to panes_take_locked, which takes it off.
-#define PANE_POINTER_FREE (1u << 30)
 
 #define INBOX_CAP 256
 #define BENCH_MAX 512
@@ -199,6 +197,8 @@ typedef struct MacShell {
     size_t             hotkeys_cap;
 
     _Atomic uint32_t   cursor_kind;
+    // cursor_mac.inc: the pointer is over the content, or is held from there.
+    bool               cursor_inside;
     UiMacA11y         *a11y;
     UiImeCursor        ime_cursor;
     UiImeCursor        ime_sent;         // What the window around a pane has.
@@ -297,6 +297,12 @@ static bool guest_say(PaneSays says, const void *bytes, size_t len);
 static bool panes_take_locked(MacShell *s, HostEvent *ev);
 static bool panes_leave_key(const MacShell *s, uint32_t key, uint32_t mods);
 static void panes_settle(MacShell *s);
+static NSCursor *ns_cursor_for(uint32_t kind);
+static void cursor_apply(uint64_t host);
+static void cursor_apply_soon(void);
+static void cursor_follow(uint64_t host, NSEvent *e);
+static void cursor_leave(uint64_t host);
+static bool is_mouse_place(NSEventType t);
 static void panes_tick(MacShell *s, double shows_at);
 static bool panes_move(const MacShell *s);
 static void panes_drew(MacShell *s, bool shown);
@@ -1251,41 +1257,6 @@ static NSString *plain_string_from_ime(id string) {
     return @"";
 }
 
-static NSCursor *ns_cursor_for(uint32_t kind) {
-    switch (kind) {
-        case UI_CURSOR_POINTER:   return [NSCursor pointingHandCursor];
-        case UI_CURSOR_TEXT:      return [NSCursor IBeamCursor];
-        case UI_CURSOR_RESIZE_EW: return [NSCursor columnResizeCursor];
-        case UI_CURSOR_RESIZE_NS: return [NSCursor rowResizeCursor];
-        default:                  return [NSCursor arrowCursor];
-    }
-}
-
-static void apply_view_cursor_rects(NSView *view, uint64_t handle, bool include_a11y) {
-    BORROW_SHELL(s, handle);
-    if (!s) return;
-    uint32_t kind = atomic_load_explicit(&s->cursor_kind, memory_order_acquire);
-    if (kind != UI_CURSOR_DEFAULT) {
-        NSRect bounds = view.bounds;
-        if (!NSIsEmptyRect(bounds)) [view addCursorRect:bounds cursor:ns_cursor_for(kind)];
-        return;
-    }
-    if (include_a11y && s->a11y) ui_mac_a11y_reset_cursor_rects(s->a11y);
-}
-
-static bool apply_view_cursor_update(uint64_t handle) {
-    uint32_t kind = UI_CURSOR_DEFAULT;
-    {
-        BORROW_SHELL(s, handle);
-        if (s) kind = atomic_load_explicit(&s->cursor_kind, memory_order_acquire);
-    }
-    if (kind != UI_CURSOR_DEFAULT) {
-        [ns_cursor_for(kind) set];
-        return true;
-    }
-    return false;
-}
-
 static inline void shell_clear_pointer_latch(MacShell *s) {
     s->left_drag_owner = 0u;
     s->left_drag_sibling = nil;
@@ -1300,7 +1271,7 @@ static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
 #endif
 
 @interface UiMetalView : NSView <NSTextInputClient, UiTextGeometry> {
-    NSTrackingArea *_trackingArea;
+    NSTrackingArea *_trackingArea, *_cursorArea;
 }
 @property (nonatomic, assign) uint64_t shellHandle;
 @end
@@ -1440,15 +1411,23 @@ static bool is_title_press(NSEvent *e) {
                                  NSTrackingInVisibleRect;
     _trackingArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:opts owner:self userInfo:nil];
     [self addTrackingArea:_trackingArea];
+    // AppKit refuses an area for the cursor that is active always.
+    if (_cursorArea) [self removeTrackingArea:_cursorArea];
+    _cursorArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingCursorUpdate | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil];
+    [self addTrackingArea:_cursorArea];
 }
 
 - (void)mouseExited:(NSEvent *)e {
     (void)e;
-    BORROW_SHELL(s, self.shellHandle);
-    if (!s) return;
-    if (s->left_drag_owner != 0u || ([NSEvent pressedMouseButtons] & 1u) != 0u) return;
-    inbox_push(s, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = shell_now_ns(s) });
-    post_wakeup_event();
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (!s) return;
+        if (s->left_drag_owner != 0u || ([NSEvent pressedMouseButtons] & 1u) != 0u) return;
+        inbox_push(s, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = shell_now_ns(s) });
+        post_wakeup_event();
+    }
+    cursor_leave(self.shellHandle);
 }
 
 - (void)viewWillStartLiveResize {
@@ -1474,6 +1453,7 @@ static bool is_title_press(NSEvent *e) {
         }
     }
     if (shadow_win) [shadow_win invalidateShadow];
+    cursor_apply_soon();
 }
 
 - (void)viewDidChangeBackingProperties {
@@ -1565,15 +1545,8 @@ static bool is_title_press(NSEvent *e) {
 // --- Accessibility container forwarding (reads cached UiMacA11y, never touches mut App) ---
 - (BOOL)isAccessibilityElement { return NO; }
 
-- (void)resetCursorRects {
-    [super resetCursorRects];
-    apply_view_cursor_rects(self, self.shellHandle, true);
-}
-
-- (void)cursorUpdate:(NSEvent *)event {
-    if (apply_view_cursor_update(self.shellHandle)) return;
-    [super cursorUpdate:event];
-}
+// The super class would set the arrow.
+- (void)cursorUpdate:(NSEvent *)event { cursor_follow(self.shellHandle, event); }
 
 - (NSArray *)accessibilityChildren {
     BORROW_SHELL(s, self.shellHandle);
@@ -2306,6 +2279,7 @@ static void sync_displays(void) {
             post_wakeup_event();
         }
     }
+    cursor_leave(self.shellHandle);
     if (resync) sync_close_menu_for_key_window(win);
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
@@ -2326,6 +2300,7 @@ static void sync_displays(void) {
         }
     }
     if (have) sync_close_menu_item(tabbed);
+    cursor_apply_soon();
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
@@ -3357,8 +3332,8 @@ static uint64_t blood_ui_poll_impl(
                             if (dst->metal_view && !sibling_drag) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                // A menu or a move of the window can keep a release, so panes learn that no button is down.
-                                uint32_t free_mods = dst->panes && t == NSEventTypeMouseMoved ? PANE_POINTER_FREE : 0u;
+                                // A menu or a move of the window can keep a release, so the app learns that no button is down.
+                                uint32_t free_mods = t == NSEventTypeMouseMoved ? UI_MOVE_FREE : 0u;
                                 inbox_push(dst, (HostEvent){ .kind = 3u, .mods = free_mods, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             // Forward standard-window motion to AppKit (matching LeftMouseDown/Up and
@@ -3598,6 +3573,7 @@ static uint64_t blood_ui_poll_impl(
                         tl_live_poll.in_appkit_send = false;
                     }
                 }
+                if (is_mouse_place(t)) cursor_follow(dst_handle, e);
             }
             e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
         }
@@ -4329,30 +4305,8 @@ uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
     return 1u;
 }
 
-static void apply_cursor_invalidation(uint64_t host) {
-    NSWindow *win = nil;
-    NSView *mv = nil;
-    bool wake = false;
-    {
-        BORROW_SHELL(s, host);
-        if (!s) return;
-        uint32_t kind = atomic_load_explicit(&s->cursor_kind, memory_order_acquire);
-        if (kind == UI_CURSOR_DEFAULT) {
-            pthread_mutex_lock(&s->a11y_mu);
-            if (s->a11y) ui_mac_a11y_sync_cursor_rects(s->a11y);
-            pthread_mutex_unlock(&s->a11y_mu);
-        }
-        win = s->window;
-        mv = s->metal_view;
-        wake = !s->headless && win != nil;
-    }
-    if (win && mv) [win invalidateCursorRectsForView:mv];
-    if (wake) post_wakeup_event();
-}
-
 uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
-    if (kind > UI_CURSOR_RESIZE_NS) return 0u;
-    bool has_win = false;
+    if (kind > UI_CURSOR_LAST) return 0u;
     {
         BORROW_SHELL(s, host);
         if (!s) return 0u;
@@ -4362,25 +4316,13 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
         bool changed = (prev != kind);
         if (changed) {
             atomic_store_explicit(&s->cursor_kind, kind, memory_order_release);
-            if (s->a11y) ui_mac_a11y_set_cursor_override(s->a11y, kind != UI_CURSOR_DEFAULT);
         }
         pthread_mutex_unlock(&s->mu);
         if (!changed) return 1u;
         if (s->in_pane) return guest_say((PaneSays){ .kind = PANE_CURSOR, .a = kind }, NULL, 0);
-        has_win = (s->window != nil && s->metal_view != nil);
+        if (!s->window) return 1u;
     }
-    if (!has_win) return 1u;
-    @autoreleasepool {
-        if ([NSThread isMainThread]) {
-            apply_cursor_invalidation(host);
-        } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                @autoreleasepool {
-                    apply_cursor_invalidation(host);
-                }
-            });
-        }
-    }
+    @autoreleasepool { cursor_apply(host); }
     return 1u;
 }
 
@@ -5211,7 +5153,6 @@ uint64_t blood_ui_adopt(uint64_t host) {
     // match a newly registered hotkey with the same id.
     atomic_store_explicit(&s->hotkey_sig, (uint32_t)mac_next_hotkey_signature(), memory_order_release);
     atomic_store_explicit(&s->cursor_kind, UI_CURSOR_DEFAULT, memory_order_release);
-    if (s->a11y) ui_mac_a11y_set_cursor_override(s->a11y, false);
     s->left_drag_owner = 0u;
     s->pointer_on_sibling = false;
     s->ime_cursor = (UiImeCursor){ 0 };
@@ -5247,12 +5188,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     @autoreleasepool {
         if (!s->headless) {
             s->left_drag_sibling = nil;
-            if (s->window) {
-                pthread_mutex_lock(&s->a11y_mu);
-                if (s->a11y) ui_mac_a11y_reset_cursor_rects(s->a11y);
-                pthread_mutex_unlock(&s->a11y_mu);
-                if (s->metal_view) [s->window invalidateCursorRectsForView:s->metal_view];
-            }
+            cursor_apply_soon();
         }
     }
     if (!s->headless) post_wakeup_event();
@@ -5263,7 +5199,6 @@ uint64_t blood_ui_adopt(uint64_t host) {
 void ui_shell_test_seed_flags(uint64_t host, uint8_t drag_owner, bool in_live_resize, bool sync_next, bool shadow_dirty);
 uint32_t ui_shell_test_flags(uint64_t host);
 uint32_t ui_shell_test_pack_wheel_mods(uint64_t flags, uint64_t phase, uint64_t momentum_phase, bool precise);
-void ui_shell_test_set_cursor_view(uint64_t host, void *window_or_null, void *view_or_null, UiMacA11y *a11y_or_null);
 void ui_shell_test_set_theme_views(uint64_t host, void *window_or_null, void *metal_view_or_null, bool headless);
 uint32_t ui_shell_test_cursor_kind(uint64_t host);
 void *ui_shell_test_nscursor(uint32_t kind);
@@ -5340,17 +5275,6 @@ bool ui_shell_test_stored_origin(uint64_t host, float *x_out, float *y_out) {
 
 uint32_t ui_shell_test_pack_wheel_mods(uint64_t flags, uint64_t phase, uint64_t momentum_phase, bool precise) {
     return pack_wheel_mods((NSEventModifierFlags)flags, (NSEventPhase)phase, (NSEventPhase)momentum_phase, precise);
-}
-
-void ui_shell_test_set_cursor_view(uint64_t host, void *window_or_null, void *view_or_null, UiMacA11y *a11y_or_null) {
-    BORROW_SHELL(s, host);
-    if (!s || !s->headless) return;
-    s->window = window_or_null ? (__bridge NSWindow *)window_or_null : nil;
-    s->metal_view = view_or_null ? (__bridge NSView *)view_or_null : nil;
-    pthread_mutex_lock(&s->a11y_mu);
-    if (s->a11y) ui_mac_a11y_destroy(s->a11y);
-    s->a11y = a11y_or_null;
-    pthread_mutex_unlock(&s->a11y_mu);
 }
 
 void ui_shell_test_set_theme_views(uint64_t host, void *window_or_null, void *metal_view_or_null, bool headless) {
@@ -6697,6 +6621,7 @@ uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : shell_n
 #include "place_mac.inc"
 #include "look_mac.inc"
 #include "menu_mac.inc"
+#include "cursor_mac.inc"
 #include "guest_mac.inc"
 #include "panes_mac.inc"
 #include "pane_menus_mac.inc"

@@ -212,8 +212,6 @@ static bool pane_access_begin(MacShell *s, Pane *p) {
         group.pane = p->handle;
         p->group = group;
     }
-    // The app says itself how the pointer looks over its fields.
-    ui_mac_a11y_set_cursor_override(p->a11y, true);
     ui_mac_a11y_set_away(p->a11y, pane_with_keys(s) != p);
     pane_access_place(s, p);
     return true;

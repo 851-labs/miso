@@ -298,10 +298,7 @@ static bool panes_take_locked(MacShell *s, HostEvent *ev) {
     if (pointer_kind(ev->kind)) {
         // A pinch and a scroll come where the pointer is, and only the others say where that is.
         bool placed = ev->kind == UI_INBOX_EV_MOVE || ev->kind == UI_INBOX_EV_DOWN || ev->kind == UI_INBOX_EV_UP;
-        if (ev->kind == UI_INBOX_EV_MOVE && (ev->mods & PANE_POINTER_FREE)) {
-            ev->mods &= ~PANE_POINTER_FREE;
-            all->buttons = 0u;
-        }
+        if (ev->kind == UI_INBOX_EV_MOVE && (ev->mods & UI_MOVE_FREE)) all->buttons = 0u;
         if (placed) { all->at_x = ev->a; all->at_y = ev->b; }
         uint32_t button = 1u << (ev->mods >> 16u & 3u);
         Pane *p = all->buttons && placed ? pane_of(all->grabbed) : placed ? pane_at(s->handle, ev->a, ev->b) : pane_of(all->hovered);
@@ -673,7 +670,7 @@ static void pane_hear(Pane *p, PaneMessage *m) {
             break;
         }
         case PANE_CURSOR:
-            if (says->a < 0 || says->a > UI_CURSOR_RESIZE_NS) break;
+            if (says->a < 0 || says->a > UI_CURSOR_LAST) break;
             p->cursor = (uint32_t)says->a;
             if (s->panes->hovered == p->handle) { s->panes->cursor_stale = true; panes_settle(s); }
             break;

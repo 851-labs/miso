@@ -145,6 +145,7 @@ static void watch_menu_tracking(void) {
         if (g_menus_tracking == 0) return;
         g_menus_tracking--;
         unshare_loop();
+        cursor_apply_soon();
     }];
 }
 
@@ -651,7 +652,8 @@ static void push_pointer(uint64_t host) {
     NSPoint pt = [s->metal_view convertPoint:s->window.mouseLocationOutsideOfEventStream fromView:nil];
     bool over = NSPointInRect(pt, s->metal_view.bounds) && [NSWindow windowNumberAtPoint:screen belowWindowWithWindowNumber:0] == s->window.windowNumber;
     double scale = s->ui_scale > 0.0f ? 16.0 / (double)s->ui_scale : 16.0;
-    inbox_push(s, (HostEvent){ .kind = 3u, .a = over ? (int32_t)lround(pt.x * scale) : -16, .b = over ? (int32_t)lround(pt.y * scale) : -16, .t_ns = shell_now_ns(s) });
+    uint32_t mods = (NSEvent.pressedMouseButtons & 1u) ? 0u : UI_MOVE_FREE;
+    inbox_push(s, (HostEvent){ .kind = 3u, .mods = mods, .a = over ? (int32_t)lround(pt.x * scale) : -16, .b = over ? (int32_t)lround(pt.y * scale) : -16, .t_ns = shell_now_ns(s) });
 }
 
 // What an app sent for a menu that waits to open.
