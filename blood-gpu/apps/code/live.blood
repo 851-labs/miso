@@ -1,0 +1,206 @@
+/// The app as a person uses it: with the server that runs the agents, and with the jobs beside the window.
+namespace miso_code
+
+/// What works beside the window. Each job has a line, which the window talks on, and the far end of it. A new one is
+/// made in `open`, started in `during`, waited for in `finish` if it saves something, and closed in `close`.
+struct Jobs {
+    server: remote.Program
+    keeper: remote.Program
+    /// The first connection to the server, which is there before any window.
+    first: std.sync.Channel<remote.Stream>
+    later: std.sync.Channel<remote.Stream>
+    /// This version, and where a newer one takes its place.
+    place: updates.live.Place
+    folder: str
+    chat: Line<shared.conversation.Asked, shared.conversation.Heard>
+    shells: Line<shell.kept.Asked, shell.kept.News>
+    settings: Line<settings.files.Asked, settings.Heard>
+    drafts: Line<client.drafts.live.Job, client.drafts.live.NotKept>
+    updates: Line<updates.Ask, updates.Heard>
+    chat_link: std.sync.Mutex<client.connection.ChatLink>
+    shell_link: std.sync.Mutex<shell.client.Link>
+}
+/// A line with both ends.
+struct Line<Ask: std.Storable, News: std.Storable> {
+    near: worker.Line<Ask, News>
+    far: std.sync.Channel<worker.Far<Ask, News>>
+}
+priv fn Line.of<Ask: std.Storable, News: std.Storable>(
+    move ends: (worker.Line<Ask, News>, std.sync.Channel<worker.Far<Ask, News>>)
+) -> Line<Ask, News> {
+    let (near, far) = move ends
+    Line { near: move near, far: move far }
+}
+priv fn Line.close<Ask: std.Storable, News: std.Storable>(move l: Line<Ask, News>) {
+    let Line { near, far } = move l
+    near.close(move far)
+}
+
+/// Connects to the server and brings back what the last window left. `data` is the folder of a trial, or empty for the
+/// chats of the person. Fails with why there is no server.
+fn Jobs.open(mut s: client.State, data: str) -> Jobs needs {
+        remote.Starter, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks
+    } fails { NoServer } {
+    let first = std.sync.Channel.new<remote.Stream>(1)
+    // Without its own path it looks for the server where it was started, and says when that isn't there.
+    let me = std.sys.Process.self_path() ?? ""
+    let server = client.connection.server(me, data)
+    let why = open_first(server, first)
+    if !why.is_empty() {
+        remote.let_go(move first)
+        fail NoServer { why }
+    }
+    bring_back(mut s, data)
+    let folder = s.prefs.data.clone()
+    let chat = Line.of(client.connection.line())
+    let shells = Line.of(shell.client.line())
+    Jobs {
+        server: move server
+        // The program for the shells starts once a chat has tabs, and Miso Code works without it. Trials never meet
+        // the shells of the person.
+        keeper: shell.client.program(me, if data.is_empty() { "" } else { "$data/shells" })
+        first: move first, later: std.sync.Channel.new<remote.Stream>(1)
+        // A trial stays the version that it is.
+        place: updates.live.Place.of(this_app(), if data.is_empty() { me.clone() } else { "" }, folder)
+        folder: move folder
+        settings: Line.of(settings.files.line()), drafts: Line.of(client.drafts.live.line())
+        updates: Line.of(updates.live.line())
+        chat_link: std.sync.Mutex.new(client.connection.ChatLink.new(chat.near)), chat: move chat
+        shell_link: std.sync.Mutex.new(shell.client.Link.new(shells.near)), shells: move shells
+    }
+}
+/// Runs the jobs while `body` runs, which is the loop of the window.
+@inline
+fn Jobs.during(j: Jobs, body: () -> ()) needs {
+        remote.Starter, updates.live.Tools, worker.Wake, disk.Watches
+        std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks
+    } {
+    scope {
+        // The agents and the shells go on without us.
+        let chatting = fork { client.connection.reach(j.chat.far, j.server, j.first) }
+        defer std.tasks.Task.cancel(move chatting)
+        let running = fork { shell.client.reach(j.shells.far, j.keeper, j.later) }
+        defer std.tasks.Task.cancel(move running)
+        let setting = fork { settings.files.serve(j.settings.far, j.folder) }
+        defer std.tasks.Task.cancel(move setting)
+        let drafting = fork { client.drafts.live.serve(j.drafts.far, j.folder) }
+        defer std.tasks.Task.cancel(move drafting)
+        let updating = fork { updates.live.serve(j.updates.far, j.place) }
+        defer std.tasks.Task.cancel(move updating)
+        body()
+    }
+}
+/// One round of the loop of the window.
+fn Jobs.turn(
+    j: Jobs, mut s: client.State, id: client.WinId, mut sh: ui.Window, mut w: ui.Scene<client.Msg>, t: ui.Turn
+) -> (bool, u64) needs {
+        shared.conversation.Service, shared.files.Look, shell.kept.Keeper, settings.Service
+        ui.WindowHost, ui.ProbeHost, replay.drive.Socket
+        std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio
+    } {
+    s.tick((std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+    hear_updates(id, mut s, mut w, j.updates.near)
+    let did = turn(id, mut s, mut sh, mut w, t)
+    keep_drafts(s.writing.take_unsent(), j.drafts.near)
+    did
+}
+/// The settings and what was typed but not sent, as the last window left them. They are beside the chats, in a folder
+/// that the server has made.
+priv fn bring_back(mut s: client.State, data: str) needs { std.sys.Env, std.sys.Fs } {
+    s.home = replay.start.person_home() ?? ""
+    s.prefs.data = if data.is_empty() { person_data() } else { data.clone() }
+    for heard in settings.files.read_now(s.prefs.data) { s.hear_settings(heard, 0) }
+    s.writing.bring_back(client.drafts.live.read_now(s.prefs.data))
+}
+/// Puts a new version in the place of this one, if there is one. Nothing is started from the app after this.
+fn Jobs.renew(j: Jobs, s: client.State) needs { updates.live.Tools, std.sys.Fs, std.sys.Stdio } {
+    if s.updates.is_ready() && !j.place.finish(s.updates.reopens()) {
+        std.sys.Stdio.eprintln("miso_code: the new version couldn’t take the place of this one")
+    }
+}
+/// Waits for what is on its way to the disk and to the server, once the windows are gone. The order matters: a new
+/// chat that was just asked for has what was typed, so the drafts are kept after the chats have answered.
+fn Jobs.finish(j: Jobs, mut s: client.State) needs {
+        shared.conversation.Service, shared.files.Look, shell.kept.Keeper, settings.Service
+        settings.files.Works, std.sys.Clock, std.sys.Stdio
+    } {
+    keep_drafts(s.writing.take_unsent(true), j.drafts.near)
+    if !j.chat_link.with({ mut l => l.settle(worker.clock_millis() + core.LAST_SAVES_MS) }) {
+        std.sys.Stdio.eprintln("miso_code: the last message may not have arrived")
+    }
+    if !j.shell_link.with({ mut l => l.settle(worker.clock_millis() + core.LAST_SAVES_MS) }) {
+        std.sys.Stdio.eprintln("miso_code: the last keys in a terminal may not have arrived")
+    }
+    let _ = client.on(mut s, .Heard([]), ui.Cmds.new<client.Msg>())
+    keep_drafts(s.writing.take_unsent(true), j.drafts.near)
+    if !client.drafts.live.settle(j.drafts.near, worker.clock_millis() + core.LAST_SAVES_MS) {
+        std.sys.Stdio.eprintln("miso_code: what was typed last may not be kept")
+    }
+    keep_drafts([], j.drafts.near)
+    if !settings.files.Works.settle(worker.clock_millis() + core.LAST_SAVES_MS) {
+        std.sys.Stdio.eprintln("miso_code: the last changes of the settings may not be saved")
+    }
+}
+/// Lets go of all of it. Nothing of it runs any more.
+fn Jobs.close(move j: Jobs) needs { remote.Starter, std.sys.Net } {
+    let Jobs { first, later, chat, shells, settings, drafts, updates, chat_link, shell_link, .. } = move j
+    Line.close(move chat)
+    Line.close(move shells)
+    Line.close(move settings)
+    Line.close(move drafts)
+    Line.close(move updates)
+    let _ = std.sync.Mutex.into_inner(move chat_link)
+    let _ = std.sync.Mutex.into_inner(move shell_link)
+    remote.let_go(move first)
+    remote.let_go(move later)
+}
+/// Why there is no server.
+struct NoServer { why: str }
+
+/// What it is among the releases.
+priv fn this_app() -> updates.App {
+    updates.App {
+        name: "Miso Code", id: "com.dylanplayer.miso.code", word: "code"
+        version: updates.Version.read(shared.conversation.VERSION) ?? updates.Version.NONE
+    }
+}
+/// Brings the window what the task with new versions says, and the task what the window asks.
+priv fn hear_updates(
+    id: client.WinId, mut s: client.State, mut w: ui.Scene<client.Msg>
+    line: worker.Line<updates.Ask, updates.Heard>
+) needs { shared.conversation.Service, shared.files.Look, shell.kept.Keeper, settings.Service } {
+    for what in s.updates.take_asks() { updates.live.ask(line, what) }
+    let news = line.take()
+    if news.is_empty() { return }
+    ui.dispatch_with(mut w, mut s, .News(move news), { s, mut v => client.draw_window(id, s, mut v) }, client.on)
+}
+/// Hands them to the task with the file, and says what went wrong there.
+priv fn keep_drafts(
+    all: Vec<client.drafts.Draft>
+    line: worker.Line<client.drafts.live.Job, client.drafts.live.NotKept>
+) needs { std.sys.Stdio } {
+    for d in all { client.drafts.live.keep(line, d) }
+    for not in line.take() { std.sys.Stdio.eprintln("miso_code: what is typed wasn’t kept: ${not.why}") }
+}
+/// So often it is tried, as a server of an older version goes only when it is asked for.
+priv const TRIES: u64 = 8
+priv const PAUSE_MS: i64 = 250
+/// Gives why there is no server, or an empty text.
+priv fn open_first(
+    server: remote.Program, first: std.sync.Channel<remote.Stream>
+) -> str needs { remote.Starter, std.sys.Net, std.tasks.Tasks } {
+    let tries: u64 = 0
+    loop {
+        let why = (try server.open_into(client.connection.hello(), first)).err() ?? return ""
+        tries += 1
+        if !(why is .OtherVersion { .. }) { return why.words("the server") }
+        if tries >= TRIES {
+            return "another version of Miso Code is still at work. Close its windows, and wait for its agents"
+        }
+        std.tasks.sleep(std.time.millis(PAUSE_MS)) ?? return "it was stopped"
+    }
+}
+/// Where the server of the person keeps the chats. It is the one who says so: see `miso_code.server.main`.
+priv fn person_data() -> str needs { std.sys.Env } {
+    "${replay.start.person_home() ?? "/var/empty"}/Library/Application Support/Miso Code"
+}
