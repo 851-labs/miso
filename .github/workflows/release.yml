@@ -1,0 +1,156 @@
+# Makes a release of one app from the tip of main. See blood-gpu/docs/RELEASES.md.
+#
+# Our code runs only in `build`, which has no secrets. `sign` has them. It runs only scripts/release and
+# scripts/sign-app.sh, and never starts the app. `publish` may write to the repository, and only passes the files on.
+name: Release
+run-name: Release ${{ inputs.app }}${{ inputs.publish && ' ' || ' (trial)' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Which app
+        type: choice
+        options: [code, text]
+        required: true
+      publish:
+        description: Publish it. Without this it is built, signed and checked by Apple, and stays here for a day
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.app }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: blood-gpu
+
+env:
+  # The one that ./b is used with. See docs/RELEASES.md.
+  DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    outputs:
+      name: ${{ steps.plan.outputs.name }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      file: ${{ steps.plan.outputs.file }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The number of the build is how many commits there are.
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        run: |
+          sh scripts/release/plan.sh "$APP" >"$RUNNER_TEMP/plan"
+          cat "$RUNNER_TEMP/plan"
+          cat "$RUNNER_TEMP/plan" >>"$GITHUB_OUTPUT"
+        env:
+          APP: ${{ inputs.app }}
+      - name: See that it isn't out yet
+        if: inputs.publish
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$TAG is published already. A release needs a new version in miso.json." >&2
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+      - name: Build
+        run: |
+          xcrun --sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+          ./b app "$APP"
+          ditto -c -k --keepParent "build/$NAME.app" "$RUNNER_TEMP/unsigned.zip"
+        env:
+          APP: ${{ inputs.app }}
+          NAME: ${{ steps.plan.outputs.name }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/unsigned.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    environment:
+      name: mac-preview-signing
+      deployment: false
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /blood-gpu/scripts/release/
+            /blood-gpu/scripts/sign-app.sh
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/unsigned
+      - name: Get the certificate
+        run: sh scripts/release/keychain.sh "$RUNNER_TEMP/keys"
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+      - name: Sign it and have Apple look at it
+        run: |
+          ditto -x -k "$RUNNER_TEMP/unsigned/unsigned.zip" "$RUNNER_TEMP/app"
+          sh scripts/release/make.sh "$RUNNER_TEMP/app/$NAME.app" "$FILE" "$RUNNER_TEMP/out"
+        env:
+          NAME: ${{ needs.build.outputs.name }}
+          FILE: ${{ needs.build.outputs.file }}
+          TEAM: ${{ vars.APPLE_TEAM_ID }}
+          KEYCHAIN_FOLDER: ${{ runner.temp }}/keys
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/out
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [build, sign]
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /blood-gpu/apps/${{ inputs.app }}/NOTES.md
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release
+          path: ${{ runner.temp }}/out
+      - name: Publish
+        run: |
+          tail -n +2 "apps/$APP/NOTES.md" >"$RUNNER_TEMP/notes.md"
+          # A release can't be changed later, so it is published with its files, or not at all.
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$NAME $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/out/$FILE.zip" "$RUNNER_TEMP/out/$FILE.dmg"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP: ${{ inputs.app }}
+          NAME: ${{ needs.build.outputs.name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TAG: ${{ needs.build.outputs.tag }}
+          FILE: ${{ needs.build.outputs.file }}

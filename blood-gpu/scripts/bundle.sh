@@ -1,6 +1,6 @@
 #!/bin/sh
-# Makes an app of the Mac from what is built, for ./b app: build/NAME.app. It is signed for this Mac only: to give it to
-# others takes a Developer ID and Apple's notarization.
+# Makes an app of the Mac from what is built, for ./b app: build/NAME.app. It is signed for this Mac only. What
+# others get is made as docs/RELEASES.md says.
 # Usage: scripts/bundle.sh APP [--install]
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,10 +15,14 @@ code)
     name="Miso Code" id=com.dylanplayer.miso.code inside="miso_code miso_code.server shell.server"
     version=$(plutil -extract version raw "$root/apps/code/miso.json")
     ;;
-*) echo "Usage: ./b app [blocks | code] [--install]" >&2; exit 2 ;;
+text)
+    name="Miso Text" id=com.dylanplayer.miso.text inside="miso_text miso_text.server"
+    version=$(plutil -extract version raw "$root/apps/text/miso.json")
+    ;;
+*) echo "Usage: ./b app [blocks | code | text] [--install]" >&2; exit 2 ;;
 esac
 main=${inside%% *}
-case "${2:-}" in "" | --install) install=${2:-} ;; *) echo "Usage: ./b app [blocks | code] [--install]" >&2; exit 2 ;; esac
+case "${2:-}" in "" | --install) install=${2:-} ;; *) echo "Usage: ./b app [blocks | code | text] [--install]" >&2; exit 2 ;; esac
 # By its SHA-1, so no other certificate is ever used.
 found=0
 signer=$(sh "$root/scripts/signing.sh" --find) || found=$?
@@ -59,34 +63,17 @@ cat >"$new/Contents/Info.plist" <<EOF
     <key>CFBundleVersion</key><string>$(git -C "$root" rev-list --count HEAD)</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>A program that you run in $name wants to control another app.</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>
 </plist>
 EOF
 plutil -lint -s "$new/Contents/Info.plist"
-# The keychain is in the person's home, and b has one of its own. With the certificate of our team, macOS knows the app
-# by the team, so it stays the same app when the certificate is renewed or is one of another kind.
+# The keychain is in the person's home, and b has one of its own.
 team=$(sh "$root/scripts/signing.sh" --team)
-sign() {
-    as=$1
-    shift
-    if [ -n "$team" ]; then
-        rule="designated => anchor apple generic and identifier \"$as\" and certificate leaf[subject.OU] = \"$team\""
-        set -- "-r=$rule" "$@"
-    fi
-    HOME="${MISO_PERSON_HOME:-$HOME}" codesign --force --timestamp=none --sign "$signer" --identifier "$as" "$@"
-}
-# What is inside comes first: the signature of the app covers it.
-for program in $inside; do
-    case "$program" in
-    "$main") ;;
-    shell.server) sign "$id.shells" "$new/Contents/MacOS/$program" ;;
-    *) sign "$id.${program##*.}" "$new/Contents/MacOS/$program" ;;
-    esac
-done
-sign "$id" "$new"
-codesign --verify --deep --strict "$new"
+HOME="${MISO_PERSON_HOME:-$HOME}" sh "$root/scripts/sign-app.sh" "$new" "$signer" "$team"
 if [ "$signer" = - ]; then
     echo "WARNING: build/$name.app has no lasting signature, so macOS forgets what it may open with the next build." >&2
     echo "Run ./b signing once, then ./b app again." >&2

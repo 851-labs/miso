@@ -68,8 +68,8 @@ build/miso_blocks remove --apps /tmp/apps file-explorer
 
 ```sh
 ./b signing                 # once for each Mac, before the first install
-./b app                     # build/Miso Blocks.app and build/Miso Code.app
-./b app code                # only Miso Code.app. The other one is blocks
+./b app                     # build/Miso Blocks.app, build/Miso Code.app and build/Miso Text.app
+./b app code                # only Miso Code.app. The others are blocks and text
 ./b app --install           # and into Applications
 ```
 
