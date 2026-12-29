@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The line under a link is there as soon as the pointer is, and goes with it, without growing.
 - The server of Miso keeps no more than a little for a window that stops reading, and the window has the whole chat afterwards.
 - A terminal that shows in two windows of Miso has the size of the one that you use, and both show the same text.
 - A program that writes without end in one terminal no longer holds up the other terminals.
