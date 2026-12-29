@@ -4,6 +4,9 @@
 
 - The cursor fits what it is over: an I-beam over text, a hand over links, arrows over dividers, with only one where a divider can’t go further, and an arrow over everything else. It no longer stays an I-beam after a file closes, or an arrow over text, in the Metal prototype.
 - Messages that you send in Miso while an agent works are kept on disk with their files, so they are still there after a crash or an update. After Stop, a failure or a restart they wait until you press Resume, and none goes out twice by itself, in the Metal prototype.
+- Archive chats in Miso with the button in their row or ⌃⌘A, find them again under Archived at the end of the sidebar, and pin chats to its top, in the Metal prototype.
+- Make sections of your own in the sidebar of Miso, and drag chats and sections to where you want them, in the Metal prototype.
+- Choose in Miso beside the model how hard it thinks, for models that say what they take, and a default for new chats in the settings, in the Metal prototype.
 - Miso has terminals: Command-T opens one beside a chat, in its folder, and its shell goes on when you close the window, in the Metal prototype.
 - A picture that you zoom in Miso grows to the edges of the window, under its title and glass buttons, in the Metal prototype.
 - The path over a file starts at the first folder in the project, without the project itself, in Miso and in Miso Code, in the Metal prototype.
