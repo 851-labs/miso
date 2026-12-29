@@ -18,6 +18,8 @@ pub struct State {
     priv tree: kit.tree.State
     /// The folders whose entries are known, so that they can be read again.
     priv listed: Vec<str> = []
+    /// What was in them, also what doesn't show.
+    priv known: Vec<(str, Vec<build_app.shared.files.Entry>)> = []
     priv waiting: Vec<Listing> = []
     /// The path to choose once the folders around it are there.
     priv seeks: str = ""
@@ -35,6 +37,8 @@ pub struct State {
     priv carry: kit.reorder.Carry = kit.reorder.Carry.new()
     /// The files that were open lately, the last one first.
     priv lately: Vec<str> = []
+    /// The files whose tabs were closed, the last one last, and where they were.
+    priv closed: Vec<(str, u64)> = []
     /// The file that was last pressed, and when, to tell a double click.
     priv pressed: Option<(str, u64)> = .None
     /// What of the file should have the keyboard.
@@ -45,13 +49,25 @@ pub struct State {
 /// How every file looks.
 @derive(Copy, Eq) pub struct Print {
     pub size: f32 = kit.CODE
+    /// The height of a line, as a multiple of `size`.
+    pub line: f32 = 1.7
+    /// How many columns a tab takes.
+    pub tab: u64 = 4
     pub wraps: bool = false
+    pub numbers: bool = true
+    pub folding: bool = true
+    pub current_line: bool = true
+    pub pairs: bool = true
+    pub sticky: bool = true
     pub icons: file_icons.Icons = .Pierre
+    /// Whether the tree has files whose names begin with a dot.
+    pub hidden: bool = true
 }
 pub fn Print.options(o: Print) -> editor.Options {
-    // As much taller than the letters as the usual line.
-    let line = std.f32.round(o.size * kit.cells.LINE / kit.CODE)
-    editor.Options { size: o.size, line, wrap: if o.wraps { .On } else { .Off } }
+    editor.Options {
+        size: o.size, line: std.f32.round(o.size * o.line), tab: o.tab, wrap: if o.wraps { .On } else { .Off }
+        numbers: o.numbers, folding: o.folding, current_line: o.current_line, pairs: o.pairs, sticky: o.sticky
+    }
 }
 /// The id of the conversation in the strip. Those of the files begin with a slash.
 const CHAT: str = "chat"
@@ -96,9 +112,12 @@ pub fn State.new(root: str, chat: str, home: str) -> State {
     let o = kit.tree.Options { many: false, edits: false, drags: false }
     State { root: root.clone(), chat: chat.clone(), home: home.clone(), tree: kit.tree.State.new("Files", o) }
 }
-pub fn State.read_with(mut s: State, o: Print) {
+pub fn State.read_with(mut s: State, o: Print, now: u64) {
+    let fills = o.hidden != s.print.hidden
     s.print = o
     for f in mut s.files { f.text.choose(o.options()) }
+    if !fills { return }
+    for (folder, entries) in s.known { s.tree.fill(s.node(folder), nodes_of(folder, entries, o.hidden), now) }
 }
 /// How the text of the file that shows looks.
 pub fn State.reads_with(s: State) -> Option<editor.Options> {
@@ -250,10 +269,23 @@ fn State.close_tab(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) -> Out needs {
 /// Without asking.
 fn State.take_out(mut s: State, id: str) -> Out needs { build_app.shared.files.Look } {
     let .Some(i) = s.order.find_index({ one => one == id }) else { return .Nothing }
+    if s.at(id) is .Some(_) { s.closed.push((id.clone(), i)) }
     s.drop_file(id)
     if s.term_at(id) is .Some(i) { let _ = s.terms.tabs.try_remove(i) }
     if s.shown != id { return .Nothing }
     s.go(if s.order.is_empty() { "" } else { s.order[std.num.min(i, s.order.len() - 1)].clone() })
+}
+/// Whether a file was closed that has no tab now.
+pub fn State.can_reopen(s: State) -> bool { s.closed.any({ c => s.at(c.0) is .None }) }
+/// Opens the file whose tab was closed last, where that was. One that is open again since then is passed over.
+pub fn State.reopen(mut s: State) -> Out needs { build_app.shared.files.Look } {
+    loop {
+        let (path, i) = s.closed.pop() catch { std.NotFound {} => return .Nothing }
+        if s.at(path) is .Some(_) { continue }
+        s.files.push(File.new(path, false))
+        kit.reorder.put_item(mut s.order, std.num.min(i, s.order.len()), path.clone())
+        return s.go(path)
+    }
 }
 
 /// Takes an answer. False if somebody else has asked.
@@ -287,18 +319,23 @@ priv fn State.hear_any(
         .Failed { why: .Busy | .Lost, .. } => {}
         .Failed { .. } | .Text { .. } | .Picture { .. } | .Gathered { .. } | .Found { .. } => {
             s.listed.retain { f => f != asked.folder }
+            s.known.retain { k => k.0 != asked.folder }
             s.tree.fill(s.node(asked.folder), [])
         }
     }
     true
 }
-priv fn nodes_of(folder: str, entries: Vec<build_app.shared.files.Entry>) -> Vec<kit.tree.Node> {
+/// With `hidden` also those whose names begin with a dot.
+priv fn nodes_of(folder: str, entries: Vec<build_app.shared.files.Entry>, hidden: bool) -> Vec<kit.tree.Node> {
     let nodes: Vec<kit.tree.Node> = []
     for one in entries {
+        if !hidden && one.name.starts_with(".") { continue }
         let path = build_app.shared.files.join(folder, one.name)
-        nodes.push(if one.is_folder {
+        let node = if one.is_folder {
             kit.tree.Node.folder(path, one.name)
-        } else { kit.tree.Node.file(path, one.name) })
+        } else { kit.tree.Node.file(path, one.name) }
+        if one.is_ignored { node.mark = .Ignored }
+        nodes.push(node)
     }
     nodes
 }
@@ -313,7 +350,9 @@ priv fn State.fill_jump(mut s: State, folder: str, answer: build_app.shared.file
     let icons = s.print.icons.of_tree()
     cmds.scope({ (move m: kit.bars.BarMsg) -> Msg => .Path(move m) }) { mut c =>
         match answer {
-            .Listed { entries, .. } => s.jump.fill(folder, nodes_of(folder, entries), steps, icons, mut c)
+            .Listed { entries, .. } => {
+                s.jump.fill(folder, nodes_of(folder, entries, s.print.hidden), steps, icons, mut c)
+            }
             .Failed { why: .Busy, .. } => s.jump.put_off(folder)
             .Failed { .. } | .Text { .. } | .Picture { .. } | .Gathered { .. } | .Found { .. } => {
                 s.jump.lose(folder, steps, icons, mut c)
@@ -327,7 +366,9 @@ priv fn State.node(s: State, folder: str) -> Option<str> {
 }
 priv fn State.fill(mut s: State, folder: str, entries: Vec<build_app.shared.files.Entry>, now: u64)
     needs { build_app.shared.files.Look } {
-    s.tree.fill(s.node(folder), nodes_of(folder, entries), now)
+    s.tree.fill(s.node(folder), nodes_of(folder, entries, s.print.hidden), now)
+    s.known.retain { k => k.0 != folder }
+    s.known.push((folder.clone(), entries.clone()))
     if !s.seeks.is_empty() { s.reveal(s.seeks.clone(), now) }
 }
 /// Opens the folders around `path` in the tree and chooses it. It goes on with each folder that arrives.

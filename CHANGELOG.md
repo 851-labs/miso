@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Files that git ignores are faded in the file tree of Miso, like in Miso Code.
+- Miso has more settings for files: line height, tab size, line numbers, folding, the current line, bracket pairs, sticky headers, and hidden files.
+- Shift-Command-T in Miso opens the file again whose tab was closed last.
 - The folders of the Material icons open and close bit by bit too, each with its own sign, in the Metal prototype.
 - Miso has another bundle identifier, `com.dylanplayer.miso.build`, and keeps its chats in `Miso Build` in Application Support. It doesn’t take over those of an older one. Its code is in `apps/build-app`.
 - Miso: a program that takes the whole terminal, like OpenCode or lazygit, fills it to the edges.
