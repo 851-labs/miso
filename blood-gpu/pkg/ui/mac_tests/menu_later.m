@@ -4,9 +4,9 @@
 NSMenu *ui_shell_test_popup(uint64_t host, uint32_t token, NSData *wire);
 enum { ASK_FILL = 6u, LATER = 4u, TOKEN = 7u, GOT_MENU = 9u };
 
-// One item in two colors, and a submenu with the number 2 that waits.
+// One item in color, and a submenu with the number 2 that waits.
 static const uint8_t first[] = { 2,
-    1, 1 | 8, 1, 0, 0, 0, 1, 0, 'A', 4, 0, 'g', 'e', 'a', 'r',
+    1, 1 | 8 | 64, 1, 0, 0, 0, 1, 0, 'A', 4, 0, 'g', 'e', 'a', 'r', 200, 40, 20,
     8, 64, 2, 0, 0, 0, 1, 0, 'B', 6, 0, 'f', 'o', 'l', 'd', 'e', 'r', 10, 20, 250, 1, 1, 9, 0, 0, 0, 1, 0, 'L', 4 };
 
 static bool fill(uint32_t token, uint8_t number, uint8_t name) {
@@ -25,7 +25,24 @@ int main(void) {
         CHECK(folder.image && !folder.image.template && folder.submenu.numberOfItems == 1);
         if (@available(macOS 27.0, *)) CHECK(folder.preferredImageVisibility == NSMenuItemImageVisibilityVisible);
 
+        // Icons give up their colors on the selection, and get them back.
+        NSMenuItem *gear = [menu itemAtIndex:0];
+        NSImage *colored = folder.image;
+        CHECK(!gear.image.template);
+        [menu.delegate menu:menu willHighlightItem:folder];
+        CHECK(folder.image.template && NSEqualSizes(folder.image.size, colored.size) && !gear.image.template);
+        if (@available(macOS 27.0, *)) CHECK(folder.preferredImageVisibility == NSMenuItemImageVisibilityVisible);
+        // The row stays lit while the pointer is in its submenu.
+        [menu.delegate menu:folder.submenu willHighlightItem:[folder.submenu itemAtIndex:0]];
+        CHECK(folder.image.template);
+        [menu.delegate menu:menu willHighlightItem:gear];
+        CHECK(folder.image == colored && gear.image.template);
+        [menu.delegate menu:menu willHighlightItem:nil];
+        CHECK(!gear.image.template);
+        [menu.delegate menu:menu willHighlightItem:gear];
+
         [menu.delegate menuWillOpen:menu];
+        CHECK(!gear.image.template, "a menu that opens again has no row lit");
         [menu.delegate menuWillOpen:folder.submenu];
         [menu.delegate menuWillOpen:folder.submenu];
         take(GOT_MENU);

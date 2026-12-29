@@ -266,7 +266,9 @@ static void push_answer(uint64_t host, uint32_t kind, uint32_t id, uint32_t toke
 @property bool later;  // A submenu that is filled when it opens.
 @property bool asked;  // The app has been told that it opens.
 @property NSString *symbol;
-@property NSColor *tint, *under;  // Of the symbol, on the selection too. With `under` it has two parts.
+@property NSColor *tint, *under;  // Of the symbol. With `under` it has two parts.
+@property bool lit;  // It is on the selection, all in the color of the words there.
+@property NSImage *own, *plain;  // What it has off the selection and on it.
 @end
 @implementation UiMenuPick
 @end
@@ -277,7 +279,7 @@ static const NSTimeInterval kLaterAfter = 0.04;
 // The popup that is open, or about to open.
 static struct { NSMenu *menu; uint64_t host; uint32_t token; bool wanted, answered; } g_popup;
 
-static void paint_menu_item(NSMenuItem *item, UiMenuPick *pick, bool red);
+static void light_menu(NSMenu *menu, NSMenuItem *lit);
 
 // pane_menus_mac.inc
 static bool pane_chose(uint64_t pane, uint32_t id, uint32_t token);
@@ -333,16 +335,15 @@ static bool is_later(UiMenuPick *pick) {
     push_answer(pick.host, UI_ANSWER_LATER, pick.number, pick.token);
 }
 - (void)menuWillOpen:(NSMenu *)menu {
+    // A submenu that opens again was closed with a row lit. Not when it closes, since it fades out with that row.
+    light_menu(menu, nil);
     NSInteger at = menu.supermenu ? [menu.supermenu indexOfItemWithSubmenu:menu] : -1;
     UiMenuPick *pick = at >= 0 ? [menu.supermenu itemAtIndex:at].representedObject : nil;
     if (is_later(pick)) [self askLater:pick];
 }
-// Red would be hard to read on the selection, so the chosen row takes the menu's own color.
+// A row with an open submenu stays lit without another call, until its menu lights a different one.
 - (void)menu:(NSMenu *)menu willHighlightItem:(NSMenuItem *)item {
-    for (NSMenuItem *each in menu.itemArray) {
-        UiMenuPick *pick = each.representedObject;
-        if ([pick isKindOfClass:[UiMenuPick class]] && pick.destructive) paint_menu_item(each, pick, each != item);
-    }
+    light_menu(menu, item);
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     UiMenuPick *pick = item.representedObject;
     if (is_later(pick)) [self performSelector:@selector(askLater:) withObject:pick afterDelay:kLaterAfter inModes:@[ NSRunLoopCommonModes ]];
@@ -391,13 +392,26 @@ static void show_menu_image(NSMenuItem *item, uint32_t kind) {
 #endif
 }
 
-static void paint_menu_item(NSMenuItem *item, UiMenuPick *pick, bool red) {
-    red = red && pick.enabled;
+// Red and the colors of an icon would be hard to read on the selection, so a lit row has none. AppKit gives a template
+// image the color of the words. Icons painted in many colors and those of the Finder keep them, as in our lists.
+static void paint_menu_item(NSMenuItem *item, UiMenuPick *pick, bool lit) {
+    const bool red = pick.destructive && pick.enabled && !lit;
+    pick.lit = lit;
     item.attributedTitle = red ? [[NSAttributedString alloc] initWithString:item.title attributes:@{
         NSForegroundColorAttributeName : NSColor.systemRedColor, NSFontAttributeName : [NSFont menuFontOfSize:0] }] : nil;
-    item.image = menu_symbol(pick.symbol, pick.tint ?: (red ? NSColor.systemRedColor : nil), pick.under);
+    if (lit && !pick.plain) pick.plain = menu_symbol(pick.symbol, nil, nil);
+    if (!lit && !pick.own) pick.own = menu_symbol(pick.symbol, pick.tint ?: (red ? NSColor.systemRedColor : nil), pick.under);
+    item.image = lit ? pick.plain : pick.own;
 }
 
+static void light_menu(NSMenu *menu, NSMenuItem *lit) {
+    for (NSMenuItem *item in menu.itemArray) {
+        UiMenuPick *pick = item.representedObject;
+        if (![pick isKindOfClass:[UiMenuPick class]] || !(pick.destructive || pick.tint)) continue;
+        const bool on = item == lit && pick.enabled;
+        if (pick.lit != on) paint_menu_item(item, pick, on);
+    }
+}
 
 // The keys of ui.tokens as AppKit writes them in a key equivalent.
 static NSString *menu_key(uint32_t code) {
@@ -498,7 +512,7 @@ static NSMenu *read_menu(Wire *w, NSString *title, uint64_t host, uint32_t kind,
             if (flags & 64) pick.tint = wire_color(w);
             if (flags & 128) pick.under = wire_color(w);
             item.representedObject = pick;
-            paint_menu_item(item, pick, pick.destructive);
+            paint_menu_item(item, pick, false);
             show_menu_image(item, kind);
             [menu addItem:item];
         } else if (tag == 2) {
@@ -514,16 +528,15 @@ static NSMenu *read_menu(Wire *w, NSString *title, uint64_t host, uint32_t kind,
         } else if (tag == 8) {
             uint32_t flags = wire_number(w, 1), number = wire_number(w, 4);
             NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:wire_text(w, 2) action:nil keyEquivalent:@""];
-            NSString *symbol = wire_text(w, 2);
-            NSColor *tint = (flags & 64) ? wire_color(w) : nil, *under = (flags & 128) ? wire_color(w) : nil;
-            item.image = menu_symbol(symbol, tint, under);
+            UiMenuPick *pick = [[UiMenuPick alloc] init];
+            pick.host = host; pick.kind = kind; pick.token = token; pick.number = number;
+            pick.enabled = true; pick.later = number != 0u;
+            pick.symbol = wire_text(w, 2);
+            if (flags & 64) pick.tint = wire_color(w);
+            if (flags & 128) pick.under = wire_color(w);
+            item.representedObject = pick;
+            paint_menu_item(item, pick, false);
             show_menu_image(item, kind);
-            if (number) {
-                UiMenuPick *pick = [[UiMenuPick alloc] init];
-                pick.host = host; pick.kind = kind; pick.token = token; pick.number = number;
-                pick.enabled = pick.later = true;
-                item.representedObject = pick;
-            }
             item.submenu = read_menu(w, item.title, host, kind, token);
             [menu addItem:item];
         } else if (tag == 7) {
@@ -654,6 +667,7 @@ static void put_items(uint32_t number, NSData *wire) {
         [from removeItem:item];
         [menu addItem:item];
     }
+    light_menu(menu, menu.highlightedItem);
 }
 
 static uint64_t fill_popup(uint64_t host, uint32_t token, NSData *bytes) {
