@@ -24,6 +24,10 @@ PACKAGES = {
     "material-icon-theme-5.27.0.tgz": (
         "https://registry.npmjs.org/material-icon-theme/-/material-icon-theme-5.27.0.tgz",
         "zB3LtPY2n6z4Kp5fSc7OT8KwAZIJRvcOq6PZR4jmAkvmW1Ot+y6lNJmNqERK9rYAT42tZD1YmkhHaMcA2KEObA=="),
+    # Only for the symbols on Linux.
+    "lucide-static-1.96.0.tgz": (
+        "https://registry.npmjs.org/lucide-static/-/lucide-static-1.96.0.tgz",
+        "xjj8LLed8VFbH0iG45D7SCUkA/kZbGWP0vCwsufIeZE2TaGMJ4b8yKMY6dguauvTaNpliK1ofjAfiIuHY0USzQ=="),
 }
 
 
