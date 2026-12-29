@@ -115,14 +115,13 @@ fn serve_with(
     )
     let (process, times): (u32, [u64; 2]) = (std.sys.Process.pid(), [0u64; 2])
     mac.Mac.began(process.to_u64(), mut times)
-    let s = Shop { files, data: data.clone(), process, turn: times[1], keeps: fence.keeps() }
+    let s = jobs.Shop.new(files, data, process, times[1], fence.keeps())
     for t in s.clean() { far.post(unreadable(t.path, t.why)) }
-    let (questions, memory) = worker.Far.share<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard,
-    Memory>(move far, Memory {
-        origins: Origins { notes: if origins is .Ok(all) { .of(all) } else { .of([]) } }
-    })
+    let (questions, memory) = worker.Far.share<
+        file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard, jobs.Memory
+    >(move far, .new(if origins is .Ok(all) { all.clone() } else { [] }))
     let notes = std.sync.Mutex.new(kept.Unfinished {})
-    let m = Common { memory, notes }
+    let m = jobs.Common.of(memory, notes)
     // Each ring is for a worker that sleeps. More of them than workers would wake nobody else.
     let bell = std.sync.Channel.new<()>(JOBS_AT_ONCE)
     let wishes = std.sync.Channel.new<looking.Wish>(WISHES_AT_ONCE)
@@ -130,14 +129,14 @@ fn serve_with(
     // There is room for it: it is the only one.
     let _ = started.try_send(move looks)
     scope {
-        let telling = fork { tell_news(s, m, started, wishes) }
+        let telling = fork { tell_news(files, m, started, wishes) }
         let working = fork {
-            std.tasks.par_for([n for n in 0..JOBS_AT_ONCE]) { _ => m.do_jobs(bell) { move j => run(s, m, move j) } }
+            std.tasks.par_for([n for n in 0..JOBS_AT_ONCE]) { _ => m.work(s, bell) }
         }
         while questions.next() is .Some(asked) {
-            for h in move s.ask(m, asked, bell, wishes) { worker.turn(memory).with { l => l.post(move h) } }
+            for h in move ask(s, files, data, m, asked, bell, wishes) { m.post(move h) }
         }
-        mac.Mac.stop(s.files)
+        mac.Mac.stop(files)
         std.sync.Channel.close(bell)
         std.tasks.Task.join_ok(move working)
         std.tasks.Task.join_ok(move telling)
@@ -145,9 +144,9 @@ fn serve_with(
     std.sync.Channel.release(move bell)
     std.sync.Channel.release(move wishes)
     std.sync.Channel.release(move started)
-    mac.Mac.free(s.files)
+    mac.Mac.free(files)
     let _ = std.sync.Mutex.into_inner(move notes)
-    worker.close_ledger<Memory, file_explorer.shared.browser.Heard>(move memory)
+    worker.close_ledger<jobs.Memory, file_explorer.shared.browser.Heard>(move memory)
     worker.Queue.hang_up<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>(move questions)
 }
 /// Something that the app had written down, which nobody asked about.
@@ -201,137 +200,87 @@ priv fn refuse(
 /// The looks come through `started`, and nobody else has them after that. So all news of a listing are from here, in
 /// their order.
 priv fn tell_news(
-    s: Shop, m: Common, started: std.sync.Channel<looking.Looks>, wishes: std.sync.Channel<looking.Wish>
+    files: mac.MacFiles, m: jobs.Common, started: std.sync.Channel<looking.Looks>,
+    wishes: std.sync.Channel<looking.Wish>
 ) needs { mac.Mac, mac.Person, worker.Wake } {
     let looks = started.recv() ?? looking.Looks.new([], [], false)
-    while mac.next_news(s.files) is .Some(n) {
+    while mac.next_news(files) is .Some(n) {
         // First, as `n` can be the answer to one of them.
         let all: Vec<looking.Wish> = []
         while move wishes.try_recv() is .Ok(w) { all.push(move w) }
-        for h in move looks.grant(s.files, all) { worker.turn(m.memory).with { l => l.post(move h) } }
+        for h in move looks.grant(files, all) { m.post(move h) }
         if n.kind == .Copied {
-            copied(m, n)
+            jobs.copied(m, n)
             continue
         }
-        for h in move looks.hear(
-            n, s.files, { mut items => m.add_origins(mut items) }
-        ) { worker.turn(m.memory).with { l =>
-            l.post(move h) }
-        }
+        for h in move looks.hear(n, files, { mut items => m.add_origins(mut items) }) { m.post(move h) }
     }
-}
-/// Whoever is awake takes jobs until there are none. A closed bell still gives the rings from before.
-fn Common.do_jobs(m: Common, bell: std.sync.Channel<()>, run: (move Job) -> ()) {
-    while (try bell.recv()) is .Ok(_) { while move m.next_job() is .Some(j) { run(move j) } }
 }
 
 /// Waits for room if there is none. That is soon: whoever takes them out waits for nobody.
-priv fn Shop.wish(s: Shop, wishes: std.sync.Channel<looking.Wish>, move w: looking.Wish) needs { mac.Mac } {
+priv fn wish(files: mac.MacFiles, wishes: std.sync.Channel<looking.Wish>, move w: looking.Wish) needs { mac.Mac } {
     let _ = wishes.send(move w)
-    mac.Mac.nudge(s.files)
+    mac.Mac.nudge(files)
 }
 /// Passes a question on. What is known already comes back at once.
-priv fn Shop.ask(
-    s: Shop, m: Common, asked: file_explorer.shared.browser.Asked, bell: std.sync.Channel<()>,
+priv fn ask(
+    s: jobs.Shop, files: mac.MacFiles, data: str, m: jobs.Common, asked: file_explorer.shared.browser.Asked,
+    bell: std.sync.Channel<()>,
     wishes: std.sync.Channel<looking.Wish>
 ) -> Vec<file_explorer.shared.browser.Heard> needs { std.sys.Fs, mac.Mac, mac.Person } {
     let (ticket, n) = (asked.ticket, asked.ticket.number)
     match asked.ask {
         .Look { at, order } => {
-            let trashes = if at is .Trash { mac.Person.trashes(s.files) } else { [] }
-            s.wish(wishes, .Look { ticket, at: at.clone(), order, trashes })
+            let trashes = if at is .Trash { mac.Person.trashes(files) } else { [] }
+            wish(files, wishes, .Look { ticket, at: at.clone(), order, trashes })
         }
-        .Arrange { look, order } => s.wish(wishes, .Arrange { look, order })
-        .Leave(look) => s.wish(wishes, .Leave(look))
-        .Resolve { path, from } => mac.Mac.resolve(s.files, n, full_path(path, from))
-        .Details(path) => mac.Mac.details(s.files, n, path)
-        .Saved(path) => mac.Mac.saved(s.files, n, path)
+        .Arrange { look, order } => wish(files, wishes, .Arrange { look, order })
+        .Leave(look) => wish(files, wishes, .Leave(look))
+        .Resolve { path, from } => mac.Mac.resolve(files, n, full_path(path, from))
+        .Details(path) => mac.Mac.details(files, n, path)
+        .Saved(path) => mac.Mac.saved(files, n, path)
         .Measure(path) => {
-            s.wish(wishes, .Measure { ticket, path: path.clone() })
-            mac.Mac.measure(s.files, n, path)
+            wish(files, wishes, .Measure { ticket, path: path.clone() })
+            mac.Mac.measure(files, n, path)
         }
-        .Apps(path) => mac.Mac.apps(s.files, n, path)
+        .Apps(path) => mac.Mac.apps(files, n, path)
         .Places => {
-            mac.Mac.volumes(s.files, mac.Person.disks_in())
-            s.wish(wishes, .Places { has_cloud: looking.sees_cloud(s.files) })
+            mac.Mac.volumes(files, mac.Person.disks_in())
+            wish(files, wishes, .Places { has_cloud: looking.sees_cloud(files) })
         }
         .Favor(folders) => {
             let done = try {
                 s.has_data()?
-                kept.save_favorites(s.data, folders)?
+                kept.save_favorites(data, folders)?
             }
-            s.wish(wishes, .Favor(folders.clone()))
-            if done is .Err(why) { return [unreadable(std.path.join(s.data, kept.PLACES), why)] }
+            wish(files, wishes, .Favor(folders.clone()))
+            if done is .Err(why) { return [unreadable(std.path.join(data, kept.PLACES), why)] }
         }
-        .Begin { work, seen, .. } => if m.refuses(.of(ticket, work, seen), bell) is .Some(h) { return [h.clone()] }
+        .Begin { work, seen, .. } => if m.begin(ticket, work, seen, bell) is .Some(h) { return [h.clone()] }
         .Erase { doomed, .. } => {
-            if m.refuses(Job.new(ticket, .Erase(doomed.clone())), bell) is .Some(h) { return [h.clone()] }
+            if m.erase(ticket, doomed, bell) is .Some(h) { return [h.clone()] }
         }
         .Settle { job, choice, all } => s.take_up(m, job, .Some((choice, all)), bell)
         .Stop(job) => {
-            mac.Mac.leave(s.files, job.number)
+            mac.Mac.leave(files, job.number)
             s.take_up(m, job, .None, bell)
         }
         .Open { paths, app } => {
-            if !mac.Person.open(s.files, n, "${std.text.join(paths, "\0")}\0", app ?? "") {
+            if !mac.Person.open(files, n, "${std.text.join(paths, "\0")}\0", app ?? "") {
                 return [file_explorer.shared.browser.heard(ticket, .Opened)]
             }
         }
         .Eject(path) => {
-            s.wish(wishes, .Eject { ticket, path: path.clone() })
-            mac.Mac.eject(s.files, n, path)
+            wish(files, wishes, .Eject { ticket, path: path.clone() })
+            mac.Mac.eject(files, n, path)
         }
         // `Hall` answers it.
         .Last(_) => ()
     }
     []
 }
-/// Queues a new job, or gives the answer to one that finds no room. Nothing of that one was done.
-fn Common.refuses(m: Common, move j: Job, bell: std.sync.Channel<()>) -> Option<file_explorer.shared.browser.Heard> {
-    let ticket = j.ticket
-    let has_room = m.memory.with { mut a =>
-        if a.state.works.waiting.len() >= worker.MOST_JOBS { return false }
-        a.state.works.waiting.push(move j)
-        true
-    }
-    if !has_room {
-        let troubles: Vec<file_explorer.shared.browser.Trouble> = [
-            file_explorer.shared.browser.Trouble { path: "", why: .Crowded }
-        ]
-        return .Some(
-            file_explorer.shared.browser.heard(ticket, .Finished(file_explorer.shared.browser.Outcome { troubles }))
-        )
-    }
-    // Full means that everybody who sleeps is about to wake.
-    let _ = bell.try_send(())
-    .None
-}
-/// The next one to do.
-fn Common.next_job(m: Common) -> Option<Job> { m.memory.with { mut a => a.state.works.waiting.try_remove(0) } }
-/// A job that was put aside goes on, with an answer or because it was stopped. It has begun, so it goes before those
-/// that wait and is never refused.
-fn Shop.take_up(
-    s: Shop, m: Common, job: core.Ticket, answer: Option<(file_explorer.shared.browser.Choice, bool)>
-    bell: std.sync.Channel<()>
-) {
-    let j = s.unpark(m, job) ?? return
-    if answer is .Some((choice, all)) && j.stage is .Waits(c) {
-        let clash = c.clone()
-        if all { j.always.keep(clash.meeting, choice) }
-        j.stage = .Answered { clash: move clash, choice }
-    }
-    m.memory.with { mut a =>
-        // The start of a list is always a place in it.
-        let _ = try a.state.works.waiting.insert(0, move j)
-    }
-    // Full means that everybody who sleeps is about to wake.
-    let _ = bell.try_send(())
-}
 /// "~" is the home, and what doesn't start with "/" is in `from`.
 priv fn full_path(path: str, from: str) -> str needs { mac.Person } {
     if path == "~" || path.starts_with("~/") { return "${mac.Person.home()}${path[1..path.len()]}" }
     if path.starts_with("/") { path.clone() } else { file_explorer.shared.browser.join(from, path) }
-}
-priv fn Common.add_origins(m: Common, mut items: Vec<file_explorer.shared.browser.Item>) {
-    m.memory.with { a => for i in mut items { i.origin = a.state.origins.notes.origin(i.path, i.id.file) } }
 }
