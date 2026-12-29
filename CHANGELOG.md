@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The path over a file has menus, as in Xcode: click a folder or the file in it, or right-click, to see what lies beside it, go into any folder from there and open a file, in Miso and in Miso Code, in the Metal prototype.
+- All that an agent wrote between its steps shows in Miso when the steps are open, not only the first of it, in the Metal prototype.
 - OpenCode has its own mark in Miso, in the sidebar, the tabs, the message box and the menu to choose who works, in the Metal prototype.
 - Command-T in Miso opens a new tab that turns into the file you choose there, and Command-W closes tabs without ever closing the window while there are some, in the Metal prototype.
 - The steps of an agent in Miso have no tooltips that repeat them, in the Metal prototype.
