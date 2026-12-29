@@ -18,7 +18,7 @@
 ./b code                     # Miso Code, with Claude Code, Codex and OpenCode. --samples for made-up chats
 ./b drive start text FOLDER   # run an app without a window and drive it from the command line, see below
 ./b hot [flags]              # open Pixelbook and load every saved change into it
-python3 scripts/measure.py   # time clean and incremental builds, about a minute
+sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b headers                  # write the headers that the engine's C and Metal share with its Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
 ./b tree git                 # what each package of an app is, or of all apps without a name
@@ -157,4 +157,4 @@ A change takes about 2.5 s to show on a busy M-series Mac. The window, the page 
 
 ## Build times
 
-`scripts/measure.py` times clean builds and builds after an edit. A busy Mac doubles them, so compare runs with a similar load.
+`tools/measure` times clean builds and builds after an edit. A busy Mac doubles them, so compare runs with a similar load.
