@@ -40,7 +40,7 @@ typedef struct {
     bool closed;
     bool remapping;
     uint64_t remap_retry_ns;
-    char app_id[256]; // from the opening title: later titles do not rename the app
+    char app_id[256];
 } WaylandRegistry;
 
 #define WL_LAYER_REMAP_BACKOFF_NS 1000000000uLL
@@ -1458,15 +1458,13 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {
 }
 static const struct wl_registry_listener reg_l = { .global = reg_global, .global_remove = reg_remove };
 
-// The lowercase, dash-joined title as the window's app id.
-static void app_id_of(const char *title, char *out, size_t cap) {
-    size_t o = 0;
-    for (size_t i = 0; title[i] && o + 1 < cap; i++) {
-        char c = title[i];
-        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-        out[o++] = (c == ' ') ? '-' : c;
-    }
-    out[o] = 0;
+// The name of the program, as X11 has it for its windows, so that all of them belong to one launcher.
+static void app_id_of(char *out, size_t cap) {
+    char path[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1u);
+    path[n > 0 ? n : 0] = 0;
+    const char *slash = strrchr(path, '/');
+    (void)snprintf(out, cap, "%s", slash && slash[1] ? slash + 1 : "blood");
 }
 
 static void destroy_toplevel(LinuxShell *s) {
@@ -1583,7 +1581,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
         wl_surface_set_buffer_scale(s->wl_surf, sc);
         s->wl_buffer_scale = sc;
     }
-    app_id_of(s->title, reg->app_id, sizeof(reg->app_id));
+    app_id_of(reg->app_id, sizeof(reg->app_id));
     if (reg->manager) {
         reg->request = has_staged_layer ? staged_layer : (LayerRequest){
             .layer = s->is_overlay ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY : ZWLR_LAYER_SHELL_V1_LAYER_TOP,

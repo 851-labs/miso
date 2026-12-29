@@ -64,8 +64,12 @@ static blood_f32x4 own_clip(uint32_t band) {
 }
 
 enum { ALIGN_LEFT = 0, ALIGN_CENTER = 1, ALIGN_RIGHT = 2 };
+// One line in the middle of the box. A box much higher than the text would make it a paragraph that begins at the top.
 static void own_text(Box b, const uint8_t *s, uint32_t len, float size, uint32_t face, uint32_t align, uint32_t ink, uint32_t band) {
     if (len == 0u || g_own.run_count >= OWN_RUNS) return;
+    float row = fminf(b.h, size * 2.0f);
+    b.y += (b.h - row) / 2.0f;
+    b.h = row;
     uint32_t at = own_bytes(s, &len);
     g_own.runs[g_own.run_count++] = (TextRun){
         .rect = { b.x, b.y, b.w, b.h }, .clip = own_clip(band), .byte_off = at, .byte_len = len, .size_milli = (uint16_t)lroundf(size * 64.0f),

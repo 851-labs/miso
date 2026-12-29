@@ -67,13 +67,14 @@ static void *watch_desktop(void *ctx) {
         _exit(127);
     }
     (void)close(ends[1]);
-    FILE *from = child > 0 ? fdopen(ends[0], "r") : NULL;
+    // Not a FILE: the end of the program waits for the lock of each one, and this one is always being read.
     char line[128];
-    while (from && fgets(line, sizeof line, from)) {
+    ssize_t n = 0;
+    while (child > 0 && (n = read(ends[0], line, sizeof line - 1u)) > 0) {
+        line[n] = 0;
         if (atomic_exchange(&g_desktop_dark, names_dark(line)) != names_dark(line)) (void)ui_host_table_for_each(&g_shells, tell_look, NULL);
     }
-    if (from) (void)fclose(from);
-    else (void)close(ends[0]);
+    (void)close(ends[0]);
     if (child > 0) (void)waitpid(child, NULL, 0);
     return NULL;
 }
