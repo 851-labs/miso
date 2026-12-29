@@ -14,7 +14,9 @@ namespace agents.shared.conversation
 
 /// A chat with all that is kept of it. It goes to the disk by the names of its fields. So a new one, here or in what is
 /// in it, needs a default, or older chats can’t be read any more, and none may get another name.
-@derive(Eq, bind.Pack, std.Json) pub struct Kept { pub chat: Chat, pub session: str = "", pub entries: Vec<Entry> = [] }
+@derive(Eq, bind.Pack, std.Json) pub struct Kept {
+    pub chat: Chat, pub session: str = "", pub entries: Vec<Entry> = [], pub queue: Queue = Queue {}
+}
 
 priv struct Room { chat: Chat, session: str = "", talk: Conversation }
 /// Somebody with windows.
@@ -34,7 +36,7 @@ pub fn Book.new() -> Book { Book {} }
 /// Puts in what was kept. A turn that ran when the server ended isn't running any more.
 pub fn Book.load(mut b: Book, move kept: Vec<Kept>, now: u64) {
     for k in move kept {
-        let talk = Conversation { id: k.chat.id.clone(), entries: k.entries.clone() }
+        let talk = Conversation { id: k.chat.id.clone(), entries: k.entries.clone(), queue: k.queue.woken() }
         let chat = k.chat.clone()
         if chat.standing is .Working {
             talk.phase = .Working
@@ -48,7 +50,8 @@ pub fn Book.load(mut b: Book, move kept: Vec<Kept>, now: u64) {
 pub fn Book.kept(b: Book, id: ChatId) -> Option<Kept> {
     let i = b.place(id) ?? return .None
     let r = b.rooms[i]
-    .Some(Kept { chat: r.chat.clone(), session: r.session.clone(), entries: r.talk.entries.clone() })
+    let (entries, queue) = (r.talk.entries.clone(), r.talk.queue.clone())
+    .Some(Kept { chat: r.chat.clone(), session: r.session.clone(), entries, queue })
 }
 /// Where the agent of a chat works, if there is such a chat.
 pub fn Book.folder(b: Book, id: ChatId) -> Option<str> {
@@ -80,7 +83,8 @@ priv fn Book.client(b: Book, number: u64) -> Option<u64> { b.clients.find_index(
 
 /// Something in the list is different.
 priv fn Book.list_again(mut b: Book) { for i in 0..b.clients.len() { b.clients[i].lists = true } }
-priv fn Book.mark(mut b: Book, id: ChatId) { if !b.changed.contains(id) { b.changed.push(id.clone()) } }
+/// It has to be written down.
+pub fn Book.mark(mut b: Book, id: ChatId) { if !b.changed.contains(id) { b.changed.push(id.clone()) } }
 
 pub fn Book.ask(mut b: Book, client: u64, move asked: Asked, now: u64) {
     let ticket = asked.ticket
@@ -92,11 +96,13 @@ pub fn Book.ask(mut b: Book, client: u64, move asked: Asked, now: u64) {
             } else { .Refused { ticket, why } }
             if b.client(client) is .Some(i) { b.clients[i].news.push(move answer) }
         }
-        .Send { chat, message } => if b.place(chat) is .Some(i) && !message.is_empty() {
-            if b.rooms[i].talk.phase is .Working { b.rooms[i].talk.wait_with(move message) } else {
-                b.turn(i, message, now)
-            }
+        .Send { chat, message, now: hurries } => if b.place(chat) is .Some(i) && !message.is_empty() {
+            if b.rooms[i].talk.phase is .Working {
+                b.rooms[i].talk.wait_with(move message, hurries)
+                b.mark(chat)
+            } else { b.turn(i, message, now) }
         }
+        .Queue { chat, act } => if b.place(chat) is .Some(i) { b.arrange(client, ticket, i, act, now) }
         .Stop(chat) => if b.place(chat) is .Some(i) && b.rooms[i].talk.phase is .Working {
             b.jobs.push(.Stop(chat.clone()))
             b.rooms[i].talk.stop(now)
@@ -168,7 +174,74 @@ priv fn Book.ended(mut b: Book, i: u64, now: u64) {
     b.rooms[i].chat.unread = !b.clients.any({ c => c.follows.contains(id) })
     b.mark(id)
     b.list_again()
-    if b.rooms[i].talk.take_waiting() is .Some(next) { b.turn(i, next, now) }
+    b.go_on(i, now)
+}
+/// The next message that waits begins a turn, if no other runs.
+priv fn Book.go_on(mut b: Book, i: u64, now: u64) {
+    if b.rooms[i].talk.phase is .Working { return }
+    b.rooms[i].talk.touch_queue()
+    if b.rooms[i].talk.queue.next() is .Some(next) { b.turn(i, next, now) }
+}
+priv fn Book.arrange(mut b: Book, client: u64, ticket: core.Ticket, i: u64, act: QueueAct, now: u64) {
+    let chat = b.rooms[i].chat.id.clone()
+    let works = b.rooms[i].talk.phase is .Working
+    b.rooms[i].talk.touch_queue()
+    b.mark(chat)
+    match act {
+        .Edit(id) | .Remove(id) => {
+            let at = b.rooms[i].talk.queue.place(id) ?? return
+            if !b.rooms[i].talk.queue.waiting[at].is_ours() { return }
+            let message = b.rooms[i].talk.queue.take(id) ?? return
+            if act is .Edit(_) && b.client(client) is .Some(c) {
+                b.clients[c].news.push(.Returned { ticket, chat, message })
+            }
+        }
+        .Move { id, to } => b.rooms[i].talk.queue.move_to(id, to)
+        .Now(id) => if works { b.rooms[i].talk.queue.hurry(id) } else {
+            if b.rooms[i].talk.queue.take(id) is .Some(next) { b.turn(i, next, now) }
+        }
+        .Resume => {
+            b.rooms[i].talk.queue.is_held = false
+            if works { return }
+            // Whoever goes on sees that the first one may have been sent.
+            if b.rooms[i].talk.queue.waiting.len() > 0 {
+                let first = b.rooms[i].talk.queue.waiting[0].id
+                b.rooms[i].talk.queue.give_back(first)
+            }
+            b.go_on(i, now)
+        }
+    }
+}
+/// The messages that the turn of this chat should have. They count as given from here on, so this has to be written
+/// down before the agent gets them.
+pub fn Book.hand_over(mut b: Book, chat: ChatId) -> Vec<Waiting> {
+    let i = b.place(chat) ?? return []
+    if !(b.rooms[i].talk.phase is .Working) { return [] }
+    let all = b.rooms[i].talk.queue.hand_over()
+    if !all.is_empty() {
+        b.rooms[i].talk.touch_queue()
+        b.mark(chat)
+    }
+    all
+}
+/// Messages that wait with an image that has no copy yet. The one that it was pasted as doesn't stay.
+pub fn Book.lent(b: Book) -> Vec<(ChatId, Waiting)> {
+    let out: Vec<(ChatId, Waiting)> = []
+    for r in b.rooms {
+        for w in r.talk.queue.waiting {
+            let lent = w.message.files.any({ f => f.is_lent() && f.source.is_empty() })
+            if lent { out.push((r.chat.id.clone(), w.clone())) }
+        }
+    }
+    out
+}
+/// Where the files of a message that waits are now.
+pub fn Book.keep_files(mut b: Book, chat: ChatId, id: u64, files: Vec<Attachment>) {
+    let i = b.place(chat) ?? return
+    let at = b.rooms[i].talk.queue.place(id) ?? return
+    b.rooms[i].talk.touch_queue()
+    b.rooms[i].talk.queue.waiting[at].message.files = files.clone()
+    b.mark(chat)
 }
 
 /// What the harness reports about the turn that runs in a chat.
