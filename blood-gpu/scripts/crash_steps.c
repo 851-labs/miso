@@ -1,4 +1,4 @@
-// Ends a program between any two steps that change a disk, for crash_trials.py. It is put into the program with
+// Ends a program between any two steps that change a disk, for tools/crash_trials. It is put into the program with
 // DYLD_INSERT_LIBRARIES, so that the program itself has nothing for it. STOP_AT is the step that doesn't happen any
 // more, and STEPS_TO is where the number of steps goes when the program ends by itself.
 #include <copyfile.h>

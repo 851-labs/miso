@@ -1,0 +1,142 @@
+/// The folders of a trial, and the files that are in them before each start.
+namespace tools.crash_trials
+
+shareable extern service Marks {
+    fn set(path: std.ffi.CStr, name: std.ffi.CStr, value: [u8], position: u32, how: i32) -> i32 = "setxattr"
+    fn get(path: std.ffi.CStr, name: std.ffi.CStr, mut value: [u8], position: u32, how: i32) -> i64 = "getxattr"
+}
+priv const MARK: std.ffi.CStr = c"org.miso.trial"
+/// What the system keeps on a disk.
+priv const ITS_OWN: [str; 5] = [".fseventsd", ".Spotlight-V100", ".Trashes", ".TemporaryItems", ".DS_Store"]
+/// HFS+ also shows folders that aren't there for anybody.
+fn is_its_own(name: str) -> bool { is_one_of(name, ITS_OWN) || name.contains("HFS+ Private") }
+fn is_one_of(name: str, all: [str]) -> bool {
+    for a in all { if a == name { return true } }
+    false
+}
+const FOLDERS: [str; 5] = ["a", "a/deep", "b", "b/deep", "c"]
+const FILES: [str; 7] = ["a/x.txt", "a/deep/x.txt", "a/deep/y.txt", "b/x.txt", "b/deep/x.txt", "c/z.txt", "x.txt"]
+/// This one is written in more than one step.
+priv const BIG: str = "a/deep/y.txt"
+/// When every file was changed last, in seconds.
+const CHANGED: i64 = 1_600_000_000
+/// So much of its text is the mark of a file.
+priv const MARKED: u64 = 100
+
+fn mark(path: str, value: [u8]) needs { Marks } fails { std.sys.IoError } {
+    let done = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) ?? fail std.sys.io(.Invalid, path)
+        Marks.set(name, MARK, value, 0, 0)
+    }
+    if done != 0 { fail std.sys.io(.Other { code: 0 }, "$path takes no mark") }
+}
+fn mark_of(path: str) -> Vec<u8> needs { Marks } {
+    let room = Vec.filled<u8>(256, 0)
+    let size: i64 = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) ?? return []
+        Marks.get(name, MARK, mut room.slice_mut(0, 256), 0, 0)
+    }
+    if size <= 0 { [] } else { room.slice(0, size.to_u64()) }
+}
+
+pub struct Place {
+    priv top: str
+    priv home: str
+    priv data: str
+    priv disk: str
+    priv list: str
+    priv steps: str
+    priv known: Vec<Known>
+}
+/// A file as it is before each start.
+struct Known { path: str, name: str, text: Vec<u8> }
+fn Known.mark(k: Known) -> [u8] { k.text.view_of()[0..std.num.min(MARKED, k.text.len())] }
+/// How a start ended. A signal is a negative number.
+struct Run { code: i64, steps: u64, said: str }
+
+fn Place.at(top: str) -> Place {
+    let home = "$top/home"
+    let disk = "$home/far"
+    let known: Vec<Known> = []
+    for (folder, word) in [(home.clone(), "home"), (disk.clone(), "far")] {
+        for f in FILES {
+            let line = "text of $word/$f\n"
+            let text = if f == BIG { std.text.repeat(line, 20_000) } else { line.clone() }
+            known.push(Known { path: "$folder/$f", name: "$word/$f", text: std.bytes.of_str(text) })
+        }
+    }
+    Place { top: top.clone(), home, data: "$top/data", disk, list: "$top/list", steps: "$top/steps", known }
+}
+fn Place.attach(p: Place, kind: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(p.disk)?
+    let image = "${p.top}/disk.sparseimage"
+    let create = ["create", "-quiet", "-type", "SPARSE", "-size", "60m", "-fs", kind.clone(), "-volname", "FAR", image.clone()]
+    let attach = ["attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint", p.disk.clone(), image]
+    if !tools.common.run("/usr/bin/hdiutil", create).ok || !tools.common.run("/usr/bin/hdiutil", attach).ok {
+        fail std.sys.io(.Other { code: 0 }, "no disk of the kind $kind")
+    }
+}
+fn Place.detach(p: Place) needs { std.sys.Process } {
+    let _ = tools.common.run("/usr/bin/hdiutil", ["detach", "-quiet", "-force", p.disk.clone()])
+}
+fn Place.has_disk(p: Place) -> bool needs { std.sys.Fs } {
+    // Then it counts as there.
+    let disk = std.sys.Fs.stat(p.disk) ?? return std.sys.Fs.exists(p.disk) ?? true
+    let home = std.sys.Fs.stat(p.home) ?? return true
+    disk.dev != home.dev
+}
+
+fn Place.fill(p: Place) needs { std.sys.Fs, Marks } fails { std.sys.IoError } {
+    for folder in [p.home.clone(), p.disk.clone(), p.data.clone()] {
+        std.sys.Fs.make_dir_all(folder)?
+        for e in std.sys.Fs.list(folder)? {
+            let path = "$folder/${e.name}"
+            if is_its_own(e.name) || path == p.disk { continue }
+            clear(path, e.kind is .Dir)?
+        }
+    }
+    for top in [p.home.clone(), p.disk.clone()] {
+        for name in FOLDERS {
+            std.sys.Fs.make_dir_all("$top/$name")?
+            mark("$top/$name", b"folder")?
+        }
+    }
+    let changed: std.sys.FileTime = .At(std.time.Timestamp { ns: CHANGED * 1_000_000_000 })
+    for k in p.known {
+        std.sys.Fs.write(k.path, k.text.clone())?
+        mark(k.path, k.mark())?
+        std.sys.Fs.set_times(k.path, changed, changed)?
+    }
+}
+priv fn clear(path: str, is_folder: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // On a disk without attributes the companion of a file goes with it, and is missed then.
+    for _ in 0..20 {
+        let done = if is_folder { try std.sys.Fs.remove_tree(path) } else { try std.sys.Fs.remove(path) }
+        if done is .Err(e) && !(e.kind is .NotFound) { fail e }
+        if (try std.sys.Fs.lstat(path)) is .Err(_) { return }
+    }
+    fail std.sys.io(.NotEmpty, path)
+}
+/// Puts all files back, and starts with a list.
+fn Place.start_with(p: Place, words: str, program: str, steps: str, stop: u64) -> Run needs {
+    std.sys.Fs, std.sys.Process, Marks
+} fails { std.sys.IoError } {
+    p.fill()?
+    std.sys.write_text(p.list, words)?
+    p.run(program, steps, stop)?
+}
+/// `stop` is the step that doesn't happen any more, or nothing.
+fn Place.run(p: Place, program: str, steps: str, stop: u64) -> Run needs {
+    std.sys.Fs, std.sys.Process
+} fails { std.sys.IoError } {
+    if std.sys.Fs.exists(p.steps)? { std.sys.Fs.remove(p.steps)? }
+    let c = std.sys.command(program)
+    // The first path that it gets has to be real, as in the app.
+    c.args = [p.home.clone(), p.data.clone(), p.disk.clone(), p.list.clone()]
+    c.env = .Some(["PATH=/usr/bin:/bin", "DYLD_INSERT_LIBRARIES=$steps", "STEPS_TO=${p.steps}", "STOP_AT=$stop"])
+    c.timeout_ns = 120_000_000_000
+    let o = std.sys.Process.run_status(c)?
+    let code: i64 = match o.status { .Code(c) => c.to_i64(), .Signal(n) => -n.to_i64(), .Unknown => -1 }
+    let count = std.num.parse_u64((tools.common.read(p.steps) ?? "0").trim()) ?? 0
+    Run { code, steps: count, said: "${o.stdout}${o.stderr}" }
+}
