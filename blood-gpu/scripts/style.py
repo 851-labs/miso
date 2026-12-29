@@ -54,6 +54,13 @@ scripts/style-allowance.json lets it have:
   cached   C that Blood keeps no test result for: assembly, or code that runs before `main`. Every test of every package
            that links it runs again after any change. pkg/ui/mac/offers_mac.h and stacks_mac.c show how to do without.
            Programs of tests don't count.
+  kinds    a package in apps/ whose package.blood doesn't begin with its kind, as `/// Part: …`, or that uses one of
+           its app that its kind may not use, or that has the name of a package in pkg/, which it would hide
+  room     in apps/, a folder with more than 10 files side by side, a file of more than 400 lines, or more than three files
+           of tests among the others of a full folder. Tests don't count otherwise.
+  joint    a window, a block or a `main` with more than three flows beside the files that each joint has, or whose `State`
+           has more than 30 fields. scripts/shape.py lists these files.
+  near     a package below that a file names in full: in `build_app.client` it is `changes.State`. Once for each file.
   docs     a file, command, option, environment variable or name in the code that README.md or docs/ mentions and
            that doesn't exist, a command of ./b that ./b help or docs/TOOLS.md leaves out, or a block of Blood code there, which nothing compiles: name a file instead
 
@@ -69,6 +76,7 @@ import sys
 import doc_claims
 import engine_files
 import reach
+import shape
 import shared_numbers
 
 UNCACHED = re.compile(r"^(?!\s*//).*(\b_?_?asm(?:__)?\b|__attribute__\(\((?:constructor|destructor)|\+\s*\(void\)\s*(?:load|initialize)\b)", re.M)
@@ -272,7 +280,7 @@ def bare_items(sources):
     """The items with neither `pub` nor `priv` that should have one, by package. `sources` has the code by path."""
     wrong = collections.defaultdict(list)
     files, abroad = collections.Counter(), collections.defaultdict(set)
-    for path, code in sources.items():
+    for path, code in shape.near(sources, map(called, manifests().values())).items():
         files.update(set(re.findall(r"\w+", code)))
         for name in re.findall(r"\w+(?:\.\w+)+", code):
             parts = name.split(".")
@@ -649,7 +657,7 @@ def uses():
         if package(target) != where:
             used[where].add(name_of[package(target)])
             continue
-        if in_feature(where) and where not in order:
+        if where.startswith("apps/") and where not in order:
             continue
         folders = [(path.split("/") + ["files"])[where.count("/") + 1] for path in (source, target)]
         folders = ["files" if f not in order.get(where, []) and is_plain(where, f) else f for f in folders]
@@ -669,8 +677,8 @@ def uses():
         deps, tests = (declared(manifest.read_text(), field) for field in ("deps", "test_deps"))
         for name in sorted(deps - used[where]):
             wrong[where].append(f"{where}/package.blood names `{name}`, which only its tests use, if anything")
-        # A small package of a feature needs no row: its folder says what it may use.
-        if in_feature(where) and where not in listed:
+        # A package of an app needs no row: its kind says what it may use.
+        if where.startswith("apps/") and where not in listed:
             continue
         if {a for a, _ in names(listed.get(where, ""))} != deps | tests:
             wrong[where].append(f"{where}: docs/STRUCTURE.md and package.blood name different packages")
@@ -788,6 +796,20 @@ def findings(with_reach):
             found[where, rule] += sorted(set(all_))
     for where, all_ in layout().items():
         found[where, "layout"] += all_
+    files = manifests()
+    where_is = {called(file): where for where, file in files.items()}
+    named = {
+        where: {where_is[name] for name in declared(file.read_text(), "deps") if name in where_is}
+        for where, file in files.items()
+    }
+    inside = {path: code for path, code in sources.items() if path.startswith("apps/")}
+    whole = {path: texts[path] for path in inside}
+    for rule, wrong in (
+        ("kinds", [*shape.packages(files, named), *shape.hidden(files, called)]), ("room", shape.room(whole, package)),
+        ("joint", shape.joints(inside, files)), ("near", shape.far_names(inside, files, called, package)),
+    ):
+        for where, line in wrong:
+            found[where, rule].append(line)
     found["docs", "docs"] += dict.fromkeys(doc_claims.wrong(ROOT))
     for wrong in engine_files.differences(engine_files.upstream()):
         found["pkg/ui", "engine"].append(wrong)

@@ -71,11 +71,42 @@ An app that works with files, programs or the network has two ends, and a folder
 | `apps/NAME/server` | What reads and changes files and runs programs. It has no window |
 | `apps/NAME/shared` | What both know: the questions and answers between them, the types in these, the services, and samples of them. Keep it small |
 
-The client and the server never use each other, only `shared`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it through a stream, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the servers of Miso Code and Miso Terminal both have them. Inside each folder there is a folder for each feature that keeps its own state and can be drawn or tested without the rest. The rest stays together. `./b style` checks the sides.
+The client and the server never use each other, only `shared`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it through a stream, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the servers of Miso Code and Miso Terminal both have them. Inside each folder are packages, as the next part says. `./b style` checks the sides.
 
-`./b style` checks that a model uses only models, and that screens never use a live package. The compiler refuses packages that go in a circle.
+In `pkg`, `./b style` checks that a model uses only models, and that screens never use a live package. The compiler refuses packages that go in a circle.
 
 **The name of a package is its path** without `apps` or `pkg`, with a dot for each `/` and `_` for `-`: `apps/file-explorer/server/browser` is `file_explorer.server.browser`, and `pkg/settings/files` is `settings.files`. So a name says where to look. `./b style` checks that too.
+
+## Packages in an app
+
+A folder is a package that does one thing. Its name says what, the first line of its `package.blood` says it in a sentence, and the compiler keeps others out. `./b tree` prints these lines for all apps, and `./b tree build-app` for one. Each begins with the kind of the package, as in `/// Part: what the turns of a chat changed.`
+
+| Kind | What it is | May use, of its app |
+|---|---|---|
+| Words | What two ends say to each other: ids, records, a `service` with what can be asked, and its `samples` | words |
+| Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/build-app/client/chrome`. It may have a service of its own with its layers | words, tools |
+| Model | What is known now, and who may change it: the answers of a service, or the state that a server guards | words, tools, models |
+| Part | What a person sees and would name, such as `apps/build-app/client/sidebar` | words, tools, models, parts |
+| Subject | One job of a server | words, tools, models, subjects |
+| Line | The layer behind a service: a connection, the disk, the clipboard | words, tools |
+| Joint | Puts the others together: a window, a block that a tab or a pane shows, or a `main` | all, and only a joint uses a joint |
+
+Packages in `pkg` are for all of them, and tests may use anything.
+
+1. **What must be kept is a package.** Only that seals `priv` fields, makes `deps` say what is used, and refuses circles. A folder inside a package only sorts files. It is for packages with more than 10 files, and for folders that callers name as a namespace, such as `file_explorer.client.layouts.grid`. The first line of its main file says what is in it.
+2. **A part never names a joint.** It is given what it needs, asks services through `needs`, and says with `Out` what others should do. To change another part it has that one in `deps` and takes it as a `mut` argument.
+3. **What is known has one owner.** The model has the answers, and nothing that a person chose. What is chosen belongs to the part with the list. Arguments are single fields of the joint, as in `s.changes.on(s.known, move m, mut c)`, never a method of the whole joint, which Blood refuses, and never copies. Or they are one struct such as `Now` in `apps/build-app/client/sidebar/state.blood`, made in the call, with a `view` of whatever is long.
+4. **A joint has the same files everywhere:** `state`, `update` with an arm for each message and what each `Out` means, `window` or `draw`, `commands`, `menus`, `settings`, `layout` for where things are, and flows. A flow goes through several parts and has a file with its name, such as `send`. More than three flows go to `flows/`. What only a flow remembers is one struct in its file, and one field of the `State`.
+5. **A file is named for what it holds.** What shows has a file for each thing on screen, with its drawing and its messages, such as `list` and `sheet`. A small package is one file with its own name.
+6. **Room:** at most 10 files side by side and 400 lines in one, without tests. More than three files of tests go to `tests/`.
+7. **One thing has one name on every side,** and no package in an app is called like one in `pkg`, which it would hide.
+8. **Near names are short.** In `build_app.client` it is `changes.State`. This works for packages below, and not for those beside or above.
+9. **Tests live with what they test.** Tests of a joint see a part by what shows, or through a `pub fn` whose comment says that it is for tests.
+10. **In a server the model has the state and guards it.** A subject takes what it changes as `mut`. If the state is in a lock, it takes the `Mutex`, copies out, works without the lock, and puts back. Moving code changes no check of a fence.
+
+**When not to cut.** A cut is right if one sentence says what the package is, its `on` takes at most three things from the joint or one struct, and the joint gets shorter by more than the glue is long. Otherwise it stays a file or a flow, and that is no fault. This beats the numbers.
+
+`./b style` checks the kinds, who uses whom, the room, the files of joints and near names. `scripts/shape.py` has these rules.
 
 ## A part of the screen
 
@@ -93,7 +124,7 @@ The owner joins a part with `v.scope(key, OwnerMsg.Part)` for drawing and `cmds.
 
 - **A control or a token** that two screens need: `pkg/kit`, with a section in Pixelbook.
 - **An app:** see below.
-- **A feature:** a folder in its app’s folder. If it has `screens` or `live`, `workspace.blood` gets a line for the folder. [SERVICES.md](SERVICES.md) has the pattern.
+- **A feature:** a package in `client`, `server` or `shared` of its app, of one of the kinds above. A folder with packages in it needs a line in `workspace.blood`. [SERVICES.md](SERVICES.md) has the pattern.
 - **A flag, a replay step or a number in the report:** `pkg/replay`.
 - **What every app needs** of layout, text, input or rendering: `pkg/ui`. It follows upstream, so keep changes there small.
 
@@ -104,7 +135,7 @@ A folder in `apps` with a `main.blood` that uses `pkg/replay` is an app: `./b NA
 1. `apps/NAME/package.blood`: the name, `entry`, `caps`, and what it uses, with `ui`, `kit` and `replay` among it. Its first line is what `./b help` says of the app. Keep the empty `ffi` of `apps/git/package.blood`, which `./b drive` needs.
 2. `apps/NAME/client`: `State` with a `replay.tools.Tools`, `Msg`, `windows`, `draw_window` and `on`. In `apps/git/client` they are in `state.blood`, `window.blood` and `update.blood`. `apps/NAME/main.blood` has `main`, which joins the ends. Take over the half of it that shows samples, and of `configure` in `args.blood` what reads the options. `pkg/replay/start.blood` has what every `main` begins with.
 3. Its first feature: what it knows and asks for in `apps/NAME/shared/FEATURE`, what it draws in `apps/NAME/client/FEATURE`, and what does the work in `apps/NAME/server/FEATURE`. `apps/NAME/client/connection` joins the last two. `workspace.blood` gets `"apps/NAME/*"`, and `"apps/NAME/client/*"` and the like for the folders in them.
-4. On this page: a row in the first table, one with what it uses and one with its folders.
+4. On this page: a row in the first table.
 5. `./b check` and `./b style` say what is still missing.
 
 ### A setting
@@ -155,19 +186,10 @@ Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end 
 
 ## The packages
 
-A package uses only those below it, and a folder in a package only those after it. `files` are those beside `package.blood`, and those in a folder that has no namespace of its own and no place in the table. `./b style` compares both tables with the code, so change them together. The packages inside the folder of an app need no row in the first: their folder says whether they are a model, `screens` or `live`, and with it what they may use, and their `package.blood` lists it.
+A package uses only those below it, and a folder in a package only those after it. `files` are those beside `package.blood`, and those in a folder that has no namespace of its own and no place in the table. `./b style` compares both tables with the code, so change them together. The packages in `apps` need no row: their kind says what they may use, their `package.blood` lists it, and `./b tree` prints them.
 
 | Package | What it is | Uses |
 |---|---|---|
-| `apps/file-explorer` | The File Explorer: a window with a file browser in each tab | `core`, `ui`, `kit`, `replay`, `file_explorer.shared.browser`, `file_explorer.client`, `file_explorer.client.connection`, `file_explorer.client.pictures`, `file_explorer.client.outside`, `file_explorer.client.outside.live`, `file_explorer.client.drags`, `file_explorer.client.panels`, `file_explorer.client.views`, `file_explorer.client.views.live`, `file_explorer.server.browser`, `remote`, `disk`, `settings`, `settings.files`, `worker`, `bell`, `trial` |
-| `apps/code` | Miso Code, an editor for the files of one folder | `ui`, `kit`, `core`, `replay`, `code.client.window`, `code.client.connection`, `code.shared.project`, `code.shared.definitions`, `shell`, `shell.far`, `settings`, `settings.window`, `remote`, `disk`, `settings.files`, `worker`, `bell` |
-| `apps/git` | Miso Git, a window on a git repository with Lazygit's panels and keys | `ui`, `replay`, `git.client`, `git.client.connection`, `git.shared.repository`, `remote`, `core`, `worker`, `bell`, `trial` |
-| `apps/multiplexer` | Miso Multiplexer, a window whose panes are apps of other processes | `multiplexer.panes`, `multiplexer.layout.live`, `multiplexer.layout`, `multiplexer.installed.live`, `multiplexer.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
-| `apps/multiplexer/layout` | The tabs of the multiplexer and the panes in them, as plain data | |
-| `apps/multiplexer/installed` | The apps that are installed in the multiplexer, and the service that installs and removes them | `core` |
-| `apps/build-app` | Miso, a window for Claude Code, Codex and OpenCode | `ui`, `kit`, `replay`, `build_app.client`, `build_app.client.connection`, `build_app.client.drafts`, `build_app.client.drafts.live`, `build_app.shared.conversation`, `build_app.shared.files`, `build_app.shared.shells`, `settings`, `settings.files`, `disk`, `remote`, `core`, `worker`, `bell` |
-| `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.far`, `shell`, `remote`, `worker`, `bell`, `ui` |
-| `apps/pixelbook` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `pierre_icons`, `material_icons`, `text`, `ui` |
 | `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
 | `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
@@ -206,9 +228,6 @@ A package uses only those below it, and a folder in a package only those after i
 
 | Package | Folders |
 |---|---|
-| `apps/code` | files |
-| `apps/file-explorer` | files |
-| `apps/git` | files |
 | `apps/pixelbook` | files, `window`, `page`, `sections`, `parts` |
 | `pkg/settings` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |

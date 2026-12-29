@@ -14,6 +14,7 @@ COMMANDS = {
         ("check", "type-check everything, with the tests and as an app is built"),
         ("test [PATH ...]", "run the tests of a package, a folder or a file, or all of them"),
         ("style [--shrink] [--reach]", "the rules for our code and docs, see scripts/style.py"),
+        ("tree [APP]", "what each package of an app is, or of all apps"),
         ("sanitize [asan|ubsan|tsan] [PATH ...]", "memory errors, undefined behavior and data races in our C"),
         ("crash-trials [--lists N] [--kinds ...]", "end file jobs in the middle and look for losses, on throwaway disks"),
         ("pack APP", "build an app into build/APP.miso-app, a file that multiplexer install takes"),
@@ -40,7 +41,9 @@ def apps(root=ROOT):
         manifest = main.parent / "package.blood"
         text = manifest.read_text() if manifest.exists() else ""
         if re.search(r'name: "replay"', text):
-            found[main.parent.name] = text.split("\n")[0].lstrip("/ ") if text.startswith("///") else ""
+            # The first word is the kind of the package, for scripts/shape.py.
+            says = re.sub(r"^/// \w+: ", "", text.split("\n")[0]) if text.startswith("///") else ""
+            found[main.parent.name] = says[:1].upper() + says[1:]
     return found
 
 

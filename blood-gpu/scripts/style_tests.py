@@ -130,7 +130,8 @@ test "a word has a weight" {
     for n in [1u64, 2] { if n > 1 { assert checked(n) is .Ok(_) } }
 }
 ''',
-    "apps/one/package.blood": '''Package {
+    "apps/one/package.blood": '''/// Joint: an app.
+Package {
     name: "one"
     caps: [.Fs]
     deps: [
@@ -154,20 +155,20 @@ fn main() {
 
 pub fn under() -> str { "under" }
 ''',
-    "apps/one/notes/package.blood": 'Package { name: "one.notes", caps: [], deps: [Dep { name: "words" }] }\n',
+    "apps/one/notes/package.blood": '/// Words: a note.\nPackage { name: "one.notes", caps: [], deps: [Dep { name: "words" }] }\n',
     "apps/one/notes/notes.blood": '''namespace one.notes
 
 pub struct Note { pub title: str }
 pub fn Note.word(n: Note) -> words.Word { words.Word.of(n.title) }
 ''',
     "apps/one/notes/screens/package.blood":
-        'Package { name: "one.notes.screens", caps: [], deps: [Dep { name: "one.notes" }] }\n',
+        '/// Tool: draws it.\nPackage { name: "one.notes.screens", caps: [], deps: [Dep { name: "one.notes" }] }\n',
     "apps/one/notes/screens/screens.blood": '''namespace one.notes.screens
 
 pub fn drawn(n: one.notes.Note) -> str { n.title.clone() }
 ''',
     "apps/one/notes/live/package.blood":
-        'Package { name: "one.notes.live", caps: [.Fs], deps: [Dep { name: "one.notes" }] }\n',
+        '/// Line: the disk.\nPackage { name: "one.notes.live", caps: [.Fs], deps: [Dep { name: "one.notes" }] }\n',
     "apps/one/notes/live/live.blood": '''namespace one.notes.live
 
 pub fn is_kept(n: one.notes.Note) -> bool needs { std.sys.Fs } {
@@ -175,7 +176,7 @@ pub fn is_kept(n: one.notes.Note) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(n.title) ?? false
 }
 ''',
-    "apps/two/package.blood": 'Package { name: "two", caps: [], deps: [Dep { name: "words" }] }\n',
+    "apps/two/package.blood": '/// Joint: another.\nPackage { name: "two", caps: [], deps: [Dep { name: "words" }] }\n',
     "apps/two/main.blood": '''namespace two.main
 
 fn main() { let _ = dbg("${words.level(.Loud, 0)} ${words.is_plain(.Odd)} ${words.first(.None)} ${words.prose()}") }
@@ -222,9 +223,9 @@ BAD = [
         'Package { name: "other", caps: [] }\n'),
     ("layout", "pkg/misnamed", "no app needs it", "pkg/misnamed/package.blood", ""),
     ("layout", "apps/two", "which belongs to one", "apps/two/package.blood",
-        ('"idle" }', '"idle" }, Dep { name: "one.notes" }')),
+        ('"idle" }', '"idle" }, Dep { name: "one.notes" }, Dep { name: "two.words" }')),
     ("layout", "apps/one/notes/deep", "only `screens` and `live`", "apps/one/notes/deep/package.blood",
-        'Package { name: "one.notes.deep", caps: [] }\n'),
+        '/// Words: deep.\nPackage { name: "one.notes.deep", caps: [] }\n'),
     ("layout", "strays", "packages are in", "strays/a.blood", "namespace strays\n"),
     ("cases", "pkg/words", "`!` before several cases", "pkg/words/words.blood",
         "pub fn is_calm(t: Tone) -> bool { !(t is .Loud | .Odd) }\n"),
@@ -263,6 +264,15 @@ BAD = [
     ("numbers", "pkg/words", "FAR is 1099511627776, and 5 in", "pkg/words/native.blood", ("1_099_511_627_776", "5")),
     ("numbers", "pkg/words", "UI_WIDE is 16, and 17 in", "pkg/words/native.blood", ("16u32", "17u32")),
     ("numbers", "pkg/words", "PREFIX is .part-, and .piece- in", "pkg/words/native.blood", (".part-", ".piece-")),
+    ("kinds", "apps/one/notes", "is a Words and uses apps/one/marks/screens, a Part", "apps/one/notes/notes.blood", ""),
+    ("kinds", "apps/two/words", "begins without its kind", "apps/two/words/package.blood",
+        'Package { name: "two.words", caps: [] }\n'),
+    ("kinds", "apps/two/words", "hides the package `words`", "apps/two/words/package.blood", ""),
+    ("room", "apps/two", "11 files side by side", "apps/two/f1.blood", ""),
+    ("room", "apps/two", "f1.blood has 402 lines", "apps/two/f1.blood", ""),
+    ("joint", "apps/two", "flows beside its own files", "apps/two/f1.blood", ""),
+    ("joint", "apps/two", "State has 31 fields", "apps/two/state.blood", ""),
+    ("near", "apps/two", "is `words` here", "apps/two/f1.blood", ""),
     ("docs", "docs", "there is no gone.blood", "docs/ENGINE.md", ""),
     ("docs", "docs", "there is no nowhere.blood", "docs/STRUCTURE.md", "\nSee `nowhere.blood`.\n"),
     ("docs", "docs", "there is no one/main.blood", "docs/STRUCTURE.md", "\nSee `one/main.blood`.\n"),
@@ -281,13 +291,18 @@ BAD = [
 # What the offences above need around them.
 AROUND = {
     "workspace.blood": ('"apps/one/notes/*"', '"apps/one/notes/*", "apps/one/marks/*"'),
-    "apps/one/marks/screens/package.blood": 'Package { name: "one.marks.screens", caps: [] }\n',
+    "apps/one/marks/screens/package.blood": '/// Part: marks.\nPackage { name: "one.marks.screens", caps: [] }\n',
     "apps/one/marks/screens/screens.blood": "namespace one.marks.screens\n\npub fn mark() -> u64 { 1 }\n",
     "apps/one/notes/notes.blood": "pub fn Note.marked(n: Note) -> u64 { one.marks.screens.mark() }\n",
     "apps/one/above/above.blood": "pub fn high() -> u64 { 1 }\n",
     "apps/one/aside/aside.blood": "namespace one.aside\n\npub fn far() -> u64 { 1 }\n",
     "pkg/words/words_tests.blood": "fn tried() -> u64 { 3 }\n",
     "apps/two/main.blood": "pub fn others() -> u64 { words.abroad() + one.notes.Note { title: \"\" }.title.len() }\n",
+    "apps/two/words/words.blood": "namespace two.words\n\npub const TWO: u64 = 2\n",
+    "apps/two/f1.blood": "namespace two\n\npub fn f1() -> u64 { two.words.TWO }\n" + "// more\n" * 399,
+    **{f"apps/two/f{n}.blood": f"namespace two\n\npub fn f{n}() -> u64 {{ {n} }}\n" for n in range(2, 10)},
+    "apps/two/state.blood":
+        "namespace two\n\npub struct State {\n" + "".join(f"    pub a{n}: u64\n" for n in range(31)) + "}\n",
     "pkg/idle/idle.blood": "namespace idle\n\npub fn one() -> u64 { 1 }\n",
     "pkg/misnamed/misnamed.blood": "namespace other\n",
     "apps/one/notes/deep/deep.blood": "namespace one.notes.deep\n",

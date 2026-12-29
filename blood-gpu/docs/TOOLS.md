@@ -23,6 +23,7 @@
 python3 scripts/measure.py   # time clean and incremental builds, about a minute
 ./b headers                  # write the headers that the engine's C and Metal share with its Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
+./b tree git                 # what each package of an app is, or of all apps without a name
 ./b style                    # the rules for our code and these documents: `scripts/style.py` lists them
 ```
 
