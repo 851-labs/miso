@@ -7,6 +7,7 @@
 - Code in a text that goes on in the next line has the same room around both parts, and a flag such as `--force` stays whole, in the Metal prototype.
 - Show the keys that send a message as ↩ and ⌘↩ in the settings of Miso, in the Metal prototype.
 - The lines that stay at the top of the code editor end in a thin line, where nothing lies over the code, in the Metal prototype.
+- Scroll bars and the fades at the ends of a row of tabs no longer flicker while something scrolls under the pointer, in the Metal prototype.
 - The mark of Codex in Miso has the colors of its maker, from lavender at the top to deep blue at the bottom, in the Metal prototype.
 - Thin lines stand between the tabs of glass that aren't chosen, as in Safari, in the Metal prototype.
 - Agents of Miso keep working when Miso is updated under them. Their server crashed at the next picture before, in the Metal prototype.
