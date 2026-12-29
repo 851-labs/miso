@@ -10,6 +10,7 @@
 
 #if UI_LINUX_HAS_SHELL
 UI_LINUX_DEP_LIB("wayland-client");
+UI_LINUX_DEP_LIB("wayland-cursor");
 UI_LINUX_DEP_LIB("xkbcommon");
 UI_LINUX_DEP_LIB("xcb");
 #if UI_LINUX_HAS_XRANDR
@@ -182,6 +183,11 @@ UI_LINUX_INTERNAL uint64_t mono_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
 }
+
+// probe_linux.inc: the clock of the app can stop and leave time out.
+static _Atomic uint64_t g_clock_stopped_ns, g_clock_skew_ns;
+static void probe_frame(uint64_t us);
+uint64_t blood_ui_probe_clock(void);
 
 static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, HostEvent ev) {
     if (head != *tail) {
@@ -1586,6 +1592,7 @@ static uint64_t present_scene(uint64_t host, const UiLinuxScene *scene, uint64_t
     if (s->kind != UI_SURFACE_HEADLESS) add_own_scene(s, &whole);
     pictures_collect(s, scene);
     uint64_t us = ui_gpu_render_scene(s->gpu, &whole);
+    if (us > 0) probe_frame(us);
     // No frame, no commit: the compositor will never answer this request.
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
     if (us > 0) s->wl_scale_pending = false;
@@ -1822,8 +1829,13 @@ static bool match_scripted_headless(void *ptr, void *ctx) {
     return scripted;
 }
 
+static uint64_t app_clock(void) {
+    uint64_t stopped = atomic_load(&g_clock_stopped_ns);
+    return stopped ? stopped : mono_ns() - atomic_load(&g_clock_skew_ns);
+}
+
 uint64_t blood_ui_now_ns(void) {
-    return ui_host_table_for_each(&g_shells, match_scripted_headless, NULL) ? 0uLL : mono_ns();
+    return ui_host_table_for_each(&g_shells, match_scripted_headless, NULL) ? 0uLL : app_clock();
 }
 
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
@@ -2340,12 +2352,40 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
 UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
 #endif
 
+// The clipboard of probe_linux.inc, for tests.
+static atomic_bool g_own_board;
+static pthread_mutex_t g_own_board_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_own_board_text;
+static size_t g_own_board_len;
+static uint64_t own_board_write(const uint8_t *text, size_t len) {
+    uint8_t *own = malloc(len + 1u);
+    if (!own) return 0uLL;
+    if (len) memcpy(own, text, len);
+    pthread_mutex_lock(&g_own_board_mu);
+    free(g_own_board_text);
+    g_own_board_text = own;
+    g_own_board_len = len;
+    pthread_mutex_unlock(&g_own_board_mu);
+    return 1uLL;
+}
+static uint64_t own_board_read(uint8_t *out, uint64_t cap) {
+    pthread_mutex_lock(&g_own_board_mu);
+    uint64_t n = g_own_board_len;
+    if (out && cap) {
+        if (n <= cap && n) memcpy(out, g_own_board_text, n);
+        else n = 0uLL;
+    }
+    pthread_mutex_unlock(&g_own_board_mu);
+    return n;
+}
+
 // Windowed hosts delegate to Wayland wl_data_device or X11 CLIPBOARD (with a per-window local
 // buffer while owning the selection or when the protocol is unavailable). Headless shells return 0
 // to match macOS (!s->window) and Windows (s->headless) data-loss guards.
 uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0uLL;
+    if (atomic_load(&g_own_board)) return own_board_read(out, cap);
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_read(s, out, cap);
     if (s->kind == UI_SURFACE_XCB) return x11_clipboard_read(s, out, cap);
     return 0uLL;
@@ -2355,6 +2395,7 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     BORROW_SHELL(s, host);
     if (!s || s->dead || (len > 0uLL && !text) || len > (4uLL * 1024uLL * 1024uLL)) return 0uLL;
     if (len > 0uLL && ui_utf8_clamp(text, (size_t)len, (size_t)len) != (size_t)len) return 0uLL;
+    if (atomic_load(&g_own_board)) return own_board_write(text, (size_t)len);
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_write(s, text, (size_t)len);
     if (s->kind == UI_SURFACE_XCB) return x11_clipboard_write(s, text, (size_t)len);
     return 0uLL;
@@ -2366,6 +2407,7 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
 #include "frame_linux.inc"
 #include "menu_linux.inc"
 #include "files_linux.inc"
+#include "probe_linux.inc"
 
 #else
 #error "pkg/ui needs the development packages of Wayland, xcb and xkbcommon on Linux, see pkg/ui/README.md"
