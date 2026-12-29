@@ -97,6 +97,7 @@ SHOWN = {
 ALONE = {
     "pkg/appkit": "only the kit's tests use it",
     "pkg/remote/proof": "only tests use it, of every app with a server",
+    "pkg/remote/lasting": "the servers of Miso Terminal and the File Explorer are about to use it as well",
     "pkg/interface_icons": "symbols for any app, though only the File Explorer needs one so far",
 }
 # The gallery: what its alerts ask about is made up.
@@ -115,6 +116,7 @@ KINDS = {
     "apps/file-explorer/server/crash-tester": "live",
     "pkg/trial": "live",
     "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live", "pkg/remote": "live", "pkg/remote/proof": "model",
+    "pkg/remote/lasting": "live",
     "pkg/file_names": "model", "pkg/file_names/live": "live",
     "pkg/shell": "model", "pkg/shell/far": "live", "pkg/shell/live": "live", "pkg/shell/tab": "screens", "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/settings/window": "screens", "pkg/settings/page_icons": "screens", "pkg/worker": "live",
 }

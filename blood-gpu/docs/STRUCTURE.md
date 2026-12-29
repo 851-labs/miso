@@ -214,6 +214,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/bell` | Wakes the window of an app from its workers | `worker` |
 | `pkg/worker` | A queue to a worker in the background, and what comes back from it | nothing |
 | `pkg/remote` | A `worker.Line` whose worker is in another process, over a stream | `worker` |
+| `pkg/remote/lasting` | A server that goes on without the app that started it, and the way to it | `remote`, `worker`, `private_files` |
 | `pkg/remote/proof` | For tests: what two processes say to each other, as bytes and back | nothing |
 | `pkg/trial` | Which folders an app may use while someone tries it out: throwaway ones, and never a real home | `wording` |
 | `pkg/file_names` | The files of a folder by name, and which ones a part of a name means | `wording` |

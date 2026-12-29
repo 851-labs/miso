@@ -114,7 +114,7 @@ What is lost with each, and what comes back, is in a `remote.Book` in `client/co
 
 In Miso:
 
-- `build_app.server --attach` is what `pkg/remote` starts. It looks for `build_app.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Build`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
+- `pkg/remote/lasting` has what a server needs that goes on without an app: its place with a lock and a socket, and the way to it. `build_app.server --attach` is what `pkg/remote` starts. It looks for `build_app.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Build`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
 - Folders and files are read by four tasks of the server, without its lock, so a slow disk holds up no message to an agent. The service is `build_app.shared.files.Look`, and it only reads.
 - The server ends ten seconds after the last window closed and the last agent stopped. The next window starts the one of its own version. An older one that is still at work is not disturbed: the new window says so.
 - Each turn is a new run of the harness, which goes on with its own session. `apps/build-app/server/harness` turns its lines into `Event`s, and needs no program for its tests. `apps/build-app/server/runs` starts the programs, with the environment of the person’s login shell.
