@@ -145,7 +145,7 @@ static uint64_t glass_key(UiMetal *m, const GlassPass *p, GlassUnder n, simd_flo
     for (uint32_t i = 0; i < n.quads; i++) {
         QuadInst q = quads[i];
         float around = 2.0f;
-        if (q.kind == 0u && !(q.flags & QUAD_FROST) && (float)q.shadow[3] > 0.0f) around += (float)q.shadow[0] * 2.5f + fabsf((float)q.shadow[1]);
+        if (q.kind == 0u && !(q.flags & QUAD_FROST) && (float)q.shadow[3] > 0.0f) around += (float)q.shadow[0] * 1.05f * sqrtf(0.5f * logf(fmaxf((float)q.shadow[3] * 255.0f, 2.0f))) + fabsf((float)q.shadow[1]);
         if (q.kind == QUAD_LIQUID) around = GLASS_SHADOW;
         if (!boxes_meet(box_grow(quad_box(&q), around), place)) continue;
         if (q.flags & UI_FLAG_CLIP_INDEX) {

@@ -221,6 +221,9 @@ static inline float shadow_rounded_box(float2 p, float2 half_size, float r, floa
     return clamp(mix(base, arc, corner_w), 0.0f, 1.0f);
 }
 
+// How far out a shadow can be seen: half of 1/255 is left of it there. `shadow_reach` in gpu/encode.blood is the same.
+static inline float shadow_reach(float blur, float alpha) { return blur * sqrt(0.5f * log(max(alpha * 255.0f, 2.0f))); }
+
 // How far a point is from a box with round corners. With `squircle` they are those of `corner_edge`.
 // `squircle_bend` in gpu/abi.blood has the same numbers for what such a box clips.
 static inline float sdf_rrect(float2 p, float2 half_size, float r, bool squircle) {
@@ -270,7 +273,7 @@ vertex QuadVOut quad_vs(
     float blur = float(q.shadow.x);
     float dy   = float(q.shadow.y);
     // Only a plain rect casts a shadow: a glass quad keeps its rim light in the shadow lanes.
-    float pad  = (q.kind == 0u && blur > 0.01f && float(q.shadow.w) > 0.001f) ? (blur * 2.4f + abs(dy) + 2.0f) : 1.5f;
+    float pad  = (q.kind == 0u && blur > 0.01f && float(q.shadow.w) > 0.001f) ? (shadow_reach(blur, float(q.shadow.w)) + abs(dy) + 2.0f) : 1.5f;
 
     float x0 = q.rect.x - pad;
     float y0 = q.rect.y - pad;
@@ -1555,6 +1558,36 @@ static inline float3 lens_seen(float2 pt, float2 mid, float2 half_size, float ra
     return mix(c, lens_line(c, float2(0.0f)), saturate(0.5f + e.d / px));
 }
 
+// How dark the shadow is that a ring along the rim of a lens throws, 4 points wide and 8 further down.
+static inline float lens_shadow(float ring_d, float strength) {
+    float ring = ring_d / 4.2426f;
+    return saturate(strength * (glass_fall(ring) - glass_fall(ring + 0.9428f)));
+}
+
+// The thumb of a slider while it is held, as AppKit has it on macOS 27.2: measured over plain colors, stripes and
+// ramps. Only the outer part of it bends, and it leaves the colors together. It comes and goes by `look.x` - 4 under
+// the white of the thumb, so what lies outside of that fades with it.
+static inline QuadFOut glass_clear(
+    float4 pos, float2 pt, float3 under, GlassAt a, float ring_d, float4 lanes, float px, float4 place, texture2d<float> sharp
+) {
+    bool dark = a.night > 0.5f, contrast = (uint(lanes.y) & 4u) != 0u;
+    float depth = max(-a.d, 0.0f), cov = saturate(0.5f - a.d / px), by = a.look.x - 4.0f;
+    float3 c = under;
+    if (cov > 0.0f) {
+        float2 at = pt - a.out * glass_bend(depth, 0.36f * a.half_min, 0.6f * a.half_min * by);
+        c = glass_grade(sharp.sample(GLASS_SAMPLER, at * place.zw - place.xy).rgb, 0.998f, 0.102f, 1.005f);
+        float lit = abs(a.out.y), glow = saturate(1.0f - depth / 6.74f) * lit;
+        float light = 0.407f * glow / (12.3333f - 11.3333f * glow) + 0.149f * lit * saturate((1.0f - depth) / px + 0.5f);
+        c += light * min(float(lanes.w), 1.0f) * (glass_shine(c, 0.0f) - c);
+    }
+    float line = (1.0f - cov) * saturate((1.0f - a.d) / px + 0.5f) * by;
+    float3 ink = contrast ? float3(dark ? 0.88f : 0.0f) : lens_line(under, a.out);
+    float shadow = lens_shadow(ring_d, (dark ? 0.4f : 0.15f) * lanes.z * by), hidden = cov + line;
+    c = max((saturate(c) * cov + ink * line) * (1.0f - shadow) + ign_dither(pos.xy) * hidden, float3(0.0f));
+    float k = a.clip * a.look.w, mask = (1.0f - (1.0f - hidden) * (1.0f - shadow)) * k;
+    return QuadFOut { float4(c * k, mask), float4(0.0f, 0.0f, 0.0f, mask) };
+}
+
 // The drop of clear glass that a held thumb turns into, as AppKit's switch has it on macOS 27.2: measured over waves,
 // stripes and plain colors, at its three sizes. All of it grows with the lens but the line, the light and the shadow.
 static inline QuadFOut glass_lens(
@@ -1566,6 +1599,7 @@ static inline QuadFOut glass_lens(
     float2 half_size = q.rect.zw * 0.5f, mid = q.rect.xy + half_size;
     float tall = 2.0f * a.half_min, radius = float(q.radii.x);
     float3 c = under;
+    if (a.look.x >= 4.0f) return glass_clear(pos, pt, under, a, ring_d, lanes, px, place, sharp);
     if (a.look.x >= 2.0f) {
         // The one under the words of tabs. The track has room to be drawn in by 9 points, and nothing else shows.
         GlassEdge e = glass_edge(pt - mid, half_size, radius);
@@ -1596,13 +1630,21 @@ static inline QuadFOut glass_lens(
     }
     float line = (1.0f - cov) * saturate((1.0f - a.d) / px + 0.5f);
     float3 ink = contrast ? float3(dark ? 0.88f : 0.0f) : lens_line(under, a.out);
-    // Its shadow is that of a ring along its rim, 4 points wide and 8 further down. It falls into the lens too.
-    float ring = ring_d / 4.2426f, shadow = saturate(0.1f * lanes.z * (glass_fall(ring) - glass_fall(ring + 0.9428f)));
-    float hidden = cov + line;
+    // Its shadow falls into the lens too.
+    float shadow = lens_shadow(ring_d, 0.1f * lanes.z), hidden = cov + line;
     c = max((saturate(c) * cov + ink * line) * (1.0f - shadow) + ign_dither(pos.xy) * hidden, float3(0.0f));
     float k = a.clip * a.look.w;
     float mask = (1.0f - (1.0f - hidden) * (1.0f - shadow)) * k;
     return QuadFOut { float4(c * k, mask), float4(0.0f, 0.0f, 0.0f, mask) };
+}
+
+// How far `p` is from a capsule that was `pull` times as wide before it was pulled into `half_size`, and which way out is.
+static inline float glass_pulled(float2 p, float2 half_size, float2 pull, thread float2 &out) {
+    GlassEdge e = glass_edge(p * pull, half_size * pull, half_size.y);
+    float2 slope = e.out * pull;
+    float steep = max(length(slope), 1e-4f);
+    out = slope / steep;
+    return e.d / steep;
 }
 
 #define GLASS_ARGS \
@@ -1633,6 +1675,15 @@ static inline QuadFOut glass_pixel(
     float4 lanes = float4(quads[ix[0]].shadow);
     bool lens = (uint(lanes.y) & 8u) != 0u;
     if (a.d < 1.0f || lens) shadows.y = glass_at(pt - float2(0.0f, 8.0f), quads, ix, count, clips, aa).d;
+    if (lens && a.look.x >= 4.0f) {
+        // It gives like a capsule that is pulled out of shape: its corners are as tall as it is, and `radius` wide.
+        device const QuadInst &q = quads[ix[0]];
+        float2 half_size = q.rect.zw * 0.5f, p = pt - q.rect.xy - half_size;
+        float2 pull = float2(half_size.y / max(float(q.radii.x), 0.5f), 1.0f);
+        a.d = glass_pulled(p, half_size, pull, a.out);
+        float2 out;
+        shadows.y = glass_pulled(p - float2(0.0f, 8.0f), half_size, pull, out);
+    }
     if (lens) return glass_lens(pos, pt, under, a, shadows.y, quads[ix[0]], lanes, u, place, sharp);
     if (a.d > -1.0f && a.look.z > 0.0f) {
         shadows.x = glass_at(pt - float2(0.0f, 8.0f * glass_drop(a.look.z)), quads, ix, count, clips, aa).d;

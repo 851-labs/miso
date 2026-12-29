@@ -188,6 +188,18 @@ int main(void) {
             for (uint32_t y = 22; y < 50u; y++) band += pixel(m, 105, y)[1] < 180u;
             CHECK(band >= least[i] && band <= most[i], "lens %d shows a band of %u", i, band);
         }
+        // The thumb of a slider leaves the track and its color alone but for a veil, and bends it only at the rim.
+        for (int held = 0; held < 2; held++) {
+            QuadInst thumb[3] = { rect(0, 0, W, H, 1, 1, 1), rect(20, 27, 85, 6, 0, 0, 1), glass(92.5f, 20, 25, 20, 1u) };
+            thumb[2].radii = (blood_f16x4){ 10, 10, 10, 10 };
+            thumb[2].border = (blood_f16x4){ 4 + held, 0, 0, 1 };
+            thumb[2].shadow[1] = 8;
+            show(m, thumb, 3u);
+            uint32_t tall = 0u;
+            for (uint32_t y = 21; y < 39u; y++) tall += pixel(m, 100, y)[2] < 180u;
+            CHECK(tall == 6u && pixel(m, 100, 30)[0] > 200u && pixel(m, 100, 30)[2] > 15u, "the thumb shows a track of %u", tall);
+            CHECK((pixel(m, 105, 40)[0] < 240u) == (held == 1), "the line around the thumb: %u", pixel(m, 105, 40)[0]);
+        }
         // More glass than a frame has room for is plain.
         static QuadInst many[MANY];
         for (uint32_t i = 0; i < MANY; i++) many[i] = glass(0, 0, 10, 10, 1u);
