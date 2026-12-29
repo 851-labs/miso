@@ -10,6 +10,10 @@ static uint32_t number_in(CFDictionaryRef all, CFStringRef key) {
     return n && CFNumberGetValue(n, kCFNumberSInt32Type, &value) && value > 0 ? (uint32_t)value : 0;
 }
 
+// An update replaces the folder of a server that runs. ImageIO asks for the main bundle, which is then nowhere to be
+// found, and crashes. Once found it stays known, so look for it while it is there.
+__attribute__((constructor)) static void know_bundle(void) { (void)CFBundleGetMainBundle(); }
+
 // `size` gets the width and the height in pixels. False if there is no image that this Mac can read.
 bool agents_picture_size(const uint8_t *path, uint64_t len, uint32_t *size, uint64_t room) {
     if (room < 2) return false;

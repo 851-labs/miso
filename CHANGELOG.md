@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agents of Miso keep working when Miso is updated under them. Their server crashed at the next picture before, in the Metal prototype.
 - The path over a file has menus, as in Xcode: click a folder or the file in it, or right-click, to see what lies beside it, go into any folder from there and open a file, in Miso and in Miso Code, in the Metal prototype.
 - All that an agent wrote between its steps shows in Miso when the steps are open, not only the first of it, in the Metal prototype.
 - OpenCode has its own mark in Miso, in the sidebar, the tabs, the message box and the menu to choose who works, in the Metal prototype.
