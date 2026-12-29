@@ -50,8 +50,9 @@ static bool is_alias(int dir, const char *name) {
 }
 
 // The folder that `path` is in, and the name there. -1 with ENOENT if a folder is missing, and with ELOOP if one is
-// something else.
-static int parent(int root, const char *path, bool makes, bool *alias, char name[NAME_MAX + 1]) {
+// something else. With `made` it makes those that are missing, and says how long the path of the first one is.
+static int parent(int root, const char *path, size_t *made, bool *alias, char name[NAME_MAX + 1]) {
+    const char *start = path;
     int at = fcntl(root, F_DUPFD_CLOEXEC, 0);
     while (at >= 0) {
         const char *end = strchr(path, '/');
@@ -70,8 +71,10 @@ static int parent(int root, const char *path, bool makes, bool *alias, char name
         if (alias && is_alias(at, name)) *alias = true;
         int how = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
         int next = openat(at, name, how);
-        if (next < 0 && errno == ENOENT && makes && (mkdirat(at, name, 0777) == 0 || errno == EEXIST)) {
-            next = openat(at, name, how);
+        if (next < 0 && errno == ENOENT && made) {
+            bool is_ours = mkdirat(at, name, 0777) == 0;
+            if (is_ours && *made == 0) *made = (size_t)(end - start);
+            if (is_ours || errno == EEXIST) next = openat(at, name, how);
         }
         int why = errno == ENOTDIR ? ELOOP : errno;
         close(at);
@@ -164,7 +167,7 @@ int32_t agents_file_look(const uint8_t *root, uint64_t root_len, const uint8_t *
     int top = root_of(root, root_len);
     if (top < 0) return -errno;
     bool alias = false;
-    int dir = parent(top, whole, false, &alias, name);
+    int dir = parent(top, whole, NULL, &alias, name);
     int why = dir < 0 ? errno : 0;
     close(top);
     int32_t r = DONE;
@@ -230,12 +233,13 @@ static int put_beside(int dir, const char *name, const char *part, int look, uin
     return r;
 }
 
-// Folders that nothing is in any more go too, as git does it.
-static void tidy(int top, char *path) {
+// Folders that nothing is in any more go too, as git does it, but none whose path is shorter than `least`.
+static void tidy(int top, char *path, size_t least) {
     char *cut, name[NAME_MAX + 1];
     while ((cut = strrchr(path, '/'))) {
         *cut = 0;
-        int dir = parent(top, path, false, NULL, name);
+        if (strlen(path) < least) return;
+        int dir = parent(top, path, NULL, NULL, name);
         if (dir < 0) return;
         int gone = unlinkat(dir, name, AT_REMOVEDIR);
         close(dir);
@@ -292,9 +296,11 @@ int32_t agents_file_put(const uint8_t *root, uint64_t root_len, const uint8_t *p
     State from = state_of((int32_t)from_look, from_id), to = {.look = (int)how[0]}, now;
     int top = root_of(root, root_len);
     if (top < 0) return -errno;
-    int dir = parent(top, whole, to.look != NOTHING && from.look == NOTHING, NULL, name);
+    size_t made = 0;
+    int dir = parent(top, whole, to.look != NOTHING && from.look == NOTHING ? &made : NULL, NULL, name);
     if (dir < 0) {
         int why = errno;
+        if (made) tidy(top, whole, made);
         close(top);
         return why == ELOOP ? OUTSIDE : why == ENOENT ? CHANGED : -why;
     }
@@ -311,7 +317,9 @@ int32_t agents_file_put(const uint8_t *root, uint64_t root_len, const uint8_t *p
     if (r == 0) r = exchange(dir, name, beside, from, to);
     if (r == 0) (void)fsync(dir);
     close(dir);
-    if (r == 0 && to.look == NOTHING && how[2]) tidy(top, whole);
+    if (r == 0 && to.look == NOTHING && how[2]) tidy(top, whole, 0);
+    // Nothing came into the folders that were made for it.
+    if (r != 0 && made) tidy(top, whole, made);
     close(top);
     return r;
 }
@@ -329,7 +337,7 @@ int32_t agents_file_settle(const uint8_t *root, uint64_t root_len, const uint8_t
     State from = state_of((int32_t)from_look, from_id), to = state_of((int32_t)to_look, to_id), now, aside;
     int top = root_of(root, root_len);
     if (top < 0) return -errno;
-    int dir = parent(top, whole, false, NULL, name);
+    int dir = parent(top, whole, NULL, NULL, name);
     int why = errno;
     close(top);
     // Without the folder nothing is left in it.
