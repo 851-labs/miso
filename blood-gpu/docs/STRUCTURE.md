@@ -52,6 +52,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The files of a chat, as a tree and as tabs | `apps/agents/client/files` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/agents/client/transcript`. It knows no conversation: `apps/agents/client/conversation` makes its rows |
 | What is typed for a chat and not sent, from one start to the next | `apps/agents/client/unsent.blood` says when, and `apps/agents/client/drafts/live` has the file |
+| The messages that wait over the composer | `apps/agents/client/queue`, and `apps/agents/client/waiting.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/agents/client/composer` |
 | Installing an app in the multiplexer, and the file that an app is | `apps/multiplexer/installed`. `apps/multiplexer/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
 | How the panes of the multiplexer share its window | `apps/multiplexer/layout` |
