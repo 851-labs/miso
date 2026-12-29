@@ -1,53 +1,125 @@
-/// Does what the File Explorer asks for, with the files that its own command line names:
+/// Does what the windows of the File Explorer ask for, with the files that its own command line names:
 ///
-///     file_explorer.server --own [--home FOLDER]
-///     file_explorer.server --home FOLDER --data FOLDER [--disk FOLDER]
+///     file_explorer.server --attach --own [--home FOLDER]
+///     file_explorer.server --attach --home FOLDER --data FOLDER [--disk FOLDER]
+///
+/// That is only the way of a window: it finds the server for these files, starts it with `--serve` if there is none,
+/// and passes on what both say. The server goes on when the windows close, until its last copy has ended.
 ///
 /// It believes nothing that comes through the stream but the questions. Which folders it may touch it finds out
-/// itself, with the same guard as the app, and it says no before it reads or writes anything. It ends when the stream
-/// does: a job that runs then stops like one that the person stops, so nothing is half done or lost.
+/// itself, with the same guard as the app, and it says no before it reads or writes anything.
 namespace file_explorer.server
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, std.tasks.PoolTasks, remote.StartCalls, remote.Processes, remote.Doorbell
+        std.sys.Host, std.tasks.PoolTasks, std.os.Libc, remote.StartCalls, remote.Processes
         browser.Mac, browser.Hands, browser.Shovel
         disk.Native, disk.MacCalls, disk.Watching(.System)
     } {
+        // Whoever is gone is noticed where something is written to them.
+        std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
-        let (own, files) = provide { trial.Users } { (trial.own(args), trial.files(args)) }
-        let refusal = match own {
-            .Home { .. } => ""
-            .Wrong(why) => why.clone()
-            .None => match files {
-                .Box { .. } => "", .Wrong(why) => why.clone(), .None => "it needs --own, or --home and --data"
-            }
+        let side = if args.is_empty() { "" } else { args[0].clone() }
+        if side != "--attach" && side != "--serve" {
+            std.sys.Stdio.eprintln("file_explorer.server: it needs --attach or --serve, and which files")
+            return 1
         }
-        let stream = match move (try remote.Stream.taken(browser.hello(), refusal)) {
-            .Ok(stream) => move stream
-            .Err(why) => {
+        let words = args.slice(1, args.len())
+        match provide { trial.Users } { fence_of(words) } {
+            .Has { fence, data } => {
+                // Without its path it stays the same program for itself, and starts none.
+                let program = std.sys.Process.self_path() ?? ""
+                let mark = mark_of(program)
+                let place = place(data, words, mark)
+                if side == "--attach" { remote.lasting.attach(place) } else { serve(place, fence, data, program, mark) }
+            }
+            .Wrong(why) => {
                 // The app says a refusal itself. Without a stream there is no app.
-                if why is .Lost { std.sys.Stdio.eprintln("file_explorer.server: only the File Explorer starts this") }
-                return 1
+                match move (try remote.Stream.taken(browser.hello(), why)) {
+                    .Ok(stream) => stream.close()
+                    .Err(trouble) => if trouble is .Lost { std.sys.Stdio.eprintln("file_explorer.server: $why") }
+                }
+                1
             }
         }
-        if !refusal.is_empty() {
-            stream.close()
-            return 1
-        }
-        if own is .Home { path, as_if } {
-            let fence = browser.Fence.of_person(
-                path, browser.own_data(path), as_if, .System
-            )
-            browser.attend(move stream, fence)
-            return 0
-        }
-        let .Box { home, data, disks } = files else {
-            stream.close()
-            return 1
-        }
-        let fence = browser.Fence.around(home, data, disks, .System)
-        browser.attend_unseen(move stream, fence)
-        0
     }
+}
+/// The files that a command line names, with the folder of the app's own.
+priv enum Named {
+    Has { fence: browser.Fence, data: str }
+    /// Why it can't be those.
+    Wrong(str)
+}
+priv fn fence_of(args: Vec<str>) -> Named needs {
+    std.sys.Fs, std.sys.Env, trial.Users
+} {
+    match trial.own(args) {
+        .Home { path, as_if } => {
+            let data = browser.own_data(path)
+            return .Has { fence: .of_person(path, data, as_if, .System), data }
+        }
+        .Wrong(why) => return .Wrong(why.clone())
+        .None => ()
+    }
+    match trial.files(args) {
+        .Box { home, data, disks } => .Has { fence: .around(home, data, disks, .System), data: data.clone() }
+        .Wrong(why) => .Wrong(why.clone())
+        .None => .Wrong("it needs --own, or --home and --data")
+    }
+}
+
+/// How often it looks whether it is still the program at its path.
+priv const LOOK_MS: i64 = 2_000
+
+/// The server that goes on. Of two that start at once one does.
+priv fn serve(
+    place: remote.lasting.Place, fence: browser.Fence, data: str, program: str, mark: str
+) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.os.Libc
+    remote.Starter, browser.Mac, browser.Hands
+    browser.Shovel, disk.Calls
+} {
+    let lock = match move (try place.hold()) {
+        .Ok(.Some(lock)) => move lock
+        .Ok(.None) => return 0
+        .Err(e) => return gives_up(e.why)
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    clear_places(data, place.folder)
+    let listener = match move (try place.listen()) {
+        .Ok(fd) => move fd, .Err(e) => return gives_up(e.why)
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let hall = std.sync.Mutex.new(browser.Hall.new())
+    provide { browser.Rings.New } {
+        browser.keep_house(hall, fence) { feed =>
+            scope {
+                let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for seat in 0..browser.SEATS {
+                    all.push_linear(fork {
+                        remote.lasting.greet(
+                            listener, place.hello
+                            { move stream => browser.welcome(move stream, seat, hall, feed) }
+                            // An app of another version. It says so itself.
+                            { _ => }
+                        )
+                    })
+                }
+                // After an update nobody comes to this one any more: a window finds the place of the new program.
+                while mark_of(program) == mark { std.tasks.sleep(std.time.millis(LOOK_MS)) ?? break }
+                if !std.tasks.scope_cancelled() { browser.step_aside(hall, feed) }
+                while !std.tasks.scope_cancelled() { std.tasks.sleep(std.time.millis(LOOK_MS)) ?? break }
+                for one in move all { std.tasks.Task.cancel(move one) }
+                // Whoever waits for a window doesn't see that it is over until one comes.
+                for _ in 0..browser.SEATS { knock(place) }
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move hall)
+    clear_place(place.folder)
+    0
+}
+priv fn gives_up(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("file_explorer.server: $why")
+    1
 }

@@ -1,0 +1,264 @@
+/// The windows at one worker. Each has a seat, and its tickets are its own. A job belongs to the window that began it.
+/// When that is gone the job goes on, and belongs to another window that is there, or to the next one that comes.
+///
+/// It knows no disk and waits for nothing: whoever calls it passes on what it gives. `house.blood` does.
+namespace file_explorer.server.browser
+
+/// The worker's number for a ticket is the visit's number times this, and the ticket. So no table has to say whose an
+/// answer is. A window counts its own tickets from 1, and never comes this far. What it hears of the job of another
+/// window has the worker's number.
+priv const VISIT: u64 = 1 << 40
+/// Troubles that nobody was there to hear, at most so many.
+priv const MOST_EARLY: u64 = 100
+
+struct Guest {
+    seat: u64
+    visit: u64
+    /// Looks, and folders that are counted. They end with the window.
+    open: Vec<core.Ticket> = []
+    news: Vec<file_explorer.shared.browser.Heard> = []
+    /// The last round of `worker.Line.settle`.
+    round: u64 = 0
+}
+/// A job that hasn't ended, or whose end nobody has heard. Its ticket is the worker's.
+struct Errand {
+    ticket: core.Ticket
+    title: str
+    /// Nothing while no window is there for it.
+    visit: Option<u64>
+    progress: Option<file_explorer.shared.browser.Progress> = .None
+    asks: Option<file_explorer.shared.browser.Conflict> = .None
+    /// What was in its way when nobody could be asked any more.
+    left_out: Vec<str> = []
+    end: Option<file_explorer.shared.browser.Outcome> = .None
+}
+pub struct Hall {
+    priv guests: Vec<Guest> = []
+    priv errands: Vec<Errand> = []
+    /// The first is no window: ends that an earlier server wrote down have it.
+    priv visits: u64 = 1
+    priv early: Vec<file_explorer.shared.browser.Heard> = []
+    /// How many ends of earlier servers it has told.
+    priv recalled: u64 = 0
+    /// A newer server has the windows from now on. This one only ends its work.
+    priv is_aside: bool = false
+    /// Nobody comes in any more.
+    priv is_closed: bool = false
+}
+
+pub fn Hall.new() -> Hall { Hall {} }
+fn Hall.seats(h: Hall) -> Vec<u64> { [g.seat for g in h.guests] }
+/// How many windows have come, for whoever wants to know that another one did.
+fn Hall.count(h: Hall) -> u64 { h.visits }
+fn Hall.has_newer(h: Hall) -> bool { h.is_aside }
+fn Hall.has_closed(h: Hall) -> bool { h.is_closed }
+
+/// False if the server is about to end. The window finds the next one then.
+fn Hall.join(mut h: Hall, seat: u64) -> bool {
+    if h.is_closed || h.is_aside { return false }
+    h.visits += 1
+    h.guests.push(Guest { seat, visit: h.visits, news: std.mem.take(mut h.early) })
+    h.hand_over()
+    true
+}
+/// Gives what the worker is told.
+fn Hall.leave(mut h: Hall, seat: u64) -> Vec<file_explorer.shared.browser.Asked> {
+    let .Some(i) = h.at(seat) else { return [] }
+    let .Some(gone) = h.guests.try_remove(i) else { return [] }
+    for e in mut h.errands { if e.visit == .Some(gone.visit) { e.visit = .None } }
+    h.hand_over()
+    let out = [told(.Leave(t)) for t in gone.open]
+    out.append_move(h.skip_asked())
+    out
+}
+priv fn told(move ask: file_explorer.shared.browser.Ask) -> file_explorer.shared.browser.Asked {
+    file_explorer.shared.browser.Asked { ticket: .new(0), ask: move ask }
+}
+priv fn Hall.at(h: Hall, seat: u64) -> Option<u64> { h.guests.find_index({ g => g.seat == seat }) }
+/// Jobs that nobody has go to the window that came last. It hears all that matters of them.
+priv fn Hall.hand_over(mut h: Hall) {
+    if h.guests.is_empty() { return }
+    let last = h.guests.len() - 1
+    let visit = h.guests[last].visit
+    for e in mut h.errands {
+        if e.visit is .Some(_) { continue }
+        e.visit = .Some(visit)
+        let news: Vec<file_explorer.shared.browser.Event> = [.Goes(e.title.clone())]
+        if e.progress is .Some(p) { news.push(.Progress(p.clone())) }
+        if e.asks is .Some(c) { news.push(.Asks(c.clone())) }
+        if e.end is .Some(o) { news.push(.Finished(o.clone())) }
+        for one in news { h.guests[last].news.push(file_explorer.shared.browser.heard(e.ticket, one.clone())) }
+    }
+    h.errands.retain { e => e.end is .None }
+}
+
+/// The worker's number for what a window calls `t`. The ticket of nothing stays that.
+priv fn Guest.far(g: Guest, t: core.Ticket) -> core.Ticket {
+    if t.number == 0 || t.number >= VISIT { t } else { .new(g.visit * VISIT + t.number) }
+}
+priv fn Guest.near(g: Guest, t: core.Ticket) -> core.Ticket {
+    if t.number / VISIT == g.visit { .new(t.number % VISIT) } else { t }
+}
+/// What a window asks, in the worker's numbers. Nothing if it isn't for the worker, or is about what isn't the
+/// window's.
+fn Hall.ask(
+    mut h: Hall, seat: u64, asked: file_explorer.shared.browser.Asked
+) -> Option<file_explorer.shared.browser.Asked> {
+    let i = h.at(seat)?
+    // Only what it counts itself begins.
+    if asked.ticket.number >= VISIT { return .None }
+    let ticket = h.guests[i].far(asked.ticket)
+    let visit = h.guests[i].visit
+    let ask: file_explorer.shared.browser.Ask = match asked.ask {
+        .Look { .. } | .Measure(_) => {
+            h.guests[i].open.push(ticket)
+            asked.ask.clone()
+        }
+        .Arrange { look, order } => .Arrange { look: h.guests[i].own(look)?, order }
+        .Leave(t) => {
+            let t = h.guests[i].own(t)?
+            h.guests[i].open.retain { one => one != t }
+            .Leave(t)
+        }
+        .Begin { work, seen, title } => {
+            h.errands.push(Errand { ticket, title: title.clone(), visit: .Some(visit) })
+            let work: file_explorer.shared.browser.Work =
+                if work is .Undo(job) { .Undo(h.guests[i].far(job)) } else { work.clone() }
+            .Begin { work, seen: seen.clone(), title: title.clone() }
+        }
+        .Erase { title, .. } => {
+            h.errands.push(Errand { ticket, title: title.clone(), visit: .Some(visit) })
+            asked.ask.clone()
+        }
+        .Settle { job, choice, all } => {
+            let job = h.guests[i].far(job)
+            let at = h.errand_of(job, visit)?
+            h.errands[at].asks = .None
+            .Settle { job, choice, all }
+        }
+        .Stop(job) => {
+            let job = h.guests[i].far(job)
+            let _ = h.errand_of(job, visit)?
+            .Stop(job)
+        }
+        .Last(round) => {
+            h.guests[i].round = round
+            return .None
+        }
+        .Resolve { .. } | .Details(_) | .Saved(_) | .Apps(_) | .Places | .Open { .. } | .Eject(_) | .Favor(_) => {
+            asked.ask.clone()
+        }
+    }
+    .Some(file_explorer.shared.browser.Asked { ticket, ask: move ask })
+}
+/// The worker's number for a look of this window, and nothing for one of another.
+priv fn Guest.own(g: Guest, t: core.Ticket) -> Option<core.Ticket> {
+    if t.number == 0 || t.number >= VISIT { .None } else { .Some(g.far(t)) }
+}
+priv fn Hall.errand_of(h: Hall, job: core.Ticket, visit: u64) -> Option<u64> {
+    h.errands.find_index({ e => e.ticket == job && e.visit == .Some(visit) })
+}
+
+/// What the worker says goes to whom it is for. Gives what the worker is told then.
+fn Hall.hear(mut h: Hall, move heard: file_explorer.shared.browser.Heard) -> Vec<file_explorer.shared.browser.Asked> {
+    let heard = move heard
+    let .Some(ticket) = heard.ticket else {
+        let is_early = h.guests.is_empty() && h.early.len() < MOST_EARLY
+        if is_early && heard.event is .Failed { .. } { h.early.push(heard.clone()) }
+        for g in mut h.guests {
+            // A window that is busy finds the last one.
+            if heard.event is .Places { .. } { g.news.retain { old => !(old.event is .Places { .. }) } }
+            g.news.push(heard.clone())
+        }
+        return []
+    }
+    let visit = ticket.number / VISIT
+    if h.errands.find_index({ e => e.ticket == ticket }) is .Some(i) {
+        match heard.event {
+            .Progress(p) => h.errands[i].progress = .Some(p.clone())
+            .Asks(c) => h.errands[i].asks = .Some(c.clone())
+            .Finished(o) => {
+                h.errands[i].asks = .None
+                let end = o.clone()
+                for path in h.errands[i].left_out {
+                    end.troubles.push(file_explorer.shared.browser.Trouble { path: path.clone(), why: .Exists })
+                }
+                h.errands[i].end = .Some(move end)
+            }
+            .Listed { .. } | .Changed { .. } | .Arranged(_) | .Went(_) | .Room(_) | .Goes(_) | .Found(_) | .Details(_)
+            | .Saved(_) | .Measured { .. } | .Opened | .Ejected | .Apps(_) | .Places { .. } | .Failed { .. } => ()
+        }
+        if h.errands[i].visit is .Some(v) {
+            visit = v
+            if h.errands[i].end is .Some(_) { let _ = h.errands.try_remove(i) }
+        } else { return h.skip_asked() }
+    }
+    let .Some(g) = h.guests.find_index({ g => g.visit == visit }) else { return [] }
+    if heard.event is .Failed { .. } | .Measured { .. } { h.guests[g].open.retain { one => one != ticket } }
+    let near = h.guests[g].near(ticket)
+    if heard.event is .Progress(_) {
+        h.guests[g].news.retain { old => old.ticket != .Some(near) || !(old.event is .Progress(_)) }
+    }
+    heard.ticket = .Some(near)
+    h.guests[g].news.push(move heard)
+    []
+}
+/// The last round, and everything that this window hasn't heard.
+fn Hall.take(mut h: Hall, seat: u64) -> (u64, Vec<file_explorer.shared.browser.Heard>) {
+    let .Some(i) = h.at(seat) else { return (0, []) }
+    (h.guests[i].round, std.mem.take(mut h.guests[i].news))
+}
+
+/// A newer server is there for new windows. Whoever is here stays.
+fn Hall.step_aside(mut h: Hall) -> Vec<file_explorer.shared.browser.Asked> {
+    h.is_aside = true
+    h.skip_asked()
+}
+/// Once no window can come any more, nobody ever answers. What is in the way stays, and what was coming stays where it
+/// is. The rest of the job is done.
+priv fn Hall.skip_asked(mut h: Hall) -> Vec<file_explorer.shared.browser.Asked> {
+    if !h.is_aside { return [] }
+    let out: Vec<file_explorer.shared.browser.Asked> = []
+    for e in mut h.errands {
+        if e.visit is .Some(_) { continue }
+        let .Some(c) = std.mem.take(mut e.asks) else { continue }
+        e.left_out.push(c.coming.path.clone())
+        out.push(told(.Settle { job: e.ticket, choice: .Skip, all: false }))
+    }
+    out
+}
+/// The files are gone, as when a trial is over, so nobody comes for what still waits.
+fn Hall.give_up(mut h: Hall) -> Vec<file_explorer.shared.browser.Asked> {
+    [told(.Stop(e.ticket)) for e in h.errands if e.visit is .None && e.end is .None]
+}
+/// Whether there is no window and no work. A question is work: the next window has to find it.
+fn Hall.is_idle(h: Hall) -> bool { h.guests.is_empty() && h.errands.all({ e => e.end is .Some(_) }) }
+/// Whether it closed. After that nobody comes in, so nothing begins that would be cut off.
+fn Hall.close(mut h: Hall) -> bool {
+    if h.is_idle() { h.is_closed = true }
+    h.is_closed
+}
+
+/// What the next window has to know if this server doesn't live to tell it.
+fn Hall.untold(h: Hall) -> Vec<Untold> {
+    let out: Vec<Untold> = []
+    for e in h.errands {
+        if e.visit is .Some(_) { continue }
+        let end = e.end.clone() ?? file_explorer.shared.browser.Outcome {
+            troubles: [file_explorer.shared.browser.Trouble { path: "", why: .Unknown }]
+        }
+        // The files show what went well.
+        if !end.troubles.is_empty() { out.push(.of(e.title, end)) }
+    }
+    out
+}
+/// What earlier servers left to tell.
+fn Hall.recall(mut h: Hall, all: Vec<Untold>) {
+    for u in all {
+        // Below `VISIT` twice, so no window has this number.
+        let number = VISIT + h.recalled
+        h.recalled += 1
+        h.errands.push(Errand { ticket: .new(number), title: u.title.clone(), visit: .None, end: .Some(u.outcome()) })
+    }
+    h.hand_over()
+}

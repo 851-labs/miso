@@ -1,0 +1,167 @@
+/// Windows that come and go while the server works, each through a stream of its own.
+namespace file_explorer.server.browser
+
+/// Lets in one window after the other, until no more streams come.
+priv fn let_in(hall: std.sync.Mutex<Hall>, feed: std.sync.Sink<file_explorer.shared.browser.Asked>) needs {
+    remote.Starter, std.sys.Net, std.tasks.Tasks, Rings
+} {
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for seat in 0..4u64 {
+            all.push_linear(fork {
+                while move (try remote.Stream.taken(hello(), "")) is .Ok(stream) {
+                    welcome(move stream, seat, hall, feed)
+                }
+            })
+        }
+        for one in move all { std.tasks.Task.join_ok(move one) }
+    }
+}
+enum Visit {
+    /// Goes as soon as a copy has begun, or once that asks. Its title is always the same.
+    Copies { items: Vec<str>, into: str, waits: bool }
+    /// Answers what it finds, and takes it back.
+    Settles { home: str }
+    Finds
+}
+/// What it saw, in words.
+priv fn Visit.act(v: Visit) -> Vec<str> needs {
+    std.sys.Process, file_explorer.shared.browser.Jobs, file_explorer.shared.browser.News, worker.Bell
+} {
+    match v {
+        .Copies { items, into, waits } => {
+            let work = file_explorer.shared.browser.Work.Copy { items: items.clone(), into: into.clone() }
+            let job = file_explorer.shared.browser.Jobs.begin(work, [], "Copy of 2 items")
+            [if waits && until_asked(job) is .None { "asked" } else { "" }]
+        }
+        .Settles { home } => {
+            let (job, title, end) = found()
+            if end is .Some(_) { return ["ended already"] }
+            file_explorer.shared.browser.Jobs.settle(job, .KeepBoth, false)
+            let is_done = until_asked(job) is .Some(o) && o.troubles.is_empty() && o.undoes
+            let after = sh(home, "cat to/a 'to/a 2' to/b")
+            let _ = until_asked(file_explorer.shared.browser.Jobs.begin(.Undo(job), [], ""))
+            [title, "$is_done", after, sh(home, "ls to; cat to/a")]
+        }
+        .Finds => {
+            let (_, title, end) = found()
+            let o = end ?? file_explorer.shared.browser.Outcome {}
+            let all = [title]
+            for t in o.troubles { all.push("${wording.file_name(t.path)} ${t.why}") }
+            all
+        }
+    }
+}
+/// A window, from its start until it goes. It goes as one that is killed does, unless `quits`.
+priv fn visit(quits: bool, v: Visit) -> Vec<str> needs {
+    std.sys.Process, std.sys.Clock, std.sys.Net, std.tasks.Tasks, remote.Starter, worker.Wake, worker.Bell
+} {
+    let (line, way) = file_explorer.client.connection.line()
+    let first = std.sync.Channel.new<remote.Stream>(1)
+    let it = remote.Program { path: "it" }
+    let _ = try it.open_into(file_explorer.client.connection.hello(), first)
+    let out = scope {
+        let work = fork { file_explorer.client.connection.reach(way, it, first) }
+        defer std.tasks.Task.cancel(move work)
+        let out = provide { file_explorer.client.connection.Files(.new(line)) } {
+            v.act()
+        }
+        if quits {
+            let _ = line.settle(worker.clock_millis() + 5000, { round =>
+                file_explorer.shared.browser.Asked { ticket: .new(0), ask: .Last(round) }
+            })
+        }
+        out
+    }
+    line.close(move way)
+    remote.let_go(move first)
+    out
+}
+/// The job that a window finds, once it asks or has ended.
+priv fn found() -> (core.Ticket, str, Option<file_explorer.shared.browser.Outcome>) needs {
+    file_explorer.shared.browser.News, worker.Bell
+} {
+    let (job, title) = (core.Ticket.new(0), "nothing")
+    for _ in 0..2000 {
+        let news = file_explorer.shared.browser.News.take()
+        if news.is_empty() { worker.Bell.wait() }
+        for h in news {
+            if h.event is .Goes(t) {
+                job = h.ticket ?? job
+                title = t.clone()
+            }
+            if h.ticket != .Some(job) { continue }
+            if h.event is .Asks(_) { return (job, title, .None) }
+            if h.event is .Finished(o) { return (job, title, .Some(o.clone())) }
+        }
+    }
+    (job, "$title, without an end", .None)
+}
+
+test "a copy waits with its question for the next window, which answers it and can take it back" {
+    let ends = provide { std.sys.Host } { remote.pairs(2)? }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.Doorbell, remote.Ends(ends), Mac, Hands, Shovel, disk.Native
+        disk.MacCalls, Rings.New
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let camp = pitch(dir.path())?
+        let home = camp.home.clone()
+        assert sh(home, "mkdir to; echo new > a; echo old > to/a; echo b > b") == ""
+        let hall = std.sync.Mutex.new(Hall.new())
+        let (first, second) = scope {
+            let house = fork { keep_house(hall, camp.fence(), { feed => let_in(hall, feed) }) }
+            defer std.tasks.Task.cancel(move house)
+            let first = visit(false, .Copies { items: ["$home/a", "$home/b"], into: "$home/to", waits: true })
+            (first, visit(true, .Settles { home: home.clone() }))
+        }
+        let _ = std.sync.Mutex.into_inner(move hall)
+        assert first == ["asked"] && stray(home) == []
+        assert second == ["Copy of 2 items", "true", "old\nnew\nb\n", "a\nold\n"]
+    }
+}
+test "a copy ends without a window, and what went wrong is told to the next server's first window" {
+    let ends = provide { std.sys.Host } { remote.pairs(2)? }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.Doorbell, remote.Ends(ends), Mac, Hands, Shovel, disk.Native
+        disk.MacCalls, Rings.New
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let camp = pitch(dir.path())?
+        let home = camp.home.clone()
+        assert sh(home, "mkdir many to") == ""
+        for n in 0..500 { std.sys.Fs.write("$home/many/$n", std.bytes.of_str("file $n"))? }
+        let hall = std.sync.Mutex.new(Hall.new())
+        scope {
+            let house = fork {
+                keep_house(hall, camp.fence()) { feed =>
+                    if move (try remote.Stream.taken(hello(), "")) is .Ok(stream) {
+                        welcome(move stream, 0, hall, feed)
+                    }
+                    // So it ends as soon as the copy has.
+                    step_aside(hall, feed)
+                }
+            }
+            let work = Visit.Copies { items: ["$home/many", "$home/none"], into: "$home/to", waits: false }
+            let _ = visit(true, work)
+            std.tasks.Task.join_ok(move house)
+        }
+        let _ = std.sync.Mutex.into_inner(move hall)
+        assert sh(home, "diff -r many to/many") == "" && stray(home) == []
+        let notes = [e.name.clone() for e in std.sys.Fs.list(camp.data)? if e.name.starts_with("Untold-")]
+        assert notes.len() == 1
+        // As if that server was another process, which is gone.
+        std.sys.Fs.rename("${camp.data}/${notes[0]}", "${camp.data}/${untold_name(99_999_999, 0)}")?
+        let next = std.sync.Mutex.new(Hall.new())
+        let told = scope {
+            let house = fork { keep_house(next, camp.fence(), { feed => let_in(next, feed) }) }
+            defer std.tasks.Task.cancel(move house)
+            visit(true, .Finds)
+        }
+        let _ = std.sync.Mutex.into_inner(move next)
+        assert told == ["Copy of 2 items", "none Fault.Missing"]
+        assert !std.sys.Fs.list(camp.data)?.any({ e => e.name.starts_with("Untold-") })
+    }
+}

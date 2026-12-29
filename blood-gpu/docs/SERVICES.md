@@ -98,7 +98,7 @@ An app with a `server` folder is two programs. The one with the windows starts t
 
 | App | Its server | Processes |
 |---|---|---|
-| File Explorer | `apps/file-explorer/server` | One, which the rest of this chapter calls the backend |
+| File Explorer | `apps/file-explorer/server` | One for all windows, which the rest of this chapter calls the backend. It goes on until its last job has ended. And a small one for each app that leads there |
 | Miso Code | `apps/code/server` | Three of the same program: `files`, `definitions` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
 | Miso Git | `apps/git/server` | One, which alone runs git |
 | Miso Terminal | `apps/terminal/server` | One, with `shell.live` |
@@ -134,7 +134,11 @@ In the File Explorer:
 - Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. The other apps leave the version out. `PROTOCOL` in `apps/file-explorer/shared/browser/asked.blood` goes up with every change of a question or an answer, and `asked_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
 - The backend believes nothing about folders. It checks `--own`, `--home`, `--data` and `--disk` with `pkg/trial` itself. With `--own` they are the files of the person, and it deletes nothing: the jobs refuse it, and so does the C in `browser/live`, which looks for itself.
 - When the backend is lost, a job that ran ends with the trouble `Unknown` and is never begun again by itself. Questions fail with `Lost`. What the person looks at and the side bar are asked for again, with the same tickets. What Undo could take back is forgotten.
-- When the app goes, its stream closes. The backend stops its job as if the person had, and ends.
+- `file_explorer.server --attach` is what the app starts, and `--serve` goes on without it, as in Miso. The place of its lock and its socket is a small folder `s-…` in the data folder, another one for each build and each set of folders. If the path is too long for a socket, it is in the temporary folder. Two backends on the same files leave each other's work alone.
+- A job belongs to the window that began it, in `apps/file-explorer/server/browser/hall.blood`. When that goes, closed or killed, the job goes on, and the last window that came hears `Goes` and everything after it: progress, questions, the end, with its Undo. Without a window that is the next one, and a question waits for it. The app settles its line before it quits, so a job that began just then, or was stopped, is known.
+- What went wrong without a window is in `Untold-….json` in the data folder until one has heard it, also after the backend has ended. One that was killed left the names of its jobs there, and the next window hears `Unknown` for them. A job that ended well without a window says nothing after the backend has ended, and can't be undone then.
+- The backend ends ten seconds after the last window and the last job. While the disk is too full to write that file, it stays.
+- After an update a new window finds the place of the new program, and has a new backend at once. The old one sees that its program is another one, ends its jobs for the windows that it has, and then itself. Nobody can come to it any more, so without a window it answers its questions with Skip, and that is told like other trouble.
 
 **What still takes both for the same Mac.** A backend on another one needs an answer for each of these:
 
