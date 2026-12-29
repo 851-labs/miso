@@ -212,6 +212,8 @@ To write such a test:
 - Say each step with `t.show`.
 - `tries` limits how often a failure runs again. Set it lower where one trial takes long.
 
+A test of one made-up text or value, without steps, can stay with `verify.property`. That shrinks it by itself, but its token goes into the test, as `replay:`.
+
 ## The packages
 
 A package uses only those below it, and a folder in a package only those after it. `files` are those beside `package.blood`, and those in a folder that has no namespace of its own and no place in the table. `./b style` compares both tables with the code, so change them together. The packages in `apps` need no row: their kind says what they may use, their `package.blood` lists it, and `./b tree` prints them.
