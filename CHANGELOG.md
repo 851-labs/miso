@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A chat in Miso moves as one piece: finished work folds up into “Worked for”, new steps open their own room, and nothing jumps or vanishes, in the Metal prototype.
+- When the words of a step or a group of steps in Miso change, only the characters that are different turn, in the Metal prototype.
+- Archived chats are a section of the sidebar of Miso, like the pinned ones, in the Metal prototype.
+- Folders in the sidebar of Miso have the icons that you chose in its settings, in the Metal prototype.
+- The last tab in a row of tabs is as close to the end as the first one is to the start, in the Metal prototype.
+- The toolbar of Miso looks different only when something is under it, and no longer when the pointer is on it, in the Metal prototype.
 - Answers in Miso no longer stop for a moment while they are written, in the Metal prototype.
 - The light over what an agent does right now in Miso is soft, moves on every frame, and comes again without a pause, in the Metal prototype.
 - Miso Git has a button to open a repository where there is none yet, and one for the last ones, in the Metal prototype.
