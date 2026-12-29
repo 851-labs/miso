@@ -27,7 +27,7 @@ To see one whole path, read `apps/git/shared/repository/service.blood` (the cont
 | Mock | `samples` in the feature | A small believable world, for the galleries |
 | Test | `samples` in the feature | Notes each call, and answers what the test says |
 
-Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `World.at` in `apps/build-app/shared/conversation/samples` tells it the time, and `take` gives what is due.
+Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `World.at` in `apps/build-app/shared/book/samples` tells it the time, and `take` gives what is due.
 
 A layer can also own its data: it takes it by value, `pub layer Own(move start: Notes): Pad`, and its first line puts it in a lock of its own, `let held: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `code.shared.project`, `settings`, `file_explorer.shared.browser` and `file_explorer.client.views` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, `Works`, which no window has in its `needs` row.
 

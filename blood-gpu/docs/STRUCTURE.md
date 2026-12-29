@@ -36,11 +36,11 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/file-explorer/server/crash-tester`. It has no window |
 | Branches, commits and changes of a git repository | `apps/git/shared/repository`, and `apps/git/server` for the program that runs git |
 | The settings of Miso, and what each of them does | `apps/build-app/client/settings.blood` |
-| The chats with agents, and everything about them that needs no program and no disk | `apps/build-app/shared/conversation`. `book.blood` there has all of them |
+| The chats with agents, and everything about them that needs no program and no disk | `apps/build-app/shared/book` has all of them, and `apps/build-app/shared/conversation` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/build-app/shared/files`, answered in `apps/build-app/server/runs/looks.blood` |
 | The terminals of Miso | `apps/build-app/client/files/terms.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/kept` has what both ends say and their screens |
 | What a turn changed on the disk, and undoing it | `apps/build-app/server/changes`, with the only calls that write into a project in its `files.c`. `apps/build-app/server/runs/changes.blood` asks it around each turn |
-| Forks of a chat, going back in it, and turns that run again | `apps/build-app/shared/conversation/branches.blood` |
+| Forks of a chat, going back in it, and turns that run again | `apps/build-app/shared/book/branches.blood`, and `branches.blood` in `apps/build-app/shared/conversation` says where one can |
 | What a harness is told and what its words mean, and how it is run | `apps/build-app/server/harness`, and `apps/build-app/server/runs` |
 | A control, a color, a font size | `pkg/kit` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
