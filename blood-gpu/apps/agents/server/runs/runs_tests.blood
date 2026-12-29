@@ -15,7 +15,8 @@ priv fn Stage.found(s: Stage) -> Vec<agents.shared.conversation.Found> {
     [agents.shared.conversation.Found { harness: .Claude, program: .Some("${s.root}/claude") }]
 }
 priv fn more(chat: agents.shared.conversation.Chat, text: str) -> agents.shared.conversation.Asked {
-    asked(2, .Send { chat: chat.id.clone(), message: agents.shared.conversation.Message { text: text.clone() } })
+    let message = agents.shared.conversation.Message { text: text.clone() }
+    asked(2, .Send { chat: chat.id.clone(), message, now: false })
 }
 priv fn asked(n: u64, move ask: agents.shared.conversation.Ask) -> agents.shared.conversation.Asked {
     agents.shared.conversation.Asked { ticket: core.Ticket.new(n), ask }
@@ -35,10 +36,15 @@ priv fn hear(
     }
     fail std.NotFound {}
 }
+/// The only chat, as it is now.
+priv fn kept_of(hall: std.sync.Mutex<Hall>) -> agents.shared.conversation.Kept fails { std.NotFound } {
+    hall.with { r => r.book.kept(r.book.chats()[0].id) } ?? fail std.NotFound {}
+}
 /// What is kept of a chat, a line for each entry.
 priv fn story(kept: agents.shared.conversation.Kept) -> Vec<str> {
     [match e.block {
-        .Prompt(text) => "> $text", .Reply(text) => text.clone(), .Status(text) => "($text)", .Call(call) => call.label()
+        .Prompt(text) => "> $text", .Steer(text) => ">> $text"
+        .Reply(text) => text.clone(), .Status(text) => "($text)", .Call(call) => call.label()
         .Compaction(c) => c.label()
     } for e in kept.entries]
 }
@@ -62,8 +68,10 @@ test "a turn runs to its end, is written down, and the next one goes on with it"
         defer close(move hall)
         let shells = std.sync.Mutex.new(Shells.new(shell.Command {}))
         defer close_shells(move shells)
+        let pen = std.sync.Mutex.new(Pen.new(root))
+        defer close_pen(move pen)
         scope {
-            let running = fork { run_turns(hall, root) }
+            let running = fork { run_turns(hall, pen) }
             defer std.tasks.Task.cancel(move running)
             offer(hall, stage.found(), stage.env)
             join(hall, shells, 0)
@@ -73,7 +81,7 @@ test "a turn runs to its end, is written down, and the next one goes on with it"
             ask(hall, 0, more(chat, "More"))
             let _ = hear(hall, shells, { c => c.standing is .Working })?
             let _ = hear(hall, shells, { c => c.standing is .Idle })?
-            assert save_chats(root, changed(hall)) == ""
+            assert write_down(hall, pen).is_empty()
             let kept = load_chats(root)
             assert kept.len() == 1 && kept[0].session == "s1"
             assert story(kept[0]) == ["> Hi", "Ran ls", "Done.", "> More", "Ran ls", "Done."]
@@ -81,7 +89,7 @@ test "a turn runs to its end, is written down, and the next one goes on with it"
             let words = std.sys.Fs.read_text("${root}/args")?.split("\n")
             assert !words[0].contains("--resume") && words[1].ends_with("--resume s1")
             ask(hall, 0, asked(3, .Delete(chat.id.clone())))
-            assert save_chats(root, changed(hall)) == "" && load_chats(root).is_empty()
+            assert write_down(hall, pen).is_empty() && load_chats(root).is_empty()
         }
     }
 }
@@ -95,8 +103,10 @@ test "a pasted image goes to the program, and stays with the chat" {
         defer close(move hall)
         let shells = std.sync.Mutex.new(Shells.new(shell.Command {}))
         defer close_shells(move shells)
+        let pen = std.sync.Mutex.new(Pen.new(root))
+        defer close_pen(move pen)
         scope {
-            let running = fork { run_turns(hall, root) }
+            let running = fork { run_turns(hall, pen) }
             defer std.tasks.Task.cancel(move running)
             offer(hall, stage.found(), stage.env)
             join(hall, shells, 0)
@@ -117,7 +127,7 @@ test "a pasted image goes to the program, and stays with the chat" {
         }
     }
 }
-test "a turn that is stopped ends its program, and what waited is next" {
+test "a turn that is stopped ends its program, and what waited goes on when the person says so" {
     provide { std.sys.Host, std.tasks.PoolTasks, Bells.New, PictureCalls } {
         let dir = std.r#test.TempDir.with_prefix("miso-agents")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -128,8 +138,10 @@ test "a turn that is stopped ends its program, and what waited is next" {
         defer close(move hall)
         let shells = std.sync.Mutex.new(Shells.new(shell.Command {}))
         defer close_shells(move shells)
+        let pen = std.sync.Mutex.new(Pen.new(root))
+        defer close_pen(move pen)
         scope {
-            let running = fork { run_turns(hall, root) }
+            let running = fork { run_turns(hall, pen) }
             defer std.tasks.Task.cancel(move running)
             offer(hall, stage.found(), stage.env)
             join(hall, shells, 0)
@@ -140,7 +152,12 @@ test "a turn that is stopped ends its program, and what waited is next" {
             ask(hall, 0, more(chat, "Then this"))
             ask(hall, 0, asked(3, .Stop(chat.id.clone())))
             let _ = hear(hall, shells, { c => c.standing is .Idle })?
-            let kept = changed(hall)[0].1 ?? fail std.NotFound {}
+            // It waits for the person now, also with another server.
+            assert write_down(hall, pen).is_empty() && load_chats(root)[0].queue.waiting.len() == 1
+            ask(hall, 0, asked(4, .Queue { chat: chat.id.clone(), act: .Resume }))
+            let _ = hear(hall, shells, { c => c.standing is .Working })?
+            let _ = hear(hall, shells, { c => c.standing is .Idle })?
+            let kept = kept_of(hall)?
             assert story(kept) == ["> Hi", "(Stopped)", "> Then this", "Ran ls", "Done."]
             assert std.text.lines(std.sys.Fs.read_text("${root}/asked")?).len() == 2
         }
@@ -156,8 +173,10 @@ test "a program that ends too early says why, and one that isn't there too" {
         defer close(move hall)
         let shells = std.sync.Mutex.new(Shells.new(shell.Command {}))
         defer close_shells(move shells)
+        let pen = std.sync.Mutex.new(Pen.new(root))
+        defer close_pen(move pen)
         scope {
-            let running = fork { run_turns(hall, root) }
+            let running = fork { run_turns(hall, pen) }
             defer std.tasks.Task.cancel(move running)
             offer(hall, stage.found(), stage.env)
             join(hall, shells, 0)
@@ -172,6 +191,112 @@ test "a program that ends too early says why, and one that isn't there too" {
             ask(hall, 0, asked(3, .Start(agents.shared.conversation.Start { harness: .Codex, folder: "/", text: "x" })))
             assert take(hall, shells, 0).1.any({ h => h is .Refused { .. } })
         }
+    }
+}
+/// Works until it hears more, says that it has it, and goes on. The files hold1 and hold2 stop it on the way.
+priv const LISTENS: str = """
+wait_for() { [ -e "hold$$1" ] && touch "at$$1" && while [ -e "hold$$1" ]; do sleep 0.02; done; }
+echo '{"type":"system","subtype":"init","session_id":"s1"}'
+while read -r line; do
+  echo "$$line" >> asked
+  case "$$line" in *'"uuid"'*)
+    wait_for 1
+    id=$$(echo "$$line" | cut -d '"' -f 8)
+    echo '{"type":"user","uuid":"'$$id'","message":{"content":[]}}'
+    wait_for 2
+    echo '{"type":"assistant","message":{"id":"n","content":[{"type":"text","text":"Done."}]}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}'
+  esac
+done
+"""
+/// What another server would find: the chat after this one ended here and now.
+priv fn after_crash(root: str) -> agents.shared.conversation.Kept
+    needs { std.sys.Fs, std.sys.Clock } fails { std.NotFound } {
+    let next = Hall.new(load_chats(root))
+    let chats = next.book.chats()
+    if chats.is_empty() || !next.book.take_jobs().is_empty() { fail std.NotFound {} }
+    next.book.kept(chats[0].id) ?? fail std.NotFound {}
+}
+priv fn waits(kept: agents.shared.conversation.Kept) -> Vec<str> {
+    ["${w.message.text}${if w.stage is .Unsure { "?" } else { "" }}" for w in kept.queue.waiting]
+}
+priv fn wait_for_file(path: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let until = worker.clock_millis() + 10_000
+    while !std.sys.Fs.exists(path)? && worker.clock_millis() < until { pause() }
+}
+test "a server that ends at any step of handing over a message leaves it once, and never sends it again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Bells.New, PictureCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-agents")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let stage = staged(root, LISTENS)?
+        std.sys.Fs.write("$root/hold1", [])?
+        std.sys.Fs.write("$root/hold2", [])?
+        let hall = std.sync.Mutex.new(Hall.new([]))
+        defer close(move hall)
+        let pen = std.sync.Mutex.new(Pen.new(root))
+        defer close_pen(move pen)
+        let shells = std.sync.Mutex.new(Shells.new(shell.Command {}))
+        defer close_shells(move shells)
+        scope {
+            let running = fork { run_turns(hall, pen) }
+            defer std.tasks.Task.cancel(move running)
+            offer(hall, stage.found(), stage.env)
+            join(hall, shells, 0)
+            ask(hall, 0, asked(1, .Start(stage.order.clone())))
+            let chat = hear(hall, shells, { c => c.standing is .Working })?
+            wait_for_file("$root/asked")?
+            // The turn has begun, and nobody asked for that to be written down.
+            assert story(after_crash(root)?) == ["> Hi"] && after_crash(root)?.chat.standing is .Failed
+            ask(hall, 0, more(chat, "Later"))
+            assert write_down(hall, pen).is_empty() && waits(after_crash(root)?) == ["Later"]
+            let steer = agents.shared.conversation.Message { text: "Now" }
+            ask(hall, 0, asked(3, .Send { chat: chat.id.clone(), message: steer, now: true }))
+            // The agent has it, and hasn't said so.
+            wait_for_file("$root/at1")?
+            let kept = after_crash(root)?
+            assert waits(kept) == ["Now?", "Later"] && story(kept) == ["> Hi"] && kept.queue.is_held
+            std.sys.Fs.remove("$root/hold1")?
+            wait_for_file("$root/at2")?
+            let until = worker.clock_millis() + 5_000
+            while story(kept_of(hall)?).len() < 2 && worker.clock_millis() < until { pause() }
+            assert write_down(hall, pen).is_empty()
+            assert waits(after_crash(root)?) == ["Later"] && story(after_crash(root)?) == ["> Hi", ">> Now"]
+            std.sys.Fs.remove("$root/hold2")?
+            // The turn ends, and the next one begins with what waited longer.
+            while story(kept_of(hall)?).len() < 4 && worker.clock_millis() < until + 5_000 { pause() }
+            assert story(kept_of(hall)?) == ["> Hi", ">> Now", "Done.", "> Later"]
+            let lines = std.text.lines(std.sys.Fs.read_text("$root/asked")?)
+            let times: u64 = 0
+            for l in lines { if l.contains("\"Now\"") { times += 1 } }
+            assert times == 1
+        }
+    }
+}
+test "a pasted image that waits has a copy before its turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Bells.New, PictureCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-agents")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let stage = staged(root, "sleep 60")?
+        let hall = std.sync.Mutex.new(Hall.new([]))
+        defer close(move hall)
+        let pen = std.sync.Mutex.new(Pen.new(root))
+        defer close_pen(move pen)
+        let shells = std.sync.Mutex.new(Shells.new(shell.Command {}))
+        defer close_shells(move shells)
+        offer(hall, stage.found(), stage.env)
+        join(hall, shells, 0)
+        ask(hall, 0, asked(1, .Start(stage.order.clone())))
+        let id = kept_of(hall)?.chat.id.clone()
+        std.sys.Fs.write("$root/1.gif", std.text.from_hex(WIDE)?)?
+        let shot = agents.shared.conversation.Attachment { path: "$root/1.gif", kind: .Picture }
+        let message = agents.shared.conversation.Message { text: "See", files: [shot] }
+        ask(hall, 0, asked(2, .Send { chat: id, message, now: false }))
+        assert write_down(hall, pen).is_empty()
+        std.sys.Fs.remove("$root/1.gif")?
+        let file = after_crash(root)?.queue.waiting[0].message.files[0].clone()
+        assert file.width == 2 && std.sys.Fs.exists(file.source[5..].clone())?
     }
 }
 test "a chat of another version stays as it is" {
@@ -253,11 +378,13 @@ test "a turn of a harness with a site is asked for there, and a refusal ends it"
             defer close(move hall)
         let shells = std.sync.Mutex.new(Shells.new(shell.Command {}))
         defer close_shells(move shells)
+            let pen = std.sync.Mutex.new(Pen.new(root))
+            defer close_pen(move pen)
             let found: Vec<agents.shared.conversation.Found> = [
                 agents.shared.conversation.Found { harness: .OpenCode, program: .Some("$root/opencode") }
             ]
             scope {
-                let work = fork { run_turns(hall, root) }
+                let work = fork { run_turns(hall, pen) }
                 defer std.tasks.Task.cancel(move work)
                 let site = fork { play_site(listener, no)? }
                 offer(hall, found, ["PATH=/usr/bin:/bin"])
@@ -270,7 +397,7 @@ test "a turn of a harness with a site is asked for there, and a refusal ends it"
                 assert words[0] == "GET /api/event HTTP/1.1"
                 assert words[1].starts_with("POST /api/session HTTP/1.1 {\"title\":\"Hi\"")
                 assert words[2] == "POST /api/session/S/prompt HTTP/1.1 {\"text\":\"Hi\"}"
-                let kept = changed(hall)[0].1 ?? fail std.NotFound {}
+                let kept = kept_of(hall)?
                 assert story(kept) == if no.is_empty() { ["> Hi", "Done."] } else { ["> Hi"] }
             }
         }

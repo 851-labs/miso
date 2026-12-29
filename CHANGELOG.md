@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Messages that you send in Miso while an agent works are kept on disk with their files, so they are still there after a crash or an update. After Stop, a failure or a restart they wait until you press Resume, and none goes out twice by itself, in the Metal prototype.
 - Miso has terminals: Command-T opens one beside a chat, in its folder, and its shell goes on when you close the window, in the Metal prototype.
 - A picture that you zoom in Miso grows to the edges of the window, under its title and glass buttons, in the Metal prototype.
 - The path over a file starts at the first folder in the project, without the project itself, in Miso and in Miso Code, in the Metal prototype.

@@ -9,20 +9,19 @@ priv const LAST_MS: u64 = 4_000
 priv const MOST_LINE: u64 = 134_217_728
 
 /// Runs one turn after the other until they are cancelled. As many tasks do this as agents can work at once.
-/// `data` is the folder of the app.
-pub fn run_turns(hall: std.sync.Mutex<Hall>, data: str) needs {
+pub fn run_turns(hall: std.sync.Mutex<Hall>, pen: std.sync.Mutex<Pen>) needs {
     std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, Bells, PictureCalls
 } {
     while move next_turn(hall) is .Some(turn) {
         // It may have been stopped before it began.
-        let why = if goes_on(hall, turn.run) { run_one(hall, turn, data) } else { "" }
+        let why = if goes_on(hall, turn.run) { run_one(hall, turn, pen) } else { "" }
         ended(hall, turn.run, why)
     }
 }
 
 /// Gives why the turn has no proper end, or an empty text.
 priv fn run_one(
-    hall: std.sync.Mutex<Hall>, turn: Turn, data: str
+    hall: std.sync.Mutex<Hall>, turn: Turn, pen: std.sync.Mutex<Pen>
 ) -> str needs {
     std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, Bells, PictureCalls
 } {
@@ -30,6 +29,9 @@ priv fn run_one(
     if turn.program.is_empty() { return "$name isn’t installed on this Mac." }
     let is_there = if (try std.sys.Fs.stat(turn.order.folder)) is .Ok(s) { s.kind is .Dir | .Symlink } else { false }
     if !is_there { return "The folder ${turn.order.folder} isn’t there." }
+    // Its message must not wait any more when the agent gets it, also if this program ends a moment later.
+    if unwritten(hall, pen, turn.chat) is .Some(why) { return "The chat can’t be saved: $why" }
+    let data = pen.with { p => p.folder() }
     let order = turn.order.clone()
     if !turn.files.is_empty() {
         let (kept, given) = match try give(data, turn.chat, turn.files, order.harness) {
@@ -55,7 +57,6 @@ priv fn run_one(
     let child = move child
     // One that ends at once closes its input, and says why itself.
     let _ = try child.write_all(launch.says)
-    if launch.is_all { child.close_stdin() }
     let talk = agents.server.harness.Talk.new(order)
     let (said, errors) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     // What a site says comes through this. Until then its program says where the site is.
@@ -66,6 +67,26 @@ priv fn run_one(
     let was_stopped = loop {
         if !goes_on(hall, turn.run) { break true }
         if is_over && worker.clock_millis() > until { break true }
+        if !is_over && talk.can_steer() {
+            for one in hand_over(hall, turn.run) {
+                let word = match steered(hall, pen, turn, one) {
+                    .None => talk.declined(one.id)
+                    .Some(order) => {
+                        let chance = new_password() ?? ""
+                        if chance.is_empty() { talk.declined(one.id) } else { talk.steer(one.id, order, chance) }
+                    }
+                }
+                if !word.answer.is_empty() {
+                    // If this fails the program has ended, which is found out below, and the message is unsure.
+                    let _ = try child.write_all(word.answer)
+                }
+                if site is .Some(there) && there.ask_all(word.calls, talk, name) is .Some(no) {
+                    // Without an answer it may have it all the same.
+                    word = if no.is_refusal { talk.declined(one.id) } else { no.word.clone() }
+                }
+                report(hall, turn.run, [word])
+            }
+        }
         let more = if ears.len() > 0 { try hear_site(mut ears[0], mut said) } else {
             try child.read_stdout_within(mut said, SLICE_NS)
         }
@@ -90,16 +111,22 @@ priv fn run_one(
             }
             let line = if site is .None { all.clone() } else { event_of(all) ?? continue }
             let w = talk.hear(line)
-            if site is .Some(there) && there.ask_all(w.calls, talk, name) is .Some(why) { words.push(move why) }
+            if site is .Some(there) && there.ask_all(w.calls, talk, name) is .Some(no) {
+                words.push(no.word.clone())
+            }
             // If it doesn't listen any more, it is about to end, and that is noticed.
             if !w.answer.is_empty() { let _ = try child.write_all(w.answer) }
             words.push(move w)
         }
+        // The next turn of the chat may have begun already, and nothing late belongs to that.
+        if is_over { for i in 0..words.len() { words[i].events.clear() } }
         if words.any({ w => w.events.any({ e => e is .Finished | .Failed(_) }) }) { is_over = true }
         keep_pictures(data, turn.chat, mut words)
         report(hall, turn.run, words)
         if is_over && until == 0 {
             until = worker.clock_millis() + LAST_MS
+            // It would go on with what it hasn't read yet.
+            if talk.owes() { break true }
             child.close_stdin()
         }
         if said.len() > MOST_LINE { break true }
@@ -111,6 +138,19 @@ priv fn run_one(
         see_off(move child)
     }
     if is_over { "" } else { ended_early(name, errors) }
+}
+/// A message for the turn that runs, ready for the agent. Nothing if it can't have it now.
+priv fn steered(
+    hall: std.sync.Mutex<Hall>, pen: std.sync.Mutex<Pen>, turn: Turn, one: agents.shared.conversation.Waiting
+) -> Option<agents.server.harness.Order> needs { std.sys.Fs, Bells, PictureCalls } {
+    if unwritten(hall, pen, turn.chat) is .Some(_) { return .None }
+    let order = agents.server.harness.Order { text: one.message.text.clone(), files: [], ..turn.order.clone() }
+    if one.message.files.is_empty() { return .Some(order) }
+    let data = pen.with { p => p.folder() }
+    let (kept, given) = (try give(data, turn.chat, one.message.files, order.harness)).ok() ?? return .None
+    order.files = given
+    keep_files(hall, .new(turn.chat), one.id, kept)
+    .Some(order)
 }
 /// Like `read_stdout_within`, with what the site says: zero is the end.
 priv fn hear_site(
