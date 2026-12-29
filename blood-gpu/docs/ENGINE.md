@@ -5,7 +5,7 @@
 ## Merge a newer release
 
 1. Clone Blood somewhere outside this repository, with the tags of both releases.
-2. `python3 scripts/merge-upstream.py CLONE v0.0.26 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
+2. `sh scripts/tool.sh merge_upstream CLONE v0.0.26 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
 3. Resolve the conflicts. "What we do differently" below says which side wins. For a file that is `gone upstream`, `git log --diff-filter=D -- FILE` in the clone says where its contents went.
 4. Look at each `new upstream` file: take it with its test, or add it to the list of what we left out.
 5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.

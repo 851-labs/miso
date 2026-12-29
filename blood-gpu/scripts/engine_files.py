@@ -1,7 +1,7 @@
 """Which source files of pkg/ui and pkg/abi are ours alone, and whether docs/ENGINE.md lists them.
 
 scripts/upstream-files.txt has upstream's files of the release that we hold, so this needs no clone.
-merge-upstream.py --write renews it.
+The tool merge_upstream renews it with --write.
 """
 import pathlib
 import re
