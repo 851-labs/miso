@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Miso: a program that takes the whole terminal, like OpenCode or lazygit, fills it to the edges.
+- Miso: going to another chat shows its tabs at once, without the ones of the last chat gliding over.
 - A chat in Miso moves as one piece: finished work folds up into “Worked for”, new steps open their own room, and nothing jumps or vanishes, in the Metal prototype.
 - When the words of a step or a group of steps in Miso change, only the characters that are different turn, in the Metal prototype.
 - Archived chats are a section of the sidebar of Miso, like the pinned ones, in the Metal prototype.
