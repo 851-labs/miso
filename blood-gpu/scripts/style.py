@@ -117,6 +117,7 @@ KINDS = {
     "pkg/brand": "screens", "pkg/diff": "screens", "pkg/editor": "screens", "pkg/material_icons": "screens",
     "pkg/interface_icons": "screens", "pkg/file_icons": "screens", "pkg/kit": "screens", "pkg/quitting": "screens", "pkg/pierre_icons": "screens", "pkg/ui": "screens",
     "pkg/trial": "live",
+    "pkg/updates": "model", "pkg/updates/live": "live", "pkg/updates/notice": "screens",
     "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live", "pkg/remote": "live", "pkg/remote/proof": "model",
     "pkg/remote/lasting": "live",
     "pkg/file_names": "model", "pkg/file_names/live": "live",

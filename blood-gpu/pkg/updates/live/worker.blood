@@ -1,0 +1,100 @@
+/// The task that looks for new versions: a little after the start and then every few hours, or when the person asks.
+///
+///     let place = updates.live.Place.of(app, program, folder)
+///     let (line, way) = updates.live.line()
+///     provide { updates.live.MacTools } {
+///         scope {
+///             let looking = fork { updates.live.serve(way, place) }
+///             defer std.tasks.Task.cancel(move looking)
+///             ..
+///         }
+///         if ready { let _ = place.finish(reopens) }
+///     }
+///     line.close(move way)
+namespace updates.live
+
+/// The start of the app has better things to do.
+priv const FIRST_MS: u64 = 10_000
+priv const EVERY_MS: u64 = 14_400_000
+/// After a failure sooner, and later each time.
+priv const AGAIN_MS: u64 = 600_000
+/// The list with all releases is far from that.
+priv const LONGEST_LIST: u64 = 8_388_608
+
+pub fn line() -> (worker.Line<updates.Ask, updates.Heard>, std.sync.Channel<worker.Far<updates.Ask, updates.Heard>>) {
+    worker.line<updates.Ask, updates.Heard>()
+}
+/// Asks the task. It takes the place of an earlier question of the same kind.
+pub fn ask(line: worker.Line<updates.Ask, updates.Heard>, what: updates.Ask) {
+    line.tell(what, { old => (old is .Look) == (what is .Look) })
+}
+
+struct Work {
+    place: Place
+    ours: bool = false
+    automatic: bool = false
+    /// When it looks by itself again.
+    due: u64
+    failed: u64 = 0
+    /// What waits in the folder.
+    ready: Option<updates.Version> = .None
+}
+
+/// Works until the line is closed or the task is cancelled.
+pub fn serve(
+    way: std.sync.Channel<worker.Far<updates.Ask, updates.Heard>>, place: Place
+) needs { std.sys.Fs, std.sys.Clock, worker.Wake, Tools } {
+    let far = way.recv() ?? return
+    // What an earlier run left there is not known to be whole.
+    place.clear()
+    let ours = !place.bundle.is_empty() && Tools.is_ours(place.bundle, place.app)
+    let w = Work { place: place.clone(), ours, due: worker.clock_millis() + FIRST_MS }
+    loop {
+        let asked = match move far.next_within(w.waits()) {
+            .Job(.Look) => true
+            .Job(.Automatic(on)) => {
+                w.automatic = on
+                continue
+            }
+            .Quiet => false
+            .Over => break
+        }
+        if !asked && !w.is_due() { continue }
+        let news = w.look()
+        if asked || news is .Ready(_) { far.post(updates.Heard { news, asked }) }
+    }
+    worker.Far.hang_up<updates.Ask, updates.Heard>(move far)
+}
+priv fn Work.may_look(w: Work) -> bool { w.ours && w.automatic }
+priv fn Work.is_due(w: Work) -> bool needs { std.sys.Clock } { w.may_look() && worker.clock_millis() >= w.due }
+priv fn Work.waits(w: Work) -> u64 needs { std.sys.Clock } {
+    let now = worker.clock_millis()
+    if !w.may_look() { EVERY_MS } else if w.due > now { w.due - now } else { 0 }
+}
+fn Work.look(mut w: Work) -> updates.News needs { std.sys.Fs, std.sys.Clock, Tools } {
+    let news = w.find()
+    if news is .Failed(_) { w.failed += 1 } else { w.failed = 0 }
+    let wait = if w.failed == 0 { EVERY_MS } else { std.num.min(AGAIN_MS * w.failed, EVERY_MS) }
+    w.due = worker.clock_millis() + wait
+    news
+}
+priv fn Work.find(mut w: Work) -> updates.News needs { std.sys.Fs, Tools } {
+    if !w.ours { return .Failed(.NotOurs) }
+    let list = Tools.read(w.place.app.list_url(), LONGEST_LIST) ?? return w.kept(.Unreachable)
+    match w.place.app.newest(list, w.ready ?? w.place.app.version) {
+        .Unreadable => w.kept(.Unreachable)
+        .Latest => if w.ready is .Some(v) { .Ready(v) } else { .Latest }
+        .Newer(o) => {
+            if !Tools.may_change(w.place.bundle) { return w.kept(.NotAllowed) }
+            // The one that waits makes room for it.
+            w.ready = .None
+            if w.place.load(o) is .Some(why) { return .Failed(why) }
+            w.ready = .Some(o.version)
+            .Ready(o.version)
+        }
+    }
+}
+/// One that is ready stays so without the network.
+priv fn Work.kept(w: Work, why: updates.Why) -> updates.News {
+    if w.ready is .Some(v) { .Ready(v) } else { .Failed(why) }
+}

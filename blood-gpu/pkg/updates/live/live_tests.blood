@@ -1,0 +1,187 @@
+/// The whole way of an update with tools that only pretend, in throwaway folders.
+namespace updates.live
+
+/// What the pretended site has, and what was asked of it.
+struct Site { list: str = "[]", bytes: str = "", opened: str = "" }
+/// For the test itself.
+shareable service Stage {
+    fn set(to: Site)
+    /// What was opened again.
+    fn opened() -> str
+}
+/// An app is a folder whose `version` says "ours 1.2.3" or something else.
+priv layer Pretended(move start: Site): Tools, Stage needs { std.sys.Fs } {
+    let site: Mutex<Site> = std.sync.Mutex.new(move start)
+    fn set(to: Site) { site.with { mut s => s = to.clone() } }
+    fn opened() -> str { site.with { s => s.opened.clone() } }
+    fn read(url: str, most: u64) -> Option<str> {
+        assert url.starts_with("https://api.github.com/repos/sam/apps/")
+        site.with { s =>
+            if s.list.is_empty() || s.list.len() > most { .None } else { .Some(s.list.clone()) }
+        }
+    }
+    fn fetch(url: str, to: str, size: u64) -> bool {
+        assert url.starts_with("https://github.com/sam/apps/")
+        let bytes = site.with { s => s.bytes.clone() }
+        bytes.len() <= size && (try std.sys.Fs.write(to, std.bytes.of_str(bytes))).is_ok()
+    }
+    fn unpack(file: str, into: str) -> bool {
+        let words = std.sys.Fs.read_text(file) ?? return false
+        make("$into/Miso Test.app", words)
+        true
+    }
+    fn is_ours(bundle: str, app: updates.App) -> bool {
+        assert app.id == "com.example.test"
+        said(bundle).starts_with("ours ")
+    }
+    fn may_change(bundle: str) -> bool { !said(bundle).ends_with(" locked") }
+    fn version(bundle: str) -> Option<updates.Version> {
+        let words = said(bundle)
+        updates.Version.read(words[(words.rfind(" ") ?? return .None) + 1..])
+    }
+    fn open_after(bundle: str) { site.with { mut s => s.opened = bundle.clone() } }
+}
+priv fn make(bundle: str, words: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(bundle) ?? return
+    std.sys.Fs.write("$bundle/version", std.bytes.of_str(words)) ?? return
+}
+priv fn said(bundle: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$bundle/version") ?? "" }
+priv fn at(text: str) -> updates.Version { updates.Version.read(text) ?? updates.Version.NONE }
+priv fn place(top: str) -> Place {
+    let app = updates.App {
+        name: "Miso Test", id: "com.example.test", word: "test", version: at("1.0.0"), repository: "sam/apps"
+    }
+    Place.of(move app, "$top/Miso Test.app/Contents/MacOS/miso_test", "$top/data")
+}
+/// A site with one release, whose app is `words`.
+priv fn site(version: str, words: str) -> Site {
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(words)))
+    let file = "Miso-Test-$version.zip"
+    let url = "https://github.com/sam/apps/releases/download/test-v$version/$file"
+    let asset = "{\"name\":\"$file\",\"size\":${words.len()},\"digest\":\"sha256:$digest\",\"browser_download_url\":\"$url\"}"
+    let list = "[{\"tag_name\":\"test-v$version\",\"draft\":false,\"prerelease\":false,\"assets\":[$asset]}]"
+    Site { list, bytes: words.clone() }
+}
+priv fn work(p: Place) -> Work { Work { place: p.clone(), ours: true, due: 0 } }
+
+test "the app that is asked for waits, and takes the place of the old one at the end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-updates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = place(dir.path())
+        make(p.bundle, "ours 1.0.0")
+        provide { Pretended(site("1.1.0", "ours 1.1.0")) } {
+            let w = work(p)
+            assert w.look() == .Ready(at("1.1.0"))
+            // The one that runs is as it was.
+            assert said(p.bundle) == "ours 1.0.0"
+            assert w.look() == .Ready(at("1.1.0"))
+            assert p.finish(true)
+            assert Stage.opened() == p.bundle
+        }
+        assert said(p.bundle) == "ours 1.1.0"
+        assert std.sys.Fs.exists(p.stage())? == false
+    }
+}
+test "what isn’t what was promised never waits, and the old app stays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-updates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = place(dir.path())
+        make(p.bundle, "ours 1.0.0")
+        let sites = [
+            // Another version inside, another signer, other bytes, and nothing at all.
+            (site("1.1.0", "ours 1.0.9"), updates.Why.Wrong), (site("1.1.0", "theirs 1.1.0"), updates.Why.Wrong)
+            (Site { bytes: "ours 1.1.1", ..site("1.1.0", "ours 1.1.0") }, updates.Why.Wrong)
+            (Site { list: "" }, updates.Why.Unreachable), (Site { list: "<html>" }, updates.Why.Unreachable)
+        ]
+        for (one, why) in move sites {
+            provide { Pretended(move one) } {
+                let w = work(p)
+                assert w.look() == .Failed(why)
+                assert w.failed == 1
+                assert !p.finish(false)
+            }
+            assert std.sys.Fs.exists(p.next())? == false
+            assert said(p.bundle) == "ours 1.0.0"
+        }
+    }
+}
+test "a newer one takes the place of the one that waits, and one that waits needs no network" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-updates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = place(dir.path())
+        provide { Pretended(site("1.1.0", "ours 1.1.0")) } {
+            let w = work(p)
+            assert w.look() == .Ready(at("1.1.0"))
+            Stage.set(Site { list: "" })
+            assert w.look() == .Ready(at("1.1.0"))
+            Stage.set(site("1.2.0", "ours 1.2.0"))
+            assert w.look() == .Ready(at("1.2.0"))
+            assert said(p.next()) == "ours 1.2.0"
+        }
+    }
+}
+test "when the new app was changed while it waited, the old one stays and opens again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-updates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = place(dir.path())
+        make(p.bundle, "ours 1.0.0")
+        provide { Pretended(site("1.1.0", "ours 1.1.0")) } {
+            let w = work(p)
+            assert w.look() is .Ready(_)
+            make(p.next(), "theirs 1.1.0")
+            assert !p.finish(true)
+            assert Stage.opened() == p.bundle
+        }
+        assert said(p.bundle) == "ours 1.0.0"
+    }
+}
+priv fn bundle_of(program: str) -> str { Place.of(place("/x").app.clone(), program, "/data").bundle }
+test "an app that the person may not change loads nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-updates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = place(dir.path())
+        make(p.bundle, "ours 1.0.0 locked")
+        provide { Pretended(site("1.1.0", "ours 1.1.0")) } {
+            let w = work(p)
+            assert w.look() == .Failed(.NotAllowed)
+        }
+        assert std.sys.Fs.exists(p.stage())? == false
+    }
+}
+test "only an app that is where apps are has a place for a new one" {
+    assert bundle_of("/Applications/Miso Test.app/Contents/MacOS/miso_test") == "/Applications/Miso Test.app"
+    assert bundle_of("/Users/sam/repo/build/miso_test") == ""
+    assert bundle_of("/private/var/folders/x/T/AppTranslocation/1/d/Miso Test.app/Contents/MacOS/miso_test") == ""
+}
+test "it says nothing by itself but what is ready, and answers everybody who asks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.Doorbell } {
+        let dir = std.r#test.TempDir.with_prefix("miso-updates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = place(dir.path())
+        make(p.bundle, "ours 1.0.0")
+        let (line, way) = line()
+        provide { Pretended(Site {}) } {
+            scope {
+                let working = fork { serve(way, p) }
+                defer std.tasks.Task.cancel(move working)
+                assert answer(line) == .Some(updates.Heard { news: .Latest, asked: true })
+                Stage.set(site("1.1.0", "ours 1.1.0"))
+                assert answer(line) == .Some(updates.Heard { news: .Ready(at("1.1.0")), asked: true })
+            }
+        }
+        line.close(move way)
+    }
+}
+priv fn answer(line: worker.Line<updates.Ask, updates.Heard>) -> Option<updates.Heard> needs { worker.Bell } {
+    ask(line, .Look)
+    for _ in 0..20 {
+        for heard in line.take() { return .Some(heard) }
+        worker.Bell.wait()
+    }
+    .None
+}

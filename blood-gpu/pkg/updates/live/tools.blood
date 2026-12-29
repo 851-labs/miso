@@ -1,0 +1,119 @@
+/// What macOS has for this: `curl`, `ditto`, `codesign` and `spctl`. Tests have tools of their own.
+namespace updates.live
+
+/// Everything here takes a while, and ends early when its task is cancelled.
+pub shareable service Tools {
+    /// What a page says, if it is no longer than `most`.
+    fn read(url: str, most: u64) -> Option<str>
+    /// Loads a file of `size` bytes.
+    fn fetch(url: str, to: str, size: u64) -> bool
+    fn unpack(file: str, into: str) -> bool
+    /// Whether the bundle is this app, made by us for others, and whole. Apple has looked at such a one.
+    fn is_ours(bundle: str, app: updates.App) -> bool
+    /// Whether the person may put another one in its place.
+    fn may_change(bundle: str) -> bool
+    /// The version that the bundle says it has.
+    fn version(bundle: str) -> Option<updates.Version>
+    /// Opens the app at this place once this process is gone.
+    fn open_after(bundle: str)
+}
+
+priv const ASK_MS: u64 = 60_000
+priv const LOAD_MS: u64 = 1_800_000
+priv const CHECK_MS: u64 = 300_000
+/// How often it is looked whether anybody still wants it.
+priv const LOOK_NS: u64 = 200_000_000
+/// Waits until the process with the first number is gone, and opens the app.
+priv const REOPEN: str = "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.1; done; exec /usr/bin/open \"$2\""
+
+pub layer MacTools: Tools needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    fn read(url: str, most: u64) -> Option<str> {
+        let args = web("60")
+        args.append_cloned(["--header", "Accept: application/vnd.github+json", "--max-filesize", "$most", "--", url.clone()])
+        run("/usr/bin/curl", args, ASK_MS, most)
+    }
+    fn fetch(url: str, to: str, size: u64) -> bool {
+        let args = web("1800")
+        args.append_cloned(["--max-filesize", "$size", "--output", to.clone(), "--", url.clone()])
+        run("/usr/bin/curl", args, LOAD_MS, 0) is .Some(_)
+    }
+    fn unpack(file: str, into: str) -> bool {
+        run("/usr/bin/ditto", ["-x", "-k", file.clone(), into.clone()], CHECK_MS, 0) is .Some(_)
+    }
+    fn is_ours(bundle: str, app: updates.App) -> bool {
+        let rule = "-R=${rule_of(app)}"
+        let args: Vec<str> = ["--verify", "--deep", "--strict", rule, bundle.clone()]
+        if run("/usr/bin/codesign", args, CHECK_MS, 0) is .None { return false }
+        run("/usr/sbin/spctl", ["--assess", "--type", "execute", bundle.clone()], CHECK_MS, 0) is .Some(_)
+    }
+    fn may_change(bundle: str) -> bool {
+        let up = std.path.parent(bundle) ?? return false
+        [bundle.clone(), up.clone()].all({ at => run("/bin/test", ["-w", at.clone()], ASK_MS, 0) is .Some(_) })
+    }
+    fn version(bundle: str) -> Option<updates.Version> {
+        let args: Vec<str> = [
+            "-extract", "CFBundleShortVersionString", "raw", "-o", "-", "$bundle/Contents/Info.plist"
+        ]
+        let said = run("/usr/bin/plutil", args, ASK_MS, 100)?
+        updates.Version.read(said.trim())
+    }
+    fn open_after(bundle: str) {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", REOPEN.clone(), "sh", "${std.os.current_pid()}", bundle.clone()]
+        let how = std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+        }
+        // Without it the person opens the app by hand, and has the new one.
+        let child = (try std.sys.spawn_io(cmd, how)).ok() ?? return
+        if move std.sys.IoChild.detach(move child) is .Err(e) {
+            // Only Windows has this.
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}
+/// A certificate of our team that is for giving apps to others, and not the one for trying them.
+priv fn rule_of(app: updates.App) -> str {
+    let made_for_others = "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+    let who = "certificate leaf[subject.OU] = \"${app.team}\""
+    "anchor apple generic and identifier \"${app.id}\" and $made_for_others and $who"
+}
+/// The person's own file for `curl` could send it anywhere, so it isn't read. It has to be the first word.
+priv fn web(seconds: str) -> Vec<str> {
+    [
+        "-q", "--proto", "=https", "--proto-redir", "=https", "--fail", "--silent", "--location", "--max-redirs", "5"
+        "--connect-timeout", "20", "--max-time", seconds.clone()
+    ]
+}
+/// What it says, if it ends well in time and says no more than `most` bytes.
+priv fn run(
+    program: str, args: Vec<str>, ms: u64, most: u64
+) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = "/"
+    let how = std.sys.SpawnOptions {
+        stdin: .Null, stderr: .Null, own_group: true, ..std.sys.SpawnOptions.piped()
+    }
+    let child = (try std.sys.spawn_io(cmd, how)).ok()?
+    let child = move child
+    let said = std.bytes.Bytes.new()
+    let until = worker.clock_millis() + ms
+    let ended = false
+    while !ended && said.len() <= most && worker.clock_millis() < until {
+        // It fails once the task is cancelled.
+        std.tasks.sleep(std.time.millis(1)) ?? break
+        match try child.read_stdout_within(mut said, LOOK_NS) {
+            .Ok(n) => ended = n == 0
+            .Err(e) => if e.kind != .TimedOut { break }
+        }
+    }
+    if !ended || said.len() > most {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    // It has closed its output, so this is only a moment.
+    let exit = (try std.sys.IoChild.close_exit(move child)).ok()?
+    if !(exit is .Code { code: 0 }) { return .None }
+    (try std.text.from_utf8(said.view_of().to_vec())).ok()
+}

@@ -217,6 +217,9 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
 | `pkg/disk` | Moving files without taking the place of others, and the Trash | nothing |
 | `pkg/bell` | Wakes the window of an app from its workers | `worker` |
+| `pkg/updates` | New versions of an app: which releases there are, and what is said about them | nothing |
+| `pkg/updates/live` | Finds, downloads and checks a new version on GitHub, and puts it in the place of the app | `updates`, `worker`, `private_files` |
+| `pkg/updates/notice` | What an app says about them: the command, the button and the answers | `updates`, `ui` |
 | `pkg/worker` | A queue to a worker in the background, and what comes back from it | nothing |
 | `pkg/remote` | A `worker.Line` whose worker is in another process, over a stream | `worker` |
 | `pkg/remote/lasting` | A server that goes on without the app that started it, and the way to it | `remote`, `worker`, `private_files` |
