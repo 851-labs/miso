@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A program that writes without end in one terminal no longer holds up the other terminals.
 - Files that git ignores are faded in the file tree of Miso, like in Miso Code.
 - Miso has more settings for files: line height, tab size, line numbers, folding, the current line, bracket pairs, sticky headers, and hidden files.
 - Shift-Command-T in Miso opens the file again whose tab was closed last.
