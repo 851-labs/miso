@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Miso Code and Miso Text look for new versions, download them and start them the next time you open the app. A button and Check for Updates… in the app menu do it at once, and a setting turns it off. Miso Text is an app of its own now.
 - The apps of the Metal prototype have new names. The one for Claude Code, Codex and OpenCode is Miso Code, which was called Miso. The editor is Miso Text, which was called Miso Code. The one with tabs and panes is Miso Blocks, which was called Miso Multiplexer. Each has a bundle identifier and a folder in Application Support with its new name and takes nothing over from the old ones. The lines below have the old names.
 - Miso Git shows what changed in a file first after it is saved, and doesn’t read the history of a large repository again when no commit, branch or tag is new. A long list of commits stays as far as you scrolled.
 - An agent of Miso goes on when the program that runs the chats crashes or is replaced by a newer one, and the chat goes on with everything that the agent said meanwhile. No message is sent twice. A turn of OpenCode still ends then.

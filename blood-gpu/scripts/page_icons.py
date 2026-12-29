@@ -168,7 +168,15 @@ def command():
     return out + [layer(sign, down(0xFFFFFF, 0xF0F1F5, top=5, bottom=15))]
 
 
-ICONS = {"appearance": palette, "chats": bubble, "editor": code, "files": page, "keys": command}
+def arrow():
+    """An arrow that comes down into a tray."""
+    out = tile(down(0xFFD08A, 0xF07A16), down(0xFFB14A, 0xEE6A0A))
+    head = "M10 12.9L6.1 9A0.85 0.85 0 0 1 6.7 7.55H9V4.6A0.7 0.7 0 0 1 9.7 3.9H10.3A0.7 0.7 0 0 1 11 4.6V7.55H13.3"
+    head += "A0.85 0.85 0 0 1 13.9 9Z"
+    return out + [layer(head, down(0xFFFFFF, 0xFFF1E0, top=4, bottom=13)), layer(box(5.2, 14.3, 9.6, 1.5, 0.75), 0xFFFFFF)]
+
+
+ICONS = {"appearance": palette, "chats": bubble, "editor": code, "files": page, "keys": command, "updates": arrow}
 
 if __name__ == "__main__":
     text = table("// The tiles of the settings' pages. Made by scripts/page_icons.py. Don't edit it.\n",
