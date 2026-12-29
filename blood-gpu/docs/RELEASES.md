@@ -12,7 +12,9 @@ Miso Code and Miso Text come from [GitHub Releases](https://github.com/851-labs/
 gh workflow run release.yml -f app=code -f publish=true
 ```
 
-The tag is `code-v0.3.0` and the files are `Miso-Code-0.3.0.zip`, for the app itself, and `Miso-Code-0.3.0.dmg`, for people. A release can't be changed after that. When something is wrong with it, make another one.
+The tag is `code-v0.4.0` and the files are `Miso-Code-0.4.0.zip`, for the app itself, and `Miso-Code-0.4.0.dmg`, for people. A third file, which `scripts/release/list.py` writes, lists the newest version of each app. Every release carries it on from the one before. The apps read it from the release that is marked as the latest, so leave that mark to the workflow. GitHub's API would know all this too, but answers only 60 questions an hour from one place.
+
+A release can't be changed after that. When something is wrong with it, make another one.
 
 ## Who signs it
 
@@ -20,9 +22,9 @@ The job `sign` uses the Developer ID of our team from the environment `mac-previ
 
 ## How an app brings itself up to date
 
-`pkg/updates` is for any app. A little after the start and every four hours it reads the list of releases, unless Automatic Updates is off. It takes the newest one of its own app that has its file, and downloads it into the app's own folder. There it checks:
+`pkg/updates` is for any app. A little after the start and every four hours it reads that list, unless Automatic Updates is off. It downloads a newer version of itself into the app's own folder. There it checks:
 
-- the size and the SHA-256 that GitHub has for the file,
+- the size and the SHA-256 in the list,
 - that it is this app, with that version,
 - that our team signed it with its Developer ID, and that Apple has looked at it.
 
