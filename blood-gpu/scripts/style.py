@@ -55,11 +55,12 @@ scripts/style-allowance.json lets it have:
            that links it runs again after any change. pkg/ui/mac/offers_mac.h and stacks_mac.c show how to do without.
            Programs of tests don't count.
   kinds    a package in apps/ whose package.blood doesn't begin with its kind, as `/// Part: …`, or that uses one of
-           its app that its kind may not use, or that has the name of a package in pkg/, which it would hide
+           its app that its kind may not use, or that has the name of a package in pkg/, which it would hide. Words that
+           ask the system or have an `on`, and an `on` that takes more than three things beside its message and `cmds`
   room     in apps/, a folder with more than 10 files side by side, a file of more than 400 lines, or more than three files
            of tests among the others of a full folder. Tests don't count otherwise.
   joint    a window, a block or a `main` with more than three flows beside the files that each joint has, or whose `State`
-           has more than 30 fields. scripts/shape.py lists these files.
+           has more than 30 fields, or 60 with those of the structs of the joint that it holds. scripts/shape.py lists these files.
   near     a package below that a file names in full: in `build_app.client` it is `changes.State`. Once for each file.
   docs     a file, command, option, environment variable or name in the code that README.md or docs/ mentions and
            that doesn't exist, a command of ./b that ./b help or docs/TOOLS.md leaves out, or a block of Blood code there, which nothing compiles: name a file instead
@@ -107,22 +108,20 @@ ALONE = {
 SHOWS = {"apps/pixelbook"}
 # Enums of which a place picks a few, like numbers or words: a new one changes nothing for the others.
 PICKED = {"HighlightRole", "Icon", "Key", "Language", "Symbol"}
-# What a package is, where its folder doesn't say it. In an app, `screens` and `live` do, and any other is a model.
+# What a package of pkg/ is. In an app its kind says it, see `kind`.
 KINDS = {
     "pkg/core": "model", "pkg/settings": "model", "pkg/terminal": "model", "pkg/text": "model",
     "pkg/wording": "model",
-    "apps/file-explorer/client/outside": "model", "apps/file-explorer/client/views": "model",
-    "apps/build-app/client/drafts": "model", "apps/multiplexer/client/layout": "model",
     "pkg/block": "screens",
     "pkg/brand": "screens", "pkg/diff": "screens", "pkg/editor": "screens", "pkg/material_icons": "screens",
     "pkg/interface_icons": "screens", "pkg/file_icons": "screens", "pkg/kit": "screens", "pkg/quitting": "screens", "pkg/pierre_icons": "screens", "pkg/ui": "screens",
-    "apps/file-explorer/server/crash-tester": "live",
     "pkg/trial": "live",
     "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live", "pkg/remote": "live", "pkg/remote/proof": "model",
     "pkg/remote/lasting": "live",
     "pkg/file_names": "model", "pkg/file_names/live": "live",
     "pkg/shell": "model", "pkg/shell/kept": "model", "pkg/shell/client": "live", "pkg/shell/server": "live", "pkg/shell/far": "live", "pkg/shell/live": "live", "pkg/shell/tab": "screens", "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/settings/window": "screens", "pkg/settings/page_icons": "screens", "pkg/worker": "live",
 }
+CRASH_TESTER = "apps/file-explorer/server/crash-tester"
 # The sides of an app, by the first folder in it. The two ends only know what is in `shared`, so that they can be two
 # programs, and even on two computers.
 SIDES = {"client": {"client", "shared"}, "server": {"server", "shared"}, "shared": {"shared"}}
@@ -164,24 +163,24 @@ def is_app(where):
 
 def side(where):
     """`client`, `server` or `shared`, for a package in one of these folders of an app. The crash tester is of both ends."""
-    if where == "apps/file-explorer/server/crash-tester":
+    if where == CRASH_TESTER:
         return None
     first = where.split("/")[2] if in_feature(where) else None
     return first if first in SIDES else None
 
 
 def kind(where):
-    last = where.split("/")[-1]
-    if side(where) and where not in KINDS:
-        if side(where) == "client":
-            # The window of the app, with everything in it, is as free as the app.
-            if where.endswith("/client"):
-                return None
-            return "live" if last in ("connection", "live") else "screens"
-        return "live" if side(where) == "server" else "model"
-    if in_feature(where):
-        return last if last in ("screens", "live") else KINDS.get(where, "model")
-    return KINDS.get(where)
+    """What a package may reach: `model` nothing outside, `screens` no live package, `live` no screens. In an app the first
+    line of its package.blood says it. A joint is free, as it puts the others together, and so is a line: one of a window needs its handle."""
+    if not where.startswith("apps/"):
+        return KINDS.get(where)
+    manifest = ROOT / where / "package.blood"
+    said = shape.kind(manifest) if manifest.is_file() else None
+    if side(where) == "server":
+        return None if said == "Joint" else "live"
+    if said == "Tool":
+        return "screens" if side(where) == "client" else "model"
+    return {"Words": "model", "Model": "model", "Part": "screens", "Subject": "live"}.get(said)
 
 
 def manifests():
@@ -562,7 +561,7 @@ def layout():
             name = "miso_" + name
         if called(file) != name:
             wrong[where].append(f"{where} is called `{called(file)}`: its path makes it `{name}`")
-        if where.startswith("apps/") and where.count("/") > 2 and not side(where) and where not in KINDS \
+        if where.startswith("apps/") and where.count("/") > 2 and not side(where) and where != CRASH_TESTER \
                 and where.split("/")[-1] not in ("screens", "live"):
             wrong[where].append(f"{where}: a feature has only `screens` and `live` in it, and its model beside them")
     for folder in sorted(ROOT.iterdir()):
@@ -810,7 +809,7 @@ def findings(with_reach):
     inside = {path: code for path, code in sources.items() if path.startswith("apps/")}
     whole = {path: texts[path] for path in inside}
     for rule, wrong in (
-        ("kinds", [*shape.packages(files, named), *shape.hidden(files, called)]), ("room", shape.room(whole, package)),
+        ("kinds", [*shape.packages(files, named), *shape.hidden(files, called), *shape.told(inside, files)]), ("room", shape.room(whole, package)),
         ("joint", shape.joints(inside, files)), ("near", shape.far_names(inside, files, called, package)),
     ):
         for where, line in wrong:

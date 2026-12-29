@@ -90,7 +90,7 @@ A folder is a package that does one thing. Its name says what, the first line of
 | Model | What is known now, and who may change it: the answers of a service, or the state that a server guards | words, tools, models |
 | Part | What a person sees and would name, such as `apps/build-app/client/sidebar` | words, tools, models, parts |
 | Subject | One job of a server | words, tools, models, subjects |
-| Line | The layer behind a service: a connection, the disk, the clipboard | words, tools |
+| Line | The layer behind a service: a connection, the disk, the clipboard | words, tools, models |
 | Joint | Puts the others together: a window, a block that a tab or a pane shows, or a `main` | all, and only a joint uses a joint |
 
 Packages in `pkg` are for all of them, and tests may use anything.
@@ -108,7 +108,7 @@ Packages in `pkg` are for all of them, and tests may use anything.
 
 **When not to cut.** A cut is right if one sentence says what the package is, its `on` takes at most three things from the joint or one struct, and the joint gets shorter by more than the glue is long. Otherwise it stays a file or a flow, and that is no fault. This beats the numbers.
 
-`./b style` checks the kinds, who uses whom, the room, the files of joints and near names. `scripts/shape.py` has these rules.
+`./b style` checks the kinds, who uses whom, that words are only words and an `on` takes little, the room, the files of joints and near names. `scripts/shape.py` has these rules.
 
 ## A part of the screen
 

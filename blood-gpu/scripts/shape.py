@@ -15,11 +15,13 @@ MAY_USE = {
     "Model": {"Words", "Tool", "Model"},
     "Part": {"Words", "Tool", "Model", "Part"},
     "Subject": {"Words", "Tool", "Model", "Subject"},
-    "Line": {"Words", "Tool", "Line"},
+    "Line": {"Words", "Tool", "Model", "Line"},
     "Joint": {"Words", "Tool", "Model", "Part", "Subject", "Line", "Joint"},
 }
 FIRST = re.compile(r"/// (" + "|".join(MAY_USE) + r"): \S")
-MOST_FILES, MOST_LINES, MOST_FIELDS, MOST_FLOWS = 10, 400, 30, 3
+MOST_FILES, MOST_LINES, MOST_FIELDS, MOST_FLOWS, MOST_ARGUMENTS = 10, 400, 30, 3, 3
+# With the fields of the structs of the joint that its State holds, so that a struct is no way around MOST_FIELDS.
+MOST_HELD = 60
 # The files that a joint has beside its flows. `main` and the three after it are those of a whole app.
 OF_JOINT = {"state", "update", "window", "draw", "commands", "menus", "settings", "layout",
             "main", "args", "ending", "pictures"}
@@ -50,6 +52,32 @@ def packages(files, uses):
             theirs = kinds.get(target)
             if theirs and theirs not in MAY_USE[mine]:
                 yield where, f"{where} is a {mine} and uses {target}, a {theirs}"
+
+
+def told(sources, files):
+    """Words that are more than words, and an `on` that takes too much from its joint. `sources` has no tests."""
+    for where, manifest in files.items():
+        mine = kind(manifest) if in_app(where) else None
+        for path, code in sources.items() if mine else ():
+            if path.endswith("_tests.blood") or home(path, files) != where:
+                continue
+            does = re.search(r"\bstd\.sys\.\w+|^pub fn State\.on\b", code, re.M)
+            if mine == "Words" and does and "/samples/" not in path:
+                yield where, f"{path}:{code.count(chr(10), 0, does.start()) + 1}: `{does[0]}` in Words: it is a Tool, a Model or a Part"
+            for on in re.finditer(r"^(?:pub )?fn State\.on\((.*?)\)\s*(?:->|needs\b|\{)", code, re.M | re.S):
+                names = re.findall(r"(?:^|[,\n(])\s*(?:mut |move )*(\w+): ", on[1])
+                more = [name for name in names if name not in ("s", "m", "msg", "cmds")]
+                if len(more) > MOST_ARGUMENTS:
+                    line = code.count("\n", 0, on.start()) + 1
+                    yield where, f"{path}:{line}: `on` takes {len(more)} things ({', '.join(more)}): make them one struct, or it is no part"
+
+
+def home(path, files):
+    """The folder of the package that a file belongs to."""
+    folder = path.rsplit("/", 1)[0]
+    while folder not in files and "/" in folder:
+        folder = folder.rsplit("/", 1)[0]
+    return folder
 
 
 def room(sources, package):
@@ -89,6 +117,22 @@ def joints(sources, files):
             fields = re.findall(r"^    (?:pub |priv )?\w+: ", state[1], re.M) if state else []
             if len(fields) > MOST_FIELDS:
                 yield where, f"{where}/{name}: State has {len(fields)} fields, more than {MOST_FIELDS}"
+            held = len(fields) + sum(fields_of(one, own.values()) for one in structs_in(state[1])) if state else 0
+            if held > MOST_HELD:
+                yield where, f"{where}/{name}: State holds {held} fields with those of its own structs, more than {MOST_HELD}"
+
+
+def structs_in(fields):
+    """The structs of the same package that the fields of a State are made of."""
+    return set(re.findall(r"^    (?:pub |priv )?\w+: (?:\w+<)*([A-Z]\w+)\b(?!\.)", fields, re.M))
+
+
+def fields_of(name, codes):
+    for code in codes:
+        found = re.search(rf"^(?:@\w+(?:\([^)]*\))? )*(?:pub |priv )?struct {name} \{{(.*?)\}}$", code, re.S | re.M)
+        if found:
+            return len(re.findall(r"(?:^|[,\n])\s*(?:pub |priv )?\w+: ", re.sub(r"//.*", "", found[1])))
+    return 0
 
 
 def hidden(files, called):
