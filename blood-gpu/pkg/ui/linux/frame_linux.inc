@@ -7,7 +7,7 @@ enum { OWN_QUADS = 640, OWN_RUNS = 512, OWN_ICONS = 512, OWN_TEXT = 48 * 1024 };
 enum { BAND_FRAME = 230, BAND_MENU = 234 };
 // The bar of the app that moves the window, and the buttons in it.
 #define TITLE_BAR 52.0f
-#define TITLE_BUTTON 24.0f
+#define TITLE_BUTTON 22.0f
 #define EDGE 5.0f
 #define EDGE_CORNER 14.0f
 
@@ -79,8 +79,8 @@ static void own_icon(Box b, const uint8_t *name, uint32_t len, float size, uint3
     if (len == 0u || g_own.icon_count >= OWN_ICONS) return;
     uint32_t at = own_bytes(name, &len);
     g_own.icons[g_own.icon_count++] = (IconRun){
-        .rect = { b.x, b.y, b.w, b.h }, .clip = own_clip(band), .byte_off = at, .byte_len = len, .size_milli = (uint16_t)lroundf(size * 64.0f),
-        .kind = (uint8_t)(UI_ICON_SYMBOL | UI_ICON_OVERLAY | UI_ICON_CLIP_INDEX | ((band & 15u) << UI_ICON_BAND_LO_SHIFT)),
+        .rect = { b.x, b.y, b.w, b.h }, .byte_off = at, .byte_len = len, .size_milli = (uint16_t)lroundf(size * 64.0f),
+        .kind = (uint8_t)(UI_ICON_SYMBOL | UI_ICON_OVERLAY | ((band & 15u) << UI_ICON_BAND_LO_SHIFT)),
         .weight = (uint8_t)((band & 0xF0u) | (multicolor ? UI_ICON_MULTICOLOR : 0u)),
         .rgba = { (uint8_t)(ink >> 24), (uint8_t)(ink >> 16), (uint8_t)(ink >> 8), (uint8_t)ink },
     };

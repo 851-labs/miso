@@ -7,7 +7,7 @@ enum { PARCELS_MAX = 64, PARCEL_IMAGE_SIDE = 16384 };
 #define PARCEL_IMAGE_BYTES (64uLL * 1024uLL * 1024uLL)
 #define PARCEL_TEXT_BYTES (1024uLL * 1024uLL)
 enum { PANEL_SAVE = 1, PANEL_FILES = 2, PANEL_FOLDERS = 4, PANEL_MANY = 8 };
-enum { KIND_IMAGE = 0, KIND_TEXT = 1, KIND_FOLDER = 2, KIND_OTHER = 3 };
+enum { IS_IMAGE = 0, IS_TEXT = 1, IS_FOLDER = 2, IS_OTHER = 3 };
 enum { STATE_LISTED = 0, STATE_READY = 1, STATE_TOO_LARGE = 2, STATE_UNREADABLE = 3 };
 
 // Bytes that grow.
@@ -187,15 +187,15 @@ static bool is_plain_text(const uint8_t *at, size_t len) {
 
 static void look_at_file(OwnBytes *all, const char *path) {
     static const char *const pictures[] = { "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "ico", NULL };
-    uint32_t kind = KIND_OTHER, state = STATE_UNREADABLE, w = 0u, h = 0u;
+    uint32_t kind = IS_OTHER, state = STATE_UNREADABLE, w = 0u, h = 0u;
     uint64_t bytes = 0uLL;
     struct stat info;
     if (stat(path, &info) == 0) {
-        if (S_ISDIR(info.st_mode)) { kind = KIND_FOLDER; state = STATE_READY; }
+        if (S_ISDIR(info.st_mode)) { kind = IS_FOLDER; state = STATE_READY; }
         else if (S_ISREG(info.st_mode)) {
             bytes = (uint64_t)info.st_size;
             if (ends_in(path, pictures)) {
-                kind = KIND_IMAGE;
+                kind = IS_IMAGE;
                 if (bytes > PARCEL_IMAGE_BYTES) state = STATE_TOO_LARGE;
                 else if (picture_size(path, &w, &h)) state = w > PARCEL_IMAGE_SIDE || h > PARCEL_IMAGE_SIDE ? STATE_TOO_LARGE : STATE_READY;
             } else if (bytes > PARCEL_TEXT_BYTES) state = STATE_READY;
@@ -204,7 +204,7 @@ static void look_at_file(OwnBytes *all, const char *path) {
                 uint8_t *text = fd >= 0 ? malloc((size_t)bytes + 1u) : NULL;
                 size_t len = 0u;
                 for (ssize_t n; text && len < bytes && (n = read(fd, text + len, (size_t)bytes - len)) > 0;) len += (size_t)n;
-                if (text) { state = STATE_READY; kind = is_plain_text(text, len) ? KIND_TEXT : KIND_OTHER; }
+                if (text) { state = STATE_READY; kind = is_plain_text(text, len) ? IS_TEXT : IS_OTHER; }
                 free(text);
                 if (fd >= 0) (void)close(fd);
             }

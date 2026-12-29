@@ -29,11 +29,11 @@ def remember(paths):
 
 
 def listed():
-    """The files in the first column of the section's tables. A bare C file is in pkg/ui/mac."""
+    """The files in the first column of the section's tables. A bare C file is in pkg/ui/mac, and one in `linux/` beside it."""
     found = set()
     for row in re.findall(r"^\| (`.*?) \|", GUIDE.read_text().split(SECTION)[1].split("\n## ")[0], re.M):
         for name in re.findall(r"`([^`]+)`", row):
-            found.add(f"pkg/ui/{name}" if name.endswith(".blood") else f"pkg/ui/mac/{name}")
+            found.add(f"pkg/ui/{name}" if name.endswith(".blood") or name.startswith("linux/") else f"pkg/ui/mac/{name}")
     return found
 
 

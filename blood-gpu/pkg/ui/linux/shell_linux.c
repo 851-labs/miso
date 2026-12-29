@@ -38,7 +38,7 @@ _Static_assert(EV_SCROLL == UI_INBOX_EV_SCROLL, "EV_SCROLL must match UI_INBOX_E
 _Static_assert(EV_KEY == UI_INBOX_EV_KEY, "EV_KEY must match UI_INBOX_EV_KEY");
 _Static_assert(EV_TEXT == UI_INBOX_EV_TEXT, "EV_TEXT must match UI_INBOX_EV_TEXT");
 _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT");
-_Static_assert((UI_BUTTON_MASK & (MOD_PRIMARY | MOD_SHIFT | MOD_ALT | MOD_SUPER | MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/MOD_* overlap");
+_Static_assert((UI_BUTTON_MASK & (EV_MOD_PRIMARY | EV_MOD_SHIFT | EV_MOD_ALT | EV_MOD_SUPER | EV_MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/MOD_* overlap");
 
 static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 
@@ -634,10 +634,10 @@ static int32_t named_key_code(xkb_keysym_t sym) {
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
     if (!st) return 0u;
     uint32_t m = 0;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_PRIMARY;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_SHIFT;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_ALT;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_SUPER;
+    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) m |= EV_MOD_PRIMARY;
+    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= EV_MOD_SHIFT;
+    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= EV_MOD_ALT;
+    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) m |= EV_MOD_SUPER;
     return m;
 }
 
@@ -679,7 +679,7 @@ static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_
     if (is_repeat) return s->compose_held;
     // Shift, AltGr and the other modifiers are ignored here and leave the sequence open.
     if (xkb_compose_state_feed(s->compose, sym) == XKB_COMPOSE_FEED_IGNORED) return false;
-    if ((mods & (MOD_PRIMARY | MOD_ALT | MOD_SUPER)) != 0) {
+    if ((mods & (EV_MOD_PRIMARY | EV_MOD_ALT | EV_MOD_SUPER)) != 0) {
         compose_reset(s);
         s->compose_held = false;
         return false;
@@ -787,7 +787,7 @@ static xkb_keysym_t linux_evdev_us_sym(uint32_t key) {
 static xkb_keysym_t linux_chord_sym(struct xkb_state *st, uint32_t key, xkb_keysym_t sym) {
     if (!st) return sym;
     uint32_t mods = xkb_mods(st);
-    if ((mods & (MOD_PRIMARY | MOD_SUPER)) == 0u || named_key_code(sym) != 0) return sym;
+    if ((mods & (EV_MOD_PRIMARY | EV_MOD_SUPER)) == 0u || named_key_code(sym) != 0) return sym;
     struct xkb_keymap *map = xkb_state_get_keymap(st);
     if (!map) return sym;
     xkb_layout_index_t key_lay = xkb_state_key_get_layout(st, key);
@@ -797,7 +797,7 @@ static xkb_keysym_t linux_chord_sym(struct xkb_state *st, uint32_t key, xkb_keys
     if (lvl != XKB_LEVEL_INVALID && lvl >= 2u) return sym;
     // Require Shift to be consumed at level 1 so non-Shift level-2 types (such as
     // grp:ctrl_space_toggle) stay intact; keep non-printable level 0.
-    if ((mods & MOD_SHIFT) != 0u && sym != XKB_KEY_NoSymbol && lvl == 1u) {
+    if ((mods & EV_MOD_SHIFT) != 0u && sym != XKB_KEY_NoSymbol && lvl == 1u) {
         xkb_mod_index_t shift = xkb_keymap_mod_get_index(map, XKB_MOD_NAME_SHIFT);
         if (shift != XKB_MOD_INVALID
             && xkb_state_mod_index_is_consumed(st, key, shift) == 1) {
@@ -833,7 +833,7 @@ static xkb_keysym_t linux_chord_sym(struct xkb_state *st, uint32_t key, xkb_keys
 }
 
 static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
-    return is_repeat ? (mods | MOD_REPEAT) : mods;
+    return is_repeat ? (mods | EV_MOD_REPEAT) : mods;
 }
 
 // Typed text: a character that is not text on the wire is dropped.
@@ -853,14 +853,14 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     int32_t named = named_key_code(sym);
     // The chords the shell owns, as the Mac's menu bar owns Quit and Enter Full Screen, run here
     // and nowhere else.
-    bool primary = (mods & MOD_PRIMARY) != 0;
-    if (primary && (mods & MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
+    bool primary = (mods & EV_MOD_PRIMARY) != 0;
+    if (primary && (mods & EV_MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
         push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = ts });
-    } else if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
+    } else if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (EV_MOD_PRIMARY | EV_MOD_SUPER)) == (EV_MOD_PRIMARY | EV_MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
         if (!is_repeat) (void)toggle_fullscreen(s);
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
-    } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
+    } else if ((mods & (EV_MOD_PRIMARY | EV_MOD_SUPER)) != 0) {
         // Ctrl or Super chords emit the given keysym lowercased (key_down_repeat already resolves
         // Shift-consumed level-1 keys and non-Latin layouts; X11 core_override skips both).
         uint32_t ch = xkb_keysym_to_utf32(sym);
@@ -1133,7 +1133,7 @@ static uint64_t headless_next_event(LinuxShell *s, HostEvent *ev_buf) {
         case 3: ev.kind = EV_KEY; ev.a = 0xF703; break;
         case 4: ev.kind = EV_KEY; ev.a = 0xF701; break;
         case 5: ev.kind = EV_TEXT; ev.b = 'a'; break;
-        case 6: ev.kind = EV_KEY; ev.mods = MOD_PRIMARY | MOD_SUPER; ev.a = 'f'; break;
+        case 6: ev.kind = EV_KEY; ev.mods = EV_MOD_PRIMARY | EV_MOD_SUPER; ev.a = 'f'; break;
         default: ev.kind = step < s->script_len ? EV_TICK : EV_QUIT; break;
     }
     ev_buf[0] = ev;
@@ -1463,36 +1463,9 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
     return ok ? 1u : 0u;
 }
 
-uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
-    BORROW_SHELL(s, host);
-    if (!s || !ev_buf || ev_cap == 0) return 0;
-    if (s->kind == UI_SURFACE_HEADLESS) {
-        pthread_mutex_lock(&s->mu);
-        bool custom = s->custom_headless;
-        bool empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending && s->posts.head == s->posts.tail;
-        bool bounded = custom && s->max_frames > 0;
-        pthread_mutex_unlock(&s->mu);
-        if (!custom) return headless_next_event(s, ev_buf);
-        if (ui_shell_core_is_closing(&s->core)) return 0;
-        int timeout = (empty && !bounded) ? (wait_ms > 2000u ? 2000 : (int)wait_ms) : 0;
-        (void)ui_linux_poll_fds(s, host, NULL, timeout);
-        uint64_t n = drain_events(s, host, ev_buf, ev_cap);
-        if (n > 0 || !bounded) return n;
-        pthread_mutex_lock(&s->mu);
-        bool still_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending && s->posts.head == s->posts.tail;
-        if (ui_shell_core_is_closing(&s->core) || !still_empty || s->max_frames <= 0) {
-            pthread_mutex_unlock(&s->mu);
-            return 0;
-        }
-        bool done = s->script_step >= s->max_frames;
-        if (!done) s->script_step++;
-        uint64_t quit_ts = done ? mono_ns() : 0uLL;
-        pthread_mutex_unlock(&s->mu);
-        if (!done) return 0;
-        ev_buf[0] = (HostEvent){ .kind = EV_QUIT, .t_ns = quit_ts };
-        return 1;
-    }
-    if (ui_shell_core_is_closing(&s->core)) return 0;
+// Lets the display say what happened, and waits for it up to `wait_ms` while nothing has.
+static void pump_shell(LinuxShell *s, uint64_t host, uint64_t wait_ms) {
+    if (ui_shell_core_is_closing(&s->core)) return;
     if (!s->dead && s->kind == UI_SURFACE_XCB) {
         pump_x11(s);
         if (xcb_connection_has_error(s->xcb)) shell_die(s);
@@ -1552,6 +1525,91 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
         s->next_tick_ns = now + TICK_NS;
     }
+}
+
+typedef struct { LinuxShell *all[UI_MAX_WINDOWS]; uint32_t n; } Shells;
+static bool add_shell(void *shell, void *ctx) {
+    Shells *some = ctx;
+    LinuxShell *s = shell;
+    if (some->n < UI_MAX_WINDOWS && s->kind != UI_SURFACE_HEADLESS && !s->dead) some->all[some->n++] = s;
+    return false;
+}
+
+static bool has_news(LinuxShell *s) {
+    pthread_mutex_lock(&s->mu);
+    bool news = s->head != s->tail || s->quit_pending || s->ev_hidden_pending || s->posts.head != s->posts.tail || repaint_ready_locked(s);
+    pthread_mutex_unlock(&s->mu);
+    return news;
+}
+
+// Each window has a connection of its own to the display, so all of them are waited for together. They live on this
+// thread, and none closes meanwhile.
+static void rest_windows(LinuxShell *first, uint64_t host, uint64_t wait_ms) {
+    Shells some = { .n = 0 };
+    (void)ui_host_table_for_each(&g_shells, add_shell, &some);
+    if (first->kind == UI_SURFACE_HEADLESS) return;
+    if (some.n < 2) {
+        // Something that is no news for the app, such as a key that is let go, can end the wait early. That is all right.
+        pump_shell(first, host, has_news(first) ? 0uLL : wait_ms);
+        return;
+    }
+    bool news = false;
+    for (uint32_t i = 0; i < some.n; i++) {
+        pump_shell(some.all[i], 0uLL, 0uLL);
+        news = has_news(some.all[i]) || news;
+    }
+    if (news || wait_ms == 0uLL) return;
+    struct pollfd fds[2 * UI_MAX_WINDOWS + 1];
+    nfds_t n = 0;
+    uint64_t now = mono_ns();
+    int timeout = wait_ms > 2000uLL ? 2000 : (int)wait_ms;
+    for (uint32_t i = 0; i < some.n; i++) {
+        LinuxShell *s = some.all[i];
+        int fd = s->kind == UI_SURFACE_WAYLAND ? wl_display_get_fd(s->wl_dpy) : xcb_get_file_descriptor(s->xcb);
+        if (s->kind == UI_SURFACE_WAYLAND) (void)wl_display_flush(s->wl_dpy);
+        else (void)xcb_flush(s->xcb);
+        fds[n++] = (struct pollfd){ .fd = fd, .events = POLLIN };
+        fds[n++] = (struct pollfd){ .fd = s->wake_fds[0], .events = POLLIN };
+        if (s->animating && ms_until(s->next_tick_ns, now) < timeout) timeout = ms_until(s->next_tick_ns, now);
+        if (s->rep_active && ms_until(s->rep_next_ns, now) < timeout) timeout = ms_until(s->rep_next_ns, now);
+    }
+    fds[n++] = (struct pollfd){ .fd = global_wake_fd(), .events = POLLIN };
+    if (poll(fds, n, timeout) > 0 && fds[n - 1].revents) drain_global_wake();
+    for (uint32_t i = 0; i < some.n; i++) pump_shell(some.all[i], 0uLL, 0uLL);
+}
+
+uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
+    BORROW_SHELL(s, host);
+    if (!s || (ev_cap != 0 && !ev_buf)) return 0;
+    // Without room for events it only waits until some window has one. `blood_ui_drain` takes them.
+    if (ev_cap == 0) { rest_windows(s, host, wait_ms); return 0; }
+    if (s->kind == UI_SURFACE_HEADLESS) {
+        pthread_mutex_lock(&s->mu);
+        bool custom = s->custom_headless;
+        bool empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending && s->posts.head == s->posts.tail;
+        bool bounded = custom && s->max_frames > 0;
+        pthread_mutex_unlock(&s->mu);
+        if (!custom) return headless_next_event(s, ev_buf);
+        if (ui_shell_core_is_closing(&s->core)) return 0;
+        int timeout = (empty && !bounded) ? (wait_ms > 2000u ? 2000 : (int)wait_ms) : 0;
+        (void)ui_linux_poll_fds(s, host, NULL, timeout);
+        uint64_t n = drain_events(s, host, ev_buf, ev_cap);
+        if (n > 0 || !bounded) return n;
+        pthread_mutex_lock(&s->mu);
+        bool still_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending && s->posts.head == s->posts.tail;
+        if (ui_shell_core_is_closing(&s->core) || !still_empty || s->max_frames <= 0) {
+            pthread_mutex_unlock(&s->mu);
+            return 0;
+        }
+        bool done = s->script_step >= s->max_frames;
+        if (!done) s->script_step++;
+        uint64_t quit_ts = done ? mono_ns() : 0uLL;
+        pthread_mutex_unlock(&s->mu);
+        if (!done) return 0;
+        ev_buf[0] = (HostEvent){ .kind = EV_QUIT, .t_ns = quit_ts };
+        return 1;
+    }
+    pump_shell(s, host, wait_ms);
     return drain_events(s, host, ev_buf, ev_cap);
 }
 
@@ -2039,13 +2097,13 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
 uint64_t blood_ui_drain(uint64_t host, HostEvent *ev_buf, uint64_t ev_cap) {
     if (!ev_buf || ev_cap == 0uLL || tl_linux_in_live_cb) return 0uLL;
     BORROW_SHELL(s, host);
-    return s && !ui_shell_core_is_closing(&s->core) ? drain_inbox(s, ev_buf, ev_cap) : 0uLL;
+    return s && !ui_shell_core_is_closing(&s->core) ? drain_events(s, host, ev_buf, ev_cap) : 0uLL;
 }
 uint64_t blood_ui_poll_live(
     uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap,
     UiLiveEventFn on_live, uint64_t ctx
 ) {
-    if (!ev_buf || ev_cap == 0 || tl_linux_in_live_cb) return 0u;
+    if ((!ev_buf && ev_cap != 0) || tl_linux_in_live_cb) return 0u;
     bool live_entered = on_live ? linux_live_enter(host) : false;
     uint64_t n = blood_linux_poll(host, wait_ms, ev_buf, ev_cap);
     if (!on_live || n == 0u) {

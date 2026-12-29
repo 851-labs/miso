@@ -20,13 +20,14 @@ static void do_nothing(int signal) { (void)signal; }
 
 // Without this a write to a program that is gone would end this one. A handler and not SIG_IGN, which the programs that
 // are started from here would inherit.
-__attribute__((constructor)) static void outlive_streams(void) {
+static void outlive_streams(void) {
     struct sigaction now = {.sa_handler = do_nothing, .sa_flags = SA_RESTART}, was;
     if (sigaction(SIGPIPE, NULL, &was) == 0 && was.sa_handler == SIG_DFL) sigaction(SIGPIPE, &now, NULL);
 }
 
 static bool prepare(int fd) {
     int room = ROOM;
+    outlive_streams();
     // Less room only makes it slower.
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &room, sizeof room);
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &room, sizeof room);

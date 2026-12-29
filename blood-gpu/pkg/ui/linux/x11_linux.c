@@ -1469,10 +1469,10 @@ static uint8_t x11_state_mods(const LinuxShell *s, uint16_t state) {
 // Use the event's snapshot without changing the keyboard state on every motion.
 static uint32_t x11_pointer_mods(const LinuxShell *s, uint16_t state) {
     uint8_t mods = x11_state_mods(s, state);
-    return ((mods & XCB_MOD_MASK_CONTROL) ? MOD_PRIMARY : 0u)
-         | ((mods & XCB_MOD_MASK_SHIFT) ? MOD_SHIFT : 0u)
-         | ((mods & XCB_MOD_MASK_1) ? MOD_ALT : 0u)
-         | ((mods & XCB_MOD_MASK_4) ? MOD_SUPER : 0u);
+    return ((mods & XCB_MOD_MASK_CONTROL) ? EV_MOD_PRIMARY : 0u)
+         | ((mods & XCB_MOD_MASK_SHIFT) ? EV_MOD_SHIFT : 0u)
+         | ((mods & XCB_MOD_MASK_1) ? EV_MOD_ALT : 0u)
+         | ((mods & XCB_MOD_MASK_4) ? EV_MOD_SUPER : 0u);
 }
 
 static void x11_emit_mods(LinuxShell *s, uint32_t mods) {

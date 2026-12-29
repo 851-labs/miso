@@ -80,12 +80,12 @@
 #define EV_MODS   14u
 
 // HostEvent.mods, as the Mac host sends them.
-#define MOD_PRIMARY 1u
-#define MOD_SHIFT   2u
-#define MOD_ALT     4u
-#define MOD_SUPER   8u
-#define MOD_REPEAT  16u
-_Static_assert(MOD_REPEAT == UI_MOD_REPEAT, "MOD_REPEAT must match UI_MOD_REPEAT");
+#define EV_MOD_PRIMARY 1u
+#define EV_MOD_SHIFT   2u
+#define EV_MOD_ALT     4u
+#define EV_MOD_SUPER   8u
+#define EV_MOD_REPEAT  16u
+_Static_assert(EV_MOD_REPEAT == UI_MOD_REPEAT, "EV_MOD_REPEAT must match UI_MOD_REPEAT");
 
 // Events from blood_ui_post_event, apart from the shell's own inbox so that a producer on any
 // thread can never use up the room compositor events need. Guarded by LinuxShell.mu.

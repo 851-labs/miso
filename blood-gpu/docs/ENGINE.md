@@ -26,7 +26,7 @@ What we left out of v0.0.26:
 - What only Android needs: marks with further descriptions (radio buttons, images, ranges), the insets, scroll position and swipe of a field, stretched layers, `scale_xy`, group opacity and the cards it is drawn in (`CardSlot`), the tint of a focused control, languages in text runs, bands of content that is kept free, hints about the frame rate, and text that snaps to where it would be without its scale.
 - Glyphs that go straight into an atlas in shared memory, and atlases that start at 256 KiB: `uploads_mac.inc` has our way.
 - The table of Kitty's placeholders in `pkg/ui/tokens`, for images in upstream's terminal.
-- Everything for Linux, Windows, Android, iOS, the web and terminals, and the parts of shared tests that read those sources.
+- Everything for Windows, Android, iOS, the web and terminals, and the parts of shared tests that read those sources.
 - The tests of `ui.kit`, `ui.app`, the examples, the live export, the inbox and the desktop package, which we don't hold. `kit_fixture_tests.blood` has the few controls of `ui.kit` that engine tests need.
 
 ## Files that only we have
@@ -105,6 +105,20 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `stacks_mac.c`, `stacks_mac.h` | the second stack that AppKit's menus run on, for `menu_mac.inc` |
 | `uploads_mac.inc` | draws new glyphs and icons into the atlases, which takes less memory than copying |
 
+C for Linux, in `pkg/ui/linux`. An `.inc` is a part of `shell_linux.c`:
+
+| File | What it does |
+| --- | --- |
+| `linux/icons_linux.c` | draws symbols, the outlines that packages bring along, and emoji into the atlas |
+| `linux/symbols_linux.c`, `linux/symbols_linux.h` | what stands for SF Symbols: Lucide's icons, made by `scripts/linux_symbols.py` |
+| `linux/offers_linux.c` | finds the tables of `offers_mac.h` in a program for Linux |
+| `linux/look_linux.inc` | light or dark from GNOME's settings, and fixed system colors, for `look.blood` |
+| `linux/frame_linux.inc` | the window's edges, its three buttons and moving it, since GNOME draws none of that on Wayland |
+| `linux/menu_linux.inc` | menus and alerts drawn inside the window, and the shortcuts of the menu bar, for `menu_host.blood` |
+| `linux/files_linux.inc` | file panels through Zenity, and what a file is |
+| `linux/pictures_linux.inc` | reads the pictures of `picture.blood` with GdkPixbuf |
+| `linux/probe_linux.inc` | the frame records behind `window/probe.blood`, and a clipboard for tests |
+
 ## What we do differently
 
 What macOS does decides. We keep our side of a conflict in these places.
@@ -171,6 +185,11 @@ What macOS does decides. We keep our side of a conflict in these places.
 
 **Limits**
 - A frame can measure more text (`MAX_MEASURE_ENTRIES`, `MAX_MEASURE_BYTES` and `MAX_MEASURE_PENDING`). `ui.Style` is larger, and tests that hold its size have ours.
+
+**Linux**
+- The host is upstream's, changed for our frames and with our additional host functions. Its shaders (`linux/shaders.wgsl.inc`) follow `mac/shaders.metal.inc`: corners, encoded blending, dotted surfaces, P3 texels and the weight of text. Glass and frost are plain tones without blur, so `Look` always says Reduce Transparency.
+- `Runner` waits for all windows at once (`rest_windows`), though each has a connection of its own to the display.
+- Not there yet: drags in and out, pictures from the clipboard, a photo picker of its own, remembered places of windows, panes, and holding back a logout.
 
 ## Our changes inside upstream's Mac files
 

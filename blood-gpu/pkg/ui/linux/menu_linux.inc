@@ -297,7 +297,7 @@ static void close_dialog(LinuxShell *s, uint32_t choice) {
 static void run_command(LinuxShell *s, uint32_t command) {
     static const char keys[] = { 'z', 'z', 'x', 'c', 'v', 'a' };
     if (command >= 1u && command <= sizeof keys) {
-        push(s, (HostEvent){ .kind = EV_KEY, .mods = MOD_PRIMARY | (command == 2u ? MOD_SHIFT : 0u), .a = keys[command - 1u], .t_ns = mono_ns() });
+        push(s, (HostEvent){ .kind = EV_KEY, .mods = EV_MOD_PRIMARY | (command == 2u ? EV_MOD_SHIFT : 0u), .a = keys[command - 1u], .t_ns = mono_ns() });
     } else if (command == 10u || command == 11u) push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
     else if (command == 12u) press_button(s, BUTTON_MINIMIZE);
     else if (command == 13u) maximize(s, !s->maximized);
@@ -450,7 +450,7 @@ static bool dialog_event(LinuxShell *s, OwnDialog *d, const HostEvent *ev) {
         else if (ev->a == 27) {
             for (uint32_t i = 0u; i < d->count; i++) if (d->buttons[i].role == 1u) { close_dialog(s, i + 1u); return true; }
         } else if (ev->a == 9) {
-            d->chosen = (ev->mods & MOD_SHIFT) ? (d->chosen + d->count - 2u) % d->count + 1u : d->chosen % d->count + 1u;
+            d->chosen = (ev->mods & EV_MOD_SHIFT) ? (d->chosen + d->count - 2u) % d->count + 1u : d->chosen % d->count + 1u;
             ui_linux_request_repaint(s);
         }
         return true;
@@ -480,7 +480,7 @@ static uint32_t host_key(uint32_t code) {
     return code;
 }
 static uint32_t host_mods(uint32_t mods) {
-    return ((mods & 8u) ? MOD_PRIMARY : 0u) | ((mods & 1u) ? MOD_SHIFT : 0u) | ((mods & 2u) ? MOD_ALT : 0u) | ((mods & 4u) ? MOD_SUPER : 0u);
+    return ((mods & 8u) ? EV_MOD_PRIMARY : 0u) | ((mods & 1u) ? EV_MOD_SHIFT : 0u) | ((mods & 2u) ? EV_MOD_ALT : 0u) | ((mods & 4u) ? EV_MOD_SUPER : 0u);
 }
 
 static void place_menu(LinuxShell *s, OwnMenu *m, float x, float y) {
@@ -497,7 +497,7 @@ static void place_menu(LinuxShell *s, OwnMenu *m, float x, float y) {
 
 static bool bar_event(LinuxShell *s, const HostEvent *ev) {
     if (!s->bar) return false;
-    uint32_t mods = ev->mods & (MOD_PRIMARY | MOD_SHIFT | MOD_ALT | MOD_SUPER), key = (uint32_t)ev->a;
+    uint32_t mods = ev->mods & (EV_MOD_PRIMARY | EV_MOD_SHIFT | EV_MOD_ALT | EV_MOD_SUPER), key = (uint32_t)ev->a;
     if (key == UI_KEY_F10 && mods == 0u) {
         OwnMenu *m = new_menu(UI_ANSWER_BAR, s->bar->token, s->bar->wires[0], s->bar->first_len);
         if (!m) return false;
@@ -507,7 +507,7 @@ static bool bar_event(LinuxShell *s, const HostEvent *ev) {
         place_menu(s, m, 12.0f, TITLE_BAR - 6.0f);
         return true;
     }
-    if (mods == 0u || mods == MOD_SHIFT) return false;
+    if (mods == 0u || mods == EV_MOD_SHIFT) return false;
     for (uint32_t i = 0u; i < s->own_key_n; i++) if (s->own_keys[i] == (key | mods << 24)) return false;
     for (uint32_t i = 1u; i < s->bar->list_count; i++) {
         for (uint32_t k = 0u; k < s->bar->lists[i].count; k++) {
