@@ -109,7 +109,7 @@ Packages in `pkg` are for all of them, and tests may use anything.
 
 **When not to cut.** A cut is right if one sentence says what the package is, its `on` takes at most three things from the joint or one struct, and the joint gets shorter by more than the glue is long. Otherwise it stays a file or a flow, and that is no fault. This beats the numbers.
 
-`./b style` checks the kinds, who uses whom, that words are only words and an `on` takes little, the room, the files of joints, that no joint writes into the state of a part, and near names. `scripts/shape.py` has these rules.
+`./b style` checks the kinds, who uses whom, that words are only words and an `on` takes little, the room, the files of joints, that no joint writes into the state of a part, and near names. `tools/shape` has these rules.
 
 ## A part of the screen
 
