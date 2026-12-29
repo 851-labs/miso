@@ -1,0 +1,258 @@
+/// What somebody could lose: files that no copy is of, folders that a link took the place of, and names that are the
+/// same for the disk.
+namespace miso_code.server.changes
+
+test "an empty folder that was there before stays when the file in it goes" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), true)?
+        let _ = p.sh("mkdir -p empty deep/one/two had; echo 1 > had/x")?
+        let c = p.turn("echo a > empty/a; echo b > deep/one/two/b; mkdir -p made/two; echo c > made/two/c; rm had/x")?
+        let s = p.store()?
+        assert s.undo(c, everything(), false)?.left.is_empty()
+        std.r#test.assert_eq_str("undone", p.sh(
+            "find . -path ./.git -prune -o -type d -print | sort"
+        )?, ".\n./deep\n./deep/one\n./deep/one/two\n./empty\n./had\n")
+        mark(mut c, s.try_undo(c, everything(), false), false)
+        assert s.undo(c, everything(), true)?.left.is_empty()
+        std.r#test.assert_eq_str("again", p.sh("ls had; ls -d had")?, "had\n")
+    }
+}
+test "a file isn't taken away when the store has no copy of it" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        let _ = p.sh("echo 1 > a")?
+        let c = p.turn("echo 2 > a; echo only > new")?
+        let s = p.store()?
+        std.sys.Fs.remove_tree(s.place)?
+        let s = p.store()?
+        let did = s.undo(c, everything(), false)?
+        assert did.done.is_empty() && p.sh("cat a new")? == "2\nonly\n"
+    }
+}
+test "a project that a link takes the place of isn't followed" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        let _ = p.sh("echo 1 > a")?
+        let c = p.turn("echo 2 > a; echo 2 > new")?
+        let s = p.store()?
+        let other = Place { data: p.data.clone(), root: "${p.root}/../other" }
+        let _ = p.sh(
+            "mkdir ../other; echo 2 > ../other/a; echo 2 > ../other/new; cd ..; mv project was; ln -s other project"
+        )?
+        let _ = try s.undo(c, everything(), false)
+        assert other.sh("cat a new")? == "2\n2\n"
+    }
+}
+test "a name that only changes its case goes back" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), true)?
+        let _ = p.sh("seq 9 > readme; seq 20 > notes; mkdir src; seq 30 > src/a")?
+        let c = p.turn("mv readme README; mv notes NOTES; echo other > NOTES; mv src Src")?
+        let s = p.store()?
+        let did = s.undo(c, everything(), false)?
+        same(["${l.path}: ${l.why}" for l in did.left], [])
+        std.r#test.assert_eq_str("undone", p.sh("ls; ls src; wc -l < notes")?, "notes\nreadme\nsrc\na\n      20\n")
+        mark(mut c, did, false)
+        assert s.undo(c, everything(), true)?.left.is_empty()
+        std.r#test.assert_eq_str("again", p.sh("ls; cat NOTES")?, "NOTES\nREADME\nSrc\nother\n")
+    }
+}
+test "what the turn stops leaving out isn't new, in a repository in the project too" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), true)?
+        let git = find_git()
+        let _ = p.sh("mkdir in; cd in; $git init -q; echo 1 > a; echo x > .gitignore; echo mine > x")?
+        let _ = p.sh("mkdir -p b/c/d/e; for d in b b/c b/c/d b/c/d/e; do $git init -q $$d; echo mine > $$d/f; done")?
+        let _ = p.sh("mkdir shut; echo mine > shut/f; chmod 0 shut")?
+        let c = p.turn("echo > in/.gitignore; rm -rf b/c/d/e/.git b/c/d/.git; chmod 755 shut")?
+        same(told(c), ["in/.gitignore Plain-Plain"])
+        let s = p.store()?
+        assert s.undo(c, everything(), false)?.left.is_empty()
+        assert p.sh("cat in/x b/f b/c/f b/c/d/f b/c/d/e/f shut/f")? == "mine\nmine\nmine\nmine\nmine\nmine\n"
+    }
+}
+test "a file that the project left out and the turn moved isn't taken away" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), true)?
+        let _ = p.sh("printf '.env\\nbuild/\\n' > .gitignore; echo key > .env; mkdir build; echo b > build/out")?
+        let c = p.turn("mv .env env.txt; mv build dist; echo n > new")?
+        let s = p.store()?
+        let _ = s.undo(c, everything(), false)?
+        assert p.sh("cat env.txt dist/out; ls")? == "key\nb\ndist\nenv.txt\n"
+    }
+}
+test "only its owner can read a file that comes back, as before" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), true)?
+        let _ = p.sh(
+            "for f in a b c; do echo key > $$f; chmod 600 $$f; done; echo r > r; chmod 444 r; echo x > x; chmod 700 x"
+        )?
+        let first = p.all()?
+        let c = p.turn("rm a; mv b moved; echo other > t; mv t c; chmod 644 c; rm -f r x; echo n > n; chmod 600 n")?
+        let second = p.all()?
+        let s = p.store()?
+        let did = s.undo(c, everything(), false)?
+        std.r#test.assert_eq_str("undone", p.all()?, first)
+        mark(mut c, did, false)
+        assert s.undo(c, everything(), true)?.left.is_empty()
+        std.r#test.assert_eq_str("again", p.all()?, second)
+    }
+}
+test "half a file never takes the place of one when Miso Code ends while it goes back" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        let _ = p.sh("seq 99 > old; echo 1 > a")?
+        let c = p.turn("mv old new; echo 2 > a")?
+        let s = p.store()?
+        let steps = steps_of(c, everything(), false, "seed", mut Undone {})
+        let plan = Journal { chat: "c", turn: "entry-1", again: false, steps: steps.clone() }
+        std.sys.Fs.write("${s.place}/$JOURNAL", std.bytes.of_str(std.json.encode(plan)))?
+        // The old name couldn't come, and the new one was on its way back.
+        priv_line(p, steps, "new", "rm -f new; seq 5 > @-half")?
+        // Somebody wrote to it before it was taken away, and put back by hand what was there.
+        priv_line(p, steps, "a", "echo mine > @")?
+        let _ = recover(p.data)
+        assert p.sh("cat new; cat a .miso-undo-*")?.contains("mine")
+        assert !std.sys.Fs.exists("${p.root}/new")? || p.sh("wc -l < new")? == "      99\n"
+    }
+}
+test "a folder that Miso Code's own files are in isn't kept" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        assert (try open("${p.root}/library/miso", p.root, "/nobody", [])) is .Err(_)
+        std.sys.Fs.make_dir_all("${p.root}/library/miso/changes")?
+        assert (try open("${p.root}/library/miso", "${p.root}/library/miso/changes", "/nobody", [])) is .Err(_)
+    }
+}
+test "nothing that the project names runs, and its repository stays as it is" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), true)?
+        let bad = "$${PWD%/}/../ran"
+        let _ = p.sh("printf '#!/bin/sh\\ntouch %s\\ncat\\n' \"$bad\" > ../bad; chmod +x ../bad; B=$$PWD/../bad; for k in filter.f.clean filter.f.smudge filter.f.process diff.f.textconv diff.f.command core.fsmonitor diff.external core.pager core.sshCommand; do git config $$k \"$$B\"; done; for h in post-index-change pre-commit reference-transaction; do cp ../bad .git/hooks/$$h; done; echo '* filter=f diff=f text eol=crlf ident' > .gitattributes; printf 'a\\r\\n$$Id$$\\n' > a; echo 1 > b")?
+        p.git(["-c", "core.fsmonitor=false", "-c", "filter.f.clean=cat", "-c", "filter.f.process=", "-c", "core.hooksPath=/dev/null", "add", "b"])?
+        let _ = p.sh("rm -f ../ran; touch b")?
+        let first = p.all()?
+        let sums = "find .git -type f -exec shasum {} + | sort; find .git -exec stat -f '%N %m %Lp' {} + | sort"
+        let repo = p.sh(sums)?
+        let c = p.turn("printf 'b\\r\\n$$Id: x$$\\n' > a; echo 2 > b")?
+        let s = p.store()?
+        let _ = s.patch(c, everything())?
+        assert s.undo(c, everything(), false)?.left.is_empty()
+        assert p.all()? == first && p.sh(sums)? == repo && !std.sys.Fs.exists("${p.root}/../ran")?
+    }
+}
+test "names of every kind go back and forth" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), true)?
+        let nfd = "$$(printf 'e\\314\\201')"
+        let names = "for f in \"${nfd}.txt\" 'new\nline' 'tab\there' -dash '*' ' space ' 'back\\slash' ':colon' '🙂' '[a]' '~x' 'HEAD'"
+        let _ = p.sh("$names; do echo 1 > \"$$f\"; done; mkdir -p sub; ln -s ../sub sub/loop; ln -s /nowhere dead")?
+        let first = p.each()?
+        let c = p.turn("$names; do echo 2 > \"$$f\"; done; rm dead sub/loop; echo f > sub/loop; ln -s / dead")?
+        let second = p.each()?
+        let s = p.store()?
+        let did = s.undo(c, everything(), false)?
+        same([l.path.clone() for l in did.left], [])
+        std.r#test.assert_eq_str("undone", p.each()?, first)
+        mark(mut c, did, false)
+        assert s.undo(c, everything(), true)?.left.is_empty()
+        std.r#test.assert_eq_str("again", p.each()?, second)
+        let gone = p.turn("$names; do rm -- \"$$f\"; done")?
+        assert s.undo(gone, everything(), false)?.left.is_empty()
+        std.r#test.assert_eq_str("back", p.each()?, second)
+    }
+}
+test "submodules and worktrees are only files here" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), true)?
+        let git = "${find_git()} -c user.name=a -c user.email=a@b.c -c protocol.file.allow=always"
+        let _ = p.sh("$git init -q ../lib; cd ../lib; echo 1 > l; $git add l; $git commit -qm l; cd ../project; echo 1 > a; $git submodule add -q ../lib lib 2>/dev/null; $git commit -qam x; $git worktree add -q tree 2>/dev/null; $git worktree add -q ../far 2>/dev/null")?
+        let sums = "find .git ../lib -type f -exec shasum {} + | sort; cat tree/.git lib/.git"
+        let repo = p.sh(sums)?
+        let first = p.all()?
+        let c = p.turn("echo 2 > lib/l; echo 2 > lib/m; echo 2 > tree/l; echo 2 > a")?
+        let s = p.store()?
+        assert s.undo(c, everything(), false)?.left.is_empty()
+        std.r#test.assert_eq_str("undone", p.all()?, first)
+        assert p.sh(sums)? == repo
+        let far = Place { data: p.data.clone(), root: std.sys.Fs.resolve("${p.root}/../far")? }
+        let c = far.turn("echo 2 > a; echo 2 > n")?
+        assert far.store()?.undo(c, everything(), false)?.left.is_empty() && p.sh(sums)? == repo
+    }
+}
+/// The same as `all`, for names with a line break.
+fn Place.each(p: Place) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    // A name that comes back has its accents in one letter, which is the same name for the disk.
+    let looks = "find . -path ./.git -prune -o ! -type d -exec stat -f '%N %Lp %Y' {} + | iconv -f UTF-8-MAC -t UTF-8 | sort"
+    p.sh("$looks; find . -path ./.git -prune -o -type f -exec shasum {} + | iconv -f UTF-8-MAC -t UTF-8 | sort")?
+}
+test "after Miso Code ended, a name that only changed its case is still there" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        let _ = p.sh("seq 9 > readme")?
+        let c = p.turn("mv readme README")?
+        let s = p.store()?
+        let steps = steps_of(c, everything(), false, "seed", mut Undone {})
+        let plan = std.json.encode(Journal { chat: "c", turn: "entry-1", again: false, steps })
+        // All of it was done but for the journal, and then only the first half.
+        for line in ["mv README readme", "rm readme"] {
+            let _ = p.sh(line)?
+            std.sys.Fs.write("${s.place}/$JOURNAL", std.bytes.of_str(plan))?
+            let _ = recover(p.data)
+            std.r#test.assert_eq_str(line, p.sh("cat readme | wc -l")?, "       9\n")
+        }
+    }
+}
+test "copies that are of no turn any more go, and the others still bring files back" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        let _ = p.sh("echo 1 > a; echo 1 > b")?
+        let gone = p.turn("echo passing > a; echo passing > c")?
+        let kept = p.turn("echo 3 > a; echo mine > c; rm b")?
+        let s = p.store()?
+        let left = "${s.place}/objects/ab"
+        std.sys.Fs.make_dir_all(left)?
+        std.sys.Fs.write("$left/tmp_obj_x", std.bytes.of_str("half"))?
+        let all = [gone.before.clone(), gone.after.clone(), kept.before.clone(), kept.after.clone(), "x"]
+        forget(p.data, [p.root.clone()], all)
+        assert !std.sys.Fs.exists("$left/tmp_obj_x")? && s.patch(gone, everything())?.contains("+passing")
+        // The chat of the first turn is gone. What it left is also how the folder was before the second one.
+        forget(p.data, [p.root.clone()], [kept.before.clone(), kept.after.clone()])
+        assert (try s.ask(["cat-file", "-e", gone.before.clone()])) is .Err(_)
+        assert s.undo(kept, everything(), false)?.left.is_empty()
+        assert p.sh("cat a b c")? == "passing\n1\npassing\n"
+        // Then the folder is as it was last, which stays as well.
+        let _ = s.before({ => true })?
+        forget(p.data, [p.root.clone()], [])
+        assert (try s.ask(["cat-file", "-e", kept.after.clone()])) is .Err(_)
+        assert p.turn("echo 4 > a")?.files.len() == 1
+    }
+}

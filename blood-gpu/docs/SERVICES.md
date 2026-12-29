@@ -27,7 +27,7 @@ To see one whole path, read `apps/git/shared/repository/service.blood` (the cont
 | Mock | `samples` in the feature | A small believable world, for the galleries |
 | Test | `samples` in the feature | Notes each call, and answers what the test says |
 
-Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `World.at` in `apps/build-app/shared/book/samples` tells it the time, and `take` gives what is due.
+Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `World.at` in `apps/code/shared/book/samples` tells it the time, and `take` gives what is due.
 
 A layer can also own its data: it takes it by value, `pub layer Own(move start: Notes): Pad`, and its first line puts it in a lock of its own, `let held: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `miso_text.shared.project`, `settings`, `file_explorer.shared.browser` and `file_explorer.client.views` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, `Works`, which no window has in its `needs` row.
 
@@ -61,7 +61,7 @@ No window waits for any of them. Only the workers' own tasks do.
 
 A `needs` row says what a function can do, so what reads, what changes and what deletes for good are services of their own in `file_explorer.shared.browser` and `miso_text.shared.project`. The five layers of the browser over one world share their tickets, and two worlds can run beside each other. The project has one layer that gives all five of its services.
 
-A service of a list gives the whole state once, and then typed changes. `build_app.shared.conversation.Service` does it for each conversation that a window follows.
+A service of a list gives the whole state once, and then typed changes. `miso_code.shared.conversation.Service` does it for each conversation that a window follows.
 
 | Service | Asks | Hears |
 |---|---|---|
@@ -88,7 +88,7 @@ A service of a list gives the whole state once, and then typed changes. `build_a
 | `file_explorer.client.outside.Drags` | lift files off a window | how each drag ended |
 | `file_explorer.client.outside.Sharing` | offer the ways to share files | whether one was chosen |
 | `file_explorer.client.pictures.Service` | where pictures of files come from | the source, which every picture names when it is drawn |
-| `build_app.shared.conversation.Service` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
+| `miso_code.shared.conversation.Service` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 | `multiplexer.installed.Shelf` | the installed apps, what is in the file of an app, install the one that was looked at, remove one | the apps whenever they change, the offer, installed, removed, or why not |
 | `multiplexer.installed.News` | everything that the one above answers, once a turn | |
 
@@ -102,13 +102,13 @@ An app with a `server` folder is two programs. The one with the windows starts t
 | Miso Text | `apps/text/server` | Three of the same program: `files`, `definitions` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
 | Miso Git | `apps/git/server` | One, which alone runs git |
 | Miso Terminal | `pkg/shell/server` | One for all windows, which has the shells and goes on when they close, and a small one for each window that leads there |
-| Miso | `apps/build-app/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
+| Miso Code | `apps/code/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
 
 What is lost with each, and what comes back, is in a `remote.Book` in `client/connection`, and in `pkg/shell/far` and `pkg/shell/client` for shells. For all of them:
 
 - Nothing that changes something is asked twice. If the server ends in the middle of it, the answer is `Unknown`, and the app says that it may be done or not. What only reads fails with `Lost`, or is asked again where nobody would notice.
 - The server starts again by itself, a few times at most, and then when something is asked. It is told what the first one knew, such as the open project.
-- A save that was asked for before the app quits is done before the server ends. The shells of Miso Text end with either program, those of Miso Terminal and Miso only with their server.
+- A save that was asked for before the app quits is done before the server ends. The shells of Miso Text end with either program, those of Miso Terminal and Miso Code only with their server.
 - `asked_tests.blood` beside each `PROTOCOL` keeps the number honest, with `remote.proof`.
 - `./b crash-trials` ends the servers and the apps while they work.
 
@@ -118,30 +118,30 @@ In Miso Terminal:
 - Its place is `~/Library/Application Support/Miso Shells`, which only the person can open. It ends ten seconds after the last shell and the last window. `shell.server --end` ends it with all that it runs, whichever version it is.
 - Quit and closing the window leave the shells. Closing a tab ends its shell, and so does Quit and End Shells. In a pane of the multiplexer they end with the pane, since it can’t tell yet whether the person closes it or quits.
 
-In Miso:
+In Miso Code:
 
-- `pkg/remote/lasting` has what a server needs that goes on without an app: its place with a lock and a socket, and the way to it. `build_app.server --attach` is what `pkg/remote` starts. It looks for `build_app.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Build`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
-- `apps/build-app/server/held` has what lets an agent of Miso go on without that server. Each program of a turn has a keeper, which is `build_app.server --hold`, a process that does nothing else. It and the server meet only in a folder of the turn, in `turns` beside the chats: what the server says to the program, with a name for each thing so that nothing is said twice, and everything that the program says. A server that starts finds the turns in the chats, hears what each program said from the start, and goes on where the last one had written down. So the server may crash or be replaced at any moment. OpenCode is the exception: it speaks through a site of its own, and nobody can hear later what that said.
-- Folders and files are read by four tasks of the server, without its lock, so a slow disk holds up no message to an agent. The service is `build_app.shared.files.Look`, and it only reads.
+- `pkg/remote/lasting` has what a server needs that goes on without an app: its place with a lock and a socket, and the way to it. `miso_code.server --attach` is what `pkg/remote` starts. It looks for `miso_code.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Code`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
+- `apps/code/server/held` has what lets an agent of Miso Code go on without that server. Each program of a turn has a keeper, which is `miso_code.server --hold`, a process that does nothing else. It and the server meet only in a folder of the turn, in `turns` beside the chats: what the server says to the program, with a name for each thing so that nothing is said twice, and everything that the program says. A server that starts finds the turns in the chats, hears what each program said from the start, and goes on where the last one had written down. So the server may crash or be replaced at any moment. OpenCode is the exception: it speaks through a site of its own, and nobody can hear later what that said.
+- Folders and files are read by four tasks of the server, without its lock, so a slow disk holds up no message to an agent. The service is `miso_code.shared.files.Look`, and it only reads.
 - The server ends ten seconds after the last window closed and the last agent stopped. The next window starts the one of its own version. An older one that is still at work is not disturbed: the new window says so.
-- Each turn is a new run of the harness, which goes on with its own session. `apps/build-app/server/harness` turns its lines into `Event`s, and needs no program for its tests. `apps/build-app/server/runs` starts the programs, with the environment of the person’s login shell, which `apps/build-app/server/installed` asks for.
+- Each turn is a new run of the harness, which goes on with its own session. `apps/code/server/harness` turns its lines into `Event`s, and needs no program for its tests. `apps/code/server/runs` starts the programs, with the environment of the person’s login shell, which `apps/code/server/installed` asks for.
 - A chat that forks, or goes back to before a message, has no session of its own until its next turn. `Kept.at` is the place in the other session where that one begins, which each turn leaves in its `Mark`. Claude Code and Codex fork after a message or a turn, OpenCode before the message that follows.
-- Before and after each turn, `apps/build-app/server/changes` keeps how the folder is, in a git store of its own in `changes` in the data folder. It never writes to the project’s `.git`, and it leaves out what the project ignores. The first time it reads everything, up to 200,000 files, 2 GB and one minute, which one task does ahead with a low priority, one folder at a time, once a window shows a chat there or a message begins (`Ask.Ready`). A turn stops that work, keeps what it got, and reads the rest itself before the agent begins, so nothing is older than the turn. What was read ahead is of no turn yet, but the index of the store names it, so it is still there after a new start. At most 16 folders wait to be read ahead, and one more drops the oldest. The store goes when no chat has the folder any more.
+- Before and after each turn, `apps/code/server/changes` keeps how the folder is, in a git store of its own in `changes` in the data folder. It never writes to the project’s `.git`, and it leaves out what the project ignores. The first time it reads everything, up to 200,000 files, 2 GB and one minute, which one task does ahead with a low priority, one folder at a time, once a window shows a chat there or a message begins (`Ask.Ready`). A turn stops that work, keeps what it got, and reads the rest itself before the agent begins, so nothing is older than the turn. What was read ahead is of no turn yet, but the index of the store names it, so it is still there after a new start. At most 16 folders wait to be read ahead, and one more drops the oldest. The store goes when no chat has the folder any more.
 - An undo writes down in a journal what it is about to do, and each file changes only if it still has the bytes that the turn left. When a server starts, it clears up after one that ended in the middle, before any window can ask.
-- Messages sent while an agent works wait in the chat, in `apps/build-app/shared/conversation/queue.blood`. A chat is on the disk before its message goes to a harness, so none goes out twice by itself: after a crash, one that was on its way says that it may have been sent. After a stop, a failure or a new server nothing goes on until the person resumes it.
+- Messages sent while an agent works wait in the chat, in `apps/code/shared/conversation/queue.blood`. A chat is on the disk before its message goes to a harness, so none goes out twice by itself: after a crash, one that was on its way says that it may have been sent. After a stop, a failure or a new server nothing goes on until the person resumes it.
 - All three harnesses take a message while they work: Claude Code on its input, Codex with `turn/steer`, and OpenCode with `"delivery":"steer"`. Each says when it reads it, and the message stands in the conversation at that place.
 - Claude Code and Codex talk over their input and output. OpenCode has a site on this Mac instead, one for each turn, with a password that only the server knows. It ends with the turn.
 - Images that an agent looks at are copied into `pictures` in that folder, one folder for each chat, since the next screenshot often goes over the last one. They go with the chat.
 - The agents may do everything without asking. So whoever can write to the socket can too, and it is in a folder that only the person can open.
 - When the server is lost, its turns fail with Retry. The chats are written twice a second at most, a file for each.
-- `./b build-app --data FOLDER` has chats and a server of its own, with real agents.
+- `./b code --data FOLDER` has chats and a server of its own, with real agents.
 
 In the File Explorer:
 
 - Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. The other apps leave the version out. `PROTOCOL` in `apps/file-explorer/shared/browser/asked.blood` goes up with every change of a question or an answer, and `asked_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
 - The backend believes nothing about folders. It checks `--own`, `--home`, `--data` and `--disk` with `pkg/trial` itself. With `--own` they are the files of the person, and it deletes nothing: the jobs refuse it, and so does the C in `server/browser/mac`, which looks for itself.
 - When the backend is lost, a job that ran ends with the trouble `Unknown` and is never begun again by itself. Questions fail with `Lost`. What the person looks at and the side bar are asked for again, with the same tickets. What Undo could take back is forgotten.
-- `file_explorer.server --attach` is what the app starts, and `--serve` goes on without it, as in Miso. The place of its lock and its socket is a small folder `s-…` in the data folder, another one for each build and each set of folders. If the path is too long for a socket, it is in the temporary folder. Two backends on the same files leave each other's work alone.
+- `file_explorer.server --attach` is what the app starts, and `--serve` goes on without it, as in Miso Code. The place of its lock and its socket is a small folder `s-…` in the data folder, another one for each build and each set of folders. If the path is too long for a socket, it is in the temporary folder. Two backends on the same files leave each other's work alone.
 - A job belongs to the window that began it, in `apps/file-explorer/server/browser/guests/hall.blood`. When that goes, closed or killed, the job goes on, and the last window that came hears `Goes` and everything after it: progress, questions, the end, with its Undo. Without a window that is the next one, and a question waits for it. The app settles its line before it quits, so a job that began just then, or was stopped, is known.
 - What went wrong without a window is in `Untold-….json` in the data folder until one has heard it, also after the backend has ended. One that was killed left the names of its jobs there, and the next window hears `Unknown` for them. A job that ended well without a window says nothing after the backend has ended, and can't be undone then.
 - The backend ends ten seconds after the last window and the last job. While the disk is too full to write that file, it stays.

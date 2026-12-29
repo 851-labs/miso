@@ -11,14 +11,14 @@ multiplexer)
     name="Miso Multiplexer" id=com.dylanplayer.miso.multiplexer inside=multiplexer
     version=$(cat "$root/apps/multiplexer/VERSION")
     ;;
-build-app)
-    name=Miso id=com.dylanplayer.miso.build inside="build_app build_app.server shell.server"
-    version=$(plutil -extract version raw "$root/apps/build-app/miso.json")
+code)
+    name="Miso Code" id=com.dylanplayer.miso.code inside="miso_code miso_code.server shell.server"
+    version=$(plutil -extract version raw "$root/apps/code/miso.json")
     ;;
-*) echo "Usage: ./b app [build-app | multiplexer] [--install]" >&2; exit 2 ;;
+*) echo "Usage: ./b app [code | multiplexer] [--install]" >&2; exit 2 ;;
 esac
 main=${inside%% *}
-case "${2:-}" in "" | --install) install=${2:-} ;; *) echo "Usage: ./b app [build-app | multiplexer] [--install]" >&2; exit 2 ;; esac
+case "${2:-}" in "" | --install) install=${2:-} ;; *) echo "Usage: ./b app [code | multiplexer] [--install]" >&2; exit 2 ;; esac
 # By its SHA-1, so no other certificate is ever used.
 found=0
 signer=$(sh "$root/scripts/signing.sh" --find) || found=$?

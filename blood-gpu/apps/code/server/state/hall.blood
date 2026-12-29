@@ -1,0 +1,176 @@
+/// Where everybody meets: the windows, which sit in seats, and the tasks that run the agents. The `Book` decides, and
+/// here is who has to hear of it.
+namespace miso_code.server.state
+
+/// So many windows and other clients at once.
+pub const SEATS: u64 = 32
+
+/// A turn for one of the tasks that run them.
+pub struct Turn {
+    /// No other turn has this number.
+    pub run: u64
+    pub chat: str
+    /// The entry that opens it.
+    pub entry: str
+    /// Its files are still to be made ready, from `files`.
+    pub order: miso_code.server.harness.Order
+    pub files: Vec<miso_code.shared.conversation.Attachment> = []
+    pub program: str
+    pub env: Vec<str>
+    /// An earlier server started its program, which has this name.
+    pub taken: Option<miso_code.shared.conversation.Run> = .None
+    /// The program has only to come to its end.
+    pub is_over: bool = false
+}
+/// A program that is there, or about to be.
+struct Running {
+    number: u64, chat: miso_code.shared.conversation.ChatId, turn: str, folder: str, is_stopped: bool = false
+    /// Another server can go on with it.
+    can_move: bool
+}
+
+/// A seat with somebody in it, and the last round of `worker.Line.settle` that they asked about.
+struct Taken { seat: u64, visit: u64, round: u64 = 0, minds: Minds = Minds {} }
+
+pub struct Hall {
+    priv book: miso_code.shared.book.Book = miso_code.shared.book.Book.new()
+    priv seats: Vec<Taken> = []
+    /// How often somebody sat down.
+    priv visits: u64 = 0
+    /// What windows want to see of the disk.
+    priv looks: Vec<Question> = []
+    /// Folders to read before an agent begins there.
+    priv ahead: Vec<str> = []
+    priv running: Vec<Running> = []
+    /// Turns that wait for the program of the last one to be gone. It may still write down the session.
+    priv waiting: Vec<(miso_code.shared.conversation.ChatId, Turn)> = []
+    priv found: Vec<miso_code.shared.conversation.Found> = []
+    priv env: Vec<str> = []
+    /// What is installed is known, so turns can begin.
+    priv is_offered: bool = false
+    priv made: u64 = 0
+    /// Turns that the next free task takes.
+    priv ready: Vec<Turn> = []
+}
+
+/// With the chats that were kept. It lives in a lock, and whoever changes it calls `tell` after that.
+pub fn Hall.new(
+    move kept: Vec<miso_code.shared.conversation.Kept>
+    move sidebar: miso_code.shared.conversation.Sidebar = miso_code.shared.conversation.Sidebar {}
+) -> Hall needs { std.sys.Clock } {
+    let h = Hall {}
+    h.book.load(move kept, seconds())
+    h.book.load_sidebar(move sidebar)
+    h
+}
+pub fn seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+pub fn close(move hall: std.sync.Mutex<Hall>) { let _ = std.sync.Mutex.into_inner(move hall) }
+
+/// Begins what an earlier server left, and tells everybody what came of a change in the book.
+pub fn tell(hall: std.sync.Mutex<Hall>) needs { Bells } {
+    let (turns, seats) = hall.with { mut r => (r.assign(), [s.seat for s in r.seats]) }
+    for _ in 0..turns { Bells.begin() }
+    for s in seats { Bells.ring(s) }
+}
+/// Makes turns of what the book wants to be done. Gives how many can begin.
+priv fn Hall.assign(mut r: Hall) -> u64 {
+    let begun: u64 = 0
+    for job in move r.book.take_jobs() {
+        match move job {
+            .Stop(chat) | .Forget(chat) => {
+                for w in r.waiting {
+                    if w.0 == chat && w.1.taken is .None { r.book.end_run(chat, w.1.entry) }
+                }
+                r.waiting.retain { w => w.0 != chat || w.1.taken is .Some(_) }
+                for i in 0..r.waiting.len() { if r.waiting[i].0 == chat { r.waiting[i].1.is_over = true } }
+                for i in 0..r.running.len() { if r.running[i].chat == chat { r.running[i].is_stopped = true } }
+            }
+            .Turn { chat, turn: entry, harness, folder, model, effort, message } => {
+                r.made += 1
+                let text = message.text.clone()
+                let order = miso_code.server.harness.Order { harness, folder, model, effort, text }
+                let turn = Turn {
+                    run: r.made, chat: chat.text.clone(), entry, order, files: message.files.clone(), program: ""
+                    env: []
+                }
+                r.waiting.push((chat.clone(), move turn))
+            }
+            .Resume { chat, turn: entry, harness, folder, run, is_over } => {
+                r.made += 1
+                let turn = Turn {
+                    run: r.made, chat: chat.text.clone(), entry, program: "", env: [], taken: .Some(run.clone())
+                    order: miso_code.server.harness.Order { harness, folder, text: "" }, is_over
+                }
+                r.waiting.push((chat.clone(), move turn))
+            }
+        }
+    }
+    let later: Vec<(miso_code.shared.conversation.ChatId, Turn)> = []
+    for w in move std.mem.take(mut r.waiting) {
+        let (chat, turn) = move w
+        if r.running.any({ x => x.chat == chat }) || turn.taken is .None && !r.is_offered {
+            later.push((move chat, move turn))
+            continue
+        }
+        // The chat may have a session that the last turn found out.
+        let turn = move turn
+        turn.program = r.program(turn.order.harness)
+        turn.order.own = r.own_model(turn.order.harness)
+        turn.env = r.env.clone()
+        let base = r.book.base(chat)
+        turn.order.session = base.session.clone()
+        turn.order.forks = base.forks
+        turn.order.at = base.at.clone()
+        let folder = turn.order.folder.clone()
+        let is_shared = false
+        for x in r.running {
+            if !is_over(x.folder, folder) { continue }
+            r.book.change_run(x.chat, x.turn) { mut known => known.is_shared = true }
+            is_shared = true
+        }
+        if is_shared { r.book.change_run(chat, turn.entry) { mut known => known.is_shared = true } }
+        let can_move = !(turn.order.harness is .OpenCode)
+        r.running.push(Running {
+            number: turn.run, chat: move chat, turn: turn.entry.clone(), folder, can_move, is_stopped: turn.is_over
+        })
+        r.ready.push(move turn)
+        begun += 1
+    }
+    r.waiting = move later
+    begun
+}
+fn Hall.program(r: Hall, harness: miso_code.shared.conversation.Harness) -> str {
+    for f in r.found { if f.harness == harness { return f.program.clone() ?? "" } }
+    ""
+}
+priv fn Hall.own_model(r: Hall, harness: miso_code.shared.conversation.Harness) -> str {
+    for f in r.found { if f.harness == harness { return f.own.id.clone() } }
+    ""
+}
+fn Hall.run(r: Hall, run: u64) -> Option<u64> { r.running.find_index({ x => x.number == run }) }
+/// Nobody is there, and nothing goes on.
+pub fn is_idle(hall: std.sync.Mutex<Hall>) -> bool {
+    hall.with { r => r.seats.is_empty() && r.running.is_empty() && r.waiting.is_empty() }
+}
+/// Nobody is there, and another server can go on with everything that goes on.
+pub fn can_leave(hall: std.sync.Mutex<Hall>) -> bool {
+    hall.with { r => r.seats.is_empty() && r.running.all({ x => x.can_move }) }
+}
+/// What stays when a server begins: the folders of the chats, the names of the programs that go on, and the copies
+/// that the chats need.
+pub fn Hall.folders(h: Hall) -> Vec<str> { h.book.folders() }
+pub fn Hall.run_names(h: Hall) -> Vec<str> { h.book.run_names() }
+pub fn Hall.trees(h: Hall) -> Vec<str> { h.book.trees() }
+
+// For tests, which can't see into the book.
+
+pub fn Hall.chats(h: Hall) -> Vec<miso_code.shared.conversation.Chat> { h.book.chats() }
+pub fn Hall.kept(
+    h: Hall, chat: miso_code.shared.conversation.ChatId
+) -> Option<miso_code.shared.conversation.Kept> { h.book.kept(chat) }
+/// As if an agent worked in this folder.
+pub fn Hall.works_in(mut h: Hall, chat: miso_code.shared.conversation.ChatId, folder: str) {
+    h.made += 1
+    h.running.push(Running { number: h.made, chat: chat.clone(), turn: "x", folder: folder.clone(), can_move: true })
+}

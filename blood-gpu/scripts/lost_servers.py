@@ -1,4 +1,4 @@
-"""Ends the servers of Miso, Miso Text, Miso Git and Miso Terminal, and the apps, in the middle of their
+"""Ends the servers of Miso Code, Miso Text, Miso Git and Miso Terminal, and the apps, in the middle of their
 work, and looks for what is lost or left behind. ./b crash-trials runs it.
 
 The apps have no window, and everything happens in a new folder in the temporary directory.
@@ -16,7 +16,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 wrong = []
 # What `./b drive` calls an app, where that is something else.
-NAMES = {"build": "build-app", "agents": "build-app"}
+NAMES = {"agents": "code"}
 
 
 def drive(*words):
@@ -222,8 +222,8 @@ def lost_shells(app, home, keeper):
     app.stop()
 
 
-def build(top):
-    """Miso itself, with a chat that has no agent: a shell beside it, the server of the chats, and the one of the shells."""
+def code(top):
+    """Miso Code itself, with a chat that has no agent: a shell beside it, the server of the chats, and the one of the shells."""
     folder, data, home = top / "lamp", top / "data", top / "home"
     for one in (folder, data / "chats", home):
         one.mkdir(parents=True)
@@ -235,7 +235,7 @@ def build(top):
     shells_in = data / "shells"
     keeper = lambda: int((shells_in / "server.pid").read_text()) if (shells_in / "server.pid").exists() else 0
     try:
-        shells_beside(App("build-app", "--data", data), folder, data, keeper)
+        shells_beside(App("code", "--data", data), folder, data, keeper)
     finally:
         del os.environ["MISO_PERSON_HOME"]
         subprocess.run([ROOT / "build/shell.server", "--end", "--data", shells_in])
@@ -269,7 +269,7 @@ def shells_beside(app, folder, data, keeper):
     at = count()
     check("it goes on when the app is lost too", until(lambda: count() > at + 5))
     drive("stop", app.name)
-    app = App("build-app", "--data", data)
+    app = App("code", "--data", data)
     app.shows("Lamp work")
     app.do("press Lamp work, Codex")
     check("the next window has its tab", app.shows('radio group "Tabs"'), app.tree)
@@ -308,7 +308,7 @@ with open("ends", "a") as f:
 
 
 def agents(top):
-    """An agent of Miso, whose server ends again and again while it works, and then the app too."""
+    """An agent of Miso Code, whose server ends again and again while it works, and then the app too."""
     folder, data, home = top / "lamp", top / "data", top / "home"
     for one in (folder, data / "chats", home / "programs"):
         one.mkdir(parents=True)
@@ -325,7 +325,7 @@ def agents(top):
     os.environ["MISO_PERSON_HOME"] = str(home)
     chats = lambda: int((data / "server.pid").read_text()) if (data / "server.pid").exists() else 0
     try:
-        agent_goes_on(App("build-app", "--data", data), folder, data, chats)
+        agent_goes_on(App("code", "--data", data), folder, data, chats)
     finally:
         del os.environ["MISO_PERSON_HOME"]
         if is_running(chats()):
@@ -361,9 +361,9 @@ def agent_goes_on(app, folder, data, chats):
     until(lambda: not is_running(app.pid))
     drive("stop", app.name)
     os.kill(chats(), signal.SIGKILL)
-    check("it goes on when nothing of Miso is there", until(lambda: lines("ends"), 1) or is_running(agent))
+    check("it goes on when nothing of Miso Code is there", until(lambda: lines("ends"), 1) or is_running(agent))
     time.sleep(1)
-    app = App("build-app", "--data", data)
+    app = App("code", "--data", data)
     check("the next window hears of its end", app.shows("Lamp work, Claude Code, unread", 20), app.tree)
     app.do("press Lamp work, Claude Code, unread")
     check("it shows what the agent said last", app.shows("All done."), app.tree)
@@ -381,7 +381,7 @@ def in_terminal(app):
 
 
 def main():
-    for part in (text, git, terminal, build, agents):
+    for part in (text, git, terminal, code, agents):
         top = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix=f"miso-lost-{os.getpid()}-")))
         try:
             part(top)

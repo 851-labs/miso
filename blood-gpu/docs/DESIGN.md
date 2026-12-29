@@ -10,7 +10,7 @@ Everything is drawn in one Metal layer, glass and materials too. What a view dec
 ## Rules
 
 - Look like a Mac app at rest: its metrics, colors, type and wording. Be bolder in motion.
-- A sent message flies from the composer to its bubble (`apps/build-app/client/transcript/flight.blood`).
+- A sent message flies from the composer to its bubble (`apps/code/client/transcript/flight.blood`).
 - Every animation is a spring that can be interrupted and keeps its velocity. Reduce Motion replaces movement with a fade.
 - Colors, sizes and springs come from `pkg/kit`. A view never invents a number that a token has.
 - An idle window draws nothing. A blinking caret only sends the last frame again, and nothing is laid out for it.

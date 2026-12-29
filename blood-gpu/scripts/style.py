@@ -62,7 +62,7 @@ scripts/style-allowance.json lets it have:
   joint    a window, a block or a `main` with more than three flows beside the files that each joint has, or whose `State`
            has more than 30 fields, or 60 with those of the structs of the joint that it holds, or a
            line there that writes into the state of a part. scripts/shape.py lists these files.
-  near     a package below that a file names in full: in `build_app.client` it is `changes.State`. Once for each file.
+  near     a package below that a file names in full: in `miso_code.client` it is `changes.State`. Once for each file.
   docs     a file, command, option, environment variable or name in the code that README.md or docs/ mentions and
            that doesn't exist, a command of ./b that ./b help or docs/TOOLS.md leaves out, or a block of Blood code there, which nothing compiles: name a file instead
 
@@ -557,8 +557,8 @@ def layout():
     where_is = {called(file): where for where, file in files.items()}
     for where, file in files.items():
         name = where.split("/", 1)[1].replace("/", ".").replace("-", "_")
-        # pkg/terminal and pkg/text have those names: Miso Terminal and Miso Text draw with them.
-        if where.startswith(("apps/terminal", "apps/text")):
+        # pkg/terminal and pkg/text have those names, and `code` is what many a variable is called.
+        if where.startswith(("apps/terminal", "apps/text", "apps/code")):
             name = "miso_" + name
         if called(file) != name:
             wrong[where].append(f"{where} is called `{called(file)}`: its path makes it `{name}`")

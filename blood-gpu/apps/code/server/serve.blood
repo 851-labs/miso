@@ -1,0 +1,144 @@
+/// The server that goes on without a window.
+namespace miso_code.server
+
+/// So many agents can work at once.
+priv const RUNS: u64 = 64
+/// So many folders and files are read at once.
+priv const LOOKERS: u64 = 4
+/// How often the chats are written down while something happens in them.
+priv const SAVE_MS: i64 = 500
+/// It stays for a moment without a window, so that one that opens again finds it.
+priv const LINGER: u64 = 20
+
+fn serve(data: str, home: str) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio
+    std.tasks.Tasks, std.os.Libc, remote.Starter, pictures.PictureCalls
+    changes.FileCalls, held.Keepers, disk.Watches
+} {
+    let place = place(data)
+    let lock = match move (try place.hold()) {
+        .Ok(.Some(lock)) => move lock, .Ok(.None) => return 0, .Err(e) => return gives_up(e.why)
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let first = state.Hall.new(
+        store.load_chats(data), store.load_sidebar(data)
+    )
+    runs.clear_up(mut first, data)
+    let hall = std.sync.Mutex.new(move first)
+    defer state.close(move hall)
+    let pen = std.sync.Mutex.new(runs.Pen.new(data))
+    defer runs.close_pen(move pen)
+    let file_list = std.sync.Mutex.new(names.Names.new())
+    defer names.close_names(move file_list)
+    let listener = match move (try place.listen()) { .Ok(fd) => move fd, .Err(e) => return gives_up(e.why) }
+    defer std.sys.Net.close_quiet(move listener)
+    let is_old = std.sync.Atomic.new<bool>(false)
+    let person = installed.Home {
+        folder: home.clone(), shell: std.sys.Env.var("SHELL") ?? "/bin/zsh", env: own_env()
+    }
+    provide { state.Bells.New } {
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            all.push_linear(fork { installed.look_around(hall, person) })
+            for _ in 0..RUNS { all.push_linear(fork { runs.run_turns(hall, pen, home) }) }
+            all.push_linear(fork { runs.look_ahead(hall, data, home) })
+            all.push_linear(fork { looks.watch_disk(hall) })
+            for _ in 0..LOOKERS {
+                all.push_linear(fork { looks.answer_looks(hall, file_list, data, home) })
+            }
+            for seat in 0..state.SEATS {
+                all.push_linear(fork { greet_guests(hall, listener, seat, is_old) })
+            }
+            // How often a turn was taken over counts, also if this server ends right after.
+            let _ = write_all(hall, pen)
+            state.tell(hall)
+            keep(hall, pen, is_old)
+            // The tasks wait for things that don't come any more.
+            std.sys.Process.exit(0)
+            for t in move all { std.tasks.Task.cancel(move t) }
+        }
+    }
+    0
+}
+priv fn gives_up(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("miso_code.server: $why")
+    1
+}
+/// What a login shell doesn't find out by itself.
+priv fn own_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in ["USER", "LOGNAME", "TMPDIR", "SSH_AUTH_SOCK", "LANG"] {
+        if std.sys.Env.var(name) is .Some(value) { out.push("$name=$value") }
+    }
+    out
+}
+
+/// Writes down the chats and how they are arranged. Gives what went wrong.
+priv fn write_all(
+    hall: std.sync.Mutex<state.Hall>, pen: std.sync.Mutex<runs.Pen>
+) -> str needs { std.sys.Fs, state.Bells, pictures.PictureCalls } {
+    let failed = [f.1.clone() for f in runs.write_down(hall, pen)]
+    if runs.write_sidebar(hall, pen) is .Some(why) { failed.push(why) }
+    std.text.join(failed, ", ")
+}
+/// Writes down the chats, until nobody needs this server any more.
+priv fn keep(
+    hall: std.sync.Mutex<state.Hall>
+    pen: std.sync.Mutex<runs.Pen>, is_old: std.sync.Atomic<bool>
+) needs {
+    std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, state.Bells, pictures.PictureCalls
+} {
+    let idle: u64 = 0
+    let last = ""
+    while idle < LINGER && !is_old.load(.SeqCst) {
+        std.tasks.sleep(std.time.millis(SAVE_MS)) ?? return
+        let was_idle = state.is_idle(hall)
+        let why = write_all(hall, pen)
+        // It is tried again and again, and said once.
+        if !why.is_empty() && why != last { std.sys.Stdio.eprintln("miso_code.server: not written: $why") }
+        last = why
+        idle = if was_idle { idle + 1 } else { 0 }
+    }
+    let _ = write_all(hall, pen)
+}
+/// Serves one window after the other.
+priv fn greet_guests(
+    hall: std.sync.Mutex<state.Hall>, listener: std.os.Fd, seat: u64, is_old: std.sync.Atomic<bool>
+) needs {
+    std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.os.Libc, remote.Starter, state.Bells
+} {
+    remote.lasting.greet(
+        listener, hello()
+        { move stream =>
+            state.join(hall, seat)
+            provide { state.Seat(seat) } {
+                remote.attend_with(
+                    move stream, shorter
+                    { move asked =>
+                        state.ask(hall, seat, move asked)
+                        true
+                    }
+                    { => state.take(hall, seat) }
+                )
+            }
+            state.leave(hall, seat)
+        }
+        // A newer app brings a newer server, which goes on with the agents. The windows of the old app go first.
+        { why => if why is .OtherVersion { .. } && state.can_leave(hall) {
+            is_old.store(true, .SeqCst)
+        } }
+    )
+}
+/// Instead of a conversation that is too long for the stream.
+priv fn shorter(h: miso_code.shared.conversation.Heard) -> miso_code.shared.conversation.Heard {
+    match h {
+        .Said { chat, .. } => .Said { chat: chat.clone(), news: .Gone }
+        .Seen { ticket, answer } => .Seen {
+            ticket, answer: .Failed { path: answer.path(), why: .TooLarge }
+        }
+        .Changed { ticket, .. } => .Changed { ticket, answer: .Failed("There is too much of it to show.") }
+        .Chats(_) | .Sidebar(_) | .Harnesses(_) | .Started { .. } | .Rewound { .. } | .Refused { .. }
+        | .Returned { .. } | .Files(_)
+        | .Server(_) => .Server(.There)
+    }
+}

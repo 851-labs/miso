@@ -1,0 +1,335 @@
+/// Runs the program of a harness for one turn, and passes on what it says.
+namespace miso_code.server.runs
+
+/// How long a program may still take that was told to end. Its keeper is quicker.
+priv const LAST_MS: u64 = 2 * miso_code.server.held.LAST_MS
+/// A person who stops an agent waits for this if they wrote something else already.
+priv const FAREWELL_MS: u64 = 1_500
+/// How long one that was killed may take.
+priv const KILLED_MS: u64 = 5_000
+/// The longest line. A picture that an agent looks at is one.
+priv const MOST_LINE: u64 = 134_217_728
+
+/// Runs one turn after the other until they are cancelled. As many tasks do this as agents can work at once.
+/// `home` is the person's, of which no copies are made.
+///
+/// This server may end at any moment, and the next one goes on with the turn. So what it does is in this order: it
+/// writes the note, then the chat with the name of the program, and only then the program begins. It says nothing to
+/// the program twice, as the keeper knows all that was said. And what the program said is written down with the place
+/// up to which that is.
+pub fn run_turns(hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, home: str) needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Bells
+    miso_code.server.pictures.PictureCalls, miso_code.server.held.Keepers
+} {
+    while move miso_code.server.state.next_turn(hall) is .Some(turn) {
+        match run_turn(hall, pen, turn, home) {
+            .Over { why, name } => {
+                miso_code.server.state.ended(hall, turn.run, why)
+                // Without its folder nobody could go on, so the chat has to be written first. If that isn't possible
+                // now, the next server removes it.
+                if !name.is_empty() && unwritten(hall, pen, turn.chat) is .None {
+                    miso_code.server.held.remove(turn_folder(pen.with({ p => p.folder() }), name))
+                }
+            }
+            .Never => miso_code.server.state.begin_again(hall, turn)
+            .Left => return
+        }
+    }
+}
+/// How it ended for this server.
+priv enum Way {
+    /// The program is gone. `why` is empty unless the turn has no proper end.
+    Over { why: str, name: str }
+    /// An earlier server was about to start it, and it never ran.
+    Never
+    /// This server ends, and the program goes on.
+    Left
+}
+priv fn run_turn(
+    hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, turn: miso_code.server.state.Turn
+    home: str
+) -> Way needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Bells
+    miso_code.server.pictures.PictureCalls, miso_code.server.held.Keepers
+} {
+    let data = pen.with { p => p.folder() }
+    if turn.taken is .Some(run) { return take_over(hall, pen, turn, run, home) }
+    // It may have been stopped before it began.
+    if !miso_code.server.state.goes_on(hall, turn.run) { return .Over { why: "", name: "" } }
+    let eve = look_before(hall, turn, data, home)
+    if !miso_code.server.state.goes_on(hall, turn.run) { return .Over { why: "", name: "" } }
+    match move begin(hall, pen, turn, eve) {
+        .No { why, name } => .Over { why, name }
+        .Yes { held, order, password } => {
+            let name = order.name.clone()
+            let way = attend(hall, pen, turn, order, move held, password)
+            if way is .Left { return way }
+            look_after(hall, turn.run, eve)
+            .Over { why: way.why(), name }
+        }
+    }
+}
+priv fn Way.why(w: Way) -> str { if w is .Over { why, .. } { why.clone() } else { "" } }
+
+priv linear enum Begun {
+    Yes { held: miso_code.server.held.Held, order: miso_code.server.harness.Order, password: str }
+    /// Why it can't begin. With a name there may be a folder already.
+    No { why: str, name: str }
+}
+/// Starts the program.
+priv fn begin(
+    hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, turn: miso_code.server.state.Turn
+    eve: Eve
+) -> Begun needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, miso_code.server.state.Bells, miso_code.server.pictures.PictureCalls
+    miso_code.server.held.Keepers
+} {
+    let title = turn.order.harness.title()
+    if turn.program.is_empty() { return .No { why: "$title isn’t installed on this Mac.", name: "" } }
+    let is_there = if (try std.sys.Fs.stat(turn.order.folder)) is .Ok(s) { s.kind is .Dir | .Symlink } else { false }
+    if !is_there { return .No { why: "The folder ${turn.order.folder} isn’t there.", name: "" } }
+    let data = pen.with { p => p.folder() }
+    let order = turn.order.clone()
+    if !turn.files.is_empty() {
+        let (kept, given) = match try miso_code.server.pictures.give(data, turn.chat, turn.files, order.harness) {
+            .Ok(both) => both
+            .Err(e) => return .No { why: "The pasted image isn’t there any more: $e", name: "" }
+        }
+        order.files = given
+        miso_code.server.state.report(hall, turn.run, [miso_code.server.harness.Word { events: [.Kept(kept)] }])
+    }
+    let name = new_name()
+    let password = miso_code.server.site.new_password() ?? ""
+    if name.is_empty() || password.is_empty() { return .No { why: "$title can’t be given a name.", name: "" } }
+    order.name = name.clone()
+    if (try write_note(data, order, eve)) is .Err(e) { return .No { why: "The turn can’t be saved: $e", name } }
+    miso_code.server.state.name_run(hall, turn, name)
+    // Its message must not wait any more when the agent gets it, also if this program ends a moment later.
+    if unwritten(hall, pen, turn.chat) is .Some(why) { return .No { why: "The chat can’t be saved: $why", name } }
+    let launch = miso_code.server.harness.launch(order)
+    let env = turn.env.clone()
+    if launch.is_site { env.push(miso_code.server.site.password_line(password)) }
+    let program = miso_code.server.held.Program {
+        path: turn.program.clone(), args: launch.args.clone(), env: .Some(move env), folder: turn.order.folder.clone()
+    }
+    match move (try miso_code.server.held.begin(turn_folder(data, name), launch.says, program)) {
+        .Ok(held) => .Yes { held: move held, order: move order, password }
+        .Err(e) => .No { why: "$title can’t be started: ${e.why}", name }
+    }
+}
+/// Goes on with a turn whose program an earlier server started.
+priv fn take_over(
+    hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, turn: miso_code.server.state.Turn
+    run: miso_code.shared.conversation.Run, home: str
+) -> Way needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, miso_code.server.state.Bells
+    miso_code.server.pictures.PictureCalls
+} {
+    let name = run.name.clone()
+    let data = pen.with { p => p.folder() }
+    let lost = Way.Over { why: miso_code.shared.book.CUT_OFF, name: name.clone() }
+    let note = read_note(data, name) ?? return lost
+    let held = match move (try miso_code.server.held.find(turn_folder(data, name))) {
+        .Ok(held) => move held
+        .Err(e) => return if e.how is .Never { .Never } else { lost }
+    }
+    // Nobody knows what its site said meanwhile.
+    if turn.order.harness is .OpenCode {
+        let held = move held
+        end(mut held)
+        miso_code.server.held.Held.close(move held)
+        return lost
+    }
+    miso_code.server.state.has_given(hall, turn.chat, steered_in(held))
+    let way = attend(hall, pen, turn, note.order, move held, "")
+    if way is .Left { return way }
+    look_after(hall, turn.run, look_back(hall, note, data, home))
+    .Over { why: way.why(), name: run.name.clone() }
+}
+/// Ends the program, and waits until it is gone.
+priv fn end(mut held: miso_code.server.held.Held) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    held.kill()
+    let until = worker.clock_millis() + KILLED_MS
+    let last = std.bytes.Bytes.new()
+    while !(held.read(mut last) is .Over) && worker.clock_millis() < until {
+        last.clear()
+        std.tasks.sleep(std.time.millis(5)) ?? return
+    }
+}
+
+/// Why nobody hears a program any more. `Left` is the end of this server.
+@derive(Copy, Eq) priv enum Stop { Itself, Forced, Left }
+/// Hears what the program says and answers it, until it is gone. When another server had it before, this hears all of
+/// it from the start and stays silent until it is where that one was.
+priv fn attend(
+    hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, turn: miso_code.server.state.Turn
+    order: miso_code.server.harness.Order
+    move held: miso_code.server.held.Held, password: str
+) -> Way needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, miso_code.server.state.Bells
+    miso_code.server.pictures.PictureCalls
+} {
+    let held = move held
+    defer miso_code.server.held.Held.close(move held)
+    let title = order.harness.title()
+    let data = pen.with { p => p.folder() }
+    let is_site = order.harness is .OpenCode
+    let talk = miso_code.server.harness.Talk.new(order)
+    for id in steered_in(held) { talk.gave(id, chance_of(order.name, id)) }
+    let said = std.bytes.Bytes.new()
+    // So much of it was heard, and so much of that by an earlier server.
+    let heard: u64 = 0
+    let known = if turn.taken is .Some(run) { run.read } else { 0 }
+    let is_new = turn.taken is .None
+    let last = worker.clock_millis()
+    // What a site says comes through this. Until then its program says where the site is.
+    let ears: Vec<miso_code.server.site.Ear> = []
+    let site: Option<miso_code.server.site.Site> = .None
+    let is_over = false
+    let until: u64 = 0
+    // Once the person stopped it, the harness has until then to write down how far it got.
+    let farewell: u64 = 0
+    let how: Stop = loop {
+        let now = worker.clock_millis()
+        // One that was over for the earlier server is so for this one, and still writes down its session.
+        if is_new && farewell == 0 && !(is_over && turn.is_over) && !miso_code.server.state.goes_on(hall, turn.run) {
+            let last = talk.farewell()
+            if is_over || last.answer.is_empty() && last.calls.is_empty() { break .Forced }
+            farewell = now + FAREWELL_MS
+            if site is .Some(there) { let _ = there.ask_all(last.calls, mut talk) }
+            if !held.say("farewell", last.answer) { break .Forced }
+        }
+        if farewell > 0 && now > farewell { break .Forced }
+        if is_over && now > until { break .Forced }
+        if is_new && !is_over && talk.can_steer() {
+            for one in miso_code.server.state.hand_over(hall, turn.run) {
+                let word = match steered(hall, pen, turn, one) {
+                    .None => talk.declined(one.id)
+                    .Some(message) => talk.steer(one.id, message, chance_of(order.name, one.id))
+                }
+                let words = [word.clone()].to_vec()
+                // Nobody has read it, so it can be the next turn.
+                if !held.say(steer_key(one.id), word.answer) { words = [talk.declined(one.id)] }
+                if site is .Some(there) {
+                    let came = there.ask_all(word.calls, mut talk)
+                    // Without an answer it may have it all the same.
+                    if came.end is .Refused(_) { words = [talk.declined(one.id)] }
+                    if came.end is .Silent { words.push(miso_code.server.site.unreachable(title)) }
+                    words.append_move(came.words)
+                }
+                miso_code.server.state.report(hall, turn.run, words)
+            }
+        }
+        let more = if ears.len() > 0 { hear_site(mut ears[0], mut said) } else { held.read(mut said) }
+        match more {
+            .Over => break .Itself
+            .Nothing => {
+                // This is as far as anybody has heard it.
+                is_new = true
+                if ears.len() > 0 { continue }
+                let pause = miso_code.server.held.pause_ms(worker.clock_millis() - last)
+                std.tasks.sleep(std.time.millis(pause.to_i64())) ?? break .Left
+                continue
+            }
+            .Some => last = worker.clock_millis()
+        }
+        let words: Vec<miso_code.server.harness.Word> = []
+        for (all, size) in miso_code.server.harness.lines_of(mut said) {
+            if ears.len() == 0 { heard += size }
+            if is_site && site is .None {
+                let port = miso_code.server.harness.site_port(all) ?? continue
+                let found = miso_code.server.site.Site { port, password: password.clone() }
+                match move try found.listen() {
+                    .Ok(ear) => ears.push(move ear)
+                    .Err(_) => words.push(miso_code.server.site.unreachable(title))
+                }
+                site = .Some(move found)
+                continue
+            }
+            let line = if site is .None { all.clone() } else { miso_code.server.site.event_of(all) ?? continue }
+            let w = talk.hear(line)
+            // If it doesn't listen any more, it is about to end, and that is noticed.
+            let _ = held.say("line:$heard", w.answer)
+            let calls = w.calls.clone()
+            if w.events.any({ e => e is .Finished | .Failed(_) }) { is_over = true }
+            if heard > known || is_site { words.push(move w) }
+            if site is .Some(there) {
+                let came = there.ask_all(calls, mut talk)
+                words.append_move(came.words)
+                match came.end {
+                    .Done => {}, .Refused(why) => words.push(talk.refused(why))
+                    .Silent => words.push(miso_code.server.site.unreachable(title))
+                }
+            }
+        }
+        if words.any({ w => w.events.any({ e => e is .Finished | .Failed(_) }) }) { is_over = true }
+        // The next turn of the chat may have begun already, and nothing late belongs to that.
+        if until > 0 { for i in 0..words.len() { words[i].events.clear() } }
+        if !words.is_empty() {
+            miso_code.server.pictures.keep_pictures(data, turn.chat, mut words)
+            miso_code.server.state.report(hall, turn.run, words, if is_site { 0 } else { heard })
+        }
+        if is_over && until == 0 {
+            until = worker.clock_millis() + LAST_MS
+            // It would go on with what it hasn't read yet.
+            if talk.owes() { break .Forced }
+            held.finish()
+        }
+        if said.len() > MOST_LINE { break .Forced }
+    }
+    for ear in move ears { miso_code.server.site.Ear.close(move ear) }
+    if how is .Left { return .Left }
+    // With everything that it started, if it doesn't go by itself.
+    if how is .Forced { end(mut held) }
+    let trouble = held.trouble()
+    let why = if is_over { "" } else if !trouble.is_empty() { "$title can’t be started: $trouble" } else {
+        ended_early(title, held.errors())
+    }
+    .Over { why, name: "" }
+}
+/// A message for the turn that runs, ready for the agent. Nothing if it can't have it now.
+priv fn steered(
+    hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, turn: miso_code.server.state.Turn
+    one: miso_code.shared.conversation.Waiting
+) -> Option<miso_code.server.harness.Order> needs {
+    std.sys.Fs, miso_code.server.state.Bells, miso_code.server.pictures.PictureCalls
+} {
+    if unwritten(hall, pen, turn.chat) is .Some(_) { return .None }
+    let order = miso_code.server.harness.Order { text: one.message.text.clone(), files: [], ..turn.order.clone() }
+    if one.message.files.is_empty() { return .Some(order) }
+    let data = pen.with { p => p.folder() }
+    let (kept, given) = (
+        try miso_code.server.pictures.give(data, turn.chat, one.message.files, order.harness)
+    ).ok() ?? return .None
+    order.files = given
+    miso_code.server.state.keep_files(hall, .new(turn.chat), one.id, kept)
+    .Some(order)
+}
+/// A UUID, or nothing where there is no chance to be had.
+priv fn new_name() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) ?? return ""
+    b[6] = b[6] & 0x0f | 0x40
+    b[8] = b[8] & 0x3f | 0x80
+    let h = std.enc.hex_str(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+/// How often it is looked whether the turn still goes on.
+priv const SLICE_NS: u64 = 40_000_000
+/// Like `Held.read`, with what the site says. It waits a moment.
+priv fn hear_site(
+    mut ear: miso_code.server.site.Ear, mut said: std.bytes.Bytes
+) -> miso_code.server.held.More needs { std.sys.Net, std.sys.Poll } {
+    match try ear.more(mut said, SLICE_NS) {
+        .Ok(is_more) => if is_more { .Some } else { .Over }
+        .Err(e) => if e.kind == .TimedOut { .Nothing } else { .Over }
+    }
+}
+priv fn ended_early(name: str, errors: str) -> str {
+    let last = ""
+    for line in std.text.lines(errors) {
+        if !line.trim().is_empty() { last = line.trim() }
+    }
+    if last.is_empty() { "$name ended before it was done." } else { "$name ended: ${wording.prefix(last, 300)}" }
+}

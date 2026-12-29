@@ -1,0 +1,297 @@
+/// What the window does with each message, and with what the service tells.
+namespace miso_code.client
+
+/// A mock has its answers at once. A live service rings for them, and `main` brings them.
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
+    needs {
+        miso_code.shared.conversation.Service, miso_code.shared.files.Look, shell.kept.Keeper
+        settings.Service
+    } {
+    s.handle(move msg, mut cmds)
+    for heard in settings.Service.take() { s.hear_settings(heard, cmds.now()) }
+    if s.prefs.board.open { s.fill_board(cmds.now()) } else { s.front = .Main }
+    s.see_files()
+    // The conversation begins under the tabs, if there are any.
+    s.talk.cover(s.bars())
+    loop {
+        s.tell_shells()
+        s.tell_shown()
+        let news = miso_code.shared.conversation.Service.take()
+        let shells = shell.kept.Keeper.take()
+        if news.is_empty() && shells.is_empty() { break }
+        for h in move news { s.hear(move h, mut cmds) }
+        for n in move shells { s.hear_shells(move n, mut cmds) }
+    }
+    s.get_ready()
+    s.show_bar(mut cmds)
+    move cmds
+}
+
+/// The server reads the folder of the chat once it shows, and looks again when a message begins, so that the agent
+/// doesn't wait for that.
+priv fn State.get_ready(mut s: State) needs { miso_code.shared.conversation.Service } {
+    if !s.known.is_up() { return }
+    let (folder, writes) = (s.folder(), composer.has_message(s.writing.editor().shown()))
+    let is_new = folder != s.readied.folder || writes && !s.readied.writes
+    s.readied = Readied { folder: folder.clone(), writes }
+    if is_new && !folder.is_empty() { miso_code.shared.conversation.Service.ready(folder) }
+}
+priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { miso_code.shared.conversation.Service, miso_code.shared.files.Look, settings.Service } {
+    let now = cmds.now()
+    match move msg {
+        .Start => {
+            s.talk.know_pictures(s.pictures)
+            s.wants = true
+            s.fresh.greet(s.known.time(), now)
+            s.prefs.settings.follow(.None)
+        }
+        .Heard(news) => {
+            for h in move news { s.hear(move h, mut cmds) }
+            if s.is_aged() { s.show_side(now) }
+        }
+        .Shells(news) => for n in move news { s.hear_shells(move n, mut cmds) }
+        .Run(id) => if act_called(id) is .Some(a) { s.run(a, 0, mut cmds) }
+        .Key(m) => {
+            let run = s.commands.strokes.on(m, s.commands.map, [], mut cmds) { move m => .Key(m) }
+            if run is .Some(r) && act_called(r.command) is .Some(a) { s.run(a, r.nth, mut cmds) }
+        }
+        .Quick(m) => {
+            if m is .Key(chord) { return s.handle(.Key(.Press(chord)), mut cmds) }
+            let ran = s.commands.quick.on(move m, s.commands.actions, mut cmds) { move m => .Quick(move m) }
+            if ran is .Some(id) && act_called(id) is .Some(a) { s.run(a, 0, mut cmds) }
+        }
+        .Finder(m) => {
+            if m is .Key(chord) { return s.handle(.Key(.Press(chord)), mut cmds) }
+            let picked = cmds.scope({ (move m: kit.PaletteMsg) -> Msg => .Finder(move m) }) { mut c =>
+                s.finder.on(move m, mut c)
+            }
+            if picked is .Some(picked) { s.open_picked(picked, mut cmds) }
+        }
+        .Side(m) => s.on_side(move m, mut cmds)
+        .Changes(m) => {
+            let out = cmds.scope({ (move m: changes.Msg) -> Msg => .Changes(move m) }) { mut c =>
+                s.changes.on(s.known.talks().view_of(), move m, mut c)
+            }
+            if out is .Some(.Open(path)) { s.open_file(path, now) }
+        }
+        .Desk(m) => s.on_desk(move m, mut cmds)
+        .DeskOf(chat, m) => s.on_desk_of(chat, move m, mut cmds)
+        .Tabs(m) => if s.inspector.tabs.on(m, mut cmds) is .Some(i) { s.inspector.panel = Panel.values()[i] }
+        .Talk(m) => {
+            let out = cmds.scope({ (move m: conversation.Msg) -> Msg => .Talk(move m) }) { mut c =>
+                s.talk.on(move m, mut c)
+            }
+            match out {
+                .Turn { turn, deed } => s.on_turn(turn, deed)
+                .Open(link) => if kit.is_web_page(link) {
+                    s.links.push(link)
+                }
+                .File(path) => s.open_file(path, now)
+                .Speak(_) | .Quiet => s.talk.hush()
+                .Nothing => {}
+            }
+        }
+        .Writing(m) => s.on_writing(move m, mut cmds)
+        .Fresh(m) => s.on_fresh(move m, mut cmds)
+        .Queue(m) => s.on_queue(move m, mut cmds)
+        .Picked => {
+            let paths = cmds.paths().to_vec()
+            if !paths.is_empty() { s.fresh.work_in(paths[0]) }
+            s.wants = true
+        }
+        .Panes(m) => s.panes.on(m, now)
+        .Tip(m) => s.tips.on(move m, mut cmds) { move m => .Tip(move m) }
+        .Here(w) => s.panes.resize(w)
+        .Typed(from) => s.sending.typed = .Some(from)
+        .Take => {
+            s.wants = false
+            cmds.focus(box_id())
+        }
+        .Appear(look) => s.choose(APPEARANCE, .Some(.Word(kit.look_word(look))), cmds.now())
+        .Set(all) => for heard in all { s.hear_settings(heard, cmds.now()) }
+        .Settings(m) => s.on_board(move m, mut cmds)
+        .Front(id) => s.front = id
+        .ToggleHud => s.tools.toggle_hud()
+    }
+}
+/// Brings a chat to the front, or a new one.
+fn State.select(mut s: State, move id: Option<miso_code.shared.conversation.ChatId>, now: u64)
+    needs { miso_code.shared.conversation.Service, miso_code.shared.files.Look } {
+    if id == s.open { return }
+    if s.desk_at() is .Some(i) { s.desks[i].files.rest() }
+    let was = s.open is .None
+    s.writing.turn_to(if id is .Some(to) { to.text.clone() } else { "" })
+    s.open = move id
+    s.refused = ""
+    s.sending.flying = .None
+    if was != (s.open is .None) { s.turned = .Some(now) }
+    if s.open is .None { s.fresh.greet(s.known.time(), now) }
+    if s.open is .None { s.panes.close_info() }
+    miso_code.shared.conversation.Service.follow(if s.open is .Some(to) { [to.clone()] } else { [] })
+    if s.open.clone() is .Some(to) {
+        // Its tabs go with the conversation.
+        if s.known.follow(to) is .Some(gone) { s.desks.retain { d => d.chat != gone } }
+        if s.desk_at() is .None {
+            let files = files.State.new(s.folder(), to.text, s.home)
+            files.read_with(s.print(), now)
+            s.desks.push(Desk { files: move files, chat: to })
+        }
+        s.show_talk(now)
+    }
+    s.show_side(now)
+}
+/// Shows the conversation as it is known now.
+priv fn State.show_talk(mut s: State, now: u64) needs { miso_code.shared.files.Look } {
+    let .Some(id) = s.open else { return }
+    if s.harness() is .Some(h) { s.talk.name_agent(h.title()) }
+    let .Some(c) = s.known.talk(id) else { return }
+    s.talk.update(c, now)
+    if s.sending.flying is .Some(sent) && last_prompt(c) == .Some(sent.text.trim()) {
+        if sent.from is .Some(from) { s.talk.fly(sent.text, from, now) }
+        s.sending.flying = .None
+    }
+    s.list_changes(now)
+    s.follow_agent()
+}
+/// The chats changed, or how they are shown.
+fn State.show_side(mut s: State, now: u64) {
+    let (icons, is_seen) = (s.icons(), s.panes.is_side())
+    s.side.show(sidebar.Now { chats: s.known.chats(), open: s.open.clone(), icons, time: s.known.time(), is_seen }, now)
+}
+fn State.on_side(mut s: State, move m: sidebar.Msg, mut cmds: ui.Cmds<Msg>)
+    needs { miso_code.shared.conversation.Service, miso_code.shared.files.Look } {
+    if m is .Delete(id) && s.known.is_up() { s.told.deleted.push(id.clone()) }
+    let (icons, is_seen) = (s.icons(), s.panes.is_side())
+    let out = cmds.scope({ (move m: sidebar.Msg) -> Msg => .Side(move m) }) { mut c =>
+        s.side.on(
+            sidebar.Now {
+                chats: s.known.chats(), open: s.open.clone(), icons, time: s.known.time(), is_seen
+            }, move m, mut c
+        )
+    }
+    match out {
+        .Some(.Open(id)) => {
+            s.select(.Some(id), cmds.now())
+            // The arrow keys go on from here, also after a click. What is typed goes to the composer.
+            s.wants = false
+        }
+        // A new one takes its place.
+        .Some(.Archived(_)) => s.select(.None, cmds.now())
+        .Some(.Typed(text)) => s.type_on(text, mut cmds)
+        .None => {}
+    }
+}
+fn State.list_changes(mut s: State, now: u64) {
+    let .Some(id) = s.open else { return }
+    let icons = s.icons()
+    if s.known.talk(id) is .Some(c) { s.changes.show_list(c, icons, now) }
+}
+priv fn last_prompt(c: miso_code.shared.conversation.Conversation) -> Option<str> {
+    for i in 0..c.entries.len() {
+        if c.entries[c.entries.len() - 1 - i].block is .Prompt(text) { return .Some(text.trim()) }
+    }
+    .None
+}
+
+priv fn State.hear(mut s: State, move h: miso_code.shared.conversation.Heard, mut cmds: ui.Cmds<Msg>)
+    needs { miso_code.shared.conversation.Service, miso_code.shared.files.Look } {
+    let now = cmds.now()
+    match move h {
+        .Chats(chats) => {
+            s.known.put_chats(move chats)
+            cmds.scope({ (move m: writing.Msg) -> Msg => .Writing(move m) }) { mut c =>
+                s.writing.keep_only(s.known.chats().view_of(), mut c)
+            }
+            s.show_side(now)
+        }
+        .Sidebar(order) => {
+            let (icons, is_seen) = (s.icons(), s.panes.is_side())
+            cmds.scope({ (move m: sidebar.Msg) -> Msg => .Side(move m) }) { mut c =>
+                let known = sidebar.Now {
+                    chats: s.known.chats(), open: s.open.clone(), icons, time: s.known.time(), is_seen
+                }
+                s.side.hear(known, move order, mut c)
+            }
+        }
+        .Harnesses(found) => {
+            s.known.put_found(move found)
+            s.offer_models()
+        }
+        .Started { ticket, chat } => {
+            if s.branching == .Some(ticket) {
+                s.branching = .None
+                s.select(.Some(chat), now)
+                s.wants = true
+                return
+            }
+            let .Some(sent) = std.mem.replace(mut s.sending.starting, .None) else { return }
+            if sent.ticket != ticket { return s.sending.starting = .Some(move sent) }
+            s.fresh.begun(s.usual())
+            cmds.scope({ (move m: writing.Msg) -> Msg => .Writing(move m) }) { mut c => s.writing.sent("", mut c) }
+            // Whoever went elsewhere meanwhile stays there.
+            if s.open is .Some(_) { return }
+            s.select(.Some(chat), now)
+            s.sending.flying = .Some(move sent)
+            s.wants = true
+        }
+        .Refused { ticket, why } => if s.branching == .Some(ticket) {
+            s.branching = .None
+            s.refused = why
+        } else if s.sending.starting is .Some(sent) && sent.ticket == ticket {
+            s.sending.starting = .None
+            s.refused = why
+        }
+        .Changed { ticket, answer } => s.changes.hear(ticket, move answer)
+        .Rewound { ticket, chat, message, kept } => if s.branching == .Some(ticket) {
+            s.branching = .None
+            s.went_back(chat, message, kept)
+        }
+        .Said { chat, news } => {
+            if news is .Gone {
+                s.known.forget(chat)
+                s.desks.retain { d => d.chat != chat }
+                // What was typed for it goes as soon as the list is without it.
+                if s.open == .Some(chat.clone()) { s.select(.None, now) }
+                return
+            }
+            let .Some(before) = s.known.talk(chat) else { return }
+            let held = before.queue.is_held
+            s.known.hear(chat, move news)
+            if s.open != .Some(chat.clone()) { return }
+            if !held && s.known.talk(chat) is .Some(c) && c.queue.is_held { cmds.announce("Queue paused") }
+            let was = s.talk.last_answer()
+            s.show_talk(now)
+            // VoiceOver reads the answer once all of it is there.
+            if s.known.talk(chat) is .Some(c) && c.phase is .Idle && s.talk.last_answer() != was {
+                cmds.announce(s.talk.last_answer())
+            }
+        }
+        .Returned { chat, message, .. } => s.edit_again(chat, message)
+        // It may be for a chat that was left meanwhile.
+        .Seen { ticket, answer } => {
+            let ran = cmds.scope({ (move m: kit.PaletteMsg) -> Msg => .Finder(move m) }) { mut c =>
+                s.finder.hear(ticket, answer, mut c)
+            }
+            if ran is .Some(picked) {
+                if picked is .Some(picked) { s.open_picked(picked, mut cmds) }
+                return
+            }
+            for d in mut s.desks {
+                let ours = cmds.scope({ (move m: files.Msg) -> Msg => .Desk(move m) }) { mut c =>
+                    d.files.hear(ticket, answer, mut c)
+                }
+                if ours { return }
+            }
+        }
+        .Files(news) => s.hear_files(news)
+        .Server(reach) => {
+            let is_up = reach is .There
+            s.known.put_reach(move reach)
+            // The next server says so again.
+            if is_up || s.known.reach() is .Starting { s.minded.hears = false }
+            // A server that is new knows nothing of who follows what.
+            if is_up && s.open.clone() is .Some(id) { miso_code.shared.conversation.Service.follow([id]) }
+        }
+    }
+}

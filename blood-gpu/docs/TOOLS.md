@@ -15,7 +15,7 @@
 ./b pictures [name ...]       # compare sections and Miso Text with the approved pictures
 ./b review [section ...]      # capture sections of Pixelbook in every look, into build/review/sheet.png
 ./b file-explorer [FOLDER]    # the File Explorer, on your own files, where nothing is deleted. --samples for made-up ones
-./b build-app                # Miso, with Claude Code, Codex and OpenCode. --samples for made-up chats
+./b code                     # Miso Code, with Claude Code, Codex and OpenCode. --samples for made-up chats
 ./b git                      # Miso Git. For now its repository is made up
 ./b pack file-explorer        # build an app into build/file-explorer.miso-app, a file that Miso Multiplexer installs
 ./b drive start text FOLDER   # run an app without a window and drive it from the command line, see below
@@ -64,18 +64,16 @@ build/multiplexer remove --apps /tmp/apps file-explorer
 - A change of the kit shows in `./b preview pixelbook`. One of the multiplexer itself can’t be in a pane: `./b preview multiplexer` opens a second window with tabs of its own, which does come to the front.
 - `./b install` puts an app into the multiplexer for good. Raise the version in its `miso.json` first, or a pane that is open doesn’t notice.
 
-## Miso.app and Miso Multiplexer.app
+## Miso Code.app and Miso Multiplexer.app
 
 ```sh
 ./b signing                 # once for each Mac, before the first install
-./b app                     # build/Miso Multiplexer.app and build/Miso.app
-./b app build-app           # only Miso.app. The other one is multiplexer
+./b app                     # build/Miso Multiplexer.app and build/Miso Code.app
+./b app code                # only Miso Code.app. The other one is multiplexer
 ./b app --install           # and into Applications
 ```
 
-Miso.app is `apps/build-app`, with its server beside it. As a pane of the multiplexer it has the same chats and the same server. The version comes from its `miso.json`, and that of the multiplexer from `apps/multiplexer/VERSION`. Neither is ready to be given to others: that takes a Developer ID and Apple’s notarization, which nothing here does yet. One that is open keeps running as it was until it is opened again. What they keep is outside of them and stays, in `Library/Application Support`: the layout of the multiplexer in `Miso`, its apps and previews in `Miso Apps`, and the chats in `Miso Build`. The first name is older than that of the app.
-
-An older Miso.app, with another bundle identifier, had its chats in `Miso Agents`. Nothing here reads or replaces either, so `--install` refuses while that app is in Applications.
+Miso Code.app is `apps/code`, with its server beside it. As a pane of the multiplexer it has the same chats and the same server. The version comes from its `miso.json`, and that of the multiplexer from `apps/multiplexer/VERSION`. Neither is ready to be given to others: that takes a Developer ID and Apple’s notarization, which nothing here does yet. One that is open keeps running as it was until it is opened again. What they keep is outside of them and stays, in `Library/Application Support`: the layout of the multiplexer in `Miso`, its apps and previews in `Miso Apps`, and the chats in `Miso Code`. The first name is older than that of the app.
 
 macOS remembers which folders an app may open by who signed it. The apps are signed with the certificate of our Apple developer team, `C4M7D4G7LG`, if this Mac has it, and macOS knows them by the team. On any other Mac `./b signing` makes a self-signed certificate, “Miso Local Development”, in the login keychain, so every later build counts as the same app there. It adds no trust, and only `codesign` may use the key. Run again, it changes nothing. Without the certificate `./b app` still builds, with a warning, and `./b app --install` refuses. Don’t delete it: a new one is a new app to macOS, which then asks for everything once more.
 
@@ -118,7 +116,7 @@ For agents, and for everybody who wants to try an app without giving up the scre
 ./b drive stop
 ```
 
-`start` takes `build-app`, `text`, `file-explorer`, `git`, or `pixelbook`, the app's own flags and `--name NAME`. The other commands mean the only app of this checkout, or the one after `--name`. `list` shows all, and `logs` prints what an app wrote to the terminal, also after its end. `stop --all` ends those that `start` started from this checkout. An app that nobody asks for anything ends after 30 minutes. Miso Text keeps its recent projects in a folder of its own that goes with `stop`, unless `--data` names one. The File Explorer has made-up files here, unless you give it real ones with `--home FOLDER --data FOLDER`, or with `--own --home FOLDER` to try a home as if it were your own: `./b drive box FOLDER` makes them, and the app refuses every folder that isn’t from there, is outside the temporary folders, or has to do with a real home. Miso Git shows a real repository with `--repo FOLDER`, which has to be in such a home: git uses the `.gitconfig` there.
+`start` takes `code`, `text`, `file-explorer`, `git`, or `pixelbook`, the app's own flags and `--name NAME`. The other commands mean the only app of this checkout, or the one after `--name`. `list` shows all, and `logs` prints what an app wrote to the terminal, also after its end. `stop --all` ends those that `start` started from this checkout. An app that nobody asks for anything ends after 30 minutes. Miso Text keeps its recent projects in a folder of its own that goes with `stop`, unless `--data` names one. The File Explorer has made-up files here, unless you give it real ones with `--home FOLDER --data FOLDER`, or with `--own --home FOLDER` to try a home as if it were your own: `./b drive box FOLDER` makes them, and the app refuses every folder that isn’t from there, is outside the temporary folders, or has to do with a real home. Miso Git shows a real repository with `--repo FOLDER`, which has to be in such a home: git uses the `.gitconfig` there.
 
 The tree has a line for each control. Groups that say nothing are left out, and long texts are cut without `--full`.
 

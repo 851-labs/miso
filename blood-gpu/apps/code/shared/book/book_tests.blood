@@ -1,0 +1,322 @@
+namespace miso_code.shared.book
+
+priv fn open_book() -> Book {
+    let b = Book.new()
+    b.offer(
+        [
+            miso_code.shared.conversation.Found {
+                harness: .Codex, program: .Some("/bin/codex")
+            }, miso_code.shared.conversation.Found {
+                harness: .Claude, program: .None
+            }
+        ]
+    )
+    b.join(1)
+    move b
+}
+fn asked(move ask: miso_code.shared.conversation.Ask) -> miso_code.shared.conversation.Asked {
+    miso_code.shared.conversation.Asked { ticket: .new(7), ask: move ask }
+}
+fn start(mut b: Book, text: str) -> miso_code.shared.conversation.ChatId {
+    b.ask(
+        1, asked(
+            .Start(miso_code.shared.conversation.Start { harness: .Codex, folder: "/work", text: text.clone() })
+        ), 10
+    )
+    for h in b.take(1) { if h is .Started { chat, .. } { return chat.clone() } }
+    miso_code.shared.conversation.ChatId.new("")
+}
+
+test "a chat starts with a turn, and goes on in the same session" {
+    let b = open_book()
+    let id = start(mut b, "Fix it")
+    assert b.take_jobs() == [Job.Turn {
+        chat: id.clone(), turn: "entry-1", harness: .Codex, folder: "/work", model: "", effort: ""
+        message: miso_code.shared.conversation.Message { text: "Fix it" }
+    }]
+    assert b.base(id) == Base {}
+    b.name_session(id, "s-1")
+    b.report(id, .Finished, 12)
+    b.ask(
+        1, asked(
+            .Send { chat: id.clone(), message: miso_code.shared.conversation.Message { text: "Thanks" }, now: false }
+        ), 20
+    )
+    let jobs = b.take_jobs()
+    assert jobs.len() == 1 && jobs[0] is .Turn { message, .. } && message.text == "Thanks"
+    assert b.base(id) == Base { session: "s-1" }
+}
+test "an effort counts from the next turn on, and goes with a model that doesn't take it" {
+    let b = open_book()
+    let quick = miso_code.shared.conversation.Model { id: "quick", name: "Quick" }
+    let deep = miso_code.shared.conversation.Model { id: "deep", name: "Deep", efforts: ["low", "high"] }
+    b.offer(
+        [
+            miso_code.shared.conversation.Found {
+                harness: .Codex, program: .Some("/bin/codex"), models: [deep.clone(), quick], own: deep
+            }
+        ]
+    )
+    let id = start(mut b, "One")
+    b.ask(1, asked(.Exert { chat: id.clone(), effort: "high" }), 11)
+    assert b.take_jobs()[0] is .Turn { effort, .. } && effort.is_empty()
+    b.report(id, .Finished, 12)
+    b.ask(
+        1, asked(
+            .Send { chat: id.clone(), message: miso_code.shared.conversation.Message { text: "Two" }, now: false }
+        ), 13
+    )
+    assert b.take_jobs()[0] is .Turn { effort, .. } && effort == "high"
+    b.ask(1, asked(.Choose { chat: id.clone(), model: "deep" }), 14)
+    assert b.chats()[0].effort == "high"
+    b.ask(1, asked(.Choose { chat: id.clone(), model: "quick" }), 15)
+    assert b.chats()[0].effort.is_empty()
+}
+test "a harness that isn't there is refused" {
+    let b = open_book()
+    b.ask(1, asked(.Start(miso_code.shared.conversation.Start { harness: .Claude, folder: "/", text: "Hi" })), 1)
+    assert b.take(1).any({ h => h is .Refused { why, .. } && why.starts_with("Claude Code") }) && b.chats().is_empty()
+    b.ask(1, asked(.Start(miso_code.shared.conversation.Start { harness: .Codex, folder: "/", text: " \n" })), 1)
+    assert b.take(1).any({ h => h is .Refused { .. } }) && b.take_jobs().is_empty()
+}
+priv fn send(mut b: Book, id: miso_code.shared.conversation.ChatId, text: str, now: bool = false) {
+    b.ask(
+        1, asked(
+            .Send { chat: id.clone(), message: miso_code.shared.conversation.Message { text: text.clone() }, now }
+        ), 11
+    )
+}
+fn act(mut b: Book, id: miso_code.shared.conversation.ChatId, act: miso_code.shared.conversation.QueueAct) {
+    b.ask(1, asked(.Queue { chat: id.clone(), act: act.clone() }), 12)
+}
+/// The words of the turns that begin.
+fn turns(mut b: Book) -> Vec<str> {
+    let out: Vec<str> = []
+    for job in b.take_jobs() { if job is .Turn { message, .. } { out.push(message.text.clone()) } }
+    out
+}
+/// What waits, a "?" behind what may have been sent.
+fn waits(b: Book, id: miso_code.shared.conversation.ChatId) -> Vec<str> {
+    let .Some(kept) = b.kept(id) else { return [] }
+    ["${w.message.text}${if w.stage is .Unsure { "?" } else { "" }}" for w in kept.queue.waiting]
+}
+test "what is written while the agent works is the next turn" {
+    let b = open_book()
+    let id = start(mut b, "One")
+    send(mut b, id, "Two")
+    send(mut b, id, "Three")
+    assert turns(mut b) == ["One"] && waits(b, id) == ["Two", "Three"]
+    b.report(id, .Finished, 12)
+    assert turns(mut b) == ["Two"] && waits(b, id) == ["Three"] && b.chats()[0].standing is .Working
+}
+test "a queue waits for the person after a stop and after a failure" {
+    for stops in [false, true] {
+        let b = open_book()
+        let id = start(mut b, "One")
+        send(mut b, id, "Two")
+        send(mut b, id, "Three")
+        let _ = b.take_jobs()
+        if stops { b.ask(1, asked(.Stop(id.clone())), 12) } else { b.report(id, .Failed("No"), 12) }
+        assert turns(mut b).is_empty() && waits(b, id) == ["Two", "Three"] && !b.is_busy()
+        // What is written now goes at once, and the others still wait after it.
+        send(mut b, id, "Instead")
+        b.report(id, .Finished, 13)
+        assert turns(mut b) == ["Instead"] && waits(b, id) == ["Two", "Three"]
+        act(mut b, id, .Resume)
+        b.report(id, .Finished, 14)
+        assert turns(mut b) == ["Two", "Three"] && waits(b, id).is_empty()
+    }
+}
+test "the person takes a message out, moves one, and sends one now" {
+    let b = open_book()
+    let id = start(mut b, "One")
+    for text in ["a", "b", "c"] { send(mut b, id, text) }
+    let _ = b.take(1)
+    act(mut b, id, .Move { id: 3, to: 0 })
+    act(mut b, id, .Remove(1))
+    assert waits(b, id) == ["c", "b"]
+    act(mut b, id, .Edit(3))
+    assert b.take(1).any({ h => h is .Returned { message, .. } && message.text == "c" }) && waits(b, id) == ["b"]
+    b.ask(1, asked(.Stop(id.clone())), 12)
+    let _ = b.take_jobs()
+    act(mut b, id, .Now(2))
+    assert turns(mut b) == ["b"] && b.is_busy()
+}
+test "what the agent gets while it works stands where it got it, and doesn't go out again" {
+    let b = open_book()
+    let id = start(mut b, "One")
+    b.report(id, .Text { id: "t", text: "First" }, 11)
+    send(mut b, id, "Later")
+    send(mut b, id, "Now", true)
+    assert [w.message.text.clone() for w in b.hand_over(id)] == ["Now"] && b.hand_over(id).is_empty()
+    // It is on its way, so nobody takes it back.
+    act(mut b, id, .Remove(2))
+    b.report(id, .Took(2), 12)
+    b.report(id, .Text { id: "u", text: "Then" }, 12)
+    let .Some(kept) = b.kept(id) else { fail NotFound {} }
+    assert [e.block.clone() for e in kept.entries] == [
+        miso_code.shared.conversation.Block.Prompt("One"), .Reply("First"), .Steer("Now"), .Reply("Then")
+    ]
+    b.report(id, .Finished, 13)
+    assert turns(mut b) == ["One", "Later"]
+}
+test "an agent that can't take a message now has it as the next turn" {
+    let b = open_book()
+    let id = start(mut b, "One")
+    send(mut b, id, "Now", true)
+    let _ = b.hand_over(id)
+    b.report(id, .Declined(1), 12)
+    b.report(id, .Finished, 12)
+    assert turns(mut b) == ["One", "Now"]
+}
+test "whenever a server ends whose program is gone, what waited is there again, and nothing goes out by itself" {
+    let b = open_book()
+    let id = start(mut b, "One")
+    b.end_run(id, "entry-1")
+    send(mut b, id, "Next")
+    send(mut b, id, "Now", true)
+    let kept: Vec<(Option<miso_code.shared.conversation.Kept>, Vec<str>)> = [(b.kept(id), ["Now", "Next"])]
+    let _ = b.hand_over(id)
+    kept.push((b.kept(id), ["Now?", "Next"]))
+    b.report(id, .Took(2), 12)
+    kept.push((b.kept(id), ["Next"]))
+    b.report(id, .Finished, 13)
+    b.end_run(id, "entry-3")
+    kept.push((b.kept(id), []))
+    for (was, left) in kept {
+        let .Some(was) = was else { fail NotFound {} }
+        let again = open_book()
+        again.load([was.clone()], 99)
+        assert again.take_jobs().is_empty() && waits(again, id) == left
+    }
+}
+test "each client hears what it follows, and all of it once" {
+    let b = open_book()
+    b.join(2)
+    let id = start(mut b, "One")
+    b.report(id, .Delta { id: "t", more: "Hel" }, 11)
+    b.ask(2, asked(.Follow([id.clone()])), 11)
+    b.report(id, .Delta { id: "t", more: "lo" }, 11)
+    let here = miso_code.shared.conversation.Conversation { id: id.clone() }
+    for h in b.take(2) { if h is .Said { news, .. } { here.hear(news.clone()) } }
+    assert here.entries[1].block == miso_code.shared.conversation.Block.Reply("Hello")
+    assert !b.take(1).any({ h => h is .Said { .. } })
+    b.ask(1, asked(.Delete(id)), 12)
+    assert b.take(2).any({ h => h is .Said { news: .Gone, .. } }) && b.chats().is_empty()
+}
+test "a client that takes nothing for long has the same chat afterwards, and little waits for it" {
+    let b = open_book()
+    b.join(2)
+    let (id, other) = (start(mut b, "One"), start(mut b, "Two"))
+    let here: Vec<miso_code.shared.conversation.Conversation> = [
+        miso_code.shared.conversation.Conversation { id: id.clone() }, miso_code.shared.conversation.Conversation {
+            id: other.clone()
+        }
+    ]
+    for client in 1..3 { b.ask(client, asked(.Follow([id.clone(), other.clone()])), 11) }
+    listen(mut b, 1, mut here)
+    let piece = "0123456789".repeat(1000)
+    let most: u64 = 0
+    for i in 0..2000 {
+        b.report(if i % 2 == 0 { id } else { other }, .Delta { id: "t", more: piece.clone() }, 12)
+        // The other client takes all of it at once.
+        let _ = b.take(2)
+        let at = b.client(1) ?? 0
+        most = std.num.max(most, b.clients[at].news.fold(0u64, { sum, h =>
+            sum + if h is .Said { news, .. } { news.weight() } else { 0 }
+        }))
+    }
+    assert most <= MOST_BEHIND + 20_000
+    // What it asked for stays.
+    b.show(1, .new(9), .Failed { path: "/a", why: .Lost })
+    b.report(id, .Finished, 13)
+    assert listen(mut b, 1, mut here)
+    for c in here { assert c.entries == said_in(b, c.id) && c.entries[1].block == .Reply(piece.repeat(1000)) }
+    b.report(other, .Delta { id: "t", more: "end" }, 14)
+    listen(mut b, 1, mut here)
+    assert here[1].entries == said_in(b, other)
+}
+priv fn said_in(b: Book, id: miso_code.shared.conversation.ChatId) -> Vec<miso_code.shared.conversation.Entry> {
+    if b.kept(id) is .Some(kept) { kept.entries.clone() } else { [] }
+}
+/// Takes what is new. Whether something that was asked for was in it.
+priv fn listen(mut b: Book, client: u64, mut here: Vec<miso_code.shared.conversation.Conversation>) -> bool {
+    let seen = false
+    for h in b.take(client) {
+        if h is .Seen { .. } { seen = true }
+        if h is .Said { chat, news } { for c in mut here { if c.id == chat { c.hear(news.clone()) } } }
+    }
+    seen
+}
+test "a turn that ends where nobody looks is unread until somebody does" {
+    let b = open_book()
+    let id = start(mut b, "One")
+    b.report(id, .Finished, 12)
+    assert b.chats()[0].unread
+    b.ask(1, asked(.Follow([id.clone()])), 13)
+    assert !b.chats()[0].unread
+}
+test "what is kept comes back, and a turn that was cut off says so" {
+    let b = open_book()
+    let id = start(mut b, "One")
+    b.end_run(id, "entry-1")
+    b.name_session(id, "s-1")
+    b.report(id, .Delta { id: "t", more: "Half" }, 11)
+    let .Some(kept) = b.kept(id) else { fail NotFound {} }
+    assert b.take_changed() == [id.clone()]
+    let again = Book.new()
+    again.load([kept.clone()], 99)
+    let .Some(now) = again.kept(id) else { fail NotFound {} }
+    assert now.session == "s-1" && now.entries.len() == 2 && now.chat.standing is .Failed && !again.is_busy()
+    assert again.take_changed() == [id]
+}
+/// The book of the next server.
+priv fn next_of(b: Book, id: miso_code.shared.conversation.ChatId) -> Book fails { NotFound } {
+    let again = open_book()
+    again.load([b.kept(id) ?? fail NotFound {}], 99)
+    again
+}
+test "a turn whose program began goes on with it, and one that never did begins" {
+    let b = open_book()
+    let id = start(mut b, "One")
+    let again = next_of(b, id)?
+    let jobs = again.take_jobs()
+    assert jobs.len() == 1 && jobs[0] is .Turn { turn, message, .. } && turn == "entry-1" && message.text == "One"
+    b.change_run(id, "entry-1") { mut r =>
+        r.name = "n"
+        r.read = 7
+    }
+    send(mut b, id, "Now", true)
+    let _ = b.hand_over(id)
+    let again = next_of(b, id)?
+    let jobs = again.take_jobs()
+    assert jobs.len() == 1 && jobs[0] is .Resume { run, is_over, .. } && run.name == "n" && run.read == 7 && !is_over
+    assert again.is_busy() && again.run_names() == ["n"]
+    // The agent has it, or it is still to be given.
+    again.has_given(id, [1])
+    assert again.hand_over(id).is_empty()
+    again.has_given(id, [])
+    assert again.hand_over(id).len() == 1
+    // Its program never came up, so it begins from the start.
+    again.begin_again(id, "entry-1")
+    assert again.take_jobs().len() == 1 && again.run_names().is_empty()
+}
+test "a turn begins while the program of the last one still ends, and the next server knows both" {
+    let b = open_book()
+    let id = start(mut b, "One")
+    b.change_run(id, "entry-1") { mut r => r.name = "n" }
+    send(mut b, id, "Two")
+    b.report(id, .Finished, 12)
+    let again = next_of(b, id)?
+    let jobs = again.take_jobs()
+    assert jobs.len() == 2 && jobs[0] is .Resume { is_over, .. } && is_over && jobs[1] is .Turn { message, .. }
+        && message.text == "Two"
+    // A server that ends again and again because of it doesn't do so for ever.
+    let last = b.kept(id) ?? fail NotFound {}
+    for _ in 0..30 {
+        let next = open_book()
+        next.load([last.clone()], 99)
+        last = next.kept(id) ?? fail NotFound {}
+    }
+    assert last.runs.is_empty() && !(last.chat.standing is .Working)
+}

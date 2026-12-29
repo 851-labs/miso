@@ -6,7 +6,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 
 | Folder | What it is |
 |---|---|
-| `apps/build-app` | Miso, a window for Claude Code, Codex and OpenCode |
+| `apps/code` | Miso Code, a window for Claude Code, Codex and OpenCode |
 | `apps/text` | Miso Text |
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
@@ -35,13 +35,13 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The program that touches the files for the File Explorer | `apps/file-explorer/server`. It has no window, and `apps/file-explorer/shared/browser/asked.blood` is what both ends agree on |
 | The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/file-explorer/server/crash-tester`. It has no window |
 | Branches, commits and changes of a git repository | `apps/git/shared/repository`, and `apps/git/server` for the program that runs git |
-| The settings of Miso, and what each of them does | `apps/build-app/client/settings.blood` |
-| The chats with agents, and everything about them that needs no program and no disk | `apps/build-app/shared/book` has all of them, and `apps/build-app/shared/conversation` the words for one |
-| What a window sees of the files on the Mac of the agents | `apps/build-app/shared/files`, answered in `apps/build-app/server/looks` |
-| The terminals of Miso | `apps/build-app/client/files/terms.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/kept` has what both ends say and their screens |
-| What a turn changed on the disk, and undoing it | `apps/build-app/server/changes`, with the only calls that write into a project in its `files.c`. `apps/build-app/server/runs/changes.blood` asks it around each turn, and `apps/build-app/server/looks/undoing.blood` when a window does |
-| Forks of a chat, going back in it, and turns that run again | `apps/build-app/shared/book/branches.blood`, and `branches.blood` in `apps/build-app/shared/conversation` says where one can |
-| What a harness is told and what its words mean, and how it is run | `apps/build-app/server/harness`, and `apps/build-app/server/runs`. What is installed is found in `apps/build-app/server/installed`, and what all of them know together is in `apps/build-app/server/state` |
+| The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
+| The chats with agents, and everything about them that needs no program and no disk | `apps/code/shared/book` has all of them, and `apps/code/shared/conversation` the words for one |
+| What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/looks` |
+| The terminals of Miso Code | `apps/code/client/files/terms.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/kept` has what both ends say and their screens |
+| What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/runs/changes.blood` asks it around each turn, and `apps/code/server/looks/undoing.blood` when a window does |
+| Forks of a chat, going back in it, and turns that run again | `apps/code/shared/book/branches.blood`, and `branches.blood` in `apps/code/shared/conversation` says where one can |
+| What a harness is told and what its words mean, and how it is run | `apps/code/server/harness`, and `apps/code/server/runs`. What is installed is found in `apps/code/server/installed`, and what all of them know together is in `apps/code/server/state` |
 | A control, a color, a font size | `pkg/kit` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
 | The view of changes in files, and patches | `pkg/diff` |
@@ -52,12 +52,12 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What every app does when it is asked to quit | `pkg/quitting` |
 | The guard before an app that is tried out gets to real files | `pkg/trial` |
 | Files that only this user can read | `pkg/private_files` |
-| What the screens of Miso draw alike | `apps/build-app/client/chrome` |
-| The files of a chat, as a tree and as tabs | `apps/build-app/client/files` |
-| How a transcript looks, and how it is read, selected and scrolled | `apps/build-app/client/transcript`. It knows no conversation: `apps/build-app/client/conversation` makes its rows |
-| What is typed for a chat and not sent, from one start to the next | `apps/build-app/client/writing/unsent.blood` says when, and `apps/build-app/client/drafts/live` has the file |
-| The messages that wait over the composer | `apps/build-app/client/queue`, and `apps/build-app/client/send.blood` for what happens with them |
-| How the composer looks, and its text, files and pickers | `apps/build-app/client/composer` |
+| What the screens of Miso Code draw alike | `apps/code/client/chrome` |
+| The files of a chat, as a tree and as tabs | `apps/code/client/files` |
+| How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/transcript`. It knows no conversation: `apps/code/client/conversation` makes its rows |
+| What is typed for a chat and not sent, from one start to the next | `apps/code/client/writing/unsent.blood` says when, and `apps/code/client/drafts/live` has the file |
+| The messages that wait over the composer | `apps/code/client/queue`, and `apps/code/client/send.blood` for what happens with them |
+| How the composer looks, and its text, files and pickers | `apps/code/client/composer` |
 | Installing an app in the multiplexer, and the file that an app is | `apps/multiplexer/installed`. `apps/multiplexer/client/installing` asks before, `apps/multiplexer/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
 | How the panes of the multiplexer share its window | `apps/multiplexer/client/layout` |
 | An app of another process in a pane | `apps/multiplexer/client/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
@@ -81,14 +81,14 @@ In `pkg`, `./b style` checks that a model uses only models, and that screens nev
 
 ## Packages in an app
 
-A folder is a package that does one thing. Its name says what, the first line of its `package.blood` says it in a sentence, and the compiler keeps others out. `./b tree` prints these lines for all apps, and `./b tree build-app` for one. Each begins with the kind of the package, as in `/// Part: what the turns of a chat changed.`
+A folder is a package that does one thing. Its name says what, the first line of its `package.blood` says it in a sentence, and the compiler keeps others out. `./b tree` prints these lines for all apps, and `./b tree code` for one. Each begins with the kind of the package, as in `/// Part: what the turns of a chat changed.`
 
 | Kind | What it is | May use, of its app |
 |---|---|---|
 | Words | What two ends say to each other: ids, records, a `service` with what can be asked, and its `samples` | words |
-| Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/build-app/client/chrome`. It may have a service of its own with its layers | words, tools |
+| Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/code/client/chrome`. It may have a service of its own with its layers | words, tools |
 | Model | What is known now, and who may change it: the answers of a service, or the state that a server guards | words, tools, models |
-| Part | What a person sees and would name, such as `apps/build-app/client/sidebar` | words, tools, models, parts |
+| Part | What a person sees and would name, such as `apps/code/client/sidebar` | words, tools, models, parts |
 | Subject | One job of a server | words, tools, models, subjects |
 | Line | The layer behind a service: a connection, the disk, the clipboard | words, tools, models |
 | Joint | Puts the others together: a window, a block that a tab or a pane shows, or a `main` | all, and only a joint uses a joint |
@@ -97,12 +97,12 @@ Packages in `pkg` are for all of them, and tests may use anything.
 
 1. **What must be kept is a package.** Only that seals `priv` fields, makes `deps` say what is used, and refuses circles. A folder inside a package only sorts files. It is for packages with more than 10 files, and for folders that callers name as a namespace, such as `file_explorer.client.layouts.grid`. The first line of its main file says what is in it.
 2. **A part never names a joint.** It is given what it needs, asks services through `needs`, and says with `Out` what others should do. To change another part it has that one in `deps` and takes it as a `mut` argument.
-3. **What is known has one owner.** The model has the answers, and nothing that a person chose. What is chosen belongs to the part with the list. Arguments are single fields of the joint, as in `s.changes.on(s.known, move m, mut c)`, never a method of the whole joint, which Blood refuses, and never copies. Or they are one struct such as `Now` in `apps/build-app/client/sidebar/state.blood`, made in the call, with a `view` of whatever is long.
+3. **What is known has one owner.** The model has the answers, and nothing that a person chose. What is chosen belongs to the part with the list. Arguments are single fields of the joint, as in `s.changes.on(s.known, move m, mut c)`, never a method of the whole joint, which Blood refuses, and never copies. Or they are one struct such as `Now` in `apps/code/client/sidebar/state.blood`, made in the call, with a `view` of whatever is long.
 4. **A joint has the same files everywhere:** `state`, `update` with an arm for each message and what each `Out` means, `window` or `draw`, `commands`, `menus`, `settings`, `layout` for where things are, and flows. A flow goes through several parts and has a file with its name, such as `send`. More than three flows go to `flows/`. What only a flow remembers is one struct in its file, and one field of the `State`.
 5. **A file is named for what it holds.** What shows has a file for each thing on screen, with its drawing and its messages, such as `list` and `sheet`. A small package is one file with its own name.
 6. **Room:** at most 10 files side by side and 400 lines in one, without tests. More than three files of tests go to `tests/`. Only the galleries in `apps/pixelbook/sections` may have more files, one for each page.
 7. **One thing has one name on every side,** and no package in an app is called like one in `pkg`, which it would hide.
-8. **Near names are short.** In `build_app.client` it is `changes.State`. This works for packages below, and not for those beside or above.
+8. **Near names are short.** In `miso_code.client` it is `changes.State`. This works for packages below, and not for those beside or above.
 9. **Tests live with what they test.** Tests of a joint see a part by what shows, or through a `pub fn` whose comment says that it is for tests.
 10. **In a server the model has the state and guards it.** A subject takes what it changes as `mut`. If the state is in a lock, it takes the `Mutex`, copies out, works without the lock, and puts back. Moving code changes no check of a fence.
 
@@ -142,7 +142,7 @@ A folder in `apps` with a `main.blood` that uses `pkg/replay` is an app: `./b NA
 
 ### A setting
 
-In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Miso: the same in `apps/build-app/client/settings.blood`. In Miso Text: an entry in `entries()` in `apps/text/client/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Miso Code: the same in `apps/code/client/settings.blood`. In Miso Text: an entry in `entries()` in `apps/text/client/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 ### A service
 
@@ -154,9 +154,9 @@ In the feature's folder:
 
 ### A transcript row
 
-1. What an agent does is an `Event` in `apps/build-app/shared/conversation/events.blood`, and what is kept of it a `Block` in `conversation.blood` beside it. `apps/build-app/client/conversation/plan.blood` decides where the block goes in its turn.
-2. `row_of` in `apps/build-app/client/conversation/rows.blood` turns it into a `Row` of `apps/build-app/client/transcript`. Use one of the shapes there are, if one fits.
-3. A new look is a `Shape` with a constructor in `apps/build-app/client/transcript/rows/rows.blood`. The compiler then asks for its text in `Row.read`, its height in `layout.blood` and its drawing in `view.blood`.
+1. What an agent does is an `Event` in `apps/code/shared/conversation/events.blood`, and what is kept of it a `Block` in `conversation.blood` beside it. `apps/code/client/conversation/plan.blood` decides where the block goes in its turn.
+2. `row_of` in `apps/code/client/conversation/rows.blood` turns it into a `Row` of `apps/code/client/transcript`. Use one of the shapes there are, if one fits.
+3. A new look is a `Shape` with a constructor in `apps/code/client/transcript/rows/rows.blood`. The compiler then asks for its text in `Row.read`, its height in `layout.blood` and its drawing in `view.blood`.
 
 ### A host function
 
