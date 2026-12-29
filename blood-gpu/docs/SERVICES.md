@@ -139,7 +139,7 @@ In Miso:
 In the File Explorer:
 
 - Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. The other apps leave the version out. `PROTOCOL` in `apps/file-explorer/shared/browser/asked.blood` goes up with every change of a question or an answer, and `asked_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
-- The backend believes nothing about folders. It checks `--own`, `--home`, `--data` and `--disk` with `pkg/trial` itself. With `--own` they are the files of the person, and it deletes nothing: the jobs refuse it, and so does the C in `browser/live`, which looks for itself.
+- The backend believes nothing about folders. It checks `--own`, `--home`, `--data` and `--disk` with `pkg/trial` itself. With `--own` they are the files of the person, and it deletes nothing: the jobs refuse it, and so does the C in `server/browser/mac`, which looks for itself.
 - When the backend is lost, a job that ran ends with the trouble `Unknown` and is never begun again by itself. Questions fail with `Lost`. What the person looks at and the side bar are asked for again, with the same tickets. What Undo could take back is forgotten.
 - `file_explorer.server --attach` is what the app starts, and `--serve` goes on without it, as in Miso. The place of its lock and its socket is a small folder `s-…` in the data folder, another one for each build and each set of folders. If the path is too long for a socket, it is in the temporary folder. Two backends on the same files leave each other's work alone.
 - A job belongs to the window that began it, in `apps/file-explorer/server/browser/guests/hall.blood`. When that goes, closed or killed, the job goes on, and the last window that came hears `Goes` and everything after it: progress, questions, the end, with its Undo. Without a window that is the next one, and a question waits for it. The app settles its line before it quits, so a job that began just then, or was stopped, is known.
@@ -151,14 +151,14 @@ In the File Explorer:
 
 | What | Where it runs | What it needs |
 |---|---|---|
-| Quick Look | `outside/live/quick_look` in the app | Reads the file by its path |
-| Pictures of files, thumbnails and icons | `pictures` in the app | Read the file and its app by their paths |
-| Drags to other apps, and the clipboard | `drags` and `outside/live/clipboard` in the app | Give out paths |
+| Quick Look | `client/panels` in the app | Reads the file by its path |
+| Pictures of files, thumbnails and icons | `client/pictures` in the app | Read the file and its app by their paths |
+| Drags to other apps, and the clipboard | `client/drags` and `client/outside/live` in the app | Give out paths |
 | Drops and pasted files from other apps | The app, which asks for a copy | The backend takes their paths for its own |
-| The share sheet | `outside/live/sharing` in the app | Gives out paths |
-| Opening files and the apps for them | `live/person`, in the backend | Would open them on the other Mac, with its apps |
+| The share sheet | `client/panels` in the app | Gives out paths |
+| Opening files and the apps for them | `server/browser/mac/person.blood`, in the backend | Would open them on the other Mac, with its apps |
 | Ejecting, the disks and the home in the side bar, Recents, tags | The backend | Are those of the Mac with the files. That is right, but the side bar doesn't say so |
-| How each folder is shown, and the settings | `views/live` and `settings.files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
+| How each folder is shown, and the settings | `client/views/live` and `pkg/settings/files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
 | The clock and the calendar for the headings of dates | Both | Rows are sorted under headings where the files are, by the time zone there |
 | Starting the backend | `remote.Program` in the app | Starts a program of this Mac. `remote.Stream.over` takes any connection, but nothing encrypts it or asks who is there, and only a closed stream counts as lost, not a silent one |
 
