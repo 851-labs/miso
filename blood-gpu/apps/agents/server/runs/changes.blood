@@ -1,0 +1,101 @@
+/// What each turn changed in its folder: it is found out around the turn, and windows can see and undo it.
+namespace agents.server.runs
+
+/// The folder as it was before a turn, or why nobody knows.
+priv enum Eve {
+    Kept { store: agents.server.changes.Store, before: agents.server.changes.Snapshot }
+    Lost(str)
+}
+/// Looks at the folder before the agent begins. The first time all of it is read, and later only what is new.
+fn look_before(
+    hall: std.sync.Mutex<Hall>, turn: Turn, data: str, home: str
+) -> Eve needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let done = try {
+        let store = agents.server.changes.open(data, turn.order.folder, home, turn.env)?
+        let before = store.before({ => goes_on(hall, turn.run) })?
+        Eve.Kept { store, before }
+    }
+    match move done { .Ok(eve) => move eve, .Err(e) => .Lost(e.why.clone()) }
+}
+/// Puts what is different now down for the turn. The next one of the chat waits for it.
+fn look_after(
+    hall: std.sync.Mutex<Hall>, run: u64, eve: Eve
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let changes = match eve {
+        .Kept { store, before } => match try store.since(before) {
+            .Ok(found) => found.clone()
+            .Err(e) => agents.shared.conversation.TurnChanges { note: e.why.clone() }
+        }
+        .Lost(why) => agents.shared.conversation.TurnChanges { note: why.clone() }
+    }
+    hall.with { mut r => r.keep_changes(run, changes.clone()) }
+}
+priv const SHARED: str = "Another agent worked in this folder at the same time, so some of this may be from it."
+fn Hall.keep_changes(mut r: Hall, run: u64, move changes: agents.shared.conversation.TurnChanges) {
+    for x in r.running {
+        if x.number != run { continue }
+        if x.is_shared && !changes.files.is_empty() {
+            changes.note = if changes.note.is_empty() { SHARED.clone() } else { "${changes.note} $SHARED" }
+        }
+        return r.book.keep_changes(x.chat, x.turn, move changes)
+    }
+}
+
+/// Whether one of these folders is in the other, or they are the same.
+fn is_over(a: str, b: str) -> bool { a == b || a.starts_with("$b/") || b.starts_with("$a/") }
+
+/// The folder of the turn, what it changed, the environment, and whether an agent works there now.
+priv fn Hall.changed_by(
+    r: Hall, what: agents.shared.conversation.Picked
+) -> Option<(str, agents.shared.conversation.TurnChanges, Vec<str>, bool)> {
+    let folder = r.book.folder(what.chat) ?? return .None
+    let changes = r.book.changes_of(what.chat, what.turn) ?? return .None
+    let is_busy = r.running.any({ x => is_over(x.folder, folder) })
+    .Some((folder, changes, r.env.clone(), is_busy))
+}
+/// Answers what a window asks about the changes of a turn.
+fn change(
+    hall: std.sync.Mutex<Hall>, data: str, home: str, ask: agents.shared.conversation.ChangeAsk
+) -> agents.shared.conversation.ChangeAnswer
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Bells, agents.server.changes.FileCalls } {
+    let what = ask.picked()
+    let .Some((folder, changes, env, is_busy)) = hall.with({ r => r.changed_by(what) }) else {
+        return .Failed("Miso doesn’t know what this turn changed.")
+    }
+    if is_busy && !(ask is .Show(_)) {
+        return .Failed("An agent works in this folder. Stop it, or wait until it is done.")
+    }
+    let done = try {
+        let store = agents.server.changes.open(data, folder, home, env)?
+        let answer: agents.shared.conversation.ChangeAnswer = match ask {
+            .Show(_) => .Patch(store.patch(changes, what)?)
+            .Try { again, .. } => told(store.try_undo(changes, what, again))
+            .Undo { again, .. } => {
+                let came = store.undo(changes, what, again)?
+                hall.with { mut r => r.book.mark_undone(what.chat, what.turn, came.done, again) }
+                tell(hall)
+                told(came)
+            }
+        }
+        answer
+    }
+    match done { .Ok(answer) => answer.clone(), .Err(e) => .Failed(e.why.clone()) }
+}
+priv fn told(u: agents.server.changes.Undone) -> agents.shared.conversation.ChangeAnswer {
+    .Undone { done: u.done.clone(), left: u.left.clone() }
+}
+
+/// Before anybody asks for anything: files that a server left halfway get where they belong, and copies go whose folder
+/// no chat works in any more.
+pub fn clear_up(mut h: Hall, data: str) needs { std.sys.Fs, std.sys.Process, agents.server.changes.FileCalls } {
+    for one in agents.server.changes.recover(data) {
+        let chat = agents.shared.conversation.ChatId.new(one.chat)
+        h.book.mark_undone(chat, one.turn, one.done, one.again)
+        if one.left.is_empty() { continue }
+        let names = std.text.join(one.left, ", ")
+        h.book.note(chat, "Miso quit while it put files back. Something is left beside $names, in a file that begins with .miso-undo.")
+    }
+    let folders = h.book.folders()
+    // A chat that can't be read has a folder too, which nobody knows.
+    if count_chats(data) == .Some(folders.len()) { agents.server.changes.forget(data, folders) }
+}

@@ -1,0 +1,78 @@
+namespace agents.server.runs
+
+/// Changes files with a command, which is what a snapshot is for.
+priv const WORKS: str = """
+echo '{"type":"system","subtype":"init","session_id":"s1"}'
+echo new > made; echo changed > kept; rm gone
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}'
+"""
+test "what a turn did with a command is known, can be undone but for what somebody changed since" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, Bells.New, PictureCalls, agents.server.changes.FileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-agents")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let folder = "$root/work"
+        std.sys.Fs.make_dir_all(folder)?
+        for name in ["kept", "gone"] { std.sys.Fs.write("$folder/$name", std.bytes.of_str("old\n"))? }
+        private_files.replace("$root/claude", "#!/bin/sh\nread -r line\n$WORKS", 0o700)?
+        let hall = std.sync.Mutex.new(Hall.new([]))
+        defer close(move hall)
+        let shells = std.sync.Mutex.new(Shells.new(shell.Command {}))
+        defer close_shells(move shells)
+        let pen = std.sync.Mutex.new(Pen.new(root))
+        defer close_pen(move pen)
+        let names = std.sync.Mutex.new(Names.new())
+        defer close_names(move names)
+        scope {
+            let running = fork { run_turns(hall, pen, "/nobody") }
+            defer std.tasks.Task.cancel(move running)
+            let looking = fork { answer_looks(hall, names, root, "/nobody") }
+            defer std.tasks.Task.cancel(move looking)
+            offer(hall, [
+                agents.shared.conversation.Found { harness: .Claude, program: .Some("$root/claude") }
+            ], ["PATH=/usr/bin:/bin"])
+            join(hall, shells, 0)
+            let start = agents.shared.conversation.Start { harness: .Claude, folder: folder.clone(), text: "Hi" }
+            ask(hall, 0, asked(1, .Start(start)))
+            let _ = hear(hall, shells, { c => c.standing is .Idle })?
+            let until = worker.clock_millis() + 10_000
+            while worker.clock_millis() < until {
+                if kept_of(hall)?.entries[0].turn is .Some(t) && t.changes is .Some(_) { break }
+                pause()
+            }
+            let kept = kept_of(hall)?
+            let .Some(turn) = kept.entries[0].turn else { fail std.NotFound {} }
+            let .Some(changes) = turn.changes else { fail std.NotFound {} }
+            assert [f.path.clone() for f in changes.files] == ["gone", "kept", "made"] && changes.note.is_empty()
+            let (chat, entry) = (kept.chat.id.clone(), kept.entries[0].id.clone())
+            let what = agents.shared.conversation.Picked { chat: chat.clone(), turn: entry }
+            // What somebody wrote since stays.
+            std.sys.Fs.write("$folder/made", std.bytes.of_str("mine\n"))?
+            ask(hall, 0, asked(2, .Change(.Undo { what: what.clone(), again: false })))
+            let came = heard_change(hall, shells)?
+            assert came is .Undone { done, left } && done == ["gone", "kept"] && left[0].path == "made"
+            assert std.sys.Fs.read_text("$folder/kept")? == "old\n" && std.sys.Fs.exists("$folder/gone")?
+            assert std.sys.Fs.read_text("$folder/made")? == "mine\n"
+            assert hall.with { r => r.book.changes_of(what.chat, what.turn) } is .Some(c)
+                && [f.is_undone for f in c.files] == [true, true, false]
+            // While an agent works there, nothing goes back.
+            hall.with { mut r =>
+                r.running.push(Running { number: 99, chat: chat.clone(), turn: "x", folder: root.clone() })
+            }
+            ask(hall, 0, asked(3, .Change(.Undo { what, again: true })))
+            assert heard_change(hall, shells)? is .Failed(_) && std.sys.Fs.read_text("$folder/kept")? == "old\n"
+        }
+    }
+}
+priv fn heard_change(
+    hall: std.sync.Mutex<Hall>, shells: std.sync.Mutex<Shells>
+) -> agents.shared.conversation.ChangeAnswer needs { std.sys.Clock, std.tasks.Tasks } fails { std.NotFound } {
+    let until = worker.clock_millis() + 10_000
+    while worker.clock_millis() < until {
+        for h in take(hall, shells, 0).1 { if h is .Changed { answer, .. } { return answer.clone() } }
+        pause()
+    }
+    fail std.NotFound {}
+}

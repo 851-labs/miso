@@ -1,0 +1,393 @@
+/// What each turn changed: a group for each in the inspector, the lines over the window, and undoing them.
+namespace agents.client
+
+pub enum ReviewMsg {
+    /// Shows the lines of these files.
+    Show(agents.shared.conversation.Picked)
+    /// Asks whether to put them back, or with `again` to make the changes once more.
+    Undo { what: agents.shared.conversation.Picked, again: bool }
+    Open(str)
+    Lines(diff.Msg), Sheet(kit.DialogMsg), Question(kit.DialogMsg)
+}
+/// A question about files that go back, or what came of it.
+struct Question {
+    what: agents.shared.conversation.Picked
+    again: bool = false
+    /// Without an answer to wait for it is only told.
+    asks: bool = false
+    title: str = ""
+    text: str = ""
+    files: Vec<str> = []
+    left: Vec<agents.shared.conversation.Stay> = []
+}
+fn nothing_picked() -> agents.shared.conversation.Picked {
+    agents.shared.conversation.Picked { chat: .new(""), turn: "" }
+}
+priv fn no_question() -> Question { Question { what: nothing_picked() } }
+struct Review {
+    /// The last answers that it waits for, for the lines, for what would happen and for what did.
+    shown: Option<core.Ticket> = .None
+    tried: Option<core.Ticket> = .None
+    done: Option<core.Ticket> = .None
+    what: agents.shared.conversation.Picked = nothing_picked()
+    title: str = ""
+    lines: Option<diff.State> = .None
+    /// In place of the lines.
+    words: str = ""
+    sheet: kit.Modal = kit.Modal.new()
+    question: Question = no_question()
+    asking: kit.Modal = kit.Modal.new()
+    /// Turns whose files are folded away in the inspector.
+    folded: Vec<str> = []
+}
+fn Review.is_open(r: Review) -> bool { r.sheet.is_open() || r.asking.is_open() }
+
+fn State.picked(s: State, turn: str, paths: Vec<str> = []) -> Option<agents.shared.conversation.Picked> {
+    let .Some(chat) = s.open else { return .None }
+    .Some(agents.shared.conversation.Picked { chat: chat.clone(), turn: turn.clone(), paths: paths.clone() })
+}
+priv fn State.changes_of(
+    s: State, what: agents.shared.conversation.Picked
+) -> Option<agents.shared.conversation.TurnChanges> {
+    let i = s.known_at(what.chat) ?? return .None
+    if s.known[i].changes_of(what.turn) is .Some(c) { .Some(c.to_owned()) } else { .None }
+}
+
+fn State.on_review(mut s: State, move m: ReviewMsg, mut cmds: ui.Cmds<Msg>)
+    needs { agents.shared.conversation.Service, agents.shared.files.Look } {
+    match move m {
+        .Show(what) => s.show_lines(move what)
+        .Undo { what, again } => s.ask_undo(move what, again)
+        .Open(path) => s.open_file(path, cmds.now())
+        .Lines(m) => {
+            let .Some(lines) = std.mem.replace(mut s.review.lines, .None) else { return }
+            let lines = move lines
+            let _ = cmds.scope({ (move m: diff.Msg) -> Msg => .Review(.Lines(move m)) }) { mut c =>
+                lines.on(move m, mut c)
+            }
+            s.review.lines = .Some(move lines)
+        }
+        .Sheet(m) => if s.review.sheet.on(m, mut cmds) is .Some(answer) {
+            let what = s.review.what.clone()
+            s.review.lines = .None
+            let again = s.is_undone(what)
+            if answer is .Other { s.ask_undo(what, again) }
+        }
+        .Question(m) => if s.review.asking.on(m, mut cmds) is .Some(.Confirm) && s.review.question.asks {
+            let (what, again) = (s.review.question.what.clone(), s.review.question.again)
+            s.review.done = .Some(agents.shared.conversation.Service.change(.Undo { what, again }))
+        }
+    }
+}
+fn State.show_lines(mut s: State, move what: agents.shared.conversation.Picked)
+    needs { agents.shared.conversation.Service } {
+    let n = if s.changes_of(what) is .Some(c) { c.files.filter({ f => what.has(f.path) }).len() } else { 0 }
+    s.review.title = if what.paths.len() == 1 { wording.file_name(what.paths[0]) } else {
+        "${wording.counted(n, "File")} Changed"
+    }
+    s.review.lines = .None
+    s.review.words = ""
+    s.review.shown = .Some(agents.shared.conversation.Service.change(.Show(what.clone())))
+    s.review.what = move what
+    s.review.sheet.open()
+}
+fn State.ask_undo(mut s: State, move what: agents.shared.conversation.Picked, again: bool)
+    needs { agents.shared.conversation.Service } {
+    s.review.tried = .Some(agents.shared.conversation.Service.change(.Try { what: what.clone(), again }))
+    s.review.question = Question { what, again }
+}
+/// Whether all of these are undone, so that what is left to do is to make the changes again.
+fn State.is_undone(s: State, what: agents.shared.conversation.Picked) -> bool {
+    let .Some(c) = s.changes_of(what) else { return false }
+    let its = [f.is_undone for f in c.files if what.has(f.path)]
+    !its.is_empty() && its.all({ one => one })
+}
+
+fn State.hear_change(
+    mut s: State, ticket: core.Ticket, move answer: agents.shared.conversation.ChangeAnswer
+) {
+    if s.review.shown == .Some(ticket) {
+        s.review.shown = .None
+        match answer {
+            .Patch(text) => {
+                let files = diff.read_patch(text)
+                let options = diff.Options {
+                    headers: if s.review.what.paths.len() == 1 { .Hidden } else { .Shown }, wrap: .On
+                }
+                if files.is_empty() { s.review.words = "There are no lines to show." } else {
+                    s.review.lines = .Some(diff.State.new(move files, move options))
+                }
+            }
+            .Failed(why) => s.review.words = why.clone()
+            .Undone { .. } => {}
+        }
+        return
+    }
+    let again = s.review.question.again
+    let verb = if again { "Redo" } else { "Undo" }
+    if s.review.tried == .Some(ticket) {
+        s.review.tried = .None
+        match answer {
+            .Undone { done, left } => s.review.question.offer(verb, done, left)
+            .Failed(why) => s.review.question.fail("Miso can’t ${std.text.lower(verb)} this now", why)
+            .Patch(_) => {}
+        }
+        s.review.asking.open()
+    } else if s.review.done == .Some(ticket) {
+        s.review.done = .None
+        match answer {
+            // Those that were told before aren't told again.
+            .Undone { left, .. } => {
+                let new = [l.clone() for l in left if !s.review.question.left.any({ o => o.path == l.path })]
+                if new.is_empty() { return }
+                s.review.question.asks = false
+                s.review.question.title = "${wording.counted(new.len(), "file")} stayed as before"
+                s.review.question.text = ""
+                s.review.question.files = []
+                s.review.question.left = new
+            }
+            .Failed(why) => s.review.question.fail("Miso couldn’t ${std.text.lower(verb)} this", why)
+            .Patch(_) => {}
+        }
+        s.review.asking.open()
+    }
+}
+/// Asks about the files that can go. Where none can, it only says why.
+priv fn Question.offer(mut q: Question, verb: str, done: Vec<str>, left: Vec<agents.shared.conversation.Stay>) {
+    q.files = done.clone()
+    q.left = left.clone()
+    q.asks = !done.is_empty()
+    if q.asks {
+        q.title = "$verb the changes in ${wording.counted(done.len(), "file")}?"
+        q.text = if q.again { "The files change as they did in this turn. You can undo it again." } else {
+            "The files go back to how they were before this turn. You can redo the changes later."
+        }
+    } else {
+        q.title = "Nothing to ${std.text.lower(verb)}"
+        q.text = if left.is_empty() { "The files are that way already." } else { "These files stay as they are:" }
+    }
+}
+priv fn Question.fail(mut q: Question, title: str, why: str) {
+    q.asks = false
+    q.title = title.clone()
+    q.text = why.clone()
+    q.files = []
+    q.left = []
+}
+
+/// Draws both over the window.
+fn State.draw_review(s: State, p: kit.Palette, mut v: ui.View<Msg>) {
+    let r = s.review
+    let undone = s.is_undone(r.what)
+    let sheet = kit.Dialog {
+        title: r.title.clone(), confirm: "Done", cancel: "", w: 860.0
+        other: if s.changes_of(r.what) is .Some(_) { if undone { "Redo…" } else { "Undo…" } } else { "" }
+    }
+    // Answered late: "a turn is undone after a question, and what somebody changed since stays"
+    kit.dialog(mut v, "review", r.sheet, sheet, p, { (m: kit.DialogMsg) -> Msg => .Review(.Sheet(m)) }) { mut v, w =>
+        // The title, the buttons and the edges of the dialog take the rest.
+        let h = std.num.clamp(v.vh - 230.0, 80.0, 620.0)
+        let look = ui.Style {
+            bg: .Some(p.content), radius: p.corner(kit.RADIUS_GROUP), clip_children: true
+            border: .Some(p.separator), border_w: 0.5
+        }
+        v.stack("room", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(look) }) { mut v =>
+            if r.lines is .Some(lines) {
+                v.scope("lines", { (move m: diff.Msg) -> Msg => .Review(.Lines(move m)) }) { mut v =>
+                    lines.draw(p, mut v, w, h)
+                }
+            } else if !r.words.is_empty() {
+                let none = kit.EmptyState { symbol: .Plusminus, title: "No Lines", text: r.words.clone() }
+                kit.empty_state(mut v, "none", none, p, .None, .None)
+            }
+        }
+    }
+    let q = r.question
+    let words = if q.again { "Redo" } else { "Undo" }
+    let ask = kit.Dialog {
+        title: q.title.clone(), text: q.text.clone(), confirm: if q.asks { words } else { "OK" }
+        cancel: if q.asks { "Cancel" } else { "" }
+    }
+    // Answered late: "a turn is undone after a question, and what somebody changed since stays"
+    kit.dialog(mut v, "undo", r.asking, ask, p, { (m: kit.DialogMsg) -> Msg => .Review(.Question(m)) }) { mut v, w =>
+        let (plain, quiet) = (ui.Style { font: p.font(.Body), color: .Some(p.label) }, ui.Style {
+            font: p.font(.Subheadline), color: .Some(p.secondary)
+        })
+        for i in 0..std.num.min(q.files.len(), MOST_NAMES) {
+            v.text_box("file$i", kit.shorten(mut v, q.files[i], p.font(.Body), w, .Middle), .Fill, .Hug, v.style(plain))
+        }
+        if q.files.len() > MOST_NAMES {
+            v.text_box("more", "and ${q.files.len() - MOST_NAMES} more", .Fill, .Hug, v.style(quiet))
+        }
+        if !q.left.is_empty() && q.asks {
+            v.rect("gap", ui.Box { w: .Fill, h: .Fixed(kit.SPACE_M) })
+            v.text_box("stay", "These stay as they are:", .Fill, .Hug, v.style(plain))
+        }
+        for i in 0..std.num.min(q.left.len(), MOST_NAMES) {
+            v.rect("gap$i", ui.Box { w: .Fill, h: .Fixed(kit.SPACE_XS) })
+            let name = kit.shorten(mut v, q.left[i].path, p.font(.Body), w, .Middle)
+            v.text_box("left$i", name, .Fill, .Hug, v.style(plain))
+            v.text_box("why$i", q.left[i].why, .Fill, .Hug, v.style(quiet))
+        }
+        if q.left.len() > MOST_NAMES {
+            v.text_box("more left", "and ${q.left.len() - MOST_NAMES} more", .Fill, .Hug, v.style(quiet))
+        }
+    }
+}
+/// A question names so many files of each kind. The window with the changes has all.
+priv const MOST_NAMES: u64 = 8
+
+// In the inspector.
+
+priv const TURN: str = "turn:"
+priv const FILE: str = "file:"
+priv fn file_id(turn: str, path: str) -> str { "$FILE$turn:$path" }
+/// The turn of a row, and its file if it is one.
+priv fn row_of_changes(id: str) -> Option<(str, Option<str>)> {
+    if id.starts_with(TURN) { return .Some((id[TURN.len()..].clone(), .None)) }
+    if !id.starts_with(FILE) { return .None }
+    let rest = id[FILE.len()..].clone()
+    let at = rest.find(":") ?? return .None
+    let turn = rest[0..at].clone()
+    let path = rest[at + 1..].clone()
+    .Some((turn, .Some(path)))
+}
+/// The files of each turn, the last one first. A turn of which only the agent's own edits are known has those.
+fn State.show_changes(mut s: State, now: u64) {
+    let .Some(c) = s.conversation() else { return }
+    let icons = s.icons()
+    let rows: Vec<kit.navigation.Item> = []
+    let end = c.entries.len()
+    for back in 0..c.entries.len() {
+        let i = c.entries.len() - 1 - back
+        let .Prompt(text) = c.entries[i].block else { continue }
+        let turn = c.entries[i].id.clone()
+        let known: Option<view agents.shared.conversation.TurnChanges> = c.changes_of(turn)
+        let its = if known is .Some(k) { [file_row(turn, f, icons) for f in k.files] } else {
+            [edit_row(turn, f, icons) for f in changed_in(c.entries[i..end])]
+        }
+        end = i
+        if its.is_empty() { continue }
+        let is_open = !s.review.folded.contains(turn)
+        let head = kit.navigation.Item {
+            role: .Group, expanded: .Some(is_open), tool_tip: if known is .Some(k) { k.note.clone() } else { "" }
+            ..kit.navigation.Item.new("$TURN$turn", first_line(text), .None)
+        }
+        if known is .Some(k) { head.actions = [undo_action(k.files.all({ f => f.is_undone }))] }
+        rows.push(move head)
+        if is_open { rows.append_move(move its) }
+    }
+    let selected: Option<str> = if s.changes.selected() is .Some(id) && rows.any({ r => r.id == id }) {
+        .Some(id.to_owned())
+    } else { .None }
+    s.changes.apply_now(move rows, move selected, .None, now)
+}
+priv fn first_line(text: str) -> str {
+    let line = text.trim()
+    let first = wording.prefix(line[0..line.find("\n") ?? line.len()], 200)
+    if first.is_empty() { "Files" } else { first }
+}
+priv fn undo_action(is_undone: bool) -> kit.navigation.Action {
+    if is_undone { kit.navigation.Action { symbol: .ArrowClockwise, label: REDO } } else {
+        kit.navigation.Action { symbol: .ArrowUturnBackward, label: UNDO }
+    }
+}
+priv const UNDO: str = "Undo…"
+priv const REDO: str = "Redo…"
+priv fn plain_row(turn: str, path: str, icons: file_icons.Icons) -> kit.navigation.Item {
+    let row = kit.navigation.Item.new(file_id(turn, path), wording.file_name(path), .DocText)
+    row.symbol = icons.icon_of(row.title)
+    row.tool_tip = path.clone()
+    row.parent = .Some("$TURN$turn")
+    row.indentation = 14.0
+    row
+}
+priv fn edit_row(turn: str, f: Changed, icons: file_icons.Icons) -> kit.navigation.Item {
+    let row = plain_row(turn, f.path, icons)
+    if f.added + f.removed > 0 {
+        row.detail = "+${f.added} −${f.removed}"
+        row.accessibility_label = "${row.title}, ${f.added} added, ${f.removed} removed"
+    }
+    row
+}
+priv fn file_row(
+    turn: str, f: agents.shared.conversation.FileChange, icons: file_icons.Icons
+) -> kit.navigation.Item {
+    let row = plain_row(turn, f.path, icons)
+    if !f.was.is_empty() { row.tool_tip = "${f.was} → ${f.path}" }
+    let what = if !f.was.is_empty() { "moved" } else if f.before.look is .Nothing { "new" }
+        else if f.after.look is .Nothing { "deleted" } else { "changed" }
+    let lines = if f.added is .Some(added) && f.removed is .Some(removed) { ", $added added, $removed removed" } else {
+        ""
+    }
+    row.accessibility_label = "${row.title}, $what$lines${if f.is_undone { ", undone" } else { "" }}"
+    row.detail = if f.is_undone { "Undone" } else if f.after.look is .Nothing { "Deleted" }
+        else if f.added is .Some(added) && f.removed is .Some(removed) && added + removed > 0 { "+$added −$removed" }
+        else if f.before.look is .Nothing { "New" } else if !f.was.is_empty() { "Moved" } else { "" }
+    row.secondary = f.is_undone
+    if f.is_kept() { row.actions = [undo_action(f.is_undone)] }
+    row
+}
+
+fn State.on_changes(mut s: State, move m: kit.navigation.Msg, mut cmds: ui.Cmds<Msg>)
+    needs { agents.shared.conversation.Service, agents.shared.files.Look } {
+    let was = if s.changes.selected() is .Some(id) { id.to_owned() } else { "" }
+    let event = cmds.scope({ (move m: kit.navigation.Msg) -> Msg => .Changes(move m) }) { mut c =>
+        s.changes.on(move m, mut c)
+    }
+    match move event {
+        // The arrow keys only go through the rows. Return opens the one that is chosen.
+        .Some(.Selected { id, keys }) => if !keys || was == id {
+            let (what, path) = s.asked_row(id) ?? return
+            if s.changes_of(what) is .Some(_) { s.show_lines(what) } else if path is .Some(path) {
+                s.open_file(path, cmds.now())
+            }
+        }
+        .Some(.Toggled(id)) => if id.starts_with(TURN) {
+            let turn = id[TURN.len()..].clone()
+            if s.review.folded.contains(turn) { s.review.folded.retain { t => t != turn } } else {
+                s.review.folded.push(turn)
+            }
+            s.show_changes(cmds.now())
+        }
+        .Some(.Acted { id, action }) => {
+            let (what, _) = s.asked_row(id) ?? return
+            s.ask_undo(what, action == REDO)
+        }
+        .Some(.Menu(.Some(id))) => {
+            let (what, path) = s.asked_row(id) ?? return
+            let m = ui.Menu.new<Msg>()
+            let known = s.changes_of(what)
+            if known is .Some(_) {
+                m.item("Show Changes", .Review(.Show(what.clone())))
+                kit.menu_symbol(mut m, .Plusminus)
+            }
+            if path is .Some(path) {
+                m.item("Open File", .Review(.Open(path.clone())))
+                kit.menu_symbol(mut m, .DocText)
+            }
+            if known is .Some(k) {
+                m.line()
+                let again = s.is_undone(what)
+                let word = if again { "Redo" } else { "Undo" }
+                let label = if path is .Some(_) { "$word…" } else { "$word All…" }
+                m.item(label, .Review(.Undo { what: what.clone(), again }))
+                kit.menu_symbol(mut m, if again { .ArrowClockwise } else { .ArrowUturnBackward })
+                m.enabled(k.files.any({ f => what.has(f.path) && f.is_kept() }))
+            }
+            cmds.context_menu_at(s.changes.menu_id(.Some(id)), move m)
+        }
+        .Some(.Menu(.None) | .Beside(_) | .Highlighted(_) | .Dropped { .. } | .Renamed { .. } | .Typed(_)) | .None => {}
+    }
+}
+priv fn State.asked_row(s: State, id: str) -> Option<(agents.shared.conversation.Picked, Option<str>)> {
+    let (turn, path) = row_of_changes(id) ?? return .None
+    let paths: Vec<str> = if path is .Some(one) { [one.clone()] } else { [] }
+    let what = s.picked(turn, paths) ?? return .None
+    .Some((what, path))
+}
+
+test "a row names its turn and its file, whatever is in its path" {
+    assert row_of_changes(file_id("entry-3", "a: b/c.txt")) == .Some(("entry-3", .Some("a: b/c.txt")))
+    assert row_of_changes("${TURN}entry-3") == .Some(("entry-3", .None)) && row_of_changes("x") is .None
+}
