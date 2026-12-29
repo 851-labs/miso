@@ -22,10 +22,10 @@ A package in the folder of an app is for that app alone. When a second one needs
 | You look for | It is in |
 |---|---|
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/rows` for the rows of their window, and `pkg/settings/window` for a whole window with pages, a search and the keys |
-| The files of a project, for Miso Code | `apps/code/shared/project`, and `apps/code/server` for the program that reads and saves them. Its windows are `apps/code/client/window` |
+| The files of a project, for Miso Code | `apps/code/shared/project`, and `apps/code/server` for the program that reads and saves them. Its windows are `apps/code/client` |
 | The tiles beside the pages of the settings | `scripts/page_icons.py`, which draws them for `pkg/settings/page_icons` |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/kept` where they outlive a window, `pkg/shell/far` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
-| The terminal of Miso Code | `apps/code/client/window/console.blood` |
+| The terminal of Miso Code | `apps/code/client/console` |
 | The windows of Miso Terminal | `apps/terminal/client`. `apps/terminal/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature |
 | The files of the whole Mac, for the File Explorer | `apps/file-explorer/shared/browser`, and `apps/file-explorer/client/outside` for Quick Look, the clipboard, sharing and drags out. `apps/file-explorer/client/panels` and `apps/file-explorer/client/drags` do what needs the window. `apps/file-explorer/client/views` remembers how each folder is shown |
@@ -140,7 +140,7 @@ A folder in `apps` with a `main.blood` that uses `pkg/replay` is an app: `./b NA
 
 ### A setting
 
-In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Miso: the same in `apps/build-app/client/settings.blood`. In Miso Code: an entry in `entries()` in `apps/code/client/window/settings/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Code also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Miso: the same in `apps/build-app/client/settings.blood`. In Miso Code: an entry in `entries()` in `apps/code/client/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Code also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 ### A service
 

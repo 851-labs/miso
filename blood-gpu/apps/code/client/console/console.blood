@@ -1,0 +1,198 @@
+/// The terminal under the files: one shell in the folder of the project. It goes on while the panel is hidden, and ends
+/// with its project.
+namespace code.client.console
+
+pub enum Msg {
+    /// What the programs did.
+    Heard(Vec<shell.Heard>)
+    /// A moment after it wrote something, which may have been about git.
+    Wrote
+    Term(kit.terminal.Msg), Grip(kit.panes.DividerMsg), Hide
+}
+pub enum Out {
+    /// A program wrote something a moment ago, which may have been about git.
+    Wrote
+    /// The panel went away, and the keyboard needs another place.
+    Left
+}
+
+pub struct State {
+    /// The project that it is for.
+    priv root: str = ""
+    priv open: bool = false
+    priv run: Run = .Never
+    /// What goes to the shell once the message is done.
+    priv orders: Vec<Order> = []
+    /// Its screen. There is none before it is opened. Not an `Option`, whose value Blood can't change in place.
+    priv screens: Vec<kit.terminal.State> = []
+    priv height: f32 = HEIGHT
+    priv grip: kit.panes.Divider = kit.panes.Divider.new()
+    /// `Wrote` is on its way.
+    priv wrote: bool = false
+}
+/// `Starts` once the panel knows how much room the shell has. One that couldn't start leaves its words.
+@derive(Copy, Eq) pub enum Run { Never, Starts(shell.Size), Runs(shell.Id), Failed }
+priv enum Order { Write(str), Resize(shell.Size), Browse(str) }
+
+priv const HEIGHT: f32 = 240.0
+priv const LEAST: f32 = 100.0
+/// What stays for the file above.
+priv const FILE_LEAST: f32 = 160.0
+priv const HEADER: f32 = 30.0
+
+/// What it takes of a window that is `h` high.
+pub fn State.height_in(c: State, h: f32) -> f32 { if c.open { std.num.min(c.height, most(h)) } else { 0.0 } }
+priv fn most(h: f32) -> f32 { std.num.max(LEAST, h - kit.TOOLBAR_HEIGHT - FILE_LEAST) }
+priv const WROTE_MS: i64 = 600
+/// Whether the shell has the keyboard.
+pub fn State.is_front(c: State) -> bool { c.open && c.screens.any({ t => t.focused }) }
+
+pub fn State.new() -> State { State {} }
+pub fn State.is_open(c: State) -> bool { c.open }
+/// What the shell does, and its screen once there is one. For tests of the window.
+pub fn State.stage(c: State) -> Run { c.run }
+pub fn State.screens(c: State) -> view Vec<kit.terminal.State> { c.screens }
+
+/// Shows it, or hides it if it has the keyboard already. Answers whether it gets the keyboard.
+pub fn State.toggle(mut c: State) -> bool {
+    if c.is_front() {
+        c.hide()
+        return false
+    }
+    if c.screens.is_empty() { c.screens.push(kit.terminal.State.new()) }
+    c.open = true
+    true
+}
+pub fn State.hide(mut c: State) {
+    c.open = false
+    for t in mut c.screens { t.focused = false }
+}
+
+pub fn State.on(mut c: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
+    match move msg {
+        .Heard(all) => {
+            let out: Option<Out> = .None
+            for heard in move all { if c.hear(move heard, mut cmds) { out = .Some(.Left) } }
+            return move out
+        }
+        .Wrote => {
+            c.wrote = false
+            return .Some(.Wrote)
+        }
+        .Hide => {
+            c.hide()
+            return .Some(.Left)
+        }
+        .Grip(m) => match c.grip.on(m) {
+            .Some(.To(h)) => c.height = h
+            .Some(.Reset) => c.height = HEIGHT
+            .None => {}
+        }
+        .Term(m) => c.on_term(move m, mut cmds)
+    }
+    .None
+}
+priv fn State.on_term(mut c: State, move m: kit.terminal.Msg, mut cmds: ui.Cmds<Msg>) {
+    if c.screens.is_empty() { return }
+    if m is .Sized { cols, rows, .. } && c.run is .Never {
+        c.run = .Starts(shell.Size { cols, rows })
+    }
+    let out = cmds.scope({ (move m: kit.terminal.Msg) -> Msg => .Term(move m) }) { mut inner =>
+        c.screens[0].on(move m, mut inner)
+    }
+    match move out {
+        .Some(.Send(bytes)) => c.orders.push(.Write(move bytes))
+        // One that only starts now gets its size with that.
+        .Some(.Resize { cols, rows }) => if c.run is .Runs(_) {
+            c.orders.push(.Resize(shell.Size { cols, rows }))
+        }
+        // A program can write any link. Those of the web go to the browser, and no others.
+        .Some(.Open(link)) => if kit.is_web_page(link) {
+            c.orders.push(.Browse(move link))
+        }
+        .None => {}
+    }
+}
+/// Answers whether the panel went away with the keyboard.
+priv fn State.hear(mut c: State, move heard: shell.Heard, mut cmds: ui.Cmds<Msg>) -> bool {
+    let now = cmds.now()
+    if c.run != .Runs(heard.id) || c.screens.is_empty() { return false }
+    match move heard.event {
+        .Output(bytes) => {
+            if !std.mem.replace(mut c.wrote, true) { cmds.after(std.time.millis(WROTE_MS), .Wrote) }
+            let answer = c.screens[0].feed(bytes, now)
+            if !answer.is_empty() { c.orders.push(.Write(move answer)) }
+            // Titles and bells have no place here.
+            let _ = c.screens[0].take_events()
+        }
+        .Dropped(_) | .Front(_) => {}
+        .Ended(_) => {
+            let had = c.is_front()
+            c = State { root: c.root.clone(), height: c.height }
+            return had
+        }
+        .Failed(why) => c.fail("The shell couldn’t start: $why", now)
+        .Lost => c.fail("The shell is gone, because the program that ran it has ended.", now)
+    }
+    false
+}
+priv fn State.fail(mut c: State, words: str, now: u64) {
+    c.run = .Failed
+    let _ = c.screens[0].feed(std.bytes.of_str("\r\n$words\r\n").view_of(), now)
+}
+/// Tells the shell what the message was about.
+/// `root` is the project now, and `command` the person's shell.
+pub fn State.tell_shell(mut c: State, root: str, command: shell.Command) needs { shell.Shell } {
+    if c.root != root {
+        if c.run is .Runs(id) { shell.Shell.close(id) }
+        c = State { root: root.clone(), height: c.height }
+    }
+    if c.run is .Starts(size) {
+        c.run = .Runs(shell.Shell.open(
+            shell.Command { folder: root.clone(), ..command.clone() }, size
+        ))
+    }
+    for order in std.mem.replace(mut c.orders, []) {
+        let .Runs(id) = c.run else { continue }
+        match order {
+            .Write(text) => shell.Shell.write(id, text)
+            .Resize(size) => shell.Shell.resize(id, size)
+            .Browse(link) => {
+                // It ends at once, and nobody waits for it.
+                let open = shell.Command { program: "/usr/bin/open", args: [link.clone()] }
+                let _ = shell.Shell.open(open, shell.Size { cols: 80, rows: 24 })
+            }
+        }
+    }
+}
+
+/// Draws it at the bottom of the open stack, which is `w` by `h`.
+pub fn State.draw(c: State, w: f32, h: f32, p: kit.Palette, mut v: ui.View<Msg>) {
+    let high = c.height_in(h)
+    if high == 0.0 { return }
+    kit.place(mut v, "panel", ui.Rect.new(0.0, h - high, w, high)) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, high), fill: p.content })
+        let words = ui.Rect.new(14.0, (HEADER - 18.0) / 2.0, std.num.max(1.0, w - 60.0), 18.0)
+        kit.place_text(mut v, "name", "Terminal", words, p.weight(.Subheadline, ui.FACE_SEMIBOLD), p.secondary, 1)
+        kit.place(mut v, "hide", ui.Rect.new(w - 32.0, (HEADER - 22.0) / 2.0, 22.0, 22.0)) { mut v =>
+            kit.icon_button(
+                mut v, "button", "Hide Terminal", .Xmark, kit.IconButton { role: .Ghost, side: 22.0, size: 11.0 }
+                kit.Palette { label: p.secondary, ..p }, .Hide
+            )
+        }
+        let room = std.num.max(1.0, high - HEADER)
+        kit.place(mut v, "screen", ui.Rect.new(0.0, HEADER, w, room)) { mut v =>
+            v.scope("term", { (move m: kit.terminal.Msg) -> Msg => .Term(move m) }) { mut v =>
+                for t in c.screens { t.draw(p, mut v, "Terminal", w, room) }
+            }
+        }
+    }
+    kit.place(mut v, "edge", ui.Rect.new(0.0, h - high - kit.panes.GRIP / 2.0, w, kit.panes.GRIP)) { mut v =>
+        let span = kit.panes.Span { edge: .Bottom, w: high, min: LEAST, max: most(h) }
+        kit.panes.divider(mut v, "grip", c.grip, span, p) { m => .Grip(m) }
+    }
+}
+/// Where the shell takes the keyboard. `above` is the stack that it is drawn in, in a scope called "console".
+pub fn focus_id(above: ui.Id) -> ui.Id {
+    above.child("console").child("panel").child("at").child("screen").child("at").child("term").child("terminal")
+}
