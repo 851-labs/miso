@@ -16,6 +16,11 @@ pub struct OpenCodeTalk {
     priv model: str
     priv effort: str
     priv session: str
+    /// The session to leave after this message of the person, until there is one of its own.
+    priv leaves: str
+    priv at: str
+    /// Its last page had the message as the last one, so the next one begins with what comes after it.
+    priv is_next: bool = false
     priv text: str
     /// The body of the call that says it, as JSON.
     priv prompt: str
@@ -29,9 +34,13 @@ pub struct OpenCodeTalk {
 fn OpenCodeTalk.new(order: Order) -> OpenCodeTalk {
     OpenCodeTalk {
         folder: order.folder.clone(), model: order.model.clone(), effort: order.effort.clone()
-        session: order.session.clone(), text: order.words(), prompt: opencode_prompt(order, "")
+        session: if order.forks { "" } else { order.session.clone() }
+        leaves: if order.forks { order.session.clone() } else { "" }, at: order.at.clone()
+        text: order.words(), prompt: opencode_prompt(order, "")
     }
 }
+/// The end of what gives it a message on the way.
+priv const STEER: str = "\"delivery\":\"steer\""
 /// `name` is its name for the message, or empty. With the same one it takes a message only once.
 priv fn opencode_prompt(order: Order, name: str) -> str {
     let files: Vec<str> = []
@@ -42,7 +51,7 @@ priv fn opencode_prompt(order: Order, name: str) -> str {
         files.push("{\"uri\":${std.json.encode(uri)},\"name\":${std.json.encode(wording.file_name(f.path))}}")
     }
     let more = if files.is_empty() { "" } else { ",\"files\":[${std.text.join(files, ",")}]" }
-    let named = if name.is_empty() { "" } else { ",\"id\":\"$name\",\"delivery\":\"steer\"" }
+    let named = if name.is_empty() { "" } else { ",\"id\":\"$name\",$STEER" }
     "{\"text\":${std.json.encode(order.words())}$more$named}"
 }
 fn OpenCodeTalk.has_begun(t: OpenCodeTalk) -> bool { t.has_begun }
@@ -61,7 +70,7 @@ fn OpenCodeTalk.hear(mut t: OpenCodeTalk, n: std.json.DocNode) -> Word {
     let session = text_at(data, "sessionID")
     match what {
         // Its helpers have sessions too, but those begin later.
-        "session.created" => if t.session.is_empty() {
+        "session.created" => if t.session.is_empty() && t.leaves.is_empty() {
             t.session = session
             w.session = t.session.clone()
             t.say(mut w)
@@ -90,6 +99,7 @@ fn OpenCodeTalk.refused(_t: OpenCodeTalk, body: str) -> Word {
 
 priv fn OpenCodeTalk.begin(mut t: OpenCodeTalk, mut w: Word) {
     if t.has_begun { return }
+    if !t.leaves.is_empty() { return t.ask_page("", mut w) }
     let model = t.model_words()
     if t.session.is_empty() {
         // With a title, no model is asked for one.
@@ -103,6 +113,50 @@ priv fn OpenCodeTalk.begin(mut t: OpenCodeTalk, mut w: Word) {
     }
     if !model.is_empty() { w.ask("POST", "$SESSIONS/${t.session}/model", "{$model}") }
     t.say(mut w)
+}
+/// It forks before a message, and what is known is the last one of the turn. So it is asked for all that the person
+/// wrote, a page at a time, to find the one after that.
+priv fn OpenCodeTalk.ask_page(t: OpenCodeTalk, cursor: str, mut w: Word) {
+    let how = if cursor.is_empty() { "type=user&order=asc&limit=$PAGE" } else {
+        let next = ""
+        std.enc.push_percent(mut next, cursor, .Component)
+        "type=user&limit=$PAGE&cursor=$next"
+    }
+    w.ask("GET", "$SESSIONS/${t.leaves}/message?$how", "")
+}
+priv const PAGE: u64 = 100
+fn OpenCodeTalk.answered(mut t: OpenCodeTalk, call: Call, n: std.json.DocNode) -> Word {
+    let w = Word {}
+    if call.path.ends_with("/prompt") {
+        // One that was given on the way is the last one only once it is read, see `Talk.notice`.
+        if !call.body.ends_with("$STEER}") { w.mark = text_at(n, "data/id") }
+    } else if call.path.ends_with("/fork") {
+        t.session = text_at(n, "data/id")
+        t.leaves = ""
+        w.session = t.session.clone()
+        t.begin(mut w)
+    } else if call.method == "GET" && !t.leaves.is_empty() { t.hear_page(n, mut w) }
+    w
+}
+priv fn OpenCodeTalk.hear_page(mut t: OpenCodeTalk, n: std.json.DocNode, mut w: Word) {
+    let .Some(data) = n.get("data") else { return }
+    let all = data.elems()
+    while all.next(data) is .Some(m) {
+        let id = text_at(m, "id")
+        if t.is_next { return w.ask("POST", "$SESSIONS/${t.leaves}/fork", "{\"before\":${std.json.encode(id)}}") }
+        t.is_next = id == t.at
+    }
+    let cursor = text_at(n, "cursor/next")
+    if !cursor.is_empty() && data.len() > 0 { return t.ask_page(cursor, mut w) }
+    // Nothing came after it, so the new one has everything.
+    if t.is_next { return w.ask("POST", "$SESSIONS/${t.leaves}/fork", "{}") }
+    w.tell(.Failed("OpenCode doesn’t have that part of the chat any more."))
+}
+/// It writes down what it has so far.
+fn OpenCodeTalk.farewell(t: OpenCodeTalk) -> Word {
+    let w = Word {}
+    if !t.session.is_empty() { w.ask("POST", "$SESSIONS/${t.session}/interrupt", "") }
+    w
 }
 priv fn OpenCodeTalk.say(mut t: OpenCodeTalk, mut w: Word) {
     t.has_begun = true

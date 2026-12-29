@@ -9,6 +9,7 @@
 - Archive chats in Miso with the button in their row or ⌃⌘A, find them again under Archived at the end of the sidebar, and pin chats to its top, in the Metal prototype.
 - Make sections of your own in the sidebar of Miso, and drag chats and sections to where you want them, in the Metal prototype.
 - Choose in Miso beside the model how hard it thinks, for models that say what they take, and a default for new chats in the settings, in the Metal prototype.
+- In Miso you can go on from any turn in a new chat, go back to before a message with its text and files in the box again, and retry a turn that failed or was stopped, in the Metal prototype.
 - Miso has terminals: Command-T opens one beside a chat, in its folder, and its shell goes on when you close the window, in the Metal prototype.
 - A picture that you zoom in Miso grows to the edges of the window, under its title and glass buttons, in the Metal prototype.
 - The path over a file starts at the first folder in the project, without the project itself, in Miso and in Miso Code, in the Metal prototype.

@@ -5,8 +5,8 @@ namespace agents.shared.conversation
 
 /// What to do with the agent of a chat.
 @derive(Eq) pub enum Job {
-    /// Runs a turn. `session` is the harness's own name for the chat, or empty for a new one.
-    Turn { chat: ChatId, harness: Harness, folder: str, model: str, effort: str, session: str, message: Message }
+    /// Runs the turn that the entry `turn` opens. The session of the harness is in `Book.base` once it begins.
+    Turn { chat: ChatId, turn: str, harness: Harness, folder: str, model: str, effort: str, message: Message }
     Stop(ChatId)
     /// The chat is gone.
     Forget(ChatId)
@@ -15,10 +15,19 @@ namespace agents.shared.conversation
 /// A chat with all that is kept of it. It goes to the disk by the names of its fields. So a new one, here or in what is
 /// in it, needs a default, or older chats can’t be read any more, and none may get another name.
 @derive(Eq, bind.Pack, std.Json) pub struct Kept {
-    pub chat: Chat, pub session: str = "", pub entries: Vec<Entry> = [], pub queue: Queue = Queue {}
+    pub chat: Chat
+    /// The harness's own name for the chat. A new one has none.
+    pub session: str = ""
+    /// The next turn makes a session of its own that begins with the other one as it was `at` this place.
+    pub forks: bool = false
+    pub at: str = ""
+    pub entries: Vec<Entry> = []
+    pub queue: Queue = Queue {}
 }
+/// What the next turn goes on from.
+@derive(Eq) pub struct Base { pub session: str = "", pub forks: bool = false, pub at: str = "" }
 
-priv struct Room { chat: Chat, session: str = "", talk: Conversation }
+priv struct Room { chat: Chat, session: str = "", forks: bool = false, at: str = "", talk: Conversation }
 /// Somebody with windows.
 priv struct Client { number: u64, follows: Vec<ChatId> = [], news: Vec<Heard> = [], lists: bool = true }
 
@@ -47,7 +56,7 @@ pub fn Book.load(mut b: Book, move kept: Vec<Kept>, now: u64) {
             chat.standing = .Failed
             b.changed.push(chat.id.clone())
         } else if chat.standing is .Failed { chat.standing = .Idle }
-        b.rooms.push(Room { chat, session: k.session.clone(), talk })
+        b.rooms.push(Room { chat, session: k.session.clone(), forks: k.forks, at: k.at.clone(), talk })
     }
 }
 /// Puts in how the chats were arranged.
@@ -60,15 +69,18 @@ pub fn Book.take_sidebar(mut b: Book) -> Option<Sidebar> {
 pub fn Book.kept(b: Book, id: ChatId) -> Option<Kept> {
     let i = b.place(id) ?? return .None
     let r = b.rooms[i]
-    let (entries, queue) = (r.talk.entries.clone(), r.talk.queue.clone())
-    .Some(Kept { chat: r.chat.clone(), session: r.session.clone(), entries, queue })
+    .Some(Kept {
+        chat: r.chat.clone(), session: r.session.clone(), forks: r.forks, at: r.at.clone()
+        entries: r.talk.entries.clone(), queue: r.talk.queue.clone()
+    })
 }
 /// Where the agent of a chat works, if there is such a chat.
 pub fn Book.folder(b: Book, id: ChatId) -> Option<str> {
     if b.place(id) is .Some(i) { .Some(b.rooms[i].chat.folder.clone()) } else { .None }
 }
-pub fn Book.session(b: Book, id: ChatId) -> str {
-    if b.place(id) is .Some(i) { b.rooms[i].session.clone() } else { "" }
+pub fn Book.base(b: Book, id: ChatId) -> Base {
+    let i = b.place(id) ?? return Base {}
+    Base { session: b.rooms[i].session.clone(), forks: b.rooms[i].forks, at: b.rooms[i].at.clone() }
 }
 /// The chats that are different from what was kept. One that isn't there any more was deleted.
 pub fn Book.take_changed(mut b: Book) -> Vec<ChatId> { std.mem.take(mut b.changed) }
@@ -90,11 +102,11 @@ pub fn Book.offer(mut b: Book, move found: Vec<Found>) {
     b.found = move found
 }
 
-priv fn Book.place(b: Book, id: ChatId) -> Option<u64> { b.rooms.find_index({ r => r.chat.id == id }) }
-priv fn Book.client(b: Book, number: u64) -> Option<u64> { b.clients.find_index({ c => c.number == number }) }
+fn Book.place(b: Book, id: ChatId) -> Option<u64> { b.rooms.find_index({ r => r.chat.id == id }) }
+fn Book.client(b: Book, number: u64) -> Option<u64> { b.clients.find_index({ c => c.number == number }) }
 
 /// Something in the list is different.
-priv fn Book.list_again(mut b: Book) { for i in 0..b.clients.len() { b.clients[i].lists = true } }
+fn Book.list_again(mut b: Book) { for i in 0..b.clients.len() { b.clients[i].lists = true } }
 /// The chats are arranged in another way.
 priv fn Book.tell_sidebar(mut b: Book) {
     b.rearranged = true
@@ -123,6 +135,23 @@ pub fn Book.ask(mut b: Book, client: u64, move asked: Asked, now: u64) {
             } else { b.turn(i, message, now) }
         }
         .Queue { chat, act } => if b.place(chat) is .Some(i) { b.arrange(client, ticket, i, act, now) }
+        .Retry(chat) => if b.place(chat) is .Some(i) { b.retry(i, now) }
+        .Fork { chat, turn } => {
+            let answer: Heard = match b.fork_at(chat, turn, now) {
+                .Ok(chat) => .Started { ticket, chat: chat.clone() }
+                .Err(snag) => .Refused { ticket, why: snag.words() }
+            }
+            if b.client(client) is .Some(i) { b.clients[i].news.push(move answer) }
+        }
+        .Rewind { chat, turn } => {
+            let answer: Heard = match b.rewind(chat, turn, now) {
+                .Ok(back) => .Rewound { ticket, chat: chat.clone(), message: back.0.clone(), kept: back.1.clone() }
+                .Err(snag) => .Refused { ticket, why: snag.words() }
+            }
+            // The list first, so that the window can name the other chat.
+            let list = b.chats()
+            if b.client(client) is .Some(i) { b.clients[i].news.append_move([.Chats(move list), move answer]) }
+        }
         .Stop(chat) => if b.place(chat) is .Some(i) && b.rooms[i].talk.phase is .Working {
             b.jobs.push(.Stop(chat.clone()))
             b.rooms[i].talk.stop(now)
@@ -190,15 +219,15 @@ priv fn Book.effort_of(b: Book, c: Chat) -> str {
     let is_refused = b.found.any({ f => f.harness == c.harness && f.refuses(c.model, c.effort) })
     if is_refused { "" } else { c.effort.clone() }
 }
-priv fn Book.turn(mut b: Book, i: u64, message: Message, now: u64) {
+fn Book.turn(mut b: Book, i: u64, message: Message, now: u64) {
     b.rooms[i].talk.begin(message, now)
     b.rooms[i].chat.standing = .Working
     b.rooms[i].chat.changed = now
     let c = b.rooms[i].chat.clone()
+    let turn = b.rooms[i].talk.entries[b.rooms[i].talk.entries.len() - 1].id.clone()
     b.jobs.push(.Turn {
-        chat: c.id.clone(), harness: c.harness, folder: c.folder.clone(), model: c.model.clone()
-        effort: b.effort_of(c)
-        session: b.rooms[i].session.clone(), message: message.clone()
+        chat: c.id.clone(), turn, harness: c.harness, folder: c.folder.clone(), model: c.model.clone()
+        effort: b.effort_of(c), message: message.clone()
     })
     b.mark(c.id)
     b.list_again()
@@ -293,8 +322,10 @@ pub fn Book.report(mut b: Book, chat: ChatId, move event: Event, now: u64) {
 /// The harness's own name for a chat, with which it goes on later.
 pub fn Book.name_session(mut b: Book, chat: ChatId, session: str) {
     let i = b.place(chat) ?? return
-    if b.rooms[i].session == session { return }
+    if b.rooms[i].session == session && !b.rooms[i].forks { return }
     b.rooms[i].session = session.clone()
+    b.rooms[i].forks = false
+    b.rooms[i].at = ""
     b.mark(chat)
 }
 
