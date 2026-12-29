@@ -28,6 +28,8 @@ python3 scripts/measure.py   # time clean and incremental builds, about a minute
 
 `./b test pkg/disk --tag real-watch` runs the tests that hear of changes from macOS itself, and so does `apps/file-explorer/server/browser`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.Watching(.Looks)`, which looks by itself.
 
+`./b test` runs all tests as groups side by side, see `scripts/test_all.py`. Each group has a store of its own, so its first run compiles everything. After a change, test what you touched and leave this for the end.
+
 `./b test pkg/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
 
 `./b sanitize` runs the tests of each folder with C in it under each sanitizer, one after the other. Of the engine it runs the test files that build small Mac programs, and checks those programs. Run it with the folder or the test file after a change to its C, and as a whole before a release. A failure leaves its whole output in `build`. Tests on virtual time can’t run this way, and it says how many.
