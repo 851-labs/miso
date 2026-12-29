@@ -1,4 +1,4 @@
-// Icons for files and folders, as symbols that the engine draws. Made by scripts/icons.py from Pierre's
+// Icons for files and folders, as symbols that the engine draws. Made by tools/icons from Pierre's
 // vscode-icons 0.0.14, Docker's from 0.0.12, with three more. Don't edit it. THIRD_PARTY_NOTICES.md has the license.
 #include "../ui/mac/ui_outlines.h"
 

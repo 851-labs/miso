@@ -1,4 +1,4 @@
-// The folders of shapes.c on their way from closed to open. Made by scripts/material_turns.py from shapes.c.
+// The folders of shapes.c on their way from closed to open. Made by tools/icons from shapes.c.
 // Don't edit it. THIRD_PARTY_NOTICES.md has the license.
 #include "../ui/mac/ui_outlines.h"
 

@@ -1,4 +1,4 @@
-// Our own symbols, by names that macOS doesn't know. Made by scripts/own_icons.py. Don't edit it.
+// Our own symbols, by names that macOS doesn't know. Made by tools/icons. Don't edit it.
 #include "../ui/mac/ui_outlines.h"
 
 static const UiOutline own[] = {

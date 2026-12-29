@@ -24,7 +24,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 |---|---|
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/rows` for the rows of their window, and `pkg/settings/window` for a whole window with pages, a search and the keys |
 | The files of a project, for Miso Text | `apps/text/shared/project`, and `apps/text/server` for the program that reads and saves them. Its windows are `apps/text/client` |
-| The tiles beside the pages of the settings | `scripts/page_icons.py`, which draws them for `pkg/settings/page_icons` |
+| The icons of files, the tiles beside the pages of the settings, the marks of the harnesses and our own symbols | `tools/icons`, which draws them for the packages in `pkg` that have them |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/kept` where they outlive a window, `pkg/shell/far` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
 | The terminal of Miso Text | `apps/text/client/console` |
 | Going to where a name comes from in Miso Text, and back | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/names` reads the code and knows the answers |

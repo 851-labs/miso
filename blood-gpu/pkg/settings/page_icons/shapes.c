@@ -1,4 +1,4 @@
-// The tiles of the settings' pages. Made by scripts/page_icons.py. Don't edit it.
+// The tiles of the settings' pages. Made by tools/icons. Don't edit it.
 #include "../../ui/mac/ui_outlines.h"
 
 static const UiOutline shapes[] = {

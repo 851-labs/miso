@@ -1,4 +1,4 @@
-// Icons for files and folders in many colors, as symbols that the engine draws. Made by scripts/icons.py from
+// Icons for files and folders in many colors, as symbols that the engine draws. Made by tools/icons from
 // Material Icon Theme 5.27.0. Don't edit it. THIRD_PARTY_NOTICES.md has the license.
 #include "../ui/mac/ui_outlines.h"
 
