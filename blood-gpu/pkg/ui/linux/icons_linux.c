@@ -310,6 +310,17 @@ static void cover_strokes(UiIcons *c, Shape *s, const uint8_t *closed, double wi
     for (int i = 0; i < s->contours; i++) {
         FT_Vector *p = c->points + from;
         int n = c->ends[i] - from + 1;
+        // A contour of almost no length is a dot. FreeType begins no border for it, and then closes one that isn't there.
+        bool dot = true;
+        for (int j = 1; j < n && dot; j++) dot = labs(p[j].x - p[0].x) <= 2 && labs(p[j].y - p[0].y) <= 2;
+        if (dot) {
+            FT_Vector beside = { p[0].x + 1, p[0].y };
+            FT_Stroker_BeginSubPath(c->stroker, &p[0], 1);
+            FT_Stroker_LineTo(c->stroker, &beside);
+            FT_Stroker_EndSubPath(c->stroker);
+            from = c->ends[i] + 1;
+            continue;
+        }
         FT_Stroker_BeginSubPath(c->stroker, &p[0], closed[i] ? 0 : 1);
         for (int j = 1; j < n;) {
             if (c->tags[from + j] == FT_CURVE_TAG_CUBIC && j + 2 < n) {

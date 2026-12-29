@@ -843,10 +843,29 @@ static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
     }
 }
 
+// ui.IME_COMMANDS in UiImeCursor.active.
+#define UI_IME_COMMANDS 32u
+
+// Ctrl stands for Command everywhere, but some keys mean Control itself. Ctrl+Tab goes through tabs, as on the Mac. In
+// a terminal, or an editor whose letters are commands, Ctrl with a key belongs to what runs there, and with Shift
+// added it is Command, as in the terminals of Linux: Ctrl+Shift+C copies.
+static uint32_t own_control(const LinuxShell *s, uint32_t mods, xkb_keysym_t sym) {
+    if (!(mods & EV_MOD_PRIMARY)) return mods;
+    uint32_t control = (mods & ~EV_MOD_PRIMARY) | EV_MOD_SUPER;
+    if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) return control;
+    if (!s->keys_are_commands || (mods & EV_MOD_SUPER)) return mods;
+    // Signs such as Ctrl+, are no control characters, so they stay the app's.
+    bool letter = linux_is_ascii_letter(sym);
+    if (named_key_code(sym) != 0) return control;
+    if (letter && (mods & EV_MOD_SHIFT)) return mods & ~EV_MOD_SHIFT;
+    if (letter || (sym >= XKB_KEY_bracketleft && sym <= XKB_KEY_underscore)) return control;
+    return mods;
+}
+
 // One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
 UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
     if (!s->xkb_st) return;
-    uint32_t mods = xkb_mods(s->xkb_st);
+    uint32_t mods = own_control(s, xkb_mods(s->xkb_st), sym);
     uint32_t ev_mods = linux_key_event_mods(mods, is_repeat);
     uint64_t ts = mono_ns();
     if (compose_key(s, sym, mods, is_repeat, ts)) return;
@@ -1870,9 +1889,8 @@ uint64_t blood_ui_capabilities(void) {
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     caps |= UI_CAP_A11Y;
 #endif
-#if UI_LINUX_HAS_TEXT_INPUT
+    // Also without input methods: `blood_ui_set_ime_cursor` says what kind of editor has the keyboard.
     caps |= UI_CAP_IME;
-#endif
     return caps;
 #endif
 }
@@ -2342,6 +2360,7 @@ uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t tex
 uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint64_t count) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || !cursor || count == 0u) return 0u;
+    s->keys_are_commands = (cursor[0].active & UI_IME_COMMANDS) != 0u;
 #if UI_LINUX_HAS_TEXT_INPUT
     UiImeCursor next = cursor[0];
     if (next.active == 0u) {
@@ -2350,12 +2369,9 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
         ui_linux_ti_clear_pending_locked(s);
         pthread_mutex_unlock(&s->mu);
     }
-    if (s->kind == UI_SURFACE_WAYLAND) return wayland_sync_ime_cursor(s, next);
-    return 0u;
+    if (s->kind == UI_SURFACE_WAYLAND) (void)wayland_sync_ime_cursor(s, next);
 #endif
-#if !UI_LINUX_HAS_TEXT_INPUT
-    return 0u;
-#endif
+    return 1u;
 }
 uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
 #if UI_LINUX_HAS_TEXT_INPUT

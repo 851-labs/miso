@@ -310,6 +310,7 @@ typedef struct LinuxShell {
     struct OwnPictures *pictures;
     uint32_t  own_keys[64];
     uint32_t  own_key_n;
+    bool      keys_are_commands; // what has the keyboard wants Ctrl for itself
     // The app's scene with the host's part behind it, for one frame.
     struct { void *at; size_t cap; } joined[8];
 

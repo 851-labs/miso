@@ -281,13 +281,23 @@ struct QuadVOut {
     @location(1) @interpolate(flat) iid: u32,
 }
 
+// How far the shadow of raised glass has come away from it, 0..1, and none for glass that lies flat.
+fn glass_drop(lift: f32) -> f32 { return clamp(2.0 * lift, 0.01, 1.0); }
+
+// About 1 - the integral of a Gaussian, from -2 to 2.
+fn glass_fall(x: f32) -> f32 {
+    let t = clamp(x, -2.0, 2.0);
+    let t2 = t * t;
+    return ((((0.00295448 * t2 - 0.0344543) * t2 + 0.168213) * t2 - 0.560546) * t) + 0.5;
+}
+
 @vertex
 fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> QuadVOut {
     let q = quads[iid];
     let sh = f16x4(q.shadow);
     // Only a plain rect casts a shadow: a glass quad keeps its rim light in the shadow lanes.
     var pad = select(1.5, sh.x * 2.4 + abs(sh.y) + 2.0, q.kind == 0u && sh.x > 0.01 && sh.w > 0.001);
-    if (q.kind == 6u) { pad = 24.0; }
+    if (q.kind == 6u) { pad = 8.0 + 56.0 * glass_drop(f16x4(q.border).z); }
     let lo = q.rect.xy - vec2<f32>(pad);
     let hi = q.rect.xy + q.rect.zw + vec2<f32>(pad);
     var corners = array<vec2<f32>, 6>(
@@ -303,7 +313,7 @@ fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 
 // Glass without what is behind it: one tone, a thin rim and a little shadow. `tone` has the bits of LIQUID_* in
 // gpu/encode.blood.
-fn glass_flat(q: QuadInst, d: f32, cov: f32, aa: f32) -> vec4<f32> {
+fn glass_flat(q: QuadInst, d: f32, below: f32, cov: f32, aa: f32) -> vec4<f32> {
     let look = f16x4(q.border);
     let tone = u32(max(f16x4(q.shadow).y, 0.0));
     let own = f16x4(q.second_ink);
@@ -314,12 +324,14 @@ fn glass_flat(q: QuadInst, d: f32, cov: f32, aa: f32) -> vec4<f32> {
     if ((tone & 2u) != 0u) { base = to_target(vec4<f32>(own.rgb, 1.0)); }
     let tint = to_target(f16x4(q.fill));
     var c = tint + base * (1.0 - tint.a);
-    let ring = clamp(cov - clamp(0.5 - (d + 0.5) / (2.0 * aa), 0.0, 1.0), 0.0, 1.0);
-    let rim = mix(0.10, 0.16, night);
+    let ring = clamp(cov - clamp(0.5 - (d + 1.0) / (2.0 * aa), 0.0, 1.0), 0.0, 1.0);
+    let rim = mix(0.12, 0.18, night);
     c = c * cov;
     c = vec4<f32>(vec3<f32>(night) * rim * ring, rim * ring) + c * (1.0 - rim * ring);
-    let far = max(d, 0.0) / 9.0;
-    let shade = select(0.0, 0.10 * exp(-far * far), d < 24.0) * (1.0 - cov);
+    // The shadow of glass_draw in mac/shaders.metal.inc, which only what floats has, and a faint edge around all glass.
+    let near = 0.05 * exp(-max(d, 0.0) * 0.5);
+    let drop = glass_drop(look.z);
+    let shade = clamp(mix(0.24, 0.358, night) * look.z * glass_fall(below / (24.0 * drop)) * f16x4(q.shadow).z + near, 0.0, 1.0) * (1.0 - cov);
     return vec4<f32>(c.rgb, c.a + shade * (1.0 - c.a)) * look.w;
 }
 
@@ -349,7 +361,10 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         fill_cov = sharp_fill_cov(q.rect, pt);
     }
     if (q.kind == 6u) {
-        let glass = glass_flat(q, d, fill_cov, aa) * clip_cov;
+        // How far the point is from the same glass, moved down as its shadow is.
+        let down = p - vec2<f32>(0.0, 8.0 * glass_drop(f16x4(q.border).z));
+        let below = sdf_rrect(down, half_sz, quad_corner_radius(down, r4), (q.flags & 1u) != 0u);
+        let glass = glass_flat(q, d, below, fill_cov, aa) * clip_cov;
         if (glass.a <= 0.0005) { discard; }
         return glass;
     }
