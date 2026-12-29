@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Miso Git has a button to open a repository where there is none yet, and one for the last ones, in the Metal prototype.
 - Undoing a turn in Miso keeps what somebody writes to a file at the same moment, who can read a file, folders that were empty before, and files that git leaves out. It takes nothing away that it has no copy of, and names that only change their case go back too, in the Metal prototype.
 - Miso reads a large folder in the background when you open a chat there, so an agent begins at once. If it has to wait, the chat says so, and Stop works meanwhile, in the Metal prototype.
 - Characters that can’t be seen, or that turn the text around them, have an orange mark with their number in the code editor and in diffs, so code can’t read differently from what it does
