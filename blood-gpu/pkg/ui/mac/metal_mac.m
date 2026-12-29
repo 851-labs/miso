@@ -308,6 +308,8 @@ static inline uint32_t ui_max32(uint32_t a, uint32_t b) {
 #define MAX_GLASS     64u
 // How often one frame may stop to look at what it has drawn. Glass in a later band shares the last one.
 #define GLASS_CUTS    6u
+// The same for bands with nothing but lenses, such as the thumbs of tabs.
+#define LENS_CUTS     16u
 #define GLASS_PLACES  8u
 #define GLASS_LEVELS  6u
 
@@ -483,7 +485,7 @@ struct UiMetal {
     id<MTLCommandQueue>        queue;
     UiMetalPipelines           pipelines;
     UiMaterialPipelines        materials;
-    GlassCut                   glass[GLASS_CUTS];
+    GlassCut                   glass[GLASS_CUTS + LENS_CUTS];
     // How bright it is under each watched piece, written by the GPU.
     id<MTLBuffer>              glass_seen[RING_COUNT];
     void                     (*glass_turned)(uint64_t, uint32_t, bool);
@@ -7117,7 +7119,7 @@ uint64_t ui_metal_render_frame(
             release_idle_buffer(&m->glyph_stage[ri], slot_idle);
         }
         if (glass_n > 0u) m->glass_idle_frames = 0u;
-        else if (m->glass[0].tex && ++m->glass_idle_frames > IDLE_RELEASE_FRAMES) glass_release(m);
+        else if ((m->glass[0].tex || m->glass[GLASS_CUTS].sharp) && ++m->glass_idle_frames > IDLE_RELEASE_FRAMES) glass_release(m);
         uint32_t cb_flags = 0u;
         if (m->icon_atlas_prev) cb_flags |= UI_ASYNC_FAIL_ICON_GROW;
         if (glass_n) cb_flags |= UI_ASYNC_FAIL_GLASS;

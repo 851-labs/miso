@@ -200,6 +200,29 @@ int main(void) {
             CHECK(tall == 6u && pixel(m, 100, 30)[0] > 200u && pixel(m, 100, 30)[2] > 15u, "the thumb shows a track of %u", tall);
             CHECK((pixel(m, 105, 40)[0] < 240u) == (held == 1), "the line around the thumb: %u", pixel(m, 105, 40)[0]);
         }
+        // Sharp glass has the tone of frosted glass and shows stripes as they are. Each of these is in a band of its own,
+        // more than there are blurs, and none is looked at again while nothing under it changes.
+        for (int dark = 0; dark < 2; dark++) {
+            static QuadInst chosen[1 + 9 * 4];
+            uint32_t n = 0u;
+            chosen[n++] = rect(0, 0, W, H, 0, 0, 0);
+            for (uint32_t i = 0; i < 9u; i++) {
+                for (int k = 0; k < 3; k++) {
+                    chosen[n] = rect(4 + 44 * i + 12 * k, 30, 6, 40, 1, 1, 1);
+                    chosen[n++].flags = i * BAND;
+                }
+                chosen[n] = glass(4 + 44 * i, 38, 40, 24, i + 1u);
+                chosen[n].border = (blood_f16x4){ 6, 0, 0, 1 };
+                chosen[n].shadow[1] = (_Float16)(8u | (dark ? 1u : 0u));
+                chosen[n++].second_ink[3] = (_Float16)dark;
+            }
+            show(m, chosen, n);
+            uint32_t looks = show(m, chosen, n);
+            CHECK(show(m, chosen, n) == looks, "lenses at rest are looked at again");
+            uint8_t black = pixel(m, 4 + 352 + 21, 50)[1], white = pixel(m, 4 + 352 + 14, 50)[1];
+            if (dark) CHECK(abs(black - 32) <= 3 && abs(white - 185) <= 4, "dark: %u and %u", black, white);
+            else CHECK(abs(black - 133) <= 3 && abs(white - 253) <= 3, "light: %u and %u", black, white);
+        }
         // More glass than a frame has room for is plain.
         static QuadInst many[MANY];
         for (uint32_t i = 0; i < MANY; i++) many[i] = glass(0, 0, 10, 10, 1u);

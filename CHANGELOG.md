@@ -13,6 +13,7 @@
 - Menus that Miso draws have the measures of macOS: the same widths, rows and columns, small bold symbols, and shortcuts with a place for each key.
 - The knob of a slider turns into glass, follows the pointer, gives and turns white again exactly as the one of macOS does, in the Metal prototype.
 - The file tree and the open file in Miso show by themselves what any program changes on the disk, also a terminal beside the chat.
+- The chosen one of glassy tabs is plain glass at rest too, as in macOS, and glides to its place more slowly after a drag, in the Metal prototype.
 - The server of Miso keeps no more than a little for a window that stops reading, and the window has the whole chat afterwards.
 - A terminal that shows in two windows of Miso has the size of the one that you use, and both show the same text.
 - A program that writes without end in one terminal no longer holds up the other terminals.

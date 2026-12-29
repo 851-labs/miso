@@ -39,9 +39,11 @@ static bool is_glass_quad(const QuadInst *q) {
 static inline bool is_lens(const QuadInst *q) { return q->kind == QUAD_LIQUID && ((uint32_t)(float)q->shadow[1] & 8u); }
 static inline bool is_solid_glass(const QuadInst *q) { return q->kind == QUAD_LIQUID && ((uint32_t)(float)q->shadow[1] & 2u); }
 
-// How far around itself it looks. Large glass takes on the color of what lies around it (glass_body).
+// How far around itself it looks. Large glass takes on the color of what lies around it (glass_body), and a lens has
+// nothing from farther out than its rim bends.
 static inline float glass_sight(const QuadInst *q) {
     if (is_solid_glass(q) || q->kind != QUAD_LIQUID) return 0.0f;
+    if (is_lens(q)) return 10.0f;
     return fminf(q->rect[2], q->rect[3]) > 40.0f ? 140.0f : 40.0f;
 }
 
@@ -60,12 +62,12 @@ static void glass_flatten(QuadInst *q) {
 }
 
 static void glass_forget(UiMetal *m) {
-    for (uint32_t i = 0; i < GLASS_CUTS; i++) m->glass[i].places = m->glass[i].bars.n = m->glass[i].materials.n = 0u;
+    for (uint32_t i = 0; i < GLASS_CUTS + LENS_CUTS; i++) m->glass[i].places = m->glass[i].bars.n = m->glass[i].materials.n = 0u;
 }
 
 // A command buffer keeps what it still reads.
 static void glass_release(UiMetal *m) {
-    for (uint32_t i = 0; i < GLASS_CUTS; i++) m->glass[i] = (GlassCut){ 0 };
+    for (uint32_t i = 0; i < GLASS_CUTS + LENS_CUTS; i++) m->glass[i] = (GlassCut){ 0 };
     m->glass_idle_frames = 0u;
 }
 
@@ -506,12 +508,24 @@ static bool film_blur(UiMetal *m, const GlassPass *p, const FilmSheet *s, const 
     return true;
 }
 
+// Whether some of the glass in [from, to) blurs what it shows. Lenses alone need only glass_sharp, except on a GPU
+// that can't read what it draws on (fs_glass_plain).
+static bool glass_blurs(const UiMetal *m, const GlassPass *p, uint32_t from, uint32_t to) {
+    if (![m->device supportsFamily:MTLGPUFamilyApple1]) return true;
+    const QuadInst *quads = m->slots[p->f->ri].quads.items;
+    for (uint32_t i = from; i < to; i++) {
+        const QuadInst *q = &quads[p->f->glass_ix[i]];
+        if (q->kind == QUAD_LIQUID && !is_solid_glass(q) && (!is_lens(q) || (uint32_t)(float)q->shadow[1] >> 5u)) return true;
+    }
+    return false;
+}
+
 // Whether the glass in [from, to) needs its blur anew. The cut takes note of what it will have then.
-static bool glass_changed(UiMetal *m, const GlassPass *p, GlassCut *cut, uint32_t from, uint32_t to, GlassUnder under, GlassWatches *w) {
+static bool glass_changed(UiMetal *m, const GlassPass *p, GlassCut *cut, uint32_t from, uint32_t to, GlassUnder under, bool blurs, GlassWatches *w) {
     simd_float4 place[GLASS_PLACES];
     uint64_t key[GLASS_PLACES];
     uint32_t n = glass_places(m, p, from, to, place);
-    if (n == 0u || p->target.framebufferOnly || !glass_texture(m, cut)) return false;
+    if (n == 0u || p->target.framebufferOnly || (blurs && !glass_texture(m, cut))) return false;
     bool same = true;
     for (uint32_t i = 0; i < n; i++) {
         key[i] = glass_key(m, p, under, place[i]);
@@ -526,6 +540,7 @@ static bool glass_changed(UiMetal *m, const GlassPass *p, GlassCut *cut, uint32_
     glass_add(&sum, w->slot, w->n * sizeof(w->slot[0]));
     glass_add(&sum, w->known, w->n * sizeof(w->known[0]));
     glass_add(&sum, w->box, w->n * sizeof(w->box[0]));
+    glass_add(&sum, &blurs, sizeof(blurs));
     if (same && cut->watched == sum.hash) return false;
     cut->watched = sum.hash;
     memcpy(cut->place, place, n * sizeof(place[0]));
@@ -538,7 +553,7 @@ static bool glass_changed(UiMetal *m, const GlassPass *p, GlassCut *cut, uint32_
 static id<MTLRenderCommandEncoder> glass_look(UiMetal *m, id<MTLRenderCommandEncoder> enc, const GlassPass *p, GlassCut *cut,
     uint32_t from, uint32_t to, GlassUnder under, const FilmPlan *bars, const FilmPlan *materials) {
     GlassWatches w;
-    bool glass = glass_changed(m, p, cut, from, to, under, &w);
+    bool blurs = glass_blurs(m, p, from, to), glass = glass_changed(m, p, cut, from, to, under, blurs, &w);
     bool bar = film_changed(m, p, &cut->bars, bars, VEIL_BAR, under);
     bool material = film_changed(m, p, &cut->materials, materials, VEIL_MATERIAL, under);
     if (!glass && !bar && !material) return enc;
@@ -548,8 +563,9 @@ static id<MTLRenderCommandEncoder> glass_look(UiMetal *m, id<MTLRenderCommandEnc
     [enc endEncoding];
     if (bar && !film_blur(m, p, &cut->bars, bars, VEIL_BAR)) return nil;
     if (material && !film_blur(m, p, &cut->materials, materials, VEIL_MATERIAL)) return nil;
-    if (glass && (!glass_near(m, p, cut) || !glass_blur(m, p, cut, &w) || !glass_sharp(m, p, cut, from, to))) return nil;
-    if (glass && w.n && m->glass_seen[p->f->ri] && cut->tex.mipmapLevelCount > 1u) glass_tell(m, p, &w);
+    if (glass && blurs && (!glass_near(m, p, cut) || !glass_blur(m, p, cut, &w))) return nil;
+    if (glass && !glass_sharp(m, p, cut, from, to)) return nil;
+    if (glass && blurs && w.n && m->glass_seen[p->f->ri] && cut->tex.mipmapLevelCount > 1u) glass_tell(m, p, &w);
     MTLRenderPassDescriptor *op = [MTLRenderPassDescriptor renderPassDescriptor];
     op.colorAttachments[0].texture = p->target;
     op.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -572,22 +588,34 @@ static uint32_t glass_group(const QuadInst *quads, const uint32_t *ix, uint32_t 
     return n;
 }
 
+static inline uint32_t glass_band(const UiLastFrame *f, const QuadInst *quads, uint32_t i) {
+    return ui_draw_band(quads[f->glass_ix[i]].flags) | (f->glass_ix[i] >= f->ov_q_start ? 256u : 0u);
+}
+
+static bool only_lenses(const UiMetal *m, const GlassPass *p, uint32_t from, uint32_t to) {
+    const QuadInst *quads = m->slots[p->f->ri].quads.items;
+    for (uint32_t i = from; i < to; i++) if (!is_lens(&quads[p->f->glass_ix[i]])) return false;
+    return !glass_blurs(m, p, from, to);
+}
+
 // Draws the glass among the quads [q_from, q_to), which one band has. `under` is what lies under it.
 static id<MTLRenderCommandEncoder> glass_draw(UiMetal *m, id<MTLRenderCommandEncoder> enc, const GlassPass *p,
     uint32_t q_from, uint32_t q_to, GlassUnder under) {
     const UiLastFrame *f = p->f;
-    uint32_t from = 0u, cut_ix = 0u, band = UINT32_MAX;
+    uint32_t from = 0u, cuts = 0u, lenses = 0u;
     const QuadInst *quads = m->slots[f->ri].quads.items;
     // Bands before this one each took a cut. The base layer and the overlay number theirs apart.
-    for (; from < f->glass_n && f->glass_ix[from] < q_from; from++) {
-        uint32_t at = ui_draw_band(quads[f->glass_ix[from]].flags) | (f->glass_ix[from] >= f->ov_q_start ? 256u : 0u);
-        if (at != band) cut_ix++;
-        band = at;
+    while (from < f->glass_n && f->glass_ix[from] < q_from) {
+        uint32_t next = from, band = glass_band(f, quads, from);
+        while (next < f->glass_n && f->glass_ix[next] < q_from && glass_band(f, quads, next) == band) next++;
+        if (only_lenses(m, p, from, next)) lenses++; else cuts++;
+        from = next;
     }
     uint32_t to = from;
     while (to < f->glass_n && f->glass_ix[to] < q_to) to++;
     if (from == to) return enc;
-    GlassCut *cut = &m->glass[MIN(cut_ix, GLASS_CUTS - 1u)];
+    // A cut for lenses alone has no textures as large as the window, so there can be more of them.
+    GlassCut *cut = only_lenses(m, p, from, to) ? &m->glass[GLASS_CUTS + MIN(lenses, LENS_CUTS - 1u)] : &m->glass[MIN(cuts, GLASS_CUTS - 1u)];
     FilmPlan bars, materials;
     film_plan(m, p, from, to, VEIL_BAR, &bars);
     film_plan(m, p, from, to, VEIL_MATERIAL, &materials);
@@ -633,7 +661,8 @@ static id<MTLRenderCommandEncoder> glass_draw(UiMetal *m, id<MTLRenderCommandEnc
         }
         [enc setFragmentTexture:look atIndex:0];
         if (glass) {
-            [enc setFragmentTexture:cut->near atIndex:1];
+            if (!look) [enc setFragmentTexture:cut->sharp atIndex:0];
+            [enc setFragmentTexture:cut->near ?: cut->sharp atIndex:1];
             [enc setFragmentTexture:cut->sharp ?: cut->near atIndex:2];
             [enc setFragmentBytes:&cut->sharp_at length:sizeof(cut->sharp_at) atIndex:6];
         }
