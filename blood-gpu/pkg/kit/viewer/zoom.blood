@@ -4,6 +4,9 @@
 /// Until someone zooms or pans it shows all of the content, also when its room changes. A drag or the wheel pans,
 /// a pinch or the wheel with Command or Control zooms where the pointer is, and a double-click goes between all of
 /// it and its actual size.
+///
+/// The box can be larger than the room that the content fits in (`Spot.around`), for bars that lie there. Content
+/// grows out of its room to the edges of the box, and can be panned until each of its edges is clear of the bars.
 namespace kit.viewer
 
 /// How large the content shows, 1 being its own size, and how far its middle is from the middle of the room.
@@ -25,9 +28,25 @@ namespace kit.viewer
     priv glides: bool = false
     /// Someone chose what shows.
     priv held: bool = false
-    /// Where a drag is.
-    priv grab: Option<(f32, f32)> = .None
+    priv grab: Option<Grab> = .None
+    /// How far it is pulled past where it can go.
+    priv across: Pull = Pull {}
+    priv down: Pull = Pull {}
+    priv foot: f32 = 0.0
     priv calm: bool = false
+}
+/// Where a drag is.
+@derive(Copy) priv struct Grab {
+    x: f32, y: f32
+    /// It began beside the content, and has gone nowhere yet.
+    beside: bool
+}
+/// The rubber band in one direction, past an end at 0.
+@derive(Copy) priv struct Pull {
+    /// How far the hand is past the end. The content follows less and less.
+    raw: f32 = 0.0
+    roll: ui.engine.Roll = .Rest { at: 0.0 }
+    swipe: ui.engine.Swipe = ui.engine.Swipe {}
 }
 
 /// Shows all of the content. With `.ToFit` a small picture grows to its room as well.
@@ -35,13 +54,17 @@ pub fn Zoom.new(grow: Grow) -> Zoom { Zoom { grow } }
 
 @derive(Copy) pub enum ZoomMsg {
     /// Draw saw another size.
-    Sized { room: ui.Size, content: ui.Size, calm: bool }
+    Sized { room: ui.Size, content: ui.Size, foot: f32, calm: bool }
     /// Zooms by a factor where the pointer is.
     By { factor: f32, x: f32, y: f32 }
     Pan { x: f32, y: f32 }
+    /// Fingers on a trackpad, which can pull it past its end, and the momentum after them.
+    Swipe { x: f32, y: f32, phase: ui.ScrollPhase, momentum: ui.ScrollPhase, at_ns: u64 }
     Down { x: f32, y: f32 }
     Drag { x: f32, y: f32 }
     Up
+    /// A click beside the content. It does nothing here. The owner can close what the content is in.
+    Beside
     /// A double-click.
     Turn { x: f32, y: f32 }
     In, Out, Fit, Actual
@@ -52,9 +75,11 @@ priv const STEP: f32 = 1.414_213_6
 priv const GLIDE_NS: u64 = 260_000_000
 /// How far an arrow key goes.
 priv const NUDGE: f32 = 60.0
+/// So far a press moves before it is a drag.
+priv const TREMBLE: f32 = 3.0
 
 /// The scale that shows all of it.
-priv fn Zoom.fit(z: Zoom) -> f32 {
+fn Zoom.fit(z: Zoom) -> f32 {
     if z.content.w <= 0.0 || z.content.h <= 0.0 || z.room.w <= 0.0 || z.room.h <= 0.0 { return 1.0 }
     let all = std.num.min(z.room.w / z.content.w, z.room.h / z.content.h)
     if z.grow is .Never { std.num.min(all, 1.0) } else { all }
@@ -65,16 +90,40 @@ fn Zoom.scale(z: Zoom) -> f32 { z.to.scale }
 fn Zoom.is_fit(z: Zoom) -> bool { (z.to.scale / z.fit() - 1.0).abs() < 0.001 }
 /// Whether a drag has somewhere to go.
 priv fn Zoom.pans(z: Zoom) -> bool {
-    z.content.w * z.to.scale > z.room.w + 0.5 || z.content.h * z.to.scale > z.room.h + 0.5
+    let (across, down) = z.spans()
+    across.most - across.least > 0.5 || down.most - down.least > 0.5
 }
 
-/// Keeps the scale in its range, and the content over its room or in the middle of it.
+/// How far the middle of the content can be from the middle of the room, up or left and down or right.
+@derive(Copy) priv struct Span { least: f32, most: f32 }
+priv fn Span.keeps(s: Span, x: f32) -> f32 { std.num.clamp(x, s.least, s.most) }
+/// Where a zoom can bring content that is `all` long and `fit` as a whole: anywhere over the place it fits in, so
+/// that the point under the pointer stays there, and it is back in that place once it is as small as that.
+priv fn zoom_span(all: f32, fit: f32, foot: f32) -> Span {
+    let more = std.num.max(all - fit, 0.0)
+    Span { least: 0.0 - more / 2.0 - std.num.min(foot, more), most: more / 2.0 }
+}
+/// Where a hand can bring it from `at`: until its edges are at those of the room, or `foot` above the lower one. A
+/// zoom may have left it further out. It goes no further, and only comes back.
+priv fn pan_span(all: f32, fit: f32, room: f32, foot: f32, at: f32) -> Span {
+    let past = (all - std.num.max(room, fit)) / 2.0
+    let up = past + std.num.min(foot, std.num.max(all - fit, 0.0))
+    Span { least: std.num.min(at, std.num.min(0.0 - up, 0.0)), most: std.num.max(at, std.num.max(past, 0.0)) }
+}
+
+/// Keeps the scale in its range, and the content over the place that it fits in.
 priv fn Zoom.kept(z: Zoom, at: Place) -> Place {
     let least = z.fit()
     let scale = std.num.clamp(at.scale, least, std.num.max(z.most, least))
-    let x = std.num.max(z.content.w * scale - z.room.w, 0.0) / 2.0
-    let y = std.num.max(z.content.h * scale - z.room.h, 0.0) / 2.0
-    Place { scale, x: std.num.clamp(at.x, 0.0 - x, x), y: std.num.clamp(at.y, 0.0 - y, y) }
+    let across = zoom_span(z.content.w * scale, z.content.w * least, 0.0)
+    let down = zoom_span(z.content.h * scale, z.content.h * least, z.foot)
+    Place { scale, x: across.keeps(at.x), y: down.keeps(at.y) }
+}
+/// Where a hand can bring it from where it is.
+priv fn Zoom.spans(z: Zoom) -> (Span, Span) {
+    let (fit, scale) = (z.fit(), z.to.scale)
+    let across = pan_span(z.content.w * scale, z.content.w * fit, z.room.w, 0.0, z.to.x)
+    (across, pan_span(z.content.h * scale, z.content.h * fit, z.room.h, z.foot, z.to.y))
 }
 /// Where it is in this frame. Going straight between two places keeps the point still that the zoom is about.
 priv fn Zoom.at(z: Zoom, now: u64) -> Place {
@@ -88,6 +137,9 @@ priv fn Zoom.at(z: Zoom, now: u64) -> Place {
     }
 }
 priv fn Zoom.is_moving(z: Zoom, now: u64) -> bool { z.glides && now < z.began + GLIDE_NS }
+priv fn Zoom.is_busy(z: Zoom, now: u64) -> bool {
+    z.is_moving(now) || z.across.roll.busy(now) || z.down.roll.busy(now)
+}
 
 @derive(Copy, Eq) enum Way { Jump, Glide }
 priv fn Zoom.go(mut z: Zoom, at: Place, how: Way, now: u64) {
@@ -96,11 +148,72 @@ priv fn Zoom.go(mut z: Zoom, at: Place, how: Way, now: u64) {
     z.began = now
     z.glides = how == .Glide && !z.calm
 }
-/// Moves it, also while it glides.
-priv fn Zoom.slide(mut z: Zoom, x: f32, y: f32) {
-    z.to = z.kept(Place { x: z.to.x + x, y: z.to.y + y, ..z.to })
-    z.from.x += x
-    z.from.y += y
+/// Moves it, also while it glides. Gives how far it would have gone past its ends.
+priv fn Zoom.slide(mut z: Zoom, x: f32, y: f32) -> (f32, f32) {
+    let (across, down) = z.spans()
+    let (to_x, to_y) = (z.to.x + x, z.to.y + y)
+    let (end_x, end_y) = (across.keeps(to_x), down.keeps(to_y))
+    z.from.x += end_x - z.to.x
+    z.from.y += end_y - z.to.y
+    z.to = Place { x: end_x, y: end_y, ..z.to }
+    // What has no room to move in one direction stays still there.
+    (
+        if across.most - across.least > 0.5 { to_x - end_x } else { 0.0 },
+        if down.most - down.least > 0.5 { to_y - end_y } else { 0.0 },
+    )
+}
+/// Moves it with a hand, which can pull it past its ends.
+priv fn Zoom.haul(mut z: Zoom, x: f32, y: f32) {
+    let (past_x, past_y) = z.slide(x + z.across.raw, y + z.down.raw)
+    z.across.hold(past_x, z.room.w)
+    z.down.hold(past_y, z.room.h)
+}
+/// The hand let go at `at_ns`.
+priv fn Zoom.let_go(mut z: Zoom, at_ns: u64, now: u64) {
+    z.across.let_go(at_ns, now)
+    z.down.let_go(at_ns, now)
+}
+priv fn Pull.hold(mut p: Pull, raw: f32, room: f32) {
+    p.raw = raw
+    p.roll = if raw == 0.0 { .Rest { at: 0.0 } } else { .Held { at: ui.engine.band(raw, 0.0, room), end: 0.0 } }
+}
+/// Fingers stop it, also on its way back.
+priv fn Pull.grab(mut p: Pull, room: f32, at_ns: u64, now: u64) {
+    p.swipe = ui.engine.Swipe { down: true, at_ns }
+    p.hold(ui.engine.unband(p.roll.at(now).x, 0.0, room), room)
+}
+priv fn Pull.let_go(mut p: Pull, at_ns: u64, now: u64) {
+    p.swipe.down = false
+    p.raw = 0.0
+    if !(p.roll is .Held { .. }) { return }
+    p.swipe.spent = true
+    let v = if at_ns > p.swipe.at_ns + ui.engine.STALE_NS { 0.0 } else { p.swipe.v }
+    p.roll = ui.engine.let_go(p.roll.at(now).x, v, 0.0, now)
+}
+/// How much of the momentum `by` there still is. None is left once it came to an end.
+priv fn Pull.coasts(p: Pull, by: f32) -> f32 { if p.swipe.spent { 0.0 } else { by } }
+/// The momentum came to an end `past` points too early, and goes on a little.
+priv fn Pull.bump(mut p: Pull, past: f32, now: u64) {
+    if past == 0.0 || p.swipe.spent { return }
+    p.swipe.spent = true
+    p.roll = .Bounce { end: 0.0, out: 0.0, v: if p.swipe.v * past > 0.0 { p.swipe.v } else { 0.0 }, start_ns: now }
+}
+/// `x` and `y` say how the content moves.
+priv fn Zoom.swipe(
+    mut z: Zoom, x: f32, y: f32, phase: ui.ScrollPhase, momentum: ui.ScrollPhase, at_ns: u64, now: u64,
+) {
+    if phase is .MayBegin | .Began {
+        z.across.grab(z.room.w, at_ns, now)
+        z.down.grab(z.room.h, at_ns, now)
+    }
+    if x != 0.0 { ui.engine.note_speed(mut z.across.swipe, x, at_ns) }
+    if y != 0.0 { ui.engine.note_speed(mut z.down.swipe, y, at_ns) }
+    if momentum is .None { z.haul(x, y) } else {
+        let (past_x, past_y) = z.slide(z.across.coasts(x), z.down.coasts(y))
+        z.across.bump(past_x, now)
+        z.down.bump(past_y, now)
+    }
+    if phase is .Ended | .Cancelled { z.let_go(at_ns, now) }
 }
 /// Zooms to `scale` with the point at `x` and `y` of the room staying where it is.
 priv fn Zoom.zoom_to(mut z: Zoom, scale: f32, x: f32, y: f32, how: Way, now: u64) {
@@ -118,23 +231,36 @@ priv fn Zoom.zoom_to(mut z: Zoom, scale: f32, x: f32, y: f32, how: Way, now: u64
 pub fn Zoom.on(mut z: Zoom, m: ZoomMsg, now: u64) {
     let (mx, my) = (z.room.w / 2.0, z.room.h / 2.0)
     match m {
-        .Sized { room, content, calm } => {
+        .Sized { room, content, foot, calm } => {
             let same = content == z.content
             z.room = room
             z.content = content
+            z.foot = foot
             z.calm = calm
             if !same { z.held = false }
             z.go(if z.held { z.to } else { Place { scale: z.fit() } }, .Jump, now)
         }
         .By { factor, x, y } => z.zoom_to(z.at(now).scale * factor, x, y, .Jump, now)
-        .Pan { x, y } => z.slide(0.0 - x, 0.0 - y)
-        .Down { x, y } => { z.grab = .Some((x, y)) }
-        .Drag { x, y } => {
-            let .Some((from_x, from_y)) = z.grab else { return }
-            z.grab = .Some((x, y))
-            z.slide(x - from_x, y - from_y)
+        .Pan { x, y } => { let _ = z.slide(0.0 - x, 0.0 - y) }
+        .Swipe { x, y, phase, momentum, at_ns } => z.swipe(0.0 - x, 0.0 - y, phase, momentum, at_ns, now)
+        .Down { x, y } => {
+            z.across.grab(z.room.w, now, now)
+            z.down.grab(z.room.h, now, now)
+            z.grab = .Some(Grab { x, y, beside: !z.covers(x, y, now) })
         }
-        .Up => { z.grab = .None }
+        .Drag { x, y } => {
+            let .Some(g) = z.grab else { return }
+            // A click may tremble.
+            if g.beside && (x - g.x).abs() < TREMBLE && (y - g.y).abs() < TREMBLE { return }
+            z.grab = .Some(Grab { x, y, beside: false })
+            z.haul(x - g.x, y - g.y)
+        }
+        .Up | .Beside => {
+            z.grab = .None
+            z.across.swipe.v = 0.0
+            z.down.swipe.v = 0.0
+            z.let_go(now, now)
+        }
         .Turn { x, y } => {
             z.grab = .None
             // Its actual size, unless that looks the same.
@@ -152,11 +278,17 @@ pub fn Zoom.on(mut z: Zoom, m: ZoomMsg, now: u64) {
 fn Zoom.corner(z: Zoom, now: u64) -> (f32, f32, f32) {
     let at = z.at(now)
     (
-        (z.room.w - z.content.w * at.scale) / 2.0 + at.x,
-        (z.room.h - z.content.h * at.scale) / 2.0 + at.y,
+        (z.room.w - z.content.w * at.scale) / 2.0 + at.x + z.across.roll.at(now).x,
+        (z.room.h - z.content.h * at.scale) / 2.0 + at.y + z.down.roll.at(now).x,
         at.scale,
     )
 }
+/// The same as a rectangle.
+pub fn Zoom.place(z: Zoom, now: u64) -> ui.Rect {
+    let (x, y, scale) = z.corner(now)
+    ui.Rect.new(x, y, z.content.w * scale, z.content.h * scale)
+}
+priv fn Zoom.covers(z: Zoom, x: f32, y: f32, now: u64) -> bool { z.place(now).contains(x, y) }
 
 /// Draws `body`, which is `content` large, in a box of the size `room`. The body keeps its own size: the box scales
 /// it, also the places that take the pointer. Follow it with `on_zoom`, so that the box zooms and pans.
@@ -172,10 +304,10 @@ pub fn zoomed<Msg>(
 pub fn on_zoom<Msg>(mut v: ui.View<Msg>, z: Zoom, spot: Spot, p: kit.Palette, send: ZoomMsg -> Msg) {
     let now = z.sized(spot, p, v.now_ns)
     if !z.knows(spot, p) {
-        v.tell_first(send(.Sized { room: spot.room, content: spot.content, calm: p.reduce_motion }))
+        v.tell_first(send(spot.sized(p)))
     }
     v.on_input { move e =>
-        match now.reply(ui.InputEvent { y: e.y - spot.over, ..e }) {
+        match now.reply(ui.InputEvent { x: e.x - spot.around.left, y: e.y - spot.around.top, ..e }) {
             .Send(m) => .Send(send(m))
             .Menu(m) => .Menu(send(m))
             .Take => .Take
@@ -186,35 +318,50 @@ pub fn on_zoom<Msg>(mut v: ui.View<Msg>, z: Zoom, spot: Spot, p: kit.Palette, se
     v.describe_role(.Group)
     v.describe_name(spot.name)
 }
-/// The box, the content's own size, and what VoiceOver calls it. With `over` the box takes that much more room above,
-/// for bars that lie there: content that is larger than its room goes on under them.
-pub struct Spot { pub name: str, pub room: ui.Size, pub content: ui.Size, pub over: f32 = 0.0 }
+/// The room to fit in, the content's own size, and what VoiceOver calls it. The box takes `around` more than the room,
+/// for bars that lie there: content that is larger than its room goes on under them, to the edges of the box.
+pub struct Spot {
+    pub name: str, pub room: ui.Size, pub content: ui.Size, pub around: ui.Insets = ui.Insets {}
+    /// What lies over the lower end of the room itself. Content that is zoomed can be moved up that much more.
+    pub foot: f32 = 0.0
+}
+priv fn Spot.sized(s: Spot, p: kit.Palette) -> ZoomMsg {
+    .Sized { room: s.room, content: s.content, foot: s.foot, calm: p.reduce_motion }
+}
+/// How large the box is.
+fn Spot.box(s: Spot) -> ui.Size {
+    ui.Size { w: s.room.w + s.around.left + s.around.right, h: s.room.h + s.around.top + s.around.bottom }
+}
 
 priv fn Zoom.knows(z: Zoom, spot: Spot, p: kit.Palette) -> bool {
-    z.room == spot.room && z.content == spot.content && z.calm == p.reduce_motion
+    z.room == spot.room && z.content == spot.content && z.foot == spot.foot && z.calm == p.reduce_motion
 }
 /// What to draw. A size that `on` hasn't heard of yet shows right in this frame.
 fn Zoom.sized(z: Zoom, spot: Spot, p: kit.Palette, now: u64) -> Zoom {
     let next = z
     if !z.knows(spot, p) {
-        next.on(.Sized { room: spot.room, content: spot.content, calm: p.reduce_motion }, now)
+        next.on(spot.sized(p), now)
     }
     next
 }
 
 struct Opened { room: ui.Group, place: ui.Group, frame: ui.Group, content: ui.Group }
 priv fn open_zoomed<Msg>(mut v: ui.View<Msg>, key: str, was: Zoom, spot: Spot, p: kit.Palette) -> Opened {
-    if was.is_moving(v.now_ns) { v.keep_moving() }
+    if was.is_busy(v.now_ns) { v.keep_moving() }
     let z = was.sized(spot, p, v.now_ns)
     let (x, y, scale) = z.corner(v.now_ns)
-    let y = y + spot.over
+    let (x, y) = (x + spot.around.left, y + spot.around.top)
     // Nothing can be laid out left of its box or above it, but a box can grow to there. So the content is laid out
-    // as large as it fits, and what is more than that grows from a point that brings the corner where it belongs.
-    let fit = std.num.min(z.fit(), scale)
+    // as large as it fits, and what is more than that grows from a point that brings the corner where it belongs. For
+    // that it has to end left of where the grown one does, and above.
+    let right = std.num.max(x / std.num.max(spot.content.w, 1.0) + scale, 0.001)
+    let bottom = std.num.max(y / std.num.max(spot.content.h, 1.0) + scale, 0.001)
+    let fit = std.num.min(std.num.min(z.fit(), scale), std.num.min(right, bottom))
     let grown = scale / fit
     let (w, h) = (spot.content.w * fit, spot.content.h * fit)
     let clip = v.style(ui.Style { clip_children: true })
-    let room = v.open_stack(key, ui.Box { w: .Fixed(spot.room.w), h: .Fixed(spot.room.h + spot.over), style: clip })
+    let box = spot.box()
+    let room = v.open_stack(key, ui.Box { w: .Fixed(box.w), h: .Fixed(box.h), style: clip })
     let place = kit.open_at(mut v, "place", x, y)
     let frame = v.open_stack("frame", ui.Box {
         w: .Fixed(w), h: .Fixed(h)
@@ -251,17 +398,23 @@ fn Zoom.reply(z: Zoom, e: ui.InputEvent) -> ui.Reply<ZoomMsg> {
             .Send(if clicks == 2 { .Turn { x: e.x, y: e.y } } else { .Down { x: e.x, y: e.y } })
         }
         .Move => if z.grab is .Some(_) { .Send(.Drag { x: e.x, y: e.y }) } else { .Pass }
-        .Up { .. } | .Cancel => if z.grab is .Some(_) { .Send(.Up) } else { .Pass }
+        .Up { .. } => if z.grab is .Some(g) { .Send(if g.beside { .Beside } else { .Up }) } else { .Pass }
+        .Cancel => if z.grab is .Some(_) { .Send(.Up) } else { .Pass }
         .Wheel { dx, dy, phase, momentum, .. } => {
             if e.mods.cmd || e.mods.ctrl {
                 // A notch of a mouse wheel is a step, not a jump.
                 let factor = std.f32.exp(0.0 - std.num.clamp(dy, -30.0, 30.0) / 100.0)
                 return .Send(.By { factor, x: e.x, y: e.y })
             }
-            // At the edge a mouse wheel goes on to what is around the box. A swipe stays with the box.
-            let steps = phase is .None && momentum is .None
-            let there = z.kept(Place { x: z.to.x - dx, y: z.to.y - dy, ..z.to })
-            if !z.pans() || steps && there == z.to { .Pass } else { .Send(.Pan { x: dx, y: dy }) }
+            if phase is .None && momentum is .None {
+                // At the edge a mouse wheel goes on to what is around the box. A swipe stays with the box.
+                let next = z
+                let _ = next.slide(0.0 - dx, 0.0 - dy)
+                return if !z.pans() || next.to == z.to { .Pass } else { .Send(.Pan { x: dx, y: dy }) }
+            }
+            // The fingers that hold it have to be heard to the end.
+            if !z.pans() && !z.across.swipe.down && !z.down.swipe.down { return .Pass }
+            .Send(.Swipe { x: dx, y: dy, phase, momentum, at_ns: e.time_ns })
         }
         .Pinch { by } => .Send(.By { factor: std.num.max(1.0 + by, 0.1), x: e.x, y: e.y })
         .Key { key, .. } => z.key(key, e.mods)
