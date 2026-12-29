@@ -12,7 +12,7 @@ Miso Code and Miso Text come from [GitHub Releases](https://github.com/851-labs/
 gh workflow run release.yml -f app=code -f publish=true
 ```
 
-The tag is `code-v0.4.0` and the files are `Miso-Code-0.4.0.zip`, for the app itself, and `Miso-Code-0.4.0.dmg`, for people. A third file, which `scripts/release/list.py` writes, lists the newest version of each app. Every release carries it on from the one before. The apps read it from the release that is marked as the latest, so leave that mark to the workflow. GitHub's API would know all this too, but answers only 60 questions an hour from one place.
+The tag is `code-v0.4.0` and the files are `Miso-Code-0.4.0.zip`, for the app itself, and `Miso-Code-0.4.0.dmg`, for people. A third file, which `tools/release_list` writes, lists the newest version of each app. Every release carries it on from the one before. The apps read it from the release that is marked as the latest, so leave that mark to the workflow. GitHub's API would know all this too, but answers only 60 questions an hour from one place.
 
 A release can't be changed after that. When something is wrong with it, make another one.
 

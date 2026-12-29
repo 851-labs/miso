@@ -37,6 +37,10 @@ python3 scripts/measure.py   # time clean and incremental builds, about a minute
 
 `./b style` checks the rules at the start of `scripts/style.py`: long lines, open names, who uses whom, whether what these documents name exists, and more. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. Before that, `scripts/style_tests.py` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example there. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
 
+## Tools of the repository
+
+A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.sh NAME` builds it when its code is newer than its program, and runs it. `tools/common` has what they share.
+
 ## Apps for Miso Blocks
 
 Miso Blocks is a window whose tabs and panes are other apps: `./b blocks`. An app for it is one file, `NAME.miso-app`. `apps/NAME/miso.json` describes it: its id, name and version, the SF Symbol that stands for it, what it says of itself and needs, and the files for each kind of machine. `./b pack NAME` builds the app and packs it. `apps/blocks/installed/format.blood` has the format and its limits.

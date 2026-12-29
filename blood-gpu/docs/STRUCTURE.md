@@ -14,6 +14,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 | `apps/terminal` | Miso Terminal |
 | `apps/pixelbook` | The gallery of the kit. It also shows `apps/file-explorer/client/layouts` |
 | `pkg` | What two or more apps use |
+| `tools` | The programs that work on this repository, which `scripts/tool.sh` builds and runs |
 
 A package in the folder of an app is for that app alone. When a second one needs it, move it to `pkg`, or only its general part. `./b style` checks both. The few exceptions are in `SHOWN` and `ALONE` in `scripts/style.py`.
 

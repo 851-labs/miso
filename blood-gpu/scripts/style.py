@@ -90,7 +90,7 @@ ALLOWANCE = ROOT / "scripts/style-allowance.json"
 NOT_OURS = ("pkg/ui/", "pkg/abi/")
 WIDEST = 120
 MOST_PARAMS = 8
-TOPS = ("apps", "pkg")
+TOPS = ("apps", "pkg", "tools")
 # Single packages of an app that a gallery shows as well, and why.
 SHOWN = {
     ("apps/pixelbook", "apps/file-explorer/client/layouts"): "its pages were made when these were in the kit, and nothing else shows them",
@@ -464,6 +464,7 @@ def dropped(path, source, code):
         rest = re.compile(r"\s*\)*\s*\?\?").match(code, at)
         # A sentence is told. Text that can't be read as JSON gives nothing: that is what such a function is for.
         is_told = re.match(r'\s*return ""', code[rest.end():]) and re.search(r'\?\? return "\w', lines[code.count("\n", 0, at)]) if rest else False
+        is_told = is_told or rest and code.startswith(" return tools.common.stop(", rest.end())
         is_reader = m[0].startswith("std.json") and rest and code.startswith(" return .None", rest.end())
         if rest and not (SAID.match(code, rest.end()) or is_told or is_reader):
             places.append(rest.end())
@@ -561,6 +562,8 @@ def layout():
         # pkg/terminal and pkg/text have those names, and `code` and `blocks` are what many a variable is called.
         if where.startswith(("apps/terminal", "apps/text", "apps/code", "apps/blocks")):
             name = "miso_" + name
+        if where.startswith("tools/"):
+            name = "tools." + name
         if called(file) != name:
             wrong[where].append(f"{where} is called `{called(file)}`: its path makes it `{name}`")
         if where.startswith("apps/") and where.count("/") > 2 and not side(where) and where != CRASH_TESTER \
@@ -569,7 +572,7 @@ def layout():
     for folder in sorted(ROOT.iterdir()):
         if folder.is_dir() and folder.name not in (*TOPS, "build") and not folder.name.startswith("."):
             if any(folder.rglob("*.blood")):
-                wrong[folder.name].append(f"{folder.name}/: packages are in apps/APP or in pkg/")
+                wrong[folder.name].append(f"{folder.name}/: packages are in apps/APP, in pkg/ or in tools/")
 
     def app(where):
         return where.split("/")[1] if where.startswith("apps/") else None
@@ -647,7 +650,7 @@ def is_plain(where, folder):
 def uses():
     """What is wrong with who uses whom, by package and rule."""
     asked = subprocess.run(
-        [ROOT / "b", "map", *TOPS, "--deps", "--json", "--limit", "100000"], capture_output=True, text=True
+        [ROOT / "b", "map", *(top for top in TOPS if (ROOT / top).is_dir()), "--deps", "--json", "--limit", "100000"], capture_output=True, text=True
     )
     if asked.returncode:
         sys.exit(f"style: blood map did not run\n{(asked.stdout + asked.stderr)[-2000:]}")
@@ -683,8 +686,8 @@ def uses():
         deps, tests = (declared(manifest.read_text(), field) for field in ("deps", "test_deps"))
         for name in sorted(deps - used[where]):
             wrong[where].append(f"{where}/package.blood names `{name}`, which only its tests use, if anything")
-        # A package of an app needs no row: its kind says what it may use.
-        if where.startswith("apps/") and where not in listed:
+        # A package of an app needs no row: its kind says what it may use. A tool uses what it likes.
+        if where.startswith(("apps/", "tools/")) and where not in listed:
             continue
         if {a for a, _ in names(listed.get(where, ""))} != deps | tests:
             wrong[where].append(f"{where}: docs/STRUCTURE.md and package.blood name different packages")
