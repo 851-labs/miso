@@ -14,10 +14,10 @@ echo "$version" | grep -Eqx '(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}' || { echo "$
 # The app compares its own number with those of the releases.
 inside=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$root/$at")
 [ "$inside" = "$version" ] || { echo "$at says $inside, and apps/$app/VERSION $version" >&2; exit 1; }
-notes=apps/$app/NOTES.md
-[ "$(head -1 "$root/$notes")" = "# $name $version" ] || { echo "$notes isn't about $name $version" >&2; exit 1; }
 echo "name=$name"
 echo "version=$version"
 echo "tag=$app-v$version"
 # `updates.App.file` looks for this name.
-echo "file=$(echo "$name" | tr ' ' '-')-$version"
+file=$(echo "$name" | tr ' ' '-')-$version
+sh "$root/scripts/release/notes.sh" "$app" "$version" "$file" >/dev/null
+echo "file=$file"
