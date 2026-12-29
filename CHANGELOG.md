@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The button that closes a round tab is a circle under the pointer, in the Metal prototype.
 - Code in a text that goes on in the next line has the same room around both parts, and a flag such as `--force` stays whole, in the Metal prototype.
 - Show the keys that send a message as ↩ and ⌘↩ in the settings of Miso, in the Metal prototype.
 - The lines that stay at the top of the code editor end in a thin line, where nothing lies over the code, in the Metal prototype.
