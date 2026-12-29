@@ -38,7 +38,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The settings of Miso, and what each of them does | `apps/build-app/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/build-app/shared/conversation`. `book.blood` there has all of them |
 | What a window sees of the files on the Mac of the agents | `apps/build-app/shared/files`, answered in `apps/build-app/server/runs/looks.blood` |
-| The terminals of Miso | `apps/build-app/client/files/terms.blood` for the tabs, `apps/build-app/shared/shells` for what a window can do with them, and `pkg/shell/kept` for what both ends say and for their screens |
+| The terminals of Miso | `apps/build-app/client/files/terms.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/kept` has what both ends say and their screens |
 | What a turn changed on the disk, and undoing it | `apps/build-app/server/changes`, with the only calls that write into a project in its `files.c`. `apps/build-app/server/runs/changes.blood` asks it around each turn |
 | Forks of a chat, going back in it, and turns that run again | `apps/build-app/shared/conversation/branches.blood` |
 | What a harness is told and what its words mean, and how it is run | `apps/build-app/server/harness`, and `apps/build-app/server/runs` |

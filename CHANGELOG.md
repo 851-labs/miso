@@ -6,6 +6,7 @@
 - The bar that finds text is a capsule of glass over the text, with round fields.
 - The line under a link is there as soon as the pointer is, and goes with it, without growing.
 - A copy or another job of the File Explorer can go on when you quit. The next window shows how far it is, asks what it has to ask, and can undo it. Before you quit you choose whether it goes on or stops.
+- The shells beside the chats of Miso go on when Miso, or the program that runs its agents, is replaced or crashes.
 - The shells of Miso Terminal go on when its window closes, the app quits or it crashes, and the next window has them with everything they wrote. Quit and End Shells, Option-Command-Q, ends them. In a pane of the multiplexer they still end with the pane.
 - The server of Miso keeps no more than a little for a window that stops reading, and the window has the whole chat afterwards.
 - A terminal that shows in two windows of Miso has the size of the one that you use, and both show the same text.

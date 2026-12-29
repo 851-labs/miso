@@ -12,7 +12,7 @@ multiplexer)
     version=$(cat "$root/apps/multiplexer/VERSION")
     ;;
 build-app)
-    name=Miso id=com.dylanplayer.miso.build inside="build_app build_app.server"
+    name=Miso id=com.dylanplayer.miso.build inside="build_app build_app.server shell.server"
     version=$(plutil -extract version raw "$root/apps/build-app/miso.json")
     ;;
 *) echo "Usage: ./b app [build-app | multiplexer] [--install]" >&2; exit 2 ;;
@@ -79,7 +79,11 @@ sign() {
 }
 # What is inside comes first: the signature of the app covers it.
 for program in $inside; do
-    if [ "$program" != "$main" ]; then sign "$id.${program##*.}" "$new/Contents/MacOS/$program"; fi
+    case "$program" in
+    "$main") ;;
+    shell.server) sign "$id.shells" "$new/Contents/MacOS/$program" ;;
+    *) sign "$id.${program##*.}" "$new/Contents/MacOS/$program" ;;
+    esac
 done
 sign "$id" "$new"
 codesign --verify --deep --strict "$new"

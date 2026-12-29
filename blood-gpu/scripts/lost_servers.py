@@ -1,8 +1,9 @@
-"""Ends the servers of Miso Code, Miso Git and Miso Terminal, and the apps, in the middle of their work, and looks for what is lost
-or left behind. ./b crash-trials runs it.
+"""Ends the servers of Miso, Miso Code, Miso Git and Miso Terminal, and the apps, in the middle of their
+work, and looks for what is lost or left behind. ./b crash-trials runs it.
 
 The apps have no window, and everything happens in a new folder in the temporary directory.
 """
+import json
 import os
 import pathlib
 import shutil
@@ -14,6 +15,8 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 wrong = []
+# What `./b drive` calls an app, where that is something else.
+NAMES = {"build": "build-app"}
 
 
 def drive(*words):
@@ -27,6 +30,7 @@ def check(what, is_so, more=""):
     if not is_so:
         wrong.append(what)
         print(more() if callable(more) else more)
+    return is_so
 
 
 def until(what, seconds=10):
@@ -218,13 +222,76 @@ def lost_shells(app, home, keeper):
     app.stop()
 
 
+def build(top):
+    """Miso itself, with a chat that has no agent: a shell beside it, the server of the chats, and the one of the shells."""
+    folder, data, home = top / "lamp", top / "data", top / "home"
+    for one in (folder, data / "chats", home):
+        one.mkdir(parents=True)
+    data.chmod(0o700)
+    chat = {"id": {"text": "1"}, "harness": "Codex", "folder": str(folder), "title": "Lamp work", "changed": int(time.time())}
+    (data / "chats/1.chat").write_text("Miso Agents 3\n" + json.dumps({"chat": chat}))
+    # Without a home there are no agents to find.
+    os.environ["MISO_PERSON_HOME"] = str(home)
+    shells_in = data / "shells"
+    keeper = lambda: int((shells_in / "server.pid").read_text()) if (shells_in / "server.pid").exists() else 0
+    try:
+        shells_beside(App("build-app", "--data", data), folder, data, keeper)
+    finally:
+        del os.environ["MISO_PERSON_HOME"]
+        subprocess.run([ROOT / "build/shell.server", "--end", "--data", shells_in])
+        # That of the chats goes on without a window, for the agents.
+        if (data / "server.pid").exists():
+            os.kill(int((data / "server.pid").read_text()), signal.SIGTERM)
+
+
+def shells_beside(app, folder, data, keeper):
+    chats = lambda: int((data / "server.pid").read_text()) if (data / "server.pid").exists() else 0
+    check("the chat is there", app.shows("Lamp work"), app.said)
+    check("nothing runs shells yet", not keeper())
+    app.do("press Lamp work, Codex", "key cmd+t")
+    check("a terminal can be opened", app.shows("Terminal"), app.tree)
+    app.do("key enter")
+    check("the shell runs", until(lambda: keeper() and children(keeper())), app.tree)
+    # Otherwise what is typed would be a message to an agent.
+    if not until(lambda: in_terminal(app)):
+        return check("the terminal has the keyboard", False, app.tree)
+    app.do("type i=0; while sleep 0.1; do i=$((i+1)); echo $i > count; echo count $i; done", "key enter")
+    count = lambda: int((folder / "count").read_text().strip() or 0) if (folder / "count").exists() else 0
+    check("a counter runs, in the folder of the chat", until(lambda: count() > 3), app.tree)
+    (was, again) = (chats(), keeper())
+    os.kill(was, signal.SIGKILL)
+    check("the chats get another server", until(lambda: chats() not in (0, was) and is_running(chats())), app.tree)
+    at = count()
+    check("the counter goes on", until(lambda: count() > at + 5) and keeper() == again)
+    check("the window still shows it", app.shows(f"count {count()}"), app.tree)
+    os.kill(app.pid, signal.SIGKILL)
+    until(lambda: not is_running(app.pid))
+    at = count()
+    check("it goes on when the app is lost too", until(lambda: count() > at + 5))
+    drive("stop", app.name)
+    app = App("build-app", "--data", data)
+    app.shows("Lamp work")
+    app.do("press Lamp work, Codex")
+    check("the next window has its tab", app.shows('radio group "Tabs"'), app.tree)
+    app.do("key ctrl+tab")
+    check("the next window has what it wrote before", app.shows(f"count {at}"), app.tree)
+    if check("the terminal has the keyboard there too", until(lambda: in_terminal(app)), app.tree):
+        app.do("key ctrl+c", "type echo three > third", "key enter")
+        check("it hears what is typed there", until((folder / "third").exists), app.tree)
+    app.stop()
+
+
+def in_terminal(app):
+    return any('text entry area "Terminal"' in line and "(focused)" in line for line in app.tree().splitlines())
+
+
 def main():
-    for part in (code, git, terminal):
+    for part in (code, git, terminal, build):
         top = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix=f"miso-lost-{os.getpid()}-")))
         try:
             part(top)
         finally:
-            drive("stop", f"lost-{part.__name__}-{os.getpid()}")
+            drive("stop", f"lost-{NAMES.get(part.__name__, part.__name__)}-{os.getpid()}")
             shutil.rmtree(top, ignore_errors=True)
     print(f"{len(wrong)} faults")
     return 1 if wrong else 0
