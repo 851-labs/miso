@@ -80,6 +80,10 @@ macOS remembers which folders an app may open by who signed it. The apps are sig
 
 The apps in the panes need no such signature. The multiplexer starts them, so macOS holds it responsible for what they open. One that is started from a terminal counts as the terminal.
 
+## Miso on Linux
+
+`sh apps/build-app/linux/install.sh`, run on Linux, builds Miso, puts it into `/opt/miso` and makes launchers for it and for its made-up chats. Run it again after a change. It says what is missing, and `pkg/ui/README.md` names the packages. Only this app is there on Linux so far, and `./b` itself still expects a Mac. What the host does differently is under “Linux” in `docs/ENGINE.md`.
+
 ## Flags
 
 A section can follow without `--page`.
