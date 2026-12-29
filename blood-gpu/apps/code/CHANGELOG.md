@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: stopping Codex could start the same message again.
+
 ## 0.3.1 · 2026-12-29
 
 - Updates arrive also where many people share one internet connection.
