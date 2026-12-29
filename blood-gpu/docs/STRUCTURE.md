@@ -26,6 +26,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The tiles beside the pages of the settings | `scripts/page_icons.py`, which draws them for `pkg/settings/page_icons` |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/kept` where they outlive a window, `pkg/shell/far` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
 | The terminal of Miso Code | `apps/code/client/console` |
+| An open file of Miso Code: its text, its picture, saving it | `apps/code/client/document`. `apps/code/client/tabs` has all that are open, and `apps/code/client/crumbs` the path over them |
 | The windows of Miso Terminal | `apps/terminal/client`. `apps/terminal/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature |
 | The files of the whole Mac, for the File Explorer | `apps/file-explorer/shared/browser`, and `apps/file-explorer/client/outside` for Quick Look, the clipboard, sharing and drags out. `apps/file-explorer/client/panels` and `apps/file-explorer/client/drags` do what needs the window. `apps/file-explorer/client/views` remembers how each folder is shown |
