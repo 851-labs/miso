@@ -7,7 +7,9 @@ name=$1
 shift
 if [ ! -f "$root/tools/$name/main.blood" ]; then echo "There is no tool $name in tools/" >&2; exit 2; fi
 made=$root/build/tools/$name
-if [ ! -x "$made" ] || [ -n "$(find "$root/tools/common" "$root/tools/$name" "$root/workspace.blood" -newer "$made" | head -1)" ]; then
+# Its own package and those of tools/ that it names. What those name themselves isn't looked at.
+code=$(grep -o '"tools\.[a-z_]*"' "$root/tools/$name/package.blood" | tr -d '"' | tr . /)
+if [ ! -x "$made" ] || [ -n "$(cd "$root" && find $code workspace.blood -newer "$made" | head -1)" ]; then
     mkdir -p "$root/build/tools"
     # The caller's folder and home stay as they are.
     (
