@@ -25,7 +25,7 @@ struct UiOutline {
     // UI_OUTLINE_EVEN_ODD added where overlaps cut holes. Its units are those of the grid, it has no weights, and all
     // of its box is the image: as tall as 16/13 of the point size, on whole pixels. So a grid of 16 is sharp at the
     // 13 points of controls, and layers of separate symbols with the same box lie exactly over one another.
-    // With steps there is no grid: it has weights as any other symbol, and only the cover of each layer counts.
+    // With steps there is no grid: it has weights as any other symbol. Its colors are those of Regular.
     const uint8_t *layers;
     // The color of each layer as 0xRRGGBB, for `ui.IconTint.Native`. With any other tint they are left out.
     const uint32_t *inks;

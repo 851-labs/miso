@@ -5,7 +5,7 @@ Run it after a change to Harness.xcassets: python3 scripts/harness-marks.py
 
 Every set holds three drawings, Ultralight, Regular and Black, whose points lie on straight lines. So the
 Regular drawing and the way to Black say everything, for any weight. A path with an opacity is a layer in a
-lighter tone.
+lighter tone. A gradient called Regular-S-colors, in the units of that drawing, has the colors of its maker.
 """
 import re
 from pathlib import Path
@@ -45,6 +45,18 @@ def drawing(svg: str, weight: str) -> tuple[str, list[float], float, list[int]]:
     return commands, [float(n) for n in re.findall(r"-?[\d.]+", path)], right - left, covers if toned else []
 
 
+def fade(svg: str) -> str:
+    """The gradient of a mark that has one, as the last fields of its outline."""
+    found = re.search(r'<linearGradient id="Regular-S-colors"([^>]*)>(.*?)</linearGradient>', svg, re.S)
+    if not found:
+        return ""
+    x1, y1, x2, y2 = (number(float(re.search(rf' {name}="([^"]*)"', found[1])[1])) for name in ("x1", "y1", "x2", "y2"))
+    stops = re.findall(r'<stop offset="([^"]*)" stop-color="#(\w{6})"/>', found[2])
+    inks = ", ".join(f"{{ {float(at)}f, 0x{ink} }}" for at, ink in stops)
+    return (f"\n      (const UiOutlineFade[]){{ {{ 0, {len(stops)}, {{ {x1}, {y1} }}, {{ {x2}, {y2} }},\n"
+            f"          {{ {inks} }} }}, {{ 0 }} }}, NULL")
+
+
 def number(value: float) -> str:
     return f"{value:.3f}".rstrip("0").rstrip(".").replace("-0.", "-.").removeprefix("0") or "0"
 
@@ -61,6 +73,9 @@ def main() -> None:
         points = ",".join(number(b) for b in regular[1])
         steps = ",".join(number(c - b) for b, c in zip(regular[1], black[1]))
         layers = f", (const uint8_t[]){{ {', '.join(map(str, regular[3]))} }}" if regular[3] else ""
+        colors = fade(svg)
+        if colors:
+            layers = (layers or ", NULL") + ", NULL," + colors
         width, step = number(regular[2]), number(black[2] - regular[2])
         widths.append(f'        "{folder.stem}" => ({regular[2]:.1f}, {black[2] - regular[2]:.3f})\n')
         marks.append(f'    {{ "{folder.stem}", {{ 0, {TOP}, {width}, {HEIGHT} }}, {step}, false, "{regular[0]}",\n'

@@ -117,6 +117,28 @@ static void outline_mesh(CGContextRef ctx, const UiOutline *k, const UiOutlineMe
     CFRelease(bytes);
 }
 
+/// Fills the path of the context as layer `at` of `k`, `s` pixels to a unit. Without `colored` it is only a cover.
+static void outline_fill(CGContextRef ctx, const UiOutline *k, uint8_t at, bool colored, double s) {
+    const uint8_t layer = k->layers ? k->layers[at] : 100u;
+    const bool even_odd = k->even_odd || layer & UI_OUTLINE_EVEN_ODD;
+    const UiOutlineFade *fade = colored ? k->fades : NULL;
+    while (fade && fade->count && fade->layer != at) fade++;
+    const UiOutlineMesh *mesh = colored ? k->meshes : NULL;
+    while (mesh && mesh->side && mesh->layer != at) mesh++;
+    if (fade && fade->count) {
+        outline_fade(ctx, k, fade, s, even_odd);
+    } else if (mesh && mesh->side) {
+        outline_mesh(ctx, k, mesh, s, even_odd);
+    } else {
+        CGFloat c[4] = { 0.0, 0.0, 0.0, (layer & 0x7f) / 100.0 };
+        if (colored && k->inks) outline_ink(k->inks[at], c[3], c);
+        CGColorRef fill = CGColorCreateSRGB(c[0], c[1], c[2], c[3]);
+        CGContextSetFillColorWithColor(ctx, fill);
+        CGColorRelease(fill);
+        if (even_odd) CGContextEOFillPath(ctx); else CGContextFillPath(ctx);
+    }
+}
+
 static void draw_layers(CGContextRef ctx, const UiOutline *k, bool colored, double px, double real_w, double real_h) {
     double s = outline_unit(k, px);
     s *= fmin(1.0, fmin(real_w / (k->view_box[2] * s), real_h / (k->view_box[3] * s)));
@@ -124,26 +146,10 @@ static void draw_layers(CGContextRef ctx, const UiOutline *k, bool colored, doub
     double left = round((real_w - k->view_box[2] * s) / 2.0), low = round((real_h - k->view_box[3] * s) / 2.0);
     CGContextTranslateCTM(ctx, left + k->view_box[2] * s / 2.0, low + k->view_box[3] * s / 2.0);
     OutlineCursor from = { k->commands, k->at, NULL };
-    const uint32_t *ink = colored ? k->inks : NULL;
-    const UiOutlineFade *fade = ink ? k->fades : NULL;
-    const UiOutlineMesh *mesh = ink ? k->meshes : NULL;
-    for (const uint8_t *layer = k->layers; *from.command; layer++) {
+    for (uint8_t at = 0; *from.command; at++) {
         CGPathRef path = outline_path(k, &from, 0.0, s);
         CGContextAddPath(ctx, path);
-        double cover = (*layer & 0x7f) / 100.0;
-        bool even_odd = *layer & UI_OUTLINE_EVEN_ODD;
-        if (fade && fade->count && fade->layer == layer - k->layers) {
-            outline_fade(ctx, k, fade++, s, even_odd);
-        } else if (mesh && mesh->side && mesh->layer == layer - k->layers) {
-            outline_mesh(ctx, k, mesh++, s, even_odd);
-        } else {
-            CGFloat c[4] = { 0.0, 0.0, 0.0, cover };
-            if (ink) outline_ink(ink[layer - k->layers], cover, c);
-            CGColorRef fill = CGColorCreateSRGB(c[0], c[1], c[2], c[3]);
-            CGContextSetFillColorWithColor(ctx, fill);
-            CGColorRelease(fill);
-            if (even_odd) CGContextEOFillPath(ctx); else CGContextFillPath(ctx);
-        }
+        outline_fill(ctx, k, at, colored, s);
         CGPathRelease(path);
     }
 }
@@ -173,12 +179,12 @@ static void draw_outline(CGContextRef ctx, const UiOutline *k, uint8_t weight, b
     CGContextTranslateCTM(ctx, x, y);
     CGContextScaleCTM(ctx, fit, fit);
     from = (OutlineCursor){ k->commands, k->at, k->step };
-    for (const uint8_t *layer = k->layers; *from.command;) {
+    // Its fades grow with it, as its width does.
+    const double grown = s * (1.0 + k->width_step * heavy / k->view_box[2]);
+    for (uint8_t at = 0; *from.command; at++) {
         CGPathRef path = outline_path(k, &from, heavy, s);
         CGContextAddPath(ctx, path);
-        const uint8_t cover = layer ? *layer++ : 100u;
-        CGContextSetGrayFillColor(ctx, 0.0, (cover & 0x7f) / 100.0);
-        if (k->even_odd || cover & UI_OUTLINE_EVEN_ODD) CGContextEOFillPath(ctx); else CGContextFillPath(ctx);
+        outline_fill(ctx, k, at, colored, grown);
         CGPathRelease(path);
     }
 }
