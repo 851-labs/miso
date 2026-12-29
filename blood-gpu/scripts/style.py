@@ -127,7 +127,8 @@ KINDS = {
 CRASH_TESTER = "plugins/file-explorer/server/crash-tester"
 # The sides of an app, by the first folder in it. The two ends only know what is in `shared`, so that they can be two
 # programs, and even on two computers.
-SIDES = {"client": {"client", "shared"}, "server": {"server", "shared"}, "shared": {"shared"}}
+# `samples` plays the server for the client. Only `main` and tests use it, and it takes the book of the server.
+SIDES = {"client": {"client", "shared"}, "server": {"server", "shared"}, "shared": {"shared"}, "samples": {"samples", "server", "shared"}}
 MAY_USE = {"model": {"model"}, "screens": {"model", "screens"}, "live": {"model", "live"}}
 # The lines of blood lint that count.
 COUNTED = re.compile(r": (?:warning lint\[|advice lint\[(?:unused_needs|unused_fails)\])")
@@ -165,7 +166,7 @@ def is_app(where):
 
 
 def side(where):
-    """`client`, `server` or `shared`, for a package in one of these folders of an app. The crash tester is of both ends."""
+    """`client`, `server`, `shared` or `samples`, for a package in one of these folders of an app. The crash tester is of both ends."""
     if where == CRASH_TESTER:
         return None
     first = where.split("/")[2] if in_feature(where) else None

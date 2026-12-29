@@ -30,18 +30,18 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Going to where a name comes from in Miso Text, and back | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/names` reads the code and knows the answers |
 | An open file of Miso Text: its text, its picture, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/crumbs` the path over them |
 | The windows of the terminal | `plugins/terminal/client`. `pkg/shell/server` is the program that has its shells |
-| Made-up data for galleries and tests | `samples` in each feature |
+| Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
 | The files of the whole Mac, for the File Explorer | `plugins/file-explorer/shared/browser`, and `plugins/file-explorer/client/outside` for Quick Look, the clipboard, sharing and drags out. `plugins/file-explorer/client/panels` and `plugins/file-explorer/client/drags` do what needs the window. `plugins/file-explorer/client/views` remembers how each folder is shown |
 | The list, the icon grid, the columns and the gallery of the File Explorer | `plugins/file-explorer/client/layouts` draws them for any names. `plugins/file-explorer/client/browser` fills them with files |
 | The program that touches the files for the File Explorer | `plugins/file-explorer/server`. It has no window, and `plugins/file-explorer/shared/browser/asked.blood` is what both ends agree on |
 | The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `plugins/file-explorer/server/crash-tester`. It has no window |
 | Branches, commits and changes of a git repository | `plugins/git/shared/repository`, and `plugins/git/server` for the program that runs git |
 | The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
-| The chats with agents, and everything about them that needs no program and no disk | `apps/code/shared/book` has all of them, and `apps/code/shared/conversation` the words for one |
+| The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/book` has all of them, and `apps/code/shared/conversation` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/looks` |
 | The terminals of Miso Code | `apps/code/client/files/terms.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/kept` has what both ends say and their screens |
 | What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/runs/changes.blood` asks it around each turn, and `apps/code/server/looks/undoing.blood` when a window does |
-| Forks of a chat, going back in it, and turns that run again | `apps/code/shared/book/branches.blood`, and `branches.blood` in `apps/code/shared/conversation` says where one can |
+| Forks of a chat, going back in it, and turns that run again | `apps/code/server/book/branches.blood`, and `branches.blood` in `apps/code/shared/conversation` says where one can |
 | What a harness is told and what its words mean, and how it is run | `apps/code/server/harness`, and `apps/code/server/runs`. What is installed is found in `apps/code/server/installed`, and what all of them know together is in `apps/code/server/state` |
 | A control, a color, a font size | `pkg/kit` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
