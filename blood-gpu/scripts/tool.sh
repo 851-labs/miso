@@ -17,8 +17,10 @@ if [ ! -x "$made" ] || [ -n "$(cd "$root" && find $code workspace.blood -newer "
         . "$root/scripts/compiler-env.sh"
         cd "$root"
         "$blood" pkg fetch >/dev/null
-        "$blood" build "tools.$name.main" -o "$made.new" >&2
-        mv "$made.new" "$made"
+        echo "Building the tool $name" >&2
+        # Two at once each make their own, and the last one stays.
+        said=$("$blood" build "tools.$name.main" -o "$made.$$" 2>&1) || { echo "$said" >&2; exit 1; }
+        mv "$made.$$" "$made"
     )
 fi
 MISO_ROOT=$root exec "$made" "$@"
