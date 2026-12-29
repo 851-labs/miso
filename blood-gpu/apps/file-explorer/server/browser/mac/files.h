@@ -32,7 +32,7 @@ enum { KIND_FOLDER, KIND_FILE, KIND_PACKAGE, KIND_VOLUME, KIND_LINK_FOLDER, KIND
 enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_SHORT = 8, FLAG_AWAY = 16 };
 // Copies are made under such a name, and nobody is shown one. The numbers of `graves.blood`.
 #define PART_PREFIX ".miso-copy-"
-// In the app's own folder: an alias before it goes to its place. The numbers of `jobs.blood`.
+// In the app's own folder: an alias before it goes to its place. The numbers of `mac.blood`.
 #define ALIAS_PREFIX "Alias-"
 
 @interface MisoNews : NSObject {

@@ -1,7 +1,7 @@
 // The mailbox that all news comes through, and the folders that are looked at. Each look has a queue of its own: it
 // reads the folder there, and hears there what other programs change.
 #include "files.h"
-#include "../../../../pkg/disk/hear.h"
+#include "../../../../../pkg/disk/hear.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -282,7 +282,7 @@ void files_told(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t le
     }
 }
 
-// Whose files these are. The numbers of `worker.blood`.
+// Whose files these are. The numbers of `mac.blood`.
 enum { BOX, KEPT_BOX, PERSON, AS_IF_PERSON };
 // 0 without folders to stay in. `hearing` is one of `HEAR_…`.
 uint64_t files_new(const uint8_t *folders, size_t length, uint64_t hearing, uint64_t whose) {
