@@ -30,7 +30,7 @@ priv struct Running {
 }
 
 /// A seat with somebody in it, and the last round of `worker.Line.settle` that they asked about.
-priv struct Taken { seat: u64, visit: u64, round: u64 = 0 }
+priv struct Taken { seat: u64, visit: u64, round: u64 = 0, minds: Minds = Minds {} }
 
 pub struct Hall {
     priv book: build_app.shared.conversation.Book = build_app.shared.conversation.Book.new()
@@ -51,54 +51,6 @@ pub struct Hall {
     priv made: u64 = 0
     /// Turns that the next free task takes.
     priv ready: Vec<Turn> = []
-}
-/// What the tasks wait for.
-pub shareable service Bells {
-    /// There is news for this seat.
-    fn ring(seat: u64)
-    /// Each of these is false when its task was cancelled.
-    fn wait(seat: u64) -> bool
-    /// There is a turn to run. Each call lets one task go on.
-    fn begin()
-    fn wait_turn() -> bool
-    /// The same for what a window wants to see.
-    fn look()
-    fn wait_look() -> bool
-    /// The same for a folder to read ahead.
-    fn ahead()
-    fn wait_ahead() -> bool
-}
-pub layer Bells.New: Bells {
-    let seats: Vec<std.sync.Channel<()>> = new_bells()
-    let turns: std.sync.Channel<()> = std.sync.Channel.unbounded<()>()
-    // As many as questions can wait, see `MOST_LOOKS`.
-    let looks: std.sync.Channel<()> = std.sync.Channel.unbounded<()>()
-    // One ring is enough, as all folders are read then.
-    let folders: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
-    defer end_bells(move seats, move turns, move looks, move folders)
-    fn ring(seat: u64) { let _ = seats[seat].try_send(()) }
-    fn wait(seat: u64) -> bool { (try seats[seat].recv()) is .Ok(_) }
-    fn begin() { let _ = turns.try_send(()) }
-    fn wait_turn() -> bool { (try turns.recv()) is .Ok(_) }
-    fn look() { let _ = looks.try_send(()) }
-    fn wait_look() -> bool { (try looks.recv()) is .Ok(_) }
-    fn ahead() { let _ = folders.try_send(()) }
-    fn wait_ahead() -> bool { (try folders.recv()) is .Ok(_) }
-}
-priv fn new_bells() -> Vec<std.sync.Channel<()>> {
-    let all = Vec.new_linear<std.sync.Channel<()>>()
-    // One ring is enough for whoever looks after it.
-    for _ in 0..SEATS { all.push_linear(std.sync.Channel.new<()>(1)) }
-    move all
-}
-priv fn end_bells(
-    move seats: Vec<std.sync.Channel<()>>, move turns: std.sync.Channel<()>, move looks: std.sync.Channel<()>
-    move folders: std.sync.Channel<()>
-) {
-    for bell in move seats { std.sync.Channel.release(move bell) }
-    std.sync.Channel.release(move turns)
-    std.sync.Channel.release(move looks)
-    std.sync.Channel.release(move folders)
 }
 
 /// With the chats that were kept. It lives in a lock, and whoever changes it calls `tell` after that.
@@ -212,7 +164,26 @@ fn Hall.wants(mut r: Hall, move q: Question) -> bool {
 fn Hall.next_look(mut r: Hall) -> Option<Question> { r.looks.try_remove(0) }
 /// The answer goes to whoever asked, if they are still there.
 fn Hall.show(mut r: Hall, q: Question, move answer: build_app.shared.files.Answer) {
-    if r.is_there(q.seat, q.visit) { r.book.show(q.seat, q.ticket, move answer) }
+    if !r.is_there(q.seat, q.visit) { return }
+    for s in mut r.seats { if s.seat == q.seat { s.minds.gets(answer) } }
+    r.book.show(q.seat, q.ticket, move answer)
+}
+/// What each window shows of the disk.
+fn Hall.minded(r: Hall) -> Vec<Minded> {
+    let out: Vec<Minded> = []
+    for s in r.seats { out.append_move(s.minds.all()) }
+    out
+}
+/// Tells each window what is different from what it has. Gives the seats with news.
+fn Hall.tell_different(mut r: Hall, places: Vec<Place>, hears: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..r.seats.len() {
+        let news = r.seats[i].minds.news(places, hears)
+        if news.is_empty() { continue }
+        out.push(r.seats[i].seat)
+        for n in move news { r.book.tell_files(r.seats[i].seat, move n) }
+    }
+    out
 }
 fn Hall.show_changes(mut r: Hall, q: Question, move answer: build_app.shared.conversation.ChangeAnswer) {
     if r.is_there(q.seat, q.visit) { r.book.show_changes(q.seat, q.ticket, move answer) }
@@ -234,6 +205,7 @@ pub fn leave(hall: std.sync.Mutex<Hall>, seat: u64) needs { Bells } {
         r.seats.retain { s => s.seat != seat }
         r.looks.retain { q => q.seat != seat }
     }
+    Bells.mind()
     tell(hall)
 }
 pub fn ask(
@@ -244,6 +216,10 @@ pub fn ask(
         let i = r.seats.find_index({ s => s.seat == seat }) ?? return false
         if asked.ask is .Settle(round) { r.seats[i].round = round }
         if asked.ask is .Ready(folder) { r.wants_ahead(folder) }
+        if asked.ask is .Look(.Mind(shown)) {
+            r.seats[i].minds.take(shown)
+            return false
+        }
         if asked.ask is .Look(ask) {
             let (visit, ticket) = (r.seats[i].visit, asked.ticket)
             if r.wants(Question { seat, visit, ticket, ask: .Look(ask.clone()) }) { return true }
@@ -259,6 +235,7 @@ pub fn ask(
     }
     if looks { Bells.look() }
     if asked.ask is .Ready(_) { Bells.ahead() }
+    if asked.ask is .Look(.Mind(_)) { return Bells.mind() }
     tell(hall)
 }
 /// The last round, and everything that this seat hasn't heard.

@@ -16,10 +16,10 @@ pub struct State {
     /// The person's home, which has a short name.
     pub home: str
     priv tree: kit.tree.State
-    /// The folders whose entries are known, so that they can be read again.
+    /// The folders that were asked for and are there, so that they can be read again.
     priv listed: Vec<str> = []
-    /// What was in them, also what doesn't show.
-    priv known: Vec<(str, Vec<build_app.shared.files.Entry>)> = []
+    /// What was in them.
+    priv known: Vec<Folder> = []
     priv waiting: Vec<Listing> = []
     /// The path to choose once the folders around it are there.
     priv seeks: str = ""
@@ -71,7 +71,10 @@ pub fn Print.options(o: Print) -> editor.Options {
 }
 /// The id of the conversation in the strip. Those of the files begin with a slash.
 const CHAT: str = "chat"
-priv struct Listing { ticket: core.Ticket, folder: str }
+/// With `again` the folder changed since it was asked for, so that the answer may be too old.
+priv struct Listing { ticket: core.Ticket, folder: str, again: bool = false }
+/// What is in a folder, also what doesn't show. The version is 0 if it couldn't be read.
+priv struct Folder { path: str, entries: Vec<build_app.shared.files.Entry> = [], version: u64 = 0 }
 
 pub enum Msg {
     Tree(kit.tree.Msg), Strip(kit.strip.TabMsg), Carry(kit.reorder.CarryMsg), Path(kit.bars.BarMsg)
@@ -117,7 +120,7 @@ pub fn State.read_with(mut s: State, o: Print, now: u64) {
     s.print = o
     for f in mut s.files { f.text.choose(o.options()) }
     if !fills { return }
-    for (folder, entries) in s.known { s.tree.fill(s.node(folder), nodes_of(folder, entries, o.hidden), now) }
+    for k in s.known { s.tree.fill(s.node(k.path), nodes_of(k.path, k.entries, o.hidden), now) }
 }
 /// How the text of the file that shows looks.
 pub fn State.reads_with(s: State) -> Option<editor.Options> {
@@ -147,10 +150,35 @@ priv fn State.list(mut s: State, folder: str) needs { build_app.shared.files.Loo
     s.waiting.retain { w => w.folder != folder }
     s.waiting.push(Listing { ticket: build_app.shared.files.Look.list(folder), folder: folder.clone() })
 }
-/// The agent has done something, so all that shows is read again.
+/// Reads all that shows again, where nobody tells what is different.
 pub fn State.refresh(mut s: State) needs { build_app.shared.files.Look } {
     for folder in s.listed.clone() { s.list(folder) }
     if s.at(s.shown) is .Some(i) { s.files[i].ask() }
+}
+/// Reads what is different now. What was asked for already is asked for once more when it is there, so that a folder
+/// in which much happens has one question at a time.
+pub fn State.read_different(mut s: State, folders: Vec<str>, files: Vec<str>) needs { build_app.shared.files.Look } {
+    for folder in folders {
+        if !s.listed.contains(folder) { continue }
+        if s.waiting.find_index({ w => w.folder == folder }) is .Some(i) { s.waiting[i].again = true } else {
+            s.list(folder)
+        }
+    }
+    for path in files {
+        let .Some(i) = s.at(path) else { continue }
+        if s.files[i].asked is .Some(_) { s.files[i].again = true } else { s.files[i].ask() }
+    }
+}
+/// What shows, as it was read last, for whoever tells what is different. What is still to come isn't in it.
+pub fn State.shown_now(s: State, with_tree: bool) -> build_app.shared.files.Shown {
+    let folders: Vec<build_app.shared.files.Known> = if with_tree {
+        [build_app.shared.files.Known { path: k.path.clone(), version: k.version } for k in s.known]
+    } else { [] }
+    let files: Vec<build_app.shared.files.Known> = []
+    if s.at(s.shown) is .Some(i) && !(s.files[i].body is .Reading) {
+        files.push(build_app.shared.files.Known { path: s.shown.clone(), version: s.files[i].version })
+    }
+    build_app.shared.files.Shown { folders, files }
 }
 
 fn State.at(s: State, path: str) -> Option<u64> { s.files.find_index({ f => f.path == path }) }
@@ -209,7 +237,8 @@ priv fn State.press(mut s: State, id: str, now: u64) -> bool {
     s.pressed = .Some((id.clone(), now))
     twice
 }
-/// Brings a tab to the front. A file is read again each time, since nobody tells when it changes.
+/// Brings a tab to the front. A file is read again each time, since only of the one that shows it is told when it
+/// changes.
 priv fn State.show(mut s: State, path: str) needs { build_app.shared.files.Look } {
     if path != s.shown { s.rest() }
     s.shown = path.clone()
@@ -302,28 +331,53 @@ priv fn State.hear_any(
     mut s: State, ticket: core.Ticket, answer: build_app.shared.files.Answer, mut cmds: ui.Cmds<Msg>
 ) -> bool needs { build_app.shared.files.Look } {
     if s.looks.find_index({ w => w.ticket == ticket }) is .Some(i) {
-        if s.looks.try_remove(i) is .Some(asked) { s.fill_jump(asked.folder, answer, mut cmds) }
+        let .Some(asked) = s.looks.try_remove(i) else { return true }
+        s.fill_jump(asked.folder, answer, mut cmds)
+        // It can be newer than what the tree has, and nobody tells of it again.
+        if answer is .Listed { entries, version, .. } && s.known.any({ k => k.path == asked.folder }) {
+            s.fill(asked.folder, entries, version, cmds.now())
+        }
         return true
     }
     for f in mut s.files {
         if f.asked == .Some(ticket) {
             f.hear(answer, s.print)
+            if std.mem.replace(mut f.again, false) { f.ask() }
             return true
         }
     }
     let .Some(i) = s.waiting.find_index({ w => w.ticket == ticket }) else { return false }
     let .Some(asked) = s.waiting.try_remove(i) else { return false }
     match answer {
-        .Listed { entries, .. } => s.fill(asked.folder, entries, cmds.now())
-        // What the tree shows of it stays meanwhile.
-        .Failed { why: .Busy | .Lost, .. } => {}
+        .Listed { entries, version, .. } => s.fill(asked.folder, entries, version, cmds.now())
+        // What the tree shows of it stays meanwhile. Without a version it is told again.
+        .Failed { why: .Busy | .Lost, .. } => for k in mut s.known { if k.path == asked.folder { k.version = 0 } }
+        // The folder around it says whether it is back. That of the chat stays, for when it comes.
+        .Failed { why: .Missing | .WrongKind, .. } => if asked.folder != s.root {
+            s.forget(asked.folder)
+            s.tree.remove([asked.folder.clone()])
+            let around = wording.folder_of(asked.folder)
+            if s.listed.contains(around) { s.read_different([around], []) }
+            return true
+        } else { s.lose(asked.folder) }
         .Failed { .. } | .Text { .. } | .Picture { .. } | .Gathered { .. } | .Found { .. } => {
-            s.listed.retain { f => f != asked.folder }
-            s.known.retain { k => k.0 != asked.folder }
-            s.tree.fill(s.node(asked.folder), [])
+            s.lose(asked.folder)
         }
     }
+    if asked.again && s.listed.contains(asked.folder) { s.list(asked.folder) }
     true
+}
+/// A folder can't be read, so it shows nothing until it can.
+priv fn State.lose(mut s: State, folder: str) {
+    s.known.retain { k => k.path != folder }
+    s.known.push(Folder { path: folder.clone() })
+    s.tree.fill(s.node(folder), [])
+}
+/// A folder is gone, with all that was in it.
+priv fn State.forget(mut s: State, folder: str) {
+    s.listed.retain { f => !wording.is_in(f, folder) }
+    s.known.retain { k => !wording.is_in(k.path, folder) }
+    s.waiting.retain { w => !wording.is_in(w.folder, folder) }
 }
 /// With `hidden` also those whose names begin with a dot.
 priv fn nodes_of(folder: str, entries: Vec<build_app.shared.files.Entry>, hidden: bool) -> Vec<kit.tree.Node> {
@@ -364,11 +418,21 @@ priv fn State.fill_jump(mut s: State, folder: str, answer: build_app.shared.file
 priv fn State.node(s: State, folder: str) -> Option<str> {
     if folder == s.root { .None } else { .Some(folder.clone()) }
 }
-priv fn State.fill(mut s: State, folder: str, entries: Vec<build_app.shared.files.Entry>, now: u64)
-    needs { build_app.shared.files.Look } {
+priv fn State.fill(
+    mut s: State, folder: str, entries: Vec<build_app.shared.files.Entry>, version: u64, now: u64
+) needs { build_app.shared.files.Look } {
+    // Of those that aren't here any more nobody tells.
+    for f in s.listed.clone() {
+        if wording.folder_of(f) != folder || f == s.root { continue }
+        let name = wording.file_name(f)
+        if !entries.any({ e => e.is_folder && e.name == name }) { s.forget(f) }
+    }
     s.tree.fill(s.node(folder), nodes_of(folder, entries, s.print.hidden), now)
-    s.known.retain { k => k.0 != folder }
-    s.known.push((folder.clone(), entries.clone()))
+    let next = Folder { path: folder.clone(), entries: entries.clone(), version }
+    // In its place, so that the server isn't told of another order.
+    if s.known.find_index({ k => k.path == folder }) is .Some(i) { s.known[i] = move next } else {
+        s.known.push(move next)
+    }
     if !s.seeks.is_empty() { s.reveal(s.seeks.clone(), now) }
 }
 /// Opens the folders around `path` in the tree and chooses it. It goes on with each folder that arrives.

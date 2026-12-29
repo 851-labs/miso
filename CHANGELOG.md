@@ -11,6 +11,7 @@
 - The shells of Miso Terminal go on when its window closes, the app quits or it crashes, and the next window has them with everything they wrote. Quit and End Shells, Option-Command-Q, ends them. In a pane of the multiplexer they still end with the pane.
 - Menus that Miso draws have the measures of macOS: the same widths, rows and columns, small bold symbols, and shortcuts with a place for each key.
 - The knob of a slider turns into glass, follows the pointer, gives and turns white again exactly as the one of macOS does, in the Metal prototype.
+- The file tree and the open file in Miso show by themselves what any program changes on the disk, also a terminal beside the chat.
 - The server of Miso keeps no more than a little for a window that stops reading, and the window has the whole chat afterwards.
 - A terminal that shows in two windows of Miso has the size of the one that you use, and both show the same text.
 - A program that writes without end in one terminal no longer holds up the other terminals.
