@@ -41,6 +41,19 @@ priv fn hears_of(
 priv fn shows(
     hall: std.sync.Mutex<Hall>, seat: u64, shown: build_app.shared.files.Shown
 ) needs { std.sys.Clock, Bells } { ask(hall, seat, asked(1, .Look(.Mind(shown.clone())))) }
+/// Whether a window that reads what it is told ends up with what is there, and hears nothing more then.
+priv fn settles(hall: std.sync.Mutex<Hall>, seat: u64, folders: [str], files: [str]) -> bool needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Bells, PictureCalls
+} {
+    for _ in 0..8 {
+        let shown = read_now(folders, files)
+        shows(hall, seat, shown)
+        std.tasks.sleep(std.time.millis(1000)) ?? return false
+        let news = take(hall, seat).1
+        if !news.any({ h => h is .Files(.Different { .. }) }) { return read_now(folders, files) == shown }
+    }
+    false
+}
 /// Waits until the watch is on so many folders.
 priv fn until_tops(lookout: std.sync.Mutex<Lookout>, count: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
     let until = worker.clock_millis() + 10_000
@@ -52,6 +65,10 @@ priv fn until_tops(lookout: std.sync.Mutex<Lookout>, count: u64) -> bool needs {
 }
 priv fn let_go(move lookout: std.sync.Mutex<Lookout>) { let _ = std.sync.Mutex.into_inner(move lookout) }
 /// Two windows, with the watch behind them. Says what is wrong.
+///
+/// One write can be told twice: it makes a file with another name first, which gets its own name then. A look between
+/// the two sees a folder that is really different, and the next one has to be told too, or the window would keep that
+/// name.
 priv fn wrongs_heard() -> Vec<str> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Bells, PictureCalls, disk.Watches
 } fails { std.sys.IoError } {
@@ -87,41 +104,45 @@ priv fn wrongs_heard() -> Vec<str> needs {
         for seat in 0..2 { shows(hall, seat, now) }
         std.sys.Fs.write_atomic("$top/src/new.txt", "x")?
         for seat in 0..2 { seen.push(("a new file", hears_of(hall, seat, top, "/src/").0 == ["/src/"])) }
+        for seat in 0..2 { seen.push(("a new file is read", settles(hall, seat, all, ["$top/a.txt"]))) }
         // One watch for both, and only the folder around the others.
         seen.push(("one watch", lookout.with({ l => l.tops.clone() }) == ["$real/work"]))
 
         std.sys.Fs.write_atomic("$top/a.txt", "Bye")?
         let of_file = hears_of(hall, 0, top, "/a.txt").0
-        // Its folder is as it was, unless somebody saw the file that took its place for a moment.
+        // Its folder can be told too, but nothing beside it.
         seen.push(("a file with other text", of_file.contains("/a.txt") && !of_file.contains("/src/")))
-        for seat in 0..2 { shows(hall, seat, read_now(all, ["$top/a.txt"])) }
+        for seat in 0..2 { seen.push(("the text is read", settles(hall, seat, all, ["$top/a.txt"]))) }
 
         // Many changes that nobody took yet are one piece of news.
         for i in 0..300 { std.sys.Fs.write("$top/src/$i", [])? }
         let _ = hears_of(hall, 1, top, "/src/")
         std.tasks.sleep(std.time.millis(1500)) ?? ()
         let (many, times) = hears_of(hall, 0, top, "/src/")
-        seen.push(("many changes at once", many == ["/src/"] && times == 1))
+        seen.push(("many changes at once, $times: ${std.text.join(many, " ")}", many == ["/src/"] && times == 1))
 
         // What git leaves out is written down above it, but another repository has rules of its own.
         for seat in 0..2 { shows(hall, seat, read_now(all, ["$top/a.txt"])) }
         std.sys.Fs.write_atomic("$top/.gitignore", "*.txt\n")?
         let ruled = hears_of(hall, 0, top, "/src/").0
-        seen.push(("rules above", ruled.contains("/") && !ruled.contains("/in/")))
+        seen.push(("rules above: ${std.text.join(ruled, " ")}", ruled.contains("/") && !ruled.contains("/in/")))
         shows(hall, 0, read_now(all, []))
         std.sys.Fs.write("$top/.git/info/exclude", std.bytes.of_str("*.log\n"))?
-        seen.push(("git's own list", hears_of(hall, 0, top, "/src/").0 == ["/", "/src/"]))
+        let listed = hears_of(hall, 0, top, "/src/").0
+        let is_right = listed.contains("/") && listed.contains("/src/") && !listed.contains("/in/")
+        seen.push(("git's own list: ${std.text.join(listed, " ")}", is_right))
 
         // A file elsewhere, that goes and comes back.
         let far = "$real/other/c.txt"
         std.sys.Fs.write_atomic(far, "1")?
-        shows(hall, 0, read_now(all, [far.clone()]))
-        std.tasks.sleep(std.time.millis(1500)) ?? ()
+        seen.push(("a file elsewhere", settles(hall, 0, all, [far.clone()])))
         std.sys.Fs.remove(far)?
         seen.push(("a file that goes", hears_of(hall, 0, real, "/other/c.txt").0 == ["/other/c.txt"]))
         shows(hall, 0, read_now(all, [far.clone()]))
         std.sys.Fs.write_atomic(far, "2")?
         seen.push(("a file that comes back", hears_of(hall, 0, real, "/other/c.txt").0 == ["/other/c.txt"]))
+
+        seen.push(("in the end", settles(hall, 0, all, [far.clone()])))
 
         leave(hall, 0)
         seen.push(("who is left", until_tops(lookout, 1)))
@@ -132,11 +153,13 @@ priv fn wrongs_heard() -> Vec<str> needs {
 }
 test "windows hear once of what is different from what they have, and of nothing else" {
     provide { std.sys.Host, std.tasks.PoolTasks, Bells.New, PictureCalls, disk.Native, disk.Watching(.Looks) } {
-        assert wrongs_heard()? == []
+        let wrongs = wrongs_heard()?
+        if !wrongs.is_empty() { std.r#test.fail_msg(std.text.join(wrongs, ", ")) }
     }
 }
 @tag("real-watch") test "so they do with what macOS tells" {
     provide { std.sys.Host, std.tasks.PoolTasks, Bells.New, PictureCalls, disk.Native, disk.Watching(.System) } {
-        assert wrongs_heard()? == []
+        let wrongs = wrongs_heard()?
+        if !wrongs.is_empty() { std.r#test.fail_msg(std.text.join(wrongs, ", ")) }
     }
 }
