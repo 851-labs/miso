@@ -6,7 +6,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 
 | Folder | What it is |
 |---|---|
-| `apps/build-app` | Build, a window for Claude Code, Codex and OpenCode |
+| `apps/build-app` | Miso, a window for Claude Code, Codex and OpenCode |
 | `apps/code` | Miso Code |
 | `apps/file-explorer` | The File Explorer |
 | `apps/git` | Miso Git |
@@ -33,10 +33,10 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The program that touches the files for the File Explorer | `apps/file-explorer/server`. It has no window, and `apps/file-explorer/shared/browser/asked.blood` is what both ends agree on |
 | The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/file-explorer/server/crash-tester`. It has no window |
 | Branches, commits and changes of a git repository | `apps/git/shared/repository`, and `apps/git/server` for the program that runs git |
-| The settings of Build, and what each of them does | `apps/build-app/client/settings.blood` |
+| The settings of Miso, and what each of them does | `apps/build-app/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/build-app/shared/conversation`. `book.blood` there has all of them |
 | What a window sees of the files on the Mac of the agents | `apps/build-app/shared/files`, answered in `apps/build-app/server/runs/looks.blood` |
-| The terminals of Build | `apps/build-app/client/files/terms.blood` for the tabs, `apps/build-app/shared/shells` for what both ends say, and `apps/build-app/server/runs/shells.blood`, which keeps their screens |
+| The terminals of Miso | `apps/build-app/client/files/terms.blood` for the tabs, `apps/build-app/shared/shells` for what both ends say, and `apps/build-app/server/runs/shells.blood`, which keeps their screens |
 | What a turn changed on the disk, and undoing it | `apps/build-app/server/changes`, with the only calls that write into a project in its `files.c`. `apps/build-app/server/runs/changes.blood` asks it around each turn |
 | Forks of a chat, going back in it, and turns that run again | `apps/build-app/shared/conversation/branches.blood` |
 | What a harness is told and what its words mean, and how it is run | `apps/build-app/server/harness`, and `apps/build-app/server/runs` |
@@ -50,7 +50,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What every app does when it is asked to quit | `pkg/quitting` |
 | The guard before an app that is tried out gets to real files | `pkg/trial` |
 | Files that only this user can read | `pkg/private_files` |
-| What the screens of Build draw alike | `apps/build-app/client/chrome` |
+| What the screens of Miso draw alike | `apps/build-app/client/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/build-app/client/files` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/build-app/client/transcript`. It knows no conversation: `apps/build-app/client/conversation` makes its rows |
 | What is typed for a chat and not sent, from one start to the next | `apps/build-app/client/unsent.blood` says when, and `apps/build-app/client/drafts/live` has the file |
@@ -109,7 +109,7 @@ A folder in `apps` with a `main.blood` that uses `pkg/replay` is an app: `./b NA
 
 ### A setting
 
-In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Build: the same in `apps/build-app/client/settings.blood`. In Miso Code: an entry in `entries()` in `apps/code/client/window/settings/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Code also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In the File Explorer: an entry in `entries()` in `apps/file-explorer/client/settings.blood`, and the line that reads it. In Miso: the same in `apps/build-app/client/settings.blood`. In Miso Code: an entry in `entries()` in `apps/code/client/window/settings/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Code also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 ### A service
 
@@ -165,7 +165,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/multiplexer` | Miso Multiplexer, a window whose panes are apps of other processes | `multiplexer.panes`, `multiplexer.layout.live`, `multiplexer.layout`, `multiplexer.installed.live`, `multiplexer.installed`, `quitting`, `replay`, `kit`, `disk`, `bell`, `worker`, `wording`, `core`, `ui` |
 | `apps/multiplexer/layout` | The tabs of the multiplexer and the panes in them, as plain data | |
 | `apps/multiplexer/installed` | The apps that are installed in the multiplexer, and the service that installs and removes them | `core` |
-| `apps/build-app` | Build, a window for Claude Code, Codex and OpenCode | `ui`, `kit`, `replay`, `build_app.client`, `build_app.client.connection`, `build_app.client.drafts`, `build_app.client.drafts.live`, `build_app.shared.conversation`, `build_app.shared.files`, `build_app.shared.shells`, `settings`, `settings.files`, `disk`, `remote`, `core`, `worker`, `bell` |
+| `apps/build-app` | Miso, a window for Claude Code, Codex and OpenCode | `ui`, `kit`, `replay`, `build_app.client`, `build_app.client.connection`, `build_app.client.drafts`, `build_app.client.drafts.live`, `build_app.shared.conversation`, `build_app.shared.files`, `build_app.shared.shells`, `settings`, `settings.files`, `disk`, `remote`, `core`, `worker`, `bell` |
 | `apps/terminal` | Miso Terminal, shells in tabs | `miso_terminal.client`, `replay`, `shell.far`, `shell`, `remote`, `worker`, `bell`, `ui` |
 | `apps/pixelbook` | Every control of the kit, the editor, the diff and the file views on one page | `replay`, `file_explorer.client.layouts`, `terminal`, `editor`, `diff`, `kit`, `brand`, `pierre_icons`, `material_icons`, `text`, `ui` |
 | `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |

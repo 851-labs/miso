@@ -3,7 +3,7 @@
 ## Unreleased
 
 - The folders of the Material icons open and close bit by bit too, each with its own sign, in the Metal prototype.
-- Miso, the app for Claude Code, Codex and OpenCode, is now called Build. It keeps its chats in `Miso Build` in Application Support.
+- Miso has another bundle identifier, `com.dylanplayer.miso.build`, and keeps its chats in `Miso Build` in Application Support. It doesn’t take over those of an older one. Its code is in `apps/build-app`.
 - Miso: a program that takes the whole terminal, like OpenCode or lazygit, fills it to the edges.
 - Miso: going to another chat shows its tabs at once, without the ones of the last chat gliding over.
 - A chat in Miso moves as one piece: finished work folds up into “Worked for”, new steps open their own room, and nothing jumps or vanishes, in the Metal prototype.

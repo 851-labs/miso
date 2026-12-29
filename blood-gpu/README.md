@@ -4,7 +4,7 @@ Mac apps that draw every pixel of their content with Metal. macOS draws only the
 
 ```sh
 cd blood-gpu
-./b build-app                       # Build, with Claude Code, Codex and OpenCode
+./b build-app                       # Miso, with Claude Code, Codex and OpenCode
 ./b code [FOLDER]                   # Miso Code, on the files of a real folder
 ./b file-explorer                   # the File Explorer
 ./b git                             # Miso Git
@@ -21,7 +21,7 @@ It needs Apple silicon, macOS 15 or later and Xcode's command line tools. It has
 
 | App | What it is | What it works on today |
 |---|---|---|
-| Build | Chats with Claude Code, Codex and OpenCode | Your real agents, which may do everything without asking. `--samples` for made-up chats |
+| Miso | Chats with Claude Code, Codex and OpenCode | Your real agents, which may do everything without asking. `--samples` for made-up chats |
 | Miso Code | An editor for the files of one folder | Real files. It saves for real |
 | File Explorer | Folders and files, with what the Finder does | Made-up files. Real ones only without a window, in a throwaway folder |
 | Miso Git | A git repository, with Lazygit's panels and keys | A made-up repository. Real ones only without a window, in a throwaway folder |

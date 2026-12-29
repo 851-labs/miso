@@ -102,7 +102,7 @@ An app with a `server` folder is two programs. The one with the windows starts t
 | Miso Code | `apps/code/server` | Three of the same program: `files`, `definitions` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
 | Miso Git | `apps/git/server` | One, which alone runs git |
 | Miso Terminal | `apps/terminal/server` | One, with `shell.live` |
-| Build | `apps/build-app/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
+| Miso | `apps/build-app/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
 
 What is lost with each, and what comes back, is in a `remote.Book` in `client/connection`, and in `pkg/shell/far` for shells. For all of them:
 
@@ -112,7 +112,7 @@ What is lost with each, and what comes back, is in a `remote.Book` in `client/co
 - `asked_tests.blood` beside each `PROTOCOL` keeps the number honest, with `remote.proof`.
 - `./b crash-trials` ends the servers and the apps while they work.
 
-In Build:
+In Miso:
 
 - `build_app.server --attach` is what `pkg/remote` starts. It looks for `build_app.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Build`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
 - Folders and files are read by four tasks of the server, without its lock, so a slow disk holds up no message to an agent. The service is `build_app.shared.files.Look`, and it only reads.

@@ -12,7 +12,7 @@ multiplexer)
     version=$(cat "$root/apps/multiplexer/VERSION")
     ;;
 build-app)
-    name=Build id=com.dylanplayer.miso.build inside="build_app build_app.server"
+    name=Miso id=com.dylanplayer.miso.build inside="build_app build_app.server"
     version=$(plutil -extract version raw "$root/apps/build-app/miso.json")
     ;;
 *) echo "Usage: ./b app [build-app | multiplexer] [--install]" >&2; exit 2 ;;
