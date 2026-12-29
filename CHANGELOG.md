@@ -11,6 +11,7 @@
 - A picture that you zoom in Miso grows to the edges of the window, under its title and glass buttons, in the Metal prototype.
 - The path over a file starts at the first folder in the project, without the project itself, in Miso and in Miso Code, in the Metal prototype.
 - Icons in menus take the color of the words on the row that is chosen, as in lists, in the Metal prototype.
+- Give an action several keyboard shortcuts in the settings of Miso and Miso Code, each in a field of its own with a menu to change, remove or reset it, in the Metal prototype.
 - Pierre’s folders in the file trees of Miso and Miso Code open and close bit by bit, together with their arrow and the rows below, in the Metal prototype.
 - The button that closes a round tab is a circle under the pointer, in the Metal prototype.
 - Code in a text that goes on in the next line has the same room around both parts, and a flag such as `--force` stays whole, in the Metal prototype.
