@@ -1,0 +1,277 @@
+/// A line of words that changes one character at a time, as numbers do in SwiftUI: what stays only moves over, what
+/// goes leaves at the top, and what is new comes up from below. From "Ran 5 commands" to "Ran 6 commands" only the 5
+/// turns. For a number that counts like an odometer there is `Rolling`.
+namespace kit
+
+/// What the app keeps. Call `turn` when the words change; they can change again on the way.
+@derive(Eq) pub struct Flipping {
+    pub text: str = ""
+    /// What it said before, oldest first, and when it stopped saying so.
+    priv was: Vec<(str, u64)> = []
+}
+pub fn Flipping.of(text: str) -> Flipping { Flipping { text: text.clone() } }
+
+/// So long until everything stands still.
+priv const FLIP_NS: u64 = 520_000_000
+/// The time of the spring, the wait from one character to the next, and the longest wait of all of them.
+priv const FLIP_SPRING: f32 = 0.34
+priv const FLIP_STEP: f32 = 0.007
+priv const FLIP_WAITS: f32 = 0.1
+/// A word that would go further than this turns instead.
+priv const FLIP_REACH: f32 = 120.0
+
+pub fn Flipping.turn(mut f: Flipping, text: str, now: u64) {
+    if f.text == text { return }
+    f.was.retain { one => now < one.1 + FLIP_NS }
+    // More than a few at once only blur.
+    if f.was.len() > 3 { let _ = f.was.try_remove(0) }
+    f.was.push((std.mem.replace(mut f.text, text.clone()), now))
+}
+pub fn Flipping.turns(f: Flipping, now: u64) -> bool {
+    let n = f.was.len()
+    n > 0 && now < f.was[n - 1].1 + FLIP_NS
+}
+
+/// Where the words are in one frame.
+pub struct Flipped {
+    /// What it says now, as far as there is room.
+    pub text: str
+    /// How wide it is on the way from the old words to the new ones.
+    pub w: f32
+    priv wide: f32
+    priv marks: Vec<FlipMark> = []
+}
+/// Characters that move alike.
+priv struct FlipMark { text: str, x: f32, w: f32, up: f32, alpha: f32, scale: f32 }
+
+/// A character of one version, and the one of the version before that it was.
+@derive(Copy) priv struct FlipCell { from: u64, to: u64, x: f32, w: f32, was: Option<u64> = .None }
+priv struct FlipVersion { text: str, cells: Vec<FlipCell>, w: f32, falls: bool = false }
+/// A word, a number or one other sign, by its characters.
+@derive(Copy) priv struct FlipWord { from: u64, to: u64, kind: FlipKind }
+@derive(Copy, Eq) priv enum FlipKind { Letters, Digits, Sign }
+
+/// Works out the frame that is drawn now, with an ellipsis for what is wider than `room`.
+pub fn Flipping.lay<Msg>(f: Flipping, mut v: ui.View<Msg>, font: ui.Font, room: f32) -> Flipped {
+    let short = kit.cut_to(mut v, f.text, font, room, .End)
+    let text = kit.or_whole(short, f.text).to_owned()
+    let wide = v.measure_text(text, font)
+    if !f.turns(v.now_ns) || !(v.springs.pref is .Full) { return Flipped { text, w: wide, wide } }
+    v.keep_moving()
+    let ats: Vec<u64> = []
+    let all: Vec<FlipVersion> = []
+    for (old, at) in f.was {
+        if v.now_ns >= at + FLIP_NS { continue }
+        let cut = kit.cut_to(mut v, old, font, room, .End)
+        let said = kit.or_whole(cut, old).to_owned()
+        all.push(flip_cells(mut v, said, font))
+        ats.push(at)
+    }
+    all.push(flip_cells(mut v, text, font))
+    for k in 1..all.len() {
+        let (was, falls) = flip_match(all[k - 1], all[k])
+        for i in 0..was.len() { all[k].cells[i].was = was[i] }
+        all[k].falls = falls
+    }
+    let out = Flipped { text, w: all[0].w, wide }
+    for k in 1..all.len() { out.w += (all[k].w - out.w) * flip_part(ats[k - 1], v.now_ns, 0) }
+    flip_marks(all, ats, v.now_ns, font.size_pt, mut out.marks)
+    move out
+}
+
+/// Paints it from `x` on, with its baseline at `base`. Like all paint it has to come before the container's children.
+pub fn Flipped.paint<Msg>(f: Flipped, mut v: ui.View<Msg>, x: f32, base: f32, font: ui.Font, color: ui.Color) {
+    if f.marks.is_empty() { return kit.put_text(mut v, f.text, x, base, f.wide, font, color) }
+    let h = std.f32.ceil(font.size_pt * 1.25)
+    for m in f.marks {
+        let at = ui.Rect.new(x + m.x, run_top(base, font.size_pt, h) + m.up, m.w + 6.0, h)
+        let _ = v.paint_text(m.text, ui.PaintText { at, color: color.scale_alpha(m.alpha), font, scale: m.scale })
+    }
+}
+
+/// The words as an element of a page. VoiceOver says what they are now.
+pub fn flipping<Msg>(mut v: ui.View<Msg>, key: str, f: Flipping, look: RollingLook, p: Palette, room: f32 = 1.0e6) {
+    let font = p.font(look.text)
+    let laid = f.lay(mut v, font, room)
+    let h = p.line(look.text)
+    v.stack(key, ui.Box { w: .Fixed(std.f32.ceil(laid.w)), h: .Fixed(h) }) { mut v =>
+        let base = std.f32.round((h + font.size_pt * (ASCENT - DESCENT)) / 2.0)
+        laid.paint(mut v, 0.0, base, font, look.color ?? p.label)
+        v.describe_role(.Label)
+        v.describe_name(f.text)
+    }
+}
+
+/// How far a character is, 0 to 1, when `waits` others go before it.
+priv fn flip_part(at: u64, now: u64, waits: u64) -> f32 {
+    let wait = std.num.min(waits.to_f32() * FLIP_STEP, FLIP_WAITS)
+    let t = now.saturating_sub(at).to_f32() / 1.0e9 - wait
+    if t <= 0.0 { return 0.0 }
+    let a = t * motion.TAU / FLIP_SPRING
+    1.0 - (1.0 + a) * std.f32.exp(0.0 - a)
+}
+
+/// Every chain of characters that is one and the same through the versions becomes a mark, and neighbors that stay
+/// the whole time become one, so that their letters keep their distance.
+priv fn flip_marks(all: Vec<FlipVersion>, ats: Vec<u64>, now: u64, size: f32, mut out: Vec<FlipMark>) {
+    let last = all.len() - 1
+    for k in 0..all.len() {
+        let goes_on = [false for _ in all[k].cells]
+        if k < last { for c in all[k + 1].cells { if c.was is .Some(i) { goes_on[i] = true } } }
+        let i: u64 = 0
+        while i < all[k].cells.len() {
+            if goes_on[i] {
+                i += 1
+                continue
+            }
+            let (born, x) = flip_way(all, ats, now, k, i)
+            let end = i + 1
+            if k == last && born == 0 {
+                while end < all[k].cells.len() && follows(all, k, end) { end += 1 }
+            }
+            let (from, to) = (all[k].cells[i], all[k].cells[end - 1])
+            let come = if born == 0 { 1.0 } else { flip_part(ats[born - 1], now, i) }
+            let gone = if k == last { 0.0 } else { flip_part(ats[k], now, i) }
+            let below: f32 = if born > 0 && all[born].falls { -1.0 } else { 1.0 }
+            let above: f32 = if k < last && all[k + 1].falls { 1.0 } else { -1.0 }
+            let alpha = ui.clamp01(come * 1.25 - 0.25) * ui.clamp01(1.0 - gone * 1.5)
+            if alpha > 0.0 {
+                out.push(FlipMark {
+                    text: all[k].text[from.from..to.to].clone(), x, w: to.x + to.w - from.x
+                    up: size * 0.6 * (below * (1.0 - come) + above * gone), alpha
+                    scale: (0.6 + 0.4 * come) * (1.0 - 0.4 * gone)
+                })
+            }
+            i = end
+        }
+    }
+}
+/// The version that character `i` of version `k` came with, and where it is now.
+priv fn flip_way(all: Vec<FlipVersion>, ats: Vec<u64>, now: u64, k: u64, i: u64) -> (u64, f32) {
+    let cell = all[k].cells[i]
+    let .Some(before) = cell.was else { return (k, cell.x) }
+    let (born, x) = flip_way(all, ats, now, k - 1, before)
+    (born, x + (cell.x - x) * flip_part(ats[k - 1], now, 0))
+}
+/// Whether the character was there from the first version on, always right behind the one before it.
+priv fn follows(all: Vec<FlipVersion>, k: u64, i: u64) -> bool {
+    let (at, version) = (i, k)
+    while version > 0 {
+        let .Some(was) = all[version].cells[at].was else { return false }
+        if all[version].cells[at - 1].was != .Some(was.saturating_sub(1)) || was == 0 { return false }
+        at = was
+        version -= 1
+    }
+    true
+}
+
+priv fn flip_cells<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font) -> FlipVersion {
+    let cells: Vec<FlipCell> = []
+    let bytes: [u8] = text
+    let (at, x): (u64, f32) = (0, 0.0)
+    while at < bytes.len() {
+        let to = std.text.next_grapheme(text, at)
+        // From the start, so that pairs of letters are as close as in the whole line.
+        let end = v.measure_text(text[0..to], font)
+        if bytes[at] != 32 { cells.push(FlipCell { from: at, to, x, w: end - x }) }
+        x = end
+        at = to
+    }
+    FlipVersion { text: text.clone(), cells: move cells, w: x }
+}
+priv fn FlipVersion.words(f: FlipVersion) -> Vec<FlipWord> {
+    let out: Vec<FlipWord> = []
+    let bytes: [u8] = f.text
+    for i in 0..f.cells.len() {
+        let c = f.cells[i]
+        let b = bytes[c.from]
+        let kind: FlipKind = if b >= 48 && b <= 57 { .Digits }
+            else if b >= 128 || b >= 65 && b <= 90 || b >= 97 && b <= 122 { .Letters }
+            else { .Sign }
+        let n = out.len()
+        let joins = n > 0 && !(kind is .Sign) && out[n - 1].kind == kind && f.cells[i - 1].to == c.from
+        if joins { out[n - 1].to = i + 1 } else { out.push(FlipWord { from: i, to: i + 1, kind }) }
+    }
+    out
+}
+priv fn FlipVersion.said(f: FlipVersion, w: FlipWord) -> view str { f.text[f.cells[w.from].from..f.cells[w.to - 1].to] }
+priv fn FlipVersion.cell(f: FlipVersion, i: u64) -> view str { f.text[f.cells[i].from..f.cells[i].to] }
+
+/// Which character of `old` each one of `new` was, and whether a number in it got smaller.
+priv fn flip_match(old: FlipVersion, new: FlipVersion) -> (Vec<Option<u64>>, bool) {
+    let out: Vec<Option<u64>> = [.None for _ in new.cells]
+    let (a, b) = (old.words(), new.words())
+    let same = flip_same(old, new, a, b)
+    let falls = false
+    let (i, j): (u64, u64) = (0, 0)
+    loop {
+        // The words up to the next one that stays took the place of each other, one by one.
+        let (to_i, to_j) = (a.len(), b.len())
+        for k in j..b.len() {
+            if same[k] is .Some(at) {
+                to_i = at
+                to_j = k
+                break
+            }
+        }
+        for n in 0..std.num.min(to_i - i, to_j - j) {
+            if flip_pair(old, new, a[i + n], b[j + n], mut out) { falls = true }
+        }
+        if to_j >= b.len() { break }
+        for n in 0..b[to_j].to - b[to_j].from { out[b[to_j].from + n] = .Some(a[to_i].from + n) }
+        i = to_i + 1
+        j = to_j + 1
+    }
+    (move out, falls)
+}
+/// For each word of `b` the same one of `a`, in order and as many as there are.
+priv fn flip_same(old: FlipVersion, new: FlipVersion, a: Vec<FlipWord>, b: Vec<FlipWord>) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = [.None for _ in b]
+    let wide = b.len() + 1
+    let best: Vec<u32> = [0 for _ in 0..(a.len() + 1) * wide]
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        let j = b.len()
+        while j > 0 {
+            j -= 1
+            best[i * wide + j] = if flip_stays(old, new, a[i], b[j]) {
+                best[(i + 1) * wide + j + 1] + 1
+            } else {
+                std.num.max(best[(i + 1) * wide + j], best[i * wide + j + 1])
+            }
+        }
+    }
+    let (x, y): (u64, u64) = (0, 0)
+    while x < a.len() && y < b.len() {
+        if flip_stays(old, new, a[x], b[y]) {
+            // A comma goes with its word.
+            let behind = x > 0 && y > 0 && out[y - 1] == .Some(x - 1)
+            if !(b[y].kind is .Sign) || behind || x == 0 && y == 0 { out[y] = .Some(x) }
+            x += 1
+            y += 1
+        } else if best[(x + 1) * wide + y] >= best[x * wide + y + 1] { x += 1 } else { y += 1 }
+    }
+    out
+}
+priv fn flip_stays(old: FlipVersion, new: FlipVersion, a: FlipWord, b: FlipWord) -> bool {
+    a.kind == b.kind && a.to - a.from == b.to - b.from && old.said(a) == new.said(b)
+        && (old.cells[a.from].x - new.cells[b.from].x).abs() < FLIP_REACH
+}
+/// A word that took the place of another keeps the beginning they share, and a number its same digits. Answers
+/// whether that is a smaller number.
+priv fn flip_pair(old: FlipVersion, new: FlipVersion, a: FlipWord, b: FlipWord, mut out: Vec<Option<u64>>) -> bool {
+    if a.kind != b.kind || (old.cells[a.from].x - new.cells[b.from].x).abs() >= FLIP_REACH { return false }
+    let (n, m) = (a.to - a.from, b.to - b.from)
+    let both = std.num.min(n, m)
+    if a.kind is .Digits {
+        for i in 1..both + 1 {
+            if old.cell(a.to - i) == new.cell(b.to - i) { out[b.to - i] = .Some(a.to - i) }
+        }
+        return m < n || m == n && new.said(b) < old.said(a)
+    }
+    let shared: u64 = 0
+    while shared < both && old.cell(a.from + shared) == new.cell(b.from + shared) { shared += 1 }
+    if shared >= 3 { for i in 0..shared { out[b.from + i] = .Some(a.from + i) } }
+    false
+}
