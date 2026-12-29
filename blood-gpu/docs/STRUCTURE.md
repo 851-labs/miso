@@ -48,7 +48,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The guard before an app that is tried out gets to real files | `pkg/trial` |
 | Files that only this user can read | `pkg/private_files` |
 | What the screens of Miso draw alike | `apps/agents/client/chrome` |
-| The files of a chat, as a tree and as tabs, and the other tabs beside them | `apps/agents/client/files` |
+| The files of a chat, as a tree and as tabs | `apps/agents/client/files` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/agents/client/transcript`. It knows no conversation: `apps/agents/client/conversation` makes its rows |
 | What is typed for a chat and not sent, from one start to the next | `apps/agents/client/unsent.blood` says when, and `apps/agents/client/drafts/live` has the file |
 | How the composer looks, and its text, files and pickers | `apps/agents/client/composer` |
