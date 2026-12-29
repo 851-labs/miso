@@ -10,8 +10,8 @@ priv enum Eve {
 priv const UNNOTICED_MS: u64 = 400
 /// Looks at the folder before the agent begins. The first time all of it is read, and later only what is new.
 fn look_before(
-    hall: std.sync.Mutex<Hall>, turn: Turn, data: str, home: str
-) -> Eve needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Bells } {
+    hall: std.sync.Mutex<build_app.server.state.Hall>, turn: build_app.server.state.Turn, data: str, home: str
+) -> Eve needs { std.sys.Fs, std.sys.Process, std.sys.Clock, build_app.server.state.Bells } {
     let since = worker.clock_millis()
     let is_told = std.sync.Atomic.new<bool>(false)
     let done = try {
@@ -19,77 +19,57 @@ fn look_before(
         let before = store.before { =>
             if !is_told.load(.SeqCst) && worker.clock_millis() - since > UNNOTICED_MS {
                 is_told.store(true, .SeqCst)
-                report(hall, turn.run, [build_app.server.harness.Word { events: [.Reading(true)] }])
+                build_app.server.state.report(
+                    hall, turn.run, [build_app.server.harness.Word { events: [.Reading(true)] }]
+                )
             }
-            goes_on(hall, turn.run)
+            build_app.server.state.goes_on(hall, turn.run)
         }?
         Eve.Kept { store, before }
     }
-    if is_told.load(.SeqCst) { report(hall, turn.run, [build_app.server.harness.Word { events: [.Reading(false)] }]) }
+    if is_told.load(.SeqCst) {
+        build_app.server.state.report(hall, turn.run, [build_app.server.harness.Word { events: [.Reading(false)] }])
+    }
     match move done { .Ok(eve) => move eve, .Err(e) => .Lost(e.why.clone()) }
 }
 
 /// The folder as an earlier server saw it before this turn. That needs what the login shell says, for git.
 fn look_back(
-    hall: std.sync.Mutex<Hall>, note: Note, data: str, home: str
+    hall: std.sync.Mutex<build_app.server.state.Hall>, note: Note, data: str, home: str
 ) -> Eve needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let before = build_app.server.changes.Snapshot.of_text(note.before) ?? return .Lost(note.lost.clone())
     let until = worker.clock_millis() + LONGEST_LOGIN_MS
-    while !hall.with({ r => r.is_offered }) && worker.clock_millis() < until {
+    let env = build_app.server.state.login(hall)
+    while env is .None && worker.clock_millis() < until {
         std.tasks.sleep(std.time.millis(50)) ?? break
+        env = build_app.server.state.login(hall)
     }
-    let env = hall.with { r => r.env.clone() }
-    match move (try build_app.server.changes.open(data, note.order.folder, home, env)) {
+    match move (try build_app.server.changes.open(data, note.order.folder, home, env ?? [])) {
         .Ok(store) => .Kept { store, before }
         .Err(e) => .Lost(e.why.clone())
     }
 }
 priv const LONGEST_LOGIN_MS: u64 = 30_000
-
-/// So many folders wait to be read ahead. The one that was asked for first goes when there are more.
-priv const MOST_AHEAD: u64 = 16
-/// Somebody is about to give an agent work in this folder. One where an agent works is looked at after that anyway.
-fn Hall.wants_ahead(mut r: Hall, folder: str) {
-    if folder.is_empty() || r.is_worked_in(folder) { return }
-    r.ahead.retain { f => f != folder }
-    r.ahead.push(folder.clone())
-    if r.ahead.len() > MOST_AHEAD { let _ = r.ahead.try_remove(0) }
-}
-priv fn Hall.is_worked_in(r: Hall, folder: str) -> bool { r.running.any({ x => is_over(x.folder, folder) }) }
-/// The last one first, as that is where the person is. Without the environment git may leave out other files.
-priv fn Hall.next_ahead(mut r: Hall) -> Option<(str, Vec<str>)> {
-    if r.env.is_empty() || r.ahead.is_empty() { return .None }
-    let folder = r.ahead.try_remove(r.ahead.len() - 1)?
-    .Some((folder, r.env.clone()))
-}
 /// Reads folders before a turn has to wait for it, until it is cancelled. Only one task does this, so that it is one
 /// folder at a time. A turn there, or a folder that was asked for later, comes first.
 pub fn look_ahead(
-    hall: std.sync.Mutex<Hall>, data: str, home: str
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Bells } {
-    while Bells.wait_ahead() {
-        while hall.with({ mut r => r.next_ahead() }) is .Some(next) {
+    hall: std.sync.Mutex<build_app.server.state.Hall>, data: str, home: str
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, build_app.server.state.Bells } {
+    while build_app.server.state.Bells.wait_ahead() {
+        while build_app.server.state.next_ahead(hall) is .Some(next) {
             let (folder, env) = next
             let done = try {
                 let store = build_app.server.changes.open(data, folder, home, env)?
-                store.ahead({ => hall.with { r => r.ahead.is_empty() && !r.is_worked_in(folder) } })?
+                store.ahead({ => build_app.server.state.can_go_on(hall, folder) })?
             }
             // What is wrong is said by the turn, which looks again. One that made way for another folder goes on later.
-            if done is .Err(e) && e.is_stop() {
-                hall.with { mut r =>
-                    let made_way = !r.ahead.is_empty() && !r.is_worked_in(folder) && !r.ahead.contains(folder)
-                    if made_way && r.ahead.len() < MOST_AHEAD {
-                        let later = std.mem.replace(mut r.ahead, [folder.clone()])
-                        r.ahead.append_move(move later)
-                    }
-                }
-            }
+            if done is .Err(e) && e.is_stop() { build_app.server.state.made_way(hall, folder) }
         }
     }
 }
 /// Puts what is different now down for the turn. The next one of the chat waits for it.
 fn look_after(
-    hall: std.sync.Mutex<Hall>, run: u64, eve: Eve
+    hall: std.sync.Mutex<build_app.server.state.Hall>, run: u64, eve: Eve
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let changes = match eve {
         .Kept { store, before } => match try store.since(before) {
@@ -98,84 +78,30 @@ fn look_after(
         }
         .Lost(why) => build_app.shared.conversation.TurnChanges { note: why.clone() }
     }
-    hall.with { mut r => r.keep_changes(run, changes.clone()) }
-}
-priv const SHARED: str = "Another agent worked in this folder at the same time, so some of this may be from it."
-fn Hall.keep_changes(mut r: Hall, run: u64, move changes: build_app.shared.conversation.TurnChanges) {
-    for x in r.running {
-        if x.number != run { continue }
-        if r.book.run(x.chat, x.turn) is .Some(known) && known.is_shared && !changes.files.is_empty() {
-            changes.note = if changes.note.is_empty() { SHARED.clone() } else { "${changes.note} $SHARED" }
-        }
-        return r.book.keep_changes(x.chat, x.turn, move changes)
-    }
-}
-
-/// Whether one of these folders is in the other, or they are the same.
-fn is_over(a: str, b: str) -> bool { a == b || a.starts_with("$b/") || b.starts_with("$a/") }
-
-/// The folder of the turn, what it changed, the environment, and whether an agent works there now.
-priv fn Hall.changed_by(
-    r: Hall, what: build_app.shared.conversation.Picked
-) -> Option<(str, build_app.shared.conversation.TurnChanges, Vec<str>, bool)> {
-    let folder = r.book.folder(what.chat) ?? return .None
-    let changes = r.book.changes_of(what.chat, what.turn) ?? return .None
-    let is_busy = r.running.any({ x => is_over(x.folder, folder) })
-    .Some((folder, changes, r.env.clone(), is_busy))
-}
-/// Answers what a window asks about the changes of a turn.
-fn change(
-    hall: std.sync.Mutex<Hall>, data: str, home: str, ask: build_app.shared.conversation.ChangeAsk
-) -> build_app.shared.conversation.ChangeAnswer
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Bells, build_app.server.changes.FileCalls } {
-    let what = ask.picked()
-    let .Some((folder, changes, env, is_busy)) = hall.with({ r => r.changed_by(what) }) else {
-        return .Failed("Miso doesn’t know what this turn changed.")
-    }
-    if is_busy && !(ask is .Show(_)) {
-        return .Failed("An agent works in this folder. Stop it, or wait until it is done.")
-    }
-    let done = try {
-        let store = build_app.server.changes.open(data, folder, home, env)?
-        let answer: build_app.shared.conversation.ChangeAnswer = match ask {
-            .Show(_) => .Patch(store.patch(changes, what)?)
-            .Try { again, .. } => told(store.try_undo(changes, what, again))
-            .Undo { again, .. } => {
-                let came = store.undo(changes, what, again)?
-                hall.with { mut r => r.book.mark_undone(what.chat, what.turn, came.done, again) }
-                tell(hall)
-                told(came)
-            }
-        }
-        answer
-    }
-    match done { .Ok(answer) => answer.clone(), .Err(e) => .Failed(e.why.clone()) }
-}
-priv fn told(u: build_app.server.changes.Undone) -> build_app.shared.conversation.ChangeAnswer {
-    .Undone { done: u.done.clone(), left: u.left.clone() }
+    build_app.server.state.keep_changes(hall, run, changes)
 }
 
 /// Before anybody asks for anything: files that a server left halfway get where they belong, and copies go whose folder
 /// no chat works in any more.
-pub fn clear_up(mut h: Hall, data: str) needs {
+pub fn clear_up(mut h: build_app.server.state.Hall, data: str) needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, build_app.server.changes.FileCalls
 } {
     for one in build_app.server.changes.recover(data) {
         let chat = build_app.shared.conversation.ChatId.new(one.chat)
-        h.book.mark_undone(chat, one.turn, one.done, one.again)
+        h.mark_undone(chat, one.turn, one.done, one.again)
         if one.left.is_empty() { continue }
         let names = std.text.join(one.left, ", ")
-        h.book.note(
+        h.note(
             chat, "Miso quit while it put files back. Something is left beside $names, in a file that begins with .miso-undo."
         )
     }
-    let folders = h.book.folders()
+    let folders = h.folders()
     // A chat that can't be read has a folder too, which nobody knows.
     if build_app.server.store.count_chats(data) != .Some(folders.len()) { return }
     // The programs of these go on. Nobody will ever ask for the others.
-    let names = h.book.run_names()
+    let names = h.run_names()
     build_app.server.held.sweep(turns_folder(data), names)
-    let trees = h.book.trees()
+    let trees = h.trees()
     trees.append_move(trees_of(data, names))
     build_app.server.changes.forget(data, folders, trees)
 }

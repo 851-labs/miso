@@ -37,11 +37,11 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Branches, commits and changes of a git repository | `apps/git/shared/repository`, and `apps/git/server` for the program that runs git |
 | The settings of Miso, and what each of them does | `apps/build-app/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/build-app/shared/book` has all of them, and `apps/build-app/shared/conversation` the words for one |
-| What a window sees of the files on the Mac of the agents | `apps/build-app/shared/files`, answered in `apps/build-app/server/runs/looks.blood` |
+| What a window sees of the files on the Mac of the agents | `apps/build-app/shared/files`, answered in `apps/build-app/server/looks` |
 | The terminals of Miso | `apps/build-app/client/files/terms.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/kept` has what both ends say and their screens |
-| What a turn changed on the disk, and undoing it | `apps/build-app/server/changes`, with the only calls that write into a project in its `files.c`. `apps/build-app/server/runs/changes.blood` asks it around each turn |
+| What a turn changed on the disk, and undoing it | `apps/build-app/server/changes`, with the only calls that write into a project in its `files.c`. `apps/build-app/server/runs/changes.blood` asks it around each turn, and `apps/build-app/server/looks/undoing.blood` when a window does |
 | Forks of a chat, going back in it, and turns that run again | `apps/build-app/shared/book/branches.blood`, and `branches.blood` in `apps/build-app/shared/conversation` says where one can |
-| What a harness is told and what its words mean, and how it is run | `apps/build-app/server/harness`, and `apps/build-app/server/runs` |
+| What a harness is told and what its words mean, and how it is run | `apps/build-app/server/harness`, and `apps/build-app/server/runs`. What is installed is found in `apps/build-app/server/installed`, and what all of them know together is in `apps/build-app/server/state` |
 | A control, a color, a font size | `pkg/kit` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
 | The view of changes in files, and patches | `pkg/diff` |
@@ -171,7 +171,7 @@ Add it to `Symbol` and `Symbol.info` in `pkg/kit/symbols/symbol.blood`. `swift s
 ## Who may use a name
 
 - `pub`: another package uses it.
-- `priv`: only its file uses it.
+- `priv`: of a function, only its file uses it. Of a field, only its package does.
 - Neither: other files of the package use it. The compiler takes that for public today, so nothing but this rule keeps other packages away from it.
 
 `./b style` finds a function or constant without either that only its file mentions, and any name without either that another package names in full. It can't see a method called on a value. `./b style --reach` can: it asks the compiler, takes some minutes, and also finds what nothing uses. Where the compiler doesn't know the type of a value it names every method with that name, so the rule asks for `pub` only where one method alone has the caller. Run it after larger changes.
