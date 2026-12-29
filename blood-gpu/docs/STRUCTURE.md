@@ -61,7 +61,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Installing an app in the multiplexer, and the file that an app is | `apps/multiplexer/installed`. `apps/multiplexer/client/installing` asks before, `apps/multiplexer/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
 | How the panes of the multiplexer share its window | `apps/multiplexer/client/layout` |
 | An app of another process in a pane | `apps/multiplexer/client/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
-| A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. `wiring.blood` there says which package a page is about, and the sidebar shows them in that order |
+| A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
 
 An app that works with files, programs or the network has two ends, and a folder for each:
