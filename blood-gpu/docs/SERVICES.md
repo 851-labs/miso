@@ -3,7 +3,7 @@
 A screen asks for things in the words of the app: open this folder, copy these files, start an agent. A **service** lists what can be asked and what can come back. A **layer** does it. The compiler knows which services a function uses, because its `needs` row names them, and refuses a call that nobody provided a layer for.
 
 
-A package’s name is its path, so `git.shared.repository.Look` is in `apps/git/shared/repository`, its samples are in `samples` there, and its live layer is in `apps/git/client/connection`, which asks `apps/git/server/repository`.
+A package’s name is its path, so `git.shared.repository.Look` is in `plugins/git/shared/repository`, its samples are in `samples` there, and its live layer is in `plugins/git/client/connection`, which asks `plugins/git/server/repository`.
 
 ## The shape
 
@@ -17,7 +17,7 @@ The loop of a part stays as [STRUCTURE.md](STRUCTURE.md) has it: `State`, `Msg`,
 
 `draw` has no `needs`, so it can't call a service. That is checked, not agreed.
 
-To see one whole path, read `apps/git/shared/repository/service.blood` (the contract) and `apps/git/client/connection`.
+To see one whole path, read `plugins/git/shared/repository/service.blood` (the contract) and `plugins/git/client/connection`.
 
 ## Three layers
 
@@ -31,7 +31,7 @@ Each layer borrows its data from whoever provides it, inside a `Mutex`. So every
 
 A layer can also own its data: it takes it by value, `pub layer Own(move start: Notes): Pad`, and its first line puts it in a lock of its own, `let held: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `miso_text.shared.project`, `settings`, `file_explorer.shared.browser` and `file_explorer.client.views` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, `Works`, which no window has in its `needs` row.
 
-Live and Mock run the same contract, such as `apps/file-explorer/shared/browser/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
+Live and Mock run the same contract, such as `plugins/file-explorer/shared/browser/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
 
 ## What waits between threads
 
@@ -51,7 +51,6 @@ These are the exception, because taking turns with the files or a server is what
 
 - `miso_text.server.project` and `settings.files` hold their ledger while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
 - `file_explorer.server.browser` holds `notes` while it writes down what is unfinished, as each version of that file has to have all of it.
-- `miso_blocks.installed.live` holds its ledger while it reads which apps there are, so that the older of two lists never comes last. Installing holds nothing.
 
 - `miso_text.server.project` has `minding`, for the two tasks that tell the watch what the app shows. Without it the older list could come last.
 
@@ -89,8 +88,6 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `file_explorer.client.outside.Sharing` | offer the ways to share files | whether one was chosen |
 | `file_explorer.client.pictures.Service` | where pictures of files come from | the source, which every picture names when it is drawn |
 | `miso_code.shared.conversation.Service` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
-| `miso_blocks.installed.Shelf` | the installed apps, what is in the file of an app, install the one that was looked at, remove one | the apps whenever they change, the offer, installed, removed, or why not |
-| `miso_blocks.installed.News` | everything that the one above answers, once a turn | |
 
 ## A worker in another process
 
@@ -98,21 +95,21 @@ An app with a `server` folder is two programs. The one with the windows starts t
 
 | App | Its server | Processes |
 |---|---|---|
-| File Explorer | `apps/file-explorer/server` | One for all windows, which the rest of this chapter calls the backend. It goes on until its last job has ended. And a small one for each app that leads there |
+| File Explorer | `plugins/file-explorer/server` | One for all windows, which the rest of this chapter calls the backend. It goes on until its last job has ended. And a small one for each app that leads there |
 | Miso Text | `apps/text/server` | Three of the same program: `files`, `definitions` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
-| Miso Git | `apps/git/server` | One, which alone runs git |
-| Miso Terminal | `pkg/shell/server` | One for all windows, which has the shells and goes on when they close, and a small one for each window that leads there |
+| Git | `plugins/git/server` | One, which alone runs git |
+| The terminal | `pkg/shell/server` | One for all windows, which has the shells and goes on when they close, and a small one for each window that leads there |
 | Miso Code | `apps/code/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
 
 What is lost with each, and what comes back, is in a `remote.Book` in `client/connection`, and in `pkg/shell/far` and `pkg/shell/client` for shells. For all of them:
 
 - Nothing that changes something is asked twice. If the server ends in the middle of it, the answer is `Unknown`, and the app says that it may be done or not. What only reads fails with `Lost`, or is asked again where nobody would notice.
 - The server starts again by itself, a few times at most, and then when something is asked. It is told what the first one knew, such as the open project.
-- A save that was asked for before the app quits is done before the server ends. The shells of Miso Text end with either program, those of Miso Terminal and Miso Code only with their server.
+- A save that was asked for before the app quits is done before the server ends. The shells of Miso Text end with either program, those of the terminal and Miso Code only with their server.
 - `asked_tests.blood` beside each `PROTOCOL` keeps the number honest, with `remote.proof`.
 - `./b crash-trials` ends the servers and the apps while they work.
 
-In Miso Terminal:
+In the terminal:
 
 - `pkg/shell/server` runs shells and knows nothing of what they are for, so it rarely changes. Each window has a room, and the shells are in rooms. A new window moves the shells of rooms that no window watches into its own (`Ask.Adopt`), and gets the screen of each with its history (`News.Screen`).
 - Its place is `~/Library/Application Support/Miso Shells`, which only the person can open. It ends ten seconds after the last shell and the last window. `shell.server --end` ends it with all that it runs, whichever version it is.
@@ -138,11 +135,11 @@ In Miso Code:
 
 In the File Explorer:
 
-- Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. The other apps leave the version out. `PROTOCOL` in `apps/file-explorer/shared/browser/asked.blood` goes up with every change of a question or an answer, and `asked_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
+- Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. The other apps leave the version out. `PROTOCOL` in `plugins/file-explorer/shared/browser/asked.blood` goes up with every change of a question or an answer, and `asked_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
 - The backend believes nothing about folders. It checks `--own`, `--home`, `--data` and `--disk` with `pkg/trial` itself. With `--own` they are the files of the person, and it deletes nothing: the jobs refuse it, and so does the C in `server/browser/mac`, which looks for itself.
 - When the backend is lost, a job that ran ends with the trouble `Unknown` and is never begun again by itself. Questions fail with `Lost`. What the person looks at and the side bar are asked for again, with the same tickets. What Undo could take back is forgotten.
 - `file_explorer.server --attach` is what the app starts, and `--serve` goes on without it, as in Miso Code. The place of its lock and its socket is a small folder `s-…` in the data folder, another one for each build and each set of folders. If the path is too long for a socket, it is in the temporary folder. Two backends on the same files leave each other's work alone.
-- A job belongs to the window that began it, in `apps/file-explorer/server/browser/guests/hall.blood`. When that goes, closed or killed, the job goes on, and the last window that came hears `Goes` and everything after it: progress, questions, the end, with its Undo. Without a window that is the next one, and a question waits for it. The app settles its line before it quits, so a job that began just then, or was stopped, is known.
+- A job belongs to the window that began it, in `plugins/file-explorer/server/browser/guests/hall.blood`. When that goes, closed or killed, the job goes on, and the last window that came hears `Goes` and everything after it: progress, questions, the end, with its Undo. Without a window that is the next one, and a question waits for it. The app settles its line before it quits, so a job that began just then, or was stopped, is known.
 - What went wrong without a window is in `Untold-….json` in the data folder until one has heard it, also after the backend has ended. One that was killed left the names of its jobs there, and the next window hears `Unknown` for them. A job that ended well without a window says nothing after the backend has ended, and can't be undone then.
 - The backend ends ten seconds after the last window and the last job. While the disk is too full to write that file, it stays.
 - After an update a new window finds the place of the new program, and has a new backend at once. The old one sees that its program is another one, ends its jobs for the windows that it has, and then itself. Nobody can come to it any more, so without a window it answers its questions with Skip, and that is told like other trouble.
@@ -156,7 +153,7 @@ In the File Explorer:
 | Drags to other apps, and the clipboard | `client/drags` and `client/outside/live` in the app | Give out paths |
 | Drops and pasted files from other apps | The app, which asks for a copy | The backend takes their paths for its own |
 | The share sheet | `client/panels` in the app | Gives out paths |
-| Opening files and the apps for them | `apps/file-explorer/server/browser/mac/person.blood`, in the backend | Would open them on the other Mac, with its apps |
+| Opening files and the apps for them | `plugins/file-explorer/server/browser/mac/person.blood`, in the backend | Would open them on the other Mac, with its apps |
 | Ejecting, the disks and the home in the side bar, Recents, tags | The backend | Are those of the Mac with the files. That is right, but the side bar doesn't say so |
 | How each folder is shown, and the settings | `client/views/live` and `pkg/settings/files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
 | The clock and the calendar for the headings of dates | Both | Rows are sorted under headings where the files are, by the time zone there |

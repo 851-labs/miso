@@ -8,20 +8,20 @@ app=${1:-}
 # `inside` are its programs in build/. The first is the app, and it looks for the others beside itself.
 case "$app" in
 blocks)
-    name="Miso Blocks" id=com.dylanplayer.miso.blocks inside=miso_blocks
-    version=$(cat "$root/apps/blocks/VERSION")
+    name="Miso Blocks" id=com.dylanplayer.miso.blocks 
+    # Its plugins, with what they start themselves.
+    inside="miso_blocks miso_terminal shell.server git git.server file_explorer file_explorer.server"
     ;;
 code)
     name="Miso Code" id=com.dylanplayer.miso.code inside="miso_code miso_code.server shell.server"
-    version=$(plutil -extract version raw "$root/apps/code/miso.json")
     ;;
 text)
     name="Miso Text" id=com.dylanplayer.miso.text inside="miso_text miso_text.server"
-    version=$(plutil -extract version raw "$root/apps/text/miso.json")
     ;;
 *) echo "Usage: ./b app [blocks | code | text] [--install]" >&2; exit 2 ;;
 esac
 main=${inside%% *}
+version=$(cat "$root/apps/$app/VERSION")
 case "${2:-}" in "" | --install) install=${2:-} ;; *) echo "Usage: ./b app [blocks | code | text] [--install]" >&2; exit 2 ;; esac
 # By its SHA-1, so no other certificate is ever used.
 found=0

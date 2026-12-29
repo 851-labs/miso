@@ -4,7 +4,7 @@ Miso Code and Miso Text come from [GitHub Releases](https://github.com/851-labs/
 
 ## Make one
 
-1. Raise `version` in `apps/APP/miso.json`, and `VERSION` in the code, which `scripts/release/plan.sh` names.
+1. Raise the number in `apps/APP/VERSION`, and `VERSION` in the code, which `scripts/release/plan.sh` names.
 2. Say what is new in `apps/APP/NOTES.md`. The first line has the name and the version.
 3. Push to `main`, and run the workflow **Release** for the app. Without `publish` it is a trial: the same files, which stay with the run for a day.
 

@@ -106,7 +106,7 @@ def wrong(root, upstream="docs/ENGINE.md"):
                     continue
                 yield f"{where}: there is no {name}"
             folder = one.rstrip("/")
-            if re.match(r"(?:apps|pkg|scripts|docs)/[\w/.-]+$", folder) and not STANDS_FOR.search(folder):
+            if re.match(r"(?:apps|plugins|pkg|scripts|docs)/[\w/.-]+$", folder) and not STANDS_FOR.search(folder):
                 if folder not in folders and folder not in ends:
                     yield f"{where}: there is no {folder}"
             command = re.match(r"\./b ([a-z][\w-]*)", one)

@@ -28,7 +28,7 @@ static bool guest_say(PaneSays says, const void *bytes, size_t len) {
 
 // MISO_PANE holds the size, the scale and the look, so that the first frame is right. The program may start others
 // before it opens a window, so this comes first in its `main`: neither the variable nor the port reaches them.
-void blood_mac_pane_arrive(void) {
+static void guest_arrive(void) {
     static bool arrived;
     if (arrived) return;
     arrived = true;
@@ -55,9 +55,15 @@ void blood_mac_pane_arrive(void) {
     g_guest.w = w; g_guest.h = h; g_guest.scale = scale; g_guest.look = look; g_guest.hz = 60.0;
 }
 
+// Says whether this process was started for a pane.
+uint64_t blood_mac_pane_arrive(void) {
+    guest_arrive();
+    return g_guest.to_window != MACH_PORT_NULL;
+}
+
 // Whether this process was started for a pane that no window of it has.
 static bool guest_waits(void) {
-    blood_mac_pane_arrive();
+    guest_arrive();
     if (g_guest.board && !g_private_board) g_private_board = [NSPasteboard pasteboardWithName:@(g_guest.board)];
     return g_guest.to_window != MACH_PORT_NULL && !g_guest.taken;
 }

@@ -1,4 +1,4 @@
-"""Ends the servers of Miso Code, Miso Text, Miso Git and Miso Terminal, and the apps, in the middle of their
+"""Ends the servers of Miso Code, Miso Text, Git and the terminal, and the apps, in the middle of their
 work, and looks for what is lost or left behind. ./b crash-trials runs it.
 
 The apps have no window, and everything happens in a new folder in /tmp.

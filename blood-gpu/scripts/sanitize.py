@@ -32,7 +32,7 @@ CLANG = {"asan": "address", "ubsan": "undefined", "tsan": "thread"}
 
 def paths():
     found = set()
-    for top in ("apps", "pkg"):
+    for top in ("apps", "plugins", "pkg"):
         for file in [*(ROOT / top).rglob("*.m"), *(ROOT / top).rglob("*.c")]:
             where = file.parent.relative_to(ROOT).as_posix()
             if not where.startswith(("pkg/ui", "pkg/abi")) and file.name not in TABLES:

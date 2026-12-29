@@ -40,7 +40,7 @@ def kind(manifest):
 
 
 def in_app(where):
-    return where.startswith("apps/")
+    return where.startswith(("apps/", "plugins/"))
 
 
 def packages(files, uses):
@@ -198,7 +198,7 @@ def tree(top):
         depth = len(where.parts) - 2
         # A folder that only holds others, such as `shared`, has no line of its own.
         for above in [*where.parents][-3::-1]:
-            if above.as_posix() != "apps" and above not in told and not (ROOT / above / "package.blood").is_file():
+            if above.as_posix() not in ("apps", "plugins") and above not in told and not (ROOT / above / "package.blood").is_file():
                 print(f"{'  ' * (len(above.parts) - 2)}{above.name}/")
                 told.add(above)
         words = re.match(r"((?:///.*\n)+)", manifest.read_text())
@@ -209,7 +209,8 @@ def tree(top):
 
 if __name__ == "__main__":
     asked = sys.argv[1] if len(sys.argv) > 1 else ""
-    folder = asked if asked.startswith("apps") else f"apps/{asked}".rstrip("/")
+    folder = asked if "/" in asked or not asked else f"plugins/{asked}" if (ROOT / "plugins" / asked).is_dir() else f"apps/{asked}"
+    folder = folder or "apps"
     if not (ROOT / folder).is_dir():
         sys.exit(f"tree: there is no {folder}")
     tree(folder)

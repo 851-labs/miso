@@ -6,10 +6,7 @@ Mac apps that draw every pixel of their content with Metal. macOS draws only the
 cd blood-gpu
 ./b code                            # Miso Code, with Claude Code, Codex and OpenCode
 ./b text [FOLDER]                   # Miso Text, on the files of a real folder
-./b file-explorer                   # the File Explorer
-./b git                             # Miso Git
-./b terminal                        # Miso Terminal, with your own shell
-./b blocks                          # Miso Blocks, a window whose tabs and panes are other apps
+./b blocks                          # Miso Blocks, with your own shell, repositories and files
 ./b pixelbook                       # Pixelbook, every control of the kit, live, on one long page
 ./b hot                             # the same, loading every saved change
 ./b check                           # type-check everything, with the tests and as an app is built
@@ -23,9 +20,7 @@ It needs Apple silicon, macOS 15 or later and Xcode's command line tools. It has
 |---|---|---|
 | Miso Code | Chats with Claude Code, Codex and OpenCode | Your real agents, which may do everything without asking. `--samples` for made-up chats |
 | Miso Text | An editor for the files of one folder | Real files. It saves for real |
-| File Explorer | Folders and files, with what the Finder does | Made-up files. Real ones only without a window, in a throwaway folder |
-| Miso Git | A git repository, with Lazygit's panels and keys | A made-up repository. Real ones only without a window, in a throwaway folder |
-| Miso Blocks | Tabs and panes of other apps, each installed from a file | Your installed apps |
+| Miso Blocks | Tabs and panes with a terminal, git and a file explorer, which are its plugins | Your shell, repositories and files |
 
 Pixelbook, the gallery, shows every control of the kit with all its states, and how glass, rows and cards move.
 

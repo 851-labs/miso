@@ -29,6 +29,8 @@ for path in "$app"/Contents/MacOS/*; do
     case "$program" in
     "$main") ;;
     shell.server) sign "$id.shells" "$path" ;;
+    # The plugins of Miso Blocks, two of which have a server.
+    git* | file_explorer* | miso_terminal) sign "$id.$(echo "$program" | tr _ -)" "$path" ;;
     *) sign "$id.${program##*.}" "$path" ;;
     esac
 done

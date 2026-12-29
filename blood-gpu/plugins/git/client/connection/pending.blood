@@ -1,0 +1,85 @@
+/// The way to the program that runs git, which is `plugins/git/server`. Questions and answers go through `remote`, and
+/// here is what that has to know of them: which are under way, and what becomes of each when that program is gone. The
+/// rule is that nothing is asked twice. Whoever asked for a change hears that nobody knows how it ended, and whoever
+/// only looked hears that there is no answer. The next program opens the repository again, and the app asks what is in
+/// it.
+namespace git.client.connection
+
+/// How this end greets. The other one says the same, or nothing is asked of it.
+pub fn hello() -> remote.Hello {
+    remote.Hello { protocol: git.shared.repository.PROTOCOL, app: git.shared.repository.APP, version: "" }
+}
+
+/// Of the question that opens the repository again. The app has no such ticket.
+const REOPENS: core.Ticket = core.Ticket.new(0)
+
+/// What was asked and has no end yet.
+pub struct Pending {
+    priv asked: Vec<Waiting> = []
+    /// The repository that is open.
+    priv repo: Option<git.shared.repository.Repo> = .None
+    /// The last round of `settle`.
+    priv round: Option<u64> = .None
+}
+@derive(Eq) priv struct Waiting { ticket: core.Ticket, only_asks: bool, opens: bool }
+fn Pending.new() -> Pending { Pending {} }
+fn failed(ticket: core.Ticket, kind: git.shared.repository.FaultKind) -> git.shared.repository.Heard {
+    git.shared.repository.Heard { ticket: .Some(ticket), event: .Failed(git.shared.repository.Fault { kind }) }
+}
+
+impl remote.Book<git.shared.repository.Asked, git.shared.repository.Heard> for Pending {
+    fn sends(mut b: Self, job: git.shared.repository.Asked) {
+        if job.job is .Forget(ticket) { return b.asked.retain { w => w.ticket != ticket || !w.only_asks } }
+        if job.job is .Settle { round } { return b.round = .Some(round) }
+        if job.job is .Close {
+            // One that is still being opened is closed too.
+            for w in mut b.asked { w.opens = false }
+            return b.repo = .None
+        }
+        b.asked.push(Waiting { ticket: job.ticket, only_asks: job.job.only_asks(), opens: job.job is .Open(_) })
+    }
+    fn hears(mut b: Self, event: git.shared.repository.Heard) {
+        let .Some(ticket) = event.ticket else { return }
+        let .Some(i) = b.asked.find_index({ w => w.ticket == ticket }) else { return }
+        let .Some(was) = b.asked.try_remove(i) else { return }
+        let .Opened(repo) = event.event else { return }
+        // What the person allows comes as another one of the same folder.
+        if was.opens || b.repo is .Some(r) && r.root == repo.root { b.repo = .Some(repo.clone()) }
+    }
+    fn refuses(mut b: Self, job: git.shared.repository.Asked, why: remote.Why) -> Vec<git.shared.repository.Heard> {
+        if job.job is .Close { b.repo = .None }
+        // Nobody waits for an answer to these.
+        if job.job is .Close | .Forget(_) | .Settle { .. } { return [] }
+        [match why {
+            .Lost => failed(job.ticket, .Lost), .OtherVersion => failed(job.ticket, .OtherVersion)
+            .TooLong => git.shared.repository.Heard {
+                ticket: .Some(job.ticket)
+                event: .Failed(git.shared.repository.Fault { kind: .Git, text: "That is too much at once." })
+            }
+        }]
+    }
+    fn loses(mut b: Self, why: remote.Why) -> Vec<git.shared.repository.Heard> {
+        let out = [failed(w.ticket, if w.only_asks { .Lost } else { .Unknown }) for w in std.mem.take(mut b.asked)]
+        // Until it is opened again, which may take a while or not work.
+        if b.repo is .Some(r) { out.push(git.shared.repository.Heard { event: .Unwatched(r.clone()) }) }
+        out
+    }
+    fn again(b: Self) -> Vec<git.shared.repository.Asked> {
+        let out: Vec<git.shared.repository.Asked> = []
+        if b.repo is .Some(r) {
+            out.push(git.shared.repository.Asked { ticket: REOPENS, root: "", job: .Open(r.root.clone()) })
+        }
+        if b.round is .Some(round) {
+            out.push(git.shared.repository.Asked { ticket: REOPENS, root: "", job: .Settle { round } })
+        }
+        out
+    }
+}
+
+/// Passes on what comes through the line until it is closed. `program` runs git, and its first stream is in `first`.
+pub fn reach(
+    way: std.sync.Channel<worker.Far<git.shared.repository.Asked, git.shared.repository.Heard>>
+    program: remote.Program, first: std.sync.Channel<remote.Stream>
+) needs { remote.Starter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    remote.reach(way, program, hello(), first, Pending.new())
+}

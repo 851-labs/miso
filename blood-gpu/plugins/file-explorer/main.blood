@@ -1,0 +1,289 @@
+/// The File Explorer, a window on the files of the Mac. ./b file-explorer [FOLDER]
+/// See docs/TOOLS.md for --light, --dark, --shot and --script.
+namespace file_explorer
+
+priv const USAGE: str = """
+Usage: file-explorer [FOLDER]
+
+Shows folders, and does with files what the Finder does. It starts in your home. For now nothing there is ever deleted:
+Move to Trash is off, and so is what would need it, like replacing a file or moving one to another disk.
+--samples shows made-up files that are on no disk: a home at /Home/sam with a few of everything. Without a window, and
+with a script, these are what it shows.
+--home FOLDER --data FOLDER shows real files instead, for trials. The first stands in for your home, and the second
+holds the Trash. ./b drive box makes both. It refuses all others, and opens no other app.
+--own --home FOLDER treats such a home as if it were yours.
+--disk FOLDER lets a trial use a disk that is mounted in that home.
+--backend PROGRAM does the work with the files instead of the one beside this program.
+--light, --dark, --theme, --hud, --shot and --script are explained in docs/TOOLS.md.
+"""
+
+/// The day of the samples.
+priv const TODAY: i64 = 1_798_286_400
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, ui.WindowHost, ui.ProbeHost, ui.PaneArrival, ui.MacPanelHost, ui.PrivateBoard, replay.drive.Socket
+        std.os.Libc, remote.StartCalls, remote.Processes
+    } {
+        let in_pane = ui.PaneArrival.arrive() != 0
+        let args = std.os.args()
+        if replay.start.helps(args, USAGE) { return 0 }
+        let s = client.State.new(
+            shared.browser.Clock { now: shared.browser.Time.at(TODAY) }
+        )
+        let problem = configure(mut s, args)
+        if problem.len > 0 { return replay.start.refuse("file-explorer", problem) }
+        if replay.start.without_pane(in_pane, s.tools) is .Some(why) { return replay.start.refuse("file-explorer", why) }
+        if s.tools.open_unseen(replay.start.temporary()) is .Some(why) {
+            return replay.start.refuse("file-explorer", why)
+        }
+        defer replay.tools.close_unseen()
+        let is_driven = !s.tools.name.is_empty() || !s.tools.steps.is_empty() || !s.tools.bench.is_empty()
+        let is_seen = !s.tools.unseen.on && !is_driven
+        let asked = with_own(args, is_seen)
+        let files = provide { trial.Users } { files_of(asked, is_seen, trial.own(asked), trial.files(asked)) }
+        // The backend makes no folder in a home.
+        if files is .Own { home, .. } {
+            let data = server.browser.own_data(home)
+            if (try std.sys.Fs.make_dir_all(data)) is .Err(e) {
+                return replay.start.refuse("file-explorer", "can't make $data: ${e.kind}")
+            }
+        }
+        if files is .Wrong(why) { return replay.start.refuse("file-explorer", why) }
+        // Only the backend touches the files. It is there before any window, or says why not.
+        let backend = backend_of(args, files, std.sys.Process.self_path() ?? "")
+        let first = std.sync.Channel.new<remote.Stream>(1)
+        if files is .Trial { .. } | .Own { .. } {
+            let hello = client.connection.hello()
+            if (provide { std.tasks.PoolTasks } { try backend.open_into(hello, first) }) is .Err(why) {
+                remote.let_go(move first)
+                return replay.start.refuse("file-explorer", why.words("the backend"))
+            }
+        }
+        let r = replay.start.runner<client.WinId, client.Msg>(s.tools)
+        // What the browsers run on is decided here and nowhere else. The samples and everything without a window have
+        // nothing of the Mac around them: files that are on no disk are nothing for the person's clipboard.
+        let looks = std.sync.Mutex.new(client.outside.samples.LookWorld.new())
+        let board = std.sync.Mutex.new(client.outside.samples.ClipboardWorld.new())
+        let sharing = std.sync.Mutex.new(client.outside.samples.SharingWorld.new())
+        let drags = client.outside.samples.DragsWorld.new()
+        // The pointer never gets the files, so they are dragged inside the window.
+        drags.released = true
+        let hands = std.sync.Mutex.new(move drags)
+        let places: Option<(str, str)> = match files {
+            .Trial { home, data, .. } => .Some((home.clone(), data.clone()))
+            .Own { home, .. } => .Some((home.clone(), server.browser.own_data(home)))
+            .Samples | .Wrong(_) => .None
+        }
+        // A trial starts no app of the person, and has a clipboard of its own.
+        let is_theirs = files is .Own { as_if: false, .. }
+        let opens: client.connection.Opens = match (is_theirs, s.tools.unseen.on) {
+            (true, _) => .All
+            (false, true) => .Nothing
+            (false, false) => .Apps
+        }
+        if places is .Some((home, data)) {
+            s.calendar = provide { kit.MacCalendar } { kit.mac_calendar() }
+            let notes = std.sync.Mutex.new(Vec.new<str>())
+            if s.first.is_empty() { s.first = home.clone() }
+            let (line, way) = client.connection.line()
+            let (views_line, views_way) = client.views.live.line()
+            let (kept_line, kept_way) = settings.files.line()
+            for heard in settings.files.read_now(data) { s.hear_first(heard) }
+            provide {
+                std.tasks.PoolTasks, bell.Mac, bell.Ringing, server.browser.mac.Mac
+                disk.Native, disk.MacCalls, disk.Watching(.System)
+            } {
+                scope {
+                    let work = fork { client.connection.reach(way, backend, first) }
+                    // The backend stops what it is doing in order, and ends. If that takes long this doesn't wait.
+                    defer std.tasks.Task.cancel(move work)
+                    let keeping = fork { client.views.live.serve(views_way, data) }
+                    defer std.tasks.Task.cancel(move keeping)
+                    let minding = fork { settings.files.serve(kept_way, data) }
+                    defer std.tasks.Task.cancel(move minding)
+                    provide {
+                        client.connection.Files(client.connection.FilesLink.new(line))
+                        client.views.live.Views(client.views.live.ViewsLink.new(views_line))
+                        settings.files.Settings(settings.files.SettingsLink.new(kept_line))
+                        client.pictures.MacPictures
+                    } {
+                        provide { client.connection.NotedOpener(notes, opens) } {
+                            if s.tools.unseen.on {
+                                provide {
+                                    client.outside.samples.QuickLookMock(looks),
+                                    client.outside.samples.ClipboardMock(board)
+                                    client.outside.samples.SharingMock(sharing),
+                                    client.outside.samples.DragsMock(hands)
+                                } {
+                                    while r.next(
+                                        mut s, client.windows, client.draw_window,
+                                        client.on, turn_on_disk
+                                    ) {}
+                                }
+                            } else {
+                                let board = if is_theirs { "" } else { "miso-trial-${std.sys.Process.pid()}" }
+                                provide {
+                                    client.outside.live.Boards,
+                                    client.outside.live.Clipboard(board)
+                                } {
+                                    let goes_on = true
+                                    while goes_on {
+                                        // The window is there after the first turn. Drags and panels need it.
+                                        let host = r.host(.Main(s.lead))
+                                        provide {
+                                            client.drags.Drags(host),
+                                            client.panels.QuickLook(host)
+                                            client.panels.Sharing(host)
+                                        } {
+                                            goes_on = r.next(
+                                                mut s, client.windows, client.draw_window,
+                                                client.on, turn_on_disk
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        r.close()
+                        let until = worker.clock_millis() + core.LAST_SAVES_MS
+                        // The jobs that begin, stop or go on now are the server's once it has heard of them.
+                        let has_all = line.settle(until, { round =>
+                            shared.browser.Asked { ticket: .new(0), ask: .Last(round) }
+                        })
+                        if !has_all { std.sys.Stdio.eprintln("file-explorer: the backend didn't hear everything") }
+                        // The windows are gone. Whoever is here has said to quit anyway, or was asked by nobody.
+                        if !client.views.live.Works.settle(until) {
+                            std.sys.Stdio.eprintln("file-explorer: the last changes of the views weren't saved")
+                        }
+                        if !settings.files.Works.settle(until) {
+                            std.sys.Stdio.eprintln("file-explorer: the last changes of the settings weren't saved")
+                        }
+                    }
+                }
+            }
+            line.close(move way)
+            views_line.close(move views_way)
+            kept_line.close(move kept_way)
+            for one in std.sync.Mutex.into_inner(move notes) { std.sys.Stdio.eprintln("file-explorer: would $one") }
+        } else {
+            let held = std.sync.Mutex.new(shared.browser.samples.BrowserWorld.sample())
+            let views = std.sync.Mutex.new(client.views.samples.ViewsWorld.new())
+            let kept = std.sync.Mutex.new(settings.samples.SettingsWorld.new())
+            provide {
+                shared.browser.samples.FoldersMock(held),
+                shared.browser.samples.JobsMock(held)
+                shared.browser.samples.EraseMock(held),
+                shared.browser.samples.OpenerMock(held)
+                shared.browser.samples.NewsMock(held),
+                client.views.samples.ViewsMock(views),
+                client.pictures.SamplePictures, settings.samples.SettingsMock(kept)
+                client.outside.samples.QuickLookMock(looks),
+                client.outside.samples.ClipboardMock(board)
+                client.outside.samples.SharingMock(sharing),
+                client.outside.samples.DragsMock(hands)
+            } {
+                while r.next(
+                    mut s, client.windows, client.draw_window, client.on
+                    { (mut s, id, mut sh, mut w, move t) -> (bool, u64) => turn(mut s, id, mut sh, mut w, t) }
+                ) {}
+                r.close()
+            }
+            let _ = std.sync.Mutex.into_inner(move held)
+            let _ = std.sync.Mutex.into_inner(move views)
+            let _ = std.sync.Mutex.into_inner(move kept)
+        }
+        remote.let_go(move first)
+        let _ = std.sync.Mutex.into_inner(move looks)
+        let _ = std.sync.Mutex.into_inner(move board)
+        let _ = std.sync.Mutex.into_inner(move sharing)
+        let _ = std.sync.Mutex.into_inner(move hands)
+        0
+    }
+}
+/// A turn on real files, which take their time and have the clock of the Mac.
+priv fn turn_on_disk(
+    mut s: client.State, id: client.WinId, mut sh: ui.Window
+    mut w: ui.Scene<client.Msg>, move t: ui.Turn
+) -> (bool, u64)
+    needs {
+        server.browser.mac.Mac, client.connection.Ends
+        shared.browser.Folders, shared.browser.Jobs, shared.browser.Erase,
+        shared.browser.Opener, shared.browser.News
+        client.outside.QuickLook, client.outside.Clipboard,
+        client.outside.Sharing,
+        client.outside.Drags
+        client.pictures.Service, client.views.Service, settings.Service
+        ui.WindowHost, ui.ProbeHost, replay.drive.Socket, std.sys.Process, std.sys.Clock
+        std.sys.Fs, std.sys.Stdio
+    } {
+    s.is_busy = client.connection.Ends.awaits()
+    s.set_clock(server.browser.mac.clock())
+    turn(mut s, id, mut sh, mut w, t)
+}
+priv fn turn(
+    mut s: client.State, id: client.WinId, mut sh: ui.Window
+    mut w: ui.Scene<client.Msg>, t: ui.Turn
+) -> (bool, u64)
+    needs {
+        shared.browser.Folders, shared.browser.Jobs, shared.browser.Erase,
+        shared.browser.Opener, shared.browser.News
+        client.outside.QuickLook, client.outside.Clipboard,
+        client.outside.Sharing,
+        client.outside.Drags
+        client.pictures.Service, client.views.Service, settings.Service
+        ui.WindowHost, ui.ProbeHost, replay.drive.Socket, std.sys.Process, std.sys.Clock
+        std.sys.Fs, std.sys.Stdio
+    } {
+    let news = shared.browser.News.take()
+    if !news.is_empty() {
+        ui.dispatch_with(
+            mut w, mut s, .Heard(move news), { s, mut v => client.draw_window(id, s, mut v) }
+            client.on
+        )
+        return (false, 0)
+    }
+    let chosen = settings.Service.take()
+    if !chosen.is_empty() {
+        ui.dispatch_with(
+            mut w, mut s, .Desk(.Heard(move chosen)), { s, mut v => client.draw_window(id, s, mut v) }
+            client.on
+        )
+        return (false, 0)
+    }
+    let views = client.views.Service.take()
+    if !views.is_empty() {
+        ui.dispatch_with(
+            mut w, mut s, .Viewed(move views), { s, mut v => client.draw_window(id, s, mut v) }
+            client.on
+        )
+        return (false, 0)
+    }
+    if id != .Main(s.oldest()) {
+        s.tools.beside(sh, mut w)
+        return (false, 1000)
+    }
+    let looks = client.outside.QuickLook.take()
+    if !looks.is_empty() {
+        ui.dispatch_with(
+            mut w, mut s, .Looked(move looks), { s, mut v => client.draw_window(id, s, mut v) }
+            client.on
+        )
+        return (false, 0)
+    }
+    let ends = client.outside.Drags.take()
+    if !ends.is_empty() {
+        ui.dispatch_with(
+            mut w, mut s, .Lent(move ends), { s, mut v => client.draw_window(id, s, mut v) }
+            client.on
+        )
+        return (false, 0)
+    }
+    // How sharing ends is nobody's business here.
+    let _ = client.outside.Sharing.take()
+    s.tools.awaits = s.is_busy || s.is_waiting()
+    let did = replay.tools.turn(mut s.tools, mut sh, mut w, t)
+    // The windows beside this one tell again in their own turns.
+    s.tools.other = .None
+    did
+}

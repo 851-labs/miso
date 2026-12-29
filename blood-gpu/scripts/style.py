@@ -90,10 +90,10 @@ ALLOWANCE = ROOT / "scripts/style-allowance.json"
 NOT_OURS = ("pkg/ui/", "pkg/abi/")
 WIDEST = 120
 MOST_PARAMS = 8
-TOPS = ("apps", "pkg", "tools")
+TOPS = ("apps", "plugins", "pkg", "tools")
 # Single packages of an app that a gallery shows as well, and why.
 SHOWN = {
-    ("apps/pixelbook", "apps/file-explorer/client/layouts"): "its pages were made when these were in the kit, and nothing else shows them",
+    ("apps/pixelbook", "plugins/file-explorer/client/layouts"): "its pages were made when these were in the kit, and nothing else shows them",
 }
 # What is in pkg/ although fewer than two apps need it, and why.
 ALONE = {
@@ -103,7 +103,7 @@ ALONE = {
     "pkg/shell/far": "the way to shells that end with their app, beside the one to those that go on",
     "pkg/shell/live": "the server for all apps runs its shells with it too",
     "pkg/shell/server": "a program, which apps start and none uses",
-    "pkg/remote/lasting": "the servers of Miso Terminal and the File Explorer are about to use it as well",
+    "pkg/remote/lasting": "the servers of the terminal and the File Explorer are about to use it as well",
     "pkg/interface_icons": "symbols for any app, though only the File Explorer needs one so far",
 }
 # The gallery: what its alerts ask about is made up.
@@ -124,7 +124,7 @@ KINDS = {
     "pkg/file_names": "model", "pkg/file_names/live": "live",
     "pkg/shell": "model", "pkg/shell/kept": "model", "pkg/shell/client": "live", "pkg/shell/server": "live", "pkg/shell/far": "live", "pkg/shell/live": "live", "pkg/shell/tab": "screens", "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/settings/window": "screens", "pkg/settings/page_icons": "screens", "pkg/worker": "live",
 }
-CRASH_TESTER = "apps/file-explorer/server/crash-tester"
+CRASH_TESTER = "plugins/file-explorer/server/crash-tester"
 # The sides of an app, by the first folder in it. The two ends only know what is in `shared`, so that they can be two
 # programs, and even on two computers.
 SIDES = {"client": {"client", "shared"}, "server": {"server", "shared"}, "shared": {"shared"}}
@@ -157,11 +157,11 @@ def package(path):
 
 
 def in_feature(where):
-    return where.startswith("apps/") and where.count("/") > 1
+    return where.startswith(("apps/", "plugins/")) and where.count("/") > 1
 
 
 def is_app(where):
-    return where.startswith("apps/") and where.count("/") == 1
+    return where.startswith(("apps/", "plugins/")) and where.count("/") == 1
 
 
 def side(where):
@@ -175,7 +175,7 @@ def side(where):
 def kind(where):
     """What a package may reach: `model` nothing outside, `screens` no live package, `live` no screens. In an app the first
     line of its package.blood says it. A joint is free, as it puts the others together, and so is a line: one of a window needs its handle."""
-    if not where.startswith("apps/"):
+    if not where.startswith(("apps/", "plugins/")):
         return KINDS.get(where)
     manifest = ROOT / where / "package.blood"
     said = shape.kind(manifest) if manifest.is_file() else None
@@ -561,22 +561,22 @@ def layout():
     for where, file in files.items():
         name = where.split("/", 1)[1].replace("/", ".").replace("-", "_")
         # pkg/terminal and pkg/text have those names, and `code` and `blocks` are what many a variable is called.
-        if where.startswith(("apps/terminal", "apps/text", "apps/code", "apps/blocks")):
+        if where.startswith(("plugins/terminal", "apps/text", "apps/code", "apps/blocks")):
             name = "miso_" + name
         if where.startswith("tools/"):
             name = "tools." + name
         if called(file) != name:
             wrong[where].append(f"{where} is called `{called(file)}`: its path makes it `{name}`")
-        if where.startswith("apps/") and where.count("/") > 2 and not side(where) and where != CRASH_TESTER \
+        if where.startswith(("apps/", "plugins/")) and where.count("/") > 2 and not side(where) and where != CRASH_TESTER \
                 and where.split("/")[-1] not in ("screens", "live"):
             wrong[where].append(f"{where}: a feature has only `screens` and `live` in it, and its model beside them")
     for folder in sorted(ROOT.iterdir()):
         if folder.is_dir() and folder.name not in (*TOPS, "build") and not folder.name.startswith("."):
             if any(folder.rglob("*.blood")):
-                wrong[folder.name].append(f"{folder.name}/: packages are in apps/APP, in pkg/ or in tools/")
+                wrong[folder.name].append(f"{folder.name}/: packages are in apps/APP, plugins/PLUGIN, pkg/ or tools/")
 
     def app(where):
-        return where.split("/")[1] if where.startswith("apps/") else None
+        return where.split("/")[1] if where.startswith(("apps/", "plugins/")) else None
 
     users = collections.defaultdict(set)
     for where, manifest in files.items():
@@ -667,7 +667,7 @@ def uses():
         if package(target) != where:
             used[where].add(name_of[package(target)])
             continue
-        if where.startswith("apps/") and where not in order:
+        if where.startswith(("apps/", "plugins/")) and where not in order:
             continue
         folders = [(path.split("/") + ["files"])[where.count("/") + 1] for path in (source, target)]
         folders = ["files" if f not in order.get(where, []) and is_plain(where, f) else f for f in folders]
@@ -688,7 +688,7 @@ def uses():
         for name in sorted(deps - used[where]):
             wrong[where].append(f"{where}/package.blood names `{name}`, which only its tests use, if anything")
         # A package of an app needs no row: its kind says what it may use. A tool uses what it likes.
-        if where.startswith(("apps/", "tools/")) and where not in listed:
+        if where.startswith(("apps/", "plugins/", "tools/")) and where not in listed:
             continue
         if {a for a, _ in names(listed.get(where, ""))} != deps | tests:
             wrong[where].append(f"{where}: docs/STRUCTURE.md and package.blood name different packages")
@@ -812,7 +812,7 @@ def findings(with_reach):
         where: {where_is[name] for name in declared(file.read_text(), "deps") if name in where_is}
         for where, file in files.items()
     }
-    inside = {path: code for path, code in sources.items() if path.startswith("apps/")}
+    inside = {path: code for path, code in sources.items() if path.startswith(("apps/", "plugins/"))}
     whole = {path: texts[path] for path in inside}
     for rule, wrong in (
         ("kinds", [*shape.packages(files, named), *shape.hidden(files, called), *shape.told(inside, files)]), ("room", shape.room(whole, package)),

@@ -7,17 +7,15 @@
 ./b test pkg/disk            # the tests of a package, a folder or a file; without a path all of them
 ./b crash-trials             # end the servers of the apps, and file jobs of the File Explorer, in the middle, and look for losses
 ./b lint                     # what the compiler advises
-./b map apps/git --deps      # what is in a package, and who uses whom
+./b map plugins/git --deps      # what is in a package, and who uses whom
 ./b show git.State --callers # one name: its code, and who calls it
 ./b build git.main           # build an app and don't start it
 ./b pixelbook [section] [flags]  # build and open Pixelbook
 ./b pixelbook changes --bench  # replay an interaction and print a report as JSON
 ./b pictures [name ...]       # compare sections and Miso Text with the approved pictures
 ./b review [section ...]      # capture sections of Pixelbook in every look, into build/review/sheet.png
-./b file-explorer [FOLDER]    # the File Explorer, on your own files, where nothing is deleted. --samples for made-up ones
+./b blocks                   # Miso Blocks, with a terminal, git and your files in its panes
 ./b code                     # Miso Code, with Claude Code, Codex and OpenCode. --samples for made-up chats
-./b git                      # Miso Git. For now its repository is made up
-./b pack file-explorer        # build an app into build/file-explorer.miso-app, a file that Miso Blocks installs
 ./b drive start text FOLDER   # run an app without a window and drive it from the command line, see below
 ./b hot [flags]              # open Pixelbook and load every saved change into it
 python3 scripts/measure.py   # time clean and incremental builds, about a minute
@@ -27,7 +25,7 @@ python3 scripts/measure.py   # time clean and incremental builds, about a minute
 ./b style                    # the rules for our code and these documents: `scripts/style.py` lists them
 ```
 
-`./b test pkg/disk --tag real-watch` runs the tests that hear of changes from macOS itself, and so does `apps/file-explorer/server/browser`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.Watching(.Looks)`, which looks by itself.
+`./b test pkg/disk --tag real-watch` runs the tests that hear of changes from macOS itself, and so does `plugins/file-explorer/server/browser`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.Watching(.Looks)`, which looks by itself.
 
 `./b test` runs all tests as groups side by side, see `scripts/test_all.py`. Each group has a store of its own, so its first run compiles everything. After a change, test what you touched and leave this for the end.
 
@@ -43,32 +41,13 @@ A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` an
 
 A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.sh NAME` builds it when its code is newer than its program, and runs it. `tools/common` has what they share.
 
-## Apps for Miso Blocks
+## Plugins of Miso Blocks
 
-Miso Blocks is a window whose tabs and panes are other apps: `./b blocks`. An app for it is one file, `NAME.miso-app`. `apps/NAME/miso.json` describes it: its id, name and version, the SF Symbol that stands for it, what it says of itself and needs, and the files for each kind of machine. `./b pack NAME` builds the app and packs it. `apps/blocks/installed/format.blood` has the format and its limits.
+Miso Blocks is a window whose tabs and panes have plugins: `./b blocks`. They are in `plugins/`: a terminal, git and the File Explorer. Each is a program of its own, which Miso Blocks starts for a pane, so one that crashes or hangs takes nothing else with it. They come inside Miso Blocks.app and have its version. `apps/blocks/client/plugins.blood` lists them, `scripts/bundle.sh` puts them into the app, and `b` builds them with it.
 
-```sh
-./b pack file-explorer
-build/miso_blocks install --apps /tmp/apps build/file-explorer.miso-app
-build/miso_blocks list --apps /tmp/apps
-build/miso_blocks remove --apps /tmp/apps file-explorer
-```
+A plugin has no window without a pane. Out of sight it runs without Miso Blocks: `./b drive start git`, `--headless`, and `--shot` or `--script`.
 
-`install` checks the whole file and prints what it says of itself with its SHA-256. Nobody signs these files yet. `--apps` names a folder for a trial: without it the apps go to `Library/Application Support/Miso Blocks/Apps` in the home of whoever runs it. A command ends with 1 when something didn’t work and with 2 when it wasn’t understood. `build/miso_blocks pack DESCRIPTION.json OUT` packs any other program.
-
-### Show a change to the person who asked for it
-
-```sh
-./b preview text --says "The headers of functions stay in sight"   # your version, beside the installed one
-./b install text                                                   # once it is approved and on main
-```
-
-`./b preview` builds the app from your checkout and brings it into the Miso Blocks that is open. It comes in a tab behind the one that shows, with a dot, so it takes neither the keyboard nor the window. The installed app stays as it is. `--says` is one line on what to look at: the list of apps shows it, and VoiceOver reads it with the tab. Without it that is the last commit. Run it again after a change, and the pane asks whether to reload.
-
-- Each branch has its own preview of an app. `--name` gives it another name, for two at once. `build/miso_blocks list` shows them, and `build/miso_blocks remove preview/NAME` takes one away. After a week the next preview does.
-- It is the real app, with the person’s own settings and files. When a change could damage those, or needs an example, name a trial after `--`, as in `./b preview text -- --data /tmp/trial /tmp/project`. A pane takes only words without a `|`.
-- A change of the kit shows in `./b preview pixelbook`. One of Miso Blocks itself can’t be in a pane: `./b preview blocks` opens a second window with tabs of its own, which does come to the front.
-- `./b install` puts an app into Miso Blocks for good. Raise the version in its `miso.json` first, or a pane that is open doesn’t notice.
+To show a change in a plugin or in Miso Blocks, start your version with `./b blocks --data /tmp/trial`, which keeps its tabs away from those of the person. What runs in the panes is real: their own shells, repositories and files. An app has a window of its own: `./b code`, `./b text`, `./b pixelbook`.
 
 ## Miso Code.app and Miso Blocks.app
 
@@ -79,11 +58,11 @@ build/miso_blocks remove --apps /tmp/apps file-explorer
 ./b app --install           # and into Applications
 ```
 
-Miso Code.app is `apps/code`, with its server beside it. As a pane of Miso Blocks it has the same chats and the same server. The version comes from its `miso.json`, and that of Miso Blocks from `apps/blocks/VERSION`. Neither is ready to be given to others: that takes a Developer ID and Apple’s notarization, which nothing here does yet. One that is open keeps running as it was until it is opened again. What they keep is outside of them and stays, in `Library/Application Support`: the layout of Miso Blocks in `Miso Blocks`, with its apps and previews in `Apps`, and the chats in `Miso Code`.
+Miso Code.app is `apps/code`, with its server beside it. The version of each app is in `apps/APP/VERSION`. Neither is ready to be given to others: that takes a Developer ID and Apple’s notarization, which nothing here does yet. One that is open keeps running as it was until it is opened again. What they keep is outside of them and stays, in `Library/Application Support`: the layout of Miso Blocks in `Miso Blocks`, and the chats in `Miso Code`.
 
 macOS remembers which folders an app may open by who signed it. The apps are signed with the certificate of our Apple developer team, `C4M7D4G7LG`, if this Mac has it, and macOS knows them by the team. On any other Mac `./b signing` makes a self-signed certificate, “Miso Local Development”, in the login keychain, so every later build counts as the same app there. It adds no trust, and only `codesign` may use the key. Run again, it changes nothing. Without the certificate `./b app` still builds, with a warning, and `./b app --install` refuses. Don’t delete it: a new one is a new app to macOS, which then asks for everything once more.
 
-The apps in the panes need no such signature. Miso Blocks starts them, so macOS holds it responsible for what they open. One that is started from a terminal counts as the terminal.
+Miso Blocks starts its plugins, so macOS holds it responsible for what they open. One that is started from a terminal counts as the terminal.
 
 ## Flags
 
@@ -122,7 +101,7 @@ For agents, and for everybody who wants to try an app without giving up the scre
 ./b drive stop
 ```
 
-`start` takes `code`, `text`, `file-explorer`, `git`, or `pixelbook`, the app's own flags and `--name NAME`. The other commands mean the only app of this checkout, or the one after `--name`. `list` shows all, and `logs` prints what an app wrote to the terminal, also after its end. `stop --all` ends those that `start` started from this checkout. An app that nobody asks for anything ends after 30 minutes. Miso Text keeps its recent projects in a folder of its own that goes with `stop`, unless `--data` names one. The File Explorer has made-up files here, unless you give it real ones with `--home FOLDER --data FOLDER`, or with `--own --home FOLDER` to try a home as if it were your own: `./b drive box FOLDER` makes them, and the app refuses every folder that isn’t from there, is outside the temporary folders, or has to do with a real home. Miso Git shows a real repository with `--repo FOLDER`, which has to be in such a home: git uses the `.gitconfig` there.
+`start` takes `code`, `text`, `file-explorer`, `git`, or `pixelbook`, the app's own flags and `--name NAME`. The other commands mean the only app of this checkout, or the one after `--name`. `list` shows all, and `logs` prints what an app wrote to the terminal, also after its end. `stop --all` ends those that `start` started from this checkout. An app that nobody asks for anything ends after 30 minutes. Miso Text keeps its recent projects in a folder of its own that goes with `stop`, unless `--data` names one. The File Explorer has made-up files here, unless you give it real ones with `--home FOLDER --data FOLDER`, or with `--own --home FOLDER` to try a home as if it were your own: `./b drive box FOLDER` makes them, and the app refuses every folder that isn’t from there, is outside the temporary folders, or has to do with a real home. Git shows a real repository with `--repo FOLDER`, which has to be in such a home: git uses the `.gitconfig` there.
 
 The tree has a line for each control. Groups that say nothing are left out, and long texts are cut without `--full`.
 

@@ -15,7 +15,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # What mostly waits, and what compiles much and is a group of its own. The rest is a group for each of the two folders.
-WAITING = {"git": ["apps/git"], "files": ["apps/file-explorer", "pkg/diff"]}
+WAITING = {"git": ["plugins/git"], "files": ["plugins/file-explorer", "pkg/diff"]}
 LARGE = {"ui": ["pkg/ui"]}
 AT_ONCE = 2
 # In seconds. Beside others a test takes longer than alone, and that is no failure.
@@ -35,7 +35,7 @@ def tested(top):
 def groups(root=ROOT):
     """The large ones first, for the longest to begin soonest: the name of each, its paths and whether it waits."""
     own = {path for paths in [*WAITING.values(), *LARGE.values()] for path in paths}
-    rest = {top: [path for path in tested(root / top) if path not in own] for top in ("pkg", "apps")}
+    rest = {top: [path for path in tested(root / top) if path not in own] for top in ("pkg", "apps", "plugins")}
     return [(name, paths, False) for name, paths in {**LARGE, **rest}.items() if paths] + [
         (name, paths, True) for name, paths in WAITING.items()]
 
