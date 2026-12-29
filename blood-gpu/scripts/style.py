@@ -98,6 +98,8 @@ ALONE = {
     "pkg/appkit": "only the kit's tests use it",
     "pkg/remote/proof": "only tests use it, of every app with a server",
     "pkg/shell/kept": "Miso Terminal is about to use it as well",
+    "pkg/shell/client": "Miso Terminal is about to use it",
+    "pkg/shell/server": "a program, which apps start and none uses",
     "pkg/remote/lasting": "the servers of Miso Terminal and the File Explorer are about to use it as well",
     "pkg/interface_icons": "symbols for any app, though only the File Explorer needs one so far",
 }
@@ -119,7 +121,7 @@ KINDS = {
     "pkg/bell": "live", "pkg/disk": "live", "pkg/private_files": "live", "pkg/remote": "live", "pkg/remote/proof": "model",
     "pkg/remote/lasting": "live",
     "pkg/file_names": "model", "pkg/file_names/live": "live",
-    "pkg/shell": "model", "pkg/shell/kept": "model", "pkg/shell/far": "live", "pkg/shell/live": "live", "pkg/shell/tab": "screens", "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/settings/window": "screens", "pkg/settings/page_icons": "screens", "pkg/worker": "live",
+    "pkg/shell": "model", "pkg/shell/kept": "model", "pkg/shell/client": "live", "pkg/shell/server": "live", "pkg/shell/far": "live", "pkg/shell/live": "live", "pkg/shell/tab": "screens", "pkg/settings/files": "live", "pkg/settings/rows": "screens", "pkg/settings/window": "screens", "pkg/settings/page_icons": "screens", "pkg/worker": "live",
 }
 # The sides of an app, by the first folder in it. The two ends only know what is in `shared`, so that they can be two
 # programs, and even on two computers.

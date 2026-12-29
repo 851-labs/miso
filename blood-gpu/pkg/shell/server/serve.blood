@@ -1,0 +1,154 @@
+/// The server that goes on without a window.
+namespace shell.server
+
+/// So many windows at once.
+priv const SEATS: u64 = 32
+/// How often it looks whether anybody needs it, and how often in a row nobody does before it ends.
+priv const LOOK_MS: i64 = 500
+priv const LINGER: u64 = 20
+
+/// What the tasks wait for. Each `wait` is false when its task was cancelled.
+priv shareable service Bells {
+    /// There is news for this seat.
+    fn ring(seat: u64)
+    fn wait(seat: u64) -> bool
+    /// One of the shells did something.
+    fn output()
+    fn wait_output() -> bool
+}
+priv layer Bells.New: Bells {
+    // One ring is enough for whoever looks after it. The last is for the output.
+    let all: Vec<std.sync.Channel<()>> = new_bells()
+    defer end_bells(move all)
+    fn ring(seat: u64) { let _ = all[seat].try_send(()) }
+    fn wait(seat: u64) -> bool { (try all[seat].recv()) is .Ok(_) }
+    fn output() { let _ = all[SEATS].try_send(()) }
+    fn wait_output() -> bool { (try all[SEATS].recv()) is .Ok(_) }
+}
+priv fn new_bells() -> Vec<std.sync.Channel<()>> {
+    let all = Vec.new_linear<std.sync.Channel<()>>()
+    for _ in 0..SEATS + 1 { all.push_linear(std.sync.Channel.new<()>(1)) }
+    move all
+}
+priv fn end_bells(move all: Vec<std.sync.Channel<()>>) {
+    for bell in move all { std.sync.Channel.release(move bell) }
+}
+priv layer Seat(seat: u64): worker.Wake, remote.Bell needs { Bells } {
+    fn ring() { Bells.ring(seat) }
+    fn wait() -> bool { Bells.wait(seat) }
+}
+priv layer Output: worker.Wake needs { Bells } { fn ring() { Bells.output() } }
+
+fn serve(place: remote.lasting.Place, brief: bool) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Stdio
+    std.tasks.Tasks, std.os.Libc, remote.Starter, pty.PtySys, shell.live.Mac
+} {
+    let lock = match move (try place.hold()) {
+        .Ok(.Some(lock)) => move lock, .Ok(.None) => return 0, .Err(e) => return gives_up(e.why)
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    // The time tells them from those of an earlier server, which a window may still have.
+    let hub = match move (try shell.live.Hub.open((std.sys.Clock.wall().ns / 1_000_000).to_u64())) {
+        .Ok(hub) => move hub
+        .Err(e) => return gives_up("shells can’t run: $e")
+    }
+    defer shell.live.Hub.close(move hub)
+    let shells = std.sync.Mutex.new(shell.kept.Shells.new())
+    defer close_shells(move shells)
+    let listener = match move (try place.listen()) { .Ok(fd) => move fd, .Err(e) => return gives_up(e.why) }
+    defer std.sys.Net.close_quiet(move listener)
+    let own = shell.live.own()
+    let is_old = std.sync.Atomic.new<bool>(false)
+    provide { Bells.New } {
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for seat in 0..SEATS {
+                all.push_linear(fork { greet_guests(place.hello, shells, hub, own, listener, seat, is_old) })
+            }
+            all.push_linear(fork { provide { Output } { shell.live.serve(hub) } })
+            all.push_linear(fork { pass_on(hub, shells) })
+            linger(shells, brief, is_old)
+            // The tasks wait for things that don't come any more. Terminals close with the process.
+            std.sys.Process.exit(0)
+            for t in move all { std.tasks.Task.cancel(move t) }
+        }
+    }
+    0
+}
+priv fn close_shells(move shells: std.sync.Mutex<shell.kept.Shells>) {
+    let _ = std.sync.Mutex.into_inner(move shells)
+}
+/// Returns once nobody needs this server any more.
+priv fn linger(
+    shells: std.sync.Mutex<shell.kept.Shells>, brief: bool, is_old: std.sync.Atomic<bool>
+) needs { std.tasks.Tasks } {
+    let idle: u64 = 0
+    while idle < LINGER && !is_old.load(.SeqCst) {
+        std.tasks.sleep(std.time.millis(LOOK_MS)) ?? return
+        let is_idle = shells.with { s => s.is_alone() && (brief || s.is_empty()) }
+        idle = if is_idle { idle + 1 } else { 0 }
+    }
+}
+/// Serves one window after the other.
+priv fn greet_guests(
+    hello: remote.Hello, shells: std.sync.Mutex<shell.kept.Shells>, hub: shell.live.Hub, own: shell.Command
+    listener: std.os.Fd, seat: u64, is_old: std.sync.Atomic<bool>
+) needs { std.sys.Net, std.tasks.Tasks, std.os.Libc, remote.Starter, Bells } {
+    remote.lasting.greet(
+        listener, hello
+        { move stream =>
+            shells.with { mut s => s.join(seat) }
+            provide { Seat(seat) } {
+                remote.attend_with(
+                    move stream, shorter
+                    { move asked =>
+                        answer(hub, shells, own, seat, move asked)
+                        true
+                    }
+                    { => shells.with { mut s => (s.round(seat), s.take(seat)) } }
+                )
+            }
+            leave(hub, shells, seat)
+        }
+        // A newer app brings a newer server, unless this one has something to lose.
+        { why => if why is .OtherVersion { .. } && shells.with({ s => s.is_empty() }) { is_old.store(true, .SeqCst) } }
+    )
+}
+priv fn answer(
+    hub: shell.live.Hub, shells: std.sync.Mutex<shell.kept.Shells>, own: shell.Command, seat: u64
+    move asked: shell.kept.Asked
+) needs { Bells } {
+    let shell.kept.Asked { ticket, ask } = move asked
+    let settles = ask is .Settle(_)
+    let ask: shell.kept.Ask = match move ask {
+        .Open { room, command, over } => .Open { room, command: shell.live.or_own(command, own), over }
+        other => other
+    }
+    provide { shell.live.Programs(hub) } { shells.with { mut s => s.ask(seat, ticket, ask) } }
+    if settles { Bells.ring(seat) }
+    ring_all(shells)
+}
+priv fn leave(hub: shell.live.Hub, shells: std.sync.Mutex<shell.kept.Shells>, seat: u64) needs { Bells } {
+    provide { shell.live.Programs(hub) } { shells.with { mut s => s.leave(seat) } }
+    ring_all(shells)
+}
+/// Passes on what the programs do, until its task is cancelled.
+priv fn pass_on(hub: shell.live.Hub, shells: std.sync.Mutex<shell.kept.Shells>) needs { Bells } {
+    provide { shell.live.Programs(hub) } { hear_all(shells) }
+}
+priv fn hear_all(shells: std.sync.Mutex<shell.kept.Shells>) needs { Bells, shell.Shell } {
+    while Bells.wait_output() {
+        for h in move shell.Shell.take() { shells.with { mut s => s.hear(move h) } }
+        ring_all(shells)
+    }
+}
+priv fn ring_all(shells: std.sync.Mutex<shell.kept.Shells>) needs { Bells } {
+    for seat in shells.with({ s => s.waiting() }) { Bells.ring(seat) }
+}
+/// Instead of a screen that is too long for the stream.
+priv fn shorter(n: shell.kept.News) -> shell.kept.News {
+    match n {
+        .Screen { room, id, size, .. } => .Screen { room: room.clone(), id, size, bytes: [] }
+        .Opened { .. } | .Refused { .. } | .All { .. } | .Resized { .. } | .Did { .. } => n.clone()
+    }
+}

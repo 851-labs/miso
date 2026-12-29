@@ -208,7 +208,9 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.proof` in tests |
 | `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `terminal`, `kit`, `ui`, `wording` |
 | `pkg/shell/live` | Those programs on this Mac, and what they say into a stream | `shell`, `worker`, `remote` |
-| `pkg/shell/kept` | Shells that a server keeps for windows that come and go: what they ask and hear, and what is on each screen | `core`, `shell`, `terminal` |
+| `pkg/shell/kept` | Shells that a server keeps for windows that come and go: what they ask and hear, and what is on each screen | `core`, `shell`, `terminal`, `remote.proof` in tests |
+| `pkg/shell/client` | The app’s end of the way to them | `core`, `shell`, `shell.kept`, `worker`, `remote`, `terminal` in tests |
+| `pkg/shell/server` | The program that runs them, for all apps | `shell`, `shell.kept`, `shell.live`, `worker`, `remote`, `remote.lasting` |
 | `pkg/shell/far` | The app’s end of that stream | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
 | `pkg/disk` | Moving files without taking the place of others, and the Trash | nothing |
