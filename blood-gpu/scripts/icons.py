@@ -12,6 +12,7 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import folder_steps
 import material_icons
 from outlines import camel, outline, package, path, table, wrapped
 
@@ -135,7 +136,7 @@ def files(pierre: dict[str, str], other: dict[str, str]) -> None:
     theme = json.loads(pierre["icons/theme-complete.json"])
     # The two that Pierre doesn't list by a file: those of folders come with it.
     icons = [i for i in theme["iconDefinitions"] if not i.endswith("_light")]
-    entries, facts = [], {}
+    entries, facts, drawn = [], {}, {}
     for icon in icons:
         dark, light = (pierre["icons/" + theme["iconDefinitions"][i]["iconPath"][2:]] for i in (icon, icon + "_light"))
         box, parts = layers(dark)
@@ -149,6 +150,8 @@ def files(pierre: dict[str, str], other: dict[str, str]) -> None:
             assert parts == back + front, icon
             entries += [outline(f"pierre.{name}.back", box, back), outline(f"pierre.{name}.front", box, front)]
         facts[icon] = (name, ink, [m[1] for m in under] if under[0] else None)
+        drawn[name] = parts
+    entries += folder_steps.steps("pierre.folder", box, drawn["folder"], drawn["folder-open"])
     for icon, (ink, parts) in OWN.items():
         entries.append(outline(f"pierre.{icon}", (16, 16), [[path(d), cover, holes] for d, cover, holes in parts]))
         facts[icon] = (icon, ink, None)
