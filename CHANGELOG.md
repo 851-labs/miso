@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Answers in Miso no longer stop for a moment while they are written, in the Metal prototype.
 - Miso Git has a button to open a repository where there is none yet, and one for the last ones, in the Metal prototype.
 - Round corners and dashed lines in terminals meet the lines around them, as in Lazygit, in the Metal prototype.
 - The blur under the bars of a chat in Miso comes as soon as you pull messages under them past the end, in the Metal prototype.
