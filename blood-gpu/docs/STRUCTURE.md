@@ -53,7 +53,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What the screens of Miso draw alike | `apps/build-app/client/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/build-app/client/files` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/build-app/client/transcript`. It knows no conversation: `apps/build-app/client/conversation` makes its rows |
-| What is typed for a chat and not sent, from one start to the next | `apps/build-app/client/unsent.blood` says when, and `apps/build-app/client/drafts/live` has the file |
+| What is typed for a chat and not sent, from one start to the next | `apps/build-app/client/writing/unsent.blood` says when, and `apps/build-app/client/drafts/live` has the file |
 | The messages that wait over the composer | `apps/build-app/client/queue`, and `apps/build-app/client/waiting.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/build-app/client/composer` |
 | Installing an app in the multiplexer, and the file that an app is | `apps/multiplexer/installed`. `apps/multiplexer/commands.blood` does it in a terminal, and `miso.json` beside an app describes it |
