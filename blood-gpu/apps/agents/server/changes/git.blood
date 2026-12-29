@@ -13,6 +13,8 @@ pub struct Store {
     priv place: str
     /// The environment of the person's terminal, without what is said to git in it.
     priv env: Vec<str>
+    /// Its work gives way to everything else on this Mac.
+    priv is_quiet: bool = false
 }
 /// Only we say how the store is used: nobody's settings, no hooks, no conversion of a file, and no cleaning up while an
 /// agent waits. Compressing more takes much longer than it saves.
@@ -25,7 +27,7 @@ priv const HOW: [str; 25] = [
 /// Files that are added at once from this many on go into one pack. One file for each would take three times as long.
 priv const PACKS: u64 = 500
 /// Git gets this long for a folder that it sees for the first time. Nobody waits longer for an agent to begin.
-priv const PATIENCE: u64 = 60_000_000_000
+const PATIENCE: u64 = 60_000_000_000
 priv const MOST_SAID: u64 = 268_435_456
 
 /// Whatever git should do with files as this project has them. It never converts any here.
@@ -99,9 +101,20 @@ priv fn Store.own_env(s: Store, is_store: bool) -> Vec<str> {
     if is_store { env.append_cloned(["GIT_DIR=${s.place}", "GIT_WORK_TREE=${s.root}"]) }
     env
 }
+/// The same store for work that nobody waits for.
+fn Store.quiet(s: Store) -> Store {
+    Store { root: s.root.clone(), git: s.git.clone(), place: s.place.clone(), env: s.env.clone(), is_quiet: true }
+}
+/// Git, or the program of macOS that runs it with a low priority, also for the disk.
+priv fn Store.git(s: Store) -> std.sys.Command {
+    if !s.is_quiet { return std.sys.command(s.git) }
+    let cmd = std.sys.command("/usr/sbin/taskpolicy")
+    cmd.args = ["-c", "utility", "-d", "throttle", s.git.clone()]
+    cmd
+}
 priv fn command(s: Store, words: [str], packs: bool) -> std.sys.Command {
-    let cmd = std.sys.command(s.git)
-    cmd.args = HOW.to_vec()
+    let cmd = s.git()
+    for w in HOW { cmd.args.push(w.clone()) }
     cmd.args.push(if packs { "core.bigFileThreshold=1" } else { "core.bigFileThreshold=512m" })
     for w in words { cmd.args.push(w.clone()) }
     cmd.cwd = s.root.clone()
@@ -123,9 +136,10 @@ fn Store.bytes(s: Store, words: [str]) -> Vec<u8> needs { std.sys.Process } fail
 const SLOW: str = "The folder is too large for Miso to keep what changes in it."
 fn trouble(words: [str]) -> Trouble { Trouble { why: "Miso couldn’t read its copies of the files (${words[0]})." } }
 
-/// Tells git these paths, for as long as `goes_on` says so. False if it couldn't do it for one of them.
+/// Tells git these paths, for as long as `goes_on` says so and not after `until`. False if it couldn't do it for one of
+/// them.
 fn Store.tell(
-    s: Store, words: [str], paths: [str], goes_on: () -> bool from { goes_on }
+    s: Store, words: [str], paths: [str], until: u64, goes_on: () -> bool from { goes_on }
 ) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
     if paths.is_empty() { return true }
     let how = std.sys.SpawnOptions { stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
@@ -140,7 +154,6 @@ fn Store.tell(
         all.push_byte(0)
     }
     // It takes a few at a time, whenever it is done with those before, so this waits for most of its work.
-    let until = std.sys.Clock.now() + PATIENCE
     let at: u64 = 0
     let why = loop {
         if !goes_on() { break STOPPED }
@@ -167,6 +180,8 @@ fn Store.tell(
     }
     match try std.sys.IoChild.close_exit(move child) { .Ok(.Code { code: 0 }) => true, _ => false }
 }
+/// Whether nothing is wrong, and only `goes_on` ended it.
+pub fn Trouble.is_stop(t: Trouble) -> bool { t.why == STOPPED }
 const STOPPED: str = "The turn was stopped before Miso knew what is in the folder."
 /// So many bytes of paths fit into a pipe.
 priv const AT_ONCE: u64 = 16_384
@@ -174,8 +189,8 @@ priv const SLICE_NS: u64 = 40_000_000
 /// What the git of the project says in `folder`, with the settings of the person, who may leave out files everywhere.
 /// It only reads there, and runs nothing that the project names.
 fn Store.ask_project(s: Store, folder: str, words: [str]) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command(s.git)
-    cmd.args = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"]
+    let cmd = s.git()
+    cmd.args.append_cloned(["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"])
     for w in words { cmd.args.push(w.clone()) }
     cmd.cwd = folder.clone()
     cmd.env = .Some(s.env.clone())
@@ -185,10 +200,18 @@ fn Store.ask_project(s: Store, folder: str, words: [str]) -> Option<str> needs {
     if out.status is .Code { code: 0 } { .Some(std.text.from_utf8_lossy(out.stdout)) } else { .None }
 }
 /// One user of the store at a time. It ends with this program, however that ends.
-fn Store.lock(s: Store) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
-    let lock = match move (try std.sys.Fs.lock_path_within("${s.place}/lock", std.time.seconds(120))) {
-        .Ok(lock) => move lock
-        .Err(_) => fail Trouble { why: "Another agent keeps Miso from its copies of this folder." }
+fn Store.lock(
+    s: Store, goes_on: () -> bool from { goes_on }
+) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let until = std.sys.Clock.now() + 2 * PATIENCE
+    let lock = loop {
+        if !goes_on() { fail Trouble { why: STOPPED } }
+        match move (try std.sys.Fs.lock_path_within("${s.place}/lock", std.time.millis(40))) {
+            .Ok(lock) => break move lock
+            .Err(_) => if std.sys.Clock.now() > until {
+                fail Trouble { why: "Another agent keeps Miso from its copies of this folder." }
+            }
+        }
     }
     // Only a git that was ended left these there. One that can't go makes the next git say so.
     let _ = try std.sys.Fs.remove("${s.place}/index.lock")

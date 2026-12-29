@@ -291,6 +291,88 @@ test "a folder that is everything the person has isn't kept, and copies go with 
         assert !std.sys.Fs.exists(s.place)?
     }
 }
+test "what was read ahead stays when it has to make way, and a turn sees what is newer" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        // More than git gets at once.
+        let _ = p.sh("for d in 1 2 3 4 5; do mkdir $$d; (cd $$d; seq 1 1000 | split -l 1 -a 3 -); done")?
+        let s = p.store()?
+        let asked = std.sync.Atomic.new<u64>(0)
+        let done = try s.ahead { =>
+            let _ = asked.fetch_add(1, .SeqCst)
+            split(s.ask(["ls-files", "-z"]) ?? "").is_empty()
+        }
+        assert done is .Err(e) && e.why == STOPPED && split(s.ask(["ls-files", "-z"])?).len() == PART_FILES
+        s.ahead({ => true })?
+        assert split(s.ask(["ls-files", "-z"])?).len() == 5000
+        // By hand, between that and the turn.
+        let _ = p.sh("echo mine > 1/xaaa; echo mine > new")?
+        let c = p.turn("echo 2 > 2/xaaa")?
+        same(told(c), ["2/xaaa Plain-Plain"])
+        assert p.store()?.undo(c, everything(), false)?.left.is_empty() && p.sh("cat 1/xaaa new")? == "mine\nmine\n"
+    }
+}
+test "a turn goes back also when Miso started again after its folder was read ahead" {
+    provide { std.sys.Host, FileCalls } {
+        // No turn names what was read ahead. The store of a folder without a chat goes as a whole.
+        for has_chat in [true, false] {
+            let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let p = Place.new(dir.path(), false)?
+            let _ = p.sh("mkdir in; echo 1 > a; echo 1 > in/b; echo 1 > in/c")?
+            let s = p.store()?
+            s.ahead({ => true })?
+            let ids = [line.split(" ")[1].clone() for line in split(s.ask(["ls-files", "-z", "-s"])?)]
+            assert ids.len() == 3
+            // Somebody writes to one meanwhile, so its copy is of nothing any more.
+            let _ = p.sh("echo mine > in/c")?
+            forget(p.data, if has_chat { [p.root.clone()] } else { ["/elsewhere"] }, [])
+            assert std.sys.Fs.exists(s.place)? == has_chat
+            if has_chat { for id in ids { let _ = s.ask(["cat-file", "-e", id.clone()])? } }
+            let first = p.all()?
+            let c = p.turn("echo 2 > a; rm -r in; echo 2 > new")?
+            same(told(c), ["a Plain-Plain", "in/b Plain-Nothing", "in/c Plain-Nothing", "new Nothing-Plain"])
+            // And once more, now that a turn names its copies.
+            forget(p.data, [p.root.clone()], [c.before.clone(), c.after.clone()])
+            assert p.store()?.undo(c, everything(), false)?.left.is_empty()
+            std.r#test.assert_eq_str("undone", p.all()?, first)
+        }
+    }
+}
+test "a read ahead that was cut off by the end of Miso is done again" {
+    provide { std.sys.Host, FileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        let _ = p.sh("for i in 1 2 3 4 5; do echo $$i > f$$i; done")?
+        let s = p.store()?
+        // What a git that was ended in the middle leaves, with some files already in.
+        assert s.tell(["update-index", "-z", "--add", "--stdin"], ["f1", "f2"], std.sys.Clock.now() + PATIENCE, { => true })?
+        std.sys.Fs.write("${s.place}/index.lock", std.bytes.of_str("half"))?
+        forget(p.data, [p.root.clone()], [])
+        let first = p.all()?
+        let c = p.turn("rm f1 f5; echo 2 > f3")?
+        assert c.files.len() == 3 && p.store()?.undo(c, everything(), false)?.left.is_empty()
+        std.r#test.assert_eq_str("undone", p.all()?, first)
+    }
+}
+test "one that took too long is read ahead for the next turn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Place.new(dir.path(), false)?
+        let _ = p.sh("echo 1 > a")?
+        let s = p.store()?
+        s.note_slow(BY_TIME)
+        assert (try s.before({ => true })) is .Err(e) && e.why == SLOW
+        s.ahead({ => true })?
+        assert s.before({ => true })?.tree.len() == 40
+        s.note_slow("size")
+        assert (try s.ahead({ => true })) is .Err(_) && (try s.before({ => true })) is .Err(_)
+    }
+}
 test "a stopped turn doesn't wait until everything is read" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("miso-changes")?

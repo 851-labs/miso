@@ -25,12 +25,15 @@ priv const LARGEST: u64 = 67_108_864
 /// More than that at once isn't the work of an agent, and no agent waits until it is read.
 priv const MOST_FILES: u64 = 200_000
 priv const MOST_BYTES: u64 = 2_147_483_648
+/// Git gets so much at once.
+const PART_FILES: u64 = 4_000
+priv const PART_BYTES: u64 = 134_217_728
 /// Folders in a project that have a repository of their own, one in the other.
 priv const DEEPEST: u64 = 4
 
 /// Keeps how the folder is now. Whoever has the store locked calls it.
 fn Store.take(
-    s: Store, goes_on: () -> bool from { goes_on }
+    s: Store, until: u64, goes_on: () -> bool from { goes_on }
 ) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
     let known = std.Set.new<str>()
     let names = split(s.ask(["ls-files", "-z"])?)
@@ -38,8 +41,12 @@ fn Store.take(
     let listed: Vec<str> = []
     s.list("", 0, mut listed)?
     if listed.len() > MOST_FILES { fail Trouble { why: SLOW } }
+    if !goes_on() { fail Trouble { why: STOPPED } }
     let large = std.Map.new<str, str>()
     let adds: Vec<str> = []
+    // Where git writes down what it has so far. Whoever goes on after a stop begins there.
+    let cuts: Vec<u64> = []
+    let (from, since): (u64, u64) = (0, 0)
     let drops: Vec<str> = []
     let bytes: u64 = 0
     let seen = std.Set.new<str>()
@@ -64,7 +71,13 @@ fn Store.take(
         }
         if note_rights(mut rights, path, .Some(now)) { is_new = true }
         bytes += now.len
+        since += now.len
         adds.push(path.clone())
+        if since >= PART_BYTES || adds.len() - from >= PART_FILES {
+            from = adds.len()
+            cuts.push(from)
+            since = 0
+        }
     }
     if bytes > MOST_BYTES { fail Trouble { why: SLOW } }
     for path in split(s.ask(["diff-files", "-z", "--name-only", "--no-ext-diff"])?) {
@@ -78,24 +91,29 @@ fn Store.take(
         } else { adds.push(path.clone()) }
     }
     if is_new || rights.len() != had { s.keep_rights(rights)? }
-    let _ = s.tell(["update-index", "-z", "--force-remove", "--stdin"], drops, { => goes_on() })?
+    let _ = s.tell(["update-index", "-z", "--force-remove", "--stdin"], drops, until, { => goes_on() })?
     let words: [str; 6] = ["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]
-    if !s.tell(words, adds, { => goes_on() })? {
+    cuts.push(adds.len())
+    from = 0
+    for to in cuts {
+        let part = adds[from..to]
+        from = to
+        if s.tell(words, part, until, { => goes_on() })? { continue }
         // It gives up at the first file that it can't read, so each has its own turn. The rest is told as too large.
-        for path in s.unread(adds, { => goes_on() })? { large.insert(path.clone(), "unread") }
+        for path in s.unread(part, until, { => goes_on() })? { large.insert(path.clone(), "unread") }
     }
     let tree = s.ask(["write-tree"])?.trim()
     Snapshot { tree, large, rights }
 }
 /// Tells git the paths in halves, until only those are left that it can't read.
 priv fn Store.unread(
-    s: Store, paths: [str], goes_on: () -> bool from { goes_on }
+    s: Store, paths: [str], until: u64, goes_on: () -> bool from { goes_on }
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
     let words: [str; 6] = ["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]
     let bad: Vec<str> = []
     let left: Vec<(u64, u64)> = [(0, paths.len())]
     while (try left.pop()) is .Ok(part) {
-        if s.tell(words, paths[part.0..part.1], { => goes_on() })? { continue }
+        if s.tell(words, paths[part.0..part.1], until, { => goes_on() })? { continue }
         if part.1 - part.0 == 1 {
             bad.push(paths[part.0].clone())
             if bad.len() > MOST_UNREAD { fail Trouble { why: "Miso can’t read the files in this folder." } }
@@ -203,27 +221,57 @@ priv const A_DAY: i64 = 86_400_000_000_000
 pub fn Store.before(
     s: Store, goes_on: () -> bool from { goes_on }
 ) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
-    // A folder that took too long would do it again before each turn.
-    let note = "${s.place}/slow"
-    let now = std.sys.Clock.wall().ns
-    if (try std.sys.Fs.lstat(note)) is .Ok(was) && now - was.modified.ns < A_DAY { fail Trouble { why: SLOW } }
-    let lock = s.lock()?
+    if s.is_slow() is .Some(_) { fail Trouble { why: SLOW } }
+    let lock = s.lock({ => goes_on() })?
     let done = try {
-        let taken = s.take({ => goes_on() })?
+        let taken = s.take(std.sys.Clock.now() + PATIENCE, { => goes_on() })?
         s.look_beside(mut taken)?
         taken
     }
     std.sys.Fs.Lock.release(move lock)
-    // Without the note it only takes as long again.
-    if done is .Err(e) && e.why == SLOW { let _ = try private_files.replace(note, "", 0x180) }
+    if done is .Err(e) && e.why == SLOW { s.note_slow(BY_TIME) }
     done?
+}
+/// Reads what is new before anybody waits for it. It makes way for everything else on this Mac, and ends when `goes_on`
+/// says so. What it read until then stays, and `before` looks again in any case.
+pub fn Store.ahead(
+    s: Store, goes_on: () -> bool from { goes_on }
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    // What only took too long can be done here, where nobody waits.
+    if s.is_slow() is .Some(why) && why != BY_TIME { fail Trouble { why: SLOW } }
+    let lock = s.lock({ => goes_on() })?
+    let done = try s.quiet().take(std.sys.Clock.now() + 20 * PATIENCE, { => goes_on() })
+    std.sys.Fs.Lock.release(move lock)
+    match done {
+        .Ok(_) => {
+            // Without a note there is nothing to take away.
+            let _ = try std.sys.Fs.remove("${s.place}/$NOTE")
+        }
+        .Err(e) => {
+            if e.why == SLOW { s.note_slow("size") }
+            fail e.clone()
+        }
+    }
+}
+/// A folder that took too long would do it again before each turn, so for a day this says why it isn't read.
+priv const NOTE: str = "slow"
+const BY_TIME: str = "time"
+priv fn Store.is_slow(s: Store) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let was = (try std.sys.Fs.lstat("${s.place}/$NOTE")).ok()?
+    if std.sys.Clock.wall().ns - was.modified.ns >= A_DAY { return .None }
+    // One that can't be read says nothing, and the folder isn't read for a day either.
+    .Some(std.sys.Fs.read_text("${s.place}/$NOTE") ?? "")
+}
+fn Store.note_slow(s: Store, why: str) needs { std.sys.Fs } {
+    // Without the note it only takes as long again.
+    let _ = try private_files.replace("${s.place}/$NOTE", why, 0x180)
 }
 /// What is different from then, now that the agent is done.
 pub fn Store.since(
     s: Store, before: Snapshot
 ) -> agents.shared.conversation.TurnChanges needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
-    let lock = s.lock()?
-    let done = try s.take({ => true })
+    let lock = s.lock({ => true })?
+    let done = try s.take(std.sys.Clock.now() + PATIENCE, { => true })
     std.sys.Fs.Lock.release(move lock)
     s.compare(before, done?)?
 }
