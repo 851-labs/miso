@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The text of a file in Miso Text, and a picture, goes on under the tabs and the path and is blurred there, as in Miso Code. So do the rows of a terminal in Miso Blocks under its tabs.
 - Miso Blocks has its terminal, Git and the File Explorer inside, as plugins. They come and are updated with it and have no windows of their own, and nothing is installed from files anymore. Miso Code and Miso Text no longer run in its panes: a pane that had one offers the plugins.
 - Miso Code and Miso Text look for new versions, download them and start them the next time you open the app. A button and Check for Updates… in the app menu do it at once, and a setting turns it off. Miso Text is an app of its own now.
 - The apps of the Metal prototype have new names. The one for Claude Code, Codex and OpenCode is Miso Code, which was called Miso. The editor is Miso Text, which was called Miso Code. The one with tabs and panes is Miso Blocks, which was called Miso Multiplexer. Each has a bundle identifier and a folder in Application Support with its new name and takes nothing over from the old ones. The lines below have the old names.
