@@ -1,0 +1,38 @@
+# Changelog of Miso Text
+
+## 0.3.0 · 2026-12-29
+
+- Settings, Updates, has an “Update Channel”: “Stable” brings finished versions, as before, and “Snapshot” the newest work, up to once an hour. Whoever goes back to Stable keeps the snapshot until a newer stable version is out.
+- Fixed: a second click on a folder soon after the first did nothing. Every click on a folder opens or closes it now, however quick.
+- Miso Text opens again as you left it, after an update and after every quit: the project, the tabs, where you were in each file, the open folders, the sidebar and the terminal.
+- Find words in all files of a project: “Find in Project…” in the Edit menu, or Shift-Command-F. Results come while you type, grouped by file, and an arrow key, Return or a click shows one in its file. What you haven’t saved yet counts too.
+- The sidebar has tabs for its files and for the search. Shift-Command-E goes back to the files.
+- Lines that differ from the last commit have a mark beside their numbers: green for new ones, blue for changed ones, and red where lines are gone. The marks follow while you type.
+- A click on such a mark shows the lines of the last commit, and “Revert” puts them back. Undo works for that too. Option-F5 goes to the next change, and Shift-Option-F5 to the one before. Both are in the Go menu.
+- The sidebar shows what differs from the last commit: new files are green with a U, changed ones orange with an M, renamed ones have an R, and those in conflict are red. A folder has a dot when something in it changed.
+- Fixed: icons were up to a pixel off the middle of their buttons. All of them are in the exact middle now.
+- Fixed: shortcuts in the command palette sat higher than the names beside them.
+- The menu of a file or a folder in the sidebar has much more: Cut, Copy, Paste and Duplicate, Open in Default App, Open in Terminal, Find in Folder, Copy Name, and Expand and Collapse. The commands are also in the command palette and in the menu bar.
+- Copy and paste files within a project, and from and to the Finder. Command-X, C, V and D work while the sidebar has the keyboard. A copy never replaces anything: it gets a free name, such as “name copy”.
+- A large folder is copied while you go on working. The status bar says so, and a click there stops it and leaves nothing half copied.
+- “Undo in Explorer” also takes back what was pasted, duplicated or moved.
+- Control-J and Control-K move down and up in the command palette, in lists with a search and in menus, like Control-N and Control-P.
+- A click on the counts beside the branch pulls the new commits. “Pull Changes” is also in the File menu and in the command palette.
+- Fixed: what tells about a name or where it is used opened too far above that name.
+- Files in the sidebar go on under the project’s name and the folders that stay in view, and are blurred there.
+- Fixed: closing a folder near the end of a list that was scrolled to its end made everything jump when the folder had closed. Now the list comes down with it.
+- The arrows and the close button of the find bar, and the close button of a tab, are a little heavier.
+- The text of a file, and a picture, goes on under the tabs and the path and is blurred there, as in Miso Code.
+
+## 0.2.1 · 2026-12-29
+
+- Updates arrive also where many people share one internet connection.
+
+## 0.2.0 · 2026-12-29
+
+The first release. Miso Text is a small and fast code editor for the Mac.
+
+- Open a folder, and find any file or command from the keyboard.
+- Tabs, folding, sticky headers, go to definition and a terminal.
+- The keys of Vim, if you turn them on.
+- Miso Text brings itself up to date. You can turn that off in the settings.

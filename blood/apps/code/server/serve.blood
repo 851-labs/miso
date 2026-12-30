@@ -1,0 +1,158 @@
+/// The server that goes on without a window.
+namespace miso_code.server
+
+/// So many agents can work at once.
+priv const MAX_TURNS: u64 = 64
+/// So many folders and files are read at once.
+priv const FILE_WORKERS: u64 = 4
+/// So many projects are looked at with git, or fetched, at once.
+priv const GIT_WORKERS: u64 = 3
+/// How often the chats are written down while something happens in them.
+priv const SAVE_INTERVAL_MS: i64 = 500
+/// It stays for a moment without a window, so that one that opens again finds it.
+priv const IDLE_ROUNDS_BEFORE_EXIT: u64 = 20
+
+fn run_server(data: str, home: str) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio
+    std.tasks.Tasks, std.os.Libc, remote.ProcessStarter, images.ImageCalls
+    changes.FileCalls, agent_process.SupervisorLauncher, disk.WatchCalls
+} {
+    let daemon = daemon(data)
+    let lock = match move (try daemon.lock()) {
+        .Ok(.Some(lock)) => move lock, .Ok(.None) => return 0, .Err(e) => return fail_start(e.reason)
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let loaded = state.ServerState.new(
+        storage.load_chats(data), storage.load_sidebar(data)
+    )
+    turns.clean_up_at_start(mut loaded, data)
+    loaded.clean_up_later(branches.deleted_worktrees(data), agent_sessions.pending_sessions(data))
+    let server = std.sync.Mutex.new(move loaded)
+    defer state.close(move server)
+    let writer = std.sync.Mutex.new(turns.ChatWriter.new(data))
+    defer turns.close_writer(move writer)
+    let indexes = std.sync.Mutex.new(file_index.FileIndexes.new())
+    defer file_index.release_indexes(move indexes)
+    let listener = match move (try daemon.listen()) { .Ok(fd) => move fd, .Err(e) => return fail_start(e.reason) }
+    defer std.sys.Net.close_quiet(move listener)
+    let is_outdated = std.sync.Atomic.new<bool>(false)
+    let user_env = harness_discovery.UserEnvironment {
+        folder: home.clone(), shell: std.sys.Env.var("SHELL") ?? "/bin/zsh", env: inherited_env()
+    }
+    provide { state.Signals.Channels } {
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            all.push_linear(fork { harness_discovery.discover_harnesses(server, user_env) })
+            for _ in 0..MAX_TURNS { all.push_linear(fork { turns.run_turns(server, writer, home) }) }
+            all.push_linear(fork { turns.prepare_snapshots(server, data, home) })
+            all.push_linear(fork { file_requests.watch_disk(server) })
+            // Blood 0.0.26 refuses to build a scope with one more `fork`, so both kinds of workers share this one.
+            for worker in 0..FILE_WORKERS + GIT_WORKERS {
+                all.push_linear(fork {
+                    if worker < FILE_WORKERS {
+                        file_requests.run_file_requests(server, indexes, data, home)
+                    } else {
+                        file_requests.run_git_requests(server, data, home)
+                    }
+                })
+            }
+            for client_slot in 0..state.MAX_CLIENTS {
+                all.push_linear(fork { accept_clients(server, listener, client_slot, is_outdated) })
+            }
+            // How often a turn was taken over counts, also if this server ends right after.
+            let _ = save_all(server, writer)
+            state.dispatch(server)
+            save_until_idle(server, writer, is_outdated)
+            // The tasks wait for things that don't come any more.
+            std.sys.Process.exit(0)
+            for t in move all { std.tasks.Task.cancel(move t) }
+        }
+    }
+    0
+}
+priv fn fail_start(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("miso_code.server: $reason")
+    1
+}
+/// What a login shell doesn't find out by itself.
+priv fn inherited_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in ["USER", "LOGNAME", "TMPDIR", "SSH_AUTH_SOCK", "LANG"] {
+        if std.sys.Env.var(name) is .Some(value) { out.push("$name=$value") }
+    }
+    out
+}
+
+/// Writes down the chats and how they are arranged. Gives what went wrong.
+priv fn save_all(
+    server: std.sync.Mutex<state.ServerState>, writer: std.sync.Mutex<turns.ChatWriter>
+) -> str needs { std.sys.Fs, state.Signals, images.ImageCalls } {
+    let failed = [f.1.clone() for f in turns.save_changed_chats(server, writer)]
+    if turns.save_changed_sidebar(server, writer) is .Some(reason) { failed.push(reason) }
+    std.text.join(failed, ", ")
+}
+/// Writes down the chats, until nobody needs this server any more.
+priv fn save_until_idle(
+    server: std.sync.Mutex<state.ServerState>
+    writer: std.sync.Mutex<turns.ChatWriter>, is_outdated: std.sync.Atomic<bool>
+) needs {
+    std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, state.Signals, images.ImageCalls
+} {
+    let idle: u64 = 0
+    let last = ""
+    while idle < IDLE_ROUNDS_BEFORE_EXIT && !is_outdated.load(.SeqCst) {
+        std.tasks.sleep(std.time.millis(SAVE_INTERVAL_MS)) ?? return
+        let was_idle = state.is_idle(server)
+        let reason = save_all(server, writer)
+        // It is tried again and again, and said once.
+        if !reason.is_empty() && reason != last { std.sys.Stdio.eprintln("miso_code.server: not written: $reason") }
+        last = reason
+        idle = if was_idle { idle + 1 } else { 0 }
+    }
+    let _ = save_all(server, writer)
+}
+/// Serves one window after the other.
+priv fn accept_clients(
+    server: std.sync.Mutex<state.ServerState>, listener: std.os.Fd, client_slot: u64, is_outdated: std.sync.Atomic<bool>
+) needs {
+    std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.os.Libc, remote.ProcessStarter, state.Signals
+} {
+    remote.daemon.accept_clients(
+        listener, hello()
+        { move stream =>
+            state.add_client(server, client_slot)
+            provide { state.ClientSignals(client_slot) } {
+                remote.serve_requests(
+                    move stream, too_large_message
+                    { move request =>
+                        state.handle_request(server, client_slot, move request)
+                        true
+                    }
+                    { => state.take_messages(server, client_slot) }
+                )
+            }
+            state.remove_client(server, client_slot)
+        }
+        // A newer app brings a newer server, which goes on with the agents. The windows of the old app go first.
+        { reason => if reason is .VersionMismatch { .. } && state.can_exit(server) {
+            is_outdated.store(true, .SeqCst)
+        } }
+    )
+}
+/// Instead of a conversation that is too long for the stream.
+priv fn too_large_message(
+    h: miso_code.shared.conversation.ServerMessage
+) -> miso_code.shared.conversation.ServerMessage {
+    match h {
+        .Conversation { chat, .. } => .Conversation { chat: chat.clone(), update: .Deleted }
+        .FileResponse { request_id, response } => .FileResponse {
+            request_id, response: .Failed { path: response.path(), error: .TooLarge }
+        }
+        .ChangeResponse { request_id, .. } => .ChangeResponse {
+            request_id, response: .Failed("There is too much of it to show.")
+        }
+        .Chats(_) | .Sidebar(_) | .Harnesses(_) | .Started { .. } | .Rewound { .. } | .Refused { .. }
+        | .MessageReturned { .. } | .FileUpdate(_)
+        | .Branches(_) | .ConnectionChanged(_) => .ConnectionChanged(.Connected)
+    }
+}

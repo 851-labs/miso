@@ -1,0 +1,280 @@
+/// Chats that work in a worktree of their project, with real repositories in a folder that goes away.
+namespace miso_code.server.turns
+
+/// Says where it is, and writes a file there.
+priv const WRITES: str = """
+pwd > made.txt
+echo '{"type":"assistant","message":{"id":"n","content":[{"type":"text","text":"Done."}]}}'
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}'
+"""
+
+fn run_in(folder: str, line: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "set -e; $line"]
+    cmd.cwd = folder.clone()
+    cmd.env = .Some([
+        "HOME=/nobody", "PATH=/usr/bin:/bin", "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@b.c", "GIT_COMMITTER_NAME=a"
+        "GIT_COMMITTER_EMAIL=a@b.c"
+    ])
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, "$line: ${out.stderr}") }
+    out.stdout.trim()
+}
+/// Waits for the answer to a question of the client 0.
+fn start_answer(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, id: u64
+) -> miso_code.shared.conversation.ServerMessage needs { std.sys.Clock, std.tasks.Tasks } fails { std.NotFound } {
+    let deadline_ms = worker.now_ms() + 20_000
+    while worker.now_ms() < deadline_ms {
+        for h in miso_code.server.state.take_messages(server, 0).1 {
+            if h is .Started { request_id, .. } | .Refused { request_id, .. } && request_id == core.RequestId.new(id) {
+                return h.clone()
+            }
+        }
+        pause()
+    }
+    fail std.NotFound {}
+}
+/// Waits until a chat is like this.
+fn wait_for_status(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, status: miso_code.shared.conversation.ChatStatus
+) -> miso_code.shared.conversation.Chat needs { std.sys.Clock, std.tasks.Tasks } fails { std.NotFound } {
+    let deadline_ms = worker.now_ms() + 20_000
+    while worker.now_ms() < deadline_ms {
+        for c in server.with({ r => r.chats() }) { if c.status == status { return c.clone() } }
+        pause()
+    }
+    fail std.NotFound {}
+}
+/// Until the chat rests and its program is gone, after which it is known what changed.
+fn wait_until_idle(server: std.sync.Mutex<miso_code.server.state.ServerState>) needs {
+    std.sys.Clock, std.tasks.Tasks
+} {
+    let deadline_ms = worker.now_ms() + 20_000
+    while worker.now_ms() < deadline_ms && !miso_code.server.state.is_idle(server) { pause() }
+}
+
+test "a chat works in its worktree, also after the server ended, and belongs to its project" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let test_turn = create_test_turn(root, WRITES)?
+        let project = "$root/project"
+        std.sys.Fs.make_dir_all(project)?
+        let _ = run_in(project, "git init -q -b main; echo a > a.txt; git add .; git commit -qm one; git branch lamp")?
+        let how = miso_code.shared.conversation.NewChat {
+            folder: project.clone(), text: "Try this", checkout: .Worktree(.Current), ..test_turn.new_chat.clone()
+        }
+        let worktree = "$root/data/worktrees/project/try-this"
+        for round in 0..2 {
+            let server = std.sync.Mutex.new(
+                miso_code.server.state.ServerState.new(miso_code.server.storage.load_chats(root))
+            )
+            defer miso_code.server.state.close(move server)
+            let writer = std.sync.Mutex.new(ChatWriter.new(root))
+            defer close_writer(move writer)
+            scope {
+                let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+                defer std.tasks.Task.cancel(move supervisors)
+                let running = fork { run_turns(server, writer, "/nobody") }
+                defer std.tasks.Task.cancel(move running)
+                let git = fork { miso_code.server.file_requests.run_git_requests(server, "$root/data", "/nobody") }
+                defer std.tasks.Task.cancel(move git)
+                miso_code.server.state.set_harnesses(server, test_turn.installed_harnesses(), test_turn.env)
+                miso_code.server.state.add_client(server, 0)
+                if round == 0 {
+                    miso_code.server.state.handle_request(server, 0, asked(1, .Start(how.clone())))
+                    assert start_answer(server, 1)? is .Started { .. }
+                } else {
+                    std.sys.Fs.remove("$worktree/made.txt")?
+                    let chat = server.with { r => r.chats()[0].clone() }
+                    miso_code.server.state.handle_request(server, 0, more(chat, "More"))
+                }
+                miso_code.server.state.remove_client(server, 0)
+                wait_until_idle(server)
+                let chat = server.with { r => r.chats()[0].clone() }
+                assert chat.folder == worktree && chat.project_folder() == project && chat.status is .Idle
+                assert std.sys.Fs.read_text("$worktree/made.txt")?.trim() == worktree
+                assert save_changed_chats(server, writer).is_empty()
+            }
+        }
+        let kept = miso_code.server.storage.load_chats(root)[0].clone()
+        let lines: Vec<str> = [
+            "> Try this", "(This chat works in its own worktree, on the new branch miso/try-this from main.)", "Done."
+            "> More", "Done."
+        ]
+        std.r#test.assert_eq_str("story", std.text.join(story(kept), "\n"), std.text.join(lines, "\n"))
+        // What the turn did is known by the worktree, and the project is as it was.
+        assert kept.entries[0].turn is .Some(t) && t.changes is .Some(c) && c.files.any({ f => f.path == "made.txt" })
+        assert run_in(project, "git status --porcelain; git branch --show-current")? == "main"
+    }
+}
+test "a folder changes its branch before the agent begins, but not under another agent" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let test_turn = create_test_turn(root, WRITES)?
+        let project = "$root/project"
+        std.sys.Fs.make_dir_all(project)?
+        let _ = run_in(project, "git init -q -b main; echo a > a.txt; git add .; git commit -qm one; git branch lamp")?
+        let how = miso_code.shared.conversation.NewChat {
+            folder: project.clone(), checkout: .Switch("lamp"), ..test_turn.new_chat.clone()
+        }
+        let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+        defer miso_code.server.state.close(move server)
+        scope {
+            let git = fork { miso_code.server.file_requests.run_git_requests(server, "$root/data", "/nobody") }
+            defer std.tasks.Task.cancel(move git)
+            miso_code.server.state.set_harnesses(server, test_turn.installed_harnesses(), test_turn.env)
+            miso_code.server.state.add_client(server, 0)
+            miso_code.server.state.handle_request(server, 0, asked(1, .Start(how.clone())))
+            assert start_answer(server, 1)? is .Started { .. } && run_in(project, "git branch --show-current")? == "lamp"
+            // Nobody runs its turn here, so an agent is still there.
+            how.checkout = .Switch("main")
+            miso_code.server.state.handle_request(server, 0, asked(2, .Start(how.clone())))
+            assert start_answer(server, 2)? is .Refused { reason, .. } && reason.contains("An agent works in this folder")
+            assert run_in(project, "git branch --show-current")? == "lamp"
+            // A chat begins also when its window went meanwhile, and until then the server stays.
+            how.checkout = .Worktree(.Branch(miso_code.shared.conversation.Branch { name: "main" }))
+            miso_code.server.state.handle_request(server, 0, asked(3, .Start(how)))
+            miso_code.server.state.remove_client(server, 0)
+            let deadline_ms = worker.now_ms() + 20_000
+            while worker.now_ms() < deadline_ms && server.with({ r => r.chats().len() < 2 }) { pause() }
+            assert server.with { r => r.chats().any({ c => c.project == project && c.folder.ends_with("/project/hi") }) }
+        }
+    }
+}
+test "a worktree goes with the last chat in it, once its agent has stopped" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        // The first turn ends by itself, and the next one doesn't.
+        let begins = "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"session-1\"}'"
+        let test_turn = create_test_turn(
+            root, "$begins\ntest ! -f made.txt || sleep 60\n${WRITES.replace("s1", "session-1")}"
+        )?
+        let project = "$root/project"
+        std.sys.Fs.make_dir_all(project)?
+        let _ = run_in(project, "git init -q -b main; echo a > a.txt; git add .; git commit -qm one")?
+        let how = miso_code.shared.conversation.NewChat {
+            folder: project.clone(), text: "Try this", checkout: .Worktree(.Current), ..test_turn.new_chat.clone()
+        }
+        let worktree = "$root/data/worktrees/project/try-this"
+        // What Claude Code would keep of it, and of a conversation in a terminal.
+        let kept = "$root/.claude/projects/-w"
+        std.sys.Fs.make_dir_all(kept)?
+        for id in ["session-1", "session-2"] { std.sys.Fs.write_atomic("$kept/$id.jsonl", "{}")? }
+        let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+        defer miso_code.server.state.close(move server)
+        let writer = std.sync.Mutex.new(ChatWriter.new(root))
+        defer close_writer(move writer)
+        scope {
+            let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisors)
+            let running = fork { run_turns(server, writer, "/nobody") }
+            defer std.tasks.Task.cancel(move running)
+            let git = fork { miso_code.server.file_requests.run_git_requests(server, "$root/data", root) }
+            defer std.tasks.Task.cancel(move git)
+            miso_code.server.state.set_harnesses(server, test_turn.installed_harnesses(), test_turn.env)
+            miso_code.server.state.add_client(server, 0)
+            miso_code.server.state.handle_request(server, 0, asked(1, .Start(how)))
+            assert start_answer(server, 1)? is .Started { .. }
+            // The answers take all messages, so this looks at the chats themselves.
+            let first = wait_for_status(server, .Idle)?
+            miso_code.server.state.handle_request(server, 0, more(first, "More"))
+            // The agent is at work there when it was told the second message.
+            let deadline_ms = worker.now_ms() + 20_000
+            while worker.now_ms() < deadline_ms && std.sys.Fs.read_text("$worktree/asked")?.split("\n").len() < 3 {
+                pause()
+            }
+            assert server.with({ r => r.chats()[0].status is .Working })
+            miso_code.server.state.handle_request(server, 0, asked(5, .Delete(first.id.clone())))
+            miso_code.server.state.remove_client(server, 0)
+            assert !miso_code.server.state.is_idle(server)
+            wait_until_idle(server)
+            assert miso_code.server.state.is_idle(server) && !std.sys.Fs.exists(worktree)?
+            assert [e.name.clone() for e in std.sys.Fs.list(kept)?] == ["session-2.jsonl"]
+            assert run_in(project, "git status --porcelain; git branch --format='%(refname:short)'")? == "main"
+        }
+    }
+}
+test "a fork keeps the worktree of the chat that it is from" {
+    provide { std.sys.Host, miso_code.server.state.Signals.Channels } {
+        let chats = [
+            miso_code.server.chats.StoredChat {
+                chat: miso_code.shared.conversation.Chat {
+                    id: .new(id), harness: .Codex, folder: "/data/worktrees/p/hi", project: "/p", title: "A"
+                }
+            } for id in ["1-1", "1-2"]
+        ]
+        let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new(move chats))
+        defer miso_code.server.state.close(move server)
+        miso_code.server.state.add_client(server, 0)
+        miso_code.server.state.handle_request(server, 0, asked(1, .Delete(.new("1-1"))))
+        assert miso_code.server.state.next_git_request(server) is .None
+        miso_code.server.state.handle_request(server, 0, asked(2, .Delete(.new("1-2"))))
+        miso_code.server.state.remove_client(server, 0)
+        assert !miso_code.server.state.can_exit(server)
+        let .Some((q, _)) = miso_code.server.state.next_git_request(server) else { fail std.NotFound {} }
+        assert q.body is .CleanUp(left) && left.folder == "/data/worktrees/p/hi" && left.sessions.is_empty()
+        assert !miso_code.server.state.is_idle(server)
+        miso_code.server.state.finish_cleanup(server)
+        assert miso_code.server.state.is_idle(server)
+    }
+}
+test "a session goes also if the harness names it after the chat was deleted" {
+    provide { std.sys.Host, miso_code.server.state.Signals.Channels } {
+        let chat = miso_code.shared.conversation.Chat { id: .new("1-1"), harness: .Claude, folder: "/w", title: "A" }
+        let server = std.sync.Mutex.new(
+            miso_code.server.state.ServerState.new([miso_code.server.chats.StoredChat { chat }])
+        )
+        defer miso_code.server.state.close(move server)
+        server.with { mut r => r.add_test_agent(.new("1-1"), "/w") }
+        miso_code.server.state.set_harnesses(server, [], [])
+        miso_code.server.state.add_client(server, 0)
+        miso_code.server.state.handle_request(server, 0, asked(1, .Delete(.new("1-1"))))
+        miso_code.server.state.remove_client(server, 0)
+        miso_code.server.state.apply_output(
+            server, 1, [miso_code.server.harness.HarnessOutput { session: "session-1" }]
+        )
+        assert miso_code.server.state.next_git_request(server) is .None && !miso_code.server.state.is_idle(server)
+        miso_code.server.state.finish_turn(server, 1, "")
+        let .Some((q, _)) = miso_code.server.state.next_git_request(server) else { fail std.NotFound {} }
+        assert q.body is .CleanUp(left) && left.sessions.len() == 1 && left.sessions[0].0.id == "session-1"
+    }
+}
+test "a server with a checkout that waits doesn't go" {
+    provide { std.sys.Host, miso_code.server.state.Signals.Channels } {
+        let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+        defer miso_code.server.state.close(move server)
+        miso_code.server.state.set_harnesses(
+            server, [miso_code.shared.conversation.InstalledHarness { harness: .Codex, program: .Some("/codex") }], []
+        )
+        miso_code.server.state.add_client(server, 0)
+        let start = miso_code.shared.conversation.NewChat {
+            harness: .Codex, folder: "/w", text: "Hi", checkout: .Worktree(.Current)
+        }
+        miso_code.server.state.handle_request(server, 0, asked(1, .Start(start)))
+        miso_code.server.state.handle_request(server, 0, asked(2, .ListBranches("/w")))
+        miso_code.server.state.handle_request(server, 0, asked(3, .ListBranches("/v")))
+        miso_code.server.state.remove_client(server, 0)
+        assert !miso_code.server.state.is_idle(server) && !miso_code.server.state.can_exit(server)
+        let .Some((q, _)) = miso_code.server.state.next_git_request(server) else { fail std.NotFound {} }
+        assert miso_code.server.state.next_git_request(server) is .None
+        assert !miso_code.server.state.is_idle(server) && !miso_code.server.state.can_exit(server)
+        miso_code.server.state.finish_checkout(server, q, .Refused("No."))
+        assert miso_code.server.state.is_idle(server) && miso_code.server.state.can_exit(server)
+    }
+}

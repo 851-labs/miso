@@ -1,0 +1,250 @@
+/// One run of `./b dev`: watching, building, and the app that runs meanwhile.
+namespace tools.dev
+
+priv const POLL_MS: i64 = 100
+/// An editor that saves many files, or git, is done when nothing has changed for so long.
+priv const SETTLE_MS: i64 = 60
+/// After so long it is told what a restart waits for.
+priv const QUIT_NOTICE_MS: u64 = 3_000
+/// Its terminals ask when a program runs in them, and nobody has to answer that here. Its layout is saved already.
+priv const BLOCKS_QUIT_TIMEOUT_MS: u64 = 2_000
+/// After a stop with a signal, as a shell gives it.
+priv const STOPPED_EXIT_CODE: u8 = 130
+
+/// `programs` are those of the app, the app itself first.
+struct DevSession {
+    copy: DevCopy, given: Vec<str>, programs: Vec<str>
+    /// What the last build that is in the running app was made of.
+    hashes: Vec<[u8; 32]> = []
+}
+/// How a program that was waited for ended. `Stopped` is a signal to this one, and `AppQuit` the end of the app.
+priv enum StepResult { Success, Failure(str), Stopped, AppQuit }
+
+fn DevSession.new(c: DevCopy, given: Vec<str>) -> DevSession needs { std.sys.Process } fails { std.sys.IoError } {
+    let said = tools.common.run("/bin/sh", ["${c.checkout}/blood/scripts/bundle.sh", c.app.clone(), "--programs"])
+    if !said.is_success { fail std.sys.io(.Invalid, said.stderr) }
+    DevSession { copy: c.clone(), given: given.clone(), programs: said.stdout.trim().split(" ") }
+}
+priv fn DevSession.root(s: DevSession) -> str { "${s.copy.checkout}/blood" }
+/// Without anybody who reads it the work still goes on.
+fn print_line(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+priv fn is_stopped(watch: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    // While a signal can't be read none has come.
+    (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_)
+}
+priv fn running_pid(mut app: Vec<std.sys.IoChild>) -> Option<u64> {
+    match move (try app.pop_linear()) {
+        .Ok(child) => {
+            let pid = child.pid().to_u64()
+            app.push_linear(move child)
+            .Some(pid)
+        }
+        .Err(_) => .None
+    }
+}
+/// Whether the app has ended. Then `app` is empty, as before the first start.
+priv fn take_quit(mut app: Vec<std.sys.IoChild>) -> bool needs { std.sys.Process } {
+    let child = match move (try app.pop_linear()) {
+        .Ok(child) => move child
+        .Err(_) => return false
+    }
+    if (try child.try_wait()) is .Ok(.None) {
+        app.push_linear(move child)
+        return false
+    }
+    // What it has started has a time of its own to end.
+    let _ = try std.sys.IoChild.close_exit(move child)
+    true
+}
+
+fn DevSession.run(mut s: DevSession, watch: std.sys.SignalWatcher) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let app = Vec.new_linear<std.sys.IoChild>()
+    let result = try s.watch_and_run(watch, mut app)
+    // Whatever went wrong, nothing stays behind.
+    s.stop_app(watch, mut app, false)
+    app.drain_with { move child => std.sys.IoChild.abort(move child) }
+    s.copy.end_servers()
+    result?
+}
+priv fn DevSession.watch_and_run(mut s: DevSession, watch: std.sys.SignalWatcher, mut app: Vec<std.sys.IoChild>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let snapshot = take_snapshot(s.root())
+    // Those that aren't up to date. They stay until a build of them succeeds.
+    let waiting = s.programs.clone()
+    let changed_at_ms = now_ms()
+    loop {
+        if !waiting.is_empty() {
+            match s.build(waiting, watch, mut app) {
+                .Success => {
+                    waiting = []
+                    let result = s.restart(changed_at_ms, watch, mut app)?
+                    match result {
+                        .Success => {}
+                        .Failure(why) => std.sys.Stdio.eprintln("dev: $why")
+                        .Stopped => return STOPPED_EXIT_CODE
+                        .AppQuit => return 0
+                    }
+                }
+                .Failure(said) => {
+                    std.sys.Stdio.eprintln(said)
+                    let still = if app.is_empty() { "Nothing runs yet" } else { "The last version still runs" }
+                    std.sys.Stdio.eprintln("dev: that can’t be built. $still, and the next change tries again")
+                }
+                .Stopped => return STOPPED_EXIT_CODE
+                .AppQuit => return 0
+            }
+        }
+        while !snapshot.is_outdated() {
+            if is_stopped(watch) { return STOPPED_EXIT_CODE }
+            if take_quit(mut app) { return 0 }
+            std.sys.Clock.sleep(std.time.millis(POLL_MS))
+        }
+        changed_at_ms = now_ms()
+        let newer = take_snapshot(s.root())
+        loop {
+            std.sys.Clock.sleep(std.time.millis(SETTLE_MS))
+            if !newer.is_outdated() { break }
+            newer = take_snapshot(s.root())
+        }
+        let changed = snapshot.changed_paths(newer)
+        snapshot = newer
+        let affected = programs_with(s.programs, changed)
+        waiting = s.programs.filter { p => waiting.contains(p) || affected.contains(p) }
+        if !affected.is_empty() { print_line("dev: ${changes_text(changed)}") }
+    }
+}
+priv fn changes_text(changed: Vec<str>) -> str {
+    if changed.len() == 1 { "${changed[0]} has changed" } else { "${changed.len()} files have changed" }
+}
+
+/// Waits for a program that this one started, without missing a signal or the end of the app.
+priv fn run_step(
+    command: std.sys.Command, watch: std.sys.SignalWatcher, mut app: Vec<std.sys.IoChild>, log: str
+) -> StepResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    let how = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone() }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true
+    }
+    let child = match move (try std.sys.spawn_io(command, how)) {
+        .Ok(child) => move child
+        .Err(e) => return .Failure("$e")
+    }
+    loop {
+        let exit = try child.try_wait()
+        if exit is .Ok(.None) {
+            let result: Option<StepResult> = if is_stopped(watch) { .Some(.Stopped) } else {
+                if take_quit(mut app) { .Some(.AppQuit) } else { .None }
+            }
+            if result is .Some(r) {
+                std.sys.IoChild.abort(move child)
+                return r
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        std.sys.IoChild.abort(move child)
+        if exit is .Ok(.Some(.Code(0))) { return .Success }
+        // A file that is gone counts as no words.
+        return .Failure(std.text.from_utf8_lossy(std.sys.Fs.read(log) ?? []).trim())
+    }
+}
+/// One after the other: side by side they take as long, because each uses the whole Mac.
+priv fn DevSession.build(s: DevSession, programs: Vec<str>, watch: std.sys.SignalWatcher, mut app: Vec<std.sys.IoChild>)
+    -> StepResult needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let folder = s.copy.programs_folder()
+    std.sys.Fs.make_dir_all(folder) catch { e => return .Failure("$e") }
+    print_line("dev: building ${std.text.join(programs, ", ")}")
+    for p in programs {
+        let c = std.sys.command("/bin/sh")
+        c.args = ["${s.root()}/b", "build", "$p.main", "-o", "$folder/$p"]
+        let result = run_step(c, watch, mut app, "${s.copy.build_folder()}/${s.copy.app}.log")
+        if !(result is .Success) { return result }
+    }
+    .Success
+}
+priv fn DevSession.program_hashes(s: DevSession) -> Vec<[u8; 32]> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<[u8; 32]> = []
+    for p in s.programs { out.push(std.crypto.sha256(std.sys.Fs.read("${s.copy.programs_folder()}/$p")?)) }
+    out
+}
+/// Puts the new programs in the place of the running ones. The app is down only for the last part of it.
+priv fn DevSession.restart(
+    mut s: DevSession, changed_at_ms: u64, watch: std.sys.SignalWatcher, mut app: Vec<std.sys.IoChild>
+) -> StepResult needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let hashes = s.program_hashes()?
+    if !app.is_empty() && hashes == s.hashes {
+        print_line("dev: the programs are the same as before, so the app goes on")
+        return .Success
+    }
+    let c = std.sys.command("/bin/sh")
+    c.args = ["${s.root()}/scripts/bundle.sh", s.copy.app.clone(), "--dev", s.copy.worktree()]
+    let bundled = run_step(c, watch, mut app, "${s.copy.build_folder()}/${s.copy.app}.log")
+    if !(bundled is .Success) { return bundled }
+    let is_first = app.is_empty()
+    let was_front = is_first
+    if running_pid(mut app) is .Some(pid) {
+        was_front = is_frontmost(pid)
+        if s.stop_app(watch, mut app, true) { return .Stopped }
+        s.copy.end_servers()
+    }
+    std.sys.Fs.remove_tree(s.copy.bundle()) catch { e => if e.kind != .NotFound { fail e } }
+    std.sys.Fs.rename(s.copy.new_bundle(), s.copy.bundle())?
+    app.push_linear(s.start(was_front)?)
+    s.hashes = hashes
+    let took_ms = now_ms() - changed_at_ms
+    let what = if is_first { "started" } else { "started again" }
+    print_line("dev: ${s.copy.app_name()} has $what, after ${took_ms / 1000}.${took_ms % 1000 / 100} s")
+    .Success
+}
+priv fn DevSession.start(s: DevSession, comes_to_front: bool) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("${s.copy.program_folder()}${s.programs[0]}")
+    c.args = s.copy.arguments()
+    c.args.append_cloned(s.given)
+    let env = ["$key=$value" for (key, value) in std.sys.Env.vars() if key != "MISO_ROOT"]
+    env.append_cloned(s.copy.variables())
+    if !comes_to_front { env.push("MISO_OPEN_WITHOUT_FOCUS=1") }
+    c.env = .Some(env)
+    // Control-C is for this program, which ends the app in its own way.
+    std.sys.spawn_io(c, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+}
+/// Asks the app to quit, and waits: Miso Text may ask the person about text that isn't saved. A signal meanwhile kills
+/// it when this is the end, and makes it the end when it is a restart. Gives whether a signal came.
+priv fn DevSession.stop_app(
+    s: DevSession, watch: std.sys.SignalWatcher, mut app: Vec<std.sys.IoChild>, is_restart: bool
+) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let pid = running_pid(mut app) ?? return false
+    // One that is gone already is fine.
+    let _ = try std.sys.Process.kill(pid, tools.crash_trials.processes.TERM)
+    let began_ms = now_ms()
+    let has_told = false
+    let is_ending = !is_restart
+    while !take_quit(mut app) {
+        if is_stopped(watch) {
+            if is_ending {
+                // It can have ended just now.
+                let _ = try std.sys.Process.kill(pid, tools.crash_trials.processes.KILL)
+            } else {
+                is_ending = true
+            }
+        }
+        if s.copy.app == "blocks" && now_ms() - began_ms > BLOCKS_QUIT_TIMEOUT_MS {
+            // It can have ended just now.
+            let _ = try std.sys.Process.kill(pid, tools.crash_trials.processes.KILL)
+        }
+        if !has_told && now_ms() - began_ms > QUIT_NOTICE_MS {
+            let name = s.copy.app_name()
+            print_line("dev: $name is still open. It may ask about text that isn’t saved. Control-C ends it at once")
+            has_told = true
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    is_ending && is_restart
+}
