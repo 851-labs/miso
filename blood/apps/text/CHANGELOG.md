@@ -4,6 +4,7 @@
 
 - Back and forward buttons at the left of the title bar go through the files and places where you were, with the caret where you left it. Control-Minus and Control-Shift-Minus still do the same.
 - “Check for Updates” is a button on the page “Updates” of the settings too, beside the version. The answer shows there, and once a new version is ready, the button restarts Miso Text.
+- Fixed: the results of the search in the sidebar flickered whenever you turned “Match Case” or “Match Whole Word” on or off, or typed on. The old results stay now until the new ones are there, and change once. The chosen match, the scroll position and closed files stay as they are. A slow search shows what it has found after a moment, as before.
 
 ## 0.3.0 · 2026-12-29
 

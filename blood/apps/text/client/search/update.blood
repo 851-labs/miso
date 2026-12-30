@@ -4,7 +4,8 @@ namespace miso_text.client.search
 priv const TYPING_PAUSE_MS: i64 = 150
 /// After an edit, and after a change on the disk.
 priv const REFRESH_PAUSE_MS: i64 = 500
-/// Most searches are done sooner, and a word that only flashes would distract.
+/// Most searches are done sooner. Until then the old results stay, so that they change only once, and nothing says that
+/// it searches.
 priv const PROGRESS_DELAY_MS: i64 = 300
 
 /// Gets ready to search with `selected` in the field, or with what it had if that is empty. `folder` is the only one
@@ -26,6 +27,7 @@ priv fn State.on_new_query(mut s: State, pause_ms: i64, mut cmds: ui.Cmds<Msg>) 
     s.running = .None
     s.request_id = .None
     s.is_outdated = false
+    s.shows_progress = false
     s.needs_stop = true
     s.clear_files()
     s.omission = .None
@@ -62,7 +64,11 @@ pub fn State.on(mut s: State, vim: bool, move m: Msg, mut cmds: ui.Cmds<Msg>) ->
         // `update` has them all.
         .Responses(all) => s.responses.append_move(move all)
         .PauseEnded(n) => if n == s.pause_count { s.is_pause_over = true }
-        .ShowProgress(t) => if s.request_id == .Some(t) && s.running is .Some(_) { s.is_slow = true }
+        .ShowProgress(t) => if s.awaits(t) && s.running is .Some(kind) {
+            s.is_slow = true
+            s.shows_progress = true
+            return s.show_slow_files(kind, mut cmds)
+        }
         .ClearFolder => {
             s.folder = ""
             s.on_new_query(0, mut cmds)
@@ -74,7 +80,7 @@ pub fn State.on(mut s: State, vim: bool, move m: Msg, mut cmds: ui.Cmds<Msg>) ->
 /// From the field to the first match, or to the one that was chosen before.
 priv fn State.go_to_results(mut s: State, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
     if s.has_failed { s.on_new_query(0, mut cmds) }
-    if s.next is .Some(.New) || s.running is .Some(.New) && !s.shows_running {
+    if s.next is .Some(.New) || s.running is .Some(.New) && s.new_file_count == 0 {
         s.is_pause_over = s.next is .Some(_)
         s.goes_to_first = true
         return .None
@@ -82,7 +88,7 @@ priv fn State.go_to_results(mut s: State, mut cmds: ui.Cmds<Msg>) -> Option<Out>
     if s.files.is_empty() { return .None }
     cmds.focus(s.tree.focus_id())
     if !s.tree.selected_ids().is_empty() { return .None }
-    let first = match_id(s.files[0].path, 0)
+    let first = match_id(s.files[0].found.path, s.files[0].numbers[0])
     let _ = s.tree.select(first, cmds.now())
     .Some(.Show { to: s.position_of(first)?, pin: false, focuses_text: false })
 }
@@ -148,6 +154,8 @@ priv fn is_unsaved(f: miso_text.client.document.State) -> bool { f.is_changed() 
 priv fn State.send(
     mut s: State, kind: SearchKind, tabs: miso_text.client.tabs.State, mut cmds: ui.Cmds<Msg>
 ) needs { miso_text.shared.search.ProjectSearch } {
+    // What shows may still be from other words when a file changes during a slow search.
+    let kind: SearchKind = if s.running is .Some(.New) { .New } else { kind }
     let wanted = s.find.to_query()
     let request_id = miso_text.shared.search.ProjectSearch.search(miso_text.shared.search.SearchRequest {
         root: s.root.clone(), text: wanted.text, is_case_sensitive: wanted.options.case
@@ -163,43 +171,47 @@ priv fn State.send(
     s.request_id = .Some(request_id)
     s.running = .Some(kind)
     s.is_slow = false
-    s.shows_running = false
-    s.refreshed_files = []
+    s.new_file_count = 0
+    s.found_files = []
     cmds.after(std.time.millis(PROGRESS_DELAY_MS), .ShowProgress(request_id))
 }
 
+/// Whether what this search says still counts. It doesn't once the person asked for other words.
+priv fn State.awaits(s: State, request_id: core.RequestId) -> bool {
+    s.request_id == .Some(request_id) && !(s.next is .Some(.New))
+}
+/// Shows what a slow search for other words has found so far.
+priv fn State.show_slow_files(mut s: State, kind: SearchKind, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
+    if kind is .Refresh || !s.is_slow { return .None }
+    s.show_found_files(kind, false, cmds.now())
+    if s.new_file_count == 0 { return .None }
+    s.omission = .None
+    if !std.mem.replace(mut s.goes_to_first, false) { return .None }
+    s.go_to_results(mut cmds)
+}
 priv fn State.on_response(
     mut s: State, move heard: miso_text.shared.search.Response, mut cmds: ui.Cmds<Msg>
 ) -> Option<Out> {
     let miso_text.shared.search.Response { request_id, event } = move heard
-    if s.request_id != .Some(request_id) { return .None }
+    if !s.awaits(request_id) { return .None }
     match move event {
-        .Matches(files) => match s.running {
-            .Some(.New) => {
-                // What was found before stays until there is something else.
-                if !s.shows_running { s.clear_files() }
-                s.shows_running = true
-                s.omission = .None
-                s.tree.add_folders(s.folder_contents(files))
-                for f in files { s.match_count += f.matches.len() }
-                s.files.append_move(move files)
-                if std.mem.replace(mut s.goes_to_first, false) { return s.go_to_results(mut cmds) }
-            }
-            .Some(.Refresh) => s.refreshed_files.append_move(move files)
-            .None => {}
+        .Matches(files) => if s.running is .Some(kind) {
+            s.found_files.append_move(move files)
+            return s.show_slow_files(kind, mut cmds)
         }
         .Finished(omission) => {
             let kind = std.mem.replace(mut s.running, .None)
-            if kind is .Some(.New) && !s.shows_running { s.clear_files() }
-            if kind is .Some(.Refresh) { s.show_refreshed_files(cmds.now()) }
+            s.shows_progress = false
+            if kind is .Some(kind) { s.show_found_files(kind, true, cmds.now()) }
             s.omission = .Some(omission)
-            s.goes_to_first = false
             if kind is .Some(.New) { cmds.announce(s.status()) }
+            if std.mem.replace(mut s.goes_to_first, false) { return s.go_to_results(mut cmds) }
         }
         .Changed => s.is_outdated = true
         .Failed => {
-            if s.running is .Some(.New) && !s.shows_running { s.clear_files() }
+            if s.running is .Some(.New) { s.show_found_files(.New, true, cmds.now()) }
             s.running = .None
+            s.shows_progress = false
             s.has_failed = true
             s.goes_to_first = false
         }
@@ -210,13 +222,6 @@ priv fn State.clear_files(mut s: State) {
     s.tree.clear()
     s.match_count = 0
     s.files = []
-}
-/// The new results take the place of the old ones, and what is in sight stays there.
-priv fn State.show_refreshed_files(mut s: State, now: u64) {
-    let files = std.mem.replace(mut s.refreshed_files, [])
-    if files == s.files { return }
-    s.tree.replace_folders(s.folder_contents(files), now)
-    s.match_count = 0
-    for f in files { s.match_count += f.matches.len() }
-    s.files = move files
+    s.new_file_count = 0
+    s.found_files = []
 }
