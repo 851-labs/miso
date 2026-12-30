@@ -22,6 +22,8 @@ linear enum FollowResult {
     Detached
     /// The turn is over, and the program can have another one.
     Open(OpenAgent)
+    /// The turn has nothing more from a program that others may still have. It is gone, or doesn't answer.
+    Left { agent: OpenAgent, reason: str }
 }
 
 /// A program that is heard, and all that this server remembers of it meanwhile.
@@ -49,6 +51,8 @@ priv linear struct AgentConnection {
     exit_deadline_ms: u64 = 0
     /// Once the person stopped it, the harness has until then to write down how far it got.
     interrupt_deadline_ms: u64 = 0
+    /// The same for one that was stopped before the harness had begun with it.
+    begin_deadline_ms: u64 = 0
 }
 priv fn AgentConnection.close(move c: AgentConnection) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     OpenAgent.close(AgentConnection.into_agent(move c))
@@ -69,6 +73,7 @@ fn follow_agent(
     miso_code.server.images.ImageCalls
 } {
     let adapter = miso_code.server.harness.Adapter.new(request)
+    adapter.watch_background(request.session, agent.tasks)
     for id in sent_steer_ids(agent.process, request.message_uuid) {
         adapter.mark_sent(id, message_id_seed(request.message_uuid, id))
     }
@@ -105,6 +110,14 @@ fn follow_agent(
         AgentConnection.close(move c)
         return .Detached
     }
+    if c.agent.is_shared() {
+        if cause is .Killed && !miso_code.server.state.has_other_chats(server, c.agent.name, turn.chat) {
+            kill_and_wait(mut c.agent.process)
+        }
+        // One that was stopped is no failure.
+        let reason = if cause is .Killed { "" } else { c.exit_error() }
+        return .Left { agent: AgentConnection.into_agent(move c), reason }
+    }
     // With everything that it started, if it doesn't go by itself.
     if cause is .Killed { kill_and_wait(mut c.agent.process) }
     let reason = c.exit_error()
@@ -115,6 +128,7 @@ fn follow_agent(
 priv fn AgentConnection.can_stay(
     c: AgentConnection, server: std.sync.Mutex<miso_code.server.state.ServerState>, turn: miso_code.server.state.TurnJob
 ) -> bool {
+    if c.agent.is_shared() { return true }
     // It would go on with what it hasn't read yet.
     if c.exit_deadline_ms > 0 || !miso_code.server.harness.stays_open(c.agent.harness)
         || c.adapter.has_unconfirmed_messages() { return false }
@@ -135,8 +149,17 @@ priv fn AgentConnection.should_kill(
     let may_stop = c.has_caught_up && c.interrupt_deadline_ms == 0 && !(c.is_over && turn.is_over)
     if may_stop && !miso_code.server.state.is_wanted(server, turn.run_id) {
         let last = c.adapter.interrupt()
-        if c.is_over || last.reply.is_empty() && last.http_requests.is_empty() { return true }
-        c.interrupt_deadline_ms = now + if c.agent.has_background_tasks { BUSY_INTERRUPT_TIMEOUT_MS } else {
+        let is_shared = c.agent.is_shared()
+        if c.is_over { return true }
+        if last.reply.is_empty() && last.http_requests.is_empty() {
+            if !is_shared { return true }
+            // It is told as soon as it has begun.
+            if c.begin_deadline_ms == 0 { c.begin_deadline_ms = now + BUSY_INTERRUPT_TIMEOUT_MS }
+            return now > c.begin_deadline_ms
+        }
+        let is_busy = c.agent.has_background_tasks
+            || is_shared && miso_code.server.state.has_other_chats(server, c.agent.name, turn.chat)
+        c.interrupt_deadline_ms = now + if is_busy { BUSY_INTERRUPT_TIMEOUT_MS } else {
             INTERRUPT_TIMEOUT_MS
         }
         if c.opencode_server is .Some(there) { let _ = there.send_all(last.http_requests, mut c.adapter) }
