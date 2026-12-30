@@ -5,6 +5,8 @@ namespace miso_text.client
 enum FileOperation {
     /// `undo_of` is the operation that this undoes. Such an operation can't be undone itself.
     Rename { from: str, to: str, undo_of: Option<core.RequestId> }
+    /// Into another folder, under a name that is free there.
+    MoveInto { from: str, folder: str }
     Create { path: str }
     Trash { path: str, undo_of: Option<core.RequestId> }
     Restore { path: str, undo_of: core.RequestId }
@@ -12,12 +14,13 @@ enum FileOperation {
 priv fn FileOperation.undo_of(d: FileOperation) -> Option<core.RequestId> {
     match d {
         .Rename { undo_of, .. } | .Trash { undo_of, .. } => undo_of
-        .Create { .. } => .None
+        .Create { .. } | .MoveInto { .. } => .None
         .Restore { undo_of, .. } => .Some(undo_of)
     }
 }
 /// What the explorer does to the files of the open project.
 struct FileOperations {
+    clipboard: FileClipboard = FileClipboard {}
     /// The operation on a file or folder that runs, and what waits for its end.
     running: Option<RunningOperation> = .None
     deferred: Vec<Msg> = []
@@ -29,10 +32,11 @@ struct RunningOperation {
     request_id: core.RequestId, operation: FileOperation, folders: Vec<str> = [], files: Vec<str> = []
 }
 /// What can be undone. The request id of its operation tells it from others, as more can be done while an Undo waits.
-struct UndoStep { request_id: core.RequestId, change: UndoableChange }
+/// Those with one `group` are undone together. 0 is none.
+struct UndoStep { request_id: core.RequestId, change: UndoableChange, group: u64 = 0 }
 enum UndoableChange {
     Renamed { from: str, to: str }
-    /// The file, or the first folder that was made for it.
+    /// The file or the copy, or the first folder that was made for it.
     Created(str)
     Trashed(str)
 }
@@ -44,7 +48,7 @@ priv fn RunningOperation.will_close_tab(d: RunningOperation, path: str) -> bool 
         .Trash { path: top, .. } => miso_text.shared.project.is_in(path, top)
         .Rename { from, to, .. } => miso_text.shared.project.is_in(path, to)
             && !miso_text.shared.project.is_in(path, from)
-        .Create { .. } | .Restore { .. } => false
+        .Create { .. } | .MoveInto { .. } | .Restore { .. } => false
     }
 }
 /// The same for an answer of the alert that still waits.
@@ -64,7 +68,7 @@ fn Msg.must_wait(m: Msg) -> bool {
         .InProject(m) => m.must_wait()
         .SaveAnswer(_, _) | .OpenFolder(_) | .Update(_) => true
         .Start | .Size(_) | .Settings(_) | .SettingsWindow(_) | .WindowFocused(_) | .AutoSave(_) | .FocusChanged(_)
-        | .Project(_) | .Key(_) | .FocusPending | .ShowOpening(_) | .Welcome(_) | .FolderPickerClosed
+        | .Project(_) | .Key(_) | .FocusPending | .ShowOpening(_) | .ShowCopying(_) | .Welcome(_) | .FolderPickerClosed
         | .SidebarDivider(_) | .SidebarTabs(_) | .Search(_) | .QuickOpen(_) | .Copy(_) | .SetAppearance(_)
         | .ToggleHud | .Quit(_) | .Definitions(_)
         | .TerminalPanel(_) | .UpdateMessages(_) => false
@@ -77,7 +81,7 @@ priv fn ProjectMsg.must_wait(m: ProjectMsg) -> bool {
             .Run(command) => command.must_wait()
             .File(m) => m.must_wait()
             .Create(_) | .Trash { .. } | .Close | .CloseOthers => true
-            .Show | .Reveal | .Pin => false
+            .Show | .Reveal | .Expand(_) | .Pin => false
         }
         .Explorer(_) | .Tabs(_) | .Breadcrumbs(_) => false
     }
@@ -85,10 +89,11 @@ priv fn ProjectMsg.must_wait(m: ProjectMsg) -> bool {
 priv fn Command.must_wait(command: Command) -> bool {
     match command {
         .Save | .CloseTab | .CloseFolder | .CloseWindow | .Quit | .Delete | .UndoFileOperation | .ReopenTab
-        | .Update => true
+        | .CutFile | .CopyFile | .PasteFiles | .DuplicateFile | .Update => true
         .OpenFolder | .Search | .GoToFile | .Commands | .Find | .Replace | .FindNext | .FindPrevious | .FindInProject
         | .Definition | .Back | .Forward | .Sidebar | .Explorer | .Terminal | .NextTab | .PreviousTab | .NewFile
-        | .NewFolder | .Rename | .CopyPath | .CopyRelativePath | .Reveal | .Pull | .Settings | .Shortcuts
+        | .NewFolder | .Rename | .CopyPath | .CopyRelativePath | .CopyName | .Reveal | .OpenInDefaultApp
+        | .FindInFolder | .OpenInTerminal | .CollapseAll | .StopCopying | .Pull | .Settings | .Shortcuts
         | .SettingsFile | .ShortcutsFile => false
     }
 }
@@ -140,15 +145,29 @@ fn State.run_on_path(
             }
         }
         .Delete => if !path.is_empty() { s.leave(.Trash { path: path.clone(), undo_of: .None }, mut cmds) }
-        .CopyPath => cmds.copy_text(if path.is_empty() { s.project.root.clone() } else { "${s.project.root}/$path" })
+        .CutFile | .CopyFile => if !path.is_empty() {
+            s.project.operations.clipboard.requests.push(.Copy { path: path.clone(), is_cut: command is .CutFile })
+        }
+        .PasteFiles => s.project.operations.clipboard.requests.push(.Paste(path.clone()))
+        .DuplicateFile => if !path.is_empty() {
+            s.queue_copies([(s.full_path(path), text_rules.parent_folder(path))], mut cmds)
+        }
+        .CopyPath => cmds.copy_text(s.full_path(path))
         .CopyRelativePath => cmds.copy_text(path.clone())
+        .CopyName => cmds.copy_text(text_rules.file_name(path))
+        .OpenInDefaultApp => miso_text.shared.project.ProjectReader.open_in_default_app(s.project.root, path)
+        .FindInFolder => s.find_in_folder(s.project.explorer.folder_for(path) ?? "", mut cmds)
+        .OpenInTerminal => {
+            s.terminal_panel.open_folder(s.full_path(s.project.explorer.folder_for(path) ?? ""))
+            s.pending_focus = .Some(terminal_panel.focus_id(editor_area_id()))
+        }
         .Reveal => miso_text.shared.project.ProjectReader.reveal(s.project.root, path)
         // Those are about no path.
         .OpenFolder | .CloseFolder | .Search | .GoToFile | .Commands | .Save | .CloseTab | .ReopenTab | .CloseWindow
         | .Quit | .Find | .Replace | .FindNext | .FindPrevious | .FindInProject | .Sidebar
         | .Explorer | .NextTab | .PreviousTab
         | .UndoFileOperation | .Definition | .Back | .Forward | .Settings | .Shortcuts | .SettingsFile
-        | .ShortcutsFile | .Terminal | .Pull | .Update => s.run(command, mut cmds)
+        | .ShortcutsFile | .Terminal | .CollapseAll | .StopCopying | .Pull | .Update => s.run(command, mut cmds)
     }
 }
 priv fn State.start_operation(mut s: State, request_id: core.RequestId, move operation: FileOperation) {
@@ -172,6 +191,27 @@ fn State.rename(
     let by = miso_text.shared.project.Rename { from: from.clone(), to: to.clone() }
     let request_id = miso_text.shared.project.ProjectWriter.rename(s.project.root, by)
     s.start_operation(request_id, .Rename { from: from.clone(), to: to.clone(), undo_of: .None })
+}
+/// Moves something into another folder.
+fn State.move_into(mut s: State, from: str, folder: str, mut cmds: ui.Cmds<Msg>) needs {
+    miso_text.shared.project.ProjectWriter
+} {
+    // The free name could be that of a file that is gone, and its tab has the only text.
+    let has_lost_file = s.project.tabs.files().any({ f =>
+        f.body() is .Text && f.disk() is .Unreadable(_) && miso_text.shared.project.is_in(f.path(), folder)
+            && !miso_text.shared.project.is_in(f.path(), from)
+    })
+    if has_lost_file || s.would_overwrite_open_text(
+        miso_text.shared.project.join(folder, text_rules.file_name(from)), from
+    ) {
+        cmds.alert(failure_alert(
+            "“${text_rules.file_name(from)}” couldn’t be moved"
+            "A tab still has the text of a file that was there. Save or close it first."
+        ))
+        return
+    }
+    let request_id = miso_text.shared.project.ProjectWriter.move_into(s.project.root, from, folder)
+    s.start_operation(request_id, .MoveInto { from: from.clone(), folder: folder.clone() })
 }
 /// Whether an open file, other than those that move, is at the path `to`. Its text can be the
 /// only one there is.
@@ -230,8 +270,8 @@ fn State.undo_file_operation(mut s: State, mut cmds: ui.Cmds<Msg>) needs {
     }
 }
 
-priv fn State.push_undo(mut s: State, request_id: core.RequestId, move step: UndoableChange) {
-    s.project.operations.undo_stack.push(UndoStep { request_id, change: move step })
+fn State.push_undo(mut s: State, request_id: core.RequestId, move step: UndoableChange, group: u64 = 0) {
+    s.project.operations.undo_stack.push(UndoStep { request_id, change: move step, group })
 }
 
 /// The response to the operation that runs.
@@ -242,15 +282,27 @@ fn State.finish_operation(
     miso_text.shared.project.Recents, settings.SettingsFiles
 } {
     let .Some(d) = std.mem.replace(mut s.project.operations.running, .None) else { return }
+    s.project.explorer.mark_changes_stale()
     let after = std.mem.replace(mut s.project.operations.deferred, [])
     let undo_of = d.operation.undo_of()
     let back = undo_of is .Some(_)
+    let group = 0u64
+    if undo_of is .Some(step) {
+        for e in s.project.operations.undo_stack { if e.request_id == step { group = e.group } }
+    }
+    let has_failed = event is .Failed { .. }
     // It worked, or it can't work any more.
     if undo_of is .Some(step) { s.project.operations.undo_stack.retain({ e => e.request_id != step }) }
     let (old, new) = if event is .Moved { from, to } { (from.clone(), to.clone()) } else { ("", "") }
     match move event {
         .Moved { from, to } => {
             s.rename_paths(from, to)
+            if text_rules.parent_folder(from) != text_rules.parent_folder(to) {
+                // Its row is in another folder, which has it once that is read.
+                s.project.explorer.remove(to)
+                s.project.explorer.reveal_new(to, to, cmds.now())
+            }
+            if d.operation is .MoveInto { .. } { s.project.operations.clipboard.requests.push(.FinishMove(to.clone())) }
             if back {
                 let _ = s.project.explorer.tree.select(to, cmds.now())
             } else { s.push_undo(d.request_id, .Renamed { from, to }) }
@@ -274,16 +326,18 @@ fn State.finish_operation(
             s.project.tabs.reload({ one => miso_text.shared.project.is_in(one, path) })
         }
         .Failed { reason, .. } => s.report_failure(d.operation, reason, mut cmds)
-        .Opened(_) | .Listed { .. } | .Read { .. } | .ImageRead { .. } | .Saved { .. } | .FileNames { .. } | .Branch(_)
-        | .HeadText { .. } | .ChangedFiles { .. } | .GitChanged { .. } | .Pulled { .. } | .PullFailed(_)
-        | .IgnoredPaths { .. }
-        | .Recents(_)
+        .Opened(_) | .Listed { .. } | .Read { .. } | .ImageRead { .. } | .Saved { .. } | .Copied { .. }
+        | .FileNames { .. } | .Branch(_) | .HeadText { .. } | .ChangedFiles { .. } | .GitChanged { .. }
+        | .Pulled { .. } | .PullFailed(_) | .IgnoredPaths { .. } | .Recents(_)
         | .Changed { .. } | .RevealFailed { .. } | .Reopened => {}
     }
     s.project.explorer.refresh_folders([path_after_rename(folder, old, new) for folder in d.folders])
     let files = [path_after_rename(path, old, new) for path in d.files]
     s.project.tabs.reload({ path => files.contains(path) })
     for m in move after { s.handle(Msg.with_renamed_path(move m, old, new), mut cmds) }
+    let steps: view Vec<UndoStep> = s.project.operations.undo_stack
+    if group != 0 && !has_failed && s.project.operations.running is .None
+        && !steps.is_empty() && steps[steps.len() - 1].group == group { s.undo_file_operation(mut cmds) }
 }
 /// Everything that names a path below `from` names it below `to`.
 priv fn State.rename_paths(mut s: State, from: str, to: str) needs { miso_text.shared.project.ProjectReader } {
@@ -303,6 +357,9 @@ priv fn State.rename_paths(mut s: State, from: str, to: str) needs { miso_text.s
         })
     }
     s.project.explorer.rename_paths(from, to)
+    if s.project.operations.clipboard.cut is .Some((path, change_count)) {
+        s.project.operations.clipboard.cut = .Some((path_after_rename(path, from, to), change_count))
+    }
 }
 priv fn State.report_failure(
     mut s: State, operation: FileOperation, reason: miso_text.shared.project.FileError, mut cmds: ui.Cmds<Msg>
@@ -313,59 +370,14 @@ priv fn State.report_failure(
             if !back { s.project.explorer.reset_name(from) }
             (from.clone(), if back { "couldn’t get its old name back" } else { "couldn’t be renamed" })
         }
+        .MoveInto { from, .. } => (from.clone(), "couldn’t be moved")
         .Create { path } => (path.clone(), "couldn’t be made"), .Trash { path, .. } => (
             path.clone(), "couldn’t be deleted"
         )
         .Restore { path, .. } => (path.clone(), "couldn’t be put back")
     }
-    let text = match reason {
-        .Exists => "Something with that name is already there."
-        .Missing => if operation is .Restore { .. } {
-            "It isn’t in the Trash any more, its folder is gone, or Miso Text doesn’t know any more where it was."
-        } else {
-            "It was moved or deleted."
-        }
-        .NoPermission => "You don’t have permission to change it."
-        .DiskFull => "The disk is full, or it can’t be written."
-        .Outside => "It is outside the project."
-        .BadName => "The disk can’t have such a name. It may be too long."
-        .NoTrash => "This disk has no Trash, and Miso Text doesn’t delete files for good."
-        .WrongKind => "There is a file where a folder should be."
-        .Busy => "There is too much to do already. Try again in a moment."
-        .Changed => "Another app has just replaced it."
-        .ServerLost => "The part of Miso Text that changes files has ended. Try again."
-        .OutcomeUnknown => "The part of Miso Text that changes files ended meanwhile, so it may be done or not."
-        .VersionMismatch => "Miso Text was replaced by another version. Open it again."
-        .Binary | .NotUtf8 | .TooLarge | .SavedBeside(_) | .Other => "The disk refused it."
-    }
+    let text = if operation is .Restore { .. } && reason is .Missing {
+        "It isn’t in the Trash any more, its folder is gone, or Miso Text doesn’t know any more where it was."
+    } else { operation_error_message(reason) }
     cmds.alert(failure_alert("“${text_rules.file_name(path)}” $what", text))
-}
-fn reveal_failed_alert(path: str, reason: miso_text.shared.project.FileError) -> ui.Alert<Msg> {
-    let text = match reason {
-        .Missing => "It was moved or deleted."
-        .ServerLost | .OutcomeUnknown | .VersionMismatch => "The part of Miso Text that has the files has ended. Try again."
-        .NoPermission | .Outside | .WrongKind | .Binary | .NotUtf8 | .TooLarge | .Changed | .SavedBeside(_) | .DiskFull
-        | .Exists | .BadName | .NoTrash | .Busy | .Other => "The disk refused it."
-    }
-    failure_alert("“${text_rules.file_name(path)}” couldn’t be shown in the Finder", text)
-}
-fn failure_alert(title: str, text: str) -> ui.Alert<Msg> {
-    // Only tells.
-    let a = ui.Alert.new<Msg>(title, text)
-    a.cancel("OK")
-    a
-}
-/// `definitions` are the files in it with edits.
-fn trash_alert(path: str, names: Vec<str>, round: u64) -> ui.Alert<Msg> {
-    let name = text_rules.file_name(path)
-    let own = names.len() == 1 && names[0] == name
-    let text = if own { "It has changes that aren’t saved. They will be lost, also if you undo this." } else {
-        "These files in it have changes that aren’t saved. They will be lost, also if you undo this.\n\n${
-            std.text.join(names, "\n")}"
-    }
-    // Answered late: "Don't Save and Move to Trash give up only the files that the alert named"
-    let a = ui.Alert.new<Msg>("Do you want to move “$name” to the Trash?", text)
-    a.button("Move to Trash", .Destructive, .SaveAnswer(.Discard, round))
-    a.button("Cancel", .Cancel, .SaveAnswer(.Cancel, round))
-    a
 }

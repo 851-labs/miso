@@ -24,6 +24,7 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b headers                  # write the headers that the engine's C and Metal share with its Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
 ./b tree git                 # what each package of an app is, or of all apps without a name
+./b ship "Title"             # check your commits, and bring them to main as one pull request
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
 
@@ -33,11 +34,21 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 
 `./b test pkg/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
 
+When a folder has tests beside the code in the same file, the compiler adds the tests of all code that calls it: `./b test pkg/disk` runs those of Git and the File Explorer too, for minutes. `./b test pkg/disk -k disk.` runs its own, by their namespace.
+
 A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` and the file of the test, that takes the same few steps again: see “Random steps” in [STRUCTURE.md](STRUCTURE.md).
 
 `./b sanitize` runs the tests of each folder with C in it under each sanitizer, one after the other. Of the engine it runs the test files that build small Mac programs, and checks those programs. Run it with the folder or the test file after a change to its C, and as a whole before a release. A failure leaves its whole output in `build`. Tests on virtual time can’t run this way, and it says how many.
 
 `./b style` checks the rules at the start of `tools/style/main.blood`: long lines, open names, who uses whom, whether what these documents name exists, and more. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. `./b test tools/style` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example in `tools/style/bad_tests.blood`, and something close to it that is fine in `tools/style/good_tests.blood`. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
+
+## Bringing work to main
+
+Main takes only pull requests. `./b ship` makes one of the commits of your worktree, merges it as one commit, and puts the worktree on the new main. Without a title it takes the one of your only commit. `--no-merge` leaves the pull request open for somebody to look at.
+
+GitHub runs no checks. The hook `.githooks/pre-push` runs them here before every push: `./b check`, `./b style`, and the tests in the folders of the changed files. A change of more than 40 files runs no tests, so run those of its packages first. Any command of `./b` tells git where the hook is.
+
+Main can move on while you work. Don’t rebase and don’t test again for that: only a change of the same lines stops a merge, and then `./b ship` says what to do. Lines that two add to the same changelog are no conflict. What git can’t see, such as a call of a function that somebody renamed, shows when `./b ship` checks main after the merge. Whoever sees that main is broken corrects it at once.
 
 ## Tools of the repository
 
@@ -57,7 +68,7 @@ To show a change in a plugin or in Miso Blocks, start your version with `./b blo
 
 Each worktree has a copy of its own: “Miso Code (NAME)” in the Dock and the menu bar, with a band on the icon in a color of the worktree. Copies run side by side with each other and with the installed app, and don’t see each other’s chats, settings, tabs and shells. Files, repositories, and what the agents keep in the home are the real ones. A copy looks for no new version of itself.
 
-After a restart the window is where it was, with the open chat and its files, the project with its files, or the panes of Miso Blocks. It stays behind the app that you are in. Terminals, scroll positions and carets don’t come back.
+After a restart the window is where it was, with the open chat and its files, the project with its files, or the panes of Miso Blocks. It stays behind the app that you are in. Miso Text also brings back its open folders, carets and scroll positions, as it does after every quit. What ran in a terminal doesn’t come back.
 
 - The data is in `~/.miso-dev`, in a folder for each worktree. `./b dev --list` names them, also those of worktrees that are gone. Nothing deletes them.
 - `tools/dev` has the code. `scripts/bundle.sh APP --dev NAME` makes the bundle, `pkg/dev_tools/session.blood` keeps what was open, and `pkg/app_support` moves the data of the plugins of Miso Blocks.

@@ -163,9 +163,12 @@ static void draw_outline(CGContextRef ctx, const UiOutline *k, uint8_t weight, b
     // A box that is too small shrinks the symbol instead of cutting it off.
     double fit = fmin(1.0, fmin(real_w / fmax(ink.size.width, 0.01), real_h / fmax(ink.size.height, 0.01)));
     CGContextScaleCTM(ctx, w / real_w, h / real_h);
-    // AppKit puts the left and bottom edges of a symbol on whole pixels, which keeps straight sides sharp.
-    double x = round(real_w / 2.0 + ink.origin.x * fit) - ink.origin.x * fit;
-    double y = round(real_h / 2.0 + ink.origin.y * fit) - ink.origin.y * fit;
+    // Its frame is in the exact middle, not its ink: the layers of some icons are drawn as symbols of their own.
+    double x = real_w / 2.0, y = real_h / 2.0;
+    // An edge that is all but on a pixel goes there: Core Graphics would touch one more row for the smallest error.
+    const double left = x + ink.origin.x * fit, low = y + ink.origin.y * fit;
+    if (fabs(left - round(left)) < 0.05) x += round(left) - left;
+    if (fabs(low - round(low)) < 0.05) y += round(low) - low;
     CGContextTranslateCTM(ctx, x, y);
     CGContextScaleCTM(ctx, fit, fit);
     from = (OutlineCursor){ k->commands, k->at, k->step };

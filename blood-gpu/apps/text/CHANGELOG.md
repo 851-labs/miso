@@ -2,9 +2,17 @@
 
 ## Unreleased
 
+- Miso Text opens again as you left it, after an update and after every quit: the project, the tabs, where you were in each file, the open folders, the sidebar and the terminal.
 - Find words in all files of a project: “Find in Project…” in the Edit menu, or Shift-Command-F. Results come while you type, grouped by file, and an arrow key, Return or a click shows one in its file. What you haven’t saved yet counts too.
 - The sidebar has tabs for its files and for the search. Shift-Command-E goes back to the files.
 - Lines that differ from the last commit have a mark beside their numbers: green for new ones, blue for changed ones, and red where lines are gone. The marks follow while you type.
+- The sidebar shows what differs from the last commit: new files are green with a U, changed ones orange with an M, renamed ones have an R, and those in conflict are red. A folder has a dot when something in it changed.
+- Fixed: icons were up to a pixel off the middle of their buttons. All of them are in the exact middle now.
+- Fixed: shortcuts in the command palette sat higher than the names beside them.
+- The menu of a file or a folder in the sidebar has much more: Cut, Copy, Paste and Duplicate, Open in Default App, Open in Terminal, Find in Folder, Copy Name, and Expand and Collapse. The commands are also in the command palette and in the menu bar.
+- Copy and paste files within a project, and from and to the Finder. Command-X, C, V and D work while the sidebar has the keyboard. A copy never replaces anything: it gets a free name, such as “name copy”.
+- A large folder is copied while you go on working. The status bar says so, and a click there stops it and leaves nothing half copied.
+- “Undo in Explorer” also takes back what was pasted, duplicated or moved.
 - Control-J and Control-K move down and up in the command palette, in lists with a search and in menus, like Control-N and Control-P.
 - A click on the counts beside the branch pulls the new commits. “Pull Changes” is also in the File menu and in the command palette.
 - Files in the sidebar go on under the project’s name and the folders that stay in view, and are blurred there.

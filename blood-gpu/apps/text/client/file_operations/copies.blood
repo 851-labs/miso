@@ -1,0 +1,124 @@
+/// Cut, Copy, Paste and Duplicate of files in the explorer. A message only asks for the clipboard, and `on` uses it
+/// once the message is handled, so nothing else needs it. Copies run one after the other, and everything else goes on
+/// meanwhile.
+namespace miso_text.client
+
+/// Copies what is at each full path into its folder.
+fn State.queue_copies(mut s: State, move all: Vec<(str, str)>, mut cmds: ui.Cmds<Msg>) needs {
+    miso_text.shared.project.ProjectWriter
+} {
+    s.copies.add(s.project.root, all)
+    s.start_next_copy(mut cmds)
+}
+priv fn State.start_next_copy(mut s: State, mut cmds: ui.Cmds<Msg>) needs { miso_text.shared.project.ProjectWriter } {
+    let next = s.copies.take_next() ?? return
+    if next.root != s.project.root {
+        s.copies.keep_only(s.project.root)
+        cmds.alert(failure_alert("Not everything was copied", "Another folder was opened before all files were copied."))
+        s.start_next_copy(mut cmds)
+        return
+    }
+    let request_id = miso_text.shared.project.ProjectWriter.copy(next.root, next.from, next.folder)
+    s.copies.start(request_id, move next)
+    cmds.after(std.time.millis(SLOW_COPY_DELAY_MS), .ShowCopying(request_id))
+}
+priv const SLOW_COPY_DELAY_MS: i64 = 500
+/// Stops the copy that runs, and forgets those that wait. What is already copied stays.
+fn State.stop_copying(mut s: State) needs { miso_text.shared.project.ProjectWriter } {
+    s.copies.forget_waiting()
+    if s.copies.running_request() is .Some(id) { miso_text.shared.project.ProjectWriter.stop_copy(id) }
+}
+/// The response to the copy that runs.
+fn State.finish_copy(mut s: State, move event: miso_text.shared.project.Event, mut cmds: ui.Cmds<Msg>) needs {
+    miso_text.shared.project.ProjectReader, miso_text.shared.project.ProjectWriter
+} {
+    let done = s.copies.finish() ?? return
+    let is_here = s.project.root == done.copy.root
+    if event is .Copied { path } && is_here {
+        // After a while the person does something else, and a name that they type stays.
+        if done.is_slow || s.project.explorer.tree.is_editing_name() {
+            s.project.explorer.refresh_folders([done.copy.folder.clone()])
+        } else { s.project.explorer.reveal_new(path, path, cmds.now()) }
+        s.project.tabs.reload({ one => miso_text.shared.project.is_in(one, path) })
+        s.push_undo(done.request_id, .Created(path.clone()), done.copy.group)
+    }
+    if event is .Failed { reason, .. } && !(reason is .Stopped) {
+        cmds.alert(failure_alert(
+            "“${text_rules.file_name(done.copy.from)}” couldn’t be copied", operation_error_message(reason)
+        ))
+    }
+    s.start_next_copy(mut cmds)
+}
+
+enum ClipboardRequest {
+    Copy { path: str, is_cut: bool }
+    /// Into this folder, or beside this file.
+    Paste(str)
+    /// What was cut is here now, and can be pasted once more as a copy.
+    FinishMove(str)
+    /// The menu of a row says whether there is something to paste.
+    ShowRowMenu(str)
+    /// Another app may have copied something.
+    CheckFiles
+}
+struct FileClipboard {
+    requests: Vec<ClipboardRequest> = [.CheckFiles]
+    /// What was cut, and the number that the clipboard had then. After a copy by any app it isn't cut any more.
+    cut: Option<(str, u64)> = .None
+    can_paste: bool = false
+}
+/// Does what was asked for.
+fn State.use_clipboard(mut s: State, mut cmds: ui.Cmds<Msg>) needs {
+    file_clipboard.Clipboard, miso_text.shared.project.ProjectWriter
+} {
+    if !s.has_project() { return }
+    let requests = std.mem.replace(mut s.project.operations.clipboard.requests, [])
+    if requests.is_empty() && !s.project.explorer.is_focused() { return }
+    let menus: Vec<str> = []
+    for request in requests {
+        match request {
+            .Copy { path, is_cut } => {
+                file_clipboard.Clipboard.copy_files([s.full_path(path)])
+                s.project.operations.clipboard.cut = if is_cut {
+                    .Some((path.clone(), file_clipboard.Clipboard.change_count()))
+                } else { .None }
+            }
+            .Paste(path) => s.paste_files(path, mut cmds)
+            .FinishMove(path) => if s.cut_path() is .Some(_) {
+                file_clipboard.Clipboard.copy_files([s.full_path(path)])
+                s.project.operations.clipboard.cut = .None
+            }
+            .ShowRowMenu(path) => menus.push(path.clone())
+            .CheckFiles => {}
+        }
+    }
+    s.project.operations.clipboard.can_paste = file_clipboard.Clipboard.has_files()
+    for path in menus { cmds.context_menu(s.row_menu(path)) }
+}
+fn State.full_path(s: State, path: str) -> str {
+    if path.is_empty() { s.project.root.clone() } else { "${s.project.root}/$path" }
+}
+/// What was cut, if the clipboard still has it.
+priv fn State.cut_path(s: State) -> Option<str> needs { file_clipboard.Clipboard } {
+    let (path, change_count) = s.project.operations.clipboard.cut ?? return .None
+    if file_clipboard.Clipboard.change_count() == change_count { .Some(path.clone()) } else { .None }
+}
+priv fn State.paste_files(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) needs {
+    file_clipboard.Clipboard, miso_text.shared.project.ProjectWriter
+} {
+    if s.is_opening_folder() || s.project.operations.running is .Some(_) { return }
+    let folder = s.project.explorer.folder_for(path) ?? ""
+    if s.cut_path() is .Some(cut) {
+        // Onto itself it stays where it is.
+        if folder == cut { folder = text_rules.parent_folder(cut) }
+        if folder != text_rules.parent_folder(cut) { s.move_into(cut, folder, mut cmds) }
+        return
+    }
+    let copies: Vec<(str, str)> = []
+    for from in file_clipboard.Clipboard.files() {
+        // A folder that is still chosen after Copy gets its copy beside it.
+        let is_itself = !folder.is_empty() && from == s.full_path(folder)
+        copies.push((from.clone(), if is_itself { text_rules.parent_folder(folder) } else { folder.clone() }))
+    }
+    s.queue_copies(move copies, mut cmds)
+}
