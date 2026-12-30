@@ -25,6 +25,14 @@ pub struct OpenCodeAdapter {
     /// The body of the call that says it, as JSON.
     priv prompt: str
     priv has_begun: bool = false
+    /// The session's name for the message, once it has it, and whether the agent has read it. What ends before that is
+    /// something that the agent had begun by itself.
+    priv message_id: str = ""
+    priv is_message_read: bool = false
+    /// The sessions of its helpers, and of theirs.
+    priv helper_sessions: Vec<str> = []
+    /// What the session and its helpers have running in the background.
+    priv background_tasks: Vec<miso_code.shared.conversation.BackgroundTask> = []
     /// The name of the last one.
     priv compaction_id: str = ""
     /// The tools that were announced, by the name of the call.
@@ -37,8 +45,26 @@ fn OpenCodeAdapter.new(request: TurnRequest) -> OpenCodeAdapter {
         session: if request.should_fork_session { "" } else { request.session.clone() }
         fork_source: if request.should_fork_session { request.session.clone() } else { "" }
         session_position: request.session_position.clone()
-        text: request.prompt_text(), prompt: opencode_prompt(request, "")
+        text: request.prompt_text(), prompt: opencode_prompt(request, ""), has_begun: request.is_own_turn
     }
+}
+fn OpenCodeAdapter.watch_background(
+    mut t: OpenCodeAdapter, session: str, tasks: Vec<miso_code.shared.conversation.BackgroundTask>
+) {
+    if t.fork_source.is_empty() { t.session = session.clone() }
+    t.background_tasks = tasks.clone()
+}
+/// Nobody has to be told: the chat shows that it is gone.
+fn opencode_stop_task_request(task: str) -> HttpRequest {
+    HttpRequest {
+        method: "POST", path: "/api/experimental/job/${percent_encoded(task, "-._~")}/cancel?quiet=true"
+        is_optional: true
+    }
+}
+fn OpenCodeAdapter.begin(mut t: OpenCodeAdapter) -> HarnessOutput {
+    let w = HarnessOutput {}
+    t.open_session(mut w)
+    w
 }
 /// The end of what gives it a message on the way.
 priv const STEER_FIELD: str = "\"delivery\":\"steer\""
@@ -69,23 +95,40 @@ fn OpenCodeAdapter.read_line(mut t: OpenCodeAdapter, n: std.json.DocNode) -> Har
     let .Some(data) = n.get("data") else { return w }
     let session = text_at(data, "sessionID")
     match what {
-        // Its helpers have sessions too, but those begin later.
-        "session.created" => if t.session.is_empty() && t.fork_source.is_empty() {
-            t.session = session
-            w.session = t.session.clone()
-            t.send_prompt(mut w)
-        }
-        // Everything is allowed, but a rule of the person's own may still ask. Nobody is there to answer.
-        "permission.asked" => w.add_http_request(
-            "POST", "$SESSIONS_PATH/$session/permission/${text_at(data, "id")}/reply", "{\"decision\":\"once\"}"
-        )
-        "form.created" => w.add_http_request(
-            "DELETE", "$SESSIONS_PATH/${text_at(data, "form/sessionID")}/form/${text_at(data, "form/id")}", ""
-        )
+        "session.created" => if t.is_known_session(text_at(data, "parentID")) { t.helper_sessions.push(session) }
+        "experimental.job.updated" => t.read_job(data, mut w)
+        // Everything is allowed, but a rule of the person's own may still ask. Nobody is there to answer, so every
+        // turn does it, for all chats.
+        "permission.asked" => w.http_requests.push(HttpRequest {
+            method: "POST", path: "$SESSIONS_PATH/$session/permission/${text_at(data, "id")}/reply"
+            body: "{\"decision\":\"once\"}", is_optional: true
+        })
+        "form.created" => w.http_requests.push(HttpRequest {
+            method: "DELETE", path: "$SESSIONS_PATH/${text_at(data, "form/sessionID")}/form/${text_at(data, "form/id")}"
+            is_optional: true
+        })
         // What its helpers do is the business of the call that started them.
         _ => if session == t.session && t.has_begun { t.read_session_event(what, text_at(n, "id"), data, mut w) }
     }
     w
+}
+priv fn OpenCodeAdapter.is_known_session(t: OpenCodeAdapter, session: str) -> bool {
+    !session.is_empty() && (session == t.session || t.helper_sessions.contains(session))
+}
+/// Something runs in the background now, or doesn't any more. A command that the agent waits for only says its end.
+priv fn OpenCodeAdapter.read_job(mut t: OpenCodeAdapter, data: std.json.DocNode, mut w: HarnessOutput) {
+    let id = text_at(data, "info/id")
+    if id.is_empty() || !t.is_known_session(text_at(data, "info/sessionID")) { return }
+    let is_running = text_at(data, "info/status") == "running"
+    let known = t.background_tasks.find_index({ b => b.id == id })
+    if is_running == (known is .Some(_)) { return }
+    if known is .Some(i) { let _ = t.background_tasks.try_remove(i) } else {
+        t.background_tasks.push(miso_code.shared.conversation.BackgroundTask {
+            id, title: text_at(data, "info/title"), started_at: (number_at(data, "info/time/started") ?? 0) / 1_000
+            kind: match text_at(data, "info/kind") { "shell" => .Command, "subagent" => .Agent, _ => .Other }
+        })
+    }
+    w.background_tasks = .Some(t.background_tasks.clone())
 }
 /// Something that it was asked for was refused.
 fn OpenCodeAdapter.read_http_error(_t: OpenCodeAdapter, body: str) -> HarnessOutput {
@@ -151,7 +194,15 @@ fn OpenCodeAdapter.read_http_response(
     let w = HarnessOutput {}
     if request.path.ends_with("/prompt") {
         // One that was given on the way is the last one only once it is read, see `Adapter.check_steer_messages`.
-        if !request.body.ends_with("$STEER_FIELD}") { w.session_position = text_at(n, "data/id") }
+        if !request.body.ends_with("$STEER_FIELD}") {
+            t.message_id = text_at(n, "data/id")
+            w.session_position = t.message_id.clone()
+        }
+    } else if request.path == SESSIONS_PATH {
+        t.session = text_at(n, "data/id")
+        if t.session.is_empty() { return OpenCodeAdapter.failed("OpenCode didn’t begin a conversation.") }
+        w.session = t.session.clone()
+        t.send_prompt(mut w)
     } else if request.path.ends_with("/fork") {
         t.session = text_at(n, "data/id")
         t.fork_source = ""
@@ -178,6 +229,7 @@ priv fn OpenCodeAdapter.read_messages(mut t: OpenCodeAdapter, n: std.json.DocNod
     if t.is_fork_point_next { return w.add_http_request("POST", "$SESSIONS_PATH/${t.fork_source}/fork", "{}") }
     w.add_event(.Failed("OpenCode doesn’t have that part of the chat any more."))
 }
+priv fn OpenCodeAdapter.failed(why: str) -> HarnessOutput { HarnessOutput { events: [.Failed(why.clone())] } }
 /// It writes down what it has so far.
 fn OpenCodeAdapter.interrupt(t: OpenCodeAdapter) -> HarnessOutput {
     let w = HarnessOutput {}
@@ -225,7 +277,9 @@ priv fn OpenCodeAdapter.read_session_event(
         "session.retry.scheduled" => {
             w.add_event(.Status("${or_else(text_at(data, "error/message"), "That didn’t work.")} Trying again."))
         }
-        "session.execution.succeeded" => w.add_event(.Finished)
+        "session.execution.started" => w.begins_turn = true
+        "session.inbox.delivered" => if text_at(data, "inboxID") == t.message_id { t.is_message_read = true }
+        "session.execution.succeeded" => if t.message_id.is_empty() || t.is_message_read { w.add_event(.Finished) }
         "session.execution.interrupted" => w.add_event(.Failed("OpenCode was interrupted."))
         "session.execution.failed" => {
             w.add_event(.Failed(or_else(text_at(data, "error/message"), "OpenCode ended with an error.")))

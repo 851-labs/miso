@@ -19,10 +19,17 @@ linear struct OpenAgent {
     session: str = ""
     has_background_tasks: bool = false
     tasks: Vec<miso_code.shared.conversation.BackgroundTask> = []
+    /// What its server asks for, if it has one.
+    password: str = ""
+    /// That server, once its program said where it is, and what it says since then.
+    opencode_server: Option<miso_code.server.opencode_http.OpenCodeServer> = .None
+    event_streams: Vec<miso_code.server.opencode_http.EventStream> = []
     /// It started before its first turn.
     is_unused: bool = false
     /// What it said and nobody has looked at yet.
     output: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Whole lines were put back there.
+    has_lines_again: bool = false
     /// So much of what the program said was heard.
     bytes_read: u64 = 0
 }
@@ -40,9 +47,65 @@ fn launch_identity(
 /// What the `ServerState` calls it while no turn runs in it.
 priv fn OpenAgent.key(agent: OpenAgent) -> str { miso_code.server.state.open_agent_key(agent.name, agent.chat) }
 fn OpenAgent.is_shared(agent: OpenAgent) -> bool { miso_code.server.harness.is_shared(agent.harness) }
-fn OpenAgent.close(move agent: OpenAgent) needs { std.sys.Fs } {
-    let OpenAgent { process, .. } = move agent
+fn OpenAgent.close(move agent: OpenAgent) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let agent = move agent
+    agent.close_event_stream()
+    let OpenAgent { process, event_streams, .. } = move agent
+    for stream in move event_streams { miso_code.server.opencode_http.EventStream.close(move stream) }
     miso_code.server.agent_process.AgentProcess.close(move process)
+}
+fn OpenAgent.close_event_stream(mut agent: OpenAgent) needs { std.sys.Net, std.sys.Poll } {
+    if agent.event_streams.is_empty() { return }
+    let streams = std.mem.replace(mut agent.event_streams, Vec.new_linear<miso_code.server.opencode_http.EventStream>())
+    for stream in move streams { miso_code.server.opencode_http.EventStream.close(move stream) }
+    agent.opencode_server = .None
+}
+/// Listens to its server from now on, if that answers.
+fn OpenAgent.open_event_stream(mut agent: OpenAgent, port: u16) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let found = miso_code.server.opencode_http.OpenCodeServer { port, password: agent.password.clone() }
+    let is_there = match move try found.open_events() {
+        .Ok(stream) => {
+            agent.event_streams.push_linear(move stream)
+            true
+        }
+        .Err(_) => false
+    }
+    agent.opencode_server = .Some(move found)
+    is_there
+}
+/// Adds what is new to `output`. OpenCode's server is waited for a moment.
+fn OpenAgent.read_output(
+    mut agent: OpenAgent
+) -> miso_code.server.agent_process.ReadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if agent.event_streams.is_empty() { return agent.process.read(mut agent.output) }
+    if std.mem.replace(mut agent.has_lines_again, false) { return .Data }
+    let before = agent.output.len()
+    match try agent.event_streams[0].read(mut agent.output, EVENT_WAIT_NS) {
+        // It also comes back when its time is up.
+        .Ok(is_more) => if !is_more { .Ended } else if agent.output.len() == before { .Empty } else { .Data }
+        .Err(e) => if e.kind == .TimedOut { .Empty } else { .Ended }
+    }
+}
+/// Waits before the next look. It fails when this server ends.
+fn OpenAgent.wait_for_output(
+    agent: OpenAgent, last_output_ms: u64
+) needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let pause = if !agent.event_streams.is_empty() { 1 } else {
+        miso_code.server.agent_process.poll_interval_ms(worker.now_ms() - last_output_ms)
+    }
+    std.tasks.sleep(std.time.millis(pause.to_i64()))?
+}
+/// Hears the lines from this one on again. What its server said is nowhere else than here.
+fn OpenAgent.read_again(mut agent: OpenAgent, lines: Vec<(str, u64)>, first: u64, position: u64) {
+    if agent.event_streams.is_empty() { return agent.seek(position) }
+    let output = std.bytes.Bytes.new()
+    for i in first..lines.len() {
+        output.push_str(lines[i].0)
+        output.push_str("\n")
+    }
+    output.push_bytes(agent.output.view_of())
+    agent.output = move output
+    agent.has_lines_again = first < lines.len()
 }
 /// Remembers what the lines say of its session and its work in the background.
 fn OpenAgent.note_output(mut agent: OpenAgent, w: miso_code.server.harness.HarnessOutput) {
@@ -54,11 +117,18 @@ fn OpenAgent.note_output(mut agent: OpenAgent, w: miso_code.server.harness.Harne
 }
 fn OpenAgent.stop_tasks(
     mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>
-) needs { std.sys.Fs } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if !agent.has_background_tasks { return }
     for task in miso_code.server.state.take_tasks_to_stop(server, agent.chat) { agent.stop_task(task) }
 }
-priv fn OpenAgent.stop_task(mut agent: OpenAgent, task: str) needs { std.sys.Fs } {
+priv fn OpenAgent.stop_task(
+    mut agent: OpenAgent, task: str
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if agent.opencode_server is .Some(there) {
+        // The same goes for its server.
+        let _ = try there.send(miso_code.server.harness.stop_task_request(task))
+        return
+    }
     let input = miso_code.server.harness.stop_task_input(agent.harness, agent.session, task)
     // One that is gone takes its tasks along.
     let _ = agent.process.send("task:$task", input)
@@ -67,13 +137,14 @@ priv fn OpenAgent.stop_task(mut agent: OpenAgent, task: str) needs { std.sys.Fs 
 priv fn OpenAgent.stop_all_tasks(
     mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>
     tasks: Vec<miso_code.shared.conversation.BackgroundTask>
-) needs { std.sys.Fs, miso_code.server.state.Signals } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, miso_code.server.state.Signals } {
     for task in tasks { agent.stop_task(task.id) }
     agent.has_background_tasks = false
     miso_code.server.state.forget_background(server, agent.chat)
 }
 /// Reads again from so many bytes on.
 fn OpenAgent.seek(mut agent: OpenAgent, position: u64) {
+    if !agent.event_streams.is_empty() { return }
     agent.bytes_read = position
     agent.output.clear()
     agent.process.seek(position)
@@ -188,7 +259,9 @@ priv fn close_open_agent(
 }
 priv fn OpenAgent.wait_for_work(
     mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>
-) -> WaitEnd needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, miso_code.server.state.Signals } {
+) -> WaitEnd needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, miso_code.server.state.Signals
+} {
     // It only listens: what belongs to a turn is heard again by that.
     let adapter = miso_code.server.harness.Adapter.new(miso_code.server.harness.TurnRequest {
         harness: agent.harness, folder: agent.folder.clone(), text: "", is_own_turn: true
@@ -203,18 +276,20 @@ priv fn OpenAgent.wait_for_work(
             .Wait => {}
         }
         agent.stop_tasks(server)
-        match agent.process.read(mut agent.output) {
+        match agent.read_output() {
             .Ended => return .Exited
             .Empty => {
-                let pause = miso_code.server.agent_process.poll_interval_ms(worker.now_ms() - last_output_ms)
-                std.tasks.sleep(std.time.millis(pause.to_i64())) ?? return .Detached
+                agent.wait_for_output(last_output_ms) ?? return .Detached
                 continue
             }
             .Data => last_output_ms = worker.now_ms()
         }
-        for (line, size) in miso_code.server.harness.take_lines(mut agent.output) {
-            let start = agent.bytes_read
-            agent.bytes_read += size
+        let lines = miso_code.server.harness.take_lines(mut agent.output)
+        for i in 0..lines.len() {
+            let (line, start) = (lines[i].0.clone(), agent.bytes_read)
+            if agent.event_streams.is_empty() { agent.bytes_read += lines[i].1 } else {
+                line = miso_code.server.opencode_http.event_json(line) ?? continue
+            }
             let w = adapter.read_line(line)
             agent.note_output(w)
             if w.background_tasks is .Some(tasks) {
@@ -223,7 +298,7 @@ priv fn OpenAgent.wait_for_work(
             if !w.background_result.is_empty() { reason = w.background_result.clone() }
             if !w.begins_turn { continue }
             // All of it belongs to the turn. If the person was quicker, that is theirs.
-            agent.seek(start)
+            agent.read_again(lines, i, start)
             if move miso_code.server.state.begin_own_turn(server, agent.key(), agent.harness, reason) is .Some(turn) {
                 return .OwnTurn(move turn)
             }

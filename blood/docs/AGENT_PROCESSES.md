@@ -65,8 +65,10 @@ sooner.
 
 The file only grows. A program whose `out` is larger than 256 MB takes no new turns.
 
-OpenCode is different: its events come from its server, and each turn listens for itself. Its password is only in memory,
-so a turn of it still doesn't survive the end of Miso Code's server.
+OpenCode is different: its events come from its server, those of all sessions in all folders, and each turn listens for
+itself. Its password is only in memory, and it says each event once. So a turn of it doesn't survive the end of Miso
+Code's server, and neither does its work in the background. While there is any of that, the server doesn't make room for
+a newer one.
 
 ## Stop
 
@@ -90,6 +92,10 @@ noticed.
 
 Codex doesn't begin by itself. A command that hasn't ended when its turn does goes on, shows in the same panel, and the
 next turn can ask for what it said. Its button sends `thread/backgroundTerminals/terminate`.
+
+OpenCode begins by itself like Claude Code. Its helpers always work in the background, so before this it could be ended
+in the middle of their work. What runs comes with `experimental.job.updated`, and the button asks for
+`/api/experimental/job/ID/cancel`. A version without these shows no work in the background, and ends when it is idle.
 
 ## Connectors
 
@@ -130,7 +136,7 @@ Each is a pull request that works by itself.
 3. What that work comes to shows in the chat, with a button that ends it. Built.
 4. Claude Code starts when the person begins to write. Built.
 5. One Codex for all chats. Built.
-6. One OpenCode for all chats.
+6. One OpenCode for all chats. Built.
 7. Helpers can be opened.
 
 A tool of our own with which one agent gives work to another comes later.
