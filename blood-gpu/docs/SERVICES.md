@@ -81,12 +81,12 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `git.shared.repository.Join` | merge a branch, decide a file in conflict, and go on with what git stopped at | done, which can mean stopped at a conflict, or why not |
 | `git.shared.repository.Lose` | give up the changes, the stash, the branch or the tag that an alert named, and bring it back | done, with what brings it back |
 | `git.shared.repository.News` | everything that the seven above answer, once a turn, and each command that git ran | |
-| `file_explorer.client.views.Service` | how a place is shown, keep another view for it, the usual one | the kept views were read, or can't be saved |
-| `file_explorer.client.outside.QuickLook` | show files, other files, close | an arrow pressed there, the file it went to, its end |
-| `file_explorer.client.outside.Clipboard` | copy files, find out whether there are some to paste, and which | |
-| `file_explorer.client.outside.Drags` | lift files off a window | how each drag ended |
-| `file_explorer.client.outside.Sharing` | offer the ways to share files | whether one was chosen |
-| `file_explorer.client.pictures.Service` | where pictures of files come from | the source, which every picture names when it is drawn |
+| `file_explorer.client.view_options.Service` | how a place is shown, keep another view for it, the usual one | the kept views were read, or can't be saved |
+| `file_explorer.client.system.QuickLook` | show files, other files, close | an arrow pressed there, the file it went to, its end |
+| `file_explorer.client.system.Clipboard` | copy files, find out whether there are some to paste, and which | |
+| `file_explorer.client.system.Drags` | lift files off a window | how each drag ended |
+| `file_explorer.client.system.Sharing` | offer the ways to share files | whether one was chosen |
+| `file_explorer.client.thumbnails.Service` | where pictures of files come from | the source, which every picture names when it is drawn |
 | `miso_code.shared.conversation.Service` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 
 ## A worker in another process
@@ -150,7 +150,7 @@ In the File Explorer:
 |---|---|---|
 | Quick Look | `client/panels` in the app | Reads the file by its path |
 | Pictures of files, thumbnails and icons | `client/pictures` in the app | Read the file and its app by their paths |
-| Drags to other apps, and the clipboard | `client/drags` and `client/outside/live` in the app | Give out paths |
+| Drags to other apps, and the clipboard | `client/drags` and `client/system/live` in the app | Give out paths |
 | Drops and pasted files from other apps | The app, which asks for a copy | The backend takes their paths for its own |
 | The share sheet | `client/panels` in the app | Gives out paths |
 | Opening files and the apps for them | `apps/blocks/plugins/file-explorer/server/browser/mac/person.blood`, in the backend | Would open them on the other Mac, with its apps |

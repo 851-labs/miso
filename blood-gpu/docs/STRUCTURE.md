@@ -31,7 +31,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | An open file of Miso Text: its text, its picture, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/crumbs` the path over them |
 | The windows of the terminal | `apps/blocks/plugins/terminal/client`. `pkg/shell/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
-| The files of the whole Mac, for the File Explorer | `apps/blocks/plugins/file-explorer/shared/browser`, and `apps/blocks/plugins/file-explorer/client/outside` for Quick Look, the clipboard, sharing and drags out. `apps/blocks/plugins/file-explorer/client/panels` and `apps/blocks/plugins/file-explorer/client/drags` do what needs the window. `apps/blocks/plugins/file-explorer/client/views` remembers how each folder is shown |
+| The files of the whole Mac, for the File Explorer | `apps/blocks/plugins/file-explorer/shared/browser`, and `apps/blocks/plugins/file-explorer/client/system` for Quick Look, the clipboard, sharing and drags out. `apps/blocks/plugins/file-explorer/client/panels` and `apps/blocks/plugins/file-explorer/client/drags` do what needs the window. `apps/blocks/plugins/file-explorer/client/view_options` remembers how each folder is shown |
 | The list, the icon grid, the columns and the gallery of the File Explorer | `apps/blocks/plugins/file-explorer/client/layouts` draws them for any names. `apps/blocks/plugins/file-explorer/client/browser` fills them with files |
 | The program that touches the files for the File Explorer | `apps/blocks/plugins/file-explorer/server`. It has no window, and `apps/blocks/plugins/file-explorer/shared/browser/asked.blood` is what both ends agree on |
 | The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/blocks/plugins/file-explorer/server/crash-tester`. It has no window |
@@ -152,7 +152,7 @@ In the feature's folder:
 
 1. `service.blood`: what can be asked, and what comes back.
 2. `samples`: the mock, and one contract that every working layer has to keep.
-3. `live`: the layer, if it has work of its own, with a `worker.ClientEnd` for its jobs and a worker that does them. `apps/blocks/plugins/file-explorer/client/views/live` is the shortest one.
+3. `live`: the layer, if it has work of its own, with a `worker.ClientEnd` for its jobs and a worker that does them. `apps/blocks/plugins/file-explorer/client/view_options/live` is the shortest one.
 
 ### A transcript row
 
