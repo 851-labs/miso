@@ -4,13 +4,13 @@
 namespace miso_text.client.connection
 
 /// How this end greets the process that has the files.
-pub fn files_hello() -> remote.Hello {
+pub fn files_handshake() -> remote.Hello {
     remote.Hello {
         protocol: miso_text.shared.project.PROTOCOL_VERSION, app: miso_text.shared.project.PROTOCOL_NAME, version: ""
     }
 }
 /// And the one that has the definitions.
-pub fn names_hello() -> remote.Hello {
+pub fn definitions_handshake() -> remote.Hello {
     remote.Hello {
         protocol: miso_text.shared.definitions.PROTOCOL_VERSION, app: miso_text.shared.definitions.PROTOCOL_NAME
         version: ""
@@ -18,40 +18,40 @@ pub fn names_hello() -> remote.Hello {
 }
 
 /// What was asked of the files and has no end yet.
-priv struct Pending {
-    asked: Vec<Waiting> = []
+priv struct ProjectReconnectState {
+    unanswered: Vec<PendingRequest> = []
     /// The project that is open there. Another process opens it before anything else.
     root: str = ""
     /// The last one of `Settle`, or 0.
-    round: u64 = 0
+    flush_id: u64 = 0
 }
-priv struct Waiting { ticket: core.RequestId, path: str, changes: bool, opens: bool }
+priv struct PendingRequest { request_id: core.RequestId, path: str, is_change: bool, is_open: bool }
 
-impl remote.ReconnectState<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage> for Pending {
+impl remote.ReconnectState<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage> for ProjectReconnectState {
     fn on_sent(mut b: Self, job: miso_text.shared.project.Request) {
         match job.body {
-            .Flush { flush_id: round } => b.round = round
+            .Flush { flush_id: round } => b.flush_id = round
             .Close => {
                 b.root = ""
                 // One that is still being opened is closed too.
-                for w in mut b.asked { w.opens = false }
+                for w in mut b.unanswered { w.is_open = false }
             }
             .Unwatch(_) | .Reveal { .. } => ()
             .Open(_) | .List(_) | .Read(_) | .Save { .. } | .Create { .. } | .Rename { .. } | .CreateEmpty { .. }
             | .Trash { .. } | .Restore { .. } | .FileNames | .Branch | .IgnoredPaths(_) | .Recents
             | .RemoveRecent(_) => {
-                b.asked.push(Waiting {
-                    ticket: job.request_id, path: job.body.path(), changes: job.body.is_change()
-                    opens: job.body is .Open(_)
+                b.unanswered.push(PendingRequest {
+                    request_id: job.request_id, path: job.body.path(), is_change: job.body.is_change()
+                    is_open: job.body is .Open(_)
                 })
             }
         }
     }
     fn on_event(mut b: Self, event: miso_text.shared.project.ServerMessage) {
         let .Some(ticket) = event.request_id else { return }
-        let .Some(i) = b.asked.find_index({ w => w.ticket == ticket }) else { return }
-        let .Some(was) = b.asked.try_remove(i) else { return }
-        if was.opens && event.event is .Opened(p) { b.root = p.root.clone() }
+        let .Some(i) = b.unanswered.find_index({ w => w.request_id == ticket }) else { return }
+        let .Some(was) = b.unanswered.try_remove(i) else { return }
+        if was.is_open && event.event is .Opened(p) { b.root = p.root.clone() }
     }
     fn reject_unsent(
         mut b: Self, job: miso_text.shared.project.Request, why: remote.RequestError
@@ -60,7 +60,7 @@ impl remote.ReconnectState<miso_text.shared.project.Request, miso_text.shared.pr
             .Disconnected => .ServerLost, .VersionMismatch => .VersionMismatch, .TooLong => .TooLarge
         }
         match job.body {
-            .Flush { flush_id: round } => { b.round = round; [] }
+            .Flush { flush_id: round } => { b.flush_id = round; [] }
             .Close => { b.root = ""; [] }
             .Unwatch(_) => []
             .Reveal { path, .. } => [miso_text.shared.project.ServerMessage {
@@ -75,10 +75,10 @@ impl remote.ReconnectState<miso_text.shared.project.Request, miso_text.shared.pr
     }
     fn fail_all(mut b: Self, why: remote.RequestError) -> Vec<miso_text.shared.project.ServerMessage> {
         let out: Vec<miso_text.shared.project.ServerMessage> = []
-        for a in std.mem.take(mut b.asked) {
-            let why: miso_text.shared.project.FileError = if a.changes { .OutcomeUnknown } else { .ServerLost }
+        for a in std.mem.take(mut b.unanswered) {
+            let why: miso_text.shared.project.FileError = if a.is_change { .OutcomeUnknown } else { .ServerLost }
             out.push(miso_text.shared.project.ServerMessage {
-                request_id: .Some(a.ticket), event: .Failed { path: a.path.clone(), reason: why }
+                request_id: .Some(a.request_id), event: .Failed { path: a.path.clone(), reason: why }
             })
         }
         if !b.root.is_empty() { out.push(miso_text.shared.project.ServerMessage { event: .Reopened }) }
@@ -89,8 +89,8 @@ impl remote.ReconnectState<miso_text.shared.project.Request, miso_text.shared.pr
         if !b.root.is_empty() {
             out.push(miso_text.shared.project.Request { request_id: .new(0), body: .Open(b.root.clone()) })
         }
-        if b.round > 0 {
-            out.push(miso_text.shared.project.Request { request_id: .new(0), body: .Flush { flush_id: b.round } })
+        if b.flush_id > 0 {
+            out.push(miso_text.shared.project.Request { request_id: .new(0), body: .Flush { flush_id: b.flush_id } })
         }
         out
     }
@@ -98,24 +98,24 @@ impl remote.ReconnectState<miso_text.shared.project.Request, miso_text.shared.pr
 
 /// What the other process knows of the definitions, and what was asked and has no answer yet. All of it only reads, so
 /// another one is told and asked the same.
-priv struct Told {
+priv struct DefinitionsReconnectState {
     root: str = ""
-    kept: Vec<miso_text.shared.definitions.Request> = []
+    unsaved_texts: Vec<miso_text.shared.definitions.Request> = []
     asked: Vec<miso_text.shared.definitions.Request> = []
 }
-impl remote.ReconnectState<miso_text.shared.definitions.Request, miso_text.shared.definitions.Response> for Told {
+impl remote.ReconnectState<miso_text.shared.definitions.Request, miso_text.shared.definitions.Response> for DefinitionsReconnectState {
     fn on_sent(mut b: Self, job: miso_text.shared.definitions.Request) {
         match job.body {
             .OpenProject(root) => {
                 b.root = root.clone()
-                b.kept.clear()
+                b.unsaved_texts.clear()
                 b.asked.clear()
             }
             .SetText { path, .. } => {
-                b.kept.retain { k => !is_text_of(k.body, path) }
-                b.kept.push(job.clone())
+                b.unsaved_texts.retain { k => !is_text_change(k.body, path) }
+                b.unsaved_texts.push(job.clone())
             }
-            .ClearText(path) => b.kept.retain { k => !is_text_of(k.body, path) }
+            .ClearText(path) => b.unsaved_texts.retain { k => !is_text_change(k.body, path) }
             // The newest ends those before it without an answer.
             .FindReferences { .. } => {
                 b.asked.retain { a => !(a.body is .FindReferences { .. }) && a.request_id != job.request_id }
@@ -144,7 +144,7 @@ impl remote.ReconnectState<miso_text.shared.definitions.Request, miso_text.share
     fn jobs_after_reconnect(b: Self) -> Vec<miso_text.shared.definitions.Request> {
         if b.root.is_empty() { return [] }
         let out = [miso_text.shared.definitions.Request { request_id: .new(0), body: .OpenProject(b.root.clone()) }]
-        for k in b.kept { out.push(k.clone()) }
+        for k in b.unsaved_texts { out.push(k.clone()) }
         for a in b.asked { out.push(a.clone()) }
         out
     }
@@ -152,17 +152,17 @@ impl remote.ReconnectState<miso_text.shared.definitions.Request, miso_text.share
 
 /// Passes on what comes through the line until it is closed. `program` has the files, and its first stream is in
 /// `first`.
-pub fn reach_files(
+pub fn run_project_proxy(
     way: std.sync.Channel<worker.WorkerEnd<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>>
     program: remote.Program
     first: std.sync.Channel<remote.Connection>
 ) needs { remote.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
-    remote.run_proxy_worker(way, program, files_hello(), first, Pending {})
+    remote.run_proxy_worker(way, program, files_handshake(), first, ProjectReconnectState {})
 }
 /// The same for the definitions.
-pub fn reach_names(
+pub fn run_definitions_proxy(
     way: std.sync.Channel<worker.WorkerEnd<miso_text.shared.definitions.Request, miso_text.shared.definitions.Response>>
     program: remote.Program, first: std.sync.Channel<remote.Connection>
 ) needs { remote.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
-    remote.run_proxy_worker(way, program, names_hello(), first, Told {})
+    remote.run_proxy_worker(way, program, definitions_handshake(), first, DefinitionsReconnectState {})
 }
