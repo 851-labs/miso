@@ -18,15 +18,15 @@
 // How a copy goes on, for its callback.
 typedef struct {
     void *files;
-    uint64_t ticket, bytes, items, last;
+    uint64_t request_id, bytes, items, last;
     off_t of_file;
     int why;
 } Copy;
-static void tell_copied(Copy *c) {
+static void post_progress(Copy *c) {
     uint64_t time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (time - c->last < 100000000) return;
     c->last = time;
-    MisoNews *n = [MisoNews kind:NEWS_COPIED ticket:c->ticket];
+    MisoEvent *n = [MisoEvent kind:EVENT_COPIED request_id:c->request_id];
     [n number:c->bytes];
     [n number:c->items];
     [(__bridge MisoFiles *)c->files post:n];
@@ -46,11 +46,11 @@ static int on_copy(int what, int stage, copyfile_state_t state, const char *from
         c->bytes += (uint64_t)(copied - c->of_file);
         c->of_file = copied;
     }
-    if ([(__bridge MisoFiles *)c->files isStopped:c->ticket]) {
+    if ([(__bridge MisoFiles *)c->files isStopped:c->request_id]) {
         c->why = ECANCELED;
         return COPYFILE_QUIT;
     }
-    tell_copied(c);
+    post_progress(c);
     return COPYFILE_CONTINUE;
 }
 // What keeps a file from getting another name, from being changed and from being deleted.
@@ -99,21 +99,21 @@ typedef struct {
     Original it;
     time_t noted;
 } Known;
-static void remember(MisoFiles *f, uint64_t ticket, const char *path, const struct stat *it, bool made_up) {
+static void remember(MisoFiles *f, uint64_t request_id, const char *path, const struct stat *it, bool made_up) {
     Known k;
     memset(&k, 0, sizeof k);
     k.it = original_of(it, made_up);
     k.noted = time(NULL);
     @synchronized(f->originals) {
-        if (!f->originals[@(ticket)]) f->originals[@(ticket)] = [NSMutableDictionary new];
-        f->originals[@(ticket)][@(path)] = [NSData dataWithBytes:&k length:sizeof k];
+        if (!f->originals[@(request_id)]) f->originals[@(request_id)] = [NSMutableDictionary new];
+        f->originals[@(request_id)][@(path)] = [NSData dataWithBytes:&k length:sizeof k];
     }
 }
 // The date of a change right before it was noted proves nothing on a disk with whole seconds: UNSURE.
 enum { CHANGED, UNSURE, UNCHANGED };
-static int state_of(MisoFiles *f, uint64_t ticket, const char *path, const struct stat *it, bool made_up, bool exact) {
+static int state_of(MisoFiles *f, uint64_t request_id, const char *path, const struct stat *it, bool made_up, bool exact) {
     NSData *known;
-    @synchronized(f->originals) { known = f->originals[@(ticket)][@(path)]; }
+    @synchronized(f->originals) { known = f->originals[@(request_id)][@(path)]; }
     if (!known) return CHANGED;
     const Known *k = known.bytes;
     Original now = original_of(it, made_up);
@@ -125,7 +125,7 @@ static int state_of(MisoFiles *f, uint64_t ticket, const char *path, const struc
     return same && it->st_ctimespec.tv_sec + 3 < k->noted ? UNCHANGED : UNSURE;
 }
 // One of the names of a file went, which changes the date for the others.
-static void forget_name(MisoFiles *f, uint64_t ticket, const struct stat *before, int file, bool made_up) {
+static void forget_name(MisoFiles *f, uint64_t request_id, const struct stat *before, int file, bool made_up) {
     struct stat now;
     if (fstat(file, &now) != 0 || now.st_size != before->st_size ||
         now.st_mtimespec.tv_sec != before->st_mtimespec.tv_sec || now.st_mtimespec.tv_nsec != before->st_mtimespec.tv_nsec) return;
@@ -136,7 +136,7 @@ static void forget_name(MisoFiles *f, uint64_t ticket, const struct stat *before
     is.noted = time(NULL);
     NSData *new = [NSData dataWithBytes:&is length:sizeof is];
     @synchronized(f->originals) {
-        NSMutableDictionary<NSString *, NSData *> *all = f->originals[@(ticket)];
+        NSMutableDictionary<NSString *, NSData *> *all = f->originals[@(request_id)];
         for (NSString *path in all.allKeys) {
             if (memcmp(&((const Known *)all[path].bytes)->it, &was, sizeof was) == 0) all[path] = new;
         }
@@ -161,14 +161,14 @@ static bool has_same_extras(int a, int b) {
     return true;
 }
 // Reads a file and its copy. 0, ESTALE if they aren't the same, or why not.
-static int compare_text(MisoFiles *f, uint64_t ticket, int x, int y) {
+static int compare_text(MisoFiles *f, uint64_t request_id, int x, int y) {
     enum { PIECE = 1 << 20 };
     int why = 0;
     char *one = malloc(PIECE), *other = malloc(PIECE);
     // Not what is in memory of an older state of a file on a server.
     fcntl(x, F_NOCACHE, 1);
     for (off_t at = 0; why == 0;) {
-        if ([f isStopped:ticket]) why = ECANCELED;
+        if ([f isStopped:request_id]) why = ECANCELED;
         ssize_t n = pread(x, one, PIECE, at), m = pread(y, other, PIECE, at);
         if (n < 0 || m < 0) why = errno ?: EIO;
         else if (n != m || memcmp(one, other, (size_t)n) != 0) why = ESTALE;
@@ -180,12 +180,12 @@ static int compare_text(MisoFiles *f, uint64_t ticket, int x, int y) {
     return why;
 }
 // The same for all that belongs to them, and for links and folders only that.
-static int compare(MisoFiles *f, uint64_t ticket, int folder, const char *name, const struct stat *it, int copies,
+static int compare(MisoFiles *f, uint64_t request_id, int folder, const char *name, const struct stat *it, int copies,
                    const char *copied) {
     int x, y = -1;
     int why = open_at(folder, name, it, &x);
     if (!why) why = open_at(copies, copied, NULL, &y);
-    if (!why && S_ISREG(it->st_mode)) why = compare_text(f, ticket, x, y);
+    if (!why && S_ISREG(it->st_mode)) why = compare_text(f, request_id, x, y);
     if (!why && !has_same_extras(x, y)) why = ESTALE;
     if (x >= 0) close(x);
     if (y >= 0) close(y);
@@ -271,7 +271,7 @@ static int copy_one(Copy *c, int folder, const char *name, const struct stat *it
     // A clone has no progress, so the rest of the file comes here.
     if (it->st_size > c->of_file) c->bytes += (uint64_t)(it->st_size - c->of_file);
     c->items++;
-    tell_copied(c);
+    post_progress(c);
     return 0;
 }
 // The folders of a copy that belong to those that a walk is in: the first is the one that the top is in.
@@ -281,7 +281,7 @@ typedef struct {
     // The name of the top.
     const char *name;
 } Beside;
-static Beside *beside(const Held *top) {
+static Beside *beside(const OpenItem *top) {
     Beside *b = calloc(1, sizeof *b);
     b->open[0] = top->folder;
     b->count = 1;
@@ -300,11 +300,11 @@ static void leave(Beside *b) {
     while (b->count > 1) step_out(b);
     free(b);
 }
-static int hold_both(MisoFiles *f, const char *a, Held *x, const char *b, Held *y, bool there) {
-    int why = hold(f, a, x);
+static int open_both_items(MisoFiles *f, const char *a, OpenItem *x, const char *b, OpenItem *y, bool there) {
+    int why = open_item(f, a, x);
     if (why) return why;
-    why = there ? hold(f, b, y) : hold_free(f, b, y);
-    if (why) let_go(x);
+    why = there ? open_item(f, b, y) : open_free_place(f, b, y);
+    if (why) close_item(x);
     return why;
 }
 // Copies a file or a folder with all that belongs to it to a path where nothing is. 0, or why not: what is there then
@@ -312,22 +312,22 @@ static int hold_both(MisoFiles *f, const char *a, Held *x, const char *b, Held *
 // what could forbid that.
 //
 // `copyfile` could do whole folders, but it gives a folder its permissions first, and then can't fill a read-only one.
-int32_t files_copy(uint64_t handle, uint64_t ticket, const uint8_t *from, size_t from_length, const uint8_t *to,
+int32_t files_copy(uint64_t handle, uint64_t request_id, const uint8_t *from, size_t from_length, const uint8_t *to,
                    size_t to_length, uint64_t *copied, size_t count) {
     @autoreleasepool {
         if (count != 2) return EINVAL;
         NSString *a = text_of(from, from_length), *b = text_of(to, to_length);
         MisoFiles *f = files_of(handle);
-        Held x, y;
-        int why = hold_both(f, a.UTF8String, &x, b.UTF8String, &y, false);
+        OpenItem x, y;
+        int why = open_both_items(f, a.UTF8String, &x, b.UTF8String, &y, false);
         if (why) return why;
-        Copy of = {.files = (__bridge void *)f, .ticket = ticket}, *c = &of;
-        bool seconds = !has_attributes(x.folder), made_up = held_makes_up(&x);
+        Copy of = {.files = (__bridge void *)f, .request_id = request_id}, *c = &of;
+        bool seconds = !has_attributes(x.folder), made_up = item_has_made_up_ids(&x);
         Beside *made = beside(&y);
         why = walk(f, &x, a.UTF8String, false, ^(const Visit *v) {
             if (v->what == WALK_BAD) return v->why ?: EIO;
             if (seconds && v->level > 0 && v->what == WALK_ITEM && is_second(v->folder, v->name)) return 0;
-            if ([f isStopped:ticket]) return ECANCELED;
+            if ([f isStopped:request_id]) return ECANCELED;
             const char *as = name_beside(made, v);
             if (v->what == WALK_OUT) {
                 // Last, since its contents change its dates.
@@ -338,14 +338,14 @@ int32_t files_copy(uint64_t handle, uint64_t ticket, const uint8_t *from, size_t
                 return bad;
             }
             // Before anything of it is read, so that a change during the copy counts.
-            remember(f, ticket, v->path, v->it, made_up);
+            remember(f, request_id, v->path, v->it, made_up);
             int into = made->open[made->count - 1];
             if (v->what == WALK_ITEM) return copy_one(c, v->folder, v->name, v->it, into, as, v->level == 0);
             return mkdirat(into, as, 0700) == 0 ? step_in(made, as) : errno;
         });
         leave(made);
-        let_go(&x);
-        let_go(&y);
+        close_item(&x);
+        close_item(&y);
         // Two names that are one on this disk.
         if (why == EEXIST) why = ENAMETOOLONG;
         if (why) return why;
@@ -359,8 +359,8 @@ int32_t files_copy(uint64_t handle, uint64_t ticket, const uint8_t *from, size_t
 int32_t files_finish(uint64_t handle, const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length) {
     @autoreleasepool {
         NSString *a = text_of(from, from_length), *b = text_of(to, to_length);
-        Held x, y;
-        int why = hold_both(files_of(handle), a.UTF8String, &x, b.UTF8String, &y, true), old = -1, new = -1;
+        OpenItem x, y;
+        int why = open_both_items(files_of(handle), a.UTF8String, &x, b.UTF8String, &y, true), old = -1, new = -1;
         if (why) return why;
         why = open_at(x.folder, x.name, &x.it, &old);
         if (!why) why = open_at(y.folder, y.name, &y.it, &new);
@@ -369,36 +369,36 @@ int32_t files_finish(uint64_t handle, const uint8_t *from, size_t from_length, c
         if (!why && locks && fchflags(new, y.it.st_flags | locks) != 0 && errno != ENOTSUP) why = errno;
         if (old >= 0) close(old);
         if (new >= 0) close(new);
-        let_go(&x);
-        let_go(&y);
+        close_item(&x);
+        close_item(&y);
         return why;
     }
 }
 // Whether a person may delete something, which a move to another disk does at its end. 0, or why not.
 int32_t files_may_go(uint64_t handle, const uint8_t *path, size_t length) {
     @autoreleasepool {
-        Held h;
-        int why = hold(files_of(handle), text_of(path, length).UTF8String, &h);
+        OpenItem h;
+        int why = open_item(files_of(handle), text_of(path, length).UTF8String, &h);
         if (why) return why;
         // This would ask about what the link leads to.
         if (!S_ISLNK(h.it.st_mode) && faccessat(h.folder, h.name, _DELETE_OK, AT_SYMLINK_NOFOLLOW) != 0) why = errno;
-        let_go(&h);
+        close_item(&h);
         return why;
     }
 }
 
 // Whether another disk has room for something, before it is filled with a copy that is not whole. 0, or why not.
-int32_t files_fits(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t length, const uint8_t *folder,
+int32_t files_fits(uint64_t handle, uint64_t request_id, const uint8_t *path, size_t length, const uint8_t *folder,
                    size_t folder_length) {
     @autoreleasepool {
         NSString *top = text_of(path, length), *at = [text_of(folder, folder_length) stringByAppendingString:@"/."];
         MisoFiles *f = files_of(handle);
         struct statfs disk;
-        Held h, into;
-        int why = hold_both(f, top.UTF8String, &h, at.UTF8String, &into, true);
+        OpenItem h, into;
+        int why = open_both_items(f, top.UTF8String, &h, at.UTF8String, &into, true);
         if (why) return why;
         if (fstatfs(into.folder, &disk) != 0) why = errno;
-        let_go(&into);
+        close_item(&into);
         __block uint64_t room = (uint64_t)disk.f_bavail * disk.f_bsize, wants = 0;
         // The system makes this much when it is needed. Not every disk says it.
         NSNumber *more = nil;
@@ -406,34 +406,34 @@ int32_t files_fits(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t
         [url getResourceValue:&more forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:NULL];
         if (more.unsignedLongLongValue > room) room = more.unsignedLongLongValue;
         if (!why) why = walk(f, &h, top.UTF8String, false, ^(const Visit *v) {
-            if ([f isStopped:ticket]) return ECANCELED;
+            if ([f isStopped:request_id]) return ECANCELED;
             // What takes no blocks here, like a hole, may take none there.
             if (v->what == WALK_ITEM && S_ISREG(v->it->st_mode)) wants += (uint64_t)v->it->st_blocks * 512;
             return wants > room ? ENOSPC : 0;
         });
-        let_go(&h);
+        close_item(&h);
         return why;
     }
 }
 
 // How much there is to copy: bytes and items. 0, or why it can't be counted.
-int32_t files_count(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t length, uint64_t *out, size_t count) {
+int32_t files_count(uint64_t handle, uint64_t request_id, const uint8_t *path, size_t length, uint64_t *out, size_t count) {
     @autoreleasepool {
         if (count != 2) return EINVAL;
         MisoFiles *f = files_of(handle);
         NSString *top = text_of(path, length);
-        Held h;
-        int why = hold(f, top.UTF8String, &h);
+        OpenItem h;
+        int why = open_item(f, top.UTF8String, &h);
         if (why) return why;
         __block uint64_t bytes = 0, items = 0;
         why = walk(f, &h, top.UTF8String, false, ^(const Visit *v) {
-            if (items % 256 == 0 && [f isStopped:ticket]) return ECANCELED;
+            if (items % 256 == 0 && [f isStopped:request_id]) return ECANCELED;
             if (v->what == WALK_IN || v->what == WALK_OUT) return 0;
             items++;
             if (v->it) bytes += (uint64_t)v->it->st_size;
             return 0;
         });
-        let_go(&h);
+        close_item(&h);
         out[0] = bytes;
         out[1] = items;
         return why;
@@ -458,8 +458,8 @@ int32_t files_check(uint64_t handle, const uint8_t *from, size_t from_length, co
     @autoreleasepool {
         NSString *a = text_of(from, from_length), *b = text_of(to, to_length);
         MisoFiles *f = files_of(handle);
-        Held x, y;
-        int why = hold_both(f, a.UTF8String, &x, b.UTF8String, &y, true);
+        OpenItem x, y;
+        int why = open_both_items(f, a.UTF8String, &x, b.UTF8String, &y, true);
         if (why) return why;
         bool seconds = !has_attributes(x.folder);
         Beside *made = beside(&y);
@@ -476,8 +476,8 @@ int32_t files_check(uint64_t handle, const uint8_t *from, size_t from_length, co
         });
         leave(made);
         if (!why && fsync_volume_np(y.folder, SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT) != 0 && errno != ENOTSUP) why = errno;
-        let_go(&x);
-        let_go(&y);
+        close_item(&x);
+        close_item(&y);
         return why;
     }
 }
@@ -485,11 +485,11 @@ int32_t files_check(uint64_t handle, const uint8_t *from, size_t from_length, co
 // Makes an empty folder where nothing is.
 int32_t files_folder(uint64_t handle, const uint8_t *path, size_t length, bool own) {
     @autoreleasepool {
-        Held h;
-        int why = hold_free(files_of(handle), text_of(path, length).UTF8String, &h);
+        OpenItem h;
+        int why = open_free_place(files_of(handle), text_of(path, length).UTF8String, &h);
         if (why) return why;
         if (mkdirat(h.folder, h.name, own ? 0700 : 0777) != 0) why = errno;
-        let_go(&h);
+        close_item(&h);
         return why;
     }
 }
@@ -498,12 +498,12 @@ int32_t files_write(uint64_t handle, const uint8_t *path, size_t length, const u
                     bool is_new) {
     @autoreleasepool {
         NSString *at = text_of(path, length);
-        Held h;
-        int why = is_new ? hold_free(files_of(handle), at.UTF8String, &h) : hold(files_of(handle), at.UTF8String, &h);
+        OpenItem h;
+        int why = is_new ? open_free_place(files_of(handle), at.UTF8String, &h) : open_item(files_of(handle), at.UTF8String, &h);
         if (why) return why;
         // Over what is there it writes only into a copy of ours.
         if (!is_new && !item_is_ours(h.name)) {
-            let_go(&h);
+            close_item(&h);
             return EPERM;
         }
         int how = O_WRONLY | O_NOFOLLOW | O_CLOEXEC | (is_new ? O_CREAT | O_EXCL : O_TRUNC);
@@ -518,7 +518,7 @@ int32_t files_write(uint64_t handle, const uint8_t *path, size_t length, const u
         // Not every disk knows the first one.
         if (!why && fcntl(file, F_FULLFSYNC) != 0 && fsync(file) != 0) why = errno;
         if (file >= 0 && close(file) != 0 && !why) why = errno;
-        let_go(&h);
+        close_item(&h);
         return why;
     }
 }
@@ -526,8 +526,8 @@ int32_t files_write(uint64_t handle, const uint8_t *path, size_t length, const u
 int32_t files_shell(uint64_t handle, const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length) {
     @autoreleasepool {
         NSString *a = text_of(from, from_length), *b = text_of(to, to_length);
-        Held x, y;
-        int why = hold_both(files_of(handle), a.UTF8String, &x, b.UTF8String, &y, false), old = -1, new = -1;
+        OpenItem x, y;
+        int why = open_both_items(files_of(handle), a.UTF8String, &x, b.UTF8String, &y, false), old = -1, new = -1;
         if (why) return why;
         if (!S_ISDIR(x.it.st_mode)) why = ENOTDIR;
         if (!why && mkdirat(y.folder, y.name, 0700) != 0) why = errno;
@@ -539,20 +539,20 @@ int32_t files_shell(uint64_t handle, const uint8_t *from, size_t from_length, co
         }
         if (old >= 0) close(old);
         if (new >= 0) close(new);
-        let_go(&x);
-        let_go(&y);
+        close_item(&x);
+        close_item(&y);
         return why;
     }
 }
 // Removes a folder that has nothing in it.
 int32_t files_clear(uint64_t handle, const uint8_t *path, size_t length) {
     @autoreleasepool {
-        Held h;
-        int why = hold(files_of(handle), text_of(path, length).UTF8String, &h);
+        OpenItem h;
+        int why = open_item(files_of(handle), text_of(path, length).UTF8String, &h);
         if (why) return why;
-        if (files_of(handle)->keeps && !fence_is_own(files_of(handle), h.folder)) why = EPERM;
+        if (files_of(handle)->forbids_deletion && !sandbox_is_app_folder(files_of(handle), h.folder)) why = EPERM;
         else if (unlinkat(h.folder, h.name, AT_REMOVEDIR) != 0) why = errno;
-        let_go(&h);
+        close_item(&h);
         return why;
     }
 }
@@ -561,21 +561,21 @@ int32_t files_clear(uint64_t handle, const uint8_t *path, size_t length) {
 // there before.
 bool files_excludes(uint64_t handle, const uint8_t *path, size_t length) {
     @autoreleasepool {
-        Held h;
-        if (hold_free(files_of(handle), text_of(path, length).UTF8String, &h) != 0) return true;
+        OpenItem h;
+        if (open_free_place(files_of(handle), text_of(path, length).UTF8String, &h) != 0) return true;
         bool can = has_interface(h.folder, VOL_CAP_INT_RENAME_EXCL);
-        let_go(&h);
+        close_item(&h);
         return can;
     }
 }
 // Whether files in this folder keep what belongs to them in a second file, "._name", which goes with them by itself.
 bool files_doubles(uint64_t handle, const uint8_t *path, size_t length) {
     @autoreleasepool {
-        Held h;
+        OpenItem h;
         NSString *at = [text_of(path, length) stringByAppendingString:@"/."];
-        if (hold_through(files_of(handle), at.UTF8String, &h) != 0) return false;
+        if (open_item_through_links(files_of(handle), at.UTF8String, &h) != 0) return false;
         bool doubles = !has_attributes(h.folder);
-        let_go(&h);
+        close_item(&h);
         return doubles;
     }
 }
@@ -586,12 +586,12 @@ static bool is_of(const struct stat *it, uint64_t when) {
 }
 // Removes the empty thing that held the place `to` for `from` since `when`, if both are still there. One of another time
 // is somebody else's. 0 if there is none of ours any more.
-int32_t files_unhold(uint64_t handle, const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length,
+int32_t files_remove_placeholder(uint64_t handle, const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length,
                      uint64_t when) {
     @autoreleasepool {
         NSString *a = text_of(from, from_length), *b = text_of(to, to_length);
-        Held x, y;
-        int why = hold_both(files_of(handle), a.UTF8String, &x, b.UTF8String, &y, true);
+        OpenItem x, y;
+        int why = open_both_items(files_of(handle), a.UTF8String, &x, b.UTF8String, &y, true);
         // One of them is gone, so the place wasn't taken or has what it was for.
         if (why) return why == ENOENT ? 0 : why;
         bool is_folder = S_ISDIR(y.it.st_mode);
@@ -600,30 +600,30 @@ int32_t files_unhold(uint64_t handle, const uint8_t *from, size_t from_length, c
         // A folder with anything in it refuses by itself.
         if (is_empty && !is_one && is_of(&y.it, when) && S_ISDIR(x.it.st_mode) == is_folder &&
             unlinkat(y.folder, y.name, is_folder ? AT_REMOVEDIR : 0) != 0 && errno != ENOTEMPTY) why = errno;
-        let_go(&x);
-        let_go(&y);
+        close_item(&x);
+        close_item(&y);
         return why;
     }
 }
 
 // Opens the file `id`, also a link itself, to change what belongs to it: 0, or why not. What can't be read can't be
-// opened. Then `file` is -1. Unless this is 0, there is nothing to let go.
-static int open_only(MisoFiles *f, const char *path, const uint64_t *id, Held *h, int *file) {
+// opened. Then `file` is -1. Unless this is 0, there is nothing to close.
+static int open_only(MisoFiles *f, const char *path, const uint64_t *id, OpenItem *h, int *file) {
     *file = -1;
-    int why = hold(f, path, h);
+    int why = open_item(f, path, h);
     if (why) return why;
-    bool is_it = id[0] == (uint64_t)(uint32_t)h->it.st_dev && id[1] == number_of(&h->it, held_makes_up(h));
+    bool is_it = id[0] == (uint64_t)(uint32_t)h->it.st_dev && id[1] == number_of(&h->it, item_has_made_up_ids(h));
     if (!is_it) why = ESTALE;
     // It has another name somewhere, perhaps outside, and what changes here changes there too.
     else if (!S_ISDIR(h->it.st_mode) && h->it.st_nlink > 1) why = EMLINK;
     if (!why) why = open_at(h->folder, h->name, &h->it, file);
     if (why == EACCES || why == EPERM) why = 0;
-    if (why) let_go(h);
+    if (why) close_item(h);
     return why;
 }
 int32_t files_lock(uint64_t handle, const uint8_t *path, size_t length, bool on, const uint64_t *id, size_t count) {
     @autoreleasepool {
-        Held h;
+        OpenItem h;
         int file;
         if (count != 2 || !id[1]) return EINVAL;
         int why = open_only(files_of(handle), text_of(path, length).UTF8String, id, &h, &file);
@@ -631,7 +631,7 @@ int32_t files_lock(uint64_t handle, const uint8_t *path, size_t length, bool on,
         uint32_t flags = on ? h.it.st_flags | UF_IMMUTABLE : h.it.st_flags & ~(uint32_t)UF_IMMUTABLE;
         why = file < 0 ? flags_at(h.folder, h.name, flags) : fchflags(file, flags) == 0 ? 0 : errno;
         if (file >= 0) close(file);
-        let_go(&h);
+        close_item(&h);
         return why;
     }
 }
@@ -643,7 +643,7 @@ static NSArray<NSString *> *tags_in(const uint8_t *text, size_t length) {
     return all;
 }
 // Puts tags at the end of `out`, each with a 0 after it. Whether they find room.
-static bool tell_tags(NSArray<NSString *> *tags, uint8_t *out, size_t room, size_t *at) {
+static bool write_tags(NSArray<NSString *> *tags, uint8_t *out, size_t room, size_t *at) {
     for (NSString *tag in tags) {
         const char *text = tag.UTF8String;
         size_t size = strlen(text) + 1;
@@ -656,18 +656,18 @@ static bool tell_tags(NSArray<NSString *> *tags, uint8_t *out, size_t room, size
 // Changes the tags of a file, and its color to that of the last one, as the Finder does. The tags in `drop` go, those in
 // `add` come, and all others stay, whoever gave them. But `before` is for Undo, if it isn't empty: what a job left, a 0,
 // and what was there before the job. A file that has exactly the first gets the second, in its order. Each tag is
-// "Red\n6" with a 0 after it. `told` gets the tags that it had and those that it has now, and `used` where each of the two ends.
+// "Red\n6" with a 0 after it. `tag_text` gets the tags that it had and those that it has now, and `used` where each of the two ends.
 int32_t files_tag(uint64_t handle, const uint8_t *path, size_t length, const uint8_t *add, size_t add_length,
-                  const uint8_t *drop, size_t drop_length, const uint8_t *before, size_t before_length, const uint64_t *id, size_t count, uint8_t *told, size_t told_length, uint64_t *used,
+                  const uint8_t *drop, size_t drop_length, const uint8_t *before, size_t before_length, const uint64_t *id, size_t count, uint8_t *tag_text, size_t tag_text_length, uint64_t *used,
                   size_t used_length) {
     @autoreleasepool {
         static const char *const NAME = "com.apple.metadata:_kMDItemUserTags";
-        Held h;
+        OpenItem h;
         int file;
         if (count != 2 || !id[1] || used_length != 2) return EINVAL;
         int why = open_only(files_of(handle), text_of(path, length).UTF8String, id, &h, &file);
         if (why) return why;
-        let_go(&h);
+        close_item(&h);
         // Nobody who can't read a file may change its tags.
         if (file < 0) return EACCES;
         // What can't be read would be lost, and nobody could take it back.
@@ -691,9 +691,9 @@ int32_t files_tag(uint64_t handle, const uint8_t *path, size_t length, const uin
         size_t end = 0;
         uint8_t finder[32] = {0};
         if (!whole) why = EFTYPE;
-        else if (!tell_tags(had, told, told_length, &end)) why = EFBIG;
+        else if (!write_tags(had, tag_text, tag_text_length, &end)) why = EFBIG;
         used[0] = end;
-        if (!why && !tell_tags(all, told, told_length, &end)) why = EFBIG;
+        if (!why && !write_tags(all, tag_text, tag_text_length, &end)) why = EFBIG;
         used[1] = end;
         if (!why && fgetxattr(file, XATTR_FINDERINFO_NAME, finder, sizeof finder, 0, 0) < 0 && errno != ENOATTR) why = errno;
         if (why || [all isEqualToArray:had]) {
@@ -743,12 +743,12 @@ static int hide_ending(int file, bool on, uint64_t *was) {
 int32_t files_hide_ending(uint64_t handle, const uint8_t *path, size_t length, bool on, const uint64_t *id, size_t count, uint64_t *was,
                           size_t was_length) {
     @autoreleasepool {
-        Held h;
+        OpenItem h;
         int file;
         if (count != 2 || !id[1] || was_length != 1) return EINVAL;
         int why = open_only(files_of(handle), text_of(path, length).UTF8String, id, &h, &file);
         if (why) return why;
-        let_go(&h);
+        close_item(&h);
         if (file < 0) return EACCES;
         why = hide_ending(file, on, was);
         close(file);
@@ -785,12 +785,12 @@ static int comment(int file, NSString *text, NSString *expected, uint8_t *old, s
 int32_t files_comment(uint64_t handle, const uint8_t *path, size_t length, const uint8_t *text, size_t text_length,
                       const uint8_t *was, size_t was_length, const uint64_t *id, size_t count, uint8_t *old, size_t old_length, uint64_t *used, size_t used_length) {
     @autoreleasepool {
-        Held h;
+        OpenItem h;
         int file;
         if (count != 2 || !id[1] || used_length != 1) return EINVAL;
         int why = open_only(files_of(handle), text_of(path, length).UTF8String, id, &h, &file);
         if (why) return why;
-        let_go(&h);
+        close_item(&h);
         if (file < 0) return EACCES;
         why = comment(file, text_of(text, text_length), text_of(was, was_length), old, old_length, used);
         close(file);
@@ -805,38 +805,38 @@ int32_t files_alias(uint64_t handle, const uint8_t *target, size_t target_length
         MisoFiles *f = files_of(handle);
         NSString *a = text_of(target, target_length), *b = text_of(at, at_length);
         uint64_t now = clock_gettime_nsec_np(CLOCK_REALTIME);
-        NSString *draft = [NSString stringWithFormat:@"%@/" ALIAS_PREFIX "%d-%llu-%u", fence_folders(f)[1], getpid(),
+        NSString *draft = [NSString stringWithFormat:@"%@/" ALIAS_PREFIX "%d-%llu-%u", sandbox_folders(f)[1], getpid(),
                                                      now / 1000, arc4random()];
-        Held x, y, own;
-        int why = hold_both(f, a.UTF8String, &x, b.UTF8String, &y, false);
+        OpenItem x, y, own;
+        int why = open_both_items(f, a.UTF8String, &x, b.UTF8String, &y, false);
         if (why) return why;
-        why = hold_free(f, draft.UTF8String, &own);
+        why = open_free_place(f, draft.UTF8String, &own);
         if (!why) {
             NSError *error = nil;
             NSData *data = [[NSURL fileURLWithPath:a] bookmarkDataWithOptions:NSURLBookmarkCreationSuitableForBookmarkFile
                                                includingResourceValuesForKeys:nil
                                                                 relativeToURL:nil
                                                                         error:&error];
-            if (!is_still(&x)) why = ESTALE;
+            if (!is_same_item(&x)) why = ESTALE;
             else if (!data || ![NSURL writeBookmarkData:data toURL:[NSURL fileURLWithPath:draft] options:0 error:&error]) {
                 NSError *below = error.userInfo[NSUnderlyingErrorKey];
                 why = [below.domain isEqualToString:NSPOSIXErrorDomain] && below.code > 0 ? (int)below.code : EIO;
             } else if (fstatat(own.folder, own.name, &own.it, AT_SYMLINK_NOFOLLOW) != 0) why = errno;
-            // Nobody waits for news of something this small.
+            // Nobody waits for an event of something this small.
             Copy c = {.files = (__bridge void *)f, .last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)};
             if (!why) why = copy_one(&c, own.folder, own.name, &own.it, y.folder, y.name, true);
             unlinkat(own.folder, own.name, 0);
-            let_go(&own);
+            close_item(&own);
         }
-        let_go(&x);
-        let_go(&y);
+        close_item(&x);
+        close_item(&y);
         return why;
     }
 }
 
 // Runs `ditto` in an open folder until it ends or the job is stopped. It writes to `out`. What it reads there it opens
 // by itself, but every name starts in this folder.
-static int run_ditto(MisoFiles *f, uint64_t ticket, int folder, int out, char *const *words) {
+static int run_ditto(MisoFiles *f, uint64_t request_id, int folder, int out, char *const *words) {
     posix_spawn_file_actions_t files;
     posix_spawnattr_t how;
     pid_t child;
@@ -859,7 +859,7 @@ static int run_ditto(MisoFiles *f, uint64_t ticket, int folder, int out, char *c
     int end = 0;
     for (pid_t done; (done = waitpid(child, &end, WNOHANG)) != child;) {
         if (done < 0 && errno != EINTR) return EIO;
-        if (!stopped && [f isStopped:ticket]) {
+        if (!stopped && [f isStopped:request_id]) {
             stopped = true;
             kill(child, SIGTERM);
         }
@@ -869,17 +869,17 @@ static int run_ditto(MisoFiles *f, uint64_t ticket, int folder, int out, char *c
 }
 // Packs what is in the folder `from`, or `from` itself with its name if `whole`, into an archive at a path where
 // nothing is. 0, or why not.
-int32_t files_pack(uint64_t handle, uint64_t ticket, const uint8_t *from, size_t from_length, bool whole,
+int32_t files_pack(uint64_t handle, uint64_t request_id, const uint8_t *from, size_t from_length, bool whole,
                    const uint8_t *to, size_t to_length) {
     @autoreleasepool {
         MisoFiles *f = files_of(handle);
         NSString *a = text_of(from, from_length), *b = text_of(to, to_length);
-        Held x, y;
-        int why = hold_both(f, a.UTF8String, &x, b.UTF8String, &y, false), out = -1, inside = -1;
+        OpenItem x, y;
+        int why = open_both_items(f, a.UTF8String, &x, b.UTF8String, &y, false), out = -1, inside = -1;
         if (why) return why;
         // `ditto` would wait for ever to read a pipe.
         why = walk(f, &x, a.UTF8String, false, ^(const Visit *v) {
-            if ([f isStopped:ticket]) return ECANCELED;
+            if ([f isStopped:request_id]) return ECANCELED;
             return v->what == WALK_ITEM && !S_ISREG(v->it->st_mode) && !S_ISLNK(v->it->st_mode) ? ENOTSUP : 0;
         });
         if (!why && !whole) why = open_at(x.folder, x.name, &x.it, &inside);
@@ -891,14 +891,14 @@ int32_t files_pack(uint64_t handle, uint64_t ticket, const uint8_t *from, size_t
             // With a file, that word would put the name of the folder around it into the archive.
             char *file[] = {"ditto", "-c", "-k", "--sequesterRsrc", (char *)name.UTF8String, "-", NULL};
             char *const *words = !whole ? all : S_ISDIR(x.it.st_mode) ? one : file;
-            why = run_ditto(f, ticket, whole ? x.folder : inside, out, words);
+            why = run_ditto(f, request_id, whole ? x.folder : inside, out, words);
         }
         // Something else that took its name meanwhile isn't what was asked for.
-        if (!why && !is_still(&x)) why = ESTALE;
+        if (!why && !is_same_item(&x)) why = ESTALE;
         if (inside >= 0) close(inside);
         if (out >= 0) close(out);
-        let_go(&x);
-        let_go(&y);
+        close_item(&x);
+        close_item(&y);
         return why;
     }
 }
@@ -908,7 +908,7 @@ int32_t files_pack(uint64_t handle, uint64_t ticket, const uint8_t *from, size_t
 enum { DELETE_CONFIRMED, DELETE_IN_TRASH, DELETE_TEMPORARY, DELETE_MOVED };
 typedef struct {
     MisoFiles *files;
-    uint64_t ticket, how;
+    uint64_t request_id, how;
     dev_t disk;
     // Whether the disk makes up its numbers, and whether its dates are good to the last bit.
     bool made_up, exact;
@@ -937,24 +937,24 @@ static int remove_inside(Removal *r, int folder, const char *path, int copies) {
     return first;
 }
 static int remove_at(Removal *r, int folder, const char *name, const char *path, int copies, const char *copied) {
-    if ([r->files isStopped:r->ticket]) return ECANCELED;
+    if ([r->files isStopped:r->request_id]) return ECANCELED;
     struct stat it;
     if (fstatat(folder, name, &it, AT_SYMLINK_NOFOLLOW) != 0) return errno;
     if (it.st_dev != r->disk) return EXDEV;
     bool is_folder = S_ISDIR(it.st_mode), changed = false;
     if (r->how == DELETE_MOVED) {
         if (!is_same(folder, name, &it, copies, copied)) return ESTALE;
-        int state = state_of(r->files, r->ticket, path, &it, r->made_up, r->exact);
+        int state = state_of(r->files, r->request_id, path, &it, r->made_up, r->exact);
         if (state == UNSURE && S_ISREG(it.st_mode)) {
             struct stat now;
-            int why = compare(r->files, r->ticket, folder, name, &it, copies, copied);
+            int why = compare(r->files, r->request_id, folder, name, &it, copies, copied);
             if (why) return why;
             if (fstatat(folder, name, &now, AT_SYMLINK_NOFOLLOW) != 0) return errno;
             bool same = now.st_ino == it.st_ino && now.st_size == it.st_size &&
                         labs(now.st_mtimespec.tv_sec - it.st_mtimespec.tv_sec) <= 2 &&
                         labs(now.st_ctimespec.tv_sec - it.st_ctimespec.tv_sec) <= 2;
             if (!same) return ESTALE;
-        } else if (state == UNSURE && compare(r->files, r->ticket, folder, name, &it, copies, copied) != 0) state = CHANGED;
+        } else if (state == UNSURE && compare(r->files, r->request_id, folder, name, &it, copies, copied) != 0) state = CHANGED;
         changed = state == CHANGED;
         // What is in a changed folder is looked at one by one.
         if (changed && !is_folder) return ESTALE;
@@ -974,7 +974,7 @@ static int remove_at(Removal *r, int folder, const char *name, const char *path,
         if (file >= 0) {
             // It lives on under its other names, as locked as it was.
             if (!first && locked) fchflags(file, it.st_flags);
-            if (!first && r->how == DELETE_MOVED) forget_name(r->files, r->ticket, &it, file, r->made_up);
+            if (!first && r->how == DELETE_MOVED) forget_name(r->files, r->request_id, &it, file, r->made_up);
             close(file);
         }
     } else {
@@ -1002,35 +1002,35 @@ static int remove_at(Removal *r, int folder, const char *name, const char *path,
 }
 // `deletion.blood` says what may be given to this. 0, or the first thing that went wrong: the rest is gone. `id` is the
 // disk and the file that it has to be, or nothing for any. No folder on the way may be a link.
-int32_t files_remove(uint64_t handle, uint64_t ticket, uint64_t how, const uint8_t *path, size_t length,
+int32_t files_remove(uint64_t handle, uint64_t request_id, uint64_t how, const uint8_t *path, size_t length,
                      const uint8_t *copy, size_t copy_length, const uint64_t *id, size_t count) {
     @autoreleasepool {
         NSString *at = text_of(path, length), *other = text_of(copy, copy_length);
         if (disk_wanted(&id, count) || how > DELETE_MOVED || (how == DELETE_MOVED) != (other.length > 0)) return EINVAL;
         MisoFiles *f = files_of(handle);
-        if (f->keeps && how != DELETE_TEMPORARY) return EPERM;
-        Held h, beside = {.folder = -1};
+        if (f->forbids_deletion && how != DELETE_TEMPORARY) return EPERM;
+        OpenItem h, beside = {.folder = -1};
         struct stat parent;
         struct statfs volume;
-        int why = hold(f, at.UTF8String, &h);
+        int why = open_item(f, at.UTF8String, &h);
         if (why) return why;
-        bool made_up = held_makes_up(&h);
+        bool made_up = item_has_made_up_ids(&h);
         if (how == DELETE_TEMPORARY && !item_is_ours(h.name)) why = EPERM;
         if (id && (id[0] != (uint64_t)(uint32_t)h.it.st_dev || id[1] != number_of(&h.it, made_up))) why = ESTALE;
         if (why == 0 && (fstat(h.folder, &parent) != 0 || fstatfs(h.folder, &volume) != 0)) why = errno;
         // The app and the person need it, also if it was named in an alert.
-        if (why == 0 && fence_needs(f, &h.it)) why = EPERM;
+        if (why == 0 && sandbox_is_immovable(f, &h.it)) why = EPERM;
         // Not a disk that is mounted there.
         if (why == 0 && parent.st_dev != h.it.st_dev) why = EXDEV;
         // A Trash of somebody else is not for us to empty.
         if (why == 0 && how == DELETE_IN_TRASH && parent.st_uid != geteuid()) why = EPERM;
-        if (why == 0 && how == DELETE_MOVED) why = hold(f, other.UTF8String, &beside);
+        if (why == 0 && how == DELETE_MOVED) why = open_item(f, other.UTF8String, &beside);
         if (why == 0) {
-            Removal r = {f, ticket, how, h.it.st_dev, made_up, strcmp(volume.f_fstypename, "apfs") == 0};
+            Removal r = {f, request_id, how, h.it.st_dev, made_up, strcmp(volume.f_fstypename, "apfs") == 0};
             why = remove_at(&r, h.folder, h.name, at.UTF8String, beside.folder, beside.folder < 0 ? NULL : beside.name);
         }
-        let_go(&beside);
-        let_go(&h);
+        close_item(&beside);
+        close_item(&h);
         return why;
     }
 }

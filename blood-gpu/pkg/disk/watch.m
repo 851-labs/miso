@@ -1,5 +1,5 @@
 // Hearing about changes in folders, for `watch.blood`.
-#include "hear.h"
+#include "folder_events.h"
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
@@ -7,39 +7,40 @@
 #include <unistd.h>
 
 // Something of which the kernel tells, and which file that was.
-@interface MisoMind : NSObject {
+@interface MisoFileWatch : NSObject {
 @public
     dispatch_source_t source;
     dev_t disk;
     ino_t file;
 }
 @end
-@implementation MisoMind
+@implementation MisoFileWatch
 @end
-// The folders with changes that nobody took yet. `rest` guards the other fields and is signalled when there is
+// The folders with changes that nobody took yet. `condition` guards the other fields and is signalled when there is
 // something to take.
 @interface MisoFolderWatch : NSObject {
 @public
-    NSCondition *rest;
-    NSMutableSet<NSString *> *moved;
+    NSCondition *condition;
+    NSMutableSet<NSString *> *changed_folders;
     bool everything;
     bool stopped;
     NSArray<NSString *> *roots;
     dispatch_queue_t queue;
-    DiskEar *ear;
+    DiskEventStream *event_stream;
     uint64_t how;
-    // Under load the system leaves out changes without a word. So after many, anything can have changed: `heard` has the
-    // folders of about the last second. The kernel says too what changes right in the folders of `minds`, and `felt` has
-    // those of which the system hasn't told yet. `turn` is another one for each watch that is opened.
-    NSMutableSet<NSString *> *heard;
-    NSMutableDictionary<NSString *, NSNumber *> *felt;
-    NSMutableDictionary<NSString *, MisoMind *> *minds;
-    bool busy, waits;
+    // Under load the system leaves out changes without a word. So after many, anything can have changed:
+    // `recent_folders` has the folders of about the last second. The kernel says too what changes right in the folders
+    // of `file_watches`, and `unconfirmed` has those of which the system hasn't told yet. `turn` is another one for
+    // each watch that is opened.
+    NSMutableSet<NSString *> *recent_folders;
+    NSMutableDictionary<NSString *, NSNumber *> *unconfirmed;
+    NSMutableDictionary<NSString *, MisoFileWatch *> *file_watches;
+    bool is_busy, is_recheck_queued;
     uint64_t turn;
     id front;
-    // One `mind` after the other. Nothing else waits for this, since a volume can take its time.
-    NSLock *minding;
-    bool meets;
+    // One file watch after the other. Nothing else waits for this, since a volume can take its time.
+    NSLock *file_watches_lock;
+    bool comes_to_front;
 }
 @end
 @implementation MisoFolderWatch
@@ -47,44 +48,44 @@
 
 // With more folders than this in a second, some can be missing. After so many seconds without a word from the system it
 // has lost something, and more than this. An app from the Finder starts with 256 files, so only some are held open.
-enum { FEW = 8, LOST_AFTER = 5, MOST_MINDS = 64 };
+enum { MAX_RELIABLE_FOLDERS = 8, LOST_AFTER_S = 5, MAX_FILE_WATCHES = 64 };
 
 // AppKit's name for "the app is in front now". A program without a window never says it.
 static NSNotificationName const FRONT = @"NSApplicationDidBecomeActiveNotification";
 
-// A second later, with `rest` locked by the caller.
-static void doubt(MisoFolderWatch *w) {
-    if (w->waits) return;
-    w->waits = true;
+// A second later, with `condition` locked by the caller.
+static void recheck_later(MisoFolderWatch *w) {
+    if (w->is_recheck_queued) return;
+    w->is_recheck_queued = true;
     uint64_t turn = w->turn;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), w->queue, ^{
-        [w->rest lock];
+        [w->condition lock];
         if (w->turn == turn) {
             // Once more after the last of many, as their end can be missing too.
-            bool was = w->busy;
-            w->waits = false;
-            w->busy = w->heard.count > FEW;
-            [w->heard removeAllObjects];
-            for (NSString *name in w->felt.allKeys) {
-                int seconds = w->felt[name].intValue + 1;
-                w->felt[name] = seconds < LOST_AFTER ? @(seconds) : nil;
-                if (seconds == 1) [w->moved addObject:name];
-                if (seconds >= LOST_AFTER) w->everything = true;
+            bool was = w->is_busy;
+            w->is_recheck_queued = false;
+            w->is_busy = w->recent_folders.count > MAX_RELIABLE_FOLDERS;
+            [w->recent_folders removeAllObjects];
+            for (NSString *name in w->unconfirmed.allKeys) {
+                int seconds = w->unconfirmed[name].intValue + 1;
+                w->unconfirmed[name] = seconds < LOST_AFTER_S ? @(seconds) : nil;
+                if (seconds == 1) [w->changed_folders addObject:name];
+                if (seconds >= LOST_AFTER_S) w->everything = true;
             }
-            if (was || w->busy) w->everything = true;
-            if (w->busy || w->felt.count > 0) doubt(w);
-            [w->rest signal];
+            if (was || w->is_busy) w->everything = true;
+            if (w->is_busy || w->unconfirmed.count > 0) recheck_later(w);
+            [w->condition signal];
         }
-        [w->rest unlock];
+        [w->condition unlock];
     });
 }
 
 void disk_watch_to_front(void);
 // Has the kernel tell of a file, or of the names in a folder. `name` is the folder that is told then, as the system
-// writes it. Nobody holds `rest` meanwhile: a volume can take its time.
-static MisoMind *listen_to(MisoFolderWatch *w, NSString *path, NSString *name, MisoMind *old) {
+// writes it. Nobody holds `condition` meanwhile: a volume can take its time.
+static MisoFileWatch *watch_file(MisoFolderWatch *w, NSString *path, NSString *name, MisoFileWatch *old) {
     struct stat now;
-    if (w->meets) disk_watch_to_front();
+    if (w->comes_to_front) disk_watch_to_front();
     // One that isn't there yet has only the system to tell of it.
     if (stat(path.fileSystemRepresentation, &now) != 0) return nil;
     if (old && old->disk == now.st_dev && old->file == now.st_ino) return old;
@@ -105,56 +106,56 @@ static MisoMind *listen_to(MisoFolderWatch *w, NSString *path, NSString *name, M
     dispatch_source_set_event_handler(source, ^{
         MisoFolderWatch *one = watch;
         if (!one) return;
-        [one->rest lock];
+        [one->condition lock];
         // The system told just now, perhaps of what was before this.
-        if ([one->heard containsObject:name]) {
-            [one->moved addObject:name];
-            [one->rest signal];
-        } else if (!one->felt[name]) {
-            one->felt[name] = @0;
-            doubt(one);
+        if ([one->recent_folders containsObject:name]) {
+            [one->changed_folders addObject:name];
+            [one->condition signal];
+        } else if (!one->unconfirmed[name]) {
+            one->unconfirmed[name] = @0;
+            recheck_later(one);
         }
-        [one->rest unlock];
+        [one->condition unlock];
     });
     dispatch_source_set_cancel_handler(source, ^{ close(file); });
     dispatch_resume(source);
-    MisoMind *mind = [MisoMind new];
-    mind->source = source;
-    mind->disk = now.st_dev;
-    mind->file = now.st_ino;
-    return mind;
+    MisoFileWatch *file_watch = [MisoFileWatch new];
+    file_watch->source = source;
+    file_watch->disk = now.st_dev;
+    file_watch->file = now.st_ino;
+    return file_watch;
 }
 static NSString *with_slash(NSString *folder) {
     return [folder hasSuffix:@"/"] ? folder : [folder stringByAppendingString:@"/"];
 }
 
-static void hear(MisoFolderWatch *w, NSArray<NSString *> *all, const FSEventStreamEventFlags *flags) {
+static void on_folder_events(MisoFolderWatch *w, NSArray<NSString *> *all, const FSEventStreamEventFlags *flags) {
     // The system lost some, or the folder itself was moved.
     FSEventStreamEventFlags lost = kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
                                    kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagRootChanged;
-    [w->rest lock];
+    [w->condition lock];
     for (size_t i = 0; i < all.count; i++) {
         if (flags[i] & lost) w->everything = true;
-        else [w->moved addObject:all[i]];
-        [w->heard addObject:all[i]];
-        w->felt[all[i]] = nil;
+        else [w->changed_folders addObject:all[i]];
+        [w->recent_folders addObject:all[i]];
+        w->unconfirmed[all[i]] = nil;
     }
-    if (w->heard.count > 0) doubt(w);
-    [w->rest signal];
-    [w->rest unlock];
+    if (w->recent_folders.count > 0) recheck_later(w);
+    [w->condition signal];
+    [w->condition unlock];
 }
 
-// `how` is one of `HEAR_…`.
+// `how` is one of `DISK_EVENTS_…`.
 uint64_t disk_watch_new(uint64_t how) {
     @autoreleasepool {
         MisoFolderWatch *w = [MisoFolderWatch new];
         w->how = how;
-        w->rest = [NSCondition new];
-        w->moved = [NSMutableSet new];
-        w->heard = [NSMutableSet new];
-        w->felt = [NSMutableDictionary new];
-        w->minds = [NSMutableDictionary new];
-        w->minding = [NSLock new];
+        w->condition = [NSCondition new];
+        w->changed_folders = [NSMutableSet new];
+        w->recent_folders = [NSMutableSet new];
+        w->unconfirmed = [NSMutableDictionary new];
+        w->file_watches = [NSMutableDictionary new];
+        w->file_watches_lock = [NSLock new];
         w->queue = dispatch_queue_create("miso.disk.watch", DISPATCH_QUEUE_SERIAL);
         // Whoever comes back to the app sees what is there, whatever the system lost meanwhile.
         __weak MisoFolderWatch *watch = w;
@@ -163,10 +164,10 @@ uint64_t disk_watch_new(uint64_t how) {
             (void)_;
             MisoFolderWatch *one = watch;
             if (!one) return;
-            [one->rest lock];
+            [one->condition lock];
             one->everything = one->everything || one->roots.count > 0;
-            [one->rest signal];
-            [one->rest unlock];
+            [one->condition signal];
+            [one->condition unlock];
         }];
         return (uint64_t)(uintptr_t)CFBridgingRetain(w);
     }
@@ -174,14 +175,14 @@ uint64_t disk_watch_new(uint64_t how) {
 static MisoFolderWatch *watch_of(uint64_t handle) { return (__bridge MisoFolderWatch *)(void *)(uintptr_t)handle; }
 
 // For tests: what the system would say about these paths, each with a 0 after it. It loses changes only under load.
-void disk_watch_told(uint64_t handle, const uint8_t *paths, size_t length, uint32_t flags) {
+void disk_watch_simulate_events(uint64_t handle, const uint8_t *paths, size_t length, uint32_t flags) {
     @autoreleasepool {
         NSString *all = [[NSString alloc] initWithBytes:paths length:length encoding:NSUTF8StringEncoding];
         NSMutableArray<NSString *> *each = [[all componentsSeparatedByString:@"\0"] mutableCopy];
         [each removeObject:@""];
         NSMutableData *same = [NSMutableData new];
         for (NSUInteger i = 0; i < each.count; i++) [same appendBytes:&flags length:sizeof flags];
-        hear(watch_of(handle), each, same.bytes);
+        on_folder_events(watch_of(handle), each, same.bytes);
     }
 }
 
@@ -193,35 +194,35 @@ void disk_watch_paths(uint64_t handle, const uint8_t *paths, size_t length) {
         NSString *all = [[NSString alloc] initWithBytes:paths length:length encoding:NSUTF8StringEncoding];
         NSMutableOrderedSet<NSString *> *wanted = [NSMutableOrderedSet new];
         for (NSString *path in [all componentsSeparatedByString:@"\0"])
-            if (path.length && wanted.count < MOST_MINDS) [wanted addObject:path];
-        [w->minding lock];
-        [w->rest lock];
+            if (path.length && wanted.count < MAX_FILE_WATCHES) [wanted addObject:path];
+        [w->file_watches_lock lock];
+        [w->condition lock];
         uint64_t turn = w->turn;
         NSArray<NSString *> *roots = w->roots;
-        NSDictionary<NSString *, MisoMind *> *before = [w->minds copy];
-        [w->rest unlock];
+        NSDictionary<NSString *, MisoFileWatch *> *before = [w->file_watches copy];
+        [w->condition unlock];
         // Nobody listens any more.
         if (roots.count == 0) {
-            [w->minding unlock];
+            [w->file_watches_lock unlock];
             return;
         }
-        NSMutableDictionary<NSString *, MisoMind *> *now = [NSMutableDictionary new];
+        NSMutableDictionary<NSString *, MisoFileWatch *> *now = [NSMutableDictionary new];
         for (NSString *root in roots) now[root] = before[root];
         for (NSString *path in wanted) {
             struct stat it;
             if (stat(path.fileSystemRepresentation, &it) != 0) continue;
             NSString *folder = S_ISDIR(it.st_mode) ? path : path.stringByDeletingLastPathComponent;
-            now[path] = listen_to(w, path, with_slash(folder), before[path]);
+            now[path] = watch_file(w, path, with_slash(folder), before[path]);
         }
-        [w->rest lock];
+        [w->condition lock];
         // Closed or opened anew meanwhile: then these are nobody's.
         bool ours = w->turn == turn;
-        NSDictionary<NSString *, MisoMind *> *gone = ours ? before : now, *kept = ours ? now : before;
-        if (ours) w->minds = now;
-        [w->rest unlock];
+        NSDictionary<NSString *, MisoFileWatch *> *gone = ours ? before : now, *kept = ours ? now : before;
+        if (ours) w->file_watches = now;
+        [w->condition unlock];
         for (NSString *path in gone)
             if (gone[path] != kept[path]) dispatch_source_cancel(gone[path]->source);
-        [w->minding unlock];
+        [w->file_watches_lock unlock];
     }
 }
 
@@ -230,38 +231,38 @@ void disk_watch_to_front(void) {
     @autoreleasepool { [NSNotificationCenter.defaultCenter postNotificationName:FRONT object:nil]; }
 }
 // For tests: how many files and folders it holds open.
-uint64_t disk_watch_holds(uint64_t handle) {
+uint64_t disk_watch_file_count(uint64_t handle) {
     @autoreleasepool {
         MisoFolderWatch *w = watch_of(handle);
-        [w->rest lock];
-        uint64_t count = w->minds.count;
-        [w->rest unlock];
+        [w->condition lock];
+        uint64_t count = w->file_watches.count;
+        [w->condition unlock];
         return count;
     }
 }
 // For tests: from now on the app comes to the front whenever the disk is asked about a path.
-void disk_watch_meet(uint64_t handle) { watch_of(handle)->meets = true; }
+void disk_watch_set_front_on_stat(uint64_t handle) { watch_of(handle)->comes_to_front = true; }
 
 // Ends the watching of a folder, and forgets what nobody took.
 void disk_watch_close(uint64_t handle) {
     @autoreleasepool {
         MisoFolderWatch *w = watch_of(handle);
-        if (w->ear) {
-            disk_hear_end(w->ear);
-            w->ear = nil;
+        if (w->event_stream) {
+            disk_events_stop(w->event_stream);
+            w->event_stream = nil;
             // A call that has begun is over after this.
             dispatch_sync(w->queue, ^{});
         }
-        [w->rest lock];
-        for (NSString *path in w->minds) dispatch_source_cancel(w->minds[path]->source);
-        [w->minds removeAllObjects];
+        [w->condition lock];
+        for (NSString *path in w->file_watches) dispatch_source_cancel(w->file_watches[path]->source);
+        [w->file_watches removeAllObjects];
         w->roots = nil;
-        [w->moved removeAllObjects];
-        [w->heard removeAllObjects];
-        [w->felt removeAllObjects];
-        w->everything = w->busy = w->waits = false;
+        [w->changed_folders removeAllObjects];
+        [w->recent_folders removeAllObjects];
+        [w->unconfirmed removeAllObjects];
+        w->everything = w->is_busy = w->is_recheck_queued = false;
         w->turn++;
-        [w->rest unlock];
+        [w->condition unlock];
         // Their files are closed on the queue.
         dispatch_sync(w->queue, ^{});
     }
@@ -279,18 +280,18 @@ bool disk_watch_open(uint64_t handle, const uint8_t *paths, size_t length, doubl
         [roots removeObject:@""];
         if (roots.count == 0) return false;
         __weak MisoFolderWatch *watch = w;
-        w->ear = disk_hear(roots, seconds, HEAR_BY_FOLDER, w->how, w->queue,
+        w->event_stream = disk_events_start(roots, seconds, DISK_EVENTS_BY_FOLDER, w->how, w->queue,
                            ^(NSArray<NSString *> *all_paths, const FSEventStreamEventFlags *flags) {
             MisoFolderWatch *one = watch;
-            if (one) hear(one, all_paths, flags);
+            if (one) on_folder_events(one, all_paths, flags);
         });
-        if (!w->ear) return false;
-        NSMutableDictionary<NSString *, MisoMind *> *minds = [NSMutableDictionary new];
-        for (NSString *root in roots) minds[root] = listen_to(w, root, with_slash(root), nil);
-        [w->rest lock];
-        w->minds = minds;
+        if (!w->event_stream) return false;
+        NSMutableDictionary<NSString *, MisoFileWatch *> *file_watches = [NSMutableDictionary new];
+        for (NSString *root in roots) file_watches[root] = watch_file(w, root, with_slash(root), nil);
+        [w->condition lock];
+        w->file_watches = file_watches;
         w->roots = roots;
-        [w->rest unlock];
+        [w->condition unlock];
         return true;
     }
 }
@@ -300,12 +301,12 @@ bool disk_watch_open(uint64_t handle, const uint8_t *paths, size_t length, doubl
 uint64_t disk_watch_wait(uint64_t handle, uint8_t *out, size_t room) {
     @autoreleasepool {
         MisoFolderWatch *w = watch_of(handle);
-        [w->rest lock];
-        while (!w->stopped && !w->everything && w->moved.count == 0) [w->rest wait];
+        [w->condition lock];
+        while (!w->stopped && !w->everything && w->changed_folders.count == 0) [w->condition wait];
         size_t used = 0;
         if (!w->stopped) {
             bool all = w->everything;
-            for (NSString *path in w->moved) {
+            for (NSString *path in w->changed_folders) {
                 if (all) break;
                 const char *text = path.UTF8String;
                 size_t length = strlen(text) + 1;
@@ -320,10 +321,10 @@ uint64_t disk_watch_wait(uint64_t handle, uint8_t *out, size_t room) {
                 out[0] = '*';
                 used = 1;
             }
-            [w->moved removeAllObjects];
+            [w->changed_folders removeAllObjects];
             w->everything = false;
         }
-        [w->rest unlock];
+        [w->condition unlock];
         return used;
     }
 }
@@ -332,10 +333,10 @@ uint64_t disk_watch_wait(uint64_t handle, uint8_t *out, size_t room) {
 void disk_watch_stop(uint64_t handle) {
     @autoreleasepool {
         MisoFolderWatch *w = watch_of(handle);
-        [w->rest lock];
+        [w->condition lock];
         w->stopped = true;
-        [w->rest broadcast];
-        [w->rest unlock];
+        [w->condition broadcast];
+        [w->condition unlock];
     }
 }
 void disk_watch_free(uint64_t handle) {

@@ -83,7 +83,7 @@ static bool is_one(const struct stat *a, const struct stat *b) { return a->st_de
 
 // For a volume that can't promise to leave a taken name alone. Something empty of ours holds the place, and a rename
 // goes over it. One with anything in it would refuse.
-static int rename_held(int from, const char *a, int to, const char *b, const struct stat *it) {
+static int rename_with_placeholder(int from, const char *a, int to, const char *b, const struct stat *it) {
     struct stat there, own;
     bool is_folder = S_ISDIR(it->st_mode);
     // The same file under two names has two links, or it is one name in other capitals.
@@ -94,10 +94,10 @@ static int rename_held(int from, const char *a, int to, const char *b, const str
     if (is_folder) {
         if (mkdirat(to, b, 0700) != 0 || fstatat(to, b, &own, AT_SYMLINK_NOFOLLOW) != 0) return errno;
     } else {
-        int held = openat(to, b, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (held < 0) return errno;
-        bool known = fstat(held, &own) == 0;
-        close(held);
+        int placeholder = openat(to, b, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (placeholder < 0) return errno;
+        bool known = fstat(placeholder, &own) == 0;
+        close(placeholder);
         if (!known) return EIO;
     }
     // Another program can have put its own file there since.
@@ -112,7 +112,7 @@ static int rename_held(int from, const char *a, int to, const char *b, const str
 }
 static int rename_in(int from, const char *a, int to, const char *b, const struct stat *it) {
     if (renameatx_np(from, a, to, b, RENAME_EXCL) == 0) return 0;
-    return errno == ENOTSUP || errno == EINVAL ? rename_held(from, a, to, b, it) : errno;
+    return errno == ENOTSUP || errno == EINVAL ? rename_with_placeholder(from, a, to, b, it) : errno;
 }
 typedef int (*Rename)(int from, const char *a, int to, const char *b, const struct stat *it);
 static int change_path(const char *a, const char *b, const uint64_t *id, Rename rename) {
@@ -139,9 +139,9 @@ int32_t disk_rename(const uint8_t *from, size_t from_length, const uint8_t *to, 
 }
 
 // For tests: as if `to` had been free when the system was asked, on a volume that can't promise more.
-int32_t disk_rename_held(const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length) {
+int32_t disk_rename_with_placeholder(const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length) {
     @autoreleasepool {
-        return change_path(text_of(from, from_length).UTF8String, text_of(to, to_length).UTF8String, NULL, rename_held);
+        return change_path(text_of(from, from_length).UTF8String, text_of(to, to_length).UTF8String, NULL, rename_with_placeholder);
     }
 }
 

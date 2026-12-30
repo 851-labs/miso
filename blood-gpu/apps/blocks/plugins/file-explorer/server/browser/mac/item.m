@@ -159,15 +159,15 @@ NSArray<NSString *> *tags_of(int file, bool *whole) {
     for (NSString *tag in tags) {
         // Any program can write half a character, which has no UTF-8, or a 0, which ends a tag here.
         const char *text = [tag isKindOfClass:NSString.class] ? tag.UTF8String : NULL;
-        bool told = text && strlen(text) == [tag lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-        if (told) [out addObject:tag];
+        bool is_complete = text && strlen(text) == [tag lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (is_complete) [out addObject:tag];
         // More than a name and a color is nothing that could be written again.
-        *whole = *whole && told && text[0] && [tag componentsSeparatedByString:@"\n"].count <= 2;
+        *whole = *whole && is_complete && text[0] && [tag componentsSeparatedByString:@"\n"].count <= 2;
     }
     return out;
 }
 // Each tag with a 0 after it.
-static void add_tags(MisoNews *into, int file) {
+static void add_tags(MisoEvent *into, int file) {
     bool whole;
     for (NSString *tag in tags_of(file, &whole)) {
         const char *text = tag.UTF8String;
@@ -184,7 +184,7 @@ static uint64_t date(struct timespec t) { return (uint64_t)((int64_t)t.tv_sec + 
 static uint64_t link_kind(MisoFiles *f, int folder, const char *name, const char *path) {
     struct stat target;
     // To open it could make macOS ask the person.
-    if (f->whole) {
+    if (f->is_user_home) {
         if (fstatat(folder, name, &target, 0) != 0) return KIND_LINK_NOTHING;
         return S_ISDIR(target.st_mode) ? KIND_LINK_FOLDER : KIND_LINK_FILE;
     }
@@ -193,7 +193,7 @@ static uint64_t link_kind(MisoFiles *f, int folder, const char *name, const char
         if (file >= 0) close(file);
         return KIND_LINK_NOTHING;
     }
-    bool is_dir = S_ISDIR(target.st_mode), inside = is_dir ? fence_holds(f, file) : fence_through(f, path) == 0;
+    bool is_dir = S_ISDIR(target.st_mode), inside = is_dir ? sandbox_contains(f, file) : sandbox_check_target(f, path) == 0;
     close(file);
     return !inside ? KIND_LINK_NOTHING : is_dir ? KIND_LINK_FOLDER : KIND_LINK_FILE;
 }
@@ -206,10 +206,10 @@ static uint64_t size_of_app(const char *path) {
     return [size isKindOfClass:NSNumber.class] ? [size unsignedLongLongValue] : 0;
 }
 // `at` is its name in the open folder, `path` and `name` are what is told.
-static void add_item(MisoFiles *f, MisoNews *into, int folder, const char *at, const char *path, const char *name,
+static void add_item(MisoFiles *f, MisoEvent *into, int folder, const char *at, const char *path, const char *name,
                      const Fact *it, bool made_up) {
     bool is_dir = it->type == VDIR, is_link = it->type == VLNK;
-    bool extras = !(it->more & EF_NO_XATTRS) && !fence_asks(f, folder, at);
+    bool extras = !(it->more & EF_NO_XATTRS) && !sandbox_needs_permission(f, folder, at);
     uint16_t finder = (uint16_t)(it->finder[8] << 8 | it->finder[9]);
     NSArray *class = class_of(f, name, is_dir, !is_dir && (it->mode & 0111));
     uint64_t kind = KIND_FILE;
@@ -271,7 +271,7 @@ static void add_item(MisoFiles *f, MisoNews *into, int folder, const char *at, c
     [into number:kind];
     [into number:flags];
     // Only of the Mac's apps, which stay as they are. Spotlight can be late with those that a job works with.
-    uint64_t holds = kind == KIND_PACKAGE && !fence_holds(f, folder) ? size_of_app(path) : 0;
+    uint64_t holds = kind == KIND_PACKAGE && !sandbox_contains(f, folder) ? size_of_app(path) : 0;
     [into number:!is_dir ? (uint64_t)it->size + 1 : holds ? holds + 1 : 0];
     [into number:is_dir ? 0 : (uint64_t)it->on_disk + 1];
     [into number:date(it->created)];
@@ -294,7 +294,7 @@ static void add_item(MisoFiles *f, MisoNews *into, int folder, const char *at, c
     [into number:into->text.length - before];
     [into number:0];
 }
-static void add_gone(MisoNews *into, const char *path) {
+static void add_gone(MisoEvent *into, const char *path) {
     [into number:KIND_GONE];
     for (int i = 1; i < 11; i++) [into number:0];
     [into number:strlen(path)];
@@ -302,12 +302,12 @@ static void add_gone(MisoNews *into, const char *path) {
     [into chars:path];
 }
 
-int item_read_at(MisoFiles *f, MisoNews *into, const Held *h, const char *path) {
+int item_read_at(MisoFiles *f, MisoEvent *into, const OpenItem *h, const char *path) {
     char room[4096] __attribute__((aligned(8)));
     struct attrlist list = wanted(false);
     if (getattrlistat(h->folder, h->name, &list, room, sizeof room, FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED) != 0) return errno;
     Fact it = fact_of(room);
-    bool made_up = held_makes_up(h);
+    bool made_up = item_has_made_up_ids(h);
     const char *asked = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
     // "/" has the name of its volume.
     if (!it.name || !*asked) {
@@ -323,33 +323,33 @@ int item_read_at(MisoFiles *f, MisoNews *into, const Held *h, const char *path) 
     add_item(f, into, h->folder, h->name, real, strrchr(real, '/') + 1, &it, made_up);
     return 0;
 }
-int item_see(MisoFiles *f, MisoNews *into, const char *path) {
-    Held h;
-    int why = hold_to_see(f, path, &h);
+int item_read_visible(MisoFiles *f, MisoEvent *into, const char *path) {
+    OpenItem h;
+    int why = open_item_to_read(f, path, &h);
     if (why) return why;
     why = item_read_at(f, into, &h, path);
-    let_go(&h);
+    close_item(&h);
     return why;
 }
-int item_read(MisoFiles *f, MisoNews *into, const char *path, bool gone) {
+int item_read(MisoFiles *f, MisoEvent *into, const char *path, bool gone) {
     if (gone) {
         add_gone(into, path);
         return 0;
     }
-    Held h;
-    int why = hold_through(f, path, &h);
+    OpenItem h;
+    int why = open_item_through_links(f, path, &h);
     if (why) return why;
     why = item_read_at(f, into, &h, path);
-    let_go(&h);
+    close_item(&h);
     return why;
 }
 
-// The same for `jobs.blood`, which can't wait for news. Fills in how long the text is, also with E2BIG, when it needs
+// The same for `jobs.blood`, which can't wait for events. Fills in how long the text is, also with E2BIG, when it needs
 // more room.
 int32_t files_item(uint64_t handle, const uint8_t *path, size_t length, uint64_t *numbers, size_t count, uint8_t *text,
                    size_t room, uint64_t *used, size_t one) {
     @autoreleasepool {
-        MisoNews *n = [MisoNews kind:NEWS_FOUND ticket:0];
+        MisoEvent *n = [MisoEvent kind:EVENT_FOUND request_id:0];
         int why = item_read(files_of(handle), n, text_of(path, length).UTF8String, false);
         if (why) return why;
         if (count != ITEM_NUMBERS || one != 1) return EINVAL;
@@ -365,27 +365,27 @@ int32_t files_item(uint64_t handle, const uint8_t *path, size_t length, uint64_t
 int32_t files_id(uint64_t handle, const uint8_t *path, size_t length, uint64_t *id, size_t count) {
     @autoreleasepool {
         const char *at = text_of(path, length).UTF8String;
-        Held h;
+        OpenItem h;
         if (count != 2) return EINVAL;
-        int why = hold_through(files_of(handle), at, &h);
+        int why = open_item_through_links(files_of(handle), at, &h);
         if (why) return why;
         id[0] = (uint64_t)(uint32_t)h.it.st_dev;
-        id[1] = number_of(&h.it, held_makes_up(&h));
-        let_go(&h);
+        id[1] = number_of(&h.it, item_has_made_up_ids(&h));
+        close_item(&h);
         return 0;
     }
 }
 
 // Those of `facts` that are shown, in their order. Each is opened for its tags, which takes longest, so several threads
 // do it.
-static NSArray<MisoNews *> *look_at_all(MisoFiles *f, int dir, const char *folder, const Fact *facts, size_t count,
+static NSArray<MisoEvent *> *read_all_items(MisoFiles *f, int dir, const char *folder, const Fact *facts, size_t count,
                                         bool made_up) {
     size_t parts = (count + AT_ONCE - 1) / AT_ONCE;
-    NSMutableArray<MisoNews *> *all = [NSMutableArray new];
-    for (size_t i = 0; i < parts; i++) [all addObject:[MisoNews kind:0 ticket:0]];
+    NSMutableArray<MisoEvent *> *all = [NSMutableArray new];
+    for (size_t i = 0; i < parts; i++) [all addObject:[MisoEvent kind:0 request_id:0]];
     const char *start = strcmp(folder, "/") == 0 ? "" : folder;
     // Named, so that it is on the heap before the threads get it. --tsan calls the copying of an unnamed one a race.
-    void (^look)(size_t) = ^(size_t part) {
+    void (^read_part)(size_t) = ^(size_t part) {
         @autoreleasepool {
             for (size_t i = part * AT_ONCE; i < count && i < (part + 1) * AT_ONCE; i++) {
                 char path[PATH_MAX];
@@ -394,19 +394,19 @@ static NSArray<MisoNews *> *look_at_all(MisoFiles *f, int dir, const char *folde
             }
         }
     };
-    dispatch_apply(parts, DISPATCH_APPLY_AUTO, look);
+    dispatch_apply(parts, DISPATCH_APPLY_AUTO, read_part);
     return all;
 }
-int items_read(MisoFiles *f, uint64_t ticket, const char *folder, bool (^piece)(MisoNews *)) {
+int items_read(MisoFiles *f, uint64_t request_id, const char *folder, bool (^piece)(MisoEvent *)) {
     int dir;
-    int outside = fence_open(f, folder, &dir);
+    int outside = sandbox_open_folder(f, folder, &dir);
     if (outside) return outside;
     struct statfs volume;
     bool made_up = fstatfs(dir, &volume) == 0 && disk_makes_up(&volume);
     struct attrlist list = wanted(true);
     size_t room = 256 * 1024;
     char *buffer = malloc(room);
-    MisoNews *into = [MisoNews kind:NEWS_LISTED ticket:ticket];
+    MisoEvent *into = [MisoEvent kind:EVENT_LISTED request_id:request_id];
     int why = 0;
     while (!why) {
         @autoreleasepool {
@@ -423,19 +423,19 @@ int items_read(MisoFiles *f, uint64_t ticket, const char *folder, bool (^piece)(
                 // One that can't be read is shown with its name alone.
                 if (it.name && !item_is_ours(it.name)) [facts appendBytes:&it length:sizeof it];
             }
-            for (MisoNews *part in look_at_all(f, dir, folder, facts.bytes, facts.length / sizeof(Fact), made_up)) {
+            for (MisoEvent *part in read_all_items(f, dir, folder, facts.bytes, facts.length / sizeof(Fact), made_up)) {
                 if (into->numbers.length >= PIECE * ITEM_NUMBERS * 8 || into->text.length >= PIECE_TEXT) {
                     if (!piece(into)) {
                         why = ECANCELED;
                         break;
                     }
-                    into = [MisoNews kind:NEWS_LISTED ticket:ticket];
+                    into = [MisoEvent kind:EVENT_LISTED request_id:request_id];
                 }
                 [into->numbers appendData:part->numbers];
                 [into->text appendData:part->text];
             }
         }
-        if (!why && [f isStopped:ticket]) why = ECANCELED;
+        if (!why && [f isStopped:request_id]) why = ECANCELED;
     }
     free(buffer);
     close(dir);

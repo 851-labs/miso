@@ -11,7 +11,7 @@
 typedef struct {
     int folder;
     dev_t disk;
-} Post;
+} SandboxFolder;
 
 // A path is in a folder, or it is that folder.
 static bool is_in(const char *path, const char *folder) {
@@ -19,12 +19,12 @@ static bool is_in(const char *path, const char *folder) {
     if (strcmp(folder, "/") == 0) return true;
     return strncmp(path, folder, size) == 0 && (path[size] == 0 || path[size] == '/');
 }
-static bool is_within(NSData *posts, int file) {
+static bool is_within(NSData *folders, int file) {
     struct stat it;
     char path[PATH_MAX], folder[PATH_MAX];
     if (fstat(file, &it) != 0 || fcntl(file, F_GETPATH, path) != 0) return false;
-    const Post *all = posts.bytes;
-    for (size_t i = 0; i < posts.length / sizeof(Post); i++) {
+    const SandboxFolder *all = folders.bytes;
+    for (size_t i = 0; i < folders.length / sizeof(SandboxFolder); i++) {
         // A disk that is mounted in one of them is not a part of it.
         if (all[i].disk != it.st_dev || fcntl(all[i].folder, F_GETPATH, folder) != 0) continue;
         if (is_in(path, folder)) return true;
@@ -42,7 +42,7 @@ static bool is_in_trash(const char *path) {
 // Whether nobody may even look there. macOS empties a Trash by itself, so to move something into one is to delete it.
 static bool is_barred(MisoFiles *f, int file) {
     char path[PATH_MAX];
-    return f->keeps && (fcntl(file, F_GETPATH, path) != 0 || is_in_trash(path));
+    return f->forbids_deletion && (fcntl(file, F_GETPATH, path) != 0 || is_in_trash(path));
 }
 // A disk of its own where disks are. The system's never are.
 static bool is_other_disk(int file) {
@@ -51,23 +51,23 @@ static bool is_other_disk(int file) {
     if (fstatfs(file, &disk) != 0 || disk.f_flags & MNT_ROOTFS) return false;
     return strncmp(disk.f_mntonname, DISKS, strlen(DISKS)) == 0 && !strchr(disk.f_mntonname + strlen(DISKS), '/');
 }
-bool fence_holds(MisoFiles *f, int file) {
-    return f && !is_barred(f, file) && (is_within(f->sandbox, file) || (f->whole && is_other_disk(file)));
+bool sandbox_contains(MisoFiles *f, int file) {
+    return f && !is_barred(f, file) && (is_within(f->sandbox, file) || (f->is_user_home && is_other_disk(file)));
 }
-bool fence_shows(MisoFiles *f, int file) {
-    return fence_holds(f, file) || (f && !is_barred(f, file) && (f->whole || is_within(f->shown, file)));
+bool sandbox_can_read(MisoFiles *f, int file) {
+    return sandbox_contains(f, file) || (f && !is_barred(f, file) && (f->is_user_home || is_within(f->readable, file)));
 }
-bool fence_is_own(MisoFiles *f, int folder) {
-    NSData *own = [f->sandbox subdataWithRange:NSMakeRange(sizeof(Post), sizeof(Post))];
+bool sandbox_is_app_folder(MisoFiles *f, int folder) {
+    NSData *own = [f->sandbox subdataWithRange:NSMakeRange(sizeof(SandboxFolder), sizeof(SandboxFolder))];
     return is_within(own, folder);
 }
-bool fence_asks(MisoFiles *f, int folder, const char *name) {
+bool sandbox_needs_permission(MisoFiles *f, int folder, const char *name) {
     static const char *const ASKED[] = {"Desktop", "Documents", "Downloads"};
     struct stat it, home;
-    if (!f->whole) return false;
+    if (!f->is_user_home) return false;
     for (size_t i = 0; i < sizeof ASKED / sizeof *ASKED; i++) {
         if (strcasecmp(name, ASKED[i]) != 0) continue;
-        int own = ((const Post *)f->sandbox.bytes)[0].folder;
+        int own = ((const SandboxFolder *)f->sandbox.bytes)[0].folder;
         return fstat(folder, &it) == 0 && fstat(own, &home) == 0 && it.st_dev == home.st_dev && it.st_ino == home.st_ino;
     }
     return false;
@@ -88,72 +88,72 @@ static int check_around(MisoFiles *f, const char *path) {
         // Nothing is said about a place outside, not even that nothing is there.
         return why == ENOENT && size > 1 ? check_around(f, around) ?: ENOENT : EPERM;
     }
-    int why = fence_holds(f, folder) ? 0 : EPERM;
+    int why = sandbox_contains(f, folder) ? 0 : EPERM;
     close(folder);
     return why;
 }
-int fence_at(MisoFiles *f, const char *path) {
+int sandbox_check_path(MisoFiles *f, const char *path) {
     if (path[0] != '/') return EINVAL;
     // Also where macOS lets nobody open it, and before it asks the person.
-    if (f && f->keeps && is_in_trash(path)) return EPERM;
+    if (f && f->forbids_deletion && is_in_trash(path)) return EPERM;
     int file = open(path, O_EVTONLY | O_SYMLINK | O_CLOEXEC | O_NONBLOCK);
     struct stat it;
     if (file >= 0 && fstat(file, &it) == 0 && S_ISDIR(it.st_mode)) {
-        int why = fence_holds(f, file) ? 0 : EPERM;
+        int why = sandbox_contains(f, file) ? 0 : EPERM;
         close(file);
         return why;
     }
     if (file >= 0) close(file);
     return check_around(f, path);
 }
-int fence_through(MisoFiles *f, const char *path) {
+int sandbox_check_target(MisoFiles *f, const char *path) {
     char real[PATH_MAX];
     if (path[0] != '/') return EINVAL;
-    if (!realpath(path, real)) return fence_at(f, path) ?: ENOENT;
-    return fence_at(f, real);
+    if (!realpath(path, real)) return sandbox_check_path(f, path) ?: ENOENT;
+    return sandbox_check_path(f, real);
 }
-int fence_shows_through(MisoFiles *f, const char *path) {
-    if (f && f->whole) {
+int sandbox_check_readable(MisoFiles *f, const char *path) {
+    if (f && f->is_user_home) {
         if (path[0] != '/') return EINVAL;
         if (is_in_trash(path)) return EPERM;
         int any = open(path, O_EVTONLY | O_CLOEXEC | O_NONBLOCK);
         if (any < 0) return refused(errno);
-        bool sees = fence_shows(f, any);
+        bool sees = sandbox_can_read(f, any);
         close(any);
         return sees ? 0 : EPERM;
     }
     int file = path[0] == '/' ? open(path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC) : -1;
-    bool shows = file >= 0 && fence_shows(f, file);
+    bool shows = file >= 0 && sandbox_can_read(f, file);
     if (file >= 0) close(file);
-    return shows ? 0 : fence_through(f, path);
+    return shows ? 0 : sandbox_check_target(f, path);
 }
-int fence_open(MisoFiles *f, const char *path, int *folder) {
+int sandbox_open_folder(MisoFiles *f, const char *path, int *folder) {
     *folder = -1;
-    if (f && f->keeps && is_in_trash(path)) return EPERM;
+    if (f && f->forbids_deletion && is_in_trash(path)) return EPERM;
     *folder = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (*folder < 0) {
         int why = refused(errno);
-        return (f && f->whole ? 0 : fence_through(f, path)) ?: why ?: EIO;
+        return (f && f->is_user_home ? 0 : sandbox_check_target(f, path)) ?: why ?: EIO;
     }
-    if (fence_shows(f, *folder)) return 0;
+    if (sandbox_can_read(f, *folder)) return 0;
     close(*folder);
     *folder = -1;
     return EPERM;
 }
-NSArray<NSString *> *fence_folders(MisoFiles *f) {
+NSArray<NSString *> *sandbox_folders(MisoFiles *f) {
     NSMutableArray<NSString *> *all = [NSMutableArray new];
-    const Post *posts = f->sandbox.bytes;
+    const SandboxFolder *folders = f->sandbox.bytes;
     char path[PATH_MAX];
-    for (size_t i = 0; i < f->sandbox.length / sizeof(Post); i++)
-        if (fcntl(posts[i].folder, F_GETPATH, path) == 0) [all addObject:@(path)];
+    for (size_t i = 0; i < f->sandbox.length / sizeof(SandboxFolder); i++)
+        if (fcntl(folders[i].folder, F_GETPATH, path) == 0) [all addObject:@(path)];
     return all;
 }
 
-bool fence_needs(MisoFiles *f, const struct stat *it) {
-    const Post *posts = f->sandbox.bytes;
-    for (size_t i = 0; i < f->sandbox.length / sizeof(Post); i++) {
+bool sandbox_is_immovable(MisoFiles *f, const struct stat *it) {
+    const SandboxFolder *folders = f->sandbox.bytes;
+    for (size_t i = 0; i < f->sandbox.length / sizeof(SandboxFolder); i++) {
         // Up from there, by the folders themselves: a path could be written in another way.
-        int at = openat(posts[i].folder, ".", O_SEARCH | O_DIRECTORY | O_CLOEXEC);
+        int at = openat(folders[i].folder, ".", O_SEARCH | O_DIRECTORY | O_CLOEXEC);
         struct stat own, last = {0};
         bool found = false;
         while (at >= 0 && fstat(at, &own) == 0) {
@@ -195,13 +195,13 @@ static bool may_be_named(int file, const char *folder, NSString *home) {
     return is_other_disk(file) && fstatfs(file, &disk) == 0 && strcmp(disk.f_mntonname, folder) == 0;
 }
 // The home and the app's own folder come first.
-NSMutableData *fence_make(NSString *folders) {
+NSMutableData *sandbox_new_for_trial(NSString *folders) {
     NSMutableData *all = [NSMutableData new];
     bool good = true;
     NSString *home = nil;
     for (NSString *path in [folders componentsSeparatedByString:@"\0"]) {
         if (!path.length) continue;
-        Post one = {.folder = open(path.UTF8String, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)};
+        SandboxFolder one = {.folder = open(path.UTF8String, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)};
         struct stat it;
         char real[PATH_MAX];
         if (one.folder < 0) {
@@ -216,17 +216,17 @@ NSMutableData *fence_make(NSString *folders) {
         [all appendBytes:&one length:sizeof one];
     }
     if (good && all.length) return all;
-    fence_free(all);
+    sandbox_free(all);
     return nil;
 }
-NSMutableData *fence_make_own(NSString *folders, bool as_if) {
+NSMutableData *sandbox_new_for_user(NSString *folders, bool as_if) {
     NSMutableArray<NSString *> *paths = [[folders componentsSeparatedByString:@"\0"] mutableCopy];
     [paths removeObject:@""];
     NSMutableData *all = [NSMutableData new];
     char home[PATH_MAX], real[2][PATH_MAX];
     bool good = paths.count == 2;
     for (size_t i = 0; good && i < 2; i++) {
-        Post one = {.folder = open(paths[i].UTF8String, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)};
+        SandboxFolder one = {.folder = open(paths[i].UTF8String, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)};
         struct stat it;
         if (one.folder < 0) {
             good = false;
@@ -238,16 +238,16 @@ NSMutableData *fence_make_own(NSString *folders, bool as_if) {
     }
     if (good) good = as_if ? is_throwaway(real[0]) && !is_home(real[0]) : find_home(home) && strcmp(home, real[0]) == 0;
     if (good && is_in(real[1], real[0]) && strcmp(real[0], real[1]) != 0) return all;
-    fence_free(all);
+    sandbox_free(all);
     return nil;
 }
 // Named here and nowhere else, so nobody can ask for another. The Mac has its own apps in the second, and Safari in the
 // third.
-NSMutableData *fence_make_shown(void) {
+NSMutableData *sandbox_new_readable(void) {
     static const char *const APPS[] = {"/Applications", "/System/Applications", "/System/Cryptexes/App/System/Applications"};
     NSMutableData *all = [NSMutableData new];
     for (size_t i = 0; i < sizeof APPS / sizeof *APPS; i++) {
-        Post one = {.folder = open(APPS[i], O_EVTONLY | O_DIRECTORY | O_CLOEXEC)};
+        SandboxFolder one = {.folder = open(APPS[i], O_EVTONLY | O_DIRECTORY | O_CLOEXEC)};
         struct stat it;
         if (one.folder < 0) continue;
         if (fstat(one.folder, &it) != 0) {
@@ -259,9 +259,9 @@ NSMutableData *fence_make_shown(void) {
     }
     return all;
 }
-void fence_free(NSMutableData *sandbox) {
-    const Post *all = sandbox.bytes;
-    for (size_t i = 0; i < sandbox.length / sizeof(Post); i++) close(all[i].folder);
+void sandbox_free(NSMutableData *sandbox) {
+    const SandboxFolder *all = sandbox.bytes;
+    for (size_t i = 0; i < sandbox.length / sizeof(SandboxFolder); i++) close(all[i].folder);
 }
 
 // Whether something can't go anywhere: a folder of the sandbox, what has one in it, and the top of a disk.
@@ -273,10 +273,10 @@ bool files_stays(uint64_t handle, const uint8_t *path, size_t length) {
         if (!S_ISDIR(it.st_mode)) return false;
         // By its own path: nobody may look into the thing itself, perhaps.
         if (stat(at.stringByDeletingLastPathComponent.UTF8String, &around) != 0) return true;
-        return around.st_dev != it.st_dev || fence_needs(files_of(handle), &it);
+        return around.st_dev != it.st_dev || sandbox_is_immovable(files_of(handle), &it);
     }
 }
 // For the calls that go by a path in other files: 0, ENOENT if its folder isn't there, or EPERM for one outside.
 int32_t files_allows(uint64_t handle, const uint8_t *path, size_t length) {
-    @autoreleasepool { return fence_at(files_of(handle), text_of(path, length).UTF8String); }
+    @autoreleasepool { return sandbox_check_path(files_of(handle), text_of(path, length).UTF8String); }
 }
