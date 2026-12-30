@@ -14,11 +14,11 @@ You need a Mac with Apple silicon, macOS 15 or later and Xcode's command line to
 
 ```sh
 git clone https://github.com/851-labs/miso.git
-cd miso/blood-gpu
+cd miso/blood
 ./b code     # or ./b text, ./b blocks
 ```
 
-[docs/TOOLS.md](blood-gpu/docs/TOOLS.md) has the other commands. `./b pixelbook` shows the controls that the apps are made of.
+[docs/TOOLS.md](blood/docs/TOOLS.md) has the other commands. `./b pixelbook` shows the controls that the apps are made of.
 
 ## License
 

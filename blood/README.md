@@ -3,7 +3,7 @@
 Mac apps that draw every pixel of their content with Metal. macOS draws only the frame of the window, menus, file dialogs and alerts. Glass and the materials are ours too. Written in [Blood](https://github.com/anomalyco/blood).
 
 ```sh
-cd blood-gpu
+cd blood
 ./b code                            # Miso Code, with Claude Code, Codex and OpenCode
 ./b text [FOLDER]                   # Miso Text, on the files of a real folder
 ./b blocks                          # Miso Blocks, with your own shell, repositories and files
