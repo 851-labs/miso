@@ -1,7 +1,10 @@
 # Sourced by b and hot.sh with $root set: where the pinned compiler keeps its files, away from ~/.blood.
 # Its cache has to be outside the checkout. All worktrees share it: each gets a store of its own by its path, and
-# the compiled objects are common to all and trimmed to 10 GB.
+# the compiled objects are common to all.
 export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-$HOME/Library/Caches/miso-blood}"
+# In GB. Above it Blood deletes whole stores, the oldest first, with all verdicts of their tests. Its own limit of 10 is
+# less than the 14 that ./b test takes in one worktree, so there every run of it began with nothing.
+export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-60}"
 # An app that works with the files of the person finds their home here.
 export MISO_PERSON_HOME="${MISO_PERSON_HOME:-$HOME}"
 export HOME="$(cd "$root/.toolchain" && pwd -P)/home" BLOOD_TOOLCHAIN=local
