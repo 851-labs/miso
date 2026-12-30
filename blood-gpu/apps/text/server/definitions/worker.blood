@@ -1,157 +1,168 @@
-/// The tasks behind the layer. One takes the questions, and answers those about a place. Another reads the project and
-/// what changes in it, one waits for those changes, and one goes through the files for uses. All look at the same
-/// names, which nobody holds for longer than one file takes.
+/// The tasks behind the layer. One takes the requests, and finds definitions. Another reads the project and
+/// what changes in it, one waits for those changes, and one goes through the files for references. All use the same
+/// index, which no task locks for longer than one file takes.
 namespace miso_text.server.definitions
 
-/// Answers until the line is closed.
-pub fn serve(
-    way: std.sync.Channel<worker.WorkerEnd<miso_text.shared.definitions.Asked, miso_text.shared.definitions.Heard>>
+/// Handles requests until the channel is closed.
+pub fn run_worker(
+    worker_end: std.sync.Channel<worker.WorkerEnd<miso_text.shared.definitions.Request, miso_text.shared.definitions.Response>>
 ) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, disk.Watches } {
-    let far = way.recv() ?? return
+    let end = worker_end.recv() ?? return
     let watch = disk.Watch.new()
-    let room: std.sync.Mutex<Room> = std.sync.Mutex.new(Room.new("", 0))
-    // They tell no news, only answers, each with the ticket that the app compares. So it doesn't matter who is first.
+    let state: std.sync.Mutex<ServerState> = std.sync.Mutex.new(ServerState.new("", 0))
+    // They send only responses, each with the request id that the app compares. So their order doesn't matter.
     let (
-        jobs, voice
-    ) = worker.WorkerEnd.split<miso_text.shared.definitions.Asked, miso_text.shared.definitions.Heard, ()>(
-        move far, ()
+        jobs, responses
+    ) = worker.WorkerEnd.split<miso_text.shared.definitions.Request, miso_text.shared.definitions.Response, ()>(
+        move end, ()
     )
-    // What there is to do is in the room, where the newest takes the place of what waits or is added to it. These only
-    // say that there is something, so one is enough and a full one means that it has been said.
-    let tasks = std.sync.Channel.new<()>(1)
-    let searches = std.sync.Channel.new<()>(1)
+    // What there is to do is in the state, where the newest takes the place of what waits or is added to it. These only
+    // signal that there is something, so one is enough and a full channel means that the signal is already there.
+    let scan_signal = std.sync.Channel.new<()>(1)
+    let search_signal = std.sync.Channel.new<()>(1)
     scope {
-        let watching = fork { tell_changes(watch, room, tasks) }
-        let reading = fork { read_files(watch, room, tasks, searches, voice) }
-        let searching = fork { find_uses(room, searches, voice) }
-        while jobs.next() is .Some(asked) {
-            match asked.job {
-                .Follow(root) => {
+        let watching = fork { watch_changes(watch, state, scan_signal) }
+        let reading = fork { run_scans(watch, state, scan_signal, search_signal, responses) }
+        let searching = fork { run_searches(state, search_signal, responses) }
+        while jobs.next() is .Some(request) {
+            match request.body {
+                .OpenProject(root) => {
                     // A folder that isn't there has no names. That it is gone is for the project's own service to say,
                     // which opens the same folder.
                     let real = if root.is_empty() { "" } else { std.sys.Fs.resolve(root) ?? "" }
                     watch.close()
-                    room.with { mut r => r = Room.new(real, r.turn + 1) }
+                    state.with { mut r => r = ServerState.new(real, r.generation + 1) }
                     if real.is_empty() { continue }
                     // Before anything is read, so that no change is missed. Without it the names are those of now.
                     let _ = watch.open([real])
-                    room.with { mut r => r.plan(.None) }
-                    let _ = tasks.try_send(())
+                    state.with { mut r => r.schedule_scan(.None) }
+                    let _ = scan_signal.try_send(())
                 }
-                .Keep { path, version, words } => room.with { mut r => r.shelf.keep(path, version, words) }
-                .LetGo(path) => {
-                    let_go(room, path) { root, name => file_at(root, name) }
-                    // It asks for another try if the file can't be read.
-                    let _ = tasks.try_send(())
+                .SetText { path, version, text: words } => state.with { mut r => r.index.keep(path, version, words) }
+                .ClearText(path) => {
+                    clear_text(state, path) { root, name => read_file(root, name) }
+                    // It schedules another scan if the file can't be read.
+                    let _ = scan_signal.try_send(())
                 }
-                .Find(_) => {
-                    let turn = room.with { r => r.turn }
-                    let event = answer(room, asked, turn, { root, path => text_at(root, path) }) ?? continue
-                    let told = miso_text.shared.definitions.Heard { ticket: asked.ticket, event: move event }
-                    worker.shared_lock(voice).with { l => l.post(told) }
-                }
-                .Uses { .. } => {
-                    room.with { mut r =>
-                        r.uses = asked.ticket
-                        r.search = .Some(asked.clone())
+                .FindDefinition(_) => {
+                    let generation = state.with { r => r.generation }
+                    let event = find_definition(
+                        state, request, generation, { root, path => read_text(root, path) }
+                    ) ?? continue
+                    let response = miso_text.shared.definitions.Response {
+                        request_id: request.request_id, event: move event
                     }
-                    let _ = searches.try_send(())
+                    worker.shared_lock(responses).with { l => l.post(response) }
+                }
+                .FindReferences { .. } => {
+                    state.with { mut r =>
+                        r.latest_search_id = request.request_id
+                        r.pending_search = .Some(request.clone())
+                    }
+                    let _ = search_signal.try_send(())
                 }
             }
         }
         watch.stop()
-        room.with { mut r => r = Room.new("", r.turn + 1) }
-        std.sync.Channel.close(tasks)
-        std.sync.Channel.close(searches)
+        state.with { mut r => r = ServerState.new("", r.generation + 1) }
+        std.sync.Channel.close(scan_signal)
+        std.sync.Channel.close(search_signal)
         std.tasks.Task.join_ok(move watching)
         std.tasks.Task.cancel(move reading)
         std.tasks.Task.cancel(move searching)
     }
-    std.sync.Channel.release(move tasks)
-    std.sync.Channel.release(move searches)
+    std.sync.Channel.release(move scan_signal)
+    std.sync.Channel.release(move search_signal)
     disk.Watch.free(move watch)
-    let _ = std.sync.Mutex.into_inner(move room)
-    worker.release_state<(), miso_text.shared.definitions.Heard>(move voice)
-    worker.JobReceiver.release<miso_text.shared.definitions.Asked, miso_text.shared.definitions.Heard>(move jobs)
+    let _ = std.sync.Mutex.into_inner(move state)
+    worker.release_state<(), miso_text.shared.definitions.Response>(move responses)
+    worker.JobReceiver.release<miso_text.shared.definitions.Request, miso_text.shared.definitions.Response>(move jobs)
 }
-priv fn tell_changes(
-    watch: disk.Watch, room: std.sync.Mutex<Room>, tasks: std.sync.Channel<()>
+priv fn watch_changes(
+    watch: disk.Watch, state: std.sync.Mutex<ServerState>, scan_signal: std.sync.Channel<()>
 ) needs { disk.Watches } {
-    while watch.next() is .Some(moved) {
-        let is_news = room.with { mut r =>
-            if r.root.is_empty() || moved is .Folders(all) && !r.minds(all) { return false }
-            r.plan(.Some(moved))
+    while watch.next() is .Some(change) {
+        let is_news = state.with { mut r =>
+            if r.root.is_empty() || change is .Folders(all) && !r.has_code_in(all) { return false }
+            r.schedule_scan(.Some(change))
             true
         }
-        if is_news { let _ = tasks.try_send(()) }
+        if is_news { let _ = scan_signal.try_send(()) }
     }
 }
 /// What couldn't be read is tried again after a second, and then after twice as long each time. After so many times
-/// only news of the project help: a folder can be closed to this person for good.
-priv const TRIES: u64 = 7
-priv fn wait_before(tries: u64) -> Option<u64> {
-    if tries == 0 || tries > TRIES { .None } else { .Some(1_000_000_000u64 << (tries - 1)) }
+/// only changes in the project help: a folder can be closed to this person for good.
+priv const MAX_RETRIES: u64 = 7
+priv fn retry_delay_ns(tries: u64) -> Option<u64> {
+    if tries == 0 || tries > MAX_RETRIES { .None } else { .Some(1_000_000_000u64 << (tries - 1)) }
 }
 /// Whether there can be something to read. False once nothing comes any more.
-priv fn next_task(room: std.sync.Mutex<Room>, tasks: std.sync.Channel<()>, tries: u64) -> bool {
-    let .Some(wait) = wait_before(tries) else { return (try tasks.recv()) is .Ok(_) }
-    match tasks.recv_timeout(wait) {
+priv fn wait_for_scan(state: std.sync.Mutex<ServerState>, scan_signal: std.sync.Channel<()>, tries: u64) -> bool {
+    let .Some(wait) = retry_delay_ns(tries) else { return (try scan_signal.recv()) is .Ok(_) }
+    match scan_signal.recv_timeout(wait) {
         .Ok(_) => true
         .Err(.Closed) => false
         .Err(.Timeout) => {
-            room.with { mut r => if !r.root.is_empty() { r.plan(.None) } }
+            state.with { mut r => if !r.root.is_empty() { r.schedule_scan(.None) } }
             true
         }
     }
 }
-priv fn read_files(
-    watch: disk.Watch, room: std.sync.Mutex<Room>, tasks: std.sync.Channel<()>, searches: std.sync.Channel<()>
-    voice: std.sync.Mutex<worker.SharedState<(), miso_text.shared.definitions.Heard>>
+priv fn run_scans(
+    watch: disk.Watch, state: std.sync.Mutex<ServerState>, scan_signal: std.sync.Channel<()>
+    search_signal: std.sync.Channel<()>
+    responses: std.sync.Mutex<worker.SharedState<(), miso_text.shared.definitions.Response>>
 ) needs { std.sys.Fs, std.sys.Process, worker.Wake, disk.Watches } {
     // How often something couldn't be read, one time after the other.
     let tries: u64 = 0
-    let turn: u64 = 0
-    while next_task(room, tasks, tries) {
-        let task = room.with({ mut r => std.mem.replace(mut r.due, .None) }) ?? continue
-        if task.turn != turn { tries = 0 }
-        turn = task.turn
-        tries = if read_all(room, task) { 0 } else { tries + 1 }
-        for asked in room.with({ mut r => r.catch_up(task.turn) }) {
-            let event = answer(room, asked, task.turn, { root, path => text_at(root, path) }) ?? continue
-            let told = miso_text.shared.definitions.Heard { ticket: asked.ticket, event: move event }
-            worker.shared_lock(voice).with { l => l.post(told) }
+    let generation: u64 = 0
+    while wait_for_scan(state, scan_signal, tries) {
+        let task = state.with({ mut r => std.mem.replace(mut r.next_scan, .None) }) ?? continue
+        if task.generation != generation { tries = 0 }
+        generation = task.generation
+        tries = if scan_project(state, task) { 0 } else { tries + 1 }
+        for request in state.with({ mut r => r.take_waiting_requests(task.generation) }) {
+            let event = find_definition(
+                state, request, task.generation, { root, path => read_text(root, path) }
+            ) ?? continue
+            let response = miso_text.shared.definitions.Response { request_id: request.request_id, event: move event }
+            worker.shared_lock(responses).with { l => l.post(response) }
         }
-        // A question for uses can have waited too.
-        let _ = searches.try_send(())
-        // It looks at each folder, so nobody holds the names or waits for an answer meanwhile. Only this task says what
-        // to mind, and does it again for the next project.
-        let folders: Option<Vec<str>> = room.with { r =>
-            if r.turn == task.turn { .Some(r.real_folders()) } else { .None }
+        // A request for references can have waited too.
+        let _ = search_signal.try_send(())
+        // It looks at each folder, so the state isn't locked and no request waits meanwhile. Only this task says what
+        // to watch, and does it again for the next project.
+        let folders: Option<Vec<str>> = state.with { r =>
+            if r.generation == task.generation { .Some(r.real_folders()) } else { .None }
         }
         if folders is .Some(all) { watch.mind(all) }
     }
 }
-/// Everything has been read. Gives the questions that waited for it.
-priv fn Room.catch_up(mut r: Room, turn: u64) -> Vec<miso_text.shared.definitions.Asked> {
-    if r.turn != turn { return [] }
+/// Everything has been read. Gives the requests that waited for it.
+priv fn ServerState.take_waiting_requests(
+    mut r: ServerState, generation: u64
+) -> Vec<miso_text.shared.definitions.Request> {
+    if r.generation != generation { return [] }
     r.is_reading = false
-    std.mem.replace(mut r.waiting, [])
+    std.mem.replace(mut r.waiting_requests, [])
 }
 /// Reads the files that aren't as they were. The names of the rest stay, also of those that can't be read. False when
 /// there were such and it is worth another try.
-priv fn read_all(room: std.sync.Mutex<Room>, task: Task) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let root = room.with({ r => if r.turn == task.turn { r.root.clone() } else { "" } })
+priv fn scan_project(state: std.sync.Mutex<ServerState>, task: ScanTask) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let root = state.with({ r => if r.generation == task.generation { r.root.clone() } else { "" } })
     if root.is_empty() { return true }
-    // A build writes thousands of files that are nobody's code. Each of its folders costs one question to git.
-    let strange = room.with({ r => r.strangers(task) })
+    // A build writes thousands of files that are nobody's code. Each of its folders costs one call of git.
+    let strange = state.with({ r => r.unknown_folders(task) })
     let ignored = if strange.is_empty() { [] } else {
         file_names.live.ignored(root, file_names.live.GIT, strange)
     }
-    if !room.with({ mut r => r.skip(task, ignored) }) { return room.with({ r => r.gaps != .Shut }) }
+    if !state.with({ mut r => r.set_ignored_folders(task, ignored) }) {
+        return state.with({ r => r.omission != .Unreadable })
+    }
     // Git says nothing of a folder that it can't look into, if it doesn't know any file in there. So the first time a
-    // project is opened, nobody hears that such a folder was left out.
+    // project is opened, such a folder is left out without a notice.
     let (files, more) = file_names.live.all(root, file_names.live.GIT, miso_text.shared.project.MAX_FILE_NAMES) { =>
-        !std.tasks.scope_cancelled() && room.with({ r => r.turn == task.turn })
+        !std.tasks.scope_cancelled() && state.with({ r => r.generation == task.generation })
     }
     // With too many files there are always more, and another try finds the same.
     let is_whole = !more || files.len() >= miso_text.shared.project.MAX_FILE_NAMES
@@ -160,39 +171,39 @@ priv fn read_all(room: std.sync.Mutex<Room>, task: Task) -> bool needs { std.sys
     let there = std.BTreeSet.new<str>()
     for path in files {
         let folder = text_rules.folder_of(path)
-        // The folders around it have news too.
+        // The folders around it changed too.
         while !folder.is_empty() && folders.insert(folder.clone()) { folder = text_rules.folder_of(folder) }
         if miso_text.shared.definitions.is_code(path) { there.insert(path.clone()) }
     }
-    let missed = room.with { mut r => r.look_over(task, folders, there) }
+    let missed = state.with { mut r => r.set_files(task, folders, there) }
     for path in files {
         if !there.contains(path) { continue }
-        let look = match look_at("$root/$path") {
-            .There(look) => look
-            .Gone => continue
-            .Shut => {
+        let stat = match stat_file("$root/$path") {
+            .Found(stat) => stat
+            .Missing => continue
+            .Unreadable => {
                 is_whole = false
                 continue
             }
         }
-        let before = room.with { r => r.files.get_cloned(path) }
-        if before == .Some(look) { continue }
-        // Reading a file takes longer than anything else, so nobody waits for it.
-        let sheet: Option<(Look, miso_text.shared.names.Sheet)> = match file_at(root, path) {
+        let before = state.with { r => r.files.get_cloned(path) }
+        if before == .Some(stat) { continue }
+        // Reading a file takes longer than anything else, so the state isn't locked meanwhile.
+        let sheet: Option<(FileStat, miso_text.shared.names.Sheet)> = match read_file(root, path) {
             .Text(now, words) => .Some((now, miso_text.shared.names.read(path, words.clone())))
             // It stays so until it looks different.
-            .Large(now) | .Strange(now) => .Some((now, miso_text.shared.names.read(path, "")))
-            .Gone => continue
-            .Shut => .None
+            .TooLarge(now) | .Binary(now) => .Some((now, miso_text.shared.names.read(path, "")))
+            .Missing => continue
+            .Unreadable => .None
         }
         if sheet is .None { is_whole = false }
-        let is_ours = room.with { mut r =>
-            if r.turn != task.turn { return false }
-            // `let_go` read it meanwhile, and what this has can be older.
+        let is_ours = state.with { mut r =>
+            if r.generation != task.generation { return false }
+            // `clear_text` read it meanwhile, and what this has can be older.
             if r.files.get_cloned(path) != before { return true }
             if move sheet is .Some((now, words)) {
                 r.files.insert(path.clone(), now)
-                r.shelf.put(move words)
+                r.index.put(move words)
             } else {
                 // It may be readable the next time without looking any different.
                 let _ = r.files.remove(path)
@@ -203,104 +214,109 @@ priv fn read_all(room: std.sync.Mutex<Room>, task: Task) -> bool needs { std.sys
     }
     let gone: Vec<str> = []
     for path in missed {
-        match look_at("$root/$path") {
-            .Gone => gone.push(path.clone())
+        match stat_file("$root/$path") {
+            .Missing => gone.push(path.clone())
             // Git leaves it out by now, unless the list just doesn't reach so far.
-            .There(_) => if !more { gone.push(path.clone()) }
-            .Shut => is_whole = false
+            .Found(_) => if !more { gone.push(path.clone()) }
+            .Unreadable => is_whole = false
         }
     }
-    room.with { mut r =>
-        if r.turn != task.turn { return }
-        r.gaps = if !is_whole { .Shut } else if more { .Rest } else { .Nothing }
+    state.with { mut r =>
+        if r.generation != task.generation { return }
+        r.omission = if !is_whole { .Unreadable } else if more { .TooManyFiles } else { .Nothing }
         for path in gone {
             let _ = r.files.remove(path)
-            r.shelf.drop(path)
+            r.index.drop(path)
         }
     }
     is_whole
 }
 /// Notes where the project has files, and gives those that it knows and that aren't among them.
-priv fn Room.look_over(mut r: Room, task: Task, folders: std.BTreeSet<str>, there: std.BTreeSet<str>) -> Vec<str> {
-    if r.turn != task.turn { return [] }
+priv fn ServerState.set_files(
+    mut r: ServerState, task: ScanTask, folders: std.BTreeSet<str>, there: std.BTreeSet<str>
+) -> Vec<str> {
+    if r.generation != task.generation { return [] }
     r.folders = folders.clone()
-    [path.clone() for path in r.shelf.paths() if !there.contains(path)]
+    [path.clone() for path in r.index.paths() if !there.contains(path)]
 }
-/// Folders with news in which the project had no files.
-fn Room.strangers(r: Room, task: Task) -> Vec<str> {
-    let .Some(.Folders(all)) = task.news else { return [] }
+/// Changed folders in which the project had no files.
+fn ServerState.unknown_folders(r: ServerState, task: ScanTask) -> Vec<str> {
+    let .Some(.Folders(all)) = task.changes else { return [] }
     let out: Vec<str> = []
     for folder in all { if r.path_of(folder) is .Some(path) && !r.folders.contains(path) { out.push(path.clone()) } }
     out
 }
-/// Remembers which folders git leaves out. False when there was no news of others. Such news can be of another
-/// `.gitignore`, so all are asked about again after them.
-fn Room.skip(mut r: Room, task: Task, ignored: [str]) -> bool {
-    if r.turn != task.turn { return false }
-    let is_only_those = task.news is .Some(.Folders(all)) && all.len() == ignored.len()
-    if !is_only_those { r.skipped = std.BTreeSet.new<str>() }
-    for path in ignored { r.skipped.insert(path.clone()) }
+/// Remembers which folders git leaves out. False when no others changed. Such a change can be another `.gitignore`, so
+/// git is asked about all of them again.
+fn ServerState.set_ignored_folders(mut r: ServerState, task: ScanTask, ignored: [str]) -> bool {
+    if r.generation != task.generation { return false }
+    let is_only_those = task.changes is .Some(.Folders(all)) && all.len() == ignored.len()
+    if !is_only_those { r.ignored_folders = std.BTreeSet.new<str>() }
+    for path in ignored { r.ignored_folders.insert(path.clone()) }
     !is_only_those
 }
 
-priv fn find_uses(
-    room: std.sync.Mutex<Room>, searches: std.sync.Channel<()>
-    voice: std.sync.Mutex<worker.SharedState<(), miso_text.shared.definitions.Heard>>
+priv fn run_searches(
+    state: std.sync.Mutex<ServerState>, search_signal: std.sync.Channel<()>
+    responses: std.sync.Mutex<worker.SharedState<(), miso_text.shared.definitions.Response>>
 ) needs { std.sys.Fs, worker.Wake } {
-    while (try searches.recv()) is .Ok(_) {
-        let asked = room.with({ mut r => std.mem.replace(mut r.search, .None) }) ?? continue
-        let event = uses_of(room, asked) ?? continue
-        let told = miso_text.shared.definitions.Heard { ticket: asked.ticket, event: move event }
-        worker.shared_lock(voice).with { l => l.post(told) }
+    while (try search_signal.recv()) is .Ok(_) {
+        let request = state.with({ mut r => std.mem.replace(mut r.pending_search, .None) }) ?? continue
+        let event = find_references(state, request) ?? continue
+        let response = miso_text.shared.definitions.Response { request_id: request.request_id, event: move event }
+        worker.shared_lock(responses).with { l => l.post(response) }
     }
 }
-/// Nothing when another question came meanwhile, or when it has to wait: the files that aren't read yet have uses too.
-priv fn uses_of(
-    room: std.sync.Mutex<Room>, asked: miso_text.shared.definitions.Asked
+/// Nothing when another request came meanwhile, or when it has to wait: the files that aren't read yet have references
+/// too.
+priv fn find_references(
+    state: std.sync.Mutex<ServerState>, request: miso_text.shared.definitions.Request
 ) -> Option<miso_text.shared.definitions.Event> needs { std.sys.Fs } {
-    let .Uses { home, .. } = asked.job else { return .None }
-    if room.with({ mut r => r.has_to_wait(asked, home) }) { return .None }
-    let (root, paths, gaps) = room.with { r => (r.root.clone(), r.shelf.paths(), r.gaps) }
+    let .FindReferences { definition, .. } = request.body else { return .None }
+    if state.with({ mut r => r.must_wait(request, definition) }) { return .None }
+    let (root, paths, gaps) = state.with { r => (r.root.clone(), r.index.paths(), r.omission) }
     // Those of the file itself come first.
-    let is_local = home.kind == .Local
-    let rest = if is_local { [] } else { [p.clone() for p in paths if p != home.path] }
-    paths = [home.path.clone()]
+    let is_local = definition.kind == .Local
+    let rest = if is_local { [] } else { [p.clone() for p in paths if p != definition.path] }
+    paths = [definition.path.clone()]
     paths.append_move(move rest)
-    let missing: miso_text.shared.definitions.Missing = if gaps != .Nothing && !is_local { .Unread } else { .Nothing }
-    let places: Vec<miso_text.shared.definitions.Place> = []
+    let missing: miso_text.shared.definitions.Omission = if gaps != .Nothing && !is_local {
+        .Unreadable
+    } else { .Nothing }
+    let places: Vec<miso_text.shared.definitions.Location> = []
     for path in paths {
-        let kept = room.with { r => r.shelf.words(path) }
-        let words = kept ?? match file_at(root, path) {
+        let kept = state.with { r => r.index.words(path) }
+        let words = kept ?? match read_file(root, path) {
             .Text(_, words) => words.clone()
-            .Large(_) | .Gone => ""
-            .Strange(_) | .Shut => {
-                missing = .Unread
+            .TooLarge(_) | .Missing => ""
+            .Binary(_) | .Unreadable => {
+                missing = .Unreadable
                 ""
             }
         }
-        // Another question came meanwhile.
-        let found = room.with({ r => r.uses_in(asked, path, words) })?
+        // Another request came meanwhile.
+        let found = state.with({ r => r.references_in(request, path, words) })?
         places.append_move(move found)
-        if places.len() > miso_text.shared.definitions.USES {
-            places.truncate(miso_text.shared.definitions.USES)
-            return .Some(.Uses { places: move places, missing: .More })
+        if places.len() > miso_text.shared.definitions.MAX_REFERENCES {
+            places.truncate(miso_text.shared.definitions.MAX_REFERENCES)
+            return .Some(.References { locations: move places, omission: .More })
         }
     }
-    .Some(.Uses { places: move places, missing })
+    .Some(.References { locations: move places, omission: missing })
 }
-/// Puts the question back until the project has been read, unless there is a newer one. A local has all its uses in its
-/// own file.
-fn Room.has_to_wait(
-    mut r: Room, asked: miso_text.shared.definitions.Asked, home: miso_text.shared.definitions.Place
+/// Puts the request back until the project has been read, unless there is a newer one. A local has all its references
+/// in its own file.
+fn ServerState.must_wait(
+    mut r: ServerState, request: miso_text.shared.definitions.Request, definition: miso_text.shared.definitions.Location
 ) -> bool {
-    if !r.is_reading || home.kind == .Local { return false }
-    if r.uses == asked.ticket { r.search = .Some(asked.clone()) }
+    if !r.is_reading || definition.kind == .Local { return false }
+    if r.latest_search_id == request.request_id { r.pending_search = .Some(request.clone()) }
     true
 }
-priv fn Room.uses_in(
-    r: Room, asked: miso_text.shared.definitions.Asked, path: str, words: str
-) -> Option<Vec<miso_text.shared.definitions.Place>> {
-    let .Uses { word, home } = asked.job else { return .None }
-    if r.uses != asked.ticket { return .None }
-    .Some(r.shelf.uses_in(path, word, home, words.clone()))
+priv fn ServerState.references_in(
+    r: ServerState, request: miso_text.shared.definitions.Request, path: str, words: str
+) -> Option<Vec<miso_text.shared.definitions.Location>> {
+    let .FindReferences { word, definition } = request.body else { return .None }
+    if r.latest_search_id != request.request_id { return .None }
+    .Some(r.index.uses_in(path, word, definition, words.clone()))
 }

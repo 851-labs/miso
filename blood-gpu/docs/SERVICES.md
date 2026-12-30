@@ -45,7 +45,7 @@ One rule for every channel and every list that one thread fills and another empt
 
 What a task tells the app is posted under the lock that it was made under: `worker.WorkerEnd.split` gives a worker's tasks a `SharedState`, which has their state and is their only way to speak. Otherwise another task can get in between, and the app ends with the older news. Answers that only one task gives, or that the app compares by their ticket, need no state in it.
 
-A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/text/server/definitions/room.blood` is an example of both.
+A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/text/server/definitions/state.blood` is an example of both.
 
 These are the exception, because taking turns with the files or a server is what they are for:
 
@@ -70,7 +70,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `miso_text.shared.project.Trash` | delete in it, into the Trash | trashed, or why not |
 | `miso_text.shared.project.Recents` | the projects opened last, and take one off the list | the list |
 | `miso_text.shared.project.ProjectMessages` | everything that the four above answer, and what other programs change, once a turn | |
-| `miso_text.shared.definitions.Service` | read a project's code, what a name in it means, where it is used | the places, and whether it can only be those |
+| `miso_text.shared.definitions.Definitions` | read a project's code, what a name in it means, where it is used | the locations, and whether it can only be those |
 | `file_explorer.shared.browser.Listings` | look at any folder, the Trash or a search, find out about a file, the sidebar. It only reads | items in pieces and in order, changes to them, sizes, details, the sidebar |
 | `file_explorer.shared.browser.Jobs` | copy, move, rename, trash, put back, tag, and take a job back | how far a job is, its questions and its end |
 | `file_explorer.shared.browser.PermanentDeletion` | empty the Trash, delete for good what an alert named | the same, without questions |
