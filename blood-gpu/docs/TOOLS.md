@@ -57,7 +57,7 @@ To show a change in a plugin or in Miso Blocks, start your version with `./b blo
 
 Each worktree has a copy of its own: “Miso Code (NAME)” in the Dock and the menu bar, with a band on the icon in a color of the worktree. Copies run side by side with each other and with the installed app, and don’t see each other’s chats, settings, tabs and shells. Files, repositories, and what the agents keep in the home are the real ones. A copy looks for no new version of itself.
 
-After a restart the window is where it was, with the open chat and its files, the project with its files, or the panes of Miso Blocks. It stays behind the app that you are in. Terminals, scroll positions and carets don’t come back.
+After a restart the window is where it was, with the open chat and its files, the project with its files, or the panes of Miso Blocks. It stays behind the app that you are in. Miso Text also brings back its open folders, carets and scroll positions, as it does after every quit. What ran in a terminal doesn’t come back.
 
 - The data is in `~/.miso-dev`, in a folder for each worktree. `./b dev --list` names them, also those of worktrees that are gone. Nothing deletes them.
 - `tools/dev` has the code. `scripts/bundle.sh APP --dev NAME` makes the bundle, `pkg/dev_tools/session.blood` keeps what was open, and `pkg/app_support` moves the data of the plugins of Miso Blocks.
