@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Control-J and Control-K move down and up in the command palette, in lists with a search and in menus, like Control-N and Control-P.
 - The text of a file, and a picture, goes on under the tabs and the path and is blurred there, as in Miso Code.
 
 ## 0.2.1 · 2026-12-29
