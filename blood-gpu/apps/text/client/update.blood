@@ -1,28 +1,26 @@
-/// What the window does with each message and each answer.
+/// What the window does with each message and each response.
 namespace miso_text.client
 
-/// The mock has its answers at once. The live service rings for them, and `turn` brings them.
-pub fn on(
-    mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>
-) -> ui.Cmds<Msg> needs {
-        miso_text.shared.project.ProjectReader, miso_text.shared.project.ProjectWriter, miso_text.shared.project.Trash,
-        miso_text.shared.project.Recents, miso_text.shared.project.ProjectMessages
-        settings.Service, miso_text.shared.definitions.Definitions, shell.Shell
-    } {
+/// The mock has its responses at once. The live service wakes the app for them, and `poll` brings them.
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs {
+    miso_text.shared.project.ProjectReader, miso_text.shared.project.ProjectWriter, miso_text.shared.project.Trash,
+    miso_text.shared.project.Recents, miso_text.shared.project.ProjectMessages
+    settings.Service, miso_text.shared.definitions.Definitions, shell.Shell
+} {
     s.handle(move msg, mut cmds)
     loop {
-        for heard in settings.Service.take() { s.hear_settings(heard, mut cmds) }
+        for heard in settings.Service.take() { s.on_settings_message(heard, mut cmds) }
         let news = miso_text.shared.project.ProjectMessages.take_messages()
         if news.is_empty() { break }
-        for heard in move news { s.hear(move heard, mut cmds) }
+        for heard in move news { s.on_project_message(move heard, mut cmds) }
     }
-    s.feed_own()
-    s.run_names(mut cmds)
+    s.update_settings_tabs()
+    s.update_definitions(mut cmds)
     s.terminal_panel.send_to_shell(s.project.root, s.shell)
-    if s.settings_window.open { s.fill_desk(cmds.now()) } else { s.front_window = .Main }
-    let locked = s.is_moving()
+    if s.settings_window.open { s.refresh_settings_window(cmds.now()) } else { s.front_window = .Main }
+    let locked = s.is_opening_folder()
     for i in 0..s.project.tabs.files().len() {
-        let closes = s.closes(s.project.tabs.files()[i].path())
+        let closes = s.will_close_tab(s.project.tabs.files()[i].path())
         s.project.tabs.set_read_only(i, locked || closes)
         s.project.tabs.sync_vim(i, s.vim)
     }
@@ -32,14 +30,12 @@ pub fn on(
     move cmds
 }
 
-fn State.handle(
-    mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>
-) needs {
+fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
     miso_text.shared.project.ProjectReader, miso_text.shared.project.ProjectWriter, miso_text.shared.project.Trash,
     miso_text.shared.project.Recents, settings.Service
 } {
-    if s.project.operations.doing is .Some(_) && msg.waits() {
-        s.project.operations.after.push(move msg)
+    if s.project.operations.running is .Some(_) && msg.must_wait() {
+        s.project.operations.deferred.push(move msg)
         return
     }
     match move msg {
@@ -50,11 +46,11 @@ fn State.handle(
             if !s.initial_folder.is_empty() { s.open(s.initial_folder.clone(), mut cmds) }
         }
         .Size(w) => s.sidebar.set_window_width(w)
-        .Project(all) => for heard in move all { s.hear(move heard, mut cmds) }
-        .Settings(all) => for heard in all { s.hear_settings(heard, mut cmds) }
+        .Project(all) => for heard in move all { s.on_project_message(move heard, mut cmds) }
+        .Settings(all) => for heard in all { s.on_settings_message(heard, mut cmds) }
         .UpdateMessages(all) => for heard in all { s.quit.updates.on_response(heard, mut cmds, { m => Msg.Update(m) }) }
         .Update(m) => s.on_update(m, mut cmds)
-        .SettingsWindow(m) => s.on_desk(move m, mut cmds)
+        .SettingsWindow(m) => s.on_settings_window(move m, mut cmds)
         .WindowFocused(id) => s.front_window = id
         .AutoSave(edit) => if edit == s.edit_count { s.save_all() }
         .FocusChanged(on) => {
@@ -62,12 +58,12 @@ fn State.handle(
             if on { s.ask_branch() }
             if !on && s.auto_save() == .OnFocusChange { s.save_all() }
         }
-        .Run(act) => s.run(act, mut cmds)
+        .Run(command) => s.run(command, mut cmds)
         .Key(m) => {
-            let run = s.strokes.on(m, s.keymap, s.places(), mut cmds) { move m => .Key(m) }
+            let run = s.strokes.on(m, s.keymap, s.key_contexts(), mut cmds) { move m => .Key(m) }
             if run is .Some(r) {
                 if r.command == TAB_BY_NUMBER_ID { s.go_to_tab(s.project.tabs.nth(r.nth), mut cmds) }
-                if command_named(r.command) is .Some(act) { s.handle(.Run(act), mut cmds) }
+                if command_named(r.command) is .Some(command) { s.handle(.Run(command), mut cmds) }
             }
         }
         .QuickOpen(m) => {
@@ -76,7 +72,7 @@ fn State.handle(
             }
             match move out {
                 .Some(.File(path)) => s.show(path, true, mut cmds)
-                .Some(.Command(id)) => if command_named(id) is .Some(act) { s.handle(.Run(act), mut cmds) }
+                .Some(.Command(id)) => if command_named(id) is .Some(command) { s.handle(.Run(command), mut cmds) }
                 .None => {}
             }
         }
@@ -85,11 +81,11 @@ fn State.handle(
             cmds.focus(id)
         }
         .Definitions(m) => {
-            let now = s.now()
+            let now = s.window_info()
             let to = cmds.scope({ (move m: definitions.Msg) -> Msg => .Definitions(move m) }) { mut c =>
                 s.definitions.on(now, s.project.tabs, move m, mut c)
             }
-            if to is .Some(to) { s.go_to_stop(to, mut cmds) }
+            if to is .Some(to) { s.go_to_position(to, mut cmds) }
         }
         .TerminalPanel(m) => if s.has_project() {
             let out = cmds.scope({ (move m: terminal_panel.Msg) -> Msg => .TerminalPanel(move m) }) { mut c =>
@@ -97,12 +93,12 @@ fn State.handle(
             }
             match out {
                 .Some(.OutputSettled) => s.ask_branch()
-                .Some(.Hidden) => s.back_to_files()
+                .Some(.Hidden) => s.focus_editor()
                 .None => {}
             }
         }
         .ShowOpening(t) => if s.waits_for(.Some(t)) && std.mem.replace(mut s.opening, .None) is .Some(o) {
-            s.opening = .Some(Opening { slow: true, ..o })
+            s.opening = .Some(Opening { is_slow: true, ..o })
         }
         .Welcome(m) => {
             let out = cmds.scope({ (move m: welcome.Msg) -> Msg => .Welcome(move m) }) { mut c =>
@@ -120,7 +116,7 @@ fn State.handle(
         }
         .OpenFolder(root) => s.leave(.Open(move root), mut cmds)
         .SidebarDivider(m) => s.sidebar.on(m, cmds.now())
-        .SaveAnswer(choice, round) => if s.leave_prompt.now is .Some(l) && l.round == round {
+        .SaveAnswer(choice, round) => if s.leave_prompt.pending is .Some(l) && l.prompt_id == round {
             s.answer(choice, mut cmds)
         }
         .Copy(text) => cmds.copy_text(move text)
@@ -147,7 +143,7 @@ priv fn State.in_project(
             }
             match move out {
                 .Some(.Open(path)) => s.show(path, false, mut cmds)
-                .Some(.Reveal(path)) => s.step_to(path, mut cmds)
+                .Some(.Reveal(path)) => s.reveal_path(path, mut cmds)
                 .None => {}
             }
         }
@@ -162,20 +158,20 @@ priv fn State.at(
     miso_text.shared.project.Recents, settings.Service
 } {
     match move msg {
-        .Run(act) => s.act_on(act, path, mut cmds)
-        .Create(what) => s.make(path, what)
-        .Trash { undo_of: undoes } => if !s.is_moving() {
-            s.leave(.Trash { path: path.clone(), undo_of: undoes }, mut cmds)
+        .Run(command) => s.run_on_path(command, path, mut cmds)
+        .Create(what) => s.create(path, what)
+        .Trash { undo_of } => if !s.is_opening_folder() {
+            s.leave(.Trash { path: path.clone(), undo_of }, mut cmds)
         }
         .Show => s.show(path, true, mut cmds)
-        .Reveal => s.step_to(path, mut cmds)
+        .Reveal => s.reveal_path(path, mut cmds)
         .Close => s.leave(.Tab(path.clone()), mut cmds)
         .CloseOthers => s.close_others(path, mut cmds)
         .File(m) => s.on_file(path, move m, mut cmds)
         .Pin => s.project.tabs.pin_tab(path)
     }
 }
-/// What the person did in the explorer. After each thing that is for the window, the tree goes on with its own.
+/// What the person did in the explorer. After each `Out` for the window, the tree goes on with its queued moves.
 priv fn State.on_explorer(
     mut s: State, move m: explorer.Msg, mut cmds: ui.Cmds<Msg>
 ) needs {
@@ -239,30 +235,30 @@ fn State.on_file(
     miso_text.shared.project.Recents, settings.Service
 } {
     let .Some(i) = s.project.tabs.index_of(path) else { return }
-    if s.is_moving() && m is .Recreate | .SaveCopy { return }
+    if s.is_opening_folder() && m is .Recreate | .SaveCopy { return }
     let out = cmds.scope({ (move m: document.Msg) -> Msg => Msg.for_path(path, .File(move m)) }) { mut c =>
         s.project.tabs.on_file(i, s.project.root, mut s.vim, move m, mut c)
     }
     match out {
         .Some(.GoToDefinition) => s.definitions.go_to_definition()
-        .Some(.Edited) => s.plan_save(mut cmds)
+        .Some(.Edited) => s.schedule_auto_save(mut cmds)
         .Some(.FocusText) => s.pending_focus = .Some(code_id(path))
         .Some(.SaveCopy) => s.project.tabs.save_copy(i, 1, s.project.root)
         .None => {}
     }
-    s.obey_vim(path, mut cmds)
+    s.run_vim_requests(path, mut cmds)
 }
-fn State.run(mut s: State, act: Command, mut cmds: ui.Cmds<Msg>) needs {
+fn State.run(mut s: State, command: Command, mut cmds: ui.Cmds<Msg>) needs {
         miso_text.shared.project.ProjectReader, miso_text.shared.project.ProjectWriter, miso_text.shared.project.Trash,
         miso_text.shared.project.Recents, settings.Service
     } {
-    if !s.can_run(act) { return }
+    if !s.can_run(command) { return }
     if s.front_window is .Settings {
-        if act is .Find { cmds.focus(settings.window.search_id()) }
-        if act is .CloseTab | .CloseWindow { s.settings_window.open = false }
-        if act is .Find | .CloseTab | .CloseWindow { return }
+        if command is .Find { cmds.focus(settings.window.search_id()) }
+        if command is .CloseTab | .CloseWindow { s.settings_window.open = false }
+        if command is .Find | .CloseTab | .CloseWindow { return }
     }
-    match act {
+    match command {
         .Settings => s.open_settings(.None, cmds.now())
         .Shortcuts => s.open_settings(.Some(.Keys), cmds.now())
         .SettingsFile => s.open_file(.Person, mut cmds)
@@ -275,20 +271,20 @@ fn State.run(mut s: State, act: Command, mut cmds: ui.Cmds<Msg>) needs {
         .Update => s.on_update(.CheckOrRestart, mut cmds)
         .CloseFolder => s.leave(.Folder, mut cmds)
         .Definition => s.definitions.go_to_definition()
-        .Back => s.travel(true, 1, mut cmds)
-        .Forward => s.travel(false, 1, mut cmds)
-        .Search => s.look_up(.All, mut cmds)
-        .GoToFile => s.look_up(.Files, mut cmds)
-        .Commands => s.look_up(.Commands, mut cmds)
+        .Back => s.go_in_history(true, 1, mut cmds)
+        .Forward => s.go_in_history(false, 1, mut cmds)
+        .Search => s.open_quick_open(.All, mut cmds)
+        .GoToFile => s.open_quick_open(.Files, mut cmds)
+        .Commands => s.open_quick_open(.Commands, mut cmds)
         .Save => if s.project.tabs.active_index() is .Some(i) { s.project.tabs.save(i, s.project.root) }
         // Without a tab it is the window's, as in other apps with tabs.
         .CloseTab => {
             if s.terminal_panel.is_focused() {
                 s.terminal_panel.hide()
-                s.back_to_files()
+                s.focus_editor()
                 return
             }
-            let what: Leaving = if s.project.tabs.active_index() is .Some(_) {
+            let what: LeaveTarget = if s.project.tabs.active_index() is .Some(_) {
                 .Tab(s.project.tabs.active_path())
             } else { .App {} }
             s.leave(move what, mut cmds)
@@ -299,9 +295,9 @@ fn State.run(mut s: State, act: Command, mut cmds: ui.Cmds<Msg>) needs {
             s.quit.updates.cancel_restart()
             s.leave(.App {}, mut cmds)
         }
-        .Find | .Replace => s.open_finder(act is .Replace)
+        .Find | .Replace => s.open_find_bar(command is .Replace)
         .FindNext | .FindPrevious => {
-            let back = act is .FindPrevious
+            let back = command is .FindPrevious
             let path = s.project.tabs.active_path()
             s.on_file(path, .Find(if back { .Back } else { .Next }), mut cmds)
         }
@@ -312,17 +308,17 @@ fn State.run(mut s: State, act: Command, mut cmds: ui.Cmds<Msg>) needs {
         }
         .Terminal => if s.terminal_panel.toggle() {
             s.pending_focus = .Some(terminal_panel.focus_id(editor_area_id()))
-        } else { s.back_to_files() }
+        } else { s.focus_editor() }
         .NextTab => s.go_to_tab(s.project.tabs.neighbor(true), mut cmds)
         .PreviousTab => s.go_to_tab(s.project.tabs.neighbor(false), mut cmds)
-        .UndoFileOperation => s.take_back(mut cmds)
+        .UndoFileOperation => s.undo_file_operation(mut cmds)
         .NewFile | .NewFolder | .Rename | .Delete | .CopyPath | .CopyRelativePath | .Reveal => {
-            s.act_on(act, s.project.explorer.target(), mut cmds)
+            s.run_on_path(command, s.project.explorer.target(), mut cmds)
         }
     }
 }
 /// Opens the palette, or closes it.
-priv fn State.look_up(
+priv fn State.open_quick_open(
     mut s: State, what: quick_open.Scope, mut cmds: ui.Cmds<Msg>
 ) needs { miso_text.shared.project.ProjectReader } {
     let (icons, recent, offers) = (s.icons(), s.project.tabs.recent_paths(), s.palette_actions())
@@ -330,53 +326,55 @@ priv fn State.look_up(
         s.quick_open.open(what, s.project.root, icons, move recent, move offers, mut c)
     }
 }
-/// Looks at the branch of the project again.
+/// Asks for the branch of the project again.
 fn State.ask_branch(mut s: State) needs { miso_text.shared.project.ProjectReader } {
-    if s.has_project() && !s.is_moving() { s.project.status_bar.request_branch() }
+    if s.has_project() && !s.is_opening_folder() { s.project.status_bar.request_branch() }
 }
 fn State.toggle_sidebar(mut s: State, mut cmds: ui.Cmds<Msg>) {
     s.sidebar.toggle(cmds.now())
     let has_text = s.project.tabs.active_file() is .Some(f) && f.body() is .Text
     if !s.sidebar.is_open && has_text { s.pending_focus = .Some(code_id(s.project.tabs.active_path())) }
 }
-priv fn State.hear(mut s: State, move heard: miso_text.shared.project.ServerMessage, mut cmds: ui.Cmds<Msg>) needs {
+priv fn State.on_project_message(
+    mut s: State, move heard: miso_text.shared.project.ServerMessage, mut cmds: ui.Cmds<Msg>
+) needs {
         miso_text.shared.project.ProjectReader, miso_text.shared.project.ProjectWriter, miso_text.shared.project.Trash,
         miso_text.shared.project.Recents, settings.Service
     } {
-    let miso_text.shared.project.ServerMessage { request_id: ticket, event } = move heard
-    if event is .Recents(_) || event is .Opened(_) || s.waits_for(ticket) {
-        s.hear_folder(ticket, move event, mut cmds)
+    let miso_text.shared.project.ServerMessage { request_id, event } = move heard
+    if event is .Recents(_) || event is .Opened(_) || s.waits_for(request_id) {
+        s.on_folder_message(request_id, move event, mut cmds)
         return
     }
     if !s.has_project() { return }
-    let .Some(t) = ticket else {
+    let .Some(t) = request_id else {
         if event is .Changed { folders, files } {
-            if s.project.operations.doing is .Some(d) {
-                // It may be about a path that is an old one in a moment.
+            if s.project.operations.running is .Some(d) {
+                // It may be about a path that changes in a moment.
                 let d = d.clone()
                 for f in folders { d.folders.push(f.clone()) }
                 for f in files { d.files.push(f.clone()) }
-                s.project.operations.doing = .Some(move d)
+                s.project.operations.running = .Some(move d)
                 return
             }
             s.ask_branch()
             s.project.explorer.refresh_folders(folders)
             s.project.tabs.reload({ path => files.contains(path) })
         }
-        // Nobody tells what changed before the project was open again.
-        if event is .Reopened { s.look_again() }
-        if event is .RevealFailed { path, reason: why } {
-            cmds.alert(not_shown(if path.is_empty() { s.project.root } else { path }, why))
+        // No event tells what changed before the project was open again.
+        if event is .Reopened { s.refresh_project() }
+        if event is .RevealFailed { path, reason } {
+            cmds.alert(reveal_failed_alert(if path.is_empty() { s.project.root } else { path }, reason))
         }
         return
     }
-    // One answer is here, so one more question has room.
+    // One response is here, so the server has room for one more request.
     if !(event is .Failed { reason: .Busy | .ServerLost, .. }) {
         s.project.explorer.list_deferred()
         s.project.breadcrumbs.retry_folders()
     }
-    if s.project.operations.doing is .Some(d) && d.ticket == t {
-        s.finish(move event, mut cmds)
+    if s.project.operations.running is .Some(d) && d.request_id == t {
+        s.finish_operation(move event, mut cmds)
         return
     }
     if s.project.status_bar.waits_for(t) {
@@ -395,5 +393,5 @@ priv fn State.hear(mut s: State, move heard: miso_text.shared.project.ServerMess
     if is_for_path { return }
     let .Some(i) = s.project.tabs.index_of_request(t) else { return }
     let answer = s.project.tabs.on_response(i, s.project.root, t, move event)
-    s.answered(i, move answer, mut cmds)
+    s.on_document_result(i, move answer, mut cmds)
 }

@@ -1,31 +1,31 @@
 /// Leaving a file, a project or the app without losing text: whatever has edits is asked about first.
 namespace miso_text.client
 
-@derive(Eq) enum Leaving {
+@derive(Eq) enum LeaveTarget {
     Tab(str), Open(str), Folder
-    /// With `anyway` the person wants to quit without what isn't saved of the settings. It ends with this try.
+    /// With `anyway` the person quits although some settings aren't saved. It holds for this try only.
     App { anyway: bool = false }
-    /// The file or folder goes to the Trash. `undo_of` is the step that made it, if that is taken back.
+    /// The file or folder goes to the Trash. `undo_of` is the operation that made it, if that is undone.
     Trash { path: str, undo_of: Option<core.RequestId> }
 }
-/// What is being left, and how often leaving has asked.
-pub struct LeavePrompt { priv now: Option<Leave> = .None, pub rounds: u64 = 0 }
-/// The question was about the files in `asked`, and `round` is its number.
-struct Leave { what: Leaving, round: u64, step: LeaveStep = .Asks, asked: Vec<str> = [] }
+/// What is being left, and how often the alert was shown.
+pub struct LeavePrompt { priv pending: Option<PendingLeave> = .None, pub prompt_count: u64 = 0 }
+/// The alert was about the files in `asked_files`, and `prompt_id` is its number.
+struct PendingLeave { target: LeaveTarget, prompt_id: u64, step: LeaveStep = .Asking, asked_files: Vec<str> = [] }
 @derive(Copy, Eq) enum LeaveStep {
-    Asks
+    Asking
     /// Goes on once everything is on disk.
-    Saves
-    /// The same, without the files in `asked`: the person gave up what was typed there, and nothing else.
-    Drops
+    Saving
+    /// The same, without the files in `asked_files`: the person gave up what was typed there, and nothing else.
+    Discarding
 }
-fn Leave.waits_for_saves(l: Leave) -> bool { l.step is .Saves | .Drops }
-fn Leave.drops(l: Leave, path: str) -> bool { l.step is .Drops && l.asked.contains(path) }
+fn PendingLeave.waits_for_saves(l: PendingLeave) -> bool { l.step is .Saving | .Discarding }
+fn PendingLeave.discards(l: PendingLeave, path: str) -> bool { l.step is .Discarding && l.asked_files.contains(path) }
 
-/// The open files with edits that `what` would lose.
-fn State.at_stake(s: State, what: Leaving) -> Vec<str> {
-    // They were asked about before the next folder was sent for.
-    if s.is_moving() { return [] }
+/// The open files with edits that `target` would lose.
+fn State.unsaved_files(s: State, what: LeaveTarget) -> Vec<str> {
+    // They were asked about before the request for the next folder.
+    if s.is_opening_folder() { return [] }
     [
         f.path().to_owned() for f in s.project.tabs.files()
         if f.is_changed() && match what {
@@ -36,33 +36,35 @@ fn State.at_stake(s: State, what: Leaving) -> Vec<str> {
 }
 
 fn State.leave(
-    mut s: State, move what: Leaving, mut cmds: ui.Cmds<Msg>
+    mut s: State, move what: LeaveTarget, mut cmds: ui.Cmds<Msg>
 ) needs {
     miso_text.shared.project.ProjectReader, miso_text.shared.project.Trash, miso_text.shared.project.Recents
     settings.Service
 } {
-    let saves = match s.leave_prompt.now { .Some(l) => l.waits_for_saves(), .None => false }
+    let saves = match s.leave_prompt.pending { .Some(l) => l.waits_for_saves(), .None => false }
     if saves { return }
     // An alert can close without an answer, and that is no reason to stay forever. Should it still be on screen, its
-    // answer doesn't count for the next question.
-    s.leave_prompt.now = .None
-    if what is .Open(root) && root == s.project.root && !s.is_moving() { return }
-    let all = s.at_stake(what)
+    // answer doesn't count for the next alert.
+    s.leave_prompt.pending = .None
+    if what is .Open(root) && root == s.project.root && !s.is_opening_folder() { return }
+    let all = s.unsaved_files(what)
     if all.is_empty() {
-        s.go(what, mut cmds)
+        s.finish_leaving(what, mut cmds)
         return
     }
     let files: view tabs.State = s.project.tabs
     let open = [path.clone() for path in all if !(files.index_of(path) is .Some(i) && files.files()[i].is_saving())]
     let waits = open.is_empty()
-    s.leave_prompt.rounds += 1
-    let round = s.leave_prompt.rounds
-    let step: LeaveStep = if waits { .Saves } else { .Asks }
-    s.leave_prompt.now = .Some(Leave { what: move what, round, step, asked: open.clone() })
+    s.leave_prompt.prompt_count += 1
+    let round = s.leave_prompt.prompt_count
+    let step: LeaveStep = if waits { .Saving } else { .Asking }
+    s.leave_prompt.pending = .Some(
+        PendingLeave { target: move what, prompt_id: round, step, asked_files: open.clone() }
+    )
     if waits { return }
     let names = [text_rules.file_name(path) for path in open]
-    if s.leave_prompt.now is .Some(l) && l.what is .Trash { path, .. } {
-        cmds.alert(trash_question(path, names, round))
+    if s.leave_prompt.pending is .Some(l) && l.target is .Trash { path, .. } {
+        cmds.alert(trash_alert(path, names, round))
         return
     }
     let title = if names.len() == 1 {
@@ -83,73 +85,73 @@ fn State.answer(
     miso_text.shared.project.ProjectReader, miso_text.shared.project.ProjectWriter, miso_text.shared.project.Trash,
     miso_text.shared.project.Recents, settings.Service
 } {
-    let .Some(l) = std.mem.replace(mut s.leave_prompt.now, .None) else { return }
+    let .Some(l) = std.mem.replace(mut s.leave_prompt.pending, .None) else { return }
     let l = move l
     match choice {
         .Cancel => {}
         .Discard => {
-            l.step = .Drops
-            s.leave_prompt.now = .Some(move l)
-            s.go_on(mut cmds)
+            l.step = .Discarding
+            s.leave_prompt.pending = .Some(move l)
+            s.continue_leaving(mut cmds)
         }
         .Save => {
-            let all = s.at_stake(l.what)
-            l.step = .Saves
-            s.leave_prompt.now = .Some(move l)
+            let all = s.unsaved_files(l.target)
+            l.step = .Saving
+            s.leave_prompt.pending = .Some(move l)
             for path in all {
                 let .Some(i) = s.project.tabs.index_of(path) else { continue }
                 s.project.tabs.save(i, s.project.root)
                 // Another program changed it, so there is something to decide first.
                 if !s.project.tabs.files()[i].has_pending_save() { s.stop_leaving(path, mut cmds) }
             }
-            s.go_on(mut cmds)
+            s.continue_leaving(mut cmds)
         }
     }
 }
-/// It can't be left now. Shows the file that is the reason.
+/// Leaving stops. Shows the file that is the reason.
 priv fn State.stop_leaving(
     mut s: State, path: str, mut cmds: ui.Cmds<Msg>
 ) needs { miso_text.shared.project.ProjectReader } {
-    if s.leave_prompt.now is .None { return }
-    s.leave_prompt.now = .None
+    if s.leave_prompt.pending is .None { return }
+    s.leave_prompt.pending = .None
     s.show(path, true, mut cmds)
 }
 /// Leaves once everything that waited is on disk. What the alert didn't name is asked about: it was being saved then
 /// and that failed, or it was typed since.
-fn State.go_on(mut s: State, mut cmds: ui.Cmds<Msg>) needs {
+fn State.continue_leaving(mut s: State, mut cmds: ui.Cmds<Msg>) needs {
         miso_text.shared.project.ProjectReader, miso_text.shared.project.Trash, miso_text.shared.project.Recents,
         settings.Service
     } {
-    if !(s.leave_prompt.now is .Some(l) && l.waits_for_saves()) { return }
-    let all = match s.leave_prompt.now {
-        .Some(l) => [path.clone() for path in s.at_stake(l.what) if !l.drops(path)], .None => []
+    if !(s.leave_prompt.pending is .Some(l) && l.waits_for_saves()) { return }
+    let all = match s.leave_prompt.pending {
+        .Some(l) => [path.clone() for path in s.unsaved_files(l.target) if !l.discards(path)], .None => []
     }
     let files = s.project.tabs.files()
     if files.any({ f => f.has_pending_save() && all.contains(f.path()) }) { return }
-    let .Some(l) = std.mem.replace(mut s.leave_prompt.now, .None) else { return }
+    let .Some(l) = std.mem.replace(mut s.leave_prompt.pending, .None) else { return }
     // Asks again for what was typed since.
-    if all.is_empty() { s.go(l.what, mut cmds) } else { s.leave(l.what.clone(), mut cmds) }
+    if all.is_empty() { s.finish_leaving(l.target, mut cmds) } else { s.leave(l.target.clone(), mut cmds) }
 }
-priv fn State.go(
-    mut s: State, what: Leaving, mut cmds: ui.Cmds<Msg>
+priv fn State.finish_leaving(
+    mut s: State, what: LeaveTarget, mut cmds: ui.Cmds<Msg>
 ) needs {
     miso_text.shared.project.ProjectReader, miso_text.shared.project.Trash, miso_text.shared.project.Recents
     settings.Service
 } {
     match what {
-        .Tab(path) => s.drop_file(path, mut cmds)
+        .Tab(path) => s.close_tab(path, mut cmds)
         .Open(root) => s.open(root, mut cmds)
         .Folder => {
-            // Its answer comes too late, and the service has closed the folder by then.
+            // Its response comes too late, and the server has closed the folder by then.
             s.opening = .None
             miso_text.shared.project.ProjectReader.close()
-            s.put_away()
+            s.close_project()
             s.settings.follow(.None)
             s.apply_settings()
             s.pending_focus = .Some(s.welcome.focus_id())
             let _ = miso_text.shared.project.Recents.recents()
         }
         .App { anyway } => s.quit(anyway, mut cmds)
-        .Trash { path, undo_of: undoes } => s.trash(path, undoes)
+        .Trash { path, undo_of } => s.trash(path, undo_of)
     }
 }
