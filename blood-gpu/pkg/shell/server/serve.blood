@@ -2,72 +2,74 @@
 namespace shell.server
 
 /// So many windows at once.
-priv const SEATS: u64 = 32
+priv const MAX_CLIENTS: u64 = 32
 /// How often it looks whether anybody needs it, and how often in a row nobody does before it ends.
-priv const LOOK_MS: i64 = 500
-priv const LINGER: u64 = 20
+priv const IDLE_POLL_MS: i64 = 500
+priv const IDLE_CHECKS_BEFORE_EXIT: u64 = 20
 
-/// What the tasks wait for. Each `wait` is false when its task was cancelled.
-priv shareable service Bells {
+/// What the tasks wait for. Each `wait_for_client` is false when its task was cancelled.
+priv shareable service Signals {
     /// There is news for this seat.
-    fn ring(seat: u64)
-    fn wait(seat: u64) -> bool
+    fn notify_client(client_slot: u64)
+    fn wait_for_client(client_slot: u64) -> bool
     /// One of the shells did something.
-    fn output()
-    fn wait_output() -> bool
+    fn notify_output()
+    fn wait_for_output() -> bool
 }
-priv layer Bells.New: Bells {
+priv layer Signals.New: Signals {
     // One ring is enough for whoever looks after it. The last is for the output.
-    let all: Vec<std.sync.Channel<()>> = new_bells()
-    defer end_bells(move all)
-    fn ring(seat: u64) { let _ = all[seat].try_send(()) }
-    fn wait(seat: u64) -> bool { (try all[seat].recv()) is .Ok(_) }
-    fn output() { let _ = all[SEATS].try_send(()) }
-    fn wait_output() -> bool { (try all[SEATS].recv()) is .Ok(_) }
+    let all: Vec<std.sync.Channel<()>> = new_signals()
+    defer release_signals(move all)
+    fn notify_client(client_slot: u64) { let _ = all[client_slot].try_send(()) }
+    fn wait_for_client(client_slot: u64) -> bool { (try all[client_slot].recv()) is .Ok(_) }
+    fn notify_output() { let _ = all[MAX_CLIENTS].try_send(()) }
+    fn wait_for_output() -> bool { (try all[MAX_CLIENTS].recv()) is .Ok(_) }
 }
-priv fn new_bells() -> Vec<std.sync.Channel<()>> {
+priv fn new_signals() -> Vec<std.sync.Channel<()>> {
     let all = Vec.new_linear<std.sync.Channel<()>>()
-    for _ in 0..SEATS + 1 { all.push_linear(std.sync.Channel.new<()>(1)) }
+    for _ in 0..MAX_CLIENTS + 1 { all.push_linear(std.sync.Channel.new<()>(1)) }
     move all
 }
-priv fn end_bells(move all: Vec<std.sync.Channel<()>>) {
-    for bell in move all { std.sync.Channel.release(move bell) }
+priv fn release_signals(move all: Vec<std.sync.Channel<()>>) {
+    for signal in move all { std.sync.Channel.release(move signal) }
 }
-priv layer Seat(seat: u64): worker.Wake, remote.WakeSignal needs { Bells } {
-    fn notify() { Bells.ring(seat) }
-    fn wait() -> bool { Bells.wait(seat) }
+priv layer ClientWake(client_slot: u64): worker.Wake, remote.WakeSignal needs { Signals } {
+    fn notify() { Signals.notify_client(client_slot) }
+    fn wait() -> bool { Signals.wait_for_client(client_slot) }
 }
-priv layer Output: worker.Wake needs { Bells } { fn notify() { Bells.output() } }
+priv layer OutputWake: worker.Wake needs { Signals } { fn notify() { Signals.notify_output() } }
 
-fn serve(place: remote.daemon.Daemon, brief: bool) -> u8 needs {
+fn serve(daemon: remote.daemon.Daemon, exits_with_last_window: bool) -> u8 needs {
     std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Stdio
     std.tasks.Tasks, std.os.Libc, remote.ProcessStarter, pty.PtySys, shell.live.Mac
 } {
-    let lock = match move (try place.lock()) {
-        .Ok(.Some(lock)) => move lock, .Ok(.None) => return 0, .Err(e) => return gives_up(e.reason)
+    let lock = match move (try daemon.lock()) {
+        .Ok(.Some(lock)) => move lock, .Ok(.None) => return 0, .Err(e) => return exit_with_error(e.reason)
     }
     defer std.sys.Fs.Lock.release(move lock)
     // The time tells them from those of an earlier server, which a window may still have.
-    let hub = match move (try shell.live.Hub.open((std.sys.Clock.wall().ns / 1_000_000).to_u64())) {
-        .Ok(hub) => move hub
-        .Err(e) => return gives_up("shells can’t run: $e")
+    let host = match move (try shell.live.Hub.open((std.sys.Clock.wall().ns / 1_000_000).to_u64())) {
+        .Ok(host) => move host
+        .Err(e) => return exit_with_error("shells can’t run: $e")
     }
-    defer shell.live.Hub.close(move hub)
-    let shells = std.sync.Mutex.new(shell.sessions.SessionStore.new())
-    defer close_shells(move shells)
-    let listener = match move (try place.listen()) { .Ok(fd) => move fd, .Err(e) => return gives_up(e.reason) }
+    defer shell.live.Hub.close(move host)
+    let store = std.sync.Mutex.new(shell.sessions.SessionStore.new())
+    defer close_shells(move store)
+    let listener = match move (try daemon.listen()) { .Ok(fd) => move fd, .Err(e) => return exit_with_error(e.reason) }
     defer std.sys.Net.close_quiet(move listener)
-    let own = shell.live.own()
-    let is_old = std.sync.Atomic.new<bool>(false)
-    provide { Bells.New } {
+    let login_shell = shell.live.own()
+    let is_outdated = std.sync.Atomic.new<bool>(false)
+    provide { Signals.New } {
         scope {
             let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for seat in 0..SEATS {
-                all.push_linear(fork { greet_guests(place.hello, shells, hub, own, listener, seat, is_old) })
+            for client_slot in 0..MAX_CLIENTS {
+                all.push_linear(
+                    fork { serve_clients(daemon.hello, store, host, login_shell, listener, client_slot, is_outdated) }
+                )
             }
-            all.push_linear(fork { provide { Output } { shell.live.serve(hub) } })
-            all.push_linear(fork { pass_on(hub, shells) })
-            linger(shells, brief, is_old)
+            all.push_linear(fork { provide { OutputWake } { shell.live.serve(host) } })
+            all.push_linear(fork { forward_shell_events(host, store) })
+            wait_until_idle(store, exits_with_last_window, is_outdated)
             // The tasks wait for things that don't come any more. Terminals close with the process.
             std.sys.Process.exit(0)
             for t in move all { std.tasks.Task.cancel(move t) }
@@ -75,84 +77,92 @@ fn serve(place: remote.daemon.Daemon, brief: bool) -> u8 needs {
     }
     0
 }
-priv fn close_shells(move shells: std.sync.Mutex<shell.sessions.SessionStore>) {
-    let _ = std.sync.Mutex.into_inner(move shells)
+priv fn close_shells(move store: std.sync.Mutex<shell.sessions.SessionStore>) {
+    let _ = std.sync.Mutex.into_inner(move store)
 }
 /// Returns once nobody needs this server any more.
-priv fn linger(
-    shells: std.sync.Mutex<shell.sessions.SessionStore>, brief: bool, is_old: std.sync.Atomic<bool>
+priv fn wait_until_idle(
+    store: std.sync.Mutex<shell.sessions.SessionStore>, exits_with_last_window: bool, is_outdated: std.sync.Atomic<bool>
 ) needs { std.tasks.Tasks } {
     let idle: u64 = 0
-    while idle < LINGER && !is_old.load(.SeqCst) {
-        std.tasks.sleep(std.time.millis(LOOK_MS)) ?? return
-        let is_idle = shells.with { s => s.has_no_clients() && (brief || s.is_empty()) }
+    while idle < IDLE_CHECKS_BEFORE_EXIT && !is_outdated.load(.SeqCst) {
+        std.tasks.sleep(std.time.millis(IDLE_POLL_MS)) ?? return
+        let is_idle = store.with { s => s.has_no_clients() && (exits_with_last_window || s.is_empty()) }
         idle = if is_idle { idle + 1 } else { 0 }
     }
 }
 /// Serves one window after the other.
-priv fn greet_guests(
-    hello: remote.Hello, shells: std.sync.Mutex<shell.sessions.SessionStore>, hub: shell.live.Hub, own: shell.Command
-    listener: std.os.Fd, seat: u64, is_old: std.sync.Atomic<bool>
-) needs { std.sys.Net, std.tasks.Tasks, std.os.Libc, remote.ProcessStarter, Bells } {
+priv fn serve_clients(
+    hello: remote.Hello, store: std.sync.Mutex<shell.sessions.SessionStore>, host: shell.live.Hub
+    login_shell: shell.Command
+    listener: std.os.Fd, client_slot: u64, is_outdated: std.sync.Atomic<bool>
+) needs { std.sys.Net, std.tasks.Tasks, std.os.Libc, remote.ProcessStarter, Signals } {
     remote.daemon.accept_clients(
         listener, hello
         { move stream =>
-            shells.with { mut s => s.add_client(seat) }
-            provide { Seat(seat) } {
+            store.with { mut s => s.add_client(client_slot) }
+            provide { ClientWake(client_slot) } {
                 remote.serve_requests(
-                    move stream, shorter
-                    { move asked =>
-                        answer(hub, shells, own, seat, move asked)
+                    move stream, shorten
+                    { move request =>
+                        handle_request(host, store, login_shell, client_slot, move request)
                         true
                     }
-                    { => shells.with { mut s => (s.flush_id(seat), s.take_updates(seat)) } }
+                    { => store.with { mut s => (s.flush_id(client_slot), s.take_updates(client_slot)) } }
                 )
             }
-            leave(hub, shells, seat)
+            remove_client(host, store, client_slot)
         }
         // A newer app brings a newer server, unless this one has something to lose.
-        { why =>
-            if why is .VersionMismatch { .. } && shells.with({ s => s.is_empty() }) { is_old.store(true, .SeqCst) }
+        { reason =>
+            if reason is .VersionMismatch { .. } && store.with({ s => s.is_empty() }) {
+                is_outdated.store(true, .SeqCst)
+            }
         }
     )
 }
-priv fn answer(
-    hub: shell.live.Hub, shells: std.sync.Mutex<shell.sessions.SessionStore>, own: shell.Command, seat: u64
-    move asked: shell.sessions.Request
-) needs { Bells } {
-    let shell.sessions.Request { request_id: ticket, body: ask } = move asked
-    let settles = ask is .Flush(_)
-    let ask: shell.sessions.RequestBody = match move ask {
-        .Open { group: room, command, stdio: over } => .Open {
-            group: room, command: shell.live.or_own(command, own), stdio: over
+priv fn handle_request(
+    host: shell.live.Hub, store: std.sync.Mutex<shell.sessions.SessionStore>, login_shell: shell.Command
+    client_slot: u64
+    move request: shell.sessions.Request
+) needs { Signals } {
+    let shell.sessions.Request { request_id, body } = move request
+    let settles = body is .Flush(_)
+    let body: shell.sessions.RequestBody = match move body {
+        .Open { group, command, stdio } => .Open {
+            group, command: shell.live.or_own(command, login_shell), stdio
         }
         other => other
     }
-    provide { shell.live.Programs(hub) } { shells.with { mut s => s.handle_request(seat, ticket, ask) } }
-    if settles { Bells.ring(seat) }
-    ring_all(shells)
+    provide { shell.live.Programs(host) } { store.with { mut s => s.handle_request(client_slot, request_id, body) } }
+    if settles { Signals.notify_client(client_slot) }
+    notify_waiting_clients(store)
 }
-priv fn leave(hub: shell.live.Hub, shells: std.sync.Mutex<shell.sessions.SessionStore>, seat: u64) needs { Bells } {
-    provide { shell.live.Programs(hub) } { shells.with { mut s => s.remove_client(seat) } }
-    ring_all(shells)
+priv fn remove_client(
+    host: shell.live.Hub, store: std.sync.Mutex<shell.sessions.SessionStore>, client_slot: u64
+) needs { Signals } {
+    provide { shell.live.Programs(host) } { store.with { mut s => s.remove_client(client_slot) } }
+    notify_waiting_clients(store)
 }
 /// Passes on what the programs do, until its task is cancelled.
-priv fn pass_on(hub: shell.live.Hub, shells: std.sync.Mutex<shell.sessions.SessionStore>) needs { Bells } {
-    provide { shell.live.Programs(hub) } { hear_all(shells) }
+priv fn forward_shell_events(
+    host: shell.live.Hub, store: std.sync.Mutex<shell.sessions.SessionStore>
+) needs { Signals } {
+    provide { shell.live.Programs(host) } { forward_all_events(store) }
 }
-priv fn hear_all(shells: std.sync.Mutex<shell.sessions.SessionStore>) needs { Bells, shell.Shell } {
-    while Bells.wait_output() {
-        for h in move shell.Shell.take_events() { shells.with { mut s => s.on_shell_event(move h) } }
-        ring_all(shells)
+priv fn forward_all_events(store: std.sync.Mutex<shell.sessions.SessionStore>) needs { Signals, shell.Shell } {
+    while Signals.wait_for_output() {
+        for h in move shell.Shell.take_events() { store.with { mut s => s.on_shell_event(move h) } }
+        notify_waiting_clients(store)
     }
 }
-priv fn ring_all(shells: std.sync.Mutex<shell.sessions.SessionStore>) needs { Bells } {
-    for seat in shells.with({ s => s.clients_with_updates() }) { Bells.ring(seat) }
+priv fn notify_waiting_clients(store: std.sync.Mutex<shell.sessions.SessionStore>) needs { Signals } {
+    for client_slot in store.with({ s => s.clients_with_updates() }) { Signals.notify_client(client_slot) }
 }
 /// Instead of a screen that is too long for the stream.
-priv fn shorter(n: shell.sessions.ServerMessage) -> shell.sessions.ServerMessage {
+priv fn shorten(n: shell.sessions.ServerMessage) -> shell.sessions.ServerMessage {
     match n {
-        .Screen { group: room, id, size, .. } => .Screen { group: room.clone(), id, size, bytes: [] }
+        .Screen { group, id, size, .. } => .Screen { group: group.clone(), id, size, bytes: [] }
         .Opened { .. } | .Refused { .. } | .GroupShells { .. } | .Resized { .. } | .ShellEvent { .. } => n.clone()
     }
 }
