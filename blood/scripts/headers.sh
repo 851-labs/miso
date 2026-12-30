@@ -18,7 +18,10 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
     deps: [
         Dep { name: "ui", allow_ffi: true }, Dep { name: "kit", allow_ffi: true }
+        Dep { name: "disk", allow_ffi: true, caps: [.Fs] }
         Dep { name: "miso_code.server.changes", allow_ffi: true, caps: [.Clock, .Fs, .Process] }
+        Dep { name: "miso_code.server.images", allow_ffi: true, caps: [.Fs] }
+        Dep { name: "miso_text.server.project", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Scheduler] }
         Dep { name: "file_explorer.server.browser.mac", allow_ffi: true, caps: [.Fs] }
     ]
 }
@@ -32,6 +35,9 @@ fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("ui_types.metal.inc", ui.engine.abi_metal_header())?
     std.sys.write_text("kit.h", kit.records_c_header())?
     std.sys.write_text("changes.h", miso_code.server.changes.records_c_header())?
+    std.sys.write_text("disk.h", disk.records_c_header())?
+    std.sys.write_text("images.h", miso_code.server.images.records_c_header())?
+    std.sys.write_text("project.h", miso_text.server.project.records_c_header())?
     std.sys.write_text("files.h", file_explorer.server.browser.mac.records_c_header())?
 }
 END
@@ -49,5 +55,8 @@ put ui_types.h pkg/ui/mac/ui_types.h
 put ui_types.metal.inc pkg/ui/mac/ui_types.metal.inc
 put kit.h pkg/kit/pickers/records_gen.h
 put changes.h apps/code/server/changes/records_gen.h
+put disk.h pkg/disk/records_gen.h
+put images.h apps/code/server/images/records_gen.h
+put project.h apps/text/server/project/records_gen.h
 put files.h apps/blocks/plugins/file-explorer/server/browser/mac/records_gen.h
 echo "ok: headers"

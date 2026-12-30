@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "records_gen.h"
 
 static NSString *text_of(const uint8_t *path, size_t length) {
     return [[NSString alloc] initWithBytes:path length:length encoding:NSUTF8StringEncoding];
@@ -33,9 +34,9 @@ void project_reveal(const uint8_t *path, size_t length) {
 }
 
 // The size of an image in pixels, as it is shown: an image can say that it has to be turned. Doesn't decode it.
-bool project_image_size(const uint8_t *bytes, size_t length, uint32_t *size, size_t count) {
+bool project_image_size(const uint8_t *bytes, size_t length, ImageSize *size, size_t count) {
     @autoreleasepool {
-        if (count != 2) return false;
+        if (count != 1) return false;
         NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:length freeWhenDone:NO];
         CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
         if (!source) return false;
@@ -47,8 +48,7 @@ bool project_image_size(const uint8_t *bytes, size_t length, uint32_t *size, siz
         if (width == 0 || height == 0) return false;
         // From 5 on, the sides change places.
         bool turned = [facts[(__bridge NSString *)kCGImagePropertyOrientation] unsignedIntValue] >= 5;
-        size[0] = turned ? height : width;
-        size[1] = turned ? width : height;
+        *size = (ImageSize){.width = turned ? height : width, .height = turned ? width : height};
         return true;
     }
 }

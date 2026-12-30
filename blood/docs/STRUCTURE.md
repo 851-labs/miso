@@ -307,7 +307,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell/server` | The program that runs them, for all apps | `app_support`, `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
 | `pkg/shell/remote` | The client of an app for that connection | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
-| `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | nothing, and `test_disks` in tests |
+| `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | `abi`, and `test_disks` in tests |
 | `pkg/file_clipboard` | Files on the clipboard: what an app can ask of it | nothing |
 | `pkg/file_clipboard/live` | The clipboard of this Mac | `file_clipboard` |
 | `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |

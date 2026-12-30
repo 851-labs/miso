@@ -27,8 +27,8 @@ static void post_progress(Copy *c) {
     if (time - c->last < 100000000) return;
     c->last = time;
     MisoEvent *n = [MisoEvent kind:EVENT_COPIED request_id:c->request_id];
-    [n number:c->bytes];
-    [n number:c->items];
+    n->facts.size = c->bytes;
+    n->facts.items = c->items;
     [(__bridge MisoFiles *)c->files post:n];
 }
 static int on_copy(int what, int stage, copyfile_state_t state, const char *from, const char *to, void *context) {
@@ -313,9 +313,9 @@ static int open_both_items(MisoFiles *f, const char *a, OpenItem *x, const char 
 //
 // `copyfile` could do whole folders, but it gives a folder its permissions first, and then can't fill a read-only one.
 int32_t files_copy(uint64_t handle, uint64_t request_id, const uint8_t *from, size_t from_length, const uint8_t *to,
-                   size_t to_length, uint64_t *copied, size_t count) {
+                   size_t to_length, CopyCount *copied, size_t count) {
     @autoreleasepool {
-        if (count != 2) return EINVAL;
+        if (count != 1) return EINVAL;
         NSString *a = text_of(from, from_length), *b = text_of(to, to_length);
         MisoFiles *f = files_of(handle);
         OpenItem x, y;
@@ -349,8 +349,7 @@ int32_t files_copy(uint64_t handle, uint64_t request_id, const uint8_t *from, si
         // Two names that are one on this disk.
         if (why == EEXIST) why = ENAMETOOLONG;
         if (why) return why;
-        copied[0] = of.bytes;
-        copied[1] = of.items;
+        *copied = (CopyCount){.bytes = of.bytes, .items = of.items};
         return 0;
     }
 }
@@ -416,10 +415,10 @@ int32_t files_fits(uint64_t handle, uint64_t request_id, const uint8_t *path, si
     }
 }
 
-// How much there is to copy: bytes and items. 0, or why it can't be counted.
-int32_t files_count(uint64_t handle, uint64_t request_id, const uint8_t *path, size_t length, uint64_t *out, size_t count) {
+// How much there is to copy. 0, or why it can't be counted.
+int32_t files_count(uint64_t handle, uint64_t request_id, const uint8_t *path, size_t length, CopyCount *out, size_t count) {
     @autoreleasepool {
-        if (count != 2) return EINVAL;
+        if (count != 1) return EINVAL;
         MisoFiles *f = files_of(handle);
         NSString *top = text_of(path, length);
         OpenItem h;
@@ -434,8 +433,7 @@ int32_t files_count(uint64_t handle, uint64_t request_id, const uint8_t *path, s
             return 0;
         });
         close_item(&h);
-        out[0] = bytes;
-        out[1] = items;
+        *out = (CopyCount){.bytes = bytes, .items = items};
         return why;
     }
 }
@@ -608,11 +606,11 @@ int32_t files_remove_placeholder(uint64_t handle, const uint8_t *from, size_t fr
 
 // Opens the file `id`, also a link itself, to change what belongs to it: 0, or why not. What can't be read can't be
 // opened. Then `file` is -1. Unless this is 0, there is nothing to close.
-static int open_only(MisoFiles *f, const char *path, const uint64_t *id, OpenItem *h, int *file) {
+static int open_only(MisoFiles *f, const char *path, const FileIdentity *id, OpenItem *h, int *file) {
     *file = -1;
     int why = open_item(f, path, h);
     if (why) return why;
-    bool is_it = id[0] == (uint64_t)(uint32_t)h->it.st_dev && id[1] == number_of(&h->it, item_has_made_up_ids(h));
+    bool is_it = id->volume == (uint64_t)(uint32_t)h->it.st_dev && id->number == number_of(&h->it, item_has_made_up_ids(h));
     if (!is_it) why = ESTALE;
     // It has another name somewhere, perhaps outside, and what changes here changes there too.
     else if (!S_ISDIR(h->it.st_mode) && h->it.st_nlink > 1) why = EMLINK;
@@ -621,11 +619,11 @@ static int open_only(MisoFiles *f, const char *path, const uint64_t *id, OpenIte
     if (why) close_item(h);
     return why;
 }
-int32_t files_lock(uint64_t handle, const uint8_t *path, size_t length, bool on, const uint64_t *id, size_t count) {
+int32_t files_lock(uint64_t handle, const uint8_t *path, size_t length, bool on, const FileIdentity *id, size_t count) {
     @autoreleasepool {
         OpenItem h;
         int file;
-        if (count != 2 || !id[1]) return EINVAL;
+        if (count != 1 || !id->number) return EINVAL;
         int why = open_only(files_of(handle), text_of(path, length).UTF8String, id, &h, &file);
         if (why) return why;
         uint32_t flags = on ? h.it.st_flags | UF_IMMUTABLE : h.it.st_flags & ~(uint32_t)UF_IMMUTABLE;
@@ -658,13 +656,13 @@ static bool write_tags(NSArray<NSString *> *tags, uint8_t *out, size_t room, siz
 // and what was there before the job. A file that has exactly the first gets the second, in its order. Each tag is
 // "Red\n6" with a 0 after it. `tag_text` gets the tags that it had and those that it has now, and `used` where each of the two ends.
 int32_t files_tag(uint64_t handle, const uint8_t *path, size_t length, const uint8_t *add, size_t add_length,
-                  const uint8_t *drop, size_t drop_length, const uint8_t *before, size_t before_length, const uint64_t *id, size_t count, uint8_t *tag_text, size_t tag_text_length, uint64_t *used,
+                  const uint8_t *drop, size_t drop_length, const uint8_t *before, size_t before_length, const FileIdentity *id, size_t count, uint8_t *tag_text, size_t tag_text_length, uint64_t *used,
                   size_t used_length) {
     @autoreleasepool {
         static const char *const NAME = "com.apple.metadata:_kMDItemUserTags";
         OpenItem h;
         int file;
-        if (count != 2 || !id[1] || used_length != 2) return EINVAL;
+        if (count != 1 || !id->number || used_length != 2) return EINVAL;
         int why = open_only(files_of(handle), text_of(path, length).UTF8String, id, &h, &file);
         if (why) return why;
         close_item(&h);
@@ -740,12 +738,12 @@ static int hide_ending(int file, bool on, uint64_t *was) {
                      : fsetxattr(file, XATTR_FINDERINFO_NAME, finder, sizeof finder, 0, 0);
     return done == 0 || errno == ENOATTR ? 0 : errno;
 }
-int32_t files_hide_ending(uint64_t handle, const uint8_t *path, size_t length, bool on, const uint64_t *id, size_t count, uint64_t *was,
+int32_t files_hide_ending(uint64_t handle, const uint8_t *path, size_t length, bool on, const FileIdentity *id, size_t count, uint64_t *was,
                           size_t was_length) {
     @autoreleasepool {
         OpenItem h;
         int file;
-        if (count != 2 || !id[1] || was_length != 1) return EINVAL;
+        if (count != 1 || !id->number || was_length != 1) return EINVAL;
         int why = open_only(files_of(handle), text_of(path, length).UTF8String, id, &h, &file);
         if (why) return why;
         close_item(&h);
@@ -783,11 +781,11 @@ static int comment(int file, NSString *text, NSString *expected, uint8_t *old, s
     return fsetxattr(file, NAME, data.bytes, data.length, 0, 0) == 0 ? 0 : errno;
 }
 int32_t files_comment(uint64_t handle, const uint8_t *path, size_t length, const uint8_t *text, size_t text_length,
-                      const uint8_t *was, size_t was_length, const uint64_t *id, size_t count, uint8_t *old, size_t old_length, uint64_t *used, size_t used_length) {
+                      const uint8_t *was, size_t was_length, const FileIdentity *id, size_t count, uint8_t *old, size_t old_length, uint64_t *used, size_t used_length) {
     @autoreleasepool {
         OpenItem h;
         int file;
-        if (count != 2 || !id[1] || used_length != 1) return EINVAL;
+        if (count != 1 || !id->number || used_length != 1) return EINVAL;
         int why = open_only(files_of(handle), text_of(path, length).UTF8String, id, &h, &file);
         if (why) return why;
         close_item(&h);
@@ -1003,7 +1001,7 @@ static int remove_at(Removal *r, int folder, const char *name, const char *path,
 // `deletion.blood` says what may be given to this. 0, or the first thing that went wrong: the rest is gone. `id` is the
 // disk and the file that it has to be, or nothing for any. No folder on the way may be a link.
 int32_t files_remove(uint64_t handle, uint64_t request_id, uint64_t how, const uint8_t *path, size_t length,
-                     const uint8_t *copy, size_t copy_length, const uint64_t *id, size_t count) {
+                     const uint8_t *copy, size_t copy_length, const FileIdentity *id, size_t count) {
     @autoreleasepool {
         NSString *at = text_of(path, length), *other = text_of(copy, copy_length);
         if (disk_wanted(&id, count) || how > DELETE_MOVED || (how == DELETE_MOVED) != (other.length > 0)) return EINVAL;
@@ -1016,7 +1014,7 @@ int32_t files_remove(uint64_t handle, uint64_t request_id, uint64_t how, const u
         if (why) return why;
         bool made_up = item_has_made_up_ids(&h);
         if (how == DELETE_TEMPORARY && !item_is_ours(h.name)) why = EPERM;
-        if (id && (id[0] != (uint64_t)(uint32_t)h.it.st_dev || id[1] != number_of(&h.it, made_up))) why = ESTALE;
+        if (id && (id->volume != (uint64_t)(uint32_t)h.it.st_dev || id->number != number_of(&h.it, made_up))) why = ESTALE;
         if (why == 0 && (fstat(h.folder, &parent) != 0 || fstatfs(h.folder, &volume) != 0)) why = errno;
         // The app and the person need it, also if it was named in an alert.
         if (why == 0 && sandbox_is_immovable(f, &h.it)) why = EPERM;

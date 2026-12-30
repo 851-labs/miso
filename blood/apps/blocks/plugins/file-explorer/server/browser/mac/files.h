@@ -14,10 +14,10 @@ enum {
     EVENT_MOVED = 3,    // the text is the new path
     EVENT_FAILED = 4,   // `extra` is the number of what went wrong
     EVENT_FOUND = 5,    // one item
-    EVENT_DETAILS = 6,  // one item, numbers and other texts: `files_details`
-    EVENT_MEASURED = 7, // size, size on the disk, items
-    EVENT_VOLUMES = 8,  // an item for each volume, and as many numbers: what it is
-    EVENT_FREE_SPACE = 9, // free, total
+    EVENT_DETAILS = 6,  // one item, facts and other texts: `files_details`
+    EVENT_MEASURED = 7, // facts: size, size on the disk, items
+    EVENT_VOLUMES = 8,  // an item for each volume, and as many `volume_kinds`
+    EVENT_FREE_SPACE = 9, // facts: free, total
     EVENT_COPIED = 10,  // bytes and items of a job so far
     EVENT_DONE = 11,    // opened or ejected
     EVENT_APPS = 12,    // path and title of each, with a 0 after both; `extra` is 1 if the first is the usual one
@@ -36,11 +36,11 @@ enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_EXTENSION_HIDD
 @interface MisoEvent : NSObject {
 @public
     uint64_t kind, request_id, extra;
-    // `DiskItem`s, other numbers, and the texts of both.
-    NSMutableData *items, *numbers, *text;
+    DiskEventFacts facts;
+    // `DiskItem`s, what each volume is, and texts.
+    NSMutableData *items, *volume_kinds, *text;
 }
 + (MisoEvent *)kind:(uint64_t)kind request_id:(uint64_t)request_id;
-- (void)number:(uint64_t)n;
 // Without a length: the texts of an item have theirs in its `DiskItem`.
 - (void)chars:(const char *)text;
 @end
@@ -174,8 +174,8 @@ bool item_is_ours(const char *name);
 // From `pkg/disk`, which says what they do.
 bool disk_makes_up(const struct statfs *volume);
 uint64_t disk_number(uint64_t inode, bool is_empty, struct timespec born, bool made_up);
-int disk_wanted(const uint64_t **id, size_t count);
-int disk_open(const char *path, const uint64_t *id, int *folder, struct stat *it);
+int disk_wanted(const FileIdentity **id, size_t count);
+int disk_open(const char *path, const FileIdentity *id, int *folder, struct stat *it);
 static inline uint64_t number_of(const struct stat *it, bool made_up) {
     return disk_number(it->st_ino, S_ISREG(it->st_mode) && it->st_size == 0, it->st_birthtimespec, made_up);
 }

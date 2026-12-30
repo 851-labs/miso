@@ -363,15 +363,17 @@ int32_t files_item(uint64_t handle, const uint8_t *path, size_t length, DiskItem
 }
 
 // The volume and number of what is at a path, and nothing else of it. 0, or why not.
-int32_t files_id(uint64_t handle, const uint8_t *path, size_t length, uint64_t *id, size_t count) {
+int32_t files_id(uint64_t handle, const uint8_t *path, size_t length, FileIdentity *id, size_t count) {
     @autoreleasepool {
         const char *at = text_of(path, length).UTF8String;
         OpenItem h;
-        if (count != 2) return EINVAL;
+        if (count != 1) return EINVAL;
         int why = open_item_through_links(files_of(handle), at, &h);
         if (why) return why;
-        id[0] = (uint64_t)(uint32_t)h.it.st_dev;
-        id[1] = number_of(&h.it, item_has_made_up_ids(&h));
+        *id = (FileIdentity){
+            .volume = (uint64_t)(uint32_t)h.it.st_dev,
+            .number = number_of(&h.it, item_has_made_up_ids(&h)),
+        };
         close_item(&h);
         return 0;
     }

@@ -131,23 +131,20 @@ static NSString *version_of(int folder) {
 }
 static void add_details(MisoEvent *n, const OpenItem *h, int file, NSString *asked) {
     const struct stat it = h->it;
-    [n number:it.st_mode & 07777];
+    n->facts.mode = it.st_mode & 07777;
     id comment = file < 0 ? nil : property_of(file, "com.apple.metadata:kMDItemFinderComment");
     id from = file < 0 ? nil : property_of(file, "com.apple.metadata:kMDItemWhereFroms");
     NSMutableArray<NSString *> *sources = [NSMutableArray new];
     if ([from isKindOfClass:NSArray.class])
         for (id one in from)
             if ([one isKindOfClass:NSString.class] && [one length]) [sources addObject:one];
-    [n number:sources.count];
+    n->facts.source_count = sources.count;
     uint8_t finder[32] = {0};
     if (file >= 0) fgetxattr(file, XATTR_FINDERINFO_NAME, finder, sizeof finder, 0, 0);
-    [n number:S_ISLNK(it.st_mode) ? 0 : finder[9] >> 4 & 1];
+    n->facts.hides_extension = S_ISLNK(it.st_mode) ? 0 : finder[9] >> 4 & 1;
     struct statfs disk;
     if (S_ISDIR(it.st_mode) && file >= 0 && fstatfs(file, &disk) == 0 && strcmp(disk.f_mntonname, asked.UTF8String) == 0) {
         add_free_space(n, asked);
-    } else {
-        [n number:0];
-        [n number:0];
     }
     char room[1024];
     struct passwd user, *has_user = NULL;
@@ -320,9 +317,9 @@ void files_measure(uint64_t handle, uint64_t request_id, const uint8_t *path, si
                 return;
             }
             MisoEvent *n = [MisoEvent kind:EVENT_MEASURED request_id:request_id];
-            [n number:size];
-            [n number:on_disk];
-            [n number:items];
+            n->facts.size = size;
+            n->facts.on_disk = on_disk;
+            n->facts.items = items;
             [f post:n];
         });
     }
@@ -337,7 +334,6 @@ static void post_volumes(MisoFiles *f, NSString *within) {
         NSURLVolumeIsRemovableKey, NSURLVolumeIsRootFileSystemKey
     ];
     MisoEvent *n = [MisoEvent kind:EVENT_VOLUMES request_id:0];
-    NSMutableArray<NSNumber *> *whats = [NSMutableArray new];
     // Doesn't wait for a server that is away.
     struct statfs *all;
     int count = getmntinfo_r_np(&all, MNT_NOWAIT);
@@ -357,10 +353,10 @@ static void post_volumes(MisoFiles *f, NSString *within) {
             if (!root && [is[NSURLVolumeIsInternalKey] boolValue]) what = DISK_INTERNAL;
         }
         if (item_read_visible(f, n, path.UTF8String) != 0) continue;
-        [whats addObject:@(what | (root ? 0 : DISK_CAN_EJECT))];
+        if (!root) what |= DISK_CAN_EJECT;
+        [n->volume_kinds appendBytes:&what length:sizeof what];
     }
     if (count > 0) free(all);
-    for (NSNumber *what in whats) [n number:what.unsignedLongLongValue];
     [f post:n];
 }
 // Tells of the disks now, and again when one comes or goes.
@@ -740,15 +736,17 @@ void files_clock(DiskClock *out, size_t count) {
     *out = (DiskClock){.now = now, .utc_offset_seconds = here.tm_gmtoff};
 }
 
-// When a process began, or 0 if there is none, and what time it is, in microseconds.
-void files_began(uint64_t process, uint64_t *out, size_t count) {
-    if (count != 2) return;
+// When a process began, and what time it is.
+void files_began(uint64_t process, ProcessTimes *out, size_t count) {
+    if (count != 1) return;
     struct kinfo_proc about;
     size_t size = sizeof about;
     int which[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)process};
     memset(&about, 0, sizeof about);
     bool found = process <= INT32_MAX && sysctl(which, 4, &about, &size, NULL, 0) == 0 && size > 0;
     struct timeval began = about.kp_proc.p_starttime;
-    out[0] = found ? (uint64_t)began.tv_sec * 1000000 + (uint64_t)began.tv_usec : 0;
-    out[1] = clock_gettime_nsec_np(CLOCK_REALTIME) / 1000;
+    *out = (ProcessTimes){
+        .began_us = found ? (uint64_t)began.tv_sec * 1000000 + (uint64_t)began.tv_usec : 0,
+        .now_us = clock_gettime_nsec_np(CLOCK_REALTIME) / 1000,
+    };
 }
