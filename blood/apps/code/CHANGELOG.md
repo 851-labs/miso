@@ -1,5 +1,9 @@
 # Changelog of Miso Code
 
+## Unreleased
+
+- Fixed: if Miso Code’s server crashed, an agent could stay open for as long as nobody opened the app. Now another server starts by itself after a moment: work that goes on is finished and kept, and the rest ends.
+
 ## 0.4.0 · 2026-12-29
 
 - Deleting a chat deletes the conversation in Claude Code, Codex or OpenCode too, so it can’t be resumed in a terminal either. What you did there without Miso Code stays.
