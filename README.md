@@ -20,8 +20,6 @@ cd miso/blood-gpu
 
 [docs/TOOLS.md](blood-gpu/docs/TOOLS.md) has the other commands. `./b pixelbook` shows the controls that the apps are made of.
 
-[site](site/) is the documentation of an earlier Miso with a server in Rust, which isn't here any more.
-
 ## License
 
 [MIT](LICENSE) © 2026 851 Labs
