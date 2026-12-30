@@ -1,7 +1,7 @@
 #!/bin/sh
 # Signs an app with the Developer ID, has Apple look at it, and makes the two files of a release: the zip, which the
 # app brings itself up to date with, and the disk image for people. The app is never started here.
-# Usage: scripts/release/make.sh NAME.app FILE OUT
+# Usage: scripts/release/make.sh NAME.app FILE OUT [--zip-only], without the disk image for a snapshot
 # FILE is the name without its ending. TEAM, KEYCHAIN_FOLDER, APPLE_API_KEY_ID and APPLE_API_ISSUER_ID come from the
 # environment.
 set -eu
@@ -34,6 +34,7 @@ notarize "$work/app.zip"
 xcrun stapler staple -q "$app"
 spctl --assess --type execute --verbose "$app"
 ditto -c -k --keepParent "$app" "$out/$file.zip"
+if [ "${4:-}" = --zip-only ]; then exit 0; fi
 
 mkdir "$work/disk"
 ditto "$app" "$work/disk/$name.app"
