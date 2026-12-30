@@ -1,102 +1,111 @@
 /// The task that looks for new versions: a little after the start and then every few hours, or when the person asks.
 ///
-///     let place = updates.live.Place.of(app, program, folder)
-///     let (line, way) = updates.live.line()
-///     provide { updates.live.MacTools } {
+///     let installation = updates.live.Installation.locate(app, program, folder)
+///     let (client_end, worker_end) = updates.live.open_channel()
+///     provide { updates.live.NativeUpdateTools } {
 ///         scope {
-///             let looking = fork { updates.live.serve(way, place) }
-///             defer std.tasks.Task.cancel(move looking)
+///             let updating = fork { updates.live.run_worker(worker_end, installation) }
+///             defer std.tasks.Task.cancel(move updating)
 ///             ..
 ///         }
-///         if ready { let _ = place.finish(reopens) }
+///         if is_ready { let _ = installation.install(should_reopen) }
 ///     }
-///     line.close(move way)
+///     client_end.close(move worker_end)
 namespace updates.live
 
 /// The start of the app has better things to do.
-priv const FIRST_MS: u64 = 10_000
-priv const EVERY_MS: u64 = 14_400_000
+priv const FIRST_CHECK_DELAY_MS: u64 = 10_000
+priv const CHECK_INTERVAL_MS: u64 = 14_400_000
 /// After a failure sooner, and later each time.
-priv const AGAIN_MS: u64 = 600_000
+priv const RETRY_DELAY_MS: u64 = 600_000
 /// The list with all releases is far from that.
-priv const LONGEST_LIST: u64 = 65_536
+priv const MAX_LIST_BYTES: u64 = 65_536
 
-pub fn line() -> (
-    worker.ClientEnd<updates.Ask, updates.Heard>, std.sync.Channel<worker.WorkerEnd<updates.Ask, updates.Heard>>
+pub fn open_channel() -> (
+    worker.ClientEnd<updates.Request, updates.Response>
+    std.sync.Channel<worker.WorkerEnd<updates.Request, updates.Response>>
 ) {
-    worker.open<updates.Ask, updates.Heard>()
+    worker.open<updates.Request, updates.Response>()
 }
-/// Asks the task. It takes the place of an earlier question of the same kind.
-pub fn ask(line: worker.ClientEnd<updates.Ask, updates.Heard>, what: updates.Ask) {
-    line.send_latest(what, { old => (old is .Look) == (what is .Look) })
+/// Sends a request to the task. It replaces an earlier one of the same kind that still waits.
+pub fn send_request(client_end: worker.ClientEnd<updates.Request, updates.Response>, request: updates.Request) {
+    client_end.send_latest(request, { old => (old is .CheckNow) == (request is .CheckNow) })
 }
 
-struct Work {
-    place: Place
-    ours: bool = false
-    automatic: bool = false
+struct UpdaterState {
+    installation: Installation
+    is_official: bool = false
+    is_automatic: bool = false
     /// When it looks by itself again.
-    due: u64
-    failed: u64 = 0
+    next_check_ms: u64
+    failure_count: u64 = 0
     /// What waits in the folder.
-    ready: Option<updates.Version> = .None
+    ready_version: Option<updates.Version> = .None
 }
 
-/// Works until the line is closed or the task is cancelled.
-pub fn serve(
-    way: std.sync.Channel<worker.WorkerEnd<updates.Ask, updates.Heard>>, place: Place
-) needs { std.sys.Fs, std.sys.Clock, worker.Wake, Tools } {
-    let far = way.recv() ?? return
+/// Works until the channel is closed or the task is cancelled.
+pub fn run_worker(
+    worker_end: std.sync.Channel<worker.WorkerEnd<updates.Request, updates.Response>>, installation: Installation
+) needs { std.sys.Fs, std.sys.Clock, worker.Wake, UpdateTools } {
+    let worker_end = worker_end.recv() ?? return
     // What an earlier run left there is not known to be whole.
-    place.clear()
-    let ours = !place.bundle.is_empty() && Tools.is_ours(place.bundle, place.app)
-    let w = Work { place: place.clone(), ours, due: worker.now_ms() + FIRST_MS }
+    installation.clear_staging()
+    let has_bundle = !installation.bundle.is_empty()
+    let is_official = has_bundle && UpdateTools.is_signed_by_us(installation.bundle, installation.app)
+    let w = UpdaterState {
+        installation: installation.clone(), is_official, next_check_ms: worker.now_ms() + FIRST_CHECK_DELAY_MS
+    }
     loop {
-        let asked = match move far.next_within(w.waits()) {
-            .Job(.Look) => true
-            .Job(.Automatic(on)) => {
-                w.automatic = on
+        let was_requested = match move worker_end.next_within(w.wait_ms()) {
+            .Job(.CheckNow) => true
+            .Job(.SetAutomatic(is_automatic)) => {
+                w.is_automatic = is_automatic
                 continue
             }
             .TimedOut => false
             .Closed => break
         }
-        if !asked && !w.is_due() { continue }
-        let news = w.look()
-        if asked || news is .Ready(_) { far.post(updates.Heard { news, asked }) }
+        if !was_requested && !w.is_due() { continue }
+        let status = w.check()
+        if was_requested || status is .Ready(_) { worker_end.post(updates.Response { status, was_requested }) }
     }
-    worker.WorkerEnd.release<updates.Ask, updates.Heard>(move far)
+    worker.WorkerEnd.release<updates.Request, updates.Response>(move worker_end)
 }
-priv fn Work.may_look(w: Work) -> bool { w.ours && w.automatic }
-priv fn Work.is_due(w: Work) -> bool needs { std.sys.Clock } { w.may_look() && worker.now_ms() >= w.due }
-priv fn Work.waits(w: Work) -> u64 needs { std.sys.Clock } {
+priv fn UpdaterState.can_check(w: UpdaterState) -> bool { w.is_official && w.is_automatic }
+priv fn UpdaterState.is_due(w: UpdaterState) -> bool needs { std.sys.Clock } {
+    w.can_check() && worker.now_ms() >= w.next_check_ms
+}
+priv fn UpdaterState.wait_ms(w: UpdaterState) -> u64 needs { std.sys.Clock } {
     let now = worker.now_ms()
-    if !w.may_look() { EVERY_MS } else if w.due > now { w.due - now } else { 0 }
+    if !w.can_check() { CHECK_INTERVAL_MS } else if w.next_check_ms > now { w.next_check_ms - now } else { 0 }
 }
-fn Work.look(mut w: Work) -> updates.News needs { std.sys.Fs, std.sys.Clock, Tools } {
-    let news = w.find()
-    if news is .Failed(_) { w.failed += 1 } else { w.failed = 0 }
-    let wait = if w.failed == 0 { EVERY_MS } else { std.num.min(AGAIN_MS * w.failed, EVERY_MS) }
-    w.due = worker.now_ms() + wait
-    news
+fn UpdaterState.check(mut w: UpdaterState) -> updates.UpdateStatus needs { std.sys.Fs, std.sys.Clock, UpdateTools } {
+    let status = w.find_update()
+    if status is .Failed(_) { w.failure_count += 1 } else { w.failure_count = 0 }
+    let wait = if w.failure_count == 0 { CHECK_INTERVAL_MS } else {
+        std.num.min(RETRY_DELAY_MS * w.failure_count, CHECK_INTERVAL_MS)
+    }
+    w.next_check_ms = worker.now_ms() + wait
+    status
 }
-priv fn Work.find(mut w: Work) -> updates.News needs { std.sys.Fs, Tools } {
-    if !w.ours { return .Failed(.NotOurs) }
-    let list = Tools.read(w.place.app.list_url(), LONGEST_LIST) ?? return w.kept(.Unreachable)
-    match w.place.app.newest(list, w.ready ?? w.place.app.version) {
-        .Unreadable => w.kept(.Unreachable)
-        .Latest => if w.ready is .Some(v) { .Ready(v) } else { .Latest }
-        .Newer(o) => {
-            if !Tools.may_change(w.place.bundle) { return w.kept(.NotAllowed) }
+priv fn UpdaterState.find_update(mut w: UpdaterState) -> updates.UpdateStatus needs { std.sys.Fs, UpdateTools } {
+    if !w.is_official { return .Failed(.NotOurs) }
+    let url = w.installation.app.list_url()
+    let list = UpdateTools.fetch_text(url, MAX_LIST_BYTES) ?? return w.ready_or_failed(.Unreachable)
+    match w.installation.app.newest(list, w.ready_version ?? w.installation.app.version) {
+        .Malformed => w.ready_or_failed(.Unreachable)
+        .UpToDate => if w.ready_version is .Some(v) { .Ready(v) } else { .UpToDate }
+        .Newer(release) => {
+            if !UpdateTools.can_replace(w.installation.bundle) { return w.ready_or_failed(.NotAllowed) }
             // The one that waits makes room for it.
-            w.ready = .None
-            if w.place.load(o) is .Some(why) { return .Failed(why) }
-            w.ready = .Some(o.version)
-            .Ready(o.version)
+            w.ready_version = .None
+            if w.installation.prepare(release) is .Some(error) { return .Failed(error) }
+            w.ready_version = .Some(release.version)
+            .Ready(release.version)
         }
     }
 }
 /// One that is ready stays so without the network.
-priv fn Work.kept(w: Work, why: updates.Why) -> updates.News {
-    if w.ready is .Some(v) { .Ready(v) } else { .Failed(why) }
+priv fn UpdaterState.ready_or_failed(w: UpdaterState, error: updates.UpdateError) -> updates.UpdateStatus {
+    if w.ready_version is .Some(v) { .Ready(v) } else { .Failed(error) }
 }
