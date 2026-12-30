@@ -1,5 +1,5 @@
 #!/bin/sh
-# Prints the path of the compiler that workspace.blood names, and first installs it into blood-gpu/.toolchain,
+# Prints the path of the compiler that workspace.blood names, and first installs it into blood/.toolchain,
 # away from ~/.blood, if it isn't there. The checksum is that version's.
 set -eu
 sha256=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
