@@ -16,7 +16,7 @@ priv const EVENT_WAIT_NS: u64 = 40_000_000
 /// A program that is heard, and all that this server remembers of it meanwhile.
 priv linear struct AgentConnection {
     process: miso_code.server.agent_process.AgentProcess
-    adapter: miso_code.server.harness.Talk
+    adapter: miso_code.server.harness.Adapter
     transport: miso_code.server.harness.Transport
     title: str
     /// The name of the turn's message.
@@ -50,17 +50,17 @@ priv fn AgentConnection.close(move c: AgentConnection) needs { std.sys.Fs, std.s
 fn follow_agent(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
     turn: miso_code.server.state.TurnJob
-    request: miso_code.server.harness.Order
+    request: miso_code.server.harness.TurnRequest
     move process: miso_code.server.agent_process.AgentProcess, password: str
 ) -> RunResult needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, miso_code.server.state.Signals
     miso_code.server.images.ImageCalls
 } {
-    let adapter = miso_code.server.harness.Talk.new(request)
-    for id in sent_steer_ids(process) { adapter.gave(id, message_id_seed(request.name, id)) }
+    let adapter = miso_code.server.harness.Adapter.new(request)
+    for id in sent_steer_ids(process) { adapter.mark_sent(id, message_id_seed(request.message_uuid, id)) }
     let c = AgentConnection {
         process: move process, adapter: move adapter, transport: miso_code.server.harness.transport(request.harness)
-        title: request.harness.title(), message_uuid: request.name.clone(), password: password.clone()
+        title: request.harness.title(), message_uuid: request.message_uuid.clone(), password: password.clone()
         bytes_saved: if turn.resumed_process is .Some(resumed) { resumed.bytes_saved } else { 0 }
         has_caught_up: turn.resumed_process is .None
         last_output_ms: worker.now_ms()
@@ -102,11 +102,11 @@ priv fn AgentConnection.should_kill(
     // One that was over for the earlier server is so for this one, and still writes down its session.
     let may_stop = c.has_caught_up && c.interrupt_deadline_ms == 0 && !(c.is_over && turn.is_over)
     if may_stop && !miso_code.server.state.is_wanted(server, turn.run_id) {
-        let last = c.adapter.farewell()
-        if c.is_over || last.answer.is_empty() && last.calls.is_empty() { return true }
+        let last = c.adapter.interrupt()
+        if c.is_over || last.reply.is_empty() && last.http_requests.is_empty() { return true }
         c.interrupt_deadline_ms = now + INTERRUPT_TIMEOUT_MS
-        if c.opencode_server is .Some(there) { let _ = there.send_all(last.calls, mut c.adapter) }
-        if !c.process.send("farewell", last.answer) { return true }
+        if c.opencode_server is .Some(there) { let _ = there.send_all(last.http_requests, mut c.adapter) }
+        if !c.process.send("farewell", last.reply) { return true }
     }
     c.interrupt_deadline_ms > 0 && now > c.interrupt_deadline_ms || c.is_over && now > c.exit_deadline_ms
 }
@@ -122,16 +122,16 @@ priv fn AgentConnection.send_waiting_messages(
     if !c.has_caught_up || c.is_over || !c.adapter.can_steer() { return }
     for one in miso_code.server.state.take_steer_messages(server, turn.run_id) {
         let output = match prepare_steer(server, writer, turn, one) {
-            .None => c.adapter.declined(one.id)
+            .None => c.adapter.mark_declined(one.id)
             .Some(message) => c.adapter.steer(one.id, message, message_id_seed(c.message_uuid, one.id))
         }
         let outputs = [output.clone()].to_vec()
         // Nobody has read it, so it can be the next turn.
-        if !c.process.send(steer_key(one.id), output.answer) { outputs = [c.adapter.declined(one.id)] }
+        if !c.process.send(steer_key(one.id), output.reply) { outputs = [c.adapter.mark_declined(one.id)] }
         if c.opencode_server is .Some(there) {
-            let results = there.send_all(output.calls, mut c.adapter)
+            let results = there.send_all(output.http_requests, mut c.adapter)
             // Without an answer it may have it all the same.
-            if results.outcome is .Refused(_) { outputs = [c.adapter.declined(one.id)] }
+            if results.outcome is .Refused(_) { outputs = [c.adapter.mark_declined(one.id)] }
             if results.outcome is .NoResponse {
                 outputs.push(miso_code.server.opencode_http.unreachable_error(c.title))
             }
@@ -164,22 +164,22 @@ priv fn AgentConnection.wait_for_output(
 /// Hears the whole lines in `output`, and answers them. Gives what they come to, without what an earlier server knew.
 priv fn AgentConnection.handle_lines(
     mut c: AgentConnection
-) -> Vec<miso_code.server.harness.Word> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    let outputs: Vec<miso_code.server.harness.Word> = []
-    for (all, size) in miso_code.server.harness.lines_of(mut c.output) {
+) -> Vec<miso_code.server.harness.HarnessOutput> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let outputs: Vec<miso_code.server.harness.HarnessOutput> = []
+    for (all, size) in miso_code.server.harness.take_lines(mut c.output) {
         if c.event_streams.len() == 0 { c.bytes_read += size }
         if c.transport is .Http && c.opencode_server is .None {
-            let port = miso_code.server.harness.site_port(all) ?? continue
+            let port = miso_code.server.harness.parse_server_port(all) ?? continue
             if !c.connect_event_stream(port) { outputs.push(miso_code.server.opencode_http.unreachable_error(c.title)) }
             continue
         }
         let line = if c.opencode_server is .None { all.clone() } else {
             miso_code.server.opencode_http.event_json(all) ?? continue
         }
-        let w = c.adapter.hear(line)
+        let w = c.adapter.read_line(line)
         // If it doesn't listen any more, it is about to end, and that is noticed.
-        let _ = c.process.send("line:${c.bytes_read}", w.answer)
-        let calls = w.calls.clone()
+        let _ = c.process.send("line:${c.bytes_read}", w.reply)
+        let calls = w.http_requests.clone()
         // Also an end that an earlier server knew is one.
         if ends_turn(w) { c.is_over = true }
         if c.bytes_read > c.bytes_saved || c.transport is .Http { outputs.push(move w) }
@@ -187,7 +187,7 @@ priv fn AgentConnection.handle_lines(
             let results = there.send_all(calls, mut c.adapter)
             outputs.append_move(results.outputs)
             match results.outcome {
-                .Done => {}, .Refused(why) => outputs.push(c.adapter.refused(why))
+                .Done => {}, .Refused(why) => outputs.push(c.adapter.read_http_error(why))
                 .NoResponse => outputs.push(miso_code.server.opencode_http.unreachable_error(c.title))
             }
         }
@@ -209,12 +209,14 @@ priv fn AgentConnection.connect_event_stream(
     c.opencode_server = .Some(move found)
     is_there
 }
-priv fn ends_turn(w: miso_code.server.harness.Word) -> bool { w.events.any({ e => e is .Finished | .Failed(_) }) }
+priv fn ends_turn(w: miso_code.server.harness.HarnessOutput) -> bool {
+    w.events.any({ e => e is .Finished | .Failed(_) })
+}
 /// Reports it to the chat, with the place up to which it now has everything.
 priv fn AgentConnection.report_output(
     c: AgentConnection, server: std.sync.Mutex<miso_code.server.state.ServerState>, turn: miso_code.server.state.TurnJob
     data: str
-    move outputs: Vec<miso_code.server.harness.Word>
+    move outputs: Vec<miso_code.server.harness.HarnessOutput>
 ) needs {
     std.sys.Clock, std.sys.Fs, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
 } {
@@ -232,7 +234,7 @@ priv fn AgentConnection.start_exit(mut c: AgentConnection) -> bool needs { std.s
     if !c.is_over || c.exit_deadline_ms > 0 { return true }
     c.exit_deadline_ms = worker.now_ms() + EXIT_TIMEOUT_MS
     // It would go on with what it hasn't read yet.
-    if c.adapter.owes() { return false }
+    if c.adapter.has_unconfirmed_messages() { return false }
     c.process.close_input()
     true
 }
@@ -248,11 +250,13 @@ priv fn prepare_steer(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
     turn: miso_code.server.state.TurnJob
     one: miso_code.shared.conversation.Waiting
-) -> Option<miso_code.server.harness.Order> needs {
+) -> Option<miso_code.server.harness.TurnRequest> needs {
     std.sys.Fs, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
 } {
     if save_chat(server, writer, turn.chat) is .Some(_) { return .None }
-    let request = miso_code.server.harness.Order { text: one.message.text.clone(), files: [], ..turn.request.clone() }
+    let request = miso_code.server.harness.TurnRequest {
+        text: one.message.text.clone(), files: [], ..turn.request.clone()
+    }
     if one.message.files.is_empty() { return .Some(request) }
     let data = writer.with { p => p.data_folder() }
     let (stored_files, attachments) = (

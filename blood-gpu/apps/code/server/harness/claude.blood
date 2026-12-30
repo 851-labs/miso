@@ -1,35 +1,37 @@
 /// Claude Code, as `claude -p` speaks with `stream-json`: a line of JSON for each thing.
 namespace miso_code.server.harness
 
-fn claude_launch(order: Order) -> Launch {
+fn claude_launch(request: TurnRequest) -> LaunchOptions {
     let args: Vec<str> = [
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"
         "--include-partial-messages", "--dangerously-skip-permissions"
         // So that it says when it reads what comes while it works.
         "--replay-user-messages"
     ]
-    if !order.model.is_empty() { args.append_cloned(["--model", order.model.clone()]) }
-    if !order.effort.is_empty() { args.append_cloned(["--effort", order.effort.clone()]) }
-    if !order.session.is_empty() { args.append_cloned(["--resume", order.session.clone()]) }
-    if order.forks { args.append_cloned(["--resume-session-at", order.at.clone(), "--fork-session"]) }
-    Launch { args, says: claude_message(order, order.name) }
+    if !request.model.is_empty() { args.append_cloned(["--model", request.model.clone()]) }
+    if !request.effort.is_empty() { args.append_cloned(["--effort", request.effort.clone()]) }
+    if !request.session.is_empty() { args.append_cloned(["--resume", request.session.clone()]) }
+    if request.should_fork_session {
+        args.append_cloned(["--resume-session-at", request.session_position.clone(), "--fork-session"])
+    }
+    LaunchOptions { args, first_input: claude_message(request, request.message_uuid) }
 }
-/// A line with what the person says. `name` is a UUID, or empty.
-fn claude_message(order: Order, name: str) -> str {
+/// A line with what the person says. `message_uuid` is a UUID, or empty.
+fn claude_message(request: TurnRequest, name: str) -> str {
     let parts: Vec<str> = []
-    for f in order.files {
-        if f.data.is_empty() { continue }
-        let source = "{\"type\":\"base64\",\"media_type\":${std.json.encode(f.media)},\"data\":\"${f.data}\"}"
+    for f in request.files {
+        if f.base64.is_empty() { continue }
+        let source = "{\"type\":\"base64\",\"media_type\":${std.json.encode(f.media_type)},\"data\":\"${f.base64}\"}"
         parts.push("{\"type\":\"image\",\"source\":$source}")
     }
-    parts.push("{\"type\":\"text\",\"text\":${std.json.encode(order.words())}}")
+    parts.push("{\"type\":\"text\",\"text\":${std.json.encode(request.prompt_text())}}")
     let content = std.text.join(parts, ",")
     let named = if name.is_empty() { "" } else { ",\"uuid\":\"$name\"" }
     "{\"type\":\"user\"$named,\"message\":{\"role\":\"user\",\"content\":[$content]}}\n"
 }
 
 /// What it said before that a later line needs.
-pub struct ClaudeTalk {
+pub struct ClaudeAdapter {
     /// The name of the message that it was given.
     priv name: str = ""
     /// The message that it writes, and the block of it.
@@ -41,29 +43,29 @@ pub struct ClaudeTalk {
     priv is_compacting: bool = false
     priv is_there: bool = false
 }
-fn ClaudeTalk.has_begun(t: ClaudeTalk) -> bool { t.is_there }
+fn ClaudeAdapter.has_begun(t: ClaudeAdapter) -> bool { t.is_there }
 
-fn ClaudeTalk.hear(mut t: ClaudeTalk, n: std.json.DocNode) -> Word {
-    let w = Word {}
+fn ClaudeAdapter.read_line(mut t: ClaudeAdapter, n: std.json.DocNode) -> HarnessOutput {
+    let w = HarnessOutput {}
     // What a helper of the agent does is the business of the call that started it.
-    if has(n, "parent_tool_use_id") { return w }
+    if has_value(n, "parent_tool_use_id") { return w }
     match text_at(n, "type") {
         "system" => t.hear_system(n, mut w)
         "stream_event" => if n.get("event") is .Some(event) { t.hear_piece(event, mut w) }
         "assistant" => {
-            w.mark = text_at(n, "uuid")
+            w.session_position = text_at(n, "uuid")
             t.hear_message(n, mut w)
         }
         "user" => {
-            w.mark = text_at(n, "uuid")
+            w.session_position = text_at(n, "uuid")
             t.hear_results(n, mut w)
         }
         "result" => {
             // One that can't go on from a place names a session that isn't there.
             if t.is_there { w.session = text_at(n, "session_id") }
-            if is_at(n, "is_error") || text_at(n, "subtype") != "success" {
-                w.tell(.Failed(claude_failure(n)))
-            } else { w.tell(.Finished) }
+            if bool_at(n, "is_error") || text_at(n, "subtype") != "success" {
+                w.add_event(.Failed(claude_failure(n)))
+            } else { w.add_event(.Finished) }
         }
         _ => {}
     }
@@ -81,30 +83,30 @@ priv fn claude_failure(n: std.json.DocNode) -> str {
     }
 }
 
-priv fn ClaudeTalk.hear_system(mut t: ClaudeTalk, n: std.json.DocNode, mut w: Word) {
+priv fn ClaudeAdapter.hear_system(mut t: ClaudeAdapter, n: std.json.DocNode, mut w: HarnessOutput) {
     match text_at(n, "subtype") {
         "init" => {
             w.session = text_at(n, "session_id")
-            if !t.is_there { w.mark = t.name.clone() }
+            if !t.is_there { w.session_position = t.name.clone() }
             t.is_there = true
         }
         "status" => if text_at(n, "status") == "compacting" && !t.is_compacting {
             t.is_compacting = true
             t.compactions += 1
-            w.tell(.Compaction { id: t.compaction_id(), now: .Running })
+            w.add_event(.Compaction { id: t.compaction_id(), now: .Running })
         }
         "compact_boundary" => {
             if !t.is_compacting { t.compactions += 1 }
             t.is_compacting = false
-            w.tell(.Compaction { id: t.compaction_id(), now: .Completed })
+            w.add_event(.Compaction { id: t.compaction_id(), now: .Completed })
         }
         _ => {}
     }
 }
 /// Another turn has others, so the last message is in it.
-priv fn ClaudeTalk.compaction_id(t: ClaudeTalk) -> str { "compaction ${t.message} ${t.compactions}" }
+priv fn ClaudeAdapter.compaction_id(t: ClaudeAdapter) -> str { "compaction ${t.message} ${t.compactions}" }
 
-priv fn ClaudeTalk.hear_piece(mut t: ClaudeTalk, event: std.json.DocNode, mut w: Word) {
+priv fn ClaudeAdapter.hear_piece(mut t: ClaudeAdapter, event: std.json.DocNode, mut w: HarnessOutput) {
     match text_at(event, "type") {
         "message_start" => {
             t.message = text_at(event, "message/id")
@@ -112,15 +114,15 @@ priv fn ClaudeTalk.hear_piece(mut t: ClaudeTalk, event: std.json.DocNode, mut w:
         }
         "content_block_start" => t.block = number_at(event, "index") ?? 0
         "content_block_delta" => if text_at(event, "delta/type") == "text_delta" {
-            w.tell(.Delta { id: t.text_id(), more: text_at(event, "delta/text") })
+            w.add_event(.Delta { id: t.text_id(), more: text_at(event, "delta/text") })
         }
         _ => {}
     }
 }
-priv fn ClaudeTalk.text_id(t: ClaudeTalk) -> str { "${t.message}:${t.block}" }
+priv fn ClaudeAdapter.text_id(t: ClaudeAdapter) -> str { "${t.message}:${t.block}" }
 
 /// A whole block. It comes before the block that is being written is closed.
-priv fn ClaudeTalk.hear_message(mut t: ClaudeTalk, n: std.json.DocNode, mut w: Word) {
+priv fn ClaudeAdapter.hear_message(mut t: ClaudeAdapter, n: std.json.DocNode, mut w: HarnessOutput) {
     let id = text_at(n, "message/id")
     // One that nobody announced, like a notice of the harness itself.
     if id != t.message {
@@ -132,12 +134,12 @@ priv fn ClaudeTalk.hear_message(mut t: ClaudeTalk, n: std.json.DocNode, mut w: W
     let all = content.elems()
     while all.next(content) is .Some(block) {
         match text_at(block, "type") {
-            "text" => w.tell(.Text { id: t.text_id(), text: text_at(block, "text") })
+            "text" => w.add_event(.Text { id: t.text_id(), text: text_at(block, "text") })
             "tool_use" => {
                 let .Some(input) = block.get("input") else { continue }
                 let known = claude_call(text_at(block, "name"), input)
                 let call = miso_code.shared.conversation.ToolCall { state: .Running, ..known }
-                w.call(text_at(block, "id"), call)
+                w.add_tool_call(text_at(block, "id"), call)
                 t.calls.push((text_at(block, "id"), move call))
             }
             _ => {}
@@ -149,7 +151,7 @@ priv fn ClaudeTalk.hear_message(mut t: ClaudeTalk, n: std.json.DocNode, mut w: W
 priv fn claude_call(name: str, input: std.json.DocNode) -> miso_code.shared.conversation.ToolCall {
     let path = text_at(input, "file_path")
     let kind: miso_code.shared.conversation.ToolKind = match name {
-        "Read" => if miso_code.shared.conversation.is_picture(path) { picture(path, 0, 0) } else { .Read(path) }
+        "Read" => if miso_code.shared.conversation.is_picture(path) { image_kind(path, 0, 0) } else { .Read(path) }
         "Edit" | "Write" | "MultiEdit" => .Edit(path)
         "NotebookEdit" => .Edit(text_at(input, "notebook_path"))
         "Bash" => .Command(text_at(input, "command"))
@@ -167,7 +169,7 @@ priv fn claude_call(name: str, input: std.json.DocNode) -> miso_code.shared.conv
     miso_code.shared.conversation.ToolCall { kind }
 }
 
-priv fn ClaudeTalk.hear_results(mut t: ClaudeTalk, n: std.json.DocNode, mut w: Word) {
+priv fn ClaudeAdapter.hear_results(mut t: ClaudeAdapter, n: std.json.DocNode, mut w: HarnessOutput) {
     let .Some(message) = n.get("message") else { return }
     let .Some(content) = message.get("content") else { return }
     let all = content.elems()
@@ -177,12 +179,12 @@ priv fn ClaudeTalk.hear_results(mut t: ClaudeTalk, n: std.json.DocNode, mut w: W
         let i = t.calls.find_index({ c => c.0 == id }) ?? continue
         let (_, call) = t.calls.try_remove(i) ?? continue
         let call = move call
-        call.state = if is_at(block, "is_error") { .Failed } else { .Completed }
+        call.state = if bool_at(block, "is_error") { .Failed } else { .Completed }
         if n.get("tool_use_result") is .Some(result) { add_result(mut call, result) }
         // A file that it read is in the project, so the transcript has no need of it.
         let is_plain = call.kind.line() is .Read | .Images | .Edit
         if !is_plain || call.state is .Failed { call.detail = shortened(output_of(block)) }
-        w.call(id, call)
+        w.add_tool_call(id, call)
     }
 }
 priv fn output_of(block: std.json.DocNode) -> str {
@@ -221,7 +223,7 @@ priv fn add_result(mut call: miso_code.shared.conversation.ToolCall, result: std
         let wide = number_at(result, "file/dimensions/originalWidth") ?? 0
         let high = number_at(result, "file/dimensions/originalHeight") ?? 0
         let path = images[0].id.clone()
-        call.kind = picture(path, wide, high)
+        call.kind = image_kind(path, wide, high)
     }
 }
 
@@ -236,17 +238,17 @@ pub fn claude_question() -> str {
     "{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}\n"
 }
 /// The models, if this line is the answer to that. Those of before are left out, as it folds them away itself.
-pub fn claude_models(line: str) -> Option<Choices> {
+pub fn claude_models(line: str) -> Option<ModelList> {
     let doc = std.json.Doc.parse(line) ?? return .None
     if text_at(doc.root(), "type") != "control_response" { return .None }
-    let out = Choices {}
+    let out = ModelList {}
     let .Some(response) = doc.root().get("response") else { return .Some(out) }
     let .Some(inner) = response.get("response") else { return .Some(out) }
     let .Some(models) = inner.get("models") else { return .Some(out) }
     let all = models.elems()
     while all.next(models) is .Some(m) {
         let id = text_at(m, "value")
-        if id.is_empty() || is_at(m, "overflow") { continue }
+        if id.is_empty() || bool_at(m, "overflow") { continue }
         let efforts: Vec<str> = []
         if m.get("supportedEffortLevels") is .Some(levels) {
             let each = levels.elems()
@@ -254,7 +256,7 @@ pub fn claude_models(line: str) -> Option<Choices> {
         }
         let name = or_else(text_at(m, "displayName"), id)
         if id == "default" {
-            out.own = miso_code.shared.conversation.Model {
+            out.default_model = miso_code.shared.conversation.Model {
                 id: or_else(text_at(m, "resolvedModel"), id), name, efforts
             }
         } else { out.models.push(miso_code.shared.conversation.Model { id, name, efforts }) }
