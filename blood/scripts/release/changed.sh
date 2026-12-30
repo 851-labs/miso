@@ -1,5 +1,5 @@
 #!/bin/sh
-# Prints the files that go into an app and differ from COMMIT, for scripts/release/snapshot-plan.sh. It follows the
+# Prints the files that go into an app and differ from COMMIT, for scripts/release/plan.sh. It follows the
 # packages from the programs of the app on, and needs no compiler. Tests, pictures and documents go into no app.
 # Usage: scripts/release/changed.sh code | text COMMIT
 set -eu
