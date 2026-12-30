@@ -147,6 +147,8 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 | `State`, `Msg`, `Out` | What a part remembers, what can happen to it, and what its owner has to do | `miso_code.client.sidebar.State` |
 | `on`, `draw` | Changes the state for a message, and builds the frame from it | `apps/code/client/sidebar` |
 | `on_…` | Handles what its name says, such as `on_server_message` or `on_response` | `file_explorer.client.browser.State.on_server_message` |
+| `Command` | What a person can do in a window, from a menu, a key or the palette. `for_kit` gives its title and keys | `Command` in `apps/text/client/commands.blood` |
+| `Inbox` | The service with what came in and nobody took yet | `miso_text.shared.project.Inbox` |
 | `take_…` | Hands over what waits, which is then gone from there | `take_messages` of `git.shared.repository.Inbox` |
 | `flush` | Waits until everything so far is done or saved, but not after a deadline | `worker.ClientEnd.flush` |
 | `Options` | What the owner of a control or a view chooses for it | `editor.Options` |
