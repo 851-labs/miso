@@ -1,0 +1,148 @@
+# The agents of Miso Code, and how long they stay
+
+This is the plan for the programs that Miso Code's server runs: Claude Code, Codex and OpenCode. Each part says whether
+it is built. The code is in `apps/code/server`.
+
+## Why
+
+A program for every message is slow to start, and ends with the answer. So whatever the agent left running ends too, and
+its connectors are often not there yet for the first request. A program that stays has none of this. With the server that
+Miso had before, and answers played back from a file, the first words of a follow-up came after:
+
+| Agent | A program for each message | One that stays |
+| --- | ---: | ---: |
+| Codex | 57 ms | 16 ms |
+| Claude Code | 43 ms | 7 ms |
+| OpenCode | 483 ms | 18 ms |
+
+Four chats that shared a program took 237 MB instead of 794 with Codex, and 532 MB instead of 1,838 with OpenCode.
+
+## Who has which program
+
+| Agent | Programs | Why |
+| --- | --- | --- |
+| Claude Code | one for each chat | It has one conversation |
+| Codex | one `codex app-server` for all chats | It has many threads |
+| OpenCode | one `opencode serve` for all chats | It has many sessions |
+
+A program is only used again if it would be started in the same way now: the same file (its device, inode, size and time
+of change), arguments and environment. For Claude Code the folder and the session have to be the same as well; it takes
+another model, effort or speed while it runs. Otherwise the next turn gets a new program. With work in the background
+only the folder and the session count, so that an update of Claude Code doesn't end that work.
+
+A program that failed, or that had to be killed, is never used again. A message is never sent twice because of that: if
+nobody knows whether the agent has it, the turn fails and the person decides.
+
+## How long it stays
+
+1. While a turn runs in it.
+2. While it has work in the background, however long that takes. The chat shows that work, and each has a button that
+   ends it. So a dev server is never cut off by a limit that nobody sees.
+3. For 5 minutes after that. Of the programs that only wait, the 4 that were used last stay.
+
+Deleting a chat, or going back to an earlier message, ends its work in the background and its program. In a shared
+program only the work of that chat ends.
+
+When the last window closes, the server stays as long as there is work in the background. Programs that only wait end
+with it.
+
+## Several chats in one program
+
+A supervisor writes all that a program says to the file `out`, and gives it what the server adds to the file `in`. So no
+router is needed: every turn reads `out` for itself, from where the file ended when the turn began, and leaves out what
+is about other threads. What it asks has numbers that no other turn of this program uses.
+
+A newer server goes on with a turn in the same way, from the same place. That is how it works today for a turn with a
+program of its own, and it has to stay so.
+
+The first turn that needs the program starts it, and others that come at the same time wait for that. The last chat to
+leave stays with it, and ends it when its time is over. A newer server gives it no new turns: it hears the turns that run
+in it to their end, and starts a program of its own for the next one.
+
+Codex locks a thread that it has open. So a chat that Miso Code had a turn in can't get a message in the ChatGPT app
+until our Codex has ended, which is 5 minutes after the last turn of any chat. `thread/unsubscribe` doesn't free it
+sooner.
+
+The file only grows. A program whose `out` is larger than 256 MB takes no new turns.
+
+OpenCode is different: its events come from its server, those of all sessions in all folders, and each turn listens for
+itself. Its password is only in memory, and it says each event once. So a turn of it doesn't survive the end of Miso
+Code's server, and neither does its work in the background. While there is any of that, the server doesn't make room for
+a newer one.
+
+## Stop
+
+Stop ends the turn, and not the program: Claude Code gets `interrupt`, Codex `turn/interrupt`, OpenCode its own. One that
+doesn't answer in time is killed if no other chat is in it. If there is another, the turn is left, and the program takes
+no new ones. Work in the background goes on, and has its own button.
+
+## Work in the background
+
+Claude Code says what runs with `background_tasks_changed`. When some of it ends, it begins a turn by itself and says
+what came of it. In the chat that is a turn without a message of the person. It begins with a line such as "Background
+work finished". What the person sends meanwhile waits, as in any turn.
+
+What runs shows in a panel over the message box, with the messages that wait. The button of each sends `stop_task`.
+
+If the server is replaced while only such work goes on, the next one finds the program by a note in the chat.
+
+Two things are missing. If the person stops a turn before Claude Code has read a message that was meant for that turn,
+the program is killed, and its work with it. And a session that somebody goes on with in a terminal meanwhile isn't
+noticed.
+
+Codex doesn't begin by itself. Its subagents can go on after the turn, each in a thread of its own; the button of one sends
+`turn/interrupt` to that thread. A command that hasn't ended when its turn does goes on, shows in the same panel, and the
+next turn can ask for what it said. Its button sends `thread/backgroundTerminals/terminate`.
+
+OpenCode begins by itself like Claude Code. Its subagents always work in the background, so before this it could be ended
+in the middle of their work. What runs comes with `experimental.job.updated`, and the button asks for
+`/api/experimental/job/ID/cancel`. A version without these shows no work in the background, and ends when it is idle.
+
+## Connectors
+
+Claude Code connects to them when it starts, which takes a few seconds. So the program of a chat starts when the
+person begins to write, not when they send. That needs no model and costs nothing. After that it is there between the
+messages. Codex and OpenCode start then too, if they don’t run for another chat yet. A program of Claude Code for a new chat goes to the first one that begins in its folder, and takes another model or effort
+with the message. One that nobody uses ends like any other that only waits. A new chat in a worktree or on another
+branch starts it with the message, as its folder isn't ready before.
+
+Measured with four connectors: a program that started with the message had 26 tools and no connector for its first
+answer. One that had started 5 seconds before had 887.
+
+A turn doesn't wait for a connector: one that is slow or gone would hold up every chat. The settings of Claude Code will
+say which connectors need a sign-in.
+
+## Subagents of an agent
+
+The call that starts a subagent can be opened. It shows what the subagent does as a conversation that can only be read: its
+messages, calls and end. It is kept with the chat and goes with it.
+
+| Agent | Where it comes from |
+| --- | --- |
+| Claude Code | lines with `parent_tool_use_id` |
+| Codex | events of the thread that the subagent has |
+| OpenCode | events of the session whose parent is the chat's |
+
+`SubagentReader` reads these beside the chat's own lines, also between turns, and gives each subagent an adapter of its
+own. The server follows its conversation under the name "CHAT/SUBAGENT", so a window subscribes to it like to a chat. A
+fork takes along what its turns asked for, and a rewind leaves the rest behind. If the program goes, what was at work
+says that it was interrupted. Codex doesn't say what it asked its subagent, so that begins with "Started by the agent".
+
+## Extras of ChatGPT
+
+Codex starts without the skills, apps and plugins that come with ChatGPT. "ChatGPT Extras" in its settings brings them
+back. The MCP servers that the person set up stay either way.
+
+## Steps
+
+Each is a pull request that works by itself.
+
+1. Extras of ChatGPT are off. Built.
+2. One Claude Code for each chat, which stays between messages and while work goes on in the background. Built.
+3. What that work comes to shows in the chat, with a button that ends it. Built.
+4. Claude Code starts when the person begins to write. Built.
+5. One Codex for all chats. Built.
+6. One OpenCode for all chats. Built.
+7. Subagents can be opened. Built.
+
+A tool of our own with which one agent gives work to another comes later.

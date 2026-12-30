@@ -18,6 +18,29 @@ fn claude_launch(request: TurnRequest) -> LaunchOptions {
     }
     LaunchOptions { args, first_input: claude_message(request, request.message_uuid) }
 }
+/// The model and the rest can change without another program. Its own choice is "default", or null.
+fn claude_next_turn_input(request: TurnRequest, previous: Option<TurnRequest>) -> str {
+    let lines = ""
+    let name = request.message_uuid
+    if !(previous is .Some(p) && p.model == request.model) {
+        let model = std.json.encode(or_else(request.model, "default"))
+        lines.push(claude_control_request("model:$name", "{\"subtype\":\"set_model\",\"model\":$model}"))
+    }
+    if !(previous is .Some(p) && p.effort == request.effort && p.speed == request.speed) {
+        let effort = if request.effort.is_empty() { "null" } else { std.json.encode(request.effort) }
+        let settings = "{\"effortLevel\":$effort,\"fastMode\":${request.speed == CLAUDE_FAST_SPEED}}"
+        lines.push(claude_control_request(
+            "settings:$name", "{\"subtype\":\"apply_flag_settings\",\"settings\":$settings}"
+        ))
+    }
+    "$lines${claude_message(request, name)}"
+}
+fn claude_stop_task_input(task: str) -> str {
+    claude_control_request("task:$task", "{\"subtype\":\"stop_task\",\"task_id\":${std.json.encode(task)}}")
+}
+priv fn claude_control_request(id: str, request: str) -> str {
+    "{\"type\":\"control_request\",\"request_id\":${std.json.encode(id)},\"request\":$request}\n"
+}
 priv const CLAUDE_FAST_SPEED: str = "fast"
 /// A line with what the person says. `name` is a UUID, or empty.
 fn claude_message(request: TurnRequest, name: str) -> str {
@@ -37,6 +60,10 @@ fn claude_message(request: TurnRequest, name: str) -> str {
 pub struct ClaudeAdapter {
     /// The name of the message that it was given.
     priv message_uuid: str = ""
+    /// It has read that message.
+    priv has_message: bool = false
+    /// There is none, see `TurnRequest.is_own_turn`.
+    priv is_own_turn: bool = false
     /// The message that it writes, and the block of it.
     priv current_message_id: str = ""
     priv block_index: u64 = 0
@@ -46,11 +73,27 @@ pub struct ClaudeAdapter {
     priv is_compacting: bool = false
     priv has_session: bool = false
 }
+fn ClaudeAdapter.new(request: TurnRequest) -> ClaudeAdapter {
+    ClaudeAdapter { message_uuid: request.message_uuid.clone(), is_own_turn: request.is_own_turn }
+}
+fn ClaudeAdapter.interrupt(t: ClaudeAdapter) -> HarnessOutput {
+    HarnessOutput { reply: claude_control_request("stop:${t.message_uuid}", "{\"subtype\":\"interrupt\"}") }
+}
 fn ClaudeAdapter.has_begun(t: ClaudeAdapter) -> bool { t.has_session }
+
+/// A line of a subagent, for an adapter that has only that one.
+fn ClaudeAdapter.read_subagent_line(mut t: ClaudeAdapter, n: std.json.DocNode) -> HarnessOutput {
+    let w = HarnessOutput {}
+    if text_at(n, "type") == "assistant" { t.read_message(n, mut w) } else { t.read_tool_results(n, mut w) }
+    // Nobody announces its blocks.
+    t.block_index += 1
+    w
+}
+fn is_claude_subagent_tool(name: str) -> bool { name == "Task" || name == "Agent" }
 
 fn ClaudeAdapter.read_line(mut t: ClaudeAdapter, n: std.json.DocNode) -> HarnessOutput {
     let w = HarnessOutput {}
-    // What a helper of the agent does is the business of the call that started it.
+    // `SubagentReader` hears what a subagent does.
     if has_value(n, "parent_tool_use_id") { return w }
     match text_at(n, "type") {
         "system" => t.read_system(n, mut w)
@@ -61,13 +104,19 @@ fn ClaudeAdapter.read_line(mut t: ClaudeAdapter, n: std.json.DocNode) -> Harness
         }
         "user" => {
             w.session_position = text_at(n, "uuid")
+            if !t.message_uuid.is_empty() && w.session_position == t.message_uuid {
+                // It took the message into a turn that it had begun by itself.
+                t.has_message = true
+                t.has_session = true
+            }
             t.read_tool_results(n, mut w)
         }
         "result" => {
             // One that can't go on from a place names a session that isn't there.
             if t.has_session { w.session = text_at(n, "session_id") }
             // Before the message it may tell itself that a command of an earlier turn has ended. That turn is its own.
-            if text_at(n, "origin/kind") == "task-notification" { return w }
+            let is_own = text_at(n, "origin/kind") == "task-notification"
+            if is_own && !t.is_own_turn && !t.has_message { return w }
             if bool_at(n, "is_error") || text_at(n, "subtype") != "success" {
                 w.add_event(.Failed(claude_error(n)))
             } else { w.add_event(.Finished) }
@@ -91,6 +140,7 @@ priv fn claude_error(n: std.json.DocNode) -> str {
 priv fn ClaudeAdapter.read_system(mut t: ClaudeAdapter, n: std.json.DocNode, mut w: HarnessOutput) {
     match text_at(n, "subtype") {
         "init" => {
+            w.begins_turn = true
             w.session = text_at(n, "session_id")
             if !t.has_session { w.session_position = t.message_uuid.clone() }
             t.has_session = true
@@ -105,8 +155,28 @@ priv fn ClaudeAdapter.read_system(mut t: ClaudeAdapter, n: std.json.DocNode, mut
             t.is_compacting = false
             w.add_event(.Compaction { id: t.compaction_id(), now: .Completed })
         }
+        "background_tasks_changed" => w.background_tasks = .Some(claude_background_tasks(n))
+        "task_notification" => w.background_result = match text_at(n, "status") {
+            "completed" => "Background work finished", "stopped" => "Background work stopped"
+            _ => "Background work failed"
+        }
         _ => {}
     }
+}
+priv fn claude_background_tasks(n: std.json.DocNode) -> Vec<miso_code.shared.conversation.BackgroundTask> {
+    let out: Vec<miso_code.shared.conversation.BackgroundTask> = []
+    let .Some(tasks) = n.get("tasks") else { return out }
+    let all = tasks.elems()
+    while all.next(tasks) is .Some(task) {
+        let kind: miso_code.shared.conversation.BackgroundTaskKind = match text_at(task, "task_type") {
+            "local_bash" => .Command, "local_agent" => .Agent, _ => .Other
+        }
+        out.push(miso_code.shared.conversation.BackgroundTask {
+            id: text_at(task, "task_id"), kind, title: text_at(task, "description")
+            started_at: (number_at(task, "start_time") ?? 0) / 1_000
+        })
+    }
+    out
 }
 /// Another turn has others, so the last message is in it.
 priv fn ClaudeAdapter.compaction_id(t: ClaudeAdapter) -> str { "compaction ${t.current_message_id} ${t.compactions}" }
@@ -143,7 +213,8 @@ priv fn ClaudeAdapter.read_message(mut t: ClaudeAdapter, n: std.json.DocNode, mu
             "tool_use" => {
                 let .Some(input) = block.get("input") else { continue }
                 let known = claude_tool_call(text_at(block, "name"), input)
-                let call = miso_code.shared.conversation.ToolCall { state: .Running, ..known }
+                let subagent = if is_claude_subagent_tool(text_at(block, "name")) { text_at(block, "id") } else { "" }
+                let call = miso_code.shared.conversation.ToolCall { state: .Running, subagent, ..known }
                 w.add_tool_call(text_at(block, "id"), call)
                 t.running_calls.push((text_at(block, "id"), move call))
             }
@@ -164,7 +235,7 @@ priv fn claude_tool_call(name: str, input: std.json.DocNode) -> miso_code.shared
         "LS" => .List(.Some(text_at(input, "path")))
         "WebSearch" => .SearchWeb(text_at(input, "query"))
         "WebFetch" => .Other("Read ${text_at(input, "url")}")
-        "Task" | "Agent" => .Other("Asked a helper: ${text_at(input, "description")}")
+        "Task" | "Agent" => .Subagent(text_at(input, "description"))
         "TodoWrite" | "TaskCreate" | "TaskUpdate" => .Other("Updated the plan")
         _ => if name.starts_with("mcp__") {
             let rest = name[5..]

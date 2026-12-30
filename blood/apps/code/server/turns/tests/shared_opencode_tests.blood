@@ -1,0 +1,164 @@
+/// One OpenCode for all chats. A small server of these tests stands for it, and says every event to everybody who
+/// listens.
+namespace miso_code.server.turns
+
+priv struct FakeOpenCode { session_count: u64 = 0, asked: Vec<str> = [] }
+/// Between events that don't come together.
+priv const LATER: str = "|later|"
+priv fn http_ok(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+priv fn event_chunk(what: str, data: str) -> str {
+    let line = "data: {\"type\":\"$what\",\"data\":{$data}}\n\n"
+    let size = std.enc.hex_str([(line.len() / 256).to_u8(), (line.len() % 256).to_u8()])
+    "$size\r\n$line\r\n"
+}
+priv fn session_event(session: str, what: str, more: str) -> str {
+    event_chunk("session.$what", "\"sessionID\":\"$session\"$more")
+}
+priv fn answer_text(session: str, id: str, text: str) -> str {
+    session_event(session, "text.ended", ",\"assistantMessageID\":\"$id\",\"ordinal\":0,\"text\":\"$text\"")
+}
+priv fn job_event(session: str, status: str) -> str {
+    let info = "\"id\":\"sh$session\",\"sessionID\":\"$session\",\"kind\":\"shell\",\"title\":\"serve\""
+    event_chunk("experimental.job.updated", "\"info\":{$info,\"status\":\"$status\"}")
+}
+/// What a request leads to, for everybody.
+priv fn FakeOpenCode.events_for(mut f: FakeOpenCode, line: str, body: str) -> (str, str) {
+    f.asked.push("$line $body")
+    if line.starts_with("POST /api/session ") {
+        f.session_count += 1
+        return ("{\"data\":{\"id\":\"S${f.session_count}\"}}", "")
+    }
+    if line.starts_with("POST /api/experimental/job/sh") {
+        let start = "POST /api/experimental/job/sh".len()
+        return ("{}", job_event(line[start..start + 2].clone(), "cancelled"))
+    }
+    let start = "POST /api/session/".len()
+    let session = line[start..start + 2].clone()
+    if line.contains("/interrupt") { return ("{}", session_event(session, "execution.interrupted", "")) }
+    let id = "m${f.asked.len()}"
+    let read = "${session_event(session, "execution.started", "")}${session_event(session, "inbox.delivered", ",\"inboxID\":\"$id\"")}"
+    let said = answer_text(session, id, "Answer of $session.")
+    let end = session_event(session, "execution.succeeded", "")
+    let events = if body.contains("Long") { read } else if body.contains("Serve") {
+        "$read${job_event(session, "running")}$said$end"
+    } else if body.contains("Build") {
+        let more = "$LATER${job_event(session, "completed")}$LATER${session_event(session, "execution.started", "")}"
+        "$read${job_event(session, "running")}$said$end$more${answer_text(session, "o$id", "It has ended.")}$end"
+    } else { "$read$said$end" }
+    ("{\"data\":{\"id\":\"$id\"}}", events)
+}
+/// Goes on until it is asked for "/quit".
+priv fn run_fake_opencode(
+    listener: std.os.Fd, fake: std.sync.Mutex<FakeOpenCode>
+) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let streams = Vec.new_linear<std.os.Fd>()
+    defer { for fd in move streams { std.sys.Net.close_quiet(move fd) } }
+    loop {
+        let fd = std.sys.Net.accept(listener)?
+        let (line, body) = question(fd)
+        if line.starts_with("GET /api/event ") {
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${event_chunk("server.connected", "")}"
+            std.sys.Net.send(fd, std.bytes.of_str(head)) ?? ()
+            streams.push_linear(move fd)
+            continue
+        }
+        if line.contains("/quit") {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        let (response, events) = fake.with { mut f => f.events_for(line, body) }
+        std.sys.Net.send(fd, std.bytes.of_str(http_ok(response))) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        // One that doesn't listen any more is no failure.
+        for part in events.split(LATER) {
+            for i in 0..streams.len() { std.sys.Net.send(streams[i], std.bytes.of_str(part)) ?? () }
+            if part.len() < events.len() { for _ in 0..10 { pause() } }
+        }
+    }
+}
+priv fn quit_fake_opencode(port: u16) needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? return
+    let line = "GET /quit HTTP/1.1\r\nContent-Length: 0\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(line)) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+priv fn new_opencode_chat(root: str, text: str) -> miso_code.shared.conversation.RequestBody {
+    .Start(miso_code.shared.conversation.NewChat { harness: .OpenCode, folder: root.clone(), text: text.clone() })
+}
+@tag("live") test "one OpenCode has the turns of all chats, and stays while something runs in the background of one" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let script = "#!/bin/sh\necho start >> \"$root/starts\"\necho '{\"url\":\"http://127.0.0.1:$port\"}'\nread -r line\necho end >> \"$root/ends\"\n"
+        private_files.replace("$root/opencode", script, 0o700)?
+        let harnesses: Vec<miso_code.shared.conversation.InstalledHarness> = [
+            miso_code.shared.conversation.InstalledHarness { harness: .OpenCode, program: .Some("$root/opencode") }
+        ]
+        let fake = std.sync.Mutex.new(FakeOpenCode {})
+        defer { let _ = std.sync.Mutex.into_inner(move fake) }
+        let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+        defer miso_code.server.state.close(move server)
+        let writer = std.sync.Mutex.new(ChatWriter.new(root))
+        defer close_writer(move writer)
+        scope {
+            let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisors)
+            defer end_programs(root)
+            let opencode = fork { run_fake_opencode(listener, fake)? }
+            defer std.tasks.Task.cancel(move opencode)
+            defer quit_fake_opencode(port)
+            let running_1 = fork { run_turns(server, writer, "/nobody") }
+            defer std.tasks.Task.cancel(move running_1)
+            let running_2 = fork { run_turns(server, writer, "/nobody") }
+            defer std.tasks.Task.cancel(move running_2)
+            let running_3 = fork { run_turns(server, writer, "/nobody") }
+            defer std.tasks.Task.cancel(move running_3)
+            miso_code.server.state.set_harnesses(server, harnesses, ["PATH=/usr/bin:/bin"])
+            miso_code.server.state.add_client(server, 0)
+            miso_code.server.state.handle_request(server, 0, asked(1, new_opencode_chat(root, "Long")))
+            miso_code.server.state.handle_request(server, 0, asked(2, new_opencode_chat(root, "Hi")))
+            let short = wait_for_chat(server, "Hi", 2)?
+            assert story(short) == ["> Hi", "Answer of ${short.session}."]
+            let all = server.with { r => r.chats() }
+            let long = all[all.find_index({ c => c.id != short.chat.id }) ?? 0].clone()
+            miso_code.server.state.handle_request(server, 0, asked(3, .Stop(long.id.clone())))
+            let stopped = wait_for_chat(server, "Long", 2)?
+            assert story(stopped) == ["> Long", "(Stopped)"]
+            // The agent goes on by itself when its work is done.
+            miso_code.server.state.handle_request(server, 0, more(short.chat, "Build"))
+            let built = wait_for_chat(server, "Hi", 6)?
+            assert story(built)[3..].to_vec() == [
+                "Answer of ${short.session}.", "(Background work finished)", "It has ended."
+            ] && built.chat.background_tasks.is_empty()
+            // Another message comes while something goes on, and the program stays for that without a window too.
+            miso_code.server.state.handle_request(server, 0, more(short.chat, "Serve"))
+            let served = wait_for_chat(server, "Hi", 8)?
+            assert served.chat.background_tasks.len() == 1 && served.background_process is .None
+            miso_code.server.state.handle_request(server, 0, more(short.chat, "More"))
+            let after = wait_for_chat(server, "Hi", 10)?
+            assert after.chat.background_tasks.len() == 1 && story(after)[9] == "Answer of ${short.session}."
+            miso_code.server.state.remove_client(server, 0)
+            for _ in 0..60 { pause() }
+            assert !miso_code.server.state.can_exit(server) && line_count("$root/ends") == 0
+            miso_code.server.state.add_client(server, 0)
+            let task = after.chat.background_tasks[0].id.clone()
+            miso_code.server.state.handle_request(
+                server, 0, asked(4, .StopBackgroundTask { chat: short.chat.id.clone(), task })
+            )
+            wait_until_no_open_agent(server)
+            assert wait_for_chat(server, "Hi", 10)?.chat.background_tasks.is_empty()
+            miso_code.server.state.remove_client(server, 0)
+            let deadline_ms = worker.now_ms() + 10_000
+            while !miso_code.server.state.is_idle(server) && worker.now_ms() < deadline_ms { pause() }
+            assert line_count("$root/starts") == 1 && line_count("$root/ends") == 1
+            assert (std.sys.Fs.list(turns_folder(root)) ?? []).is_empty()
+        }
+    }
+}

@@ -1,6 +1,8 @@
 /// Hears what the program of a turn says and answers it, until it is gone.
 namespace miso_code.server.turns
 
+/// The same when something runs in the background, which would end with the program.
+priv const BUSY_INTERRUPT_TIMEOUT_MS: u64 = 15_000
 /// How long a program may still take that was told to end. Its supervisor is quicker.
 priv const EXIT_TIMEOUT_MS: u64 = 2 * miso_code.server.agent_process.EXIT_TIMEOUT_MS
 /// A person who stops an agent waits for this if they wrote something else already.
@@ -8,74 +10,93 @@ priv const INTERRUPT_TIMEOUT_MS: u64 = 1_500
 /// The longest line. A picture that an agent looks at is one.
 priv const MAX_LINE_BYTES: u64 = 134_217_728
 /// How often it is looked whether the turn still goes on.
-priv const EVENT_WAIT_NS: u64 = 40_000_000
+const EVENT_WAIT_NS: u64 = 40_000_000
 
 /// Why nobody hears a program any more. `Detached` is the end of this server.
-@derive(Copy, Eq) priv enum StopCause { Exited, Killed, Detached }
+@derive(Copy, Eq) priv enum StopCause { Exited, Killed, Detached, TurnEnded }
+
+/// What became of the program of a turn.
+linear enum FollowResult {
+    /// It is gone. `reason` is empty unless the turn has no proper end.
+    Ended { reason: str }
+    Detached
+    /// The turn is over, and the program can have another one.
+    Open(OpenAgent)
+    /// The turn has nothing more from a program that others may still have. It is gone, or doesn't answer.
+    Left { agent: OpenAgent, reason: str }
+}
 
 /// A program that is heard, and all that this server remembers of it meanwhile.
 priv linear struct AgentConnection {
-    process: miso_code.server.agent_process.AgentProcess
+    agent: OpenAgent
     adapter: miso_code.server.harness.Adapter
     transport: miso_code.server.harness.Transport
     title: str
     /// The name of the turn's message.
     message_uuid: str
-    password: str
-    /// What it said and nobody has looked at yet.
-    output: std.bytes.Bytes = std.bytes.Bytes.new()
-    /// So much of what the program said was heard, and so much of that by an earlier server.
-    bytes_read: u64 = 0
+    /// So much of what the program said was heard by an earlier server, or before the turn.
     bytes_saved: u64
     /// Nobody has heard what comes now. When another server had the program before, this one hears all of it from the
     /// start, and stays silent until it is where that one was.
     has_caught_up: bool
     /// When it last said something.
     last_output_ms: u64
-    /// Its server, once its program said where that is, and what that says since then.
-    opencode_server: Option<miso_code.server.opencode_http.OpenCodeServer> = .None
-    event_streams: Vec<miso_code.server.opencode_http.EventStream> = []
     /// The turn has its end, and the program has until then to be gone too.
     is_over: bool = false
+    has_failed: bool = false
     exit_deadline_ms: u64 = 0
     /// Once the person stopped it, the harness has until then to write down how far it got.
     interrupt_deadline_ms: u64 = 0
+    /// The same for one that was stopped before the harness had begun with it.
+    begin_deadline_ms: u64 = 0
 }
 priv fn AgentConnection.close(move c: AgentConnection) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    let AgentConnection { process, event_streams, .. } = move c
-    for stream in move event_streams { miso_code.server.opencode_http.EventStream.close(move stream) }
-    miso_code.server.agent_process.AgentProcess.close(move process)
+    OpenAgent.close(AgentConnection.into_agent(move c))
+}
+priv fn AgentConnection.into_agent(move c: AgentConnection) -> OpenAgent {
+    let AgentConnection { agent, .. } = move c
+    move agent
 }
 
 fn follow_agent(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
     turn: miso_code.server.state.TurnJob
     request: miso_code.server.harness.TurnRequest
-    move process: miso_code.server.agent_process.AgentProcess, password: str
-) -> RunResult needs {
+    move agent: OpenAgent
+) -> FollowResult needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, miso_code.server.state.Signals
     miso_code.server.images.ImageCalls
 } {
     let adapter = miso_code.server.harness.Adapter.new(request)
-    for id in sent_steer_ids(process) { adapter.mark_sent(id, message_id_seed(request.message_uuid, id)) }
+    adapter.watch_background(if request.is_own_turn { agent.session } else { request.session }, agent.tasks)
+    for id in sent_steer_ids(agent.process, request.message_uuid) {
+        adapter.mark_sent(id, message_id_seed(request.message_uuid, id))
+    }
     let c = AgentConnection {
-        process: move process, adapter: move adapter, transport: miso_code.server.harness.transport(request.harness)
-        title: request.harness.title(), message_uuid: request.message_uuid.clone(), password: password.clone()
+        agent: move agent, adapter: move adapter, transport: miso_code.server.harness.transport(request.harness)
+        title: request.harness.title(), message_uuid: request.message_uuid.clone()
         bytes_saved: if turn.resumed_process is .Some(resumed) { resumed.bytes_saved } else { 0 }
         has_caught_up: turn.resumed_process is .None
         last_output_ms: worker.now_ms()
     }
-    defer AgentConnection.close(move c)
+    c.agent.watch_subagents(server)
     let data = writer.with { p => p.data_folder() }
+    // Otherwise the turn begins with the first event.
+    if !c.agent.event_streams.is_empty() && !request.is_own_turn {
+        let w = c.adapter.open_session()
+        let outputs = c.send_http_requests(w.http_requests)
+        c.report_output(server, turn, data, move outputs)
+    }
     let cause: StopCause = loop {
         if c.should_kill(server, turn) { break .Killed }
         c.send_waiting_messages(server, writer, turn)
-        match c.read_output() {
+        c.agent.stop_tasks(server)
+        match c.agent.read_output() {
             .Ended => break .Exited
             .Empty => {
                 // This is as far as anybody has heard it.
                 c.has_caught_up = true
-                c.wait_for_output() ?? break .Detached
+                c.agent.wait_for_output(c.last_output_ms) ?? break .Detached
                 continue
             }
             .Data => c.last_output_ms = worker.now_ms()
@@ -83,12 +104,38 @@ fn follow_agent(
         let outputs = c.handle_lines()
         if outputs.any(ends_turn) { c.is_over = true }
         c.report_output(server, turn, data, move outputs)
-        if !c.start_exit() || c.output.len() > MAX_LINE_BYTES { break .Killed }
+        if c.is_over && c.can_stay(server, turn) { break .TurnEnded }
+        if !c.start_exit() || c.agent.output.len() > MAX_LINE_BYTES { break .Killed }
     }
-    if cause is .Detached { return .Detached }
+    if cause is .TurnEnded { return .Open(AgentConnection.into_agent(move c)) }
+    if cause is .Detached {
+        AgentConnection.close(move c)
+        return .Detached
+    }
+    if c.agent.is_shared() {
+        if cause is .Killed && !miso_code.server.state.has_other_chats(server, c.agent.name, turn.chat) {
+            kill_and_wait(mut c.agent.process)
+        }
+        // One that was stopped is no failure.
+        let reason = if cause is .Killed { "" } else { c.exit_error() }
+        return .Left { agent: AgentConnection.into_agent(move c), reason }
+    }
     // With everything that it started, if it doesn't go by itself.
-    if cause is .Killed { kill_and_wait(mut c.process) }
-    .Ended { reason: c.exit_error(), name: "" }
+    if cause is .Killed { kill_and_wait(mut c.agent.process) }
+    let reason = c.exit_error()
+    AgentConnection.close(move c)
+    .Ended { reason }
+}
+/// Whether the program can have another turn. One that failed is only kept for what it has running.
+priv fn AgentConnection.can_stay(
+    c: AgentConnection, server: std.sync.Mutex<miso_code.server.state.ServerState>, turn: miso_code.server.state.TurnJob
+) -> bool {
+    if c.agent.is_shared() { return true }
+    // It would go on with what it hasn't read yet.
+    if c.exit_deadline_ms > 0 || c.adapter.has_unconfirmed_messages() { return false }
+    // The end of a turn that was stopped is no failure.
+    let has_failed = c.has_failed && miso_code.server.state.is_wanted(server, turn.run_id)
+    c.agent.has_background_tasks || c.agent.launch is .Some(_) && !c.agent.session.is_empty() && !has_failed
 }
 
 // The steps of a round, in their order.
@@ -103,10 +150,21 @@ priv fn AgentConnection.should_kill(
     let may_stop = c.has_caught_up && c.interrupt_deadline_ms == 0 && !(c.is_over && turn.is_over)
     if may_stop && !miso_code.server.state.is_wanted(server, turn.run_id) {
         let last = c.adapter.interrupt()
-        if c.is_over || last.reply.is_empty() && last.http_requests.is_empty() { return true }
-        c.interrupt_deadline_ms = now + INTERRUPT_TIMEOUT_MS
-        if c.opencode_server is .Some(there) { let _ = there.send_all(last.http_requests, mut c.adapter) }
-        if !c.process.send("farewell", last.reply) { return true }
+        let is_shared = c.agent.is_shared()
+        if c.is_over { return true }
+        if last.reply.is_empty() && last.http_requests.is_empty() {
+            if !is_shared { return true }
+            // It is told as soon as it has begun.
+            if c.begin_deadline_ms == 0 { c.begin_deadline_ms = now + BUSY_INTERRUPT_TIMEOUT_MS }
+            return now > c.begin_deadline_ms
+        }
+        let is_busy = c.agent.has_background_tasks
+            || is_shared && miso_code.server.state.has_other_chats(server, c.agent.name, turn.chat)
+        c.interrupt_deadline_ms = now + if is_busy { BUSY_INTERRUPT_TIMEOUT_MS } else {
+            INTERRUPT_TIMEOUT_MS
+        }
+        if c.agent.opencode_server is .Some(there) { let _ = there.send_all(last.http_requests, mut c.adapter) }
+        if !c.agent.process.send("stop:${c.message_uuid}", last.reply) { return true }
     }
     c.interrupt_deadline_ms > 0 && now > c.interrupt_deadline_ms || c.is_over && now > c.exit_deadline_ms
 }
@@ -127,8 +185,10 @@ priv fn AgentConnection.send_waiting_messages(
         }
         let outputs = [output.clone()].to_vec()
         // Nobody has read it, so it can be the next turn.
-        if !c.process.send(steer_key(one.id), output.reply) { outputs = [c.adapter.mark_declined(one.id)] }
-        if c.opencode_server is .Some(there) {
+        if !c.agent.process.send(steer_key(c.message_uuid, one.id), output.reply) {
+            outputs = [c.adapter.mark_declined(one.id)]
+        }
+        if c.agent.opencode_server is .Some(there) {
             let results = there.send_all(output.http_requests, mut c.adapter)
             // Without an answer it may have it all the same.
             if results.outcome is .Refused(_) { outputs = [c.adapter.mark_declined(one.id)] }
@@ -140,74 +200,56 @@ priv fn AgentConnection.send_waiting_messages(
         miso_code.server.state.apply_output(server, turn.run_id, outputs)
     }
 }
-/// Adds what is new to `output`. OpenCode's server is waited for a moment.
-priv fn AgentConnection.read_output(
-    mut c: AgentConnection
-) -> miso_code.server.agent_process.ReadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    if c.event_streams.len() == 0 { return c.process.read(mut c.output) }
-    let before = c.output.len()
-    match try c.event_streams[0].read(mut c.output, EVENT_WAIT_NS) {
-        // It also comes back when its time is up.
-        .Ok(is_more) => if !is_more { .Ended } else if c.output.len() == before { .Empty } else { .Data }
-        .Err(e) => if e.kind == .TimedOut { .Empty } else { .Ended }
-    }
-}
-/// Waits before the next look. It fails when this server ends.
-priv fn AgentConnection.wait_for_output(
-    c: AgentConnection
-) needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
-    let pause = if c.event_streams.len() > 0 { 1 } else {
-        miso_code.server.agent_process.poll_interval_ms(worker.now_ms() - c.last_output_ms)
-    }
-    std.tasks.sleep(std.time.millis(pause.to_i64()))?
-}
 /// Hears the whole lines in `output`, and answers them. Gives what they come to, without what an earlier server knew.
 priv fn AgentConnection.handle_lines(
     mut c: AgentConnection
 ) -> Vec<miso_code.server.harness.HarnessOutput> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let outputs: Vec<miso_code.server.harness.HarnessOutput> = []
-    for (all, size) in miso_code.server.harness.take_lines(mut c.output) {
-        if c.event_streams.len() == 0 { c.bytes_read += size }
-        if c.transport is .Http && c.opencode_server is .None {
+    let lines = miso_code.server.harness.take_lines(mut c.agent.output)
+    for i in 0..lines.len() {
+        let all = lines[i].0.clone()
+        if c.agent.event_streams.is_empty() { c.agent.bytes_read += lines[i].1 }
+        if c.transport is .Http && c.agent.opencode_server is .None {
             let port = miso_code.server.harness.parse_server_port(all) ?? continue
-            if !c.connect_event_stream(port) { outputs.push(miso_code.server.opencode_http.unreachable_error(c.title)) }
+            if !c.agent.open_event_stream(port) {
+                outputs.push(miso_code.server.opencode_http.unreachable_error(c.title))
+            }
             continue
         }
-        let line = if c.opencode_server is .None { all } else {
+        let line = if c.agent.opencode_server is .None { all } else {
             miso_code.server.opencode_http.event_json(all) ?? continue
         }
-        let w = c.adapter.read_line(line)
+        let w = c.agent.read_line(mut c.adapter, line)
+        if w.events.any({ e => e is .Failed(_) }) { c.has_failed = true }
         // If it doesn't listen any more, it is about to end, and that is noticed.
-        let _ = c.process.send("line:${c.bytes_read}", w.reply)
+        let _ = c.agent.process.send("line:${c.agent.bytes_read}", w.reply)
         let calls = w.http_requests.clone()
         // Also an end that an earlier server knew is one.
         if ends_turn(w) { c.is_over = true }
-        if c.bytes_read > c.bytes_saved || c.transport is .Http { outputs.push(move w) }
-        if c.opencode_server is .Some(there) {
-            let results = there.send_all(calls, mut c.adapter)
-            outputs.append_move(results.outputs)
-            match results.outcome {
-                .Done => {}, .Refused(why) => outputs.push(c.adapter.read_http_error(why))
-                .NoResponse => outputs.push(miso_code.server.opencode_http.unreachable_error(c.title))
-            }
+        if c.agent.bytes_read > c.bytes_saved || c.transport is .Http { outputs.push(move w) }
+        // What comes after the end belongs to what the program does next.
+        if c.is_over && c.exit_deadline_ms == 0 {
+            c.agent.read_again(lines, i + 1, c.agent.bytes_read)
+            break
         }
+        outputs.append_move(c.send_http_requests(calls))
     }
     outputs
 }
-/// Listens to its server from now on, if that answers.
-priv fn AgentConnection.connect_event_stream(
-    mut c: AgentConnection, port: u16
-) -> bool needs { std.sys.Net, std.sys.Poll } {
-    let found = miso_code.server.opencode_http.OpenCodeServer { port, password: c.password.clone() }
-    let is_there = match move try found.open_events() {
-        .Ok(stream) => {
-            c.event_streams.push(move stream)
-            true
-        }
-        .Err(_) => false
+/// Asks its server, if it has one. Gives what the answers come to.
+priv fn AgentConnection.send_http_requests(
+    mut c: AgentConnection, requests: Vec<miso_code.server.harness.HttpRequest>
+) -> Vec<miso_code.server.harness.HarnessOutput> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if requests.is_empty() { return [] }
+    let .Some(there) = c.agent.opencode_server else { return [] }
+    let results = there.send_all(requests, mut c.adapter)
+    let outputs = move results.outputs
+    match results.outcome {
+        .Done => {}, .Refused(why) => outputs.push(c.adapter.read_http_error(why))
+        .NoResponse => outputs.push(miso_code.server.opencode_http.unreachable_error(c.title))
     }
-    c.opencode_server = .Some(move found)
-    is_there
+    for w in outputs { c.agent.note_output(w) }
+    outputs
 }
 priv fn ends_turn(w: miso_code.server.harness.HarnessOutput) -> bool {
     w.events.any({ e => e is .Finished | .Failed(_) })
@@ -226,7 +268,7 @@ priv fn AgentConnection.report_output(
     if c.exit_deadline_ms > 0 { for i in 0..outputs.len() { outputs[i].events.clear() } }
     miso_code.server.images.save_tool_images(data, turn.chat, mut outputs)
     miso_code.server.state.apply_output(
-        server, turn.run_id, outputs, if c.transport.can_resume() { c.bytes_read } else { 0 }
+        server, turn.run_id, outputs, if c.transport.can_resume() { c.agent.bytes_read } else { 0 }
     )
 }
 /// Once the turn has its end, lets the program end by itself. False if it has to be ended.
@@ -235,15 +277,15 @@ priv fn AgentConnection.start_exit(mut c: AgentConnection) -> bool needs { std.s
     c.exit_deadline_ms = worker.now_ms() + EXIT_TIMEOUT_MS
     // It would go on with what it hasn't read yet.
     if c.adapter.has_unconfirmed_messages() { return false }
-    c.process.close_input()
+    c.agent.process.close_input()
     true
 }
 /// Why the turn has no proper end, or nothing.
 priv fn AgentConnection.exit_error(c: AgentConnection) -> str needs { std.sys.Fs } {
     if c.is_over { return "" }
-    let start_error = c.process.start_error()
+    let start_error = c.agent.process.start_error()
     if !start_error.is_empty() { return "${c.title} can’t be started: $start_error" }
-    early_exit_error(c.title, c.process.stderr_text())
+    early_exit_error(c.title, c.agent.process.stderr_text())
 }
 /// A message for the turn that runs, ready for the agent. Nothing if it can't have it now.
 priv fn prepare_steer(

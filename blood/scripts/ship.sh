@@ -1,5 +1,5 @@
 #!/bin/sh
-# Brings the commits of this worktree to main as one pull request, and merges it: ./b ship ["TITLE"] [--no-merge]
+# Brings the commits of this worktree to main as one pull request, and merges it: ./b ship ["TITLE"] [--no-merge] [--reverts]
 #
 # The checks run here, before the push. Main may have moved on meanwhile: that matters only when both changed the same
 # lines. What doesn't show as a conflict, such as a call of a function that was renamed, shows in the check at the end.
@@ -12,7 +12,8 @@ merges=yes
 for word in "$@"; do
     case "$word" in
     --no-merge) merges=no ;;
-    -*) echo "ship: no option $word. Usage: ./b ship [\"TITLE\"] [--no-merge]" >&2; exit 2 ;;
+    --reverts) export CHECK_PUSH_REVERTS=no ;;
+    -*) echo "ship: no option $word. Usage: ./b ship [\"TITLE\"] [--no-merge] [--reverts]" >&2; exit 2 ;;
     *) title=$word ;;
     esac
 done
