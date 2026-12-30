@@ -1,9 +1,9 @@
-/// Single lines through us are what `git apply` makes of a patch with the other lines taken out.
+/// Single lines that the app stages are what `git apply` makes of a patch with the other lines taken out.
 namespace git.server.repository
 
 /// Writes the patch `$1` again with only the changed lines of the list `$2`, for the side it is applied to: `forth` to
-/// the old one, `back` to the new one. What stays as it is there becomes a line that didn't change. A file that is only
-/// partly there afterwards neither comes nor goes.
+/// the old one, `back` to the new one. What stays as it is there becomes an unchanged line. A file that is only partly
+/// there afterwards is neither added nor deleted.
 priv const CUT: str = r#"
     awk -v picks=" $2 " -v way="$3" -v all="$4" -v path="$5" '
         !body && /^(old|new) mode / { next }
@@ -43,7 +43,7 @@ priv const MADE: str = """
     git ls-files -s; git status --porcelain; for f in a new; do [ ! -e $$f ] || { ls -l $$f | cut -c1-4; xxd $$f; }; done
 """
 
-/// A version made from another: lines go, change and come. Few different ones, so that they repeat.
+/// A version made from another: lines are deleted, changed and added. Few different ones, so that they repeat.
 priv fn edited(mut rng: std.rand.Rng, was: str, end: str) -> str {
     let lines: Vec<str> = [l.trim().clone() for l in was.split("\n") if !l.trim().is_empty()]
     let out: Vec<str> = []
@@ -62,10 +62,10 @@ priv fn edited(mut rng: std.rand.Rng, was: str, end: str) -> str {
     let last = if rng.below(4) == 0 { "" } else { end }
     "${std.text.join(out, end)}$last"
 }
-/// What was tried, to know that a search looked at all of it.
-priv struct Tried { staged: u64 = 0, unstaged: u64 = 0, discarded: u64 = 0, refused: u64 = 0 }
+/// What was tried, to know that the seeds covered all of it.
+priv struct StageLinesCoverage { staged: u64 = 0, unstaged: u64 = 0, discarded: u64 = 0, refused: u64 = 0 }
 
-priv fn same_lines(seed: u64, settings: str, end: str) -> Tried
+priv fn same_lines(seed: u64, settings: str, end: str) -> StageLinesCoverage
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, disk.Calls }
     fails {
         std.sys.IoError, git.server.repository.session.OutsideSandbox, git.shared.repository.GitError,
@@ -73,7 +73,7 @@ priv fn same_lines(seed: u64, settings: str, end: str) -> Tried
     } {
     let dir = std.r#test.TempDir.with_prefix("miso-git")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    let c = pitch(dir.path())?
+    let c = new_test_repository(dir.path())?
     let there = "${c.top}/there"
     std.sys.Fs.make_dir_all(there)?
     std.sys.Fs.write("${c.top}/cut.sh", std.bytes.of_str(CUT))?
@@ -84,9 +84,9 @@ priv fn same_lines(seed: u64, settings: str, end: str) -> Tried
         std.sys.Fs.write("$folder/a", std.bytes.of_str("$text$end"))?
         assert !c.sh(folder, begin).starts_with("failed")
     }
-    let session = c.shop()?
+    let session = c.new_session()?
     let _ = session.open(c.repo, { => true })?
-    let tried = Tried {}
+    let tried = StageLinesCoverage {}
     for _ in 0..14 {
         let path = if rng.below(4) == 0 { "new" } else { "a" }
         let change = match rng.below(12) {
@@ -105,14 +105,14 @@ priv fn same_lines(seed: u64, settings: str, end: str) -> Tried
         for folder in [c.repo.clone(), there.clone()] { assert !c.sh(folder, change).starts_with("failed") }
         let _ = session.status({ => true })?
         let is_staged = rng.below(3) == 0
-        let sight: git.shared.repository.DiffSource = if is_staged { .Staged(path.clone()) } else {
+        let source: git.shared.repository.DiffSource = if is_staged { .Staged(path.clone()) } else {
             .Unstaged(path.clone())
         }
         // One that is staged as deleted can be there again as a new one.
         let is_new = !is_staged && session.is_untracked(path)
         // Of a file that is neither there nor known there is nothing to see.
         let seen: Option<git.server.repository.session.GitOutput> = try queries.patch_output(
-            mut session, sight, .{}, always
+            mut session, source, .{}, always
         )
         let a = seen ?? continue
         let .Some(patch) = git.shared.repository.parsing.parse_file_patch(a.stdout.clone()) else { continue }
@@ -121,19 +121,19 @@ priv fn same_lines(seed: u64, settings: str, end: str) -> Tried
         let share = rng.below(4) + 1
         let picks = [i for i in body if rng.below(4) < share]
         if picks.is_empty() { continue }
-        let seal = git.shared.repository.digest_of(a.stdout)
+        let digest = git.shared.repository.digest_of(a.stdout)
         let l = git.shared.repository.SelectedLines {
-            path: path.clone(), is_staged, digest: seal, lines: picks.clone()
+            path: path.clone(), is_staged, digest, lines: picks.clone()
         }
         let discards = !is_staged && rng.below(2) == 0
         let goes_back = is_staged || discards
         let before = c.sh(c.repo, MADE)
         let ours = if discards {
-            let undo_entry = index_and_refs.discard_lines(mut session, l)?
+            let kept = index_and_refs.discard_lines(mut session, l)?
             if rng.below(3) == 0 {
                 let after = c.sh(c.repo, MADE)
-                assert does(mut session, .Restore(undo_entry)) == "" && c.sh(c.repo, MADE) == before
-                // Which files are new is what the last look said, and the app looks after each change.
+                assert does(mut session, .Restore(kept)) == "" && c.sh(c.repo, MADE) == before
+                // Which files are new is what the last status said, and the app reads it after each change.
                 let _ = session.status({ => true })?
                 let _ = index_and_refs.discard_lines(mut session, l)?
                 assert c.sh(c.repo, MADE) == after
@@ -150,7 +150,7 @@ priv fn same_lines(seed: u64, settings: str, end: str) -> Tried
         let to = if discards { "-R" } else if is_staged { "-R --cached" } else { "--cached" }
         let theirs = c.sh(there, "{ $diff || true; } > ../full; sh ../cut.sh ../full '$list' $way '$all' $path > ../part; git apply --whitespace=nowarn --recount $to ../part")
         if theirs.starts_with("failed") {
-            // It has no word for a line without an end that others follow. Go on from where we are.
+            // It can't express a line without a line feed that others follow. Go on from the app's result.
             assert theirs.contains("patch") && c.sh(there, "grep -c '^.[^ ]* *No newline' ../full || true") != "0"
             tried.refused += 1
             break
@@ -161,15 +161,15 @@ priv fn same_lines(seed: u64, settings: str, end: str) -> Tried
     }
     tried
 }
-test "lines that are picked end where git's own patches put them" (seed: u64) {
+test "single lines are staged as git apply does it" (seed: u64) {
     provide { std.sys.Host, disk.Native, disk.MacCalls } {
         let t = same_lines(seed, "true", "\n")?
         assert t.staged + t.unstaged + t.discarded + t.refused > 0
     }
 }
-test "so do lines that end as on Windows" (seed: u64) {
+test "single lines with line ends of Windows are staged as git apply does it" (seed: u64) {
     provide { std.sys.Host, disk.Native, disk.MacCalls } { let _ = same_lines(seed, "true", "\r\n")? }
 }
-test "so do those that git changes on the way into the index" (seed: u64) {
+test "single lines that git converts for the index are staged as git apply does it" (seed: u64) {
     provide { std.sys.Host, disk.Native, disk.MacCalls } { let _ = same_lines(seed, "git config core.autocrlf true", "\r\n")? }
 }

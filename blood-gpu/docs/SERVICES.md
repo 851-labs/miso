@@ -76,11 +76,11 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `file_explorer.shared.browser.PermanentDeletion` | empty the Trash, delete for good what an alert named | the same, without questions |
 | `file_explorer.shared.browser.Opener` | open files, eject a disk, choose the favorites | opened, ejected, or why not |
 | `file_explorer.shared.browser.Inbox` | everything that the four above answer, once a turn | |
-| `git.shared.repository.Queries` | open a repository, its files, branches, commits, stashes and patches. It only reads | one answer each, and `Moved` when something changes |
-| `git.shared.repository.Staging`, `Record`, `Names`, `Shelf` | put changes in the index, commit them, make and check out branches and tags, stash. None of it loses work | done, or why not |
-| `git.shared.repository.MergingAndRebasing` | merge a branch, decide a file in conflict, and go on with what git stopped at | done, which can mean stopped at a conflict, or why not |
-| `git.shared.repository.Discarding` | give up the changes, the stash, the branch or the tag that an alert named, and bring it back | done, with what brings it back |
-| `git.shared.repository.Inbox` | everything that the seven above answer, once a turn, and each command that git ran | |
+| `git.shared.repository.Queries` | open a repository, its files, branches, commits, stashes and patches. It only reads | one answer each, and `RepositoryChanged` when something changes |
+| `git.shared.repository.Staging`, `Committing`, `RefEditing`, `Stashing` | stage changes, commit them, create and check out branches and tags, stash. None of it loses work | `Done`, or `Failed` with the reason |
+| `git.shared.repository.MergingAndRebasing` | merge a branch, edit the history, bisect, resolve a file in conflict, and continue what git stopped at | `Done`, which can mean stopped at a conflict, or `Failed` |
+| `git.shared.repository.Discarding` | discard the changes, the stash, the branch or the tag that an alert named, and restore it | `Done`, with what restores it |
+| `git.shared.repository.Inbox` | the answers and events of all services of Git, once a turn, and each command that git ran | |
 | `file_explorer.client.view_options.Service` | how a place is shown, keep another view for it, the usual one | the kept views were read, or can't be saved |
 | `file_explorer.client.system.QuickLook` | show files, other files, close | an arrow pressed there, the file it went to, its end |
 | `file_explorer.client.system.Clipboard` | copy files, find out whether there are some to paste, and which | |

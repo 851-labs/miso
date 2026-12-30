@@ -1,27 +1,27 @@
-/// The three tasks behind the services: one runs git, a job at a time and never two, one waits for what other programs
-/// change, and one fetches now and then, so that nobody waits for that.
+/// The three tasks behind the services: one runs git, for one request at a time, one watches for changes by other
+/// programs, and one fetches every few minutes, so that no request waits for that.
 namespace git.server.repository
 
-/// What the other tasks know of the repository that is open.
+/// What the watcher and the fetcher know of the open repository.
 priv struct WatchState {
     repo: Option<git.shared.repository.Repo> = .None
-    /// Objects come and go there without a meaning for anybody.
+    /// Changes in there aren't reported.
     objects_folder: str = ""
-    /// The app was told, and hasn't asked for a status since. Then there is nothing new to say.
+    /// The app got an event, and hasn't asked for a status since. Then no other one is needed.
     has_unread_change: bool = false
-    /// A remote refused the login of a fetch that nobody asked for, so there are no more.
+    /// A remote refused the login of an automatic fetch, so there are no more.
     is_auto_fetch_blocked: bool = false
 }
-/// A program that writes without end is told about so often, in milliseconds. What it does meanwhile isn't lost.
+/// The shortest time between two change events, for a program that writes without end. No change is missed.
 priv const CHANGE_EVENT_INTERVAL_MS: i64 = 300
 
-/// Instead of an answer that is too long for the stream.
+/// In place of an answer that is too long for the stream.
 pub fn too_long_response(h: git.shared.repository.ServerMessage) -> git.shared.repository.ServerMessage {
     let too_long = git.shared.repository.GitError { kind: .Git, text: "That is too much to show." }
     git.shared.repository.ServerMessage { request_id: h.request_id, event: .Failed(too_long) }
 }
 
-/// Does jobs in their order until the line is closed.
+/// Handles requests in their order until the channel is closed.
 pub fn run_worker(
     worker_end: std.sync.Channel<worker.WorkerEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>>
     sandbox: session.Sandbox, environment: session.GitEnvironment
@@ -37,7 +37,7 @@ pub fn run_worker(
         let watching = fork { report_changes(watch, watch_state) }
         let fetching = fork { run_auto_fetch(watch_state, sandbox, environment) }
         let session = session.Session.new(environment.with_real_git(), sandbox)
-        // What came while another job ran. The app lets only a few wait.
+        // Requests that came while another one ran. The app sends only a few at a time.
         let queue: Vec<git.shared.repository.Request> = []
         loop {
             let _ = receive_requests(jobs, mut queue, core.RequestId.new(0))
@@ -64,8 +64,8 @@ pub fn run_worker(
             }
             let is_unwatched = false
             if event is .Some(.Opened(repo)) && session.repository() is .Some(o) {
-                // The app asks for everything after the answer, so nobody has to hear of a change before it. One after
-                // it isn't missed, as the watch has begun by then.
+                // The app asks for everything after the answer, so a change before it needs no event. One after it
+                // isn't missed, as the watch has begun by then.
                 worker.shared_lock(watch_state).with { mut k =>
                     k.state = WatchState {
                         repo: .Some(
@@ -76,7 +76,7 @@ pub fn run_worker(
                 is_unwatched = !watch.open(
                     [o.paths.worktree.clone(), o.paths.git_dir.clone(), o.paths.common_dir.clone()]
                 )
-                // What a commit, a fetch or another branch writes.
+                // Written by a commit, a fetch or another branch.
                 watch.mind([
                     "${o.paths.git_dir}/logs/HEAD", "${o.paths.common_dir}/refs/heads"
                     "${o.paths.common_dir}/refs/tags"
@@ -93,7 +93,7 @@ pub fn run_worker(
                         k.post(git.shared.repository.ServerMessage { event: .WatchFailed(repo.clone()) })
                     }
                 }
-                // The disk tells too, but later. What failed can have changed something as well.
+                // The watcher reports it too, but later. A failed request can have changed something as well.
                 if request.body.changes() && k.state.changed_repository(.Anything) is .Some(repo) {
                     k.post(git.shared.repository.ServerMessage { event: .RepositoryChanged(repo.clone()) })
                 }
@@ -107,7 +107,7 @@ pub fn run_worker(
     worker.release_state<WatchState, git.shared.repository.ServerMessage>(move watch_state)
     worker.JobReceiver.release<git.shared.repository.Request, git.shared.repository.ServerMessage>(move jobs)
 }
-/// Takes what has come into the queue. False if nobody waits any more for the answer to `current_id`.
+/// Moves new requests into the queue. False if `current_id` was cancelled.
 priv fn receive_requests(
     jobs: worker.JobReceiver<git.shared.repository.Request, git.shared.repository.ServerMessage>
     mut queue: Vec<git.shared.repository.Request>, current_id: core.RequestId
@@ -137,12 +137,12 @@ priv fn handle_request(
 ) -> git.shared.repository.Event
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls }
     fails { git.shared.repository.GitError, session.Cancelled } {
-    // Before anything else: a merge also asks questions whose answers git writes down as objects.
+    // Before anything else: a merge also asks questions whose answers git writes as objects.
     if a.body.changes() { s.require_changes_allowed()? }
     if a.body.needs_repository() && !(s.repository() is .Some(o) && o.repo.root == a.root) {
         fail session.error(.NoRepository)
     }
-    // Git would only say that it can't begin there.
+    // Git would only say that it can't start there.
     if a.body.needs_repository() && !session.is_folder(a.root) {
         fail session.error(.NoRepository, "The folder “${a.root}” is gone.")
     }
@@ -150,7 +150,7 @@ priv fn handle_request(
         .Recent => .Recent(s.recent())
         .Open(path) => {
             let repo = s.open(path, should_continue)?
-            // It opens all the same when that can’t be written down.
+            // It opens all the same when that can’t be saved.
             let _ = s.save_as_recent()
             .Opened(repo)
         }
@@ -213,7 +213,7 @@ priv fn discard(
         .Files(files) => .Some(discard.discard(mut s, files, .All)?)
         .Unstaged(files) => .Some(discard.discard(mut s, files, .Unstaged)?)
         .Lines(l) => .Some(index_and_refs.discard_lines(mut s, l)?)
-        .Operation(stand) => .Some(merge_and_rebase.abort(mut s, stand)?)
+        .Operation(head_state) => .Some(merge_and_rebase.abort(mut s, head_state)?)
         .Stash(one) => {
             s.require_ready_to_change()?
             stashes.drop(mut s, one.id)?
@@ -257,7 +257,7 @@ priv fn report_changes(
         if is_news { std.tasks.sleep(std.time.millis(CHANGE_EVENT_INTERVAL_MS)) ?? break }
     }
 }
-/// Has a shop of its own, and opens the repository again each time: by then the person can want it to be left alone.
+/// Has a session of its own, and opens the repository again each time: by then the person can have turned this off.
 priv fn run_auto_fetch(
     watch_state: std.sync.Mutex<worker.SharedState<WatchState, git.shared.repository.ServerMessage>>
     sandbox: session.Sandbox
@@ -276,11 +276,11 @@ priv fn run_auto_fetch(
             let now = session.open(repo.root, { => true })?
             if now.auto_fetches && !now.is_read_only { remotes.fetch(mut session)? }
         } catch {
-            // Anything else can be better the next time, as when the Mac is back in reach of a network.
+            // Any other error can be gone the next time, as when the Mac is online again.
             git.shared.repository.GitError { kind, .. } => is_refused = kind == .AuthenticationFailed
             session.Cancelled {} => break
         }
-        // These are in nobody's way, and would fill the command log.
+        // These aren't of the person, and would fill the command log.
         let _ = session.take_command_log()
         worker.shared_lock(watch_state).with { mut k =>
             if k.state.repo != .Some(repo.clone()) { return }

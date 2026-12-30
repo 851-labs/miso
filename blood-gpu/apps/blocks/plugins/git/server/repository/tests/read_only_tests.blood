@@ -1,4 +1,4 @@
-/// In a repository that somebody works in, git looks and nothing else happens.
+/// In a repository of the person, git only reads.
 namespace git.server.repository
 
 /// Everything on the disk: names, contents, and when anything was last touched. Reading a file changes none of it.
@@ -6,8 +6,8 @@ priv const PRINT: str = """
     find . -exec stat -f '%N %i %p %z %Fm %Fc' {} + | sort | shasum
     find . -type f -exec shasum {} + | sort | shasum
 """
-/// All that can be going on at once, and a worktree beside it. The times in the index are old, so git would like to
-/// write it again.
+/// All operations that can be in progress at once, and another worktree. The times in the index are old, so git would
+/// like to write it again.
 priv const BUSY: str = """
     git init -q -b main; printf 'one\\ntwo\\n' > a.txt; echo b > b.txt; git add .; git commit -q -m One; git tag v1
     git branch old; git checkout -q -b side; echo side > a.txt; git commit -q -am Side
@@ -18,15 +18,15 @@ priv const BUSY: str = """
     echo staged > c.txt; git add c.txt; echo more >> c.txt; echo new > new.txt; touch -t 202001010000 b.txt
 """
 
-priv fn Camp.looker(c: Camp) -> session.Session {
+priv fn TestRepository.looker(c: TestRepository) -> session.Session {
     session.Session.new(c.setup(), session.Sandbox.new_for_whole_disk("${c.home}/data"))
 }
 
-test "looking changes nothing on the disk, in a repository or in a worktree of it" {
+test "reading changes nothing on the disk, in a repository or in a worktree of it" {
     provide { std.sys.Host, disk.Native, disk.MacCalls } {
         let dir = std.r#test.TempDir.with_prefix("miso-git")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let c = pitch(dir.path())?
+        let c = new_test_repository(dir.path())?
         assert c.sh(c.repo, BUSY) == ""
         let session = c.looker()
         let before = c.sh(c.top, PRINT)
@@ -34,13 +34,13 @@ test "looking changes nothing on the disk, in a repository or in a worktree of i
         for one in ["merge", "stash main: Aside", "commit Main", "new.txt", "tag v1"] {
             if !said.contains(one) { assert said == one }
         }
-        let clash = git.shared.repository.Request {
+        let conflicted_file = git.shared.repository.Request {
             request_id: .new(1), root: c.repo.clone(), body: .ConflictedFile("a.txt")
         }
-        assert respond(mut session, clash, always) is .Some(.ConflictedFile(_))
-        clash.body = .Backups
-        assert respond(mut session, clash, always) is .Some(.Backups(_))
-        // All of a worktree is not in its folder, and that is fine for a look.
+        assert respond(mut session, conflicted_file, always) is .Some(.ConflictedFile(_))
+        conflicted_file.body = .Backups
+        assert respond(mut session, conflicted_file, always) is .Some(.Backups(_))
+        // Not all of a worktree is in its folder, and that is fine for reading.
         let there = everything(mut session, "${c.top}/tree")
         for one in ["new.txt", "worktree main false", "worktree old true"] {
             if !there.contains(one) { assert there == one }
@@ -52,11 +52,11 @@ test "looking changes nothing on the disk, in a repository or in a worktree of i
         assert c.sh(c.top, PRINT) != before
     }
 }
-test "every change is refused where git only looks" {
+test "every change is refused in a read-only repository" {
     provide { std.sys.Host, disk.Native, disk.MacCalls } {
         let dir = std.r#test.TempDir.with_prefix("miso-git")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let c = pitch(dir.path())?
+        let c = new_test_repository(dir.path())?
         assert c.sh(c.repo, BUSY) == ""
         let session = c.looker()
         let _ = session.open(c.repo, always)?
@@ -97,12 +97,12 @@ test "every change is refused where git only looks" {
                 branch: at, to: git.shared.repository.PushTarget { remote: "origin", branch: "side" }
             }
         ]
-        for job in all {
-            assert job.changes()
-            let said = does(mut session, job.clone())
+        for body in all {
+            assert body.changes()
+            let said = does(mut session, body.clone())
             if !said.contains("only looks") { assert said == "only looks" }
         }
-        // Neither does anything get past that by another way.
+        // No other request gets past that.
         let by_git = try { session.change_or_fail(["tag", "x"])?; "done" } catch {
             git.shared.repository.GitError { text, .. } => text, git.server.repository.session.Cancelled {} => "stopped"
         }
@@ -117,28 +117,28 @@ test "a repository changes once it is allowed, with its worktrees, and no other"
     provide { std.sys.Host, disk.Native, disk.MacCalls } {
         let dir = std.r#test.TempDir.with_prefix("miso-git")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let c = pitch(dir.path())?
+        let c = new_test_repository(dir.path())?
         assert c.sh(c.repo, BUSY) == "" && c.sh(c.top, "git init -q other") == ""
         let session = c.looker()
         let repo = session.open("${c.top}/tree", always)?
         assert repo.is_read_only && !session.set_changes_allowed(true)?.is_read_only
         assert does(mut session, .Stage(status_now(mut session).files)) == ""
         assert !session.open(c.repo, always)?.is_read_only && session.open("${c.top}/other", always)?.is_read_only
-        // Another window has the same book.
+        // Another window has the same permissions.
         let second = c.looker()
         assert !second.open(c.repo, always)?.is_read_only && second.set_changes_allowed(false)?.is_read_only
         let _ = session.open("${c.top}/tree", always)?
         assert does(mut session, .Unstage(status_now(mut session).files)).contains("only looks")
-        // One that others can write says nothing.
+        // A file that others can write gives no permission.
         assert !session.set_changes_allowed(true)?.is_read_only && c.sh(c.home, "chmod 666 data/may-change") == ""
         assert session.open(c.repo, always)?.is_read_only
     }
 }
-test "hooks have what the person's terminal has, and looks don't" {
+test "hooks have the environment of the person's terminal, and reads don't" {
     provide { std.sys.Host, disk.Native, disk.MacCalls } {
         let dir = std.r#test.TempDir.with_prefix("miso-git")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let c = pitch(dir.path())?
+        let c = new_test_repository(dir.path())?
         assert c.sh(c.repo, """
             git init -q -b main; echo a > a; git add a; mkdir ../bin
             printf '#!/bin/sh\\necho "$$MARK" > "%s/ran"\\n' "$$TOP" > ../bin/mine
@@ -156,11 +156,11 @@ test "hooks have what the person's terminal has, and looks don't" {
     }
 }
 priv fn setup_names(s: session.Session) -> Vec<str> { match s.repository() { .Some(o) => o.env.clone(), .None => [] } }
-test "the last repository is the first of those that were open, and one that is gone isn't among them" {
+test "the last repository is the first of the recent ones, and one that is gone isn't among them" {
     provide { std.sys.Host, disk.Native, disk.MacCalls } {
         let dir = std.r#test.TempDir.with_prefix("miso-git")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let c = pitch(dir.path())?
+        let c = new_test_repository(dir.path())?
         assert c.sh(c.top, "git init -q one; git init -q two; git init -q gone") == ""
         let session = c.looker()
         for name in ["one", "gone", "two", "one"] {
@@ -168,7 +168,7 @@ test "the last repository is the first of those that were open, and one that is 
             assert session.save_as_recent()
         }
         assert c.sh(c.top, "rm -r gone") == "" && session.recent() == ["${c.top}/one", "${c.top}/two"]
-        // A trial keeps nothing.
+        // A trial saves nothing.
         let trial = git.server.repository.session.Session.new(
             c.setup(), git.server.repository.session.Sandbox.new_for_trial(c.top)?
         )

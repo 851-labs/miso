@@ -1,29 +1,29 @@
-/// The app's end of the line to whoever runs git, and the git services on top of it. Provide them on the thread that
-/// has the windows:
+/// The app's end of the channel to the program that runs git, and the git services on top of it. Provide them on the
+/// thread that has the windows:
 ///
-///     let (line, way) = git.client.connection.line()
-///     let held = std.sync.Mutex.new(git.client.connection.GitLink.new(line))
-///     provide { git.client.connection.Looks(held), git.client.connection.Stages(held), .. } { .. }
+///     let (client_end, worker_end) = git.client.connection.open_channel()
+///     let connection = std.sync.Mutex.new(git.client.connection.GitClient.new(client_end))
+///     provide { git.client.connection.ServerQueries(connection), .. } { .. }
 ///
-/// Meanwhile somebody answers at the other end, `way`. In the app that is `run_proxy_worker`, which asks the program
-/// that runs git, and in tests it is `git.server.repository.run_worker`. `line.close(move way)` ends it.
+/// A background task answers at `worker_end`. In the app that is `run_proxy_worker`, which asks the program that runs
+/// git, and in tests it is `git.server.repository.run_worker`. `client_end.close(move worker_end)` ends it.
 namespace git.client.connection
 
-/// The app's end, and the way to whoever answers.
+/// Both ends of the channel.
 pub fn open_channel() -> (
     worker.ClientEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>
     std.sync.Channel<worker.WorkerEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>>
 ) { worker.open<git.shared.repository.Request, git.shared.repository.ServerMessage>() }
 
-/// So many questions can wait. The worker takes them out of the line while git runs, and has no more than these.
+/// The limit of open requests. The worker takes them out of the channel while git runs, and has no more than these.
 priv const MAX_PENDING_REQUESTS: u64 = 256
 
 pub struct GitClient {
     priv client_end: worker.ClientEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>
     priv last_request_id: u64 = 0
-    /// Whose answers are still to come. They are few.
+    /// The requests without an answer. They are few.
     priv pending_ids: Vec<core.RequestId> = []
-    /// Answers without a question to the worker.
+    /// Answers that don't come from the worker.
     priv local_messages: Vec<git.shared.repository.ServerMessage> = []
 }
 pub fn GitClient.new(
@@ -31,14 +31,14 @@ pub fn GitClient.new(
 ) -> GitClient {
     GitClient { client_end: line.clone() }
 }
-/// The answer to what found no room.
+/// The answer to a request over the limit.
 priv fn too_many_requests(request_id: core.RequestId) -> git.shared.repository.ServerMessage {
     git.shared.repository.ServerMessage {
         request_id: .Some(request_id), event: .Failed(git.shared.repository.GitError { kind: .TooManyRequests })
     }
 }
 priv fn GitClient.send(
-    mut l: GitClient, root: str, move job: git.shared.repository.RequestBody, has: str = ""
+    mut l: GitClient, root: str, move body: git.shared.repository.RequestBody, known_etag: str = ""
 ) -> core.RequestId {
     l.last_request_id += 1
     let request_id = core.RequestId.new(l.last_request_id)
@@ -48,7 +48,7 @@ priv fn GitClient.send(
     }
     l.pending_ids.push(request_id)
     l.client_end.send(git.shared.repository.Request {
-        request_id, root: root.clone(), body: move job, known_etag: has.clone()
+        request_id, root: root.clone(), body: move body, known_etag: known_etag.clone()
     }, { late =>
         too_many_requests(late.request_id)
     })
@@ -72,12 +72,12 @@ priv fn GitClient.close(l: GitClient, root: str) {
         old.body is .Close
     })
 }
-/// Answers that nobody waits for were on their way when they were forgotten.
+/// Answers to cancelled requests can still come.
 priv fn GitClient.take_messages(mut l: GitClient) -> Vec<git.shared.repository.ServerMessage> {
     let out = std.mem.take(mut l.local_messages)
     for h in move l.client_end.take_events() {
         if h.request_id == .Some(REOPEN_REQUEST_ID) {
-            // When it can't be opened any more, the next question says why.
+            // When it can't be opened any more, the next request says why.
             if h.event is .Opened(_) { out.push(git.shared.repository.ServerMessage { event: h.event.clone() }) }
             continue
         }
@@ -91,7 +91,7 @@ priv fn GitClient.take_messages(mut l: GitClient) -> Vec<git.shared.repository.S
 }
 /// Whether an answer is still to come.
 pub fn GitClient.is_waiting(l: GitClient) -> bool { !l.pending_ids.is_empty() || !l.local_messages.is_empty() }
-/// Waits until everything so far is done, but not after `until`, in the clock's milliseconds.
+/// Waits until every request so far is done, but not after `until`, in the clock's milliseconds.
 pub fn GitClient.flush(l: GitClient, until: u64) -> bool needs { std.sys.Clock } {
     l.client_end.flush(until, { round =>
         git.shared.repository.Request { request_id: .new(0), root: "", body: .Flush { flush_id: round } }
@@ -102,26 +102,28 @@ pub layer ServerQueries(connection: view Mutex<GitClient>): git.shared.repositor
     fn recent() -> core.RequestId { connection.with { mut l => l.send("", .Recent) } }
     fn open(path: str) -> core.RequestId { connection.with { mut l => l.send("", .Open(path.clone())) } }
     fn close(at: git.shared.repository.Repo) { connection.with { mut l => l.close(at.root) } }
-    fn status(at: git.shared.repository.Repo, has: str) -> core.RequestId {
-        connection.with { mut l => l.send(at.root, .Status, has) }
+    fn status(at: git.shared.repository.Repo, known_etag: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Status, known_etag) }
     }
-    fn refs(at: git.shared.repository.Repo, has: str) -> core.RequestId {
-        connection.with { mut l => l.send(at.root, .Refs, has) }
+    fn refs(at: git.shared.repository.Repo, known_etag: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Refs, known_etag) }
     }
-    fn log(at: git.shared.repository.Repo, of: git.shared.repository.Revision, skip: u64, has: str) -> core.RequestId {
-        connection.with { mut l => l.send(at.root, .Log { of: of.clone(), skip }, has) }
+    fn log(
+        at: git.shared.repository.Repo, of: git.shared.repository.Revision, skip: u64, known_etag: str
+    ) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Log { of: of.clone(), skip }, known_etag) }
     }
-    fn reflog(at: git.shared.repository.Repo, has: str) -> core.RequestId {
-        connection.with { mut l => l.send(at.root, .Reflog, has) }
+    fn reflog(at: git.shared.repository.Repo, known_etag: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Reflog, known_etag) }
     }
-    fn stashes(at: git.shared.repository.Repo, has: str) -> core.RequestId {
-        connection.with { mut l => l.send(at.root, .Stashes, has) }
+    fn stashes(at: git.shared.repository.Repo, known_etag: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Stashes, known_etag) }
     }
-    fn worktrees(at: git.shared.repository.Repo, has: str) -> core.RequestId {
-        connection.with { mut l => l.send(at.root, .Worktrees, has) }
+    fn worktrees(at: git.shared.repository.Repo, known_etag: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Worktrees, known_etag) }
     }
-    fn submodules(at: git.shared.repository.Repo, has: str) -> core.RequestId {
-        connection.with { mut l => l.send(at.root, .Submodules, has) }
+    fn submodules(at: git.shared.repository.Repo, known_etag: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Submodules, known_etag) }
     }
     fn unmerged_count(at: git.shared.repository.Repo, branch: git.shared.repository.Branch) -> core.RequestId {
         connection.with { mut l => l.send(at.root, .UnmergedCount(branch.clone())) }
@@ -131,9 +133,9 @@ pub layer ServerQueries(connection: view Mutex<GitClient>): git.shared.repositor
     }
     fn patch(
         at: git.shared.repository.Repo, of: git.shared.repository.DiffSource, how: git.shared.repository.DiffOptions
-        has: str
+        known_etag: str
     ) -> core.RequestId {
-        connection.with { mut l => l.send(at.root, .Patch { of: of.clone(), how }, has) }
+        connection.with { mut l => l.send(at.root, .Patch { of: of.clone(), how }, known_etag) }
     }
     fn conflicted_file(at: git.shared.repository.Repo, path: str) -> core.RequestId {
         connection.with { mut l => l.send(at.root, .ConflictedFile(path.clone())) }
@@ -176,10 +178,10 @@ pub layer ServerCommitting(connection: view Mutex<GitClient>): git.shared.reposi
         how: git.shared.repository.CommitOptions
         seen: git.shared.repository.CommitBase
     ) -> core.RequestId {
-        let job = git.shared.repository.RequestBody.Commit {
+        let body = git.shared.repository.RequestBody.Commit {
             message: message.clone(), how: how.clone(), seen: seen.clone()
         }
-        connection.with { mut l => l.send(at.root, job) }
+        connection.with { mut l => l.send(at.root, body) }
     }
 }
 pub layer ServerRefEditing(connection: view Mutex<GitClient>): git.shared.repository.RefEditing {
@@ -247,11 +249,11 @@ pub layer ServerStashing(connection: view Mutex<GitClient>): git.shared.reposito
     }
 }
 pub layer ServerDiscarding(connection: view Mutex<GitClient>): git.shared.repository.Discarding {
-    fn discard(at: git.shared.repository.Repo, doomed: git.shared.repository.ConfirmedDiscard) -> core.RequestId {
-        connection.with { mut l => l.send(at.root, .Discard(doomed.clone())) }
+    fn discard(at: git.shared.repository.Repo, confirmed: git.shared.repository.ConfirmedDiscard) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Discard(confirmed.clone())) }
     }
-    fn restore(at: git.shared.repository.Repo, kept: git.shared.repository.UndoEntry) -> core.RequestId {
-        connection.with { mut l => l.send(at.root, .Restore(kept.clone())) }
+    fn restore(at: git.shared.repository.Repo, undo_entry: git.shared.repository.UndoEntry) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Restore(undo_entry.clone())) }
     }
 }
 pub layer ServerSyncing(connection: view Mutex<GitClient>): git.shared.repository.Syncing {
