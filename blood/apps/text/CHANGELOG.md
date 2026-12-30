@@ -1,5 +1,9 @@
 # Changelog of Miso Text
 
+## Unreleased
+
+- “Check for Updates” is a button on the page “Updates” of the settings too, beside the version. The answer shows there, and once a new version is ready, the button restarts Miso Text.
+
 ## 0.3.0 · 2026-12-29
 
 - Settings, Updates, has an “Update Channel”: “Stable” brings finished versions, as before, and “Snapshot” the newest work, up to once an hour. Whoever goes back to Stable keeps the snapshot until a newer stable version is out.
