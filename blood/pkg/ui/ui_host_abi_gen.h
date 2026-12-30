@@ -134,6 +134,34 @@ _Static_assert(offsetof(PaneArea, y) == 4, "PaneArea.y: offset");
 _Static_assert(offsetof(PaneArea, w) == 8, "PaneArea.w: offset");
 _Static_assert(offsetof(PaneArea, h) == 12, "PaneArea.h: offset");
 
+typedef struct PanelNews {
+    uint64_t ticket;
+    uint64_t what;
+    uint64_t number;
+} PanelNews;
+_Static_assert(sizeof(PanelNews) == 24, "PanelNews: size");
+_Static_assert(_Alignof(PanelNews) == 8, "PanelNews: align");
+_Static_assert(offsetof(PanelNews, ticket) == 0, "PanelNews.ticket: offset");
+_Static_assert(offsetof(PanelNews, what) == 8, "PanelNews.what: offset");
+_Static_assert(offsetof(PanelNews, number) == 16, "PanelNews.number: offset");
+
+typedef struct FrameReceipt {
+    uint64_t seq;
+    uint64_t submit_ns;
+    uint64_t shown_ns;
+    uint64_t wait_ns;
+    uint64_t gpu_ns;
+    uint64_t draws;
+} FrameReceipt;
+_Static_assert(sizeof(FrameReceipt) == 48, "FrameReceipt: size");
+_Static_assert(_Alignof(FrameReceipt) == 8, "FrameReceipt: align");
+_Static_assert(offsetof(FrameReceipt, seq) == 0, "FrameReceipt.seq: offset");
+_Static_assert(offsetof(FrameReceipt, submit_ns) == 8, "FrameReceipt.submit_ns: offset");
+_Static_assert(offsetof(FrameReceipt, shown_ns) == 16, "FrameReceipt.shown_ns: offset");
+_Static_assert(offsetof(FrameReceipt, wait_ns) == 24, "FrameReceipt.wait_ns: offset");
+_Static_assert(offsetof(FrameReceipt, gpu_ns) == 32, "FrameReceipt.gpu_ns: offset");
+_Static_assert(offsetof(FrameReceipt, draws) == 40, "FrameReceipt.draws: offset");
+
 typedef DisplayMetrics UiDisplayMetrics;
 typedef A11yNode UiA11yNode;
 typedef ImeCursor UiImeCursor;

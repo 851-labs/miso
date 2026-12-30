@@ -316,13 +316,13 @@ uint64_t blood_mac_preview(uint64_t host, uint64_t op, uint64_t ticket, uint64_t
     }
 }
 
-// Takes the oldest news of the panels of this kind: the ticket, NEWS_* and a number.
-uint64_t blood_mac_panel_news(uint64_t kind, uint64_t *out, uint64_t cap) {
-    if (!out || cap < 3u) return 0uLL;
+// Takes the oldest news of the panels of this kind.
+uint64_t blood_mac_panel_news(uint64_t kind, PanelNews *out, uint64_t cap) {
+    if (!out || cap < 1u) return 0uLL;
     for (NSUInteger i = 0; i < g_panel_news.count; i++) {
         NSArray<NSNumber *> *each = g_panel_news[i];
         if (each[0].unsignedLongLongValue != kind) continue;
-        for (NSUInteger n = 0; n < 3; n++) out[n] = each[n + 1].unsignedLongLongValue;
+        *out = (PanelNews){ .ticket = each[1].unsignedLongLongValue, .what = each[2].unsignedLongLongValue, .number = each[3].unsignedLongLongValue };
         [g_panel_news removeObjectAtIndex:i];
         return 1uLL;
     }

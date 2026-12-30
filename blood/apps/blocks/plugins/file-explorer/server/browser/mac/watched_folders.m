@@ -14,6 +14,7 @@
     MisoEvent *n = [MisoEvent new];
     n->kind = kind;
     n->request_id = request_id;
+    n->items = [NSMutableData new];
     n->numbers = [NSMutableData new];
     n->text = [NSMutableData new];
     return n;
@@ -189,10 +190,10 @@ static void post_changes(MisoFiles *f, MisoWatchedFolder *l) {
             continue;
         }
         // Now it is written in other capitals. This spelling is gone, and the other one has an event too.
-        uint64_t length = ((const uint64_t *)one->numbers.bytes)[11];
+        uint64_t length = ((const DiskItem *)one->items.bytes)->path_bytes;
         NSString *now = [[NSString alloc] initWithBytes:one->text.bytes length:length encoding:NSUTF8StringEncoding];
         if (![now isEqualToString:path]) item_read(f, n, path.UTF8String, true);
-        [n->numbers appendData:one->numbers];
+        [n->items appendData:one->items];
         [n->text appendData:one->text];
     }
     [l->changed removeAllObjects];
@@ -405,35 +406,40 @@ bool files_is_stopped(uint64_t handle, uint64_t request_id) {
     @autoreleasepool { return [files_of(handle) isStopped:request_id]; }
 }
 
-// Waits for an event and says what it is: kind, request id, `extra`, how many numbers and how many bytes of text. False when it
-// is over.
-bool files_wait(uint64_t handle, uint64_t *head, size_t count) {
+// Waits for an event and says what it is, and how much there is to take. False when it is over.
+bool files_wait(uint64_t handle, DiskEventHead *head, size_t count) {
     @autoreleasepool {
         MisoFiles *f = files_of(handle);
-        if (count != 5) return false;
+        if (count != 1) return false;
         [f->condition lock];
         while (!f->is_stopped && f->events.count == 0) [f->condition wait];
         bool any = !f->is_stopped;
         if (any) {
             MisoEvent *n = f->events[0];
-            head[0] = n->kind;
-            head[1] = n->request_id;
-            head[2] = n->extra;
-            head[3] = n->numbers.length / 8;
-            head[4] = n->text.length;
+            *head = (DiskEventHead){
+                .kind = n->kind,
+                .request_id = n->request_id,
+                .flags = n->extra,
+                .item_count = n->items.length / sizeof(DiskItem),
+                .number_count = n->numbers.length / 8,
+                .text_bytes = n->text.length,
+            };
         }
         [f->condition unlock];
         return any;
     }
 }
 // Takes what `files_wait` told of.
-bool files_take(uint64_t handle, uint64_t *numbers, size_t count, uint8_t *text, size_t length) {
+bool files_take(uint64_t handle, DiskItem *items, size_t item_count, uint64_t *numbers, size_t count, uint8_t *text,
+                size_t length) {
     @autoreleasepool {
         MisoFiles *f = files_of(handle);
         [f->condition lock];
         MisoEvent *n = f->events.firstObject;
-        bool fits = n && n->numbers.length / 8 == count && n->text.length == length;
+        bool fits = n && n->items.length / sizeof(DiskItem) == item_count && n->numbers.length / 8 == count &&
+                    n->text.length == length;
         if (fits) {
+            if (item_count) memcpy(items, n->items.bytes, item_count * sizeof(DiskItem));
             if (count) memcpy(numbers, n->numbers.bytes, count * 8);
             if (length) memcpy(text, n->text.bytes, length);
             [f->events removeObjectAtIndex:0];

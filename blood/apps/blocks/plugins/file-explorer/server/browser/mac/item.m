@@ -268,37 +268,38 @@ static void add_item(MisoFiles *f, MisoEvent *into, int folder, const char *at, 
     NSString *words = kind == KIND_VOLUME ? @"Volume" : is_link || kind == KIND_ALIAS ? @"Alias" : class[1];
     NSString *uti = kind == KIND_VOLUME ? @"public.volume" : is_link ? @"public.symlink"
                   : kind == KIND_ALIAS  ? @"com.apple.alias-file" : class[0];
-    [into number:kind];
-    [into number:flags];
     // Only of the Mac's apps, which stay as they are. Spotlight can be late with those that a job works with.
     uint64_t holds = kind == KIND_PACKAGE && !sandbox_contains(f, folder) ? size_of_app(path) : 0;
-    [into number:!is_dir ? (uint64_t)it->size + 1 : holds ? holds + 1 : 0];
-    [into number:is_dir ? 0 : (uint64_t)it->on_disk + 1];
-    [into number:date(it->created)];
-    [into number:date(it->modified)];
-    [into number:date(it->added)];
-    [into number:date(opened)];
-    [into number:(uint64_t)(uint32_t)it->disk];
-    [into number:number];
-    [into number:stamp];
     const char *texts[] = {path, title, uti.UTF8String, words.UTF8String};
-    for (int i = 0; i < 4; i++) {
-        [into number:strlen(texts[i])];
-        [into chars:texts[i]];
-    }
+    for (int i = 0; i < 4; i++) [into chars:texts[i]];
     size_t before = into->text.length;
     if (file >= 0) {
         if (has_tags) add_tags(into, file);
         close(file);
     }
-    [into number:into->text.length - before];
-    [into number:0];
+    DiskItem item = {
+        .kind = kind,
+        .flags = flags,
+        .size_plus_one = !is_dir ? (uint64_t)it->size + 1 : holds ? holds + 1 : 0,
+        .on_disk_plus_one = is_dir ? 0 : (uint64_t)it->on_disk + 1,
+        .created = date(it->created),
+        .modified = date(it->modified),
+        .added = date(it->added),
+        .opened = date(opened),
+        .disk = (uint64_t)(uint32_t)it->disk,
+        .file = number,
+        .version = stamp,
+        .path_bytes = strlen(texts[0]),
+        .title_bytes = strlen(texts[1]),
+        .uti_bytes = strlen(texts[2]),
+        .description_bytes = strlen(texts[3]),
+        .tags_bytes = into->text.length - before,
+    };
+    [into->items appendBytes:&item length:sizeof item];
 }
 static void add_gone(MisoEvent *into, const char *path) {
-    [into number:KIND_GONE];
-    for (int i = 1; i < 11; i++) [into number:0];
-    [into number:strlen(path)];
-    for (int i = 12; i < ITEM_NUMBERS; i++) [into number:0];
+    DiskItem item = {.kind = KIND_GONE, .path_bytes = strlen(path)};
+    [into->items appendBytes:&item length:sizeof item];
     [into chars:path];
 }
 
@@ -346,16 +347,16 @@ int item_read(MisoFiles *f, MisoEvent *into, const char *path, bool gone) {
 
 // The same for `jobs.blood`, which can't wait for events. Fills in how long the text is, also with E2BIG, when it needs
 // more room.
-int32_t files_item(uint64_t handle, const uint8_t *path, size_t length, uint64_t *numbers, size_t count, uint8_t *text,
+int32_t files_item(uint64_t handle, const uint8_t *path, size_t length, DiskItem *item, size_t count, uint8_t *text,
                    size_t room, uint64_t *used, size_t one) {
     @autoreleasepool {
         MisoEvent *n = [MisoEvent kind:EVENT_FOUND request_id:0];
         int why = item_read(files_of(handle), n, text_of(path, length).UTF8String, false);
         if (why) return why;
-        if (count != ITEM_NUMBERS || one != 1) return EINVAL;
+        if (count != 1 || one != 1) return EINVAL;
         used[0] = n->text.length;
         if (n->text.length > room) return E2BIG;
-        memcpy(numbers, n->numbers.bytes, n->numbers.length);
+        memcpy(item, n->items.bytes, sizeof *item);
         memcpy(text, n->text.bytes, n->text.length);
         return 0;
     }
@@ -424,14 +425,14 @@ int items_read(MisoFiles *f, uint64_t request_id, const char *folder, bool (^pie
                 if (it.name && !item_is_ours(it.name)) [facts appendBytes:&it length:sizeof it];
             }
             for (MisoEvent *part in read_all_items(f, dir, folder, facts.bytes, facts.length / sizeof(Fact), made_up)) {
-                if (into->numbers.length >= PIECE * ITEM_NUMBERS * 8 || into->text.length >= PIECE_TEXT) {
+                if (into->items.length >= PIECE * sizeof(DiskItem) || into->text.length >= PIECE_TEXT) {
                     if (!piece(into)) {
                         why = ECANCELED;
                         break;
                     }
                     into = [MisoEvent kind:EVENT_LISTED request_id:request_id];
                 }
-                [into->numbers appendData:part->numbers];
+                [into->items appendData:part->items];
                 [into->text appendData:part->text];
             }
         }

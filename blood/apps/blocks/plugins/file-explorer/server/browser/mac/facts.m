@@ -447,7 +447,7 @@ void files_find(uint64_t handle, uint64_t request_id, const uint8_t *folder, siz
                 }
                 OpenItem one = {.folder = v->folder, .name = v->name, .it = *v->it};
                 if (item_read_at(f, n, &one, v->path) == 0) found++;
-                if (n->numbers.length >= 1000 * ITEM_NUMBERS * 8) {
+                if (n->items.length >= 1000 * sizeof(DiskItem)) {
                     [f post:n];
                     n = [MisoEvent kind:EVENT_LISTED request_id:request_id];
                     n->extra = mark;
@@ -479,7 +479,7 @@ static void post_found(MisoFiles *f, uint64_t request_id, NSArray<NSString *> *p
             if ([f isStopped:request_id]) return;
             if (!path.length) continue;
             if ((f->is_user_home ? item_read_visible(f, n, path.UTF8String) : item_read(f, n, path.UTF8String, false)) != 0) continue;
-            if (n->numbers.length >= 1000 * ITEM_NUMBERS * 8) {
+            if (n->items.length >= 1000 * sizeof(DiskItem)) {
                 [f post:n];
                 n = [MisoEvent kind:EVENT_LISTED request_id:request_id];
             }
@@ -732,13 +732,12 @@ void files_eject(uint64_t handle, uint64_t request_id, const uint8_t *path, size
 }
 
 // The time in seconds, and how far the person's clock is ahead of the one in Greenwich.
-void files_clock(int64_t *out, size_t count) {
-    if (count != 2) return;
+void files_clock(DiskClock *out, size_t count) {
+    if (count != 1) return;
     time_t now = time(NULL);
     struct tm here;
     localtime_r(&now, &here);
-    out[0] = now;
-    out[1] = here.tm_gmtoff;
+    *out = (DiskClock){.now = now, .utc_offset_seconds = here.tm_gmtoff};
 }
 
 // When a process began, or 0 if there is none, and what time it is, in microseconds.
