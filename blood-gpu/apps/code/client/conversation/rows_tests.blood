@@ -93,13 +93,113 @@ test "an update gives the same rows as opening the conversation again" {
             && s.transcript.row_texts() == fresh.transcript.row_texts()
     }
 }
-test "what a turn is at stands under it, until words arrive" {
+
+/// A conversation and its page, with a clock of their own.
+struct Clocked { c: miso_code.shared.conversation.Conversation, s: State, now_ms: u64 = 1000 }
+priv fn Clocked.new() -> Clocked {
     let c = miso_code.shared.conversation.Conversation { id: .new("a") }
-    assert status_row(c, "Codex") is .None
     c.begin_turn(miso_code.shared.conversation.Message { text: "Go" }, 1)
-    assert status_row(c, "Codex") is .Some(_)
-    c.apply_event(.Delta { id: "t", more: "Well" }, 2)
-    assert status_row(c, "Codex") is .None
-    c.apply_event(.Failed("No answer"), 2)
-    assert status_row(c, "Codex") is .Some(_)
+    Clocked { s: State.of(c, "Codex", 1_000_000_000), c }
+}
+priv fn Clocked.tell(mut k: Clocked, move event: miso_code.shared.conversation.Event) {
+    k.c.apply_event(move event, k.now_ms / 1000)
+    k.s.update(k.c, k.now_ms * NS_PER_MS)
+}
+/// Lets time go by as the window does: the line is only looked at when it said that it changes.
+priv fn Clocked.wait(mut k: Clocked, ms: u64) {
+    let end = (k.now_ms + ms) * NS_PER_MS
+    while k.s.turn_progress.next_change(k.c, k.now_ms * NS_PER_MS) is .Some(due) && due <= end {
+        assert due > k.now_ms * NS_PER_MS
+        k.now_ms = due / NS_PER_MS
+        k.s.update_status(k.c, due)
+    }
+    k.now_ms = end / NS_PER_MS
+}
+priv fn Clocked.line(k: Clocked) -> str { k.s.status_text() }
+priv fn running(kind: miso_code.shared.conversation.ToolKind) -> miso_code.shared.conversation.ToolCall {
+    miso_code.shared.conversation.ToolCall { kind: kind.clone(), state: .Running }
+}
+
+test "the line comes back when a reply in the middle of a turn has ended" {
+    let k = Clocked.new()
+    assert k.line() == "Thinking"
+    k.tell(.Delta { id: "t", more: "I’ll look" })
+    assert k.line() == "" && k.s.status_line is .None
+    k.wait(REPLY_PAUSE_MS - 1)
+    assert k.line() == ""
+    // The harness says all of it once more, which is no new text.
+    k.tell(.Text { id: "t", text: "I’ll look" })
+    k.wait(1)
+    assert k.line() == "Thinking" && k.s.transcript.visible_ids().contains(status_row_id())
+    // Nothing is left to wait for.
+    assert k.s.turn_progress.next_change(k.c, k.now_ms * NS_PER_MS) is .None
+}
+test "text that goes on hides the line, which keeps its room from then on" {
+    let k = Clocked.new()
+    k.tell(.Delta { id: "t", more: "One" })
+    for _ in 0..10 {
+        k.wait(REPLY_PAUSE_MS - 100)
+        k.tell(.Delta { id: "t", more: " more" })
+        assert k.s.status_line is .None
+    }
+    k.wait(REPLY_PAUSE_MS)
+    assert k.line() == "Thinking"
+    let rows = k.s.transcript.visible_ids()
+    k.tell(.Delta { id: "t", more: " and on" })
+    assert k.line() == "" && k.s.transcript.visible_ids() == rows
+    k.wait(REPLY_PAUSE_MS)
+    assert k.line() == "Thinking" && k.s.transcript.visible_ids() == rows
+}
+test "the end of a final answer brings no line" {
+    let k = Clocked.new()
+    k.tell(.Delta { id: "t", more: "Done" })
+    k.wait(300)
+    k.tell(.Finished)
+    assert k.s.status_line is .None && k.s.turn_progress.next_change(k.c, k.now_ms * NS_PER_MS) is .None
+    // One that the harness calls the final answer may pause as long as it likes.
+    let k = Clocked.new()
+    k.tell(.Answering)
+    assert k.line() == "Thinking"
+    k.tell(.Delta { id: "t", more: "Done" })
+    k.wait(20_000)
+    assert k.s.status_line is .None
+}
+test "a running command says so, and after a while for how long" {
+    let k = Clocked.new()
+    k.tell(.Call { id: "c", call: running(.Command("swift test")) })
+    assert k.line() == "Thinking"
+    k.wait(CALL_LABEL_DELAY_MS)
+    assert k.line() == "Running a command"
+    k.wait(CALL_DURATION_DELAY_MS - CALL_LABEL_DELAY_MS - 1)
+    assert k.line() == "Running a command"
+    k.wait(1)
+    assert k.line() == "Running a command · 5s"
+    k.wait(7_000)
+    assert k.line() == "Running a command · 12s"
+    // Another chat shows for a while.
+    k.s.update(samples()[0], k.now_ms * NS_PER_MS)
+    k.now_ms += 60_000
+    k.s.update(k.c, k.now_ms * NS_PER_MS)
+    assert k.line() == "Running a command · 1m 12s"
+    let done = miso_code.shared.conversation.ToolCall { state: .Completed, ..running(.Command("swift test")) }
+    k.tell(.Call { id: "c", call: done })
+    assert k.line() == "Thinking"
+    k.tell(.Call { id: "d", call: running(.Read("a.swift")) })
+    k.wait(1000)
+    assert k.line() == "Reading a file"
+}
+test "reading the folder comes before anything else that the line could say" {
+    let k = Clocked.new()
+    k.tell(.ReadingFolder(true))
+    assert k.line() == READING_FOLDER
+    k.wait(10_000)
+    assert k.line() == READING_FOLDER
+    k.tell(.ReadingFolder(false))
+    assert k.line() == "Thinking"
+}
+test "why a turn failed stands under it" {
+    let k = Clocked.new()
+    k.tell(.Delta { id: "t", more: "Well" })
+    k.tell(.Failed("No answer"))
+    assert k.s.transcript.visible_ids().contains(status_row_id()) && k.s.status_line is .None
 }

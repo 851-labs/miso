@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- While an agent works, the line at the end says what goes on, such as “Running a command · 12s”. It also comes back when the agent goes on after a short update, where the chat used to look stuck.
 - The buttons under an answer and over a block of code get a background under the pointer, as other buttons do.
 - Fixed: stopping Codex could start the same message again.
 
