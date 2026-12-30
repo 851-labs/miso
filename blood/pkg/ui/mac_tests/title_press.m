@@ -68,7 +68,9 @@ int main(void) {
         post(NSEventTypeLeftMouseDown, 200.0, 20.0, 2);
         post(NSEventTypeLeftMouseUp, 200.0, 20.0, 2);
         take(GOT_DOWN);
-        CHECK(blood_ui_move_window(g_host) == 1u && g_zooms == zooms && g_drags == 0, "%d", g_zooms);
+        CHECK(blood_ui_move_window(g_host) == 1u);
+        take(GOT_DOWN);
+        CHECK(g_zooms == zooms && g_drags == 0, "%d", g_zooms);
         blood_ui_close(g_host);
         puts("ok");
     }

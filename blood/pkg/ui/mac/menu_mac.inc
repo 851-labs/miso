@@ -122,6 +122,13 @@ static void unshare_loop_for_resize(uint64_t host) {
     unshare_loop();
 }
 
+// A window that zooms goes to its new size inside of one call, which never waits, so the observer above never runs.
+// Therefore the app draws each step as soon as the window has that size, and the edge that is dragged does the same.
+static void draw_step_of_resize(uint64_t host) {
+    if (host == 0uLL || g_resizing_host != host || !any_live_inbox_pending()) return;
+    yield_to_caller();
+}
+
 // ---- Presses
 
 static bool g_control_press;
@@ -607,6 +614,17 @@ static void run_popup(void) {
     void (^open)(void) = g_open_popup;
     g_open_popup = nil;
     if (open) open();
+}
+
+static uint64_t g_zoom_host;
+
+// The app asks for it in its own turn. The next poll zooms, on AppKit's stack, from which the app gets its time back.
+static void zoom_later(uint64_t host) { g_zoom_host = host; }
+
+static void run_zoom(void) {
+    uint64_t host = g_zoom_host;
+    g_zoom_host = 0uLL;
+    if (host != 0uLL) [host_window(host) performZoom:nil];
 }
 
 // The pointer moved while the menu had it.
