@@ -21,7 +21,7 @@ pub fn Place.before(a: Place, b: Place) -> bool { a.line < b.line || a.line == b
 
 @derive(Copy)
 priv struct Line {
-    /// Where its letters start in `Lines.text`, and its colors in `Lines.spans`.
+    /// Where its letters start in `LineDrawing.text`, and its colors in `LineDrawing.spans`.
     at: u64
     spans: u64
     cols: u32
@@ -37,7 +37,7 @@ priv struct Span {
 }
 
 priv struct Lines {
-    pool: Pool
+    pool: CellPool
     /// The letters of all finished lines, in UTF-8.
     text: std.bytes.Bytes
     lines: Vec<Line>
@@ -66,7 +66,7 @@ pub fn Log.new(limit: u64 = 64_000_000) -> Log {
     Log {
         parser: Parser.new()
         body: Lines {
-            pool: Pool.new()
+            pool: CellPool.new()
             text: std.bytes.Bytes.new()
             lines: []
             spans: []
@@ -83,7 +83,7 @@ pub fn Log.new(limit: u64 = 64_000_000) -> Log {
 
 pub fn Log.feed(mut l: Log, bytes: [u8]) { l.parser.feed(bytes, mut l.body) }
 
-pub fn Log.pool(l: Log) -> view Pool from { l } { l.body.pool }
+pub fn Log.pool(l: Log) -> view CellPool from { l } { l.body.pool }
 
 /// The lines there are: `first()..end()`. The unfinished one counts once something is in it.
 pub fn Log.first(l: Log) -> u64 { l.body.dropped }
@@ -142,7 +142,7 @@ priv fn read_span(bytes: [u8], look: Cell, mut out: Strip) {
     }
 }
 
-/// The text from `from` to `to`, with a line break between lines and none where a long one was cut.
+/// The text from `start` to `end`, with a line break between lines and none where a long one was cut.
 pub fn Log.copied(l: Log, from: Place, to: Place) -> str {
     let out = ""
     let strip = Strip {}
@@ -177,7 +177,7 @@ impl Sink for Lines {
             }
             let (c, len) = scalar_at(run, i)
             i += len
-            let cols = cols_of(c)
+            let cols = char_cols(c)
             if !s.join(c, cols) && cols > 0 { s.put(c, cols) }
         }
     }
@@ -201,7 +201,7 @@ impl Sink for Lines {
         match c.last {
             'm' => {
                 s.style.apply(c)
-                s.pen = s.pool.pen(s.style, s.link)
+                s.pen = s.pool.cell_for_style(s.style, s.link)
             }
             'K' => s.erase(c.at(0, 0))
             'C' => s.col = std.num.min(s.col + c.steps(0), LONGEST_LINE)
@@ -213,7 +213,7 @@ impl Sink for Lines {
     fn osc(mut s: Self, body: [u8], _end: StringEnd) {
         if link_in(body) is .Some(link) {
             s.link = link
-            s.pen = s.pool.pen(s.style, s.link)
+            s.pen = s.pool.cell_for_style(s.style, s.link)
         }
     }
     fn dcs(mut _s: Self, _head: Csi, _body: [u8]) {}
@@ -229,7 +229,7 @@ fn link_in(body: [u8]) -> Option<str> {
 
 priv fn Lines.put(mut s: Lines, glyph: u32, cols: u64) {
     if s.col + cols > LONGEST_LINE { s.finish_line(true) }
-    let letter = s.pen.with(glyph)
+    let letter = s.pen.with_letter(glyph)
     if cols == 1 && s.col == s.open.len() {
         s.open.push(letter)
         s.col += 1
@@ -237,7 +237,7 @@ priv fn Lines.put(mut s: Lines, glyph: u32, cols: u64) {
     }
     let end = s.col + cols
     while s.open.len() < end { s.open.push(Cell {}) }
-    mend(mut s.open, s.col, end)
+    clear_split_letters(mut s.open, s.col, end)
     s.open[s.col] = letter
     if cols == 2 { widen(mut s.open, s.col) }
     s.col = end
@@ -248,11 +248,11 @@ priv fn Lines.join(mut s: Lines, c: u32, cols: u64) -> bool {
     if s.col == 0 || s.col > s.open.len() { return false }
     let at = if s.open[s.col - 1].is_tail() && s.col > 1 { s.col - 2 } else { s.col - 1 }
     match s.pool.join(mut s.open[at], c, cols) {
-        .No => false
-        .Yes => true
-        .Wider => {
+        .Separate => false
+        .Joined => true
+        .JoinedWide => {
             if s.open.len() == s.col { s.open.push(Cell {}) }
-            mend(mut s.open, s.col, s.col + 1)
+            clear_split_letters(mut s.open, s.col, s.col + 1)
             widen(mut s.open, at)
             s.col += 1
             true
@@ -265,12 +265,12 @@ priv fn Lines.erase(mut s: Lines, what: u64) {
     let had = s.open.len()
     match what {
         0 => {
-            mend(mut s.open, s.col, had)
+            clear_split_letters(mut s.open, s.col, had)
             s.open.truncate(s.col)
         }
         1 => {
             let end = std.num.min(s.col + 1, had)
-            mend(mut s.open, 0, end)
+            clear_split_letters(mut s.open, 0, end)
             for i in 0..end { s.open[i] = Cell {} }
         }
         2 => s.open.clear()
@@ -281,13 +281,13 @@ priv fn Lines.erase(mut s: Lines, what: u64) {
 /// Packs the open line and starts the next one.
 priv fn Lines.finish_line(mut s: Lines, goes_on: bool) {
     let len = s.open.len()
-    while !goes_on && len > 0 && s.open[len - 1].is_unseen() { len -= 1 }
+    while !goes_on && len > 0 && s.open[len - 1].is_blank() { len -= 1 }
     s.lines.push(Line { at: s.text.len(), spans: s.spans.len(), cols: len.to_u32(), goes_on })
     let start = s.text.len()
     let i: u64 = 0
     while i < len {
-        let look = s.open[i].pen()
-        while i < len && s.open[i].pen() == look {
+        let look = s.open[i].style_only()
+        while i < len && s.open[i].style_only() == look {
             let c = s.open[i]
             i += 1
             if c.glyph != 0 && c.glyph < 0x80 {
