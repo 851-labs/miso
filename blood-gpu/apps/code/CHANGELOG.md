@@ -7,6 +7,7 @@
 - While an agent works, the line at the end says what goes on, such as “Running a command · 12s”. It also comes back when the agent goes on after a short update, where the chat used to look stuck.
 - The buttons under an answer and over a block of code get a background under the pointer, as other buttons do.
 - If a chat with Codex is also open in the ChatGPT app, Miso Code says so when you send a message, and what to do.
+- Fixed: closing a folder near the end of a list that was scrolled to its end made everything jump when the folder had closed. Now the list comes down with it.
 - The arrows and the close button of the find bar, and the close button of a tab, are a little heavier.
 - Fixed: a tooltip could stay on the screen after what it was about had gone.
 - Fixed: stopping Codex could start the same message again.

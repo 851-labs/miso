@@ -5,6 +5,7 @@
 - Control-J and Control-K move down and up in the command palette, in lists with a search and in menus, like Control-N and Control-P.
 - A click on the counts beside the branch pulls the new commits. “Pull Changes” is also in the File menu and in the command palette.
 - Files in the sidebar go on under the project’s name and the folders that stay in view, and are blurred there.
+- Fixed: closing a folder near the end of a list that was scrolled to its end made everything jump when the folder had closed. Now the list comes down with it.
 - The arrows and the close button of the find bar, and the close button of a tab, are a little heavier.
 - The text of a file, and a picture, goes on under the tabs and the path and is blurred there, as in Miso Code.
 
