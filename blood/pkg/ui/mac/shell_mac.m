@@ -3351,7 +3351,7 @@ static uint64_t blood_ui_poll_impl(
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
                                 // A menu or a move of the window can keep a release, so the app learns that no button is down.
                                 uint32_t free_mods = t == NSEventTypeMouseMoved ? UI_MOVE_FREE : 0u;
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = free_mods, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags) | free_mods, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             // Forward standard-window motion to AppKit (matching LeftMouseDown/Up and
                             // RightMouse*) so native resize-edge tracking, titlebar hover, and cursor
@@ -3429,7 +3429,7 @@ static uint64_t blood_ui_poll_impl(
                             if (dst->metal_view) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             bool precise = e.hasPreciseScrollingDeltas;
                             // 160.0 (10 pt * 16) for each line of a mouse wheel, as NSScrollView moves (verticalLineScroll).
@@ -3447,7 +3447,7 @@ static uint64_t blood_ui_poll_impl(
                         // Like a wheel, it goes to what is under the pointer.
                         dst->pointer_on_sibling = false;
                         NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                        inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                        inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                         inbox_push(dst, (HostEvent){ .kind = 23u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(e.magnification * 65536.0), .t_ns = ts });
                     } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged) {
                         end_shell_borrow(dst);
