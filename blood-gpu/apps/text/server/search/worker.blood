@@ -1,0 +1,186 @@
+/// The tasks behind the layer. One takes the requests, one searches in as many tasks as this Mac has cores, and one
+/// waits for changes in the project.
+namespace miso_text.server.search
+
+/// Handles requests until the channel is closed.
+pub fn run_worker(
+    worker_end: std.sync.Channel<worker.WorkerEnd<miso_text.shared.search.Request, miso_text.shared.search.Response>>
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, disk.WatchCalls } {
+    let end = worker_end.recv() ?? return
+    let watch = disk.Watch.new()
+    let state = std.sync.Mutex.new(ServerState.new())
+    let (jobs, responses) = worker.WorkerEnd.split<
+        miso_text.shared.search.Request, miso_text.shared.search.Response, ()
+    >(move end, ())
+    // It only says that there is a request. The newest is in the state.
+    let search_signal = std.sync.Channel.new<()>(1)
+    scope {
+        let watching = fork { watch_changes(watch, state, responses) }
+        let searching = fork { run_searches(watch, state, search_signal, responses) }
+        while jobs.next() is .Some(request) {
+            // The search before this one ends with the file that it is at.
+            state.with { mut s => s.set_request(request) }
+            let _ = search_signal.try_send(())
+        }
+        watch.stop()
+        state.with { mut s =>
+            s.set_request(miso_text.shared.search.Request { request_id: .new(0), body: .Stop })
+            s.is_pending = false
+        }
+        std.sync.Channel.close(search_signal)
+        std.tasks.Task.join_ok(move watching)
+        std.tasks.Task.cancel(move searching)
+    }
+    std.sync.Channel.release(move search_signal)
+    disk.Watch.release(move watch)
+    let _ = std.sync.Mutex.into_inner(move state)
+    worker.release_state<(), miso_text.shared.search.Response>(move responses)
+    worker.JobReceiver.release<miso_text.shared.search.Request, miso_text.shared.search.Response>(move jobs)
+}
+priv fn post(
+    responses: std.sync.Mutex<worker.SharedState<(), miso_text.shared.search.Response>>, request_id: core.RequestId
+    move event: miso_text.shared.search.Event
+) needs { worker.Wake } {
+    worker.shared_lock(responses).with { l =>
+        l.post(miso_text.shared.search.Response { request_id, event: move event })
+    }
+}
+priv fn watch_changes(
+    watch: disk.Watch, state: std.sync.Mutex<ServerState>
+    responses: std.sync.Mutex<worker.SharedState<(), miso_text.shared.search.Response>>
+) needs { std.sys.Fs, std.sys.Process, disk.WatchCalls, worker.Wake } {
+    while watch.next_change() is .Some(change) {
+        let (root, relevance) = state.with { s => (s.root.clone(), s.relevance(change)) }
+        match relevance {
+            .Irrelevant => continue
+            .Unknown(folders) => {
+                // A build writes thousands of files that nobody searches. Each of its folders costs one call of git.
+                let ignored = file_names.live.git_ignored(root, file_names.live.GIT_PATHS, folders)
+                let is_build = state.with { mut s =>
+                    if s.root == root { for path in ignored { s.ignored_folders.insert(path.clone()) } }
+                    ignored.len() == folders.len()
+                }
+                if is_build { continue }
+            }
+            .Relevant => ()
+        }
+        if state.with({ mut s => s.add_change() }) is .Some(request_id) { post(responses, request_id, .Changed) }
+    }
+}
+/// The files of the project, for as long as nothing changes in it.
+priv struct FileList { root: str = "", paths: Vec<str> = [], is_whole: bool = false, change_count: u64 = 0 }
+
+priv fn run_searches(
+    watch: disk.Watch, state: std.sync.Mutex<ServerState>, search_signal: std.sync.Channel<()>
+    responses: std.sync.Mutex<worker.SharedState<(), miso_text.shared.search.Response>>
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, disk.WatchCalls } {
+    let files = FileList {}
+    while (try search_signal.recv()) is .Ok(_) {
+        let request = state.with({ mut s => s.take_request() }) ?? continue
+        let .Search(search) = request.body else {
+            watch.close()
+            state.with { mut s => s.set_root("") }
+            files = FileList {}
+            continue
+        }
+        // Nothing is found in a folder that is gone.
+        let real = std.sys.Fs.resolve(search.root) ?? ""
+        if real != state.with({ s => s.root.clone() }) {
+            watch.close()
+            state.with { mut s => s.set_root(real) }
+            files = FileList {}
+            // Before anything is read, so that no change is missed. Without it the results are those of now.
+            if !real.is_empty() { let _ = watch.open([real.clone()]) }
+        }
+        if real.is_empty() {
+            post(responses, request.request_id, .Finished(.MoreFiles))
+            continue
+        }
+        let change_count = state.with { s => s.change_count }
+        let is_new_list = files.root != real || files.change_count != change_count
+        if is_new_list {
+            let (paths, more) = file_names.live.list_files(
+                real, file_names.live.GIT_PATHS, miso_text.shared.search.MAX_FILES
+            ) { => state.with({ s => s.is_about(search.root) }) }
+            if !state.with({ s => s.is_about(search.root) }) { continue }
+            state.with { mut s => s.set_folders(paths) }
+            files = FileList { root: real.clone(), paths: move paths, is_whole: !more, change_count }
+        }
+        search_files(state, request.request_id, search, files, responses)
+        // It looks at each folder, so it comes after the matches.
+        if is_new_list {
+            let folders = state.with { s => s.folders.to_vec_cloned() }
+            watch.watch_paths([if f.is_empty() { real.clone() } else { "$real/$f" } for f in folders])
+        }
+    }
+}
+/// A task takes so many files at once.
+priv const BLOCK_FILES: u64 = 32
+/// More don't make it faster, since the disk is what they wait for.
+priv const MAX_TASKS: u64 = 8
+
+priv fn search_files(
+    state: std.sync.Mutex<ServerState>, request_id: core.RequestId, search: miso_text.shared.search.SearchRequest
+    files: FileList, responses: std.sync.Mutex<worker.SharedState<(), miso_text.shared.search.Response>>
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    let paths = [p.clone() for p in files.paths if search.includes(p)]
+    let unsaved = std.BTreeMap.new<str, str>()
+    for u in search.unsaved_texts { unsaved.insert(u.path.clone(), u.text.clone()) }
+    let query = search.query()
+    let next_block = std.sync.Atomic.new<u64>(0)
+    let collector = std.sync.Mutex.new(Collector.new(miso_text.shared.search.MAX_MATCHES))
+    std.tasks.par_for([n for n in 0..std.num.clamp(std.tasks.Tasks.width(), 1, MAX_TASKS)]) { _ =>
+        loop {
+            let block = next_block.fetch_add(1, .Relaxed)
+            let from = block * BLOCK_FILES
+            if from >= paths.len() || collector.with({ c => c.is_full }) { break }
+            let found: Vec<miso_text.shared.search.FileMatches> = []
+            let is_whole = true
+            for path in paths[from..std.num.min(from + BLOCK_FILES, paths.len())] {
+                if !state.with({ s => s.latest.request_id == request_id }) { return }
+                let words = unsaved.get_cloned(path) ?? match read_text("${files.root}/$path") {
+                    .Text(words) => words.clone()
+                    .NoText => continue
+                    .Unreadable => {
+                        is_whole = false
+                        continue
+                    }
+                }
+                // One more than there can be, to know whether there are more.
+                let matches = text.find_lines(words, query, miso_text.shared.search.MAX_MATCHES + 1)
+                if matches.is_empty() { continue }
+                found.push(miso_text.shared.search.FileMatches { path: path.clone(), matches: move matches })
+            }
+            let now = worker.now_ms()
+            collector.with { mut c =>
+                if !is_whole { c.has_unreadable_files = true }
+                let batch = c.add(block, move found, now)
+                if !batch.is_empty() { post(responses, request_id, .Matches(move batch)) }
+            }
+        }
+    }
+    let last = std.sync.Mutex.into_inner(move collector)
+    if !state.with({ s => s.latest.request_id == request_id }) { return }
+    let omission: miso_text.shared.search.Omission = if last.is_full { .MoreMatches }
+        else if last.has_unreadable_files || !files.is_whole { .MoreFiles } else { .Nothing }
+    if !last.batch.is_empty() { post(responses, request_id, .Matches(std.mem.take(mut last.batch))) }
+    post(responses, request_id, .Finished(omission))
+}
+priv enum ReadResult {
+    Text(str)
+    /// It is gone, too large, or has other bytes than text.
+    NoText
+    Unreadable
+}
+priv fn read_text(path: str) -> ReadResult needs { std.sys.Fs } {
+    try {
+        // A file that went since the list was made has no text.
+        if std.sys.Fs.stat(path)?.len > miso_text.shared.search.MAX_FILE_BYTES { return .NoText }
+        let words = std.sys.Fs.read_text(path)?
+        if std.bytes.find_byte(words, 0, words.len(), 0) < words.len() { .NoText } else { .Text(move words) }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound | .NotDir { .NoText } else { .Unreadable }
+        // What isn't UTF-8 is no text.
+        std.Malformed { .. } => .NoText
+    }
+}

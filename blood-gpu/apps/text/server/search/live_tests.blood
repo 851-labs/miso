@@ -1,0 +1,119 @@
+/// Every test has a folder of its own in the temporary directory, and touches nothing else.
+namespace miso_text.server.search
+
+priv fn put(path: str, words: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/") ?? return
+    std.sys.Fs.write(path, std.bytes.of_str(words)) ?? return
+}
+/// Waits for the end of a search. Gives each file with its lines, and then what is left out.
+priv fn result_of(
+    request_id: core.RequestId
+) -> str needs { miso_text.shared.search.ProjectSearch, worker.WakeSignal } {
+    let out: Vec<str> = []
+    loop {
+        for r in miso_text.shared.search.ProjectSearch.take_responses() {
+            if r.request_id != request_id { return "another search" }
+            match r.event {
+                .Matches(files) => for f in files {
+                    out.push("${f.path}:${std.text.join(["${m.line}" for m in f.matches], ",")}")
+                }
+                .Finished(omission) => {
+                    out.push("$omission")
+                    return std.text.join(out, " ")
+                }
+                .Changed => ()
+                .Failed => return "failed"
+            }
+        }
+        worker.WakeSignal.wait()
+    }
+}
+/// Whether the search hears of a change, within some seconds.
+priv fn hears_change(
+    request_id: core.RequestId
+) -> bool needs { miso_text.shared.search.ProjectSearch, std.sys.Clock } {
+    for _ in 0..1500 {
+        for r in miso_text.shared.search.ProjectSearch.take_responses() {
+            if r.request_id == request_id && r.event is .Changed { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+priv fn search_and_change(top: str) -> Vec<str> needs {
+    miso_text.shared.search.ProjectSearch, worker.WakeSignal, std.sys.Clock, std.sys.Fs
+} {
+    let search = miso_text.shared.search.SearchRequest { root: top.clone(), text: "lamp" }
+    let out: Vec<str> = []
+    // A newer one ends those before it.
+    for word in ["a", "b"] {
+        let _ = miso_text.shared.search.ProjectSearch.search(
+            miso_text.shared.search.SearchRequest { text: word.clone(), ..search.clone() }
+        )
+    }
+    let first = miso_text.shared.search.ProjectSearch.search(search)
+    let latest = first
+    let is_done = false
+    while !is_done {
+        for r in miso_text.shared.search.ProjectSearch.take_responses() {
+            if r.request_id == latest && r.event is .Finished(_) { is_done = true }
+        }
+        if !is_done { worker.WakeSignal.wait() }
+    }
+    out.push(result_of(miso_text.shared.search.ProjectSearch.search(search)))
+    let narrow = miso_text.shared.search.SearchRequest {
+        folder: "src", is_case_sensitive: true
+        unsaved_texts: [miso_text.shared.search.UnsavedText { path: "src/b.rs", text: "\n\nlamp" }], ..search.clone()
+    }
+    latest = miso_text.shared.search.ProjectSearch.search(narrow)
+    out.push(result_of(latest))
+    put("$top/src/new/d.rs", "a lamp")
+    out.push("${hears_change(latest)}")
+    latest = miso_text.shared.search.ProjectSearch.search(search)
+    out.push(result_of(latest))
+    // Nobody hears of a build.
+    put("$top/target/out/e.rs", "a lamp")
+    std.sys.Clock.sleep(std.time.millis(300))
+    let has_news = miso_text.shared.search.ProjectSearch.take_responses().any({ r => r.event is .Changed })
+    out.push("$has_news")
+    std.sys.Fs.remove("$top/src/a.rs") ?? ()
+    out.push("${hears_change(latest)}")
+    out.push(result_of(miso_text.shared.search.ProjectSearch.search(search)))
+    let gone = miso_text.shared.search.SearchRequest { root: "$top/none", ..search }
+    out.push(result_of(miso_text.shared.search.ProjectSearch.search(gone)))
+    out
+}
+test "a search goes through what git doesn't ignore, and hears of changes" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, disk.Native, disk.MacFileCalls, disk.MacWatchCalls(
+            .Polling
+        )
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-search")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        assert file_names.live.run_git(top, file_names.live.GIT_PATHS, ["init", "-q"]) is .Some(_)
+        put("$top/.gitignore", "target\n")
+        put("$top/src/a.rs", "one\nLamp lamp\n")
+        put("$top/src/b.rs", "nothing")
+        put("$top/README.md", "A lamp.")
+        put("$top/target/c.rs", "lamp")
+        put("$top/image.png", "lamp\0lamp")
+        std.sys.Fs.write("$top/latin.txt", b"lamp \xe9".to_vec())?
+        put("$top/long.txt", "lamp ${"a".repeat(miso_text.shared.search.MAX_FILE_BYTES)}")
+        let (client_end, worker_end) = miso_text.client.connection.search_channel()
+        let held = std.sync.Mutex.new(miso_text.client.connection.SearchClient.new(client_end))
+        let told = scope {
+            let serving = fork { run_worker(worker_end) }
+            defer std.tasks.Task.cancel(move serving)
+            provide { miso_text.client.connection.ProjectSearch(held) } { search_and_change(top) }
+        }
+        client_end.close(move worker_end)
+        let _ = std.sync.Mutex.into_inner(move held)
+        assert told == [
+            "README.md:0 src/a.rs:1,1 Omission.Nothing", "src/a.rs:1 src/b.rs:2 Omission.Nothing", "true"
+            "README.md:0 src/a.rs:1,1 src/new/d.rs:0 Omission.Nothing", "false", "true", "README.md:0 src/new/d.rs:0 Omission.Nothing"
+            "Omission.Nothing"
+        ]
+    }
+}

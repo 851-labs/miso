@@ -103,7 +103,7 @@ An app with a `server` folder is two programs. The one with the windows starts t
 | App | Its server | Processes |
 |---|---|---|
 | File Explorer | `apps/blocks/plugins/file-explorer/server` | One for all windows, which the rest of this chapter calls the backend. It goes on until its last job has ended. And a small one for each app that leads there |
-| Miso Text | `apps/text/server` | Three of the same program: `files`, `definitions` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
+| Miso Text | `apps/text/server` | Four of the same program: `files`, `definitions`, `search` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
 | Git | `apps/blocks/plugins/git/server` | One, which alone runs git |
 | The terminal | `pkg/shell/server` | One for all windows, which has the shells and goes on when they close, and a small one for each window that leads there |
 | Miso Code | `apps/code/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
