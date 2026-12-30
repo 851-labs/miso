@@ -1,0 +1,256 @@
+/// The tab with the changes of a chat: the lines of every file, one file under the other, for all turns or for one.
+namespace miso_code.client.changes
+
+priv const OPEN_FILE_ACTION: str = "open"
+priv const ALL_TURNS: str = "All Turns"
+priv const UNDO: str = "Undo…"
+priv const REDO: str = "Redo…"
+/// The menu has the last turns only.
+priv const MAX_TURNS_SHOWN: u64 = 100
+/// The buttons at the end of the bar and what is between them.
+priv const MIN_TURN_BUTTON_WIDTH: f32 = 60.0
+
+@derive(Eq) pub enum PageMsg {
+    ShowTurnMenu
+    /// The turn to show, or all of them with an empty one.
+    ShowTurn(str)
+    SetSideBySide(bool), Undo, Retry
+}
+struct TurnTitle { id: str, title: str }
+struct ChangesPage {
+    chat: miso_code.shared.conversation.ChatId = miso_code.shared.conversation.ChatId.new("")
+    /// The turn that shows, or empty for all.
+    turn: str = ""
+    /// Those that changed something, the last one first.
+    turns: Vec<TurnTitle> = []
+    /// The conversation as it was looked at last, and what of its changes was asked for.
+    revision: Option<u64> = .None
+    requested: str = ""
+    request_id: Option<core.RequestId> = .None
+    /// The next answer is for other lines, so they show from their start.
+    starts_over: bool = true
+    diff: Option<diff.State> = .None
+    added: u64 = 0
+    removed: u64 = 0
+    is_side_by_side: bool = false
+    is_undone: bool = false
+    /// Why there are no lines.
+    message: str = ""
+    has_failed: bool = false
+}
+
+/// Asks for the lines if they are different now. Call it while the tab shows.
+pub fn State.update_page(mut s: State, c: miso_code.shared.conversation.Conversation)
+    needs { miso_code.shared.conversation.ChatService } {
+    if s.page.chat != c.id {
+        s.page = ChangesPage { chat: c.id.clone(), is_side_by_side: s.page.is_side_by_side }
+    }
+    if s.page.revision == .Some(c.revision) { return }
+    s.page.revision = .Some(c.revision)
+    s.page.turns = turn_titles(c)
+    let turn = s.page.turn.clone()
+    if !turn.is_empty() && !s.page.turns.any({ t => t.id == turn }) { s.page.turn = "" }
+    let changes = if s.page.turn.is_empty() { c.all_changes() } else {
+        if c.changes_of(s.page.turn) is .Some(k) { k.to_owned() } else { miso_code.shared.conversation.TurnChanges {} }
+    }
+    s.page.is_undone = !changes.files.is_empty() && changes.files.all({ f => f.is_undone })
+    let requested = "${s.page.turn} ${changes.snapshot_before} ${changes.snapshot_after} ${changes.files.len()}"
+    if requested == s.page.requested { return }
+    s.page.requested = move requested
+    s.page.has_failed = false
+    if changes.files.is_empty() {
+        s.page.request_id = .None
+        s.page.diff = .None
+        s.page.message = incomplete_reason(c)
+        return
+    }
+    let selection = miso_code.shared.conversation.ChangeSelection { chat: c.id.clone(), turn: s.page.turn.clone() }
+    s.page.request_id = .Some(miso_code.shared.conversation.ChatService.request_changes(.ShowPatch(selection)))
+}
+priv fn turn_titles(c: miso_code.shared.conversation.Conversation) -> Vec<TurnTitle> {
+    let out: Vec<TurnTitle> = []
+    for from_end in 0..c.entries.len() {
+        let e: view miso_code.shared.conversation.Entry = c.entries[c.entries.len() - 1 - from_end]
+        let .Prompt(text) | .Status(text) = e.block else { continue }
+        let .Some(changes) = c.changes_of(e.id) else { continue }
+        if changes.files.is_empty() { continue }
+        out.push(TurnTitle { id: e.id.clone(), title: first_line(text) })
+        if out.len() == MAX_TURNS_SHOWN { break }
+    }
+    out
+}
+priv fn first_line(text: str) -> str {
+    let line = text.trim()
+    let first = text_rules.first_chars(line[0..line.find("\n") ?? line.len()], 200)
+    if first.is_empty() { "Files" } else { first }
+}
+/// Why nothing is known of the last turn that says so.
+priv fn incomplete_reason(c: miso_code.shared.conversation.Conversation) -> str {
+    let reason = ""
+    for e in c.entries {
+        if e.turn is .Some(record) && record.changes is .Some(k) { reason = k.incomplete_reason.clone() }
+    }
+    reason
+}
+/// Takes the answer for the tab. False if it is for somebody else.
+fn State.on_page_answer(
+    mut s: State, request_id: core.RequestId, answer: miso_code.shared.conversation.ChangeResponse
+) -> bool {
+    if s.page.request_id != .Some(request_id) { return false }
+    s.page.request_id = .None
+    match answer {
+        .Patch(text) => {
+            let files = diff.read_patch(text)
+            s.page.added = 0
+            s.page.removed = 0
+            for f in files {
+                let (added, removed) = f.counts()
+                s.page.added += added
+                s.page.removed += removed
+            }
+            s.page.message = ""
+            if files.is_empty() { s.page.diff = .None } else if !s.page.starts_over && s.page.diff is .Some(_) {
+                // What is folded and how far it is scrolled stay.
+                let old = std.mem.replace(mut s.page.diff, .None)
+                if move old is .Some(lines) {
+                    let lines = move lines
+                    lines.set_files(move files)
+                    s.page.diff = .Some(move lines)
+                }
+            } else {
+                s.page.diff = .Some(diff.State.new(move files, diff.Options {
+                    wrap: .On, layout: layout_of(s.page.is_side_by_side), file_actions: [diff.Action {
+                        id: OPEN_FILE_ACTION, label: "Open File", symbol: .ArrowUpRight
+                    }]
+                }))
+            }
+            s.page.starts_over = false
+        }
+        .Failed(reason) => {
+            s.page.diff = .None
+            s.page.message = reason.clone()
+            s.page.has_failed = true
+            s.page.starts_over = true
+            s.page.requested = ""
+        }
+        .Undone { .. } => {}
+    }
+    true
+}
+priv fn layout_of(is_side_by_side: bool) -> diff.Layout { if is_side_by_side { .Split } else { .Unified } }
+fn State.on_page_diff(mut s: State, move m: diff.Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
+    let .Some(lines) = std.mem.replace(mut s.page.diff, .None) else { return .None }
+    let lines = move lines
+    let out = cmds.scope({ (move m: diff.Msg) -> Msg => .PageDiff(move m) }) { mut c => lines.on(move m, mut c) }
+    let opened: Option<Out> = if out is .RunFileAction { file, .. } {
+        .Some(.Open(lines.file(file).path.clone()))
+    } else { .None }
+    s.page.diff = .Some(move lines)
+    opened
+}
+fn State.on_page(mut s: State, move m: PageMsg, mut cmds: ui.Cmds<Msg>)
+    needs { miso_code.shared.conversation.ChatService } {
+    match move m {
+        .ShowTurnMenu => {
+            let menu = ui.Menu.new<Msg>()
+            menu.item(ALL_TURNS, .Page(.ShowTurn("")))
+            menu.checked(s.page.turn.is_empty())
+            menu.line()
+            for t in s.page.turns {
+                menu.item(t.title, .Page(.ShowTurn(t.id.clone())))
+                menu.checked(t.id == s.page.turn)
+            }
+            cmds.pop_up(move menu)
+        }
+        .ShowTurn(turn) => if turn != s.page.turn {
+            s.page.turn = move turn
+            s.page.starts_over = true
+            s.page.revision = .None
+        }
+        .SetSideBySide(on) => {
+            s.page.is_side_by_side = on
+            if move std.mem.replace(mut s.page.diff, .None) is .Some(lines) {
+                let lines = move lines
+                lines.set_layout(layout_of(on))
+                s.page.diff = .Some(move lines)
+            }
+        }
+        .Undo => if !s.page.turn.is_empty() {
+            let selection = miso_code.shared.conversation.ChangeSelection {
+                chat: s.page.chat.clone(), turn: s.page.turn.clone()
+            }
+            s.ask_undo(selection, s.page.is_undone)
+        }
+        .Retry => s.page.revision = .None
+    }
+}
+
+/// Draws it, `w` by `h`, under a bar that is `top` tall.
+pub fn State.draw_page(s: State, w: f32, h: f32, top: f32, p: kit.Palette, mut v: ui.View<Msg>) {
+    let y = top - kit.SPACE_XS
+    let content_top = y + BAR_HEIGHT
+    let page = ui.Rect.new(0.0, content_top, w, std.num.max(1.0, h - content_top))
+    if s.page.diff is .Some(lines) {
+        kit.place(mut v, "lines", page) { mut v =>
+            v.scope("diff", { (move m: diff.Msg) -> Msg => .PageDiff(move m) }) { mut v =>
+                lines.draw(p, mut v, page.w, page.h)
+            }
+        }
+    } else if s.page.request_id is .None && s.page.revision is .Some(_) {
+        let none = kit.EmptyState {
+            symbol: .Plusminus, title: if s.page.has_failed { "The Changes Can’t Be Shown" } else { "No Changes" }
+            text: if s.page.message.is_empty() { "What the agent changes in files shows here." } else {
+                s.page.message.clone()
+            }
+            action: if s.page.has_failed { "Try Again" } else { "" }
+        }
+        kit.place(mut v, "none", page) { mut v =>
+            kit.empty_state(mut v, "words", none, p, if s.page.has_failed { .Some(.Page(.Retry)) } else { .None }, .None)
+        }
+    }
+    if s.page.turns.is_empty() { return }
+    kit.place(mut v, "bar", ui.Rect.new(0.0, y, w, BAR_HEIGHT)) { mut v => s.draw_page_bar(w, p, mut v) }
+}
+priv const BAR_HEIGHT: f32 = 30.0
+/// What shows, how many lines that are, and what can be done with it.
+priv fn State.draw_page_bar(s: State, w: f32, p: kit.Palette, mut v: ui.View<Msg>) {
+    let side = p.height(.Small)
+    let y = (BAR_HEIGHT - side) / 2.0
+    let x = w - kit.SPACE_S - side
+    kit.place(mut v, "layout", ui.Rect.new(x, y, side, side)) { mut v =>
+        let on = s.page.is_side_by_side
+        let look = kit.IconButton { role: .Ghost, side, is_on: on }
+        let label = if on { "Show in One Column" } else { "Show Side by Side" }
+        kit.icon_button(mut v, "button", label, .RectangleSplit2x1, look, p, .Page(.SetSideBySide(!on)))
+    }
+    if !s.page.turn.is_empty() {
+        x -= side + kit.SPACE_XS
+        kit.place(mut v, "undo", ui.Rect.new(x, y, side, side)) { mut v =>
+            let look = kit.IconButton { role: .Ghost, side }
+            let (label, symbol) = if s.page.is_undone { (REDO, kit.Symbol.ArrowClockwise) } else {
+                (UNDO, kit.Symbol.ArrowUturnBackward)
+            }
+            kit.icon_button(mut v, "button", label, symbol, look, p, .Page(.Undo))
+        }
+    }
+    let (font, line) = (p.font(.Callout), p.line_height(.Callout))
+    x -= kit.SPACE_XS
+    for (key, words, color) in [
+        ("removed", "−${s.page.removed}", p.red), ("added", "+${s.page.added}", p.green)
+    ] {
+        if s.page.diff is .None { break }
+        let wide = v.measure_text(words, font).ceil() + 1.0
+        x -= wide + kit.SPACE_XS
+        kit.place_text(mut v, key, words, ui.Rect.new(x, (BAR_HEIGHT - line) / 2.0, wide, line), font, color)
+    }
+    let title = ALL_TURNS.clone()
+    for t in s.page.turns { if t.id == s.page.turn { title = t.title.clone() } }
+    let look = kit.PopUpButton { size: .Small, is_borderless: true }
+    let room = std.num.max(MIN_TURN_BUTTON_WIDTH, x - kit.SPACE_S * 2.0)
+    // The button has no way to shorten its value, so what doesn't fit is cut before.
+    let around = kit.pop_up_button_width(mut v, "", look, p.metrics)
+    title = kit.truncate(mut v, title, p.font(.Body), std.num.max(1.0, room - around - 1.0), .Tail)
+    kit.place(mut v, "turn", ui.Rect.new(kit.SPACE_S, y, room, side)) { mut v =>
+        kit.pop_up_button(mut v, "button", "Changes of", title, look, p, .Page(.ShowTurnMenu))
+    }
+}
