@@ -1,4 +1,5 @@
-// The event that the Dock, scripts and logging out send. A second process gets it, so nothing else has to quit.
+// The event that the Dock, scripts and logging out send, and SIGTERM. A second process gets them, so nothing else has
+// to quit.
 #include "harness.h"
 #include <spawn.h>
 #include <sys/wait.h>
@@ -7,8 +8,9 @@
 extern char **environ;
 
 // An app with two windows that says no the first time, and has something to write before it ends the second time.
+// Nobody waits for the answer to a signal, so there it says yes at once.
 static uint64_t g_second;
-static int app(const char *file) {
+static int app(const char *file, bool hears_signal) {
     start();
     g_second = open_window();
     HostEvent some[64];
@@ -24,7 +26,7 @@ static int app(const char *file) {
             // Its loop goes on while the event waits.
             HostEvent rest[64];
             for (int more = 0; more < 5; more++) (void)blood_ui_poll(g_host, 20u, rest, 64u);
-            if (!refused) {
+            if (!refused && !hears_signal) {
                 refused = blood_ui_refuse_quit() == 1u && blood_ui_refuse_quit() == 0u;
                 break;  // The other window heard of the same quit.
             }
@@ -40,7 +42,7 @@ static int app(const char *file) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc > 1) {
-            int code = app(argv[1]);
+            int code = app(argv[1], argc > 2);
             blood_ui_close(g_host);
             usleep(300000);  // One window is still there, so nobody may have said yes yet.
             FILE *kept = fopen(argv[1], "a");
@@ -87,6 +89,18 @@ int main(int argc, char **argv) {
         CHECK(reply && !error, "%s", error.description.UTF8String);
         CHECK([reply paramDescriptorForKeyword:keyErrorNumber].int32Value == 0);
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 7, "%d", status);
+        CHECK(strcmp(kept, "draft, one") == 0, "%s", kept);
+
+        CHECK(posix_spawn(&pid, argv[0], &actions, NULL, (char *[]){ argv[0], file, "signal", NULL }, environ) == 0);
+        while (read(out[0], &ready, 1u) == 1 && ready != 'r') {}
+        CHECK(ready == 'r' && kill(pid, SIGTERM) == 0);
+        CHECK(waitpid(pid, &status, 0) == pid);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 7, "%d", status);
+        memset(kept, 0, sizeof kept);
+        f = fopen(file, "r");
+        (void)fread(kept, 1u, 15u, f);
+        fclose(f);
+        unlink(file);
         CHECK(strcmp(kept, "draft, one") == 0, "%s", kept);
         puts("ok");
     }

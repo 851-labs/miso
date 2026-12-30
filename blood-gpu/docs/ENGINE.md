@@ -101,7 +101,7 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `place_mac.inc` | puts a window where the last one of its kind was |
 | `probe_mac.h`, `probe_mac.m` | the frame records behind `window/probe.blood` |
 | `probe_shell_mac.inc` | what a capture needs to know about a window |
-| `quit_mac.inc` | answers another program that asks the app to quit, such as the Dock or a logout, with yes or no |
+| `quit_mac.inc` | answers another program that asks the app to quit, such as the Dock or a logout, with yes or no, and takes SIGTERM for the same question |
 | `stacks_mac.c`, `stacks_mac.h` | the second stack that AppKit's menus run on, for `menu_mac.inc` |
 | `uploads_mac.inc` | draws new glyphs and icons into the atlases, which takes less memory than copying |
 
@@ -165,8 +165,9 @@ What macOS does decides. We keep our side of a conflict in these places.
 - We have more of them, and `ui_host_abi_gen.h` declares them all. After a change to one, or to a struct that C or Metal shares, `./b headers` writes that file, `mac/ui_types.h` and `mac/ui_types.metal.inc` from the Blood. Tests in `window_host_tests.blood` and `gpu_abi_tests.blood` fail when one is old.
 
 **Windows**
-- AppKit remembers where windows were (`mac/place_mac.inc`).
-- When another program or a logout asks the app to quit, it closes its windows and then says yes (`mac/quit_mac.inc`). With `Shell.on_quit` the app is asked first and can say no, which stops a logout.
+- AppKit remembers where windows were (`mac/place_mac.inc`), for the copies of `./b dev` by the worktree in their Info.plist.
+- With `MISO_OPEN_WITHOUT_FOCUS` the first window shows without taking the keyboard from another app (`mac/shell_mac.m`).
+- When another program or a logout asks the app to quit, it closes its windows and then says yes (`mac/quit_mac.inc`). With `Shell.on_quit` the app is asked first and can say no, which stops a logout. SIGTERM asks the same way.
 - `ui.app.Runner` (`window/runner.blood`) runs all windows of an app as equals. It is smaller than upstream's.
 
 **Limits**

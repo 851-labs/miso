@@ -2538,20 +2538,36 @@ static Class window_class(void) {
     return (getenv("MISO_BACKGROUND") ? NSClassFromString(@"UiCaptureWindow") : nil) ?: UiWindow.class;
 }
 
+// ./b dev starts an app again while the person works in another one. Its first window then shows without taking the
+// keyboard. Programs that the app starts don't have the variable.
+static bool g_opens_without_focus;
+static void read_focus_request(void) {
+    g_opens_without_focus = getenv("MISO_OPEN_WITHOUT_FOCUS") != NULL;
+    unsetenv("MISO_OPEN_WITHOUT_FOCUS");
+}
+static bool opens_without_focus(void) {
+    bool is_asked = g_opens_without_focus;
+    g_opens_without_focus = false;
+    return is_asked;
+}
+
 static void ensure_app_initialized(void) {
     if (g_app_inited) return;
     [NSApplication sharedApplication];
+    read_focus_request();
     NSWindow.allowsAutomaticWindowTabbing = NO;
     // A program without a bundle comes to the front when it finishes launching, even as an accessory.
     // Only a prohibited one leaves the person's app in front, and its windows still show.
-    [NSApp setActivationPolicy:getenv("MISO_BACKGROUND") || guest_waits() ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular];
+    [NSApp setActivationPolicy:getenv("MISO_BACKGROUND") || guest_waits() || g_opens_without_focus ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular];
     g_app_delegate = [[UiAppDelegate alloc] init];
     [NSApp setDelegate:g_app_delegate];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:g_app_delegate selector:@selector(screensDidWake:)
         name:NSWorkspaceScreensDidWakeNotification object:nil];
     build_native_menus(g_app_delegate);
     [NSApp finishLaunching];
+    if (g_opens_without_focus && !getenv("MISO_BACKGROUND")) [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     take_quit_events();
+    take_quit_signal();
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     pid_t self_pid = getpid();
     if (front && front.processIdentifier > 0 && front.processIdentifier != self_pid &&
@@ -2869,6 +2885,7 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
             [s->window orderBack:nil];
         } else {
             guest_shows_window();
+            if (opens_without_focus()) { [s->window orderFront:nil]; return 1; }
             [s->window makeKeyAndOrderFront:nil];
             if (!guest_asks_front()) [NSApp activate];
         }

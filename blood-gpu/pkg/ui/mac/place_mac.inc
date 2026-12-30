@@ -34,6 +34,9 @@ uint64_t blood_ui_remember_place(uint64_t host, const uint8_t *name, uint64_t le
     @autoreleasepool {
         NSString *kind = [[NSString alloc] initWithBytes:name length:(NSUInteger)len encoding:NSUTF8StringEncoding];
         if (!kind) return 0;
+        // The copies of ./b dev share one bundle id, and so these preferences. Each worktree has places of its own.
+        NSString *worktree = [NSBundle.mainBundle objectForInfoDictionaryKey:@"MisoWorktree"];
+        if (worktree) kind = [NSString stringWithFormat:@"%@ in %@", kind, worktree];
         NSWindow *win = s->window;
         bool found = [win setFrameUsingName:kind];
         // Only one window at a time keeps the place of its kind. Another opens a step beside it.

@@ -1,4 +1,4 @@
-// Quitting when another program asks: the Dock, a script, or macOS before it logs out or restarts.
+// Quitting when another program asks: the Dock, a script, a signal, or macOS before it logs out or restarts.
 //
 // AppKit answers that event itself. It takes "no" as the answer unless the app ends inside
 // applicationShouldTerminate: or a loop nested in it, and the app's own loop can run in neither. So the event waits
@@ -52,6 +52,18 @@ static UiQuitEvents *g_quit_events;
 uint64_t blood_ui_refuse_quit(void) {
     if (![NSThread isMainThread]) return 0u;
     @autoreleasepool { return [g_quit_events answer:false]; }
+}
+
+static void note_signal(int number) { (void)number; }
+
+// SIGTERM asks too, such as from ./b dev or `kill`. A handler that does nothing keeps it from ending the process at
+// once. Ignoring it would too, but then the programs that this one starts would ignore it as well.
+static void take_quit_signal(void) {
+    static dispatch_source_t asked;
+    (void)signal(SIGTERM, note_signal);
+    asked = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(asked, ^{ if (fan_out_quit_app() == 0u) [NSApp terminate:nil]; });
+    dispatch_activate(asked);
 }
 
 static void take_quit_events(void) {
