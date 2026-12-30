@@ -191,6 +191,11 @@ Small additions in upstream's files, which apps or our own files use:
 - A stroke can empty itself or fade like the spoke of a spinner (`Drift.Drain`, `Drift.Fade`).
 - Tab passes a control by with `View.skip_tab`, and stops at one with `View.always_tab` also without Keyboard Navigation.
 - A draw can tell the app something that has to be answered before the frame shows (`View.tell_first`). The step then starts over, at most `MOST_FIRST` times a frame.
+- A binding can hear a key before what has the keyboard (`View.key_first`, `View.any_key`), or keep every key in the window (`View.hold_keys`). `KeyTurn` says which.
+- A window can be one without minimizing and tabs, as for Settings (`WINDOW_AUXILIARY`).
+- Of the boxes with the same `Style.exit_group`, one that left goes at once while another is here, so that a menu doesn't fade over the next one.
+- `View.drop_memos` forgets every row that `col_rev` and `row_rev` kept.
+- Scrolling past the end gives way as `NSScrollView` does for a trackpad (`RUBBER` is 0.075), not as UIKit does for a finger.
 
 **Limits**
 - Menus go 32 deep and hold 4096 items (`MAX_MENU_DEPTH`, `MAX_MENU_NODES`).
