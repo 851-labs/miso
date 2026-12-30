@@ -11,30 +11,34 @@ namespace git.client.connection
 
 /// The app's end, and the way to whoever answers.
 pub fn line() -> (
-    worker.ClientEnd<git.shared.repository.Asked, git.shared.repository.Heard>
-    std.sync.Channel<worker.WorkerEnd<git.shared.repository.Asked, git.shared.repository.Heard>>
-) { worker.open<git.shared.repository.Asked, git.shared.repository.Heard>() }
+    worker.ClientEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>
+    std.sync.Channel<worker.WorkerEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>>
+) { worker.open<git.shared.repository.Request, git.shared.repository.ServerMessage>() }
 
 /// So many questions can wait. The worker takes them out of the line while git runs, and has no more than these.
 priv const MOST_WAITING: u64 = 256
 
 pub struct GitLink {
-    priv line: worker.ClientEnd<git.shared.repository.Asked, git.shared.repository.Heard>
+    priv line: worker.ClientEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>
     priv made: u64 = 0
     /// Whose answers are still to come. They are few.
     priv waiting: Vec<core.RequestId> = []
     /// Answers without a question to the worker.
-    priv own: Vec<git.shared.repository.Heard> = []
+    priv own: Vec<git.shared.repository.ServerMessage> = []
 }
-pub fn GitLink.new(line: worker.ClientEnd<git.shared.repository.Asked, git.shared.repository.Heard>) -> GitLink {
+pub fn GitLink.new(
+    line: worker.ClientEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>
+) -> GitLink {
     GitLink { line: line.clone() }
 }
 /// The answer to what found no room.
-priv fn busy(ticket: core.RequestId) -> git.shared.repository.Heard {
-    git.shared.repository.Heard { ticket: .Some(ticket), event: .Failed(git.shared.repository.Fault { kind: .Busy }) }
+priv fn busy(ticket: core.RequestId) -> git.shared.repository.ServerMessage {
+    git.shared.repository.ServerMessage {
+        request_id: .Some(ticket), event: .Failed(git.shared.repository.GitError { kind: .TooManyRequests })
+    }
 }
 priv fn GitLink.ask(
-    mut l: GitLink, root: str, move job: git.shared.repository.Job, has: str = ""
+    mut l: GitLink, root: str, move job: git.shared.repository.RequestBody, has: str = ""
 ) -> core.RequestId {
     l.made += 1
     let ticket = core.RequestId.new(l.made)
@@ -43,35 +47,37 @@ priv fn GitLink.ask(
         return ticket
     }
     l.waiting.push(ticket)
-    l.line.send(git.shared.repository.Asked { ticket, root: root.clone(), job: move job, has: has.clone() }, { late =>
-        busy(late.ticket)
+    l.line.send(git.shared.repository.Request {
+        request_id: ticket, root: root.clone(), body: move job, known_etag: has.clone()
+    }, { late =>
+        busy(late.request_id)
     })
     ticket
 }
 priv fn GitLink.forget(mut l: GitLink, asked: core.RequestId) {
-    l.own.retain { h => h.ticket != .Some(asked) }
+    l.own.retain { h => h.request_id != .Some(asked) }
     let .Some(i) = l.waiting.find_index({ t => t == asked }) else { return }
     let _ = l.waiting.try_remove(i)
-    l.line.send_latest(git.shared.repository.Asked { ticket: asked, root: "", job: .Forget(asked) }, { old =>
-        old.ticket == asked && old.job is .Forget(_)
+    l.line.send_latest(git.shared.repository.Request { request_id: asked, root: "", body: .Cancel(asked) }, { old =>
+        old.request_id == asked && old.body is .Cancel(_)
     })
 }
 /// It has no answer.
 priv fn GitLink.close(l: GitLink, root: str) {
-    l.line.send_latest(git.shared.repository.Asked { ticket: .new(0), root: root.clone(), job: .Close }, { old =>
-        old.job is .Close
+    l.line.send_latest(git.shared.repository.Request { request_id: .new(0), root: root.clone(), body: .Close }, { old =>
+        old.body is .Close
     })
 }
 /// Answers that nobody waits for were on their way when they were forgotten.
-priv fn GitLink.take(mut l: GitLink) -> Vec<git.shared.repository.Heard> {
+priv fn GitLink.take(mut l: GitLink) -> Vec<git.shared.repository.ServerMessage> {
     let out = std.mem.take(mut l.own)
     for h in move l.line.take_events() {
-        if h.ticket == .Some(REOPENS) {
+        if h.request_id == .Some(REOPENS) {
             // When it can't be opened any more, the next question says why.
-            if h.event is .Opened(_) { out.push(git.shared.repository.Heard { event: h.event.clone() }) }
+            if h.event is .Opened(_) { out.push(git.shared.repository.ServerMessage { event: h.event.clone() }) }
             continue
         }
-        if h.ticket is .Some(ticket) {
+        if h.request_id is .Some(ticket) {
             let .Some(i) = l.waiting.find_index({ t => t == ticket }) else { continue }
             let _ = l.waiting.try_remove(i)
         }
@@ -83,7 +89,9 @@ priv fn GitLink.take(mut l: GitLink) -> Vec<git.shared.repository.Heard> {
 pub fn GitLink.awaits(l: GitLink) -> bool { !l.waiting.is_empty() || !l.own.is_empty() }
 /// Waits until everything so far is done, but not after `until`, in the clock's milliseconds.
 pub fn GitLink.settle(l: GitLink, until: u64) -> bool needs { std.sys.Clock } {
-    l.line.flush(until, { round => git.shared.repository.Asked { ticket: .new(0), root: "", job: .Settle { round } } })
+    l.line.flush(until, { round =>
+        git.shared.repository.Request { request_id: .new(0), root: "", body: .Flush { flush_id: round } }
+    })
 }
 
 pub layer Looks(held: view Mutex<GitLink>): git.shared.repository.Look {
@@ -100,7 +108,7 @@ pub layer Looks(held: view Mutex<GitLink>): git.shared.repository.Look {
         held.with { mut l => l.ask(at.root, .Log { of: of.clone(), skip }, has) }
     }
     fn steps(at: git.shared.repository.Repo, has: str) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Steps, has) }
+        held.with { mut l => l.ask(at.root, .Reflog, has) }
     }
     fn stashes(at: git.shared.repository.Repo, has: str) -> core.RequestId {
         held.with { mut l => l.ask(at.root, .Stashes, has) }
@@ -112,9 +120,9 @@ pub layer Looks(held: view Mutex<GitLink>): git.shared.repository.Look {
         held.with { mut l => l.ask(at.root, .Submodules, has) }
     }
     fn alone(at: git.shared.repository.Repo, branch: git.shared.repository.Branch) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Alone(branch.clone())) }
+        held.with { mut l => l.ask(at.root, .UnmergedCount(branch.clone())) }
     }
-    fn attic(at: git.shared.repository.Repo) -> core.RequestId { held.with { mut l => l.ask(at.root, .Attic) } }
+    fn attic(at: git.shared.repository.Repo) -> core.RequestId { held.with { mut l => l.ask(at.root, .Backups) } }
     fn patch(
         at: git.shared.repository.Repo, of: git.shared.repository.DiffSource, how: git.shared.repository.DiffOptions
         has: str
@@ -122,22 +130,22 @@ pub layer Looks(held: view Mutex<GitLink>): git.shared.repository.Look {
         held.with { mut l => l.ask(at.root, .Patch { of: of.clone(), how }, has) }
     }
     fn clash(at: git.shared.repository.Repo, path: str) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Clash(path.clone())) }
+        held.with { mut l => l.ask(at.root, .ConflictedFile(path.clone())) }
     }
     fn forget(asked: core.RequestId) { held.with { mut l => l.forget(asked) } }
 }
 pub layer Besides(held: view Mutex<GitLink>): git.shared.repository.Beside {
     fn add(at: git.shared.repository.Repo, tree: git.shared.repository.NewWorktree) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .AddTree(tree.clone())) }
+        held.with { mut l => l.ask(at.root, .AddWorktree(tree.clone())) }
     }
     fn remove(at: git.shared.repository.Repo, tree: git.shared.repository.Worktree) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .RemoveTree(tree.clone())) }
+        held.with { mut l => l.ask(at.root, .RemoveWorktree(tree.clone())) }
     }
     fn update(at: git.shared.repository.Repo, sub: git.shared.repository.Submodule) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Update(sub.clone())) }
+        held.with { mut l => l.ask(at.root, .UpdateSubmodule(sub.clone())) }
     }
     fn edit(at: git.shared.repository.Repo, path: str) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Edit(path.clone())) }
+        held.with { mut l => l.ask(at.root, .OpenInEditor(path.clone())) }
     }
 }
 pub layer Stages(held: view Mutex<GitLink>): git.shared.repository.Stage {
@@ -151,7 +159,7 @@ pub layer Stages(held: view Mutex<GitLink>): git.shared.repository.Stage {
         held.with { mut l => l.ask(at.root, .Unstage(files.clone())) }
     }
     fn move_lines(at: git.shared.repository.Repo, lines: git.shared.repository.SelectedLines) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .MoveLines(lines.clone())) }
+        held.with { mut l => l.ask(at.root, .StageLines(lines.clone())) }
     }
 }
 pub layer Records(held: view Mutex<GitLink>): git.shared.repository.Record {
@@ -160,7 +168,9 @@ pub layer Records(held: view Mutex<GitLink>): git.shared.repository.Record {
         how: git.shared.repository.CommitOptions
         seen: git.shared.repository.CommitBase
     ) -> core.RequestId {
-        let job = git.shared.repository.Job.Commit { message: message.clone(), how: how.clone(), seen: seen.clone() }
+        let job = git.shared.repository.RequestBody.Commit {
+            message: message.clone(), how: how.clone(), seen: seen.clone()
+        }
         held.with { mut l => l.ask(at.root, job) }
     }
 }
@@ -171,18 +181,18 @@ pub layer RefNames(held: view Mutex<GitLink>): git.shared.repository.Names {
     fn branch(
         at: git.shared.repository.Repo, name: str, from: Option<git.shared.repository.ResolvedRevision>
     ) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Branch { name: name.clone(), from: from.clone() }) }
+        held.with { mut l => l.ask(at.root, .CreateBranch { name: name.clone(), from: from.clone() }) }
     }
     fn rename(at: git.shared.repository.Repo, from: str, was: git.shared.repository.Oid, to: str) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Rename { from: from.clone(), was: was.clone(), to: to.clone() }) }
+        held.with { mut l => l.ask(at.root, .RenameBranch { from: from.clone(), was: was.clone(), to: to.clone() }) }
     }
     fn tag(at: git.shared.repository.Repo, name: str, to: git.shared.repository.Oid) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Tag { name: name.clone(), to: to.clone() }) }
+        held.with { mut l => l.ask(at.root, .CreateTag { name: name.clone(), to: to.clone() }) }
     }
     fn follow(
         at: git.shared.repository.Repo, branch: git.shared.repository.ResolvedRevision, to: str
     ) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Follow { branch: branch.clone(), to: to.clone() }) }
+        held.with { mut l => l.ask(at.root, .SetUpstream { branch: branch.clone(), to: to.clone() }) }
     }
 }
 pub layer Joins(held: view Mutex<GitLink>): git.shared.repository.Join {
@@ -193,42 +203,42 @@ pub layer Joins(held: view Mutex<GitLink>): git.shared.repository.Join {
         held.with { mut l => l.ask(at.root, .Merge { from: from.clone(), into: into.clone() }) }
     }
     fn solve(at: git.shared.repository.Repo, how: git.shared.repository.FileResolution) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Solve(how.clone())) }
+        held.with { mut l => l.ask(at.root, .ResolveConflicts(how.clone())) }
     }
     fn search(
         at: git.shared.repository.Repo, what: git.shared.repository.BisectCommand, from: git.shared.repository.HeadState
     ) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Search { what: what.clone(), from: from.clone() }) }
+        held.with { mut l => l.ask(at.root, .Bisect { what: what.clone(), from: from.clone() }) }
     }
     fn rework(
         at: git.shared.repository.Repo, what: git.shared.repository.HistoryEdit, from: git.shared.repository.HeadState
     ) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Rework { what: what.clone(), from: from.clone() }) }
+        held.with { mut l => l.ask(at.root, .EditHistory { what: what.clone(), from: from.clone() }) }
     }
     fn go_on(at: git.shared.repository.Repo, seen: git.shared.repository.CommitBase) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .GoOn(seen.clone())) }
+        held.with { mut l => l.ask(at.root, .ContinueOperation(seen.clone())) }
     }
 }
 pub layer Shelves(held: view Mutex<GitLink>): git.shared.repository.Shelf {
     fn put(at: git.shared.repository.Repo, title: str, seen: git.shared.repository.Status) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Put { title: title.clone(), seen: seen.clone() }) }
+        held.with { mut l => l.ask(at.root, .StashPush { title: title.clone(), seen: seen.clone() }) }
     }
     fn apply(
         at: git.shared.repository.Repo, stash: git.shared.repository.Oid, onto: git.shared.repository.HeadState
     ) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Apply { stash: stash.clone(), onto: onto.clone() }) }
+        held.with { mut l => l.ask(at.root, .StashApply { stash: stash.clone(), onto: onto.clone() }) }
     }
     fn pop(
         at: git.shared.repository.Repo, stash: git.shared.repository.Oid, onto: git.shared.repository.HeadState
     ) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Pop { stash: stash.clone(), onto: onto.clone() }) }
+        held.with { mut l => l.ask(at.root, .StashPop { stash: stash.clone(), onto: onto.clone() }) }
     }
 }
 pub layer Losses(held: view Mutex<GitLink>): git.shared.repository.Lose {
-    fn lose(at: git.shared.repository.Repo, doomed: git.shared.repository.Doomed) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Lose(doomed.clone())) }
+    fn lose(at: git.shared.repository.Repo, doomed: git.shared.repository.ConfirmedDiscard) -> core.RequestId {
+        held.with { mut l => l.ask(at.root, .Discard(doomed.clone())) }
     }
-    fn restore(at: git.shared.repository.Repo, kept: git.shared.repository.Kept) -> core.RequestId {
+    fn restore(at: git.shared.repository.Repo, kept: git.shared.repository.UndoEntry) -> core.RequestId {
         held.with { mut l => l.ask(at.root, .Restore(kept.clone())) }
     }
 }
@@ -247,18 +257,20 @@ pub layer Shares(held: view Mutex<GitLink>): git.shared.repository.Share {
         held.with { mut l => l.ask(at.root, .PushTag { tag: tag.clone(), remote: remote.clone() }) }
     }
     fn delete(at: git.shared.repository.Repo, branch: git.shared.repository.ResolvedRevision) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .DeleteThere(branch.clone())) }
+        held.with { mut l => l.ask(at.root, .DeleteRemoteBranch(branch.clone())) }
     }
 }
 pub layer Permits(held: view Mutex<GitLink>): git.shared.repository.Permit {
-    fn allow(at: git.shared.repository.Repo) -> core.RequestId { held.with { mut l => l.ask(at.root, .Permit(true)) } }
+    fn allow(at: git.shared.repository.Repo) -> core.RequestId {
+        held.with { mut l => l.ask(at.root, .AllowChanges(true)) }
+    }
     fn forbid(at: git.shared.repository.Repo) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .Permit(false)) }
+        held.with { mut l => l.ask(at.root, .AllowChanges(false)) }
     }
     fn fetch_often(at: git.shared.repository.Repo, does: bool) -> core.RequestId {
-        held.with { mut l => l.ask(at.root, .FetchOften(does)) }
+        held.with { mut l => l.ask(at.root, .SetAutoFetch(does)) }
     }
 }
 pub layer GitNews(held: view Mutex<GitLink>): git.shared.repository.News {
-    fn take() -> Vec<git.shared.repository.Heard> { held.with { mut l => l.take() } }
+    fn take() -> Vec<git.shared.repository.ServerMessage> { held.with { mut l => l.take() } }
 }
