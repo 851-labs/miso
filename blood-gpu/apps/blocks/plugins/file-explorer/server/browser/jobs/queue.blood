@@ -3,111 +3,114 @@
 namespace file_explorer.server.browser.jobs
 
 /// Asks for a job. Gives the answer to one that finds no room.
-pub fn Common.begin(
-    m: Common, ticket: core.RequestId, work: file_explorer.shared.browser.FileAction,
-    seen: Vec<file_explorer.shared.browser.FileVersion>, bell: std.sync.Channel<()>
-) -> Option<file_explorer.shared.browser.ServerMessage> { m.refuses(.of(ticket, work, seen), bell) }
+pub fn SharedState.queue_action(
+    m: SharedState, request_id: core.RequestId, work: file_explorer.shared.browser.FileAction,
+    seen: Vec<file_explorer.shared.browser.FileVersion>, wake_channel: std.sync.Channel<()>
+) -> Option<file_explorer.shared.browser.ServerMessage> { m.queue_job(.of(request_id, work, seen), wake_channel) }
 /// The same for what goes for good.
-pub fn Common.erase(
-    m: Common, ticket: core.RequestId, doomed: file_explorer.shared.browser.ConfirmedDeletion,
-    bell: std.sync.Channel<()>
+pub fn SharedState.queue_deletion(
+    m: SharedState, request_id: core.RequestId, doomed: file_explorer.shared.browser.ConfirmedDeletion,
+    wake_channel: std.sync.Channel<()>
 ) -> Option<file_explorer.shared.browser.ServerMessage> {
-    m.refuses(Job.new(ticket, .Erase(doomed.clone())), bell)
+    m.queue_job(Job.new(request_id, .Deletion(doomed.clone())), wake_channel)
 }
-/// Tells something in its turn.
-pub fn Common.post(m: Common, move h: file_explorer.shared.browser.ServerMessage) needs { worker.Wake } {
-    worker.shared_lock(m.memory).with { l => l.post(move h) }
+/// Sends an event in its turn.
+pub fn SharedState.post(m: SharedState, move h: file_explorer.shared.browser.ServerMessage) needs { worker.Wake } {
+    worker.shared_lock(m.store).with { l => l.post(move h) }
 }
-/// Does the jobs, one after the other, until the bell is closed.
-pub fn Common.work(m: Common, s: Shop, bell: std.sync.Channel<()>) needs {
+/// Does the jobs, one after the other, until the wake channel is closed.
+pub fn SharedState.run_worker(m: SharedState, s: JobRunner, wake_channel: std.sync.Channel<()>) needs {
     std.sys.Fs, std.sys.Clock, worker.Wake, file_explorer.server.browser.mac.Mac,
     file_explorer.server.browser.mac.Hands, file_explorer.server.browser.mac.Shovel,
     file_explorer.server.browser.mac.Person, disk.Calls, disk.Trash
-} { m.do_jobs(bell) { move j => run(s, m, move j) } }
-/// Whoever is awake takes jobs until there are none. A closed bell still gives the rings from before.
-fn Common.do_jobs(m: Common, bell: std.sync.Channel<()>, run: (move Job) -> ()) {
-    while (try bell.recv()) is .Ok(_) { while move m.next_job() is .Some(j) { run(move j) } }
+} { m.run_jobs(wake_channel) { move j => run_job(s, m, move j) } }
+/// Whoever is awake takes jobs until there are none. A closed channel still gives the signals from before.
+fn SharedState.run_jobs(m: SharedState, wake_channel: std.sync.Channel<()>, run: (move Job) -> ()) {
+    while (try wake_channel.recv()) is .Ok(_) { while move m.next_job() is .Some(j) { run(move j) } }
 }
 /// Queues a new job, or gives the answer to one that finds no room. Nothing of that one was done.
-fn Common.refuses(
-    m: Common, move j: Job, bell: std.sync.Channel<()>
+fn SharedState.queue_job(
+    m: SharedState, move j: Job, wake_channel: std.sync.Channel<()>
 ) -> Option<file_explorer.shared.browser.ServerMessage> {
-    let ticket = j.ticket
-    let has_room = m.memory.with { mut a => a.state.works.add(move j) }
+    let request_id = j.request_id
+    let has_room = m.store.with { mut a => a.state.queue.add(move j) }
     if !has_room {
         let troubles: Vec<file_explorer.shared.browser.FileError> = [
             file_explorer.shared.browser.FileError { path: "", reason: .TooManyRequests }
         ]
         return .Some(
             file_explorer.shared.browser.response(
-                ticket, .JobFinished(file_explorer.shared.browser.Outcome { errors: troubles })
+                request_id, .JobFinished(file_explorer.shared.browser.Outcome { errors: troubles })
             )
         )
     }
     // Full means that everybody who sleeps is about to wake.
-    let _ = bell.try_send(())
+    let _ = wake_channel.try_send(())
     .None
 }
 /// The next one to do.
-fn Common.next_job(m: Common) -> Option<Job> { m.memory.with { mut a => a.state.works.take() } }
+fn SharedState.next_job(m: SharedState) -> Option<Job> { m.store.with { mut a => a.state.queue.next() } }
 /// A job that was put aside goes on, with an answer or because it was stopped. It has begun, so it goes before those
 /// that wait and is never refused.
-pub fn Shop.take_up(
-    s: Shop, m: Common, job: core.RequestId, answer: Option<(file_explorer.shared.browser.ConflictChoice, bool)>
-    bell: std.sync.Channel<()>
+pub fn JobRunner.resume_job(
+    s: JobRunner, m: SharedState, job: core.RequestId, answer: Option<(
+        file_explorer.shared.browser.ConflictChoice, bool
+    )>
+    wake_channel: std.sync.Channel<()>
 ) {
     let j = s.unpark(m, job) ?? return
-    if answer is .Some((choice, all)) && j.stage is .Waits(c) {
-        let clash = c.clone()
-        if all { j.always.remember(clash.meeting, choice) }
-        j.stage = .Answered { clash: move clash, choice }
+    if answer is .Some((choice, all)) && j.state is .AwaitingAnswer(c) {
+        let conflict = c.clone()
+        if all { j.remembered_choices.remember(conflict.conflict_type, choice) }
+        j.state = .Answered { conflict: move conflict, choice }
     }
-    m.memory.with { mut a => a.state.works.add_first(move j) }
+    m.store.with { mut a => a.state.queue.add_first(move j) }
     // Full means that everybody who sleeps is about to wake.
-    let _ = bell.try_send(())
+    let _ = wake_channel.try_send(())
 }
 /// Says of files in the Trash where they were.
-pub fn Common.add_origins(m: Common, mut items: Vec<file_explorer.shared.browser.Item>) {
-    m.memory.with { a => for i in mut items { i.original_path = a.state.origins.origin_of(i.path, i.id.file) } }
+pub fn SharedState.add_origins(m: SharedState, mut items: Vec<file_explorer.shared.browser.Item>) {
+    m.store.with { a => for i in mut items { i.original_path = a.state.origins.origin_of(i.path, i.id.file) } }
 }
 /// Puts a job aside and tells what it asks.
-fn Common.park(
-    m: Common, move j: Job, question: file_explorer.shared.browser.Conflict
+fn SharedState.park(
+    m: SharedState, move j: Job, question: file_explorer.shared.browser.Conflict
 ) needs { worker.Wake } {
-    let ticket = j.ticket
-    worker.shared_lock(m.memory).with { mut a =>
-        a.state.works.park(move j)
-        a.post(file_explorer.shared.browser.response(ticket, .ConflictFound(question.clone())))
+    let request_id = j.request_id
+    worker.shared_lock(m.store).with { mut a =>
+        a.state.queue.park(move j)
+        a.post(file_explorer.shared.browser.response(request_id, .ConflictFound(question.clone())))
     }
 }
-fn Shop.unpark(s: Shop, m: Common, job: core.RequestId) -> Option<Job> {
-    m.memory.with { mut a => a.state.works.unpark(job) }
+fn JobRunner.unpark(s: JobRunner, m: SharedState, job: core.RequestId) -> Option<Job> {
+    m.store.with { mut a => a.state.queue.unpark(job) }
 }
 /// Tells how a job ended. Nothing more is heard of it.
-fn Common.finish(m: Common, j: Job, move out: file_explorer.shared.browser.Outcome) needs { worker.Wake } {
-    let ticket = j.ticket
-    worker.shared_lock(m.memory).with { mut a =>
-        a.state.works.end(j, out.can_undo)
-        a.post(file_explorer.shared.browser.response(ticket, .JobFinished(move out)))
+fn SharedState.finish(m: SharedState, j: Job, move out: file_explorer.shared.browser.Outcome) needs { worker.Wake } {
+    let request_id = j.request_id
+    worker.shared_lock(m.store).with { mut a =>
+        a.state.queue.finish(j, out.can_undo)
+        a.post(file_explorer.shared.browser.response(request_id, .JobFinished(move out)))
     }
 }
 /// An app that is busy finds the last one.
-fn tell_progress(
-    a: worker.SharedState<Memory, file_explorer.shared.browser.ServerMessage>, ticket: core.RequestId, tally: Tally
+fn post_progress(
+    a: worker.SharedState<JobStore, file_explorer.shared.browser.ServerMessage>, request_id: core.RequestId
+    progress: ProgressCounter
 ) needs { worker.Wake } {
-    a.post_merged(file_explorer.shared.browser.response(ticket, .Progress(tally.progress())), { old, _ =>
-        old.request_id == .Some(ticket) && old.event is .Progress(_)
+    a.post_merged(file_explorer.shared.browser.response(request_id, .Progress(progress.progress())), { old, _ =>
+        old.request_id == .Some(request_id) && old.event is .Progress(_)
     })
 }
 /// Says how far a copy is that is under way. One that has ended says nothing more.
-pub fn copied(m: Common, n: file_explorer.server.browser.mac.News) needs { worker.Wake } {
-    worker.shared_lock(m.memory).with { mut a =>
-        let now = Copied { bytes: n.numbers[0], items: n.numbers[1] }
-        if a.state.works.copied(n.ticket, now) is .Some(tally) { tell_progress(a, n.ticket, tally) }
+pub fn report_copy_progress(m: SharedState, n: file_explorer.server.browser.mac.News) needs { worker.Wake } {
+    worker.shared_lock(m.store).with { mut a =>
+        let now = CopyProgress { bytes: n.numbers[0], items: n.numbers[1] }
+        if a.state.queue.update_copy(n.ticket, now) is .Some(progress) { post_progress(a, n.ticket, progress) }
     }
 }
 
 /// Another number each time, for names.
-fn Common.count(c: Common) -> u64 {
-    c.memory.with { mut a => a.state.works.count() }
+fn SharedState.next_number(c: SharedState) -> u64 {
+    c.store.with { mut a => a.state.queue.next_number() }
 }

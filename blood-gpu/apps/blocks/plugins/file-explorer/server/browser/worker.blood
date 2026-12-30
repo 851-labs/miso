@@ -126,13 +126,13 @@ fn run_worker_with(
     )
     let (process, times): (u32, [u64; 2]) = (std.sys.Process.pid(), [0u64; 2])
     mac.Mac.began(process.to_u64(), mut times)
-    let s = jobs.Shop.new(files, data, process, times[1], sandbox.forbids_deletion())
-    for t in s.clean() { worker_end.post(file_failure(t.path, t.reason)) }
+    let s = jobs.JobRunner.new(files, data, process, times[1], sandbox.forbids_deletion())
+    for t in s.clean_up_after_crash() { worker_end.post(file_failure(t.path, t.reason)) }
     let (questions, memory) = worker.WorkerEnd.split<
-        file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage, jobs.Memory
+        file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage, jobs.JobStore
     >(move worker_end, .new(if origins is .Ok(all) { all.clone() } else { [] }))
     let notes = std.sync.Mutex.new(storage.Unfinished {})
-    let m = jobs.Common.of(memory, notes)
+    let m = jobs.SharedState.of(memory, notes)
     // Each signal wakes a worker that sleeps. More of them than workers would wake nobody else.
     let wake_channel = std.sync.Channel.new<()>(JOB_WORKERS)
     let commands = std.sync.Channel.new<listings.Wish>(MAX_QUEUED_COMMANDS)
@@ -142,7 +142,7 @@ fn run_worker_with(
     scope {
         let telling = fork { run_listing_task(files, m, started, commands) }
         let working = fork {
-            std.tasks.par_for([n for n in 0..JOB_WORKERS]) { _ => m.work(s, wake_channel) }
+            std.tasks.par_for([n for n in 0..JOB_WORKERS]) { _ => m.run_worker(s, wake_channel) }
         }
         while questions.next() is .Some(asked) {
             for h in move handle_request(s, files, data, m, asked, wake_channel, commands) { m.post(move h) }
@@ -157,7 +157,7 @@ fn run_worker_with(
     std.sync.Channel.release(move started)
     mac.Mac.free(files)
     let _ = std.sync.Mutex.into_inner(move notes)
-    worker.release_state<jobs.Memory, file_explorer.shared.browser.ServerMessage>(move memory)
+    worker.release_state<jobs.JobStore, file_explorer.shared.browser.ServerMessage>(move memory)
     worker.JobReceiver.release<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>(
         move questions
     )
@@ -221,7 +221,7 @@ priv fn reject_all(
 /// The listings come through `started`, and nobody else has them after that. So all events of a listing are from here,
 /// in their order.
 priv fn run_listing_task(
-    files: mac.MacFiles, m: jobs.Common, started: std.sync.Channel<listings.Looks>,
+    files: mac.MacFiles, m: jobs.SharedState, started: std.sync.Channel<listings.Looks>,
     commands: std.sync.Channel<listings.Wish>
 ) needs { mac.Mac, mac.Person, worker.Wake } {
     let live = started.recv() ?? listings.Looks.new([], [], false)
@@ -231,7 +231,7 @@ priv fn run_listing_task(
         while move commands.try_recv() is .Ok(w) { all.push(move w) }
         for h in move live.grant(files, all) { m.post(move h) }
         if n.kind == .Copied {
-            jobs.copied(m, n)
+            jobs.report_copy_progress(m, n)
             continue
         }
         for h in move live.hear(n, files, { mut items => m.add_origins(mut items) }) { m.post(move h) }
@@ -247,7 +247,7 @@ priv fn send_command(
 }
 /// Passes a request on. What is known already comes back at once.
 priv fn handle_request(
-    s: jobs.Shop, files: mac.MacFiles, data: str, m: jobs.Common, asked: file_explorer.shared.browser.Request,
+    s: jobs.JobRunner, files: mac.MacFiles, data: str, m: jobs.SharedState, asked: file_explorer.shared.browser.Request,
     wake_channel: std.sync.Channel<()>,
     commands: std.sync.Channel<listings.Wish>
 ) -> Vec<file_explorer.shared.browser.ServerMessage> needs { std.sys.Fs, mac.Mac, mac.Person } {
@@ -281,14 +281,14 @@ priv fn handle_request(
         }
         .StartJob {
             action: work, expected_files, ..
-        } => if m.begin(request_id, work, expected_files, wake_channel) is .Some(h) { return [h.clone()] }
+        } => if m.queue_action(request_id, work, expected_files, wake_channel) is .Some(h) { return [h.clone()] }
         .DeletePermanently { confirmed, .. } => {
-            if m.erase(request_id, confirmed, wake_channel) is .Some(h) { return [h.clone()] }
+            if m.queue_deletion(request_id, confirmed, wake_channel) is .Some(h) { return [h.clone()] }
         }
-        .AnswerConflict { job, choice, all } => s.take_up(m, job, .Some((choice, all)), wake_channel)
+        .AnswerConflict { job, choice, all } => s.resume_job(m, job, .Some((choice, all)), wake_channel)
         .StopJob(job) => {
             mac.Mac.leave(files, job.number)
-            s.take_up(m, job, .None, wake_channel)
+            s.resume_job(m, job, .None, wake_channel)
         }
         .Open { paths, app } => {
             if !mac.Person.open(files, n, "${std.text.join(paths, "\0")}\0", app ?? "") {

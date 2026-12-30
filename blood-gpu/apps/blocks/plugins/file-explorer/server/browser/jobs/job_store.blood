@@ -1,0 +1,104 @@
+/// What the jobs of a worker share: those that wait or asked something, what Undo needs, and where things in the Trash
+/// were. Only this file changes it.
+namespace file_explorer.server.browser.jobs
+
+/// The undo of an earlier job finds nothing to take back, and says so.
+priv const MAX_UNDO_RECORDS: u64 = 1000
+struct JobQueue {
+    /// In their order. New ones find no room when there are `worker.MAX_QUEUED_JOBS`.
+    priv waiting: Vec<Job> = []
+    /// Those that asked something.
+    priv awaiting_answer: Vec<Job> = []
+    /// What the last jobs can take back, at most `MAX_UNDO_RECORDS` of them.
+    priv undo_records: Vec<(core.RequestId, Vec<UndoStep>)> = []
+    /// The progress of the jobs that run.
+    priv running: Vec<(core.RequestId, ProgressCounter)> = []
+    priv last_number: u64 = 0
+}
+pub struct JobStore { priv origins: TrashOrigins = TrashOrigins {}, priv queue: JobQueue = JobQueue {} }
+/// With what the file says of the Trash.
+pub fn JobStore.new(origins: Vec<file_explorer.server.browser.storage.Origin>) -> JobStore {
+    JobStore { origins: TrashOrigins { index: .of(origins) } }
+}
+/// Lets the others see how far it is, for the progress of a copy under way.
+fn JobQueue.update_progress(mut w: JobQueue, j: Job) {
+    w.running.retain({ t => t.0 != j.request_id })
+    w.running.push((j.request_id, j.progress.clone()))
+}
+/// Where things in the Trash were. The jobs add to them.
+struct TrashOrigins {
+    priv index: file_explorer.server.browser.storage.Notes = file_explorer.server.browser.storage.Notes.of([])
+    /// Those that aren't in the file yet.
+    priv unsaved: Vec<file_explorer.server.browser.storage.Origin> = []
+    /// That was said.
+    priv is_save_error_reported: bool = false
+}
+/// False if there is no room for one more.
+fn JobQueue.add(mut w: JobQueue, move j: Job) -> bool {
+    if w.waiting.len() >= worker.MAX_QUEUED_JOBS { return false }
+    w.waiting.push(move j)
+    true
+}
+/// Before all that wait, and never refused.
+fn JobQueue.add_first(mut w: JobQueue, move j: Job) {
+    // The start of a list is always a place in it.
+    let _ = try w.waiting.insert(0, move j)
+}
+/// The next one to do.
+fn JobQueue.next(mut w: JobQueue) -> Option<Job> { w.waiting.try_remove(0) }
+/// Puts one that asked something aside.
+fn JobQueue.park(mut w: JobQueue, move j: Job) {
+    let request_id = j.request_id
+    w.running.retain({ t => t.0 != request_id })
+    w.awaiting_answer.push(move j)
+}
+fn JobQueue.unpark(mut w: JobQueue, job: core.RequestId) -> Option<Job> {
+    let .Some(at) = w.awaiting_answer.find_index({ j => j.request_id == job }) else { return .None }
+    .Some(w.awaiting_answer.remove(at) catch { std.NotFound {} => return .None })
+}
+/// It has ended. If it can be undone, that works from now on.
+fn JobQueue.finish(mut w: JobQueue, j: Job, undoes: bool) {
+    let request_id = j.request_id
+    w.running.retain({ t => t.0 != request_id })
+    if undoes { w.undo_records.push((request_id, j.undo_steps.clone())) } else if j.undoing is .Some(u) {
+        // Nothing was taken back, but perhaps it can be another time.
+        w.undo_records.push((u.0, u.1.clone()))
+    }
+    if w.undo_records.len() > MAX_UNDO_RECORDS { let _ = w.undo_records.try_remove(0) }
+}
+/// How to take a job back, once.
+fn JobQueue.take_undo_steps(mut w: JobQueue, job: core.RequestId) -> Option<Vec<UndoStep>> {
+    let .Some(at) = w.undo_records.find_index({ k => k.0 == job }) else { return .None }
+    let backs = w.undo_records[at].1.clone()
+    w.undo_records.retain({ k => k.0 != job })
+    .Some(backs)
+}
+/// How far a copy is that is under way. Nothing if its job has ended.
+fn JobQueue.update_copy(mut w: JobQueue, request_id: core.RequestId, now: CopyProgress) -> Option<ProgressCounter> {
+    let .Some(i) = w.running.find_index({ t => t.0 == request_id }) else { return .None }
+    w.running[i].1.current_copy = now
+    .Some(w.running[i].1.clone())
+}
+/// Another number each time.
+fn JobQueue.next_number(mut w: JobQueue) -> u64 {
+    w.last_number += 1
+    w.last_number
+}
+fn TrashOrigins.origin_of(o: TrashOrigins, place: str, file: u64) -> Option<str> { o.index.origin(place, file) }
+fn TrashOrigins.add(mut o: TrashOrigins, move origin: file_explorer.server.browser.storage.Origin) {
+    o.index.put(origin)
+    o.unsaved.push(move origin)
+}
+/// Those that aren't in the file yet, for whoever writes them now.
+fn TrashOrigins.take_unsaved(mut o: TrashOrigins) -> Vec<file_explorer.server.browser.storage.Origin> {
+    std.mem.replace(mut o.unsaved, [])
+}
+/// Whether they were written. If not, they are taken with the next ones. Says whether nobody was told of that yet.
+fn TrashOrigins.on_saved(
+    mut o: TrashOrigins, new: Vec<file_explorer.server.browser.storage.Origin>, is_done: bool
+) -> bool {
+    let was_told = o.is_save_error_reported
+    o.is_save_error_reported = !is_done
+    if !is_done { o.unsaved.append_cloned(new) }
+    !was_told
+}
