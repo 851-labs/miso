@@ -1,0 +1,272 @@
+/// What a transcript shows, as a tree: work and groups have what they fold inside them. Which are open belongs to the
+/// view. Everything follows from the order of the entries, never from the words in them, so every harness reads alike.
+namespace miso_code.client.conversation
+
+/// Names a row across every redraw: one entry can have several rows. `update_gallery` is the entry that starts the
+/// turn.
+@derive(Eq, Hash) pub struct NodeId { pub turn: str, pub entry: str, pub part: NodePart = NodePart.Message }
+@derive(Copy, Eq, Hash) pub enum NodePart { Message, Work, Group, ToolCall, Detail, Images, Actions }
+priv fn node_id(turn: str, entry: str, part: NodePart) -> NodeId {
+    NodeId { turn: turn.clone(), entry: entry.clone(), part }
+}
+
+@derive(Eq) pub struct WorkLine {
+    pub title: str
+    pub kind: miso_code.shared.conversation.LineKind = miso_code.shared.conversation.LineKind.Plain
+    /// The path to show an icon for, or empty.
+    pub file: str = ""
+}
+@derive(Eq) pub enum NodeBody {
+    Message(miso_code.shared.conversation.Block)
+    WorkLine(WorkLine)
+    Detail(str)
+    Images(Vec<miso_code.shared.conversation.ViewedImage>)
+    /// The buttons under an answer, with the text they copy.
+    Actions(str)
+}
+pub struct Node {
+    pub id: NodeId
+    pub body: NodeBody
+    pub children: Vec<Node> = []
+    pub is_open_at_first: bool = false
+    /// What the person gave with a prompt.
+    pub files: Vec<miso_code.shared.conversation.Attachment> = []
+    /// What can be done with its turn, for a message or the buttons.
+    pub actions: Option<AvailableActions> = .None
+}
+/// What can be done with a turn that is over.
+@derive(Copy, Eq) pub struct AvailableActions {
+    /// It failed or was stopped, and nothing came after it.
+    pub can_retry: bool = false
+    /// The harness knows where it ended, and where the one before it did.
+    pub can_fork: bool = false
+    pub can_rewind: bool = false
+    /// So many files are different, and so many of those are undone.
+    pub changed_files: u64 = 0
+    pub undone_files: u64 = 0
+}
+@derive(Copy, Eq, std.Variants) pub enum TurnAction { Retry, Changes, Undo, Redo, Fork, Rewind }
+fn TurnAction.key(d: TurnAction) -> str { match d {
+    .Retry => "retry", .Changes => "changes", .Undo => "undo", .Redo => "redo", .Fork => "fork", .Rewind => "rewind"
+} }
+fn AvailableActions.row_actions(a: AvailableActions) -> Vec<miso_code.client.transcript.Extra> {
+    let out: Vec<miso_code.client.transcript.Extra> = []
+    for action in TurnAction.values() {
+        let (label, symbol, is_enabled) = match action {
+            .Retry => ("Retry", kit.Symbol.ArrowClockwise, a.can_retry)
+            .Changes => ("Show ${text_rules.count_text(a.changed_files, "Changed File")}", kit.Symbol.Plusminus, true)
+            .Undo => ("Undo Changes…", kit.Symbol.ArrowUturnBackward, a.undone_files < a.changed_files)
+            .Redo => ("Redo Changes…", kit.Symbol.ArrowClockwise, true)
+            .Fork => ("Fork Chat From Here", kit.Symbol.ArrowTriangleBranch, a.can_fork)
+            .Rewind => ("Rewind to Before This Message", kit.Symbol.ArrowUturnBackward, a.can_rewind)
+        }
+        let is_shown = match action {
+            .Retry => is_enabled
+            .Changes | .Undo => a.changed_files > 0, .Redo => a.undone_files > 0, .Fork | .Rewind => true
+        }
+        if !is_shown { continue }
+        // What takes something away is only in the menu.
+        let has_button = action is .Retry | .Changes | .Fork
+        out.push(
+            miso_code.client.transcript.Extra { key: action.key(), label, symbol, can: is_enabled, in_row: has_button }
+        )
+    }
+    out
+}
+
+pub struct RowTree {
+    pub nodes: Vec<Node> = []
+    /// The opening entries of turns that the person stopped.
+    pub stopped_turns: Vec<str> = []
+    /// Whether the harness knows where the last turn ended. Before the first one there is nothing to know.
+    priv has_session_point: bool = true
+}
+pub fn RowTree.from_conversation(c: miso_code.shared.conversation.Conversation) -> RowTree {
+    let tree = RowTree {}
+    let start: u64 = 0
+    let all = c.entries.view_of()
+    for i in 1..all.len() {
+        if !all[i].starts_turn() { continue }
+        tree.add_turn(all[start..i], .Idle)
+        start = i
+    }
+    // Only the last turn runs again.
+    for i in 0..tree.nodes.len() {
+        if tree.nodes[i].actions is .Some(w) {
+            tree.nodes[i].actions = .Some(AvailableActions { can_retry: false, ..w })
+        }
+    }
+    if !all.is_empty() { tree.add_turn(all[start..], c.phase) }
+    tree
+}
+/// Grows the last text without touching any other row. False means that the plan has to be made again.
+pub fn RowTree.update_tail(mut tree: RowTree, entry: miso_code.shared.conversation.Entry) -> bool {
+    if tree.nodes.is_empty() || !(entry.block is .Reply(_)) { return false }
+    let last = tree.nodes.len() - 1
+    if tree.nodes[last].id.entry != entry.id || !(tree.nodes[last].body is .Message(.Reply(_))) { return false }
+    tree.nodes[last].body = .Message(entry.block.clone())
+    true
+}
+
+priv fn RowTree.add_turn(
+    mut tree: RowTree, entries: [miso_code.shared.conversation.Entry], phase: miso_code.shared.conversation.Phase
+) {
+    let first = tree.nodes.len()
+    let actions = tree.actions_of_turn(entries[0], phase)
+    tree.add_rows(entries, phase, actions)
+    if actions is .None { return }
+    for i in first..tree.nodes.len() {
+        if tree.nodes[i].body is .Message(.Prompt(_) | .Reply(_)) | .Actions(_) { tree.nodes[i].actions = actions }
+    }
+}
+priv fn RowTree.actions_of_turn(
+    mut tree: RowTree, start: miso_code.shared.conversation.Entry, phase: miso_code.shared.conversation.Phase
+) -> Option<AvailableActions> {
+    let can_rewind = tree.has_session_point
+    tree.has_session_point = false
+    let .Some(record) = start.turn else { return .None }
+    if record.goes_on() || !(start.block is .Prompt(_)) { return .None }
+    tree.has_session_point = record.mark is .Some(_)
+    let is_last = !(phase is .Working)
+    let can_retry = is_last && record.outcome is .Failed | .Stopped { .. }
+    let (changed_files, undone_files): (u64, u64) = if record.changes is .Some(c) {
+        (c.files.len(), c.files.filter({ f => f.is_undone }).len())
+    } else { (0, 0) }
+    .Some(AvailableActions { can_retry, can_fork: tree.has_session_point, can_rewind, changed_files, undone_files })
+}
+priv fn RowTree.add_rows(
+    mut tree: RowTree, entries: [miso_code.shared.conversation.Entry], phase: miso_code.shared.conversation.Phase
+    actions: Option<AvailableActions>
+) {
+    let start = entries[0]
+    let turn = start.id.clone()
+    tree.nodes.push(Node {
+        id: node_id(turn, turn, .Message), body: .Message(start.block.clone()), files: start.files.clone()
+    })
+    let record = start.turn.clone() ?? miso_code.shared.conversation.TurnRecord {
+        outcome: if phase is .Idle { .Completed } else { .Running }
+    }
+    let time = if record.elapsed is .Some(s) { miso_code.shared.conversation.duration(s) } else { "" }
+    let end = entries.len()
+    let is_stopped = false
+    if record.outcome is .Stopped { notice } {
+        is_stopped = true
+        tree.stopped_turns.push(turn.clone())
+        if end > 1 && entries[end - 1].id == notice { end -= 1 }
+        let title = if time.is_empty() { "You stopped" } else { "You stopped after $time" }
+        tree.nodes.push(Node { id: node_id(turn, notice, .Message), body: .WorkLine(WorkLine { title }) })
+    }
+
+    // The answer is what the agent wrote after the last thing it did. What it wrote on the way belongs to the work.
+    let answer_start = end
+    while answer_start > 1 && entries[answer_start - 1].block is .Reply(_) { answer_start -= 1 }
+    let is_completed = record.outcome is .Completed
+    let is_folded = (is_completed || record.outcome is .Answering) && answer_start < end
+    let work_start: u64 = 1
+    // What the person said meanwhile stays in sight, between the work before and after it.
+    for i in 1..answer_start {
+        if !(entries[i].block is .Steer(_)) { continue }
+        tree.add_work(
+            work_nodes(entries[work_start..i], turn), node_id(turn, entries[i].id, .Work), "Work details", is_folded
+        )
+        tree.nodes.push(entry_node(entries[i], turn))
+        work_start = i + 1
+    }
+    let title = if time.is_empty() { "Work details" } else { "Worked for $time" }
+    tree.add_work(work_nodes(entries[work_start..answer_start], turn), node_id(turn, turn, .Work), title, is_folded)
+    tree.nodes.append_move(work_nodes(entries[answer_start..end], turn))
+    // The last turn has a card that says why.
+    if record.outcome is .Failed && phase is .Idle {
+        tree.nodes.push(Node {
+            id: node_id(turn, turn, .Work), body: .WorkLine(WorkLine { title: "Turn failed", kind: .Failure })
+        })
+    }
+    if !is_completed && actions is .None { return }
+    let copy_text = answer_text(entries[answer_start..end])
+    if copy_text.is_empty() && is_stopped { copy_text = last_reply(entries[1..end]) }
+    if !copy_text.is_empty() || actions is .Some(_) {
+        tree.nodes.push(Node { id: node_id(turn, turn, .Actions), body: .Actions(copy_text) })
+    }
+}
+
+priv fn RowTree.add_work(mut tree: RowTree, move work: Vec<Node>, move id: NodeId, title: str, is_folded: bool) {
+    if !is_folded || work.is_empty() { return tree.nodes.append_move(work) }
+    tree.nodes.push(Node { id: move id, body: .WorkLine(WorkLine { title: title.clone() }), children: move work })
+}
+
+/// The answer as Markdown.
+priv fn answer_text(entries: [miso_code.shared.conversation.Entry]) -> str {
+    let parts: Vec<str> = []
+    for e in entries { if e.block is .Reply(text) { parts.push(text.clone()) } }
+    std.text.join(parts, "\n\n")
+}
+priv fn last_reply(entries: [miso_code.shared.conversation.Entry]) -> str {
+    let last = ""
+    for e in entries { if e.block is .Reply(text) { last = text.clone() } }
+    last
+}
+
+/// Rows for a stretch of work. Neighboring tool calls fold into one.
+priv fn work_nodes(entries: [miso_code.shared.conversation.Entry], turn: str) -> Vec<Node> {
+    let nodes: Vec<Node> = []
+    let group = ToolGroup {}
+    for entry in entries {
+        if entry.block is .Call(call) {
+            if !group.can_add(call) { nodes.append_move(group.nodes(turn)); group = ToolGroup {} }
+            group.members.push(ToolMember { id: entry.id.clone(), call: call.clone() })
+            continue
+        }
+        // A notice that was dismissed is no row, and parts nothing.
+        if entry.block is .Compaction(.Dismissed) { continue }
+        nodes.append_move(group.nodes(turn))
+        group = ToolGroup {}
+        nodes.push(entry_node(entry, turn))
+    }
+    nodes.append_move(group.nodes(turn))
+    nodes
+}
+priv fn entry_node(entry: miso_code.shared.conversation.Entry, turn: str) -> Node {
+    let id = node_id(turn, entry.id, .Message)
+    match entry.block {
+        .Compaction(phase) => Node { id, body: .WorkLine(WorkLine { title: phase.label(), kind: .Compaction }) }
+        .Call(_) | .Prompt(_) | .Steer(_) | .Reply(_) | .Status(_) => Node {
+            id, body: .Message(entry.block.clone()), files: entry.files.clone()
+        }
+    }
+}
+priv fn detail_node(turn: str, entry: str, text: str) -> Vec<Node> {
+    if text.is_empty() { return [] }
+    [Node { id: node_id(turn, entry, .Detail), body: .Detail(text.clone()) }]
+}
+
+priv fn ToolGroup.nodes(g: ToolGroup, turn: str) -> Vec<Node> {
+    if g.members.is_empty() { return [] }
+    let id = node_id(turn, g.members[0].id, .Group)
+    let images = g.images()
+    if !images.is_empty() {
+        let kind = miso_code.shared.conversation.ToolKind.Images(images.clone())
+        let strip = Node { id: NodeId { part: .Images, ..id.clone() }, body: .Images(images) }
+        // What the agent looked at is worth seeing without a click.
+        return [Node {
+            id, body: .WorkLine(
+                WorkLine { title: kind.label(), kind: kind.line() }
+            ), children: [strip], is_open_at_first: true
+        }]
+    }
+    // One call alone is already the row of the group it becomes with the next one.
+    if g.members.len() == 1 { return [Node { id, ..g.members[0].node(turn) }] }
+    let calls = [m.node(turn) for m in g.members]
+    let summary = g.summary()
+    [Node { id, body: .WorkLine(WorkLine { title: summary.title.clone(), kind: summary.kind }), children: calls }]
+}
+priv fn ToolMember.node(m: ToolMember, turn: str) -> Node {
+    Node {
+        id: node_id(turn, m.id, .ToolCall)
+        body: .WorkLine(WorkLine {
+            title: m.call.label(), kind: m.call.kind.line()
+            // A title of its own can say anything. Only "Read" and the file's name can link to it.
+            file: if m.call.kind is .Read(path) && m.call.title.is_empty() { path.clone() } else { "" }
+        })
+        children: detail_node(turn, m.id, m.call.detail)
+    }
+}
