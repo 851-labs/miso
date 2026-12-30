@@ -28,6 +28,9 @@ What we left out of v0.0.26:
 - The table of Kitty's placeholders in `pkg/ui/tokens`, for images in upstream's terminal.
 - `TextField.layout` with its tests: a field is measured where it is declared (see “Input” below).
 - The materials of a style behind the window (`Style.vibrancy`), and the width of a native sidebar that upstream sends with each frame.
+- `Scene.shift_list`, upstream's `FlingState` (`motion/roll.blood` has ours), and what a window does when its system says that it is hidden (`EV_HIDDEN`), which the Mac shell never sends.
+- `routing/projection_tests` whole. It tests some things that we do hold, such as what a dialog covers.
+- How upstream turns a layer (`Style.rotation`): it draws it as one of the cards above. `rotation_boundary` in `gpu/encode.blood` and `rotation_from` and `rotation_end` in `Shown` are how an earlier release did it. Nothing here sets `rotation_supported`, so they never run, and taking upstream's way needs the cards.
 - Everything for Linux, Windows, Android, iOS, the web and terminals, and the parts of shared tests that read those sources.
 - The tests of `ui.kit`, `ui.app`, the examples, the live export, the inbox and the desktop package, which we don't hold. `kit_fixture_tests.blood` has the few controls of `ui.kit` that engine tests need.
 
@@ -116,6 +119,9 @@ What macOS does decides. We keep our side of a conflict in these places.
 - Past an end, content follows the hand and comes back like in `NSScrollView` (`motion/roll.blood`, `routing/scroll_input.blood`). Upstream's `Overscroll.Stretch`, `Style.overscroll`, `Shown.scales_y` and `Ephemera.pixel_scale` are not here, so `Shown.scale_y_at` is `scale_at`.
 - A step of a mouse wheel eases, unless motion is off. Steps that follow at once stay with the view that the first one moved. They pass to the one around it only after a pause.
 - Scrollers are ours (`routing/scrollers.blood`).
+- A line of a mouse wheel is 10 points, as in `NSScrollView`. Upstream moves 40.
+- A wheel passes over controls that are gone but still on the screen (`Scene.pick_wheel`).
+- `Style.stays_in_sight` keeps one thing in a scroll view visible when the view gets smaller (`routing/scroll_hold.blood`).
 - A scroll view with a scroller along its bottom also moves sideways (`ScrollAt.x`).
 - With a sheet open, keys scroll only what is in it. `Routing.prepare_at` therefore stages `top_modal` without shortcuts too.
 
@@ -128,7 +134,13 @@ What macOS does decides. We keep our side of a conflict in these places.
 - Text moves as a shift from where it rests. Icons are up to 256 pixels.
 - System colors come from `Look`: labels, selection, and a 3 point focus ring directly around the control. `ui.Theme` has our colors.
 - There are raised rows with a shadow, and dotted surfaces.
-- A spring ends a hundredth of a point before its target (`eps_of`). Upstream ends it a quarter of a point before, as Android does, which is a jump of half a pixel here.
+- A shadow is drawn as far as it can be seen (`shadow_reach`), and has no line where a round corner begins. The noise against banding is half a step of the encoded color.
+- Wrapped text gets a point more of height (`UI_FRAME_SLACK`), because Core Text drops a last line that misses its box by a rounding error.
+- A symbol with a size of its own is drawn at that size, without upstream's margin of 8 %. The atlas of icons starts at 1024 pixels (`ICON_ATLAS_INIT_SIZE`).
+- A box can move its drawn sides on a spring (`Style.resize`), enter later than others (`enter_after`), and drop at once what leaves it (`swap_children`). One that fills the width is at its new place at once when that width changes, as beside a divider.
+- A moving canvas that is scrolled away, hidden or faded out doesn't keep the window awake, and a window that only waits for a timer rests until it is due (`RunDriver.rest_ms`).
+- After a frame, events wait for the next refresh of the display, so that a trackpad doesn't queue up frames that nobody can see (`link_lingers`).
+- A spring ends a hundredth of a point before its target (`eps_of`), but content that comes back from past an end a quarter (`BOUNCE_DONE`). Upstream ends it a quarter of a point before, as Android does, which is a jump of half a pixel here.
 - A frosted box (`Style.frost`) says in `Style.veil` how it blurs what is under it, and `fs_edge` does it step by step as AppKit's layers do on macOS 27.2. A scroll edge (`Veil.Bar`) is a narrow blur that gets narrower towards the end of the bar, with some of a wide one. Each box sees only what is inside it, as in AppKit, so each has a place of its own on a sheet with nothing around it (`FilmSheet` in `mac/glass_mac.inc`), and is blurred again only when something under it changes. The texels of a bar's sheet are 1 point: with wider ones, or with few samples far apart, words under a bar turn into a grid that jumps while they scroll.
 - Materials are those of `NSVisualEffectView`, one a line in the table in `glass.blood`, with the numbers of AppKit's own layers. `View.material_within` shows what the window drew under it: a Gaussian of 29 points, more color, a fill, and a lightest or darkest tone. In a window that isn't active, and with Reduce Transparency, it is a plain color. `View.material` is for what lies directly on the window. It is always plain, because Metal can't see the desktop behind the window. For the same reason materials lack the tint of about 5 % that macOS takes from the desktop picture.
 - `mac_tests/native.m` draws every bar and material with AppKit and with our shaders over the same pictures, and fails when they differ by more than 1 of 255 on average or by more than 14 anywhere. Glass is judged with `legible` off and may differ by 125 in a single pixel, because its rim is a line of one pixel. It can print the numbers, as the head of the file says. After an update of macOS they say what Apple changed. It has AppKit's layers drawn into a texture by `CARenderer`; the apps don't, because the layers inside are private.
@@ -152,9 +164,17 @@ What macOS does decides. We keep our side of a conflict in these places.
 - The menu bar comes from the app (`mac/menu_mac.inc`). Context menus carry symbols, headers, destructive items and standard commands (wire version 2). A submenu can be filled when it opens (`Menu.later`, `Cmds.fill_menu`): AppKit tracks a menu on a stack of its own, so the app goes on and its answer changes the open menu. `Cmds.menu_over` opens one with an item on the words of its control. macOS 27 hides the images of menu items, except those with a color of their own, which we ask it to show. Undo and Redo are on only when they would do something, and Hide and Quit name the app. While the window has a sheet, one of macOS or one it draws (`has_sheet`), its items are off, except those marked `Menu.app_wide`, and so are Close and Full Screen.
 - While a pane has the keyboard, the menu bar is Miso Blocks’ menu, one with the name of its app, the app's other menus and the rest of Miso Blocks’ (`mac/pane_menus_mac.inc`). Menus with the same title become one. Of two items with the same shortcut Miso Blocks’ keeps it, and Close Window of the app closes its pane.
 - Files and pictures come from the clipboard and from drags (`drop.blood`, `mac/drag_mac.inc`). Every text field takes dropped text and links, and selected text can be dragged to move or copy it. Over a pane its app takes the drag, and one that begins there is the window's, which macOS asks for (`mac/pane_drops_mac.inc`).
+- A field with a selection shows no caret, as on a Mac. A right click in a field of one line opens its menu, and selects the word under it first (`menu_in_field`).
+- `Cmds.focus` waits up to half a second for a control that can't be seen yet (`FocusWait`), and selects the text of a field of one line. The last fields keep their selection for `Cmds.focus_back`.
+- A pointer that stays within 4 points still clicks a control that slid away from under it (`CLICK_SLOP`).
+- After `Cmds.revoke` a held press goes on without its control, and what lies under the pointer hears the button come up.
+- Tab scrolls to the control it reaches, and Control-Tab leaves an editor that types tabs. A control pressed by a key looks pressed for a moment (`TAP_NS`).
+- A window can answer shortcuts itself that the menu bar has too (`Window.set_own_keys`). Command-Option with Left or Right passes a field by. The Menu key of a PC keyboard arrives as Shift-F10.
+- A move of the mouse says when no button is down (`UI_MOVE_FREE`), because a menu or a drag can keep the release. The pointer hides while a person types, until it moves.
+- A full queue of events keeps menu choices and drops too (`ui_inbox.h`).
 - The cursor belongs to what lies under the pointer (`routing/cursor.blood`). A node has one by its role, with `View.cursor`, or in places with `View.cursor_in`; what can be pressed has the arrow. Each frame asks the nodes on screen, also when nothing is drawn, and a press keeps its cursor until the button is up. Upstream's `View.cursor` field is gone. On the Mac only `mac/cursor_mac.inc` sets the cursor, again after each event of the mouse if something else changed it, and there are no cursor rects. It leaves the edges of the window, menus, sheets and drags to AppKit. Dividers have macOS 15's cursors for columns and rows, with one arrow where they only go one way.
 - The button under a mouse's wheel arrives as `Middle`. Further buttons do nothing.
-- One committed text can be long, for dictation (`ui_ime.h`). Clicks count up within half a second.
+- Clicks count up within the time that the person set for a double-click (`Look.double_click_ns`).
 - A gesture that ends over a view that takes the wheel still lets go of stretched content.
 - The owner doesn't want spelling, autocorrect, Writing Tools, Look Up or Services. Don't take upstream's work on them.
 
@@ -163,15 +183,18 @@ What macOS does decides. We keep our side of a conflict in these places.
 - A list with numbered rows is a table with rows, cells and one column, as `NSTableView` has it.
 - Each control offers only the actions and states it has. The words of a control aren't said again by the text inside it. Search and secret fields have roles of their own, and only what opens says whether it is open.
 - An app in a pane sends its tree to the window, which shows it to VoiceOver inside a group with the app's name. An action there goes back as an event and gives the pane the keyboard. Only the pane with the keyboard has a focus and makes announcements (`mac/pane_access_mac.inc`).
+- Bit 16 of a node's flags is `COLLAPSED` here, and `HAS_MENU` and `MENU_BUTTON` take the bits that upstream has free (`sem.blood`). Upstream's `SELECTABLE`, which has bit 16, is gone, because the role says it. Merged code that sets the number instead of the name would call a row collapsed.
 - VoiceOver's increment and decrement move a slider, and widen the pane on either side of a divider.
 
 **Host functions**
-- We have more of them, and `ui_host_abi_gen.h` declares them all. After a change to one, or to a struct that C or Metal shares, `./b headers` writes that file, `mac/ui_types.h` and `mac/ui_types.metal.inc` from the Blood. Tests in `window_host_tests.blood` and `gpu_abi_tests.blood` fail when one is old.
+- We have more of them, and `ui_host_abi_gen.h` declares those of `ui.WindowHost`. The ones for captures and tests are declared where they are used, in `window/probe.blood` and `drop.blood`. After a change to one, or to a struct that C or Metal shares, `./b headers` writes that file, `mac/ui_types.h` and `mac/ui_types.metal.inc` from the Blood. Tests in `window_host_tests.blood` and `gpu_abi_tests.blood` fail when one is old.
 
 **Windows**
 - AppKit remembers where windows were (`mac/place_mac.inc`), for the copies of `./b dev` by the worktree in their Info.plist.
 - With `MISO_OPEN_WITHOUT_FOCUS` the first window shows without taking the keyboard from another app (`mac/shell_mac.m`).
 - When another program or a logout asks the app to quit, it closes its windows and then says yes (`mac/quit_mac.inc`). With `Shell.on_quit` the app is asked first and can say no, which stops a logout. SIGTERM asks the same way.
+- The first window of a kind stands in the middle, no larger than its display has room for. When macOS makes a window smaller than the app asked, the app gets the real size.
+- Captures and replays can stop the clock of the app, hide time from it, and let pictures come late (`window/probe.blood`). `RunMarks` holds when each part of a turn began, for the frame records.
 - `ui.app.Runner` (`window/runner.blood`) runs all windows of an app as equals. It is smaller than upstream's.
 
 **Tests that Blood can cache**
@@ -189,6 +212,11 @@ Small additions in upstream's files, which apps or our own files use:
 - `Cmds.focus_back`, `Cmds.focus_caret` and `Cmds.scroll` move the focus and scroll views. What `Cmds.scope` runs may change the caller's variables, so its result isn't said to come `from { body }`. A drag says how far it strayed and what it began with (`DragEvent.strayed`, `View.drag_from`).
 - The trackpad's pinch is an event (`EV_PINCH`), and an assistive app can select text (`EV_SELECT`).
 - A stroke can empty itself or fade like the spoke of a spinner (`Drift.Drain`, `Drift.Fade`).
+- A text command that a person put on a key of their own arrives as `KeyIn.Command`, while an editor has the caret. `on_input` also gets the phases of a wheel, pastes, drops and selections.
+- An app can copy and cut text itself (`Cmds.copy_text`, `Cmds.cut_text`), and ask what time the frame has (`Cmds.now`).
+- A menu can have a row of symbols (`Menu.row`) and the icon of a file or an app (`Menu.icon_of`), and its labels keep emoji that are joined from several.
+- `View.describe_role`, `describe_name`, `describe_help`, `describe_place` and `describe_stop` tell a screen reader what a node is, and `View.describe_heading` how deep a heading is.
+- A field that nobody measured shows its text without a caret, and `Scene.step` fails for it in tests. It also fails for something that is painted too late to show (`lost_paints`). `Scene.show` steps like a window, and `Scene.spoken` reads what a screen reader finds.
 - Tab passes a control by with `View.skip_tab`, and stops at one with `View.always_tab` also without Keyboard Navigation.
 - A draw can tell the app something that has to be answered before the frame shows (`View.tell_first`). The step then starts over, at most `MOST_FIRST` times a frame.
 - A binding can hear a key before what has the keyboard (`View.key_first`, `View.any_key`), or keep every key in the window (`View.hold_keys`). `KeyTurn` says which.
@@ -199,6 +227,7 @@ Small additions in upstream's files, which apps or our own files use:
 
 **Limits**
 - Menus go 32 deep and hold 4096 items (`MAX_MENU_DEPTH`, `MAX_MENU_NODES`).
+- An accessibility tree is at most 512 deep (`A11Y_MAX_DEPTH`), since it can come from another process.
 - A frame can measure more text (`MAX_MEASURE_ENTRIES`, `MAX_MEASURE_BYTES` and `MAX_MEASURE_PENDING`). `ui.Style` is larger, and tests that hold its size have ours.
 
 ## Our changes inside upstream's Mac files

@@ -92,7 +92,7 @@ Retained UI toolkit layered over `abi`, `color`, `gpu`, `motion`, `ui.authority`
   `v.node_count()` checks or un-invalidated `scope -> col` transitions. `Spacer`/`Icon` `on_input`
   nodes expose `Role.Group`, `Effect.Focus` / `pending_focus` work on non-`Button` `on_input` nodes,
   focused offscreen `on_input` nodes retain keyboard/IME routing, and the Mac shell delivers left and
-  right buttons (a Control-click arrives as right) and ignores the others. `View.on_menu` and
+  right buttons (a Control-click arrives as right), the button of the wheel as `Middle`, and ignores the others. `View.on_menu` and
   `Cmds.context_menu` (`menu_host.blood`) open native menus.
   `v.on_input_masked(mask, send)` takes a `ui.InputMask` (`ui.InputMask.Flag` variants
   `.Down`..`.Blur` via `of`/`with`/`without`/`union`/`difference`, plus `pointer()`, `keys()`,

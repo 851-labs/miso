@@ -636,7 +636,7 @@ struct UiMetal {
     ClipDedupEntry             clip_dedup[CLIP_DEDUP_SIZE];
     uint32_t                   clip_dedup_gen;
 
-    // Shelf packer for BGRA8_sRGB icon / SF Symbol / Apple Color Emoji atlas (1024->2048, 4 px gutter)
+    // Shelf packer for BGRA8 icon / SF Symbol / Apple Color Emoji atlas (1024->2048, 4 px gutter)
     uint16_t                   icon_shelf_x;
     uint16_t                   icon_shelf_y;
     uint16_t                   icon_shelf_h;
@@ -4923,10 +4923,10 @@ static const AtlasEntry *lookup_or_raster_icon(
 #else
         NSImage *img = nil;
         if (@available(macOS 11.0, *)) {
-            CGFloat pt = size_milli > 0u ? ((CGFloat)size_milli / 64.0) : ((CGFloat)ph / (CGFloat)m->scale * 0.82);
             NSImage *base = [NSImage imageWithSystemSymbolName:str accessibilityDescription:nil];
             if (!base) return NULL;
             bool multicolor = icon_is_multicolor(weight);
+            CGFloat pt = size_milli > 0u ? ((CGFloat)size_milli / 64.0) : ((CGFloat)ph / (CGFloat)m->scale * 0.82);
             const NSFontWeight weights[] = { NSFontWeightRegular, NSFontWeightMedium, NSFontWeightSemibold, NSFontWeightBold,
                                              NSFontWeightHeavy, NSFontWeightBlack, NSFontWeightLight, NSFontWeightThin, NSFontWeightUltraLight };
             NSFontWeight nw = weights[icon_symbol_weight(weight)];
