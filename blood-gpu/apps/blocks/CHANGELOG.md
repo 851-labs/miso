@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- The arrows and the close button of the find bar, and the close button of a tab, are a little heavier.
 - Control-J and Control-K move down and up in the command palette, in lists with a search and in menus, like Control-N and Control-P.
 - The terminal, Git and the File Explorer are inside, as plugins. They come and are updated with Miso Blocks and have no windows of their own, and nothing is installed from files any more. A pane that had Miso Code or Miso Text offers the plugins.
 - The rows of a terminal go on under its tabs and are blurred there.

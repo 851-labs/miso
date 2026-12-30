@@ -6,6 +6,8 @@ pub enum Msg {
     Nothing
     /// The item of `update_item`.
     Update
+    /// The counts of commits.
+    Pull
 }
 
 pub struct State {
@@ -14,6 +16,7 @@ pub struct State {
     priv branch_request: Option<core.RequestId> = .None
     /// The branch may have changed since the request.
     priv is_stale: bool = false
+    priv pull_request: Option<core.RequestId> = .None
 }
 pub fn State.new() -> State { State {} }
 /// Asks for the current branch. One request runs at a time.
@@ -23,6 +26,40 @@ pub fn State.request_branch(mut s: State) needs { miso_text.shared.project.Proje
     }
 }
 pub fn State.waits_for(s: State, request_id: core.RequestId) -> bool { s.branch_request == .Some(request_id) }
+/// Whether the branch follows one of a remote, and no pull runs.
+pub fn State.can_pull(s: State) -> bool {
+    s.pull_request is .None && s.branch is .Some(b) && b.upstream is .Some(_)
+}
+pub fn State.pull(mut s: State, root: str) needs { miso_text.shared.project.ProjectWriter } {
+    if s.can_pull() { s.pull_request = .Some(miso_text.shared.project.ProjectWriter.pull(root)) }
+}
+pub fn State.is_pull(s: State, request_id: core.RequestId) -> bool { s.pull_request == .Some(request_id) }
+/// The pull is over. Returns what to tell the person if nothing came of it, as a title and a text.
+pub fn State.on_pull_response(mut s: State, event: miso_text.shared.project.Event) -> Option<(str, str)> {
+    s.pull_request = .None
+    let (branch, upstream) = match s.branch {
+        .Some(b) => (b.name.clone(), if b.upstream is .Some(u) { u.name.clone() } else { "" }), .None => ("", "")
+    }
+    let text = match event {
+        .PullFailed(.NoUpstream) => "This branch follows none of a remote."
+        .PullFailed(.Diverged { ahead, behind }) => {
+            "“$branch” has ${commits(ahead)} that “$upstream” hasn’t, which has ${commits(behind)} of its own. Merge or rebase in the terminal."
+        }
+        .PullFailed(.LocalChanges) => {
+            "The new commits change files that you changed too. Commit or stash your changes, then pull again."
+        }
+        .PullFailed(.SignInNeeded) => {
+            "Git couldn’t sign in. Pull once in the terminal, where git can ask you, or check your keys."
+        }
+        .PullFailed(.Unreachable) => "The server doesn’t answer. Check your connection, then try again."
+        .PullFailed(.Git(said)) => if said.is_empty() { "Git didn’t say why." } else { "Git says: $said" }
+        .Failed { reason: .Busy, .. } => "Another pull is still running. Try again in a moment."
+        .Failed { .. } => "The part of Miso Text that runs git ended meanwhile, so it may be done or not."
+        _ => return .None
+    }
+    .Some((if branch.is_empty() { "Couldn’t pull" } else { "Couldn’t pull “$branch”" }, text))
+}
+priv fn commits(n: u64) -> str { if n == 1 { "1 commit" } else { "$n commits" } }
 /// Takes the response. Returns whether to ask once more.
 pub fn State.on_response(mut s: State, event: miso_text.shared.project.Event) -> bool {
     s.branch_request = .None
@@ -32,7 +69,7 @@ pub fn State.on_response(mut s: State, event: miso_text.shared.project.Event) ->
 }
 /// The branch, and then the status of Vim.
 pub fn State.items(s: State, move vim: Vec<kit.bars.StatusItem>) -> Vec<kit.bars.StatusItem> {
-    let out = match s.branch { .Some(b) => branch_items(b), .None => [] }
+    let out = match s.branch { .Some(b) => branch_items(b, s.pull_request is .Some(_)), .None => [] }
     out.append_move(move vim)
     out
 }
@@ -43,15 +80,20 @@ pub fn update_item(title: str) -> kit.bars.StatusItem {
     }
 }
 priv const UPDATE_ITEM_ID: str = "update"
-priv fn branch_items(b: miso_text.shared.project.Branch) -> Vec<kit.bars.StatusItem> {
+priv const SYNC_ITEM_ID: str = "sync"
+priv fn branch_items(b: miso_text.shared.project.Branch, is_pulling: bool) -> Vec<kit.bars.StatusItem> {
     let out: Vec<kit.bars.StatusItem> = [kit.bars.StatusItem {
         id: "branch", text: b.name.clone(), symbol: .ArrowTriangleBranch, is_button: false, priority: 2
         label: "Branch ${b.name}"
     }]
     if b.upstream is .Some(t) {
         out.push(kit.bars.StatusItem {
-            id: "sync", text: "${t.behind}↓ ${t.ahead}↑", symbol: SYNC_SYMBOL, is_button: false, priority: 1
-            label: "${t.behind} to pull from ${t.name}, ${t.ahead} to push"
+            id: SYNC_ITEM_ID.clone(), text: if is_pulling { "Pulling…" } else { "${t.behind}↓ ${t.ahead}↑" }
+            symbol: SYNC_SYMBOL, is_button: !is_pulling, priority: 1
+            label: if is_pulling { "Pulling from ${t.name}" } else {
+                "Pull from ${t.name}: ${t.behind} to pull, ${t.ahead} to push"
+            }
+            help: if is_pulling { "" } else { "Pull from ${t.name}" }
         })
     }
     out
@@ -69,7 +111,18 @@ pub fn draw(items: Vec<kit.bars.StatusItem>, w: f32, h: f32, p: kit.Palette, mut
     kit.place(mut v, "status", ui.Rect.new(0.0, top, w, kit.bars.STATUS_BAR_HEIGHT)) { mut v =>
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, 1.0), fill: p.separator })
         kit.bars.status_bar(mut v, "bar", kit.bars.StatusBar { label: "Status", items, w }, p) { move m =>
-            if m is .Action(.Item(_)) { .Update } else { .Nothing }
+            if m is .Action(.Item(id)) { if id == SYNC_ITEM_ID { .Pull } else { .Update } } else { .Nothing }
         }
     }
+}
+
+test "a pull that brought nothing says why, and one that did says nothing" {
+    let upstream = miso_text.shared.project.UpstreamBranch { name: "origin/main", ahead: 1, behind: 2 }
+    let s = State { branch: .Some(miso_text.shared.project.Branch { name: "main", upstream: .Some(upstream) }) }
+    assert s.on_pull_response(.Pulled { commits: 2 }) is .None
+    assert s.on_pull_response(.PullFailed(.Diverged { ahead: 1, behind: 2 })) == .Some((
+        "Couldn’t pull “main”",
+        "“main” has 1 commit that “origin/main” hasn’t, which has 2 commits of its own. Merge or rebase in the terminal."
+    ))
+    assert s.on_pull_response(.PullFailed(.Git("no"))) is .Some(told) && told.1 == "Git says: no"
 }

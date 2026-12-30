@@ -1,6 +1,6 @@
 /// The tasks behind the layer. One handles the requests, and one waits for what other programs change: they take turns
 /// with the open project, so that a save is never seen half done. The third runs git and looks for names, which can
-/// take seconds, so that no save waits for it.
+/// take seconds, so that no save waits for it. The fourth pulls, which can take minutes.
 namespace miso_text.server.project
 
 /// So many searches for names wait. One can take seconds, and nobody needs two of the same project.
@@ -12,7 +12,10 @@ pub fn run_worker(
         worker.WorkerEnd<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>
     >
     folder: str
-) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, MacFiles, disk.FileCalls, disk.WatchCalls } {
+) needs {
+    std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, MacFiles, disk.FileCalls
+    disk.WatchCalls, BranchPuller
+} {
     provide { MacFinder, disk.MacTrash } { run_worker_with(worker_end, folder) }
 }
 /// The same for an app without a window. What it deletes goes to `trash` in its own folder, so that nobody finds it in
@@ -22,7 +25,10 @@ pub fn run_headless_worker(
         worker.WorkerEnd<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>
     >
     folder: str
-) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, MacFiles, disk.FileCalls, disk.WatchCalls } {
+) needs {
+    std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, MacFiles, disk.FileCalls
+    disk.WatchCalls, BranchPuller
+} {
     provide { NoFinder, disk.FolderTrash("$folder/trash") } { run_worker_with(worker_end, folder) }
 }
 /// The same with another Trash.
@@ -32,8 +38,8 @@ fn run_worker_with(
     >
     folder: str
 ) needs {
-    std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, MacFiles, Finder, disk.FileCalls, disk.WatchCalls
-    disk.Trash
+    std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, MacFiles, Finder
+    disk.FileCalls, disk.WatchCalls, disk.Trash, BranchPuller
 } {
     let end = worker_end.recv() ?? return
     let watch = disk.Watch.new()
@@ -42,13 +48,21 @@ fn run_worker_with(
             move end, OpenProject {}
         )
     let git_requests = std.sync.Channel.new<GitRequest>(MAX_QUEUED_GIT_REQUESTS)
+    let pulls = std.sync.Channel.new<miso_text.shared.project.Request>(1)
     let watch_lock = std.sync.Mutex.new(())
     scope {
         let watching = fork { watch_changes(watch, project, watch_lock) }
         let naming = fork { run_git_requests(git_requests, project) }
+        let pulling = fork { run_pulls(pulls, project, folder) }
         while jobs.next() is .Some(request) {
             if request.body is .Flush { flush_id } {
                 jobs.mark_flushed(flush_id)
+                continue
+            }
+            if request.body is .Pull { .. } {
+                if pulls.try_send(request.clone()) is .Err(_) {
+                    worker.shared_lock(project).with { mut p => reply(p, request, .Failed { path: "", reason: .Busy }) }
+                }
                 continue
             }
             let root = worker.shared_lock(project).with { mut p => p.state.open_root.clone() }
@@ -77,9 +91,12 @@ fn run_worker_with(
         watch.stop()
         std.sync.Channel.close(git_requests)
         std.tasks.Task.join_ok(move watching)
+        std.sync.Channel.close(pulls)
         std.tasks.Task.cancel(move naming)
+        std.tasks.Task.cancel(move pulling)
     }
     std.sync.Channel.release(move git_requests)
+    std.sync.Channel.release(move pulls)
     std.sync.Mutex.into_inner(move watch_lock)
     disk.Watch.release(move watch)
     worker.release_state<OpenProject, miso_text.shared.project.ServerMessage>(move project)
@@ -157,6 +174,18 @@ priv fn run_git_requests(
     }
 }
 
+/// Pulls for one request at a time, in the folder that it names, also when another project is open by now.
+priv fn run_pulls(
+    pulls: std.sync.Channel<miso_text.shared.project.Request>
+    project: std.sync.Mutex<worker.SharedState<OpenProject, miso_text.shared.project.ServerMessage>>, folder: str
+) needs { BranchPuller, worker.Wake } {
+    while (try pulls.recv()) is .Ok(request) {
+        let .Pull { root } = request.body else { continue }
+        let event = BranchPuller.pull(root, folder)
+        worker.shared_lock(project).with { mut p => reply(p, request, move event) }
+    }
+}
+
 /// Responds before another task can change the project.
 fn handle_request(
     request: miso_text.shared.project.Request, watch: disk.Watch, folder: str
@@ -194,6 +223,8 @@ fn handle_request(
         }
         .Unwatch(path) => worker.shared_lock(project).with { mut p => p.state.unwatch(path) }
         .Flush { .. } => ()
+        // It went to `run_pulls`.
+        .Pull { .. } => ()
         // With a project open it went to `run_git_requests`.
         .FileNames | .Branch | .IgnoredPaths(_) => {
             let path = if request.body is .IgnoredPaths(folder) { folder.clone() } else { "" }
@@ -311,7 +342,7 @@ priv fn handle_in_project(
         }
         .Restore { root, trash_request_id } => .Restored { path: o.restore(root, trash_request_id)? }
         .Open(_) | .Close | .Unwatch(_) | .FileNames | .Branch | .IgnoredPaths(_) | .Recents | .RemoveRecent(_)
-        | .Flush { .. }
+        | .Pull { .. } | .Flush { .. }
         | .Reveal { .. } => {
             fail miso_text.shared.project.FileError.Other
         }
