@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- Fixed: when you double-clicked the title bar or chose Zoom, the window grew with an empty edge. Now what is in it grows along, as in other Mac apps.
 - Fixed: panes could lag behind the edge of the window while you resized it, which left an empty part beside them.
 - Fixed: holding Option while you make a column of the File Explorer wider did nothing. All columns get the same width now.
 - In a theme with square or very round corners, the panes and the small labels of Git have them too.

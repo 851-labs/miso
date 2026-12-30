@@ -255,6 +255,7 @@ These are the edits in `shell_mac.m`, `metal_mac.m` and `a11y_mac.m` themselves,
 | The app's own menu bar, menus, panels and alerts | upstream has a fixed menu bar | no |
 | Drags of files, pictures and text | see "Input" above | no |
 | Windows remember their place, and move by free parts of the title bar | as in other Mac apps | no |
+| A zoom begins in the poll after the double click, and the app draws in every step of a resize (`windowDidResize:`) | the animation of a zoom never waits, so the window showed an empty part until it ended | no |
 | More roles, actions, tables, rotors and text for VoiceOver | see "Accessibility" above | no |
 
 Sizes of text and symbols are in 64ths of a point (`size_milli`). Those of symbols have our three flags in the top bits, so a symbol is at most 128 points large, and `IconRun.size_pt` leaves the flags out.

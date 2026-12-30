@@ -339,6 +339,9 @@ static NSPasteboard *clipboard_board(const MacShell *s);
 static bool board_has_parcels(NSPasteboard *board);
 static void take_drops(NSView *view);
 static void run_popup(void);
+static void run_zoom(void);
+static void zoom_later(uint64_t host);
+static void draw_step_of_resize(uint64_t host);
 static bool menu_is_tracking(void);
 static bool loop_is_shared(void);
 static void share_loop_for_resize(uint64_t host);
@@ -2258,7 +2261,11 @@ static void sync_displays(void) {
     );
 }
 - (void)windowDidMove:(NSNotification *)n { (void)n; caret_moved(self.shellHandle); }
-- (void)windowDidResize:(NSNotification *)n { (void)n; caret_moved(self.shellHandle); }
+- (void)windowDidResize:(NSNotification *)n {
+    (void)n;
+    caret_moved(self.shellHandle);
+    draw_step_of_resize(self.shellHandle);
+}
 - (void)windowDidChangeOcclusionState:(NSNotification *)n { (void)n; shell_sync_covered(self.shellHandle); }
 - (void)windowDidChangeScreen:(NSNotification *)n { (void)n; shell_sync_covered(self.shellHandle); }
 - (void)windowDidResignKey:(NSNotification *)n {
@@ -3362,6 +3369,7 @@ static uint64_t blood_ui_poll_impl(
     do {
     run_appkit_pump(pump_ms, ^{ @autoreleasepool {
         run_popup();
+        run_zoom();
         NSDate *until = pump_ms == 0uLL
             ? [NSDate distantPast]
             : [NSDate dateWithTimeIntervalSinceNow:(double)pump_ms / 1000.0];
@@ -3902,11 +3910,11 @@ uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
 }
 
 // Does what a person chose for a double click on a title bar, as AppKit does.
-static void double_click_title(NSWindow *win) {
+static void double_click_title(NSWindow *win, uint64_t host) {
     NSString *action = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"];
     if ([action isEqualToString:@"None"]) return;
     if ([action isEqualToString:@"Minimize"]) [win performMiniaturize:nil];
-    else [win performZoom:nil];
+    else zoom_later(host);
 }
 
 uint64_t blood_ui_move_window(uint64_t host) {
@@ -3923,7 +3931,7 @@ uint64_t blood_ui_move_window(uint64_t host) {
     }
     if (!press) return 0;
     @autoreleasepool {
-        if (press.clickCount >= 2) double_click_title(win);
+        if (press.clickCount >= 2) double_click_title(win, host);
         else [win performWindowDragWithEvent:press];
     }
     return 1;
