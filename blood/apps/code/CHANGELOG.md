@@ -19,6 +19,7 @@
 - If a chat with Codex is also open in the ChatGPT app, Miso Code says so when you send a message, and what to do.
 - Fixed: closing a folder near the end of a list that was scrolled to its end made everything jump when the folder had closed. Now the list comes down with it.
 - The arrows and the close button of the find bar, and the close button of a tab, are a little heavier.
+- Fixed: when Claude Code had left a command running at the end of its answer, the answer to your next message was missing.
 - Fixed: a tooltip could stay on the screen after what it was about had gone.
 - Fixed: stopping Codex could start the same message again.
 - Fixed: when Miso Code quit or updated just as an agent finished, the chat could say that nothing had changed, so you couldn’t see or undo what the agent did.
