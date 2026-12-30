@@ -1,0 +1,178 @@
+/// In a repository of the person, git only reads.
+namespace git.server.repository
+
+/// Everything on the disk: names, contents, and when anything was last touched. Reading a file changes none of it.
+priv const PRINT: str = """
+    find . -exec stat -f '%N %i %p %z %Fm %Fc' {} + | sort | shasum
+    find . -type f -exec shasum {} + | sort | shasum
+"""
+/// All operations that can be in progress at once, and another worktree. The times in the index are old, so git would
+/// like to write it again.
+priv const BUSY: str = """
+    git init -q -b main; printf 'one\\ntwo\\n' > a.txt; echo b > b.txt; git add .; git commit -q -m One; git tag v1
+    git branch old; git checkout -q -b side; echo side > a.txt; git commit -q -am Side
+    git checkout -q main; echo main > a.txt; git commit -q -am Main
+    echo aside > b.txt; echo n > n.txt; git stash push -q -u -m Aside
+    git worktree add -q ../tree old; echo tree > ../tree/new.txt
+    git merge -q side > /dev/null 2>&1 || true
+    echo staged > c.txt; git add c.txt; echo more >> c.txt; echo new > new.txt; touch -t 202001010000 b.txt
+"""
+
+priv fn TestRepository.looker(c: TestRepository) -> session.Session {
+    session.Session.new(c.setup(), session.Sandbox.new_for_whole_disk("${c.home}/data"))
+}
+
+test "reading changes nothing on the disk, in a repository or in a worktree of it" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = new_test_repository(dir.path())?
+        assert c.sh(c.repo, BUSY) == ""
+        let session = c.looker()
+        let before = c.sh(c.top, PRINT)
+        let said = everything(mut session, c.repo)
+        for one in ["merge", "stash main: Aside", "commit Main", "new.txt", "tag v1"] {
+            if !said.contains(one) { assert said == one }
+        }
+        let conflicted_file = git.shared.repository.Request {
+            request_id: .new(1), root: c.repo.clone(), body: .ConflictedFile("a.txt")
+        }
+        assert respond(mut session, conflicted_file, always) is .Some(.ConflictedFile(_))
+        conflicted_file.body = .Backups
+        assert respond(mut session, conflicted_file, always) is .Some(.Backups(_))
+        // Not all of a worktree is in its folder, and that is fine for reading.
+        let there = everything(mut session, "${c.top}/tree")
+        for one in ["new.txt", "worktree main false", "worktree old true"] {
+            if !there.contains(one) { assert there == one }
+        }
+        assert session.repository() is .Some(o) && o.repo.is_read_only
+        assert c.sh(c.top, PRINT) == before
+        // Git by itself does write, so this would have shown.
+        let _ = c.sh(c.repo, "git status > /dev/null")
+        assert c.sh(c.top, PRINT) != before
+    }
+}
+test "every change is refused in a read-only repository" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = new_test_repository(dir.path())?
+        assert c.sh(c.repo, BUSY) == ""
+        let session = c.looker()
+        let _ = session.open(c.repo, always)?
+        let before = c.sh(c.top, PRINT)
+        let now = status_now(mut session)
+        let at = branch_spot(mut session, "side")
+        let id = at.commit.clone()
+        let how = git.shared.repository.DiffOptions {}
+        let all: Vec<git.shared.repository.RequestBody> = [
+            .Stage(now.files.clone()), .Unstage(now.files.clone())
+            .StageLines(git.shared.repository.SelectedLines {
+                path: "c.txt", is_staged: false, options: how, digest: "", lines: [1]
+            })
+            .CheckOut(.Commit(id.clone())), .RenameBranch { from: "side", was: id.clone(), to: "other" }
+            .StashPush { title: "x", seen: now.clone() }, committing(
+                mut session, "x"
+            ), .CreateBranch { name: "x", from: .Some(at.clone()) }
+            .CreateTag { name: "x", to: id.clone() }, .StashApply { stash: id.clone(), onto: now.head_state() }
+            .StashPop {
+                stash: id.clone(), onto: now.head_state()
+            }, .Discard(git.shared.repository.ConfirmedDiscard.confirm(.Operation(now.head_state())))
+            .Discard(git.shared.repository.ConfirmedDiscard.confirm(.Files(now.files.clone())))
+            .Discard(git.shared.repository.ConfirmedDiscard.confirm(
+                .Backups(git.shared.repository.BackupSummary { backup_ids: ["1"] })
+            ))
+            .Restore(.Files { backup_id: "1", paths: ["a.txt"] }), merging(mut session, "side")
+            .ResolveConflicts(
+                git.shared.repository.FileResolution { path: "a.txt", digest: "", choices: .WholeFile(.Ours) }
+            ), .ContinueOperation(now.commit_base())
+            .EditHistory { what: .Reset { to: at.commit.clone(), keeps_changes: true }, from: now.head_state() }
+            .Bisect { what: .Bad(id.clone()), from: now.head_state() }
+            .AddWorktree(
+                git.shared.repository.NewWorktree { folder: "${c.top}/more", from: at.clone(), branch: "more" }
+            )
+            .RemoveWorktree(git.shared.repository.Worktree { root: "${c.top}/tree" }), .Ignore(now.files.clone())
+            .UpdateSubmodule(git.shared.repository.Submodule { path: "x", commit: id.clone() })
+            .Fetch, .Pull(now.head_state()), .Push {
+                branch: at, to: git.shared.repository.PushTarget { remote: "origin", branch: "side" }
+            }
+        ]
+        for body in all {
+            assert body.changes()
+            let said = does(mut session, body.clone())
+            if !said.contains("only looks") { assert said == "only looks" }
+        }
+        // No other request gets past that.
+        let by_git = try { session.change_or_fail(["tag", "x"])?; "done" } catch {
+            git.shared.repository.GitError { text, .. } => text, git.server.repository.session.Cancelled {} => "stopped"
+        }
+        let by_hand = try { session.require_ready_to_change()?; "done" } catch {
+            git.shared.repository.GitError { text, .. } => text, git.server.repository.session.Cancelled {} => "stopped"
+        }
+        assert by_git.contains("only looks") && by_hand.contains("only looks")
+        assert c.sh(c.top, PRINT) == before
+    }
+}
+test "a repository changes once it is allowed, with its worktrees, and no other" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = new_test_repository(dir.path())?
+        assert c.sh(c.repo, BUSY) == "" && c.sh(c.top, "git init -q other") == ""
+        let session = c.looker()
+        let repo = session.open("${c.top}/tree", always)?
+        assert repo.is_read_only && !session.set_changes_allowed(true)?.is_read_only
+        assert does(mut session, .Stage(status_now(mut session).files)) == ""
+        assert !session.open(c.repo, always)?.is_read_only && session.open("${c.top}/other", always)?.is_read_only
+        // Another window has the same permissions.
+        let second = c.looker()
+        assert !second.open(c.repo, always)?.is_read_only && second.set_changes_allowed(false)?.is_read_only
+        let _ = session.open("${c.top}/tree", always)?
+        assert does(mut session, .Unstage(status_now(mut session).files)).contains("only looks")
+        // A file that others can write gives no permission.
+        assert !session.set_changes_allowed(true)?.is_read_only && c.sh(c.home, "chmod 666 data/may-change") == ""
+        assert session.open(c.repo, always)?.is_read_only
+    }
+}
+test "hooks have the environment of the person's terminal, and reads don't" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = new_test_repository(dir.path())?
+        assert c.sh(c.repo, """
+            git init -q -b main; echo a > a; git add a; mkdir ../bin
+            printf '#!/bin/sh\\necho "$$MARK" > "%s/ran"\\n' "$$TOP" > ../bin/mine
+            chmod +x ../bin/mine; printf '#!/bin/sh\\nmine\\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit
+        """) == ""
+        let environment = git.server.repository.session.GitEnvironment {
+            terminal_env: ["PATH=${c.top}/bin:/usr/bin:/bin", "MARK=yes", "GIT_DIR=/nowhere"], ..c.setup()
+        }
+        let session = git.server.repository.session.Session.new(
+            environment, git.server.repository.session.Sandbox.new_for_trial(c.top)?
+        )
+        let _ = session.open(c.repo, always)?
+        assert does(mut session, committing(mut session, "One")) == "" && c.sh(c.top, "cat ran") == "yes"
+        assert !setup_names(session).contains("MARK=yes")
+    }
+}
+priv fn setup_names(s: session.Session) -> Vec<str> { match s.repository() { .Some(o) => o.env.clone(), .None => [] } }
+test "the last repository is the first of the recent ones, and one that is gone isn't among them" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = new_test_repository(dir.path())?
+        assert c.sh(c.top, "git init -q one; git init -q two; git init -q gone") == ""
+        let session = c.looker()
+        for name in ["one", "gone", "two", "one"] {
+            let _ = session.open("${c.top}/$name", always)?
+            assert session.save_as_recent()
+        }
+        assert c.sh(c.top, "rm -r gone") == "" && session.recent() == ["${c.top}/one", "${c.top}/two"]
+        // A trial saves nothing.
+        let trial = git.server.repository.session.Session.new(
+            c.setup(), git.server.repository.session.Sandbox.new_for_trial(c.top)?
+        )
+        let _ = trial.open("${c.top}/two", always)?
+        assert !trial.save_as_recent() && trial.recent().is_empty() && session.recent()[0] == "${c.top}/one"
+    }
+}

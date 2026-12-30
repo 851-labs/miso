@@ -1,0 +1,232 @@
+/// Git, for the store of a folder, and to ask the repository of the project which files it leaves out.
+namespace miso_code.server.changes
+
+/// What went wrong, in words for a person.
+@derive(Eq, Show) pub struct SnapshotError { pub reason: str }
+
+/// The copies of one folder. Everything here belongs to Miso Code, and nothing in it is in the project.
+pub struct SnapshotStore {
+    /// The folder of the project, without links.
+    pub root: str
+    priv git_path: str
+    /// Where the store is.
+    priv store_folder: str
+    /// The environment of the person's terminal, without what is said to git in it.
+    priv env: Vec<str>
+    /// Its work gives way to everything else on this Mac.
+    priv is_low_priority: bool = false
+}
+/// Only we say how the store is used: nobody's settings, no hooks, no conversion of a file, and no cleaning up while an
+/// agent waits. Compressing more takes much longer than it saves.
+priv const GIT_CONFIG_ARGS: [str; 25] = [
+    "-c", "core.bare=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"
+    "-c", "core.compression=1", "-c", "core.precomposeUnicode=true", "-c", "core.ignoreCase=false"
+    "-c", "core.fileMode=true", "-c", "core.symlinks=true", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"
+    "-c", "core.quotePath=false", "-c"
+]
+/// Files that are added at once from this many on go into one pack. One file for each would take three times as long.
+priv const PACK_FROM_FILES: u64 = 500
+/// Git gets this long for a folder that it sees for the first time. Nobody waits longer for an agent to begin.
+const FIRST_SNAPSHOT_TIMEOUT_NS: u64 = 60_000_000_000
+priv const MAX_GIT_OUTPUT_BYTES: u64 = 268_435_456
+
+/// Whatever git should do with files as this project has them. It never converts any here.
+priv const ATTRIBUTES: str = "* -text -eol -crlf -ident -filter -working-tree-encoding\n"
+
+/// The store of `folder` in `data`, the folder of the app, which is made if there is none. `home` is the person's.
+pub fn open(
+    data: str, folder: str, home: str, env: [str]
+) -> SnapshotStore needs { std.sys.Fs, std.sys.Process } fails { SnapshotError } {
+    let root = std.sys.Fs.resolve(folder) ?? fail SnapshotError { reason: "The folder isn’t there." }
+    if !((try std.sys.Fs.stat(root)) is .Ok(is) && is.kind is .Dir) {
+        fail SnapshotError { reason: "The folder isn’t there." }
+    }
+    // One that isn't there has nothing in it.
+    let own = std.sys.Fs.resolve(home) ?? home.clone()
+    // It would be everything that the person has, and macOS would ask for their photos.
+    if root == "/" || root == own || own.starts_with("$root/") || root == "/Volumes" {
+        fail SnapshotError { reason: "Miso Code doesn’t keep what changes in a folder as large as this one." }
+    }
+    // It would keep its own copies, and could undo them. One that isn't there yet has none.
+    let ours = std.sys.Fs.resolve(data) ?? data.clone()
+    if is_in_folder(ours, root) || is_in_folder(root, stores_folder(ours)) {
+        fail SnapshotError { reason: "Miso Code doesn’t keep what changes in a folder that its own files are in." }
+    }
+    let git = find_git()
+    if git.is_empty() { fail SnapshotError { reason: "Without git, Miso Code can’t tell what a turn changed." } }
+    let store_folder = store_folder_for(data, root)
+    let s = SnapshotStore { root, git_path: git, store_folder, env: git_env(env) }
+    // Making it says what is wrong.
+    if !(std.sys.Fs.exists("${s.store_folder}/$COMPLETE_MARKER") ?? false) { s.create()? }
+    s
+}
+priv fn is_in_folder(path: str, folder: str) -> bool { path == folder || path.starts_with("$folder/") }
+fn store_folder_for(data: str, root: str) -> str {
+    let name = ""
+    std.enc.push_hex(mut name, std.crypto.sha256(std.bytes.of_str(root)), 16)
+    "${stores_folder(data)}/$name"
+}
+fn stores_folder(data: str) -> str { "$data/changes" }
+fn find_git() -> str needs { std.sys.Fs } {
+    // One that can't be reached is no git for us.
+    for one in file_names.live.GIT_PATHS { if std.sys.Fs.exists(one) ?? false { return one.clone() } }
+    ""
+}
+/// Without what is said to git, which could name another repository.
+fn git_env(env: [str]) -> Vec<str> {
+    let out = [e.clone() for e in env if !e.starts_with("GIT_")]
+    out.append_cloned(["GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"])
+    out
+}
+/// Says which folder the store is of. It is written last, so without it the store isn't whole.
+priv const COMPLETE_MARKER: str = "folder"
+priv fn SnapshotStore.create(s: SnapshotStore) needs { std.sys.Fs, std.sys.Process } fails { SnapshotError } {
+    let done = try {
+        private_files.ensure_private_folder(s.store_folder)?
+        let cmd = std.sys.command(s.git_path)
+        cmd.args = ["init", "-q", "--bare", "--template=", s.store_folder.clone()]
+        cmd.cwd = "/"
+        cmd.env = .Some(s.command_env(false))
+        cmd.timeout_ns = FIRST_SNAPSHOT_TIMEOUT_NS
+        let out = std.sys.Process.run_status(cmd)?
+        if !(out.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, s.store_folder) }
+        std.sys.Fs.make_dir_all("${s.store_folder}/info")?
+        private_files.replace("${s.store_folder}/info/attributes", ATTRIBUTES, 0x180)?
+        private_files.replace("${s.store_folder}/$COMPLETE_MARKER", s.root, 0x180)?
+    }
+    if done is .Err(e) { fail SnapshotError { reason: "Miso Code can’t keep copies of what changes: $e" } }
+}
+/// With the store as its repository if `is_store`, and nothing of the person's settings.
+priv fn SnapshotStore.command_env(s: SnapshotStore, is_store: bool) -> Vec<str> {
+    let env = s.env.clone()
+    env.append_cloned(["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"])
+    if is_store { env.append_cloned(["GIT_DIR=${s.store_folder}", "GIT_WORK_TREE=${s.root}"]) }
+    env
+}
+/// The same store for work that nobody waits for.
+fn SnapshotStore.with_low_priority(s: SnapshotStore) -> SnapshotStore {
+    SnapshotStore {
+        root: s.root.clone(), git_path: s.git_path.clone(), store_folder: s.store_folder.clone(), env: s.env.clone()
+        is_low_priority: true
+    }
+}
+/// Git, or the program of macOS that runs it with a low priority, also for the disk.
+priv fn SnapshotStore.git_command(s: SnapshotStore) -> std.sys.Command {
+    if !s.is_low_priority { return std.sys.command(s.git_path) }
+    let cmd = std.sys.command("/usr/sbin/taskpolicy")
+    cmd.args = ["-c", "utility", "-d", "throttle", s.git_path.clone()]
+    cmd
+}
+priv fn store_command(s: SnapshotStore, args: [str], uses_pack: bool) -> std.sys.Command {
+    let cmd = s.git_command()
+    for w in GIT_CONFIG_ARGS { cmd.args.push(w.clone()) }
+    cmd.args.push(if uses_pack { "core.bigFileThreshold=1" } else { "core.bigFileThreshold=512m" })
+    for w in args { cmd.args.push(w.clone()) }
+    cmd.cwd = s.root.clone()
+    cmd.env = .Some(s.command_env(true))
+    cmd.timeout_ns = FIRST_SNAPSHOT_TIMEOUT_NS
+    cmd
+}
+/// What git says about the store.
+fn SnapshotStore.git_text(s: SnapshotStore, args: [str]) -> str needs { std.sys.Process } fails { SnapshotError } {
+    std.text.from_utf8_lossy(s.git_bytes(args)?)
+}
+/// The same as bytes, for what is in a file.
+fn SnapshotStore.git_bytes(s: SnapshotStore, args: [str]) -> Vec<u8> needs { std.sys.Process } fails { SnapshotError } {
+    let out = std.sys.run_bytes(store_command(s, args, false), MAX_GIT_OUTPUT_BYTES) ?? fail read_error(args)
+    if out.timed_out { fail SnapshotError { reason: TOO_LARGE_TEXT } }
+    if out.truncated || !(out.status is .Code { code: 0 }) { fail read_error(args) }
+    out.stdout.clone()
+}
+const TOO_LARGE_TEXT: str = "The folder is too large for Miso Code to keep what changes in it."
+priv fn read_error(args: [str]) -> SnapshotError {
+    SnapshotError { reason: "Miso Code couldn’t read its copies of the files (${args[0]})." }
+}
+
+/// Tells git these paths, for as long as `should_continue` says so and not after `deadline_ns`. False if it couldn't do
+/// it for one of them.
+fn SnapshotStore.git_write(
+    s: SnapshotStore, args: [str], paths: [str], deadline_ns: u64, should_continue: () -> bool from { should_continue }
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SnapshotError } {
+    if paths.is_empty() { return true }
+    let how = std.sys.SpawnOptions { stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = match move (try std.sys.spawn_io(store_command(s, args, paths.len() >= PACK_FROM_FILES), how)) {
+        .Ok(child) => move child
+        .Err(_) => fail read_error(args)
+    }
+    let child = move child
+    let all = std.bytes.Bytes.new()
+    for p in paths {
+        all.push_str(p)
+        all.push_byte(0)
+    }
+    // It takes a few at a time, whenever it is done with those before, so this waits for most of its work.
+    let at: u64 = 0
+    let why = loop {
+        if !should_continue() { break CANCELLED_TEXT }
+        if std.sys.Clock.now() > deadline_ns { break TOO_LARGE_TEXT }
+        if at < all.len() {
+            let to = std.num.min(at + PIPE_CHUNK_BYTES, all.len())
+            // One that ends early says so with its status.
+            if (try child.write_all(all.view_range(at, to))) is .Err(_) { break "" }
+            at = to
+            if at == all.len() { child.close_stdin() }
+            continue
+        }
+        match try child.wait_within(CANCEL_CHECK_NS) {
+            .Ok(.Some(_)) => break ""
+            .Ok(.None) => {}
+            .Err(_) => break TOO_LARGE_TEXT
+        }
+    }
+    if !why.is_empty() {
+        std.sys.IoChild.abort(move child)
+        // What it was writing is of no use to anybody. Without the file the next start clears it away.
+        let _ = try std.sys.Fs.remove("${s.store_folder}/$SNAPSHOT_IDS_FILE")
+        fail SnapshotError { reason: why }
+    }
+    match try std.sys.IoChild.close_exit(move child) { .Ok(.Code { code: 0 }) => true, _ => false }
+}
+/// Whether nothing is wrong, and only `should_continue` ended it.
+pub fn SnapshotError.is_cancelled(t: SnapshotError) -> bool { t.reason == CANCELLED_TEXT }
+const CANCELLED_TEXT: str = "The turn was stopped before Miso Code knew what is in the folder."
+/// So many bytes of paths fit into a pipe.
+priv const PIPE_CHUNK_BYTES: u64 = 16_384
+priv const CANCEL_CHECK_NS: u64 = 40_000_000
+/// What the git of the project says in `folder`, with the settings of the person, who may leave out files everywhere.
+/// It only reads there, and runs nothing that the project names.
+fn SnapshotStore.project_git_text(s: SnapshotStore, folder: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = s.git_command()
+    cmd.args.append_cloned(["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"])
+    for w in args { cmd.args.push(w.clone()) }
+    cmd.cwd = folder.clone()
+    cmd.env = .Some(s.env.clone())
+    cmd.timeout_ns = FIRST_SNAPSHOT_TIMEOUT_NS
+    // Without a repository there is no answer, and then the store is asked.
+    let out = std.sys.run_bytes(cmd, MAX_GIT_OUTPUT_BYTES) ?? return .None
+    if out.status is .Code { code: 0 } { .Some(std.text.from_utf8_lossy(out.stdout)) } else { .None }
+}
+/// One user of the store at a time. It ends with this program, however that ends.
+fn SnapshotStore.lock(
+    s: SnapshotStore, should_continue: () -> bool from { should_continue }
+) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let deadline_ns = std.sys.Clock.now() + 2 * FIRST_SNAPSHOT_TIMEOUT_NS
+    let lock = loop {
+        if !should_continue() { fail SnapshotError { reason: CANCELLED_TEXT } }
+        match move (try std.sys.Fs.lock_path_within("${s.store_folder}/lock", std.time.millis(40))) {
+            .Ok(lock) => break move lock
+            .Err(_) => if std.sys.Clock.now() > deadline_ns {
+                fail SnapshotError { reason: "Another agent keeps Miso Code from its copies of this folder." }
+            }
+        }
+    }
+    // Only a git that was ended left these there. One that can't go makes the next git say so.
+    let _ = try std.sys.Fs.remove("${s.store_folder}/index.lock")
+    let packs = "${s.store_folder}/objects/pack"
+    // These only take room.
+    for e in std.sys.Fs.list(packs) ?? [] {
+        if e.name.starts_with("tmp_") { let _ = try std.sys.Fs.remove("$packs/${e.name}") }
+    }
+    move lock
+}
+fn split_at_nul(said: str) -> Vec<str> { [one.clone() for one in said.split("\0") if !one.is_empty()] }

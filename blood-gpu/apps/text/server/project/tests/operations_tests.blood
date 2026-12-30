@@ -1,0 +1,439 @@
+/// Every test has a folder of its own in the temporary directory, with a Trash in it.
+namespace miso_text.server.project
+
+priv const ONE: core.RequestId = core.RequestId.new(1)
+priv fn words(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "nothing" }
+priv fn all(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(folder)?]
+    names.sort()
+    names
+}
+
+priv fn way(from: str, to: str) -> miso_text.shared.project.Rename {
+    miso_text.shared.project.Rename { from: from.clone(), to: to.clone() }
+}
+test "links are renamed and deleted themselves, and nothing outside is touched" {
+    provide { std.sys.Host, MacFilesCalls, NativeMacFiles, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        let (root, trash) = ("$top/project", "$top/trash")
+        for folder in ["$top/far", trash.clone(), "$root/in"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write("$top/far/secret", b"far".to_vec())?
+        for (to, name) in [("../far", "folder"), ("../far/secret", "file"), ("nowhere", "lost"), ("in", "near")] {
+            std.sys.Fs.symlink(to, "$root/$name")?
+        }
+        provide { disk.FolderTrash(trash) } {
+            let known = OpenProject.of(root)
+            known.rename(root, way("folder", "in/folder"))?
+            assert std.sys.Fs.read_link("$root/in/folder")? == "../far"
+            known.rename(root, way("lost", "still lost"))?
+            known.trash(ONE, root, "file")?
+            assert known.restore(root, ONE)? == "file" && std.sys.Fs.read_link("$root/file")? == "../far/secret"
+            known.trash(ONE, root, "file")?
+            // Through a link that stays inside is fine. One that leads out is not.
+            known.rename(root, way("near/folder", "near/again"))?
+            std.sys.Fs.symlink("../far", "$root/out")?
+            assert (try known.rename(root, way("out/secret", "secret"))) == .Err(.Outside)
+            assert (try known.rename(root, way("still lost", "out/lost"))) == .Err(.Outside)
+            assert (try known.trash(ONE, root, "out/secret")) == .Err(.Outside)
+            assert (try create_empty(root, "out/new", .File)) == .Err(.Outside)
+            assert (try create_empty(root, "out/a/b", .Folder)) == .Err(.Outside)
+            assert (try known.trash(ONE, root, "")) == .Err(.Outside)
+        }
+        assert all("$top/far")? == ["secret"] && words("$top/far/secret") == "far"
+        assert all(root)? == ["in", "near", "out", "still lost"] && all("$root/in")? == ["again"]
+    }
+}
+test "capitals alone can change, and a second name of the same file is another file" {
+    provide { std.sys.Host, MacFilesCalls, NativeMacFiles, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.write("$root/readme", b"one".to_vec())?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.Fs.write("$root/src/a", b"two".to_vec())?
+        let known = OpenProject.of(root)
+        known.rename(root, way("readme", "README"))?
+        known.rename(root, way("src", "Src"))?
+        assert all(root)? == ["README", "Src"] && words("$root/Src/a") == "two"
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/README"), std.path.OsPath.from_str("$root/b"))?
+        assert (try known.rename(root, way("README", "b"))) == .Err(.Exists)
+        assert (try known.rename(root, way("Src", "Src/in"))) is .Err(_)
+        assert (try known.rename(root, way("b", "${"long".repeat(80)}"))) == .Err(.BadName)
+        // Letters stay as they were typed.
+        known.rename(root, way("b", "\u{e9}"))?
+        assert all(root)? == ["README", "Src", "\u{e9}"]
+    }
+}
+test "a volume without a Trash keeps everything, and an emptied Trash gives nothing back" {
+    provide { std.sys.Host, MacFilesCalls, NativeMacFiles, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        let (root, trash) = ("$top/project", "$top/trash")
+        for folder in [root.clone(), trash.clone()] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write("$root/a", b"one".to_vec())?
+        let known = OpenProject.of(root)
+        let (_, fingerprint) = read_file(root, "a")?
+        known.watch("a", fingerprint)
+        provide { disk.FolderTrash("") } { assert (try known.trash(ONE, root, "a")) == .Err(.NoTrash) }
+        assert words("$root/a") == "one" && known.is_watched("a")
+        provide { disk.FolderTrash(trash) } { known.trash(ONE, root, "a")? }
+        assert !known.is_watched("a") && known.find_changes(.Unknown) == ([], [])
+        // Emptied, and another file has the name there.
+        std.sys.Fs.write("$trash/other", b"other".to_vec())?
+        std.sys.Fs.rename("$trash/other", "$trash/0 a")?
+        assert (try known.restore(root, ONE)) == .Err(.Missing) && all(root)?.is_empty()
+    }
+}
+test "folders that were made for nothing go again" {
+    provide { std.sys.Host, MacFilesCalls, NativeMacFiles, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        assert (try create_empty(root, "a/b/${"long".repeat(80)}", .File)) == .Err(.BadName)
+        assert all(root)?.is_empty()
+        assert create_empty(root, "a/b/c", .Folder)? == "a" && create_empty(root, "a/b/d", .File)? == "a/b/d"
+        assert all("$root/a/b")? == ["c", "d"]
+    }
+}
+
+test "what is open goes along with a folder that gets another name, and that is no news" {
+    provide { std.sys.Host, MacFilesCalls, NativeMacFiles, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$root/a/deep")?
+        std.sys.Fs.write("$root/a/deep/x", b"one".to_vec())?
+        let known = OpenProject.of(root)
+        for folder in ["", "a", "a/deep"] { let _ = known.list(folder)? }
+        let (_, fingerprint) = read_file(root, "a/deep/x")?
+        known.watch("a/deep/x", fingerprint)
+        known.rename(root, way("a", "b"))?
+        assert known.is_watched("b/deep/x") && !known.is_watched("a/deep/x")
+        assert known.find_changes(.Unknown) == ([""], [])
+        put("$root/b/deep/x", "two")?
+        std.sys.Fs.write("$root/b/deep/y", [])?
+        assert known.find_changes(.Folders(["$root/b/deep"])) == (["b/deep"], ["b/deep/x"])
+    }
+}
+
+test "what was deleted comes back also after the same folder was opened again" {
+    provide {
+        std.sys.Host, MacFilesCalls, NativeMacFiles, NoFinder, worker.Wake.Silent, disk.Native, disk.MacFileCalls
+        disk.MacWatchCalls(
+            .Polling
+        )
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        for root in ["$top/one", "$top/two"] { std.sys.Fs.make_dir_all(root)? }
+        put("$top/one/x", "kept")?
+        let (watch, project) = (
+            disk.Watch.new(), worker.new_test_state<OpenProject, miso_text.shared.project.ServerMessage>(OpenProject {})
+        )
+        defer disk.Watch.release(move watch)
+        defer { worker.release_state<OpenProject, miso_text.shared.project.ServerMessage>(move project) }
+        provide { disk.FolderTrash("$top/trash") } {
+            handle_request(
+                miso_text.shared.project.Request { request_id: .new(9), body: .Open("$top/one") }, watch, top, project
+            )
+            assert project.with({ p => p.state.open_root.clone() }) == .Some("$top/one")
+            assert project.with({ mut p => try p.state.trash(core.RequestId.new(1), "$top/one", "x") }) is .Ok(_)
+            handle_request(
+                miso_text.shared.project.Request { request_id: .new(9), body: .Open("$top/one") }, watch, top, project
+            )
+            assert project.with({ p => p.state.open_root.clone() }) == .Some("$top/one")
+            assert project.with({ mut p => try p.state.restore("$top/one", core.RequestId.new(1)) }) is .Ok(_)
+            assert words("$top/one/x") == "kept"
+            // Another folder knows nothing of it.
+            assert project.with({ mut p => try p.state.trash(core.RequestId.new(2), "$top/one", "x") }) is .Ok(_)
+            handle_request(
+                miso_text.shared.project.Request { request_id: .new(9), body: .Open("$top/two") }, watch, top, project
+            )
+            assert project.with({ p => p.state.open_root.clone() }) == .Some("$top/two")
+            assert project.with { p => p.state.trashed.is_empty() }
+        }
+    }
+}
+priv const TIMES: u64 = 120
+/// Another program makes files under the very names that we want, all the time. Whoever comes second is told so, and
+/// no text is ever lost.
+test "nothing is overwritten, also not what turns up at the same moment" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, MacFilesCalls, NativeMacFiles, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        let (root, trash) = ("$top/project", "$top/trash")
+        for folder in [root.clone(), trash.clone()] { std.sys.Fs.make_dir_all(folder)? }
+        for n in 0..TIMES { std.sys.Fs.write("$root/mine $n", std.bytes.of_str("mine $n"))? }
+        let theirs = std.sync.Atomic.new(0u64)
+        let won = 0u64
+        scope {
+            let other = fork {
+                for n in 0..TIMES {
+                    for _ in 0..(n * 13 + seed * 31) % 5 { let _ = std.sys.Fs.stat(root) ?? continue }
+                    for kind in ["to", "new"] {
+                        if (try make("$root/$kind $n", 0x1b6, std.bytes.of_str("theirs $n"))) is .Ok(_) {
+                            let _ = theirs.fetch_add(1, .SeqCst)
+                        }
+                    }
+                }
+            }
+            provide { disk.FolderTrash(trash) } {
+                let known = OpenProject.of(root)
+                for n in 0..TIMES {
+                    match move (try known.rename(root, way("mine $n", "to $n"))) {
+                        .Ok(_) => { won += 1 }
+                        .Err(reason) => { assert reason == .Exists && words("$root/mine $n") == "mine $n" }
+                    }
+                    match move (try create_empty(root, "new $n", .File)) {
+                        .Ok(_) => { won += 1 }
+                        .Err(reason) => { assert reason == .Exists }
+                    }
+                }
+            }
+            std.tasks.Task.join_ok(move other)
+        }
+        let made = std.sync.Atomic.into_inner(move theirs)
+        // Each name went to exactly one of the two.
+        assert won + made == TIMES * 2
+        let texts: Vec<str> = [words("$root/$name") for name in all(root)?]
+        for n in 0..TIMES { assert texts.contains("mine $n") }
+        assert [t.clone() for t in texts if t.starts_with("theirs")].len() == made
+    }
+}
+
+/// Renames, saves, deletes and takes back in any order, while the watch looks and another program writes. The text
+/// that was saved last is always where the app thinks it is, and nowhere else.
+test "saves and moves in any order never meet an old path" {
+    verify.property(seed: 77, trials: 60) { mut t =>
+        provide { std.sys.Host, MacFilesCalls, NativeMacFiles, disk.Native, disk.MacFileCalls } {
+            let dir = std.r#test.TempDir.with_prefix("miso-project")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let top = std.sys.Fs.resolve(dir.path())?
+            let (root, trash) = ("$top/project", "$top/trash")
+            for folder in ["$root/a", "$root/b", trash.clone()] { std.sys.Fs.make_dir_all(folder)? }
+            std.sys.Fs.write("$root/a/x", b"0".to_vec())?
+            let known = OpenProject.of(root)
+            for folder in ["", "a", "b"] { let _ = known.list(folder)? }
+            let path = "a/x"
+            let (_, fingerprint) = read_file(root, path)?
+            known.watch(path, fingerprint)
+            let text = "0"
+            let gone: Option<core.RequestId> = .None
+            let good = true
+            provide { disk.FolderTrash(trash) } {
+                for n in 1..25 {
+                    let request_id = core.RequestId.new(n)
+                    match t.pick(6) {
+                        0 | 1 => {
+                            let old = path.clone()
+                            // The file, or the folder that it is in.
+                            let whole = t.bool()
+                            let from = if whole { text_rules.parent_folder(old) } else { old.clone() }
+                            let to = if whole { "f$n" } else {
+                                miso_text.shared.project.join(text_rules.parent_folder(old), "n$n")
+                            }
+                            if from.is_empty() || whole && gone is .Some(_) { continue }
+                            let done = try known.rename(root, way(from, to))
+                            good = good && (done is .Ok(_)) == (gone is .None)
+                            if done is .Ok(_) {
+                                path = miso_text.shared.project.path_after_rename(old, from, to) ?? old
+                            }
+                        }
+                        2 | 3 => {
+                            let job = miso_text.shared.project.RequestBody.Save {
+                                root: root.clone(), path: path.clone(), contents: plain("$n"), fingerprint
+                            }
+                            let done = try handle_in_project(
+                                mut known, miso_text.shared.project.Request { request_id, body: move job }
+                            )
+                            good = good && (done is .Ok(_)) == (gone is .None)
+                            if done is .Ok(.Saved { fingerprint: next, .. }) {
+                                fingerprint = next
+                                text = "$n"
+                            }
+                        }
+                        4 => {
+                            if gone is .Some(old) {
+                                let done = try known.restore(root, old)
+                                if done is .Ok(_) {
+                                    gone = .None
+                                    known.watch(path, fingerprint)
+                                }
+                            } else {
+                                known.trash(request_id, root, path)?
+                                gone = .Some(request_id)
+                            }
+                        }
+                        _ => good = good && known.find_changes(.Unknown).1.is_empty()
+                    }
+                    let there = words("$root/$path")
+                    good = good && there == if gone is .Some(_) { "nothing" } else { text.clone() }
+                }
+            }
+            t.show("path", path)
+            good
+        }
+    }
+}
+/// Another program saves just before something goes to the Trash: a new file has the name then.
+layer Hasty: disk.Trash needs { disk.Trash, std.sys.Fs } {
+    fn move_to_trash(real: str, identity: disk.ExpectedFile) -> Option<str> fails { disk.MoveError } {
+        let done = try {
+            std.sys.Fs.write("$real.new", b"theirs".to_vec())?
+            std.sys.Fs.rename("$real.new", real)?
+        }
+        if done is .Err(_) { fail disk.MoveError.System(5) }
+        disk.Trash.move_to_trash(real, identity)?
+    }
+}
+test "only the file that was asked about goes to the Trash" {
+    provide { std.sys.Host, MacFilesCalls, NativeMacFiles, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        let (root, trash) = ("$top/project", "$top/trash")
+        for folder in [root.clone(), trash.clone()] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write("$root/a", b"mine".to_vec())?
+        let known = OpenProject.of(root)
+        let done = provide { disk.FolderTrash(trash) } { provide { Hasty } { try known.trash(ONE, root, "a") } }
+        assert done == .Err(.Changed)
+        assert words("$root/a") == "theirs" && all(trash)? == [] && known.trashed.is_empty()
+    }
+}
+priv fn sh(folder: str, script: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    for a in ["-c", script.clone()] { std.sys.arg(mut c, a) }
+    c.cwd = folder.clone()
+    let out: Option<std.sys.Output> = try std.sys.Process.run(c)
+    match move out { .Some(out) => out.status is .Code { code: 0 }, .None => false }
+}
+priv fn let_go(top: str) needs { std.sys.Process } { let _ = sh(top, "hdiutil detach -quiet -force far") }
+test "an empty file comes back from the Trash of a disk that makes up its numbers" {
+    provide { std.sys.Host, MacFilesCalls, NativeMacFiles, disk.Native, disk.MacFileCalls } {
+        // `tools/leftover_disks` knows this name.
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        let make = "hdiutil create -quiet -type SPARSE -size 20m -fs ExFAT -volname T d.sparseimage && mkdir far"
+        assert sh(top, "$make && hdiutil attach -quiet -nobrowse -noautoopen -mountpoint far d.sparseimage")
+        defer let_go(top)
+        let root = "$top/far/project"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write("$root/empty", [])?
+        std.sys.Fs.write("$root/full", b"text".to_vec())?
+        let known = OpenProject.of(root)
+        provide { disk.FolderTrash("$top/far/trash") } {
+            for name in ["empty", "full"] {
+                known.trash(ONE, root, name)?
+                assert !std.sys.Fs.exists("$root/$name")? && known.restore(root, ONE)? == name
+            }
+        }
+        assert words("$root/full") == "text" && words("$root/empty") == ""
+    }
+}
+shareable service Notes {
+    fn note(what: str)
+    fn all() -> Vec<str>
+}
+layer Notebook: Notes {
+    let log: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn note(what: str) { log.with({ mut l => l.push(what.clone()) }) }
+    fn all() -> Vec<str> { log.with({ mut l => l.clone() }) }
+}
+/// The disk, with a note of the order in which it was asked to keep things.
+layer Noted: std.sys.Fs needs { std.sys.Fs, Notes } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        Notes.note("write")
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        Notes.note(if how is .Stable { "keep" } else { "sync" })
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn exchange(a: str, b: str) fails { std.sys.IoError } {
+        Notes.note("swap")
+        std.sys.Fs.exchange(a, b)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        Notes.note("name")
+        std.sys.Fs.link_os(from, to)?
+    }
+    ..
+}
+/// Like a disk that knows no second names, and breaks when a file gets its name.
+priv layer PoorVolume: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: 45 }, "")
+    }
+    fn rename(_from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io(.Other { code: 5 }, "") }
+    ..
+}
+test "a new file that couldn't be made leaves nothing with its name" {
+    provide { std.sys.MemFs, PoorVolume, disk.FakeDisk } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert (try create_file("/p", "new", miso_text.shared.project.FileContents { text: "words" })) is .Err(_)
+        assert std.sys.Fs.list("/p")?.is_empty()
+    }
+}
+/// The same, and another program writes into the empty file just before it breaks.
+priv layer BusyVolume: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: 45 }, "")
+    }
+    fn rename(_from: str, to: str) fails { std.sys.IoError } {
+        append(to, "theirs")?
+        fail std.sys.io(.Other { code: 5 }, "")
+    }
+    ..
+}
+test "what others wrote into a new file stays when it couldn't be made" {
+    provide { std.sys.MemFs, BusyVolume, disk.FakeDisk } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert (try create_file("/p", "new", miso_text.shared.project.FileContents { text: "words" })) is .Err(_)
+        assert words("/p/new") == "theirs"
+    }
+}
+test "a text is on the disk before it gets its name" {
+    provide { std.sys.Host, MacFilesCalls, NativeMacFiles, disk.Native, disk.MacFileCalls, Notebook } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let done = provide { Noted } {
+            try {
+                let fingerprint = create_file(
+                    root, "a", miso_text.shared.project.FileContents { text: "one", encoding: .Utf8 }
+                )?
+                let _ = save_file(
+                    root, "a", miso_text.shared.project.FileContents { text: "two", encoding: .Utf8 }, fingerprint
+                )?
+            }
+        }
+        assert done is .Ok(_) && words("$root/a") == "two"
+        assert Notes.all() == ["write", "keep", "name", "write", "keep", "swap"]
+    }
+}
+test "the Mac's own calls leave nothing behind on their thread" {
+    provide { std.sys.Host, MacFilesCalls, NativeMacFiles, disk.Native, disk.MacFileCalls, disk.AutoreleasePools } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // The letters matter: the text of a plain name needs no copy.
+        let (from, to) = ("${dir.path()}/été 日本", "${dir.path()}/après")
+        for path in [from.clone(), to.clone()] { std.sys.Fs.write(path, [])? }
+        let size: [u32; 2] = [0u32; 2]
+        let left: Vec<str> = []
+        if !disk.leaves_pool_empty({ => let _ = MacFiles.can_write(from) }) { left.push("can_write") }
+        if !disk.leaves_pool_empty({ => let _ = try disk.copy_metadata(from, to) }) { left.push("copy_facts") }
+        if !disk.leaves_pool_empty({ => let _ = MacFiles.image_size(DOT, mut size) }) { left.push("picture_size") }
+        assert size == [1u32, 1u32] && left == []
+    }
+}
+/// A picture of one pixel, as a GIF.
+priv const DOT: [u8; 35] = [
+    71u8, 73u8, 70u8, 56u8, 57u8, 97u8, 1u8, 0u8, 1u8, 0u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8
+    44u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 2u8, 2u8, 68u8, 1u8, 0u8, 59u8
+]

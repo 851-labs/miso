@@ -1,7 +1,9 @@
 // The frame records behind probe_mac.h. Metal reports from threads of its own, so a lock guards them.
 #import <Foundation/Foundation.h>
 #import <os/lock.h>
+#include <libproc.h>
 #include <time.h>
+#include <unistd.h>
 #include "probe_mac.h"
 
 #define PROBE_CAP 1024u
@@ -51,11 +53,26 @@ void ui_probe_frame(id<MTLCommandBuffer> cb, id<MTLDrawable> drawable) {
     }];
 }
 
+// The record is there already, so it takes the time itself.
+void ui_probe_waited(uint64_t since) {
+    if (!since) return;
+    uint64_t waited = ui_probe_clock() - since;
+    os_unfair_lock_lock(&g_lock);
+    Record *r = record_of(g_seq);
+    if (r) r->frame.wait_ns += waited;
+    os_unfair_lock_unlock(&g_lock);
+}
+
 // Starts or stops the records.
 void blood_ui_probe_enable(uint64_t on) { g_ui_probe_on = on != 0; }
 
 // How many frames have been handed to the GPU since the start.
 uint64_t blood_ui_probe_count(void) { return g_seq; }
+
+uint64_t blood_ui_probe_instructions(void) {
+    struct rusage_info_v4 used = {0};
+    return proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&used) == 0 ? used.ri_instructions : 0;
+}
 
 // Moves finished records into `out`, oldest first. A frame that Metal says nothing about for a
 // quarter of a second is given as it is.

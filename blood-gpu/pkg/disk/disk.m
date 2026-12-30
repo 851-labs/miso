@@ -193,7 +193,7 @@ int32_t disk_trash(const uint8_t *path, size_t length, const uint64_t *id, size_
 
 // Gives `to` the permissions and the extended attributes of `from`. 0, or what went wrong. The date of the last change
 // comes along with the permissions, so it is set to now again: `make` and others go by it.
-int32_t disk_copy_facts(const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length) {
+int32_t disk_copy_metadata(const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length) {
     @autoreleasepool {
         NSString *old = text_of(from, from_length);
         NSString *new = text_of(to, to_length);

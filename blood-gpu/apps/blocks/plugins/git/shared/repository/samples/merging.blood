@@ -1,0 +1,346 @@
+/// The operations of the mock: merges with their conflicts, and a bisect.
+namespace git.shared.repository.samples
+
+/// A file in conflict, with the version of each side.
+@derive(Eq) struct FileConflict { path: str, base: Option<str>, ours: Option<str>, theirs: Option<str> }
+/// A merge, or a step of another operation, that waits for the person.
+struct PausedOperation {
+    from: git.shared.repository.Oid
+    title: str
+    conflicts: Vec<FileConflict>
+    operation: git.shared.repository.Operation
+    rebase: RebaseRun = RebaseRun {}
+}
+/// What an abort backed up.
+struct AbortedOperation {
+    place: str
+    head: Option<git.shared.repository.Oid>
+    paused_operation: PausedOperation
+    index: Tree
+    work: Tree
+    on: str
+    at: Option<git.shared.repository.Oid>
+}
+
+/// Merges a branch into the one that is checked out, as somebody in a terminal does. Files that both sides changed are
+/// in conflict.
+fn GitWorld.merge(mut w: GitWorld, branch: str) {
+    if w.branch_at(branch) is .Some(theirs) { w.merge_commit(theirs, "Merge branch '$branch'", "merge $branch") }
+    w.send_change_event()
+}
+/// The file in the folder that a merge would overwrite, or nothing.
+priv fn GitWorld.blocking_file(w: GitWorld, theirs: git.shared.repository.Oid) -> bool {
+    let last = w.tree_at(w.head_at())
+    if w.index.files != last.files { return true }
+    let new = w.tree_at(.Some(theirs.clone()))
+    all_paths([last.paths(), new.paths(), w.work.paths()]).any({ p =>
+        w.work.get(p) != last.get(p) && new.get(p) != last.get(p)
+    })
+}
+priv fn GitWorld.merge_commit(mut w: GitWorld, theirs: git.shared.repository.Oid, title: str, what: str) {
+    let .Some(ours) = w.head_at() else { return }
+    let base = w.common(ours, theirs)
+    if base == .Some(theirs.clone()) { return }
+    let conflicts = w.merge_trees(w.tree_at(base), w.tree_at(.Some(theirs.clone())), title)
+    if !conflicts.is_empty() {
+        let operation = git.shared.repository.Operation.Merging { with: [theirs.clone()] }
+        w.paused_operation = .Some(PausedOperation { from: theirs.clone(), title: title.clone(), conflicts, operation })
+    } else if base == .Some(ours.clone()) {
+        w.move_head(theirs, "$what: Fast-forward")
+    } else {
+        let _ = w.record([ours, theirs.clone()], git.shared.repository.CommitMessage { title: title.clone() }, what)
+    }
+}
+/// Applies the changes from `was` to `new` to the index and the folder. Gives what is in conflict.
+fn GitWorld.merge_trees(mut w: GitWorld, was: Tree, new: Tree, title: str) -> Vec<FileConflict> {
+    let tree = w.tree_at(w.head_at())
+    let work = w.work.clone()
+    let conflicts: Vec<FileConflict> = []
+    for p in all_paths([was.paths(), new.paths()]) {
+        let (old, mine, yours) = (was.get(p), tree.get(p), new.get(p))
+        if old == yours || mine == yours { continue }
+        if mine == old {
+            tree.set(p, yours)
+            work.set(p, yours)
+            continue
+        }
+        // Git leaves the version of a side that still has one.
+        let text: Option<str> = match (mine, yours) {
+            (.Some(a), .Some(b)) => {
+                let (text, is_torn) = joined(old ?? "", a, b, title)
+                if !is_torn {
+                    tree.set(p, .Some(text.clone()))
+                    work.set(p, .Some(text))
+                    continue
+                }
+                .Some(text)
+            }
+            (.Some(a), .None) => .Some(a.clone()), (.None, .Some(b)) => .Some(b.clone()), (.None, .None) => .None
+        }
+        work.set(p, text)
+        conflicts.push(FileConflict { path: p.clone(), base: old, ours: mine, theirs: yours })
+    }
+    w.index = tree
+    w.work = work
+    conflicts
+}
+/// Both versions in one, with conflict markers around what both changed, and whether there are any. The pieces meet at
+/// lines of the old version that both still have.
+priv fn joined(old: str, ours: str, theirs: str, title: str) -> (str, bool) {
+    let (was, a, b) = (old.lines(), ours.lines(), theirs.lines())
+    let parts = title.split("'")
+    let name = if parts.len() > 1 { parts[1].clone() } else { "theirs" }
+    let out: Vec<str> = []
+    let is_torn = false
+    // Where the piece begins in each.
+    let (w, i, j): (u64, u64, u64) = (0, 0, 0)
+    for n in 0..was.len() + 1 {
+        let (x, y) = if n == was.len() { (a.len(), b.len()) } else {
+            let (.Some(x), .Some(y)) = (place_of(a, was[n], i), place_of(b, was[n], j)) else { continue }
+            (x, y)
+        }
+        let (before, mine, yours) = (was.slice(w, n), a.slice(i, x), b.slice(j, y))
+        if mine == yours || yours == before { out.append_cloned(mine) }
+            else if mine == before { out.append_cloned(yours) }
+            else {
+                is_torn = true
+                out.push("<<<<<<< HEAD")
+                out.append_cloned(mine)
+                out.push("=======")
+                out.append_cloned(yours)
+                out.push(">>>>>>> $name")
+            }
+        if n < was.len() { out.push(was[n].clone()) }
+        w = n + 1
+        i = x + 1
+        j = y + 1
+    }
+    ("${std.text.join(out, "\n")}\n", is_torn)
+}
+priv fn place_of(lines: Vec<str>, line: str, from: u64) -> Option<u64> {
+    for i in from..lines.len() { if lines[i] == line { return .Some(i) } }
+    .None
+}
+fn GitWorld.conflict_index(w: GitWorld, path: str) -> Option<u64> {
+    let .Some(j) = w.paused_operation else { return .None }
+    j.conflicts.find_index({ a => a.path == path })
+}
+fn FileConflict.kind(a: FileConflict) -> git.shared.repository.ConflictKind {
+    match (a.base is .Some(_), a.ours is .Some(_), a.theirs is .Some(_)) {
+        (true, true, true) => .BothModified, (false, true, true) => .BothAdded, (true, false, true) => .DeletedByUs
+        (true, true, false) => .DeletedByThem, (false, true, false) => .AddedByUs, (false, false, true) => .AddedByThem
+        (_, false, false) => .BothDeleted
+    }
+}
+
+fn GitWorld.conflicted_file(w: GitWorld, path: str) -> Option<git.shared.repository.ConflictedFile> {
+    let i = w.conflict_index(path)?
+    let .Some(j) = w.paused_operation else { return .None }
+    let bytes = std.bytes.of_str(w.work.get(path) ?? "")
+    let out = git.shared.repository.ConflictedFile {
+        path: path.clone(), kind: j.conflicts[i].kind(), digest: w.conflict_digest(path)
+    }
+    if out.kind is .BothModified | .BothAdded && git.shared.repository.parsing.parse_conflict_markers(
+        move bytes
+    ) is .Some(c) {
+        out.ours_label = c.ours.clone()
+        out.theirs_label = c.theirs.clone()
+        out.sections = c.sections()
+    }
+    .Some(out)
+}
+/// Of the file, and of the versions that it comes from.
+priv fn GitWorld.conflict_digest(w: GitWorld, path: str) -> str {
+    let sides = match w.paused_operation {
+        .Some(j) => [a.versions() for a in j.conflicts if a.path == path], .None => []
+    }
+    git.shared.repository.digest_of(std.bytes.of_str("${std.text.join(sides, "")}\n${w.work.get(path) ?? ""}"))
+}
+fn FileConflict.versions(a: FileConflict) -> str { versions([a.base.clone(), a.ours.clone(), a.theirs.clone()]) }
+fn GitWorld.start_merge(
+    mut w: GitWorld, from: git.shared.repository.ResolvedRevision, into: git.shared.repository.HeadState
+) -> core.RequestId {
+    let name = match from.revision {
+        .Branch(n) | .Remote(n) | .Tag(n) => n.clone(), .Commit(id) => id.short(), .Head | .All => return w.fail_with(
+            .NotFound
+        )
+    }
+    let words: Vec<str> = ["merge", name.clone()]
+    if w.take_change_error(words) is .Some(t) { return t }
+    if w.paused_operation is .Some(_) { return w.fail_with(.Git) }
+    if w.refuse(into.outdated_error(w.status().head_state())) is .Some(t) { return t }
+    if w.check_revision(from) is .Some(t) { return t }
+    if w.blocking_file(from.commit) { return w.fail_with(.WouldOverwrite) }
+    let kind = match from.revision {
+        .Branch(_) => "branch", .Remote(_) => "remote-tracking branch", .Tag(_) => "tag"
+        .Commit(_) | .Head | .All => "commit"
+    }
+    w.merge_commit(from.commit, "Merge $kind '$name'", "merge $name")
+    w.done(words, .None)
+}
+fn GitWorld.continue_operation(mut w: GitWorld, seen: git.shared.repository.CommitBase) -> core.RequestId {
+    let operation = w.status().operation
+    let word = if operation is .None { "merge" } else { operation.noun() }
+    let words: Vec<str> = [word, "--continue"]
+    if w.take_change_error(words) is .Some(t) { return t }
+    let .Some(ours) = w.head_at() else { return w.fail_with(.Git) }
+    if w.refuse(seen.outdated_error(w.status())) is .Some(t) { return t }
+    if w.paused_operation is .Some(j) && !j.conflicts.is_empty() { return w.fail_with(.Git) }
+    let .Some(j) = std.mem.replace(mut w.paused_operation, .None) else { return w.fail_with(.NotFound) }
+    if !(j.operation is .Merging { .. }) {
+        w.continue_rebase(j)
+        return w.done(words, .None)
+    }
+    let _ = w.record(
+        [ours, j.from.clone()], git.shared.repository.CommitMessage { title: j.title.clone() }, "commit (merge)"
+    )
+    w.done(words, .None)
+}
+fn GitWorld.resolve_conflicts(mut w: GitWorld, how: git.shared.repository.FileResolution) -> core.RequestId {
+    let words: Vec<str> = ["add", "-A", "--", how.path.clone()]
+    if w.take_change_error(words) is .Some(t) { return t }
+    let .Some(i) = w.conflict_index(how.path) else { return w.fail_with(.Git) }
+    let old = w.work.get(how.path)
+    if w.conflict_digest(how.path) != how.digest { return w.fail_with(.Outdated) }
+    let .Some(j) = w.paused_operation else { return w.fail_with(.Git) }
+    let was = j.conflicts[i].clone()
+    let new: Option<str> = match how.choices {
+        .WholeFile(.Ours) => was.ours.clone(), .WholeFile(.Theirs) => was.theirs.clone()
+        .PerConflict(picks) => {
+            let file = git.shared.repository.parsing.parse_conflict_markers(std.bytes.of_str(old ?? ""))
+            let .Some(c) = file else { return w.fail_with(.NotFound) }
+            let .Some(out) = c.resolved(picks) else { return w.fail_with(.NotFound) }
+            .Some(std.text.from_utf8_lossy(out))
+        }
+    }
+    let id = w.new_id()
+    let file = BackupFile {
+        path: how.path.clone(), index: w.index.get(how.path), work: old
+        left: .Some((new ?? "").clone()), conflicts: .Some(was)
+    }
+    w.backups.push(Backup { place: id.hex.clone(), files: [move file] })
+    w.work.set(how.path, new)
+    let is_solved = match new {
+        .Some(text) => git.shared.repository.parsing.parse_conflict_markers(
+            std.bytes.of_str(text)
+        ) is .None, .None => true
+    }
+    if is_solved { w.end_conflict(how.path) }
+    w.done(words, .Some(.Files { backup_id: id.hex, paths: [how.path.clone()] }))
+}
+/// Staging a file ends its conflict.
+fn GitWorld.end_conflict(mut w: GitWorld, path: str) {
+    w.index.set(path, w.work.get(path))
+    let .Some(j) = std.mem.replace(mut w.paused_operation, .None) else { return }
+    let left = [a.clone() for a in j.conflicts if a.path != path]
+    w.paused_operation = .Some(PausedOperation { conflicts: left, ..j.clone() })
+}
+/// The conflict is there again.
+fn GitWorld.add_conflict(mut w: GitWorld, a: FileConflict) {
+    w.end_conflict(a.path)
+    let .Some(j) = std.mem.replace(mut w.paused_operation, .None) else { return }
+    let all = j.conflicts.clone()
+    all.push(a.clone())
+    w.paused_operation = .Some(PausedOperation { conflicts: all, ..j.clone() })
+}
+fn GitWorld.abort(mut w: GitWorld, head_state: git.shared.repository.HeadState) -> core.RequestId {
+    if w.refuse(head_state.outdated_error(w.status().head_state())) is .Some(t) { return t }
+    let .Some(j) = std.mem.replace(mut w.paused_operation, .None) else { return w.fail_with(.Git) }
+    let id = w.new_id()
+    let (on, at) = (w.on.clone(), w.at.clone())
+    let old = w.index.paths()
+    if j.rebase.home is .Some(home) {
+        w.on = home.name.clone()
+        w.at = .Some(home.at.clone())
+    }
+    let word = j.operation.noun()
+    w.aborted_operations.push(AbortedOperation {
+        place: id.hex.clone(), head: w.head_at(), paused_operation: j, index: w.index.clone(), work: w.work.clone(), on
+        at
+    })
+    let last = w.tree_at(w.head_at())
+    for p in all_paths([old, last.paths()]) { w.work.set(p, last.get(p)) }
+    w.index = last
+    w.done([word, "--abort"], .Some(.Operation { backup_id: id.hex, operation: head_state.operation.clone() }))
+}
+fn GitWorld.undo_abort(mut w: GitWorld, place: str) -> core.RequestId {
+    let .Some(i) = w.aborted_operations.find_index({ g => g.place == place }) else { return w.fail_with(.NotFound) }
+    if w.paused_operation is .Some(_) || w.head_at() != w.aborted_operations[i].head {
+        return w.fail_with(.WouldOverwrite)
+    }
+    if w.index.files != w.tree_at(w.head_at()).files || w.work.files != w.index.files {
+        return w.fail_with(.WouldOverwrite)
+    }
+    let back = w.aborted_operations.remove(i) catch { std.NotFound {} => return w.fail_with(.NotFound) }
+    w.paused_operation = .Some(back.paused_operation)
+    w.on = back.on
+    w.at = back.at
+    w.index = back.index
+    w.work = back.work
+    w.done(["update-index", "…"], .None)
+}
+
+struct BisectRun {
+    /// Where it began.
+    home: NamedRef
+    good: Vec<git.shared.repository.Oid> = []
+    bad: Option<git.shared.repository.Oid> = .None
+    skipped: Vec<git.shared.repository.Oid> = []
+    found: Option<git.shared.repository.Oid> = .None
+}
+fn BisectRun.state(h: BisectRun) -> git.shared.repository.BisectState {
+    git.shared.repository.BisectState {
+        has_good: !h.good.is_empty(), has_bad: h.bad is .Some(_), first_bad_commit: h.found.clone()
+    }
+}
+fn GitWorld.bisect(
+    mut w: GitWorld, what: git.shared.repository.BisectCommand, from: git.shared.repository.HeadState
+) -> core.RequestId {
+    let words: Vec<str> = [
+        "bisect", match what { .Good(_) => "good", .Bad(_) => "bad", .Skip(_) => "skip", .Reset => "reset" }
+    ]
+    if w.take_change_error(words) is .Some(t) { return t }
+    let now = w.status()
+    if w.paused_operation is .Some(_) { return w.fail_with(.Git) }
+    if w.refuse(from.outdated_error(now.head_state())) is .Some(t) { return t }
+    if now.files.any({ f => !f.is_untracked }) { return w.fail_with(.Git) }
+    let head = w.head_at() ?? return w.fail_with(.NotFound)
+    let was = w.bisect_run.clone()
+    let h = was ?? BisectRun { home: NamedRef { name: w.on.clone(), at: head } }
+    match what {
+        .Reset => {
+            if w.bisect_run is .None { return w.fail_with(.NotFound) }
+            if !w.check_out_commit(h.home.at) { return w.fail_with(.WouldOverwrite) }
+            w.on = h.home.name.clone()
+            w.at = .Some(h.home.at.clone())
+            w.bisect_run = .None
+            return w.done(words, .None)
+        }
+        .Good(id) => h.good.push(id.clone()), .Bad(id) => h.bad = .Some(id.clone())
+        .Skip(id) => {
+            if h.good.is_empty() || h.bad is .None { return w.fail_with(.Git) }
+            h.skipped.push(id.clone())
+        }
+    }
+    let ids: Vec<git.shared.repository.Oid> = match what {
+        .Good(id) | .Bad(id) | .Skip(id) => [id.clone()], .Reset => []
+    }
+    if ids.any({ id => w.find(id) is .None }) { return w.fail_with(.NotFound) }
+    if h.bad is .Some(bad) && !h.good.is_empty() {
+        let (theirs, fine) = (w.reach([bad.clone()]), w.reach(h.good))
+        let left = [i for i in 0..theirs.len() if theirs[i] && !fine[i]]
+        if left.is_empty() { return w.fail_with(.Git) }
+        let open = [
+            i for i in left if w.commits[i].commit.id != bad && !h.skipped.contains(w.commits[i].commit.id)
+        ]
+        if left.len() == 1 { h.found = .Some(bad.clone()) } else {
+            if open.is_empty() { return w.fail_with(.Git) }
+            let next = w.commits[open[open.len() / 2]].commit.id.clone()
+            if !w.check_out_commit(next) { return w.fail_with(.WouldOverwrite) }
+            w.on = ""
+            w.at = .Some(next)
+        }
+    }
+    w.bisect_run = .Some(h)
+    w.done(words, .None)
+}

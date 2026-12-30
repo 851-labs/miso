@@ -50,8 +50,6 @@
 #include "probe_mac.h"
 #include "pane_wire_mac.h"
 
-// On an EV_MOVE on its way to panes_take_locked, which takes it off.
-#define PANE_POINTER_FREE (1u << 30)
 
 #define INBOX_CAP 256
 #define BENCH_MAX 512
@@ -202,12 +200,13 @@ typedef struct MacShell {
     size_t             hotkeys_cap;
 
     _Atomic uint32_t   cursor_kind;
+    // cursor_mac.inc: the pointer is over the content, or is held from there.
+    bool               cursor_inside;
     UiMacA11y         *a11y;
     UiImeCursor        ime_cursor;
     UiImeCursor        ime_sent;         // What the window around a pane has.
     bool               secure_input;
-    char               ime_preedit[UI_IME_BUF_CAP];
-    uint32_t           ime_preedit_len;
+    UiImeBuf           ime_preedit;
     uint32_t           ime_preedit_sel_start;
     uint32_t           ime_preedit_sel_end;
     UiImeCommitQueue   ime_commits;
@@ -285,6 +284,7 @@ static void guest_want_ticks(bool active);
 static double guest_shows_at(void);
 static double guest_hz(void);
 static NSAppearanceName guest_appearance(void);
+static void guest_wants_look(uint64_t mode);
 static uint32_t guest_look_flags(void);
 static void guest_look_asked(uint64_t host);
 static void guest_missed(void);
@@ -300,6 +300,12 @@ static bool guest_say(PaneSays says, const void *bytes, size_t len);
 static bool panes_take_locked(MacShell *s, HostEvent *ev);
 static bool panes_leave_key(const MacShell *s, uint32_t key, uint32_t mods);
 static void panes_settle(MacShell *s);
+static NSCursor *ns_cursor_for(uint32_t kind);
+static void cursor_apply(uint64_t host);
+static void cursor_apply_soon(void);
+static void cursor_follow(uint64_t host, NSEvent *e);
+static void cursor_leave(uint64_t host);
+static bool is_mouse_place(NSEventType t);
 static void panes_tick(MacShell *s, double shows_at);
 static bool panes_move(const MacShell *s);
 static void panes_drew(MacShell *s, bool shown);
@@ -879,10 +885,10 @@ static void sync_metal_scale(MacShell *s) {
 
 // Every frame starts from the content color, and the window has it behind for what it shows while it grows, before
 // Metal has drawn there. An overlay window stays clear, and so does the one for a menu.
-// The color behind the content. Glass shows it, so a window without a screen has it too, once its app has asked
-// for the look. Until then such a window stays clear.
+// The color behind the content. Glass shows it, so a window without a screen and an app in a pane have it too, once
+// the app has asked for the look. Until then such a window stays clear.
 static void set_content_color(MacShell *s, NSColor *color) {
-    if (s->is_overlay || s->is_clear || (!s->headless && !s->window)) return;
+    if (s->is_overlay || s->is_clear || (!s->headless && !s->window && !s->in_pane)) return;
     NSColor *c = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
     if (!c) return;
     s->window.contentView.layer.backgroundColor = c.CGColor;
@@ -1180,8 +1186,7 @@ static uint32_t utf16_offset_to_utf8(const uint8_t *bytes, uint32_t len, NSUInte
 
 typedef struct ImePreeditSnap {
     UiImeCursor cursor;
-    uint8_t     bytes[UI_IME_BUF_CAP];
-    uint32_t    len;
+    UiImeBuf    buf;
     uint32_t    sel_start;
     uint32_t    sel_end;
 } ImePreeditSnap;
@@ -1189,13 +1194,17 @@ typedef struct ImePreeditSnap {
 static void snapshot_ime_preedit(MacShell *s, ImePreeditSnap *out) {
     pthread_mutex_lock(&s->mu);
     out->cursor = s->ime_cursor;
-    uint32_t len = s->ime_preedit_len;
-    if (len >= UI_IME_BUF_CAP) len = UI_IME_BUF_CAP - 1u;
-    out->len = len;
-    if (len > 0u) memcpy(out->bytes, s->ime_preedit, len);
-    out->sel_start = s->ime_preedit_sel_start <= len ? s->ime_preedit_sel_start : len;
-    out->sel_end = s->ime_preedit_sel_end <= len ? s->ime_preedit_sel_end : len;
-    if (out->sel_end < out->sel_start) out->sel_end = out->sel_start;
+    const uint8_t *src = (const uint8_t *)ui_ime_buf_data(&s->ime_preedit);
+    if (!ui_ime_buf_set(&out->buf, src, (size_t)s->ime_preedit.len)) {
+        ui_ime_buf_clear(&out->buf);
+        out->sel_start = 0u;
+        out->sel_end = 0u;
+    } else {
+        uint32_t len = out->buf.len;
+        out->sel_start = s->ime_preedit_sel_start <= len ? s->ime_preedit_sel_start : len;
+        out->sel_end = s->ime_preedit_sel_end <= len ? s->ime_preedit_sel_end : len;
+        if (out->sel_end < out->sel_start) out->sel_end = out->sel_start;
+    }
     pthread_mutex_unlock(&s->mu);
 }
 
@@ -1212,6 +1221,56 @@ static void caret_moved(uint64_t host) {
     [view.inputContext invalidateCharacterCoordinates];
 }
 
+enum { IME_ENCODE_STACK_CAP = 1024u };
+
+static bool ime_encode_nsstring(NSString *str, uint8_t *stack, size_t stack_cap,
+                                const uint8_t **out_bytes, size_t *out_len,
+                                uint8_t **out_heap) {
+    *out_bytes = stack;
+    *out_len = 0u;
+    *out_heap = NULL;
+    if (!str || str.length == 0u) return true;
+    NSUInteger u16_len = str.length;
+    if (u16_len <= stack_cap / 3u) {
+        *out_len = nsstring_to_utf8(str, stack, stack_cap);
+        return true;
+    }
+    NSUInteger exact = [str lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (exact > 0u) {
+        if (exact > (NSUInteger)INT32_MAX) return false;
+        if (exact <= stack_cap) {
+            *out_len = nsstring_to_utf8(str, stack, stack_cap);
+            return true;
+        }
+        uint8_t *buf = (uint8_t *)malloc((size_t)exact);
+        if (!buf) return false;
+        NSUInteger used = 0u;
+        NSRange rem = NSMakeRange(0u, 0u);
+        BOOL ok = [str getBytes:buf
+                      maxLength:exact
+                     usedLength:&used
+                       encoding:NSUTF8StringEncoding
+                        options:0
+                          range:NSMakeRange(0u, u16_len)
+                 remainingRange:&rem];
+        if (ok && rem.length == 0u && used == exact) {
+            *out_len = ui_utf8_clamp(buf, (size_t)used, (size_t)exact);
+            *out_bytes = buf;
+            *out_heap = buf;
+            return true;
+        }
+        free(buf);
+    }
+    if (u16_len > (NSUInteger)INT32_MAX / 3u) return false;
+    size_t cap = (size_t)u16_len * 3u;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return false;
+    *out_len = nsstring_to_utf8(str, buf, cap);
+    *out_bytes = buf;
+    *out_heap = buf;
+    return true;
+}
+
 static NSString *plain_string_from_ime(id string) {
     if ([string isKindOfClass:[NSAttributedString class]]) {
         return [(NSAttributedString *)string string] ?: @"";
@@ -1220,42 +1279,6 @@ static NSString *plain_string_from_ime(id string) {
         return (NSString *)string;
     }
     return @"";
-}
-
-static NSCursor *ns_cursor_for(uint32_t kind) {
-    if (kind < 5u && g_own_cursors[kind]) return g_own_cursors[kind];
-    switch (kind) {
-        case UI_CURSOR_POINTER:   return [NSCursor pointingHandCursor];
-        case UI_CURSOR_TEXT:      return [NSCursor IBeamCursor];
-        case UI_CURSOR_RESIZE_EW: return [NSCursor columnResizeCursor];
-        case UI_CURSOR_RESIZE_NS: return [NSCursor rowResizeCursor];
-        default:                  return [NSCursor arrowCursor];
-    }
-}
-
-static void apply_view_cursor_rects(NSView *view, uint64_t handle, bool include_a11y) {
-    BORROW_SHELL(s, handle);
-    if (!s) return;
-    uint32_t kind = atomic_load_explicit(&s->cursor_kind, memory_order_acquire);
-    if (kind != UI_CURSOR_DEFAULT || g_own_cursors[UI_CURSOR_DEFAULT]) {
-        NSRect bounds = view.bounds;
-        if (!NSIsEmptyRect(bounds)) [view addCursorRect:bounds cursor:ns_cursor_for(kind)];
-        return;
-    }
-    if (include_a11y && s->a11y) ui_mac_a11y_reset_cursor_rects(s->a11y);
-}
-
-static bool apply_view_cursor_update(uint64_t handle) {
-    uint32_t kind = UI_CURSOR_DEFAULT;
-    {
-        BORROW_SHELL(s, handle);
-        if (s) kind = atomic_load_explicit(&s->cursor_kind, memory_order_acquire);
-    }
-    if (kind != UI_CURSOR_DEFAULT || g_own_cursors[UI_CURSOR_DEFAULT]) {
-        [ns_cursor_for(kind) set];
-        return true;
-    }
-    return false;
 }
 
 static inline void shell_clear_pointer_latch(MacShell *s) {
@@ -1272,7 +1295,7 @@ static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
 #endif
 
 @interface UiMetalView : NSView <NSTextInputClient, UiTextGeometry> {
-    NSTrackingArea *_trackingArea;
+    NSTrackingArea *_trackingArea, *_cursorArea;
 }
 @property (nonatomic, assign) uint64_t shellHandle;
 @end
@@ -1420,15 +1443,23 @@ static bool is_title_press(NSEvent *e) {
                                  NSTrackingInVisibleRect;
     _trackingArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:opts owner:self userInfo:nil];
     [self addTrackingArea:_trackingArea];
+    // AppKit refuses an area for the cursor that is active always.
+    if (_cursorArea) [self removeTrackingArea:_cursorArea];
+    _cursorArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingCursorUpdate | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil];
+    [self addTrackingArea:_cursorArea];
 }
 
 - (void)mouseExited:(NSEvent *)e {
     (void)e;
-    BORROW_SHELL(s, self.shellHandle);
-    if (!s) return;
-    if (s->left_drag_owner != 0u || ([NSEvent pressedMouseButtons] & 1u) != 0u) return;
-    inbox_push(s, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = shell_now_ns(s) });
-    post_wakeup_event();
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (!s) return;
+        if (s->left_drag_owner != 0u || ([NSEvent pressedMouseButtons] & 1u) != 0u) return;
+        inbox_push(s, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = shell_now_ns(s) });
+        post_wakeup_event();
+    }
+    cursor_leave(self.shellHandle);
 }
 
 - (void)viewWillStartLiveResize {
@@ -1454,6 +1485,7 @@ static bool is_title_press(NSEvent *e) {
         }
     }
     if (shadow_win) [shadow_win invalidateShadow];
+    cursor_apply_soon();
 }
 
 - (void)viewDidChangeBackingProperties {
@@ -1545,15 +1577,8 @@ static bool is_title_press(NSEvent *e) {
 // --- Accessibility container forwarding (reads cached UiMacA11y, never touches mut App) ---
 - (BOOL)isAccessibilityElement { return NO; }
 
-- (void)resetCursorRects {
-    [super resetCursorRects];
-    apply_view_cursor_rects(self, self.shellHandle, true);
-}
-
-- (void)cursorUpdate:(NSEvent *)event {
-    if (apply_view_cursor_update(self.shellHandle)) return;
-    [super cursorUpdate:event];
-}
+// The super class would set the arrow.
+- (void)cursorUpdate:(NSEvent *)event { cursor_follow(self.shellHandle, event); }
 
 - (NSArray *)accessibilityChildren {
     BORROW_SHELL(s, self.shellHandle);
@@ -1589,30 +1614,30 @@ static bool is_title_press(NSEvent *e) {
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
     NSString *str = plain_string_from_ime(string);
-    size_t room = MIN((size_t)str.length * 3u, (size_t)UI_IME_COMMIT_BYTES);
-    NSMutableData *held = [NSMutableData dataWithLength:room + 1u];
-    uint8_t *utf8 = held.mutableBytes;
-    size_t raw_len = nsstring_to_utf8(str, utf8, room);
-    uint64_t ts = shell_now_ns(s);
-    uint32_t scalar = first_scalar(str);
-    pthread_mutex_lock(&s->mu);
-    bool pushed = false;
-    bool composed = s->ime_preedit_len > 0u || s->ime_had_preedit;
-    if (!composed && is_silent_key_text(str)) {
+    uint8_t stack_utf8[IME_ENCODE_STACK_CAP];
+    const uint8_t *utf8 = stack_utf8;
+    size_t raw_len = 0u;
+    uint8_t *heap_utf8 = NULL;
+    if (!ime_encode_nsstring(str, stack_utf8, sizeof(stack_utf8), &utf8, &raw_len, &heap_utf8)) {
+        pthread_mutex_lock(&s->mu);
         s->ime_handled_key = false;
         pthread_mutex_unlock(&s->mu);
         return;
     }
-    bool repeat = s->ime_in_key && s->ime_key_repeat && !composed;
-    s->ime_had_preedit = false;
-    s->ime_key_repeat = false;
-    bool had_preedit = s->ime_preedit_len > 0u;
-    if (had_preedit) {
-        s->ime_preedit_len = 0u;
-        s->ime_preedit_sel_start = 0u;
-        s->ime_preedit_sel_end = 0u;
-        s->ime_preedit[0] = '\0';
+    uint64_t ts = shell_now_ns(s);
+    uint32_t scalar = first_scalar(str);
+    pthread_mutex_lock(&s->mu);
+    bool pushed = false;
+    bool accepted = false;
+    bool had_preedit = s->ime_preedit.len > 0u;
+    bool composed = had_preedit || s->ime_had_preedit;
+    if (!composed && is_silent_key_text(str)) {
+        s->ime_handled_key = false;
+        pthread_mutex_unlock(&s->mu);
+        free(heap_utf8);
+        return;
     }
+    bool repeat = s->ime_in_key && s->ime_key_repeat && !composed;
     inbox_drop_stale_preedit_locked(s);
     // Dictation, spelling and a letter held for its accents replace a range: select it first.
     if (!composed && replacementRange.location != NSNotFound && replacementRange.location < INT32_MAX && replacementRange.length < INT32_MAX &&
@@ -1621,6 +1646,7 @@ static bool is_title_press(NSEvent *e) {
         if (!inbox_make_room_locked(s, 2u)) {
             s->ime_handled_key = true;
             pthread_mutex_unlock(&s->mu);
+            free(heap_utf8);
             return;
         }
         uint32_t lo = (uint32_t)replacementRange.location, hi = (uint32_t)NSMaxRange(replacementRange);
@@ -1633,47 +1659,70 @@ static bool is_title_press(NSEvent *e) {
         NSMaxRange(replacementRange) == (NSUInteger)s->ime_cursor.sel_start && inbox_free_locked(s) >= 2u) {
         pushed = inbox_push_locked(s, (HostEvent){ .kind = 7u, .a = 127, .t_ns = ts }) || pushed;
     }
-    bool need_clear = had_preedit && !inbox_tail_is_preedit_clear_locked(s);
     if (raw_len > 0u) {
         uint32_t queued = ui_ime_commit_queue_push(&s->ime_commits, utf8, raw_len);
         if (queued > 0u) {
+            inbox_drop_stale_preedit_locked(s);
+            bool need_clear = had_preedit && !inbox_tail_is_preedit_clear_locked(s);
             uint32_t want = need_clear ? 2u : 1u;
             while (inbox_free_locked(s) < want) {
                 if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail)) break;
             }
-            uint32_t free_slots = inbox_free_locked(s);
-            if (free_slots == 0u) {
+            if (inbox_free_locked(s) == 0u) {
                 ui_ime_commit_queue_unpush(&s->ime_commits);
             } else {
-                if (need_clear && free_slots >= 2u &&
-                    inbox_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts })) {
-                    need_clear = false;
+                if (need_clear && inbox_free_locked(s) >= 2u &&
+                    inbox_push_locked(s, (HostEvent){
+                        .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
+                    })) {
                     pushed = true;
                 }
+                uint32_t mods = (composed ? UI_COMMIT_COMPOSED : 0u)
+                              | (repeat ? UI_MOD_REPEAT : 0u);
                 if (inbox_push_locked(s, (HostEvent){
                     .kind = UI_EV_COMMIT,
-                    .mods = (composed ? UI_COMMIT_COMPOSED : 0u) | (repeat ? UI_MOD_REPEAT : 0u),
+                    .mods = mods,
                     .a = (int32_t)queued,
                     .b = (int32_t)scalar,
                     .t_ns = ts,
                 })) {
-                    // With only one inbox slot left, `UI_COMMIT_COMPOSED` clears preedit atomically.
-                    need_clear = false;
+                    // With one inbox slot left, UI_COMMIT_COMPOSED clears preedit atomically.
                     pushed = true;
+                    accepted = true;
+                    if (had_preedit) {
+                        ui_ime_buf_clear(&s->ime_preedit);
+                        s->ime_preedit_sel_start = 0u;
+                        s->ime_preedit_sel_end = 0u;
+                    }
+                    s->ime_had_preedit = false;
+                    s->ime_key_repeat = false;
                 } else {
                     ui_ime_commit_queue_unpush(&s->ime_commits);
                 }
             }
         }
-    }
-    if (need_clear) {
-        if (inbox_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts })) {
-            pushed = true;
+    } else {
+        s->ime_had_preedit = false;
+        s->ime_key_repeat = false;
+        if (had_preedit) {
+            ui_ime_buf_clear(&s->ime_preedit);
+            s->ime_preedit_sel_start = 0u;
+            s->ime_preedit_sel_end = 0u;
         }
+        inbox_drop_stale_preedit_locked(s);
+        if (had_preedit && !inbox_tail_is_preedit_clear_locked(s)) {
+            if (inbox_push_locked(s, (HostEvent){
+                .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
+            })) {
+                pushed = true;
+            }
+        }
+        accepted = true;
     }
     bool wake = pushed && !s->headless && !s->ime_in_key && !tl_live_poll.in_appkit_send;
-    s->ime_handled_key = true;
+    s->ime_handled_key = accepted;
     pthread_mutex_unlock(&s->mu);
+    free(heap_utf8);
     if (wake) post_wakeup_event();
 }
 
@@ -1691,8 +1740,17 @@ static bool is_title_press(NSEvent *e) {
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
     NSString *str = plain_string_from_ime(string);
-    uint8_t utf8[UI_IME_BUF_CAP];
-    uint32_t copy_len = (uint32_t)nsstring_to_utf8(str, utf8, UI_IME_BUF_CAP - 1u);
+    uint8_t stack_utf8[IME_ENCODE_STACK_CAP];
+    const uint8_t *utf8 = stack_utf8;
+    size_t raw_len = 0u;
+    uint8_t *heap_utf8 = NULL;
+    if (!ime_encode_nsstring(str, stack_utf8, sizeof(stack_utf8), &utf8, &raw_len, &heap_utf8)) {
+        pthread_mutex_lock(&s->mu);
+        s->ime_handled_key = false;
+        pthread_mutex_unlock(&s->mu);
+        return;
+    }
+    uint32_t copy_len = (uint32_t)raw_len;
     uint32_t sel_s = 0u;
     uint32_t sel_e = 0u;
     if (selectedRange.location != NSNotFound && copy_len > 0u) {
@@ -1706,19 +1764,26 @@ static bool is_title_press(NSEvent *e) {
     uint64_t ts = shell_now_ns(s);
     pthread_mutex_lock(&s->mu);
     // Composing over text that is there already, as when a word is converted again.
-    if (s->ime_preedit_len == 0u && copy_len > 0u && s->text_spot_n > 0u && replacementRange.location != NSNotFound &&
+    if (s->ime_preedit.len == 0u && copy_len > 0u && s->text_spot_n > 0u && replacementRange.location != NSNotFound &&
         replacementRange.location < INT32_MAX && replacementRange.length > 0u && replacementRange.length < INT32_MAX) {
         // The next letter of the composition tries again.
         if (!inbox_make_room_locked(s, 2u)) {
             s->ime_handled_key = true;
             pthread_mutex_unlock(&s->mu);
+            free(heap_utf8);
             return;
         }
         (void)inbox_push_locked(s, (HostEvent){ .kind = UI_EV_SELECT, .a = (int32_t)replacementRange.location, .b = (int32_t)NSMaxRange(replacementRange), .t_ns = ts });
     }
-    if (copy_len > 0u) memcpy(s->ime_preedit, utf8, copy_len);
-    s->ime_preedit[copy_len] = '\0';
-    s->ime_preedit_len = copy_len;
+    if (!ui_ime_buf_set(&s->ime_preedit, utf8, raw_len)) {
+        s->ime_handled_key = false;
+        pthread_mutex_unlock(&s->mu);
+        free(heap_utf8);
+        return;
+    }
+    copy_len = s->ime_preedit.len;
+    if (sel_s > copy_len) sel_s = copy_len;
+    if (sel_e > copy_len) sel_e = copy_len;
     if (s->ime_in_key && copy_len > 0u) s->ime_had_preedit = true;
     s->ime_key_repeat = false;
     s->ime_preedit_sel_start = sel_s;
@@ -1737,6 +1802,7 @@ static bool is_title_press(NSEvent *e) {
     bool wake = pushed && !s->headless && !s->ime_in_key && !tl_live_poll.in_appkit_send;
     s->ime_handled_key = true;
     pthread_mutex_unlock(&s->mu);
+    free(heap_utf8);
     if (wake) post_wakeup_event();
 }
 
@@ -1746,12 +1812,11 @@ static bool is_title_press(NSEvent *e) {
     uint64_t ts = shell_now_ns(s);
     pthread_mutex_lock(&s->mu);
     bool pushed = false;
-    bool had = s->ime_preedit_len > 0u;
-    s->ime_preedit_len = 0u;
+    bool had = s->ime_preedit.len > 0u;
+    ui_ime_buf_clear(&s->ime_preedit);
     s->ime_key_repeat = false;
     s->ime_preedit_sel_start = 0u;
     s->ime_preedit_sel_end = 0u;
-    s->ime_preedit[0] = '\0';
     inbox_drop_stale_preedit_locked(s);
     if (had && !inbox_tail_is_preedit_clear_locked(s)) {
         pushed = inbox_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts });
@@ -1767,15 +1832,21 @@ static bool is_title_press(NSEvent *e) {
 - (NSRange)selectedRange {
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return NSMakeRange(NSNotFound, 0);
-    ImePreeditSnap snap;
+    ImePreeditSnap snap = { 0 };
     snapshot_ime_preedit(s, &snap);
-    if (!snap.cursor.active && snap.len == 0u) return NSMakeRange(NSNotFound, 0);
+    if (!snap.cursor.active && snap.buf.len == 0u) {
+        ui_ime_buf_free(&snap.buf);
+        return NSMakeRange(NSNotFound, 0);
+    }
     NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
-    if (snap.len > 0u) {
-        NSUInteger s16 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.sel_start);
-        NSUInteger e16 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.sel_end);
+    if (snap.buf.len > 0u) {
+        const uint8_t *bytes = (const uint8_t *)ui_ime_buf_data(&snap.buf);
+        NSUInteger s16 = utf8_byte_offset_to_utf16(bytes, snap.buf.len, snap.sel_start);
+        NSUInteger e16 = utf8_byte_offset_to_utf16(bytes, snap.buf.len, snap.sel_end);
+        ui_ime_buf_free(&snap.buf);
         return NSMakeRange(anchor + s16, e16 >= s16 ? (e16 - s16) : 0u);
     }
+    ui_ime_buf_free(&snap.buf);
     uint32_t end = snap.cursor.sel_end >= snap.cursor.sel_start ? snap.cursor.sel_end : snap.cursor.sel_start;
     return NSMakeRange(anchor, (NSUInteger)(end - snap.cursor.sel_start));
 }
@@ -1783,18 +1854,24 @@ static bool is_title_press(NSEvent *e) {
 - (NSRange)markedRange {
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return NSMakeRange(NSNotFound, 0);
-    ImePreeditSnap snap;
+    ImePreeditSnap snap = { 0 };
     snapshot_ime_preedit(s, &snap);
-    if (snap.len == 0u) return NSMakeRange(NSNotFound, 0);
+    if (snap.buf.len == 0u) {
+        ui_ime_buf_free(&snap.buf);
+        return NSMakeRange(NSNotFound, 0);
+    }
     NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
-    return NSMakeRange(anchor, utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.len));
+    const uint8_t *bytes = (const uint8_t *)ui_ime_buf_data(&snap.buf);
+    NSUInteger len16 = utf8_byte_offset_to_utf16(bytes, snap.buf.len, snap.buf.len);
+    ui_ime_buf_free(&snap.buf);
+    return NSMakeRange(anchor, len16);
 }
 
 - (BOOL)hasMarkedText {
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return NO;
     pthread_mutex_lock(&s->mu);
-    bool has = s->ime_preedit_len > 0u;
+    bool has = s->ime_preedit.len > 0u;
     pthread_mutex_unlock(&s->mu);
     return has ? YES : NO;
 }
@@ -1803,10 +1880,11 @@ static bool is_title_press(NSEvent *e) {
     if (actualRange) *actualRange = NSMakeRange(NSNotFound, 0);
     BORROW_SHELL(s, self.shellHandle);
     if (!s || range.location == NSNotFound) return nil;
-    ImePreeditSnap snap;
+    ImePreeditSnap snap = { 0 };
     snapshot_ime_preedit(s, &snap);
     // Without marked text the document is what the text area shows.
-    if (snap.len == 0u) {
+    if (snap.buf.len == 0u) {
+        ui_ime_buf_free(&snap.buf);
         UiMacA11y *tree = access_with_keys(s);
         NSString *text = tree ? (__bridge NSString *)ui_mac_a11y_focused_text(tree) : nil;
         NSRange in = NSIntersectionRange(range, NSMakeRange(0, text.length));
@@ -1815,19 +1893,34 @@ static bool is_title_press(NSEvent *e) {
         if (actualRange) *actualRange = in;
         return [[NSAttributedString alloc] initWithString:[text substringWithRange:in]];
     }
+    const uint8_t *bytes = (const uint8_t *)ui_ime_buf_data(&snap.buf);
     NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
-    NSRange inter = NSIntersectionRange(range, NSMakeRange(anchor, utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.len)));
-    if (inter.length == 0u) return nil;
-    uint32_t b0 = utf16_offset_to_utf8(snap.bytes, snap.len, inter.location - anchor);
-    uint32_t b1 = utf16_offset_to_utf8(snap.bytes, snap.len, (inter.location - anchor) + inter.length);
-    if (b1 <= b0) return nil;
-    NSString *sub = [[NSString alloc] initWithBytes:snap.bytes + b0 length:(NSUInteger)(b1 - b0) encoding:NSUTF8StringEncoding];
-    if (!sub) return nil;
+    NSUInteger total16 = utf8_byte_offset_to_utf16(bytes, snap.buf.len, snap.buf.len);
+    NSRange inter = NSIntersectionRange(range, NSMakeRange(anchor, total16));
+    if (inter.length == 0u) {
+        ui_ime_buf_free(&snap.buf);
+        return nil;
+    }
+    uint32_t b0 = utf16_offset_to_utf8(bytes, snap.buf.len, inter.location - anchor);
+    uint32_t b1 = utf16_offset_to_utf8(bytes, snap.buf.len,
+                                       (inter.location - anchor) + inter.length);
+    if (b1 <= b0) {
+        ui_ime_buf_free(&snap.buf);
+        return nil;
+    }
+    NSString *sub = [[NSString alloc] initWithBytes:bytes + b0
+                                             length:(NSUInteger)(b1 - b0)
+                                           encoding:NSUTF8StringEncoding];
+    if (!sub) {
+        ui_ime_buf_free(&snap.buf);
+        return nil;
+    }
     if (actualRange) {
-        NSUInteger a0 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, b0);
-        NSUInteger a1 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, b1);
+        NSUInteger a0 = utf8_byte_offset_to_utf16(bytes, snap.buf.len, b0);
+        NSUInteger a1 = utf8_byte_offset_to_utf16(bytes, snap.buf.len, b1);
         *actualRange = NSMakeRange(anchor + a0, a1 >= a0 ? (a1 - a0) : 0u);
     }
+    ui_ime_buf_free(&snap.buf);
     return [[NSAttributedString alloc] initWithString:sub];
 }
 
@@ -2220,6 +2313,7 @@ static void sync_displays(void) {
             post_wakeup_event();
         }
     }
+    cursor_leave(self.shellHandle);
     float_lost_key(self.shellHandle);
     if (resync) sync_close_menu_for_key_window(win);
 }
@@ -2241,6 +2335,7 @@ static void sync_displays(void) {
         }
     }
     if (have) sync_close_menu_item(tabbed);
+    cursor_apply_soon();
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
@@ -2492,7 +2587,7 @@ static void sync_close_menu_for_key_window(NSWindow *ignoring) {
 @end
 
 // A window opened for captures never is the active one, but has to look like it. The class that does so asks for
-// private methods, so it comes with the capture tools (replay/capture.m) and not with an app that people install.
+// private methods, so it comes with the capture tools (dev_tools/capture.m) and not with an app that people install.
 static Class window_class(void) {
     return (getenv("MISO_BACKGROUND") ? NSClassFromString(@"UiCaptureWindow") : nil) ?: UiWindow.class;
 }
@@ -2962,6 +3057,10 @@ static uint32_t first_scalar(NSString *str) {
     return hi;
 }
 
+static bool is_printable_key_scalar(uint32_t ch) {
+    return ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu);
+}
+
 // Opt-in headless smoke script (enabled only when BLOOD_UI_HEADLESS_SCRIPT=1 without
 // --headless-daemon / UI_WINDOW_HEADLESS_DAEMON): a move to the centre, Tab, Space, Right, Down,
 // a typed 'a' and Ctrl+Cmd+F, then 120 Hz ticks until script_len events have run, and a quit.
@@ -3290,8 +3389,8 @@ static uint64_t blood_ui_poll_impl(
                             if (dst->metal_view && !sibling_drag) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                // A menu or a move of the window can keep a release, so panes learn that no button is down.
-                                uint32_t free_mods = dst->panes && t == NSEventTypeMouseMoved ? PANE_POINTER_FREE : 0u;
+                                // A menu or a move of the window can keep a release, so the app learns that no button is down.
+                                uint32_t free_mods = t == NSEventTypeMouseMoved ? UI_MOVE_FREE : 0u;
                                 inbox_push(dst, (HostEvent){ .kind = 3u, .mods = free_mods, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             // Forward standard-window motion to AppKit (matching LeftMouseDown/Up and
@@ -3410,7 +3509,8 @@ static uint64_t blood_ui_poll_impl(
                             tl_live_poll.in_appkit_send = false;
                         }
                     } else if (t == NSEventTypeKeyDown) {
-                        uint32_t mods = translate_mods(e.modifierFlags);
+                        NSEventModifierFlags flags = e.modifierFlags;
+                        uint32_t mods = translate_mods(flags);
                         uint32_t key_mods = mods | (e.isARepeat ? UI_MOD_REPEAT : 0u);
                         if (e.keyCode == kVK_ContextualMenu) key_mods |= 2u;  // Arrives as Shift-F10.
                         int32_t named = named_key_code(e.keyCode);
@@ -3438,7 +3538,7 @@ static uint64_t blood_ui_poll_impl(
                             bool bound = dst->ime_cursor.active != 0u && is_bound(e);
                             // As in NSTextView, an input method is offered every key without Command, and a key
                             // it leaves alone comes back through doCommandBySelector:. Then the app gets it as is.
-                            bool composing = dst->ime_preedit_len > 0u;
+                            bool composing = dst->ime_preedit.len > 0u;
                             bool offered = (mods & 1u) == 0 && (composing || !quotes_next_key(e));
                             // The caret can be a pane's, whose input method doesn't get the window's shortcuts.
                             bool own = !composing && panes_leave_key(dst, named != 0 ? (uint32_t)named : chord_key(e), mods);
@@ -3450,7 +3550,7 @@ static uint64_t blood_ui_poll_impl(
                             if (ime_on) {
                                 dst->ime_handled_key = true;
                                 dst->ime_in_key = true;
-                                dst->ime_had_preedit = dst->ime_preedit_len > 0u;
+                                dst->ime_had_preedit = dst->ime_preedit.len > 0u;
                                 dst->ime_key_repeat = (e.isARepeat == YES);
                             }
                             pthread_mutex_unlock(&dst->mu);
@@ -3491,7 +3591,7 @@ static uint64_t blood_ui_poll_impl(
                             // Typed text: the character with Shift and Option applied; AppKit's private-use
                             // function keys (F1, Home, ...) are not text.
                             uint32_t ch = commands ? plain_letter(e) : first_scalar(e.characters);
-                            if (ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu)) {
+                            if (is_printable_key_scalar(ch)) {
                                 inbox_push(dst, (HostEvent){ .kind = 8u, .mods = key_mods, .b = (int32_t)ch, .t_ns = ts });
                             }
                         }
@@ -3530,6 +3630,7 @@ static uint64_t blood_ui_poll_impl(
                         tl_live_poll.in_appkit_send = false;
                     }
                 }
+                if (is_mouse_place(t)) cursor_follow(dst_handle, e);
             }
             e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
         }
@@ -4116,7 +4217,8 @@ uint64_t blood_ui_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t 
 
 uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
     BORROW_SHELL(s, host);
-    if (!s || s->headless || !s->is_panel || !ui_shell_core_is_visible(&s->core) || s->changing_policy) return 1u;
+    if (!s) return 0u;
+    if (s->headless || !s->is_panel || !ui_shell_core_is_visible(&s->core) || s->changing_policy) return 1u;
     bool focused = true;
     @autoreleasepool {
         if (s->window && s->window.isVisible) {
@@ -4260,30 +4362,8 @@ uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
     return 1u;
 }
 
-static void apply_cursor_invalidation(uint64_t host) {
-    NSWindow *win = nil;
-    NSView *mv = nil;
-    bool wake = false;
-    {
-        BORROW_SHELL(s, host);
-        if (!s) return;
-        uint32_t kind = atomic_load_explicit(&s->cursor_kind, memory_order_acquire);
-        if (kind == UI_CURSOR_DEFAULT) {
-            pthread_mutex_lock(&s->a11y_mu);
-            if (s->a11y) ui_mac_a11y_sync_cursor_rects(s->a11y);
-            pthread_mutex_unlock(&s->a11y_mu);
-        }
-        win = s->window;
-        mv = s->metal_view;
-        wake = !s->headless && win != nil;
-    }
-    if (win && mv) [win invalidateCursorRectsForView:mv];
-    if (wake) post_wakeup_event();
-}
-
 uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
-    if (kind > UI_CURSOR_RESIZE_NS) return 0u;
-    bool has_win = false;
+    if (kind > UI_CURSOR_LAST) return 0u;
     {
         BORROW_SHELL(s, host);
         if (!s) return 0u;
@@ -4293,25 +4373,13 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
         bool changed = (prev != kind);
         if (changed) {
             atomic_store_explicit(&s->cursor_kind, kind, memory_order_release);
-            if (s->a11y) ui_mac_a11y_set_cursor_override(s->a11y, kind != UI_CURSOR_DEFAULT);
         }
         pthread_mutex_unlock(&s->mu);
         if (!changed) return 1u;
         if (s->in_pane) return guest_say((PaneSays){ .kind = PANE_CURSOR, .a = kind }, NULL, 0);
-        has_win = (s->window != nil && s->metal_view != nil);
+        if (!s->window) return 1u;
     }
-    if (!has_win) return 1u;
-    @autoreleasepool {
-        if ([NSThread isMainThread]) {
-            apply_cursor_invalidation(host);
-        } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                @autoreleasepool {
-                    apply_cursor_invalidation(host);
-                }
-            });
-        }
-    }
+    @autoreleasepool { cursor_apply(host); }
     return 1u;
 }
 
@@ -4558,10 +4626,9 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     s->ime_cursor = next;
     s->holds_keys = holds_keys;
     if (next.active == 0u || taken) {
-        s->ime_preedit_len = 0u;
+        ui_ime_buf_clear(&s->ime_preedit);
         s->ime_preedit_sel_start = 0u;
         s->ime_preedit_sel_end = 0u;
-        s->ime_preedit[0] = '\0';
         s->ime_had_preedit = false;
         s->ime_key_repeat = false;
     }
@@ -4582,24 +4649,20 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
 
 uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     BORROW_SHELL(s, host);
-    if (!s || !out || out_cap == 0u) return 0u;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0u;
+    if (!s || (!out && out_cap > 0u)) return 0u;
+    size_t cap = out_cap > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)out_cap;
     pthread_mutex_lock(&s->mu);
-    if (s->ime_preedit_len > 0u) {
-        n = (uint64_t)ui_utf8_clamp((const uint8_t *)s->ime_preedit, s->ime_preedit_len, cap);
-        if (n > 0u) memcpy(out, s->ime_preedit, (size_t)n);
-        if (n < cap) out[n] = 0u;
-    }
+    uint64_t n = (uint64_t)ui_ime_buf_read(&s->ime_preedit, out, cap);
     pthread_mutex_unlock(&s->mu);
     return n;
 }
 
 uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     BORROW_SHELL(s, host);
-    if (!s || !out || out_cap == 0u) return 0u;
+    if (!s || (!out && out_cap > 0u)) return 0u;
+    size_t cap = out_cap > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)out_cap;
     pthread_mutex_lock(&s->mu);
-    uint64_t n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, (size_t)out_cap);
+    uint64_t n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
     pthread_mutex_unlock(&s->mu);
     return n;
 }
@@ -5069,7 +5132,8 @@ static void finish_close_shell(MacShell *s) {
     }
     ui_metal_destroy(s->metal);
     s->metal = NULL;
-    ui_ime_commit_queue_clear(&s->ime_commits);
+    ui_ime_buf_free(&s->ime_preedit);
+    ui_ime_commit_queue_free(&s->ime_commits);
     free(s->text_spots);
     pthread_cond_destroy(&s->cv);
     pthread_mutex_destroy(&s->mu);
@@ -5147,15 +5211,13 @@ uint64_t blood_ui_adopt(uint64_t host) {
     // match a newly registered hotkey with the same id.
     atomic_store_explicit(&s->hotkey_sig, (uint32_t)mac_next_hotkey_signature(), memory_order_release);
     atomic_store_explicit(&s->cursor_kind, UI_CURSOR_DEFAULT, memory_order_release);
-    if (s->a11y) ui_mac_a11y_set_cursor_override(s->a11y, false);
     s->left_drag_owner = 0u;
     s->pointer_on_sibling = false;
     s->ime_cursor = (UiImeCursor){ 0 };
-    s->ime_preedit_len = 0u;
+    ui_ime_buf_free(&s->ime_preedit);
     s->ime_preedit_sel_start = 0u;
     s->ime_preedit_sel_end = 0u;
-    s->ime_preedit[0] = '\0';
-    ui_ime_commit_queue_clear(&s->ime_commits);
+    ui_ime_commit_queue_free(&s->ime_commits);
     s->text_spot_n = 0u;
     s->ime_handled_key = false;
     s->ime_in_key = false;
@@ -5184,12 +5246,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     @autoreleasepool {
         if (!s->headless) {
             s->left_drag_sibling = nil;
-            if (s->window) {
-                pthread_mutex_lock(&s->a11y_mu);
-                if (s->a11y) ui_mac_a11y_reset_cursor_rects(s->a11y);
-                pthread_mutex_unlock(&s->a11y_mu);
-                if (s->metal_view) [s->window invalidateCursorRectsForView:s->metal_view];
-            }
+            cursor_apply_soon();
         }
     }
     if (!s->headless) post_wakeup_event();
@@ -5200,7 +5257,6 @@ uint64_t blood_ui_adopt(uint64_t host) {
 void ui_shell_test_seed_flags(uint64_t host, uint8_t drag_owner, bool in_live_resize, bool sync_next, bool shadow_dirty);
 uint32_t ui_shell_test_flags(uint64_t host);
 uint32_t ui_shell_test_pack_wheel_mods(uint64_t flags, uint64_t phase, uint64_t momentum_phase, bool precise);
-void ui_shell_test_set_cursor_view(uint64_t host, void *window_or_null, void *view_or_null, UiMacA11y *a11y_or_null);
 void ui_shell_test_set_theme_views(uint64_t host, void *window_or_null, void *metal_view_or_null, bool headless);
 uint32_t ui_shell_test_cursor_kind(uint64_t host);
 void *ui_shell_test_nscursor(uint32_t kind);
@@ -5211,6 +5267,8 @@ void ui_shell_test_reopen(bool has_visible);
 bool ui_shell_test_async_wakes(void);
 bool ui_shell_test_icon_ready_wake(void);
 bool ui_shell_test_ime_repeat(void);
+void ui_shell_test_set_ime_handled_key(uint64_t host, bool handled);
+bool ui_shell_test_ime_handled_key(uint64_t host);
 bool ui_shell_test_modal_present_no_glyph_budget(void);
 uint32_t ui_shell_test_hotkey_sig(uint64_t host);
 bool ui_shell_test_frame_intersects_screens(NSRect want, const NSRect *visible_frames, size_t count);
@@ -5227,6 +5285,23 @@ void ui_shell_test_seed_flags(uint64_t host, uint8_t drag_owner, bool in_live_re
     s->in_live_resize = in_live_resize;
     s->sync_next_present = sync_next;
     s->shadow_dirty = shadow_dirty;
+}
+
+void ui_shell_test_set_ime_handled_key(uint64_t host, bool handled) {
+    BORROW_SHELL(s, host);
+    if (!s) return;
+    pthread_mutex_lock(&s->mu);
+    s->ime_handled_key = handled;
+    pthread_mutex_unlock(&s->mu);
+}
+
+bool ui_shell_test_ime_handled_key(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s) return false;
+    pthread_mutex_lock(&s->mu);
+    bool handled = s->ime_handled_key;
+    pthread_mutex_unlock(&s->mu);
+    return handled;
 }
 
 uint32_t ui_shell_test_flags(uint64_t host) {
@@ -5258,17 +5333,6 @@ bool ui_shell_test_stored_origin(uint64_t host, float *x_out, float *y_out) {
 
 uint32_t ui_shell_test_pack_wheel_mods(uint64_t flags, uint64_t phase, uint64_t momentum_phase, bool precise) {
     return pack_wheel_mods((NSEventModifierFlags)flags, (NSEventPhase)phase, (NSEventPhase)momentum_phase, precise);
-}
-
-void ui_shell_test_set_cursor_view(uint64_t host, void *window_or_null, void *view_or_null, UiMacA11y *a11y_or_null) {
-    BORROW_SHELL(s, host);
-    if (!s || !s->headless) return;
-    s->window = window_or_null ? (__bridge NSWindow *)window_or_null : nil;
-    s->metal_view = view_or_null ? (__bridge NSView *)view_or_null : nil;
-    pthread_mutex_lock(&s->a11y_mu);
-    if (s->a11y) ui_mac_a11y_destroy(s->a11y);
-    s->a11y = a11y_or_null;
-    pthread_mutex_unlock(&s->a11y_mu);
 }
 
 void ui_shell_test_set_theme_views(uint64_t host, void *window_or_null, void *metal_view_or_null, bool headless) {
@@ -6513,7 +6577,7 @@ bool ui_shell_test_modal_present_no_glyph_budget(void) {
         TextRun tr;
         memset(&tr, 0, sizeof(tr));
         tr.rect = (blood_f32x4){ 2.0f, 2.0f, 300.0f, 48.0f };
-        tr.size_milli = 20u * 16u;
+        tr.size_milli = 20u * 64u;
         tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
         tr.byte_len = 6u;
         static const uint8_t txt1[] = "ABCDEF";
@@ -6618,9 +6682,11 @@ uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : shell_n
 #include "flair_mac.inc"
 #include "look_mac.inc"
 #include "menu_mac.inc"
+#include "cursor_mac.inc"
 #include "guest_mac.inc"
 #include "panes_mac.inc"
 #include "pane_menus_mac.inc"
 #include "drag_mac.inc"
 #include "pane_access_mac.inc"
 #include "panels_mac.inc"
+#include "photos_mac.inc"

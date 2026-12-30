@@ -44,6 +44,11 @@
 #define UI_CURSOR_TEXT      2u
 #define UI_CURSOR_RESIZE_EW 3u
 #define UI_CURSOR_RESIZE_NS 4u
+#define UI_CURSOR_RESIZE_LEFT  5u
+#define UI_CURSOR_RESIZE_RIGHT 6u
+#define UI_CURSOR_RESIZE_UP    7u
+#define UI_CURSOR_RESIZE_DOWN  8u
+#define UI_CURSOR_LAST         UI_CURSOR_RESIZE_DOWN
 
 // blood_ui_present_frame flag bits: synchronous subview transaction, or offscreen-only render.
 #ifndef UI_PRESENT_SYNC_TX
@@ -66,6 +71,10 @@
 // macOS applicationShouldHandleReopen:hasVisibleWindows:; mods bit 0 and a are 1 when visible
 // windows exist, 0 otherwise. Matches ui.EV_REOPEN in pkg/ui/host/abi.blood.
 #define UI_EV_REOPEN      19u
+// Host or compositor unmapped a previously visible window without closing it (for example,
+// Wayland zwlr_layer_surface_v1.closed on output removal); mods and a are 0.
+// Matches ui.EV_HIDDEN in pkg/ui/host/abi.blood.
+#define UI_EV_HIDDEN      20u
 // Selects a and up to b, in UTF-16 units, in the text area that has the keyboard: what an input
 // method or a screen reader asks for before it types over a range.
 #define UI_EV_SELECT      21u
@@ -165,11 +174,6 @@
 #define UI_A11Y_FLAG_HAS_MENU 64u
 #define UI_A11Y_FLAG_MENU_BUTTON 128u
 
-// Per-window UTF-8 IME preedit/commit staging buffer capacity in bytes (matches pkg/ui/ui_ime.h).
-#ifndef UI_IME_BUF_CAP
-#define UI_IME_BUF_CAP        4096u
-#endif
-
 // Modifier bits blood_ui_register_hotkey and HostEvent.mods share (bits 0..3).
 // EV_RESIZE (kind == 2) carries logical client width/height in 1/16 pt in a/b (width = a / 16.0,
 // height = b / 16.0).
@@ -187,6 +191,8 @@
 // Set on EV_DOWN (kind == 4) when the press also gave its window the keyboard. The app then only takes it on
 // scrollers and pane edges.
 #define UI_PRESS_FIRST 0x00040000u
+// Set on EV_MOVE (kind == 3) while no button is down. A menu or a drag to another app can keep a release.
+#define UI_MOVE_FREE 0x40000000u
 // EV_DOWN / EV_UP pointer button encoding in HostEvent.mods (bits 16..17; matches
 // ui.engine.BUTTON_SHIFT / BUTTON_MASK in pkg/ui/window/core.blood). Bits 16..17 are disjoint
 // from UI_MOD_* bits 0..4; the host distinguishes them by HostEvent.kind from EV_SCROLL
@@ -231,6 +237,7 @@
 #define UI_ICON_ULTRALIGHT 0x0Cu
 #define UI_ICON_LARGE      0x8000u
 #define UI_ICON_VIBRANT    0x4000u
+#define UI_ICON_SMALL      0x2000u
 
 // Generic haptic patterns (pkg/ui/host_abi.blood's HAPTIC_*).
 #define UI_HAPTIC_ALIGNMENT    0u
@@ -267,6 +274,8 @@
 #define UI_CAP_HIDE_TO_APP       (1uLL << 12)
 #define UI_CAP_A11Y              (1uLL << 13)
 #define UI_CAP_IME               (1uLL << 14)
+// Bits 15..=17 are reserved in pkg/ui/window/caps.blood (do not advertise until promoted).
+#define UI_CAP_QUAD_FROST        (1uLL << 18)
 #endif
 
 // Prototype contracts for ui_host_abi_gen.h (59 WindowHost functions + Blood-side callback
@@ -282,6 +291,16 @@
 //   serialized.
 // - blood_ui_set_theme: sets native window chrome appearance (light: 0 = dark, 1 = light; rejects > 1
 //   or invalid host with 0; returns 1 when applied or headless, 0 when unsupported, e.g. Linux X11/Wayland).
+// - blood_ui_set_glass (UI_CAP_GLASS): sets the whole-window native backdrop (active when either
+//   glass_opacity or frost_opacity is > 0.002; turning both off restores the default backing and the
+//   window's own theme). Per-quad QUAD_FROST overlay blur is advertised separately by UI_CAP_QUAD_FROST.
+//   On Windows, blood_ui_capabilities() probes DWMWA_SYSTEMBACKDROP_TYPE once by creating and destroying
+//   a hidden 1x1 HWND (retried if CreateWindowExW fails). On Windows 11 22H2+, blood_ui_set_glass
+//   applies DWMSBT_TRANSIENTWINDOW (opaque when unfocused) on non-overlay DirectComposition windows;
+//   calling off a windowed surface's owning UI thread returns 0 and sets ERROR_ACCESS_DENIED. Returns 0
+//   on pre-22H2 and when activating glass on overlays (windowed or headless) or the opaque HWND
+//   fallback (turning glass off there is a no-op returning 1). Non-overlay headless shells record the
+//   state and return 1 when UI_CAP_GLASS is set, from any thread when externally serialized.
 // - blood_ui_present_frame: clips is FrameBuffers.clips (StrokeInst.meta[0] / TriInst.meta[0]
 //   index it; the host appends its own text and icon clips after it).
 // - blood_ui_font_metrics: out[0..4] = ascent, descent (positive), leading, cap height in points;

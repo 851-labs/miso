@@ -38,9 +38,9 @@ static uint32_t draw(UiMetal *m, float red, float far) {
     return show(m, quads, 4u);
 }
 
-// The same with a blurred bar on the way to the far mark. The bar shows some of it, and the glass some of the bar.
+// The same with a blurred bar that reaches over the far mark. The bar shows some of it, and the glass some of the bar.
 static uint32_t draw_over_bar(UiMetal *m, float far) {
-    QuadInst quads[4] = { rect(0, 0, W, H, 0, 0, 0), rect(far, 40, 10, 10, 0, 1, 0), rect(70, 20, 60, 60, 0, 0, 0) };
+    QuadInst quads[4] = { rect(0, 0, W, H, 0, 0, 0), rect(far, 40, 10, 10, 0, 1, 0), rect(70, 20, 260, 60, 0, 0, 0) };
     quads[2].flags = BAND | FROST;
     quads[2].fill = (blood_f16x4){ 0, 0, 0, (_Float16)0.5f };
     quads[2].border = (blood_f16x4){ 0, 0, 0, 1 };
@@ -54,12 +54,32 @@ static const uint8_t *pixel(UiMetal *m, uint32_t x, uint32_t y) {
     return px + (y * W + x) * 4u;
 }
 
+// A scroll edge over the top of the window as kit.scroll has it, with stripes 2 points wide under it from `left` on, and
+// something white at `below`.
+static uint32_t draw_bar(UiMetal *m, float left, float below, bool other) {
+    static QuadInst quads[64];
+    uint32_t n = 0u;
+    quads[n++] = rect(0, 0, W, H, 0, 0, 0);
+    for (float x = left; x < 200.0f; x += 4.0f) quads[n++] = rect(x, 0, 2, 52, 1, 1, 1);
+    quads[n++] = rect(0, below, W, 4, 1, 1, 1);
+    for (int i = 0; i < 1 + other; i++) {
+        QuadInst q = rect(i ? 300 : 0, 0, i ? 90 : 200, 52, 0, 0, 0);
+        q.flags = BAND | FROST;
+        q.fill = (blood_f16x4){ 0, 0, 0, 0 };
+        q.border = (blood_f16x4){ 0, 0, 0, 1 };
+        q.second_ink = (blood_f16x4){ 1, 1, (_Float16)0.25f, 0 };
+        q.shadow = (blood_f16x4){ (_Float16)0.6f, (_Float16)0.4f, 0, 0 };
+        quads[n++] = q;
+    }
+    return show(m, quads, n);
+}
+
 // Light words on a dark page, cut at `wide` and drawn under the glass.
 static uint32_t draw_words(UiMetal *m, float wide) {
     static const char words[] = "MMMMMM";
     QuadInst quads[2] = { rect(0, 0, W, H, 0, 0, 0), glass(20, 20, 60, 60, 1u) };
     ClipRect clip = { .rect = { 0, 0, wide, H } };
-    TextRun run = { .rect = { 22, 40, 60, 20 }, .byte_len = sizeof(words) - 1u, .size_milli = 13u * 16u,
+    TextRun run = { .rect = { 22, 40, 60, 20 }, .byte_len = sizeof(words) - 1u, .size_milli = 13u * 64u,
                     .align = UI_RUN_CLIP_INDEX | UI_RUN_ON_DARK, .rgba = { 255, 255, 255, 255 } };
     uint32_t first = 0u;
     memcpy(&run.clip, &first, sizeof(first));
@@ -101,9 +121,25 @@ int main(void) {
         CHECK(pixel(m, 25, 50)[1] > 60u, "the glass has no color of its own");
         CHECK(draw(m, 1.0f, 320.0f) == 2u);
         CHECK(pixel(m, 50, 50)[2] > before);
-        uint32_t blurs = draw_over_bar(m, 150.0f);
-        CHECK(draw_over_bar(m, 150.0f) == blurs);
-        CHECK(draw_over_bar(m, 170.0f) == blurs + 2u, "the glass kept a blur of the old bar");
+        uint32_t blurs = draw_over_bar(m, 300.0f);
+        CHECK(draw_over_bar(m, 300.0f) == blurs);
+        CHECK(draw_over_bar(m, 310.0f) == blurs + 2u, "the glass kept a blur of the old bar");
+        // A bar sees what is under it and nothing else.
+        blurs = draw_bar(m, 100.0f, 60.0f, false);
+        CHECK(draw_bar(m, 100.0f, 80.0f, false) == blurs, "something beside the bar counted");
+        uint8_t alone[3];
+        memcpy(alone, pixel(m, 150, 20), 3u);
+        CHECK(pixel(m, 5, 50)[0] < 12u, "the light under the bar shines into it");
+        // One moves with what scrolls: the same stripes a point further look the same a point further.
+        uint8_t row[40];
+        for (uint32_t x = 0; x < 40u; x++) row[x] = pixel(m, 130u + x, 30)[0];
+        CHECK(draw_bar(m, 101.0f, 80.0f, false) == blurs + 1u);
+        for (uint32_t x = 0; x < 40u; x++) {
+            CHECK(abs(row[x] - pixel(m, 131u + x, 30)[0]) <= 3, "the blur has a grid at %u: %u and %u", x, row[x], pixel(m, 131u + x, 30)[0]);
+        }
+        // Another bar beside it changes nothing about it.
+        draw_bar(m, 100.0f, 80.0f, true);
+        for (int k = 0; k < 3; k++) CHECK(abs(alone[k] - pixel(m, 150, 20)[k]) <= 1, "one bar shines into another");
         // A word that is cut at another place looks different, although it lies where it did.
         blurs = draw_words(m, 50.0f);
         CHECK(draw_words(m, 50.0f) <= blurs + 1u);
@@ -137,6 +173,56 @@ int main(void) {
         (void)pixel(m, 0, 0);
         for (int i = 0; i < 50 && !(told && neighbor); i++) usleep(1000);
         CHECK(told == 1u && neighbor == 1u, "a group of glass fell apart");
+        // A lens makes what is under it smaller: AppKit's, 31 points tall, shows a track of 24 as a band of 17 or 18.
+        // Tabs have words on the track. The lens over them leaves the middle alone, and the one under them draws in
+        // the track, to 19 or 20.
+        const float parts[3] = { 0.0f, 1.0f, 3.0f };
+        const uint32_t least[3] = { 17u, 24u, 19u }, most[3] = { 18u, 24u, 20u };
+        for (int i = 0; i < 3; i++) {
+            QuadInst drop[3] = { rect(0, 0, W, H, 1, 1, 1), rect(20, 24, 200, 24, 0.2f, 0.2f, 0.2f), glass(80, 20.5f, 50, 31, 1u) };
+            drop[2].radii = (blood_f16x4){ 15.5f, 15.5f, 15.5f, 15.5f };
+            drop[2].border = (blood_f16x4){ parts[i], 0, 0, 1 };
+            drop[2].shadow[1] = 8;
+            show(m, drop, 3u);
+            uint32_t band = 0u;
+            for (uint32_t y = 22; y < 50u; y++) band += pixel(m, 105, y)[1] < 180u;
+            CHECK(band >= least[i] && band <= most[i], "lens %d shows a band of %u", i, band);
+        }
+        // The thumb of a slider leaves the track and its color alone but for a veil, and bends it only at the rim.
+        for (int held = 0; held < 2; held++) {
+            QuadInst thumb[3] = { rect(0, 0, W, H, 1, 1, 1), rect(20, 27, 85, 6, 0, 0, 1), glass(92.5f, 20, 25, 20, 1u) };
+            thumb[2].radii = (blood_f16x4){ 10, 10, 10, 10 };
+            thumb[2].border = (blood_f16x4){ 4 + held, 0, 0, 1 };
+            thumb[2].shadow[1] = 8;
+            show(m, thumb, 3u);
+            uint32_t tall = 0u;
+            for (uint32_t y = 21; y < 39u; y++) tall += pixel(m, 100, y)[2] < 180u;
+            CHECK(tall == 6u && pixel(m, 100, 30)[0] > 200u && pixel(m, 100, 30)[2] > 15u, "the thumb shows a track of %u", tall);
+            CHECK((pixel(m, 105, 40)[0] < 240u) == (held == 1), "the line around the thumb: %u", pixel(m, 105, 40)[0]);
+        }
+        // Sharp glass has the tone of frosted glass and shows stripes as they are. Each of these is in a band of its own,
+        // more than there are blurs, and none is looked at again while nothing under it changes.
+        for (int dark = 0; dark < 2; dark++) {
+            static QuadInst chosen[1 + 9 * 4];
+            uint32_t n = 0u;
+            chosen[n++] = rect(0, 0, W, H, 0, 0, 0);
+            for (uint32_t i = 0; i < 9u; i++) {
+                for (int k = 0; k < 3; k++) {
+                    chosen[n] = rect(4 + 44 * i + 12 * k, 30, 6, 40, 1, 1, 1);
+                    chosen[n++].flags = i * BAND;
+                }
+                chosen[n] = glass(4 + 44 * i, 38, 40, 24, i + 1u);
+                chosen[n].border = (blood_f16x4){ 6, 0, 0, 1 };
+                chosen[n].shadow[1] = (_Float16)(8u | (dark ? 1u : 0u));
+                chosen[n++].second_ink[3] = (_Float16)dark;
+            }
+            show(m, chosen, n);
+            uint32_t looks = show(m, chosen, n);
+            CHECK(show(m, chosen, n) == looks, "lenses at rest are looked at again");
+            uint8_t black = pixel(m, 4 + 352 + 21, 50)[1], white = pixel(m, 4 + 352 + 14, 50)[1];
+            if (dark) CHECK(abs(black - 32) <= 3 && abs(white - 185) <= 4, "dark: %u and %u", black, white);
+            else CHECK(abs(black - 133) <= 3 && abs(white - 253) <= 3, "light: %u and %u", black, white);
+        }
         // More glass than a frame has room for is plain.
         static QuadInst many[MANY];
         for (uint32_t i = 0; i < MANY; i++) many[i] = glass(0, 0, 10, 10, 1u);

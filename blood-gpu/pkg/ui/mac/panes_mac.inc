@@ -298,10 +298,7 @@ static bool panes_take_locked(MacShell *s, HostEvent *ev) {
     if (pointer_kind(ev->kind)) {
         // A pinch and a scroll come where the pointer is, and only the others say where that is.
         bool placed = ev->kind == UI_INBOX_EV_MOVE || ev->kind == UI_INBOX_EV_DOWN || ev->kind == UI_INBOX_EV_UP;
-        if (ev->kind == UI_INBOX_EV_MOVE && (ev->mods & PANE_POINTER_FREE)) {
-            ev->mods &= ~PANE_POINTER_FREE;
-            all->buttons = 0u;
-        }
+        if (ev->kind == UI_INBOX_EV_MOVE && (ev->mods & UI_MOVE_FREE)) all->buttons = 0u;
         if (placed) { all->at_x = ev->a; all->at_y = ev->b; }
         uint32_t button = 1u << (ev->mods >> 16u & 3u);
         Pane *p = all->buttons && placed ? pane_of(all->grabbed) : placed ? pane_at(s->handle, ev->a, ev->b) : pane_of(all->hovered);
@@ -351,7 +348,7 @@ static bool panes_take_locked(MacShell *s, HostEvent *ev) {
             (void)pane_event(p, *ev, NULL, 0);
             return true;
         case UI_EV_COMMIT: {
-            size_t n = ui_ime_commit_queue_peek_len(&s->ime_commits);
+            size_t n = ui_ime_commit_queue_pop(&s->ime_commits, NULL, 0); // Only says how long it is.
             uint8_t *bytes = n ? malloc(n) : NULL;
             if (!bytes) return true;
             n = ui_ime_commit_queue_pop(&s->ime_commits, bytes, n);
@@ -360,7 +357,7 @@ static bool panes_take_locked(MacShell *s, HostEvent *ev) {
             return true;
         }
         case UI_EV_PREEDIT:
-            p->marked = ev->mods && s->ime_preedit_len ? [NSData dataWithBytes:s->ime_preedit length:s->ime_preedit_len] : nil;
+            p->marked = ev->mods && s->ime_preedit.len ? [NSData dataWithBytes:ui_ime_buf_data(&s->ime_preedit) length:s->ime_preedit.len] : nil;
             (void)pane_event(p, *ev, p->marked.bytes, p->marked.length);
             return true;
         default: return false;
@@ -400,9 +397,9 @@ static void panes_move_caret(MacShell *s) {
         (void)pane_event(was, (HostEvent){ .kind = UI_EV_PREEDIT, .t_ns = t }, NULL, 0);
         pane_commit(was, (HostEvent){ .kind = UI_EV_COMMIT, .mods = UI_COMMIT_COMPOSED, .t_ns = t }, text.bytes, text.length);
     }
-    if (all->was_focused == 0uLL && s->ime_preedit_len > 0u) {
+    if (all->was_focused == 0uLL && s->ime_preedit.len > 0u) {
         pthread_mutex_lock(&s->mu);
-        uint32_t n = ui_ime_commit_queue_push(&s->ime_commits, (const uint8_t *)s->ime_preedit, s->ime_preedit_len);
+        uint32_t n = ui_ime_commit_queue_push(&s->ime_commits, (const uint8_t *)ui_ime_buf_data(&s->ime_preedit), s->ime_preedit.len);
         all->own_commit_ns = t;
         if (n && !inbox_push_locked(s, (HostEvent){ .kind = UI_EV_COMMIT, .mods = UI_COMMIT_COMPOSED, .a = (int32_t)n, .t_ns = t })) ui_ime_commit_queue_unpush(&s->ime_commits);
         pthread_mutex_unlock(&s->mu);
@@ -640,6 +637,7 @@ static void pane_ask(Pane *p, const PaneSays *says, const uint8_t *bytes) {
         return;
     }
     if (says->a == UI_ASK_SHEET) { pane_set_sheet(p, says, bytes); return; }
+    if (says->a == UI_ASK_FILL) { (void)ask_for(p->handle, UI_ASK_FILL, (uint64_t)says->b, bytes, says->len); return; }
     // A person can answer one after the other, but not hundreds.
     p->asks++;
     if (p->asks > PANE_ASKS_MAX || !ask_for(p->handle, (uint64_t)says->a, (uint64_t)says->b, bytes, says->len)) push_answer(p->handle, UI_ANSWER_DIALOG, 0u, (uint32_t)says->b);
@@ -672,7 +670,7 @@ static void pane_hear(Pane *p, PaneMessage *m) {
             break;
         }
         case PANE_CURSOR:
-            if (says->a < 0 || says->a > UI_CURSOR_RESIZE_NS) break;
+            if (says->a < 0 || says->a > UI_CURSOR_LAST) break;
             p->cursor = (uint32_t)says->a;
             if (s->panes->hovered == p->handle) { s->panes->cursor_stale = true; panes_settle(s); }
             break;

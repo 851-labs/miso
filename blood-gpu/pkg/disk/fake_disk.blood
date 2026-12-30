@@ -1,0 +1,154 @@
+/// A disk without a disk, for tests in virtual time: `std.sys.MemFs` has the files, and `FakeDiskControl.signal_change`
+/// is what other programs do to them. It has one watch.
+namespace disk
+
+/// "Something has that name", as `disk.m` says it.
+priv const EEXIST: i32 = 17
+priv const EINVAL: i32 = 22
+/// "Another file has the path by now".
+priv const ESTALE: i32 = 70
+priv fn errno_of_result(done: Result<(), std.sys.IoError>) -> i32 {
+    match done {
+        .Ok(_) => 0
+        .Err(error) => errno_of(error.kind)
+    }
+}
+/// Why the file `id` at this path can't be touched, or 0. Without an `id` it is any file.
+priv fn check_file(path: str, id: [u64]) -> i32 needs { std.sys.Fs } {
+    if !id.is_empty() && (id.len() != 2 || id[1] == 0) { return EINVAL }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(it) => if id.is_empty() || (id[0] == it.dev && id[1] == it.inode) { 0 } else { ESTALE }
+        .Err(error) => errno_of(error.kind)
+    }
+}
+/// Says that something changed in any of the folders.
+pub shareable service FakeDiskControl { fn signal_change() }
+pub layer FakeDisk: FileCalls, WatchCalls, FakeDiskControl needs { std.sys.Fs } {
+    let stirred: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let ended: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn signal_change() { stirred.release(1) }
+    fn rename(from: [u8], to: [u8], id: [u64]) -> i32 {
+        let (old, new) = (std.text.from_utf8_lossy(from), std.text.from_utf8_lossy(to))
+        if new.starts_with("$old/") { return EINVAL }
+        let refused = check_file(old, id)
+        if refused != 0 { return refused }
+        if (try std.sys.Fs.lstat(new)).is_ok() { return EEXIST }
+        errno_of_result(try std.sys.Fs.rename(old, new))
+    }
+    /// It has none of the Mac's. `FolderTrash` works on it.
+    fn trash(path: [u8], id: [u64], mut place: [u8], mut length: [u64]) -> i32 { -1 }
+    fn id(path: [u8], mut id: [u64]) -> i32 {
+        match try std.sys.Fs.lstat(std.text.from_utf8_lossy(path)) {
+            .Ok(it) => {
+                id[0] = it.dev
+                id[1] = it.inode
+                0
+            }
+            .Err(error) => errno_of(error.kind)
+        }
+    }
+    /// Its files have no metadata.
+    fn copy_metadata(from: [u8], to: [u8]) -> i32 {
+        for path in [from, to] {
+            let refused = check_file(std.text.from_utf8_lossy(path), [])
+            if refused != 0 { return refused }
+        }
+        0
+    }
+    fn copy(from: [u8], to: [u8]) -> i32 {
+        let (old, new) = (std.text.from_utf8_lossy(from), std.text.from_utf8_lossy(to))
+        let refused = check_file(old, [])
+        if refused != 0 { return refused }
+        if (try std.sys.Fs.lstat(new)).is_ok() { return EEXIST }
+        match try std.sys.Fs.copy_file(old, new) {
+            .Ok(_) => 0
+            .Err(error) => errno_of(error.kind)
+        }
+    }
+    fn watch_new() -> WatchHandle { WatchHandle { raw: 1 } }
+    fn watch_open(watch: WatchHandle, roots: [u8], seconds: f64) -> bool { true }
+    fn watch_paths(watch: WatchHandle, paths: [u8]) {}
+    fn watch_close(watch: WatchHandle) {}
+    fn watch_wait(watch: WatchHandle, mut out: [u8]) -> u64 {
+        stirred.acquire(1)
+        if ended.load(.SeqCst) { return 0 }
+        // Whatever it was, anything can have changed.
+        out[0] = '*'
+        1
+    }
+    fn watch_stop(watch: WatchHandle) {
+        ended.store(true, .SeqCst)
+        stirred.release(1)
+    }
+    fn watch_free(watch: WatchHandle) {}
+}
+/// A Mac without programs. Whoever asks whether one is there gets a no before it runs anything.
+pub layer NoProcesses: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(.NotFound, "")
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn has_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    // A file that can't be read doesn't have this text either.
+    (std.sys.Fs.read_text(path) ?? "nothing") == text
+}
+/// What the disk of the Mac and the one without a disk both have to do with the files in a new folder. Says what is
+/// wrong.
+priv fn contract_failures(top: str) -> Vec<str> needs { std.sys.Fs, FileCalls } fails { std.sys.IoError, MoveError } {
+    let seen: Vec<(str, bool)> = []
+    std.sys.Fs.make_dir_all("$top/in")?
+    for name in ["a", "b", "in/c"] { std.sys.Fs.write("$top/$name", std.bytes.of_str(name))? }
+    let (a, b) = (file_at("$top/a")?, file_at("$top/b")?)
+    seen.push(("two files are two", a != b))
+    seen.push(("nothing is no file", (try file_at("$top/none")) == .Err(.System(2))))
+
+    seen.push(("a taken name", (try rename("$top/a", "$top/b")) == .Err(.NameTaken)))
+    seen.push(("the name of a folder", (try rename("$top/a", "$top/in")) == .Err(.NameTaken)))
+    seen.push(("nothing to rename", (try rename("$top/none", "$top/new")) == .Err(.System(2))))
+    seen.push(("into no folder", (try rename("$top/a", "$top/none/a")) == .Err(.System(2))))
+    seen.push(("a folder into itself", (try rename("$top/in", "$top/in/x")) == .Err(.System(22))))
+    seen.push(("another file", (try rename_expected(b, "$top/a", "$top/new")) == .Err(.FileReplaced)))
+    let unknown = ExpectedFile.File { volume: 1, number: 0 }
+    seen.push(("no file at all", (try rename_expected(unknown, "$top/a", "$top/new")) == .Err(.System(22))))
+    seen.push(("nothing happened", has_text("$top/a", "a") && has_text("$top/b", "b") && has_text("$top/in/c", "in/c")))
+    rename_expected(a, "$top/a", "$top/in/a")?
+    seen.push(("a file stays the same", has_text("$top/in/a", "a") && file_at("$top/in/a")? == a))
+    rename("$top/in", "$top/out")?
+    seen.push(("a folder goes with all in it", has_text("$top/out/a", "a") && has_text("$top/out/c", "in/c")))
+
+    copy("$top/b", "$top/b2")?
+    seen.push(
+        ("a copy is another file", has_text("$top/b2", "b") && has_text("$top/b", "b") && file_at("$top/b2")? != b)
+    )
+    seen.push(
+        ("a copy takes no name", (try copy("$top/b", "$top/out/a")) == .Err(.NameTaken) && has_text("$top/out/a", "a"))
+    )
+    seen.push(("a copy of nothing", (try copy("$top/none", "$top/new")) == .Err(.System(2))))
+    copy_metadata("$top/b", "$top/b2")?
+    seen.push(("facts of nothing", (try copy_metadata("$top/none", "$top/b2")) == .Err(.System(2))))
+
+    provide { FolderTrash("$top/trash") } {
+        seen.push(("the Trash refuses another file", (try Trash.move_to_trash("$top/b2", b)) == .Err(.FileReplaced)))
+        seen.push(("the Trash says where", Trash.move_to_trash("$top/b2", .Any)? == .Some(
+            "$top/trash/0 b2"
+        ) && has_text("$top/trash/0 b2", "b")))
+        seen.push(("the Trash has nothing to take", (try Trash.move_to_trash("$top/b2", .Any)) == .Err(.System(2))))
+    }
+    [name.clone() for (name, is_right) in seen if !is_right]
+}
+test "the disk of the Mac keeps the contract" {
+    provide { std.sys.Host, Native, MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert contract_failures(std.sys.Fs.resolve(dir.path())?)? == []
+    }
+}
+test "the disk without a disk keeps the contract" {
+    provide { std.sys.MemFs, FakeDisk } { assert contract_failures("/top")? == [] }
+}

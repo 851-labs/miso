@@ -1,0 +1,186 @@
+/// Runs the program of a harness for one turn, and passes on what it says.
+namespace miso_code.server.turns
+
+/// How long one that was killed may take.
+priv const KILL_TIMEOUT_MS: u64 = 5_000
+
+/// Runs one turn after the other until they are cancelled. As many tasks do this as agents can work at once.
+/// `home` is the person's, of which no copies are made.
+///
+/// This server may end at any moment, and the next one goes on with the turn. So what it does is in this order: it
+/// writes `ResumeInfo`, then the chat with the name of the program, and only then the program begins. It says nothing
+/// to the program twice, as the supervisor knows all that was said. And what the program said is written down with the
+/// place up to which that is.
+pub fn run_turns(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>, home: str
+) needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
+} {
+    while move miso_code.server.state.next_turn(server) is .Some(turn) {
+        match run_turn(server, writer, turn, home) {
+            .Ended { reason, name } => {
+                miso_code.server.state.finish_turn(server, turn.run_id, reason)
+                // Without its folder nobody could go on, so the chat has to be written first. If that isn't possible
+                // now, the next server removes it.
+                if !name.is_empty() && save_chat(server, writer, turn.chat) is .None {
+                    miso_code.server.agent_process.remove_folder(
+                        turn_folder(writer.with({ p => p.data_folder() }), name)
+                    )
+                }
+            }
+            .NeverStarted => miso_code.server.state.restart_turn(server, turn)
+            .Detached => return
+        }
+    }
+}
+/// How it ended for this server.
+enum RunResult {
+    /// The program is gone. `reason` is empty unless the turn has no proper end.
+    Ended { reason: str, name: str }
+    /// An earlier server was about to start it, and it never ran.
+    NeverStarted
+    /// This server ends, and the program goes on.
+    Detached
+}
+priv fn run_turn(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    turn: miso_code.server.state.TurnJob
+    home: str
+) -> RunResult needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
+} {
+    let data = writer.with { p => p.data_folder() }
+    if turn.resumed_process is .Some(resumed) { return resume_turn(server, writer, turn, resumed, home) }
+    // It may have been stopped before it began.
+    if !miso_code.server.state.is_wanted(server, turn.run_id) { return .Ended { reason: "", name: "" } }
+    let before = snapshot_before_turn(server, turn, data, home)
+    if !miso_code.server.state.is_wanted(server, turn.run_id) { return .Ended { reason: "", name: "" } }
+    match move start_agent(server, writer, turn, before) {
+        .Failed { reason, name } => .Ended { reason, name }
+        .Started { process, request, password } => {
+            let name = request.message_uuid.clone()
+            let result = follow_agent(server, writer, turn, request, move process, password)
+            if result is .Detached { return result }
+            record_changes(server, turn.run_id, before)
+            .Ended { reason: result.reason(), name }
+        }
+    }
+}
+priv fn RunResult.reason(w: RunResult) -> str { if w is .Ended { reason, .. } { reason.clone() } else { "" } }
+
+priv linear enum StartResult {
+    Started {
+        process: miso_code.server.agent_process.AgentProcess, request: miso_code.server.harness.TurnRequest
+        password: str
+    }
+    /// Why it can't begin. With a name there may be a folder already.
+    Failed { reason: str, name: str }
+}
+/// Starts the program.
+priv fn start_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    turn: miso_code.server.state.TurnJob
+    before: FolderBefore
+) -> StartResult needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
+    miso_code.server.agent_process.SupervisorLauncher
+} {
+    let title = turn.request.harness.title()
+    if turn.program.is_empty() { return .Failed { reason: "$title isn’t installed on this Mac.", name: "" } }
+    let is_there = if (try std.sys.Fs.stat(turn.request.folder)) is .Ok(s) { s.kind is .Dir | .Symlink } else { false }
+    if !is_there { return .Failed { reason: "The folder ${turn.request.folder} isn’t there.", name: "" } }
+    let data = writer.with { p => p.data_folder() }
+    let request = turn.request.clone()
+    if !turn.files.is_empty() {
+        let (stored_files, attachments) = match try miso_code.server.images.prepare_attachments(
+            data, turn.chat, turn.files, request.harness
+        ) {
+            .Ok(both) => both
+            .Err(e) => return .Failed { reason: "The pasted image isn’t there any more: $e", name: "" }
+        }
+        request.files = attachments
+        miso_code.server.state.apply_output(
+            server, turn.run_id, [miso_code.server.harness.HarnessOutput { events: [.FilesStored(stored_files)] }]
+        )
+    }
+    let name = new_uuid()
+    let password = miso_code.server.opencode_http.new_password() ?? ""
+    if name.is_empty() || password.is_empty() { return .Failed { reason: "$title can’t be given a name.", name: "" } }
+    request.message_uuid = name.clone()
+    if (try write_resume_info(data, request, before)) is .Err(e) {
+        return .Failed { reason: "The turn can’t be saved: $e", name }
+    }
+    miso_code.server.state.set_process_name(server, turn, name)
+    // Its message must not wait any more when the agent gets it, also if this program ends a moment later.
+    if save_chat(server, writer, turn.chat) is .Some(reason) {
+        return .Failed { reason: "The chat can’t be saved: $reason", name }
+    }
+    let launch = miso_code.server.harness.launch(request)
+    let env = turn.env.clone()
+    if miso_code.server.harness.transport(request.harness) is .Http {
+        env.push(miso_code.server.opencode_http.password_env(password))
+    }
+    let program = miso_code.server.agent_process.Program {
+        path: turn.program.clone(), args: launch.args.clone(), env: .Some(move env), folder: turn.request.folder.clone()
+    }
+    match move (try miso_code.server.agent_process.start(turn_folder(data, name), launch.first_input, program)) {
+        .Ok(process) => .Started { process: move process, request: move request, password }
+        .Err(e) => .Failed { reason: "$title can’t be started: ${e.reason}", name }
+    }
+}
+/// Goes on with a turn whose program an earlier server started.
+priv fn resume_turn(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    turn: miso_code.server.state.TurnJob
+    resumed: miso_code.server.chats.TurnProcess, home: str
+) -> RunResult needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks
+    miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls
+} {
+    let name = resumed.process_name.clone()
+    let data = writer.with { p => p.data_folder() }
+    let interrupted = RunResult.Ended { reason: miso_code.server.chats.INTERRUPTED_TEXT, name: name.clone() }
+    let info = read_resume_info(data, name) ?? return interrupted
+    let process = match move (try miso_code.server.agent_process.reattach(turn_folder(data, name))) {
+        .Ok(process) => move process
+        .Err(e) => return if e.kind is .NeverStarted { .NeverStarted } else { interrupted }
+    }
+    // Nobody knows what it said meanwhile.
+    if !miso_code.server.harness.transport(turn.request.harness).can_resume() {
+        let process = move process
+        kill_and_wait(mut process)
+        miso_code.server.agent_process.AgentProcess.close(move process)
+        return interrupted
+    }
+    miso_code.server.state.mark_delivered(server, turn.chat, sent_steer_ids(process))
+    let result = follow_agent(server, writer, turn, info.request, move process, "")
+    if result is .Detached { return result }
+    record_changes(server, turn.run_id, restore_snapshot(server, info, data, home))
+    .Ended { reason: result.reason(), name: resumed.process_name.clone() }
+}
+/// Ends the program, and waits until it is gone.
+fn kill_and_wait(
+    mut process: miso_code.server.agent_process.AgentProcess
+) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    process.kill()
+    let deadline_ms = worker.now_ms() + KILL_TIMEOUT_MS
+    let last = std.bytes.Bytes.new()
+    while !(process.read(mut last) is .Ended) && worker.now_ms() < deadline_ms {
+        last.clear()
+        std.tasks.sleep(std.time.millis(5)) ?? return
+    }
+}
+
+/// A UUID, or nothing where there is no chance to be had.
+priv fn new_uuid() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) ?? return ""
+    b[6] = b[6] & 0x0f | 0x40
+    b[8] = b[8] & 0x3f | 0x80
+    let h = std.enc.hex_str(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}

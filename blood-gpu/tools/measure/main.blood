@@ -1,0 +1,166 @@
+/// Times clean and incremental builds on a fresh copy of the sources, in about a minute:
+/// sh scripts/tool.sh measure [runs]
+///
+/// An edit adds a new number to a section, so that the compiler sees new code and not only a new comment.
+namespace tools.measure
+
+/// How often a clean build is timed. The number of runs is for the others.
+priv const CLEAN_RUNS: u64 = 2
+/// How much of the end of what a failed build says is shown.
+priv const MAX_OUTPUT_BYTES: u64 = 4000
+
+@derive(Eq, Show) struct MeasureError { reason: str }
+
+/// A copy of the sources, with a cache of its own so that a clean build really is one.
+struct Copy { compiler: str, code: str, env: Vec<str> }
+struct Command { name: str, words: Vec<str> }
+
+priv fn release() -> Vec<str> { ["build", "pixelbook.main", "-o", "gallery"] }
+/// What is timed after an edit.
+priv fn commands() -> Vec<Command> {
+    let image: Vec<str> = ["build", "pixelbook.hot_reload", "--dev", "--emit", "dylib", "--state-type", "pixelbook.State"]
+    image.push("-o")
+    image.push("image.dylib")
+    [
+        Command { name: "check", words: ["check"] }
+        Command { name: "build", words: release() }
+        Command { name: "dev build", words: ["build", "pixelbook.main", "-o", "gallery-dev", "--dev"] }
+        Command { name: "hot image", words: image }
+    ]
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let words = tools.common.args()
+        let runs = if words.is_empty() { 3 } else { std.num.parse_u64(words[0]) ?? 0 }
+        if runs == 0 || words.len() > 1 {
+            std.sys.Stdio.eprintln("Usage: measure [runs]")
+            return 2
+        }
+        let result = try {
+            let load = words_of("sysctl", ["-n", "vm.loadavg"])?.split(" ").get_cloned(1) ?? ""
+            let whole = ((std.num.parse_f64(load) ?? 0.0) + 0.5).to_u64()
+            let cores = words_of("sysctl", ["-n", "hw.ncpu"])?
+            print_line("load average $whole on $cores cores")?
+            let clean: Vec<u64> = []
+            for _ in 0..CLEAN_RUNS { clean.push(clean_build()?) }
+            report("Clean build", clean)?
+            incremental(runs)?
+        }
+        if result is .Err(e) { return tools.common.print_error(e.reason) }
+        0
+    }
+}
+/// What a small program says, without the end of its line.
+priv fn words_of(program: str, args: [str]) -> str needs { std.sys.Process } fails { MeasureError } {
+    let r = tools.common.run(program, args)
+    if !r.is_success { fail MeasureError { reason: r.stderr.clone() } }
+    r.stdout.trim()
+}
+priv fn print_line(line: str) needs { std.sys.Stdio } fails { MeasureError } {
+    std.sys.Stdio.write_out("$line\n") catch { e => fail MeasureError { reason: "$e" } }
+}
+
+priv fn new_folder() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { MeasureError } {
+    std.r#test.TempDir.with_prefix("measure") catch { e => fail MeasureError { reason: "$e" } }
+}
+priv fn clean_build() -> u64 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { MeasureError } {
+    let folder = new_folder()?
+    // What stays of it is in a folder that the system clears.
+    defer { let _ = try std.r#test.TempDir.close(move folder) }
+    Copy.new(folder.path())?.time(release())?
+}
+priv fn incremental(runs: u64)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MeasureError } {
+    let folder = new_folder()?
+    // Here too the system clears what stays.
+    defer { let _ = try std.r#test.TempDir.close(move folder) }
+    Copy.new(folder.path())?.incremental(runs)?
+}
+priv fn Copy.new(folder: str) -> Copy needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { MeasureError } {
+    let root = tools.common.root()
+    let compiler = words_of("sh", ["$root/scripts/toolchain.sh"])?
+    // Both without links, as Blood sees them.
+    let folder = std.sys.Fs.resolve(folder) catch { e => fail MeasureError { reason: "$e" } }
+    let home = std.sys.Fs.resolve("$root/.toolchain") catch { e => fail MeasureError { reason: "$e" } }
+    let _ = words_of("rsync", ["-aL", "--exclude", ".toolchain", "--exclude", "build", "$root/", "$folder/code"])?
+    let ours: Vec<str> = ["HOME", "BLOOD_TOOLCHAIN", "BLOOD_CACHE_DIR"]
+    let env = ["$key=$value" for (key, value) in std.sys.Env.vars() if !ours.contains(key)]
+    env.push("HOME=$home/home")
+    env.push("BLOOD_TOOLCHAIN=local")
+    env.push("BLOOD_CACHE_DIR=$folder/cache")
+    let c = Copy { compiler, code: "$folder/code", env }
+    c.blood(["pkg", "fetch"])?
+    c
+}
+priv fn Copy.blood(c: Copy, words: [str]) needs { std.sys.Process } fails { MeasureError } {
+    let cmd = std.sys.command(c.compiler)
+    for w in words { cmd.args.push(w.clone()) }
+    cmd.cwd = c.code.clone()
+    cmd.env = .Some(c.env.clone())
+    let o = std.sys.Process.run_status(cmd) catch { e => fail MeasureError { reason: "$e" } }
+    if o.status is .Code(0) { return }
+    let said = "${o.stdout}${o.stderr}"
+    let from = said.floor_char_boundary(said.len() - std.num.min(said.len(), MAX_OUTPUT_BYTES))
+    fail MeasureError { reason: "${std.text.join([w.clone() for w in words], " ")} failed\n${said[from..]}" }
+}
+/// In nanoseconds.
+priv fn Copy.time(c: Copy, words: [str]) -> u64 needs { std.sys.Clock, std.sys.Process } fails { MeasureError } {
+    let began = std.sys.Clock.now()
+    c.blood(words)?
+    std.sys.Clock.now() - began
+}
+priv fn Copy.edit(c: Copy, file: str, number: u64) needs { std.sys.Fs } fails { MeasureError } {
+    let path = "${c.code}/$file"
+    let text = tools.common.read_text(path) ?? fail MeasureError { reason: "$file can’t be read" }
+    text.push("\npub fn measured_edit_$number() -> u64 { $number }\n")
+    std.sys.write_text(path, text) catch { e => fail MeasureError { reason: "$e" } }
+}
+priv fn Copy.incremental(c: Copy, runs: u64)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MeasureError } {
+    let all = commands()
+    for command in all { c.blood(command.words)? }
+    let same: Vec<u64> = []
+    for _ in 0..runs { same.push(c.time(release())?) }
+    report("Build, nothing changed", same)?
+    let number = 0u64
+    for (what, file) in [
+        ("pixelbook", "apps/pixelbook/sections/kit/foundations/motion.blood"), ("kit", "pkg/kit/motion.blood")
+    ] {
+        for command in all {
+            let times: Vec<u64> = []
+            for _ in 0..runs {
+                c.edit(file, number)?
+                number += 1
+                times.push(c.time(command.words)?)
+            }
+            report("Edit in $what, ${command.name}", times)?
+        }
+    }
+}
+
+priv fn report(name: str, times: Vec<u64>) needs { std.sys.Stdio } fails { MeasureError } {
+    print_line(times_text(name, times))?
+}
+priv fn times_text(name: str, times: Vec<u64>) -> str {
+    let sorted = times.clone()
+    sorted.sort()
+    let n = sorted.len()
+    let median = (sorted[(n - 1) / 2] + sorted[n / 2]) / 2
+    let start = "$name${" ".repeat(36 - std.num.min(name.len(), 36))}"
+    let middle = seconds(median)
+    let gap = " ".repeat(6 - std.num.min(middle.len(), 6))
+    "$start$gap$middle s   (${seconds(sorted[0])} to ${seconds(sorted[n - 1])}, $n runs)"
+}
+/// With two digits after the point.
+priv fn seconds(ns: u64) -> str {
+    let hundredths = (ns + 5_000_000) / 10_000_000
+    let rest = hundredths % 100
+    "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+test "a line has the median, the fastest and the slowest run" {
+    let line = times_text("Clean build", [3_004_000_000, 1_000_000_000, 12_345_000_000])
+    assert line == "Clean build                           3.00 s   (1.00 to 12.35, 3 runs)"
+    assert times_text("Two", [1_000_000_000, 2_000_000_000]).contains("  1.50 s ")
+}

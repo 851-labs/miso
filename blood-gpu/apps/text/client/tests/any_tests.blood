@@ -1,0 +1,510 @@
+/// Miso Text under anything a person and another program can do, in any order, on a disk that takes its time. What was
+/// typed is on the disk, in a tab, or was given up in so many words.
+namespace miso_text.client
+
+/// A call that the disk hasn't got to yet.
+enum Late {
+    Open(str), Close, List(str), Read(str), LetGo(str)
+    Save {
+        root: str, path: str, contents: miso_text.shared.project.FileContents
+        stamp: miso_text.shared.project.Fingerprint
+    }
+    Create { root: str, path: str, contents: miso_text.shared.project.FileContents }
+    Rename { root: str, by: miso_text.shared.project.Rename }
+    Make { root: str, path: str, what: miso_text.shared.project.NewKind }
+    Trash { root: str, path: str }, Restore { root: str, trashed: core.RequestId }, Reveal { root: str, path: str }
+    Names, Branch, Ignored(str), Recents, Forget(str)
+}
+/// Folders with files of the same names, and the requests and responses that are still open.
+struct SlowDisk {
+    folders: Vec<(str, miso_text.shared.project.samples.ProjectWorld)>
+    open: str = ""
+    asked: Vec<(core.RequestId, Late)> = []
+    said: Vec<miso_text.shared.project.ServerMessage> = []
+    made: u64 = 0
+    /// Our tickets for what is in the Trash, and those of the folder.
+    trashed: Vec<(core.RequestId, core.RequestId)> = []
+}
+fn SlowDisk.ask(mut d: SlowDisk, move call: Late) -> core.RequestId {
+    d.made += 1
+    let request_id = core.RequestId.new(d.made)
+    d.asked.push((request_id, move call))
+    request_id
+}
+fn SlowDisk.folder(d: SlowDisk, root: str) -> Option<u64> { d.folders.find_index({ f => f.0 == root }) }
+fn SlowDisk.text(d: SlowDisk, root: str, path: str) -> str {
+    let i = d.folder(root) ?? return ""
+    d.folders[i].1.text(path) ?? ""
+}
+/// Does the oldest call, or tells what another program did.
+fn SlowDisk.work(mut d: SlowDisk) {
+    if d.asked.is_empty() { d.asked.push((core.RequestId.new(0), .LetGo(""))) }
+    let (request_id, call) = d.asked.remove(0) catch { std.NotFound {} => return }
+    if call is .Open(root) && d.folder(root) is .Some(_) {
+        if d.open != root { d.in_folder(request_id, .Close) }
+        d.open = root.clone()
+    }
+    let closes = call is .Close
+    d.in_folder(request_id, move call)
+    if closes { d.open = "" }
+}
+fn SlowDisk.in_folder(mut d: SlowDisk, request_id: core.RequestId, move call: Late) {
+    // Without a project any folder can say so.
+    let i = d.folder(d.open) ?? 0
+    let world = std.mem.replace(mut d.folders[i].1, miso_text.shared.project.samples.ProjectWorld.new("", []))
+    let held = std.sync.Mutex.new(move world)
+    let news = provide { miso_text.shared.project.samples.ProjectMock(held) } {
+        // What another program did before comes first.
+        let before = miso_text.shared.project.ProjectMessages.take_messages()
+        match move call {
+            .Open(root) => { let _ = miso_text.shared.project.ProjectReader.open(root) }
+            .Close => miso_text.shared.project.ProjectReader.close()
+            .List(folder) => { let _ = miso_text.shared.project.ProjectReader.list(folder) }
+            .Read(path) => { let _ = miso_text.shared.project.ProjectReader.read(path) }
+            .LetGo(path) => miso_text.shared.project.ProjectReader.unwatch(path)
+            .Save { root, path, contents, stamp: fingerprint } => {
+                let _ = miso_text.shared.project.ProjectWriter.save(root, path, contents, fingerprint)
+            }
+            .Create { root, path, contents } => {
+                let _ = miso_text.shared.project.ProjectWriter.create(root, path, contents)
+            }
+            .Rename { root, by } => { let _ = miso_text.shared.project.ProjectWriter.rename(root, by) }
+            .Make { root, path, what } => {
+                let _ = miso_text.shared.project.ProjectWriter.create_empty(root, path, what)
+            }
+            .Trash { root, path } => d.trashed.push((request_id, miso_text.shared.project.Trash.trash(root, path)))
+            .Restore { root, trashed } => {
+                let known = d.trashed.find_index({ t => t.0 == trashed })
+                let theirs = match known { .Some(i) => d.trashed[i].1, .None => trashed }
+                let _ = miso_text.shared.project.ProjectWriter.restore(root, theirs)
+            }
+            .Reveal { root, path } => miso_text.shared.project.ProjectReader.reveal(root, path)
+            .Names => { let _ = miso_text.shared.project.ProjectReader.file_names() }
+            .Branch => { let _ = miso_text.shared.project.ProjectReader.branch() }
+            .Ignored(folder) => { let _ = miso_text.shared.project.ProjectReader.ignored_paths(folder) }
+            .Recents => { let _ = miso_text.shared.project.Recents.recents() }
+            .Forget(root) => { let _ = miso_text.shared.project.Recents.remove(root) }
+        }
+        before.append_move(miso_text.shared.project.ProjectMessages.take_messages())
+        move before
+    }
+    d.folders[i].1 = std.sync.Mutex.into_inner(move held)
+    for heard in move news {
+        let miso_text.shared.project.ServerMessage { request_id: known, event } = move heard
+        d.said.push(miso_text.shared.project.ServerMessage {
+            request_id: if known is .Some(_) { .Some(request_id) } else { .None }, event
+        })
+    }
+}
+layer SlowMock(held: view Mutex<SlowDisk>):
+    miso_text.shared.project.ProjectReader, miso_text.shared.project.ProjectWriter, miso_text.shared.project.Trash,
+    miso_text.shared.project.Recents, miso_text.shared.project.ProjectMessages
+{
+    fn open(root: str) -> core.RequestId { held.with { mut d => d.ask(.Open(root.clone())) } }
+    fn close() { let _ = held.with { mut d => d.ask(.Close) } }
+    fn list(folder: str) -> core.RequestId { held.with { mut d => d.ask(.List(folder.clone())) } }
+    fn read(path: str) -> core.RequestId { held.with { mut d => d.ask(.Read(path.clone())) } }
+    fn unwatch(path: str) { let _ = held.with { mut d => d.ask(.LetGo(path.clone())) } }
+    fn save(
+        root: str, path: str, contents: miso_text.shared.project.FileContents
+        fingerprint: miso_text.shared.project.Fingerprint
+    ) -> core.RequestId {
+        let (root, path, contents) = (root.clone(), path.clone(), contents.clone())
+        held.with { mut d => d.ask(.Save { root, path, contents, stamp: fingerprint }) }
+    }
+    fn create(root: str, path: str, contents: miso_text.shared.project.FileContents) -> core.RequestId {
+        held.with { mut d => d.ask(.Create { root: root.clone(), path: path.clone(), contents: contents.clone() }) }
+    }
+    fn rename(root: str, by: miso_text.shared.project.Rename) -> core.RequestId {
+        held.with { mut d => d.ask(.Rename { root: root.clone(), by: by.clone() }) }
+    }
+    fn create_empty(root: str, path: str, what: miso_text.shared.project.NewKind) -> core.RequestId {
+        held.with { mut d => d.ask(.Make { root: root.clone(), path: path.clone(), what }) }
+    }
+    fn trash(root: str, path: str) -> core.RequestId {
+        held.with { mut d => d.ask(.Trash { root: root.clone(), path: path.clone() }) }
+    }
+    fn restore(root: str, trashed: core.RequestId) -> core.RequestId {
+        held.with { mut d => d.ask(.Restore { root: root.clone(), trashed }) }
+    }
+    fn reveal(root: str, path: str) {
+        let _ = held.with { mut d => d.ask(.Reveal { root: root.clone(), path: path.clone() }) }
+    }
+    fn file_names() -> core.RequestId { held.with { mut d => d.ask(.Names) } }
+    fn branch() -> core.RequestId { held.with { mut d => d.ask(.Branch) } }
+    fn ignored_paths(folder: str) -> core.RequestId { held.with { mut d => d.ask(.Ignored(folder.clone())) } }
+    fn recents() -> core.RequestId { held.with { mut d => d.ask(.Recents) } }
+    fn remove(root: str) -> core.RequestId { held.with { mut d => d.ask(.Forget(root.clone())) } }
+    fn take_messages() -> Vec<miso_text.shared.project.ServerMessage> {
+        held.with { mut d => std.mem.replace(mut d.said, []) }
+    }
+}
+
+/// Words that a person typed, or that another program wrote.
+struct Words { root: str, path: str, text: str, theirs: bool = false, seen: bool = false, over: bool = false }
+struct Life {
+    s: State
+    disk: SlowDisk
+    names: miso_text.shared.symbols.samples.DefinitionsWorld = miso_text.shared.symbols.samples.DefinitionsWorld.new([])
+    words: Vec<Words> = [], made: u64 = 0, ended: bool = false
+}
+
+priv const ROOTS: [str; 2] = ["/one", "/two"]
+priv const PATHS: [str; 3] = ["a.txt", "b.txt", "in/a.txt"]
+
+priv fn life() -> Life {
+    let folders: Vec<(str, miso_text.shared.project.samples.ProjectWorld)> = [
+        (
+            root.clone(),
+            miso_text.shared.project.samples.ProjectWorld.new(root, [(path.clone(), .Text("same\n")) for path in PATHS])
+        )
+        for root in ROOTS
+    ]
+    let l = Life { s: State {}, disk: SlowDisk { folders: move folders } }
+    l.say(.Start)
+    l.say(.OpenFolder(ROOTS[0].clone()))
+    l.calm()
+    for path in PATHS { l.say(Msg.for_path(path, .Show)) }
+    l.calm()
+    l
+}
+fn Life.say(mut l: Life, move msg: Msg) {
+    if l.ended { return }
+    let held = std.sync.Mutex.new(std.mem.replace(mut l.disk, SlowDisk { folders: [] }))
+    // Nobody chooses a setting here.
+    let kept = std.sync.Mutex.new(settings.samples.SettingsWorld.new())
+    let named = std.sync.Mutex.new(
+        std.mem.replace(mut l.names, miso_text.shared.symbols.samples.DefinitionsWorld.new([]))
+    )
+    let typed = std.sync.Mutex.new(shell.Mailbox.new())
+    provide {
+        SlowMock(held), settings.samples.SettingsMock(kept), miso_text.shared.symbols.samples.DefinitionsMock(named)
+        shell.Shell.Test(typed)
+    } {
+        let done = on(mut l.s, move msg, ui.Cmds.new<Msg>())
+        while done.pop() is .Some(effect) { if effect is .Quit { l.ended = true } }
+    }
+    l.disk = std.sync.Mutex.into_inner(move held)
+    let _ = std.sync.Mutex.into_inner(move kept)
+    l.names = std.sync.Mutex.into_inner(move named)
+    let _ = std.sync.Mutex.into_inner(move typed)
+    l.look()
+}
+/// One click in the explorer.
+priv fn Life.preview(mut l: Life, path: str) {
+    let held = std.sync.Mutex.new(std.mem.replace(mut l.disk, SlowDisk { folders: [] }))
+    // Nobody chooses a setting here.
+    let kept = std.sync.Mutex.new(settings.samples.SettingsWorld.new())
+    provide { SlowMock(held), settings.samples.SettingsMock(kept) } {
+        let cmds = ui.Cmds.new<Msg>()
+        l.s.show(path, false, mut cmds)
+    }
+    l.disk = std.sync.Mutex.into_inner(move held)
+    let _ = std.sync.Mutex.into_inner(move kept)
+}
+/// Every request is done and its response is taken.
+priv fn Life.calm(mut l: Life) {
+    for _ in 0..200 {
+        l.disk.work()
+        let still = l.disk.said.is_empty()
+        l.say(.Project([]))
+        if still && l.disk.asked.is_empty() { return }
+    }
+}
+priv fn Life.in_tab(l: Life, w: Words) -> bool {
+    if l.ended || l.s.project.root != w.root { return false }
+    let .Some(i) = l.s.project.tabs.index_of(w.path) else { return false }
+    l.s.project.tabs.files()[i].text().buffer.to_str().contains(w.text)
+}
+/// Notes what has been on the disk, and what the person has seen.
+priv fn Life.look(mut l: Life) {
+    for i in 0..l.words.len() {
+        let there = l.in_tab(l.words[i])
+        if l.words[i].theirs { if there { l.words[i].seen = true } }
+        else if l.disk.text(l.words[i].root, l.words[i].path).contains(l.words[i].text) { l.words[i].over = true }
+    }
+}
+/// The person gives up what is only in these tabs.
+priv fn Life.give_up(mut l: Life, path: str) {
+    for w in mut l.words {
+        if !w.theirs && w.root == l.s.project.root && (path.is_empty() || w.path == path) { w.over = true }
+    }
+}
+priv fn Life.type_in(mut l: Life, path: str) {
+    let .Some(i) = l.s.project.tabs.index_of(path) else { return }
+    if !(l.s.project.tabs.files()[i].body() is .Text) { return }
+    l.made += 1
+    let text = "<${l.made}>"
+    l.say(Msg.for_path(path, .File(.Edit(.Text(text.clone())))))
+    let w = Words { root: l.s.project.root.clone(), path: path.clone(), text: move text }
+    if l.in_tab(w) { l.words.push(move w) }
+}
+/// The person takes back their last edit.
+priv fn Life.undo(mut l: Life, path: str) {
+    let before = [l.in_tab(w) for w in l.words]
+    l.say(Msg.for_path(path, .File(.Edit(.Key(.Char { ch: 'z' }, ui.Mods { cmd: true })))))
+    for i in 0..l.words.len() {
+        if !l.words[i].theirs && before[i] && !l.in_tab(l.words[i]) { l.words[i].over = true }
+    }
+}
+/// Another program writes the file.
+priv fn Life.write(mut l: Life, root: str, path: str) {
+    let i = l.disk.folder(root) ?? return
+    l.look()
+    l.made += 1
+    let text = "{${l.made}}"
+    // It replaces what is there, and that was its own choice.
+    for w in mut l.words { if w.theirs && w.root == root && w.path == path { w.over = true } }
+    l.disk.folders[i].1.write(path, "$text\n")
+    l.words.push(Words { root: root.clone(), path: path.clone(), text: move text, theirs: true })
+}
+priv fn Life.remove(mut l: Life, root: str, path: str) {
+    let i = l.disk.folder(root) ?? return
+    l.look()
+    for w in mut l.words { if w.theirs && w.root == root && w.path == path { w.over = true } }
+    l.disk.folders[i].1.remove(path)
+}
+/// The person chooses their own text over the one in the banner.
+priv fn Life.keep_mine(mut l: Life, path: str) {
+    if l.s.project.tabs.index_of(path) is .Some(i) && l.s.project.tabs.files()[i].disk() is .Changed { contents, .. } {
+        let theirs = contents.text.clone()
+        for w in mut l.words { if w.theirs && w.path == path && theirs.contains(w.text) { w.seen = true } }
+    }
+    l.say(Msg.for_path(path, .File(.KeepMyVersion)))
+}
+priv fn Life.read_again(mut l: Life, path: str) {
+    if l.s.project.tabs.index_of(path) is .Some(i) && l.s.project.tabs.files()[i].disk() is .Changed { .. } {
+        l.give_up(path)
+    }
+    l.say(Msg.for_path(path, .File(.Reload)))
+}
+priv fn Life.answer(mut l: Life, choice: SaveChoice) {
+    if !(l.s.leave_prompt.pending is .Some(w) && !w.waits_for_saves()) { return }
+    // Only what the alert named. A file that was being saved then wasn't in it.
+    let named = match l.s.leave_prompt.pending { .Some(w) => w.asked_files.clone(), .None => [] }
+    if choice is .Discard { for path in named { l.give_up(path) } }
+    l.say(.SaveAnswer(choice, l.s.leave_prompt.prompt_count))
+}
+/// What is wrong, or "".
+priv fn Life.fault(l: Life) -> str {
+    for w in l.words {
+        let there = l.disk.text(w.root, w.path).contains(w.text)
+        if w.theirs {
+            if !w.over && !w.seen && !there { return "words of another program are gone: ${w.text} from ${w.root}/${w.path}" }
+            continue
+        }
+        if !w.over && !l.in_tab(w) { return "typed words are gone: ${w.text} from ${w.root}/${w.path}" }
+        for root in ROOTS {
+            for path in PATHS {
+                if (root != w.root || path != w.path) && l.disk.text(root, path).contains(w.text) {
+                    return "typed words are in another file: ${w.text} from ${w.root}/${w.path} in $root/$path"
+                }
+            }
+        }
+    }
+    ""
+}
+
+test "what is typed is on the disk, in a tab, or given up in so many words" {
+    provide { std.sys.SystemEnv } {
+        random_tests.check_trials(name: "text-window", seed: 1001, trials: 1500) { mut t =>
+            let l = life()
+            let wrong = random_tests.run_steps(mut t, 70) { mut t =>
+                // The window is closed.
+                if l.ended { return "" }
+                let path = PATHS[t.pick(PATHS.len())].clone()
+                let root = ROOTS[t.pick(ROOTS.len())].clone()
+                let what = match t.pick(34) {
+                    0 | 1 | 2 | 3 | 4 | 5 => { l.type_in(path); "type $path" }
+                    6 | 7 => { l.say(Msg.for_path(path, .Show)); "show $path" }
+                    8 => { l.preview(path); "look at $path" }
+                    9 | 10 | 11 => { l.say(.Run(.Save)); "save" }
+                    12 | 13 => { l.write(root, path); "write $root/$path" }
+                    14 => { l.remove(root, path); "remove $root/$path" }
+                    15 => { l.keep_mine(path); "keep mine $path" }
+                    16 => { l.read_again(path); "read again $path" }
+                    17 => { l.say(Msg.for_path(path, .File(.Recreate))); "save anew $path" }
+                    18 => { l.say(Msg.for_path(path, .Close)); "close $path" }
+                    19 => { l.say(Msg.for_path(path, .CloseOthers)); "close others than $path" }
+                    20 => { l.say(.OpenFolder(root.clone())); "open $root" }
+                    21 => { l.say(.Run(.CloseFolder)); "close folder" }
+                    22 => { l.say(.Run(.Quit)); "quit" }
+                    23 => { l.answer(.Save); "answer Save" }
+                    24 => { l.answer(.Discard); "answer Don't Save" }
+                    25 => { l.answer(.Cancel); "answer Cancel" }
+                    26 => {
+                        let i = l.disk.folder(root) ?? 0
+                        l.disk.folders[i].1.save_error = if t.bool() { .Some(.DiskFull) } else { .None }
+                        "refuse $root"
+                    }
+                    27 => { l.calm(); "calm" }
+                    28 | 29 => { l.undo(path); "undo $path" }
+                    30 => { l.say(.Run(.Back)); "back" }
+                    31 => { l.say(.Run(.Forward)); "forward" }
+                    _ => { l.disk.work(); "work" }
+                }
+                t.show("did", what)
+                // Responses are taken now or later.
+                if t.bool() { l.disk.work() }
+                if t.bool() {
+                    l.say(.Project([]))
+                    t.show("did", "hear")
+                }
+                l.fault()
+            }
+            if !wrong.is_empty() { return wrong }
+            l.calm()
+            l.fault()
+        }
+    }
+}
+test "what is typed while another folder opens isn't lost" {
+    let l = life()
+    l.say(.OpenFolder(ROOTS[1].clone()))
+    l.type_in(PATHS[0])
+    l.calm()
+    assert l.fault() == ""
+}
+test "a save while another folder opens doesn't write into that folder" {
+    let l = life()
+    l.say(.OpenFolder(ROOTS[1].clone()))
+    l.type_in(PATHS[2])
+    l.say(.Run(.Save))
+    l.calm()
+    assert l.disk.text(ROOTS[1], PATHS[2]) == "same\n"
+}
+test "closing the folder while another one opens leaves a window that works" {
+    let l = life()
+    l.say(.OpenFolder(ROOTS[1].clone()))
+    l.say(.Run(.CloseFolder))
+    l.calm()
+    assert !l.s.has_project() || l.s.project.explorer.tree.name_of(PATHS[0]) is .Some(_)
+}
+test "a file with two kinds of line endings says that saving changes them" {
+    let l = life()
+    l.disk.folders[0].1.write(PATHS[0], "a\r\nb\nc\rd\n")
+    l.disk.work()
+    l.calm()
+    let i = l.s.project.tabs.index_of(PATHS[0]) ?? 0
+    assert l.s.project.tabs.files()[i].has_banner() == false
+    l.type_in(PATHS[0])
+    assert l.s.project.tabs.files()[i].has_banner()
+    l.say(Msg.for_path(PATHS[0], .File(.Recreate)))
+    l.calm()
+    assert l.s.project.tabs.files()[i].has_banner() == false && !l.disk.text(ROOTS[0], PATHS[0]).contains("\r")
+}
+test "a folder that takes its time says so, and the project stays if it can't be opened" {
+    let l = life()
+    l.say(.OpenFolder("/nowhere"))
+    assert l.s.opening_message().is_empty()
+    if l.s.opening is .Some(o) { l.say(.ShowOpening(o.request_id)) }
+    assert l.s.opening_message() == "Opening “nowhere”…"
+    l.calm()
+    assert l.s.opening_message().is_empty() && l.s.project.root == ROOTS[0]
+    l.type_in(PATHS[0])
+    assert l.s.project.tabs.files()[0].is_changed()
+}
+test "going to a file stops waiting for names that don't come" {
+    let l = life()
+    l.say(.Run(.GoToFile))
+    assert l.s.quick_open.labels().empty_text == "Reading the names…"
+    let t = l.s.quick_open.asked()
+    l.say(.Project(
+        [miso_text.shared.project.ServerMessage { request_id: t, event: .Failed { path: "", reason: .Missing } }]
+    ))
+    assert l.s.quick_open.labels().empty_text == "No matching files"
+}
+test "a text whose file can't be read any more is saved to a copy" {
+    let l = life()
+    l.disk.folders[0].1.write("in/a copy.txt", "taken")
+    l.type_in(PATHS[2])
+    let i = l.s.project.tabs.index_of(PATHS[2]) ?? 0
+    l.s.project.tabs.set_read_error(i, .NoPermission)
+    l.say(Msg.for_path(PATHS[2], .File(.SaveCopy)))
+    l.calm()
+    assert l.disk.text(ROOTS[0], "in/a copy 2.txt").contains(l.words[0].text)
+    assert l.s.project.tabs.files()[i].path() == "in/a copy 2.txt" && !l.s.project.tabs.files()[i].is_changed()
+}
+
+/// The alerts about files with edits, and what happens between one and its answer.
+@derive(Copy, Eq, Show, std.Variants) priv enum Exit { Folder, Other, Quit, Delete }
+@derive(Copy, Eq, Show, std.Variants) priv enum Since { SaveFailed, SaveFailsLater, Typed }
+priv const NAMED: str = "in/a.txt"
+priv const UNNAMED: str = "in/b.txt"
+/// Asks with edits in two files, of which the alert names one, and says yes once the other has changed.
+priv fn Life.answered_late(mut l: Life, how: Exit, since: Since) -> bool {
+    l.disk.folders[0].1.write(UNNAMED, "same\n")
+    l.say(Msg.for_path(UNNAMED, .Show))
+    l.calm()
+    if since != .Typed {
+        l.type_in(UNNAMED)
+        l.disk.folders[0].1.save_error = .Some(.DiskFull)
+        l.say(.Run(.Save))
+    }
+    l.type_in(NAMED)
+    match how {
+        .Folder => l.say(.Run(.CloseFolder)), .Other => l.say(
+            .OpenFolder(ROOTS[1].clone())
+        ), .Quit => l.say(.Run(.Quit))
+        .Delete => l.say(Msg.for_path("in", .Run(.Delete)))
+    }
+    let asks = l.s.leave_prompt.pending is .Some(w) && w.asked_files == [NAMED]
+    let round = l.s.leave_prompt.prompt_count
+    match since { .SaveFailed => l.calm(), .Typed => l.type_in(UNNAMED), .SaveFailsLater => {} }
+    l.give_up(NAMED)
+    l.say(.SaveAnswer(.Discard, round))
+    l.calm()
+    asks
+}
+test "Don't Save and Move to Trash give up only the files that the alert named" {
+    let wrong: Vec<str> = []
+    for how in Exit.values() {
+        for since in Since.values() {
+            let l = life()
+            let asks = l.answered_late(how, since)
+            if !asks { wrong.push("$how, $since: another question") }
+            if l.fault() != "" { wrong.push("$how, $since: ${l.fault()}") }
+        }
+    }
+    assert wrong == []
+}
+
+/// Names whose letters take one to four bytes, and one letter that is several. The length of one is inside a letter of
+/// another. "é" is here in both of its spellings.
+priv const SCRIPTS: [str; 9] = [
+    "README.md", "日本語.txt", "Привет.md", "한국어.txt", "👩‍👩‍👧.txt", "हिन्दी.md", "caf\u{e9}.txt", "cafe\u{301}.txt", "資料/日本.md"
+]
+@derive(Copy, Eq, Show, std.Variants) priv enum Fate { Shorter, Longer, Moved, Deleted, Folder, Left }
+test "files with names in any script are renamed, moved, deleted and left with all their tabs open" {
+    let wrong: Vec<str> = []
+    for name in SCRIPTS {
+        for fate in Fate.values() {
+            let l = life()
+            for one in SCRIPTS { l.disk.folders[0].1.write(one, "same\n") }
+            for one in SCRIPTS { l.say(Msg.for_path(one, .Show)) }
+            l.calm()
+            for one in SCRIPTS { l.type_in(one) }
+            let all = l.words.len()
+            let to = match fate {
+                .Shorter => "LICENSE", .Longer => "語 ${text_rules.file_name(name)}.txt", .Moved => "資料/new.md"
+                .Deleted | .Folder | .Left => ""
+            }
+            match fate {
+                .Shorter | .Longer | .Moved => l.say(.InProject(.Rename { from: name.clone(), to: to.clone() }))
+                .Deleted => l.say(Msg.for_path(name, .Run(.Delete)))
+                .Folder => l.say(Msg.for_path("資料", .Run(.Delete)))
+                .Left => l.say(.Run(.CloseFolder))
+            }
+            if l.s.leave_prompt.pending is .Some(_) { l.answer(.Discard) }
+            l.calm()
+            if to != "" { for w in mut l.words { if w.path == name { w.path = to.clone() } } }
+            let open = SCRIPTS.len() + PATHS.len()
+            let stay = match fate { .Shorter | .Longer | .Moved => open, .Deleted | .Folder => open - 1, .Left => 0 }
+            if all != SCRIPTS.len() || l.s.project.tabs.files().len() != stay {
+                wrong.push("$name, $fate: ${l.s.project.tabs.files().len()} tabs, not $stay")
+            }
+            if l.fault() != "" { wrong.push("$name, $fate: ${l.fault()}") }
+        }
+    }
+    assert wrong == []
+}

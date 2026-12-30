@@ -1,0 +1,168 @@
+/// The server that goes on without a window.
+namespace shell.server
+
+/// So many windows at once.
+priv const MAX_CLIENTS: u64 = 32
+/// How often it checks whether anybody needs it, and how often in a row nobody does before it ends.
+priv const IDLE_POLL_MS: i64 = 500
+priv const IDLE_CHECKS_BEFORE_EXIT: u64 = 20
+
+/// What the tasks wait for. Each `wait_for_client` is false when its task was cancelled.
+priv shareable service Signals {
+    /// There are messages for the window in this slot.
+    fn notify_client(client_slot: u64)
+    fn wait_for_client(client_slot: u64) -> bool
+    /// One of the shells did something.
+    fn notify_output()
+    fn wait_for_output() -> bool
+}
+priv layer Signals.New: Signals {
+    // One signal is enough for whoever checks after it. The last channel is for the output.
+    let all: Vec<std.sync.Channel<()>> = new_signals()
+    defer release_signals(move all)
+    fn notify_client(client_slot: u64) { let _ = all[client_slot].try_send(()) }
+    fn wait_for_client(client_slot: u64) -> bool { (try all[client_slot].recv()) is .Ok(_) }
+    fn notify_output() { let _ = all[MAX_CLIENTS].try_send(()) }
+    fn wait_for_output() -> bool { (try all[MAX_CLIENTS].recv()) is .Ok(_) }
+}
+priv fn new_signals() -> Vec<std.sync.Channel<()>> {
+    let all = Vec.new_linear<std.sync.Channel<()>>()
+    for _ in 0..MAX_CLIENTS + 1 { all.push_linear(std.sync.Channel.new<()>(1)) }
+    move all
+}
+priv fn release_signals(move all: Vec<std.sync.Channel<()>>) {
+    for signal in move all { std.sync.Channel.release(move signal) }
+}
+priv layer ClientWake(client_slot: u64): worker.Wake, remote.WakeSignal needs { Signals } {
+    fn notify() { Signals.notify_client(client_slot) }
+    fn wait() -> bool { Signals.wait_for_client(client_slot) }
+}
+priv layer OutputWake: worker.Wake needs { Signals } { fn notify() { Signals.notify_output() } }
+
+fn serve(daemon: remote.daemon.Daemon, exits_with_last_window: bool) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Stdio
+    std.tasks.Tasks, std.os.Libc, remote.ProcessStarter, pty.PtySys, shell.live.Native
+} {
+    let lock = match move (try daemon.lock()) {
+        .Ok(.Some(lock)) => move lock, .Ok(.None) => return 0, .Err(e) => return exit_with_error(e.reason)
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    // The time tells them from those of an earlier server, which a window may still have.
+    let host = match move (try shell.live.ShellHost.open((std.sys.Clock.wall().ns / 1_000_000).to_u64())) {
+        .Ok(host) => move host
+        .Err(e) => return exit_with_error("shells can’t run: $e")
+    }
+    defer shell.live.ShellHost.close(move host)
+    let store = std.sync.Mutex.new(shell.sessions.SessionStore.new())
+    defer close_shells(move store)
+    let listener = match move (try daemon.listen()) { .Ok(fd) => move fd, .Err(e) => return exit_with_error(e.reason) }
+    defer std.sys.Net.close_quiet(move listener)
+    let login_shell = shell.live.login_shell()
+    let is_outdated = std.sync.Atomic.new<bool>(false)
+    provide { Signals.New } {
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for client_slot in 0..MAX_CLIENTS {
+                all.push_linear(
+                    fork { serve_clients(daemon.hello, store, host, login_shell, listener, client_slot, is_outdated) }
+                )
+            }
+            all.push_linear(fork { provide { OutputWake } { shell.live.run_programs(host) } })
+            all.push_linear(fork { forward_shell_events(host, store) })
+            wait_until_idle(store, exits_with_last_window, is_outdated)
+            // The tasks wait for things that don't come any more. Terminals close with the process.
+            std.sys.Process.exit(0)
+            for t in move all { std.tasks.Task.cancel(move t) }
+        }
+    }
+    0
+}
+priv fn close_shells(move store: std.sync.Mutex<shell.sessions.SessionStore>) {
+    let _ = std.sync.Mutex.into_inner(move store)
+}
+/// Returns once nobody needs this server any more.
+priv fn wait_until_idle(
+    store: std.sync.Mutex<shell.sessions.SessionStore>, exits_with_last_window: bool, is_outdated: std.sync.Atomic<bool>
+) needs { std.tasks.Tasks } {
+    let idle: u64 = 0
+    while idle < IDLE_CHECKS_BEFORE_EXIT && !is_outdated.load(.SeqCst) {
+        std.tasks.sleep(std.time.millis(IDLE_POLL_MS)) ?? return
+        let is_idle = store.with { s => s.has_no_clients() && (exits_with_last_window || s.is_empty()) }
+        idle = if is_idle { idle + 1 } else { 0 }
+    }
+}
+/// Serves one window after the other.
+priv fn serve_clients(
+    hello: remote.Hello, store: std.sync.Mutex<shell.sessions.SessionStore>, host: shell.live.ShellHost
+    login_shell: shell.Command
+    listener: std.os.Fd, client_slot: u64, is_outdated: std.sync.Atomic<bool>
+) needs { std.sys.Net, std.tasks.Tasks, std.os.Libc, remote.ProcessStarter, Signals } {
+    remote.daemon.accept_clients(
+        listener, hello
+        { move connection =>
+            store.with { mut s => s.add_client(client_slot) }
+            provide { ClientWake(client_slot) } {
+                remote.serve_requests(
+                    move connection, shorten
+                    { move request =>
+                        handle_request(host, store, login_shell, client_slot, move request)
+                        true
+                    }
+                    { => store.with { mut s => (s.flush_id(client_slot), s.take_updates(client_slot)) } }
+                )
+            }
+            remove_client(host, store, client_slot)
+        }
+        // A newer app brings a newer server, unless this one has something to lose.
+        { reason =>
+            if reason is .VersionMismatch { .. } && store.with({ s => s.is_empty() }) {
+                is_outdated.store(true, .SeqCst)
+            }
+        }
+    )
+}
+priv fn handle_request(
+    host: shell.live.ShellHost, store: std.sync.Mutex<shell.sessions.SessionStore>, login_shell: shell.Command
+    client_slot: u64
+    move request: shell.sessions.Request
+) needs { Signals } {
+    let shell.sessions.Request { request_id, body } = move request
+    let is_flush = body is .Flush(_)
+    let body: shell.sessions.RequestBody = match move body {
+        .Open { group, command, stdio } => .Open {
+            group, command: shell.live.or_login_shell(command, login_shell), stdio
+        }
+        other => other
+    }
+    provide { shell.live.LocalShells(host) } { store.with { mut s => s.handle_request(client_slot, request_id, body) } }
+    if is_flush { Signals.notify_client(client_slot) }
+    notify_waiting_clients(store)
+}
+priv fn remove_client(
+    host: shell.live.ShellHost, store: std.sync.Mutex<shell.sessions.SessionStore>, client_slot: u64
+) needs { Signals } {
+    provide { shell.live.LocalShells(host) } { store.with { mut s => s.remove_client(client_slot) } }
+    notify_waiting_clients(store)
+}
+/// Passes on what the programs do, until its task is cancelled.
+priv fn forward_shell_events(
+    host: shell.live.ShellHost, store: std.sync.Mutex<shell.sessions.SessionStore>
+) needs { Signals } {
+    provide { shell.live.LocalShells(host) } { forward_all_events(store) }
+}
+priv fn forward_all_events(store: std.sync.Mutex<shell.sessions.SessionStore>) needs { Signals, shell.Shell } {
+    while Signals.wait_for_output() {
+        for h in move shell.Shell.take_events() { store.with { mut s => s.on_shell_event(move h) } }
+        notify_waiting_clients(store)
+    }
+}
+priv fn notify_waiting_clients(store: std.sync.Mutex<shell.sessions.SessionStore>) needs { Signals } {
+    for client_slot in store.with({ s => s.clients_with_updates() }) { Signals.notify_client(client_slot) }
+}
+/// Leaves the bytes out of a screen that is too long for a message.
+priv fn shorten(n: shell.sessions.ServerMessage) -> shell.sessions.ServerMessage {
+    match n {
+        .Screen { group, id, size, .. } => .Screen { group: group.clone(), id, size, bytes: [] }
+        .Opened { .. } | .Refused { .. } | .GroupShells { .. } | .Resized { .. } | .ShellEvent { .. } => n.clone()
+    }
+}

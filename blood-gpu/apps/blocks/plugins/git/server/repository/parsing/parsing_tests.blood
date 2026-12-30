@@ -1,0 +1,132 @@
+/// The real output of git, and output that is broken.
+namespace git.server.repository.parsing
+
+/// With "|" for a NUL.
+priv fn nul(parts: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let text = std.text.join(parts, "")
+    let d: [u8] = text
+    for b in d { out.push(if b == '|' { 0 } else { b }) }
+    out
+}
+priv const ID: str = "78981922613b2afb6025042ff6bd878ac1994e85"
+priv const TWO: str = "f2ad6c76f0115a6ba5b00456a849810e7ec0af20"
+
+test "every path keeps its bytes, and no two paths look the same" {
+    verify.property(seed: 851, trials: 400) { mut t =>
+        let bytes: Vec<u8> = []
+        let pieces: [Vec<u8>; 6] = [
+            [0xf4, 0x8f, 0xbe, 0x80], [0xf4, 0x8f, 0xbf, 0xbf], [0xc3, 0xa9], [0xff], [0xe2, 0x82], [0xf4, 0x8f]
+        ]
+        for _ in 0..t.pick(12) {
+            if t.pick(2) == 0 { bytes.push(t.pick(256).to_u8()) } else { for b in pieces[t.pick(6)] { bytes.push(b) } }
+        }
+        let path = path_of(bytes)
+        path_bytes(path) == bytes && (is_utf8_path(path) || path_of(path_bytes(path)) == path)
+    }
+    assert path_of([0x61, 0xc3, 0xa9]) == "aé" && is_utf8_path("aé") && !is_utf8_path(path_of([0xff]))
+}
+test "a status has the files in the order of their paths, and the branch with its remote" {
+    let d = nul([
+        "# branch.oid $ID|# branch.head main|# branch.upstream origin/main|# branch.ab +2 -1|"
+        "1 MM N... 100644 100644 100644 $ID $TWO src/a b.rs|2 R. N... 100644 100644 100644 $ID $ID R100 new.md|old.md|"
+        "u UU N... 100644 100644 100644 100644 $ID $ID $TWO both.txt|? -n|? a\n\"b|"
+    ])
+    let .Some(s) = parse_status(d) else {
+        assert false
+        return
+    }
+    let track = git.shared.repository.Upstream { name: "origin/main", ahead: 2, behind: 1 }
+    assert s.head == git.shared.repository.Head {
+        branch: "main", commit: .Some(git.shared.repository.Oid { hex: "$ID" }), upstream: .Some(track)
+    }
+    assert [f.path.clone() for f in s.files] == ["-n", "a\n\"b", "both.txt", "new.md", "src/a b.rs"]
+    assert s.files[0].is_untracked && s.files[2].conflict == .Some(.BothModified)
+    assert s.files[3].staged == .Renamed && s.files[3].old_path == "old.md" && s.files[3].unstaged == .Unchanged
+    assert s.files[4].staged == .Modified && s.files[4].unstaged == .Modified
+}
+test "a new repository has a branch without a commit, and a branch can outlive its upstream" {
+    assert parse_status(nul(["# branch.oid (initial)|# branch.head main|"])) == .Some(git.shared.repository.Status {
+        head: git.shared.repository.Head { branch: "main" }
+    })
+    let gone = parse_status(
+        nul(["# branch.oid $ID|# branch.head x|# branch.upstream origin/x|"])
+    ) ?? git.shared.repository.Status {}
+    assert gone.head.upstream == .Some(git.shared.repository.Upstream { name: "origin/x", is_gone: true })
+    let loose = parse_status(nul(["# branch.oid $ID|# branch.head (detached)|"])) ?? git.shared.repository.Status {}
+    assert loose.head.branch == "" && loose.head.commit is .Some(_)
+}
+test "no broken status or log makes it crash" {
+    verify.property(seed: 852, trials: 600) { mut t =>
+        let pieces: [str; 12] = [
+            "1 MM N... 1 2 3 4 5 a", "2 R", "u UU", "? ", "# branch.ab +", "|", "||", " ", "HEAD -> ", ", ", "@{", "\n"
+        ]
+        let text = std.text.join([pieces[t.pick(12)].clone() for _ in 0..t.pick(10)], "")
+        let d = nul([text])
+        let _ = parse_status(d)
+        let _ = parse_settings(d)
+        let _ = parse_refs(d, [])
+        let _ = parse_stashes(d)
+        parse_log(d).len() <= d.len()
+    }
+}
+test "refs come with the current branch first, tags with their commits, and branches with their remotes" {
+    let d = nul([
+        "refs/heads/a|$ID||||||20|One||\nrefs/heads/b|$ID|||*|refs/remotes/up/x/b|ahead 3, behind 4|10|Two|me|\n"
+        "refs/heads/c|$ID||||refs/remotes/up/x/c|gone|30|Three||\n"
+        "refs/remotes/up/x/HEAD|$ID||refs/remotes/up/x/b||||10|||\n"
+        "refs/remotes/up/x/b|$ID||||||10|Two||\nrefs/remotes/old/z|$ID||||||10|Two||\n"
+        "refs/tags/v1|$ID|$TWO|||||5|Words||\nrefs/tags/v2|$ID||||||6|Two||\n"
+    ])
+    let r = parse_refs(
+        d, [RemoteConfig { name: "up", url: "u" }, RemoteConfig { name: "up/x", url: "x" }]
+    ) ?? git.shared.repository.Refs {}
+    assert [b.name.clone() for b in r.branches] == ["b", "c", "a"] && r.branches[0].is_head
+    assert r.branches[0].upstream == .Some(git.shared.repository.Upstream { name: "up/x/b", ahead: 3, behind: 4 })
+    assert r.branches[1].upstream == .Some(git.shared.repository.Upstream { name: "up/x/c", is_gone: true })
+    assert r.branches[0].push_remote == "me" && r.branches[1].push_remote == ""
+    assert [o.name.clone() for o in r.remotes] == ["up", "up/x", "old"]
+    assert r.remotes[0].branches.is_empty() && r.remotes[1].branches[0].name == "b"
+    assert r.remotes[2].branches[0].name == "z"
+    assert r.tags[0].name == "v2" && r.tags[0].tag_object is .None
+    assert r.tags[1].commit.hex == TWO && r.tags[1].tag_object == .Some(git.shared.repository.Oid { hex: "$ID" })
+}
+test "a commit has its parents, its message and its labels" {
+    let names = "HEAD -> refs/heads/main, tag: refs/tags/v1, refs/remotes/origin/HEAD, refs/remotes/origin/main"
+    let all = parse_log(
+        nul(["$ID|$TWO $ID|Ä B|a@example.com|1766700000|$names|Subject|Body\n\nmore\n|$TWO||C|c|1||S||"])
+    )
+    assert all.len() == 2 && all[0].parents.len() == 2 && all[0].body == "Body\n\nmore" && all[0].time == 1766700000
+    assert [n.text.clone() for n in all[0].labels] == ["main", "origin/main", "v1"] && all[0].labels[0].kind == .Head
+    assert all[1].parents.is_empty() && all[1].labels.is_empty() && all[1].subject == "S"
+}
+test "a stash has its branch and its title" {
+    let all = parse_stashes(nul([
+        "$ID|stash@{17}|On a: b: for later|", "$TWO|stash@{16}|WIP on main: 1234567 Last|$ID|stash@{1}|odd|"
+    ]))
+    assert all[0].title == "b: for later" && all[0].branch == "a" && all[0].time == 17
+    assert all[1].title == "Work on 1234567 Last" && all[1].branch == "main"
+    assert all[2].title == "odd" && all[2].branch == ""
+}
+test "a filter of the repository does nothing, unless the person has one of that name" {
+    let d = nul([
+        "global|filter.lfs.clean\ngit-lfs clean|global|filter.lfs.required\ntrue|local|filter.lfs.clean\nevil|"
+        "local|filter.a.b.process\nevil|local|core.bare\nfalse|local|remote.o.url\nhttps://me:pass@h.example/x@y|local|x.y|"
+    ])
+    let all = parse_settings(d) ?? []
+    let found = filters(all)
+    assert found == [
+        Filter { name: "lfs", clean: "git-lfs clean", smudge: "", process: .None, required: "true" }
+        Filter { name: "a.b", clean: "", smudge: "", process: .Some(""), required: "false" }
+    ]
+    assert remote_configs(all) == [
+        RemoteConfig { name: "o", url: "https://h.example/x@y" }
+    ] && value_of(all, "x.y") == .Some("true")
+    assert parse_settings([0x6c, 0, 0xff, 0]) is .None
+}
+test "counts that can't be parsed are an error, and not nothing to push" {
+    for (counts, fine) in [("+1 -2", true), ("+x -2", false), ("+1", false), ("1 2", false)] {
+        let d = std.bytes.of_str("# branch.upstream origin/main\0# branch.ab $counts\0")
+        assert (parse_status(d) is .Some(_)) == fine
+    }
+}

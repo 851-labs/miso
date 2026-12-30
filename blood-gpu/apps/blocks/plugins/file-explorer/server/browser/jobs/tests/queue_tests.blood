@@ -1,0 +1,89 @@
+/// What waits for the workers of the file explorer, without a disk.
+namespace file_explorer.server.browser.jobs
+
+fn no_shop() -> JobRunner {
+    JobRunner { files: file_explorer.server.browser.mac.SandboxHandle.none(), data: "/nowhere", process: 1 }
+}
+
+test "a job without room is refused before it begins, and one that was asked about goes first" {
+    let store = worker.new_test_state<JobStore, file_explorer.shared.browser.ServerMessage>(JobStore {})
+    let recovery = std.sync.Mutex.new(file_explorer.server.browser.storage.RecoveryNote {})
+    let wake_channel = std.sync.Channel.new<()>(4)
+    let m = SharedState { store, recovery }
+    let refused: u64 = 0
+    for n in 1..worker.MAX_QUEUED_JOBS + 1 {
+        if m.queue_job(Job.of(.new(n), .Trash([]), []), wake_channel) is .Some(_) { refused += 1 }
+    }
+    let answer = m.queue_job(Job.of(.new(5000), .Trash([]), []), wake_channel)
+    // It was put aside with a question, and now the person answers although everything is full.
+    let asked = Job.of(.new(7000), .Trash([]), [])
+    let bring = Transfer { from: "/a", to: "/b", is_copy: true }
+    let seen = file_explorer.shared.browser.FileVersion { path: "/a", id: file_explorer.shared.browser.FileId {} }
+    asked.state = .AwaitingAnswer(
+        PendingConflict { transfer: bring, incoming: seen.clone(), existing: seen, conflict_type: .Files }
+    )
+    store.with { mut a => a.state.queue.awaiting_answer.push(asked) }
+    no_shop().resume_job(m, .new(7000), .Some((.Skip, false)), wake_channel)
+    let (first, second) = (m.next_job(), m.next_job())
+    let left = store.with { a => (a.state.queue.waiting.len(), a.state.queue.awaiting_answer.len()) }
+    let signals: u64 = 0
+    while wake_channel.try_recv() is .Ok(_) { signals += 1 }
+    std.sync.Channel.release(move wake_channel)
+    let _ = std.sync.Mutex.into_inner(move recovery)
+    worker.release_state<JobStore, file_explorer.shared.browser.ServerMessage>(move store)
+    assert refused == 0 && signals == 4
+    assert answer is .Some(h) && h.request_id == .Some(.new(5000)) && h.event is .JobFinished(o)
+        && o.errors.len() == 1 && o.errors[0].reason == .TooManyRequests && o.changes.is_empty()
+    assert first is .Some(j) && j.request_id == .new(7000) && j.state is .Answered { choice, .. } && choice == .Skip
+    assert second is .Some(j) && j.request_id == .new(1)
+    assert left == (worker.MAX_QUEUED_JOBS - 1, 0)
+}
+
+test "a busy app hears once how far a copy is, and nothing of a job that has ended" {
+    provide { worker.Wake.Silent } {
+        let (
+            near, way
+        ) = worker.open_ends<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>()
+        let heard: Vec<file_explorer.shared.browser.ServerMessage> = []
+        let late: u64 = 0
+        if move (try way.recv()) is .Ok(far) {
+            let (jobs, store) = worker.WorkerEnd.split<file_explorer.shared.browser.Request,
+            file_explorer.shared.browser.ServerMessage, JobStore>(move far, JobStore {})
+            let recovery = std.sync.Mutex.new(file_explorer.server.browser.storage.RecoveryNote {})
+            let m = SharedState { store, recovery }
+            store.with { mut a => a.state.queue.update_progress(Job.of(.new(1), .Trash([]), [])) }
+            for bytes in 1..100u64 {
+                report_copy_progress(
+                    m, file_explorer.server.browser.mac.DiskEvent {
+                        kind: .Copied, request_id: .new(1), flags: 0, numbers: [bytes, 0], text: []
+                    }
+                )
+            }
+            heard = near.take_events_if({ _ => true })
+            store.with { mut a => a.state.queue.running = [] }
+            report_copy_progress(
+                m, file_explorer.server.browser.mac.DiskEvent {
+                    kind: .Copied, request_id: .new(1), flags: 0, numbers: [100, 0], text: []
+                }
+            )
+            late = near.take_events_if({ _ => true }).len()
+            let _ = std.sync.Mutex.into_inner(move recovery)
+            worker.release_state<JobStore, file_explorer.shared.browser.ServerMessage>(move store)
+            worker.JobReceiver.release<
+                file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage
+            >(
+                move jobs
+            )
+        }
+        worker.ClientEndState.release<
+            file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage
+        >(
+            move near
+        )
+        worker.close_worker_end<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>(
+            move way
+        )
+        assert heard.len() == 1 && heard[0].event is .Progress(p) && p.bytes == 99
+        assert late == 0
+    }
+}

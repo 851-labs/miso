@@ -1,0 +1,224 @@
+/// Fetches, pulls and pushes. Git logs in by itself, as in a terminal: with the keys that `ssh` has, or with what its
+/// credential helper keeps. Nobody can type a password here, so a remote that asks for one is an error.
+namespace git.server.repository.remotes
+
+/// In a sandbox no remote is outside of it: a trial can't push to a repository that somebody works in.
+priv fn check_remote_in_sandbox(mut s: git.server.repository.session.Session, remote: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    if s.sandbox().is_whole_disk() { return }
+    for how in ["--all", "--push"] {
+        let a = s.query(["remote", "get-url", "--all", how.clone(), remote.clone()], { => true })?
+        if a.exit_code != 0 { fail git.server.repository.session.query_error(a) }
+        for url in std.text.from_utf8_lossy(a.stdout).lines() {
+            if !url.starts_with("/") || !s.sandbox().contains(url) {
+                fail git.server.repository.session.error(.Git, "A trial reaches no remote outside of it.")
+            }
+        }
+    }
+}
+/// The names of the remotes in the settings.
+priv fn remote_names(s: git.server.repository.session.Session) -> Vec<str> {
+    match s.repository() {
+        .Some(o) => [r.name.clone() for r in git.server.repository.parsing.remote_configs(o.settings)], .None => []
+    }
+}
+priv fn is_exact_remote(name: str) -> bool {
+    !name.is_empty() && !name.starts_with("-") && git.server.repository.parsing.is_utf8_path(name)
+}
+pub fn run_with_remote(mut s: git.server.repository.session.Session, move words: Vec<str>, move logged_args: Vec<str>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let a = s.change(move words, [], move logged_args, .Fails, .Remotes)?
+    if a.exit_code != 0 { fail remote_error(a) }
+}
+/// The error of a remote. Its address can have a password in it.
+priv fn remote_error(a: git.server.repository.session.GitOutput) -> git.shared.repository.GitError {
+    for (kind, all) in [
+        (git.shared.repository.GitErrorKind.NonFastForward, ["(fetch first)", "(non-fast-forward)"])
+        (.AlreadyExists, ["(already exists)", "would clobber existing tag"])
+        (.NotFound, ["remote ref does not exist", "does not appear to be a git repository"])
+        (
+            .AuthenticationFailed, ["could not read Username", "could not read Password"]
+        ), (.AuthenticationFailed, ["Authentication failed", "Permission denied ("])
+        (.AuthenticationFailed, ["Host key verification failed", "unable to read askpass"])
+        (
+            .RemoteUnreachable, ["Could not resolve host", "Couldn't connect to"]
+        ), (.RemoteUnreachable, ["Connection refused", "timed out"])
+        (.RemoteUnreachable, ["Network is unreachable", "Operation too slow"])
+    ] {
+        if all.any({ words => a.stderr.contains(words) }) { return git.server.repository.session.error(kind) }
+    }
+    if a.stderr.contains("(stale info)") {
+        return git.server.repository.session.error(
+            .Outdated, "Somebody pushed there since the last fetch. Fetch, and look again. Nothing happened."
+        )
+    }
+    let f = git.server.repository.session.change_error(a)
+    f.text = git.server.repository.session.without_logins(f.text)
+    f
+}
+
+/// Fetches from each remote by itself, so that one that can't be reached doesn't hide what the others have.
+pub fn fetch(mut s: git.server.repository.session.Session)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    s.require_ready_to_change()?
+    // The settings can have changed since the last read.
+    let _ = s.status({ => true })?
+    let all = remote_names(s)
+    if all.is_empty() { fail git.server.repository.session.error(.NotFound, "This repository has no remote.") }
+    let first: Option<git.shared.repository.GitError> = .None
+    for name in all {
+        try { fetch_one(mut s, name)? } catch {
+            git.shared.repository.GitError { kind, text } => if first is .None || kind == .AuthenticationFailed {
+                first = .Some(git.server.repository.session.error(kind, text))
+            }
+            _ => ?
+        }
+    }
+    if first is .Some(f) { fail f.clone() }
+}
+priv fn fetch_one(mut s: git.server.repository.session.Session, remote: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    if !is_exact_remote(remote) { fail git.server.repository.session.error(.NotFound) }
+    check_remote_in_sandbox(mut s, remote)?
+    // An automatic fetch can bring the same commits at the same time. Then git finds the branch moved already.
+    for _ in 0..2 {
+        let words: Vec<str> = ["fetch", "--no-recurse-submodules", remote.clone()]
+        let a = s.change(move words, [], ["fetch", remote.clone()], .Fails, .Remotes)?
+        if a.exit_code == 0 { return }
+        if !a.stderr.contains("cannot lock ref") { fail remote_error(a) }
+    }
+    fail git.server.repository.session.error(.Locked)
+}
+/// Fetches, and merges the upstream into the current branch.
+pub fn pull(mut s: git.server.repository.session.Session, into: git.shared.repository.HeadState)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    s.require_ready_to_change()?
+    let now = s.status({ => true })?.head_state()
+    if now.operation != .None { fail git.server.repository.session.error(.Git, "Something else has to end first.") }
+    git.server.repository.session.require_unchanged(into.outdated_error(now))?
+    let remote = s.setting("branch.${now.branch}.remote") ?? ""
+    if now.branch.is_empty() || remote.is_empty() {
+        fail git.server.repository.session.error(.NotFound, "This branch follows none of a remote.")
+    }
+    // A "." is this repository itself.
+    if remote != "." { fetch_one(mut s, remote)? }
+    let a = s.query(["rev-parse", "--symbolic-full-name", "@{upstream}"], { => true })?
+    let full = std.text.from_utf8_lossy(a.stdout).trim().clone()
+    let tip: git.shared.repository.Revision = if full.starts_with("refs/remotes/") { .Remote(full[13..].clone()) }
+        else if full.starts_with("refs/heads/") { .Branch(full[11..].clone()) }
+        else { fail git.server.repository.session.error(.NotFound, "The branch that this one follows is gone.") }
+    let there = s.commit_of(full)? ?? fail git.server.repository.session.error(.NotFound)
+    let counts = s.query(["rev-list", "--left-right", "--count", "HEAD...$full"], { => true })?
+    if counts.exit_code != 0 { fail git.server.repository.session.query_error(counts) }
+    let both = std.text.from_utf8_lossy(counts.stdout).trim().split("\t")
+    if both.len() != 2 {
+        fail git.server.repository.session.error(.Git, git.server.repository.session.UNPARSABLE_OUTPUT)
+    }
+    if both[1] == "0" { return }
+    if both[0] != "0" && s.setting("pull.ff") == .Some("only") {
+        fail git.server.repository.session.error(
+            .Git, "Both have new commits, and your settings only let git pull without a merge."
+        )
+    }
+    let from = git.shared.repository.ResolvedRevision { revision: tip, commit: there }
+    if pulls_by_rebase(s, now.branch)? {
+        git.server.repository.merge_and_rebase.edit_history(mut s, .Rebase(from), into)?
+    }
+        else { git.server.repository.merge_and_rebase.merge(mut s, from, into)? }
+}
+/// Whether the person's settings ask for a rebase.
+priv fn pulls_by_rebase(
+    s: git.server.repository.session.Session, branch: str
+) -> bool fails { git.shared.repository.GitError } {
+    let how = std.text.lower(s.setting("branch.$branch.rebase") ?? s.setting("pull.rebase") ?? "false")
+    if how is "merges" | "m" { fail git.server.repository.session.error(
+        .Git, "Your settings keep merges when git pulls. Do that in a terminal."
+    ) }
+    !(how is "false" | "no" | "off" | "0" | "")
+}
+/// The remote refuses commits that aren't based on its own. Only with `to.overwritten_commit` git overwrites those, and
+/// the remote itself compares then, so commits that somebody pushed since are safe.
+pub fn push(
+    mut s: git.server.repository.session.Session, branch: git.shared.repository.ResolvedRevision
+    to: git.shared.repository.PushTarget
+)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let .Branch(name) = branch.revision else { fail git.server.repository.session.error(.NotFound) }
+    if !git.server.repository.session.is_valid_ref_name(name) || !git.server.repository.session.is_valid_ref_name(
+        to.branch
+    )
+        || !is_exact_remote(to.remote) { fail git.server.repository.session.error(.NotFound) }
+    s.require_ready_to_change()?
+    let _ = s.status({ => true })?
+    if !remote_names(s).contains(to.remote) { fail git.server.repository.session.error(.NotFound) }
+    s.require_same_commit(branch)?
+    check_remote_in_sandbox(mut s, to.remote)?
+    let words: Vec<str> = ["push", "--no-force", "--recurse-submodules=no"]
+    if to.overwritten_commit is .Some(old) { words.push(force_with_lease(to.branch, old)?) }
+    if to.sets_upstream { words.push("--set-upstream") }
+    words.push(to.remote.clone())
+    words.push("refs/heads/$name:refs/heads/${to.branch}")
+    let logged_args: Vec<str> = if to.sets_upstream { ["push", "-u"] } else { ["push"] }
+    if to.overwritten_commit is .Some(_) { logged_args.push("--force-with-lease") }
+    logged_args.push(to.remote.clone())
+    logged_args.push(name.clone())
+    run_with_remote(mut s, move words, move logged_args)?
+}
+/// Git overwrites the branch there only if it is still at this commit.
+priv fn force_with_lease(branch: str, old: git.shared.repository.Oid) -> str fails { git.shared.repository.GitError } {
+    "--force-with-lease=refs/heads/$branch:${git.server.repository.session.valid_commit_id(old)?}"
+}
+pub fn push_tag(mut s: git.server.repository.session.Session, t: git.shared.repository.Tag, remote: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    if !git.server.repository.session.is_valid_ref_name(t.name) || !is_exact_remote(remote) {
+        fail git.server.repository.session.error(.NotFound)
+    }
+    let seen = git.server.repository.session.valid_commit_id(t.tag_object ?? t.commit.clone())?
+    s.require_ready_to_change()?
+    let _ = s.status({ => true })?
+    if !remote_names(s).contains(remote) { fail git.server.repository.session.error(.NotFound) }
+    let name = "refs/tags/${t.name}"
+    let now = s.query(["rev-parse", "--verify", "--quiet", name.clone()], { => true })?
+    if now.exit_code != 0 { fail git.server.repository.session.error(.NotFound) }
+    if std.text.from_utf8_lossy(now.stdout).trim() != seen {
+        git.server.repository.session.require_unchanged(
+            git.shared.repository.outdated("The tag “${t.name}” is another one by now.")
+        )?
+    }
+    check_remote_in_sandbox(mut s, remote)?
+    let words: Vec<str> = [
+        "push", "--no-force", "--no-follow-tags", "--recurse-submodules=no", remote.clone(), "$name:$name"
+    ]
+    run_with_remote(mut s, move words, ["push", remote.clone(), t.name.clone()])?
+}
+pub fn delete_remote_branch(
+    mut s: git.server.repository.session.Session, branch: git.shared.repository.ResolvedRevision
+)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let .Remote(name) = branch.revision else { fail git.server.repository.session.error(.NotFound) }
+    s.require_ready_to_change()?
+    let _ = s.status({ => true })?
+    let all = git.shared.repository.Refs {
+        remotes: [git.shared.repository.Remote { name: n.clone(), url: "" } for n in remote_names(s)]
+    }
+    let (remote, short) = all.split_remote_branch(name) ?? fail git.server.repository.session.error(.NotFound)
+    if !git.server.repository.session.is_valid_ref_name(short) || !is_exact_remote(remote) {
+        fail git.server.repository.session.error(.NotFound)
+    }
+    s.require_same_commit(branch)?
+    check_remote_in_sandbox(mut s, remote)?
+    let words: Vec<str> = [
+        "push", "--no-follow-tags", "--recurse-submodules=no", force_with_lease(
+            short, branch.commit
+        )?, remote.clone(), ":refs/heads/$short"
+    ]
+    run_with_remote(mut s, move words, ["push", remote, "--delete", short])?
+}

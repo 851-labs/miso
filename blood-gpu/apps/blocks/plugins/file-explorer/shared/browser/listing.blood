@@ -1,0 +1,108 @@
+/// The items at a location, as far as they are known.
+namespace file_explorer.shared.browser
+
+/// `Loading`: more pieces may follow. After `Complete` only changes do.
+@derive(Copy, Eq, Show) pub enum ListingState { Loading, Complete, Failed(FileErrorKind) }
+/// What came for one open listing. `items` are in no order, and `rows` say in which one they are shown.
+pub struct Listing {
+    pub request_id: core.RequestId
+    pub state: ListingState = .Loading
+    pub items: Vec<Item> = []
+    pub rows: Rows = Rows {}
+    /// A search found more than this.
+    pub is_truncated: bool = false
+    pub volume_space: Option<VolumeSpace> = .None
+    /// Where each path is in `items`.
+    priv index_by_path: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+}
+pub fn Listing.new(request_id: core.RequestId) -> Listing { Listing { request_id } }
+/// Its place in `items`.
+pub fn Listing.find(l: Listing, path: str) -> Option<u64> {
+    l.index_by_path.get_cloned(path)
+}
+
+/// Whether anything is different now. `FolderMoved` is the owner's too, who knows the folder: the paths here are new
+/// after it.
+pub fn Listing.apply_message(mut l: Listing, h: ServerMessage) -> bool {
+    if h.request_id != .Some(l.request_id) { return false }
+    match h.event {
+        .Listed { items, is_complete: whole, is_truncated: cut, rows } => {
+            for i in items { l.upsert(i.clone()) }
+            l.rows = rows.clone()
+            l.is_truncated = cut
+            // After a failure too: a listing can be opened again with the same request id.
+            l.state = if whole { .Complete } else { .Loading }
+        }
+        .Changed { removed: gone, updated: now, rows } => {
+            for path in gone { l.remove(path) }
+            for i in now { l.upsert(i.clone()) }
+            l.rows = rows.clone()
+        }
+        .Sorted(rows) => l.rows = rows.clone()
+        .FolderMoved(to) => {
+            let all = std.mem.replace(mut l.items, [])
+            l.index_by_path = std.BTreeMap.new<str, u64>()
+            for i in move all {
+                let path = join(to, text_rules.file_name(i.path))
+                l.upsert(Item { path: move path, ..i })
+            }
+        }
+        .VolumeSpace(room) => l.volume_space = .Some(room)
+        .Failed { reason: why, .. } => {
+            l.state = .Failed(why)
+            l.items = []
+            l.rows = Rows {}
+            l.index_by_path = std.BTreeMap.new<str, u64>()
+        }
+        .Progress(_) | .ConflictFound(_) | .JobFinished(_) | .Resolved(_) | .Details(_) | .SmartFolder(_)
+        | .SizeCalculated { .. } | .Opened | .Ejected | .Apps(_) | .Sidebar { .. } | .JobReassigned(_) => return false
+    }
+    true
+}
+/// For a layer, which keeps the same listing to sort it.
+pub fn Listing.upsert(mut l: Listing, move item: Item) {
+    if l.find(item.path) is .Some(i) {
+        l.items[i] = move item
+        return
+    }
+    l.index_by_path.insert(item.path.clone(), l.items.len())
+    l.items.push(move item)
+}
+/// The last item takes its place, so that many can go at once.
+pub fn Listing.remove(mut l: Listing, path: str) {
+    let .Some(i) = l.find(path) else { return }
+    let _ = l.index_by_path.remove(path)
+    let last = l.items.pop() catch { std.NotFound {} => return }
+    if i == l.items.len() { return }
+    l.index_by_path.insert(last.path.clone(), i)
+    l.items[i] = move last
+}
+
+fn item(name: str, size: Option<u64>, day: i64) -> Item {
+    Item {
+        path: "/f/$name", title: name.clone(), kind: if size is .None { .Folder } else { .File }, size
+        times: Times { modified: Time.at(day) }
+    }
+}
+priv fn apply(mut l: Listing, move event: Event) -> bool {
+    l.apply_message(ServerMessage { request_id: .Some(l.request_id), event: move event })
+}
+test "a listing takes pieces and changes in any order, and moves with its folder" {
+    let t = core.RequestId.new(1)
+    let l = Listing.new(t)
+    let other: Event = .Listed { items: [item("x", .None, 0)], is_complete: true, is_truncated: false, rows: Rows {} }
+    assert !l.apply_message(ServerMessage { request_id: .Some(core.RequestId.new(2)), event: move other })
+    let first: Vec<Item> = [item("a", .Some(1), 0), item("b", .Some(1), 0)]
+    let _ = apply(mut l, .Listed { items: first, is_complete: false, is_truncated: false, rows: Rows {} })
+    assert l.state is .Loading
+    let _ = apply(
+        mut l, .Listed { items: [item("c", .Some(1), 0)], is_complete: true, is_truncated: false, rows: Rows {} }
+    )
+    let _ = apply(mut l, .Changed {
+        removed: ["/f/a", "/f/none"], updated: [item("d", .None, 0), item("b", .Some(5), 0)], rows: Rows {}
+    })
+    assert l.state is .Complete && l.items.len() == 3 && l.find("/f/a") is .None
+    assert l.items[l.find("/f/b") ?? 9].size == .Some(5)
+    let _ = apply(mut l, .FolderMoved("/g"))
+    assert l.find("/f/b") is .None && l.items[l.find("/g/d") ?? 9].title == "d"
+}

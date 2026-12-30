@@ -1,0 +1,108 @@
+/// The connection to the program that runs git, which is `git.server`. Requests and answers go through `remote`, and
+/// here is which are open, and what becomes of each when that program is gone. No request is sent twice. A change is
+/// answered with `OutcomeUnknown`, and a read with `ServerLost`. The next program opens the repository again, and the
+/// app reads everything again.
+namespace git.client.connection
+
+/// The hello of this end. The other one says the same, or nothing is sent to it.
+pub fn hello() -> remote.Hello {
+    remote.Hello { protocol: git.shared.repository.PROTOCOL_VERSION, app: git.shared.repository.APP_ID, version: "" }
+}
+
+/// The id of the request that opens the repository again. The app has no such id.
+const REOPEN_REQUEST_ID: core.RequestId = core.RequestId.new(0)
+
+/// The requests without an answer.
+pub struct Pending {
+    priv requests: Vec<PendingRequest> = []
+    /// The open repository.
+    priv open_repository: Option<git.shared.repository.Repo> = .None
+    /// The id of the last `flush`.
+    priv flush_round: Option<u64> = .None
+}
+@derive(Eq) priv struct PendingRequest { request_id: core.RequestId, is_read_only: bool, is_open: bool }
+fn Pending.new() -> Pending { Pending {} }
+fn failed(request_id: core.RequestId, kind: git.shared.repository.GitErrorKind) -> git.shared.repository.ServerMessage {
+    git.shared.repository.ServerMessage {
+        request_id: .Some(request_id), event: .Failed(git.shared.repository.GitError { kind })
+    }
+}
+
+impl remote.ReconnectState<git.shared.repository.Request, git.shared.repository.ServerMessage> for Pending {
+    fn on_sent(mut b: Self, request: git.shared.repository.Request) {
+        if request.body is .Cancel(request_id) {
+            return b.requests.retain { w => w.request_id != request_id || !w.is_read_only }
+        }
+        if request.body is .Flush { flush_id: round } { return b.flush_round = .Some(round) }
+        if request.body is .Close {
+            // One that is still being opened is closed too.
+            for w in mut b.requests { w.is_open = false }
+            return b.open_repository = .None
+        }
+        b.requests.push(
+            PendingRequest {
+                request_id: request.request_id, is_read_only: request.body.is_read_only()
+                is_open: request.body is .Open(_)
+            }
+        )
+    }
+    fn on_event(mut b: Self, event: git.shared.repository.ServerMessage) {
+        let .Some(request_id) = event.request_id else { return }
+        let .Some(i) = b.requests.find_index({ w => w.request_id == request_id }) else { return }
+        let .Some(was) = b.requests.try_remove(i) else { return }
+        let .Opened(repo) = event.event else { return }
+        // New permissions come as another one of the same folder.
+        if was.is_open || b.open_repository is .Some(r) && r.root == repo.root {
+            b.open_repository = .Some(repo.clone())
+        }
+    }
+    fn reject_unsent(
+        mut b: Self, request: git.shared.repository.Request, why: remote.RequestError
+    ) -> Vec<git.shared.repository.ServerMessage> {
+        if request.body is .Close { b.open_repository = .None }
+        // Nobody waits for an answer to these.
+        if request.body is .Close | .Cancel(_) | .Flush { .. } { return [] }
+        [match why {
+            .Disconnected => failed(request.request_id, .ServerLost)
+            .VersionMismatch => failed(request.request_id, .VersionMismatch)
+            .TooLong => git.shared.repository.ServerMessage {
+                request_id: .Some(request.request_id)
+                event: .Failed(git.shared.repository.GitError { kind: .Git, text: "That is too much at once." })
+            }
+        }]
+    }
+    fn fail_all(mut b: Self, why: remote.RequestError) -> Vec<git.shared.repository.ServerMessage> {
+        let out = [
+            failed(
+                w.request_id, if w.is_read_only { .ServerLost } else { .OutcomeUnknown }
+            ) for w in std.mem.take(mut b.requests)
+        ]
+        // Until it is opened again, which may take a while or not work.
+        if b.open_repository is .Some(r) {
+            out.push(git.shared.repository.ServerMessage { event: .WatchFailed(r.clone()) })
+        }
+        out
+    }
+    fn jobs_after_reconnect(b: Self) -> Vec<git.shared.repository.Request> {
+        let out: Vec<git.shared.repository.Request> = []
+        if b.open_repository is .Some(r) {
+            out.push(
+                git.shared.repository.Request { request_id: REOPEN_REQUEST_ID, root: "", body: .Open(r.root.clone()) }
+            )
+        }
+        if b.flush_round is .Some(round) {
+            out.push(git.shared.repository.Request {
+                request_id: REOPEN_REQUEST_ID, root: "", body: .Flush { flush_id: round }
+            })
+        }
+        out
+    }
+}
+
+/// Passes messages on until the channel is closed. `program` runs git, and its first stream is in `first`.
+pub fn run_proxy_worker(
+    worker_end: std.sync.Channel<worker.WorkerEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>>
+    program: remote.Program, first: std.sync.Channel<remote.Connection>
+) needs { remote.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    remote.run_proxy_worker(worker_end, program, hello(), first, Pending.new())
+}

@@ -1,0 +1,138 @@
+/// What the sheet is for, and what is typed in it.
+namespace git.client.repository.sheet
+
+pub enum Msg { Title(str), Body(ui.AreaMsg), Dialog(kit.DialogMsg) }
+/// The person confirmed this, with what they typed. A commit has more than a title.
+pub struct Out { pub task: Task, pub title: str, pub body: str }
+/// The state that the sheet compares with.
+pub struct SheetContext {
+    pub status: view git.shared.repository.Status
+    /// The list shows what git has, as far as this window changed it.
+    pub is_settled: bool
+}
+
+/// What a sheet is for.
+@derive(Eq) pub enum Task {
+    /// `to` is what it was opened for: the title of the branch or commit, and the commit whose message it began with.
+    Commit { to: str, amends: Option<git.shared.repository.Oid> }
+    /// `from` is where the branch was then.
+    Reword { at: git.shared.repository.Oid, from: git.shared.repository.HeadState, warning: str }
+    /// Nothing before the first commit.
+    Branch(Option<git.shared.repository.ResolvedRevision>), Rename { name: str, at: git.shared.repository.Oid },
+    Tag(git.shared.repository.Oid)
+    /// The title of a stash, which can be empty.
+    Stash
+    /// The upstream of a branch, or none with an empty name.
+    SetUpstream(git.shared.repository.ResolvedRevision)
+    /// The folder of a new worktree. It checks out the branch `from`, or gets a new one of its own name.
+    Worktree { from: git.shared.repository.ResolvedRevision, uses_branch: bool }
+}
+/// The message of a commit stays when the sheet is closed without one.
+pub struct State {
+    priv modal: kit.DialogState = kit.DialogState.new()
+    priv task: Task = .Stash
+    priv title: str = ""
+    priv body: ui.TextArea = ui.TextArea.of("")
+    /// The message of a commit that isn't made yet, while the sheet is for something else.
+    priv draft_title: str = ""
+    priv draft_body: str = ""
+}
+pub fn State.new() -> State { State {} }
+pub fn State.is_open(s: State) -> bool { s.modal.is_open() }
+pub fn State.open_name(mut s: State, task: Task, name: str) {
+    s.task = task.clone()
+    s.title = name.clone()
+    s.modal.open()
+}
+pub fn State.open_reword(
+    mut s: State, c: git.shared.repository.Commit, from: git.shared.repository.HeadState, warning: str
+) {
+    s.task = .Reword { at: c.id.clone(), from: from.clone(), warning: warning.clone() }
+    s.title = c.subject.clone()
+    s.body.reset(c.body)
+    s.modal.open()
+}
+pub fn State.title(s: State) -> view str { s.title }
+/// For a new commit, with the message that was typed for it before.
+pub fn State.open_commit(mut s: State, status: git.shared.repository.Status) {
+    s.open_message(status, s.draft_title.clone(), s.draft_body.clone(), .None)
+}
+/// For amending the last commit. It begins with the message of that one.
+pub fn State.open_amend(mut s: State, status: git.shared.repository.Status, last: git.shared.repository.Commit) {
+    s.open_message(status, last.subject, last.body, .Some(last.id.clone()))
+}
+priv fn State.open_message(
+    mut s: State, status: git.shared.repository.Status, title: str, body: str
+    amends: Option<git.shared.repository.Oid>
+) {
+    s.task = .Commit { to: status.head.title(), amends: amends.clone() }
+    s.title = title.clone()
+    s.body.reset(body)
+    s.modal.open()
+}
+pub fn State.on(mut s: State, now: SheetContext, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
+    match move msg {
+        .Title(words) => s.title = move words
+        .Body(m) => {
+            let _ = cmds.scope({ move m => Msg.Body(move m) }) { mut c =>
+                kit.text_area_on(mut s.body, move m, mut c)
+            }
+        }
+        .Dialog(m) => {
+            let .Some(answer) = s.modal.on(m, mut cmds) else { return .None }
+            let yes = answer is .Confirm && s.is_ready(now)
+            if s.task is .Commit { amends, .. } {
+                // The draft is only cleared once the commit is made: a hook can refuse it.
+                let keeps = amends is .None || yes && s.draft_title.is_empty()
+                if keeps {
+                    s.draft_title = s.title.clone()
+                    s.draft_body = s.body.text.clone()
+                }
+            }
+            if yes { return .Some(Out { task: s.task.clone(), title: s.title.clone(), body: s.body.text.clone() }) }
+        }
+    }
+    .None
+}
+/// The commit is made, so its draft isn't needed any more. Another one can be typed by then.
+pub fn State.clear_draft(mut s: State, m: git.shared.repository.CommitMessage) {
+    if s.draft_title == m.title && s.draft_body == m.body {
+        s.draft_title = ""
+        s.draft_body = ""
+    }
+}
+/// Why the sheet is outdated: another program changed something while it was open.
+fn State.outdated_reason(s: State, status: git.shared.repository.Status) -> str {
+    if s.task is .Reword { from, .. } && from != status.head_state() {
+        return "By now the branch has other commits. Cancel, and begin again."
+    }
+    let .Commit { to, amends } = s.task else { return "" }
+    let on = status.head.title()
+    if amends is .Some(last) {
+        if status.head.commit != .Some(last.clone()) {
+            return "By now another commit is the last one. Cancel, and amend again."
+        }
+    } else if to != on { return "By now “$on” is checked out. Cancel, and commit again. The words stay." }
+    ""
+}
+/// Not while files are being staged: nobody has seen yet what the commit would take.
+fn State.is_ready(s: State, now: SheetContext) -> bool {
+    let takes_files = s.task is .Commit { .. } | .Stash
+    s.has_name() && s.outdated_reason(now.status).is_empty() && (!takes_files || now.is_settled)
+}
+priv const INVALID_NAME: str = "Git doesn’t take this name. It can’t have spaces, “..”, or any of ~ ^ : ? * [ \\."
+/// The error of the name, once something is typed.
+fn State.name_error(s: State) -> str {
+    if s.task is .Worktree { uses_branch: takes, .. } && !s.title.trim().is_empty() {
+        let name = "${s.title.trim()}"
+        if name.contains("/") && !name.starts_with("/") { return "A name, or a whole path that begins with “/”." }
+        if !takes && !git.shared.repository.is_ref_name(text_rules.file_name(name)) { return INVALID_NAME.clone() }
+    }
+    let named = s.task is .Branch(_) | .Rename { .. } | .Tag(_) | .SetUpstream(_)
+    if named && !s.title.trim().is_empty() && !git.shared.repository.is_ref_name(s.title.trim()) {
+        INVALID_NAME.clone()
+    } else { "" }
+}
+priv fn State.has_name(s: State) -> bool {
+    if s.title.trim().is_empty() { s.task is .Stash | .SetUpstream(_) } else { s.name_error().is_empty() }
+}

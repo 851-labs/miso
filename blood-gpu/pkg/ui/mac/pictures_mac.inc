@@ -11,17 +11,8 @@
 #define PICTURE_SOURCES 32u
 static const char picture_tag[] = "picture ";
 
-static struct { const char *prefix; UiPicturePainter paint; } picture_painters[PICTURE_SOURCES];
 static struct { const char *name; const char *source; size_t length; } picture_shaders[PICTURE_SOURCES];
-static struct { const char *prefix; UiPictureSource ask; } picture_sources[PICTURE_SOURCES];
-static uint32_t picture_painter_count, picture_shader_count, picture_source_count;
-
-void ui_picture_painter(const char *prefix, UiPicturePainter paint) {
-    if (picture_painter_count < PICTURE_SOURCES) {
-        picture_painters[picture_painter_count].prefix = prefix;
-        picture_painters[picture_painter_count++].paint = paint;
-    }
-}
+static uint32_t picture_shader_count;
 
 void ui_picture_shader(const char *name, const char *source, size_t length) {
     if (picture_shader_count < PICTURE_SOURCES) {
@@ -193,8 +184,10 @@ static bool picture_is_p3(CGContextRef c) { return CGColorSpaceIsWideGamutRGB(CG
 static CGContextRef picture_bitmap(const char *text, uint32_t w, uint32_t h) {
     if (strncmp(text, "file:", 5) == 0) return picture_file(text + 5, w, h);
     UiPicturePainter paint = NULL;
-    for (uint32_t i = 0; i < picture_painter_count && !paint; i++) {
-        if (strncmp(text, picture_painters[i].prefix, strlen(picture_painters[i].prefix)) == 0) paint = picture_painters[i].paint;
+    size_t painters = 0;
+    const UiPainterOffer *all = ui_offers("ui_painters", sizeof *all, &painters);
+    for (size_t i = 0; i < painters && !paint; i++) {
+        if (strncmp(text, all[i].prefix, strlen(all[i].prefix)) == 0) paint = all[i].paint;
     }
     if (!paint) return NULL;
     CGContextRef c = ui_picture_context(w, h);

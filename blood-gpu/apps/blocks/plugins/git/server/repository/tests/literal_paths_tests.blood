@@ -1,0 +1,119 @@
+/// Changes are made to the files and the repository that the person saw, and no others.
+namespace git.server.repository
+
+priv const PATTERNS: [str; 6] = ["*.txt", "?.txt", "[ab].txt", ":(top)a.txt", "a.txt", "b.txt"]
+priv fn letters(mut s: session.Session) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.GitError, session.Cancelled } {
+    std.text.join(["${f.staged.letter()}${f.unstaged.letter()} ${f.path}" for f in s.status({ => true })?.files], "\n")
+}
+/// The status when one file is staged or not, and all the others are in the opposite state.
+priv fn others(one: str, its: str, theirs: str) -> str {
+    let sorted = [n.clone() for n in PATTERNS]
+    sorted.sort()
+    std.text.join([if n == one { "$its $n" } else { "$theirs $n" } for n in sorted], "\n")
+}
+test "a path that reads as a pattern is only itself" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = new_test_repository(dir.path())?
+        for name in PATTERNS { std.sys.Fs.write("${c.repo}/$name", std.bytes.of_str("one\n"))? }
+        assert c.sh(c.repo, "git init -q -b main; git add -A; git commit -q -m One") == ""
+        for name in PATTERNS { std.sys.Fs.write("${c.repo}/$name", std.bytes.of_str("two\n"))? }
+        let s = c.new_session()?
+        let _ = s.open(c.repo, always)?
+        for name in PATTERNS {
+            let all = [n.clone() for n in PATTERNS]
+            index_and_refs.stage(mut s, files_of(mut s, [name.clone()]))?
+            assert letters(mut s)? == others(name, "M ", " M")
+            index_and_refs.stage(mut s, files_of(mut s, all))?
+            index_and_refs.unstage(mut s, files_of(mut s, [name.clone()]))?
+            assert letters(mut s)? == others(name, " M", "M ")
+            let patch = queries.patch_output(
+                mut s, .Unstaged(name.clone()), git.shared.repository.DiffOptions {}, always
+            )?
+            let text = std.text.from_utf8_lossy(patch.stdout)
+            assert text.split("diff --git").len() == 2 && text.contains(name)
+            index_and_refs.stage(mut s, files_of(mut s, [name.clone()]))?
+            let one = [f.clone() for f in s.status(always)?.files if f.path == name]
+            let undo_entry = discard.discard(mut s, one, .All)?
+            let left = [l.clone() for l in others(name, "", "M ").split("\n") if !l.starts_with(" ")]
+            assert letters(mut s)? == std.text.join(left, "\n")
+            assert does(mut s, .Restore(undo_entry)) == ""
+            index_and_refs.unstage(mut s, files_of(mut s, all))?
+        }
+    }
+}
+test "a repository that replaced the open one isn't changed" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = new_test_repository(dir.path())?
+        let make = "git init -q -b main; echo one > a; git add -A; git commit -q -m One; git branch side; echo two > a; echo new > b"
+        assert c.sh(c.repo, make) == ""
+        let s = c.new_session()?
+        let _ = s.open(c.repo, always)?
+        let files = s.status(always)?.files
+        let undo_entry = discard.discard(mut s, [files[0].clone()], .All)?
+        // It has the same files, refs and commits, and the backups of the other one.
+        assert c.sh(c.top, "cp -Rp repo other; mv repo away; mv other repo; cd repo; echo two > a") == ""
+        let look = "git status --porcelain; git stash list; git for-each-ref; git log --format=%H --all; ls -R .git/miso-kept; cat a b"
+        let before = c.sh(c.repo, look)
+        assert !before.starts_with("failed")
+        let main = git.shared.repository.Oid { hex: c.sh(c.repo, "git rev-parse HEAD") }
+        let head = git.shared.repository.Head { branch: "main", commit: .Some(main.clone()) }
+        let seen = git.shared.repository.Status { head, files: files.clone() }
+        let side = git.shared.repository.ResolvedRevision { revision: .Branch("side"), commit: main.clone() }
+        let how = git.shared.repository.CommitOptions { amends: .Some(main.clone()) }
+        for body in [
+            git.shared.repository.RequestBody.Stage(files.clone())
+            git.shared.repository.RequestBody.Unstage(files.clone())
+            git.shared.repository.RequestBody.StashPush { title: "x", seen: seen.clone() }
+            git.shared.repository.RequestBody.Restore(undo_entry.clone())
+            git.shared.repository.RequestBody.CheckOut(.Branch { name: "side", commit: main.clone() })
+            git.shared.repository.RequestBody.CreateBranch { name: "new", from: .Some(side.clone()) }
+            git.shared.repository.RequestBody.Merge { from: side, into: seen.head_state() }
+            git.shared.repository.RequestBody.RenameBranch { from: "side", was: main.clone(), to: "x" }
+            git.shared.repository.RequestBody.CreateTag { name: "t", to: main }
+            git.shared.repository.RequestBody.Discard(git.shared.repository.ConfirmedDiscard.confirm(.Files(files)))
+            git.shared.repository.RequestBody.ContinueOperation(seen.commit_base())
+            git.shared.repository.RequestBody.Commit {
+                message: git.shared.repository.CommitMessage { title: "No" }, how, seen: seen.commit_base()
+            }
+        ] {
+            assert does(mut s, body.clone()).contains("Another repository") && c.sh(c.repo, look) == before
+        }
+        // Opened again it is the one that is meant.
+        let _ = s.open(c.repo, always)?
+        assert does(mut s, .Stage(files_of(mut s, ["a"]))) == ""
+    }
+}
+test "backups that no ref leads to are never cleaned up by a change" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = new_test_repository(dir.path())?
+        // Git cleans up by itself, and keeps nothing without a ref. It guesses from one folder how many loose objects
+        // there are, so it takes some hundreds.
+        let many = "mkdir ../n; for i in $$(seq 1500); do echo $$i > ../n/$$i; done; ls -d ../n/* | git hash-object -w --stdin-paths > /dev/null"
+        let make = "git init -q -b main; echo one > a; git add -A; git commit -q -m One; $many; echo two > a; git config gc.auto 1; git config gc.autoDetach false; git config gc.pruneExpire now; git config maintenance.autoDetach false"
+        assert c.sh(c.repo, make) == ""
+        let s = c.new_session()?
+        let _ = s.open(c.repo, always)?
+        assert does(mut s, .StashPush { title: "Kept", seen: status_now(mut s) }) == ""
+        let one = queries.stashes(mut s, always)?[0].clone()
+        assert does(mut s, .Discard(git.shared.repository.ConfirmedDiscard.confirm(.Stash(one.clone())))) == ""
+        for n in 0..3 {
+            std.sys.Fs.write("${c.repo}/b$n", std.bytes.of_str("$n\n"))?
+            assert does(mut s, .Stage(files_of(mut s, ["b$n"]))) == ""
+            assert does(mut s, committing(mut s, "$n")) == ""
+        }
+        assert does(mut s, .Restore(.Stash(one.clone()))) == ""
+        // The commit of the shell above can clean up, too, but it came before them.
+        let loose = c.sh(c.repo, "git count-objects").split(" ")[0]
+        assert (std.num.parse_u64(loose) ?? 0) > 1500
+        // Its time is that of the list, where it is new.
+        let back = std.text.join(["${b.id.hex} ${b.branch}: ${b.title}" for b in queries.stashes(mut s, always)?], ",")
+        assert back == "${one.id.hex} ${one.branch}: ${one.title}"
+    }
+}

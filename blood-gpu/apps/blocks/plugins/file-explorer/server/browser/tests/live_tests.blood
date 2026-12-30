@@ -1,0 +1,113 @@
+/// Every test has a home of its own in the temporary directory, with a Trash in it, and touches nothing else.
+namespace file_explorer.server.browser
+
+/// A throwaway place: `home`, and `data` for the app's own files.
+struct Camp { home: str, data: str }
+fn pitch(dir: str) -> Camp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let top = std.sys.Fs.resolve(dir)?
+    let c = Camp { home: "$top/home", data: "$top/data" }
+    for folder in [c.home.clone(), "${c.data}/trash"] { std.sys.Fs.make_dir_all(folder)? }
+    c
+}
+/// With the disks that are mounted in its home by now.
+fn Camp.sandbox(c: Camp) -> Sandbox needs { std.sys.Fs } {
+    let disks = ["${c.home}/$name" for name in ["far", "case"] if jobs.is_there("${c.home}/$name")]
+    Sandbox.new_for_trial(c.home, c.data, disks, .Polling)
+}
+fn furnish(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, words) in file_explorer.shared.browser.samples.contract_files() {
+        let at = "$home/$path"
+        match words {
+            .Some(text) => {
+                std.sys.Fs.make_dir_all(file_explorer.shared.browser.folder_of(at))?
+                std.sys.Fs.write(at, std.bytes.of_str(text))?
+            }
+            .None => std.sys.Fs.make_dir_all(at)?
+        }
+    }
+}
+/// The names of our own parts anywhere below a folder.
+fn stray(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.starts_with(mac.TEMPORARY_PREFIX) { out.push(e.name.clone()) }
+        if e.kind is .Dir { out.append_move(stray("$folder/${e.name}")) }
+    }
+    out
+}
+
+/// The end of a job, or nothing if it asks before that.
+fn until_asked(job: core.RequestId) -> Option<file_explorer.shared.browser.Outcome> needs {
+    file_explorer.shared.browser.Inbox, worker.Bell
+} {
+    for _ in 0..2000 {
+        let news = file_explorer.shared.browser.Inbox.take_messages()
+        if news.is_empty() { worker.Bell.wait() }
+        let is_asked = false
+        for h in news {
+            if h.request_id != .Some(job) { continue }
+            // A job that was stopped can end right after its question.
+            if h.event is .JobFinished(o) { return .Some(o.clone()) }
+            if h.event is .ConflictFound(_) { is_asked = true }
+        }
+        if is_asked { return .None }
+    }
+    .Some(
+        file_explorer.shared.browser.Outcome {
+            errors: [file_explorer.shared.browser.FileError { path: "no answer", reason: .Other }]
+        }
+    )
+}
+/// All that is at a place now.
+fn shown_in(at: file_explorer.shared.browser.Location) -> Vec<file_explorer.shared.browser.Item> needs {
+    file_explorer.shared.browser.Listings, file_explorer.shared.browser.Inbox, worker.Bell
+} {
+    let order = file_explorer.shared.browser.SortOptions { shows_hidden: true }
+    let l = file_explorer.shared.browser.Listing.new(file_explorer.shared.browser.Listings.open_listing(at, order))
+    for _ in 0..2000 {
+        if !(l.state is .Loading) { break }
+        let news = file_explorer.shared.browser.Inbox.take_messages()
+        if news.is_empty() { worker.Bell.wait() }
+        for h in news { let _ = l.apply_message(h) }
+    }
+    file_explorer.shared.browser.Listings.close_listing(l.request_id)
+    [i.clone() for i in l.items]
+}
+/// Does something, and answers every question with the same.
+fn does(
+    work: file_explorer.shared.browser.FileAction, choice: file_explorer.shared.browser.ConflictChoice
+) -> file_explorer.shared.browser.Outcome needs {
+    file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Inbox, worker.Bell
+} {
+    let job = file_explorer.shared.browser.Jobs.start(work, [], "")
+    loop {
+        if until_asked(job) is .Some(o) { return o.clone() }
+        file_explorer.shared.browser.Jobs.answer_conflict(job, choice, false)
+    }
+}
+
+test "the live layers of the browser keep the contract" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.Doorbell, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let camp = pitch(dir.path())?
+        furnish(camp.home)?
+        let (client_end, worker_end) = file_explorer.client.connection.line()
+        let wrong = scope {
+            let work = fork { run_trial_worker(worker_end, camp.sandbox()) }
+            defer std.tasks.Task.cancel(move work)
+            provide {
+                file_explorer.client.connection.Files(file_explorer.client.connection.FilesLink.new(client_end))
+            } {
+                file_explorer.shared.browser.samples.browser_story(camp.home) { => worker.Bell.wait() }
+            }
+        }
+        client_end.close(move worker_end)
+        assert std.text.join(wrong, "; ") == ""
+        assert stray(camp.home) == []
+    }
+}

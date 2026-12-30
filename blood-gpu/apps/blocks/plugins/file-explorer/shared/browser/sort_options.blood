@@ -1,0 +1,243 @@
+/// The order of files, and the headings between them. Sorting many takes a while, so the layers do it.
+namespace file_explorer.shared.browser
+
+@derive(Copy, Eq, Show, std.Variants, bind.Pack) pub enum SortKey {
+    Name, Kind, Opened, Added, Modified, Created, Size, Tags
+}
+/// What commands and saved files call it.
+pub fn SortKey.id(b: SortKey) -> view str {
+    match b {
+        .Name => "name", .Kind => "kind", .Opened => "opened", .Added => "added", .Modified => "modified"
+        .Created => "created", .Size => "size", .Tags => "tags"
+    }
+}
+pub fn SortKey.from_id(word: str) -> Option<SortKey> {
+    for b in SortKey.values() { if b.id() == word { return .Some(b) } }
+    .None
+}
+/// Names go up, dates and sizes down, unless it is `reversed`.
+@derive(Copy, Eq, bind.Pack) pub struct SortOptions {
+    pub by: SortKey = .Name
+    pub reversed: bool = false
+    pub folders_first: bool = false
+    /// Under headings of this first. Inside of each `by` counts.
+    pub group_by: Option<SortKey> = .None
+    /// Hidden items too.
+    pub shows_hidden: bool = false
+    /// Every name with its extension, also where the person hid it. It counts when a listing opens: sorting changes no
+    /// title.
+    pub shows_extensions: bool = false
+    /// Folders are as large as the last `Listings.calculate_size` found them.
+    pub uses_folder_sizes: bool = false
+}
+/// What was counted so far, by path.
+pub struct FolderSizes { priv all: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>() }
+pub fn FolderSizes.new() -> FolderSizes { FolderSizes {} }
+pub fn FolderSizes.put(mut c: FolderSizes, path: str, size: u64) { c.all.insert(path.clone(), size) }
+priv fn FolderSizes.size_of(c: FolderSizes, i: Item) -> Option<u64> {
+    if i.size is .Some(n) { return .Some(n) }
+    c.all.get_cloned(i.path)
+}
+/// Gives these the titles that a listing in this order shows.
+pub fn SortOptions.set_titles(o: SortOptions, mut items: Vec<Item>) {
+    if !o.shows_extensions { return }
+    for i in mut items {
+        if !i.flags.is_extension_hidden { continue }
+        i.title = display_name(text_rules.file_name(i.path))
+        i.flags.is_extension_hidden = false
+    }
+}
+/// What is shown, as places in `Listing.items`, from the top.
+@derive(Eq, bind.Pack) pub struct Rows { pub order: Vec<u64> = [], pub groups: Vec<Group> = [] }
+/// A heading, and the first of `Rows.order` under it.
+@derive(Eq, bind.Pack) pub struct Group { pub title: str, pub from: u64 }
+
+/// The rows for these items. `clock` says which dates are "Today".
+pub fn SortOptions.sort(o: SortOptions, items: Vec<Item>, clock: Clock) -> Rows {
+    o.sort_with_sizes(items, clock, FolderSizes.new())
+}
+pub fn SortOptions.sort_with_sizes(o: SortOptions, items: Vec<Item>, clock: Clock, sizes: FolderSizes) -> Rows {
+    let order: Vec<u64> = [i for i in 0..items.len() if o.shows_hidden || !items[i].flags.is_hidden]
+    let fields = [o.sort_fields(i, sizes) for i in items]
+    let .Some(by) = o.group_by else {
+        order.sort_by { a, b => o.compare(items[a], items[b], fields[a], fields[b]) }
+        return Rows { order: move order }
+    }
+    let keys = [heading(items[i], by, clock, fields[i].size) for i in 0..items.len()]
+    let titles = [std.text.lower(k.1) for k in keys]
+    order.sort_by { a, b =>
+        let first = std.Ord.cmp(keys[a].0, keys[b].0)
+        let names = if first == .Equal {
+            text_rules.compare_lowered(keys[a].1, keys[b].1, titles[a], titles[b])
+        } else { first }
+        if names == .Equal { o.compare(items[a], items[b], fields[a], fields[b]) } else { names }
+    }
+    let groups: Vec<Group> = []
+    for i in 0..order.len() {
+        let title = keys[order[i]].1.clone()
+        if i == 0 || keys[order[i - 1]].1 != title { groups.push(Group { title, from: i }) }
+    }
+    Rows { order: move order, groups: move groups }
+}
+/// The time now, and how many seconds the person's clock is ahead of the one in Greenwich.
+@derive(Copy) pub struct Clock { pub now: Time, pub utc_offset_seconds: i64 = 0 }
+
+priv const SECONDS_PER_DAY: i64 = 86_400
+/// No disk has a date so far away, and the calendar ends somewhere.
+priv const MAX_DATE_SECONDS: i64 = 10_000_000_000_000
+/// The day of `t` since 1970, by the person's clock, and the seconds into it.
+pub fn Clock.day_of(c: Clock, t: Time) -> (i64, i64) {
+    let local = std.num.clamp(t.seconds, -MAX_DATE_SECONDS, MAX_DATE_SECONDS) + c.utc_offset_seconds
+    let day = std.i64.div_floor(local, SECONDS_PER_DAY)
+    (day, local - day * SECONDS_PER_DAY)
+}
+pub const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November"
+    "December"
+]
+/// The heading an item is under, and where that is among the others. Those with one number go by their names.
+priv fn heading(i: Item, by: SortKey, clock: Clock, size: Option<u64>) -> (i64, str) {
+    match by {
+        .Name => {
+            let first = std.text.upper(text_rules.first_chars(i.title, 1))
+            let digit = !first.is_empty() && first.byte(0) >= '0' && first.byte(0) <= '9'
+            (if digit { 0 } else { 1 }, if digit { "0–9" } else { first })
+        }
+        .Kind => (if i.kind.is_folder_like() { 0 } else { 1 }, if i.kind.is_folder_like() { "Folders" } else {
+            i.file_type.description.clone()
+        })
+        .Size => size_heading(size)
+        .Tags => if i.tags.is_empty() { (1, "No Tags") } else { (0, i.tags[0].name.clone()) }
+        .Opened => day_heading(i.times.opened, clock)
+        .Added => day_heading(i.times.added, clock)
+        .Modified => day_heading(i.times.modified, clock)
+        .Created => day_heading(i.times.created, clock)
+    }
+}
+priv fn size_heading(size: Option<u64>) -> (i64, str) {
+    let .Some(n) = size else { return (4, "Folders") }
+    if n >= 1_000_000_000 { (0, "1 GB or More") } else if n >= 1_000_000 { (1, "1 MB to 1 GB") }
+        else if n >= 1_000 { (2, "1 KB to 1 MB") } else { (3, "Under 1 KB") }
+}
+priv fn day_heading(t: Time, clock: Clock) -> (i64, str) {
+    if !t.is_known() { return (1_000_000, "No Date") }
+    let (today, _) = clock.day_of(clock.now)
+    let (day, _) = clock.day_of(t)
+    let ago = today - day
+    // A clock that was wrong, or a file from elsewhere.
+    if ago <= 0 { return (0, "Today") }
+    if ago == 1 { return (1, "Yesterday") }
+    if ago <= 7 { return (2, "Previous 7 Days") }
+    if ago <= 30 { return (3, "Previous 30 Days") }
+    let date = std.time.civil_from_days(day)
+    if date.year == std.time.civil_from_days(today).year {
+        (20 - date.month.to_i64(), MONTHS[date.month.to_u64() - 1].clone())
+    } else { (100_000 - date.year.to_i64(), "${date.year}") }
+}
+/// The words that a comparison looks at, in small letters. Sorting compares each item many times.
+priv struct SortFields { title: str, first: str, size: Option<u64> }
+priv fn SortOptions.sort_fields(o: SortOptions, i: Item, sizes: FolderSizes) -> SortFields {
+    let size = if o.uses_folder_sizes { sizes.size_of(i) } else { i.size }
+    SortFields { title: std.text.lower(i.title), first: std.text.lower(o.sort_text(i)), size }
+}
+/// What goes before the title when the order is by words.
+priv fn SortOptions.sort_text(o: SortOptions, i: Item) -> str {
+    match o.by {
+        .Kind => i.file_type.description.clone()
+        .Tags => if i.tags.is_empty() { "" } else { i.tags[0].name.clone() }
+        .Name | .Opened | .Added | .Modified | .Created | .Size => ""
+    }
+}
+priv fn SortOptions.compare(
+    o: SortOptions, a: Item, b: Item, fields_a: SortFields, fields_b: SortFields
+) -> std.Ordering {
+    if o.folders_first && a.kind.is_folder_like() != b.kind.is_folder_like() {
+        return if a.kind.is_folder_like() { .Less } else { .Greater }
+    }
+    let first: std.Ordering = match o.by {
+        .Name => .Equal
+        .Kind => text_rules.compare_lowered(
+            a.file_type.description, b.file_type.description, fields_a.first, fields_b.first
+        )
+        .Opened => compare_newest_first(a.times.opened, b.times.opened)
+        .Added => compare_newest_first(a.times.added, b.times.added)
+        .Modified => compare_newest_first(a.times.modified, b.times.modified)
+        .Created => compare_newest_first(a.times.created, b.times.created)
+        // Folders without a size are after the files.
+        .Size => std.Ord.cmp(size_rank(fields_b.size), size_rank(fields_a.size))
+        .Tags => compare_tags(a, b, fields_a, fields_b)
+    }
+    let names = text_rules.compare_lowered(a.title, b.title, fields_a.title, fields_b.title)
+    let both = if first == .Equal { names } else { first }
+    // The same title twice, in a search or with hidden extensions.
+    if both == .Equal { return std.Ord.cmp(a.path, b.path) }
+    if !o.reversed { both } else if first == .Equal && !(o.by is .Name) { names } else { reverse(both) }
+}
+priv fn reverse(o: std.Ordering) -> std.Ordering { match o { .Less => .Greater, .Equal => .Equal, .Greater => .Less } }
+priv fn size_rank(size: Option<u64>) -> u64 { match size { .Some(n) => n + 1, .None => 0 } }
+priv fn compare_newest_first(a: Time, b: Time) -> std.Ordering { std.Ord.cmp(b.seconds, a.seconds) }
+/// Those with tags first, by the name of the first one.
+priv fn compare_tags(a: Item, b: Item, fields_a: SortFields, fields_b: SortFields) -> std.Ordering {
+    if a.tags.is_empty() || b.tags.is_empty() {
+        let (x, y): (u8, u8) = (if a.tags.is_empty() { 1 } else { 0 }, if b.tags.is_empty() { 1 } else { 0 })
+        return std.Ord.cmp(x, y)
+    }
+    text_rules.compare_lowered(a.tags[0].name, b.tags[0].name, fields_a.first, fields_b.first)
+}
+
+priv fn sorted(all: Vec<Item>, o: SortOptions) -> str {
+    std.text.join([all[i].title.clone() for i in o.sort(all, Clock { now: Time.at(0) }).order], "")
+}
+test "every order falls back to the name, and only its own part is reversed" {
+    let all: Vec<Item> = [item("b", .Some(1), 2), item("a", .Some(1), 1), item("d", .None, 3), item("c", .Some(9), 1)]
+    assert sorted(all, SortOptions {}) == "abcd" && sorted(all, SortOptions { reversed: true }) == "dcba"
+    assert sorted(all, SortOptions { by: .Size }) == "cabd" && sorted(
+        all, SortOptions { by: .Size, reversed: true }
+    ) == "dabc"
+    assert sorted(all, SortOptions { by: .Modified }) == "dbac" && sorted(
+        all, SortOptions { folders_first: true }
+    ) == "dabc"
+}
+test "a folder that was counted is among the files by its size, if the order wants that" {
+    let all: Vec<Item> = [item("b", .Some(1), 2), item("d", .None, 3), item("c", .Some(9), 1), item("e", .None, 3)]
+    let sizes = FolderSizes.new()
+    sizes.put(all[1].path, 5)
+    for (counts, shown) in [(true, "cdbe"), (false, "cbde")] {
+        let o = SortOptions { by: .Size, group_by: .Some(.Size), uses_folder_sizes: counts }
+        let r = o.sort_with_sizes(all, Clock { now: Time.at(0) }, sizes)
+        assert std.text.join([all[i].title.clone() for i in r.order], "") == shown && r.groups.len() == 2
+    }
+}
+test "dates are under headings by the person's own days" {
+    // Noon on 26 December 2026 in Greenwich.
+    let now: i64 = 1_798_286_400
+    let all: Vec<Item> = [
+        item(
+            "a", .Some(1), now - 400 * SECONDS_PER_DAY
+        ), item("b", .Some(1), now - SECONDS_PER_DAY), item("c", .Some(1), now)
+        item("d", .Some(1), now - 90 * SECONDS_PER_DAY)
+        item("e", .Some(1), 0), item("f", .Some(1), now - 5 * SECONDS_PER_DAY)
+        item("g", .Some(1), now - 20 * SECONDS_PER_DAY), item("h", .Some(1), now - 120 * SECONDS_PER_DAY)
+    ]
+    let o = SortOptions { group_by: .Some(.Modified) }
+    let r = o.sort(all, Clock { now: Time.at(now) })
+    let shown = std.text.join(["${g.title} ${all[r.order[g.from]].title}" for g in r.groups], ", ")
+    assert shown == "Today c, Yesterday b, Previous 7 Days f, Previous 30 Days g, September d, August h, 2025 a, No Date e"
+    // Eleven hours later it is the next day for this file, and still the same distance.
+    let r = o.sort([item("x", .Some(1), now - 13 * 3600)], Clock { now: Time.at(now), utc_offset_seconds: 0 })
+    let s = o.sort([item("x", .Some(1), now - 13 * 3600)], Clock { now: Time.at(now), utc_offset_seconds: 7200 })
+    assert r.groups[0].title == "Yesterday" && s.groups[0].title == "Today"
+}
+test "sorting lowers each name once, however many there are" {
+    for n in [100u64, 3000] {
+        let all: Vec<Item> = [item("A long name of a file, number ${i * 7919 % n}.txt", .Some(1), 1) for i in 0..n]
+        for o in [SortOptions {}, SortOptions { by: .Kind }, SortOptions { group_by: .Some(.Size) }] {
+            let before = std.perf.heap_allocs()
+            let rows = o.sort(all, Clock { now: Time.at(0) })
+            let cost = std.perf.heap_allocs() - before
+            assert rows.order.len() == n
+            // One for each name, and the lists.
+            if cost > n + 100 { std.test.fail_msg("$n names: $cost") }
+        }
+    }
+}

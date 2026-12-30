@@ -7,8 +7,9 @@
 extern "C" {
 #endif
 
-// Capability mask returned by macOS blood_ui_capabilities() (all 15 UI_CAP_* bits).
-#define UI_CAP_MAC_ALL           0x7FFFuLL
+// Capability mask returned by macOS blood_ui_capabilities() (all 16 active UI_CAP_* bits:
+// 0..=14 and 18; bits 15..=17 remain reserved in pkg/ui/window/caps.blood).
+#define UI_CAP_MAC_ALL           0x47FFFuLL
 
 // blood_mac_set_external_texture's flags: the texels are premultiplied already; an IOSurface or
 // CVPixelBuffer holds linear values rather than sRGB-encoded ones.
@@ -75,9 +76,6 @@ bool       ui_mac_a11y_update(
     uint64_t focus_id, bool focus_changed
 );
 bool       ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text_len, bool polite);
-void       ui_mac_a11y_reset_cursor_rects(UiMacA11y *a);
-void       ui_mac_a11y_set_cursor_override(UiMacA11y *a, bool active);
-void       ui_mac_a11y_sync_cursor_rects(UiMacA11y *a);
 // For a tree that has only a part of the view: what holds its roots, and where in the view it begins, in points.
 void       ui_mac_a11y_place(UiMacA11y *a, void *container, float x, float y);
 // The keyboard is with another tree of the window, so nothing in this one has the focus.

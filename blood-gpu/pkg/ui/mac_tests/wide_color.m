@@ -77,10 +77,11 @@ static const uint32_t greens[16] = { 0x00FF00, 0x00FF00, 0x00FF00, 0x00FF00, 0x0
 static const float square[] = { 0,0, 16,0, 16,16, 0,16 };
 static const UiOutline outlines[] = {
     { "test.glow", { 0, 0, 16, 16 }, 0, false, "MLLLZ", square, NULL, (const uint8_t[]){ 100 }, (const uint32_t[]){ 0 },
-      (const UiOutlineFade[]){ { 0 } }, (const UiOutlineMesh[]){ { 0, 4, greens }, { 0 } } },
+      (const UiOutlineFade[]){ { 0 } }, (const UiOutlineMesh[]){ { 0, 4, greens }, { 0 } }, 0 },
     { "test.flat", { 0, 0, 16, 16 }, 0, false, "MLLLZ", square, NULL, (const uint8_t[]){ 100 }, (const uint32_t[]){ 0x00FF00 },
-      NULL, NULL },
+      NULL, NULL, 0 },
 };
+UI_OUTLINES(outlines);
 
 // A surface as an app in a pane lends it, with one color everywhere.
 static IOSurfaceRef lent(const _Float16 px[4]) {
@@ -99,7 +100,6 @@ int main(void) {
     @autoreleasepool {
         g_folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         CHECK([NSFileManager.defaultManager createDirectoryAtPath:g_folder withIntermediateDirectories:YES attributes:nil error:NULL]);
-        ui_add_outlines(outlines, 2);
         NSString *red = file(@"red.png", kCGColorSpaceDisplayP3, 1, 0, 0, 1), *plain = file(@"plain.png", kCGColorSpaceSRGB, 1, 0, 0, 1);
         NSString *half = file(@"half.png", kCGColorSpaceDisplayP3, 1, 0, 0, 0.5f);
         Texel p3_red = by_colorsync(1, 0, 0), p3_green = by_colorsync(0, 1, 0);

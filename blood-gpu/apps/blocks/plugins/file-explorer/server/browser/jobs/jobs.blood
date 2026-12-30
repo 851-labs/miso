@@ -1,0 +1,285 @@
+/// The jobs, and how they go on. `job_store.blood` has what they remember, `queue.blood` whose turn it is and how they
+/// end, and `steps.blood` what each step does.
+///
+/// A job is a list of steps, so that a question can come between two of them. Then it is put aside and holds up
+/// nobody.
+namespace file_explorer.server.browser.jobs
+
+enum Step {
+    /// Asks if something is there.
+    Transfer(Transfer)
+    /// A copy beside the original.
+    Duplicate(str)
+    Alias { target: str, into: str }
+    Compress(Vec<str>)
+    Folder { into: str, name: str, items: Vec<str> }
+    /// A folder that was merged into another one goes, if nothing is left in it.
+    RemoveMergedFolder { path: str, id: file_explorer.shared.browser.FileId }
+    Trash(str), PutBack(str)
+    /// Whole paths. With an `id`, as when it is taken back, only if it is still that file.
+    Rename(Vec<PlannedRename>)
+    /// `before` is for Undo: the tags that the job left, and those that were there before it, as the disk has them.
+    Tag {
+        change: file_explorer.shared.browser.TagChange, before: Option<(str, str)> = .None
+        id: Option<file_explorer.shared.browser.FileId> = .None
+    }
+    Lock { path: str, on: bool, id: Option<file_explorer.shared.browser.FileId> }
+    HideExtension { path: str, on: bool, id: Option<file_explorer.shared.browser.FileId> }
+    /// Only instead of the comment `was`.
+    Comment { path: str, text: str, was: str, id: Option<file_explorer.shared.browser.FileId> }
+    Write { into: str, name: str, bytes: Vec<u8> }
+    Rewrite { path: str, id: file_explorer.shared.browser.FileId, version: u64, bytes: Vec<u8> }
+    /// Exactly there and only if it is still the same file, or not at all.
+    MoveBack { from: str, to: str, id: file_explorer.shared.browser.FileId }
+    /// Something that was made goes to the Trash, if it is still that.
+    TrashCreated { path: str, id: file_explorer.shared.browser.FileId }
+    /// From what `RemoveMergedFolder` kept of it.
+    RecreateFolder { path: str, empty_copy: str }
+    /// With the `version` that it had when the person was asked.
+    DeletePermanently { reason: file_explorer.server.browser.mac.DeletionReason, version: u64 }
+}
+struct Transfer {
+    from: str
+    to: str
+    is_copy: bool
+    /// What was looked into when two folders merged, and what it goes into. Under their paths can be others by now.
+    parent_ids: Option<(file_explorer.shared.browser.FileId, file_explorer.shared.browser.FileId)> = .None
+}
+@derive(Eq) struct PlannedRename { from: str, to: str, id: Option<file_explorer.shared.browser.FileId> = .None }
+/// How something that was done is taken back.
+@derive(Eq) enum UndoStep {
+    Moved { from: str, to: str, id: file_explorer.shared.browser.FileId }
+    Created { path: str, id: file_explorer.shared.browser.FileId }
+    /// `empty_copy` is an empty folder with the dates, tags and permissions of the one that went.
+    FolderRemoved { path: str, empty_copy: str }
+    Renamed(Vec<PlannedRename>)
+    Tagged {
+        change: file_explorer.shared.browser.TagChange, before: (str, str), id: file_explorer.shared.browser.FileId
+    }
+    Locked { path: str, on: bool, id: file_explorer.shared.browser.FileId }
+    Hidden { path: str, on: bool, id: file_explorer.shared.browser.FileId }
+    Commented { path: str, text: str, now: str, id: file_explorer.shared.browser.FileId }
+}
+struct Job {
+    request_id: core.RequestId
+    state: JobState
+    /// The next one is the last.
+    steps: Vec<Step> = []
+    remembered_choices: file_explorer.shared.browser.RememberedChoices =
+        file_explorer.shared.browser.RememberedChoices {}
+    outcome: file_explorer.shared.browser.Outcome = file_explorer.shared.browser.Outcome {}
+    undo_steps: Vec<UndoStep> = []
+    /// What the person had before them when they began it.
+    expected_files: std.BTreeMap<str, file_explorer.shared.browser.FileId>
+    /// What it takes back.
+    undoing: Option<(core.RequestId, Vec<UndoStep>)> = .None
+    /// What the file knows of the Trash, read when the first thing that memory doesn't know is put back.
+    trash_origins: Option<file_explorer.server.browser.storage.OriginIndex> = .None
+    /// Where it made temporary files.
+    temporary_folders: Vec<str> = []
+    progress: ProgressCounter
+}
+enum JobState {
+    /// Its steps aren't known yet.
+    Planned(JobPlan)
+    Working
+    /// The person doesn't know of the question yet.
+    HasQuestion { conflict: PendingConflict, question: file_explorer.shared.browser.Conflict }
+    /// For the answer.
+    AwaitingAnswer(PendingConflict)
+    Answered { conflict: PendingConflict, choice: file_explorer.shared.browser.ConflictChoice }
+}
+enum JobPlan {
+    Action(file_explorer.shared.browser.FileAction), Deletion(file_explorer.shared.browser.ConfirmedDeletion)
+}
+fn Job.new(request_id: core.RequestId, move plan: JobPlan) -> Job { 
+    Job {
+        request_id, state: .Planned(
+            move plan
+        ), expected_files: std.BTreeMap.new<str, file_explorer.shared.browser.FileId>(),
+        progress: ProgressCounter {}
+    }
+}
+fn Job.of(
+    request_id: core.RequestId, work: file_explorer.shared.browser.FileAction
+    seen: Vec<file_explorer.shared.browser.FileVersion>
+) -> Job {
+    let j = Job.new(request_id, .Action(work.clone()))
+    for s in seen { j.expected_files.insert(s.path.clone(), s.id) }
+    j
+}
+/// What the person was asked about.
+struct PendingConflict {
+    transfer: Transfer, incoming: file_explorer.shared.browser.FileVersion
+    existing: file_explorer.shared.browser.FileVersion
+    conflict_type: file_explorer.shared.browser.ConflictType
+}
+/// `current_copy` is of the copy that is under way, and not in `bytes` and `items` yet.
+@derive(Copy) struct CopyProgress { bytes: u64 = 0, items: u64 = 0 }
+struct ProgressCounter {
+    items: u64 = 0
+    total_items: u64 = 0
+    bytes: u64 = 0
+    total_bytes: u64 = 0
+    current_name: str = ""
+    current_copy: CopyProgress = CopyProgress {}
+    /// When it was reported last, in the clock's milliseconds.
+    last_reported_ms: u64 = 0
+}
+fn ProgressCounter.progress(t: ProgressCounter) -> file_explorer.shared.browser.Progress {
+    let (bytes, items) = (t.bytes + t.current_copy.bytes, t.items + t.current_copy.items)
+    file_explorer.shared.browser.Progress {
+        items, bytes, current_name: t.current_name.clone()
+        total_items: std.num.max(items, t.total_items), total_bytes: std.num.max(bytes, t.total_bytes)
+    }
+}
+/// What the workers share. Whoever has `store` doesn't touch a disk: everybody else waits, also for a folder on
+/// another one. `recovery` is for taking turns while the file in the app's own folder is written, which has to have all
+/// of it: one job at a time waits for that, and nobody who only looks.
+/// Whoever has `store` also tells what comes of it, so that nothing is heard of a job after its end.
+pub struct SharedState {
+    priv store: view Mutex<worker.SharedState<JobStore, file_explorer.shared.browser.ServerMessage>>,
+    priv recovery: view Mutex<file_explorer.server.browser.storage.RecoveryNote>
+}
+pub fn SharedState.of(
+    store: view Mutex<worker.SharedState<JobStore, file_explorer.shared.browser.ServerMessage>>,
+    recovery: view Mutex<file_explorer.server.browser.storage.RecoveryNote>
+) -> SharedState from { store, recovery } { SharedState { store, recovery } }
+pub struct JobRunner {
+    priv files: file_explorer.server.browser.mac.SandboxHandle
+    /// The app's own folder, and this process, for the names of temporary files.
+    priv data: str
+    priv process: u32
+    /// Another worker of this process has another one.
+    priv worker_id: u64 = 0
+    /// Nothing is deleted or goes to a Trash. The sandbox refuses it as well, but halfway through a step.
+    priv forbids_deletion: bool = false
+}
+pub fn JobRunner.new(
+    files: file_explorer.server.browser.mac.SandboxHandle, data: str, process: u32, worker_id: u64
+    forbids_deletion: bool
+) -> JobRunner {
+    JobRunner { files, data: data.clone(), process, worker_id, forbids_deletion }
+}
+
+/// Runs a job until it ends or asks.
+fn run_job(s: JobRunner, m: SharedState, move j: Job) needs {
+    std.sys.Fs, std.sys.Clock, worker.Wake, file_explorer.server.browser.mac.FileReads,
+    file_explorer.server.browser.mac.FileWrites, file_explorer.server.browser.mac.PermanentDeletion,
+    file_explorer.server.browser.mac.UserEnvironment, disk.FileCalls, disk.Trash
+} {
+    let j = move j
+    let request_id = j.request_id
+    loop {
+        match move std.mem.replace(mut j.state, .Working) {
+            .Planned(plan) => {
+                j.report_progress(s, m, true)
+                j.steps = s.plan_steps(m, mut j, plan)
+                j.steps.reverse()
+                s.measure_work(mut j)
+                j.report_progress(s, m, true)
+            }
+            .Working => {
+                if file_explorer.server.browser.mac.FileReads.is_stopped(s.files, request_id.number) { break }
+                let step = j.steps.pop() catch { std.NotFound {} => break }
+                let path = step.path()
+                j.progress.current_name = file_explorer.shared.browser.display_name(text_rules.file_name(path))
+                j.report_progress(s, m, false)
+                if s.changed_path(j, step) is .Some(other) {
+                    j.add_error(other, .Changed)
+                    continue
+                }
+                let done = try s.run_step(m, mut j, step)
+                s.check_step(mut j, path, done)
+            }
+            .HasQuestion { conflict, question } => {
+                if file_explorer.server.browser.mac.FileReads.is_stopped(s.files, request_id.number) { break }
+                s.save_origins(m, mut j)
+                j.state = .AwaitingAnswer(move conflict)
+                // It has to be put aside before anyone can answer.
+                m.park(move j, question)
+                if !file_explorer.server.browser.mac.FileReads.is_stopped(s.files, request_id.number) { return }
+                // The stop can have come just before that, and found nothing to take up.
+                j = s.unpark(m, request_id) ?? return
+            }
+            // Only a stop takes it up without an answer.
+            .AwaitingAnswer(_) => break
+            // This can lead to another question, as a step can.
+            .Answered { conflict, choice } => {
+                if file_explorer.server.browser.mac.FileReads.is_stopped(s.files, request_id.number) { break }
+                let done = try s.apply_answer(m, mut j, conflict, choice)
+                s.check_step(mut j, conflict.transfer.from, done)
+            }
+        }
+    }
+    if file_explorer.server.browser.mac.FileReads.is_stopped(s.files, request_id.number) { j.outcome.is_stopped = true }
+    s.finish_job(m, move j)
+}
+/// What a stopped job leaves half done was cleaned up, and is no error.
+priv fn JobRunner.check_step(
+    s: JobRunner, mut j: Job, path: str, done: Result<(), file_explorer.shared.browser.FileErrorKind>
+) needs { file_explorer.server.browser.mac.FileReads } {
+    if done is .Err(why) && !file_explorer.server.browser.mac.FileReads.is_stopped(s.files, j.request_id.number) {
+        j.add_error(path, why)
+    }
+}
+priv fn JobRunner.finish_job(
+    s: JobRunner, m: SharedState, move j: Job
+) needs { std.sys.Fs, worker.Wake, file_explorer.server.browser.mac.FileReads } {
+    let j = move j
+    let request_id = j.request_id
+    s.save_origins(m, mut j)
+    if !j.temporary_folders.is_empty() {
+        let start = s.temporary_prefix(request_id)
+        // Where nobody can look, some can be left.
+        let all = [
+            file_explorer.server.browser.storage.TemporaryFiles {
+                folder: folder.clone(), prefix: start.clone()
+            } for folder in j.temporary_folders
+        ]
+        let left = [b.clone() for b in all if !b.are_gone()]
+        m.recovery.with { mut u =>
+            u.temporary_files.retain({ b => b.prefix != start || left.contains(b) })
+            // The old recovery note names temporary files that are gone. Looking for them does nothing.
+            let _ = try s.save_recovery(u)
+        }
+    }
+    let out = j.outcome.clone()
+    out.can_undo = !j.undo_steps.is_empty()
+    file_explorer.server.browser.mac.FileReads.cancel(s.files, request_id.number)
+    m.finish(j, out)
+}
+fn Job.add_error(mut j: Job, path: str, why: file_explorer.shared.browser.FileErrorKind) {
+    j.outcome.errors.push(file_explorer.shared.browser.FileError { path: path.clone(), reason: why })
+}
+fn Job.add_change(mut j: Job, from: str, to: str) {
+    j.outcome.changes.push(file_explorer.shared.browser.PathChange { from: from.clone(), to: to.clone() })
+}
+/// How often a job says how far it is, in milliseconds.
+priv const PROGRESS_INTERVAL_MS: u64 = 100
+priv fn Job.report_progress(
+    mut j: Job, s: JobRunner, m: SharedState, always: bool
+) needs { std.sys.Clock, worker.Wake } {
+    let now = worker.now_ms()
+    let is_due = always || now >= j.progress.last_reported_ms + PROGRESS_INTERVAL_MS
+    if is_due { j.progress.last_reported_ms = now }
+    worker.shared_lock(m.store).with { mut a =>
+        a.state.queue.update_progress(j)
+        if is_due { post_progress(a, j.request_id, j.progress) }
+    }
+}
+/// What can't be written down now is tried again with the next job, and said once.
+priv fn JobRunner.save_origins(
+    s: JobRunner, m: SharedState, mut j: Job
+) needs { std.sys.Fs, file_explorer.server.browser.mac.FileReads } {
+    let new = m.store.with({ mut a => a.state.origins.take_unsaved() })
+    if new.is_empty() { return }
+    let done = try {
+        s.has_data()?
+        file_explorer.server.browser.storage.save_origins(s.data, new)?
+    }
+    let is_news = m.store.with { mut a => a.state.origins.on_saved(new, done is .Ok(_)) }
+    if done is .Err(why) && is_news {
+        j.add_error(std.path.join(s.data, file_explorer.server.browser.storage.ORIGINS_FILE), why)
+    }
+}

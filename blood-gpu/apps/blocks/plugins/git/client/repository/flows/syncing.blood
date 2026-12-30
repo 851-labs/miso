@@ -1,0 +1,104 @@
+/// Fetching, pulling and pushing.
+namespace git.client.repository
+
+@derive(Copy, Eq) enum SyncAction { Fetch, Pull, Push, Delete, Update }
+fn SyncAction.progress_text(t: SyncAction) -> str { match t {
+    .Fetch => "Fetching…", .Pull => "Pulling…", .Push => "Pushing…", .Delete => "Deleting…", .Update => "Updating…"
+} }
+fn SyncAction.done_text(t: SyncAction) -> str {
+    match t { .Fetch => "Fetched", .Pull => "Pulled", .Push => "Pushed", .Delete => "Deleted", .Update => "Updated" }
+}
+
+/// The fetch, pull or push that is running right now.
+fn State.running_sync(s: State) -> Option<SyncAction> {
+    for a in s.requests.pending { if a.purpose is .Sync(t) { return .Some(t) } }
+    .None
+}
+/// Whether a pull has an upstream.
+fn State.can_pull(s: State) -> bool {
+    s.snapshot.status().operation is .None && s.snapshot.status().head.upstream is .Some(t) && !t.is_gone
+        && s.running_sync() is .None
+}
+fn State.fetch(mut s: State) needs { git.shared.repository.Syncing } {
+    if s.snapshot.repo() is .Some(r) { s.track_change(git.shared.repository.Syncing.fetch(r), .Sync(.Fetch)) }
+}
+fn State.pull(mut s: State, into: git.shared.repository.HeadState) needs { git.shared.repository.Syncing } {
+    if s.snapshot.repo() is .Some(r) { s.track_change(git.shared.repository.Syncing.pull(r, into), .Sync(.Pull)) }
+}
+fn State.push(
+    mut s: State, branch: git.shared.repository.ResolvedRevision, to: git.shared.repository.PushTarget
+) needs {
+    git.shared.repository.Syncing
+} {
+    if s.snapshot.repo() is .Some(r) { s.track_change(git.shared.repository.Syncing.push(r, branch, to), .Sync(.Push)) }
+}
+fn State.push_tag(mut s: State, tag: git.shared.repository.Tag, remote: str) needs { git.shared.repository.Syncing } {
+    if s.snapshot.repo() is .Some(r) {
+        s.track_change(git.shared.repository.Syncing.push_tag(r, tag, remote), .Sync(.Push))
+    }
+}
+fn State.delete_remote_branch(
+    mut s: State, branch: git.shared.repository.ResolvedRevision
+) needs { git.shared.repository.Syncing } {
+    if s.snapshot.repo() is .Some(r) {
+        s.track_change(git.shared.repository.Syncing.delete_remote_branch(r, branch), .Sync(.Delete))
+    }
+}
+/// Both have commits that the other hasn't. A pull is the usual way, and after a rebase it is the wrong one.
+priv fn State.show_force_push_alert(
+    s: State, branch: git.shared.repository.ResolvedRevision, to: git.shared.repository.PushTarget
+    old: git.shared.repository.Oid, n: u64
+    mut cmds: ui.Cmds<Msg>
+) {
+    let there = "“${to.remote}/${to.branch}”"
+    let has = "$there has ${text_rules.count_text(
+        n, "commit"
+    )} that “${to.branch}” hasn’t here. A pull brings ${if n == 1 { "it" } else { "them" }} here."
+    let over = "Overwrite only if you rewrote your commits, or nobody needs those: they are gone from “${to.remote}” then. If somebody pushes meanwhile, nothing happens."
+    // Answered late: "a force push only overwrites the commit that the alert was about"
+    let ask = ui.Alert.new<Msg>("Do you want to pull first, or overwrite $there?", "$has $over")
+    if s.can_pull() { ask.button("Pull", .Normal, .Pull(s.snapshot.status().head_state())) }
+    ask.button("Overwrite", .Destructive, .Push {
+        branch: branch.clone(), to: .{ overwritten_commit: .Some(old.clone()), ..to.clone() }
+    })
+    ask.cancel("Cancel")
+    cmds.alert(move ask)
+}
+fn State.show_push_tag_alert(s: State, mut cmds: ui.Cmds<Msg>) {
+    let (.Some(i), .Some(remote)) = (s.selected_index(.Tags), s.snapshot.refs().default_remote()) else { return }
+    let tag = s.snapshot.refs().tags[i].clone()
+    // Answered late: "a tag and a branch of the remote are the ones that the alert was about, or nothing happens"
+    let ask = ui.Alert.new<Msg>("Do you want to push the tag “${tag.name}” to “$remote”?", "Its commits go there with it.")
+    ask.button("Push", .Normal, .PushTag { tag, remote })
+    ask.cancel("Cancel")
+    cmds.alert(move ask)
+}
+fn State.show_delete_remote_branch_alert(s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.selected_index(.Remotes) else { return }
+    let b = s.snapshot.remotes()[i].clone()
+    let (remote, short) = s.snapshot.refs().split_remote_branch(b.name) ?? return
+    let text = "It is gone for everybody who uses “$remote”, and Undo can’t bring it back. Its last commit is ${b.commit.short()}. A branch of that name here stays."
+    // Answered late: "a tag and a branch of the remote are the ones that the alert was about, or nothing happens"
+    let ask = ui.Alert.new<Msg>("Do you want to delete “$short” from “$remote”?", text)
+    ask.button(
+        "Delete", .Destructive, .DeleteRemoteBranch(.{ revision: .Remote(b.name.clone()), commit: b.commit.clone() })
+    )
+    ask.cancel("Cancel")
+    cmds.alert(move ask)
+}
+/// A branch that the remote has already is pushed at once, as in Lazygit. A new one there needs an alert, and so does
+/// one that diverged.
+fn State.push_or_show_alert(mut s: State, mut cmds: ui.Cmds<Msg>) needs { git.shared.repository.Syncing } {
+    let .Some((branch, to)) = s.snapshot.push_target() else { return }
+    if s.snapshot.divergence() is .Some((old, n)) { return s.show_force_push_alert(branch, to, old, n, mut cmds) }
+    if !to.is_new && !to.sets_upstream { return s.push(branch, to) }
+    let has = if to.is_new { "“${to.remote}” has no branch of that name yet, and gets one." } else {
+        "“${to.remote}” has a branch of that name, and gets the commits that it hasn’t."
+    }
+    let then = if to.sets_upstream { " “${to.branch}” follows it from then on." } else { "" }
+    // Answered late: "a push that was agreed to overwrites the commit that the alert was about, or nothing"
+    let ask = ui.Alert.new<Msg>("Do you want to push “${to.branch}” to “${to.remote}”?", "$has$then")
+    ask.button("Push", .Normal, .Push { branch, to })
+    ask.cancel("Cancel")
+    cmds.alert(move ask)
+}

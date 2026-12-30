@@ -1,0 +1,169 @@
+/// The windows with their tabs, and those of Get Info: how they come, move and go.
+namespace file_explorer.client
+
+/// Another tab after the one that shows in the window `win`. A program has to say `front` to come before the person.
+fn State.add(mut s: State, win: u64, move at: file_explorer.shared.browser.Location, front: bool)
+    needs {
+        file_explorer.shared.browser.Listings, thumbnails.Service, view_options.Service
+    } {
+    let .Some(w) = s.win(win) else { return }
+    // A new window looks like the one in front.
+    let b = if s.at(s.wins[w].shown) is .Some((_, i)) { s.wins[w].tabs[i].browser.like(at) } else {
+        if s.front_tab() is .Some((l, i)) { s.wins[l].tabs[i].browser.like(at) } else {
+            let b = browser.State.new(at, s.clock)
+            b.follow(s.habits(), 0)
+            move b
+        }
+    }
+    b.set_calendar(s.calendar)
+    b.start()
+    s.put(w, Tab { id: s.number(), browser: move b }, front)
+}
+/// After the tab that shows.
+fn State.put(mut s: State, w: u64, move tab: Tab, front: bool) {
+    let id = tab.id
+    let after = match s.wins[w].at(s.wins[w].shown) { .Some(i) => i + 1, .None => s.wins[w].tabs.len() }
+    kit.reorder.insert_item(mut s.wins[w].tabs, after, move tab)
+    if front { s.wins[w].show(id) }
+}
+/// A window without tabs, in front of the others.
+fn State.open_window(mut s: State) -> u64 {
+    let id = s.number()
+    s.wins.push(Win { id })
+    s.lead = id
+    s.front = .Main(id)
+    id
+}
+/// The tab goes on in a window of its own.
+fn State.detach(mut s: State, tab: u64) {
+    let .Some((w, i)) = s.at(tab) else { return }
+    if s.wins[w].tabs.len() < 2 { return }
+    let .Some(t) = s.wins[w].tabs.try_remove(i) else { return }
+    s.wins[w].keep_shown(i)
+    let _ = s.open_window()
+    s.put(s.wins.len() - 1, move t, true)
+}
+/// All tabs go to the window `win`, in the order of their windows.
+fn State.merge(mut s: State, win: u64) {
+    let all: Vec<Win> = std.mem.take(mut s.wins)
+    let kept: Vec<Win> = []
+    let more: Vec<Tab> = []
+    for w in move all {
+        if w.id == win { kept.push(move w) } else {
+            let Win { tabs, .. } = move w
+            for t in move tabs { more.push(move t) }
+        }
+    }
+    s.wins = move kept
+    s.lead = win
+    let .Some(w) = s.win(win) else { return }
+    for t in move more { s.wins[w].tabs.push(move t) }
+}
+/// The tab at `gone` was taken out. If it was the one that showed, the next one does.
+priv fn Win.keep_shown(mut w: Win, gone: u64) {
+    if w.at(w.shown) is .None && !w.tabs.is_empty() { w.show(w.tabs[std.num.min(gone, w.tabs.len() - 1)].id) }
+}
+
+/// Asks first if something is unfinished in one of them that can't go on in another tab. The person agreed already to
+/// stop `stops`, and to let `goes` go on without a window. A job that began since then is asked about too. With
+/// `anyway` they also agreed to quit without the last views.
+fn State.close(
+    mut s: State, ids: Vec<u64>, stops: Vec<core.RequestId>, mut cmds: ui.Cmds<Msg>
+    goes: Vec<core.RequestId> = [], anyway: bool = false
+)
+    needs {
+        file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, system.QuickLook
+        view_options.Service
+    } {
+    let others = s.tab_ids().any({ id => !ids.contains(id) })
+    let (jobs, titles): (Vec<core.RequestId>, Vec<str>) = ([], [])
+    for w in s.wins {
+        for t in w.tabs {
+            if !ids.contains(t.id) || others && t.browser.hands_over() { continue }
+            for (job, title) in t.browser.unfinished() {
+                jobs.push(job)
+                titles.push(title.clone())
+            }
+        }
+    }
+    if jobs.all({ j => stops.contains(j) || goes.contains(j) }) {
+        let closing = Closing { tabs: ids.clone(), stops: stops.clone(), goes: goes.clone() }
+        return s.drop(move closing, anyway, mut cmds)
+    }
+    if !others {
+        let (title, text) = browser.quit_words(titles)
+        // Answered late: "quitting names the jobs of all windows, and its yes is for no other job"
+        let ask = ui.Alert.new<Msg>(title, text)
+        ask.button("Keep Going", .Normal, .Close { tabs: ids.clone(), stops: [], goes: jobs.clone() })
+        ask.button("Stop and Quit", .Destructive, .Close { tabs: ids.clone(), stops: move jobs, goes: [] })
+        ask.cancel("Cancel")
+        return cmds.alert(move ask)
+    }
+    let .NeedsConfirmation { title, text, confirm: go, cancel: stay } = browser.leave_words(titles) else { return }
+    // Answered late: "quitting names the jobs of all windows, and its yes is for no other job"
+    let ask = ui.Alert.new<Msg>(title, text)
+    ask.button(go, .Destructive, .Close { tabs: ids.clone(), stops: move jobs, goes: [] })
+    ask.cancel(stay)
+    cmds.alert(move ask)
+}
+/// Without a tab there is no window, and without a window nothing left to do. Jobs go on in another tab.
+priv fn State.drop(mut s: State, move closing: Closing, anyway: bool, mut cmds: ui.Cmds<Msg>)
+    needs {
+        file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, system.QuickLook
+        view_options.Service
+    } {
+    let (ids, goes) = (closing.tabs.clone(), closing.goes.clone())
+    if s.tab_ids().all({ id => ids.contains(id) }) && !s.may_end(move closing, anyway, mut cmds) { return }
+    for id in ids {
+        let .Some((w, i)) = s.at(id) else { continue }
+        let .Some(t) = s.wins[w].tabs.try_remove(i) else { continue }
+        s.wins[w].keep_shown(i)
+        // One of the same window if there is one, or of the window in front.
+        let heir: Option<(u64, u64)> = if s.heir(w, ids) is .Some(at) { .Some(at) } else { s.any_heir(ids) }
+        let gone = move t
+        if heir is .Some((hw, hi)) { gone.browser.hand_over(mut s.wins[hw].tabs[hi].browser) }
+        gone.browser.let_go(goes)
+        gone.browser.close()
+    }
+    s.wins.retain({ w => !w.tabs.is_empty() })
+    if s.wins.is_empty() { return cmds.quit() }
+    if s.win(s.lead) is .None {
+        let was = s.lead
+        s.lead = s.wins[s.wins.len() - 1].id
+        s.step_back(.Main(was))
+    }
+}
+/// A tab of the window at `w` that stays, best the one that shows.
+priv fn State.heir(s: State, w: u64, ids: Vec<u64>) -> Option<(u64, u64)> {
+    let win: view Win = s.wins[w]
+    if win.at(win.shown) is .Some(i) && !ids.contains(win.shown) { return .Some((w, i)) }
+    for i in 0..win.tabs.len() { if !ids.contains(win.tabs[i].id) { return .Some((w, i)) } }
+    .None
+}
+priv fn State.any_heir(s: State, ids: Vec<u64>) -> Option<(u64, u64)> {
+    if s.win(s.lead) is .Some(w) && s.heir(w, ids) is .Some(at) { return .Some(at) }
+    for w in 0..s.wins.len() { if s.heir(w, ids) is .Some(at) { return .Some(at) } }
+    .None
+}
+
+/// Get Info in one window for all of them, which the browser with this number shows.
+fn State.sum_up(mut s: State, id: u64, paths: Vec<str>) needs { file_explorer.shared.browser.Listings } {
+    let .Some((w, i)) = s.at(id) else { return }
+    let summary = s.wins[w].tabs[i].browser.summary(paths)
+    summary.start()
+    s.summaries.push(SummaryWindow { id: s.number(), summary: move summary })
+}
+/// Get Info in a window for each. One that is open already comes to the front.
+fn State.inform(mut s: State, paths: Vec<str>) needs {
+    file_explorer.shared.browser.Listings, thumbnails.Service
+} {
+    for path in paths {
+        if s.infos.find_index({ i => i.info.path() == path }) is .Some(i) {
+            s.infos[i].asked += 1
+            continue
+        }
+        let info = browser.info.Info.new(path, s.clock)
+        info.start()
+        s.infos.push(InfoWindow { id: s.number(), info: move info })
+    }
+}

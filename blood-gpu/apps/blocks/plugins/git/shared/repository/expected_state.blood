@@ -1,0 +1,142 @@
+/// What each request carries of the state that the person saw, and whether the repository is still in that state.
+///
+/// Every layer compares right before it changes something. When something is different by then, because of another
+/// program or an earlier request, it fails with `Outdated`, says what changed, and does nothing.
+///
+///     Staging.stage, unstage                each file as the list had it, with its versions
+///     Staging.stage_lines                   the digest of the patch
+///     Staging.ignore                        each file as the list had it
+///     Committing.commit                     a `CommitBase`: the branch, its commit, the operation and the index
+///       an amended one                      also the commit whose message the sheet showed
+///     RefEditing.check_out                  the branch with its commit, or the commit
+///     RefEditing.create_branch              the ref that it begins at with its commit, or that there is no commit yet
+///     RefEditing.rename_branch              the branch with its commit
+///     RefEditing.create_tag                 the commit
+///     RefEditing.set_upstream               the branch with its commit
+///     MergingAndRebasing.merge              the merged ref with its commit, and a `HeadState`
+///       edit_history                        a `HeadState`, and the ref that it goes onto with its commit
+///       resolve_conflicts                   the digest of the file and of the versions of all sides
+///       bisect                              a `HeadState`, with the state of the bisect
+///       continue_operation                  a `CommitBase`
+///     Syncing.pull                          a `HeadState`
+///     Syncing.push                          the branch with its commit, and the remote commit that it overwrites
+///     Syncing.push_tag                      the tag with its commit, or its own object
+///     Syncing.delete_remote_branch          the branch of the remote with its commit
+///     WorktreesAndSubmodules.add_worktree   the ref that it begins at with its commit
+///       remove_worktree                     the worktree with its branch and its commit
+///       update_submodule                    the submodule with the commit that is recorded for it
+///     Stashing.push                         the whole status
+///     Stashing.apply, pop                   the stash by its commit, and a `HeadState`
+///     Discarding.discard: files             each file as the list had it, with its versions
+///       lines                               the digest of the patch
+///       a stash                             its commit
+///       a branch                            its commit, and its `unmerged_count`
+///       a tag                               its commit, or its own object
+///       an operation                        a `HeadState`
+///       backups                             the ids of the backups that were counted
+///     Discarding.restore                    what `discard` answered, with the state that it left
+///
+/// To delete a branch or a tag, git gets the old commit and compares it under its own lock. It has nothing like that
+/// for the others, so a change by another program in the few milliseconds between the check and the change isn't
+/// noticed. Nor is another write to a file that was changed already: a status doesn't read files. What is discarded is
+/// the file as it is by then, and that is what is backed up.
+///
+/// Whatever writes to the working folder also refuses with `WouldOverwrite` when an untracked file is in its place, an
+/// ignored one too: `merge`, `continue_operation`, `apply`, `pop`, `check_out`, `create_branch`, aborting an operation
+/// and restoring it.
+namespace git.shared.repository
+
+/// What is checked out, and which operation is in progress.
+@derive(Eq, bind.Pack) pub struct HeadState {
+    pub branch: str = ""
+    pub commit: Option<Oid> = .None
+    pub operation: Operation = .None
+}
+/// What a commit is made of: its parent, and the index.
+@derive(Eq, bind.Pack) pub struct CommitBase { pub head_state: HeadState, priv index: Vec<FileChange> }
+/// A branch, tag or commit, and the commit that it led to.
+@derive(Eq, bind.Pack) pub struct ResolvedRevision { pub revision: Revision, pub commit: Oid }
+
+pub fn Status.head_state(s: Status) -> HeadState {
+    HeadState { branch: s.head.branch.clone(), commit: s.head.commit.clone(), operation: s.operation.clone() }
+}
+pub fn Status.commit_base(s: Status) -> CommitBase {
+    // What only the folder has isn't part of it.
+    let index = [
+        FileChange { unstaged: .Unchanged, ..f.clone() } for f in s.files if f.has_staged() || f.conflict is .Some(_)
+    ]
+    CommitBase { head_state: s.head_state(), index }
+}
+
+/// What is different now, for the person. Nothing if nothing is.
+pub fn HeadState.outdated_error(seen: HeadState, now: HeadState) -> Option<GitError> {
+    if seen == now { return .None }
+    let on = Head { branch: seen.branch.clone(), commit: seen.commit.clone() }.title()
+    if seen.branch != now.branch || seen.branch.is_empty() && seen.commit != now.commit {
+        let there = Head { branch: now.branch.clone(), commit: now.commit.clone() }.title()
+        return outdated("It was about “$on”, and by now “$there” is checked out.")
+    }
+    if seen.commit != now.commit { return outdated("“$on” has another last commit by now.") }
+    outdated("Git is at something else by now.")
+}
+pub fn CommitBase.outdated_error(seen: CommitBase, now: Status) -> Option<GitError> {
+    let after = now.commit_base()
+    if seen.head_state.outdated_error(after.head_state) is .Some(f) { return .Some(f) }
+    if seen.index == after.index { .None } else { outdated("Something else is staged by now.") }
+}
+/// For requests about everything that isn't committed.
+pub fn Status.outdated_error(seen: Status, now: Status) -> Option<GitError> {
+    if seen.head_state().outdated_error(now.head_state()) is .Some(f) { return .Some(f) }
+    if seen.files == now.files { .None } else { outdated("Other files are changed by now.") }
+}
+/// Whether each of these is in the list as it was. The other files don't matter.
+pub fn Status.outdated_error_for(now: Status, seen: Vec<FileChange>) -> Option<GitError> {
+    // Git can list a path twice: deleted in the index, and new in the folder.
+    let known: Map<str, Vec<u64>> = Map.new()
+    for i in 0..now.files.len() {
+        let all = known.remove(now.files[i].path) ?? []
+        all.push(i)
+        known.insert(now.files[i].path.clone(), move all)
+    }
+    for f in seen {
+        let is_same = known.get_view(f.path) is .Some(all) && all.any({ i => now.files[i] == f })
+        if !is_same { return outdated("“${f.path}” isn’t what it was a moment ago.") }
+    }
+    .None
+}
+pub fn ResolvedRevision.outdated_error(seen: ResolvedRevision, now: Option<Oid>) -> Option<GitError> {
+    if now == .Some(seen.commit.clone()) { return .None }
+    let name = match seen.revision {
+        .Branch(n) | .Remote(n) | .Tag(n) => n.clone(), .Commit(id) => id.short(), .Head => "HEAD", .All => ""
+    }
+    outdated("“$name” isn’t at the commit where it was a moment ago.")
+}
+/// The error for something that isn't what the person saw.
+pub fn outdated(what: str) -> Option<GitError> { .Some(GitError { kind: .Outdated, text: "$what Nothing happened." }) }
+
+priv fn id(digit: str) -> Oid { Oid { hex: std.text.repeat(digit, 40) } }
+priv fn words(f: Option<GitError>) -> str { match f { .Some(one) => one.message(), .None => "" } }
+test "a change since the person looked is reported, and nothing else matters" {
+    let a = FileChange { path: "a", staged: .Modified, unstaged: .Modified, version_ids: "1 2" }
+    let b = FileChange { path: "b", unstaged: .Modified, version_ids: "3 3" }
+    let seen = Status { head: Head { branch: "main", commit: .Some(id("1")) }, files: [a.clone(), b.clone()] }
+    let now = seen.clone()
+    now.head.upstream = .Some(Upstream { name: "origin/main", ahead: 1 })
+    now.files = [FileChange { unstaged: .Unchanged, ..a.clone() }]
+    assert seen.commit_base().outdated_error(now) is .None && now.outdated_error_for([a.clone()]) is .Some(_)
+    now.files = [FileChange { version_ids: "1 4", ..a.clone() }, b.clone()]
+    assert words(seen.commit_base().outdated_error(now)) == "Something else is staged by now. Nothing happened."
+    assert words(now.outdated_error_for([b.clone(), a])) == "“a” isn’t what it was a moment ago. Nothing happened."
+    assert now.outdated_error_for([b]) is .None && words(seen.outdated_error(now)).starts_with("Other files")
+}
+test "another branch, another commit and another merge are three things" {
+    let seen = HeadState { branch: "main", commit: .Some(id("1")), operation: .Merging { with: [id("2")] } }
+    assert seen.outdated_error(seen) is .None
+    let other = HeadState { branch: "x", ..seen.clone() }
+    assert words(seen.outdated_error(other)) == "It was about “main”, and by now “x” is checked out. Nothing happened."
+    assert words(
+        seen.outdated_error(HeadState { commit: .Some(id("3")), ..seen.clone() })
+    ).starts_with("“main” has another last commit")
+    let merge = HeadState { operation: .Merging { with: [id("4")] }, ..seen.clone() }
+    assert words(seen.outdated_error(merge)).starts_with("Git is at something else by now.")
+}

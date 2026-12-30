@@ -1,0 +1,175 @@
+/// The paths of a repository, and how git reads it.
+namespace git.server.repository.session
+
+/// Resolved paths. `git_dir` is its own git folder, and `common_dir` the one that it shares with other worktrees.
+@derive(Eq) pub struct RepositoryPaths {
+    pub worktree: str
+    pub git_dir: str
+    pub common_dir: str
+    /// The ids of these folders. Another repository can get the same paths.
+    pub ids: Vec<std.sys.FileId>
+}
+/// An open repository.
+pub struct OpenRepository {
+    pub repo: git.shared.repository.Repo
+    pub paths: RepositoryPaths
+    /// The environment of git for reading.
+    pub env: Vec<str>
+    pub settings: Vec<git.server.repository.parsing.Setting>
+}
+/// The open repository of the worker, and how it runs git.
+pub struct Session {
+    priv environment: GitEnvironment
+    priv sandbox: Sandbox
+    priv open: Option<OpenRepository> = .None
+    /// The untracked files of the last status, and the old paths of renamed ones.
+    priv untracked: Set<str> = Set.new()
+    priv old_paths: Map<str, str> = Map.new()
+    /// Files that only a filter could compare.
+    priv unverified: Set<str> = Set.new()
+    /// What git ran for the current request.
+    priv command_log: Vec<git.shared.repository.CommandLogEntry> = []
+}
+
+pub fn Session.new(environment: GitEnvironment, sandbox: Sandbox) -> Session {
+    Session { environment: environment.clone(), sandbox: sandbox.clone() }
+}
+/// An empty one with the same git in the same sandbox, for another repository.
+pub fn Session.new_like_this(s: Session) -> Session { Session.new(s.environment, s.sandbox) }
+/// The repository that is open.
+pub fn Session.repository(s: Session) -> view Option<OpenRepository> { s.open }
+pub fn Session.sandbox(s: Session) -> view Sandbox { s.sandbox }
+/// Closes the repository.
+pub fn Session.close(mut s: Session) { s.open = .None }
+/// What git ran since the last call.
+pub fn Session.take_command_log(mut s: Session) -> Vec<git.shared.repository.CommandLogEntry> {
+    std.mem.take(mut s.command_log)
+}
+/// From the last status: whether a file is untracked, whether only a filter could compare it, and the old path of a
+/// renamed one.
+pub fn Session.is_untracked(s: Session, path: str) -> bool { s.untracked.contains(path) }
+pub fn Session.is_unverified(s: Session, path: str) -> bool { s.unverified.contains(path) }
+pub fn Session.old_path(s: Session, path: str) -> Option<str> {
+    match s.old_paths.get_view(path) { .Some(was) => .Some(was.to_owned()), .None => .None }
+}
+
+pub const UNPARSABLE_OUTPUT: str = "Git’s answer makes no sense."
+pub fn error(kind: git.shared.repository.GitErrorKind, text: str = "") -> git.shared.repository.GitError {
+    git.shared.repository.GitError { kind, text: text.clone() }
+}
+/// The error of a failed read, in git's own words without their beginnings.
+pub fn query_error(a: GitOutput) -> git.shared.repository.GitError {
+    for words in ["not a git repository", "must be run in a work tree"] {
+        if a.stderr.contains(words) { return error(.NoRepository) }
+    }
+    let words = a.stderr.trim().clone()
+    for start in ["fatal: ", "error: "] { if words.starts_with(start) { words = words[start.len()..].clone() } }
+    error(.Git, words)
+}
+
+/// Runs git to read. The caller decides whether its exit code is an error.
+pub fn Session.run(
+    mut s: Session, move o: GitCommand, should_continue: () -> bool from { should_continue }
+) -> GitOutput
+    needs { std.sys.Process, std.sys.Clock } fails { git.shared.repository.GitError, Cancelled } {
+    let words = o.command_log_args()
+    let a = try { s.environment.query(move o, should_continue)? } catch {
+        std.sys.IoError { kind, .. } => fail git_not_runnable(kind)
+        _ => ?
+    }
+    s.command_log.push(git.shared.repository.CommandLogEntry {
+        args: move words, exit_code: a.exit_code, duration_ms: a.duration_ms, is_read_only: true
+    })
+    a
+}
+/// The line in the command log.
+fn GitCommand.command_log_args(o: GitCommand) -> Vec<str> {
+    let words: Vec<str> = ["git"]
+    words.append_cloned(if o.logged_args.is_empty() { o.args } else { o.logged_args })
+    words
+}
+fn git_not_runnable(kind: std.sys.IoKind) -> git.shared.repository.GitError {
+    error(.Git, if kind == .NotFound { "There is no git on this Mac." } else { "Git can’t run." })
+}
+/// Reads something of the open repository.
+pub fn Session.query(
+    mut s: Session, move words: Vec<str>, should_continue: () -> bool from { should_continue }
+    max_bytes: u64 = MAX_OUTPUT_BYTES
+) -> GitOutput
+    needs { std.sys.Process, std.sys.Clock } fails { git.shared.repository.GitError, Cancelled } {
+    let .Some(o) = s.open else { fail error(.NoRepository) }
+    let order = GitCommand {
+        args: move words, folder: o.paths.worktree.clone(), env: o.env.clone(), max_output_bytes: max_bytes
+    }
+    s.run(move order, should_continue)?
+}
+
+/// Finds the repository that a folder is in, and reads which programs it would run. None of them has run by then.
+pub fn Session.open(
+    mut s: Session, path: str, should_continue: () -> bool from { should_continue }
+) -> git.shared.repository.Repo
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.GitError, Cancelled } {
+    let folder = std.sys.Fs.resolve(path) ?? fail error(.NoRepository)
+    if !s.sandbox.contains(folder) || !is_folder(folder) { fail error(.NoRepository) }
+    let paths = s.find_paths(folder, should_continue)?
+    let name = std.path.file_name(paths.worktree) ?? paths.worktree.clone()
+    let repo = git.shared.repository.Repo {
+        root: paths.worktree.clone(), name, is_read_only: !s.sandbox.are_changes_allowed(paths)
+    }
+    repo.auto_fetches = s.sandbox.auto_fetches(paths)
+    let (env, settings) = s.read_config(paths, should_continue)?
+    s.open = .Some(OpenRepository { repo: repo.clone(), paths: move paths, env: move env, settings: move settings })
+    repo
+}
+fn Session.find_paths(
+    mut s: Session, folder: str, should_continue: () -> bool from { should_continue }
+) -> RepositoryPaths
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.GitError, Cancelled } {
+    let words: Vec<str> = [
+        "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"
+    ]
+    let env = s.environment.reading_env(s.sandbox, safe_config([]) ?? fail error(.Git, UNSAFE_CONFIG))
+    let a = s.run(GitCommand { args: move words, folder: folder.clone(), env: move env }, should_continue)?
+    if a.exit_code != 0 { fail query_error(a) }
+    let lines = (std.text.from_utf8_slice(a.stdout) ?? fail error(.NoRepository)).lines()
+    // A line feed in a path makes more lines.
+    if lines.len() != 3 { fail error(.Git, "The path of this repository has a line feed.") }
+    let real = [std.sys.Fs.resolve(line) ?? fail error(.NoRepository) for line in lines]
+    let ids: Vec<std.sys.FileId> = []
+    for path in real { ids.push(id_of(path) ?? fail error(.NoRepository)) }
+    let paths = RepositoryPaths {
+        worktree: real[0].clone(), git_dir: real[1].clone(), common_dir: real[2].clone(), ids: move ids
+    }
+    if (try s.sandbox.check(paths)) is .Err(e) {
+        fail error(.Git, "Git can’t open this repository, because a part of it is in “${e.path}”.")
+    }
+    paths
+}
+/// A folder that can't be read has none, and then the repository counts as gone.
+priv fn id_of(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    (std.sys.Fs.stat(path) ?? return .None).file_id()
+}
+/// When it was moved or replaced.
+const REPOSITORY_REPLACED: str = "Another repository is in its place now. Nothing happened."
+/// Reads the settings, and makes the environment of git for reading.
+fn Session.read_config(
+    mut s: Session, p: RepositoryPaths, should_continue: () -> bool from { should_continue }
+) -> (Vec<str>, Vec<git.server.repository.parsing.Setting>)
+    needs { std.sys.Process, std.sys.Clock } fails { git.shared.repository.GitError, Cancelled } {
+    let words: Vec<str> = ["config", "--list", "--includes", "--show-scope", "-z"]
+    let env = s.environment.reading_env(s.sandbox, safe_config([]) ?? fail error(.Git, UNSAFE_CONFIG))
+    add_repository_paths(mut env, p)
+    let a = s.run(GitCommand { args: move words, folder: p.worktree.clone(), env: move env }, should_continue)?
+    if a.exit_code != 0 { fail query_error(a) }
+    let all = git.server.repository.parsing.parse_settings(a.stdout) ?? fail error(.Git, UNSAFE_CONFIG)
+    let overrides = safe_config(git.server.repository.parsing.filters(all)) ?? fail error(.Git, UNSAFE_CONFIG)
+    let env = s.environment.reading_env(s.sandbox, overrides)
+    add_repository_paths(mut env, p)
+    (move env, move all)
+}
+priv const UNSAFE_CONFIG: str = "Git can’t open this repository, because of its strange settings."
+/// Git doesn't have to search for it again, and `core.worktree` isn't used.
+priv fn add_repository_paths(mut env: Vec<str>, p: RepositoryPaths) {
+    env.push("GIT_DIR=${p.git_dir}")
+    env.push("GIT_WORK_TREE=${p.worktree}")
+}

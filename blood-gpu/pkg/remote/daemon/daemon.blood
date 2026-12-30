@@ -1,0 +1,106 @@
+/// A program with two sides:
+///
+///     APP.server --attach    an app starts this one. It only forwards: it finds the other one, starts it if there is
+///                            none, and passes on what both say.
+///     APP.server --serve     goes on without an app, for as long as it wants.
+///
+/// The first is `attach`. The second takes the lock, and then serves the apps:
+///
+///     let lock = match move (try daemon.lock()) { .Ok(.Some(lock)) => move lock, .Ok(.None) => return 0, … }
+///     defer std.sys.Fs.Lock.release(move lock)
+///     …                                               // reads its files
+///     let listener = daemon.listen()?          // now an app can connect
+///     fork { remote.daemon.accept_clients(listener, hello, { move connection => … }, { error => … }) }
+///
+/// Whoever can open the socket can do all that the server does. So only this person can: the folder is theirs
+/// alone.
+namespace remote.daemon
+
+/// A server of this kind, and the folder with its lock, its socket and its log.
+pub struct Daemon {
+    /// What the program is called, for what it says in the terminal.
+    pub program: str
+    /// The app that starts it.
+    pub app: str
+    /// Not a long one: the system takes no socket whose whole path has more than 103 bytes.
+    pub folder: str
+    /// What the server gets after `--serve`.
+    pub args: Vec<str>
+    /// The handshake of both ends.
+    pub hello: remote.Hello
+}
+fn Daemon.socket(p: Daemon) -> str { "${p.folder}/server.sock" }
+
+/// How long a server has to end, and the signal that asks for it.
+priv const MAX_STOP_CHECKS: u64 = 100
+priv const STOP_POLL_MS: i64 = 50
+priv const SIGTERM: i32 = 15
+
+/// Why it can't be used.
+@derive(Show) pub struct ServerError { pub reason: str }
+
+/// Takes the lock of the server. Of two servers that start at once one gets it, and the other gets nothing.
+pub fn Daemon.lock(p: Daemon) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Process } fails { ServerError } {
+    p.ensure_folder()?
+    let lock = match move (try std.sys.Fs.try_lock_path("${p.folder}/server.lock")) {
+        .Ok(.Some(lock)) => move lock
+        .Ok(.None) => return .None
+        .Err(e) => fail ServerError { reason: "${p.folder} can’t be locked: $e" }
+    }
+    // Whoever left it there is gone, or would have the lock.
+    let _ = try std.sys.Fs.remove(p.socket())
+    // Without it nobody can end it from outside, and that is all.
+    let _ = try private_files.replace("${p.folder}/server.pid", "${std.sys.Process.pid()}", 0o600)
+    .Some(move lock)
+}
+/// Ends the server that has the lock, whatever its version, and all that it runs. It is over when this returns.
+pub fn Daemon.stop(p: Daemon) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { ServerError } {
+    for _ in 0..MAX_STOP_CHECKS {
+        // Only a server that is there has the lock, and only then is the number its own.
+        match move (try std.sys.Fs.try_lock_path("${p.folder}/server.lock")) {
+            .Ok(.Some(lock)) => return std.sys.Fs.Lock.release(move lock)
+            .Ok(.None) => {}
+            .Err(e) => fail ServerError { reason: "${p.folder} can’t be locked: $e" }
+        }
+        let read: Option<Option<str>> = try private_files.read("${p.folder}/server.pid", 32)
+        let written = (read ?? .None) ?? ""
+        let number: Option<u64> = try std.text.parse_u64(written.trim())
+        let pid = number ?? fail ServerError { reason: "nobody knows which program it is" }
+        // One that is gone already lets go of the lock, which is what this waits for.
+        if pid > 1 { let _ = try std.sys.Process.kill(pid, SIGTERM) }
+        std.tasks.sleep(std.time.millis(STOP_POLL_MS)) ?? break
+    }
+    fail ServerError { reason: "it doesn’t end" }
+}
+fn Daemon.ensure_folder(p: Daemon) needs { std.sys.Fs } fails { ServerError } {
+    if (try private_files.ensure_private_folder(p.folder)) is .Err(e) {
+        fail ServerError { reason: "${p.folder} can’t be used: $e" }
+    }
+}
+/// From here on apps can connect. Only the server that has the lock calls it.
+pub fn Daemon.listen(p: Daemon) -> std.os.Fd needs { std.os.Libc } fails { ServerError } {
+    match move (try std.os.unix_listen_with_mode(p.socket(), 64, 0o600)) {
+        .Ok(fd) => move fd, .Err(e) => fail ServerError { reason: "nobody can connect: $e" }
+    }
+}
+/// Serves one app after the other, until its task is cancelled. `on_refused` gets the error of those that
+/// fail the handshake.
+pub fn accept_clients(
+    listener: std.os.Fd, hello: remote.Hello, on_client: (
+        move remote.Connection
+    ) -> (), on_refused: remote.ConnectionError -> ()
+) needs { std.sys.Net, std.tasks.Tasks, std.os.Libc } {
+    while !std.tasks.scope_cancelled() {
+        let fd = match move (try std.os.unix_accept(listener)) {
+            .Ok(fd) => move fd
+            .Err(_) => {
+                // There may be too many files open for now.
+                std.tasks.sleep(std.time.millis(100)) ?? return
+                continue
+            }
+        }
+        match move (try remote.Connection.handshake(move fd, hello)) {
+            .Ok(connection) => on_client(move connection), .Err(error) => on_refused(error)
+        }
+    }
+}

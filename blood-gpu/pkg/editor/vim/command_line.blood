@@ -1,0 +1,129 @@
+/// The line that `/`, `?` and `:` open under the text, and what was typed there before.
+namespace editor.vim
+
+struct CommandLine {
+    /// The key that opened it.
+    kind: u32
+    text: str = ""
+    /// The caret, as a byte of `text`.
+    offset: u64 = 0
+    /// Which of the lines before is shown, and what was typed until then.
+    priv history_index: Option<u64> = .None
+    priv typed_text: str = ""
+    priv waits_register: bool = false
+}
+fn CommandLine.is_search(l: CommandLine) -> bool { l.kind != ':' }
+priv fn CommandLine.put(mut l: CommandLine, words: str) {
+    l.text = "${l.text[0..l.offset]}$words${l.text[l.offset..l.text.len()]}"
+    l.offset += words.len()
+}
+priv fn CommandLine.cut(mut l: CommandLine, lo: u64, hi: u64) {
+    l.text = "${l.text[0..lo]}${l.text[hi..l.text.len()]}"
+    l.offset = lo
+}
+priv const MAX_VISIBLE_CHARS: u64 = 60
+/// As the row under the text shows it, with the caret.
+fn CommandLine.shown(l: CommandLine) -> str {
+    // The part around the caret, if it is long: a row that is too narrow would show nothing.
+    let from = l.text.floor_char_boundary(l.offset - std.num.min(l.offset, MAX_VISIBLE_CHARS))
+    let to = l.text.floor_char_boundary(std.num.min(l.offset + MAX_VISIBLE_CHARS / 2, l.text.len()))
+    let lead = if from > 0 { "…" } else { "" }
+    let words = "$lead${l.text[from..l.offset]}▏${l.text[l.offset..to]}"
+    "${std.text.from_scalar(l.kind)}${words.replace("\n", "↩").replace("\t", "⇥")}"
+}
+
+fn State.open_command_line(mut s: State, kind: u32, words: str) {
+    s.command_line = .Some(CommandLine { kind, text: words.clone(), offset: words.len() })
+}
+fn State.has_command_line(s: State) -> bool { s.command_line is .Some(_) }
+/// Puts text into the line that is open, as pasting does. It is one line, whatever comes.
+fn State.paste_into_command_line(mut s: State, words: str) {
+    let .Some(l) = std.mem.take(mut s.command_line) else { return }
+    let all = words.lines()
+    if !all.is_empty() { l.put(all[0]) }
+    s.command_line = .Some(move l)
+}
+
+fn State.press_command_line(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key, mut step: KeyResult
+) {
+    if !s.is_repeating_insert { s.command_keys.push(key) }
+    let .Some(l) = std.mem.take(mut s.command_line) else { return }
+    if std.mem.replace(mut l.waits_register, false) {
+        if key == .Ctrl('w') { l.put(word_under(b, s.cursors[s.main].offset) ?? "") } else {
+            if key is .Char(c) && m.get(c) is .Some(r) { l.put(r.text().trim_end().replace("\n", " ")) }
+        }
+        s.command_line = .Some(move l)
+        return
+    }
+    match key {
+        .Enter | .Ctrl('m') | .Ctrl('j') => {
+            m.add_to_history(l)
+            if l.is_search() { return s.search(b, ctx, mut m, l, mut step) }
+            return s.command(b, ctx, mut m, l.text, mut step)
+        }
+        .Escape | .Ctrl('c') | .Ctrl('[') => return s.close_command_line()
+        .Backspace | .Ctrl('h') => {
+            // Nothing left to erase closes it.
+            if l.text.is_empty() { return s.close_command_line() }
+            if l.offset > 0 { l.cut(before(l.text, l.offset), l.offset) }
+        }
+        .Delete => if l.offset < l.text.len() { l.cut(l.offset, after(l.text, l.offset)) }
+        .Ctrl('u') => l.cut(0, l.offset)
+        .Ctrl('w') => {
+            let from = l.offset
+            while from > 0 && is_blank(letter_at(l.text, before(l.text, from))) { from = before(l.text, from) }
+            let class = if from > 0 { class_of(letter_at(l.text, before(l.text, from)), false) } else { 0 }
+            while from > 0 && class_of(letter_at(l.text, before(l.text, from)), false) == class {
+                from = before(l.text, from)
+            }
+            l.cut(from, l.offset)
+        }
+        .Ctrl('r') => l.waits_register = true
+        .Left => if l.offset > 0 { l.offset = before(l.text, l.offset) }
+        .Right => if l.offset < l.text.len() { l.offset = after(l.text, l.offset) }
+        .Home | .Ctrl('b') => l.offset = 0
+        .End | .Ctrl('e') => l.offset = l.text.len()
+        .Up | .Ctrl('p') => l.look_back(m, true)
+        .Down | .Ctrl('n') => l.look_back(m, false)
+        .Char(c) => l.put(std.text.from_scalar(c))
+        .Tab => l.put("\t")
+        _ => {}
+    }
+    s.command_line = .Some(move l)
+}
+priv fn State.close_command_line(mut s: State) {
+    s.pending = Pending {}
+    s.command_keys.clear()
+}
+
+/// Shows an older line, or a newer one, that starts with what was typed.
+priv fn CommandLine.look_back(mut l: CommandLine, m: Globals, older: bool) {
+    let all = if l.is_search() { m.searches.clone() } else { m.commands.clone() }
+    if l.history_index is .None { l.typed_text = l.text.clone() }
+    let at = l.history_index ?? all.len()
+    loop {
+        if older && at == 0 || !older && at >= all.len() { return }
+        if older { at -= 1 } else { at += 1 }
+        if at == all.len() {
+            l.text = l.typed_text.clone()
+            l.history_index = .None
+            break
+        }
+        if all[at].starts_with(l.typed_text) {
+            l.text = all[at].clone()
+            l.history_index = .Some(at)
+            break
+        }
+    }
+    l.offset = l.text.len()
+}
+priv const MAX_HISTORY: u64 = 100
+priv fn Globals.add_to_history(mut m: Globals, l: CommandLine) {
+    if l.text.is_empty() { return }
+    let all = if l.is_search() { std.mem.take(mut m.searches) } else { std.mem.take(mut m.commands) }
+    let next = [x.clone() for x in all if x != l.text]
+    next.push(l.text.clone())
+    if next.len() > MAX_HISTORY { next.drop_front(next.len() - MAX_HISTORY) }
+    if l.is_search() { m.searches = move next } else { m.commands = move next }
+}

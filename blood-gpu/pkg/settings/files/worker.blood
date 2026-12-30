@@ -3,78 +3,88 @@
 namespace settings.files
 
 /// What the app was told last about each file, so that it hears about its own changes only once.
-priv struct Known { folder: str, told: Vec<(settings.Place, settings.Event)> = [] }
+priv struct SentState { folder: str, sent_events: Vec<(settings.Location, settings.Event)> = [] }
 
-/// Does jobs in their order until the line is closed. `folder` is the app's own.
-pub fn serve(
-    way: std.sync.Channel<worker.Far<Asked, settings.Heard>>
+/// Handles requests in their order until the channel is closed. `folder` is the app's own.
+pub fn run_worker(
+    channel: std.sync.Channel<worker.WorkerEnd<Request, settings.Update>>
     folder: str
-) needs { std.sys.Fs, std.tasks.Tasks, worker.Wake, disk.Watches } {
-    let far = way.recv() ?? return
+) needs { std.sys.Fs, std.tasks.Tasks, worker.Wake, disk.WatchCalls } {
+    let worker_end = channel.recv() ?? return
     let watch = disk.Watch.new()
-    let (jobs, known) = worker.Far.share<Asked, settings.Heard, Known>(move far, Known { folder: folder.clone() })
+    let (jobs, state) = worker.WorkerEnd.split<Request, settings.Update, SentState>(
+        move worker_end, SentState { folder: folder.clone() }
+    )
     scope {
-        let watching = fork { tell_changes(watch, known) }
-        while jobs.next() is .Some(asked) {
-            if asked.job is .Settle { round } { jobs.settle(round) }
+        let watching = fork { watch_changes(watch, state) }
+        while jobs.next() is .Some(request) {
+            if request.job is .Flush { flush_id } { jobs.mark_flushed(flush_id) }
             // The watch begins first, so that no change is missed. Without one the app shows what it read last, and
             // nothing is lost: each change reads the file again before it writes.
-            if asked.job is .Follow(project) { let _ = watch.open(roots(folder, project)) }
-            do_job(known, asked)
+            if request.job is .WatchProject(project) { let _ = watch.open(watched_folders(folder, project)) }
+            do_job(state, request)
         }
         watch.stop()
         std.tasks.Task.join_ok(move watching)
     }
-    disk.Watch.free(move watch)
-    worker.close_ledger<Known, settings.Heard>(move known)
-    worker.Queue.hang_up<Asked, settings.Heard>(move jobs)
+    disk.Watch.release(move watch)
+    worker.release_state<SentState, settings.Update>(move state)
+    worker.JobReceiver.release<Request, settings.Update>(move jobs)
 }
 priv fn do_job(
-    known: std.sync.Mutex<worker.Ledger<Known, settings.Heard>>, asked: Asked
+    state: std.sync.Mutex<worker.SharedState<SentState, settings.Update>>, request: Request
 ) needs { std.sys.Fs, worker.Wake } {
-    worker.turn(known).with { mut k =>
-        match asked.job {
-            .Settle { .. } => ()
-            .Follow(project) => for heard in move k.state.follow(project) { k.post(move heard) }
-            .Change(place, changes) => {
-                let event = k.state.change(place, changes)
-                k.post(settings.Heard { ticket: .Some(asked.ticket), place: place.clone(), event })
+    worker.shared_lock(state).with { mut shared =>
+        match request.job {
+            .Flush { .. } => ()
+            .WatchProject(project) => for update in move shared.state.read_all_files(project) {
+                shared.post(move update)
             }
-            .Write { place, text, was } => {
-                let event = k.state.write(place, text, was)
-                k.post(settings.Heard { ticket: .Some(asked.ticket), place: place.clone(), event })
+            .ChangeValues(location, changes) => {
+                let event = shared.state.change_values(location, changes)
+                shared.post(
+                    settings.Update { request_id: .Some(request.request_id), location: location.clone(), event }
+                )
+            }
+            .ReplaceText { location, text, expected_text } => {
+                let event = shared.state.replace_text(location, text, expected_text)
+                shared.post(
+                    settings.Update { request_id: .Some(request.request_id), location: location.clone(), event }
+                )
             }
         }
     }
 }
-/// What the person's files have now, for an app that doesn't want to show the usual settings first. It waits for the
+/// What the person's files have now, for an app that doesn't want to show the defaults first. It waits for the
 /// disk, so it is for the start.
-pub fn read_now(folder: str) -> Vec<settings.Heard> needs { std.sys.Fs } {
-    let places = [settings.Place.Person, .Keys]
-    [settings.Heard { event: look(folder, place), place: place.clone() } for place in places]
+pub fn read_user_files(folder: str) -> Vec<settings.Update> needs { std.sys.Fs } {
+    let places = [settings.Location.User, .Keys]
+    [settings.Update { event: read_file(folder, location), location: location.clone() } for location in places]
 }
-priv fn tell_changes(
-    watch: disk.Watch, known: std.sync.Mutex<worker.Ledger<Known, settings.Heard>>
-) needs { std.sys.Fs, disk.Watches, worker.Wake } {
-    while watch.next() is .Some(_) { look_again(known) }
+priv fn watch_changes(
+    watch: disk.Watch, state: std.sync.Mutex<worker.SharedState<SentState, settings.Update>>
+) needs { std.sys.Fs, disk.WatchCalls, worker.Wake } {
+    while watch.next_change() is .Some(_) { send_new_texts(state) }
 }
 /// Tells what is new in the files.
-priv fn look_again(known: std.sync.Mutex<worker.Ledger<Known, settings.Heard>>) needs { std.sys.Fs, worker.Wake } {
-    worker.turn(known).with { mut k =>
-        for heard in move k.state.news() {
+priv fn send_new_texts(
+    state: std.sync.Mutex<worker.SharedState<SentState, settings.Update>>
+) needs { std.sys.Fs, worker.Wake } {
+    worker.shared_lock(state).with { mut shared =>
+        for update in move shared.state.changed_files() {
             // The newest text of a file is all there is to know about it.
-            k.tell(move heard, { old, new => old.ticket is .None && old.place == new.place })
+            shared.post_merged(move update, { old, new => old.request_id is .None && old.location == new.location })
         }
     }
 }
 
 /// The folders to listen to. One that has no real path yet is heard of once it comes. Somebody
 /// who keeps their settings elsewhere has a link in the app's folder.
-priv fn roots(folder: str, project: Option<str>) -> Vec<str> needs { std.sys.Fs } {
+priv fn watched_folders(folder: str, project: Option<str>) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = [std.sys.Fs.resolve(folder) ?? folder.clone()]
-    for place in [settings.Place.Person, settings.Place.Keys] {
+    for location in [settings.Location.User, settings.Location.Keys] {
         // The app's own folder is listened to anyway.
-        let real = std.sys.Fs.resolve(path_of(folder, place)) ?? continue
+        let real = std.sys.Fs.resolve(file_path(folder, location)) ?? continue
         let up = std.path.parent(real) ?? continue
         if !out.contains(up) { out.push(up.clone()) }
     }
@@ -83,49 +93,51 @@ priv fn roots(folder: str, project: Option<str>) -> Vec<str> needs { std.sys.Fs 
 }
 
 /// Reads every file again and says what it has, for an app that begins with a project or goes on to another.
-priv fn Known.follow(mut k: Known, project: Option<str>) -> Vec<settings.Heard> needs { std.sys.Fs } {
-    let places: Vec<settings.Place> = [.Person, .Keys]
+priv fn SentState.read_all_files(mut k: SentState, project: Option<str>) -> Vec<settings.Update> needs { std.sys.Fs } {
+    let places: Vec<settings.Location> = [.User, .Keys]
     if project is .Some(root) { places.push(.Project(root.clone())) }
-    k.told = [(place.clone(), look(k.folder, place)) for place in places]
-    [settings.Heard { place: t.0.clone(), event: t.1.clone() } for t in k.told]
+    k.sent_events = [(location.clone(), read_file(k.folder, location)) for location in places]
+    [settings.Update { location: t.0.clone(), event: t.1.clone() } for t in k.sent_events]
 }
 /// What is new in the files.
-priv fn Known.news(mut k: Known) -> Vec<settings.Heard> needs { std.sys.Fs } {
-    let out: Vec<settings.Heard> = []
-    for i in 0..k.told.len() {
-        let place = k.told[i].0.clone()
-        let event = look(k.folder, place)
-        if event == k.told[i].1 { continue }
-        k.told[i].1 = event.clone()
-        out.push(settings.Heard { place: move place, event: move event })
+priv fn SentState.changed_files(mut k: SentState) -> Vec<settings.Update> needs { std.sys.Fs } {
+    let out: Vec<settings.Update> = []
+    for i in 0..k.sent_events.len() {
+        let location = k.sent_events[i].0.clone()
+        let event = read_file(k.folder, location)
+        if event == k.sent_events[i].1 { continue }
+        k.sent_events[i].1 = event.clone()
+        out.push(settings.Update { location: move location, event: move event })
     }
     out
 }
-priv fn Known.tell(mut k: Known, place: settings.Place, text: str) {
-    for i in 0..k.told.len() { if k.told[i].0 == place { k.told[i].1 = .Text(text.clone()) } }
+priv fn SentState.set_sent_text(mut k: SentState, location: settings.Location, text: str) {
+    for i in 0..k.sent_events.len() { if k.sent_events[i].0 == location { k.sent_events[i].1 = .Text(text.clone()) } }
 }
-priv fn Known.change(
-    mut k: Known, place: settings.Place, changes: Vec<settings.Change>
+priv fn SentState.change_values(
+    mut k: SentState, location: settings.Location, changes: Vec<settings.Change>
 ) -> settings.Event needs { std.sys.Fs } {
-    let text = match look(k.folder, place) {
+    let text = match read_file(k.folder, location) {
         .Text(text) => text.clone()
         .Failed(why) => return .Failed(why)
     }
-    let to = settings.changed(text, changes) ?? return .Failed(.Broken)
-    k.put(place, text, to)
+    let to = settings.apply_changes(text, changes) ?? return .Failed(.InvalidJson)
+    k.save_text(location, text, to)
 }
-priv fn Known.write(
-    mut k: Known, place: settings.Place, text: str, was: str
+priv fn SentState.replace_text(
+    mut k: SentState, location: settings.Location, text: str, expected_text: str
 ) -> settings.Event needs { std.sys.Fs } {
-    match look(k.folder, place) {
-        .Text(now) => if now == was { k.put(place, was, text) } else { .Failed(.Changed) }
+    match read_file(k.folder, location) {
+        .Text(now) => if now == expected_text {
+            k.save_text(location, expected_text, text)
+        } else { .Failed(.ChangedOnDisk) }
         .Failed(why) => .Failed(why)
     }
 }
-priv fn Known.put(
-    mut k: Known, place: settings.Place, was: str, to: str
+priv fn SentState.save_text(
+    mut k: SentState, location: settings.Location, was: str, to: str
 ) -> settings.Event needs { std.sys.Fs } {
-    if to != was && !(try save(k.folder, place, to)).is_ok() { return .Failed(.NotSaved) }
-    k.tell(place, to)
+    if to != was && !(try save(k.folder, location, to)).is_ok() { return .Failed(.CannotSave) }
+    k.set_sent_text(location, to)
     .Text(to.clone())
 }

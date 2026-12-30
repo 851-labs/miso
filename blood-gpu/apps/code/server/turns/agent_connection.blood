@@ -1,0 +1,277 @@
+/// Hears what the program of a turn says and answers it, until it is gone.
+namespace miso_code.server.turns
+
+/// How long a program may still take that was told to end. Its supervisor is quicker.
+priv const EXIT_TIMEOUT_MS: u64 = 2 * miso_code.server.agent_process.EXIT_TIMEOUT_MS
+/// A person who stops an agent waits for this if they wrote something else already.
+priv const INTERRUPT_TIMEOUT_MS: u64 = 1_500
+/// The longest line. A picture that an agent looks at is one.
+priv const MAX_LINE_BYTES: u64 = 134_217_728
+/// How often it is looked whether the turn still goes on.
+priv const EVENT_WAIT_NS: u64 = 40_000_000
+
+/// Why nobody hears a program any more. `Detached` is the end of this server.
+@derive(Copy, Eq) priv enum StopCause { Exited, Killed, Detached }
+
+/// A program that is heard, and all that this server remembers of it meanwhile.
+priv linear struct AgentConnection {
+    process: miso_code.server.agent_process.AgentProcess
+    adapter: miso_code.server.harness.Adapter
+    transport: miso_code.server.harness.Transport
+    title: str
+    /// The name of the turn's message.
+    message_uuid: str
+    password: str
+    /// What it said and nobody has looked at yet.
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// So much of what the program said was heard, and so much of that by an earlier server.
+    bytes_read: u64 = 0
+    bytes_saved: u64
+    /// Nobody has heard what comes now. When another server had the program before, this one hears all of it from the
+    /// start, and stays silent until it is where that one was.
+    has_caught_up: bool
+    /// When it last said something.
+    last_output_ms: u64
+    /// Its server, once its program said where that is, and what that says since then.
+    opencode_server: Option<miso_code.server.opencode_http.OpenCodeServer> = .None
+    event_streams: Vec<miso_code.server.opencode_http.EventStream> = []
+    /// The turn has its end, and the program has until then to be gone too.
+    is_over: bool = false
+    exit_deadline_ms: u64 = 0
+    /// Once the person stopped it, the harness has until then to write down how far it got.
+    interrupt_deadline_ms: u64 = 0
+}
+priv fn AgentConnection.close(move c: AgentConnection) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let AgentConnection { process, event_streams, .. } = move c
+    for stream in move event_streams { miso_code.server.opencode_http.EventStream.close(move stream) }
+    miso_code.server.agent_process.AgentProcess.close(move process)
+}
+
+fn follow_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    turn: miso_code.server.state.TurnJob
+    request: miso_code.server.harness.TurnRequest
+    move process: miso_code.server.agent_process.AgentProcess, password: str
+) -> RunResult needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls
+} {
+    let adapter = miso_code.server.harness.Adapter.new(request)
+    for id in sent_steer_ids(process) { adapter.mark_sent(id, message_id_seed(request.message_uuid, id)) }
+    let c = AgentConnection {
+        process: move process, adapter: move adapter, transport: miso_code.server.harness.transport(request.harness)
+        title: request.harness.title(), message_uuid: request.message_uuid.clone(), password: password.clone()
+        bytes_saved: if turn.resumed_process is .Some(resumed) { resumed.bytes_saved } else { 0 }
+        has_caught_up: turn.resumed_process is .None
+        last_output_ms: worker.now_ms()
+    }
+    defer AgentConnection.close(move c)
+    let data = writer.with { p => p.data_folder() }
+    let cause: StopCause = loop {
+        if c.should_kill(server, turn) { break .Killed }
+        c.send_waiting_messages(server, writer, turn)
+        match c.read_output() {
+            .Ended => break .Exited
+            .Empty => {
+                // This is as far as anybody has heard it.
+                c.has_caught_up = true
+                c.wait_for_output() ?? break .Detached
+                continue
+            }
+            .Data => c.last_output_ms = worker.now_ms()
+        }
+        let outputs = c.handle_lines()
+        if outputs.any(ends_turn) { c.is_over = true }
+        c.report_output(server, turn, data, move outputs)
+        if !c.start_exit() || c.output.len() > MAX_LINE_BYTES { break .Killed }
+    }
+    if cause is .Detached { return .Detached }
+    // With everything that it started, if it doesn't go by itself.
+    if cause is .Killed { kill_and_wait(mut c.process) }
+    .Ended { reason: c.exit_error(), name: "" }
+}
+
+// The steps of a round, in their order.
+
+/// Whether the program is ended now: it was stopped and has said goodbye, or had its time after the end.
+priv fn AgentConnection.should_kill(
+    mut c: AgentConnection, server: std.sync.Mutex<miso_code.server.state.ServerState>
+    turn: miso_code.server.state.TurnJob
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let now = worker.now_ms()
+    // One that was over for the earlier server is so for this one, and still writes down its session.
+    let may_stop = c.has_caught_up && c.interrupt_deadline_ms == 0 && !(c.is_over && turn.is_over)
+    if may_stop && !miso_code.server.state.is_wanted(server, turn.run_id) {
+        let last = c.adapter.interrupt()
+        if c.is_over || last.reply.is_empty() && last.http_requests.is_empty() { return true }
+        c.interrupt_deadline_ms = now + INTERRUPT_TIMEOUT_MS
+        if c.opencode_server is .Some(there) { let _ = there.send_all(last.http_requests, mut c.adapter) }
+        if !c.process.send("farewell", last.reply) { return true }
+    }
+    c.interrupt_deadline_ms > 0 && now > c.interrupt_deadline_ms || c.is_over && now > c.exit_deadline_ms
+}
+/// Gives it what the person wrote for the turn that runs.
+priv fn AgentConnection.send_waiting_messages(
+    mut c: AgentConnection, server: std.sync.Mutex<miso_code.server.state.ServerState>
+    writer: std.sync.Mutex<ChatWriter>
+    turn: miso_code.server.state.TurnJob
+) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls
+} {
+    if !c.has_caught_up || c.is_over || !c.adapter.can_steer() { return }
+    for one in miso_code.server.state.take_steer_messages(server, turn.run_id) {
+        let output = match prepare_steer(server, writer, turn, one) {
+            .None => c.adapter.mark_declined(one.id)
+            .Some(message) => c.adapter.steer(one.id, message, message_id_seed(c.message_uuid, one.id))
+        }
+        let outputs = [output.clone()].to_vec()
+        // Nobody has read it, so it can be the next turn.
+        if !c.process.send(steer_key(one.id), output.reply) { outputs = [c.adapter.mark_declined(one.id)] }
+        if c.opencode_server is .Some(there) {
+            let results = there.send_all(output.http_requests, mut c.adapter)
+            // Without an answer it may have it all the same.
+            if results.outcome is .Refused(_) { outputs = [c.adapter.mark_declined(one.id)] }
+            if results.outcome is .NoResponse {
+                outputs.push(miso_code.server.opencode_http.unreachable_error(c.title))
+            }
+            outputs.append_move(results.outputs)
+        }
+        miso_code.server.state.apply_output(server, turn.run_id, outputs)
+    }
+}
+/// Adds what is new to `output`. OpenCode's server is waited for a moment.
+priv fn AgentConnection.read_output(
+    mut c: AgentConnection
+) -> miso_code.server.agent_process.ReadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if c.event_streams.len() == 0 { return c.process.read(mut c.output) }
+    let before = c.output.len()
+    match try c.event_streams[0].read(mut c.output, EVENT_WAIT_NS) {
+        // It also comes back when its time is up.
+        .Ok(is_more) => if !is_more { .Ended } else if c.output.len() == before { .Empty } else { .Data }
+        .Err(e) => if e.kind == .TimedOut { .Empty } else { .Ended }
+    }
+}
+/// Waits before the next look. It fails when this server ends.
+priv fn AgentConnection.wait_for_output(
+    c: AgentConnection
+) needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let pause = if c.event_streams.len() > 0 { 1 } else {
+        miso_code.server.agent_process.poll_interval_ms(worker.now_ms() - c.last_output_ms)
+    }
+    std.tasks.sleep(std.time.millis(pause.to_i64()))?
+}
+/// Hears the whole lines in `output`, and answers them. Gives what they come to, without what an earlier server knew.
+priv fn AgentConnection.handle_lines(
+    mut c: AgentConnection
+) -> Vec<miso_code.server.harness.HarnessOutput> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let outputs: Vec<miso_code.server.harness.HarnessOutput> = []
+    for (all, size) in miso_code.server.harness.take_lines(mut c.output) {
+        if c.event_streams.len() == 0 { c.bytes_read += size }
+        if c.transport is .Http && c.opencode_server is .None {
+            let port = miso_code.server.harness.parse_server_port(all) ?? continue
+            if !c.connect_event_stream(port) { outputs.push(miso_code.server.opencode_http.unreachable_error(c.title)) }
+            continue
+        }
+        let line = if c.opencode_server is .None { all.clone() } else {
+            miso_code.server.opencode_http.event_json(all) ?? continue
+        }
+        let w = c.adapter.read_line(line)
+        // If it doesn't listen any more, it is about to end, and that is noticed.
+        let _ = c.process.send("line:${c.bytes_read}", w.reply)
+        let calls = w.http_requests.clone()
+        // Also an end that an earlier server knew is one.
+        if ends_turn(w) { c.is_over = true }
+        if c.bytes_read > c.bytes_saved || c.transport is .Http { outputs.push(move w) }
+        if c.opencode_server is .Some(there) {
+            let results = there.send_all(calls, mut c.adapter)
+            outputs.append_move(results.outputs)
+            match results.outcome {
+                .Done => {}, .Refused(why) => outputs.push(c.adapter.read_http_error(why))
+                .NoResponse => outputs.push(miso_code.server.opencode_http.unreachable_error(c.title))
+            }
+        }
+    }
+    outputs
+}
+/// Listens to its server from now on, if that answers.
+priv fn AgentConnection.connect_event_stream(
+    mut c: AgentConnection, port: u16
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let found = miso_code.server.opencode_http.OpenCodeServer { port, password: c.password.clone() }
+    let is_there = match move try found.open_events() {
+        .Ok(stream) => {
+            c.event_streams.push(move stream)
+            true
+        }
+        .Err(_) => false
+    }
+    c.opencode_server = .Some(move found)
+    is_there
+}
+priv fn ends_turn(w: miso_code.server.harness.HarnessOutput) -> bool {
+    w.events.any({ e => e is .Finished | .Failed(_) })
+}
+/// Reports it to the chat, with the place up to which it now has everything.
+priv fn AgentConnection.report_output(
+    c: AgentConnection, server: std.sync.Mutex<miso_code.server.state.ServerState>, turn: miso_code.server.state.TurnJob
+    data: str
+    move outputs: Vec<miso_code.server.harness.HarnessOutput>
+) needs {
+    std.sys.Clock, std.sys.Fs, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
+} {
+    if outputs.is_empty() { return }
+    let outputs = move outputs
+    // The next turn of the chat may have begun already, and nothing late belongs to that.
+    if c.exit_deadline_ms > 0 { for i in 0..outputs.len() { outputs[i].events.clear() } }
+    miso_code.server.images.save_tool_images(data, turn.chat, mut outputs)
+    miso_code.server.state.apply_output(
+        server, turn.run_id, outputs, if c.transport.can_resume() { c.bytes_read } else { 0 }
+    )
+}
+/// Once the turn has its end, lets the program end by itself. False if it has to be ended.
+priv fn AgentConnection.start_exit(mut c: AgentConnection) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if !c.is_over || c.exit_deadline_ms > 0 { return true }
+    c.exit_deadline_ms = worker.now_ms() + EXIT_TIMEOUT_MS
+    // It would go on with what it hasn't read yet.
+    if c.adapter.has_unconfirmed_messages() { return false }
+    c.process.close_input()
+    true
+}
+/// Why the turn has no proper end, or nothing.
+priv fn AgentConnection.exit_error(c: AgentConnection) -> str needs { std.sys.Fs } {
+    if c.is_over { return "" }
+    let start_error = c.process.start_error()
+    if !start_error.is_empty() { return "${c.title} can’t be started: $start_error" }
+    early_exit_error(c.title, c.process.stderr_text())
+}
+/// A message for the turn that runs, ready for the agent. Nothing if it can't have it now.
+priv fn prepare_steer(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    turn: miso_code.server.state.TurnJob
+    one: miso_code.shared.conversation.QueuedMessage
+) -> Option<miso_code.server.harness.TurnRequest> needs {
+    std.sys.Fs, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
+} {
+    if save_chat(server, writer, turn.chat) is .Some(_) { return .None }
+    let request = miso_code.server.harness.TurnRequest {
+        text: one.message.text.clone(), files: [], ..turn.request.clone()
+    }
+    if one.message.files.is_empty() { return .Some(request) }
+    let data = writer.with { p => p.data_folder() }
+    let (stored_files, attachments) = (
+        try miso_code.server.images.prepare_attachments(data, turn.chat, one.message.files, request.harness)
+    ).ok() ?? return .None
+    request.files = attachments
+    miso_code.server.state.set_message_files(server, .new(turn.chat), one.id, stored_files)
+    .Some(request)
+}
+priv fn early_exit_error(name: str, errors: str) -> str {
+    let last_line = ""
+    for line in std.text.lines(errors) {
+        if !line.trim().is_empty() { last_line = line.trim() }
+    }
+    if last_line.is_empty() { "$name ended before it was done." } else {
+        "$name ended: ${text_rules.first_chars(last_line, 300)}"
+    }
+}

@@ -1,0 +1,125 @@
+/// The first lines of the blocks around the top stay in sight while their code scrolls by, one below the other.
+///
+/// `text.Blocks` knows the blocks and is kept up to date by edits. Where the lines are follows from how far the text
+/// is scrolled, so nothing here has to be remembered or moved.
+namespace editor
+
+/// No more lines stay than this, and never more than a third of the view.
+priv const MAX_STICKY_LINES: u64 = 5
+priv const STICKY_VIEW_DIVISOR: f32 = 3.0
+
+/// A line that stays, and the top of its row in the box. The next block can have pushed the last one up.
+@derive(Copy, Eq, Show) struct StickyLine { line: u64, y: f32 }
+
+fn State.max_sticky_lines(s: State) -> u64 {
+    std.num.min(MAX_STICKY_LINES, (s.frame.h / STICKY_VIEW_DIVISOR / s.line()).to_u64())
+}
+/// Where the first row of a line is with the text scrolled by `down`.
+fn State.y_of(s: State, line: u64, down: f32) -> f32 { PAD_Y + s.rows.first(line).to_f32() * s.line() - down }
+/// The blocks around a line whose first lines aren't folded away.
+priv fn State.blocks_at(s: State, line: u64) -> Vec<text.Block> {
+    [x for x in s.blocks.around(line) if s.rows.of_line(x.first_line) > 0]
+}
+
+/// The lines that stay with the text scrolled by `down`, from the top.
+fn State.sticky_lines(s: State, down: f32) -> Vec<StickyLine> {
+    let out: Vec<StickyLine> = []
+    if !s.options.sticky_scroll { return move out }
+    for i in 0..s.max_sticky_lines() {
+        // The line behind the place of the next one says which it is.
+        let place = i.to_f32() * s.line()
+        let row = (down + place - PAD_Y) / s.line()
+        if row < 0.0 || row.to_u64() >= s.rows.total { break }
+        let (line, _) = s.rows.at(row.to_u64())
+        if !s.colors.has_read(line) { break }
+        let around = s.blocks_at(line)
+        if i >= around.len() { break }
+        let block = around[i]
+        // It's still below its place, or in another block than the one above it.
+        if s.y_of(block.first_line, down) >= place || i > 0 && around[i - 1].first_line != out[i - 1].line { break }
+        let (last, _) = s.rows.at(row.to_u64() + 2)
+        let end = match s.blocks.end_of(block, last) {
+            .Some(end) if end < s.buffer.line_count() => s.y_of(end, down) - s.line()
+            _ => place
+        }
+        out.push(StickyLine { line: block.first_line, y: std.num.min(place, end) })
+        if end < place { break }
+    }
+    move out
+}
+/// How much of the top is behind the lines that stay, with the text scrolled by `down`.
+fn State.sticky_height(s: State, down: f32) -> f32 {
+    let sticky_lines = s.sticky_lines(down)
+    if sticky_lines.is_empty() { 0.0 } else { sticky_lines[sticky_lines.len() - 1].y + s.line() }
+}
+/// How far to scroll so that `row` is the first one below the lines that stay.
+fn State.top_for(s: State, row: u64) -> f32 {
+    let top = PAD_Y + row.to_f32() * s.line()
+    if !s.options.sticky_scroll { return top }
+    let (line, i) = s.rows.at(row)
+    let around = s.blocks_at(line).filter({ x => x.first_line < line || i > 0 }).len()
+    std.num.max(top - std.num.min(around, s.max_sticky_lines()).to_f32() * s.line(), 0.0)
+}
+/// Scrolls back if the row of the main caret is behind the lines that stay.
+fn State.scroll_from_behind_sticky(mut s: State) {
+    if !s.options.sticky_scroll { return }
+    s.update_colors()
+    // Lines that weren't read yet can bring more of them.
+    s.should_uncover_caret = s.is_coloring
+    let (at, up) = s.main_position()
+    let (row, _) = s.row_and_column(at, up)
+    let top = PAD_Y + row.to_f32() * s.line()
+    let was = s.scroll_y.target()
+    let to = was
+    for _ in 0..MAX_STICKY_LINES {
+        let covered = s.sticky_height(to)
+        if top - to >= covered { break }
+        to = top - covered
+    }
+    if top - to < s.sticky_height(to) { to = s.top_for(row) }
+    if to != was {
+        s.scroll_y.jump_to(std.num.max(to, 0.0))
+        s.update_colors()
+    }
+}
+/// Goes to a line that stays. It comes to lie where it was seen.
+fn State.go_to_sticky_line(mut s: State, line: u64) {
+    s.commit_composition()
+    let at = s.buffer.line_start(line) + kit.cells.indent_bytes(s.buffer.line(line))
+    s.set_cursors([Cursor.at(at)], 0)
+    s.scroll_y.jump_to(s.top_for(s.rows.first(line)))
+    s.update_colors()
+}
+fn State.fold_sticky_line(mut s: State, line: u64) {
+    s.scroll_y.jump_to(s.top_for(s.rows.first(line)))
+    s.toggle_fold(line)
+    s.update_colors()
+}
+/// The line that stays at `y`, if one does.
+fn sticky_line_at(sticky_lines: Vec<StickyLine>, y: f32, line: f32) -> Option<u64> {
+    let i = sticky_lines.len()
+    if i == 0 || y >= sticky_lines[i - 1].y + line { return .None }
+    // One that is pushed up goes behind the one above it.
+    .Some(sticky_lines[std.num.min((std.num.max(y, 0.0) / line).to_u64(), i - 1)].line)
+}
+
+/// Lays out the first row of each.
+fn State.lay_out_sticky_lines(
+    s: State, mut v: ui.View<Msg>, sticky_lines: [StickyLine], across: f32
+) -> Vec<VisibleRow> {
+    let out: Vec<VisibleRow> = []
+    let seen = s.window(across)
+    for head in sticky_lines {
+        if s.long_at(head.line) is .Some(k) {
+            out.push(s.lay_long(mut v, k, 0, head.y, seen))
+            continue
+        }
+        let start = s.buffer.line_start(head.line)
+        s.colors.each(s.buffer, head.line) { line, words, spans =>
+            let m = kit.cells.LineLayout.of(words, s.cols(), s.options.tab_width)
+            out.push(lay_row(mut v, words, m, spans, Row { line, start, i: 0, y: head.y }, seen))
+            false
+        }
+    }
+    move out
+}

@@ -2,48 +2,52 @@
 namespace editor.vim
 
 /// What one caret does: its edits in order, and where it is then, counted as if no other caret edited anything.
-struct Part { edits: Vec<text.Edit> = [], at: u64 = 0, land: Land = .Here, more: Vec<u64> = [] }
+struct CaretEdits { edits: Vec<text.Edit> = [], caret: u64 = 0, placement: CaretPlacement = .Stay, more: Vec<u64> = [] }
 
 priv fn cut(lo: u64, hi: u64) -> text.Edit { text.Edit { lo, hi, with: "" } }
 
 /// What an operator takes when a motion went from `from` to `m.to`, by Vim's rules for motions over lines.
-fn area_of(b: text.Buffer, see: Sight, from: u64, m: Move, op: Op, force: Option<Mode>) -> Area {
-    if m.area is .Some(a) && force is .None { return a }
-    let (lo, hi) = if m.area is .Some(a) { (a.lo, a.hi) } else { (std.num.min(from, m.to), std.num.max(from, m.to)) }
-    let kind: Kind = if m.area is .Some(_) { .Exclusive } else { m.kind }
+fn area_of(
+    b: text.Buffer, ctx: EditorContext, from: u64, m: MotionResult, op: Operator, force: Option<Mode>
+) -> OperatorRange {
+    if m.range is .Some(a) && force is .None { return a }
+    let (lo, hi) = if m.range is .Some(a) { (a.lo, a.hi) } else { (std.num.min(from, m.to), std.num.max(from, m.to)) }
+    let kind: MotionKind = if m.range is .Some(_) { .Exclusive } else { m.kind }
     if force == .Some(.Visual) { kind = if kind == .Exclusive { .Inclusive } else { .Exclusive } }
-    if force == .Some(.VisualLine) { kind = .Lines }
-    if kind == .Lines { return Area { lo: fold_start(b, see, lo), hi: fold_last(b, see, hi), lines: true } }
+    if force == .Some(.VisualLine) { kind = .Linewise }
+    if kind == .Linewise {
+        return OperatorRange { lo: fold_start(b, ctx, lo), hi: fold_last(b, ctx, hi), is_linewise: true }
+    }
     let start = b.line_of(lo)
     let in_indent = lo - b.line_start(start) <= kit.cells.indent_bytes(b.line(start))
-    let w = Walk.of(b, hi)
+    let w = TextCursor.of(b, hi)
     if kind == .Inclusive {
-        hi = w.start + after(w.words, w.at)
-    } else if w.at == 0 && w.line > start && !m.exact {
+        hi = w.start + after(w.words, w.line_offset)
+    } else if w.line_offset == 0 && w.line > start && !m.is_exact {
         // Up to the start of a line means up to the end of the one before, and that is whole lines from an indentation.
-        if in_indent { return Area { lo, hi: b.line_start(w.line - 1), lines: true } }
+        if in_indent { return OperatorRange { lo, hi: b.line_start(w.line - 1), is_linewise: true } }
         hi = b.line_end(w.line - 1)
     }
     // Deleting all that a few lines have deletes the lines.
     if op == .Delete && force is .None && b.line_of(hi) > start && in_indent {
         let end = b.line_end(b.line_of(hi))
-        if b.slice(hi, end).trim().is_empty() { return Area { lo, hi, lines: true } }
+        if b.slice(hi, end).trim().is_empty() { return OperatorRange { lo, hi, is_linewise: true } }
     }
-    Area { lo, hi, full: kind == .Inclusive }
+    OperatorRange { lo, hi, full: kind == .Inclusive }
 }
 
-fn Area.first(a: Area, b: text.Buffer) -> u64 { b.line_of(a.lo) }
-fn Area.last(a: Area, b: text.Buffer) -> u64 {
+fn OperatorRange.first(a: OperatorRange, b: text.Buffer) -> u64 { b.line_of(a.lo) }
+fn OperatorRange.last(a: OperatorRange, b: text.Buffer) -> u64 {
     let last = b.line_of(a.hi)
     // Letters up to the start of a line don't touch it.
-    if !a.lines && last > b.line_of(a.lo) && b.line_start(last) == a.hi { last - 1 } else { last }
+    if !a.is_linewise && last > b.line_of(a.lo) && b.line_start(last) == a.hi { last - 1 } else { last }
 }
 /// The text of the areas of one caret, for a register.
-fn taken(b: text.Buffer, areas: Vec<Area>) -> str {
+fn taken(b: text.Buffer, areas: Vec<OperatorRange>) -> str {
     let out = ""
     for i in 0..areas.len() {
         let a = areas[i]
-        if a.lines {
+        if a.is_linewise {
             out.push(b.slice(b.line_start(a.first(b)), b.line_end(a.last(b))))
             out.push("\n")
         } else {
@@ -54,74 +58,76 @@ fn taken(b: text.Buffer, areas: Vec<Area>) -> str {
     move out
 }
 
-fn delete(b: text.Buffer, areas: Vec<Area>) -> Part {
+fn delete(b: text.Buffer, areas: Vec<OperatorRange>) -> CaretEdits {
     let a = areas[0]
-    if !a.lines { return Part { edits: [cut(x.lo, x.hi) for x in areas if x.hi > x.lo], at: a.lo } }
+    if !a.is_linewise { return CaretEdits { edits: [cut(x.lo, x.hi) for x in areas if x.hi > x.lo], caret: a.lo } }
     let (first, last) = (a.first(b), a.last(b))
     let start = b.line_start(first)
-    if last + 1 < b.line_count() { return Part { edits: [cut(start, b.line_start(last + 1))], at: start, land: .Code } }
+    if last + 1 < b.line_count() {
+        return CaretEdits { edits: [cut(start, b.line_start(last + 1))], caret: start, placement: .FirstNonblank }
+    }
     // The last line takes the line break before it along.
-    if first == 0 { return Part { edits: [cut(0, b.len())], at: 0 } }
-    Part { edits: [cut(start - 1, b.len())], at: b.line_start(first - 1), land: .Code }
+    if first == 0 { return CaretEdits { edits: [cut(0, b.len())], caret: 0 } }
+    CaretEdits { edits: [cut(start - 1, b.len())], caret: b.line_start(first - 1), placement: .FirstNonblank }
 }
 /// Empties the area for new text. Of whole lines an empty one stays, with its indentation if `keeps`.
-fn clear(b: text.Buffer, areas: Vec<Area>, keeps: bool) -> Part {
+fn clear(b: text.Buffer, areas: Vec<OperatorRange>, keeps: bool) -> CaretEdits {
     let a = areas[0]
-    if !a.lines {
+    if !a.is_linewise {
         let edits = [cut(x.lo, x.hi) for x in areas if x.hi > x.lo]
         // Every line of a block gets a caret, but for those that end before it.
         let more = [x.lo for x in areas[1..areas.len()] if !x.short]
-        return Part { edits: move edits, at: a.lo, more: move more }
+        return CaretEdits { edits: move edits, caret: a.lo, more: move more }
     }
     let line = a.first(b)
     let start = b.line_start(line)
     let from = start + (if keeps { kit.cells.indent_bytes(b.line(line)) } else { 0 })
-    Part { edits: [cut(from, b.line_end(a.last(b)))], at: from }
+    CaretEdits { edits: [cut(from, b.line_end(a.last(b)))], caret: from }
 }
 
 /// A count can be a million. No command makes more text than this with it, or the app would run out of memory.
-priv const MOST_NEW: u64 = 64 * 1024 * 1024
-fn is_too_much(bytes: u64, times: u64) -> bool { bytes > MOST_NEW / std.num.max(times, 1) }
+priv const MAX_NEW_BYTES: u64 = 64 * 1024 * 1024
+fn is_too_much(bytes: u64, times: u64) -> bool { bytes > MAX_NEW_BYTES / std.num.max(times, 1) }
 
 /// Moves lines in or out by `times` steps. Empty lines stay empty.
-fn shift(b: text.Buffer, see: Sight, a: Area, times: u64, right: bool) -> Part {
+fn shift(b: text.Buffer, ctx: EditorContext, a: OperatorRange, times: u64, right: bool) -> CaretEdits {
     let edits: Vec<text.Edit> = []
-    let tabs = see.step == "\t"
-    let step = if tabs { see.tab } else { see.step.len() } * times
+    let tabs = ctx.indent_unit == "\t"
+    let step = if tabs { ctx.tab_width } else { ctx.indent_unit.len() } * times
     let (first, last) = (a.first(b), a.last(b))
     let start = b.line_start(first)
     let at = start
     b.each_line(first) { line, words =>
         if !words.is_empty() {
             let old = kit.cells.indent_bytes(words)
-            let col = kit.cells.column_of(words, old, see.tab)
+            let col = kit.cells.column_of(words, old, ctx.tab_width)
             let to = if right { col + step } else { col - std.num.min(col, step) }
-            push_change(mut edits, start, words[0..old], blanks(to, see))
+            push_change(mut edits, start, words[0..old], blanks(to, ctx))
         }
         start += words.len() + 1
         line < last
     }
-    Part { edits: move edits, at, land: .Code }
+    CaretEdits { edits: move edits, caret: at, placement: .FirstNonblank }
 }
 /// Moves what is right of the start of a block, on every line that goes so far.
-fn shift_block(b: text.Buffer, see: Sight, areas: Vec<Area>, times: u64, right: bool) -> Part {
+fn shift_block(b: text.Buffer, ctx: EditorContext, areas: Vec<OperatorRange>, times: u64, right: bool) -> CaretEdits {
     let edits: Vec<text.Edit> = []
-    let step = (if see.step == "\t" { see.tab } else { see.step.len() }) * times
+    let step = (if ctx.indent_unit == "\t" { ctx.tab_width } else { ctx.indent_unit.len() }) * times
     for a in areas {
-        let w = Walk.of(b, a.lo)
+        let w = TextCursor.of(b, a.lo)
         if a.short || w.on_empty() { continue }
-        let rest = w.words[w.at..w.words.len()]
-        let end = w.at + kit.cells.indent_bytes(rest)
-        let from = kit.cells.column_of(w.words, w.at, see.tab)
-        let wide = kit.cells.column_of(w.words, end, see.tab) - from
+        let rest = w.words[w.line_offset..w.words.len()]
+        let end = w.line_offset + kit.cells.indent_bytes(rest)
+        let from = kit.cells.column_of(w.words, w.line_offset, ctx.tab_width)
+        let wide = kit.cells.column_of(w.words, end, ctx.tab_width) - from
         let to = if right { wide + step } else { wide - std.num.min(wide, step) }
-        push_change(mut edits, a.lo, w.words[w.at..end], std.text.repeat(" ", to))
+        push_change(mut edits, a.lo, w.words[w.line_offset..end], std.text.repeat(" ", to))
     }
-    Part { edits: move edits, at: areas[0].lo }
+    CaretEdits { edits: move edits, caret: areas[0].lo }
 }
-fn blanks(cols: u64, see: Sight) -> str {
-    if see.step == "\t" {
-        "${std.text.repeat("\t", cols / see.tab)}${std.text.repeat(" ", cols % see.tab)}"
+fn blanks(cols: u64, ctx: EditorContext) -> str {
+    if ctx.indent_unit == "\t" {
+        "${std.text.repeat("\t", cols / ctx.tab_width)}${std.text.repeat(" ", cols % ctx.tab_width)}"
     } else { std.text.repeat(" ", cols) }
 }
 priv fn push_change(mut edits: Vec<text.Edit>, at: u64, old: str, new: str) {
@@ -129,7 +135,7 @@ priv fn push_change(mut edits: Vec<text.Edit>, at: u64, old: str, new: str) {
 }
 /// Gives lines the indentation of the code before them: a step more after a bracket that opens, and a step less for
 /// one that closes.
-fn align(b: text.Buffer, see: Sight, a: Area) -> Part {
+fn reindent(b: text.Buffer, ctx: EditorContext, a: OperatorRange) -> CaretEdits {
     let edits: Vec<text.Edit> = []
     let first = a.first(b)
     let col: u64 = 0
@@ -139,11 +145,11 @@ fn align(b: text.Buffer, see: Sight, a: Area) -> Part {
         above -= 1
         let words = b.line(above)
         if words.trim().is_empty() { continue }
-        col = kit.cells.column_of(words, kit.cells.indent_bytes(words), see.tab)
+        col = kit.cells.column_of(words, kit.cells.indent_bytes(words), ctx.tab_width)
         opens = ends_open(words)
         break
     }
-    let step = if see.step == "\t" { see.tab } else { see.step.len() }
+    let step = if ctx.indent_unit == "\t" { ctx.tab_width } else { ctx.indent_unit.len() }
     for line in first..a.last(b) + 1 {
         let words = b.line(line)
         let old = kit.cells.indent_bytes(words)
@@ -154,10 +160,10 @@ fn align(b: text.Buffer, see: Sight, a: Area) -> Part {
         }
         if opens { col += step }
         if code.starts_with("}") || code.starts_with(")") || code.starts_with("]") { col -= std.num.min(col, step) }
-        push_change(mut edits, b.line_start(line), words[0..old], blanks(col, see))
+        push_change(mut edits, b.line_start(line), words[0..old], blanks(col, ctx))
         opens = ends_open(words)
     }
-    Part { edits: move edits, at: b.line_start(first), land: .Code }
+    CaretEdits { edits: move edits, caret: b.line_start(first), placement: .FirstNonblank }
 }
 priv fn ends_open(words: str) -> bool {
     let w = words.trim_end()
@@ -165,16 +171,16 @@ priv fn ends_open(words: str) -> bool {
 }
 
 /// `gU`, `gu` and `g~`.
-fn recase(b: text.Buffer, areas: Vec<Area>, op: Op, caret: u64) -> Part {
+fn change_case(b: text.Buffer, areas: Vec<OperatorRange>, op: Operator, caret: u64) -> CaretEdits {
     let edits: Vec<text.Edit> = []
     for a in areas {
-        let (lo, hi) = if a.lines { (b.line_start(a.first(b)), b.line_end(a.last(b))) } else { (a.lo, a.hi) }
+        let (lo, hi) = if a.is_linewise { (b.line_start(a.first(b)), b.line_end(a.last(b))) } else { (a.lo, a.hi) }
         let old = b.slice(lo, hi)
         push_change(mut edits, lo, old, cased(old, op))
     }
-    Part { edits: move edits, at: caret }
+    CaretEdits { edits: move edits, caret }
 }
-priv fn cased(words: str, op: Op) -> str {
+priv fn cased(words: str, op: Operator) -> str {
     if op == .Upper { return std.text.upper(words) }
     if op == .Lower { return std.text.lower(words) }
     let out = ""
@@ -187,8 +193,8 @@ priv fn cased(words: str, op: Op) -> str {
 }
 
 /// `gc`: puts lines in comments, or takes them out if all are.
-fn comment(b: text.Buffer, see: Sight, a: Area, caret: u64) -> Part {
-    let .Some((open, close)) = see.comment.clone() else { return Part { at: caret } }
+fn comment(b: text.Buffer, ctx: EditorContext, a: OperatorRange, caret: u64) -> CaretEdits {
+    let .Some((open, close)) = ctx.comment_marks.clone() else { return CaretEdits { caret } }
     let lines = [l for l in a.first(b)..a.last(b) + 1 if !is_white(b, l)]
     let edits: Vec<text.Edit> = []
     let least = std.u64.MAX
@@ -221,11 +227,11 @@ fn comment(b: text.Buffer, see: Sight, a: Area, caret: u64) -> Part {
             edits.push(cut(start + cut_from, start + end))
         }
     }
-    Part { edits: move edits, at: editor.moved(edits, caret) }
+    CaretEdits { edits: move edits, caret: editor.map_offset(edits, caret) }
 }
 
 /// `J` and `gJ`: joins the lines from `first` to `last`, with a space where words would touch.
-fn join(b: text.Buffer, first: u64, last: u64, spaced: bool) -> Part {
+fn join(b: text.Buffer, first: u64, last: u64, spaced: bool) -> CaretEdits {
     let edits: Vec<text.Edit> = []
     // What the joined line ends with so far.
     let line = b.line(first)
@@ -244,7 +250,7 @@ fn join(b: text.Buffer, first: u64, last: u64, spaced: bool) -> Part {
         len += words.len() - skip + (if gap { 1 } else { 0 })
         if skip < words.len() { end = last_letter(words) } else if gap { end = ' ' }
     }
-    Part { edits: move edits, at: place }
+    CaretEdits { edits: move edits, caret: place }
 }
 priv fn last_letter(words: str) -> u32 { if words.is_empty() {
     0
@@ -253,19 +259,21 @@ priv fn last_letter(words: str) -> u32 { if words.is_empty() {
 } }
 
 /// How a register is put.
-@derive(Copy) struct Put { count: u64, after: bool, past: bool, tab: u64 }
+@derive(Copy) struct PasteOptions { count: u64, after: bool, caret_after: bool, tab_width: u64 }
 /// `p` and `P`. With `past` the caret goes after the new text, as for `gp`.
-fn put(b: text.Buffer, at: u64, words: str, shape: Shape, how: Put) -> Part {
-    if words.is_empty() { return Part { at } }
-    let w = Walk.of(b, at)
+fn put(b: text.Buffer, at: u64, words: str, shape: RegisterKind, how: PasteOptions) -> CaretEdits {
+    if words.is_empty() { return CaretEdits { caret: at } }
+    let w = TextCursor.of(b, at)
     match shape {
-        .Letters => {
-            let to = if how.after && !w.is_end() { w.start + after(w.words, w.at) } else { at }
+        .Characters => {
+            let to = if how.after && !w.is_end() { w.start + after(w.words, w.line_offset) } else { at }
             let all = std.text.repeat(words, how.count)
             let many = words.contains("\n")
             let end = to + all.len()
-            let caret = if how.past { end } else if many || all.is_empty() { to } else { to + before(all, all.len()) }
-            Part { edits: [text.Edit { lo: to, hi: to, with: move all }], at: caret }
+            let caret = if how.caret_after { end } else if many || all.is_empty() { to } else {
+                to + before(all, all.len())
+            }
+            CaretEdits { edits: [text.Edit { lo: to, hi: to, with: move all }], caret }
         }
         .Lines => {
             let all = std.text.repeat(words, how.count)
@@ -275,18 +283,22 @@ fn put(b: text.Buffer, at: u64, words: str, shape: Shape, how: Put) -> Part {
                 let body = all[0..all.len() - 1]
                 let end = b.len()
                 // There is no line after it, so the caret stays on the last one.
-                let caret = end + 1 + (if how.past { last_line(body) } else { 0 })
-                return Part { edits: [text.Edit { lo: end, hi: end, with: "\n$body" }], at: caret, land: if how.past {
-                    .Here
+                let caret = end + 1 + (if how.caret_after { last_line(body) } else { 0 })
+                return CaretEdits { edits: [
+                    text.Edit { lo: end, hi: end, with: "\n$body" }
+                ], caret, placement: if how.caret_after {
+                    .Stay
                 } else {
-                    .Code
+                    .FirstNonblank
                 } }
             }
-            let caret = if how.past { start + all.len() } else { start }
-            Part { edits: [text.Edit { lo: start, hi: start, with: move all }], at: caret, land: if how.past {
-                .Here
+            let caret = if how.caret_after { start + all.len() } else { start }
+            CaretEdits { edits: [
+                text.Edit { lo: start, hi: start, with: move all }
+            ], caret, placement: if how.caret_after {
+                .Stay
             } else {
-                .Code
+                .FirstNonblank
             } }
         }
         .Block(wide) => put_block(b, w, words, wide, how)
@@ -298,23 +310,23 @@ priv fn last_line(words: str) -> u64 {
     while at > 0 && words.byte(at - 1) != '\n' { at -= 1 }
     at
 }
-priv fn put_block(b: text.Buffer, w: Walk, words: str, wide: u64, how: Put) -> Part {
+priv fn put_block(b: text.Buffer, w: TextCursor, words: str, wide: u64, how: PasteOptions) -> CaretEdits {
     let edits: Vec<text.Edit> = []
-    let to = if how.after && !w.is_end() { after(w.words, w.at) } else { w.at }
-    let col = kit.cells.column_of(w.words, to, how.tab)
+    let to = if how.after && !w.is_end() { after(w.words, w.line_offset) } else { w.line_offset }
+    let col = kit.cells.column_of(w.words, to, how.tab_width)
     let rows = words.split("\n")
     let caret = w.start + to
     let end = caret
     let tail = ""
     for i in 0..rows.len() {
         let row = rows[i].clone()
-        let fill = wide - std.num.min(wide, kit.cells.column_of(row, row.len(), how.tab))
+        let fill = wide - std.num.min(wide, kit.cells.column_of(row, row.len(), how.tab_width))
         let full = "$row${std.text.repeat(" ", fill)}"
         let line = w.line + i
         let is_new = line >= b.line_count()
         let old = if is_new { "" } else { b.line(line) }
-        let at = byte_at(old, col, how.tab, true)
-        let short = col - std.num.min(col, kit.cells.column_of(old, at, how.tab))
+        let at = byte_at(old, col, how.tab_width, true)
+        let short = col - std.num.min(col, kit.cells.column_of(old, at, how.tab_width))
         let with = std.text.repeat(" ", short)
         with.push(std.text.repeat(full, how.count))
         // Nothing follows at the end of a line, so it needs no spaces there.
@@ -343,14 +355,14 @@ priv fn put_block(b: text.Buffer, w: Walk, words: str, wide: u64, how: Put) -> P
             edits.push(text.Edit { lo: b.len(), hi: b.len(), with: move tail })
         }
     }
-    Part { edits: move edits, at: if how.past { end } else { caret } }
+    CaretEdits { edits: move edits, caret: if how.caret_after { end } else { caret } }
 }
 
 /// Control-A and Control-X: adds `by` to the number at or after the caret.
-fn add(b: text.Buffer, at: u64, by: i64) -> Option<Part> {
-    let w = Walk.of(b, at)
+fn add(b: text.Buffer, at: u64, by: i64) -> Option<CaretEdits> {
+    let w = TextCursor.of(b, at)
     let bytes: [u8] = w.words
-    let .Some((lo, hi, base)) = number_at(bytes, w.at) else { return .None }
+    let .Some((lo, hi, base)) = number_at(bytes, w.line_offset) else { return .None }
     let digits = w.words[lo..hi]
     if base == 10 {
         let minus = lo > 0 && bytes[lo - 1] == '-' && !(lo > 1 && is_digit(bytes[lo - 2], 16))
@@ -371,7 +383,9 @@ fn add(b: text.Buffer, at: u64, by: i64) -> Option<Part> {
         }
         let out = "${if next < 0 { "-" } else { "" }}${std.text.repeat("0", fill)}$size"
         let end = w.start + from + out.len() - 1
-        return .Some(Part { edits: [text.Edit { lo: w.start + from, hi: w.start + hi, with: move out }], at: end })
+        return .Some(
+            CaretEdits { edits: [text.Edit { lo: w.start + from, hi: w.start + hi, with: move out }], caret: end }
+        )
     }
     let value: u64 = 0
     let upper = false
@@ -394,7 +408,7 @@ fn add(b: text.Buffer, at: u64, by: i64) -> Option<Part> {
     let fill = hi - lo - std.num.min(hi - lo, out.len())
     let with = "${std.text.repeat("0", fill)}$out"
     let end = w.start + lo + with.len() - 1
-    .Some(Part { edits: [text.Edit { lo: w.start + lo, hi: w.start + hi, with: move with }], at: end })
+    .Some(CaretEdits { edits: [text.Edit { lo: w.start + lo, hi: w.start + hi, with: move with }], caret: end })
 }
 priv fn digit(c: u8) -> u64 {
     if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }

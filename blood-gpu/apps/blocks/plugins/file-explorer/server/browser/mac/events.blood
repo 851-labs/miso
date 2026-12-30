@@ -1,0 +1,214 @@
+/// The events of the disk from `looks.m`, put into the model's words.
+namespace file_explorer.server.browser.mac
+
+/// In the order of the numbers in `files.h`, which start with 1.
+@derive(Copy, Eq, std.Variants) pub enum DiskEventKind {
+    Listed, Changed, Moved, Failed, Found, Details, Measured, Volumes, FreeSpace, Copied, Done, Apps, Resolved, Saved
+}
+pub struct DiskEvent {
+    pub kind: DiskEventKind, pub request_id: core.RequestId, pub flags: u64, pub numbers: Vec<u64>, pub text: Vec<u8>
+}
+
+/// Waits for the next. Nothing means that it is over.
+pub fn next_event(files: SandboxHandle) -> Option<DiskEvent> needs { FileReads } {
+    let head: [u64; 5] = [0u64; 5]
+    if !FileReads.wait(files, mut head) { return .None }
+    let numbers: Vec<u64> = Vec.filled(head[3], 0)
+    let text: Vec<u8> = Vec.filled(head[4], 0)
+    if !FileReads.take(files, mut numbers, mut text) { return .None }
+    .Some(DiskEvent {
+        kind: DiskEventKind.values()[head[0] - 1], request_id: core.RequestId.new(head[1]), flags: head[2]
+        numbers: move numbers, text: move text
+    })
+}
+
+/// How many numbers an item has.
+pub const ITEM_NUMBERS: u64 = 17
+priv const KIND_FOLDER: u64 = 0
+priv const KIND_FILE: u64 = 1
+priv const KIND_PACKAGE: u64 = 2
+priv const KIND_VOLUME: u64 = 3
+priv const KIND_LINK_FOLDER: u64 = 4
+priv const KIND_LINK_FILE: u64 = 5
+priv const KIND_LINK_NOTHING: u64 = 6
+priv const KIND_ALIAS: u64 = 7
+priv const KIND_GONE: u64 = 99
+priv const FLAG_HIDDEN: u64 = 1
+priv const FLAG_LOCKED: u64 = 2
+priv const FLAG_READ_ONLY: u64 = 4
+priv const FLAG_EXTENSION_HIDDEN: u64 = 8
+priv const FLAG_IN_CLOUD: u64 = 16
+/// Dates come with this on top, so that those before 1970 have no sign.
+priv const DATE_OFFSET: i64 = 1_099_511_627_776
+
+/// The first `count` items, the paths of those that are gone, and where their text ends.
+pub fn parse_items(numbers: [u64], text: [u8], count: u64) -> (Vec<file_explorer.shared.browser.Item>, Vec<str>, u64) {
+    let items: Vec<file_explorer.shared.browser.Item> = Vec.with_capacity<file_explorer.shared.browser.Item>(count)
+    let gone: Vec<str> = []
+    let at: u64 = 0
+    for i in 0..count {
+        let n = numbers[i * ITEM_NUMBERS..(i + 1) * ITEM_NUMBERS]
+        let texts: Vec<str> = []
+        for field in 11..ITEM_NUMBERS {
+            texts.push(std.text.from_utf8_lossy(text[at..at + n[field]]))
+            at += n[field]
+        }
+        if n[0] == KIND_GONE {
+            gone.push(texts[0].clone())
+            continue
+        }
+        items.push(file_explorer.shared.browser.Item {
+            path: texts[0].clone(), title: texts[1].clone(), kind: parse_kind(n[0])
+            file_type: file_explorer.shared.browser.FileType { uti: texts[2].clone(), description: texts[3].clone() }
+            id: file_explorer.shared.browser.FileId { disk: n[8], file: n[9] }, version: n[10]
+            size: if n[2] == 0 { .None } else { .Some(n[2] - 1) }
+            on_disk: if n[3] == 0 { .None } else { .Some(n[3] - 1) }
+            times: file_explorer.shared.browser.Times {
+                created: parse_date(n[4]), modified: parse_date(n[5]), added: parse_date(n[6]), opened: parse_date(n[7])
+            }
+            tags: parse_tags(texts[4])
+            flags: file_explorer.shared.browser.Flags {
+                is_hidden: n[1] & FLAG_HIDDEN != 0, is_locked: n[1] & FLAG_LOCKED != 0
+                is_read_only: n[1] & FLAG_READ_ONLY != 0
+                is_extension_hidden: n[1] & FLAG_EXTENSION_HIDDEN != 0, is_in_cloud: n[1] & FLAG_IN_CLOUD != 0
+            }
+        })
+    }
+    (items, gone, at)
+}
+priv fn parse_date(n: u64) -> file_explorer.shared.browser.Time {
+    file_explorer.shared.browser.Time.at(n.to_i64() - DATE_OFFSET)
+}
+priv fn parse_kind(n: u64) -> file_explorer.shared.browser.Kind {
+    match n {
+        KIND_FOLDER => .Folder
+        KIND_FILE => .File
+        KIND_PACKAGE => .Package
+        KIND_VOLUME => .Volume
+        KIND_LINK_FOLDER => .Link(.Folder)
+        KIND_LINK_FILE => .Link(.File)
+        KIND_LINK_NOTHING => .Link(.Broken)
+        KIND_ALIAS => .Alias
+        _ => .File
+    }
+}
+/// "Red\n6" for each, with a 0 after it. An old one has no number.
+pub fn parse_tags(all: str) -> Vec<file_explorer.shared.browser.Tag> {
+    let out: Vec<file_explorer.shared.browser.Tag> = []
+    for one in all.split("\0") {
+        if one.is_empty() { continue }
+        let parts = one.split("\n")
+        let number: Option<u64> = if parts.len() > 1 { try std.num.parse_u64(parts[1]) } else { .None }
+        let colors = file_explorer.shared.browser.TagColor.values()
+        let n = number ?? 0
+        out.push(
+            file_explorer.shared.browser.Tag {
+                name: parts[0].clone(), color: if n < colors.len() { colors[n] } else { .None }
+            }
+        )
+    }
+    out
+}
+/// The other way, for `FileWrites.tag`.
+pub fn tag_text(tags: Vec<file_explorer.shared.browser.Tag>) -> str {
+    let out = ""
+    for t in tags {
+        let n = file_explorer.shared.browser.TagColor.values().find_index({ c => c == t.color }) ?? 0
+        out.push("${t.name}\n$n\0")
+    }
+    out
+}
+
+/// `E2BIG` of `errno.h`.
+priv const BUFFER_TOO_SMALL: i32 = 7
+/// What is at a path, or why nobody knows.
+pub fn item_at(
+    files: SandboxHandle, path: str
+) -> file_explorer.shared.browser.Item needs { FileReads } fails { file_explorer.shared.browser.FileErrorKind } {
+    let numbers: [u64; 17] = [0u64; 17]
+    let text: Vec<u8> = Vec.filled(16_384, 0)
+    let used: [u64; 1] = [0u64]
+    let code = FileReads.item(files, path, mut numbers, mut text, mut used)
+    // Many tags need more, and can have become more since.
+    for _ in 0..10 {
+        if code != BUFFER_TOO_SMALL { break }
+        text = Vec.filled(used[0] * 2, 0)
+        code = FileReads.item(files, path, mut numbers, mut text, mut used)
+    }
+    if code != 0 { fail fault_from_errno(code) }
+    let (items, _, _) = parse_items(numbers, text, 1)
+    items[0].clone()
+}
+
+/// Texts with a 0 after each.
+priv fn parse_texts(text: [u8]) -> Vec<str> {
+    let all = std.text.from_utf8_lossy(text).split("\0")
+    let _ = all.try_pop()
+    all
+}
+pub fn parse_details(n: DiskEvent) -> file_explorer.shared.browser.Details {
+    let (items, _, at) = parse_items(n.numbers, n.text, 1)
+    let own = n.numbers[ITEM_NUMBERS..ITEM_NUMBERS + 5]
+    let (mode, sources) = (own[0], own[1])
+    let (hides, free, total) = (own[2] != 0, own[3], own[4])
+    let t = parse_texts(n.text[at..n.text.len()])
+    let more: Vec<(str, str)> = []
+    let i = 5 + sources
+    while i + 1 < t.len() {
+        more.push((t[i].clone(), t[i + 1].clone()))
+        i += 2
+    }
+    file_explorer.shared.browser.Details {
+        item: items[0].clone(), owner: t[0].clone(), group: t[1].clone(), comment: t[2].clone(), target: t[3].clone()
+        version: t[4].clone(), mode: mode.to_u32(), download_urls: [
+            t[k].clone() for k in 5..5 + sources
+        ], metadata: more
+        hides_extension: hides || items[0].flags.is_extension_hidden
+        volume_space: if total > 0 { .Some(file_explorer.shared.browser.VolumeSpace { free, total }) } else { .None }
+    }
+}
+pub fn parse_smart_folder(n: DiskEvent) -> file_explorer.shared.browser.SmartFolderFile {
+    let (items, _, at) = parse_items(n.numbers, n.text, 1)
+    let t = parse_texts(n.text[at..n.text.len()])
+    file_explorer.shared.browser.SmartFolderFile {
+        item: items[0].clone(), spotlight_query: t[0].clone(), scopes: [
+            t[i].clone() for i in 1..t.len()
+        ], is_fully_understood: n.flags == 1
+    }
+}
+pub fn parse_apps(n: DiskEvent) -> Vec<file_explorer.shared.browser.App> {
+    let t = parse_texts(n.text)
+    [
+        file_explorer.shared.browser.App {
+            path: t[2 * i].clone(), title: t[2 * i + 1].clone(), is_default: i == 0 && n.flags == 1
+        }
+        for i in 0..t.len() / 2
+    ]
+}
+priv const DISK_INTERNAL: u64 = 0
+priv const DISK_EXTERNAL: u64 = 1
+priv const DISK_IMAGE: u64 = 2
+priv const DISK_SERVER: u64 = 3
+/// On top of the others.
+priv const DISK_CAN_EJECT: u64 = 8
+/// A disk, and what the sidebar says of it.
+pub struct Volume {
+    pub item: file_explorer.shared.browser.Item, pub icon: file_explorer.shared.browser.SidebarIcon, pub can_eject: bool
+}
+pub fn parse_volumes(n: DiskEvent) -> Vec<Volume> {
+    let count = n.numbers.len() / (ITEM_NUMBERS + 1)
+    let (items, _, _) = parse_items(n.numbers, n.text, count)
+    let out: Vec<Volume> = []
+    for i in 0..items.len() {
+        let what = n.numbers[count * ITEM_NUMBERS + i]
+        let look: file_explorer.shared.browser.SidebarIcon = match what & (DISK_CAN_EJECT - 1) {
+            DISK_INTERNAL => .Disk
+            DISK_EXTERNAL => .External
+            DISK_IMAGE => .Image
+            DISK_SERVER => .Server
+            _ => .External
+        }
+        out.push(Volume { item: items[i].clone(), icon: look, can_eject: what & DISK_CAN_EJECT != 0 })
+    }
+    out
+}

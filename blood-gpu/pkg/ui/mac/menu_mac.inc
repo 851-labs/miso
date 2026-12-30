@@ -6,51 +6,22 @@
 // window then draws and updates as usual, and the next poll switches to the menu again. Both stacks
 // are on the main thread. Each side leaves its autorelease pools balanced before it switches.
 
-enum { UI_ANSWER_POPUP = 1u, UI_ANSWER_BAR = 2u, UI_ANSWER_DIALOG = 3u };
-enum { UI_ASK_BAR = 1u, UI_ASK_ALERT = 2u, UI_ASK_FILES = 3u, UI_ASK_SHEET = 4u, UI_ASK_SYMBOLS = 5u, UI_ASK_ROOM = 6u, UI_ASK_FLOAT = 7u,
-    UI_ASK_FRAME = 8u, UI_ASK_FRAME_ACT = 9u, UI_ASK_CURSOR = 10u, UI_ASK_SOUND = 11u };
+enum { UI_ANSWER_POPUP = 1u, UI_ANSWER_BAR = 2u, UI_ANSWER_DIALOG = 3u, UI_ANSWER_LATER = 4u };
+enum { UI_ASK_BAR = 1u, UI_ASK_ALERT = 2u, UI_ASK_FILES = 3u, UI_ASK_SHEET = 4u, UI_ASK_PHOTOS = 5u, UI_ASK_FILL = 6u,
+    UI_ASK_SYMBOLS = 7u, UI_ASK_ROOM = 8u, UI_ASK_FLOAT = 9u, UI_ASK_FRAME = 10u, UI_ASK_FRAME_ACT = 11u, UI_ASK_CURSOR = 12u,
+    UI_ASK_SOUND = 13u };
 
 // ---- Two stacks
 
+#include "stacks_mac.h"
+
 static struct {
-    void *caller_sp, *own_sp;
+    bool made;     // The second stack is there.
     bool running;  // AppKit's stack is the current one.
     bool busy;     // A pump has started and has not returned.
     void (^pump)(void);
     uint64_t until;
 } g_appkit;
-
-#if defined(__arm64__)
-// Saves what the calling convention says survives a call, then continues on the other stack.
-__attribute__((naked, noinline)) static void switch_stack(void **save, void *to) {
-    __asm__ volatile(
-        "sub sp, sp, #160\n"
-        "stp x19, x20, [sp, #0]\n"
-        "stp x21, x22, [sp, #16]\n"
-        "stp x23, x24, [sp, #32]\n"
-        "stp x25, x26, [sp, #48]\n"
-        "stp x27, x28, [sp, #64]\n"
-        "stp x29, x30, [sp, #80]\n"
-        "stp d8, d9, [sp, #96]\n"
-        "stp d10, d11, [sp, #112]\n"
-        "stp d12, d13, [sp, #128]\n"
-        "stp d14, d15, [sp, #144]\n"
-        "mov x9, sp\n"
-        "str x9, [x0]\n"
-        "mov sp, x1\n"
-        "ldp x19, x20, [sp, #0]\n"
-        "ldp x21, x22, [sp, #16]\n"
-        "ldp x23, x24, [sp, #32]\n"
-        "ldp x25, x26, [sp, #48]\n"
-        "ldp x27, x28, [sp, #64]\n"
-        "ldp x29, x30, [sp, #80]\n"
-        "ldp d8, d9, [sp, #96]\n"
-        "ldp d10, d11, [sp, #112]\n"
-        "ldp d12, d13, [sp, #128]\n"
-        "ldp d14, d15, [sp, #144]\n"
-        "add sp, sp, #160\n"
-        "ret\n");
-}
 
 static void appkit_stack_main(void) {
     for (;;) {
@@ -63,21 +34,13 @@ static void appkit_stack_main(void) {
             @catch (NSException *e) { NSLog(@"%@\n%@", e, e.callStackSymbols); abort(); }
         }
         g_appkit.busy = false;
-        switch_stack(&g_appkit.own_sp, g_appkit.caller_sp);
+        ui_stack_leave();
     }
 }
 
 static bool make_appkit_stack(void) {
-    if (g_appkit.own_sp) return true;
-    size_t size = 8u << 20, guard = (size_t)getpagesize();
-    uint8_t *base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (base == MAP_FAILED) return false;
-    (void)mprotect(base, guard, PROT_NONE);
-    uint64_t *frame = (uint64_t *)(void *)(base + size - 160);
-    memset(frame, 0, 160);
-    frame[11] = (uint64_t)(uintptr_t)appkit_stack_main;  // x30: where the first switch returns to
-    g_appkit.own_sp = frame;
-    return true;
+    if (!g_appkit.made) g_appkit.made = ui_stack_make(appkit_stack_main);
+    return g_appkit.made;
 }
 
 // Runs `pump`, or continues the one that a menu holds. Returns early only while a menu is open.
@@ -86,20 +49,16 @@ static void run_appkit_pump(uint64_t wait_ms, void (^pump)(void)) {
     if (!g_appkit.busy) { g_appkit.pump = pump; g_appkit.busy = true; }
     g_appkit.until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + wait_ms * 1000000uLL;
     g_appkit.running = true;
-    switch_stack(&g_appkit.caller_sp, g_appkit.own_sp);
+    ui_stack_enter();
     g_appkit.running = false;
 }
 
 static void yield_to_caller(void) {
     if (!g_appkit.running || tl_live_poll.in_callback) return;
     bool in_send = tl_live_poll.in_appkit_send;
-    switch_stack(&g_appkit.own_sp, g_appkit.caller_sp);
+    ui_stack_leave();
     tl_live_poll.in_appkit_send = in_send;
 }
-#else
-static void run_appkit_pump(uint64_t wait_ms, void (^pump)(void)) { (void)wait_ms; pump(); }
-static void yield_to_caller(void) {}
-#endif
 
 // ---- Tracking
 
@@ -146,6 +105,7 @@ static void watch_menu_tracking(void) {
         if (g_menus_tracking == 0) return;
         g_menus_tracking--;
         unshare_loop();
+        cursor_apply_soon();
     }];
 }
 
@@ -264,16 +224,23 @@ static void push_answer(uint64_t host, uint32_t kind, uint32_t id, uint32_t toke
 @property uint64_t host;
 @property uint32_t kind, token, number;
 @property bool enabled, destructive, app_wide;
+@property bool later;  // A submenu that is filled when it opens.
+@property bool asked;  // The app has been told that it opens.
 @property NSString *symbol;
-@property NSColor *tint;  // Of the symbol, on the selection too.
+@property NSColor *tint, *under;  // Of the symbol. With `under` it has two parts.
+@property bool lit;  // It is on the selection, all in the color of the words there.
+@property NSImage *own, *plain;  // What it has off the selection and on it.
 @end
 @implementation UiMenuPick
 @end
 
+// How long the pointer rests on an item before what is in its submenu is asked for. AppKit opens it a little later.
+static const NSTimeInterval kLaterAfter = 0.04;
+
 // The popup that is open, or about to open.
 static struct { NSMenu *menu; uint64_t host; uint32_t token; bool wanted, answered; } g_popup;
 
-static void paint_menu_item(NSMenuItem *item, UiMenuPick *pick, bool red);
+static void light_menu(NSMenu *menu, NSMenuItem *lit);
 
 // pane_menus_mac.inc
 static bool pane_chose(uint64_t pane, uint32_t id, uint32_t token);
@@ -300,6 +267,10 @@ static bool has_sheet(uint64_t host) {
     return s && (s->draws_sheet || s->window.attachedSheet);
 }
 
+static bool is_later(UiMenuPick *pick) {
+    return [pick isKindOfClass:[UiMenuPick class]] && pick.kind == UI_ANSWER_POPUP && pick.number != 0u && pick.later;
+}
+
 @interface UiMenuTarget : NSObject <NSMenuDelegate, NSMenuItemValidation>
 @end
 @implementation UiMenuTarget
@@ -318,12 +289,25 @@ static bool has_sheet(uint64_t host) {
     // A sheet has to be answered before anything else happens in its window.
     return pick.enabled && (pick.kind != UI_ANSWER_BAR || pick.app_wide || !bar_waits(pick));
 }
-// Red would be hard to read on the selection, so the chosen row takes the menu's own color.
+// Tells the app that a submenu wants its items, once for each time the menu opens.
+- (void)askLater:(UiMenuPick *)pick {
+    if (pick.asked || g_popup.answered || pick.token != g_popup.token) return;
+    pick.asked = true;
+    push_answer(pick.host, UI_ANSWER_LATER, pick.number, pick.token);
+}
+- (void)menuWillOpen:(NSMenu *)menu {
+    // A submenu that opens again was closed with a row lit. Not when it closes, since it fades out with that row.
+    light_menu(menu, nil);
+    NSInteger at = menu.supermenu ? [menu.supermenu indexOfItemWithSubmenu:menu] : -1;
+    UiMenuPick *pick = at >= 0 ? [menu.supermenu itemAtIndex:at].representedObject : nil;
+    if (is_later(pick)) [self askLater:pick];
+}
+// A row with an open submenu stays lit without another call, until its menu lights a different one.
 - (void)menu:(NSMenu *)menu willHighlightItem:(NSMenuItem *)item {
-    for (NSMenuItem *each in menu.itemArray) {
-        UiMenuPick *pick = each.representedObject;
-        if ([pick isKindOfClass:[UiMenuPick class]] && pick.destructive) paint_menu_item(each, pick, each != item);
-    }
+    light_menu(menu, item);
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    UiMenuPick *pick = item.representedObject;
+    if (is_later(pick)) [self performSelector:@selector(askLater:) withObject:pick afterDelay:kLaterAfter inModes:@[ NSRunLoopCommonModes ]];
 }
 @end
 
@@ -334,25 +318,60 @@ static UiMenuTarget *menu_target(void) {
 }
 
 // One of the app's own outlines, from metal_mac.m.
-NSImage *ui_outline_image(NSString *name, CGFloat points);
+NSImage *ui_outline_image(NSString *name, CGFloat points, NSColor *ink, bool painted);
 
-static NSImage *menu_symbol(NSString *name, NSColor *color) {
+static NSImage *menu_symbol(NSString *name, NSColor *color, NSColor *under) {
     if (name.length == 0) return nil;
+    // MENU_PAINTED
+    if ([name hasPrefix:@"+"]) return ui_outline_image([name substringFromIndex:1], 13.0, nil, true);
+    if (under) {
+        NSImage *back = ui_outline_image([name stringByAppendingString:@".back"], 13.0, under, false);
+        NSImage *front = ui_outline_image([name stringByAppendingString:@".front"], 13.0, color, false);
+        if (!back || !front) return nil;
+        return [NSImage imageWithSize:back.size flipped:NO drawingHandler:^BOOL(NSRect r) {
+            [back drawInRect:r];
+            [front drawInRect:r];
+            return YES;
+        }];
+    }
     if ([name hasPrefix:@"/"]) {
         // Of a file or an app, in the size that the Finder's menus have. The shared image must keep its own.
         NSImage *icon = [[NSWorkspace.sharedWorkspace iconForFile:name] copy];
         icon.size = NSMakeSize(16, 16);
         return icon;
     }
-    NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil] ?: ui_outline_image(name, 13.0);
+    NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+    if (!image) return ui_outline_image(name, 13.0, color, false);
     return color ? [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:color]] : image;
 }
 
-static void paint_menu_item(NSMenuItem *item, UiMenuPick *pick, bool red) {
-    red = red && pick.enabled;
+// macOS 27 leaves out the images of all items that don't ask for theirs. The menu bar goes by the Mac.
+static void show_menu_image(NSMenuItem *item, uint32_t kind) {
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
+    if (kind == UI_ANSWER_BAR || !item.image) return;
+    if (@available(macOS 27.0, *)) item.preferredImageVisibility = NSMenuItemImageVisibilityVisible;
+#endif
+}
+
+// Red and the colors of an icon would be hard to read on the selection, so a lit row has none. AppKit gives a template
+// image the color of the words. Icons painted in many colors and those of the Finder keep them, as in our lists.
+static void paint_menu_item(NSMenuItem *item, UiMenuPick *pick, bool lit) {
+    const bool red = pick.destructive && pick.enabled && !lit;
+    pick.lit = lit;
     item.attributedTitle = red ? [[NSAttributedString alloc] initWithString:item.title attributes:@{
         NSForegroundColorAttributeName : NSColor.systemRedColor, NSFontAttributeName : [NSFont menuFontOfSize:0] }] : nil;
-    item.image = menu_symbol(pick.symbol, pick.tint ?: (red ? NSColor.systemRedColor : nil));
+    if (lit && !pick.plain) pick.plain = menu_symbol(pick.symbol, nil, nil);
+    if (!lit && !pick.own) pick.own = menu_symbol(pick.symbol, pick.tint ?: (red ? NSColor.systemRedColor : nil), pick.under);
+    item.image = lit ? pick.plain : pick.own;
+}
+
+static void light_menu(NSMenu *menu, NSMenuItem *lit) {
+    for (NSMenuItem *item in menu.itemArray) {
+        UiMenuPick *pick = item.representedObject;
+        if (![pick isKindOfClass:[UiMenuPick class]] || !(pick.destructive || pick.tint)) continue;
+        const bool on = item == lit && pick.enabled;
+        if (pick.lit != on) paint_menu_item(item, pick, on);
+    }
 }
 
 // The keys of ui.tokens as AppKit writes them in a key equivalent.
@@ -404,8 +423,24 @@ static NSMenuItem *standard_item(uint32_t command) {
 }
 
 // Reads the nodes up to the end of `w` or of this submenu.
-enum { MENUS_DEEP = 16 };
+enum { MENUS_DEEP = 40 };
 
+static NSColor *wire_color(Wire *w) {
+    uint32_t r = wire_number(w, 1), g = wire_number(w, 1), b = wire_number(w, 1);
+    return [NSColor colorWithSRGBRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:1];
+}
+
+// What VoiceOver says for a title with the signs of keys: "Command-Return" for "⌘↩". Nil if it has none.
+static NSString *spoken_title(NSString *title) {
+    static NSString *const words[][2] = {
+        { @"⌃", @"Control-" }, { @"⌥", @"Option-" }, { @"⇧", @"Shift-" }, { @"⌘", @"Command-" }, { @"↩", @"Return" },
+    };
+    NSString *spoken = title;
+    for (size_t i = 0; i < sizeof words / sizeof *words; i++) {
+        spoken = [spoken stringByReplacingOccurrencesOfString:words[i][0] withString:words[i][1]];
+    }
+    return [spoken isEqualToString:title] ? nil : spoken;
+}
 static NSMenu *read_menu(Wire *w, NSString *title, uint64_t host, uint32_t kind, uint32_t token) {
     // Every menu in a menu is a call, also in AppKit, and the bytes may come from an app in a pane.
     static uint32_t depth;
@@ -423,6 +458,8 @@ static NSMenu *read_menu(Wire *w, NSString *title, uint64_t host, uint32_t kind,
             pick.host = host; pick.kind = kind; pick.token = token; pick.number = number;
             pick.enabled = (flags & 1) != 0; pick.destructive = (flags & 16) != 0;
             pick.app_wide = (flags & 32) != 0;
+            NSString *spoken = spoken_title(item.title);
+            if (spoken) item.accessibilityLabel = spoken;
             item.target = menu_target();
             item.tag = number;
             item.state = (flags & 2) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -433,20 +470,34 @@ static NSMenu *read_menu(Wire *w, NSString *title, uint64_t host, uint32_t kind,
                     | ((mods & 4) ? NSEventModifierFlagControl : 0) | ((mods & 8) ? NSEventModifierFlagCommand : 0);
             }
             if (flags & 8) pick.symbol = wire_text(w, 2);
-            if (flags & 64) {
-                uint32_t r = wire_number(w, 1), g = wire_number(w, 1), b = wire_number(w, 1);
-                pick.tint = [NSColor colorWithSRGBRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:1];
-            }
+            if (flags & 64) pick.tint = wire_color(w);
+            if (flags & 128) pick.under = wire_color(w);
             item.representedObject = pick;
-            paint_menu_item(item, pick, pick.destructive);
+            paint_menu_item(item, pick, false);
+            show_menu_image(item, kind);
             [menu addItem:item];
         } else if (tag == 2) {
             [menu addItem:[NSMenuItem separatorItem]];
         } else if (tag == 3) {
             NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:wire_text(w, 2) action:nil keyEquivalent:@""];
-            item.image = menu_symbol(wire_text(w, 2), nil);
+            item.image = menu_symbol(wire_text(w, 2), nil, nil);
+            show_menu_image(item, kind);
             bool names_app = kind == UI_ANSWER_BAR && window_host(host) == host && title.length == 0 && menu.numberOfItems == 0;
             if (names_app) g_declared_name = item.title;
+            item.submenu = read_menu(w, item.title, host, kind, token);
+            [menu addItem:item];
+        } else if (tag == 8) {
+            uint32_t flags = wire_number(w, 1), number = wire_number(w, 4);
+            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:wire_text(w, 2) action:nil keyEquivalent:@""];
+            UiMenuPick *pick = [[UiMenuPick alloc] init];
+            pick.host = host; pick.kind = kind; pick.token = token; pick.number = number;
+            pick.enabled = true; pick.later = number != 0u;
+            pick.symbol = wire_text(w, 2);
+            if (flags & 64) pick.tint = wire_color(w);
+            if (flags & 128) pick.under = wire_color(w);
+            item.representedObject = pick;
+            paint_menu_item(item, pick, false);
+            show_menu_image(item, kind);
             item.submenu = read_menu(w, item.title, host, kind, token);
             [menu addItem:item];
         } else if (tag == 7) {
@@ -523,9 +574,13 @@ static void sheet_opens(uint64_t host) {
     g_sheets[@(window_host(host))] = @(host);
 }
 
-static void sheet_answers(uint64_t host, uint32_t id, uint32_t token) {
+static void sheet_ends(uint64_t host) {
     // The pane may be gone by now, and nobody knows its window any more.
     [g_sheets removeObjectsForKeys:[g_sheets allKeysForObject:@(host)]];
+}
+
+static void sheet_answers(uint64_t host, uint32_t id, uint32_t token) {
+    sheet_ends(host);
     push_answer(host, UI_ANSWER_DIALOG, id, token);
 }
 
@@ -557,11 +612,48 @@ static void push_pointer(uint64_t host) {
     NSPoint pt = [s->metal_view convertPoint:s->window.mouseLocationOutsideOfEventStream fromView:nil];
     bool over = NSPointInRect(pt, s->metal_view.bounds) && [NSWindow windowNumberAtPoint:screen belowWindowWithWindowNumber:0] == s->window.windowNumber;
     double scale = s->ui_scale > 0.0f ? 16.0 / (double)s->ui_scale : 16.0;
-    inbox_push(s, (HostEvent){ .kind = 3u, .a = over ? (int32_t)lround(pt.x * scale) : -16, .b = over ? (int32_t)lround(pt.y * scale) : -16, .t_ns = shell_now_ns(s) });
+    uint32_t mods = (NSEvent.pressedMouseButtons & 1u) ? 0u : UI_MOVE_FREE;
+    inbox_push(s, (HostEvent){ .kind = 3u, .mods = mods, .a = over ? (int32_t)lround(pt.x * scale) : -16, .b = over ? (int32_t)lround(pt.y * scale) : -16, .t_ns = shell_now_ns(s) });
 }
 
-// A pop-up button's menu lies over it with the titles of both on one line.
+// What an app sent for a menu that waits to open.
+static NSMutableArray<void (^)(void)> *g_fills;
+
+// Puts items into the open menu, in place of those of a submenu or of all.
+static void put_items(uint32_t number, NSData *wire) {
+    NSMenu *menu = number ? find_item(g_popup.menu, number).submenu : g_popup.menu;
+    NSMenu *from = menu ? menu_from_wire(wire, g_popup.host, UI_ANSWER_POPUP, g_popup.token) : nil;
+    if (!from) return;
+    [menu removeAllItems];
+    for (NSMenuItem *item in from.itemArray.copy) {
+        [from removeItem:item];
+        [menu addItem:item];
+    }
+    light_menu(menu, menu.highlightedItem);
+}
+
+static uint64_t fill_popup(uint64_t host, uint32_t token, NSData *bytes) {
+    if (!g_popup.wanted || g_popup.host != host || g_popup.token != token || bytes.length < 5u) return 0;
+    uint32_t number;
+    memcpy(&number, bytes.bytes, 4);
+    NSData *wire = [bytes subdataWithRange:NSMakeRange(4, bytes.length - 4)];
+    if (!g_popup.menu) {
+        if (!g_fills) g_fills = [NSMutableArray array];
+        [g_fills addObject:^{ put_items(NSSwapLittleIntToHost(number), wire); }];
+        return 1;
+    }
+    // The menu tracks on AppKit's stack, and changes there too.
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        if (g_popup.menu && g_popup.token == token && g_popup.host == host) put_items(NSSwapLittleIntToHost(number), wire);
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    return 1;
+}
+
+// A pop-up button's menu lies over it with the titles of both on one line. Its checked item has the column for that.
 static const CGFloat kPopUpTitleInset = 18.5;
+// Where titles start in a menu without a check mark, and how far from the image before them. From NSMenu.size.
+static const CGFloat kTitleInset = 16.5, kImageGap = 6.0;
 
 static void open_popup(uint64_t host, uint32_t token, uint32_t style, NSRect at, NSData *wire) {
     NSView *view = nil;
@@ -575,6 +667,9 @@ static void open_popup(uint64_t host, uint32_t token, uint32_t style, NSRect at,
         menu.appearance = view.effectiveAppearance;
         NSPoint point = NSMakePoint(at.origin.x * scale, at.origin.y * scale);
         NSMenuItem *over = nil;
+        g_popup.menu = menu;
+        for (void (^fill)(void) in g_fills) fill();
+        [g_fills removeAllObjects];
         if (style == 2) {
             for (NSMenuItem *item in menu.itemArray) if (item.state == NSControlStateValueOn) { over = item; break; }
             if (!over) over = menu.itemArray.firstObject;
@@ -584,11 +679,19 @@ static void open_popup(uint64_t host, uint32_t token, uint32_t style, NSRect at,
             point.x -= kPopUpTitleInset;
             point.y += (at.size.height * scale - row) / 2;
         }
-        g_popup.menu = menu;
+        if ((style & 0xffu) == 3u) {
+            over = find_item(menu, style >> 8);
+            CGFloat row = 22;
+            if (@available(macOS 26.0, *)) row = 24;
+            point.x -= kTitleInset + (over.image ? over.image.size.width + kImageGap : 0);
+            point.y += (at.size.height * scale - row) / 2;
+        }
         (void)[menu popUpMenuPositioningItem:over atLocation:point inView:view];
         g_popup.menu = nil;
     }
     g_popup.wanted = false;
+    [g_fills removeAllObjects];
+    [NSObject cancelPreviousPerformRequestsWithTarget:menu_target()];
     if (!g_popup.answered) push_answer(host, UI_ANSWER_POPUP, 0, token);
     push_pointer(host);
 }
@@ -620,6 +723,10 @@ uint64_t blood_ui_popup_menu(uint64_t host, uint64_t token, uint64_t style, floa
 uint64_t blood_ui_pick_menu_item(uint64_t host, uint64_t number) {
     if (![NSThread isMainThread] || !g_popup.menu || window_host(g_popup.host) != host) return 0;
     NSMenuItem *item = number ? find_item(g_popup.menu, (uint32_t)number) : nil;
+    if (is_later(item.representedObject)) {
+        [menu_target() askLater:item.representedObject];
+        return 1;
+    }
     if (item) [item.menu performActionForItemAtIndex:[item.menu indexOfItem:item]];
     [g_popup.menu cancelTracking];
     return 1;
@@ -687,6 +794,11 @@ static void keep_answer(uint64_t host, uint32_t token, NSData *paths) {
 static void forget_answers(uint64_t host) { [g_answers removeObjectForKey:@(host)]; }
 
 #ifdef UI_METAL_TEST
+// The menu that would open, which stays unseen.
+NSMenu *ui_shell_test_popup(uint64_t host, uint32_t token, NSData *wire) {
+    g_popup = (typeof(g_popup)){ .menu = menu_from_wire(wire, host, UI_ANSWER_POPUP, token), .host = host, .token = token, .wanted = true };
+    return g_popup.menu;
+}
 void ui_shell_test_answer(uint64_t host, uint32_t token, NSData *paths) { keep_answer(host, token, paths); }
 #endif
 
@@ -724,6 +836,18 @@ static void open_alert(uint64_t host, uint32_t token, NSData *wire) {
     }];
 }
 
+// Each path after its length.
+static NSData *paths_wire(NSArray<NSString *> *paths) {
+    NSMutableData *out = [NSMutableData data];
+    for (NSString *each in paths) {
+        NSData *path = [each dataUsingEncoding:NSUTF8StringEncoding];
+        uint32_t n = NSSwapHostIntToLittle((uint32_t)path.length);
+        [out appendBytes:&n length:4];
+        [out appendData:path];
+    }
+    return out;
+}
+
 static void open_files(uint64_t host, uint32_t token, NSData *wire) {
     Wire w = { .at = wire.bytes, .end = (const uint8_t *)wire.bytes + wire.length };
     uint32_t flags = wire_number(&w, 1);
@@ -752,18 +876,14 @@ static void open_files(uint64_t host, uint32_t token, NSData *wire) {
     [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse code) {
         if (code == NSModalResponseOK) {
             NSArray<NSURL *> *urls = [panel isKindOfClass:[NSOpenPanel class]] ? ((NSOpenPanel *)panel).URLs : panel.URL ? @[ panel.URL ] : @[];
-            NSMutableData *paths = [NSMutableData data];
-            for (NSURL *url in urls) {
-                NSData *path = [url.path dataUsingEncoding:NSUTF8StringEncoding];
-                uint32_t n = NSSwapHostIntToLittle((uint32_t)path.length);
-                [paths appendBytes:&n length:4];
-                [paths appendData:path];
-            }
-            keep_answer(host, token, paths);
+            keep_answer(host, token, paths_wire([urls valueForKey:@"path"]));
         }
         sheet_answers(host, code == NSModalResponseOK, token);
     }];
 }
+
+// photos_mac.inc
+static void open_photos(uint64_t host, uint32_t token, NSData *wire);
 
 static bool ask_for(uint64_t host, uint64_t kind, uint64_t token, const uint8_t *bytes, uint64_t len) {
     {
@@ -776,12 +896,14 @@ static bool ask_for(uint64_t host, uint64_t kind, uint64_t token, const uint8_t 
         s->draws_sheet = bytes[0] != 0u;
         return 1;
     }
+    if (kind == UI_ASK_FILL) return fill_popup(host, (uint32_t)token, [NSData dataWithBytes:bytes length:len]) != 0;
     watch_menu_tracking();
     NSData *wire = [NSData dataWithBytes:bytes length:len];
     add_errand(kind == UI_ASK_BAR ? 0 : window_host(host), ^{
         if (kind == UI_ASK_BAR) set_menu_bar(host, (uint32_t)token, wire);
         else if (kind == UI_ASK_ALERT) open_alert(host, (uint32_t)token, wire);
         else if (kind == UI_ASK_FILES) open_files(host, (uint32_t)token, wire);
+        else if (kind == UI_ASK_PHOTOS) open_photos(host, (uint32_t)token, wire);
     });
     return 1;
 }

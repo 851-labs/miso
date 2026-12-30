@@ -1,0 +1,302 @@
+/// What the block reads from git, and what it does with the answers.
+namespace git.client.repository
+
+/// Opens the repository. Without a path it is the last one that was open.
+pub fn State.start(mut s: State) needs { git.shared.repository.Queries } {
+    if s.path.is_empty() { s.track_query(git.shared.repository.Queries.recent(), .Recent) }
+        else { s.track_query(git.shared.repository.Queries.open(s.path), .Open) }
+}
+/// Whether another repository can replace this one: not in the middle of a change or of a text.
+pub fn State.can_switch_repository(s: State) -> bool { !s.is_changing() && !s.sheet.is_open() }
+/// Shows another repository in place of this one, if that is possible now.
+pub fn State.open(mut s: State, folder: str) needs { git.shared.repository.Queries } {
+    if s.can_switch_repository() { s.switch_repository(folder) }
+}
+/// Shows another worktree in place of this one. The panes stay as they are.
+fn State.switch_repository(mut s: State, root: str) needs { git.shared.repository.Queries } {
+    let there = std.mem.take(mut s.undo.other_worktrees)
+    if s.snapshot.repo() is .Some(r) { there.insert(r.root.clone(), std.mem.take(mut s.undo.current)) }
+    s.close()
+    let next = State.new(root, s.now)
+    next.main_panel = main_panel.State.new(s.main_panel.is_split(), s.main_panel.wraps_lines())
+    next.undo.current = there.remove(root) ?? []
+    next.undo.other_worktrees = move there
+    next.panes = std.mem.replace(mut s.panes, panes.State.new())
+    next.panes.focus(.Files)
+    next.snapshot = std.mem.replace(mut s.snapshot, snapshot.State.new())
+    next.snapshot.reset()
+    next.recent = s.recent.clone()
+    next.lists = lists.State.from_snapshot(next.snapshot)
+    s = move next
+    s.start()
+}
+/// The block is closed for good.
+pub fn State.close(mut s: State) needs { git.shared.repository.Queries } {
+    if s.snapshot.repo() is .Some(r) { git.shared.repository.Queries.close(r) }
+    s.requests.pending = []
+}
+/// Reads everything again. The old content shows until the answers come, and unchanged ones are only `NotModified`. Git
+/// answers one after the other, so what a saved file changes is first. A log takes the longest.
+priv fn State.refresh(mut s: State) needs { git.shared.repository.Queries } {
+    let .Some(r) = s.snapshot.repo() else { return s.start() }
+    let repo = r.clone()
+    s.track_query(git.shared.repository.Queries.status(repo, s.etag(.Status)), .Status)
+    let is_log = s.main_panel.content() is .Log(_)
+    if !is_log { s.query_main_panel() }
+    s.track_query(git.shared.repository.Queries.refs(repo, s.etag(.Refs)), .Refs)
+    s.track_query(git.shared.repository.Queries.log(repo, .Head, 0, s.etag(.Commits)), .Commits)
+    s.track_query(git.shared.repository.Queries.reflog(repo, s.etag(.Reflog)), .Reflog)
+    s.track_query(git.shared.repository.Queries.stashes(repo, s.etag(.Stashes)), .Stashes)
+    s.track_query(git.shared.repository.Queries.worktrees(repo, s.etag(.Worktrees)), .Worktrees)
+    s.track_query(git.shared.repository.Queries.submodules(repo, s.etag(.Submodules)), .Submodules)
+    if is_log { s.query_main_panel() }
+}
+/// Only this app changes them, so they aren't read again with each change event.
+priv fn State.query_backup_summary(mut s: State) needs { git.shared.repository.Queries } {
+    if s.snapshot.repo() is .Some(r) { s.track_query(git.shared.repository.Queries.backups(r), .BackupSummary) }
+}
+/// What the main panel should show for the selection.
+priv fn State.main_panel_content(s: State) -> main_panel.Content {
+    let tab = match s.panes.last_list_panel() { .Status => return .Log(.All), p => s.tab_of(p) }
+    let .Some(t) = tab else { return .Nothing }
+    let .Some(i) = s.selected_index(t) else { return .Nothing }
+    match t {
+        .Files => {
+            let f: view git.shared.repository.FileChange = s.snapshot.status().files[i]
+            if f.conflict is .Some(_) { return .Conflicts(f.path.clone()) }
+            let staged = if f.has_staged() && f.has_unstaged() { s.main_panel.shows_staged() } else { f.has_staged() }
+            .File { path: f.path.clone(), is_staged: staged }
+        }
+        .Worktrees => {
+            let one: view git.shared.repository.Worktree = s.snapshot.worktrees()[i]
+            if !one.branch.is_empty() { return .Log(.Branch(one.branch.clone())) }
+            match one.commit { .Some(id) => .Log(.Commit(id.clone())), .None => .Nothing }
+        }
+        .Submodules => .Nothing
+        .Branches => .Log(.Branch(s.snapshot.refs().branches[i].name.clone()))
+        .Remotes => .Log(.Remote(s.snapshot.remotes()[i].name.clone()))
+        .Tags => .Log(
+            .Tag(s.snapshot.refs().tags[i].name.clone())
+        ), .Commits => .Commit(s.snapshot.commits()[i].id.clone())
+        .Reflog => .Commit(s.snapshot.reflog()[i].commit.clone()), .Stash => .Stash(s.snapshot.stashes()[i].id.clone())
+        .BranchLog | .Conflicts | .CommandLog => .Nothing
+    }
+}
+/// Shows what is selected now, if that is something else.
+fn State.update_main_panel(mut s: State) needs { git.shared.repository.Queries } {
+    if !s.main_panel.set_content(s.main_panel_content(), !s.snapshot.is_read_only()) { return }
+    for old in [RequestPurpose.Patch, RequestPurpose.ConflictedFile, RequestPurpose.Log] {
+        s.requests.failed.retain { u => u.purpose != old }
+    }
+    s.query_main_panel()
+}
+priv fn State.query_main_panel(mut s: State) needs { git.shared.repository.Queries } {
+    let .Some(r) = s.snapshot.repo() else { return }
+    let repo = r.clone()
+    let about = s.main_panel.content().to_owned()
+    let source: git.shared.repository.DiffSource = match about {
+        .Nothing => return
+        .Log(tip) => {
+            let request_id = git.shared.repository.Queries.log(repo, tip, 0, s.main_panel.etag())
+            s.main_panel.start_loading()
+            return s.track_query(request_id, .Log)
+        }
+        .Conflicts(path) => {
+            let request_id = git.shared.repository.Queries.conflicted_file(repo, path)
+            s.main_panel.start_loading()
+            return s.track_query(request_id, .ConflictedFile)
+        }
+        .File { path, is_staged: staged } => if staged { .Staged(path.clone()) } else { .Unstaged(path.clone()) }
+        .Commit(id) => .Commit(id.clone()), .Stash(id) => .Stash(id.clone())
+    }
+    s.main_panel.start_loading()
+    s.track_query(git.shared.repository.Queries.patch(
+        repo, source, git.shared.repository.DiffOptions {}, s.main_panel.etag()
+    ), .Patch)
+}
+/// The next page of a list of commits, once its end is near.
+fn State.load_more_commits(mut s: State, t: rows.Tab) needs { git.shared.repository.Queries } {
+    let .Some(r) = s.snapshot.repo() else { return }
+    let repo = r.clone()
+    if t is .Commits && !s.snapshot.has_all_commits() && !s.requests.pending.any(
+        { a => a.purpose is .MoreCommits | .Commits }
+    ) {
+        s.track_query(git.shared.repository.Queries.log(repo, .Head, s.snapshot.commits().len(), ""), .MoreCommits)
+    }
+    let about = s.main_panel.content().to_owned()
+    if t is .BranchLog && !s.main_panel.has_all_commits() && about is .Log(tip) && !s.requests.pending.any(
+        { a => a.purpose is .MoreLog | .Log }
+    ) {
+        s.track_query(git.shared.repository.Queries.log(repo, tip, s.main_panel.commits().len(), ""), .MoreLog)
+    }
+}
+
+/// Give it every answer and all events.
+pub fn State.on_server_message(mut s: State, h: git.shared.repository.ServerMessage, mut cmds: ui.Cmds<Msg>)
+    needs { git.shared.repository.Queries, git.shared.repository.Staging } {
+    let .Some(request_id) = h.request_id else { return s.on_event(h.event, cmds.now()) }
+    let .Some(i) = s.requests.pending.find_index({ a => a.request_id == request_id }) else { return }
+    let .Some(asked) = s.requests.pending.try_remove(i) else { return }
+    if !(h.event is .NotModified) && !h.etag.is_empty() { s.set_etag(asked.purpose, h.etag) }
+    match h.event {
+        .NotModified => match asked.purpose {
+            // Queued presses wait for a fresh list, and lines for a fresh patch, also when it isn't modified.
+            .Status => s.run_queued_presses(mut cmds)
+            .Patch | .Log => if s.main_panel.on_not_modified(s.is_changing(), cmds.now()) is .Some(l) {
+                s.stage_lines(l)
+            }
+            .Open | .Recent | .Refs | .Commits | .MoreCommits | .MoreLog | .Reflog | .Stashes | .Worktrees | .Submodules
+                | .UnmergedCount | .BackupSummary | .ConflictedFile | .Change(_) | .Sync(_) | .Commit(_) | .Restore(_)
+                | .DeleteBackups(_) | .StageThenCommit => {}
+        }
+        .Failed(f) => {
+            s.staging_failed(if asked.purpose is .Status { .None } else { .Some(request_id) })
+            return s.on_failed(asked.purpose, f, mut cmds)
+        }
+        .Opened(repo) => {
+            if s.snapshot.repo() is .None && s.undo.current.is_empty() {
+                s.undo.current = s.undo.other_worktrees.remove(repo.root) ?? []
+            }
+            s.on_opened(repo)
+            s.track_query(git.shared.repository.Queries.recent(), .Recent)
+        }
+        .Recent(all) => {
+            s.recent = all.clone()
+            if s.path.is_empty() && s.snapshot.repo() is .None {
+                if !all.is_empty() { return s.switch_repository(all[0]) }
+                s.snapshot.set_open_error("Choose the folder of one, or press ⌘O.")
+            }
+        }
+        .Status(_) => {
+            s.update_snapshot(h.event)
+            s.run_queued_presses(mut cmds)
+        }
+        .Refs(_) | .Reflog(_) | .Stashes(_) | .Worktrees(_) | .Submodules(_) | .Backups(_) => s.update_snapshot(h.event)
+        .Log { .. } => s.on_log(asked.purpose, h.event, cmds.now())
+        .Patch { text, is_truncated: cut, digest } => {
+            let lines = s.main_panel.show_patch(text, digest, cut, s.is_changing(), cmds.now())
+            if lines is .Some(l) { s.stage_lines(l) }
+        }
+        .ConflictedFile(c) => s.main_panel.show_conflicts(c, s.is_changing(), cmds.now())
+        .UnmergedCount {
+            branch, count
+        } => s.show_discard_alert(.Branch { branch: branch.clone(), unmerged_count: count }, mut cmds)
+        .Done { undo_entry } => {
+            s.staging_done(request_id)
+            s.on_done(asked.purpose, undo_entry, mut cmds)
+        }
+        .RepositoryChanged(_) | .WatchFailed(_) | .CommandRan(_) => {}
+    }
+    s.requests.failed.retain { u => u.purpose != asked.purpose }
+    s.update_main_panel()
+}
+/// Every answer about the repository goes only through here, so that no list shows old content. With `adds` it is the
+/// next page of commits.
+fn State.update_snapshot(mut s: State, e: git.shared.repository.Event, adds: bool = false) {
+    s.snapshot.apply_event(e, adds)
+    s.lists.update(s.snapshot, e)
+}
+/// The repository was opened, or opened again. Everything in it is read again.
+priv fn State.on_opened(mut s: State, repo: git.shared.repository.Repo) needs { git.shared.repository.Queries } {
+    // Whether its lines can be staged can be different then.
+    if s.snapshot.repo() is .Some(r) && r.is_read_only != repo.is_read_only { s.main_panel.clear() }
+    s.snapshot.open(repo)
+    s.refresh()
+    s.query_backup_summary()
+}
+priv fn State.on_event(
+    mut s: State, e: git.shared.repository.Event, now: u64
+) needs { git.shared.repository.Queries } {
+    // By now the person can have selected another one.
+    if e is .Opened(repo) && s.snapshot.repo() is .Some(r) && r.root == repo.root {
+        s.on_opened(repo)
+        s.update_main_panel()
+    }
+    if e is .WatchFailed(_) { s.update_snapshot(e) }
+    if e is .RepositoryChanged(r) && s.snapshot.repo() == .Some(r.clone()) { s.refresh() }
+    if e is .CommandRan(ran) && !ran.is_read_only {
+        s.update_snapshot(e)
+        s.lists.reveal_last_command(s.snapshot, now)
+    }
+}
+priv fn State.on_log(mut s: State, purpose: RequestPurpose, e: git.shared.repository.Event, now: u64) {
+    match purpose {
+        .Commits | .MoreCommits => s.update_snapshot(e, purpose is .MoreCommits)
+        .Log | .MoreLog => if e is .Log { commits, is_complete: whole } {
+            s.main_panel.add_commits(commits, whole, purpose is .Log, now)
+        }
+        .Open | .Recent | .Status | .Refs | .Reflog | .Stashes | .Worktrees | .Submodules | .UnmergedCount
+            | .BackupSummary | .Patch | .ConflictedFile
+            | .Change(_) | .Sync(_) | .Commit(_) | .Restore(_) | .DeleteBackups(_) | .StageThenCommit => {}
+    }
+}
+priv fn State.on_failed(
+    mut s: State, purpose: RequestPurpose, f: git.shared.repository.GitError, mut cmds: ui.Cmds<Msg>
+)
+    needs { git.shared.repository.Queries } {
+    match purpose {
+        .Recent => {}
+        .Open => s.snapshot.set_open_error(f.message())
+        .Change(_) | .Sync(_) | .Commit(_) | .Restore(_) | .DeleteBackups(_) | .StageThenCommit => {
+            s.main_panel.on_failed(false)
+            // It is still there, and the person can move away what blocks it.
+            if purpose is .Restore(lost) && f.kind != .NotFound { s.undo.current.push(lost.clone()) }
+            // Some of it can be gone.
+            if purpose is .Restore(_) | .DeleteBackups(_) { s.query_backup_summary() }
+            s.show_error(f, mut cmds)
+        }
+        .Status | .Refs | .Reflog | .Stashes | .Worktrees | .Submodules | .BackupSummary
+            | .Commits => s.record_failed_read(purpose, f)
+        // The next alert about them begins with the first ones.
+        .MoreCommits => s.record_failed_read(.Commits, f)
+        .UnmergedCount => s.show_error(f, mut cmds)
+        .Patch | .ConflictedFile | .Log | .MoreLog => {
+            s.main_panel.on_failed(true)
+            // The selected item can be gone by the time that git reads it. `RepositoryChanged` follows, and then
+            // something else is selected.
+            if f.kind != .NotFound { s.record_failed_read(if purpose is .MoreLog { .Log } else { purpose.clone() }, f) }
+        }
+    }
+}
+priv fn State.show_error(mut s: State, f: git.shared.repository.GitError, mut cmds: ui.Cmds<Msg>) {
+    let title = if f.kind is .OutcomeUnknown { "Nobody knows whether that worked" } else { "That didn’t work" }
+    let toast = kit.Toast { text: title, detail: f.message(), kind: .Error, id: "failed" }
+    s.toasts.show(move toast, mut cmds) { m => .Toast(m) }
+}
+/// Reads everything again, and tries once more to watch for changes.
+fn State.try_again(mut s: State) needs { git.shared.repository.Queries } {
+    // Another repository can be there by now, and that one has to be opened.
+    if s.snapshot.is_unwatched() || s.requests.failed.any({ u => u.purpose is .Status }) { s.start() } else {
+        s.refresh()
+    }
+}
+priv fn State.on_done(
+    mut s: State, purpose: RequestPurpose, undo_entry: Option<git.shared.repository.UndoEntry>, mut cmds: ui.Cmds<Msg>
+)
+    needs { git.shared.repository.Queries } {
+    if purpose is .StageThenCommit { return s.open_commit() }
+    if purpose is .Commit(words) {
+        s.sheet.clear_draft(words)
+        return cmds.announce("Committed")
+    }
+    if purpose is .Restore(_) { return s.query_backup_summary() }
+    if purpose is .DeleteBackups(places) {
+        s.undo.current.retain { l =>
+            !(l.undo_entry is .Files {
+                backup_id: place, ..
+            } | .Operation { backup_id: place, .. } && places.contains(place))
+        }
+        s.toasts.dismiss("lost", mut cmds) { m => .Toast(m) }
+        cmds.announce("Deleted the kept files")
+        return s.query_backup_summary()
+    }
+    if purpose is .Sync(t) { return cmds.announce(t.done_text()) }
+    let .Change(title) = purpose else { return }
+    if undo_entry is .Some(k) {
+        if k is .Files { .. } | .Operation { .. } { s.query_backup_summary() }
+        if s.undo.current.len() == MAX_UNDO_ITEMS { let _ = s.undo.current.try_remove(0) }
+        s.undo.current.push(UndoItem { undo_entry: k.clone(), title: title.clone() })
+        let toast = kit.Toast { text: title.clone(), action: "Undo", id: "lost" }
+        s.toasts.show(move toast, mut cmds) { m => .Toast(m) }
+    } else if !title.is_empty() { cmds.announce(title) }
+}

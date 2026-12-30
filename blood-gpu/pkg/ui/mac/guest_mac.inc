@@ -8,6 +8,7 @@ typedef struct Guest {
     dispatch_source_t heard, gone;
     uint64_t shell;
     uint32_t w, h, look;
+    uint32_t own_look; // What the app asked for: 0 for that of the window, 1 for light, 2 for dark.
     double scale, hz, shows_at;
     bool taken;    // Its pane has been given to a window.
     bool missed;   // No surface was free for a frame.
@@ -26,8 +27,11 @@ static bool guest_say(PaneSays says, const void *bytes, size_t len) {
 }
 
 // MISO_PANE holds the size, the scale and the look, so that the first frame is right. The program may start others
-// before it opens a window, so this comes before any of its own code: neither the variable nor the port reaches them.
-__attribute__((constructor)) static void guest_arrives(void) {
+// before it opens a window, so this comes first in its `main`: neither the variable nor the port reaches them.
+static void guest_arrive(void) {
+    static bool arrived;
+    if (arrived) return;
+    arrived = true;
     const char *given = getenv("MISO_PANE");
     if (!given) return;
     unsigned w = 0, h = 0, look = 0;
@@ -51,8 +55,15 @@ __attribute__((constructor)) static void guest_arrives(void) {
     g_guest.w = w; g_guest.h = h; g_guest.scale = scale; g_guest.look = look; g_guest.hz = 60.0;
 }
 
+// Says whether this process was started for a pane.
+uint64_t blood_mac_pane_arrive(void) {
+    guest_arrive();
+    return g_guest.to_window != MACH_PORT_NULL;
+}
+
 // Whether this process was started for a pane that no window of it has.
 static bool guest_waits(void) {
+    guest_arrive();
     if (g_guest.board && !g_private_board) g_private_board = [NSPasteboard pasteboardWithName:@(g_guest.board)];
     return g_guest.to_window != MACH_PORT_NULL && !g_guest.taken;
 }
@@ -98,13 +109,10 @@ static void guest_text(MacShell *s, HostEvent ev, const uint8_t *bytes, size_t l
         ev.a = (int32_t)ui_ime_commit_queue_push(&s->ime_commits, bytes, len);
         if (ev.a > 0 && !inbox_push_locked(s, ev)) ui_ime_commit_queue_unpush(&s->ime_commits);
     } else {
-        size_t n = ui_utf8_clamp(bytes, len, UI_IME_BUF_CAP - 1u);
-        if (n) memcpy(s->ime_preedit, bytes, n);
-        s->ime_preedit[n] = '\0';
-        s->ime_preedit_len = (uint32_t)n;
+        ui_ime_buf_set(&s->ime_preedit, bytes, len);
         s->ime_preedit_sel_start = (uint32_t)MAX(ev.a, 0);
         s->ime_preedit_sel_end = (uint32_t)MAX(ev.b, 0);
-        ev.mods = (uint32_t)n;
+        ev.mods = s->ime_preedit.len;
         inbox_drop_stale_preedit_locked(s);
         (void)inbox_push_locked(s, ev);
     }
@@ -298,7 +306,12 @@ static void guest_window_gone(void) {
 
 static bool guest_has_board(void) { return (g_guest.look & PANE_LOOK_BOARD) != 0u; }
 static double guest_shows_at(void) { return g_guest.shows_at; }
-static NSAppearanceName guest_appearance(void) { return (g_guest.look & PANE_LOOK_DARK) ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua; }
+// The look of the window around it, unless the app wants one of its own (blood_ui_set_appearance).
+static NSAppearanceName guest_appearance(void) {
+    bool dark = g_guest.own_look ? g_guest.own_look == 2u : (g_guest.look & PANE_LOOK_DARK) != 0u;
+    return dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+}
+static void guest_wants_look(uint64_t mode) { g_guest.own_look = (uint32_t)mode; }
 static double guest_hz(void) { return g_guest.hz; }
 
 // The next surface that the window lets go of brings another try. When it holds them for its GPU alone it says no more,

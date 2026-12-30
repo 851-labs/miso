@@ -1,0 +1,142 @@
+/// The rules `uses` and `layers`: which folder and which package may use which.
+namespace tools.style
+
+/// The rows of the table in docs/STRUCTURE.md that has the heading `heading`, by package. Rows of one package add up.
+fn table(guide: str, heading: str) -> Map<str, str> {
+    let (rows, is_reading): (Map<str, str>, bool) = (Map.new(), false)
+    for line in guide.split("\n") {
+        if !line.starts_with("|") { is_reading = false; continue }
+        let cells = [cell.trim() for cell in std.text.trim_matches(line, "|").split("|")]
+        let last = cells[cells.len() - 1].clone()
+        if cells[0] == "Package" {
+            is_reading = cells.contains(heading)
+        } else if is_reading && cells[0].starts_with("`") {
+            let name = std.text.trim_matches(cells[0], "`")
+            let before = rows.get_cloned(name)
+            rows.insert(name, if before is .Some(row) { "$row, $last" } else { last })
+        }
+    }
+    rows
+}
+/// What a cell names between backticks, and the word `files`.
+priv fn cell_names(cell: str) -> Vec<str> {
+    [std.text.trim_matches(one, "`") for one in tools.regex.Regex.new(r"`[\w.-]+`|\bfiles\b").find_groups(cell, 0)]
+}
+/// The packages in a row. `files` is none.
+priv fn cell_packages(cell: str) -> Vec<str> {
+    let out = tools.regex.Regex.new(r"`([\w.-]+)`").find_groups(cell, 1)
+    out.sort()
+    out.dedup()
+    out
+}
+/// Whether a folder of a package only sorts files, and has no namespace of its own.
+priv fn Repo.is_plain(r: Repo, where: str, folder: str) -> bool {
+    let line = "\nnamespace ${tools.shape.package_name(r.manifests.get_cloned(where) ?? "")}\n"
+    for path in r.texts.keys_view() {
+        if !path.starts_with("$where/$folder/") || is_tests(path) { continue }
+        if !"\n${r.texts.get_cloned(path) ?? ""}".contains(line) { return false }
+    }
+    true
+}
+/// The folder of a package that a path is in, or `files`.
+priv fn folder_in(path: str, where: str) -> str {
+    path.split("/").get_cloned(depth(where)) ?? "files"
+}
+
+/// One folder that uses another, as `blood map` says it.
+@derive(std.Json) struct Edge { from: str, to: str }
+/// What is wrong with who uses whom. `guide` is docs/STRUCTURE.md. The second list is of the rule `layers`.
+fn Repo.check_uses(r: Repo, edges: Vec<Edge>, guide: str) -> (
+    Vec<tools.common.Violation>, Vec<tools.common.Violation>
+) {
+    let (wrong, crossed): (Vec<tools.common.Violation>, Vec<tools.common.Violation>) = ([], [])
+    let order = Map.new<str, Vec<str>>()
+    for (where, cell) in table(guide, "Folders").entries() { order.insert(where.clone(), cell_names(cell)) }
+    // The folders of the packages that each package uses.
+    let used = Map.new<str, Set<str>>()
+    for e in edges {
+        let (where, target) = (r.package(e.from), r.package(e.to))
+        if !ours("${e.from}/") || !r.manifests.contains(target) { continue }
+        if target != where {
+            let i = used.ensure(where, Set.new())
+            used.with_value_mut(i) { mut all => let _ = all.insert(target.clone()) }
+            continue
+        }
+        if in_app(where) && !order.contains(where) { continue }
+        let places = order.get_cloned(where) ?? []
+        let folders: Vec<str> = []
+        for path in [e.from.clone(), e.to.clone()] {
+            let folder = folder_in(path, where)
+            folders.push(if !places.contains(folder) && r.is_plain(where, folder) { "files" } else { folder })
+        }
+        let at = [places.find_index { place => place == f } for f in folders]
+        if at[0] is .None || at[1] is .None {
+            let missing = if at[0] is .None { folders[0].clone() } else { folders[1].clone() }
+            wrong.push(tools.common.violation(where, "$where: docs/STRUCTURE.md has no place for `$missing`"))
+        } else if (at[0] ?? 0) > (at[1] ?? 0) {
+            wrong.push(tools.common.violation(where, "${e.from} uses ${e.to}, which is above it"))
+        }
+    }
+    for (where, folders) in order.entries() {
+        for folder in folders {
+            let is_there = r.paths.any { path =>
+                if folder == "files" { path.starts_with("$where/") && depth(path) == depth(where) + 1 }
+                else { path.starts_with("$where/$folder/") }
+            }
+            if !is_there { wrong.push(
+                tools.common.violation(where, "$where: docs/STRUCTURE.md lists `$folder`, which isn't there")
+            ) }
+        }
+    }
+    let listed = table(guide, "Uses")
+    let name_of = Map.new<str, str>()
+    for (name, where) in r.where_is.entries() { name_of.insert(where.clone(), name.clone()) }
+    for where in r.manifests.keys_view() {
+        if !ours("$where/") { continue }
+        let text = r.manifests.get_view(where) ?? continue
+        let deps = declared_packages(text, "deps")
+        let mine: Vec<str> = []
+        if used.get_view(where) is .Some(all) {
+            for one in all.items_view() { mine.push(name_of.get_cloned(one) ?? "") }
+        }
+        for name in deps {
+            if mine.contains(name) { continue }
+            wrong.push(tools.common.violation(
+                where, "$where/package.blood names `$name`, which only its tests use, if anything"
+            ))
+        }
+        mine.sort()
+        for name in mine {
+            let there = r.where_is.get_cloned(name) ?? continue
+            r.check_crossing(where, there, name, mut crossed)
+        }
+        // A package of an app needs no row: its kind says what it may use. A tool uses what it likes.
+        let row = listed.get_cloned(where)
+        if row is .None && (in_app(where) || where.starts_with("tools/")) { continue }
+        let all = deps.clone()
+        for name in declared_packages(text, "test_deps") { all.push(name.clone()) }
+        all.sort()
+        all.dedup()
+        if cell_packages(row ?? "") != all {
+            wrong.push(
+                tools.common.violation(where, "$where: docs/STRUCTURE.md and package.blood name different packages")
+            )
+        }
+    }
+    (wrong, crossed)
+}
+/// Whether a package uses one that its kind or its side of the app may not use.
+priv fn Repo.check_crossing(r: Repo, where: str, there: str, name: str, mut crossed: Vec<tools.common.Violation>) {
+    let mine = r.kind(where)
+    if crosses(mine, r.kind(there)) {
+        if mine is .Some(k) {
+            crossed.push(tools.common.violation(where, "$where is a ${k.name()} package and uses `$name`"))
+        }
+    }
+    let theirs = side(there) ?? return
+    let own = side(where) ?? return
+    if !own.may_use(theirs) {
+        let says = "$where is of the ${own.name()} and uses `$name`, which is of the ${theirs.name()}"
+        crossed.push(tools.common.violation(where, says))
+    }
+}

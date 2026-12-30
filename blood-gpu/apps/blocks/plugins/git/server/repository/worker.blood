@@ -1,0 +1,304 @@
+/// The three tasks behind the services: one runs git, for one request at a time, one watches for changes by other
+/// programs, and one fetches every few minutes, so that no request waits for that.
+namespace git.server.repository
+
+/// What the watcher and the fetcher know of the open repository.
+priv struct WatchState {
+    repo: Option<git.shared.repository.Repo> = .None
+    /// Changes in there aren't reported.
+    objects_folder: str = ""
+    /// The app got an event, and hasn't asked for a status since. Then no other one is needed.
+    has_unread_change: bool = false
+    /// A remote refused the login of an automatic fetch, so there are no more.
+    is_auto_fetch_blocked: bool = false
+}
+/// The shortest time between two change events, for a program that writes without end. No change is missed.
+priv const CHANGE_EVENT_INTERVAL_MS: i64 = 300
+
+/// In place of an answer that is too long for the stream.
+pub fn too_long_response(h: git.shared.repository.ServerMessage) -> git.shared.repository.ServerMessage {
+    let too_long = git.shared.repository.GitError { kind: .Git, text: "That is too much to show." }
+    git.shared.repository.ServerMessage { request_id: h.request_id, event: .Failed(too_long) }
+}
+
+/// Handles requests in their order until the channel is closed.
+pub fn run_worker(
+    worker_end: std.sync.Channel<worker.WorkerEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>>
+    sandbox: session.Sandbox, environment: session.GitEnvironment
+) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, worker.Wake, disk.FileCalls, disk.WatchCalls } {
+    let far = worker_end.recv() ?? return
+    let watch = disk.Watch.new()
+    let (
+        jobs, watch_state
+    ) = worker.WorkerEnd.split<git.shared.repository.Request, git.shared.repository.ServerMessage, WatchState>(
+        move far, WatchState {}
+    )
+    scope {
+        let watching = fork { report_changes(watch, watch_state) }
+        let fetching = fork { run_auto_fetch(watch_state, sandbox, environment) }
+        let session = session.Session.new(environment.with_real_git(), sandbox)
+        // Requests that came while another one ran. The app sends only a few at a time.
+        let queue: Vec<git.shared.repository.Request> = []
+        loop {
+            let _ = receive_requests(jobs, mut queue, core.RequestId.new(0))
+            let request = queue.try_remove(0) ?? jobs.next() ?? break
+            if request.body is .Flush { flush_id: round } {
+                jobs.mark_flushed(round)
+                continue
+            }
+            if request.body is .Cancel(_) { continue }
+            if request.body is .Close {
+                watch.close()
+                session.close()
+                worker.shared_lock(watch_state).with { mut k => k.state = WatchState {} }
+            }
+            if request.body is .Status | .Open(_) {
+                worker.shared_lock(watch_state).with { mut k => k.state.has_unread_change = false }
+            }
+            let request_id = request.request_id
+            let message = respond_if_modified(
+                mut session, request, { => receive_requests(jobs, mut queue, request_id) }
+            )
+            let event: Option<git.shared.repository.Event> = match message {
+                .Some(h) => .Some(h.event.clone()), .None => .None
+            }
+            let is_unwatched = false
+            if event is .Some(.Opened(repo)) && session.repository() is .Some(o) {
+                // The app asks for everything after the answer, so a change before it needs no event. One after it
+                // isn't missed, as the watch has begun by then.
+                worker.shared_lock(watch_state).with { mut k =>
+                    k.state = WatchState {
+                        repo: .Some(
+                            repo.clone()
+                        ), objects_folder: "${o.paths.common_dir}/objects", has_unread_change: true
+                    }
+                }
+                is_unwatched = !watch.open(
+                    [o.paths.worktree.clone(), o.paths.git_dir.clone(), o.paths.common_dir.clone()]
+                )
+                // Written by a commit, a fetch or another branch.
+                watch.watch_paths([
+                    "${o.paths.git_dir}/logs/HEAD", "${o.paths.common_dir}/refs/heads"
+                    "${o.paths.common_dir}/refs/tags"
+                ])
+            }
+            worker.shared_lock(watch_state).with { mut k =>
+                for ran in move session.take_command_log() {
+                    k.post(git.shared.repository.ServerMessage { event: .CommandRan(move ran) })
+                }
+                if message is .Some(h) { k.post(h.clone()) }
+                if event is .Some(.Opened(repo)) {
+                    k.state.has_unread_change = false
+                    if is_unwatched {
+                        k.post(git.shared.repository.ServerMessage { event: .WatchFailed(repo.clone()) })
+                    }
+                }
+                // The watcher reports it too, but later. A failed request can have changed something as well.
+                if request.body.changes() && k.state.changed_repository(.Unknown) is .Some(repo) {
+                    k.post(git.shared.repository.ServerMessage { event: .RepositoryChanged(repo.clone()) })
+                }
+            }
+        }
+        watch.stop()
+        std.tasks.Task.cancel(move watching)
+        std.tasks.Task.cancel(move fetching)
+    }
+    disk.Watch.release(move watch)
+    worker.release_state<WatchState, git.shared.repository.ServerMessage>(move watch_state)
+    worker.JobReceiver.release<git.shared.repository.Request, git.shared.repository.ServerMessage>(move jobs)
+}
+/// Moves new requests into the queue. False if `current_id` was cancelled.
+priv fn receive_requests(
+    jobs: worker.JobReceiver<git.shared.repository.Request, git.shared.repository.ServerMessage>
+    mut queue: Vec<git.shared.repository.Request>, current_id: core.RequestId
+) -> bool {
+    let should_continue = true
+    while move jobs.try_next() is .Some(request) {
+        if request.body is .Cancel(request_id) {
+            if request_id == current_id { should_continue = false }
+            queue.retain { a => a.request_id != request_id || a.body.changes() }
+        } else { queue.push(move request) }
+    }
+    should_continue
+}
+/// Nothing if nobody waits for it.
+fn respond(
+    mut s: session.Session, a: git.shared.repository.Request, should_continue: () -> bool from { should_continue }
+) -> Option<git.shared.repository.Event>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.FileCalls } {
+    try { .Some(handle_request(mut s, a, should_continue)?) } catch {
+        git.shared.repository.GitError {
+            kind, text
+        } => .Some(.Failed(session.error(kind, text))), session.Cancelled {} => .None
+    }
+}
+priv fn handle_request(
+    mut s: session.Session, a: git.shared.repository.Request, should_continue: () -> bool from { should_continue }
+) -> git.shared.repository.Event
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.FileCalls }
+    fails { git.shared.repository.GitError, session.Cancelled } {
+    // Before anything else: a merge also asks questions whose answers git writes as objects.
+    if a.body.changes() { s.require_changes_allowed()? }
+    if a.body.needs_repository() && !(s.repository() is .Some(o) && o.repo.root == a.root) {
+        fail session.error(.NoRepository)
+    }
+    // Git would only say that it can't start there.
+    if a.body.needs_repository() && !session.is_folder(a.root) {
+        fail session.error(.NoRepository, "The folder “${a.root}” is gone.")
+    }
+    match a.body {
+        .Recent => .Recent(s.recent())
+        .Open(path) => {
+            let repo = s.open(path, should_continue)?
+            // It opens all the same when that can’t be saved.
+            let _ = s.save_as_recent()
+            .Opened(repo)
+        }
+        .AllowChanges(may) => .Opened(
+            s.set_changes_allowed(may)?
+        ), .SetAutoFetch(does) => .Opened(s.set_auto_fetch(does)?)
+        .Status => .Status(s.status(should_continue)?)
+        .Refs => .Refs(queries.refs(mut s, should_continue)?)
+        .Log { of, skip } => queries.log(mut s, of, skip, should_continue)?
+        .Reflog => .Reflog(queries.reflog(mut s, should_continue)?)
+        .Stashes => .Stashes(queries.stashes(mut s, should_continue)?)
+        .Worktrees => .Worktrees(queries.worktrees(mut s, should_continue)?)
+        .Submodules => .Submodules(worktrees.submodules(mut s, should_continue)?)
+        .UnmergedCount(branch) => .UnmergedCount {
+            branch: branch.clone(), count: queries.unmerged_count(mut s, branch, should_continue)?
+        }
+        .Backups => .Backups(discard.backup_summary(s)?)
+        .Patch { of, how } => queries.patch(mut s, of, how, should_continue)?
+        .ConflictedFile(path) => .ConflictedFile(merge_and_rebase.conflicted_file(mut s, path, should_continue)?)
+        .Merge { from, into } => done_event(merge_and_rebase.merge(mut s, from, into)?)
+        .ResolveConflicts(how) => .Done { undo_entry: .Some(merge_and_rebase.resolve_conflicts(mut s, how)?) }
+        .EditHistory { what, from } => done_event(merge_and_rebase.edit_history(mut s, what, from)?)
+        .Bisect { what, from } => done_event(merge_and_rebase.bisect(mut s, what, from)?)
+        .ContinueOperation(seen) => done_event(merge_and_rebase.continue_operation(mut s, seen)?)
+        .Fetch => done_event(remotes.fetch(mut s)?)
+        .Pull(into) => done_event(remotes.pull(mut s, into)?)
+        .Push { branch, to } => done_event(remotes.push(mut s, branch, to)?)
+        .PushTag { tag, remote } => done_event(remotes.push_tag(mut s, tag, remote)?)
+        .DeleteRemoteBranch(branch) => done_event(remotes.delete_remote_branch(mut s, branch)?)
+        .SetUpstream { branch, to } => done_event(index_and_refs.set_upstream(mut s, branch, to)?)
+        .AddWorktree(tree) => done_event(worktrees.add_worktree(mut s, tree)?)
+        .RemoveWorktree(tree) => done_event(worktrees.remove_worktree(mut s, tree)?)
+        .UpdateSubmodule(sub) => done_event(
+            worktrees.update_submodule(mut s, sub)?
+        ), .OpenInEditor(path) => done_event(worktrees.open_in_editor(s, path)?)
+        .Ignore(files) => done_event(index_and_refs.ignore(mut s, files)?)
+        .Stage(files) => done_event(index_and_refs.stage(mut s, files)?)
+        .Unstage(files) => done_event(index_and_refs.unstage(mut s, files)?)
+        .StageLines(lines) => done_event(index_and_refs.stage_lines(mut s, lines)?)
+        .Commit { message, how, seen } => done_event(index_and_refs.commit(mut s, message, how, seen)?)
+        .CheckOut(to) => done_event(index_and_refs.check_out(mut s, to)?)
+        .CreateBranch { name, from } => done_event(index_and_refs.create_branch(mut s, name, from)?)
+        .RenameBranch { from, was, to } => done_event(index_and_refs.rename_branch(mut s, from, was, to)?)
+        .CreateTag { name, to } => done_event(index_and_refs.create_tag(mut s, name, to)?)
+        .StashPush { title, seen } => done_event(stashes.push(mut s, title, seen)?)
+        .StashApply { stash, onto } => done_event(stashes.apply(mut s, stash, .Apply, onto)?)
+        .StashPop { stash, onto } => done_event(stashes.apply(mut s, stash, .Pop, onto)?)
+        .Discard(confirmed) => .Done { undo_entry: discard(mut s, confirmed.target())? }
+        .Restore(undo_entry) => done_event(restore(mut s, undo_entry)?)
+        .Close | .Cancel(_) | .Flush { .. } => fail session.Cancelled {}
+    }
+}
+priv fn done_event(_nothing: ()) -> git.shared.repository.Event { .Done { undo_entry: .None } }
+priv fn discard(
+    mut s: session.Session, loss: git.shared.repository.DiscardTarget
+) -> Option<git.shared.repository.UndoEntry>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.FileCalls }
+    fails { git.shared.repository.GitError, session.Cancelled } {
+    match loss {
+        .Files(files) => .Some(discard.discard(mut s, files, .All)?)
+        .Unstaged(files) => .Some(discard.discard(mut s, files, .Unstaged)?)
+        .Lines(l) => .Some(index_and_refs.discard_lines(mut s, l)?)
+        .Operation(head_state) => .Some(merge_and_rebase.abort(mut s, head_state)?)
+        .Stash(one) => {
+            s.require_ready_to_change()?
+            stashes.drop(mut s, one.id)?
+            .Some(.Stash(one.clone()))
+        }
+        .Branch { branch, unmerged_count: alone } => {
+            stashes.delete_branch(mut s, branch, alone)?
+            .Some(.Branch(branch.clone()))
+        }
+        .Tag(t) => {
+            stashes.delete_tag(mut s, t)?
+            .Some(.Tag(t.clone()))
+        }
+        .Backups(a) => {
+            discard.delete_backups(mut s, a)?
+            .None
+        }
+    }
+}
+priv fn restore(mut s: session.Session, undo_entry: git.shared.repository.UndoEntry)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.FileCalls }
+    fails { git.shared.repository.GitError, session.Cancelled } {
+    match undo_entry {
+        .Files { backup_id: place, .. } => discard.restore(mut s, place)?
+        .Operation { backup_id: place, .. } => merge_and_rebase.undo_abort(mut s, place)?
+        .Stash(one) => stashes.restore_stash(mut s, one)?
+        .Branch(b) => stashes.restore_branch(mut s, b)?
+        .Tag(t) => stashes.restore_tag(mut s, t)?
+    }
+}
+
+priv fn report_changes(
+    watch: disk.Watch, watch_state: std.sync.Mutex<worker.SharedState<WatchState, git.shared.repository.ServerMessage>>
+) needs { disk.WatchCalls, std.tasks.Tasks, worker.Wake } {
+    while watch.next_change() is .Some(moved) {
+        let is_news = worker.shared_lock(watch_state).with { mut k =>
+            let .Some(r) = k.state.changed_repository(moved) else { return false }
+            k.post(git.shared.repository.ServerMessage { event: .RepositoryChanged(r.clone()) })
+            true
+        }
+        if is_news { std.tasks.sleep(std.time.millis(CHANGE_EVENT_INTERVAL_MS)) ?? break }
+    }
+}
+/// Has a session of its own, and opens the repository again each time: by then the person can have turned this off.
+priv fn run_auto_fetch(
+    watch_state: std.sync.Mutex<worker.SharedState<WatchState, git.shared.repository.ServerMessage>>
+    sandbox: session.Sandbox
+    environment: session.GitEnvironment
+) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, worker.Wake } {
+    let session = session.Session.new(environment.with_real_git(), sandbox)
+    loop {
+        std.tasks.sleep(std.time.millis(environment.fetch_interval_ms.to_i64())) ?? break
+        let here: Option<git.shared.repository.Repo> = worker.shared_lock(watch_state).with { mut k =>
+            if k.state.is_auto_fetch_blocked { .None } else { k.state.repo.clone() }
+        }
+        let .Some(repo) = here else { continue }
+        if !repo.auto_fetches { continue }
+        let is_refused = false
+        try {
+            let now = session.open(repo.root, { => true })?
+            if now.auto_fetches && !now.is_read_only { remotes.fetch(mut session)? }
+        } catch {
+            // Any other error can be gone the next time, as when the Mac is online again.
+            git.shared.repository.GitError { kind, .. } => is_refused = kind == .AuthenticationFailed
+            session.Cancelled {} => break
+        }
+        // These aren't of the person, and would fill the command log.
+        let _ = session.take_command_log()
+        worker.shared_lock(watch_state).with { mut k =>
+            if k.state.repo != .Some(repo.clone()) { return }
+            if is_refused { k.state.is_auto_fetch_blocked = true }
+            // Some remotes can have answered all the same.
+            if k.state.changed_repository(.Unknown) is .Some(r) {
+                k.post(git.shared.repository.ServerMessage { event: .RepositoryChanged(r) })
+            }
+        }
+    }
+}
+priv fn WatchState.changed_repository(mut k: WatchState, moved: disk.Change) -> Option<git.shared.repository.Repo> {
+    if k.has_unread_change { return .None }
+    let matters = match moved {
+        .Unknown => true
+        .Folders(all) => all.any({ f => !text_rules.is_inside(f, k.objects_folder) })
+    }
+    if !matters { return .None }
+    k.has_unread_change = k.repo is .Some(_)
+    k.repo.clone()
+}

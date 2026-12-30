@@ -1,0 +1,283 @@
+/// The files of one chat. The owner tells it when the agent has done something, and draws its parts where they belong:
+/// the tree in the inspector, the tabs under the toolbar, and what a tab shows in place of the conversation.
+///
+/// ```blood
+/// let s = miso_code.client.tabs.State.new("/Work/Fieldbook", chat, home)
+/// s.open("Sources/A.swift", false, now)       // a tab that the next one replaces
+/// if s.on_answer(request_id, answer, mut cmds) { … }  // it was the one who asked
+/// match s.on(msg, mut cmds) { … }             // what the owner has to do
+/// ```
+namespace miso_code.client.tabs
+
+pub struct State {
+    /// The folder that the agent works in, and the name of its chat.
+    pub root: str
+    pub chat: str
+    /// The person's home, which has a short name.
+    pub home: str
+    priv tree: FileTree
+    priv files: Vec<File> = []
+    /// The ids of the tabs after the conversation, as they stand. That of a file is its path.
+    pub tab_ids: Vec<str> = []
+    pub terminals: TerminalTabs = TerminalTabs {}
+    priv viewer_options: ViewerOptions = ViewerOptions {}
+    /// The id of the tab that shows. Empty for the conversation.
+    pub selected_tab: str = ""
+    /// The menus of the path over the file, and the folders that are read for them.
+    priv path_menus: kit.bars.PathMenus = kit.bars.PathMenus.new()
+    priv path_menu_requests: Vec<FolderRequest> = []
+    priv tab_bar: kit.tab_bar.TabBarState = kit.tab_bar.TabBarState.glass()
+    priv tab_drag: kit.reorder.DragSession = kit.reorder.DragSession.new()
+    /// The files that were open lately, the last one first.
+    priv recent_files: Vec<str> = []
+    /// The files whose tabs were closed, the last one last, and where they were.
+    priv closed_tabs: Vec<(str, u64)> = []
+    /// The file that was last pressed, and when, to tell a double click.
+    priv last_press: Option<(str, u64)> = .None
+    /// What of the file should have the keyboard.
+    priv focus_target: FocusTarget = .Nothing
+}
+/// The text, or the field of the bar that finds something in it.
+@derive(Copy, Eq) enum FocusTarget { Nothing, Text, Find }
+/// How every file looks.
+@derive(Copy, Eq) pub struct ViewerOptions {
+    pub font_size: f32 = kit.CODE_FONT_SIZE
+    /// The height of a line, as a multiple of `font_size`.
+    pub line_height: f32 = 1.7
+    /// How many columns a tab takes.
+    pub tab_size: u64 = 4
+    pub wraps_lines: bool = false
+    pub line_numbers: bool = true
+    pub folding: bool = true
+    pub current_line: bool = true
+    pub bracket_pairs: bool = true
+    pub sticky_headers: bool = true
+    pub icons: file_icons.IconSet = .Pierre
+    /// Whether the tree has files whose names begin with a dot.
+    pub shows_hidden_files: bool = true
+}
+pub fn ViewerOptions.options(o: ViewerOptions) -> editor.Options {
+    editor.Options {
+        font_size: o.font_size, line_height: std.f32.round(
+            o.font_size * o.line_height
+        ), tab_width: o.tab_size, wrap: if o.wraps_lines { .On } else { .Off }
+        line_numbers: o.line_numbers, folding: o.folding, current_line: o.current_line, bracket_pairs: o.bracket_pairs
+        sticky_scroll: o.sticky_headers
+    }
+}
+/// The id of the conversation in the strip. Those of the files begin with a slash.
+const CHAT_TAB_ID: str = "chat"
+
+pub enum Msg {
+    Tree(kit.tree.Msg), TabBar(kit.tab_bar.TabMsg), TabDrag(kit.reorder.DragMsg), PathBar(kit.bars.BarMsg)
+    NewTab, CloseTab(str), CloseOthers(str)
+    /// A tab was dropped where nothing takes it.
+    DroppedOutside
+    CloseAll
+    Copy(str), Reveal(str)
+    /// The text is on screen, and takes the keyboard.
+    FocusContent(ui.Id)
+    File(str, FileMsg)
+    /// For the terminal in the tab with this number.
+    Terminal(u64, kit.terminal.Msg)
+    /// A moment after the program in it wrote something: another one may be in front, or the folder changed.
+    OutputPaused(u64)
+    /// The server didn't say for too long what runs in the tabs of this request.
+    CloseTimeout(u64)
+    /// The answers to whether these terminals may close although something runs in them.
+    CloseAnyway(Vec<u64>), KeepOpen
+}
+pub enum FileMsg { Text(editor.Msg), Find(kit.FindMsg), Zoom(kit.viewer.ZoomMsg), KeepOpen, Retry }
+
+/// What the owner has to do.
+@derive(Eq) pub enum Out {
+    Nothing
+    /// The person went to the conversation. Without `keeps_focus` its composer takes the keyboard.
+    Chat { keeps_focus: bool }
+    /// The tree should show.
+    ShowTree
+    /// The person wants a new tab, and has yet to say of what.
+    NewTab
+    /// A page of the web, for the browser.
+    OpenLink(str)
+}
+
+/// `root` is the folder that the agent works in.
+pub fn State.new(root: str, chat: str, home: str) -> State {
+    State { root: root.clone(), chat: chat.clone(), home: home.clone(), tree: FileTree.new(root) }
+}
+pub fn State.set_viewer_options(mut s: State, options: ViewerOptions, now: u64) {
+    s.viewer_options = options
+    for f in mut s.files { f.editor.set_options(options.options()) }
+    s.tree.set_shows_hidden_files(options.shows_hidden_files, now)
+}
+/// How the text of the file that shows looks.
+pub fn State.current_editor_options(s: State) -> Option<editor.Options> {
+    let i = s.file_index(s.selected_tab)?
+    .Some(s.files[i].editor.options.clone())
+}
+/// Whether there are tabs, one for the conversation and those beside it.
+pub fn State.has_tabs(s: State) -> bool { !s.tab_ids.is_empty() }
+/// Whether another tab than that of the conversation shows.
+pub fn State.shows_tab(s: State) -> bool { !s.selected_tab.is_empty() }
+
+/// The names on the tabs beside the conversation, and which of them is only looked at.
+pub fn State.tab_names(s: State) -> Vec<str> {
+    [match s.file_index(id) {
+        .Some(i) => if s.files[i].is_preview { "${s.files[i].name}, preview" } else { s.files[i].name.clone() }
+        .None => if s.terminal_index_by_tab_id(id) is .Some(i) { s.terminals.tabs[i].name(s.home) } else { "" }
+    } for id in s.tab_ids]
+}
+
+fn State.file_index(s: State, path: str) -> Option<u64> { s.files.find_index({ f => f.path == path }) }
+/// Opens a file, or goes to its tab. One that isn't to `keep` is only looked at, and the next takes its place. The
+/// second of two quick presses keeps it. An agent may name a file from its folder.
+pub fn State.open(mut s: State, name: str, keep: bool, now: u64) needs { miso_code.shared.files.FileService } {
+    let path = miso_code.shared.files.absolute_path(name, s.root)
+    if path.is_empty() { return }
+    s.recent_files.retain { other => other != path }
+    kit.reorder.insert_item(mut s.recent_files, 0, path.clone())
+    s.recent_files.truncate(MAX_RECENT_FILES)
+    let keeps = s.is_double_press(path, now) || keep
+    let index = s.next_tab_index()
+    if s.file_index(path) is .Some(i) {
+        if keeps { s.files[i].is_preview = false }
+        s.select_tab(path)
+        return
+    }
+    // Of those that are only looked at there is one, and the next is where it was. One to keep leaves it alone.
+    if s.files.find_index({ f => f.is_preview }) is .Some(i) && !keeps {
+        let replaced = s.files[i].path.clone()
+        index = s.tab_ids.find_index({ id => id == replaced }) ?? index
+        s.remove_file(replaced)
+    }
+    s.files.push(File.new(path, !keeps))
+    kit.reorder.insert_item(mut s.tab_ids, std.num.min(index, s.tab_ids.len()), path.clone())
+    s.select_tab(path)
+}
+/// Where the next tab goes: after the one that shows, or at the end from the conversation.
+fn State.next_tab_index(s: State) -> u64 {
+    let .Some(i) = s.tab_ids.find_index({ id => id == s.selected_tab }) else { return s.tab_ids.len() }
+    i + 1
+}
+priv fn State.remove_file(mut s: State, path: str) {
+    s.files.retain { f => f.path != path }
+    s.tab_ids.retain { id => id != path }
+}
+priv const MAX_RECENT_FILES: u64 = 20
+/// Opens a file for good, and it takes the keyboard.
+pub fn State.open_and_focus(mut s: State, name: str, now: u64) -> Out needs { miso_code.shared.files.FileService } {
+    s.open(name, true, now)
+    s.select_and_focus(s.selected_tab.clone())
+}
+/// The files that were open lately, the last one first, from the folder. Those elsewhere aren't among them.
+pub fn State.recent(s: State) -> Vec<str> {
+    let root = miso_code.shared.files.join(s.root, "")
+    [path[root.len()..].clone() for path in s.recent_files if path.starts_with(root)]
+}
+/// Those of them that have no tab now.
+pub fn State.closed_files(s: State) -> Vec<str> {
+    [path.clone() for path in s.recent() if s.file_index(miso_code.shared.files.absolute_path(path, s.root)) is .None]
+}
+/// Whether this is the second press of a double click.
+fn State.is_double_press(mut s: State, id: str, now: u64) -> bool {
+    let is_double = s.last_press is .Some(
+        (last_id, pressed_at)
+    ) && last_id == id && now - pressed_at <= ui.DOUBLE_CLICK_NS
+    s.last_press = .Some((id.clone(), now))
+    is_double
+}
+/// Brings a tab to the front. A file is read again each time, since only of the one that shows it is told when it
+/// changes.
+priv fn State.select_tab(mut s: State, path: str) needs { miso_code.shared.files.FileService } {
+    if path != s.selected_tab { s.suspend() }
+    s.selected_tab = path.clone()
+    if s.terminal_index_by_tab_id(path) is .Some(i) { s.terminals.tabs[i].has_alert = false }
+    s.tree.rows.mark_current(if s.file_index(path) is .Some(_) { path } else { "" })
+    if s.file_index(path) is .Some(i) { s.files[i].load() }
+}
+/// Goes to the next tab or the one before, around the ends. The first is the conversation.
+pub fn State.select_next_tab(mut s: State, forward: bool) -> Out needs { miso_code.shared.files.FileService } {
+    let count = s.tab_ids.len() + 1
+    let from = if s.tab_ids.find_index({ id => id == s.selected_tab }) is .Some(i) { i + 1 } else { 0 }
+    let to = (from + if forward { 1 } else { count - 1 }) % count
+    s.select_and_focus(if to == 0 { "" } else { s.tab_ids[to - 1].clone() })
+}
+/// Goes to a tab, and its content takes the keyboard.
+fn State.select_and_focus(mut s: State, path: str) -> Out needs { miso_code.shared.files.FileService } {
+    s.select_tab(path)
+    s.focus_target = if s.file_index(path) is .Some(_) || s.terminal_index_by_tab_id(path) is .Some(_) { .Text } else {
+        .Nothing
+    }
+    if path.is_empty() { .Chat { keeps_focus: false } } else { .Nothing }
+}
+/// Goes to the conversation, whose composer takes the keyboard.
+pub fn State.show_chat(mut s: State) -> Out needs { miso_code.shared.files.FileService } { s.select_and_focus("") }
+/// The file that shows, if it is text.
+priv fn State.text_file_index(s: State) -> Option<u64> {
+    let i = s.file_index(s.selected_tab)?
+    if s.files[i].content is .Text { .Some(i) } else { .None }
+}
+/// Whether there is a text to find something in, and whether there is something to go on with.
+pub fn State.can_find(s: State) -> bool { s.text_file_index() is .Some(_) }
+pub fn State.can_find_next(s: State) -> bool {
+    if s.text_file_index() is .Some(i) { s.files[i].find_bar.has_words() } else { false }
+}
+/// Opens the bar that finds something in the file that shows, and its field takes the keyboard.
+pub fn State.find(mut s: State, now: u64) {
+    let .Some(i) = s.text_file_index() else { return }
+    let old_height = s.files[i].find_bar_height()
+    s.files[i].find_bar.start(mut s.files[i].editor, false)
+    s.files[i].editor.shift_for_bars(s.files[i].find_bar_height() - old_height, now)
+    s.focus_target = .Find
+}
+/// Goes to the next match in the file that shows, or the one before.
+pub fn State.find_next(mut s: State, back: bool, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.text_file_index() else { return }
+    let path = s.selected_tab.clone()
+    cmds.scope({ (move m: editor.Msg) -> Msg => .File(path.clone(), .Text(move m)) }) { mut c =>
+        s.files[i].find_bar.step(mut s.files[i].editor, back, mut c)
+    }
+}
+/// Closes the tab that shows. The one after it comes to the front, or the one before. A terminal
+/// in which something runs asks first.
+pub fn State.close(mut s: State, mut cmds: ui.Cmds<Msg>) -> Out needs { miso_code.shared.files.FileService } {
+    s.close_tab(s.selected_tab.clone(), mut cmds)
+}
+fn State.close_tab(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) -> Out needs { miso_code.shared.files.FileService } {
+    if s.terminal_index_by_tab_id(id) is .Some(i) {
+        s.close_terminals([s.terminals.tabs[i].id], mut cmds)
+    } else { s.remove_tab(id) }
+}
+/// Without asking.
+fn State.remove_tab(mut s: State, id: str) -> Out needs { miso_code.shared.files.FileService } {
+    let .Some(i) = s.tab_ids.find_index({ other => other == id }) else { return .Nothing }
+    if s.file_index(id) is .Some(_) { s.closed_tabs.push((id.clone(), i)) }
+    s.remove_file(id)
+    if s.terminal_index_by_tab_id(id) is .Some(i) { let _ = s.terminals.tabs.try_remove(i) }
+    if s.selected_tab != id { return .Nothing }
+    s.select_and_focus(if s.tab_ids.is_empty() { "" } else { s.tab_ids[std.num.min(i, s.tab_ids.len() - 1)].clone() })
+}
+/// Whether a file was closed that has no tab now.
+pub fn State.can_reopen(s: State) -> bool { s.closed_tabs.any({ c => s.file_index(c.0) is .None }) }
+/// Opens the file whose tab was closed last, where that was. One that is open again since then is passed over.
+pub fn State.reopen(mut s: State) -> Out needs { miso_code.shared.files.FileService } {
+    loop {
+        let (path, i) = s.closed_tabs.pop() catch { std.NotFound {} => return .Nothing }
+        if s.file_index(path) is .Some(_) { continue }
+        s.files.push(File.new(path, false))
+        kit.reorder.insert_item(mut s.tab_ids, std.num.min(i, s.tab_ids.len()), path.clone())
+        return s.select_and_focus(path)
+    }
+}
+
+/// Takes an answer. False if somebody else has asked.
+pub fn State.on_answer(
+    mut s: State, request_id: core.RequestId, answer: miso_code.shared.files.FileResponse, mut cmds: ui.Cmds<Msg>
+) -> bool
+    needs { miso_code.shared.files.FileService } {
+    if !s.handle_answer(request_id, answer, mut cmds) { return false }
+    if !(answer is .Failed { error: .Busy, .. }) { s.path_menus.retry() }
+    s.load_path_menus()
+    true
+}

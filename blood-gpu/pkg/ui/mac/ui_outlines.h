@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "offers_mac.h"
 
 // 100 units are one point size at the small scale. x starts at the left margin and y 0 is the baseline, with y going
 // down. A number at some weight is `at + step * weight`, where 0 is Regular and 1 is Black.
@@ -25,6 +26,7 @@ struct UiOutline {
     // UI_OUTLINE_EVEN_ODD added where overlaps cut holes. Its units are those of the grid, it has no weights, and all
     // of its box is the image: as tall as 16/13 of the point size, on whole pixels. So a grid of 16 is sharp at the
     // 13 points of controls, and layers of separate symbols with the same box lie exactly over one another.
+    // With steps there is no grid: it has weights as any other symbol. Its colors are those of Regular.
     const uint8_t *layers;
     // The color of each layer as 0xRRGGBB, for `ui.IconTint.Native`. With any other tint they are left out.
     const uint32_t *inks;
@@ -32,6 +34,8 @@ struct UiOutline {
     const UiOutlineFade *fades;
     // The layers that blend colors in every direction, up to one without a side.
     const UiOutlineMesh *meshes;
+    // For one on a grid that is between two drawings: each point is at `at + step * along`. It has no weights then.
+    float along;
 };
 // From one point of the grid to the other. Beyond them the first and the last color go on.
 struct UiOutlineFade {
@@ -47,6 +51,6 @@ struct UiOutlineMesh {
 };
 enum { UI_OUTLINE_EVEN_ODD = 0x80 };
 
-// Adds symbols for all windows of the process. The table has to stay. Call it before the first window opens, such as
-// from a constructor.
-void ui_add_outlines(const UiOutline *outlines, size_t count);
+typedef struct UiOutlineTable { const UiOutline *outlines; size_t count; } UiOutlineTable;
+// Adds the array `table` of symbols for all windows of the program.
+#define UI_OUTLINES(table) UI_OFFER("ui_outlines") UiOutlineTable table##_offer = { table, sizeof table / sizeof table[0] }

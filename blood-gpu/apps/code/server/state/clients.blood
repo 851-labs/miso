@@ -1,0 +1,126 @@
+/// The clients, which are windows: what they ask, and what they hear.
+namespace miso_code.server.state
+
+/// Whether this client is still there. Another one can have its slot by now.
+pub fn ServerState.is_connected(r: ServerState, client_slot: u64, client_id: u64) -> bool {
+    r.clients.any({ s => s.client_slot == client_slot && s.client_id == client_id })
+}
+
+/// Queues a request for the tasks. False if there are too many already.
+pub fn ServerState.add_file_request(mut r: ServerState, move q: QueuedDiskRequest) -> bool {
+    if r.file_requests.len() >= MAX_FILE_REQUESTS { return false }
+    r.file_requests.push(move q)
+    true
+}
+pub fn ServerState.next_file_request(mut r: ServerState) -> Option<QueuedDiskRequest> { r.file_requests.try_remove(0) }
+/// The answer goes to whoever asked, if they are still there.
+pub fn ServerState.send_file_response(
+    mut r: ServerState, q: QueuedDiskRequest, move response: miso_code.shared.files.FileResponse
+) {
+    if !r.is_connected(q.client_slot, q.client_id) { return }
+    for s in mut r.clients { if s.client_slot == q.client_slot { s.watch_list.mark_read(response) } }
+    r.all_chats.send_file_response(q.client_slot, q.request_id, move response)
+}
+/// What each window shows of the disk.
+pub fn ServerState.watched_paths(r: ServerState) -> Vec<WatchedPath> {
+    let out: Vec<WatchedPath> = []
+    for s in r.clients { out.append_move(s.watch_list.paths()) }
+    out
+}
+/// Tells each window what is different from what it has. Gives the slots of those with news.
+pub fn ServerState.send_file_updates(mut r: ServerState, targets: Vec<WatchTarget>, is_watching: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..r.clients.len() {
+        let updates = r.clients[i].watch_list.take_updates(targets, is_watching)
+        if updates.is_empty() { continue }
+        out.push(r.clients[i].client_slot)
+        for n in move updates { r.all_chats.send_file_update(r.clients[i].client_slot, move n) }
+    }
+    out
+}
+pub fn ServerState.send_change_response(
+    mut r: ServerState, q: QueuedDiskRequest, move response: miso_code.shared.conversation.ChangeResponse
+) {
+    if r.is_connected(q.client_slot, q.client_id) {
+        r.all_chats.send_change_response(q.client_slot, q.request_id, move response)
+    }
+}
+
+pub fn add_client(server: std.sync.Mutex<ServerState>, client_slot: u64) needs { Signals } {
+    server.with { mut r =>
+        r.all_chats.add_client(client_slot)
+        r.last_client_id += 1
+        r.clients.push(Client { client_slot, client_id: r.last_client_id })
+    }
+    dispatch(server)
+}
+pub fn remove_client(server: std.sync.Mutex<ServerState>, client_slot: u64) needs { Signals } {
+    server.with { mut r =>
+        r.all_chats.remove_client(client_slot)
+        r.clients.retain { s => s.client_slot != client_slot }
+        r.file_requests.retain { q => q.client_slot != client_slot }
+    }
+    Signals.notify_watch_list()
+    dispatch(server)
+}
+pub fn handle_request(
+    server: std.sync.Mutex<ServerState>, client_slot: u64, move request: miso_code.shared.conversation.Request
+) needs { std.sys.Clock, Signals } {
+    let now = now_seconds()
+    let is_queued = server.with { mut r =>
+        let i = r.clients.find_index({ s => s.client_slot == client_slot }) ?? return false
+        if request.body is .Flush(flush_id) { r.clients[i].flush_id = flush_id }
+        if request.body is .PrepareFolder(folder) { r.request_prepare(folder) }
+        if request.body is .Files(.Watch(shown)) {
+            r.clients[i].watch_list.replace(shown)
+            return false
+        }
+        if request.body is .Files(ask) {
+            let (client_id, request_id) = (r.clients[i].client_id, request.request_id)
+            if r.add_file_request(QueuedDiskRequest { client_slot, client_id, request_id, body: .Files(ask.clone()) }) {
+                return true
+            }
+            r.all_chats.send_file_response(client_slot, request_id, .Failed { path: ask.path(), error: .Busy })
+        }
+        if request.body is .Changes(ask) {
+            let (client_id, request_id) = (r.clients[i].client_id, request.request_id)
+            if r.add_file_request(
+                QueuedDiskRequest { client_slot, client_id, request_id, body: .Changes(ask.clone()) }
+            ) { return true }
+            r.all_chats.send_change_response(
+                client_slot, request_id, .Failed("Miso Code has too much to do. Try again in a moment.")
+            )
+        }
+        r.all_chats.handle_request(client_slot, request.clone(), now)
+        false
+    }
+    if is_queued { Signals.notify_file_request() }
+    if request.body is .PrepareFolder(_) { Signals.notify_prepare() }
+    if request.body is .Files(.Watch(_)) { return Signals.notify_watch_list() }
+    dispatch(server)
+}
+/// The last flush that this client asked about, and everything that it hasn't heard.
+pub fn take_messages(
+    server: std.sync.Mutex<ServerState>, client_slot: u64
+) -> (u64, Vec<miso_code.shared.conversation.ServerMessage>) {
+    server.with { mut r =>
+        let flush_id: u64 = 0
+        for s in r.clients { if s.client_slot == client_slot { flush_id = s.flush_id } }
+        (flush_id, r.all_chats.take_messages(client_slot))
+    }
+}
+/// What `remote.serve_requests` needs to serve a client.
+pub layer ClientSignals(client_slot: u64): worker.Wake, remote.WakeSignal needs { Signals } {
+    fn notify() { Signals.notify_client(client_slot) }
+    fn wait() -> bool { Signals.wait_for_client(client_slot) }
+}
+pub fn client_count(server: std.sync.Mutex<ServerState>) -> u64 { server.with { r => r.clients.len() } }
+
+/// So many requests wait at most, of all windows together. One more is told at once that there is too much to do.
+pub const MAX_FILE_REQUESTS: u64 = 256
+
+/// A request about the disk, and the client that made it.
+pub struct QueuedDiskRequest {
+    pub client_slot: u64, pub client_id: u64, pub request_id: core.RequestId, pub body: DiskRequest
+}
+pub enum DiskRequest { Files(miso_code.shared.files.FileRequest), Changes(miso_code.shared.conversation.ChangeRequest) }

@@ -1,0 +1,371 @@
+/// What the block does with each message and command.
+namespace git.client.repository
+
+pub enum Msg {
+    /// The panel that `pending_focus` names is on screen.
+    PanelShown
+    List(rows.Tab, kit.list.RowsMsg)
+    Diff(diff.Msg)
+    /// A press on the header of a panel or on one of its tabs.
+    FocusPanel(rows.Panel), ShowTab(rows.Tab)
+    /// The text of the filter, and whether it stays when the field closes.
+    FilterText(str), CloseFilter(bool)
+    Dock(kit.dock.Msg)
+    Bar(block.ButtonPress)
+    Run(Act)
+    Sheet(sheet.Msg)
+    /// The person agreed, in an alert that named all of it.
+    Discard(git.shared.repository.ConfirmedDiscard)
+    /// Restores exactly what the alert named.
+    Restore(git.shared.repository.UndoEntry)
+    /// Stages these files, all that the alert counted, and then opens the sheet for the commit.
+    StageThenCommit(Vec<git.shared.repository.FileChange>)
+    /// Stages these too, although some are in conflict.
+    StageAnyway(Vec<git.shared.repository.FileChange>)
+    /// Merges `from` into `into`, both as they were when the alert named them.
+    Merge { from: git.shared.repository.ResolvedRevision, into: git.shared.repository.HeadState }
+    /// Continues the operation that the alert was about.
+    Continue(git.shared.repository.CommitBase)
+    /// A button at a conflict.
+    ResolveConflict { conflict: u64, take: git.shared.repository.ConflictChoice }
+    /// The person agreed to this for the branch as it was when the alert named it.
+    EditHistory { what: git.shared.repository.HistoryEdit, from: git.shared.repository.HeadState }
+    Bisect { what: git.shared.repository.BisectCommand, from: git.shared.repository.HeadState }
+    /// The person agreed to make this branch at a remote.
+    Push { branch: git.shared.repository.ResolvedRevision, to: git.shared.repository.PushTarget }
+    /// The person agreed that this tag goes to the remote, and that this branch goes from it.
+    PushTag { tag: git.shared.repository.Tag, remote: str }, DeleteRemoteBranch(git.shared.repository.ResolvedRevision)
+    /// The person agreed to these, as the alert named them.
+    RemoveWorktree(git.shared.repository.Worktree), UpdateSubmodule(git.shared.repository.Submodule)
+    /// A pull instead of a push, for the branch as it was.
+    Pull(git.shared.repository.HeadState)
+    /// The person agreed that this repository can change.
+    AllowChanges(git.shared.repository.Repo)
+    /// Opens another repository: one that is chosen in the open panel, or a recent one. The window does it.
+    OpenRepository, OpenRecent
+    Toast(kit.ToastMsg)
+}
+/// Whether a person did something, so not for a size, the keyboard that comes back, or a toast that times out.
+pub fn Msg.is_by_person(m: Msg) -> bool {
+    match m {
+        .List(_, act) => act.is_by_person(), .Diff(m) => m.is_by_person(), .Toast(m) => m.is_by_person()
+        .Dock(m) => !(m is .Sized { .. } | .FocusWithin(_))
+        .FocusPanel(_) | .ShowTab(_) | .FilterText(_) | .CloseFilter(_) | .Bar(_) | .Run(_) | .Sheet(_) | .Discard(_)
+        | .Restore(_) | .StageThenCommit(_) | .StageAnyway(_) | .Merge { .. } | .Continue(_) | .ResolveConflict { .. }
+        | .AllowChanges(_) | .Push {
+            ..
+        } | .PushTag { .. } | .DeleteRemoteBranch(_) | .Pull(_) | .RemoveWorktree(_) | .UpdateSubmodule(_)
+        | .EditHistory { .. } | .Bisect { .. } | .OpenRepository | .OpenRecent => true
+        .PanelShown => false
+    }
+}
+
+pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Vec<block.HostRequest>
+    needs {
+        git.shared.repository.Queries, git.shared.repository.Staging, git.shared.repository.Committing,
+        git.shared.repository.RefEditing, git.shared.repository.Stashing,
+        git.shared.repository.MergingAndRebasing, git.shared.repository.Discarding
+        git.shared.repository.RepositoryPermissions,
+        git.shared.repository.Syncing, git.shared.repository.WorktreesAndSubmodules
+    } {
+    let asks: Vec<block.HostRequest> = []
+    match move msg {
+        .PanelShown => if s.pending_focus is .Some(p) {
+            s.pending_focus = .None
+            cmds.focus(s.focus_of(p))
+        }
+        .List(t, act) => return s.on_list(t, move act, mut cmds)
+        .Diff(m) => {
+            if m is .Focus(true) | .Press { .. } | .Pick { .. } { s.panes.focus(.Main) }
+            let out = cmds.scope({ (move m: diff.Msg) -> Msg => .Diff(move m) }) { mut c =>
+                s.main_panel.on(move m, mut c)
+            }
+            if out is .Some(.Discard(lines)) { s.show_discard_lines_alert(lines, cmds.now(), mut cmds) }
+            if out is .Some(.Stage(lines)) { s.stage_lines(lines) }
+        }
+        .FocusPanel(p) => s.focus_panel(p)
+        .ShowTab(t) => s.show(t)
+        .FilterText(words) => if s.filtering is .Some(t) {
+            s.filter(t, move words)
+        }
+        .CloseFilter(keep) => if s.filtering is .Some(t) {
+            if !keep { s.filter(t, "") }
+            s.filtering = .None
+            s.pending_focus = .Some(t.panel())
+            if t is .BranchLog { s.main_panel.reveal(cmds.now()) } else { s.lists.reveal(t, cmds.now()) }
+        }
+        .Dock(m) => if s.panes.on(m, mut cmds) is .Some(p) { s.focus_panel(p) }
+        .Bar(b) => return s.run(b.command, mut cmds)
+        .OpenRepository | .OpenRecent => {}
+        .Run(a) => s.perform(a, mut cmds)
+        .Sheet(m) => {
+            let out = cmds.scope({ (move m: sheet.Msg) -> Msg => .Sheet(move m) }) { mut c =>
+                s.sheet.on(.{ status: s.snapshot.status(), is_settled: s.is_settled() }, move m, mut c)
+            }
+            if out is .Some(o) { s.submit_sheet(o) }
+        }
+        .Discard(confirmed) => if s.snapshot.repo() is .Some(r) {
+            let request_id = git.shared.repository.Discarding.discard(r, confirmed)
+            let loss = confirmed.target()
+            if loss is .Lines(l) { s.main_panel.staging_started(.Some(l.lines[0])) }
+            s.track_change(request_id, if loss is .Backups(a) {
+                .DeleteBackups(a.backup_ids.clone())
+            } else { .Change(discarded_text(loss)) })
+        }
+        .Restore(undo_entry) => if s.snapshot.repo() is .Some(r)
+            && s.undo.current.find_index({ l => l.undo_entry == undo_entry }) is .Some(i) {
+            let lost = s.undo.current.try_remove(i) ?? return []
+            s.toasts.dismiss("lost", mut cmds) { m => .Toast(m) }
+            let request_id = git.shared.repository.Discarding.restore(r, lost.undo_entry)
+            s.track_change(request_id, .Restore(lost))
+        }
+        .StageThenCommit(files) => if s.snapshot.repo() is .Some(r) {
+            let request_id = git.shared.repository.Staging.stage(r, files)
+            s.track_change(request_id, .StageThenCommit)
+        }
+        .StageAnyway(files) => s.stage_all_of(files)
+        .Merge { from, into } => s.merge(from, into)
+        .Continue(seen) => s.continue_operation(seen)
+        .ResolveConflict { conflict, take } => s.resolve_conflicts(.PerConflict([(conflict, take)]))
+        .Push { branch, to } => s.push(branch, to)
+        .PushTag {
+            tag, remote
+        } => s.push_tag(tag, remote), .DeleteRemoteBranch(branch) => s.delete_remote_branch(branch)
+        .RemoveWorktree(tree) => s.remove_worktree(tree), .UpdateSubmodule(sub) => s.update_submodule(sub)
+        .Pull(into) => s.pull(into)
+        .EditHistory { what, from } => s.edit_history(what, from)
+        .Bisect { what, from } => s.bisect(what, from)
+        .AllowChanges(repo) => if s.snapshot.repo() == .Some(repo.clone()) {
+            s.track_query(git.shared.repository.RepositoryPermissions.allow(repo), .Open)
+        }
+        .Toast(m) => if s.toasts.on(m, mut cmds, { (m: kit.ToastMsg) -> Msg => .Toast(m) }) is .Some(id) && id == "lost" {
+            s.show_undo_alert(mut cmds)
+        }
+    }
+    s.update_main_panel()
+    asks
+}
+/// The keyboard goes to this panel.
+priv fn State.focus_panel(mut s: State, p: rows.Panel) {
+    s.filtering = .None
+    s.panes.focus(p)
+    s.pending_focus = .Some(p)
+}
+priv fn State.show(mut s: State, t: rows.Tab) {
+    s.lists.show(t)
+    s.focus_panel(t.panel())
+}
+
+priv fn State.on_list(
+    mut s: State, t: rows.Tab, move act: kit.list.RowsMsg, mut cmds: ui.Cmds<Msg>
+) -> Vec<block.HostRequest>
+    needs {
+        git.shared.repository.Queries, git.shared.repository.Staging, git.shared.repository.RefEditing,
+        git.shared.repository.Stashing
+        git.shared.repository.MergingAndRebasing, git.shared.repository.RepositoryPermissions
+        git.shared.repository.Syncing,
+        git.shared.repository.WorktreesAndSubmodules
+    } {
+    let done_text = if t.panel() is .Main { s.main_panel.on_rows(t, move act, mut cmds) }
+        else { s.lists.on(t, move act, mut cmds) }
+    if done_text.is_pressed {
+        s.filtering = .None
+        s.panes.focus(t.panel())
+        s.pending_focus = .None
+    }
+    if done_text.is_near_end { s.load_more_commits(t) }
+    s.update_main_panel()
+    let is_mark = done_text.is_on_checkbox
+    let .Some(e) = move done_text.event else { return [] }
+    if is_mark && e is .SelectionChanged(_) { s.perform(.Stage, mut cmds) }
+    match move e {
+        .Opened { source: how, .. } => {
+            // A double-click does what the tab is mostly used for.
+            let act: Act = if t is .Conflicts { .PickSide } else if how is .Pointer && t is .Branches { .CheckOut }
+                else if how is .Pointer && t is .Worktrees { .OpenWorktree }
+                else if t is .Submodules { .OpenSubmodule }
+                else { .Enter }
+            s.perform(act, mut cmds)
+        }
+        .Menu(row) => if row is .Some(_) { cmds.context_menu(s.menu_of(t)) }
+        .SelectionChanged(_) | .Clicked { .. } | .DragStarted { .. } | .DragMoved(_) | .Key { .. } => {}
+    }
+    []
+}
+
+/// Runs the command with this id, from a menu, a key or the palette.
+pub fn State.run(mut s: State, command: str, mut cmds: ui.Cmds<Msg>) -> Vec<block.HostRequest>
+    needs {
+        git.shared.repository.Queries, git.shared.repository.Staging, git.shared.repository.RefEditing,
+        git.shared.repository.Stashing
+        git.shared.repository.MergingAndRebasing, git.shared.repository.RepositoryPermissions
+        git.shared.repository.Syncing,
+        git.shared.repository.WorktreesAndSubmodules
+    } {
+    // The host only has the ids that `offer` gives, so another one is a mistake of its own.
+    if act_from_id(command) is .Some(a) { s.perform(a, mut cmds) }
+    []
+}
+priv fn State.perform(mut s: State, a: Act, mut cmds: ui.Cmds<Msg>)
+    needs {
+        git.shared.repository.Queries, git.shared.repository.Staging, git.shared.repository.RefEditing,
+        git.shared.repository.Stashing
+        git.shared.repository.MergingAndRebasing, git.shared.repository.RepositoryPermissions
+        git.shared.repository.Syncing,
+        git.shared.repository.WorktreesAndSubmodules
+    } {
+    if s.snapshot.is_read_only() && a.is_change() && !s.sheet.is_open() { return s.show_allow_changes_alert(mut cmds) }
+    if !s.can(a) { return }
+    match a {
+        .ToStatus => s.focus_panel(.Status), .ToFiles => s.focus_panel(.Files), .ToBranches => s.focus_panel(.Branches)
+        .ToCommits => s.focus_panel(
+            .Commits
+        ), .ToStash => s.focus_panel(.Stash), .ToMain => s.focus_panel(.Main), .Enter => s.enter(cmds.now())
+        .NextPanel => s.step_panel(1), .PreviousPanel => s.step_panel(4)
+        .NextTab => s.step_tab(true), .PreviousTab => s.step_tab(false)
+        .Down => s.move_selection(.Down, mut cmds), .Up => s.move_selection(.Up, mut cmds)
+        .Back => s.leave()
+        .Filter => if s.tab() is .Some(t) {
+            s.filtering = .Some(t)
+            s.pending_focus = .Some(t.panel())
+        }
+        .Refresh => s.try_again()
+        .Undo => s.show_undo_alert(mut cmds)
+        .AllowChanges => s.show_allow_changes_alert(mut cmds)
+        .Fetch => s.fetch(), .Pull => s.pull(s.snapshot.status().head_state()), .Push => s.push_or_show_alert(mut cmds)
+        .PushTag => s.show_push_tag_alert(mut cmds)
+        .SetUpstream => if s.lists.branch(s.snapshot) is .Some(b) {
+            let now = match b.upstream { .Some(t) => t.name.clone(), .None => s.snapshot.suggested_upstream(b) }
+            s.sheet.open_name(.SetUpstream(.{ revision: .Branch(b.name.clone()), commit: b.commit.clone() }), now)
+        }
+        .ToggleAutoFetch => if s.snapshot.repo() is .Some(r) {
+            s.track_query(git.shared.repository.RepositoryPermissions.set_auto_fetch(r, !r.auto_fetches), .Open)
+        }
+        .MakeReadOnly => if s.snapshot.repo() is .Some(r) {
+            s.track_query(git.shared.repository.RepositoryPermissions.forbid(r), .Open)
+        }
+        .Log => if s.panes.toggle_command_log(cmds.now()) is .Some(p) { s.focus_panel(p) }
+        .Enlarge => { let _ = s.panes.on(.Command(.Zoom), mut cmds) }
+        .StashAll => s.sheet.open_name(.Stash, "")
+        .Stage => s.stage(s.lists.files(s.snapshot), mut cmds)
+        .StageAll => s.stage(s.snapshot.status().files.clone(), mut cmds)
+        .Ignore => if s.snapshot.repo() is .Some(r) {
+            let files = s.lists.files(s.snapshot)
+            let what = if files.len() == 1 { "“${files[0].path}”" } else { "${files.len()} files" }
+            s.track_change(git.shared.repository.Staging.ignore(r, files), .Change("Git ignores $what now"))
+        }
+        .Edit => if s.snapshot.repo() is .Some(r) && s.file_to_edit() is .Some(path) {
+            s.track_change(git.shared.repository.WorktreesAndSubmodules.open_in_editor(r, path), .Change(""))
+        }
+        .NewWorktree => s.open_new_worktree()
+        .OpenSubmodule => if s.snapshot.repo() is .Some(r) && s.lists.submodule(s.snapshot) is .Some(one) {
+            s.switch_repository("${r.root}/${one.path}")
+        }
+        .UpdateSubmodule => s.show_update_submodule_alert(mut cmds)
+        .Commit => s.commit(mut cmds)
+        .Amend => s.open_amend()
+        .Discard => s.show_discard_alert(s.discard_target(), mut cmds)
+        .DeleteBackups => s.show_discard_alert(.Backups(s.snapshot.backups().to_owned()), mut cmds)
+        .OpenWorktree => if s.lists.openable_worktree(s.snapshot) is .Some(one) { s.switch_repository(one.root) }
+        .CheckOut => s.check_out()
+        .NewBranch => s.sheet.open_name(.Branch(s.selected_resolved_revision()), "")
+        .RenameBranch => if s.lists.branch(s.snapshot) is .Some(b) {
+            s.sheet.open_name(.Rename { name: b.name.clone(), at: b.commit.clone() }, b.name)
+        }
+        .NewTag => if s.selected_commit() is .Some(id) { s.sheet.open_name(.Tag(id), "") }
+        .CopyId => if s.selected_commit() is .Some(id) { cmds.copy_text(id.hex.clone()) }
+        .Delete => match s.tab() {
+            .Some(.Branches) => if s.lists.branch(s.snapshot) is .Some(b) {
+                // The alert has to say how many commits are lost with it.
+                if s.snapshot.repo() is .Some(r) {
+                    s.track_query(git.shared.repository.Queries.unmerged_count(r, b), .UnmergedCount)
+                }
+            }
+            .Some(.Tags) => if s.selected_index(.Tags) is .Some(i) {
+                s.show_discard_alert(.Tag(s.snapshot.refs().tags[i].clone()), mut cmds)
+            }
+            .Some(.Worktrees) => s.show_remove_worktree_alert(mut cmds)
+            .Some(.Remotes) => s.show_delete_remote_branch_alert(mut cmds)
+            .Some(
+                .Files | .Submodules | .Commits | .Reflog | .Stash | .BranchLog | .Conflicts | .CommandLog
+            ) | .None => {}
+        }
+        .Apply => if s.snapshot.repo() is .Some(r) && s.lists.stash(s.snapshot) is .Some(one) {
+            s.track_change(
+                git.shared.repository.Stashing.apply(
+                    r, one.id, s.snapshot.status().head_state()
+                ), .Change("Applied “${one.title}”")
+            )
+        }
+        .Pop => if s.snapshot.repo() is .Some(r) && s.lists.stash(s.snapshot) is .Some(one) {
+            s.track_change(
+                git.shared.repository.Stashing.pop(
+                    r, one.id, s.snapshot.status().head_state()
+                ), .Change("Popped “${one.title}”")
+            )
+        }
+        .Drop => if s.lists.stash(s.snapshot) is .Some(one) { s.show_discard_alert(.Stash(one.clone()), mut cmds) }
+        .OtherSide => s.main_panel.toggle_staged()
+        .StageLines => s.stage_selected_lines(cmds.now())
+        .DiscardLines => s.show_discard_lines_alert(s.main_panel.selected_changes(), cmds.now(), mut cmds)
+        .WholeChange => s.main_panel.select_change(.Current, cmds.now())
+        .NextChange => s.main_panel.select_change(.Next, cmds.now())
+        .PreviousChange => s.main_panel.select_change(.Previous, cmds.now())
+        .SelectRange => s.main_panel.toggle_range(cmds.now())
+        .SideBySide => s.main_panel.toggle_split(), .Wrap => s.main_panel.toggle_wrap()
+        .Merge => s.show_merge_alert(mut cmds)
+        .Reword => s.open_reword()
+        .Bisect => s.show_bisect_alert(mut cmds)
+        .Rebase | .CherryPick | .Revert | .Reset | .EditCommit | .Squash | .Fixup | .DropCommit | .MoveDown | .MoveUp =>
+            s.start_history_edit(a, mut cmds)
+        .Continue => s.continue_operation(s.snapshot.status().commit_base())
+        .Abort => s.show_discard_alert(.Operation(s.snapshot.status().head_state()), mut cmds)
+        .MergeOptions => s.show_operation_alert(mut cmds)
+        .PickSide => if s.selected_side() is .Some((n, side)) { s.resolve_conflicts(.PerConflict([(n, side)])) }
+        .PickBoth => if s.selected_side() is .Some((n, _)) { s.resolve_conflicts(.PerConflict([(n, .Both)])) }
+        .PickOurs => s.resolve_conflicts(.WholeFile(.Ours)), .PickTheirs => s.resolve_conflicts(.WholeFile(.Theirs))
+        .NextConflict => s.main_panel.go_to_conflict(
+            true, cmds.now()
+        ), .PreviousConflict => s.main_panel.go_to_conflict(
+            false, cmds.now()
+        )
+    }
+    s.update_main_panel()
+}
+priv fn State.step_panel(mut s: State, by: u64) {
+    let all: Vec<rows.Panel> = [.Status, .Files, .Branches, .Commits, .Stash]
+    let at = all.find_index({ p => p == s.panes.last_list_panel() }) ?? 0
+    s.focus_panel(all[(at + by) % 5])
+}
+priv fn State.step_tab(mut s: State, forward: bool) {
+    let tabs = s.panes.focused().tabs()
+    let n = tabs.len()
+    if n < 2 { return }
+    let at = tabs.find_index({ t => s.tab() == .Some(t) }) ?? 0
+    s.show(tabs[if forward { (at + 1) % n } else { (at + n - 1) % n }])
+}
+/// `j` and `k` do what the arrows do.
+priv fn State.move_selection(mut s: State, key: ui.KeyIn, mut cmds: ui.Cmds<Msg>) {
+    let .Some(t) = s.tab() else { return }
+    let act = kit.list.RowsMsg.Key { key, mods: ui.Mods {} }
+    let _ = if t.panel() is .Main { s.main_panel.on_rows(t, move act, mut cmds) }
+        else { s.lists.on(t, move act, mut cmds) }
+}
+/// Into the main panel, and there into a commit of the log.
+priv fn State.enter(mut s: State, now: u64) {
+    if s.panes.focused() is .Main { s.main_panel.enter() }
+    s.main_panel.select_first_change(now)
+    s.focus_panel(.Main)
+}
+/// Ends a range, closes a commit, leaves the main panel or ends a filter.
+priv fn State.leave(mut s: State) {
+    if s.main_panel.end_range() { return }
+    if s.panes.focused() is .Main && s.main_panel.leave() {
+        s.pending_focus = .Some(.Main)
+        return
+    }
+    if s.panes.focused() is .Main { return s.focus_panel(s.panes.last_list_panel()) }
+    if s.tab() is .Some(t) && !s.list(t).filter.is_empty() {
+        s.filter(t, "")
+    } else if s.panes.focused() is .CommandLog { s.focus_panel(s.panes.last_list_panel()) }
+}

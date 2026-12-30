@@ -1,0 +1,69 @@
+/// Tests of the files that the app writes itself, like smart folders.
+namespace file_explorer.server.browser
+
+/// How the app writes `text` into a file that it sees now.
+priv fn rewriting(
+    camp: Camp, name: str, text: str
+) -> file_explorer.shared.browser.FileAction needs { std.sys.Fs
+mac.FileReads } fails { file_explorer.shared.browser.FileErrorKind } {
+    let files = camp.sandbox().open_handle()
+    defer mac.FileReads.free(files)
+    let it = mac.item_at(files, "${camp.home}/$name")?
+    .Rewrite { path: it.path.clone(), id: it.id, version: it.version, bytes: std.bytes.of_str(text) }
+}
+/// Another program writes into "a" while the app notes down that it makes a new version.
+priv layer WritesToo(home: str): std.sys.Fs needs { std.sys.Fs, std.sys.Process } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let _ = sh(home, "echo theirs >> a")
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+test "a file with other contents keeps all else, and what it was is in the Trash" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.Doorbell, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let camp = pitch(dir.path())?
+        let home = camp.home.clone()
+        let make = "echo old > a; chmod 640 a; xattr -w com.example.note kept a"
+        assert sh(home, "$make; chmod +a 'everyone allow read' a; touch -t 200101010101 a") == ""
+        let facts = "ls -le a | sed 's/ .*//;s/^ *//'; ls -le a | tail -1; xattr -p com.example.note a; stat -f %B a"
+        let before = sh(home, facts)
+        let out = tries(camp, [rewriting(camp, "a", "new")?], .Stop, "")
+        let after = sh(home, facts)
+        let is_new = sh(home, "find a -mtime -1") == "a\n"
+        assert why(out[0]) == "" && out[0].can_undo
+        assert before == after && after.contains("everyone allow read") && is_new
+        assert sh(home, "cat a ../data/trash/*") == "newold\n" && stray(home) == []
+    }
+}
+test "a file that is locked, read-only, a folder or a link, or that somebody changes just then, isn't written over" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.Doorbell, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let camp = pitch(dir.path())?
+        let home = camp.home.clone()
+        let make = "echo a > a; echo b > locked; echo c > shut; mkdir folder; ln -s a link"
+        assert sh(home, "$make; chflags uchg locked; chmod 400 shut") == ""
+        let list = "ls -lO . | tail +2; cat locked shut; ls ../data/trash"
+        let before = sh(home, list)
+        let works = [rewriting(camp, name, "x")? for name in ["locked", "shut", "folder", "link"]]
+        let out = tries(camp, works, .Stop, "")
+        let after = sh(home, list)
+        let mine = rewriting(camp, "a", "mine")?
+        let late = provide { WritesToo(home) } { tries(camp, [mine], .Stop, "") }
+        let _ = sh(home, "chflags nouchg locked")
+        let said = std.text.join([why(o) for o in out], "")
+        assert said == "locked FileErrorKind.Locked shut FileErrorKind.NoPermission folder FileErrorKind.WrongKind link FileErrorKind.WrongKind "
+        assert before == after
+        assert why(late[0]) == "a FileErrorKind.Changed " && sh(home, "sort -u a") == "a\ntheirs\n" && stray(home) == []
+    }
+}

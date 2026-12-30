@@ -1,4 +1,4 @@
-// Starts the program at the other end of a stream, and sees it end.
+// Starts the program at the other end of a connection, and sees it end.
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -25,7 +25,7 @@ static bool prepare(int fd) {
     return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on) == 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0;
 }
 
-// `words` are the program and what it gets, with a 0 after each. Gives the process, and in `end` our end of a stream
+// `words` are the program and what it gets, with a 0 after each. Gives the process, and in `end` our end of a socket
 // that is the other program's input and output. Its errors go where ours do. Otherwise it is a number of errno.h below 0.
 int32_t remote_start(const uint8_t *words, uint64_t len, int32_t *end, uint64_t ends) {
     if (len == 0 || words[len - 1] != 0 || ends < 1) return -EINVAL;
@@ -68,18 +68,18 @@ int32_t remote_start(const uint8_t *words, uint64_t len, int32_t *end, uint64_t 
 }
 
 // Waits so many milliseconds at most for the end of a program that was started here.
-bool remote_ended(int32_t pid, uint64_t most) {
+bool remote_wait_for_exit(int32_t pid, uint64_t timeout_ms) {
     for (uint64_t ms = 0;; ms += 5) {
         pid_t it = waitpid(pid, NULL, WNOHANG);
         if (it == pid || (it < 0 && errno != EINTR)) return true;
-        if (ms >= most) return false;
+        if (ms >= timeout_ms) return false;
         usleep(5000);
     }
 }
 
-// The stream that this program was started with, or -1. What the program prints goes to its errors from now on, so
+// The socket that this program was started with, or -1. What the program prints goes to its errors from now on, so
 // that nothing gets in between.
-int32_t remote_taken(void) {
+int32_t remote_inherited_fd(void) {
     int kind = 0;
     socklen_t len = sizeof kind;
     if (getsockopt(STDIN_FILENO, SOL_SOCKET, SO_TYPE, &kind, &len) != 0 || kind != SOCK_STREAM) return -1;

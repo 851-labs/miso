@@ -1,0 +1,183 @@
+/// What the person wrote while the agent worked, in the order in which it goes to the agent. Each message becomes a
+/// turn of its own, or goes to the turn that runs if the person wants that. None goes out twice by itself.
+namespace miso_code.shared.conversation
+
+@derive(Copy, Eq, Show, bind.Pack, std.Json) pub enum DeliveryState {
+    @std.Json(rename: "Waits") Queued
+    /// The turn that runs should have it, and nobody has given it to the agent yet.
+    @std.Json(rename: "Asked") Requested
+    /// It is on its way to the agent, which hasn't said yet that it has it.
+    @std.Json(rename: "Given") Sent
+    /// It was on its way when the turn or the server ended, so nobody knows whether the agent has it.
+    @std.Json(rename: "Unsure") Unknown
+}
+/// `id` names it in its chat for good.
+@derive(Eq, bind.Pack, std.Json) pub struct QueuedMessage {
+    pub id: u64, pub message: Message, @std.Json(rename: "stage") pub delivery: DeliveryState = DeliveryState.Queued
+}
+
+@derive(Eq, bind.Pack, std.Json) pub struct Queue {
+    @std.Json(rename: "waiting") pub messages: Vec<QueuedMessage> = []
+    /// Nothing goes on by itself: a turn failed or was stopped, or the server ended. The person says when.
+    @std.Json(rename: "is_held") pub is_paused: bool = false
+    /// So many were ever added, which gives the next one its id.
+    @std.Json(rename: "made") pub last_id: u64 = 0
+}
+
+/// What the person does with the messages that wait.
+@derive(Eq, bind.Pack) pub enum QueueAction {
+    /// Takes it out. The answer is `ServerMessage.MessageReturned`.
+    Edit(u64)
+    Remove(u64)
+    /// To the place `to`, counted without it.
+    Move { id: u64, to: u64 }
+    /// Gives it to the turn that runs. Without one it is the next turn.
+    SendNow(u64)
+    /// Goes on with a queue that is held.
+    Resume
+}
+
+pub fn Queue.is_empty(q: Queue) -> bool { q.messages.is_empty() }
+pub fn Queue.add(mut q: Queue, move message: Message) -> u64 {
+    q.last_id += 1
+    q.messages.push(QueuedMessage { id: q.last_id, message: move message })
+    q.last_id
+}
+fn Queue.index_of(q: Queue, id: u64) -> Option<u64> { q.messages.find_index({ w => w.id == id }) }
+fn Queue.remove(mut q: Queue, id: u64) -> Option<Message> {
+    let i = q.index_of(id) ?? return .None
+    let w = q.messages.try_remove(i) ?? return .None
+    if q.messages.is_empty() { q.is_paused = false }
+    .Some(w.message.clone())
+}
+/// The one for the next turn. One that may have been sent already waits for the person.
+pub fn Queue.take_next(mut q: Queue) -> Option<Message> {
+    if q.is_paused || q.messages.is_empty() { return .None }
+    if q.messages[0].delivery is .Unknown {
+        q.is_paused = true
+        return .None
+    }
+    let id = q.messages[0].id
+    q.remove(id)
+}
+/// Whether the person may still change it. Nobody can take back what is on its way.
+pub fn QueuedMessage.can_edit(w: QueuedMessage) -> bool { !(w.delivery is .Sent) }
+/// Whether the turn that runs has it, or is about to.
+pub fn QueuedMessage.is_for_current_turn(w: QueuedMessage) -> bool { w.delivery is .Requested | .Sent }
+pub fn Queue.move_to(mut q: Queue, id: u64, to: u64) {
+    let i = q.index_of(id) ?? return
+    if !q.messages[i].can_edit() { return }
+    let last = q.messages.len() - 1
+    let at = i
+    // One place after the other, so that it can't get lost on the way.
+    while at < std.num.min(to, last) { q.messages.swap(at, at + 1); at += 1 }
+    while at > to { q.messages.swap(at, at - 1); at -= 1 }
+}
+/// It goes to the turn that runs, after those that go there already.
+pub fn Queue.send_now(mut q: Queue, id: u64) {
+    let i = q.index_of(id) ?? return
+    if q.messages[i].is_for_current_turn() { return }
+    q.messages[i].delivery = .Requested
+    let first: u64 = 0
+    for w in q.messages { if w.id != id && w.is_for_current_turn() { first += 1 } }
+    q.move_to(id, first)
+}
+/// Those that nobody has given to the agent yet. Whoever calls this does, once that is written down.
+fn Queue.take_steer_messages(mut q: Queue) -> Vec<QueuedMessage> {
+    let out: Vec<QueuedMessage> = []
+    for i in 0..q.messages.len() {
+        if !(q.messages[i].delivery is .Requested) { continue }
+        q.messages[i].delivery = .Sent
+        out.push(q.messages[i].clone())
+    }
+    out
+}
+/// The agent can't take it now, so it is the next turn.
+pub fn Queue.return_to_queue(mut q: Queue, id: u64) {
+    if q.index_of(id) is .Some(i) { q.messages[i].delivery = .Queued }
+}
+
+/// The turn is over. Whatever it didn't get waits again.
+fn Queue.on_turn_ended(mut q: Queue, outcome: Outcome) {
+    for i in 0..q.messages.len() {
+        match q.messages[i].delivery {
+            .Requested => q.messages[i].delivery = .Queued
+            // Also after a stop: an agent can have read it, or keep it for its next turn, before it says so.
+            .Sent => {
+                q.messages[i].delivery = .Unknown
+                q.is_paused = true
+            }
+            .Queued | .Unknown => {}
+        }
+    }
+    if !(outcome is .Completed) { q.is_paused = true }
+    if q.messages.is_empty() { q.is_paused = false }
+}
+/// Those on their way that nobody gave to the agent are still to be given.
+fn Queue.mark_delivered(mut q: Queue, had: [u64]) {
+    for i in 0..q.messages.len() {
+        let id = q.messages[i].id
+        if q.messages[i].delivery is .Sent && !had.any({ h => h == id }) { q.messages[i].delivery = .Requested }
+    }
+}
+/// As it is when a server begins that can't go on with the turn. The last one may have ended at any moment.
+pub fn Queue.after_restart(q: Queue) -> Queue {
+    let q = q.clone()
+    for i in 0..q.messages.len() {
+        q.messages[i].delivery = match q.messages[i].delivery {
+            .Queued | .Requested => .Queued, .Sent | .Unknown => .Unknown
+        }
+    }
+    q.is_paused = !q.messages.is_empty()
+    q
+}
+
+priv fn queue_of(words: [str]) -> Queue {
+    let q = Queue {}
+    for w in words { let _ = q.add(Message { text: w.clone() }) }
+    q
+}
+priv fn words_of(q: Queue) -> str { std.text.join([w.message.text.clone() for w in q.messages], " ") }
+
+test "messages keep their order, and go where the person puts them" {
+    let q = queue_of(["a", "b", "c"])
+    q.move_to(3, 0)
+    assert words_of(q) == "c a b"
+    q.move_to(3, 9)
+    assert words_of(q) == "a b c" && q.take_next() is .Some(m) && m.text == "a"
+    assert q.remove(2) is .Some(_) && q.remove(2) is .None && words_of(q) == "c"
+    // Nobody has the name of one that is gone.
+    assert q.add(Message { text: "d" }) == 4
+}
+test "what is wanted now goes first, and once it is on its way nobody changes it" {
+    let q = queue_of(["a", "b", "c"])
+    q.send_now(3)
+    q.send_now(2)
+    assert words_of(q) == "c b a" && [
+        w.id for w in q.take_steer_messages()
+    ] == [3, 2] && q.take_steer_messages().is_empty()
+    q.move_to(3, 2)
+    assert words_of(q) == "c b a"
+    q.return_to_queue(3)
+    q.on_turn_ended(.Completed)
+    assert q.messages[0].delivery is .Queued && q.messages[1].delivery is .Unknown && q.is_paused
+}
+test "a queue is held after a turn that failed, was stopped or was cut off" {
+    for outcome in [Outcome.Failed, .Stopped { notice_entry_id: "n" }] {
+        let q = queue_of(["a"])
+        q.on_turn_ended(outcome)
+        assert q.is_paused && q.take_next() is .None
+        q.is_paused = false
+        assert q.take_next() is .Some(_)
+    }
+    let q = queue_of(["a", "b"])
+    q.send_now(2)
+    assert q.after_restart().messages[0].delivery is .Queued
+    let _ = q.take_steer_messages()
+    let now = q.after_restart()
+    assert now.is_paused && now.messages[0].delivery is .Unknown && now.messages[1].delivery is .Queued
+    // Going on doesn't send it either.
+    now.is_paused = false
+    assert now.take_next() is .None && now.is_paused
+    assert !queue_of([]).after_restart().is_paused
+}

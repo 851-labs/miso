@@ -1,0 +1,236 @@
+/// The app's side: takes the place of a worker, and passes everything on to the real one in another process.
+///
+///     let first_connection = std.sync.Channel.new<remote.Connection>(1)
+///     program.connect_into(hello, first_connection)?
+///     scope {
+///         let work = fork { remote.run_proxy_worker(worker_end, program, hello, first_connection, Pending {}) }
+///         ..
+///     }
+///     remote.close_unused(move first_connection)
+///
+/// `first_connection` can also stay empty. Then the program is started when there is something to do.
+///
+/// The app's thread never waits for any of it. The jobs wait in the `worker.ClientEnd` and find no room there when the
+/// other end takes none, and what comes back is read no faster than the app takes it.
+///
+/// When the other end is lost, everything that was under way gets its answer from the `ReconnectState`, and the program
+/// is started again. Nothing that was sent is ever sent again, except what that gives for it. What wasn't sent yet
+/// goes to the new one. A program that ends again and again is only started when there is something to do.
+///
+/// `worker.ClientEnd.flush` waits for the other end too. A `ReconnectState` that gives its last job once
+/// more in `jobs_after_reconnect` lets it end also when the program is lost meanwhile.
+namespace remote
+
+/// Why a job has no real answer.
+@derive(Copy, Eq, Show) pub enum RequestError {
+    /// The other end is gone.
+    Disconnected
+    VersionMismatch
+    /// It is longer than a message can be.
+    TooLong
+}
+/// Which jobs of the app still wait for an answer, as far as that matters for a new connection.
+pub trait ReconnectState<Job, Event> {
+    /// It goes out now.
+    fn on_sent(mut b: Self, job: Job)
+    fn on_event(mut b: Self, event: Event)
+    /// It won't go out, and nothing of it was done. Gives the answer, if it has one.
+    fn reject_unsent(mut b: Self, job: Job, reason: RequestError) -> Vec<Event>
+    /// Everything that was sent is lost. Gives an answer for all that waits for one.
+    fn fail_all(mut b: Self, reason: RequestError) -> Vec<Event>
+    /// What a new worker is told first. Only what changes nothing may be in it.
+    fn jobs_after_reconnect(b: Self) -> Vec<Job>
+}
+priv struct ProxyState<B: std.Portable> {
+    reconnect: B
+    /// The app is done with this worker.
+    is_app_done: bool = false
+}
+
+/// One that ran for less than this counts as one that can't run.
+priv const MIN_HEALTHY_RUN_MS: u64 = 5_000
+/// So many of those in a row are started again by themselves, the first at once.
+priv const MAX_QUICK_RESTARTS: u64 = 4
+priv const RESTART_DELAY_MS: u64 = 500
+/// While so many events wait for the app, and they had so many bytes, nothing more is read. The other end then waits
+/// too, and merges its updates. Many small ones, like what a program prints line by line, are nothing to wait for.
+priv const MAX_UNREAD_EVENTS: u64 = 64
+priv const MAX_UNREAD_BYTES: u64 = 1_000_000
+priv const UNREAD_POLL_MS: i64 = 4
+
+/// Works until the client end is closed or the task is cancelled. Then the connection closes, which ends the program.
+pub fn run_proxy_worker<
+    Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack, B: ReconnectState<Job, Event> + std.Portable
+>(
+    worker_end: std.sync.Channel<worker.WorkerEnd<Job, Event>>, program: Program, hello: Hello
+    first_connection: std.sync.Channel<Connection>, move reconnect: B
+) needs { ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    let end = match move (try worker_end.recv()) {
+        .Ok(end) => move end
+        .Err(_) => return
+    }
+    let (jobs, state) = worker.WorkerEnd.split<Job, Event, ProxyState<B>>(
+        move end, ProxyState<B> { reconnect: move reconnect }
+    )
+    // Without a first connection it waits for something to do.
+    let quick_restarts = MAX_QUICK_RESTARTS
+    let began = worker.now_ms()
+    if move first_connection.try_recv() is .Ok(connection) {
+        quick_restarts = 0
+        run_connection(move connection, [], jobs, state)
+    }
+    while !std.tasks.scope_cancelled() && !state.with({ s => s.state.is_app_done }) {
+        quick_restarts = if worker.now_ms() - began < MIN_HEALTHY_RUN_MS { quick_restarts + 1 } else { 0 }
+        let all: Vec<Event> = state.with { mut s => s.state.reconnect.fail_all(.Disconnected) }
+        for e in move all { jobs.post(move e) }
+        let next: Option<(Connection, Vec<Job>)> = restart_program(program, hello, mut quick_restarts, jobs, state)
+        match move next {
+            .Some((connection, ahead)) => {
+                began = worker.now_ms()
+                run_connection(move connection, move ahead, jobs, state)
+            }
+            .None => break
+        }
+    }
+    worker.release_state<ProxyState<B>, Event>(move state)
+    worker.JobReceiver.release<Job, Event>(move jobs)
+}
+/// Starts it again, and gives what it is told first. Nothing if the app is done.
+priv fn restart_program<
+    Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack, B: ReconnectState<Job, Event> + std.Portable
+>(
+    program: Program, hello: Hello, mut quick_restarts: u64, jobs: worker.JobReceiver<Job, Event>
+    state: std.sync.Mutex<worker.SharedState<ProxyState<B>, Event>>
+) -> Option<(Connection, Vec<Job>)> needs { ProcessStarter, std.sys.Net, std.tasks.Tasks, worker.Wake } {
+    loop {
+        let unsent: Vec<Job> = []
+        if quick_restarts < MAX_QUICK_RESTARTS {
+            // Cancelled: the app is done.
+            if quick_restarts > 1 {
+                std.tasks.sleep(std.time.millis((RESTART_DELAY_MS * quick_restarts).to_i64())) ?? return .None
+            }
+        } else {
+            unsent.push(jobs.next() ?? return .None)
+            // Whoever is told that it is lost can ask at once, and it can end at once.
+            if quick_restarts > MAX_QUICK_RESTARTS {
+                std.tasks.sleep(std.time.millis(RESTART_DELAY_MS.to_i64())) ?? return .None
+            }
+        }
+        match move (try program.start_and_connect(hello)) {
+            .Ok(connection) => {
+                let ahead = state.with { s => s.state.reconnect.jobs_after_reconnect() }
+                ahead.append_move(unsent)
+                return .Some((move connection, move ahead))
+            }
+            .Err(error) => {
+                quick_restarts += 1
+                if std.tasks.scope_cancelled() { return .None }
+                while jobs.try_next() is .Some(job) { unsent.push(move job) }
+                let reason: RequestError = if error is .VersionMismatch { .. } {
+                    .VersionMismatch
+                } else { .Disconnected }
+                for job in unsent { reject_job(jobs, state, job, reason) }
+            }
+        }
+    }
+}
+priv fn reject_job<Job: std.Storable, Event: std.Storable, B: ReconnectState<Job, Event> + std.Portable>(
+    jobs: worker.JobReceiver<Job, Event>, state: std.sync.Mutex<worker.SharedState<ProxyState<B>, Event>>, job: Job
+    reason: RequestError
+) needs { worker.Wake } {
+    let all: Vec<Event> = state.with { mut s => s.state.reconnect.reject_unsent(job, reason) }
+    for e in move all { jobs.post(move e) }
+}
+
+/// Passes everything on until the connection ends, for whatever reason, and closes it.
+priv fn run_connection<
+    Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack, B: ReconnectState<Job, Event> + std.Portable
+>(
+    move connection: Connection, move ahead: Vec<Job>, jobs: worker.JobReceiver<Job, Event>
+    state: std.sync.Mutex<worker.SharedState<ProxyState<B>, Event>>
+) needs { ProcessStarter, std.sys.Net, std.tasks.Tasks, worker.Wake } {
+    let Connection { fd, process, reader, max_message_bytes } = move connection
+    scope {
+        let all_tasks = std.tasks.scope_token()
+        scope {
+            let reading = fork {
+                read_events<Job, Event, B>(fd, reader, state)
+                // Whoever waits for a job to send has nobody to send it to.
+                all_tasks.cancel()
+            }
+            send_jobs(fd, ahead, jobs, state)
+            // After the last job the other end finishes and closes its own. It has as long as it needs for that, unless
+            // the task is cancelled.
+            let _ = move reading.join()
+        }
+    }
+    Connection.close(Connection { fd: move fd, process, reader: FrameReader {}, max_message_bytes })
+}
+priv fn send_jobs<
+    Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack, B: ReconnectState<Job, Event> + std.Portable
+>(
+    fd: std.os.Fd, ahead: Vec<Job>, jobs: worker.JobReceiver<Job, Event>
+    state: std.sync.Mutex<worker.SharedState<ProxyState<B>, Event>>
+) needs { std.sys.Net, worker.Wake } {
+    let out = std.bytes.Bytes.new()
+    for job in ahead { write_job(mut out, job, jobs, state) }
+    loop {
+        if !out.is_empty() {
+            // Whoever reads sees the end of the connection too, and `reconnect` knows what was in this.
+            if (try std.sys.Net.send(fd, out)) is .Err(_) { return }
+            out.clear()
+        }
+        let .Some(job) = jobs.next() else { break }
+        write_job(mut out, job, jobs, state)
+        // What waits already goes with it.
+        while out.len() < MAX_FRAME_BYTES && jobs.try_next() is .Some(more) { write_job(mut out, more, jobs, state) }
+    }
+    if std.tasks.scope_cancelled() { return }
+    state.with { mut s => s.state.is_app_done = true }
+    // The other end closes its own then, which ends the reading. If it can't be told it is gone already.
+    let _ = try std.sys.Net.shutdown_write(fd)
+}
+/// `reconnect` knows it before a byte of it goes out.
+priv fn write_job<Job: std.Storable + bind.Pack, Event: std.Storable, B: ReconnectState<Job, Event> + std.Portable>(
+    mut out: std.bytes.Bytes, job: Job, jobs: worker.JobReceiver<Job, Event>
+    state: std.sync.Mutex<worker.SharedState<ProxyState<B>, Event>>
+) needs { worker.Wake } {
+    if !write_message(mut out, job, MAX_MESSAGE_BYTES) { return reject_job(jobs, state, job, .TooLong) }
+    state.with { mut s => s.state.reconnect.on_sent(job) }
+}
+priv fn read_events<Job: std.Storable, Event: std.Storable + bind.Pack, B: ReconnectState<Job, Event> + std.Portable>(
+    fd: std.os.Fd, first_reader: FrameReader, state: std.sync.Mutex<worker.SharedState<ProxyState<B>, Event>>
+) needs { std.sys.Net, std.tasks.Tasks, worker.Wake } {
+    let reader = first_reader.clone()
+    // Since the app had taken everything.
+    let bytes: u64 = 0
+    loop {
+        while move (reader.next_message() ?? return) is .Some(m) {
+            if m.kind is .Flushed {
+                let flush_id = m.decode<u64>() ?? return
+                state.with { s => s.mark_flushed(flush_id) }
+                continue
+            }
+            if !(m.kind is .MessageEnd) { return }
+            let could = state.with { mut s => forward_event<Job, Event, B>(mut s, m) }
+            if !could { return }
+            worker.Wake.notify()
+            bytes += m.bytes.len()
+            loop {
+                let unread = state.with { s => s.unread_count() }
+                if unread <= 1 { bytes = m.bytes.len() }
+                if unread < MAX_UNREAD_EVENTS || bytes < MAX_UNREAD_BYTES { break }
+                std.tasks.sleep(std.time.millis(UNREAD_POLL_MS)) ?? return
+            }
+        }
+        if !reader.read_more(fd) { return }
+    }
+}
+priv fn forward_event<Job: std.Storable, Event: std.Storable + bind.Pack, B: ReconnectState<Job, Event> + std.Portable>(
+    mut state: worker.SharedState<ProxyState<B>, Event>, m: Message
+) -> bool {
+    let event = m.decode<Event>() ?? return false
+    state.state.reconnect.on_event(event)
+    state.push_event(move event)
+    true
+}

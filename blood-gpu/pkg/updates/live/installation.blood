@@ -1,0 +1,82 @@
+namespace updates.live
+
+/// Where the app is, and where a new one waits.
+pub struct Installation {
+    pub app: updates.App
+    /// The bundle that runs, or nothing when the program isn't in one.
+    pub bundle: str
+    /// A folder of the app's own. What is in its `Update` is ours to delete.
+    pub folder: str
+}
+priv const BUNDLE_SUFFIX: str = ".app"
+/// macOS runs a downloaded app from such a path until somebody moves it. Nothing can be changed there.
+priv const TRANSLOCATION_PATH: str = "/AppTranslocation/"
+
+/// `program` is the path of the one that runs.
+pub fn Installation.locate(move app: updates.App, program: str, folder: str) -> Installation {
+    let inside = "$BUNDLE_SUFFIX/Contents/MacOS/"
+    let bundle = match try program.rfind(inside) {
+        .Ok(at) => if program.contains(TRANSLOCATION_PATH) { "" } else { program[..at + BUNDLE_SUFFIX.len()].clone() }
+        .Err(_) => ""
+    }
+    Installation { app: move app, bundle: move bundle, folder: folder.clone() }
+}
+fn Installation.staging_folder(p: Installation) -> str { "${p.folder}/Update" }
+priv fn Installation.archive_path(p: Installation) -> str { "${p.staging_folder()}/new.zip" }
+priv fn Installation.unpacked_folder(p: Installation) -> str { "${p.staging_folder()}/new" }
+/// The app that waits.
+fn Installation.new_bundle(p: Installation) -> str { "${p.unpacked_folder()}/${p.app.name}$BUNDLE_SUFFIX" }
+priv fn Installation.old_bundle(p: Installation) -> str { "${p.staging_folder()}/old$BUNDLE_SUFFIX" }
+fn Installation.clear_staging(p: Installation) needs { std.sys.Fs } {
+    // What stays takes room and does nothing else.
+    let _ = try std.sys.Fs.remove_tree(p.staging_folder())
+}
+
+/// Downloads a release into `new_bundle` and checks it.
+fn Installation.prepare(
+    p: Installation, release: updates.Release
+) -> Option<updates.UpdateError> needs { std.sys.Fs, UpdateTools } {
+    p.clear_staging()
+    if !(try private_files.ensure_private_folder(p.folder)).is_ok() { return .Some(.CannotSave) }
+    if !(try private_files.ensure_private_folder(p.staging_folder())).is_ok() { return .Some(.CannotSave) }
+    let error = p.download_and_verify(release)
+    // The file isn’t needed any more. One that stays goes with the rest.
+    if error is .Some(_) { p.clear_staging() } else { let _ = try std.sys.Fs.remove(p.archive_path()) }
+    error
+}
+priv fn Installation.download_and_verify(
+    p: Installation, release: updates.Release
+) -> Option<updates.UpdateError> needs { std.sys.Fs, UpdateTools } {
+    if !UpdateTools.download(release.url, p.archive_path(), release.size) { return .Some(.Unreachable) }
+    let bytes = std.sys.Fs.read_regular_bounded(p.archive_path(), release.size) ?? return .Some(.Invalid)
+    if bytes.len() != release.size || std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != release.sha256 {
+        return .Some(.Invalid)
+    }
+    if !(try std.sys.Fs.make_dir_all(p.unpacked_folder())).is_ok() { return .Some(.CannotSave) }
+    if !UpdateTools.unpack(p.archive_path(), p.unpacked_folder()) { return .Some(.CannotSave) }
+    // Nothing else may be in it.
+    let all = std.sys.Fs.list(p.unpacked_folder()) ?? return .Some(.CannotSave)
+    if all.len() != 1 || all[0].name != "${p.app.name}$BUNDLE_SUFFIX" || !(all[0].kind is .Dir) {
+        return .Some(.Invalid)
+    }
+    if UpdateTools.version(p.new_bundle()) != .Some(release.version) { return .Some(.Invalid) }
+    if !UpdateTools.is_signed_by_us(p.new_bundle(), p.app) { return .Some(.Invalid) }
+    .None
+}
+
+/// Puts the app that waits in the place of the one that runs, for the end of it: after this nothing may be started from
+/// the bundle. When that doesn't work the old one stays. Returns whether the new one is there.
+pub fn Installation.install(p: Installation, should_reopen: bool) -> bool needs { std.sys.Fs, UpdateTools } {
+    let is_installed = !p.bundle.is_empty() && UpdateTools.is_signed_by_us(p.new_bundle(), p.app) && p.replace_bundle()
+    // Whoever wanted it back gets it back, also as it was.
+    if should_reopen && !p.bundle.is_empty() { UpdateTools.reopen_after_exit(p.bundle) }
+    if is_installed { p.clear_staging() }
+    is_installed
+}
+priv fn Installation.replace_bundle(p: Installation) -> bool needs { std.sys.Fs } {
+    if !(try std.sys.Fs.rename(p.bundle, p.old_bundle())).is_ok() { return false }
+    if (try std.sys.Fs.rename(p.new_bundle(), p.bundle)).is_ok() { return true }
+    // It was there a moment ago, so it can go back. Whatever happens, `false` says that it is the old one.
+    let _ = try std.sys.Fs.rename(p.old_bundle(), p.bundle)
+    false
+}

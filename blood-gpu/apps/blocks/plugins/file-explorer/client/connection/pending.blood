@@ -1,0 +1,138 @@
+/// The way to the program that touches the files, which is `file_explorer.server`. Questions and answers go through
+/// `remote`, and here is what that has to know of them: which are under way, and what becomes of each when the other
+/// process is gone. The rule is that nothing that changes a file or opens anything is asked twice. Whoever asked hears
+/// that nobody knows how it ended. What only reads is asked again by the person, and what they look at by itself.
+namespace file_explorer.client.connection
+
+/// How this end greets. The other one says the same, or nothing is asked of it.
+pub fn hello() -> remote.Hello {
+    remote.Hello {
+        protocol: file_explorer.shared.browser.PROTOCOL_VERSION, app: file_explorer.shared.browser.APP_ID
+        version: file_explorer.shared.browser.APP_VERSION
+    }
+}
+
+/// What was asked and has no end yet.
+pub struct Pending {
+    /// Until somebody leaves them. They outlive the other process.
+    priv looks: Vec<Watched> = []
+    /// Tickets, and what they are about. Nothing here is asked again.
+    priv others: Vec<(core.RequestId, str)> = []
+    priv jobs: Vec<core.RequestId> = []
+    /// Somebody wants to hear of the side bar.
+    priv places: bool = false
+    /// The app is about to close, and waits for this number.
+    priv last: u64 = 0
+}
+@derive(Eq) priv struct Watched {
+    ticket: core.RequestId, at: file_explorer.shared.browser.Location, order: file_explorer.shared.browser.SortOptions
+}
+fn Pending.new() -> Pending { Pending {} }
+
+impl remote.ReconnectState<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage> for Pending {
+    fn on_sent(mut b: Self, job: file_explorer.shared.browser.Request) {
+        b.note(job)
+        match job.body {
+            .Resolve {
+                path, ..
+            } | .Details(path) | .ReadSmartFolder(path) | .CalculateSize(path) | .Apps(path) | .Eject(path) => {
+                b.others.push((job.request_id, path.clone()))
+            }
+            .Open { paths, .. } => b.others.push((job.request_id, if paths.is_empty() { "" } else { paths[0].clone() }))
+            .StartJob { .. } | .DeletePermanently { .. } => b.jobs.push(job.request_id)
+            .OpenListing { .. } | .SortListing { .. } | .CloseListing(_) | .WatchSidebar | .AnswerConflict { .. }
+            | .StopJob(_) | .SetFavorites(_) | .Flush(_) => ()
+        }
+    }
+    fn on_event(mut b: Self, event: file_explorer.shared.browser.ServerMessage) {
+        let .Some(ticket) = event.request_id else { return }
+        if event.event is .FolderMoved(to) {
+            for l in mut b.looks { if l.ticket == ticket { l.at = .Folder(to.clone()) } }
+        }
+        if event.event is .JobReassigned(_) { b.jobs.push(ticket) }
+        if event.event is .JobFinished(_) { b.jobs.retain { t => t != ticket } }
+        if event.event is .Failed { .. } { b.looks.retain { l => l.ticket != ticket } }
+        // A job is in none of the others, so its end takes nothing out of them.
+        if event.event.completes_request() { b.others.retain { o => o.0 != ticket } }
+    }
+    fn reject_unsent(
+        mut b: Self, job: file_explorer.shared.browser.Request, why: remote.RequestError
+    ) -> Vec<file_explorer.shared.browser.ServerMessage> {
+        let fault: file_explorer.shared.browser.FileErrorKind = match why {
+            .Disconnected => .ServerLost, .VersionMismatch => .VersionMismatch, .TooLong => .TooManyRequests
+        }
+        // What is looked at comes back with the next process, also if there was none when it was asked for.
+        if !(why is .TooLong) { b.note(job) }
+        match job.body {
+            // It ended when the process did, so nobody waits for these.
+            .SortListing { .. } | .CloseListing(_) | .WatchSidebar | .StopJob(_) | .Flush(_) => []
+            .AnswerConflict { job: ended, .. } => [file_explorer.shared.browser.failure(ended, "", fault)]
+            .SetFavorites(_) => [
+                file_explorer.shared.browser.ServerMessage { event: .Failed { path: "", reason: fault } }
+            ]
+            .OpenListing { .. } | .Resolve { .. } | .Details(_) | .ReadSmartFolder(_) | .CalculateSize(_) | .Apps(_)
+            | .StartJob { .. } | .DeletePermanently { .. } | .Open { .. } | .Eject(_) => [job.rejection(fault)]
+        }
+    }
+    fn fail_all(mut b: Self, why: remote.RequestError) -> Vec<file_explorer.shared.browser.ServerMessage> {
+        let out = [
+            file_explorer.shared.browser.failure(
+                l.ticket, if l.at is .Folder(path) { path.clone() } else { "" }, .ServerLost
+            )
+            for l in b.looks
+        ]
+        for (ticket, path) in std.mem.take(mut b.others) {
+            out.push(file_explorer.shared.browser.failure(ticket, path, .ServerLost))
+        }
+        for ticket in std.mem.take(mut b.jobs) {
+            let trouble = file_explorer.shared.browser.FileError { path: "", reason: .OutcomeUnknown }
+            let end = file_explorer.shared.browser.Outcome { errors: [trouble] }
+            out.push(file_explorer.shared.browser.response(ticket, .JobFinished(move end)))
+        }
+        out
+    }
+    fn jobs_after_reconnect(b: Self) -> Vec<file_explorer.shared.browser.Request> {
+        let out = [
+            file_explorer.shared.browser.Request {
+                request_id: l.ticket, body: .OpenListing { location: l.at.clone(), order: l.order }
+            }
+            for l in b.looks
+        ]
+        if b.places { out.push(file_explorer.shared.browser.Request { request_id: .new(0), body: .WatchSidebar }) }
+        // It has nothing of before, so nobody has to wait for that.
+        if b.last > 0 { out.push(file_explorer.shared.browser.Request { request_id: .new(0), body: .Flush(b.last) }) }
+        out
+    }
+}
+/// Keeps up with what the person looks at.
+priv fn Pending.note(mut b: Pending, job: file_explorer.shared.browser.Request) {
+    match job.body {
+        .OpenListing { location: at, order } => {
+            // It is the same one when it is asked again.
+            b.looks.retain { l => l.ticket != job.request_id }
+            b.looks.push(Watched { ticket: job.request_id, at: at.clone(), order })
+        }
+        .SortListing { listing: look, order } => for l in mut b.looks { if l.ticket == look { l.order = order } }
+        .CloseListing(ticket) => {
+            b.looks.retain { l => l.ticket != ticket }
+            b.others.retain { o => o.0 != ticket }
+        }
+        .WatchSidebar => b.places = true
+        .Flush(round) => b.last = round
+        .Resolve { .. } | .Details(_) | .ReadSmartFolder(_) | .CalculateSize(_) | .Apps(_) | .StartJob { .. }
+        | .AnswerConflict { .. } | .StopJob(_) | .DeletePermanently { .. } | .Open { .. } | .Eject(_)
+        | .SetFavorites(_) => ()
+    }
+}
+
+/// Passes on what comes through the line until it is closed. `program` does the work, and its first stream is in
+/// `first`.
+pub fn reach(
+    way: std.sync.Channel<
+        worker.WorkerEnd<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>
+    >
+    program: remote.Program
+    first: std.sync.Channel<remote.Connection>
+) needs { remote.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    remote.run_proxy_worker(way, program, hello(), first, Pending.new())
+}

@@ -97,7 +97,7 @@ static bool paint_held(CGContextRef c, const char *name, uint32_t w, uint32_t h)
     return painted;
 }
 
-__attribute__((constructor)) static void offer_held(void) { ui_picture_painter("held:", paint_held); }
+UI_PICTURE_PAINTER(held_painter, "held:", paint_held);
 
 // 0 if there is no room for it.
 static uint64_t hold_data(NSData *data) {
@@ -325,6 +325,25 @@ uint64_t blood_ui_parcels(uint64_t host, uint64_t from, uint8_t *out, uint64_t c
             if (arrived && cap > 0) [g_arrivals removeObjectForKey:@((uint32_t)(from >> 8))];
         }
         return wire.length;
+    }
+}
+
+// What the files at `paths` are, each after its length. Without `out` it looks at them and only returns the size.
+uint64_t blood_ui_look_at(const uint8_t *paths, uint64_t len, uint8_t *out, uint64_t cap) {
+    static NSData *looked;
+    @autoreleasepool {
+        if (cap == 0uLL) {
+            NSMutableData *all = [NSMutableData data];
+            Wire wire = { .at = paths, .end = paths + len };
+            for (uint32_t i = 0; i < PARCELS_MAX && wire.at < wire.end; i++) {
+                NSString *path = wire_text(&wire, 4);
+                if (wire.bad) break;
+                if (!path.absolutePath) continue;
+                put_parcel(all, look_at_file([NSURL fileURLWithPath:path], true), [@"file:" stringByAppendingString:path], path.lastPathComponent);
+            }
+            looked = all;
+        } else if (out && cap >= looked.length) memcpy(out, looked.bytes, looked.length);
+        return looked.length;
     }
 }
 
@@ -637,6 +656,16 @@ static void take_drops(NSView *view) {
 // The longest side of a picture that is painted for another app.
 #define CARRIED_SIDE 8192u
 
+// The name of an image as a file has it, without its ending.
+static NSString *image_stem(NSString *title, NSString *otherwise) {
+    if (!title) return otherwise;
+    NSString *name = [title stringByReplacingOccurrencesOfString:@"/" withString:@"-"];
+    name = [[name stringByReplacingOccurrencesOfString:@":" withString:@"-"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([[UTType typeWithFilenameExtension:name.pathExtension] conformsToType:UTTypeImage]) name = name.stringByDeletingPathExtension;
+    while ([name hasPrefix:@"."]) name = [name substringFromIndex:1];
+    return name.length ? name : otherwise;
+}
+
 // One file, picture or text on its way out. It keeps the bytes of a held one, which may be released before they are asked for.
 @interface UiCarried : NSObject <NSPasteboardItemDataProvider, NSFilePromiseProviderDelegate>
 @property NSString *source, *name;
@@ -687,11 +716,7 @@ static void take_drops(NSView *view) {
 - (NSString *)filePromiseProvider:(NSFilePromiseProvider *)provider fileNameForType:(NSString *)type {
     (void)provider;
     (void)type;
-    NSString *name = [self.name stringByReplacingOccurrencesOfString:@"/" withString:@"-"];
-    name = [[name stringByReplacingOccurrencesOfString:@":" withString:@"-"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if ([[UTType typeWithFilenameExtension:name.pathExtension] conformsToType:UTTypeImage]) name = name.stringByDeletingPathExtension;
-    while ([name hasPrefix:@"."]) name = [name substringFromIndex:1];
-    return [name.length ? name : @"Image" stringByAppendingPathExtension:@"png"];
+    return [image_stem(self.name, @"Image") stringByAppendingPathExtension:@"png"];
 }
 - (void)filePromiseProvider:(NSFilePromiseProvider *)provider writePromiseToURL:(NSURL *)url completionHandler:(void (^)(NSError *))done {
     (void)provider;
@@ -831,6 +856,7 @@ static bool copy_carried(NSPasteboard *board, UiCarried *what) {
 - (void)draggingSession:(NSDraggingSession *)session willBeginAtPoint:(NSPoint)at {
     (void)session;
     (void)at;
+    g_cursor_dragged_out = true;
     share_loop();
 }
 - (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)at operation:(NSDragOperation)operation {
@@ -839,6 +865,8 @@ static bool copy_carried(NSPasteboard *board, UiCarried *what) {
     end_lent((operation & NSDragOperationDelete) ? UI_LENT_DELETE : (operation & (NSDragOperationMove | NSDragOperationGeneric)) ? UI_TAKES_MOVE
         : (operation & NSDragOperationLink) ? UI_TAKES_LINK : (operation & NSDragOperationCopy) ? UI_TAKES_COPY : UI_TAKES_NOT);
     unshare_loop();
+    g_cursor_dragged_out = false;
+    cursor_apply_soon();
     push_pointer(self.host);
     // A promise may still be written: its provider holds what it needs.
     self.carried = nil;
@@ -960,6 +988,28 @@ static bool drag_carried(uint64_t host, UiCarried *what, NSRect at, CGFloat radi
 
 // Copies the parcel in `wire` (see carried_from), or with a `radius` of 0 or more starts
 // to drag it from the rect, in points. The Mac beeps if it can't be copied.
+// Writes a picture that has no file as a PNG, in a folder that only this person can open.
+uint64_t blood_ui_save_parcel(uint64_t id, const uint8_t *path, uint64_t len) {
+    @autoreleasepool {
+        UiCarried *what = [[UiCarried alloc] init];
+        what.data = held_data(id);
+        NSString *to = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
+        if (!what.data || !to.absolutePath) return 0;
+        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)what.data, NULL);
+        Parcel p = { 0 };
+        bool measured = measure_image(source, &p);
+        if (source) CFRelease(source);
+        if (!measured) return 0;
+        what.width = p.width;
+        what.height = p.height;
+        NSData *png = [what png];
+        NSDictionary *own = @{ NSFilePosixPermissions : @0700 };
+        NSFileManager *files = NSFileManager.defaultManager;
+        if (!png || ![files createDirectoryAtPath:to.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:own error:NULL]) return 0;
+        return [png writeToFile:to options:NSDataWritingAtomic error:NULL];
+    }
+}
+
 uint64_t blood_ui_send_parcel(uint64_t host, float x, float y, float w, float h, float radius, const uint8_t *bytes, uint64_t len) {
     if (![NSThread isMainThread]) return 0;
     @autoreleasepool {

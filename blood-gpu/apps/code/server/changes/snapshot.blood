@@ -1,0 +1,305 @@
+/// How a folder is at one moment.
+///
+/// A file counts if the git of the project has it or would add it. Without a repository all count but those that its
+/// `.gitignore` files name. The index of the store knows the size and the time of each, so after the first time only a
+/// file that was written to is read.
+namespace miso_code.server.changes
+
+pub struct Snapshot {
+    /// What the store calls all the files together.
+    pub id: str
+    /// Files that are too large to keep, each with words that change when it does.
+    priv uncopied_files: std.Map<str, str>
+    /// What isn't kept, such as what the project leaves out, a folder as a whole with a "/" at its end. A file of these
+    /// that counts later was there before.
+    priv ignored: Vec<str> = []
+    /// The same by what the disk calls them, which stays when they get another name.
+    priv ignored_file_ids: std.Set<u64> = std.Set.new<u64>()
+    /// Folders without a file, with a "/" at the end.
+    priv empty_folders: Vec<str> = []
+    /// Who can read a file, for those that aren't as usual.
+    priv permissions: std.Map<str, u32>
+}
+/// The same as JSON can say it.
+@derive(std.Json) priv struct SnapshotFile {
+    @std.Json(rename: "tree") id: str
+    @std.Json(rename: "large") uncopied_files: std.Map<str, str>
+    @std.Json(rename: "left_out") ignored: Vec<str>
+    @std.Json(rename: "left_ids") ignored_file_ids: Vec<u64>
+    @std.Json(rename: "hollow") empty_folders: Vec<str>
+    @std.Json(rename: "rights") permissions: std.Map<str, u32>
+}
+/// For a file, so that another server can say what a turn changed.
+pub fn Snapshot.to_json(s: Snapshot) -> str {
+    std.json.encode(SnapshotFile {
+        id: s.id.clone(), uncopied_files: s.uncopied_files.clone(), ignored: s.ignored.clone()
+        ignored_file_ids: s.ignored_file_ids.items(), empty_folders: s.empty_folders.clone()
+        permissions: s.permissions.clone()
+    })
+}
+pub fn Snapshot.from_json(text: str) -> Option<Snapshot> {
+    let w = std.json.decode<SnapshotFile>(text) ?? return .None
+    let ignored_file_ids = std.Set.new<u64>()
+    for id in w.ignored_file_ids { let _ = ignored_file_ids.insert(id) }
+    .Some(Snapshot {
+        id: w.id.clone(), uncopied_files: w.uncopied_files.clone(), ignored: w.ignored.clone(), ignored_file_ids
+        empty_folders: w.empty_folders.clone(), permissions: w.permissions.clone()
+    })
+}
+/// A larger file isn't kept: it would take seconds, and as much of the disk each time.
+priv const MAX_FILE_BYTES: u64 = 67_108_864
+/// More than that at once isn't the work of an agent, and no agent waits until it is read.
+priv const MAX_FILES: u64 = 200_000
+priv const MAX_NEW_BYTES: u64 = 2_147_483_648
+/// Git gets so much at once.
+const BATCH_FILES: u64 = 4_000
+priv const BATCH_BYTES: u64 = 134_217_728
+/// Folders in a project that have a repository of their own, one in the other.
+priv const MAX_REPOSITORY_DEPTH: u64 = 4
+
+/// Keeps how the folder is now. Whoever has the store locked calls it.
+fn SnapshotStore.take_snapshot(
+    s: SnapshotStore, deadline_ns: u64, should_continue: () -> bool from { should_continue }
+) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SnapshotError } {
+    let known = std.Set.new<str>()
+    let names = split_at_nul(s.git_text(["ls-files", "-z"])?)
+    for p in names { let _ = known.insert(p.clone()) }
+    let listed: Vec<str> = []
+    s.list_files("", 0, mut listed)?
+    if listed.len() > MAX_FILES { fail SnapshotError { reason: TOO_LARGE_TEXT } }
+    if !should_continue() { fail SnapshotError { reason: CANCELLED_TEXT } }
+    let uncopied_files = std.Map.new<str, str>()
+    let adds: Vec<str> = []
+    // Where git writes down what it has so far. Whoever goes on after a stop begins there.
+    let cuts: Vec<u64> = []
+    let (from, since): (u64, u64) = (0, 0)
+    let drops: Vec<str> = []
+    let bytes: u64 = 0
+    let seen = std.Set.new<str>()
+    let permissions = s.load_permissions()
+    let had = permissions.len()
+    let is_new = false
+    // Git doesn't look at the case of a name that it knows.
+    let low = std.Map.new<str, str>()
+    for p in names { low.insert(std.text.lower(p), p.clone()) }
+    for path in listed {
+        if known.contains(path) || !seen.insert(path.clone()) { continue }
+        // The repository may name one that isn't there any more.
+        let now = std.sys.Fs.lstat("${s.root}/$path") ?? continue
+        match now.kind { .File | .Symlink => {}, .Dir | .Other => continue }
+        if now.len > MAX_FILE_BYTES {
+            uncopied_files.insert(path.clone(), fingerprint(now))
+            continue
+        }
+        if low.get_cloned(std.text.lower(path)) is .Some(was) {
+            let old = try std.sys.Fs.lstat("${s.root}/$was")
+            if old is .Ok(o) && o.inode == now.inode { drops.push(was) }
+        }
+        if record_permissions(mut permissions, path, .Some(now)) { is_new = true }
+        bytes += now.len
+        since += now.len
+        adds.push(path.clone())
+        if since >= BATCH_BYTES || adds.len() - from >= BATCH_FILES {
+            from = adds.len()
+            cuts.push(from)
+            since = 0
+        }
+    }
+    if bytes > MAX_NEW_BYTES { fail SnapshotError { reason: TOO_LARGE_TEXT } }
+    for path in split_at_nul(s.git_text(["diff-files", "-z", "--name-only", "--no-ext-diff"])?) {
+        // It has other letters now, by which the disk finds it too.
+        if drops.contains(path) { continue }
+        let found = (try std.sys.Fs.lstat("${s.root}/$path")).ok()
+        if record_permissions(mut permissions, path, found) { is_new = true }
+        if found is .Some(now) && now.kind is .File && now.len > MAX_FILE_BYTES {
+            uncopied_files.insert(path.clone(), fingerprint(now))
+            drops.push(path.clone())
+        } else { adds.push(path.clone()) }
+    }
+    if is_new || permissions.len() != had { s.save_permissions(permissions)? }
+    let _ = s.git_write(
+        ["update-index", "-z", "--force-remove", "--stdin"], drops, deadline_ns, { => should_continue() }
+    )?
+    let words: [str; 6] = ["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]
+    cuts.push(adds.len())
+    from = 0
+    for to in cuts {
+        let part = adds[from..to]
+        from = to
+        if s.git_write(words, part, deadline_ns, { => should_continue() })? { continue }
+        // It gives up at the first file that it can't read, so each has its own turn. The rest is told as too large.
+        for path in s.find_unreadable(part, deadline_ns, { => should_continue() })? {
+            uncopied_files.insert(path.clone(), "unread")
+        }
+    }
+    let id = s.git_text(["write-tree"])?.trim()
+    Snapshot { id, uncopied_files, permissions }
+}
+/// Tells git the paths in halves, until only those are left that it can't read.
+priv fn SnapshotStore.find_unreadable(
+    s: SnapshotStore, paths: [str], deadline_ns: u64, should_continue: () -> bool from { should_continue }
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SnapshotError } {
+    let words: [str; 6] = ["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]
+    let bad: Vec<str> = []
+    let left: Vec<(u64, u64)> = [(0, paths.len())]
+    while (try left.pop()) is .Ok(part) {
+        if s.git_write(words, paths[part.0..part.1], deadline_ns, { => should_continue() })? { continue }
+        if part.1 - part.0 == 1 {
+            bad.push(paths[part.0].clone())
+            if bad.len() > MAX_UNREADABLE_FILES {
+                fail SnapshotError { reason: "Miso Code can’t read the files in this folder." }
+            }
+            continue
+        }
+        let middle = part.0 + (part.1 - part.0) / 2
+        left.push((part.0, middle))
+        left.push((middle, part.1))
+    }
+    bad
+}
+priv const MAX_UNREADABLE_FILES: u64 = 50
+priv fn fingerprint(s: std.sys.Stat) -> str { "${s.len}-${s.modified.ns}-${s.changed.ns}-${s.inode}" }
+
+/// The files in `folder`, which is "" or ends with "/", with their paths from the top. One that has a repository of its
+/// own is a single name for the one around it.
+priv fn SnapshotStore.list_files(
+    s: SnapshotStore, folder: str, depth: u64, mut out: Vec<str>
+) needs { std.sys.Fs, std.sys.Process } fails { SnapshotError } {
+    let words: [str; 5] = ["ls-files", "-z", "-co", "--exclude-standard", "--deduplicate"]
+    let said = s.project_git_text("${s.root}/$folder", words) ?? ""
+    let own = split_at_nul(said)
+    // The top may be no repository, or one that another leaves out.
+    if own.is_empty() && depth == 0 { own = split_at_nul(s.git_text(["ls-files", "-z", "-o", "--exclude-standard"])?) }
+    let inner: Vec<str> = []
+    for name in own {
+        if name.ends_with("/") { inner.push("$folder$name") } else { out.push("$folder$name") }
+    }
+    if depth == 0 || !own.is_empty() {
+        let kept = s.project_git_text("${s.root}/$folder", ["ls-files", "-z", "-s"]) ?? ""
+        for line in split_at_nul(kept) {
+            // Mode 160000 is another repository.
+            if line.starts_with("160000 ") && (try line.find("\t")) is .Ok(tab) {
+                inner.push("$folder${line[tab + 1..]}/")
+            }
+        }
+    }
+    if depth + 1 >= MAX_REPOSITORY_DEPTH { return }
+    for one in inner {
+        // One that isn't checked out is an empty folder, and git would answer for the one around it.
+        if std.sys.Fs.exists("${s.root}/$one.git") ?? false { s.list_files(one, depth + 1, mut out)? }
+    }
+}
+/// Finds out what is there but isn't kept.
+priv fn SnapshotStore.find_ignored(
+    s: SnapshotStore, mut to: Snapshot
+) needs { std.sys.Fs, std.sys.Process } fails { SnapshotError } {
+    for name in split_at_nul(s.git_text(["ls-files", "-z", "-o", "--directory"])?) {
+        if name.ends_with("/") && has_no_files("${s.root}/$name", 0) {
+            to.empty_folders.push(name.clone())
+            continue
+        }
+        // One that is gone by now can't come back as another.
+        if (try std.sys.Fs.lstat("${s.root}/${name.strip_suffix("/") ?? name}")) is .Ok(now) {
+            let _ = to.ignored_file_ids.insert(now.inode)
+        }
+        to.ignored.push(name.clone())
+    }
+}
+/// Whether there is nothing but folders in it. One that can't be read isn't known to be.
+priv fn has_no_files(folder: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > MAX_EMPTY_FOLDER_DEPTH { return false }
+    // Without an answer it isn't known to be empty.
+    for e in std.sys.Fs.list(folder) ?? return false {
+        if !(e.kind is .Dir) || e.name == ".git" || !has_no_files("$folder${e.name}/", depth + 1) { return false }
+    }
+    true
+}
+priv const MAX_EMPTY_FOLDER_DEPTH: u64 = 16
+
+/// Keeps in mind who can read the file, if that isn't as for most. Git has no word for it. True if that is news.
+priv fn record_permissions(mut all: std.Map<str, u32>, path: str, now: Option<std.sys.Stat>) -> bool {
+    let mode = if now is .Some(s) && s.kind is .File { s.mode.to_u32() & 0x1ff } else { 0x1a4 }
+    // 644 and 755.
+    if mode == 0x1a4 || mode == 0x1ed { return all.remove(path) is .Some(_) }
+    if all.get_cloned(path) == .Some(mode) { return false }
+    all.insert(path.clone(), mode)
+    true
+}
+fn default_permissions(look: miso_code.shared.conversation.FileType) -> u32 {
+    match look { .Plain => 0x1a4, .Executable => 0x1ed, .Nothing | .Link => 0 }
+}
+priv const PERMISSIONS_FILE: str = "rights"
+/// Without them a file that comes back is as any new one.
+priv fn SnapshotStore.load_permissions(s: SnapshotStore) -> std.Map<str, u32> needs { std.sys.Fs } {
+    let out = std.Map.new<str, u32>()
+    // There is none before the first file with rights of its own.
+    let said = std.sys.Fs.read_text("${s.store_folder}/$PERMISSIONS_FILE") ?? return out
+    for one in split_at_nul(said) {
+        // We wrote it, so each has both.
+        let at = one.find(" ") ?? continue
+        out.insert(one[at + 1..].clone(), std.num.parse_u32(one[..at]) ?? 0)
+    }
+    out
+}
+priv fn SnapshotStore.save_permissions(
+    s: SnapshotStore, all: std.Map<str, u32>
+) needs { std.sys.Fs } fails { SnapshotError } {
+    let lines = ["${all.get_cloned(p) ?? 0} $p" for p in all.keys_view()]
+    let done = try private_files.replace("${s.store_folder}/$PERMISSIONS_FILE", std.text.join(lines, "\0"), 0x180)
+    if done is .Err(e) {
+        fail SnapshotError { reason: "Miso Code can’t keep copies of what changes: $e" }
+    }
+}
+
+priv const SLOW_LIFETIME_NS: i64 = 86_400_000_000_000
+/// How the folder is before an agent begins.
+pub fn SnapshotStore.snapshot_before_turn(
+    s: SnapshotStore, should_continue: () -> bool from { should_continue }
+) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SnapshotError } {
+    if s.slow_reason() is .Some(_) { fail SnapshotError { reason: TOO_LARGE_TEXT } }
+    let lock = s.lock({ => should_continue() })?
+    let done = try {
+        let taken = s.take_snapshot(std.sys.Clock.now() + FIRST_SNAPSHOT_TIMEOUT_NS, { => should_continue() })?
+        s.find_ignored(mut taken)?
+        taken
+    }
+    std.sys.Fs.Lock.release(move lock)
+    if done is .Err(e) && e.reason == TOO_LARGE_TEXT { s.mark_slow(TOOK_TOO_LONG) }
+    done?
+}
+/// Reads what is new before anybody waits for it. It makes way for everything else on this Mac, and ends when
+/// `should_continue` says so. What it read until then stays, and `snapshot_before_turn` looks again in any case.
+pub fn SnapshotStore.prepare_snapshot(
+    s: SnapshotStore, should_continue: () -> bool from { should_continue }
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SnapshotError } {
+    // What only took too long can be done here, where nobody waits.
+    if s.slow_reason() is .Some(why) && why != TOOK_TOO_LONG { fail SnapshotError { reason: TOO_LARGE_TEXT } }
+    let lock = s.lock({ => should_continue() })?
+    let done = try s.with_low_priority().take_snapshot(
+        std.sys.Clock.now() + 20 * FIRST_SNAPSHOT_TIMEOUT_NS, { => should_continue() }
+    )
+    std.sys.Fs.Lock.release(move lock)
+    match done {
+        .Ok(_) => {
+            // Without the file there is nothing to take away.
+            let _ = try std.sys.Fs.remove("${s.store_folder}/$SLOW_FILE")
+        }
+        .Err(e) => {
+            if e.reason == TOO_LARGE_TEXT { s.mark_slow("size") }
+            fail e.clone()
+        }
+    }
+}
+/// A folder that took too long would do it again before each turn, so for a day this says why it isn't read.
+priv const SLOW_FILE: str = "slow"
+const TOOK_TOO_LONG: str = "time"
+priv fn SnapshotStore.slow_reason(s: SnapshotStore) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let was = (try std.sys.Fs.lstat("${s.store_folder}/$SLOW_FILE")).ok()?
+    if std.sys.Clock.wall().ns - was.modified.ns >= SLOW_LIFETIME_NS { return .None }
+    // One that can't be read says nothing, and the folder isn't read for a day either.
+    .Some(std.sys.Fs.read_text("${s.store_folder}/$SLOW_FILE") ?? "")
+}
+fn SnapshotStore.mark_slow(s: SnapshotStore, why: str) needs { std.sys.Fs } {
+    // Without the file it only takes as long again.
+    let _ = try private_files.replace("${s.store_folder}/$SLOW_FILE", why, 0x180)
+}
