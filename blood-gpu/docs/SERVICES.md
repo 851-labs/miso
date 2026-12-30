@@ -31,6 +31,10 @@ Each layer borrows its data from whoever provides it, inside a `Mutex`. So every
 
 A layer can also own its data: it takes it by value, `pub layer SavedNotes(move start: Notes): NoteStore`, and its first line puts it in a lock of its own, `let notes: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `miso_text.shared.project`, `settings`, `file_explorer.shared.browser` and `file_explorer.client.view_options` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, which no window has in its `needs` row: `PendingWork`, `SettingsFlush`, `ConnectionStatus` and `Shutdown`.
 
+Services that share a connection or a world have one layer together, such as `git.client.connection.ServerServices` and `git.shared.repository.samples.MockServices`. So the place that provides it has one line. Each function still names only the services that it uses. No two services in such a layer can have a function of the same name.
+
+Where a function needs everything that can be asked, a bundle names it: `git.shared.repository.RequestServices`. One that needs less names the services, since its `needs` row says what it can do.
+
 Live and Mock run the same contract, such as `apps/blocks/plugins/file-explorer/shared/browser/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
 
 ## What waits between threads
@@ -164,6 +168,7 @@ In the File Explorer:
 
 ## What the language doesn't allow
 
+- A bundle takes no arguments. So it can group layers that need nothing, and services in a `needs` row, but not layers that are given a connection. Those are one layer for several services.
 - A trait method can't have `needs`. So `ui.App` can't carry a service: a window uses `Runner.next` or the `_with` forms, whose closures can, or its `on` provides a layer itself, as the tests of the form do.
 - A stored closure can't use a service. So a command can't hold work to do later, and answers come back as messages.
 - A function can't provide a layer to a closure it is given. So where a layer borrows, the lines that lend the data and take it back stand at each place that provides one.

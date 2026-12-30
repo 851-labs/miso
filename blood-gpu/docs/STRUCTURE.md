@@ -159,7 +159,7 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 | `…_id`, `…_index` | What names a thing, and its place in a list | `client_id`, `item_index` |
 | `MAX_…`, `MIN_…` | A limit | `worker.MAX_QUEUED_JOBS` |
 | `…_MS`, `…_NS`, `…_BYTES`, `…_WIDTH` | The unit or the direction of a number, also in small letters, as in `deadline_ms` | `core.QUIT_TIMEOUT_MS` |
-| `Fake…`, `Mock…` | Stands in for the real thing: `Fake…` in tests, `Mock…` as a layer in `samples` | `disk.FakeDisk`, `git.shared.repository.samples.MockQueries` |
+| `Fake…`, `Mock…` | Stands in for the real thing: `Fake…` in tests, `Mock…` as a layer in `samples` | `disk.FakeDisk`, `git.shared.repository.samples.MockServices` |
 
 ## Add something
 
