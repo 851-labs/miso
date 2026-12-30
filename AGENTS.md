@@ -3,7 +3,7 @@
 - The project is public. Keep secrets, private data and local paths out of commits.
 - Miso is in early development. Skip compatibility shims and database migrations, but never touch real user data.
 - Bring finished work to main with `./b ship "Title"`: it checks your commits, opens a pull request and merges it. Don't rebase or test again because main moved on. Never push to main itself, never force-push, never skip the hook. When a check fails because of an earlier commit, correct that in your own pull request.
-- Run all tests, `./b test`, only before a release. Before `./b app APP --install`, run those of that app.
+- Before a release of an app and before `./b app APP --install`, run the tests of that app, `./b test apps/APP`. Run all tests, `./b test`, only when the person asks.
 - To show a change in an app of `blood`, start your version with `./b APP`. One of a plugin shows in `./b blocks`. See `blood/docs/TOOLS.md`.
 - Add a line to `CHANGELOG.md` of each app where people notice a change. Use the name and the look that they see.
 - Name things with the word a developer would search for: `AgentProcess`, not `Held`; `ServerState`, not `Hall`. No metaphors, a noun for a type, a verb with its object for a function, a unit in a constant (`EXIT_TIMEOUT_MS`), and one word for one idea in all apps.
