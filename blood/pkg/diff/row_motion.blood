@@ -1,0 +1,137 @@
+/// Files and folds that open and close by a glide: their rows are all there, and take up room bit by bit.
+namespace diff
+
+/// Rows that come or go. Of what is `from` to `end` in them, `shown` points are to be seen, and nothing of the rest.
+/// The lines of a file come from under its header, so the last of them show first. Those of a fold are uncovered from
+/// the top.
+struct RowMotion {
+    file: u64
+    /// Lines that were folded, or without them the whole file.
+    lines: Option<(u64, u64)>
+    opens: bool
+    from: f32
+    end: f32
+    shown: f32
+    track: ui.motion.Track
+}
+/// A row of which only a part shows: that much is cut off its top.
+@derive(Copy) struct PartialRow { row: u64, cut_top: f32 }
+
+priv const OPENING: ui.motion.Curve = .Spring(kit.EXPAND.enter)
+/// A glide that is so near its end is over.
+priv const SETTLED: f32 = 0.25
+
+@budget(max_heap_allocs: 0)
+priv fn RowMotion.has(m: RowMotion, r: Row) -> bool {
+    if r.file.to_u64() != m.file || r.kind is .Header | .Space { return false }
+    let .Some((from, to)) = m.lines else { return true }
+    r.line() is .Some(i) && i >= from && i < to
+}
+fn State.is_closing(s: State, file: u64) -> bool {
+    s.motions.any({ m => m.file == file && m.lines is .None && !m.opens })
+}
+/// Gives each row the room it has now.
+fn State.update_heights(mut s: State) {
+    let heights = s.full_heights.clone()
+    s.partial_rows = []
+    for m in s.motions {
+        let (from, end) = if m.lines is .None { (m.end - m.shown, m.end) } else { (m.from, m.from + m.shown) }
+        let top: f32 = 0.0
+        for i in 0..s.rows.len() {
+            if !m.has(s.rows[i]) { continue }
+            let full = s.full_heights[i]
+            let cut_top = std.num.clamp(from - top, 0.0, full)
+            heights[i] = std.num.max(0.0, std.num.min(top + full, end) - top - cut_top)
+            if heights[i] > 0.0 && heights[i] < full { s.partial_rows.push(PartialRow { row: i, cut_top }) }
+            top += full
+        }
+    }
+    s.heights = kit.list.Heights.of(heights)
+}
+/// How much is cut off the top of a row, if only a part of it shows.
+@budget(max_heap_allocs: 0)
+fn State.cut_top(s: State, row: u64) -> Option<f32> {
+    for one in s.partial_rows { if one.row == row { return .Some(one.cut_top) } }
+    .None
+}
+priv fn State.full_height_of(s: State, m: RowMotion) -> f32 {
+    let h: f32 = 0.0
+    for i in 0..s.rows.len() { if m.has(s.rows[i]) { h += s.full_heights[i] } }
+    h
+}
+
+/// Opens or folds a file by a glide.
+fn State.animate_open(mut s: State, file: u64, open: bool, now: u64) {
+    if file >= s.files.len() || s.files[file].open == open { return }
+    if !s.frame.is_animated { return s.set_open(file, open) }
+    // One that still moves turns around where it is.
+    for i in 0..s.motions.len() {
+        if s.motions[i].file != file || s.motions[i].lines is .Some(_) { continue }
+        s.files[file].open = open
+        s.motions[i].opens = open
+        let to = if open { s.motions[i].end - s.motions[i].from } else { 0.0 }
+        s.motions[i].track.retarget(to, OPENING, now)
+        return
+    }
+    let top = s.scroll_y.offset(now)
+    s.motions = [m.clone() for m in s.motions if m.file != file]
+    let m = RowMotion {
+        file, lines: .None, opens: open, from: 0.0, end: 0.0, shown: 0.0, track: ui.motion.Track.rest(0.0)
+    }
+    s.files[file].open = open
+    if open {
+        s.rebuild_rows()
+        // What comes after a whole page is out of sight, and is there at the end.
+        m.end = std.num.min(s.full_height_of(m), s.frame.h)
+        m.track.retarget(m.end, OPENING, now)
+        s.motions.push(move m)
+        return s.update_scroll_to_heights()
+    }
+    // The header stays where it is, over the lines that are under it now.
+    let head = s.top_of(file)
+    m.from = std.num.clamp(top - head, 0.0, s.full_height_of(m))
+    m.end = std.num.min(s.full_height_of(m), m.from + s.frame.h)
+    m.shown = m.end - m.from
+    m.track = ui.motion.Track.rest(m.shown)
+    m.track.retarget(0.0, OPENING, now)
+    s.motions.push(move m)
+    s.update_scroll_to_heights()
+    if head < top { s.scroll_y.jump_to(head) }
+}
+/// Shows lines of a fold by a glide.
+fn State.animate_unfold(mut s: State, file: u64, fold: u64, how: UnfoldPart, now: u64) {
+    let .Some(new) = s.unfold(file, fold, how) else { return }
+    if !s.frame.is_animated { return }
+    let instead = new.replaced_height
+    let m = RowMotion {
+        file, lines: .Some((new.from, new.to)), opens: true, from: 0.0, end: 0.0, shown: instead
+        track: ui.motion.Track.rest(instead)
+    }
+    m.end = std.num.min(s.full_height_of(m), s.frame.h)
+    if m.end <= instead { return }
+    m.track.retarget(m.end, OPENING, now)
+    s.motions.push(move m)
+    s.update_scroll_to_heights()
+}
+priv fn State.update_scroll_to_heights(mut s: State) {
+    s.update_heights()
+    s.update_scroll_size()
+}
+/// Moves all of them on to `now`.
+fn State.step_motions(mut s: State, now: u64) {
+    let (closed, above): (bool, f32) = (false, 0.0)
+    for i in 0..s.motions.len() {
+        let end = s.motions[i].end - s.motions[i].from
+        s.motions[i].shown = std.num.clamp(s.motions[i].track.sample(now).x, 0.0, end)
+        let left = if s.motions[i].opens { end - s.motions[i].shown } else { s.motions[i].shown }
+        if left > SETTLED && s.motions[i].track.is_active(now) { continue }
+        s.motions[i].shown = if s.motions[i].opens { end } else { 0.0 }
+        s.motions[i].track.snap(s.motions[i].shown)
+        if s.motions[i].opens { above += s.motions[i].from } else { closed = true }
+    }
+    s.motions = [m.clone() for m in s.motions if m.track.is_active(now)]
+    if closed { return s.rebuild_rows() }
+    s.update_scroll_to_heights()
+    // One that closed under its header and turned around has the lines above again.
+    if above > 0.0 { s.scroll_y.shift_by(above) }
+}
