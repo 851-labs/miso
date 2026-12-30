@@ -160,10 +160,11 @@ Everything is in milliseconds. `with_a_gap` in `frames` says how many frames had
 | `frame_p50_ms`, `frame_p95_ms` | CPU time of a frame over the whole script |
 | `open_ms`, `open_cpu_ms` | opening the large file, the long chat or a terminal: until nothing moves, and the CPU time of its frames |
 | `type_`, `scroll_`, `stream_`, `switch_`, `drag_` | the same for the frames of these parts of the script |
+| `open_minstr`, `scroll_frame_minstr` | millions of instructions that the app ran for a part, or for each frame of it. They hardly change on a busy Mac |
 | `memory_mb`, `memory_open_mb` | the app with its servers and plugins, at rest after its start, and with that open |
 | `size_mb` | the programs that `scripts/bundle.sh` packs, before they are signed |
 
-It refuses to measure while other programs keep the Mac busy. `--busy` goes on anyway. It only compares numbers from Macs with the same chip. `tools/speed/metrics.blood` has the limits and how they were found.
+It refuses to measure while other programs keep the Mac busy. `--busy` goes on anyway, and then compares only instructions, memory and size. While it measures, it keeps three cores busy itself, because the cores of an idle Mac run slowly. It only compares numbers from Macs with the same chip. `tools/speed/metrics.blood` has the limits and how they were found. The frame times of Miso Blocks vary too much for a limit and are only shown.
 
 `./b speed --save-baseline` makes what it measures the new baseline. Do that when a change is worth what it costs, or when a script changed, and say why in the commit. `--record` adds a line for each app to `speed/history.tsv`, which each release does. It is no part of `./b check`, and nothing runs it by itself.
 
