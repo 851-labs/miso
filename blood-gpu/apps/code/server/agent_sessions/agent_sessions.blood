@@ -1,0 +1,99 @@
+/// A harness writes down each conversation in a place of its own, and goes on from there. When a chat is deleted, that
+/// goes too. Nothing else that a harness keeps is touched, such as what the person did with it in a terminal.
+namespace miso_code.server.agent_sessions
+
+priv const DELETE_TIMEOUT_NS: u64 = 60_000_000_000
+/// After so many tries it is likely gone already, or the harness is.
+priv const MAX_TRIES: u64 = 5
+/// Where Claude Code has something with the name of a session, beside its projects.
+priv const CLAUDE_FOLDERS: [str; 4] = ["file-history", "session-env", "tasks", "todos"]
+
+/// Where it is written down which sessions are still to be deleted, a file for each.
+priv fn pending_folder(data: str) -> str { "$data/deleted-sessions" }
+
+/// Deletes it for good. What fails is tried again when the next server begins. `program` is the harness, and `env` the
+/// environment of the person's terminal.
+pub fn delete_session(
+    data: str, session: miso_code.server.harness.AgentSession, program: str, env: [str], home: str
+) needs { std.sys.Fs, std.sys.Process } {
+    // It becomes part of a path, and a word on a command line.
+    if !is_session_id(session.id) { return }
+    let note = "${pending_folder(data)}/${session.harness.id()}.${session.id}"
+    // Without a note this is the first try.
+    let tries = std.text.parse_u64(std.sys.Fs.read_text(note) ?? "0") ?? 0
+    // Nothing is lost without the note: it is only not tried again.
+    let _ = try private_files.ensure_private_folder(pending_folder(data))
+    // Nothing is lost here either.
+    let _ = try private_files.replace(note, "${tries + 1}", 0o600)
+    let is_deleted = match session.harness {
+        .Claude => delete_claude_session(claude_folder(env, home), session.id)
+        .Codex => run_program(program, ["delete", "--force", session.id.clone()], env, home)
+        .OpenCode => run_program(program, ["session", "delete", "--standalone", session.id.clone()], env, home)
+    }
+    if is_deleted || tries + 1 >= MAX_TRIES {
+        // A note that stays only leads to another try.
+        let _ = try std.sys.Fs.remove(note)
+    }
+}
+/// What an earlier server couldn't delete.
+pub fn pending_sessions(data: str) -> Vec<miso_code.server.harness.AgentSession> needs { std.sys.Fs } {
+    let out: Vec<miso_code.server.harness.AgentSession> = []
+    // Without the folder nothing is left.
+    for e in std.sys.Fs.list(pending_folder(data)) ?? [] {
+        let at = e.name.find(".") ?? continue
+        let harness = miso_code.shared.conversation.Harness.from_id(e.name[0..at]) ?? continue
+        let id = e.name[at + 1..].clone()
+        if is_session_id(id) { out.push(miso_code.server.harness.AgentSession { harness, id }) }
+    }
+    out
+}
+
+fn is_session_id(id: str) -> bool {
+    id.len() >= 8 && id.len() <= 100 && !id.starts_with("-")
+        && std.bytes.of_str(id).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+}
+priv fn run_program(program: str, args: Vec<str>, env: [str], home: str) -> bool needs { std.sys.Process } {
+    if program.is_empty() { return false }
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    // The folder of the chat may be gone.
+    cmd.cwd = home.clone()
+    cmd.env = .Some(env.to_vec())
+    cmd.timeout_ns = DELETE_TIMEOUT_NS
+    let out = (try std.sys.Process.run_status(cmd)).ok() ?? return false
+    out.status is .Code { code: 0 }
+}
+priv fn claude_folder(env: [str], home: str) -> str {
+    let own = "CLAUDE_CONFIG_DIR="
+    for e in env { if e.starts_with(own) && e.len() > own.len() { return e[own.len()..].clone() } }
+    "$home/.claude"
+}
+/// Claude Code can only delete all sessions of a folder, also those of the person. So this takes what has the name of
+/// this one. False if something of it is still there.
+priv fn delete_claude_session(folder: str, id: str) -> bool needs { std.sys.Fs } {
+    let paths: Vec<str> = ["$folder/$f/$id" for f in CLAUDE_FOLDERS]
+    paths.push("$folder/debug/$id.txt")
+    let projects: Vec<str> = []
+    // Without projects there are no sessions.
+    for p in std.sys.Fs.list("$folder/projects") ?? [] {
+        let project = "$folder/projects/${p.name}"
+        let its: Vec<str> = ["$project/$id.jsonl", "$project/$id"]
+        if !its.any({ path => is_there(path) }) { continue }
+        paths.append_move(move its)
+        projects.push(move project)
+    }
+    for path in paths {
+        if !is_there(path) { continue }
+        // Whether it worked is looked at below.
+        let _ = try std.sys.Fs.remove_tree(path)
+    }
+    for project in projects {
+        for empty in ["$project/memory", project.clone()] {
+            // Only if nothing is in it any more, like that of a worktree. Otherwise this fails.
+            let _ = try std.sys.Fs.remove(empty)
+        }
+    }
+    !paths.any({ path => is_there(path) })
+}
+/// If nobody can tell, it may be.
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? true }
