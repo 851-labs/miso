@@ -3,7 +3,7 @@
 A screen asks for things in the words of the app: open this folder, copy these files, start an agent. A **service** lists what can be asked and what can come back. A **layer** does it. The compiler knows which services a function uses, because its `needs` row names them, and refuses a call that nobody provided a layer for.
 
 
-A package’s name is its path, so `git.shared.repository.Look` is in `apps/blocks/plugins/git/shared/repository`, its samples are in `samples` there, and its live layer is in `apps/blocks/plugins/git/client/connection`, which asks `apps/blocks/plugins/git/server/repository`.
+A package’s name is its path, so `git.shared.repository.Queries` is in `apps/blocks/plugins/git/shared/repository`, its samples are in `samples` there, and its live layer is in `apps/blocks/plugins/git/client/connection`, which asks `apps/blocks/plugins/git/server/repository`.
 
 ## The shape
 
@@ -76,11 +76,11 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `file_explorer.shared.browser.PermanentDeletion` | empty the Trash, delete for good what an alert named | the same, without questions |
 | `file_explorer.shared.browser.Opener` | open files, eject a disk, choose the favorites | opened, ejected, or why not |
 | `file_explorer.shared.browser.Inbox` | everything that the four above answer, once a turn | |
-| `git.shared.repository.Look` | open a repository, its files, branches, commits, stashes and patches. It only reads | one answer each, and `Moved` when something changes |
-| `git.shared.repository.Stage`, `Record`, `Names`, `Shelf` | put changes in the index, commit them, make and check out branches and tags, stash. None of it loses work | done, or why not |
-| `git.shared.repository.Join` | merge a branch, decide a file in conflict, and go on with what git stopped at | done, which can mean stopped at a conflict, or why not |
-| `git.shared.repository.Lose` | give up the changes, the stash, the branch or the tag that an alert named, and bring it back | done, with what brings it back |
-| `git.shared.repository.News` | everything that the seven above answer, once a turn, and each command that git ran | |
+| `git.shared.repository.Queries` | open a repository, its files, branches, commits, stashes and patches. It only reads | one answer each, and `Moved` when something changes |
+| `git.shared.repository.Staging`, `Record`, `Names`, `Shelf` | put changes in the index, commit them, make and check out branches and tags, stash. None of it loses work | done, or why not |
+| `git.shared.repository.MergingAndRebasing` | merge a branch, decide a file in conflict, and go on with what git stopped at | done, which can mean stopped at a conflict, or why not |
+| `git.shared.repository.Discarding` | give up the changes, the stash, the branch or the tag that an alert named, and bring it back | done, with what brings it back |
+| `git.shared.repository.Inbox` | everything that the seven above answer, once a turn, and each command that git ran | |
 | `file_explorer.client.view_options.Service` | how a place is shown, keep another view for it, the usual one | the kept views were read, or can't be saved |
 | `file_explorer.client.system.QuickLook` | show files, other files, close | an arrow pressed there, the file it went to, its end |
 | `file_explorer.client.system.Clipboard` | copy files, find out whether there are some to paste, and which | |
