@@ -11,22 +11,22 @@ priv const KILLED_MS: u64 = 5_000
 /// writes the note, then the chat with the name of the program, and only then the program begins. It says nothing to
 /// the program twice, as the supervisor knows all that was said. And what the program said is written down with the
 /// place up to which that is.
-pub fn run_turns(hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, home: str) needs {
+pub fn run_turns(hall: std.sync.Mutex<miso_code.server.state.ServerState>, pen: std.sync.Mutex<Pen>, home: str) needs {
     std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
-    miso_code.server.state.Bells
+    miso_code.server.state.Signals
     miso_code.server.images.PictureCalls, miso_code.server.agent_process.SupervisorLauncher
 } {
     while move miso_code.server.state.next_turn(hall) is .Some(turn) {
         match run_turn(hall, pen, turn, home) {
             .Over { why, name } => {
-                miso_code.server.state.ended(hall, turn.run, why)
+                miso_code.server.state.finish_turn(hall, turn.run_id, why)
                 // Without its folder nobody could go on, so the chat has to be written first. If that isn't possible
                 // now, the next server removes it.
                 if !name.is_empty() && unwritten(hall, pen, turn.chat) is .None {
                     miso_code.server.agent_process.remove_folder(turn_folder(pen.with({ p => p.folder() }), name))
                 }
             }
-            .Never => miso_code.server.state.begin_again(hall, turn)
+            .Never => miso_code.server.state.restart_turn(hall, turn)
             .Left => return
         }
     }
@@ -41,26 +41,27 @@ enum Way {
     Left
 }
 priv fn run_turn(
-    hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, turn: miso_code.server.state.Turn
+    hall: std.sync.Mutex<miso_code.server.state.ServerState>, pen: std.sync.Mutex<Pen>
+    turn: miso_code.server.state.TurnJob
     home: str
 ) -> Way needs {
     std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
-    miso_code.server.state.Bells
+    miso_code.server.state.Signals
     miso_code.server.images.PictureCalls, miso_code.server.agent_process.SupervisorLauncher
 } {
     let data = pen.with { p => p.folder() }
-    if turn.taken is .Some(run) { return take_over(hall, pen, turn, run, home) }
+    if turn.resumed_process is .Some(run) { return take_over(hall, pen, turn, run, home) }
     // It may have been stopped before it began.
-    if !miso_code.server.state.goes_on(hall, turn.run) { return .Over { why: "", name: "" } }
+    if !miso_code.server.state.is_wanted(hall, turn.run_id) { return .Over { why: "", name: "" } }
     let eve = look_before(hall, turn, data, home)
-    if !miso_code.server.state.goes_on(hall, turn.run) { return .Over { why: "", name: "" } }
+    if !miso_code.server.state.is_wanted(hall, turn.run_id) { return .Over { why: "", name: "" } }
     match move begin(hall, pen, turn, eve) {
         .No { why, name } => .Over { why, name }
         .Yes { held, order, password } => {
             let name = order.name.clone()
             let way = attend(hall, pen, turn, order, move held, password)
             if way is .Left { return way }
-            look_after(hall, turn.run, eve)
+            look_after(hall, turn.run_id, eve)
             .Over { why: way.why(), name }
         }
     }
@@ -74,32 +75,35 @@ priv linear enum Begun {
 }
 /// Starts the program.
 priv fn begin(
-    hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, turn: miso_code.server.state.Turn
+    hall: std.sync.Mutex<miso_code.server.state.ServerState>, pen: std.sync.Mutex<Pen>
+    turn: miso_code.server.state.TurnJob
     eve: Eve
 ) -> Begun needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Random, miso_code.server.state.Bells, miso_code.server.images.PictureCalls
+    std.sys.Clock, std.sys.Fs, std.sys.Random, miso_code.server.state.Signals, miso_code.server.images.PictureCalls
     miso_code.server.agent_process.SupervisorLauncher
 } {
-    let title = turn.order.harness.title()
+    let title = turn.request.harness.title()
     if turn.program.is_empty() { return .No { why: "$title isn’t installed on this Mac.", name: "" } }
-    let is_there = if (try std.sys.Fs.stat(turn.order.folder)) is .Ok(s) { s.kind is .Dir | .Symlink } else { false }
-    if !is_there { return .No { why: "The folder ${turn.order.folder} isn’t there.", name: "" } }
+    let is_there = if (try std.sys.Fs.stat(turn.request.folder)) is .Ok(s) { s.kind is .Dir | .Symlink } else { false }
+    if !is_there { return .No { why: "The folder ${turn.request.folder} isn’t there.", name: "" } }
     let data = pen.with { p => p.folder() }
-    let order = turn.order.clone()
+    let order = turn.request.clone()
     if !turn.files.is_empty() {
         let (kept, given) = match try miso_code.server.images.give(data, turn.chat, turn.files, order.harness) {
             .Ok(both) => both
             .Err(e) => return .No { why: "The pasted image isn’t there any more: $e", name: "" }
         }
         order.files = given
-        miso_code.server.state.report(hall, turn.run, [miso_code.server.harness.Word { events: [.Kept(kept)] }])
+        miso_code.server.state.apply_output(
+            hall, turn.run_id, [miso_code.server.harness.Word { events: [.Kept(kept)] }]
+        )
     }
     let name = new_name()
     let password = miso_code.server.opencode_http.new_password() ?? ""
     if name.is_empty() || password.is_empty() { return .No { why: "$title can’t be given a name.", name: "" } }
     order.name = name.clone()
     if (try write_note(data, order, eve)) is .Err(e) { return .No { why: "The turn can’t be saved: $e", name } }
-    miso_code.server.state.name_run(hall, turn, name)
+    miso_code.server.state.set_process_name(hall, turn, name)
     // Its message must not wait any more when the agent gets it, also if this program ends a moment later.
     if unwritten(hall, pen, turn.chat) is .Some(why) { return .No { why: "The chat can’t be saved: $why", name } }
     let launch = miso_code.server.harness.launch(order)
@@ -108,7 +112,7 @@ priv fn begin(
         env.push(miso_code.server.opencode_http.password_line(password))
     }
     let program = miso_code.server.agent_process.Program {
-        path: turn.program.clone(), args: launch.args.clone(), env: .Some(move env), folder: turn.order.folder.clone()
+        path: turn.program.clone(), args: launch.args.clone(), env: .Some(move env), folder: turn.request.folder.clone()
     }
     match move (try miso_code.server.agent_process.start(turn_folder(data, name), launch.says, program)) {
         .Ok(held) => .Yes { held: move held, order: move order, password }
@@ -117,10 +121,12 @@ priv fn begin(
 }
 /// Goes on with a turn whose program an earlier server started.
 priv fn take_over(
-    hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, turn: miso_code.server.state.Turn
+    hall: std.sync.Mutex<miso_code.server.state.ServerState>, pen: std.sync.Mutex<Pen>
+    turn: miso_code.server.state.TurnJob
     run: miso_code.server.chats.TurnProcess, home: str
 ) -> Way needs {
-    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, miso_code.server.state.Bells
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks
+    miso_code.server.state.Signals
     miso_code.server.images.PictureCalls
 } {
     let name = run.process_name.clone()
@@ -132,16 +138,16 @@ priv fn take_over(
         .Err(e) => return if e.kind is .NeverStarted { .Never } else { lost }
     }
     // Nobody knows what it said meanwhile.
-    if !miso_code.server.harness.transport(turn.order.harness).can_resume() {
+    if !miso_code.server.harness.transport(turn.request.harness).can_resume() {
         let held = move held
         end(mut held)
         miso_code.server.agent_process.AgentProcess.close(move held)
         return lost
     }
-    miso_code.server.state.has_given(hall, turn.chat, steered_in(held))
+    miso_code.server.state.mark_delivered(hall, turn.chat, steered_in(held))
     let way = attend(hall, pen, turn, note.order, move held, "")
     if way is .Left { return way }
-    look_after(hall, turn.run, look_back(hall, note, data, home))
+    look_after(hall, turn.run_id, look_back(hall, note, data, home))
     .Over { why: way.why(), name: run.process_name.clone() }
 }
 /// Ends the program, and waits until it is gone.

@@ -2,115 +2,122 @@
 namespace miso_code.server.state
 
 /// What is installed, and what the programs get.
-pub fn offer(
-    hall: std.sync.Mutex<Hall>, found: Vec<miso_code.shared.conversation.Found>, env: Vec<str>
-) needs { Bells } {
-    hall.with { mut r =>
-        r.found = found.clone()
+pub fn set_harnesses(
+    server: std.sync.Mutex<ServerState>, harnesses: Vec<miso_code.shared.conversation.Found>, env: Vec<str>
+) needs { Signals } {
+    server.with { mut r =>
+        r.harnesses = harnesses.clone()
         r.env = env.clone()
-        r.is_offered = true
-        r.book.set_harnesses(found.clone())
+        r.is_discovery_done = true
+        r.all_chats.set_harnesses(harnesses.clone())
     }
-    Bells.ahead()
-    tell(hall)
+    Signals.notify_prepare()
+    dispatch(server)
 }
 /// Waits for a turn. Nothing means that it's over.
-pub fn next_turn(hall: std.sync.Mutex<Hall>) -> Option<Turn> needs { Bells } {
-    if !Bells.wait_turn() { return .None }
-    hall.with { mut r => r.ready.try_remove(0) }
+pub fn next_turn(server: std.sync.Mutex<ServerState>) -> Option<TurnJob> needs { Signals } {
+    if !Signals.wait_for_turn() { return .None }
+    server.with { mut r => r.ready_turns.try_remove(0) }
 }
 /// Whether anybody still wants this turn.
-pub fn goes_on(hall: std.sync.Mutex<Hall>, run: u64) -> bool {
-    hall.with { r => if r.run(run) is .Some(i) { !r.running[i].is_stopped } else { false } }
+pub fn is_wanted(server: std.sync.Mutex<ServerState>, run_id: u64) -> bool {
+    server.with { r => if r.running_index(run_id) is .Some(i) { !r.running[i].is_stopped } else { false } }
 }
-/// `read` is how much of what the program said is in these and the earlier words. Both are written down together.
-pub fn report(
-    hall: std.sync.Mutex<Hall>, run: u64, words: Vec<miso_code.server.harness.Word>, read: u64 = 0
-) needs { std.sys.Clock, Bells } {
-    let now = seconds()
-    hall.with { mut r =>
-        let i = r.run(run) ?? return
+/// `bytes_saved` is how much of what the program said is in these and the earlier outputs. Both are written down
+/// together.
+pub fn apply_output(
+    server: std.sync.Mutex<ServerState>, run_id: u64, outputs: Vec<miso_code.server.harness.Word>, bytes_saved: u64 = 0
+) needs { std.sys.Clock, Signals } {
+    let now = now_seconds()
+    server.with { mut r =>
+        let i = r.running_index(run_id) ?? return
         let (chat, is_stopped) = (r.running[i].chat.clone(), r.running[i].is_stopped)
-        for w in words {
+        for w in outputs {
             // The next turn goes on with it, also after one that was stopped.
-            if !w.session.is_empty() { r.book.set_session(chat, w.session) }
-            if !w.mark.is_empty() { r.book.set_session_point(chat, r.running[i].turn.clone(), w.mark) }
+            if !w.session.is_empty() { r.all_chats.set_session(chat, w.session) }
+            if !w.mark.is_empty() { r.all_chats.set_session_point(chat, r.running[i].turn_id.clone(), w.mark) }
             if is_stopped { continue }
-            for e in w.events { r.book.apply_event(chat, e.clone(), now) }
+            for e in w.events { r.all_chats.apply_event(chat, e.clone(), now) }
         }
-        if read > 0 { r.book.update_process(chat, r.running[i].turn) { mut known => known.bytes_saved = read } }
+        if bytes_saved > 0 {
+            r.all_chats.update_process(chat, r.running[i].turn_id) { mut process => process.bytes_saved = bytes_saved }
+        }
     }
-    tell(hall)
+    dispatch(server)
 }
-/// The program is gone. If its turn isn't over yet, it failed with `why`.
-pub fn ended(hall: std.sync.Mutex<Hall>, run: u64, why: str) needs { std.sys.Clock, Bells } {
-    let now = seconds()
-    hall.with { mut r =>
-        let i = r.run(run) ?? return
-        let Running { chat, turn, is_stopped, .. } = r.running.try_remove(i) ?? return
-        r.book.remove_process(chat, turn)
-        // The book hears nothing of a turn that is over. The next one of this chat only begins after this.
-        if !why.is_empty() && !is_stopped { r.book.apply_event(chat, .Failed(why.clone()), now) }
+/// The program is gone. If its turn isn't over yet, it failed with `reason`.
+pub fn finish_turn(server: std.sync.Mutex<ServerState>, run_id: u64, reason: str) needs { std.sys.Clock, Signals } {
+    let now = now_seconds()
+    server.with { mut r =>
+        let i = r.running_index(run_id) ?? return
+        let RunningTurn { chat, turn_id, is_stopped, .. } = r.running.try_remove(i) ?? return
+        r.all_chats.remove_process(chat, turn_id)
+        // The chats hear nothing of a turn that is over. The next one of this chat only begins after this.
+        if !reason.is_empty() && !is_stopped { r.all_chats.apply_event(chat, .Failed(reason.clone()), now) }
     }
-    tell(hall)
+    dispatch(server)
 }
 /// The program of this turn has a name from here on, by which another server finds it.
-pub fn name_run(hall: std.sync.Mutex<Hall>, turn: Turn, name: str) {
-    hall.with { mut r =>
-        r.book.update_process(.new(turn.chat), turn.entry) { mut known =>
-            known.process_name = name.clone()
-            known.bytes_saved = 0
+pub fn set_process_name(server: std.sync.Mutex<ServerState>, turn: TurnJob, process_name: str) {
+    server.with { mut r =>
+        r.all_chats.update_process(.new(turn.chat), turn.turn_id) { mut process =>
+            process.process_name = process_name.clone()
+            process.bytes_saved = 0
         }
     }
 }
 /// No program ever ran for this turn, so it begins from the start.
-pub fn begin_again(hall: std.sync.Mutex<Hall>, turn: Turn) needs { Bells } {
-    hall.with { mut r =>
-        r.running.retain { x => x.number != turn.run }
-        r.book.restart_turn(.new(turn.chat), turn.entry)
+pub fn restart_turn(server: std.sync.Mutex<ServerState>, turn: TurnJob) needs { Signals } {
+    server.with { mut r =>
+        r.running.retain { x => x.run_id != turn.run_id }
+        r.all_chats.restart_turn(.new(turn.chat), turn.turn_id)
     }
-    tell(hall)
+    dispatch(server)
 }
-pub fn has_given(hall: std.sync.Mutex<Hall>, chat: str, had: [u64]) {
-    hall.with { mut r => r.book.mark_delivered(.new(chat), had) }
+pub fn mark_delivered(server: std.sync.Mutex<ServerState>, chat: str, delivered: [u64]) {
+    server.with { mut r => r.all_chats.mark_delivered(.new(chat), delivered) }
 }
 /// The messages that this turn should have now. Whoever asks writes that down and then gives them to the agent.
-pub fn hand_over(hall: std.sync.Mutex<Hall>, run: u64) -> Vec<miso_code.shared.conversation.Waiting> {
-    hall.with { mut r =>
-        let i = r.run(run) ?? return []
+pub fn take_steer_messages(
+    server: std.sync.Mutex<ServerState>, run_id: u64
+) -> Vec<miso_code.shared.conversation.Waiting> {
+    server.with { mut r =>
+        let i = r.running_index(run_id) ?? return []
         if r.running[i].is_stopped { return [] }
         let chat = r.running[i].chat.clone()
-        r.book.take_steer_messages(chat)
+        r.all_chats.take_steer_messages(chat)
     }
 }
-pub fn lent(
-    hall: std.sync.Mutex<Hall>
+pub fn with_temporary_images(
+    server: std.sync.Mutex<ServerState>
 ) -> Vec<(miso_code.shared.conversation.ChatId, miso_code.shared.conversation.Waiting)> {
-    hall.with { r => r.book.with_temporary_images() }
+    server.with { r => r.all_chats.with_temporary_images() }
 }
-pub fn keep_files(
-    hall: std.sync.Mutex<Hall>, chat: miso_code.shared.conversation.ChatId, id: u64
+pub fn set_message_files(
+    server: std.sync.Mutex<ServerState>, chat: miso_code.shared.conversation.ChatId, id: u64
     files: Vec<miso_code.shared.conversation.Attachment>
-) needs { Bells } {
-    hall.with { mut r => r.book.set_message_files(chat, id, files) }
-    tell(hall)
+) needs { Signals } {
+    server.with { mut r => r.all_chats.set_message_files(chat, id, files) }
+    dispatch(server)
 }
 /// These couldn't be written down, so they are still to be.
-pub fn mark(hall: std.sync.Mutex<Hall>, chats: Vec<miso_code.shared.conversation.ChatId>) {
-    hall.with { mut r => for c in chats { r.book.mark_unsaved(c) } }
+pub fn mark_unsaved(server: std.sync.Mutex<ServerState>, chats: Vec<miso_code.shared.conversation.ChatId>) {
+    server.with { mut r => for c in chats { r.all_chats.mark_unsaved(c) } }
 }
 /// The chats that are, each with what is to be kept of it. Nothing means that it was deleted.
-pub fn changed(
-    hall: std.sync.Mutex<Hall>
+pub fn take_unsaved_chats(
+    server: std.sync.Mutex<ServerState>
 ) -> Vec<(miso_code.shared.conversation.ChatId, Option<miso_code.server.chats.StoredChat>)> {
-    hall.with { mut r => [(id.clone(), r.book.stored_chat(id)) for id in r.book.take_unsaved()] }
+    server.with { mut r => [(id.clone(), r.all_chats.stored_chat(id)) for id in r.all_chats.take_unsaved()] }
 }
 /// How the chats are arranged, if that has to be kept again.
-pub fn rearranged(hall: std.sync.Mutex<Hall>) -> Option<miso_code.shared.conversation.Sidebar> {
-    hall.with { mut r => r.book.take_unsaved_sidebar() }
+pub fn take_unsaved_sidebar(server: std.sync.Mutex<ServerState>) -> Option<miso_code.shared.conversation.Sidebar> {
+    server.with { mut r => r.all_chats.take_unsaved_sidebar() }
 }
-pub fn mark_sidebar(hall: std.sync.Mutex<Hall>) { hall.with { mut r => r.book.mark_sidebar_unsaved() } }
+pub fn mark_sidebar_unsaved(server: std.sync.Mutex<ServerState>) {
+    server.with { mut r => r.all_chats.mark_sidebar_unsaved() }
+}
 /// The environment of the person's terminal, once it is known.
-pub fn login(hall: std.sync.Mutex<Hall>) -> Option<Vec<str>> {
-    hall.with { r => if r.is_offered { .Some(r.env.clone()) } else { .None } }
+pub fn shell_env(server: std.sync.Mutex<ServerState>) -> Option<Vec<str>> {
+    server.with { r => if r.is_discovery_done { .Some(r.env.clone()) } else { .None } }
 }

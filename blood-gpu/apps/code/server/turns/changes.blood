@@ -10,39 +10,41 @@ priv enum Eve {
 priv const UNNOTICED_MS: u64 = 400
 /// Looks at the folder before the agent begins. The first time all of it is read, and later only what is new.
 fn look_before(
-    hall: std.sync.Mutex<miso_code.server.state.Hall>, turn: miso_code.server.state.Turn, data: str, home: str
-) -> Eve needs { std.sys.Fs, std.sys.Process, std.sys.Clock, miso_code.server.state.Bells } {
+    hall: std.sync.Mutex<miso_code.server.state.ServerState>, turn: miso_code.server.state.TurnJob, data: str, home: str
+) -> Eve needs { std.sys.Fs, std.sys.Process, std.sys.Clock, miso_code.server.state.Signals } {
     let since = worker.now_ms()
     let is_told = std.sync.Atomic.new<bool>(false)
     let done = try {
-        let store = miso_code.server.changes.open(data, turn.order.folder, home, turn.env)?
+        let store = miso_code.server.changes.open(data, turn.request.folder, home, turn.env)?
         let before = store.before { =>
             if !is_told.load(.SeqCst) && worker.now_ms() - since > UNNOTICED_MS {
                 is_told.store(true, .SeqCst)
-                miso_code.server.state.report(
-                    hall, turn.run, [miso_code.server.harness.Word { events: [.Reading(true)] }]
+                miso_code.server.state.apply_output(
+                    hall, turn.run_id, [miso_code.server.harness.Word { events: [.Reading(true)] }]
                 )
             }
-            miso_code.server.state.goes_on(hall, turn.run)
+            miso_code.server.state.is_wanted(hall, turn.run_id)
         }?
         Eve.Kept { store, before }
     }
     if is_told.load(.SeqCst) {
-        miso_code.server.state.report(hall, turn.run, [miso_code.server.harness.Word { events: [.Reading(false)] }])
+        miso_code.server.state.apply_output(
+            hall, turn.run_id, [miso_code.server.harness.Word { events: [.Reading(false)] }]
+        )
     }
     match move done { .Ok(eve) => move eve, .Err(e) => .Lost(e.why.clone()) }
 }
 
 /// The folder as an earlier server saw it before this turn. That needs what the login shell says, for git.
 fn look_back(
-    hall: std.sync.Mutex<miso_code.server.state.Hall>, note: Note, data: str, home: str
+    hall: std.sync.Mutex<miso_code.server.state.ServerState>, note: Note, data: str, home: str
 ) -> Eve needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let before = miso_code.server.changes.Snapshot.of_text(note.before) ?? return .Lost(note.lost.clone())
     let until = worker.now_ms() + LONGEST_LOGIN_MS
-    let env = miso_code.server.state.login(hall)
+    let env = miso_code.server.state.shell_env(hall)
     while env is .None && worker.now_ms() < until {
         std.tasks.sleep(std.time.millis(50)) ?? break
-        env = miso_code.server.state.login(hall)
+        env = miso_code.server.state.shell_env(hall)
     }
     match move (try miso_code.server.changes.open(data, note.order.folder, home, env ?? [])) {
         .Ok(store) => .Kept { store, before }
@@ -53,23 +55,23 @@ priv const LONGEST_LOGIN_MS: u64 = 30_000
 /// Reads folders before a turn has to wait for it, until it is cancelled. Only one task does this, so that it is one
 /// folder at a time. A turn there, or a folder that was asked for later, comes first.
 pub fn look_ahead(
-    hall: std.sync.Mutex<miso_code.server.state.Hall>, data: str, home: str
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, miso_code.server.state.Bells } {
-    while miso_code.server.state.Bells.wait_ahead() {
-        while miso_code.server.state.next_ahead(hall) is .Some(next) {
+    hall: std.sync.Mutex<miso_code.server.state.ServerState>, data: str, home: str
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, miso_code.server.state.Signals } {
+    while miso_code.server.state.Signals.wait_for_prepare() {
+        while miso_code.server.state.next_folder_to_prepare(hall) is .Some(next) {
             let (folder, env) = next
             let done = try {
                 let store = miso_code.server.changes.open(data, folder, home, env)?
-                store.ahead({ => miso_code.server.state.can_go_on(hall, folder) })?
+                store.ahead({ => miso_code.server.state.can_keep_preparing(hall, folder) })?
             }
             // What is wrong is said by the turn, which looks again. One that made way for another folder goes on later.
-            if done is .Err(e) && e.is_stop() { miso_code.server.state.made_way(hall, folder) }
+            if done is .Err(e) && e.is_stop() { miso_code.server.state.requeue_folder(hall, folder) }
         }
     }
 }
 /// Puts what is different now down for the turn. The next one of the chat waits for it.
 fn look_after(
-    hall: std.sync.Mutex<miso_code.server.state.Hall>, run: u64, eve: Eve
+    hall: std.sync.Mutex<miso_code.server.state.ServerState>, run: u64, eve: Eve
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let changes = match eve {
         .Kept { store, before } => match try store.since(before) {
@@ -78,12 +80,12 @@ fn look_after(
         }
         .Lost(why) => miso_code.shared.conversation.TurnChanges { note: why.clone() }
     }
-    miso_code.server.state.keep_changes(hall, run, changes)
+    miso_code.server.state.set_changes(hall, run, changes)
 }
 
 /// Before anybody asks for anything: files that a server left halfway get where they belong, and copies go whose folder
 /// no chat works in any more.
-pub fn clear_up(mut h: miso_code.server.state.Hall, data: str) needs {
+pub fn clear_up(mut h: miso_code.server.state.ServerState, data: str) needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, miso_code.server.changes.FileCalls
 } {
     for one in miso_code.server.changes.recover(data) {
@@ -91,7 +93,7 @@ pub fn clear_up(mut h: miso_code.server.state.Hall, data: str) needs {
         h.mark_undone(chat, one.turn, one.done, one.again)
         if one.left.is_empty() { continue }
         let names = std.text.join(one.left, ", ")
-        h.note(
+        h.add_status(
             chat
             "Miso Code quit while it put files back. Something is left beside $names, in a file that begins with .miso-undo."
         )
@@ -100,9 +102,9 @@ pub fn clear_up(mut h: miso_code.server.state.Hall, data: str) needs {
     // A chat that can't be read has a folder too, which nobody knows.
     if miso_code.server.storage.count_chats(data) != .Some(folders.len()) { return }
     // The programs of these go on. Nobody will ever ask for the others.
-    let names = h.run_names()
+    let names = h.process_names()
     miso_code.server.agent_process.remove_leftovers(turns_folder(data), names)
-    let trees = h.trees()
+    let trees = h.snapshot_ids()
     trees.append_move(trees_of(data, names))
     miso_code.server.changes.forget(data, folders, trees)
 }

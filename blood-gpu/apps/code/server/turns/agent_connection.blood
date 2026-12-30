@@ -48,11 +48,12 @@ priv fn AgentConnection.close(move c: AgentConnection) needs { std.sys.Fs, std.s
 }
 
 fn attend(
-    hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, turn: miso_code.server.state.Turn
+    hall: std.sync.Mutex<miso_code.server.state.ServerState>, pen: std.sync.Mutex<Pen>
+    turn: miso_code.server.state.TurnJob
     order: miso_code.server.harness.Order
     move held: miso_code.server.agent_process.AgentProcess, password: str
 ) -> Way needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, miso_code.server.state.Bells
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, miso_code.server.state.Signals
     miso_code.server.images.PictureCalls
 } {
     let talk = miso_code.server.harness.Talk.new(order)
@@ -60,7 +61,9 @@ fn attend(
     let c = AgentConnection {
         held: move held, talk: move talk, transport: miso_code.server.harness.transport(order.harness)
         title: order.harness.title(), name: order.name.clone(), password: password.clone()
-        known: if turn.taken is .Some(run) { run.bytes_saved } else { 0 }, is_new: turn.taken is .None
+        known: if turn.resumed_process is .Some(run) {
+            run.bytes_saved
+        } else { 0 }, is_new: turn.resumed_process is .None
         last: worker.now_ms()
     }
     defer AgentConnection.close(move c)
@@ -93,12 +96,13 @@ fn attend(
 
 /// Whether the program is ended now: it was stopped and has said goodbye, or had its time after the end.
 priv fn AgentConnection.should_kill(
-    mut c: AgentConnection, hall: std.sync.Mutex<miso_code.server.state.Hall>, turn: miso_code.server.state.Turn
+    mut c: AgentConnection, hall: std.sync.Mutex<miso_code.server.state.ServerState>
+    turn: miso_code.server.state.TurnJob
 ) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let now = worker.now_ms()
     // One that was over for the earlier server is so for this one, and still writes down its session.
     let may_stop = c.is_new && c.farewell == 0 && !(c.is_over && turn.is_over)
-    if may_stop && !miso_code.server.state.goes_on(hall, turn.run) {
+    if may_stop && !miso_code.server.state.is_wanted(hall, turn.run_id) {
         let last = c.talk.farewell()
         if c.is_over || last.answer.is_empty() && last.calls.is_empty() { return true }
         c.farewell = now + FAREWELL_MS
@@ -109,14 +113,14 @@ priv fn AgentConnection.should_kill(
 }
 /// Gives it what the person wrote for the turn that runs.
 priv fn AgentConnection.send_waiting_messages(
-    mut c: AgentConnection, hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>
-    turn: miso_code.server.state.Turn
+    mut c: AgentConnection, hall: std.sync.Mutex<miso_code.server.state.ServerState>, pen: std.sync.Mutex<Pen>
+    turn: miso_code.server.state.TurnJob
 ) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, miso_code.server.state.Bells
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, miso_code.server.state.Signals
     miso_code.server.images.PictureCalls
 } {
     if !c.is_new || c.is_over || !c.talk.can_steer() { return }
-    for one in miso_code.server.state.hand_over(hall, turn.run) {
+    for one in miso_code.server.state.take_steer_messages(hall, turn.run_id) {
         let word = match steered(hall, pen, turn, one) {
             .None => c.talk.declined(one.id)
             .Some(message) => c.talk.steer(one.id, message, chance_of(c.name, one.id))
@@ -131,7 +135,7 @@ priv fn AgentConnection.send_waiting_messages(
             if came.end is .Silent { words.push(miso_code.server.opencode_http.unreachable(c.title)) }
             words.append_move(came.words)
         }
-        miso_code.server.state.report(hall, turn.run, words)
+        miso_code.server.state.apply_output(hall, turn.run_id, words)
     }
 }
 /// Adds what is new to `said`. A site is waited for a moment.
@@ -202,17 +206,18 @@ priv fn AgentConnection.connect_site(mut c: AgentConnection, port: u16) -> bool 
 priv fn ends_turn(w: miso_code.server.harness.Word) -> bool { w.events.any({ e => e is .Finished | .Failed(_) }) }
 /// Tells the chat, with the place up to which it now has everything.
 priv fn AgentConnection.report(
-    c: AgentConnection, hall: std.sync.Mutex<miso_code.server.state.Hall>, turn: miso_code.server.state.Turn, data: str
+    c: AgentConnection, hall: std.sync.Mutex<miso_code.server.state.ServerState>, turn: miso_code.server.state.TurnJob
+    data: str
     move words: Vec<miso_code.server.harness.Word>
 ) needs {
-    std.sys.Clock, std.sys.Fs, miso_code.server.state.Bells, miso_code.server.images.PictureCalls
+    std.sys.Clock, std.sys.Fs, miso_code.server.state.Signals, miso_code.server.images.PictureCalls
 } {
     if words.is_empty() { return }
     let words = move words
     // The next turn of the chat may have begun already, and nothing late belongs to that.
     if c.until > 0 { for i in 0..words.len() { words[i].events.clear() } }
     miso_code.server.images.keep_pictures(data, turn.chat, mut words)
-    miso_code.server.state.report(hall, turn.run, words, if c.transport.can_resume() { c.heard } else { 0 })
+    miso_code.server.state.apply_output(hall, turn.run_id, words, if c.transport.can_resume() { c.heard } else { 0 })
 }
 /// Once the turn has its end, lets the program end by itself. False if it has to be ended.
 priv fn AgentConnection.start_exit(mut c: AgentConnection) -> bool needs { std.sys.Clock, std.sys.Fs } {
@@ -232,20 +237,21 @@ priv fn AgentConnection.exit_error(c: AgentConnection) -> str needs { std.sys.Fs
 }
 /// A message for the turn that runs, ready for the agent. Nothing if it can't have it now.
 priv fn steered(
-    hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, turn: miso_code.server.state.Turn
+    hall: std.sync.Mutex<miso_code.server.state.ServerState>, pen: std.sync.Mutex<Pen>
+    turn: miso_code.server.state.TurnJob
     one: miso_code.shared.conversation.Waiting
 ) -> Option<miso_code.server.harness.Order> needs {
-    std.sys.Fs, miso_code.server.state.Bells, miso_code.server.images.PictureCalls
+    std.sys.Fs, miso_code.server.state.Signals, miso_code.server.images.PictureCalls
 } {
     if unwritten(hall, pen, turn.chat) is .Some(_) { return .None }
-    let order = miso_code.server.harness.Order { text: one.message.text.clone(), files: [], ..turn.order.clone() }
+    let order = miso_code.server.harness.Order { text: one.message.text.clone(), files: [], ..turn.request.clone() }
     if one.message.files.is_empty() { return .Some(order) }
     let data = pen.with { p => p.folder() }
     let (kept, given) = (
         try miso_code.server.images.give(data, turn.chat, one.message.files, order.harness)
     ).ok() ?? return .None
     order.files = given
-    miso_code.server.state.keep_files(hall, .new(turn.chat), one.id, kept)
+    miso_code.server.state.set_message_files(hall, .new(turn.chat), one.id, kept)
     .Some(order)
 }
 priv fn ended_early(name: str, errors: str) -> str {
