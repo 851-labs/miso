@@ -1,0 +1,126 @@
+/// What is lost, not whole, or left behind.
+namespace tools.crash_trials.jobs
+
+/// What the app writes itself, as in apps/blocks/plugins/file-explorer/server/crash-tester.
+priv fn app_file_bytes() -> Vec<u8> { std.bytes.of_str(std.text.repeat("written by the app\n", 5_000)) }
+/// What was seen so far.
+priv struct DamageReport { damage: Vec<str> = [], found: Set<str> = Set.new(), written: Vec<u8> }
+
+fn TrialFolder.find_damage(
+    p: TrialFolder
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, FileAttributes } fails { std.sys.IoError } {
+    let seen = DamageReport { written: app_file_bytes() }
+    p.check_folder(p.home, mut seen)?
+    let trash = "${p.data}/trash"
+    if std.sys.Fs.exists(trash)? { p.check_folder(trash, mut seen)? }
+    for k in p.originals { if !seen.found.contains(k.name) { seen.damage.push("lost the text of ${k.name}") } }
+    for e in std.sys.Fs.list(p.data)? {
+        if ["Copies-", "Moves-", "Alias-"].any({ s => e.name.starts_with(s) }) { seen.damage.push("note ${e.name}") }
+    }
+    let cleared = "${p.data}/cleared"
+    if std.sys.Fs.exists(cleared)? {
+        for e in std.sys.Fs.list(cleared)? { seen.damage.push("shell ${e.name}") }
+    }
+    std.mem.take(mut seen.damage)
+}
+priv fn TrialFolder.check_folder(p: TrialFolder, folder: str, mut seen: DamageReport) needs {
+    std.sys.Fs, std.sys.Process, FileAttributes
+} fails { std.sys.IoError } {
+    let all = std.sys.Fs.list(folder)?
+    let names = [e.name.clone() for e in all]
+    for e in all {
+        if is_system_file(e.name) { continue }
+        let path = "$folder/${e.name}"
+        let short = if path.starts_with("${p.data}/") { path[p.data.len() + 1..path.len()] } else {
+            path[p.top.len() + 1..path.len()]
+        }
+        if e.name.starts_with(".miso-") { seen.damage.push("hidden $short") } else if e.name.starts_with("._") {
+            if !names.contains(e.name[2..e.name.len()]) { seen.damage.push("attributes without a file $short") }
+        } else if e.kind is .Dir {
+            // The app makes some itself.
+            let is_new = e.name.starts_with("new") || e.name.contains(" new")
+            if path != p.disk && !is_new && read_marker(path).view_of() != b"folder" {
+                seen.damage.push("bare folder $short")
+            }
+        } else { p.check_path(path, short, mut seen)? }
+        if e.kind is .Dir { p.check_folder(path, mut seen)? }
+    }
+}
+priv fn TrialFolder.check_path(p: TrialFolder, path: str, short: str, mut seen: DamageReport) needs {
+    std.sys.Fs, std.sys.Process, FileAttributes
+} fails { std.sys.IoError } {
+    let text = std.sys.Fs.read(path)?
+    for k in p.originals {
+        if k.text != text { continue }
+        let off = std.sys.Fs.stat(path)?.modified.ns - MODIFIED_SECONDS * 1_000_000_000
+        // Some disks count in steps of two seconds.
+        if read_marker(path).view_of() == k.marker() && off >= -2_000_000_000 && off <= 2_000_000_000 {
+            let _ = seen.found.insert(k.name.clone())
+        } else { seen.damage.push("without its attributes $short") }
+        return
+    }
+    // An alias starts with `book`.
+    if text == seen.written || text.len() >= 4 && text.view_of()[0..4] == b"book" { return }
+    if path.ends_with(".zip") && tools.common.run("/usr/bin/unzip", ["-l", path.clone()]).is_success {
+        if !tools.common.run("/usr/bin/unzip", ["-tqq", path.clone()]).is_success {
+            seen.damage.push("broken archive $short")
+        }
+        return
+    }
+    seen.damage.push("not whole $short, ${text.len()} bytes")
+}
+
+priv fn run_script(folder: str, script: str) needs { std.sys.Process } {
+    assert tools.common.run("/bin/sh", ["-ec", script.clone()], folder).is_success
+}
+/// What is wrong after a script, in the home of a place that was whole. Its disk is only a folder.
+priv fn damage_after(script: str) -> Vec<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, FileAttributes
+} fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("miso-trials")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = TrialFolder.new(dir.path())
+    p.reset_files()?
+    run_script(p.home, script)
+    let out = p.find_damage()?
+    // Whatever was there, the next start has all files again.
+    p.reset_files()?
+    assert p.find_damage()?.is_empty()
+    out.sort()
+    out
+}
+test "what is whole has no faults, wherever it is" {
+    provide { std.sys.Host, FileAttributes } {
+        assert damage_after("true")?.is_empty()
+        assert damage_after(
+            "mv a/x.txt far/c/other.txt; mv b ../data/b; mkdir ../data/trash; mv ../data/b ../data/trash/b"
+        )?.is_empty()
+        assert damage_after("cp -p a/x.txt again.txt; mkdir new 'a new'; printf bookmark > alias")?.is_empty()
+        assert damage_after(
+            "yes 'written by the app' | head -n 5000 > mine; zip -qr all.zip a; touch .DS_Store ._a"
+        )?.is_empty()
+    }
+}
+test "every loss is told" {
+    provide { std.sys.Host, FileAttributes } {
+        assert damage_after("rm a/x.txt")? == ["lost the text of home/a/x.txt"]
+        assert damage_after("rm -r far/b")? == ["lost the text of far/b/deep/x.txt", "lost the text of far/b/x.txt"]
+        assert damage_after("head -c 5000 a/deep/y.txt > y; cat y > a/deep/y.txt; rm y")?
+            == ["lost the text of home/a/deep/y.txt", "not whole home/a/deep/y.txt, 5000 bytes"]
+        let bare = ["lost the text of home/x.txt", "without its attributes home/x.txt"]
+        assert damage_after("xattr -d org.miso.trial x.txt")? == bare && damage_after("touch x.txt")? == bare
+        assert damage_after("xattr -d org.miso.trial far/c")? == ["bare folder home/far/c"]
+    }
+}
+test "everything left behind is told" {
+    provide { std.sys.Host, FileAttributes } {
+        assert damage_after("cp -Rp a/deep c/.miso-1; touch ._gone")?
+            == ["attributes without a file home/._gone", "hidden home/c/.miso-1"]
+        let notes = "cd ../data; touch Copies-1 Moves-1 Alias-1 other; mkdir cleared; touch cleared/one"
+        assert damage_after(notes)? == ["note Alias-1", "note Copies-1", "note Moves-1", "shell one"]
+        let hole = "printf x | dd of=all.zip bs=1 seek=5000 conv=notrunc"
+        let zip = "head -c 90000 /dev/zero > z; zip -q -0 all.zip z; rm z"
+        assert damage_after("$zip; $hole")?
+            == ["broken archive home/all.zip"]
+    }
+}

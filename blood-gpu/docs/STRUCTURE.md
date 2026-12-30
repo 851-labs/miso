@@ -110,7 +110,7 @@ Packages in `pkg` are for all of them, and tests may use anything.
 
 **When not to cut.** A cut is right if one sentence says what the package is, its `on` takes at most three things from the composition or one struct, and the composition gets shorter by more than the glue is long. Otherwise it stays a file or a flow, and that is no fault. This beats the numbers.
 
-`./b style` checks the kinds, who uses whom, that words are only words and an `on` takes little, the room, the files of compositions, that no composition writes into the state of a part, and near names. `tools/shape` has these rules.
+`./b style` checks the kinds, who uses whom, that words are only words and an `on` takes little, the room, the files of compositions, that no composition writes into the state of a part, and near names. `tools/style/shape` has these rules.
 
 ## A part of the screen
 
