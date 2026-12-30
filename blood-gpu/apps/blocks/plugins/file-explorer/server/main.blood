@@ -6,8 +6,8 @@
 /// That is only the way of a window: it finds the server for these files, starts it with `--serve` if there is none,
 /// and passes on what both say. The server goes on when the windows close, until its last copy has ended.
 ///
-/// It believes nothing that comes through the stream but the questions. Which folders it may touch it finds out
-/// itself, with the same guard as the app, and it says no before it reads or writes anything.
+/// It believes nothing that comes through the stream but the requests. Which folders it may touch it finds out
+/// itself, with the same checks as the app, and it says no before it reads or writes anything.
 namespace file_explorer.server
 
 pub fn main() -> u8 {
@@ -25,15 +25,17 @@ pub fn main() -> u8 {
             return 1
         }
         let words = args.slice(1, args.len())
-        match provide { sandbox.Users } { fence_of(words) } {
-            .Has { fence, data } => {
+        match provide { sandbox.Users } { scope_from_args(words) } {
+            .Allowed { sandbox, data } => {
                 // Without its path it stays the same program for itself, and starts none.
                 let program = std.sys.Process.self_path() ?? ""
-                let mark = mark_of(program)
-                let place = place(data, words, mark)
-                if side == "--attach" { remote.daemon.attach(place) } else { serve(place, fence, data, program, mark) }
+                let started_build = build_id(program)
+                let location = socket_location(data, words, started_build)
+                if side == "--attach" { remote.daemon.attach(location) } else {
+                    run_server(location, sandbox, data, program, started_build)
+                }
             }
-            .Wrong(why) => {
+            .Invalid(why) => {
                 // The app says a refusal itself. Without a stream there is no app.
                 match move (try remote.Connection.inherited(browser.hello(), why)) {
                     .Ok(stream) => stream.close()
@@ -47,81 +49,87 @@ pub fn main() -> u8 {
     }
 }
 /// The files that a command line names, with the folder of the app's own.
-priv enum Named {
-    Has { fence: browser.Sandbox, data: str }
+priv enum ServerScope {
+    Allowed { sandbox: browser.Sandbox, data: str }
     /// Why it can't be those.
-    Wrong(str)
+    Invalid(str)
 }
-priv fn fence_of(args: Vec<str>) -> Named needs {
+priv fn scope_from_args(args: Vec<str>) -> ServerScope needs {
     std.sys.Fs, std.sys.Env, sandbox.Users
 } {
     match sandbox.own(args) {
         .Home { path, as_if } => {
             let data = browser.data_folder(path)
-            return .Has { fence: .new_for_user(path, data, as_if, .System), data }
+            return .Allowed { sandbox: .new_for_user(path, data, as_if, .System), data }
         }
-        .Wrong(why) => return .Wrong(why.clone())
+        .Wrong(why) => return .Invalid(why.clone())
         .None => ()
     }
     match sandbox.files(args) {
-        .Box { home, data, disks } => .Has { fence: .new_for_trial(home, data, disks, .System), data: data.clone() }
-        .Wrong(why) => .Wrong(why.clone())
-        .None => .Wrong("it needs --own, or --home and --data")
+        .Box { home, data, disks } => .Allowed {
+            sandbox: .new_for_trial(home, data, disks, .System), data: data.clone()
+        }
+        .Wrong(why) => .Invalid(why.clone())
+        .None => .Invalid("it needs --own, or --home and --data")
     }
 }
 
-/// How often it looks whether it is still the program at its path.
-priv const LOOK_MS: i64 = 2_000
+/// How often it checks whether it is still the program at its path.
+priv const BUILD_CHECK_INTERVAL_MS: i64 = 2_000
 
 /// The server that goes on. Of two that start at once one does.
-priv fn serve(
-    place: remote.daemon.Place, fence: browser.Sandbox, data: str, program: str, mark: str
+priv fn run_server(
+    location: remote.daemon.Place, sandbox: browser.Sandbox, data: str, program: str, started_build: str
 ) -> u8 needs {
     std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.os.Libc
     remote.ProcessStarter, browser.mac.FileReads, browser.mac.FileWrites
     browser.mac.PermanentDeletion, disk.Calls
 } {
-    let lock = match move (try place.hold()) {
+    let lock = match move (try location.hold()) {
         .Ok(.Some(lock)) => move lock
         .Ok(.None) => return 0
-        .Err(e) => return gives_up(e.why)
+        .Err(e) => return exit_with_error(e.why)
     }
     defer std.sys.Fs.Lock.release(move lock)
-    clear_places(data, place.folder)
-    let listener = match move (try place.listen()) {
-        .Ok(fd) => move fd, .Err(e) => return gives_up(e.why)
+    remove_stale_sockets(data, location.folder)
+    let listener = match move (try location.listen()) {
+        .Ok(fd) => move fd, .Err(e) => return exit_with_error(e.why)
     }
     defer std.sys.Net.close_quiet(move listener)
     let state = std.sync.Mutex.new(browser.clients.ServerState.new())
     provide { browser.ChannelSignals } {
-        browser.run_server(state, fence) { feed =>
+        browser.run_server(state, sandbox) { requests =>
             scope {
                 let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                for seat in 0..browser.MAX_CLIENTS {
+                for client_slot in 0..browser.MAX_CLIENTS {
                     all.push_linear(fork {
                         remote.daemon.greet(
-                            listener, place.hello
-                            { move stream => browser.serve_client(move stream, seat, state, feed) }
+                            listener, location.hello
+                            { move stream => browser.serve_client(move stream, client_slot, state, requests) }
                             // An app of another version. It says so itself.
                             { _ => }
                         )
                     })
                 }
-                // After an update nobody comes to this one any more: a window finds the place of the new program.
-                while mark_of(program) == mark { std.tasks.sleep(std.time.millis(LOOK_MS)) ?? break }
-                if !std.tasks.scope_cancelled() { browser.stop_accepting(state, feed) }
-                while !std.tasks.scope_cancelled() { std.tasks.sleep(std.time.millis(LOOK_MS)) ?? break }
+                // After an update nobody comes to this one any more: a window finds the socket of the new program.
+                while build_id(program) == started_build {
+                    std.tasks.sleep(std.time.millis(BUILD_CHECK_INTERVAL_MS)) ?? break
+                }
+                if !std.tasks.scope_cancelled() { browser.stop_accepting(state, requests) }
+                while !std.tasks.scope_cancelled() {
+                    std.tasks.sleep(std.time.millis(BUILD_CHECK_INTERVAL_MS)) ?? break
+                }
                 for one in move all { std.tasks.Task.cancel(move one) }
                 // Whoever waits for a window doesn't see that it is over until one comes.
-                for _ in 0..browser.MAX_CLIENTS { knock(place) }
+                for _ in 0..browser.MAX_CLIENTS { wake_server(location) }
             }
         }
     }
     let _ = std.sync.Mutex.into_inner(move state)
-    clear_place(place.folder)
+    remove_socket_folder(location.folder)
     0
 }
-priv fn gives_up(why: str) -> u8 needs { std.sys.Stdio } {
+priv fn exit_with_error(why: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("file_explorer.server: $why")
     1
 }

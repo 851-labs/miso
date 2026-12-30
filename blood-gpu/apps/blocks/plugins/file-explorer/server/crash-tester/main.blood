@@ -12,17 +12,17 @@
 /// and a data folder with markers, as `./b drive box` makes them.
 namespace file_explorer.server.crash_tester
 
-shareable service Bell { fn wait() }
-/// The tasks ring here, and `main` waits for it.
-layer Doorbell: worker.Wake, Bell {
-    let rung: std.sync.Semaphore = std.sync.Semaphore.new(0)
-    fn notify() { rung.release(1) }
-    fn wait() { let _ = rung.acquire_timeout(1, std.time.seconds(5)) }
+shareable service EventSignal { fn wait() }
+/// The tasks signal here, and `main` waits for it.
+layer SemaphoreSignal: worker.Wake, EventSignal {
+    let signals: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn notify() { signals.release(1) }
+    fn wait() { let _ = signals.acquire_timeout(1, std.time.seconds(5)) }
 }
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, std.tasks.PoolTasks, Doorbell, file_explorer.server.browser.mac.FileReads,
+        std.sys.Host, std.tasks.PoolTasks, SemaphoreSignal, file_explorer.server.browser.mac.FileReads,
         file_explorer.server.browser.mac.FileWrites,
         file_explorer.server.browser.mac.PermanentDeletion
         disk.Native, disk.MacCalls, remote.Native, remote.MacProcessStarter
@@ -60,7 +60,7 @@ pub fn main() -> u8 {
             provide {
                 file_explorer.client.connection.Files(file_explorer.client.connection.FilesLink.new(client_end))
             } {
-                do_all(list.lines())
+                run_script(list.lines())
             }
         }
         client_end.close(move worker_end)
@@ -69,13 +69,14 @@ pub fn main() -> u8 {
     }
 }
 /// False if one of them had no answer.
-priv fn do_all(lines: Vec<str>) -> bool needs {
-    file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Inbox, Bell,
+priv fn run_script(lines: Vec<str>) -> bool needs {
+    file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Inbox
+    EventSignal,
     std.sys.Stdio,
     std.sys.Clock
 } {
     if lines.len() == 1 && lines[0].ends_with("\tnext") {
-        return take_up(choice_of(lines[0].split("\t")[0]))
+        return resume_job(parse_choice(lines[0].split("\t")[0]))
     }
     let done: Vec<core.RequestId> = []
     // The first answer comes after the cleaning.
@@ -85,22 +86,24 @@ priv fn do_all(lines: Vec<str>) -> bool needs {
         let words = client_end.split("\t")
         if words.len() < 2 { continue }
         if words[1] == "look" && words.len() == 3 {
-            time_look(words[2])
+            time_listing(words[2])
             continue
         }
         let rest = words.slice(2, words.len())
-        let work = if words[1] == "rewrite" && !rest.is_empty() { rewriting(rest[0]) } else {
-            work_of(words[1], rest, done)
+        let work = if words[1] == "rewrite" && !rest.is_empty() { rewrite_job(rest[0]) } else {
+            parse_action(words[1], rest, done)
         }
         let job = file_explorer.shared.browser.Jobs.start(work, [], "a ${words[1]}")
-        let o = finish(job, if words[0] == "wait" { .None } else { .Some(choice_of(words[0])) }) ?? return false
+        let o = wait_for_job(
+            job, if words[0] == "wait" { .None } else { .Some(parse_choice(words[0])) }
+        ) ?? return false
         done.push(job)
         for t in o.errors { std.sys.Stdio.eprintln("${words[1]} ${t.reason}") }
     }
     true
 }
-priv fn time_look(folder: str) needs {
-    file_explorer.shared.browser.Listings, file_explorer.shared.browser.Inbox, Bell, std.sys.Stdio, std.sys.Clock
+priv fn time_listing(folder: str) needs {
+    file_explorer.shared.browser.Listings, file_explorer.shared.browser.Inbox, EventSignal, std.sys.Stdio, std.sys.Clock
 } {
     let began = worker.now_ms()
     let look = file_explorer.shared.browser.Listings.open_listing(
@@ -109,7 +112,7 @@ priv fn time_look(folder: str) needs {
     let (first, pieces, items): (Option<u64>, u64, u64) = (.None, 0, 0)
     loop {
         let news = file_explorer.shared.browser.Inbox.take_messages()
-        if news.is_empty() { Bell.wait() }
+        if news.is_empty() { EventSignal.wait() }
         for h in news {
             if h.request_id != .Some(look) { continue }
             if h.event is .Failed { reason: why, .. } {
@@ -130,14 +133,14 @@ priv fn time_look(folder: str) needs {
     }
 }
 /// Follows the first job that goes on here, to its end.
-priv fn take_up(choice: file_explorer.shared.browser.ConflictChoice) -> bool needs {
-    file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Inbox, Bell, std.sys.Stdio
+priv fn resume_job(choice: file_explorer.shared.browser.ConflictChoice) -> bool needs {
+    file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Inbox, EventSignal, std.sys.Stdio
 } {
     let (job, title, steps, quiet): (Option<core.RequestId>, str, u64, u64) = (.None, "", 0, 0)
     while quiet < 4 {
         let news = file_explorer.shared.browser.Inbox.take_messages()
         if news.is_empty() {
-            Bell.wait()
+            EventSignal.wait()
             quiet += 1
         } else { quiet = 0 }
         for h in news {
@@ -160,16 +163,16 @@ priv fn take_up(choice: file_explorer.shared.browser.ConflictChoice) -> bool nee
     std.sys.Stdio.eprintln("next: nothing")
     false
 }
-priv fn finish(
+priv fn wait_for_job(
     job: core.RequestId, choice: Option<file_explorer.shared.browser.ConflictChoice>
 ) -> Option<file_explorer.shared.browser.Outcome> needs {
-    file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Inbox, Bell
+    file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Inbox, EventSignal
 } {
     let quiet: u64 = 0
     while quiet < 12 {
         let news = file_explorer.shared.browser.Inbox.take_messages()
         if news.is_empty() {
-            Bell.wait()
+            EventSignal.wait()
             quiet += 1
         } else { quiet = 0 }
         for h in news {
@@ -183,30 +186,30 @@ priv fn finish(
     .None
 }
 /// Other contents for a file as it is now.
-priv fn rewriting(path: str) -> file_explorer.shared.browser.FileAction needs {
-    file_explorer.shared.browser.Listings, file_explorer.shared.browser.Inbox, Bell
+priv fn rewrite_job(path: str) -> file_explorer.shared.browser.FileAction needs {
+    file_explorer.shared.browser.Listings, file_explorer.shared.browser.Inbox, EventSignal
 } {
     let asked = file_explorer.shared.browser.Listings.details(path)
     let it = file_explorer.shared.browser.Item { path: path.clone(), title: "" }
     let is_heard = false
     while !is_heard {
         let news = file_explorer.shared.browser.Inbox.take_messages()
-        if news.is_empty() { Bell.wait() }
+        if news.is_empty() { EventSignal.wait() }
         for h in news {
             if h.request_id != .Some(asked) { continue }
             is_heard = true
             if h.event is .Details(d) { it = d.item.clone() }
         }
     }
-    .Rewrite { path: path.clone(), id: it.id, version: it.version, bytes: written() }
+    .Rewrite { path: path.clone(), id: it.id, version: it.version, bytes: sample_contents() }
 }
-/// What tools/crash_trials knows as `written`.
-priv fn written() -> Vec<u8> { std.bytes.of_str("written by the app\n".repeat(5_000)) }
-priv fn choice_of(word: str) -> file_explorer.shared.browser.ConflictChoice {
+/// `written` of tools/crash_trials/faults.blood gives the same.
+priv fn sample_contents() -> Vec<u8> { std.bytes.of_str("written by the app\n".repeat(5_000)) }
+priv fn parse_choice(word: str) -> file_explorer.shared.browser.ConflictChoice {
     match word { "replace" => .Replace, "both" => .KeepBoth, "merge" => .Merge, _ => .Skip }
 }
 /// `rest` is paths, after the folder that they go into if the work has one.
-priv fn work_of(word: str, rest: Vec<str>, done: Vec<core.RequestId>) -> file_explorer.shared.browser.FileAction {
+priv fn parse_action(word: str, rest: Vec<str>, done: Vec<core.RequestId>) -> file_explorer.shared.browser.FileAction {
     if rest.is_empty() { return .Trash([]) }
     let first = rest[0].clone()
     let items = rest.slice(1, rest.len())
@@ -217,7 +220,7 @@ priv fn work_of(word: str, rest: Vec<str>, done: Vec<core.RequestId>) -> file_ex
         "alias" => .Alias { items, into: first }
         "compress" => .Compress(rest.clone())
         "folder" => .NewFolder { into: first, name: "new", items }
-        "write" => .Write { into: first, name: "x.txt", bytes: written() }
+        "write" => .Write { into: first, name: "x.txt", bytes: sample_contents() }
         "rename" => .Rename([(rest[i * 2].clone(), rest[i * 2 + 1].clone()) for i in 0..rest.len() / 2])
         "tag" => .Tag([
             file_explorer.shared.browser.TagChange.adding(
