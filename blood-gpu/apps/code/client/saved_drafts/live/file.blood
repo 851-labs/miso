@@ -1,78 +1,85 @@
 /// The file, and the task that writes it. The app never waits for the disk, except at its start and its end.
 namespace miso_code.client.saved_drafts.live
 
-priv const NAME: str = "Drafts.json"
+priv const FILE_NAME: str = "Drafts.json"
 
-pub enum Job { Keep(miso_code.client.saved_drafts.Draft), Settle(u64) }
+pub enum Job { Save(miso_code.client.saved_drafts.Draft), Flush(u64) }
 /// Drafts couldn't be written, and this is why. It never says what is in them.
-pub struct NotKept { pub why: str }
+pub struct SaveError { pub reason: str }
 
-pub fn line() -> (worker.ClientEnd<Job, NotKept>, std.sync.Channel<worker.WorkerEnd<Job, NotKept>>) {
-    worker.open<Job, NotKept>()
+pub fn open_channel() -> (worker.ClientEnd<Job, SaveError>, std.sync.Channel<worker.WorkerEnd<Job, SaveError>>) {
+    worker.open<Job, SaveError>()
 }
 /// A later draft for the same chat takes the place of one that still waits.
-pub fn keep(line: worker.ClientEnd<Job, NotKept>, draft: miso_code.client.saved_drafts.Draft) {
-    line.send_latest(.Keep(draft.clone()), { old => old is .Keep(d) && d.chat == draft.chat })
+pub fn save_draft(client_end: worker.ClientEnd<Job, SaveError>, draft: miso_code.client.saved_drafts.Draft) {
+    client_end.send_latest(.Save(draft.clone()), { old => old is .Save(d) && d.chat == draft.chat })
 }
-/// Waits until all is written, but not after `until`, in the clock's milliseconds. Returns whether it is.
-pub fn settle(line: worker.ClientEnd<Job, NotKept>, until: u64) -> bool needs { std.sys.Clock } {
-    line.flush(until, { round => .Settle(round) })
+/// Waits until all is written, but not after `deadline_ms`, in the clock's milliseconds. Returns whether it is.
+pub fn flush(client_end: worker.ClientEnd<Job, SaveError>, deadline_ms: u64) -> bool needs { std.sys.Clock } {
+    client_end.flush(deadline_ms, { flush_id => .Flush(flush_id) })
 }
 
 /// The drafts of the last time, without files that are gone. It waits for the disk, so it is for the start.
-pub fn read_now(folder: str) -> Vec<miso_code.client.saved_drafts.Draft> needs { std.sys.Fs } {
-    still_there(found(folder) ?? [])
+pub fn read_drafts(folder: str) -> Vec<miso_code.client.saved_drafts.Draft> needs { std.sys.Fs } {
+    without_missing_files(read_file(folder) ?? [])
 }
 
-/// Does jobs in their order until the line is closed.
-pub fn serve(way: std.sync.Channel<worker.WorkerEnd<Job, NotKept>>, folder: str) needs { std.sys.Fs, worker.Wake } {
-    let far = way.recv() ?? return
+/// Does jobs in their order until the channel is closed.
+pub fn run_worker(
+    worker_channel: std.sync.Channel<worker.WorkerEnd<Job, SaveError>>, folder: str
+) needs { std.sys.Fs, worker.Wake } {
+    let worker_end = worker_channel.recv() ?? return
     // What the file had when it could last be read.
-    let known = found(folder) ?? []
-    let there = still_there(known)
+    let last_read = read_file(folder) ?? []
+    let existing = without_missing_files(last_read)
     // What isn't written yet, one for each chat. After a failure it goes with the next one.
-    let late: Vec<miso_code.client.saved_drafts.Draft> = []
-    if there != known {
-        for d in known { if !there.contains(d) { late.push(now_of(there, d.chat)) } }
-        if (try write(folder, mut known, late)) is .Ok(_) { late.clear() }
+    let unsaved: Vec<miso_code.client.saved_drafts.Draft> = []
+    if existing != last_read {
+        for d in last_read { if !existing.contains(d) { unsaved.push(draft_of_chat(existing, d.chat)) } }
+        if (try write_drafts(folder, mut last_read, unsaved)) is .Ok(_) { unsaved.clear() }
     }
-    while far.next() is .Some(job) {
+    while worker_end.next() is .Some(job) {
         match job {
-            .Keep(draft) => {
-                late.retain { d => d.chat != draft.chat }
-                late.push(draft.clone())
-                match try write(folder, mut known, late) {
-                    .Ok(_) => late.clear()
-                    .Err(why) => far.post(NotKept { why: "$why" })
+            .Save(draft) => {
+                unsaved.retain { d => d.chat != draft.chat }
+                unsaved.push(draft.clone())
+                match try write_drafts(folder, mut last_read, unsaved) {
+                    .Ok(_) => unsaved.clear()
+                    .Err(reason) => worker_end.post(SaveError { reason: "$reason" })
                 }
             }
-            .Settle(round) => far.mark_flushed(round)
+            .Flush(flush_id) => worker_end.mark_flushed(flush_id)
         }
     }
-    worker.WorkerEnd.release<Job, NotKept>(move far)
+    worker.WorkerEnd.release<Job, SaveError>(move worker_end)
 }
-priv fn now_of(all: Vec<miso_code.client.saved_drafts.Draft>, chat: str) -> miso_code.client.saved_drafts.Draft {
+priv fn draft_of_chat(all: Vec<miso_code.client.saved_drafts.Draft>, chat: str) -> miso_code.client.saved_drafts.Draft {
     let i = all.find_index({ d => d.chat == chat }) ?? return miso_code.client.saved_drafts.Draft { chat: chat.clone() }
     all[i].clone()
 }
-/// Changes only the drafts in `late`: another window of Miso Code, in a process of its own, may have written the
+/// Changes only the drafts in `unsaved`: another window of Miso Code, in a process of its own, may have written the
 /// others.
-priv fn write(
-    folder: str, mut known: Vec<miso_code.client.saved_drafts.Draft>, late: Vec<miso_code.client.saved_drafts.Draft>
+priv fn write_drafts(
+    folder: str, mut last_read: Vec<miso_code.client.saved_drafts.Draft>
+    unsaved: Vec<miso_code.client.saved_drafts.Draft>
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let was = found(folder)
-    let all = was.clone() ?? known.clone()
-    for d in late { miso_code.client.saved_drafts.put(mut all, d) }
-    if was != .Some(all.clone()) { private_files.write(folder, NAME, miso_code.client.saved_drafts.written(all))? }
-    known = all
+    let on_disk = read_file(folder)
+    let all = on_disk.clone() ?? last_read.clone()
+    for d in unsaved { miso_code.client.saved_drafts.set_draft(mut all, d) }
+    if on_disk != .Some(all.clone()) {
+        private_files.write(folder, FILE_NAME, miso_code.client.saved_drafts.encode_drafts(all))?
+    }
+    last_read = all
 }
 /// Nothing when there is a file that can't be used. The next draft takes its place.
-priv fn found(folder: str) -> Option<Vec<miso_code.client.saved_drafts.Draft>> needs { std.sys.Fs } {
+priv fn read_file(folder: str) -> Option<Vec<miso_code.client.saved_drafts.Draft>> needs { std.sys.Fs } {
     // Whoever asks goes on with what it knows, and the app without drafts.
-    let text = private_files.read(std.path.join(folder, NAME), miso_code.client.saved_drafts.LIMIT) ?? return .None
-    miso_code.client.saved_drafts.restored(text ?? return .Some([]))
+    let text = private_files.read(
+        std.path.join(folder, FILE_NAME), miso_code.client.saved_drafts.MAX_FILE_BYTES
+    ) ?? return .None
+    miso_code.client.saved_drafts.decode_drafts(text ?? return .Some([]))
 }
-priv fn still_there(
+priv fn without_missing_files(
     all: Vec<miso_code.client.saved_drafts.Draft>
 ) -> Vec<miso_code.client.saved_drafts.Draft> needs { std.sys.Fs } {
     let out: Vec<miso_code.client.saved_drafts.Draft> = []
