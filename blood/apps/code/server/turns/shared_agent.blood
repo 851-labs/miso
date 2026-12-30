@@ -17,7 +17,8 @@ fn join_shared_agent(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
     turn: miso_code.server.state.TurnJob
 ) -> JoinResult needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, miso_code.server.state.Signals
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
+    std.sys.Random, std.tasks.Tasks, miso_code.server.state.Signals
     miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
 } {
     let (harness, title) = (turn.request.harness, turn.request.harness.title())
@@ -25,24 +26,33 @@ fn join_shared_agent(
     let data = writer.with { p => p.data_folder() }
     let launch = launch_identity(turn)
     let new_name = new_uuid()
-    if new_name.is_empty() { return .Failed("$title can’t be given a name.") }
+    // Other programs of the person could use a server without one.
+    let has_server = miso_code.server.harness.transport(harness) is .Http
+    let new_password = if has_server { miso_code.server.opencode_http.new_password() ?? "" } else { "" }
+    if new_name.is_empty() || has_server && new_password.is_empty() {
+        return .Failed("$title can’t be given a name.")
+    }
     loop {
-        let name = match miso_code.server.state.use_shared_agent(server, turn.chat, harness, launch, new_name) {
-            .Start => return start_shared_agent(server, data, turn, new_name)
+        let (name, password) = match miso_code.server.state.use_shared_agent(
+            server, turn.chat, harness, launch, new_name, new_password
+        ) {
+            .Start => return start_shared_agent(server, data, turn, new_name, new_password)
             .Wait => {
                 std.tasks.sleep(std.time.millis(5)) ?? return .Detached
                 continue
             }
-            .Join { name } => name
+            .Join { name, password } => (name, password)
         }
         match move (try miso_code.server.agent_process.join(turn_folder(data, name))) {
             .Ok(process) => {
                 let agent = OpenAgent {
                     name, process: move process, harness, chat: turn.chat.clone(), folder: turn.request.folder.clone()
-                    session: turn.request.session.clone()
+                    session: turn.request.session.clone(), password
                 }
-                agent.bytes_read = agent.process.output_size()
-                if agent.bytes_read < MAX_OUTPUT_BYTES { return .Joined(move agent) }
+                let output_size = agent.process.output_size()
+                // Where a server is, is the first that its program says.
+                agent.bytes_read = if has_server { 0 } else { output_size }
+                if output_size < MAX_OUTPUT_BYTES { return .Joined(move agent) }
                 leave_broken_agent(server, writer, move agent)
             }
             .Err(_) => leave_missing_agent(server, data, name, turn.chat)
@@ -51,20 +61,25 @@ fn join_shared_agent(
 }
 priv fn start_shared_agent(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, data: str, turn: miso_code.server.state.TurnJob
-    name: str
-) -> JoinResult needs { std.sys.Clock, std.sys.Fs, miso_code.server.agent_process.SupervisorLauncher } {
+    name: str, password: str
+) -> JoinResult needs {
+    std.sys.Clock, std.sys.Fs, miso_code.server.agent_process.SupervisorLauncher
+} {
     let request = turn.request
     let launch = miso_code.server.harness.launch(request)
+    let env = turn.env.clone()
+    if !password.is_empty() { env.push(miso_code.server.opencode_http.password_env(password)) }
     // Each turn says where it works.
     let program = miso_code.server.agent_process.Program {
-        path: turn.program.clone(), args: launch.args.clone(), env: .Some(turn.env.clone()), folder: data.clone()
+        path: turn.program.clone(), args: launch.args.clone(), env: .Some(move env), folder: data.clone()
     }
     match move (try miso_code.server.agent_process.start(turn_folder(data, name), launch.first_input, program)) {
         .Ok(process) => {
             miso_code.server.state.mark_shared_agent_ready(server, name)
             .Joined(OpenAgent {
                 name: name.clone(), process: move process, harness: request.harness, chat: turn.chat.clone()
-                folder: request.folder.clone(), session: request.session.clone(), is_unused: true
+                folder: request.folder.clone(), session: request.session.clone(), password: password.clone()
+                is_unused: true
             })
         }
         .Err(e) => {
@@ -76,8 +91,10 @@ priv fn start_shared_agent(
 /// The chat has nothing more there. If it was the last one, the caller goes on with `keep_shared_agent`.
 fn leave_shared_agent(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, move agent: OpenAgent, is_broken: bool
-) -> AgentState needs { std.sys.Clock, std.sys.Fs } {
+) -> AgentState needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if miso_code.server.state.leave_shared_agent(server, agent.name, agent.chat, is_broken) {
+        let agent = move agent
+        agent.close_event_stream()
         return .Shared(move agent)
     }
     OpenAgent.close(move agent)
@@ -88,7 +105,8 @@ fn leave_broken_agent(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
     move agent: OpenAgent
 ) needs {
-    std.sys.Clock, std.sys.Fs, std.tasks.Tasks, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
+    std.tasks.Tasks, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
 } {
     if miso_code.server.state.leave_shared_agent(server, agent.name, agent.chat, true)
         && miso_code.server.state.next_shared_agent_step(server, agent.name) is .End {
@@ -110,7 +128,8 @@ fn keep_shared_agent(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
     move agent: OpenAgent
 ) -> AgentState needs {
-    std.sys.Clock, std.sys.Fs, std.tasks.Tasks, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
+    std.tasks.Tasks, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
 } {
     let agent = move agent
     loop {
@@ -139,7 +158,8 @@ priv fn end_shared_agent(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
     move agent: OpenAgent
 ) needs {
-    std.sys.Clock, std.sys.Fs, std.tasks.Tasks, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
+    std.tasks.Tasks, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
 } {
     let agent = move agent
     end_agent(mut agent, false)
