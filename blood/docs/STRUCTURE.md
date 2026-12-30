@@ -230,14 +230,23 @@ Add it to `Symbol` and `Symbol.info` in `pkg/kit/symbols/symbol.blood`. `swift s
 
 Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end of the file they test instead. They are in the namespace of the code they test. In `kit` itself, whose folders share one namespace, a test file has its own, named after the file: `kit.forms_tests`. They run a real `ui.Scene` and find things by key or by accessible name. `kit.testing.TestWindow` opens a page in a window that nobody sees, and clicks, types and waits in it.
 
+### Live tests
+
+An ordinary test uses only made-up layers, such as `std.sys.MemFs`, `std.sys.Clock.Test` and the mocks in `samples`, so its result only depends on the code. A test that uses the real Mac has `@tag("live")` before its name: real files, processes, sockets, terminals, threads, clocks, or a window, letters or pasteboard of macOS, even off screen. `./b test` leaves it out, see [TOOLS.md](TOOLS.md).
+
+Keep a live test for what is only true of the real thing: locks, a crash in the middle of a save, what macOS says of changes, our C. Try everything else on made-up layers. A live test of the mock’s contract checks that both do the same.
+
+`./b style` asks the compiler which tests provide something live, also through a layer made of others, and refuses one without the tag and one that has it for nothing. A mock that keeps its data in a `Mutex` isn’t live, although Blood keeps no result of its tests. `tools/style/live_tags.blood` lists what counts.
+
 ### Tests that run again only after a change
 
 `./b test` keeps the verdict of a test that passed, and runs it again once anything that it can reach has changed: Blood, C, a header, or how it is built. It does that only for a test that can't come out differently, and judges by all the code that the test could get to, also by a line that never runs. These keep a test from it, with Blood 0.0.26:
 
 - What it is about: files, processes, time, C, allocations. Such a test has to run each time.
-- `Mutex`, `Atomic` and `Cell`, and so every mock layer that keeps something. Most tests of the windows of Miso Code and Miso Text have one. Only Blood can change that.
+- `Mutex`, `Atomic` and `Cell`, and so every mock layer that keeps something. Most tests of the windows of Miso Code and Miso Text have one. Only Blood can change that. In Miso Code nothing else is in the way.
 - `ui.Scene.new` and `ui.Scene.open`. A test takes `ui.Scene.headless`, as `kit.testing.TestWindow` does.
 - `dbg`. Compare texts in the `assert`: it prints both.
+- `clear` of a `str`, which goes through an atomic cell. Write `text = ""`. `clear` of a `Vec` is fine.
 - `sort_by_key`, `std.path.join`, `std.enc.push_percent`, `std.text.reserve` and `std.text.with_capacity`, which ask the allocator. `sort_by` does the same as the first. The others matter only where many tests reach them and nothing else is in the way.
 
 `./b test PATH --json` says for each test its `tier`, and whether it was `cached`. `Pure` and `TargetPure` can be.
@@ -327,6 +336,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/pixelbook` | files, `window`, `page`, `sections`, `parts` |
 | `pkg/file_clipboard` | `samples`, files |
 | `pkg/settings` | `samples`, files |
+| `pkg/shell` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |
 | `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `tab_bar`, `bars`, `panels`, `pages`, `viewer`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
