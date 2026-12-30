@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Settings, Updates, has an “Update Channel”: “Stable” brings finished versions, as before, and “Snapshot” the newest work, up to once an hour. Whoever goes back to Stable keeps the snapshot until a newer stable version is out.
 - Fixed: a second click on a folder soon after the first did nothing. Every click on a folder opens or closes it now, however quick.
 - Beside the model you choose how fast it answers too: “Reasoning” and “Speed” are in one menu, for models of Codex and Claude Code that have a fast mode. The settings have a default speed for new chats.
 - Fixed: icons were up to a pixel off the middle of their buttons, such as the plus of the message box. All of them are in the exact middle now.
