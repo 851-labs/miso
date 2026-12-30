@@ -36,7 +36,7 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 
 `./b test pkg/disk` runs only the tests in that folder, by their namespace. `./b test pkg/disk --callers` adds those of the code that calls it, such as Git and the File Explorer, for minutes: Blood does that by itself for code with tests in the same file. With `-k`, `--exact` or the name of a function, `./b test` leaves everything as Blood has it.
 
-A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Each worktree and each group of `./b test` keeps its own verdicts, so the first run in a new one runs all. They are in Blood’s cache, about 14 GB for a worktree after all tests. It may grow to 60 GB (`BLOOD_CACHE_MAX_GB`), and then the oldest go.
+A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Each worktree and each group of `./b test` keeps its own verdicts, so the first run in a new one runs all. They are in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for a worktree where only some ran, and 14 GB after all of them. All worktrees together take at most 60 GB of the disk, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Any command of `./b` deletes the stores of worktrees that are gone.
 
 A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` and the file of the test, that takes the same few steps again: see “Random steps” in [STRUCTURE.md](STRUCTURE.md).
 
