@@ -1,0 +1,235 @@
+/// Tells the windows what is different in the folders and files that they show, whoever changed it. A window says what
+/// it shows and which version of that it has. Here is one watch for all of them, and none while nobody shows anything.
+///
+/// A version comes from the disk alone. So a window can say an old one to another server, or after it showed something
+/// else for a while, and hears only of what it doesn't have.
+namespace miso_code.server.file_requests
+
+/// So long nobody looks again after something was different. A program that makes a thousand files changes a folder a
+/// thousand times.
+priv const MIN_CHECK_INTERVAL_MS: i64 = 250
+struct FolderWatcher {
+    priv targets: Vec<miso_code.server.state.WatchTarget> = []
+    /// The folders that the watch has, with all that is in them.
+    priv root_folders: Vec<str> = []
+    priv is_watching: bool = false
+}
+
+/// Tells the windows what changes in what they show, until it is cancelled.
+pub fn watch_disk(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>
+) needs { std.sys.Fs, std.tasks.Tasks, disk.WatchCalls, miso_code.server.state.Signals } {
+    let watcher = std.sync.Mutex.new(FolderWatcher {})
+    let watch = disk.Watch.new()
+    scope {
+        let hearing = fork { follow_disk_changes(server, watcher, watch) }
+        follow_watch_list(server, watcher, watch)
+        watch.stop()
+        std.tasks.Task.cancel(move hearing)
+    }
+    let _ = std.sync.Mutex.into_inner(move watcher)
+    disk.Watch.release(move watch)
+}
+/// Has the watch follow what the windows show, until it is cancelled.
+fn follow_watch_list(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, watcher: std.sync.Mutex<FolderWatcher>
+    watch: disk.Watch
+) needs { std.sys.Fs, disk.WatchCalls, miso_code.server.state.Signals } {
+    while miso_code.server.state.Signals.wait_for_watch_list() {
+        watcher.with { mut l => l.update_watch(server, watch) }
+    }
+}
+/// Waits for changes, until the watch is stopped.
+fn follow_disk_changes(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, watcher: std.sync.Mutex<FolderWatcher>
+    watch: disk.Watch
+) needs { std.sys.Fs, std.tasks.Tasks, disk.WatchCalls, miso_code.server.state.Signals } {
+    while watch.next_change() is .Some(moved) {
+        // What changes meanwhile waits in the watch, each folder once.
+        if watcher.with({ mut l => l.check_paths(server, watch, moved) }) {
+            std.tasks.sleep(std.time.millis(MIN_CHECK_INTERVAL_MS)) ?? return
+        }
+    }
+}
+
+/// The windows show something else, or have read something.
+priv fn FolderWatcher.update_watch(
+    mut l: FolderWatcher, server: std.sync.Mutex<miso_code.server.state.ServerState>, watch: disk.Watch
+) needs { std.sys.Fs, disk.WatchCalls, miso_code.server.state.Signals } {
+    let watched_paths = server.with { r => r.watched_paths() }
+    let before = Map.new<(bool, str), u64>()
+    for i in 0..l.targets.len() { let _ = before.insert((l.targets[i].is_folder, l.targets[i].path.clone()), i) }
+    let targets: Vec<miso_code.server.state.WatchTarget> = []
+    let index_of_path = Map.new<(bool, str), u64>()
+    // Those to look at: the new ones, and where a window has another version, which may be the newer one.
+    let outdated = Set.new<u64>()
+    for m in watched_paths {
+        let key = (m.is_folder, m.path.clone())
+        let i = index_of_path.get(key) ?? targets.len()
+        if i == targets.len() {
+            let _ = index_of_path.insert(key.clone(), i)
+            if (try before.get(key)) is .Ok(old) { targets.push(l.targets[old].clone()) } else {
+                targets.push(
+                    miso_code.server.state.WatchTarget {
+                        path: m.path.clone(), is_folder: m.is_folder, resolved_path: resolved_path(m.path)
+                    }
+                )
+                let _ = outdated.insert(i)
+            }
+        }
+        if m.version != targets[i].version && m.announced_version != .Some(targets[i].version) {
+            let _ = outdated.insert(i)
+        }
+    }
+    l.targets = move targets
+    // First the watch and then the look, so that no change is between them.
+    let is_new = l.update_roots(watch)
+    for i in 0..l.targets.len() { if is_new || outdated.contains(i) { refresh_version(mut l.targets[i]) } }
+    let _ = l.notify_clients(server)
+}
+/// Something happened on the disk. Says whether a window has to hear of it.
+priv fn FolderWatcher.check_paths(
+    mut l: FolderWatcher, server: std.sync.Mutex<miso_code.server.state.ServerState>, watch: disk.Watch
+    moved: disk.Change
+) -> bool needs { std.sys.Fs, disk.WatchCalls, miso_code.server.state.Signals } {
+    let affected = [i for i in 0..l.targets.len() if is_affected(l.targets[i], moved)]
+    if affected.is_empty() { return false }
+    // A link can lead elsewhere now.
+    for i in affected { l.targets[i].resolved_path = resolved_path(l.targets[i].path) }
+    let is_new = l.update_roots(watch)
+    for i in 0..l.targets.len() { if is_new || affected.contains(i) { refresh_version(mut l.targets[i]) } }
+    l.notify_clients(server)
+}
+priv fn FolderWatcher.notify_clients(
+    l: FolderWatcher, server: std.sync.Mutex<miso_code.server.state.ServerState>
+) -> bool needs { miso_code.server.state.Signals } {
+    let client_slots = server.with { mut r => r.send_file_updates(l.targets, l.is_watching) }
+    for s in client_slots { miso_code.server.state.Signals.notify_client(s) }
+    !client_slots.is_empty()
+}
+/// Has the watch listen to what is shown now. Says whether it began anew, so that something can be missed.
+priv fn FolderWatcher.update_roots(mut l: FolderWatcher, watch: disk.Watch) -> bool needs { std.sys.Fs, disk.WatchCalls } {
+    let tops = root_folders(l.targets)
+    if tops.is_empty() {
+        if !l.root_folders.is_empty() { watch.close() }
+        l.root_folders = []
+        l.is_watching = false
+        return false
+    }
+    let is_new = tops != l.root_folders || !l.is_watching
+    if is_new {
+        l.is_watching = watch.open(tops)
+        l.root_folders = move tops
+    }
+    // Also after a change: a file that was replaced is another one now.
+    if l.is_watching { watch.watch_paths(l.kernel_paths()) }
+    is_new
+}
+/// The folders around all that shows, none of them inside another. A file elsewhere, as in the person's home, isn't
+/// worth hearing of everything around it, so it only counts when nothing else shows.
+priv fn root_folders(targets: Vec<miso_code.server.state.WatchTarget>) -> Vec<str> {
+    let all = [p.resolved_path.clone() for p in targets if p.is_folder]
+    if all.is_empty() { all = [std.path.parent(p.resolved_path) ?? "/" for p in targets] }
+    all.sort_by { a, b => a.len().cmp(b.len()) }
+    let out: Vec<str> = []
+    for path in all { if !out.any({ top => text_rules.is_inside(path, top) }) { out.push(path.clone()) } }
+    out
+}
+/// What the kernel is asked about too, the files first, as it takes only some.
+priv fn FolderWatcher.kernel_paths(l: FolderWatcher) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in l.targets {
+        if p.is_folder { continue }
+        out.push(p.resolved_path.clone())
+        // It goes and comes there.
+        let folder = std.path.parent(p.resolved_path) ?? "/"
+        if !l.root_folders.any({ top => text_rules.is_inside(folder, top) }) { out.push(folder) }
+    }
+    // What git leaves out can be written down above the folder of the chat.
+    for top in l.root_folders {
+        let above: Vec<str> = []
+        let is_git = false
+        let folder_above = top.clone()
+        while !is_git && folder_above != "/" {
+            // Where nobody can look there are no rules to read either.
+            is_git = std.sys.Fs.exists("$folder_above/.git") ?? false
+            if folder_above != top { above.append_cloned(["$folder_above/.gitignore", folder_above.clone()]) }
+            folder_above = std.path.parent(folder_above) ?? "/"
+        }
+        if is_git { out.append_move(move above) }
+    }
+    for p in l.targets { if p.is_folder { out.push(p.resolved_path.clone()) } }
+    out
+}
+
+/// Whether what moved is this, something right in it, or a folder around it, which can have a `.gitignore`.
+priv fn is_affected(p: miso_code.server.state.WatchTarget, moved: disk.Change) -> bool {
+    match moved {
+        .Unknown => true
+        .Folders(all) => all.any { folder =>
+            let around = if folder.ends_with(GIT_INFO_PATH) {
+                folder[0..folder.len() - GIT_INFO_PATH.len()].clone()
+            } else {
+                folder.clone()
+            }
+            text_rules.is_inside(p.resolved_path, around)
+        }
+    }
+}
+/// Where git has a list of its own of what it leaves out.
+priv const GIT_INFO_PATH: str = "/.git/info"
+priv fn refresh_version(mut p: miso_code.server.state.WatchTarget) needs { std.sys.Fs } {
+    p.version = if p.is_folder {
+        match try read_folder(p.path) {
+            .Ok(entries) => version_of_folder(p.resolved_path, entries)
+            .Err(error) => version_of_error(error)
+        }
+    } else {
+        match try stat_link_target(p.path) {
+            .Ok(found) => version_of_file(found), .Err(e) => version_of_error(file_error(e.kind))
+        }
+    }
+}
+/// The path without links, also of something that isn't there.
+fn resolved_path(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(path)) is .Ok(resolved_path) { return resolved_path.clone() }
+    let folder = std.path.parent(path) ?? return path.clone()
+    // It can come back at this path.
+    if (try std.sys.Fs.resolve(folder)) is .Ok(resolved_path) {
+        std.path.join(resolved_path, text_rules.file_name(path))
+    } else {
+        path.clone()
+    }
+}
+
+/// 0 stands for nothing there, as a window says it of what it couldn't read.
+priv fn version_of_error(error: miso_code.shared.files.Fault) -> u64 { if error is .Missing { 0 } else { 2 } }
+fn version_of_file(found: std.sys.Stat) -> u64 {
+    let v = mix_hashes(found.inode, found.len)
+    mix_hashes(mix_hashes(v, found.modified.ns.to_u64()), found.changed.ns.to_u64()) | 1
+}
+/// The names in it, and what says which of them git leaves out.
+fn version_of_folder(resolved_path: str, entries: Vec<miso_code.shared.files.Entry>) -> u64 needs { std.sys.Fs } {
+    let v = ignore_rules_version(resolved_path)
+    for e in entries { v = mix_hashes(v, mix_hashes(std.hash.fnv1a(e.name), if e.is_folder { 1 } else { 0 })) }
+    v | 1
+}
+priv fn mix_hashes(a: u64, b: u64) -> u64 { std.hash.mix64(a ^ std.hash.mix64(b.wrapping_add(1))) }
+/// The files with git's rules from this folder up to that of its repository. Another repository around that one has no
+/// say.
+priv fn ignore_rules_version(resolved_path: str) -> u64 needs { std.sys.Fs } {
+    let v: u64 = 0
+    let folder = resolved_path.clone()
+    while folder != "/" {
+        v = mix_hashes(v, ignore_file_version("$folder/.gitignore"))
+        // The same as in `kernel_paths`.
+        if std.sys.Fs.exists("$folder/.git") ?? false {
+            return mix_hashes(v, ignore_file_version("$folder$GIT_INFO_PATH/exclude"))
+        }
+        folder = std.path.parent(folder) ?? "/"
+    }
+    0
+}
+priv fn ignore_file_version(path: str) -> u64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(found) { version_of_file(found) } else { 0 }
+}

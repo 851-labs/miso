@@ -1,0 +1,69 @@
+/// The names of the files in the folders of chats, for whoever looks for one. They stay in memory, so that each letter
+/// that somebody types is answered at once.
+namespace miso_code.server.file_index
+
+/// More names of one folder aren't kept, nor those of more folders.
+priv const MAX_FILES: u64 = 200_000
+priv const MAX_FOLDERS: u64 = 4
+/// A folder that isn't in git is walked for so long, in nanoseconds.
+priv const SCAN_TIMEOUT_NS: u64 = 8_000_000_000
+
+/// The folder that was indexed last is the last.
+pub struct FileIndexes { priv indexes: Vec<(str, file_names.FileIndex)> = [] }
+pub fn FileIndexes.new() -> FileIndexes { FileIndexes {} }
+pub fn release_indexes(move indexes: std.sync.Mutex<FileIndexes>) { let _ = std.sync.Mutex.into_inner(move indexes) }
+
+pub fn FileIndexes.search(n: FileIndexes, search: miso_code.shared.files.Find) -> miso_code.shared.files.Answer {
+    let folder = search.folder.clone()
+    let .Some(i) = n.indexes.find_index({ one => one.0 == folder }) else {
+        return .Found { folder, files: [], ready: false }
+    }
+    let files = n.indexes[i].1.search(search.words, search.recent, miso_code.shared.files.MOST_FOUND)
+    .Found { folder, files, ready: true }
+}
+priv fn FileIndexes.add(mut n: FileIndexes, folder: str, move index: file_names.FileIndex) {
+    n.indexes.retain { one => one.0 != folder }
+    if n.indexes.len() == MAX_FOLDERS { let _ = n.indexes.try_remove(0) }
+    n.indexes.push((folder.clone(), move index))
+}
+/// Reads the names anew. Those from before are found meanwhile. `should_continue` says whether anybody still wants
+/// them.
+pub fn build_index(
+    indexes: std.sync.Mutex<FileIndexes>, folder: str, should_continue: () -> bool from { should_continue }
+) -> miso_code.shared.files.Answer needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !folder.starts_with("/") { return .Failed { path: folder.clone(), why: .Missing } }
+    let deadline_ns = std.sys.Clock.now() + SCAN_TIMEOUT_NS
+    let (files, is_partial) = file_names.live.list_files(folder, file_names.live.GIT_PATHS, MAX_FILES) { =>
+        std.sys.Clock.now() < deadline_ns && should_continue()
+    }
+    let count = files.len()
+    // Nobody hears the answer then, and half of the names would take the place of all.
+    if should_continue() {
+        let index = file_names.FileIndex.new(files, is_partial)
+        indexes.with { mut n => n.add(folder, move index) }
+    }
+    .Gathered { folder: folder.clone(), count, more: is_partial }
+}
+
+test "the files of a folder are found once they are indexed, and only the last folders are kept" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.create_dir_mode("$root/src", 0o700)?
+        std.sys.Fs.write_atomic("$root/src/notes.txt", "a")?
+        std.sys.Fs.write_atomic("$root/other.txt", "a")?
+        let indexes = std.sync.Mutex.new(FileIndexes.new())
+        defer release_indexes(move indexes)
+        let search = miso_code.shared.files.Find { folder: root.clone(), words: "note" }
+        assert indexes.with({ n => n.search(search) }) is .Found { ready: false, .. }
+        assert build_index(indexes, root, { => false }) is .Gathered { count: 0, .. }
+        assert indexes.with({ n => n.search(search) }) is .Found { ready: false, .. }
+        assert build_index(indexes, root, { => true }) is .Gathered { count: 2, more: false, .. }
+        assert indexes.with({ n => n.search(search) }) is .Found { files, ready: true, .. }
+            && files == ["src/notes.txt"]
+        for i in 0..MAX_FOLDERS { indexes.with { mut n => n.add("/f$i", file_names.FileIndex.empty()) } }
+        assert indexes.with({ n => n.search(search) }) is .Found { ready: false, .. }
+        assert build_index(indexes, "src", { => true }) is .Failed { .. }
+    }
+}
