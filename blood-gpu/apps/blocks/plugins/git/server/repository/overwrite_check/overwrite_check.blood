@@ -8,22 +8,22 @@
 namespace git.server.repository.overwrite_check
 
 /// So many files of a folder are looked at before it counts as in the way.
-priv const MOST_IN_FOLDER: u64 = 10_000
+priv const MAX_FOLDER_FILES: u64 = 10_000
 /// So many of them are named.
-priv const NAMED: u64 = 3
+priv const MAX_LISTED_FILES: u64 = 3
 /// A step that git still has to do: what changes from `base` to `theirs` comes to what is there.
-pub struct Pick { pub base: str, pub theirs: str }
+pub struct PlannedPick { pub base: str, pub theirs: str }
 
 /// What the commit or tree `to` has and the index hasn't must find its place free. If git goes there from `from`, it
 /// leaves alone what is the same in both, also when the person took it out of the index.
-pub fn must_have_room(mut s: git.server.repository.session.Session, from: Option<str>, to: str)
+pub fn check_checkout(mut s: git.server.repository.session.Session, from: Option<str>, to: str)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
     fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
     let a = s.query([
         "diff-index", "--cached", "--raw", "--no-renames", "--no-abbrev", "-z", "--diff-filter=D", to.clone(), "--"
     ], { => true })?
     if a.exit_code != 0 || a.is_truncated { fail git.server.repository.session.query_error(a) }
-    let missing = git.server.repository.parsing.raw_changes(a.stdout) ?? fail git.server.repository.session.error(
+    let missing = git.server.repository.parsing.parse_raw_diff(a.stdout) ?? fail git.server.repository.session.error(
         .Git, git.server.repository.session.UNPARSABLE_OUTPUT
     )
     if missing.is_empty() { return }
@@ -33,7 +33,7 @@ pub fn must_have_room(mut s: git.server.repository.session.Session, from: Option
         let words: Vec<str> = ["diff-tree", "-r", "-z", "--name-only", "--no-renames", old.clone(), to.clone(), "--"]
         let b = s.query(move words, { => true })?
         if b.exit_code != 0 || b.is_truncated { fail git.server.repository.session.query_error(b) }
-        for p in git.server.repository.parsing.paths_in(b.stdout) { let _ = stays.remove(p) }
+        for p in git.server.repository.parsing.parse_paths(b.stdout) { let _ = stays.remove(p) }
     }
     let .Some(o) = s.repository() else { fail git.server.repository.session.error(.NoRepository) }
     let root = o.paths.worktree.clone()
@@ -45,27 +45,27 @@ pub fn must_have_room(mut s: git.server.repository.session.Session, from: Option
             && git.server.repository.session.file_kind_at("$root/${e.path}")? is .Some(.Dir) { continue }
         paths.push(e.path.clone())
     }
-    must_be_free(mut s, paths)?
+    check_paths(mut s, paths)?
 }
 /// Nothing that git doesn't follow is where these files go.
-pub fn must_be_free(mut s: git.server.repository.session.Session, paths: Vec<str>)
+pub fn check_paths(mut s: git.server.repository.session.Session, paths: Vec<str>)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
     fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
     let .Some(o) = s.repository() else { fail git.server.repository.session.error(.NoRepository) }
     let root = o.paths.worktree.clone()
     let found: Vec<str> = []
-    for p in paths { found.append_move(in_the_way(root, p)?) }
+    for p in paths { found.append_move(blocking_files(root, p)?) }
     if found.is_empty() { return }
     let a = s.query(["ls-files", "-z", "--full-name"], { => true })?
     if a.exit_code != 0 || a.is_truncated { fail git.server.repository.session.query_error(a) }
     // Most disks of a Mac take "A" and "a" for one name.
     let ours: Set<str> = Set.new()
-    for p in git.server.repository.parsing.paths_in(a.stdout) { let _ = ours.insert(std.text.lower(p)) }
+    for p in git.server.repository.parsing.parse_paths(a.stdout) { let _ = ours.insert(std.text.lower(p)) }
     let strange: Vec<str> = []
     for p in found { if !ours.contains(std.text.lower(p)) && !strange.contains(p) { strange.push(p.clone()) } }
     if strange.is_empty() { return }
-    let names = std.text.join(["“$p”" for p in strange.slice(0, std.num.min(strange.len(), NAMED))], ", ")
-    let more = strange.len().saturating_sub(NAMED)
+    let names = std.text.join(["“$p”" for p in strange.slice(0, std.num.min(strange.len(), MAX_LISTED_FILES))], ", ")
+    let more = strange.len().saturating_sub(MAX_LISTED_FILES)
     let all = if more > 0 { "$names and $more more" } else { names }
     let (are, them) = if strange.len() == 1 { ("is", "it") } else { ("are", "them") }
     fail git.server.repository.session.error(
@@ -73,7 +73,7 @@ pub fn must_be_free(mut s: git.server.repository.session.Session, paths: Vec<str
     )
 }
 /// The files that are where this one goes: itself, one that is in place of its folder, or all of a folder of its name.
-priv fn in_the_way(root: str, path: str) -> Vec<str> needs { std.sys.Fs } fails { git.shared.repository.GitError } {
+priv fn blocking_files(root: str, path: str) -> Vec<str> needs { std.sys.Fs } fails { git.shared.repository.GitError } {
     let bytes: [u8] = path
     for i in 0..bytes.len() {
         if bytes[i] != '/' { continue }
@@ -97,14 +97,16 @@ priv fn files_in(root: str, top: str) -> Vec<str> needs { std.sys.Fs } fails { g
                 folders.push(path)
             } else { out.push(path) }
         }
-        if out.len() + folders.len() > MOST_IN_FOLDER { return [top.clone()] }
+        if out.len() + folders.len() > MAX_FOLDER_FILES { return [top.clone()] }
     }
     out
 }
 
 /// What git would make of both, as a tree. With conflicts it has the files with their marks, too.
-@derive(Eq) priv struct Merged { pub tree: str, pub is_torn: bool }
-pub fn merged(mut s: git.server.repository.session.Session, base: Option<str>, ours: str, theirs: str) -> Merged
+@derive(Eq) priv struct MergeResult { pub tree: str, pub has_conflicts: bool }
+pub fn merge_tree(
+    mut s: git.server.repository.session.Session, base: Option<str>, ours: str, theirs: str
+) -> MergeResult
     needs { std.sys.Process, std.sys.Clock }
     fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
     let words: Vec<str> = ["merge-tree", "--write-tree", "--no-messages", "-z"]
@@ -113,27 +115,27 @@ pub fn merged(mut s: git.server.repository.session.Session, base: Option<str>, o
     words.push(theirs.clone())
     let a = s.query(move words, { => true })?
     if a.exit_code > 1 || a.is_truncated { fail git.server.repository.session.query_error(a) }
-    let all = git.server.repository.parsing.paths_in(a.stdout)
+    let all = git.server.repository.parsing.parse_paths(a.stdout)
     if all.is_empty() {
         fail git.server.repository.session.error(.Git, git.server.repository.session.UNPARSABLE_OUTPUT)
     }
-    Merged { tree: all[0].clone(), is_torn: a.exit_code == 1 }
+    MergeResult { tree: all[0].clone(), has_conflicts: a.exit_code == 1 }
 }
 /// The same for steps one after the other, until one of them stops at conflicts.
-pub fn must_have_room_for(mut s: git.server.repository.session.Session, start: str, picks: Vec<Pick>)
+pub fn check_picks(mut s: git.server.repository.session.Session, start: str, picks: Vec<PlannedPick>)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
     fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
     let at = start.clone()
     for p in picks {
-        let m = merged(mut s, .Some(p.base.clone()), at, p.theirs)?
-        must_have_room(mut s, .Some(at), m.tree)?
-        if m.is_torn { return }
+        let m = merge_tree(mut s, .Some(p.base.clone()), at, p.theirs)?
+        check_checkout(mut s, .Some(at), m.tree)?
+        if m.has_conflicts { return }
         at = m.tree
     }
 }
 /// The same for all commits of `head` that `others` haven't, with their merges. Git goes to each place where one
 /// of them begins, and writes every file that they change. What conflicts on the way become doesn't matter here.
-pub fn must_have_room_among(mut s: git.server.repository.session.Session, head: str, others: Vec<str>)
+pub fn check_rebase_with_merges(mut s: git.server.repository.session.Session, head: str, others: Vec<str>)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
     fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
     let which: Vec<str> = [head.clone()]
@@ -148,14 +150,16 @@ pub fn must_have_room_among(mut s: git.server.repository.session.Session, head: 
     let lines = [line.split(" ") for line in std.text.from_utf8_lossy(a.stdout).lines()]
     for ids in lines { let _ = made.insert(ids[0].clone()) }
     for ids in lines { for i in 1..ids.len() { if !made.contains(ids[i]) { let _ = starts.insert(ids[i].clone()) } } }
-    for id in starts.items_view() { must_have_room(mut s, .None, id)? }
+    for id in starts.items_view() { check_checkout(mut s, .None, id)? }
     let words: Vec<str> = ["log", "-m", "--root", "--format=", "--name-only", "--no-renames", "-z"]
     words.append_move(which)
     let b = s.query(move words, { => true })?
     if b.exit_code != 0 || b.is_truncated { fail git.server.repository.session.query_error(b) }
     let paths: Set<str> = Set.new()
-    for p in git.server.repository.parsing.paths_in(b.stdout) { if !p.is_empty() { let _ = paths.insert(p.clone()) } }
-    must_be_free(mut s, [p.clone() for p in paths.items_view()])?
+    for p in git.server.repository.parsing.parse_paths(b.stdout) {
+        if !p.is_empty() { let _ = paths.insert(p.clone()) }
+    }
+    check_paths(mut s, [p.clone() for p in paths.items_view()])?
 }
 /// What is staged, as a tree.
 pub fn index_tree(mut s: git.server.repository.session.Session) -> str
@@ -182,19 +186,21 @@ pub fn empty_tree(mut s: git.server.repository.session.Session) -> str
 }
 
 /// What git does by itself once it goes on.
-pub fn picks_left(mut s: git.server.repository.session.Session, doing: git.shared.repository.Operation) -> Vec<Pick>
+pub fn remaining_picks(
+    mut s: git.server.repository.session.Session, operation: git.shared.repository.Operation
+) -> Vec<PlannedPick>
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
     fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
     let .Some(o) = s.repository() else { fail git.server.repository.session.error(.NoRepository) }
     let dir = o.paths.git_dir.clone()
-    let out: Vec<Pick> = []
-    match doing {
+    let out: Vec<PlannedPick> = []
+    match operation {
         .None | .Bisecting(_) | .Merging { .. } => {}
         .CherryPicking(_) | .Reverting(_) => {
             // The first line is the one that git stopped at.
             let lines = (git.server.repository.session.read_git_file("$dir/sequencer/todo")? ?? "").lines()
-            let parent = mainline(git.server.repository.session.read_git_file("$dir/sequencer/opts")? ?? "")
-            for i in 1..std.num.max(lines.len(), 1) { if !add_pick(mut s, lines[i], parent, mut out)? { break } }
+            let parent = mainline_parent(git.server.repository.session.read_git_file("$dir/sequencer/opts")? ?? "")
+            for i in 1..std.num.max(lines.len(), 1) { if !add_todo_line(mut s, lines[i], parent, mut out)? { break } }
         }
         .Rebasing { step, of, .. } => {
             let lines = (
@@ -202,7 +208,7 @@ pub fn picks_left(mut s: git.server.repository.session.Session, doing: git.share
             ).lines()
             // The old way of rebasing goes by patches.
             if git.server.repository.session.file_kind_at("$dir/rebase-apply")? is .Some(_) && step < of {
-                fail git.server.repository.session.error(.Git, IN_A_TERMINAL)
+                fail git.server.repository.session.error(.Git, USE_TERMINAL)
             }
             if lines.any({ line => line.split(" ")[0] is "merge" | "m" | "reset" | "t" }) {
                 // The list jumps between branches, so all that it can come to is looked at.
@@ -210,30 +216,30 @@ pub fn picks_left(mut s: git.server.repository.session.Session, doing: git.share
                     "$dir/rebase-merge/orig-head"
                 )?, git.server.repository.session.read_git_file("$dir/rebase-merge/onto")?)
                 let (.Some(head), .Some(onto)) = (head, onto)
-                    else { fail git.server.repository.session.error(.Git, IN_A_TERMINAL) }
+                    else { fail git.server.repository.session.error(.Git, USE_TERMINAL) }
                 if lines.any({ line => line.split(" ")[0] is "exec" | "x" }) {
-                    fail git.server.repository.session.error(.Git, IN_A_TERMINAL)
+                    fail git.server.repository.session.error(.Git, USE_TERMINAL)
                 }
-                must_have_room_among(mut s, head.trim(), [onto.trim().clone()])?
-            } else { for line in lines { if !add_pick(mut s, line, "1", mut out)? { break } } }
+                check_rebase_with_merges(mut s, head.trim(), [onto.trim().clone()])?
+            } else { for line in lines { if !add_todo_line(mut s, line, "1", mut out)? { break } } }
         }
     }
-    out.append_move(autostash(dir)?)
+    out.append_move(autostash_picks(dir)?)
     out
 }
-priv const IN_A_TERMINAL: str = "Git can’t tell beforehand what the next steps write over. Continue in a terminal."
+priv const USE_TERMINAL: str = "Git can’t tell beforehand what the next steps write over. Continue in a terminal."
 /// Changes that git put aside when it began, and brings back at the end.
-pub fn autostash(dir: str) -> Vec<Pick> needs { std.sys.Fs } fails { git.shared.repository.GitError } {
-    let out: Vec<Pick> = []
+pub fn autostash_picks(dir: str) -> Vec<PlannedPick> needs { std.sys.Fs } fails { git.shared.repository.GitError } {
+    let out: Vec<PlannedPick> = []
     for name in ["MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash"] {
         if git.server.repository.session.read_git_file("$dir/$name")? is .Some(text) {
-            out.push(Pick { base: "${text.trim()}^1", theirs: text.trim().clone() })
+            out.push(PlannedPick { base: "${text.trim()}^1", theirs: text.trim().clone() })
         }
     }
     out
 }
 /// Which parent of a merge its changes are counted from.
-priv fn mainline(settings: str) -> str {
+priv fn mainline_parent(settings: str) -> str {
     for line in settings.lines() {
         let words = line.split("=")
         if words.len() == 2 && words[0].trim() == "mainline" { return words[1].trim().clone() }
@@ -241,7 +247,9 @@ priv fn mainline(settings: str) -> str {
     "1"
 }
 /// A line of git's list of steps. False if git stops there.
-priv fn add_pick(mut s: git.server.repository.session.Session, line: str, parent: str, mut out: Vec<Pick>) -> bool
+priv fn add_todo_line(
+    mut s: git.server.repository.session.Session, line: str, parent: str, mut out: Vec<PlannedPick>
+) -> bool
     needs { std.sys.Process, std.sys.Clock }
     fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
     let words = line.trim().split(" ")
@@ -252,13 +260,15 @@ priv fn add_pick(mut s: git.server.repository.session.Session, line: str, parent
         "break" | "b" => return false
         "pick" | "p" | "revert" | "reword" | "r" | "edit" | "e" | "squash" | "s" | "fixup" | "f" => {}
         // It runs a program, goes elsewhere or merges.
-        _ => fail git.server.repository.session.error(.Git, IN_A_TERMINAL)
+        _ => fail git.server.repository.session.error(.Git, USE_TERMINAL)
     }
     // "fixup" can have an option before it.
     let at = [i for i in 1..words.len() if !words[i].starts_with("-")]
     if at.is_empty() { fail git.server.repository.session.error(.Git, git.server.repository.session.UNPARSABLE_OUTPUT) }
     let id = words[at[0]].clone()
     let before = if s.has_revision("$id^$parent", { => true })? { "$id^$parent" } else { empty_tree(mut s)? }
-    out.push(if word == "revert" { Pick { base: id, theirs: before } } else { Pick { base: before, theirs: id } })
+    out.push(if word == "revert" {
+        PlannedPick { base: id, theirs: before }
+    } else { PlannedPick { base: before, theirs: id } })
     word != "edit" && word != "e"
 }
