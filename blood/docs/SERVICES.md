@@ -25,7 +25,7 @@ To see one whole path, read `apps/blocks/plugins/git/shared/repository/service.b
 |---|---|---|
 | Live | The app's `client/connection`, or the feature's `live` | Turns calls into jobs for a worker, and the answers into the app's events |
 | Mock | `samples` in the feature | A small believable world, for the galleries |
-| Test | `samples` in the feature | Notes each call, and answers what the test says |
+| Test | `samples` in the feature, or a `_tests` file when only tests use it | Notes each call, and answers what the test says |
 
 Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `SampleWorld.advance_to` in `apps/code/samples` tells it the time, and `take_messages` gives what is due.
 
