@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Deleting a chat deletes its worktree too, with everything in it that isn’t committed; the question before it says so. Commits stay in the project, on their branch, and a branch without any goes. A chat’s images went with it already.
 - Fixed: a second click on a folder soon after the first did nothing. Every click on a folder opens or closes it now, however quick.
 - Beside the model you choose how fast it answers too: “Reasoning” and “Speed” are in one menu, for models of Codex and Claude Code that have a fast mode. The settings have a default speed for new chats.
 - Fixed: icons were up to a pixel off the middle of their buttons, such as the plus of the message box. All of them are in the exact middle now.
