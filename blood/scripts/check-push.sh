@@ -25,8 +25,8 @@ changed=$(git diff --name-only --relative "$base" HEAD -- 'apps/*.blood' 'pkg/*.
 if [ -z "$changed$live" ]; then echo "ok: types and style"; exit 0; fi
 count=$(echo "$changed" | grep -c . || true)
 if [ "$count" -gt "$MAX_TESTED_FILES" ]; then
-    echo "ok: types and style. $count files changed: no tests ran, so run those of the packages that matter"
-    exit 0
+    echo "$count files changed, so ordinary tests don't run here: run those of the packages that matter" >&2
+    changed=
 fi
 # No path of ours has a space.
 tests=$(
@@ -36,7 +36,7 @@ tests=$(
         done
     done | sort -u
 )
-if [ -z "$tests$live" ]; then echo "ok: types and style. There are no tests beside these files"; exit 0; fi
+if [ -z "$tests$live" ]; then echo "ok: types and style. No tests ran"; exit 0; fi
 passed() { echo "$said" | grep -o 'passed=[0-9]*' | tail -1 | cut -d= -f2; }
 ordinary=0 real=0
 if [ -n "$tests" ]; then
