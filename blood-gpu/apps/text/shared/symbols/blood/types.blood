@@ -36,7 +36,9 @@ fn Resolver.type_to(l: Resolver, i: u64, stop: u64, mut steps: u64) -> str {
         }
         if p.is(at, '[') && p.line_of(at) == p.line_of(at - 1) {
             let is_range = false
-            for k in at + 1..p.matching(at) { if p.is(k, DOTS) && around(p, k) == .Some(at) { is_range = true } }
+            for k in at + 1..p.matching(at) {
+                if p.is(k, DOTS) && enclosing_bracket(p, k) == .Some(at) { is_range = true }
+            }
             if !is_range { t = if parts_of(t).head is "Map" | "std.Map" { second_argument(t) } else { item_type(t) } }
             at = p.matching(at) + 1
             continue
@@ -66,7 +68,7 @@ priv fn after_call(p: TokenFile, name: u64) -> u64 {
         if p.is(end, '(') || p.is(end, '{') && is_literal(p, end) { at = end }
     }
     if p.is(at, '(') && p.line_of(at) == p.line_of(at - 1) { at = p.matching(at) + 1 }
-    if p.is(at, '{') && closure_head(p, at) is .Some(_) && subject_of(p, at) is .None { at = p.matching(at) + 1 }
+    if p.is(at, '{') && closure_arrow(p, at) is .Some(_) && match_of(p, at) is .None { at = p.matching(at) + 1 }
     at
 }
 /// The type of `value.name`, or of `value.name(…)`, which ends at `end`.
@@ -77,16 +79,16 @@ priv fn Resolver.member_type(l: Resolver, owner: str, name: u64, end: u64, mut s
     if calls && word is "map" | "filter_map" | "flat_map" && end > 0 && (p.is(end - 1, '}') || p.is(end - 1, ')')) {
         let open = p.matching(end - 1)
         let brace = if p.is(open, '(') { open + 1 } else { open }
-        if p.is(brace, '{') && closure_head(p, brace) is .Some(thick) {
-            let made = l.type_of(last_expression(p, thick, p.matching(brace)), mut steps)
+        if p.is(brace, '{') && closure_arrow(p, brace) is .Some(arrow) {
+            let made = l.type_of(last_expression(p, arrow, p.matching(brace)), mut steps)
             if parts_of(owner).head is "Vec" | "[" | "Option" {
                 if word == "filter_map" { made = unwrapped_type(made) }
                 return if parts_of(owner).head == "Option" { "Option<$made>" } else { "Vec<$made>" }
             }
         }
     }
-    let hit = l.resolve_member_as(owner, word, use_of(p, name), mut steps)
-    let .InIndex(id) = hit.target else { return std_result(owner, word) ?? "" }
+    let resolution = l.resolve_member_as(owner, word, use_of(p, name), mut steps)
+    let .InIndex(id) = resolution.target else { return std_result(owner, word) ?? "" }
     l.declaration_type(id, owner, name, end, mut steps)
 }
 /// What a name that was found gives. `owner` is the value it was asked of, or empty.
@@ -95,9 +97,9 @@ fn Resolver.declaration_type(l: Resolver, id: SymbolId, owner: str, name: u64, e
     let space = l.x.namespace_of(id)
     match n.kind {
         .Field => {
-            let known: Vec<(str, str)> = []
-            l.known_by(owner, mut known)
-            l.qualify_type_with(n.signature, space, known)
+            let bindings: Vec<(str, str)> = []
+            l.type_arguments(owner, mut bindings)
+            l.qualify_type_with(n.signature, space, bindings)
         }
         .Constant => l.qualify_type(n.signature, space)
         .Case => "$space.${n.container}"
@@ -122,7 +124,7 @@ priv fn Resolver.operand_type(l: Resolver, i: u64, stop: u64, mut steps: u64) ->
         .Number => (number_type(p.word(i)), i + 1)
         .Sign(mark) => match mark {
             '(' => {
-                let parts = arguments(p, i)
+                let parts = argument_starts(p, i)
                 if parts.len() == 1 { (l.type_of(i + 1, mut steps), p.matching(i) + 1) }
                 else {
                     let types = [l.type_of(at, mut steps) for at in parts]
@@ -132,10 +134,10 @@ priv fn Resolver.operand_type(l: Resolver, i: u64, stop: u64, mut steps: u64) ->
             '[' => {
                 let one = if p.matching(i) > i + 1 { l.type_of(i + 1, mut steps) } else { "" }
                 if one.is_empty() {
-                    (l.expected(i, mut steps), p.matching(i) + 1)
+                    (l.expected_type(i, mut steps), p.matching(i) + 1)
                 } else { ("Vec<$one>", p.matching(i) + 1) }
             }
-            '.' => (l.expected(i, mut steps), after_call(p, i + 1))
+            '.' => (l.expected_type(i, mut steps), after_call(p, i + 1))
             '-' | '&' => l.operand_type(i + 1, stop, mut steps)
             '!' => ("bool", stop)
             _ => ("", stop)
@@ -164,7 +166,7 @@ priv fn Resolver.word_type(l: Resolver, i: u64, stop: u64, mut steps: u64) -> (s
         }
         _ => {}
     }
-    if local_of(p, i) is .Some(at) {
+    if find_local(p, i) is .Some(at) {
         if p.is(i + 1, '(') {
             let parts = parts_of(l.type_of_local(at, mut steps))
             return (if parts.head == "->" { parts.arguments.try_pop() ?? "" } else { "" }, p.matching(i + 1) + 1)
@@ -186,8 +188,10 @@ priv fn Resolver.word_type(l: Resolver, i: u64, stop: u64, mut steps: u64) -> (s
     if p.is(after, '.') && p.is_name(after + 1) {
         let end = after_call(p, after + 1)
         if p.is(end, '{') && is_literal(p, end) { end = p.matching(end) + 1 }
-        let hit = l.resolve_member_as(own, p.word(after + 1), use_of(p, after + 1), mut steps)
-        if hit.target is .InIndex(part) { return (l.declaration_type(part, own, after + 1, end, mut steps), end) }
+        let resolution = l.resolve_member_as(own, p.word(after + 1), use_of(p, after + 1), mut steps)
+        if resolution.target is .InIndex(part) {
+            return (l.declaration_type(part, own, after + 1, end, mut steps), end)
+        }
         return ("", end)
     }
     (own, after)
@@ -220,7 +224,7 @@ priv fn Resolver.std_type(l: Resolver, i: u64, mut steps: u64) -> (str, u64) {
 }
 /// Whether the braces are the block of an `if` or the arms of a `match`, and not a closure in its condition.
 priv fn is_block(p: TokenFile, open: u64) -> bool {
-    subject_of(p, open) is .Some(_) || closure_head(p, open) is .None
+    match_of(p, open) is .Some(_) || closure_arrow(p, open) is .None
 }
 /// The type of the first arm that has one we know.
 priv fn Resolver.match_type(l: Resolver, open: u64, mut steps: u64) -> str {
