@@ -148,7 +148,7 @@ One line is a time in seconds and an action. The start of `pkg/replay/script.blo
 
 Everything is in milliseconds. `with_a_gap` in `frames` says how many frames had one to follow. If it's 0, nothing moved and nothing was measured. `frames_with_too_much_work` counts frames whose CPU work alone took longer than a refresh. If gaps come without those, look at the GPU time or at what else the Mac is doing. `idle.frames` must be 0, also where a caret blinks: that sends the last frame again and isn't counted. Gaps count as over 8.3 or 16.7 ms when they are over by more than 1 ms. `gaps_timed_by` says how gaps were timed. `display` is when a frame was shown. macOS doesn't tell for a window that others cover, so `submission` is when the frame was handed over. That includes the app's own delays but not the window server's. A busy Mac causes gaps of its own: repeat a run before believing one.
 
-`first_frame_at_ns` is when the first frame was there, in nanoseconds since 1970. A script can say `mark scroll`: what follows is then a part called `scroll` in `parts`, up to the next mark. `ms` is how long the part took until nothing moved, and `cpu_sum` the CPU time of its frames together.
+`first_frame_at_ns` is when the first frame was there, in nanoseconds since 1970. A script can say `mark scroll`: what follows is then a part called `scroll` in `parts`, up to the next mark. `ms` is how long the part took until nothing moved, and `cpu_sum` the CPU time of its frames together. `million_instructions` is what all threads of the app ran in it, which stays the same on a busy Mac.
 
 ## Speed and size
 
