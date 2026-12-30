@@ -11,49 +11,55 @@ pub fn hello() -> remote.Hello {
 }
 
 /// Of the question that opens the repository again. The app has no such ticket.
-const REOPENS: core.RequestId = core.RequestId.new(0)
+const REOPEN_REQUEST_ID: core.RequestId = core.RequestId.new(0)
 
 /// What was asked and has no end yet.
 pub struct Pending {
-    priv asked: Vec<Waiting> = []
+    priv requests: Vec<PendingRequest> = []
     /// The repository that is open.
-    priv repo: Option<git.shared.repository.Repo> = .None
-    /// The last round of `settle`.
-    priv round: Option<u64> = .None
+    priv open_repository: Option<git.shared.repository.Repo> = .None
+    /// The last round of `flush`.
+    priv flush_round: Option<u64> = .None
 }
-@derive(Eq) priv struct Waiting { ticket: core.RequestId, only_asks: bool, opens: bool }
+@derive(Eq) priv struct PendingRequest { request_id: core.RequestId, is_read_only: bool, is_open: bool }
 fn Pending.new() -> Pending { Pending {} }
-fn failed(ticket: core.RequestId, kind: git.shared.repository.GitErrorKind) -> git.shared.repository.ServerMessage {
+fn failed(request_id: core.RequestId, kind: git.shared.repository.GitErrorKind) -> git.shared.repository.ServerMessage {
     git.shared.repository.ServerMessage {
-        request_id: .Some(ticket), event: .Failed(git.shared.repository.GitError { kind })
+        request_id: .Some(request_id), event: .Failed(git.shared.repository.GitError { kind })
     }
 }
 
 impl remote.ReconnectState<git.shared.repository.Request, git.shared.repository.ServerMessage> for Pending {
     fn on_sent(mut b: Self, job: git.shared.repository.Request) {
-        if job.body is .Cancel(ticket) { return b.asked.retain { w => w.ticket != ticket || !w.only_asks } }
-        if job.body is .Flush { flush_id: round } { return b.round = .Some(round) }
+        if job.body is .Cancel(request_id) {
+            return b.requests.retain { w => w.request_id != request_id || !w.is_read_only }
+        }
+        if job.body is .Flush { flush_id: round } { return b.flush_round = .Some(round) }
         if job.body is .Close {
             // One that is still being opened is closed too.
-            for w in mut b.asked { w.opens = false }
-            return b.repo = .None
+            for w in mut b.requests { w.is_open = false }
+            return b.open_repository = .None
         }
-        b.asked.push(
-            Waiting { ticket: job.request_id, only_asks: job.body.is_read_only(), opens: job.body is .Open(_) }
+        b.requests.push(
+            PendingRequest {
+                request_id: job.request_id, is_read_only: job.body.is_read_only(), is_open: job.body is .Open(_)
+            }
         )
     }
     fn on_event(mut b: Self, event: git.shared.repository.ServerMessage) {
-        let .Some(ticket) = event.request_id else { return }
-        let .Some(i) = b.asked.find_index({ w => w.ticket == ticket }) else { return }
-        let .Some(was) = b.asked.try_remove(i) else { return }
+        let .Some(request_id) = event.request_id else { return }
+        let .Some(i) = b.requests.find_index({ w => w.request_id == request_id }) else { return }
+        let .Some(was) = b.requests.try_remove(i) else { return }
         let .Opened(repo) = event.event else { return }
         // What the person allows comes as another one of the same folder.
-        if was.opens || b.repo is .Some(r) && r.root == repo.root { b.repo = .Some(repo.clone()) }
+        if was.is_open || b.open_repository is .Some(r) && r.root == repo.root {
+            b.open_repository = .Some(repo.clone())
+        }
     }
     fn reject_unsent(
         mut b: Self, job: git.shared.repository.Request, why: remote.RequestError
     ) -> Vec<git.shared.repository.ServerMessage> {
-        if job.body is .Close { b.repo = .None }
+        if job.body is .Close { b.open_repository = .None }
         // Nobody waits for an answer to these.
         if job.body is .Close | .Cancel(_) | .Flush { .. } { return [] }
         [match why {
@@ -66,26 +72,34 @@ impl remote.ReconnectState<git.shared.repository.Request, git.shared.repository.
     }
     fn fail_all(mut b: Self, why: remote.RequestError) -> Vec<git.shared.repository.ServerMessage> {
         let out = [
-            failed(w.ticket, if w.only_asks { .ServerLost } else { .OutcomeUnknown }) for w in std.mem.take(mut b.asked)
+            failed(
+                w.request_id, if w.is_read_only { .ServerLost } else { .OutcomeUnknown }
+            ) for w in std.mem.take(mut b.requests)
         ]
         // Until it is opened again, which may take a while or not work.
-        if b.repo is .Some(r) { out.push(git.shared.repository.ServerMessage { event: .WatchFailed(r.clone()) }) }
+        if b.open_repository is .Some(r) {
+            out.push(git.shared.repository.ServerMessage { event: .WatchFailed(r.clone()) })
+        }
         out
     }
     fn jobs_after_reconnect(b: Self) -> Vec<git.shared.repository.Request> {
         let out: Vec<git.shared.repository.Request> = []
-        if b.repo is .Some(r) {
-            out.push(git.shared.repository.Request { request_id: REOPENS, root: "", body: .Open(r.root.clone()) })
+        if b.open_repository is .Some(r) {
+            out.push(
+                git.shared.repository.Request { request_id: REOPEN_REQUEST_ID, root: "", body: .Open(r.root.clone()) }
+            )
         }
-        if b.round is .Some(round) {
-            out.push(git.shared.repository.Request { request_id: REOPENS, root: "", body: .Flush { flush_id: round } })
+        if b.flush_round is .Some(round) {
+            out.push(git.shared.repository.Request {
+                request_id: REOPEN_REQUEST_ID, root: "", body: .Flush { flush_id: round }
+            })
         }
         out
     }
 }
 
 /// Passes on what comes through the line until it is closed. `program` runs git, and its first stream is in `first`.
-pub fn reach(
+pub fn run_proxy_worker(
     way: std.sync.Channel<worker.WorkerEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>>
     program: remote.Program, first: std.sync.Channel<remote.Connection>
 ) needs { remote.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
