@@ -55,6 +55,14 @@ is about other threads. What it asks has numbers that no other turn of this prog
 A newer server goes on with a turn in the same way, from the same place. That is how it works today for a turn with a
 program of its own, and it has to stay so.
 
+The first turn that needs the program starts it, and others that come at the same time wait for that. The last chat to
+leave stays with it, and ends it when its time is over. A newer server gives it no new turns: it hears the turns that run
+in it to their end, and starts a program of its own for the next one.
+
+Codex locks a thread that it has open. So a chat that Miso Code had a turn in can't get a message in the ChatGPT app
+until our Codex has ended, which is 5 minutes after the last turn of any chat. `thread/unsubscribe` doesn't free it
+sooner.
+
 The file only grows. A program whose `out` is larger than 256 MB takes no new turns.
 
 OpenCode is different: its events come from its server, and each turn listens for itself. Its password is only in memory,
@@ -80,7 +88,8 @@ Two things are missing. If the person stops a turn before Claude Code has read a
 the program is killed, and its work with it. And a session that somebody goes on with in a terminal meanwhile isn't
 noticed.
 
-Codex doesn't begin by itself. Its commands go on, and the next turn can ask for what they said.
+Codex doesn't begin by itself. A command that hasn't ended when its turn does goes on, shows in the same panel, and the
+next turn can ask for what it said. Its button sends `thread/backgroundTerminals/terminate`.
 
 ## Connectors
 
@@ -120,7 +129,7 @@ Each is a pull request that works by itself.
 2. One Claude Code for each chat, which stays between messages and while work goes on in the background. Built.
 3. What that work comes to shows in the chat, with a button that ends it. Built.
 4. Claude Code starts when the person begins to write. Built.
-5. One Codex for all chats.
+5. One Codex for all chats. Built.
 6. One OpenCode for all chats.
 7. Helpers can be opened.
 

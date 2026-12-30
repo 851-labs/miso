@@ -1,0 +1,165 @@
+/// One program for the turns of all chats. A script takes the place of Codex: it has a thread for each chat, ends a
+/// turn at once unless it is a long one, and leaves a command running if it is asked to.
+namespace miso_code.server.turns
+
+priv const SHARED: str = """
+#!/bin/sh
+say() { echo "$$1"; }
+of() { echo "$$line" | sed 's/.*"'$$1'":"\\([^"]*\\)".*/\\1/'; }
+finish() { say '{"method":"turn/completed","params":{"threadId":"'$$1'","turn":{"id":"u'$$n'","status":"'$$2'"}}}'; }
+command() { say '{"method":"item/'$$1'","params":{"threadId":"'$$2'","item":{"type":"commandExecution","id":"c","processId":"9'$$2'","command":"serve"}}}'; }
+here=$$(dirname "$$0")
+echo "$$@" >> "$$here/starts"
+n=0
+while read -r line; do
+  n=$$((n + 1))
+  id=$$(echo "$$line" | sed 's/^{"id":"\\([^"]*\\)".*/\\1/')
+  case "$$line" in
+  *'"thread/start"'*) say '{"id":"'$$id'","result":{"thread":{"id":"T'$$n'"}}}';;
+  *'"config/read"'*) say '{"id":"'$$id'","result":{"config":{"model":"m"}}}';;
+  *'"thread/resume"'*) say '{"id":"'$$id'","result":{"thread":{"id":"'$$(of threadId)'"}}}';;
+  *'"turn/interrupt"'*) say '{"id":"'$$id'","result":{}}'; finish "$$(of threadId)" interrupted;;
+  *'"thread/backgroundTerminals/terminate"'*) say '{"id":"'$$id'","result":{}}'; command completed "$$(of threadId)";;
+  *'"turn/start"'*)
+    thread=$$(of threadId)
+    say '{"id":"'$$id'","result":{"turn":{"id":"u'$$n'"}}}'
+    case "$$line" in
+    *'"Long"'*) continue;;
+    *'"Crash"'*) exit 1;;
+    *'"Serve"'*) command started "$$thread";;
+    esac
+    say '{"method":"item/completed","params":{"threadId":"'$$thread'","item":{"type":"agentMessage","id":"a'$$n'","text":"Answer of '$$thread'."}}}'
+    finish "$$thread" completed;;
+  esac
+done
+echo end >> "$$here/ends"
+"""
+/// The chat that began with these words, once it has `count` entries and no turn runs in it.
+priv fn wait_for_chat(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, first: str, count: u64
+) -> miso_code.server.chats.StoredChat needs { std.sys.Clock, std.tasks.Tasks } fails { std.NotFound } {
+    let deadline_ms = worker.now_ms() + 10_000
+    loop {
+        let is_late = worker.now_ms() > deadline_ms
+        for found in server.with({ r => [r.stored_chat(c.id) for c in r.chats()] }) {
+            let .Some(kept) = found else { continue }
+            if kept.entries.is_empty() || kept.entries[0].block != .Prompt(first.clone()) { continue }
+            let is_done = kept.entries.len() >= count && kept.processes.is_empty() && !(kept.chat.status is .Working)
+            if is_done || is_late { return kept.clone() }
+        }
+        if is_late { fail std.NotFound {} }
+        pause()
+    }
+}
+priv fn new_codex_chat(root: str, text: str) -> miso_code.shared.conversation.RequestBody {
+    .Start(miso_code.shared.conversation.NewChat { harness: .Codex, folder: root.clone(), text: text.clone() })
+}
+@tag("live") test "one Codex has the turns of all chats, also after a stop, and another one comes after a crash" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        private_files.replace("$root/codex", SHARED.trim_start(), 0o700)?
+        let harnesses: Vec<miso_code.shared.conversation.InstalledHarness> = [
+            miso_code.shared.conversation.InstalledHarness { harness: .Codex, program: .Some("$root/codex") }
+        ]
+        scope {
+            let supervisor_1 = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisor_1)
+            let supervisor_2 = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisor_2)
+            defer end_programs(root)
+            for round in 0u64..2 {
+                let server = std.sync.Mutex.new(
+                    miso_code.server.state.ServerState.new(miso_code.server.storage.load_chats(root))
+                )
+                defer miso_code.server.state.close(move server)
+                let writer = std.sync.Mutex.new(ChatWriter.new(root))
+                defer close_writer(move writer)
+                scope {
+                    let running_1 = fork { run_turns(server, writer, "/nobody") }
+                    defer std.tasks.Task.cancel(move running_1)
+                    let running_2 = fork { run_turns(server, writer, "/nobody") }
+                    defer std.tasks.Task.cancel(move running_2)
+                    let running_3 = fork { run_turns(server, writer, "/nobody") }
+                    defer std.tasks.Task.cancel(move running_3)
+                    miso_code.server.state.dispatch(server)
+                    miso_code.server.state.set_harnesses(server, harnesses, ["PATH=/usr/bin:/bin"])
+                    miso_code.server.state.add_client(server, 0)
+                    if round == 0 {
+                        use_one_codex(server, root)?
+                        assert save_changed_chats(server, writer).is_empty()
+                    } else { go_on_with_codex(server, root)? }
+                }
+            }
+        }
+    }
+}
+priv fn use_one_codex(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, root: str
+) needs {
+    std.sys.Clock, std.sys.Fs, std.tasks.Tasks, miso_code.server.state.Signals
+} fails { std.NotFound } {
+    miso_code.server.state.handle_request(server, 0, asked(1, new_codex_chat(root, "Long")))
+    miso_code.server.state.handle_request(server, 0, asked(2, new_codex_chat(root, "Hi")))
+    // The one ends while the other goes on, and each has the answer of its own thread.
+    let short = wait_for_chat(server, "Hi", 2)?
+    assert story(short) == ["> Hi", "Answer of ${short.session}."]
+    let all = server.with { r => r.chats() }
+    let i = all.find_index({ c => c.id != short.chat.id }) ?? fail std.NotFound {}
+    let long = all[i].clone()
+    miso_code.server.state.handle_request(server, 0, asked(3, .Stop(long.id.clone())))
+    let stopped = wait_for_chat(server, "Long", 2)?
+    assert story(stopped) == ["> Long", "(Stopped)"] && stopped.session != short.session
+    // A command goes on after the turn. The person ends it.
+    miso_code.server.state.handle_request(server, 0, more(long, "Serve"))
+    let served = wait_for_chat(server, "Long", 5)?
+    assert story(served)[4] == "Answer of ${stopped.session}."
+    let task = served.chat.background_tasks[0].id.clone()
+    assert task == "9${stopped.session}" && served.background_process is .Some(_)
+    miso_code.server.state.handle_request(
+        server, 0, asked(4, .StopBackgroundTask { chat: long.id.clone(), task })
+    )
+    wait_until_no_open_agent(server)
+    assert wait_for_chat(server, "Long", 4)?.chat.background_tasks.is_empty()
+    assert line_count("$root/starts") == 1
+    // It is gone in the middle of a turn. That one fails, and the next has another program.
+    miso_code.server.state.handle_request(server, 0, more(short.chat, "Crash"))
+    assert wait_for_chat(server, "Hi", 4)?.chat.status is .Failed
+    miso_code.server.state.handle_request(server, 0, more(short.chat, "Again"))
+    let again = story(wait_for_chat(server, "Hi", 5)?)
+    assert again[again.len() - 1] == "Answer of ${short.session}." && line_count("$root/starts") == 2
+    // The next server goes on with this one, once it has begun.
+    miso_code.server.state.handle_request(server, 0, more(short.chat, "Long"))
+    let deadline_ms = worker.now_ms() + 5_000
+    while worker.now_ms() < deadline_ms {
+        let kept = server.with({ r => r.stored_chat(short.chat.id) }) ?? fail std.NotFound {}
+        if kept.processes.len() == 1 && kept.processes[0].bytes_saved > kept.processes[0].start_position { return }
+        pause()
+    }
+}
+priv fn go_on_with_codex(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, root: str
+) needs {
+    std.sys.Clock, std.sys.Fs, std.tasks.Tasks, miso_code.server.state.Signals
+} fails { std.NotFound } {
+    let all = server.with { r => r.chats() }
+    let i = all.find_index({ c => c.status is .Working }) ?? fail std.NotFound {}
+    let chat = all[i].clone()
+    miso_code.server.state.handle_request(server, 0, asked(5, .Stop(chat.id.clone())))
+    let stopped = wait_for_chat(server, "Hi", 7)?
+    assert story(stopped)[stopped.entries.len() - 1] == "(Stopped)"
+    miso_code.server.state.handle_request(server, 0, more(chat, "Last"))
+    let last = story(wait_for_chat(server, "Hi", stopped.entries.len() + 2)?)
+    assert last[last.len() - 1] == "Answer of ${stopped.session}."
+    // It gives no new turns to a program that it didn't start.
+    assert line_count("$root/starts") == 3
+    miso_code.server.state.remove_client(server, 0)
+    let deadline_ms = worker.now_ms() + 10_000
+    while !miso_code.server.state.is_idle(server) && worker.now_ms() < deadline_ms { pause() }
+    assert miso_code.server.state.is_idle(server) && line_count("$root/ends") == 2
+    assert (std.sys.Fs.list(turns_folder(root)) ?? []).is_empty()
+}

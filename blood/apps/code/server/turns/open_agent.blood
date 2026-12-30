@@ -2,7 +2,7 @@
 namespace miso_code.server.turns
 
 /// One that said more than this gets no new turn, as the file with it only grows.
-priv const MAX_OUTPUT_BYTES: u64 = 268_435_456
+const MAX_OUTPUT_BYTES: u64 = 268_435_456
 
 linear struct OpenAgent {
     /// What its process and the folder of that are called.
@@ -12,12 +12,13 @@ linear struct OpenAgent {
     chat: str
     folder: str
     /// How it was started, or nothing if an earlier server did that.
-    launch: Option<LaunchIdentity> = .None
+    launch: Option<miso_code.server.state.LaunchIdentity> = .None
     /// Its last turn.
     last_request: Option<miso_code.server.harness.TurnRequest> = .None
     /// Where the harness has the conversation.
     session: str = ""
     has_background_tasks: bool = false
+    tasks: Vec<miso_code.shared.conversation.BackgroundTask> = []
     /// It started before its first turn.
     is_unused: bool = false
     /// What it said and nobody has looked at yet.
@@ -25,16 +26,20 @@ linear struct OpenAgent {
     /// So much of what the program said was heard.
     bytes_read: u64 = 0
 }
-/// A program that would be started in another way now isn’t used again, such as an older version of the harness.
-@derive(Eq) struct LaunchIdentity { program: str, file: std.sys.Stat, env: Vec<str>, has_codex_extras: bool }
-fn launch_identity(turn: miso_code.server.state.TurnJob) -> Option<LaunchIdentity> needs { std.sys.Fs } {
+/// The same is started again now if this is the same.
+fn launch_identity(
+    turn: miso_code.server.state.TurnJob
+) -> Option<miso_code.server.state.LaunchIdentity> needs { std.sys.Fs } {
     // Without the file there is nothing to compare, and the next turn says that it's gone.
     let file = std.sys.Fs.stat(turn.program) ?? return .None
-    .Some(LaunchIdentity {
+    .Some(miso_code.server.state.LaunchIdentity {
         program: turn.program.clone(), file, env: turn.env.clone()
         has_codex_extras: turn.request.has_codex_extras
     })
 }
+/// What the `ServerState` calls it while no turn runs in it.
+priv fn OpenAgent.key(agent: OpenAgent) -> str { miso_code.server.state.open_agent_key(agent.name, agent.chat) }
+fn OpenAgent.is_shared(agent: OpenAgent) -> bool { miso_code.server.harness.is_shared(agent.harness) }
 fn OpenAgent.close(move agent: OpenAgent) needs { std.sys.Fs } {
     let OpenAgent { process, .. } = move agent
     miso_code.server.agent_process.AgentProcess.close(move process)
@@ -42,16 +47,30 @@ fn OpenAgent.close(move agent: OpenAgent) needs { std.sys.Fs } {
 /// Remembers what the lines say of its session and its work in the background.
 fn OpenAgent.note_output(mut agent: OpenAgent, w: miso_code.server.harness.HarnessOutput) {
     if !w.session.is_empty() { agent.session = w.session.clone() }
-    if w.background_tasks is .Some(tasks) { agent.has_background_tasks = !tasks.is_empty() }
+    if w.background_tasks is .Some(tasks) {
+        agent.has_background_tasks = !tasks.is_empty()
+        agent.tasks = tasks.clone()
+    }
 }
 fn OpenAgent.stop_tasks(
     mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>
 ) needs { std.sys.Fs } {
     if !agent.has_background_tasks { return }
-    for task in miso_code.server.state.take_tasks_to_stop(server, agent.chat) {
-        // One that is gone takes its tasks along.
-        let _ = agent.process.send("task:$task", miso_code.server.harness.stop_task_input(agent.harness, task))
-    }
+    for task in miso_code.server.state.take_tasks_to_stop(server, agent.chat) { agent.stop_task(task) }
+}
+priv fn OpenAgent.stop_task(mut agent: OpenAgent, task: str) needs { std.sys.Fs } {
+    let input = miso_code.server.harness.stop_task_input(agent.harness, agent.session, task)
+    // One that is gone takes its tasks along.
+    let _ = agent.process.send("task:$task", input)
+}
+/// Ends what this chat has in the background, in a program that goes on for others.
+priv fn OpenAgent.stop_all_tasks(
+    mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>
+    tasks: Vec<miso_code.shared.conversation.BackgroundTask>
+) needs { std.sys.Fs, miso_code.server.state.Signals } {
+    for task in tasks { agent.stop_task(task.id) }
+    agent.has_background_tasks = false
+    miso_code.server.state.forget_background(server, agent.chat)
 }
 /// Reads again from so many bytes on.
 fn OpenAgent.seek(mut agent: OpenAgent, position: u64) {
@@ -94,6 +113,8 @@ linear enum AgentState {
     Detached
     /// It waits for the next turn.
     Open(OpenAgent)
+    /// No chat has anything in it, but any may come. `keep_shared_agent` waits with it.
+    Shared(OpenAgent)
 }
 /// Why an open agent doesn’t wait any more.
 priv enum WaitEnd {
@@ -120,17 +141,31 @@ fn follow_open_agent(
         .Run(turn) => {
             // A new chat has a name only now.
             agent.chat = turn.chat.clone()
+            if agent.is_shared() {
+                // Every turn says for itself where it goes on.
+                if agent.session != turn.request.session || turn.request.should_fork_session {
+                    let tasks = miso_code.server.state.background_tasks(server, .new(turn.chat))
+                    agent.stop_all_tasks(server, tasks)
+                }
+                return run_turn_in(server, writer, turn, move agent, home)
+            }
             if agent.can_run(turn) { return run_turn_in(server, writer, turn, move agent, home) }
             // Both would write to the same session.
             end_agent(mut agent, agent.has_background_tasks)
             let name = agent.name.clone()
             OpenAgent.close(move agent)
             miso_code.server.state.forget_background(server, turn.chat)
-            remove_turn_folder(server, writer, turn.chat, name)
+            remove_turn_files(server, writer, turn.chat, name, turn.request.harness)
             run_turn(server, writer, turn, home)
         }
         .Exited => close_open_agent(server, writer, move agent, home)
-        .End { is_deleted } => {
+        .End { is_deleted } => if agent.is_shared() {
+            // What a deleted chat had is still known here.
+            if is_deleted { agent.stop_all_tasks(server, agent.tasks.clone()) }
+            let next = miso_code.server.state.close_agent(server, agent.key())
+            if next is .Some(turn) { return run_turn_in(server, writer, turn, move agent, home) }
+            leave_shared_agent(server, move agent, false)
+        } else {
             end_agent(mut agent, is_deleted)
             close_open_agent(server, writer, move agent, home)
         }
@@ -145,10 +180,10 @@ priv fn close_open_agent(
     miso_code.server.state.Signals
     miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
 } {
-    let (name, chat) = (agent.name.clone(), agent.chat.clone())
-    OpenAgent.close(move agent)
-    let next = miso_code.server.state.close_agent(server, name)
-    remove_turn_folder(server, writer, chat, name)
+    let next = miso_code.server.state.close_agent(server, agent.key())
+    let (name, chat, harness) = (agent.name.clone(), agent.chat.clone(), agent.harness)
+    if agent.is_shared() { leave_broken_agent(server, writer, move agent) } else { OpenAgent.close(move agent) }
+    remove_turn_files(server, writer, chat, name, harness)
     if next is .Some(turn) { run_turn(server, writer, turn, home) } else { .Gone }
 }
 priv fn OpenAgent.wait_for_work(
@@ -158,10 +193,11 @@ priv fn OpenAgent.wait_for_work(
     let adapter = miso_code.server.harness.Adapter.new(miso_code.server.harness.TurnRequest {
         harness: agent.harness, folder: agent.folder.clone(), text: "", is_own_turn: true
     })
+    adapter.watch_background(agent.session, agent.tasks)
     let reason = "Background work finished"
     let last_output_ms = worker.now_ms()
     loop {
-        match move miso_code.server.state.next_step(server, agent.name) {
+        match move miso_code.server.state.next_step(server, agent.key()) {
             .Run(turn) => return .Run(move turn)
             .End { is_deleted } => return .End { is_deleted }
             .Wait => {}
@@ -182,13 +218,13 @@ priv fn OpenAgent.wait_for_work(
             let w = adapter.read_line(line)
             agent.note_output(w)
             if w.background_tasks is .Some(tasks) {
-                miso_code.server.state.set_background_tasks(server, agent.name, tasks, agent.bytes_read)
+                miso_code.server.state.set_background_tasks(server, agent.key(), tasks, agent.bytes_read)
             }
             if !w.background_result.is_empty() { reason = w.background_result.clone() }
             if !w.begins_turn { continue }
             // All of it belongs to the turn. If the person was quicker, that is theirs.
             agent.seek(start)
-            if move miso_code.server.state.begin_own_turn(server, agent.name, agent.harness, reason) is .Some(turn) {
+            if move miso_code.server.state.begin_own_turn(server, agent.key(), agent.harness, reason) is .Some(turn) {
                 return .OwnTurn(move turn)
             }
             break
@@ -221,8 +257,10 @@ fn prepare_agent(
         })
         // The turn itself says why, if it doesn't work then either.
         .Err(_) => {
-            let next = miso_code.server.state.close_agent(server, name)
-            remove_turn_folder(server, writer, turn.chat, name)
+            let next = miso_code.server.state.close_agent(
+                server, miso_code.server.state.open_agent_key(name, turn.chat)
+            )
+            remove_turn_files(server, writer, turn.chat, name, turn.request.harness)
             if next is .Some(next) { run_turn(server, writer, next, home) } else { .Gone }
         }
     }
@@ -238,19 +276,22 @@ fn reattach_open_agent(
 } {
     let name = job.process.process_name.clone()
     let data = writer.with { p => p.data_folder() }
+    let (chat, is_shared) = (job.chat.text.clone(), miso_code.server.harness.is_shared(job.harness))
+    if is_shared { miso_code.server.state.adopt_shared_agent(server, name, job.harness, chat) }
     match move (try miso_code.server.agent_process.reattach(turn_folder(data, name))) {
         .Ok(process) => {
             let agent = OpenAgent {
                 name, process: move process, harness: job.harness, chat: job.chat.text.clone()
                 folder: job.folder.clone(), session: miso_code.server.state.session_of(server, job.chat)
-                has_background_tasks: true
+                has_background_tasks: true, tasks: miso_code.server.state.background_tasks(server, job.chat)
             }
             agent.seek(job.process.bytes_read)
             .Open(move agent)
         }
         .Err(_) => {
-            let next = miso_code.server.state.close_agent(server, name)
-            remove_turn_folder(server, writer, job.chat.text, name)
+            let next = miso_code.server.state.close_agent(server, miso_code.server.state.open_agent_key(name, chat))
+            if is_shared { leave_missing_agent(server, data, name, chat) }
+            remove_turn_files(server, writer, chat, name, job.harness)
             if next is .Some(turn) { run_turn(server, writer, turn, home) } else { .Gone }
         }
     }
