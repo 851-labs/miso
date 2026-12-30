@@ -7,7 +7,7 @@
 ./b test pkg/disk            # the tests of a package, a folder or a file; without a path all of them
 ./b crash-trials             # end the servers of the apps, and file jobs of the File Explorer, in the middle, and look for losses
 ./b lint                     # what the compiler advises
-./b map plugins/git --deps      # what is in a package, and who uses whom
+./b map apps/blocks/plugins/git --deps  # what is in a package, and who uses whom
 ./b show git.State --callers # one name: its code, and who calls it
 ./b build git.main           # build an app and don't start it
 ./b pixelbook [section] [flags]  # build and open Pixelbook
@@ -25,7 +25,7 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
 
-`./b test pkg/disk --tag real-watch` runs the tests that hear of changes from macOS itself, and so does `plugins/file-explorer/server/browser`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.Watching(.Looks)`, which looks by itself.
+`./b test pkg/disk --tag real-watch` runs the tests that hear of changes from macOS itself, and so does `apps/blocks/plugins/file-explorer/server/browser`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.Watching(.Looks)`, which looks by itself.
 
 `./b test` runs all tests as groups side by side, see `tools/test_all`. Each group has a store of its own, so its first run compiles everything. After a change, test what you touched and leave this for the end.
 
@@ -43,7 +43,7 @@ A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.s
 
 ## Plugins of Miso Blocks
 
-Miso Blocks is a window whose tabs and panes have plugins: `./b blocks`. They are in `plugins/`: a terminal, git and the File Explorer. Each is a program of its own, which Miso Blocks starts for a pane, so one that crashes or hangs takes nothing else with it. They come inside Miso Blocks.app and have its version. `apps/blocks/client/plugins.blood` lists them, `scripts/bundle.sh` puts them into the app, and `b` builds them with it.
+Miso Blocks is a window whose tabs and panes have plugins: `./b blocks`. They are in `apps/blocks/plugins`: a terminal, git and the File Explorer. Each is a program of its own, which Miso Blocks starts for a pane, so one that crashes or hangs takes nothing else with it. They come inside Miso Blocks.app and have its version. `apps/blocks/client/plugins.blood` lists them, `scripts/bundle.sh` puts them into the app, and `b` builds them with it.
 
 A plugin has no window without a pane. Out of sight it runs without Miso Blocks: `./b drive start git`, `--headless`, and `--shot` or `--script`.
 

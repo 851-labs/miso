@@ -8,11 +8,11 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 |---|---|
 | `apps/code` | Miso Code, a window for Claude Code, Codex and OpenCode |
 | `apps/text` | Miso Text |
-| `plugins/file-explorer` | The File Explorer, a plugin of Miso Blocks |
-| `plugins/git` | Git, a plugin of Miso Blocks |
+| `apps/blocks/plugins/file-explorer` | The File Explorer, a plugin of Miso Blocks |
+| `apps/blocks/plugins/git` | Git, a plugin of Miso Blocks |
 | `apps/blocks` | Miso Blocks, a window whose tabs and panes have a terminal, git and your files |
-| `plugins/terminal` | The terminal, a plugin of Miso Blocks |
-| `apps/pixelbook` | The gallery of the kit. It also shows `plugins/file-explorer/client/layouts` |
+| `apps/blocks/plugins/terminal` | The terminal, a plugin of Miso Blocks |
+| `apps/pixelbook` | The gallery of the kit. It also shows `apps/blocks/plugins/file-explorer/client/layouts` |
 | `pkg` | What two or more apps use |
 | `tools` | The programs that work on this repository, which `scripts/tool.sh` builds and runs |
 
@@ -29,13 +29,13 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The terminal of Miso Text | `apps/text/client/console` |
 | Going to where a name comes from in Miso Text, and back | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/names` reads the code and knows the answers |
 | An open file of Miso Text: its text, its picture, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/crumbs` the path over them |
-| The windows of the terminal | `plugins/terminal/client`. `pkg/shell/server` is the program that has its shells |
+| The windows of the terminal | `apps/blocks/plugins/terminal/client`. `pkg/shell/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
-| The files of the whole Mac, for the File Explorer | `plugins/file-explorer/shared/browser`, and `plugins/file-explorer/client/outside` for Quick Look, the clipboard, sharing and drags out. `plugins/file-explorer/client/panels` and `plugins/file-explorer/client/drags` do what needs the window. `plugins/file-explorer/client/views` remembers how each folder is shown |
-| The list, the icon grid, the columns and the gallery of the File Explorer | `plugins/file-explorer/client/layouts` draws them for any names. `plugins/file-explorer/client/browser` fills them with files |
-| The program that touches the files for the File Explorer | `plugins/file-explorer/server`. It has no window, and `plugins/file-explorer/shared/browser/asked.blood` is what both ends agree on |
-| The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `plugins/file-explorer/server/crash-tester`. It has no window |
-| Branches, commits and changes of a git repository | `plugins/git/shared/repository`, and `plugins/git/server` for the program that runs git |
+| The files of the whole Mac, for the File Explorer | `apps/blocks/plugins/file-explorer/shared/browser`, and `apps/blocks/plugins/file-explorer/client/outside` for Quick Look, the clipboard, sharing and drags out. `apps/blocks/plugins/file-explorer/client/panels` and `apps/blocks/plugins/file-explorer/client/drags` do what needs the window. `apps/blocks/plugins/file-explorer/client/views` remembers how each folder is shown |
+| The list, the icon grid, the columns and the gallery of the File Explorer | `apps/blocks/plugins/file-explorer/client/layouts` draws them for any names. `apps/blocks/plugins/file-explorer/client/browser` fills them with files |
+| The program that touches the files for the File Explorer | `apps/blocks/plugins/file-explorer/server`. It has no window, and `apps/blocks/plugins/file-explorer/shared/browser/asked.blood` is what both ends agree on |
+| The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/blocks/plugins/file-explorer/server/crash-tester`. It has no window |
+| Branches, commits and changes of a git repository | `apps/blocks/plugins/git/shared/repository`, and `apps/blocks/plugins/git/server` for the program that runs git |
 | The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/book` has all of them, and `apps/code/shared/conversation` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/looks` |
@@ -79,7 +79,7 @@ The client and the server never use each other, only `shared`: so they can be tw
 
 In `pkg`, `./b style` checks that a model uses only models, and that screens never use a live package. The compiler refuses packages that go in a circle.
 
-**The name of a package is its path** without `apps` or `pkg`, with a dot for each `/` and `_` for `-`: `plugins/file-explorer/server/browser` is `file_explorer.server.browser`, and `pkg/settings/files` is `settings.files`. So a name says where to look. `./b style` checks that too.
+**The name of a package is its path** without `apps`, `apps/blocks/plugins` or `pkg`, with a dot for each `/` and `_` for `-`: `apps/blocks/plugins/file-explorer/server/browser` is `file_explorer.server.browser`, and `pkg/settings/files` is `settings.files`. So a name says where to look. `./b style` checks that too.
 
 ## Packages in an app
 
@@ -134,17 +134,17 @@ The owner joins a part with `v.scope(key, OwnerMsg.Part)` for drawing and `cmds.
 
 ### An app
 
-A folder in `apps` with a `main.blood` that uses `pkg/replay` is an app: `./b NAME`, `./b drive start NAME` and `./b help` find it by themselves. `plugins/git` is the one to look at.
+A folder in `apps` with a `main.blood` that uses `pkg/replay` is an app: `./b NAME`, `./b drive start NAME` and `./b help` find it by themselves. `apps/blocks/plugins/git` is the one to look at.
 
-1. `apps/NAME/package.blood`: the name, `entry`, `caps`, and what it uses, with `ui`, `kit` and `replay` among it. Its first line is what `./b help` says of the app. Keep the empty `ffi` of `plugins/git/package.blood`, which `./b drive` needs.
-2. `apps/NAME/client`: `State` with a `replay.tools.Tools`, `Msg`, `windows`, `draw_window` and `on`. In `plugins/git/client` they are in `state.blood`, `window.blood` and `update.blood`. `apps/NAME/main.blood` has `main`, which joins the ends. Take over the half of it that shows samples, and of `configure` in `args.blood` what reads the options. `pkg/replay/start.blood` has what every `main` begins with.
+1. `apps/NAME/package.blood`: the name, `entry`, `caps`, and what it uses, with `ui`, `kit` and `replay` among it. Its first line is what `./b help` says of the app. Keep the empty `ffi` of `apps/blocks/plugins/git/package.blood`, which `./b drive` needs.
+2. `apps/NAME/client`: `State` with a `replay.tools.Tools`, `Msg`, `windows`, `draw_window` and `on`. In `apps/blocks/plugins/git/client` they are in `state.blood`, `window.blood` and `update.blood`. `apps/NAME/main.blood` has `main`, which joins the ends. Take over the half of it that shows samples, and of `configure` in `args.blood` what reads the options. `pkg/replay/start.blood` has what every `main` begins with.
 3. Its first feature: what it knows and asks for in `apps/NAME/shared/FEATURE`, what it draws in `apps/NAME/client/FEATURE`, and what does the work in `apps/NAME/server/FEATURE`. `apps/NAME/client/connection` joins the last two. `workspace.blood` gets `"apps/NAME/*"`, and `"apps/NAME/client/*"` and the like for the folders in them.
 4. On this page: a row in the first table.
 5. `./b check` and `./b style` say what is still missing.
 
 ### A setting
 
-In the File Explorer: an entry in `entries()` in `plugins/file-explorer/client/settings.blood`, and the line that reads it. In Miso Code: the same in `apps/code/client/settings.blood`. In Miso Text: an entry in `entries()` in `apps/text/client/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In the File Explorer: an entry in `entries()` in `apps/blocks/plugins/file-explorer/client/settings.blood`, and the line that reads it. In Miso Code: the same in `apps/code/client/settings.blood`. In Miso Text: an entry in `entries()` in `apps/text/client/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 ### A service
 
@@ -152,7 +152,7 @@ In the feature's folder:
 
 1. `service.blood`: what can be asked, and what comes back.
 2. `samples`: the mock, and one contract that every working layer has to keep.
-3. `live`: the layer, if it has work of its own, with a `worker.Line` for its jobs and a worker that does them. `plugins/file-explorer/client/views/live` is the shortest one.
+3. `live`: the layer, if it has work of its own, with a `worker.Line` for its jobs and a worker that does them. `apps/blocks/plugins/file-explorer/client/views/live` is the shortest one.
 
 ### A transcript row
 
@@ -272,7 +272,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/editor` | `vim`, files |
 | `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `strip`, `bars`, `panels`, `pages`, `viewer`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
 
-In `plugins/file-explorer/client/layouts` and `pkg/kit` a folder is a namespace too, such as `file_explorer.client.layouts.grid` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
+In `apps/blocks/plugins/file-explorer/client/layouts` and `pkg/kit` a folder is a namespace too, such as `file_explorer.client.layouts.grid` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
 
 Blood has packages for four things that we do ourselves:
 
