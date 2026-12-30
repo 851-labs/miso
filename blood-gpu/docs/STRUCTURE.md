@@ -46,7 +46,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | A control, a color, a font size | `pkg/kit` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
 | The view of changes in files, and patches | `pkg/diff` |
-| Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, `pkg/kit/gutter.blood` and `pkg/kit/code_ink.blood` |
+| Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, `pkg/kit/gutter.blood` and `pkg/kit/code_color.blood` |
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the number that ties an answer to its request |
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/replay/start.blood` |
 | A worker in another process | `pkg/remote`: the stream to it, the greeting, and what happens when it is lost |
