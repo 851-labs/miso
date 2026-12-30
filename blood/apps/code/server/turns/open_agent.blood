@@ -19,6 +19,7 @@ linear struct OpenAgent {
     session: str = ""
     has_background_tasks: bool = false
     tasks: Vec<miso_code.shared.conversation.BackgroundTask> = []
+    subagents: miso_code.server.harness.SubagentReader = miso_code.server.harness.SubagentReader.new()
     /// What its server asks for, if it has one.
     password: str = ""
     /// That server, once its program said where it is, and what it says since then.
@@ -115,32 +116,19 @@ fn OpenAgent.note_output(mut agent: OpenAgent, w: miso_code.server.harness.Harne
         agent.tasks = tasks.clone()
     }
 }
-fn OpenAgent.stop_tasks(
-    mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    if !agent.has_background_tasks { return }
-    for task in miso_code.server.state.take_tasks_to_stop(server, agent.chat) { agent.stop_task(task) }
+/// Hears a line, also what it says of the subagents.
+fn OpenAgent.read_line(
+    mut agent: OpenAgent, mut adapter: miso_code.server.harness.Adapter, line: str
+) -> miso_code.server.harness.HarnessOutput {
+    let w = adapter.read_line_with_subagents(line, agent.session, agent.folder, mut agent.subagents)
+    agent.note_output(w)
+    w
 }
-priv fn OpenAgent.stop_task(
-    mut agent: OpenAgent, task: str
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    if agent.opencode_server is .Some(there) {
-        // The same goes for its server.
-        let _ = try there.send(miso_code.server.harness.stop_task_request(task))
-        return
-    }
-    let input = miso_code.server.harness.stop_task_input(agent.harness, agent.session, task)
-    // One that is gone takes its tasks along.
-    let _ = agent.process.send("task:$task", input)
-}
-/// Ends what this chat has in the background, in a program that goes on for others.
-priv fn OpenAgent.stop_all_tasks(
-    mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>
-    tasks: Vec<miso_code.shared.conversation.BackgroundTask>
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, miso_code.server.state.Signals } {
-    for task in tasks { agent.stop_task(task.id) }
-    agent.has_background_tasks = false
-    miso_code.server.state.forget_background(server, agent.chat)
+/// An earlier server may have heard how they began.
+fn OpenAgent.watch_subagents(mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>) {
+    agent.subagents.watch(
+        agent.harness, agent.folder, miso_code.server.state.running_subagents(server, .new(agent.chat))
+    )
 }
 /// Reads again from so many bytes on.
 fn OpenAgent.seek(mut agent: OpenAgent, position: u64) {
@@ -203,7 +191,7 @@ fn follow_open_agent(
     miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
 } {
     let agent = move agent
-    match agent.wait_for_work(server) {
+    match agent.wait_for_work(server, writer.with { p => p.data_folder() }) {
         .Detached => {
             OpenAgent.close(move agent)
             .Detached
@@ -258,15 +246,17 @@ priv fn close_open_agent(
     if next is .Some(turn) { run_turn(server, writer, turn, home) } else { .Gone }
 }
 priv fn OpenAgent.wait_for_work(
-    mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>
+    mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>, data: str
 ) -> WaitEnd needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls
 } {
     // It only listens: what belongs to a turn is heard again by that.
     let adapter = miso_code.server.harness.Adapter.new(miso_code.server.harness.TurnRequest {
         harness: agent.harness, folder: agent.folder.clone(), text: "", is_own_turn: true
     })
     adapter.watch_background(agent.session, agent.tasks)
+    agent.watch_subagents(server)
     let reason = "Background work finished"
     let last_output_ms = worker.now_ms()
     loop {
@@ -290,8 +280,13 @@ priv fn OpenAgent.wait_for_work(
             if agent.event_streams.is_empty() { agent.bytes_read += lines[i].1 } else {
                 line = miso_code.server.opencode_http.event_json(line) ?? continue
             }
-            let w = adapter.read_line(line)
-            agent.note_output(w)
+            let w = agent.read_line(mut adapter, line)
+            if !w.subagent_events.is_empty() {
+                miso_code.server.images.save_subagent_images(data, agent.chat, mut w)
+                miso_code.server.state.apply_subagent_events(
+                    server, agent.key(), w.subagent_events, agent.bytes_read
+                )
+            }
             if w.background_tasks is .Some(tasks) {
                 miso_code.server.state.set_background_tasks(server, agent.key(), tasks, agent.bytes_read)
             }
