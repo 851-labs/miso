@@ -230,6 +230,14 @@ Add it to `Symbol` and `Symbol.info` in `pkg/kit/symbols/symbol.blood`. `swift s
 
 Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end of the file they test instead. They are in the namespace of the code they test. In `kit` itself, whose folders share one namespace, a test file has its own, named after the file: `kit.forms_tests`. They run a real `ui.Scene` and find things by key or by accessible name. `kit.testing.TestWindow` opens a page in a window that nobody sees, and clicks, types and waits in it.
 
+### Live tests
+
+An ordinary test uses only made-up layers, such as `std.sys.MemFs`, `std.sys.Clock.Test` and the mocks in `samples`, so its result only depends on the code. A test that uses the real Mac has `@tag("live")` before its name: real files, processes, sockets, terminals, threads, clocks, or a window, letters or pasteboard of macOS, even off screen. `./b test` leaves it out, see [TOOLS.md](TOOLS.md).
+
+Keep a live test for what is only true of the real thing: locks, a crash in the middle of a save, what macOS says of changes, our C. Try everything else on made-up layers. A live test of the mock’s contract checks that both do the same.
+
+`./b style` asks the compiler which tests provide something live, also through a layer made of others, and refuses one without the tag and one that has it for nothing. A mock that keeps its data in a `Mutex` isn’t live, although Blood keeps no result of its tests. `tools/style/live_tags.blood` lists what counts.
+
 ### Tests that run again only after a change
 
 `./b test` keeps the verdict of a test that passed, and runs it again once anything that it can reach has changed: Blood, C, a header, or how it is built. It does that only for a test that can't come out differently, and judges by all the code that the test could get to, also by a line that never runs. These keep a test from it, with Blood 0.0.26:
