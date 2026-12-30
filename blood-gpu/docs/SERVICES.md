@@ -11,7 +11,7 @@ The loop of a part stays as [STRUCTURE.md](STRUCTURE.md) has it: `State`, `Msg`,
 
 1. `on` calls the service. The call returns a `core.RequestId` at once, and never waits.
 2. The owner of the part calls `Service.take()` when there may be news, and gives each answer to the part's `hear`.
-3. `hear` drops an answer whose ticket the state no longer waits for.
+3. `hear` drops an answer whose `RequestId` the state no longer waits for.
 4. An owner that lets a part go calls its `close`, which ends what must not run on, and keeps calling `take()`. Answers that nobody takes stay where they are.
 5. `Out` is only for what the owner alone can do, such as closing the form.
 
@@ -106,18 +106,18 @@ What is lost with each, and what comes back, is in a `remote.ReconnectState` in 
 - Nothing that changes something is asked twice. If the server ends in the middle of it, the answer is `Unknown`, and the app says that it may be done or not. What only reads fails with `Lost`, or is asked again where nobody would notice.
 - The server starts again by itself, a few times at most, and then when something is asked. It is told what the first one knew, such as the open project.
 - A save that was asked for before the app quits is done before the server ends. The shells of Miso Text end with either program, those of the terminal and Miso Code only with their server.
-- `asked_tests.blood` beside each `PROTOCOL` keeps the number honest, with `remote.wire_tests`.
+- The tests beside each `PROTOCOL` (`requests_tests.blood` for shells, `asked_tests.blood` for the apps) fail until the number is raised with a change, with `remote.wire_tests`.
 - `./b crash-trials` ends the servers and the apps while they work.
 
 In the terminal:
 
-- `pkg/shell/server` runs shells and knows nothing of what they are for, so it rarely changes. Each window has a room, and the shells are in rooms. A new window moves the shells of rooms that no window watches into its own (`Ask.Adopt`), and gets the screen of each with its history (`News.Screen`).
-- Its place is `~/Library/Application Support/Miso Shells`, which only the person can open. It ends ten seconds after the last shell and the last window. `shell.server --end` ends it with all that it runs, whichever version it is.
+- `pkg/shell/server` runs shells and knows nothing of what they are for, so it rarely changes. Each window has a group, and every shell is in one. A new window moves the shells of groups that no window watches into its own (`RequestBody.Adopt`), and gets the screen of each with its history (`ServerMessage.Screen`).
+- Its lock and socket are in `~/Library/Application Support/Miso Shells`, which only the person can open. It ends ten seconds after the last shell and the last window. `shell.server --end` ends it with all that it runs, whichever version it is.
 - Quit and closing the window leave the shells. Closing a tab ends its shell, and so does Quit and End Shells. In a pane of Miso Blocks they end with the pane, since it can’t tell yet whether the person closes it or quits.
 
 In Miso Code:
 
-- `pkg/remote/daemon` has what a server needs that goes on without an app: its place with a lock and a socket, and the way to it. `miso_code.server --attach` is what `pkg/remote` starts. It looks for `miso_code.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Code`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
+- `pkg/remote/daemon` has what a server needs that goes on without an app: its folder with a lock and a socket, and how an app connects to it. `miso_code.server --attach` is what `pkg/remote` starts. It looks for `miso_code.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Code`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
 - `apps/code/server/agent_process` has what lets an agent of Miso Code go on without that server. Each program of a turn has a keeper, which is `miso_code.server --hold`, a process that does nothing else. It and the server meet only in a folder of the turn, in `turns` beside the chats: what the server says to the program, with a name for each thing so that nothing is said twice, and everything that the program says. A server that starts finds the turns in the chats, hears what each program said from the start, and goes on where the last one had written down. So the server may crash or be replaced at any moment. OpenCode is the exception: it speaks through a site of its own, and nobody can hear later what that said.
 - Folders and files are read by four tasks of the server, without its lock, so a slow disk holds up no message to an agent. The service is `miso_code.shared.files.Look`, and it only reads.
 - The server ends ten seconds after the last window closed and the last agent stopped. The next window starts the one of its own version. An older one that is still at work is not disturbed: the new window says so.

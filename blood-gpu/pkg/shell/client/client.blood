@@ -1,27 +1,27 @@
-/// The shells that `shell.server` keeps, over a line to it. Provide the layer on the thread that has the windows:
+/// The client of `shell.server`, which keeps shells. Provide the layer on the thread that has the windows:
 ///
-///     let (line, way) = shell.client.line()
-///     let held = std.sync.Mutex.new(shell.client.Link.new(line))
+///     let (client_end, worker_end) = shell.client.open_channel()
+///     let client = std.sync.Mutex.new(shell.client.Client.new(client_end))
 ///     scope {
-///         let work = fork { shell.client.reach(way, program, first) }
-///         provide { shell.client.Keeper(held) } { .. }
-///         held.with { mut l => l.settle(until) }
-///         std.tasks.Task.cancel(move work)
+///         let proxy = fork { shell.client.run_proxy_worker(worker_end, program, first_connection) }
+///         provide { shell.client.RemoteSessions(client) } { .. }
+///         client.with { c => c.flush(deadline_ms) }
+///         std.tasks.Task.cancel(move proxy)
 ///     }
-///     line.close(move way)
+///     client_end.close(move worker_end)
 namespace shell.client
 
 pub fn open_channel() -> (
     worker.ClientEnd<shell.sessions.Request, shell.sessions.ServerMessage>
     std.sync.Channel<worker.WorkerEnd<shell.sessions.Request, shell.sessions.ServerMessage>>
 ) { worker.open<shell.sessions.Request, shell.sessions.ServerMessage>() }
-/// How both ends greet.
+/// The handshake of both ends.
 pub fn hello() -> remote.Hello {
     remote.Hello { protocol: shell.sessions.PROTOCOL, app: shell.sessions.PROTOCOL_NAME, version: "" }
 }
-/// The way to the server. `own_path` is this program. The server is beside it, and has its place in `data_folder`, or
-/// where the shells of the person are if that is empty. A `exits_with_last_window` one ends with its last window, and
-/// so do its shells.
+/// The server to start. `own_path` is this program, and the server is beside it. Its lock and socket are in
+/// `data_folder`, or in the person's own folder for them if that is empty. With `exits_with_last_window` it ends with
+/// its last window, and so do its shells.
 pub fn program(own_path: str, data_folder: str, exits_with_last_window: bool = false) -> remote.Program {
     let args: Vec<str> = ["--attach"]
     if !data_folder.is_empty() { args.append_cloned(["--data", data_folder.clone()]) }
@@ -36,34 +36,34 @@ pub struct Client {
 pub fn Client.new(client_end: worker.ClientEnd<shell.sessions.Request, shell.sessions.ServerMessage>) -> Client {
     Client { client_end: client_end.clone() }
 }
-priv fn Client.send_request(mut l: Client, move ask: shell.sessions.RequestBody) -> core.RequestId {
-    l.last_request_id += 1
-    let request_id = core.RequestId.new(l.last_request_id)
-    // What isn't answered and can't get lost waits for room.
-    if ask is .Open { .. } | .Write { .. } {
-        l.client_end.send(
-            shell.sessions.Request { request_id, body: move ask }, { late => refusal_update(late, BUSY_REASON) }
+priv fn Client.send_request(mut c: Client, move body: shell.sessions.RequestBody) -> core.RequestId {
+    c.last_request_id += 1
+    let request_id = core.RequestId.new(c.last_request_id)
+    // What has no answer and mustn't get lost waits until the queue has space.
+    if body is .Open { .. } | .Write { .. } {
+        c.client_end.send(
+            shell.sessions.Request { request_id, body: move body }, { late => refusal_update(late, BUSY_REASON) }
         )
     } else {
-        l.client_end.send_latest(shell.sessions.Request { request_id, body: move ask }, { old => never_replaces(old) })
+        c.client_end.send_latest(shell.sessions.Request { request_id, body: move body }, { old => never_replaces(old) })
     }
     request_id
 }
-/// Nothing but a size takes the place of an earlier one.
+/// Only a size replaces an earlier one.
 priv fn never_replaces(_old: shell.sessions.Request) -> bool { false }
 /// Waits until everything so far has arrived, but not after `deadline_ms`, in the clock's milliseconds.
-pub fn Client.flush(l: Client, deadline_ms: u64) -> bool needs { std.sys.Clock } {
+pub fn Client.flush(c: Client, deadline_ms: u64) -> bool needs { std.sys.Clock } {
     // It never had to start.
-    if l.last_request_id == 0 { return true }
-    l.client_end.flush(
+    if c.last_request_id == 0 { return true }
+    c.client_end.flush(
         deadline_ms, { flush_id => shell.sessions.Request { request_id: .new(0), body: .Flush(flush_id) } }
     )
 }
 priv const BUSY_REASON: str = "there is too much to do"
-/// The answer to one that starts a program. What was typed and got lost is told as such by `ReconnectState`.
-priv fn refusal_update(asked: shell.sessions.Request, reason: str) -> shell.sessions.ServerMessage {
-    match asked.body {
-        .Open { group, .. } => .Refused { request_id: asked.request_id, group: group.clone(), reason: reason.clone() }
+/// The answer to a request that starts a program. `ReconnectState` reports typed text that got lost.
+priv fn refusal_update(request: shell.sessions.Request, reason: str) -> shell.sessions.ServerMessage {
+    match request.body {
+        .Open { group, .. } => .Refused { request_id: request.request_id, group: group.clone(), reason: reason.clone() }
         .Write { id, text } => .ShellEvent { group: "", id, event: .InputDropped(text.len()) }
         .SetViewport { id, .. } | .Claim(id) | .Clear(id) | .Close(id) | .QueryForeground(id) => {
             .ShellEvent { group: "", id, event: .InputDropped(0) }
@@ -72,33 +72,33 @@ priv fn refusal_update(asked: shell.sessions.Request, reason: str) -> shell.sess
     }
 }
 
-pub layer RemoteSessions(held: view Mutex<Client>): shell.sessions.Sessions {
+pub layer RemoteSessions(client: view Mutex<Client>): shell.sessions.Sessions {
     fn open(group: str, command: shell.Command, stdio: shell.sessions.Stdio) -> core.RequestId {
-        held.with { mut l => l.send_request(.Open { group: group.clone(), command: command.clone(), stdio }) }
+        client.with { mut c => c.send_request(.Open { group: group.clone(), command: command.clone(), stdio }) }
     }
     fn write(id: shell.Id, text: str) {
-        let _ = held.with { mut l => l.send_request(.Write { id, text: text.clone() }) }
+        let _ = client.with { mut c => c.send_request(.Write { id, text: text.clone() }) }
     }
     /// Only the last of these counts.
-    fn viewport(id: shell.Id, viewport: shell.sessions.Viewport) {
-        held.with { mut l =>
-            l.client_end.send_latest(shell.sessions.Request {
+    fn set_viewport(id: shell.Id, viewport: shell.sessions.Viewport) {
+        client.with { mut c =>
+            c.client_end.send_latest(shell.sessions.Request {
                 request_id: .new(0), body: .SetViewport { id, viewport }
             }, { old =>
                 old.body is .SetViewport { id: before, .. } && before == id
             })
         }
     }
-    fn claim(id: shell.Id) { let _ = held.with { mut l => l.send_request(.Claim(id)) } }
-    fn clear(id: shell.Id) { let _ = held.with { mut l => l.send_request(.Clear(id)) } }
-    fn close(id: shell.Id) { let _ = held.with { mut l => l.send_request(.Close(id)) } }
-    fn query_foreground(id: shell.Id) { let _ = held.with { mut l => l.send_request(.QueryForeground(id)) } }
-    fn subscribe(groups: Vec<str>) { let _ = held.with { mut l => l.send_request(.Subscribe(groups.clone())) } }
+    fn claim(id: shell.Id) { let _ = client.with { mut c => c.send_request(.Claim(id)) } }
+    fn clear(id: shell.Id) { let _ = client.with { mut c => c.send_request(.Clear(id)) } }
+    fn close(id: shell.Id) { let _ = client.with { mut c => c.send_request(.Close(id)) } }
+    fn query_foreground(id: shell.Id) { let _ = client.with { mut c => c.send_request(.QueryForeground(id)) } }
+    fn subscribe(groups: Vec<str>) { let _ = client.with { mut c => c.send_request(.Subscribe(groups.clone())) } }
     fn adopt(group: str, from: str) {
-        let _ = held.with { mut l => l.send_request(.Adopt { group: group.clone(), from: from.clone() }) }
+        let _ = client.with { mut c => c.send_request(.Adopt { group: group.clone(), from: from.clone() }) }
     }
-    fn close_groups(from: str) { let _ = held.with { mut l => l.send_request(.CloseGroups(from.clone())) } }
-    fn take_messages() -> Vec<shell.sessions.ServerMessage> { held.with { mut l => l.client_end.take_events() } }
+    fn close_groups(from: str) { let _ = client.with { mut c => c.send_request(.CloseGroups(from.clone())) } }
+    fn take_messages() -> Vec<shell.sessions.ServerMessage> { client.with { mut c => c.client_end.take_events() } }
 }
 
 /// What is lost when the server is: its shells are gone with it.
@@ -184,8 +184,8 @@ impl remote.ReconnectState<shell.sessions.Request, shell.sessions.ServerMessage>
         out
     }
 }
-/// Passes on what comes through the line until it is closed. The first stream is in `first_connection`. If that is
-/// empty, the program starts with the first thing that is asked of it.
+/// Forwards requests and messages until the channel is closed. If `first_connection` is empty, the program starts with
+/// the first request.
 pub fn run_proxy_worker(
     worker_end: std.sync.Channel<worker.WorkerEnd<shell.sessions.Request, shell.sessions.ServerMessage>>
     program: remote.Program

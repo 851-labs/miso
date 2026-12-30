@@ -26,7 +26,7 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
 
-`./b test pkg/disk --tag real-watch` runs the tests that hear of changes from macOS itself, and so does `apps/blocks/plugins/file-explorer/server/browser`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.MacWatchCalls(.Looks)`, which looks by itself.
+`./b test pkg/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/blocks/plugins/file-explorer/server/browser`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.MacWatchCalls(.Looks)`, which looks by itself.
 
 `./b test` runs all tests as groups side by side, see `tools/test_all`. Each group has a store of its own, so its first run compiles everything. After a change, test what you touched and leave this for the end.
 

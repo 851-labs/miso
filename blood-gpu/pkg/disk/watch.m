@@ -187,7 +187,7 @@ void disk_watch_told(uint64_t handle, const uint8_t *paths, size_t length, uint3
 
 // Has the kernel tell of these too, besides the folders of the watch: files, and folders with the names in them, by
 // their real paths, each with a 0 after it. In place of those before, and only the first of many.
-void disk_watch_mind(uint64_t handle, const uint8_t *paths, size_t length) {
+void disk_watch_paths(uint64_t handle, const uint8_t *paths, size_t length) {
     @autoreleasepool {
         MisoFolderWatch *w = watch_of(handle);
         NSString *all = [[NSString alloc] initWithBytes:paths length:length encoding:NSUTF8StringEncoding];

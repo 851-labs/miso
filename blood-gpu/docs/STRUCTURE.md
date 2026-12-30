@@ -49,7 +49,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, `pkg/kit/gutter.blood` and `pkg/kit/code_color.blood` |
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the number that ties an answer to its request |
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/dev_tools/start.blood` |
-| A worker in another process | `pkg/remote`: the connection to it, the hello of both sides, and what happens when it is lost |
+| A worker in another process | `pkg/remote`: the connection to it, the handshake, and what happens when it is lost |
 | Random tests, and how a failure gets short | `pkg/random_tests`, and “Random steps” below |
 | What every app does when it is asked to quit | `pkg/quitting` |
 | The guard before an app that is tried out gets to real files | `pkg/sandbox` |
@@ -227,7 +227,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/file_icons` | The sets of icons that a person can choose for files and folders | `pierre_icons`, `material_icons`, `kit` |
 | `pkg/interface_icons` | A few symbols of our own, for what no SF Symbol shows | `kit` and `ui` in tests |
 | `pkg/quitting` | Quitting an app that still has something to do: it waits a little, then asks | `core`, `ui` |
-| `pkg/block` | What a tool that fills a pane says to the app around it: its name, commands, toolbar and wishes | `kit`, `ui` |
+| `pkg/block` | What a tool that fills a pane says to the app around it: its name, commands, toolbar and requests | `kit`, `ui` |
 | `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `kit`, `text`, `ui`, and `random_tests` in tests |
 | `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `text`, `ui`, and `random_tests` in tests |
 | `pkg/kit` | Our tokens and controls | `terminal`, `text`, `ui`, and `appkit` and `random_tests` in tests |
@@ -238,19 +238,19 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.wire_tests` in tests |
 | `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `shell.sessions`, `terminal`, `kit`, `ui`, `text_rules` |
 | `pkg/shell/live` | Those programs on this Mac, and what they say over a connection | `shell`, `worker`, `remote` |
-| `pkg/shell/sessions` | Shells that a server keeps for windows that come and go: what they ask and hear, and what is on each screen | `core`, `shell`, `terminal`, `remote.wire_tests` in tests |
-| `pkg/shell/client` | The app’s end of the way to them | `core`, `shell`, `shell.sessions`, `worker`, `remote`, `terminal` in tests |
+| `pkg/shell/sessions` | Shells that a server keeps for windows that come and go: their requests, the messages of the server, and what is on each screen | `core`, `shell`, `terminal`, `remote.wire_tests` in tests |
+| `pkg/shell/client` | The client of an app for them | `core`, `shell`, `shell.sessions`, `worker`, `remote`, `terminal` in tests |
 | `pkg/shell/server` | The program that runs them, for all apps | `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
-| `pkg/shell/remote` | The app’s end of that connection | `shell`, `worker`, `remote` |
+| `pkg/shell/remote` | The client of an app for that connection | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
-| `pkg/disk` | Moving files without taking the place of others, and the Trash | nothing |
+| `pkg/disk` | Moving files without replacing others, the Trash, and watching folders for changes | nothing |
 | `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |
 | `pkg/updates` | New versions of an app: which releases there are, and what is said about them | nothing |
 | `pkg/updates/live` | Finds, downloads and checks a new version on GitHub, and puts it in the place of the app | `updates`, `worker`, `private_files` |
 | `pkg/updates/notice` | What an app says about them: the command, the button and the answers | `updates`, `ui` |
 | `pkg/worker` | A queue to a worker in the background, and what comes back from it | nothing |
 | `pkg/remote` | A `worker.ClientEnd` whose worker is in another process, over a connection | `worker` |
-| `pkg/remote/daemon` | A server that goes on without the app that started it, and the way to it | `remote`, `worker`, `private_files` |
+| `pkg/remote/daemon` | A server that goes on without the app that started it, and how an app connects to it | `remote`, `worker`, `private_files` |
 | `pkg/random_tests` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
 | `pkg/remote/wire_tests` | For tests: what two processes say to each other, as bytes and back | nothing |
 | `pkg/sandbox` | Which folders an app may use while someone tries it out: throwaway ones, and never a real home | `text_rules` |

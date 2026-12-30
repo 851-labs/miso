@@ -6,7 +6,7 @@
 
 // The program that has the terminal `fd` in `name`, and the folder that `shell` is in, each with a 0 at its end. Gives
 // the process group of that program, or 0 when nobody knows.
-int32_t shell_front(int32_t fd, int32_t shell, uint8_t *name, uint64_t name_cap, uint8_t *folder, uint64_t folder_cap) {
+int32_t shell_foreground(int32_t fd, int32_t shell, uint8_t *name, uint64_t name_cap, uint8_t *folder, uint64_t folder_cap) {
     if (!name || name_cap == 0 || !folder || folder_cap == 0) return 0;
     name[0] = folder[0] = 0;
     struct proc_vnodepathinfo at;
