@@ -1,6 +1,6 @@
 # Changelog of Miso Code
 
-## Unreleased
+## 0.5.0 · 2026-12-30
 
 - In a theme of your own, the titles of dialogs have its font, and dialogs and cards its corners.
 - Claude Code stays open between the messages of a chat, so it answers a follow-up sooner. What it runs in the background, such as a dev server or a subagent, goes on after its answer, also when you close the window.
