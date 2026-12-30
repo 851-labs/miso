@@ -48,7 +48,7 @@ A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` an
 
 ## Bringing work to main
 
-Main takes only pull requests. `./b ship` makes one of the commits of your worktree, merges it as one commit, and puts the worktree on the new main. Without a title it takes the one of your only commit. `--no-merge` leaves the pull request open for somebody to look at.
+Main takes only pull requests. `./b ship` makes one of the commits of your worktree, merges it as one commit, and puts the worktree on the new main. Without a title it takes the one of your only commit. `--no-merge` leaves the pull request open for somebody to look at. It refuses a branch in which files are again as main had them before, because then a merge has thrown away the work of others. `--reverts` is for whoever means that.
 
 GitHub runs no checks. The hook `.githooks/pre-push` runs them here before every push: `./b check`, `./b style`, and the tests in the folders of the changed files. A change of more than 40 files runs no tests, so run those of its packages first. Any command of `./b` tells git where the hook is.
 
