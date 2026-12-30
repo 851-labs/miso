@@ -33,8 +33,8 @@ priv linear struct AgentConnection {
     /// When it last said something.
     last_output_ms: u64
     /// Its server, once its program said where that is, and what that says since then.
-    opencode_server: Option<miso_code.server.opencode_http.Site> = .None
-    event_streams: Vec<miso_code.server.opencode_http.Ear> = []
+    opencode_server: Option<miso_code.server.opencode_http.OpenCodeServer> = .None
+    event_streams: Vec<miso_code.server.opencode_http.EventStream> = []
     /// The turn has its end, and the program has until then to be gone too.
     is_over: bool = false
     exit_deadline_ms: u64 = 0
@@ -43,7 +43,7 @@ priv linear struct AgentConnection {
 }
 priv fn AgentConnection.close(move c: AgentConnection) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let AgentConnection { process, event_streams, .. } = move c
-    for stream in move event_streams { miso_code.server.opencode_http.Ear.close(move stream) }
+    for stream in move event_streams { miso_code.server.opencode_http.EventStream.close(move stream) }
     miso_code.server.agent_process.AgentProcess.close(move process)
 }
 
@@ -54,7 +54,7 @@ fn follow_agent(
     move process: miso_code.server.agent_process.AgentProcess, password: str
 ) -> RunResult needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, miso_code.server.state.Signals
-    miso_code.server.images.PictureCalls
+    miso_code.server.images.ImageCalls
 } {
     let adapter = miso_code.server.harness.Talk.new(request)
     for id in sent_steer_ids(process) { adapter.gave(id, message_id_seed(request.name, id)) }
@@ -105,7 +105,7 @@ priv fn AgentConnection.should_kill(
         let last = c.adapter.farewell()
         if c.is_over || last.answer.is_empty() && last.calls.is_empty() { return true }
         c.interrupt_deadline_ms = now + INTERRUPT_TIMEOUT_MS
-        if c.opencode_server is .Some(there) { let _ = there.ask_all(last.calls, mut c.adapter) }
+        if c.opencode_server is .Some(there) { let _ = there.send_all(last.calls, mut c.adapter) }
         if !c.process.send("farewell", last.answer) { return true }
     }
     c.interrupt_deadline_ms > 0 && now > c.interrupt_deadline_ms || c.is_over && now > c.exit_deadline_ms
@@ -117,7 +117,7 @@ priv fn AgentConnection.send_waiting_messages(
     turn: miso_code.server.state.TurnJob
 ) needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, miso_code.server.state.Signals
-    miso_code.server.images.PictureCalls
+    miso_code.server.images.ImageCalls
 } {
     if !c.has_caught_up || c.is_over || !c.adapter.can_steer() { return }
     for one in miso_code.server.state.take_steer_messages(server, turn.run_id) {
@@ -129,11 +129,13 @@ priv fn AgentConnection.send_waiting_messages(
         // Nobody has read it, so it can be the next turn.
         if !c.process.send(steer_key(one.id), output.answer) { outputs = [c.adapter.declined(one.id)] }
         if c.opencode_server is .Some(there) {
-            let results = there.ask_all(output.calls, mut c.adapter)
+            let results = there.send_all(output.calls, mut c.adapter)
             // Without an answer it may have it all the same.
-            if results.end is .Refused(_) { outputs = [c.adapter.declined(one.id)] }
-            if results.end is .Silent { outputs.push(miso_code.server.opencode_http.unreachable(c.title)) }
-            outputs.append_move(results.words)
+            if results.outcome is .Refused(_) { outputs = [c.adapter.declined(one.id)] }
+            if results.outcome is .NoResponse {
+                outputs.push(miso_code.server.opencode_http.unreachable_error(c.title))
+            }
+            outputs.append_move(results.outputs)
         }
         miso_code.server.state.apply_output(server, turn.run_id, outputs)
     }
@@ -144,7 +146,7 @@ priv fn AgentConnection.read_output(
 ) -> miso_code.server.agent_process.ReadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if c.event_streams.len() == 0 { return c.process.read(mut c.output) }
     let before = c.output.len()
-    match try c.event_streams[0].more(mut c.output, EVENT_WAIT_NS) {
+    match try c.event_streams[0].read(mut c.output, EVENT_WAIT_NS) {
         // It also comes back when its time is up.
         .Ok(is_more) => if !is_more { .Ended } else if c.output.len() == before { .Empty } else { .Data }
         .Err(e) => if e.kind == .TimedOut { .Empty } else { .Ended }
@@ -168,11 +170,11 @@ priv fn AgentConnection.handle_lines(
         if c.event_streams.len() == 0 { c.bytes_read += size }
         if c.transport is .Http && c.opencode_server is .None {
             let port = miso_code.server.harness.site_port(all) ?? continue
-            if !c.connect_event_stream(port) { outputs.push(miso_code.server.opencode_http.unreachable(c.title)) }
+            if !c.connect_event_stream(port) { outputs.push(miso_code.server.opencode_http.unreachable_error(c.title)) }
             continue
         }
         let line = if c.opencode_server is .None { all.clone() } else {
-            miso_code.server.opencode_http.event_of(all) ?? continue
+            miso_code.server.opencode_http.event_json(all) ?? continue
         }
         let w = c.adapter.hear(line)
         // If it doesn't listen any more, it is about to end, and that is noticed.
@@ -182,11 +184,11 @@ priv fn AgentConnection.handle_lines(
         if ends_turn(w) { c.is_over = true }
         if c.bytes_read > c.bytes_saved || c.transport is .Http { outputs.push(move w) }
         if c.opencode_server is .Some(there) {
-            let results = there.ask_all(calls, mut c.adapter)
-            outputs.append_move(results.words)
-            match results.end {
+            let results = there.send_all(calls, mut c.adapter)
+            outputs.append_move(results.outputs)
+            match results.outcome {
                 .Done => {}, .Refused(why) => outputs.push(c.adapter.refused(why))
-                .Silent => outputs.push(miso_code.server.opencode_http.unreachable(c.title))
+                .NoResponse => outputs.push(miso_code.server.opencode_http.unreachable_error(c.title))
             }
         }
     }
@@ -196,8 +198,8 @@ priv fn AgentConnection.handle_lines(
 priv fn AgentConnection.connect_event_stream(
     mut c: AgentConnection, port: u16
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
-    let found = miso_code.server.opencode_http.Site { port, password: c.password.clone() }
-    let is_there = match move try found.listen() {
+    let found = miso_code.server.opencode_http.OpenCodeServer { port, password: c.password.clone() }
+    let is_there = match move try found.open_events() {
         .Ok(stream) => {
             c.event_streams.push(move stream)
             true
@@ -214,13 +216,13 @@ priv fn AgentConnection.report_output(
     data: str
     move outputs: Vec<miso_code.server.harness.Word>
 ) needs {
-    std.sys.Clock, std.sys.Fs, miso_code.server.state.Signals, miso_code.server.images.PictureCalls
+    std.sys.Clock, std.sys.Fs, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
 } {
     if outputs.is_empty() { return }
     let outputs = move outputs
     // The next turn of the chat may have begun already, and nothing late belongs to that.
     if c.exit_deadline_ms > 0 { for i in 0..outputs.len() { outputs[i].events.clear() } }
-    miso_code.server.images.keep_pictures(data, turn.chat, mut outputs)
+    miso_code.server.images.save_tool_images(data, turn.chat, mut outputs)
     miso_code.server.state.apply_output(
         server, turn.run_id, outputs, if c.transport.can_resume() { c.bytes_read } else { 0 }
     )
@@ -247,14 +249,14 @@ priv fn prepare_steer(
     turn: miso_code.server.state.TurnJob
     one: miso_code.shared.conversation.Waiting
 ) -> Option<miso_code.server.harness.Order> needs {
-    std.sys.Fs, miso_code.server.state.Signals, miso_code.server.images.PictureCalls
+    std.sys.Fs, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
 } {
     if save_chat(server, writer, turn.chat) is .Some(_) { return .None }
     let request = miso_code.server.harness.Order { text: one.message.text.clone(), files: [], ..turn.request.clone() }
     if one.message.files.is_empty() { return .Some(request) }
     let data = writer.with { p => p.data_folder() }
     let (stored_files, attachments) = (
-        try miso_code.server.images.give(data, turn.chat, one.message.files, request.harness)
+        try miso_code.server.images.prepare_attachments(data, turn.chat, one.message.files, request.harness)
     ).ok() ?? return .None
     request.files = attachments
     miso_code.server.state.set_message_files(server, .new(turn.chat), one.id, stored_files)

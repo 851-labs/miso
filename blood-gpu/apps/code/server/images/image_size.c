@@ -12,10 +12,10 @@ static uint32_t number_in(CFDictionaryRef all, CFStringRef key) {
 
 // An update replaces the folder of a server that runs. ImageIO asks for the main bundle, which is then nowhere to be
 // found, and crashes. Once found it stays known, so the server looks for it when it starts.
-void miso_code_know_bundle(void) { (void)CFBundleGetMainBundle(); }
+void miso_code_load_bundle_info(void) { (void)CFBundleGetMainBundle(); }
 
 // `size` gets the width and the height in pixels. False if there is no image that this Mac can read.
-bool miso_code_picture_size(const uint8_t *path, uint64_t len, uint32_t *size, uint64_t room) {
+bool miso_code_image_size(const uint8_t *path, uint64_t len, uint32_t *size, uint64_t room) {
     if (room < 2) return false;
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, path, (CFIndex)len, false);
     CGImageSourceRef file = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
