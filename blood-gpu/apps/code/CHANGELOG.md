@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fixed: icons were up to a pixel off the middle of their buttons, such as the plus of the message box. All of them are in the exact middle now.
+- Fixed: shortcuts in the command palette and the times in the sidebar sat higher than the names beside them.
 - Control-J and Control-K move down and up in the command palette, in lists with a search and in menus, like Control-N and Control-P.
 - Beside the buttons under an answer you see when it was finished, such as “2 minutes ago” or “Yesterday at 14:05”.
 - While an agent works, the line at the end says what goes on, such as “Running a command · 12s”. It also comes back when the agent goes on after a short update, where the chat used to look stuck.
