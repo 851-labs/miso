@@ -86,7 +86,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `file_explorer.client.system.Clipboard` | copy files, find out whether there are some to paste, and which | |
 | `file_explorer.client.system.Drags` | lift files off a window | how each drag ended |
 | `file_explorer.client.system.Sharing` | offer the ways to share files | whether one was chosen |
-| `file_explorer.client.thumbnails.Service` | where pictures of files come from | the source, which every picture names when it is drawn |
+| `file_explorer.client.thumbnails.Thumbnails` | where pictures of files come from | the source, which every picture names when it is drawn |
 | `miso_code.shared.conversation.ChatService` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 
 ## A worker in another process
