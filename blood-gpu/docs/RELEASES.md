@@ -17,13 +17,36 @@ The tag is `code-v0.4.0` and the files are `Miso-Code-0.4.0.zip`, for the app it
 
 A release can't be changed after that. When something is wrong with it, make another one.
 
+## Snapshots
+
+Whoever chooses “Snapshot” as the Update Channel in the settings gets the newest work on `main`, without waiting for a release. The workflow **Snapshot** makes one for each app once an hour at most:
+
+1. `snapshot-plan.sh` looks whether a file that goes into the app differs from its last snapshot and its last release. `changed.sh` finds those files by the packages of the app. If none does, the run ends there.
+2. The tests of the app have to pass. It is built, and signed like a release, but only the app goes to Apple and there is no disk image. Apple asks for no more than 75 of these a day, for all apps together.
+3. `publish-snapshot.sh` makes a release with the mark “Pre-release”, so it is never the latest, and writes the list of snapshots on the branch `snapshots`, which has nothing else. A release can’t be changed, so the list can’t be in one.
+4. `delete-old-snapshots.sh` keeps the last 20 of the app.
+
+The version is `0.4.1-snapshot.2728`: it leads to 0.4.1, the one after the last release, and is the commit with that number. It is newer than 0.4.0, and 0.4.1 is newer than it. An app on this channel looks every hour, and takes a finished version too when that is newer. On the way back to Stable the snapshot stays until a newer finished version is out, because an older app may not understand its data.
+
+The hourly runs do nothing until the variable `SNAPSHOTS` of the repository is `on`:
+
+```sh
+gh variable set SNAPSHOTS --body on
+```
+
+Without it, one can be made by hand, or tried without `publish`:
+
+```sh
+gh workflow run snapshot.yml -f app=code -f publish=true
+```
+
 ## Who signs it
 
-The job `sign` uses the Developer ID of our team from the environment `mac-preview-signing`, which only `main` can use. It needs the secrets `APPLE_CERTIFICATE_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY_BASE64`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER_ID`, and the variable `APPLE_TEAM_ID`. Nothing that we build runs in that job.
+The job `sign` of both workflows uses the Developer ID of our team from the environment `mac-preview-signing`, which only `main` can use. It needs the secrets `APPLE_CERTIFICATE_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY_BASE64`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER_ID`, and the variable `APPLE_TEAM_ID`. Nothing that we build runs in that job.
 
 ## How an app brings itself up to date
 
-`pkg/updates` is for any app. A little after the start and every four hours it reads that list, unless Automatic Updates is off. It downloads a newer version of itself into the app's own folder. There it checks:
+`pkg/updates` is for any app. A little after the start and every four hours it reads that list, unless Automatic Updates is off. On the channel for snapshots it reads theirs too, and every hour. It downloads a newer version of itself into the app's own folder. There it checks:
 
 - the size and the SHA-256 in the list,
 - that it is this app, with that version,

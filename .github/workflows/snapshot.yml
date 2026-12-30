@@ -1,0 +1,172 @@
+# Makes a snapshot of one app from the tip of main, once an hour when something that goes into it changed. See
+# blood-gpu/docs/RELEASES.md.
+#
+# The jobs keep apart what those of release.yml do. Our code runs only in `build`, which has no secrets. `sign` has them.
+# It runs only scripts/release and scripts/sign-app.sh, and never starts the app. `publish` may write to the repository,
+# and only passes the files on.
+name: Snapshot
+run-name: Snapshot ${{ inputs.app || (github.event.schedule == '17 * * * *' && 'code' || 'text') }}${{ (github.event_name == 'schedule' || inputs.publish) && ' ' || ' (trial)' }}
+
+on:
+  # By itself only while the variable SNAPSHOTS of the repository is "on". Each app has its own minute.
+  schedule:
+    - cron: "17 * * * *" # code
+    - cron: "47 * * * *" # text
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Which app
+        type: choice
+        options: [code, text]
+        required: true
+      publish:
+        description: Publish it. Without this it is built, signed and checked by Apple, and stays here for a day
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snapshot-${{ inputs.app || (github.event.schedule == '17 * * * *' && 'code' || 'text') }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: blood-gpu
+
+env:
+  APP: ${{ inputs.app || (github.event.schedule == '17 * * * *' && 'code' || 'text') }}
+  # The one that ./b is used with. See docs/RELEASES.md.
+  DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.SNAPSHOTS == 'on')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      is_needed: ${{ steps.plan.outputs.is_needed }}
+      name: ${{ steps.plan.outputs.name }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      file: ${{ steps.plan.outputs.file }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The tags, the branch with the list, and how many commits there are.
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        run: |
+          sh scripts/release/snapshot-plan.sh "$APP" >"$RUNNER_TEMP/plan"
+          cat "$RUNNER_TEMP/plan"
+          cat "$RUNNER_TEMP/plan" >>"$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.is_needed == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The number of the build is how many commits there are.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test
+        run: |
+          xcrun --sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+          ./b test "apps/$APP"
+      - name: Build
+        run: |
+          sh scripts/release/set-version.sh "$APP" "$VERSION"
+          ./b app "$APP"
+          ditto -c -k --keepParent "build/$NAME.app" "$RUNNER_TEMP/unsigned.zip"
+        env:
+          NAME: ${{ needs.plan.outputs.name }}
+          VERSION: ${{ needs.plan.outputs.version }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/unsigned.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  sign:
+    needs: [plan, build]
+    environment:
+      name: mac-preview-signing
+      deployment: false
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /blood-gpu/scripts/release/
+            /blood-gpu/scripts/sign-app.sh
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/unsigned
+      - name: Get the certificate
+        run: sh scripts/release/keychain.sh "$RUNNER_TEMP/keys"
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+      - name: Sign it and have Apple look at it
+        run: |
+          ditto -x -k "$RUNNER_TEMP/unsigned/unsigned.zip" "$RUNNER_TEMP/app"
+          sh scripts/release/make.sh "$RUNNER_TEMP/app/$NAME.app" "$FILE" "$RUNNER_TEMP/out" --zip-only
+        env:
+          NAME: ${{ needs.plan.outputs.name }}
+          FILE: ${{ needs.plan.outputs.file }}
+          TEAM: ${{ vars.APPLE_TEAM_ID }}
+          KEYCHAIN_FOLDER: ${{ runner.temp }}/keys
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: snapshot
+          path: ${{ runner.temp }}/out
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, sign]
+    if: github.event_name == 'schedule' || inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    # Each carries the list on from the one before, so only one is published at a time.
+    concurrency:
+      group: snapshot-publish
+      cancel-in-progress: false
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /blood-gpu/scripts/release/
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: snapshot
+          path: ${{ runner.temp }}/out
+      - name: Publish
+        run: sh scripts/release/publish-snapshot.sh "$RUNNER_TEMP/out"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.plan.outputs.name }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          FILE: ${{ needs.plan.outputs.file }}
+      - name: Delete old ones
+        run: sh scripts/release/delete-old-snapshots.sh "$APP"
+        env:
+          GH_TOKEN: ${{ github.token }}
