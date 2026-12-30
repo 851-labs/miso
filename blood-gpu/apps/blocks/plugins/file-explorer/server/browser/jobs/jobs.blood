@@ -36,7 +36,7 @@ enum Step {
     /// From what `RemoveMergedFolder` kept of it.
     RecreateFolder { path: str, empty_copy: str }
     /// With the `version` that it had when the person was asked.
-    DeletePermanently { reason: file_explorer.server.browser.mac.Grave, version: u64 }
+    DeletePermanently { reason: file_explorer.server.browser.mac.DeletionReason, version: u64 }
 }
 struct Transfer {
     from: str
@@ -146,7 +146,7 @@ pub fn SharedState.of(
     recovery: view Mutex<file_explorer.server.browser.storage.RecoveryNote>
 ) -> SharedState from { store, recovery } { SharedState { store, recovery } }
 pub struct JobRunner {
-    priv files: file_explorer.server.browser.mac.MacFiles
+    priv files: file_explorer.server.browser.mac.SandboxHandle
     /// The app's own folder, and this process, for the names of temporary files.
     priv data: str
     priv process: u32
@@ -156,16 +156,17 @@ pub struct JobRunner {
     priv forbids_deletion: bool = false
 }
 pub fn JobRunner.new(
-    files: file_explorer.server.browser.mac.MacFiles, data: str, process: u32, worker_id: u64, forbids_deletion: bool
+    files: file_explorer.server.browser.mac.SandboxHandle, data: str, process: u32, worker_id: u64
+    forbids_deletion: bool
 ) -> JobRunner {
     JobRunner { files, data: data.clone(), process, worker_id, forbids_deletion }
 }
 
 /// Runs a job until it ends or asks.
 fn run_job(s: JobRunner, m: SharedState, move j: Job) needs {
-    std.sys.Fs, std.sys.Clock, worker.Wake, file_explorer.server.browser.mac.Mac,
-    file_explorer.server.browser.mac.Hands, file_explorer.server.browser.mac.Shovel,
-    file_explorer.server.browser.mac.Person, disk.Calls, disk.Trash
+    std.sys.Fs, std.sys.Clock, worker.Wake, file_explorer.server.browser.mac.FileReads,
+    file_explorer.server.browser.mac.FileWrites, file_explorer.server.browser.mac.PermanentDeletion,
+    file_explorer.server.browser.mac.UserEnvironment, disk.Calls, disk.Trash
 } {
     let j = move j
     let request_id = j.request_id
@@ -179,7 +180,7 @@ fn run_job(s: JobRunner, m: SharedState, move j: Job) needs {
                 j.report_progress(s, m, true)
             }
             .Working => {
-                if file_explorer.server.browser.mac.Mac.is_stopped(s.files, request_id.number) { break }
+                if file_explorer.server.browser.mac.FileReads.is_stopped(s.files, request_id.number) { break }
                 let step = j.steps.pop() catch { std.NotFound {} => break }
                 let path = step.path()
                 j.progress.current_name = file_explorer.shared.browser.display_name(text_rules.file_name(path))
@@ -192,12 +193,12 @@ fn run_job(s: JobRunner, m: SharedState, move j: Job) needs {
                 s.check_step(mut j, path, done)
             }
             .HasQuestion { conflict, question } => {
-                if file_explorer.server.browser.mac.Mac.is_stopped(s.files, request_id.number) { break }
+                if file_explorer.server.browser.mac.FileReads.is_stopped(s.files, request_id.number) { break }
                 s.save_origins(m, mut j)
                 j.state = .AwaitingAnswer(move conflict)
                 // It has to be put aside before anyone can answer.
                 m.park(move j, question)
-                if !file_explorer.server.browser.mac.Mac.is_stopped(s.files, request_id.number) { return }
+                if !file_explorer.server.browser.mac.FileReads.is_stopped(s.files, request_id.number) { return }
                 // The stop can have come just before that, and found nothing to take up.
                 j = s.unpark(m, request_id) ?? return
             }
@@ -205,26 +206,26 @@ fn run_job(s: JobRunner, m: SharedState, move j: Job) needs {
             .AwaitingAnswer(_) => break
             // This can lead to another question, as a step can.
             .Answered { conflict, choice } => {
-                if file_explorer.server.browser.mac.Mac.is_stopped(s.files, request_id.number) { break }
+                if file_explorer.server.browser.mac.FileReads.is_stopped(s.files, request_id.number) { break }
                 let done = try s.apply_answer(m, mut j, conflict, choice)
                 s.check_step(mut j, conflict.transfer.from, done)
             }
         }
     }
-    if file_explorer.server.browser.mac.Mac.is_stopped(s.files, request_id.number) { j.outcome.is_stopped = true }
+    if file_explorer.server.browser.mac.FileReads.is_stopped(s.files, request_id.number) { j.outcome.is_stopped = true }
     s.finish_job(m, move j)
 }
 /// What a stopped job leaves half done was cleaned up, and is no error.
 priv fn JobRunner.check_step(
     s: JobRunner, mut j: Job, path: str, done: Result<(), file_explorer.shared.browser.FileErrorKind>
-) needs { file_explorer.server.browser.mac.Mac } {
-    if done is .Err(why) && !file_explorer.server.browser.mac.Mac.is_stopped(s.files, j.request_id.number) {
+) needs { file_explorer.server.browser.mac.FileReads } {
+    if done is .Err(why) && !file_explorer.server.browser.mac.FileReads.is_stopped(s.files, j.request_id.number) {
         j.add_error(path, why)
     }
 }
 priv fn JobRunner.finish_job(
     s: JobRunner, m: SharedState, move j: Job
-) needs { std.sys.Fs, worker.Wake, file_explorer.server.browser.mac.Mac } {
+) needs { std.sys.Fs, worker.Wake, file_explorer.server.browser.mac.FileReads } {
     let j = move j
     let request_id = j.request_id
     s.save_origins(m, mut j)
@@ -245,7 +246,7 @@ priv fn JobRunner.finish_job(
     }
     let out = j.outcome.clone()
     out.can_undo = !j.undo_steps.is_empty()
-    file_explorer.server.browser.mac.Mac.forget(s.files, request_id.number)
+    file_explorer.server.browser.mac.FileReads.cancel(s.files, request_id.number)
     m.finish(j, out)
 }
 fn Job.add_error(mut j: Job, path: str, why: file_explorer.shared.browser.FileErrorKind) {
@@ -270,7 +271,7 @@ priv fn Job.report_progress(
 /// What can't be written down now is tried again with the next job, and said once.
 priv fn JobRunner.save_origins(
     s: JobRunner, m: SharedState, mut j: Job
-) needs { std.sys.Fs, file_explorer.server.browser.mac.Mac } {
+) needs { std.sys.Fs, file_explorer.server.browser.mac.FileReads } {
     let new = m.store.with({ mut a => a.state.origins.take_unsaved() })
     if new.is_empty() { return }
     let done = try {

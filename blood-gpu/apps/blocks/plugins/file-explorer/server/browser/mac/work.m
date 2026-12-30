@@ -387,7 +387,7 @@ int32_t files_may_go(uint64_t handle, const uint8_t *path, size_t length) {
     }
 }
 
-// Whether another disk has room for something, before it is filled with a part of it. 0, or why not.
+// Whether another disk has room for something, before it is filled with a copy that is not whole. 0, or why not.
 int32_t files_fits(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t length, const uint8_t *folder,
                    size_t folder_length) {
     @autoreleasepool {
@@ -904,8 +904,8 @@ int32_t files_pack(uint64_t handle, uint64_t ticket, const uint8_t *from, size_t
 }
 
 // Deletes for good: one name in an open folder, and all below it. It never goes through a link or to another disk.
-// The numbers of `graves.blood`.
-enum { GRAVE_NAMED, GRAVE_TRASH, GRAVE_PART, GRAVE_MOVED };
+// The numbers of `deletion.blood`.
+enum { DELETE_CONFIRMED, DELETE_IN_TRASH, DELETE_TEMPORARY, DELETE_MOVED };
 typedef struct {
     MisoFiles *files;
     uint64_t ticket, how;
@@ -942,7 +942,7 @@ static int remove_at(Removal *r, int folder, const char *name, const char *path,
     if (fstatat(folder, name, &it, AT_SYMLINK_NOFOLLOW) != 0) return errno;
     if (it.st_dev != r->disk) return EXDEV;
     bool is_folder = S_ISDIR(it.st_mode), changed = false;
-    if (r->how == GRAVE_MOVED) {
+    if (r->how == DELETE_MOVED) {
         if (!is_same(folder, name, &it, copies, copied)) return ESTALE;
         int state = state_of(r->files, r->ticket, path, &it, r->made_up, r->exact);
         if (state == UNSURE && S_ISREG(it.st_mode)) {
@@ -960,7 +960,7 @@ static int remove_at(Removal *r, int folder, const char *name, const char *path,
         if (changed && !is_folder) return ESTALE;
     }
     int own;
-    if (r->how == GRAVE_PART && open_at(folder, name, &it, &own) == 0) {
+    if (r->how == DELETE_TEMPORARY && open_at(folder, name, &it, &own) == 0) {
         strip_rules(own);
         close(own);
     }
@@ -974,7 +974,7 @@ static int remove_at(Removal *r, int folder, const char *name, const char *path,
         if (file >= 0) {
             // It lives on under its other names, as locked as it was.
             if (!first && locked) fchflags(file, it.st_flags);
-            if (!first && r->how == GRAVE_MOVED) forget_name(r->files, r->ticket, &it, file, r->made_up);
+            if (!first && r->how == DELETE_MOVED) forget_name(r->files, r->ticket, &it, file, r->made_up);
             close(file);
         }
     } else {
@@ -1000,22 +1000,22 @@ static int remove_at(Removal *r, int folder, const char *name, const char *path,
     if (first && locked) flags_at(folder, name, it.st_flags);
     return first;
 }
-// `graves.blood` says what may be given to this. 0, or the first thing that went wrong: the rest is gone. `id` is the
+// `deletion.blood` says what may be given to this. 0, or the first thing that went wrong: the rest is gone. `id` is the
 // disk and the file that it has to be, or nothing for any. No folder on the way may be a link.
 int32_t files_remove(uint64_t handle, uint64_t ticket, uint64_t how, const uint8_t *path, size_t length,
                      const uint8_t *copy, size_t copy_length, const uint64_t *id, size_t count) {
     @autoreleasepool {
         NSString *at = text_of(path, length), *other = text_of(copy, copy_length);
-        if (disk_wanted(&id, count) || how > GRAVE_MOVED || (how == GRAVE_MOVED) != (other.length > 0)) return EINVAL;
+        if (disk_wanted(&id, count) || how > DELETE_MOVED || (how == DELETE_MOVED) != (other.length > 0)) return EINVAL;
         MisoFiles *f = files_of(handle);
-        if (f->keeps && how != GRAVE_PART) return EPERM;
+        if (f->keeps && how != DELETE_TEMPORARY) return EPERM;
         Held h, beside = {.folder = -1};
         struct stat parent;
         struct statfs volume;
         int why = hold(f, at.UTF8String, &h);
         if (why) return why;
         bool made_up = held_makes_up(&h);
-        if (how == GRAVE_PART && !item_is_ours(h.name)) why = EPERM;
+        if (how == DELETE_TEMPORARY && !item_is_ours(h.name)) why = EPERM;
         if (id && (id[0] != (uint64_t)(uint32_t)h.it.st_dev || id[1] != number_of(&h.it, made_up))) why = ESTALE;
         if (why == 0 && (fstat(h.folder, &parent) != 0 || fstatfs(h.folder, &volume) != 0)) why = errno;
         // The app and the person need it, also if it was named in an alert.
@@ -1023,8 +1023,8 @@ int32_t files_remove(uint64_t handle, uint64_t ticket, uint64_t how, const uint8
         // Not a disk that is mounted there.
         if (why == 0 && parent.st_dev != h.it.st_dev) why = EXDEV;
         // A Trash of somebody else is not for us to empty.
-        if (why == 0 && how == GRAVE_TRASH && parent.st_uid != geteuid()) why = EPERM;
-        if (why == 0 && how == GRAVE_MOVED) why = hold(f, other.UTF8String, &beside);
+        if (why == 0 && how == DELETE_IN_TRASH && parent.st_uid != geteuid()) why = EPERM;
+        if (why == 0 && how == DELETE_MOVED) why = hold(f, other.UTF8String, &beside);
         if (why == 0) {
             Removal r = {f, ticket, how, h.it.st_dev, made_up, strcmp(volume.f_fstypename, "apfs") == 0};
             why = remove_at(&r, h.folder, h.name, at.UTF8String, beside.folder, beside.folder < 0 ? NULL : beside.name);

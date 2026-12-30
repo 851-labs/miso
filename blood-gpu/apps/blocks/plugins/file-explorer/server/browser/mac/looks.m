@@ -115,7 +115,7 @@ void add_room(MisoNews *into, NSString *path) {
 }
 static void tell_room(MisoFiles *f, MisoLook *l) {
     if (l->folders.count != 1) return;
-    MisoNews *n = [MisoNews kind:NEWS_ROOM ticket:l->ticket];
+    MisoNews *n = [MisoNews kind:NEWS_FREE_SPACE ticket:l->ticket];
     add_room(n, l->folders[0]);
     [f post:n];
 }
@@ -157,7 +157,7 @@ static void follow(MisoFiles *f, MisoLook *l) {
     if ([l->folders[0] isEqualToString:@(now)]) return;
     l->folders[0] = @(now);
     watch(l);
-    MisoNews *n = [MisoNews kind:NEWS_WENT ticket:l->ticket];
+    MisoNews *n = [MisoNews kind:NEWS_MOVED ticket:l->ticket];
     [n chars:now];
     [f post:n];
     // Between the two watches nobody listened.
@@ -283,13 +283,13 @@ void files_told(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t le
 }
 
 // Whose files these are. The numbers of `mac.blood`.
-enum { BOX, KEPT_BOX, PERSON, AS_IF_PERSON };
+enum { OWNER_TRIAL, OWNER_TRIAL_NO_DELETION, OWNER_USER, OWNER_SIMULATED_USER };
 // 0 without folders to stay in. `hearing` is one of `HEAR_…`.
 uint64_t files_new(const uint8_t *folders, size_t length, uint64_t hearing, uint64_t whose) {
     @autoreleasepool {
-        if (whose > AS_IF_PERSON) return 0;
+        if (whose > OWNER_SIMULATED_USER) return 0;
         NSString *named = text_of(folders, length);
-        NSMutableData *sandbox = whose < PERSON ? fence_make(named) : fence_make_own(named, whose == AS_IF_PERSON);
+        NSMutableData *sandbox = whose < OWNER_USER ? fence_make(named) : fence_make_own(named, whose == OWNER_SIMULATED_USER);
         if (!sandbox) return 0;
         // Each folder on the way down is held open, and an app from the Finder starts with 256 files.
         struct rlimit most;
@@ -300,8 +300,8 @@ uint64_t files_new(const uint8_t *folders, size_t length, uint64_t hearing, uint
         MisoFiles *f = [MisoFiles new];
         f->sandbox = sandbox;
         f->shown = fence_make_shown();
-        f->keeps = whose != BOX;
-        f->whole = whose >= PERSON;
+        f->keeps = whose != OWNER_TRIAL;
+        f->whole = whose >= OWNER_USER;
         f->hearing = hearing;
         f->rest = [NSCondition new];
         f->news = [NSMutableArray new];
@@ -355,7 +355,7 @@ void files_look(uint64_t handle, uint64_t ticket, const uint8_t *paths, size_t l
                     l->own = open(l->folders[0].UTF8String, O_EVTONLY | O_CLOEXEC);
                     if (l->own >= 0) feel(l);
                     if (![l->folders[0] isEqualToString:asked[0]]) {
-                        MisoNews *n = [MisoNews kind:NEWS_WENT ticket:ticket];
+                        MisoNews *n = [MisoNews kind:NEWS_MOVED ticket:ticket];
                         [n chars:l->folders[0].UTF8String];
                         [f post:n];
                     }
@@ -465,7 +465,7 @@ void files_stop(uint64_t handle) {
 }
 // Whoever waits for news wakes up.
 void files_nudge(uint64_t handle) {
-    @autoreleasepool { [files_of(handle) post:[MisoNews kind:NEWS_ASKED ticket:0]]; }
+    @autoreleasepool { [files_of(handle) post:[MisoNews kind:NEWS_RESOLVED ticket:0]]; }
 }
 // What still runs has its own hold on it.
 void files_free(uint64_t handle) {

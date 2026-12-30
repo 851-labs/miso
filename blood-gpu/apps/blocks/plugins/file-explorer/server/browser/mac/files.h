@@ -1,4 +1,4 @@
-// Shared by the parts of `files.blood`'s native side. Nothing here is global: everything belongs to a `MisoFiles`.
+// Shared by the parts of `mac.blood`'s native side. Nothing here is global: everything belongs to a `MisoFiles`.
 #pragma once
 #include <Foundation/Foundation.h>
 #include <errno.h>
@@ -6,32 +6,32 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 
-// What a piece of news is. In the order of `Kind` in `news.blood`.
+// What a piece of news is. In the order of `DiskEventKind` in `events.blood`.
 enum {
     NEWS_LISTED = 1,   // items; `extra` is 1 for the last piece, plus 2 when a whole folder is read once more
     NEWS_CHANGED = 2,  // items, and those that are gone, which have only a path
-    NEWS_WENT = 3,     // the text is the new path
+    NEWS_MOVED = 3,    // the text is the new path
     NEWS_FAILED = 4,   // `extra` is the number of what went wrong
     NEWS_FOUND = 5,    // one item
     NEWS_DETAILS = 6,  // one item, other numbers and texts: `files_details`
     NEWS_MEASURED = 7, // size, size on the disk, items
     NEWS_VOLUMES = 8,  // an item for each volume, and as many numbers: what it is
-    NEWS_ROOM = 9,     // free, total
+    NEWS_FREE_SPACE = 9, // free, total
     NEWS_COPIED = 10,  // bytes and items of a job so far
     NEWS_DONE = 11,    // opened or ejected
     NEWS_APPS = 12,    // path and title of each, with a 0 after both; `extra` is 1 if the first is the usual one
-    NEWS_ASKED = 13,   // nothing in it: whoever waits has something else to look at
+    NEWS_RESOLVED = 13, // nothing in it: whoever waits has something else to look at
     NEWS_SAVED = 14,   // one item, and texts: the question and where it looks; `extra` is 1 if nothing else is in it
 };
-// The numbers of `news.blood`. How many numbers an item has: kind, flags, size, size on the disk, four dates, disk, file, stamp, and the lengths of
+// The numbers of `events.blood`. How many numbers an item has: kind, flags, size, size on the disk, four dates, disk, file, stamp, and the lengths of
 // path, title, type, words, tags and target.
 enum { ITEM_NUMBERS = 17 };
-// The numbers of `news.blood`.
+// The numbers of `events.blood`.
 enum { KIND_FOLDER, KIND_FILE, KIND_PACKAGE, KIND_VOLUME, KIND_LINK_FOLDER, KIND_LINK_FILE, KIND_LINK_NOTHING, KIND_ALIAS, KIND_GONE = 99 };
-// The numbers of `news.blood`.
-enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_SHORT = 8, FLAG_AWAY = 16 };
-// Copies are made under such a name, and nobody is shown one. The numbers of `graves.blood`.
-#define PART_PREFIX ".miso-copy-"
+// The numbers of `events.blood`.
+enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_EXTENSION_HIDDEN = 8, FLAG_IN_CLOUD = 16 };
+// Copies are made under such a name, and nobody is shown one. The numbers of `deletion.blood`.
+#define TEMPORARY_PREFIX ".miso-copy-"
 // In the app's own folder: an alias before it goes to its place. The numbers of `mac.blood`.
 #define ALIAS_PREFIX "Alias-"
 
@@ -55,7 +55,7 @@ enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_SHORT = 8, FLA
     // Where looks hear of changes, for `disk_hear`.
     uint64_t hearing;
     NSMutableSet<NSNumber *> *stopped;
-    // Of file types, by their ending.
+    // Of file types, by their extension.
     NSMutableDictionary<NSString *, NSArray *> *classes;
     dispatch_source_t volumes;
     id front;
@@ -65,7 +65,7 @@ enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_SHORT = 8, FLA
     NSMutableData *sandbox;
     // Those that may only be looked at, in the same way.
     NSMutableData *shown;
-    // Nothing in the sandbox is ever deleted, but for our own parts, and no Trash can be looked at or be filled.
+    // Nothing in the sandbox is ever deleted, but for our own temporary files, and no Trash can be looked at or be filled.
     bool keeps;
     // The home is that of whoever runs this. They also work on their other disks, and see all that the Mac shows them.
     bool whole;
@@ -73,7 +73,7 @@ enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_SHORT = 8, FLA
     _Atomic bool over;
 }
 - (void)post:(MisoNews *)news;
-// Ticket 0 is what has to be done in any case, like removing our own parts. It never stops.
+// Ticket 0 is what has to be done in any case, like removing our own temporary files. It never stops.
 - (bool)isStopped:(uint64_t)ticket;
 @end
 static inline MisoFiles *files_of(uint64_t handle) { return (__bridge MisoFiles *)(void *)(uintptr_t)handle; }

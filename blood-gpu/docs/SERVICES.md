@@ -50,7 +50,7 @@ A lock is never held while a file is read, a program runs or a server answers. C
 These are the exception, because taking turns with the files or a server is what they are for:
 
 - `miso_text.server.project` and `settings.files` hold their ledger while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
-- `file_explorer.server.browser` holds `notes` while it writes down what is unfinished, as each version of that file has to have all of it.
+- `file_explorer.server.browser` holds `recovery` while it writes down what is unfinished, as each version of that file has to have all of it.
 
 - `miso_text.server.project` has `minding`, for the two tasks that tell the watch what the app shows. Without it the older list could come last.
 
@@ -58,7 +58,7 @@ No window waits for any of them. Only the workers' own tasks do.
 
 ## The services
 
-A `needs` row says what a function can do, so what reads, what changes and what deletes for good are services of their own in `file_explorer.shared.browser` and `miso_text.shared.project`. The five layers of the browser over one world share their tickets, and two worlds can run beside each other. The project has one layer that gives all five of its services.
+A `needs` row says what a function can do, so what reads, what changes and what deletes for good are services of their own in `file_explorer.shared.browser` and `miso_text.shared.project`. The five layers of the browser over one world share their request ids, and two worlds can run beside each other. The project has one layer that gives all five of its services.
 
 A service of a list gives the whole state once, and then typed changes. `miso_code.shared.conversation.Service` does it for each conversation that a window follows.
 
@@ -71,7 +71,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `miso_text.shared.project.Recents` | the projects opened last, and take one off the list | the list |
 | `miso_text.shared.project.News` | everything that the four above answer, and what other programs change, once a turn | |
 | `miso_text.shared.definitions.Service` | read a project's code, what a name in it means, where it is used | the places, and whether it can only be those |
-| `file_explorer.shared.browser.Listings` | look at any folder, the Trash or a search, find out about a file, the side bar. It only reads | items in pieces and in order, news of them, sizes, details, places |
+| `file_explorer.shared.browser.Listings` | look at any folder, the Trash or a search, find out about a file, the sidebar. It only reads | items in pieces and in order, changes to them, sizes, details, the sidebar |
 | `file_explorer.shared.browser.Jobs` | copy, move, rename, trash, put back, tag, and take a job back | how far a job is, its questions and its end |
 | `file_explorer.shared.browser.PermanentDeletion` | empty the Trash, delete for good what an alert named | the same, without questions |
 | `file_explorer.shared.browser.Opener` | open files, eject a disk, choose the favorites | opened, ejected, or why not |
@@ -135,14 +135,14 @@ In Miso Code:
 
 In the File Explorer:
 
-- Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. The other apps leave the version out. `PROTOCOL` in `apps/blocks/plugins/file-explorer/shared/browser/request.blood` goes up with every change of a question or an answer, and `asked_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
+- Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. The other apps leave the version out. `PROTOCOL` in `apps/blocks/plugins/file-explorer/shared/browser/request.blood` goes up with every change of a request or an answer, and `request_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
 - The backend believes nothing about folders. It checks `--own`, `--home`, `--data` and `--disk` with `pkg/sandbox` itself. With `--own` they are the files of the person, and it deletes nothing: the jobs refuse it, and so does the C in `server/browser/mac`, which looks for itself.
-- When the backend is lost, a job that ran ends with the trouble `Unknown` and is never begun again by itself. Questions fail with `Lost`. What the person looks at and the side bar are asked for again, with the same tickets. What Undo could take back is forgotten.
+- When the backend is lost, a job that ran ends with the error `OutcomeUnknown` and is never begun again by itself. Requests fail with `ServerLost`. The open listings and the sidebar are asked for again, with the same request ids. What Undo could take back is forgotten.
 - `file_explorer.server --attach` is what the app starts, and `--serve` goes on without it, as in Miso Code. The place of its lock and its socket is a small folder `s-…` in the data folder, another one for each build and each set of folders. If the path is too long for a socket, it is in the temporary folder. Two backends on the same files leave each other's work alone.
 - A job belongs to the window that began it, in `apps/blocks/plugins/file-explorer/server/browser/clients/server_state.blood`. When that goes, closed or killed, the job goes on, and the last window that came hears `JobReassigned` and everything after it: progress, questions, the end, with its Undo. Without a window that is the next one, and a question waits for it. The app settles its line before it quits, so a job that began just then, or was stopped, is known.
-- What went wrong without a window is in `Untold-….json` in the data folder until one has heard it, also after the backend has ended. One that was killed left the names of its jobs there, and the next window hears `Unknown` for them. A job that ended well without a window says nothing after the backend has ended, and can't be undone then.
+- What went wrong without a window is in `Untold-….json` in the data folder until one has heard it, also after the backend has ended. One that was killed left the names of its jobs there, and the next window hears `OutcomeUnknown` for them. A job that ended well without a window says nothing after the backend has ended, and can't be undone then.
 - The backend ends ten seconds after the last window and the last job. While the disk is too full to write that file, it stays.
-- After an update a new window finds the place of the new program, and has a new backend at once. The old one sees that its program is another one, ends its jobs for the windows that it has, and then itself. Nobody can come to it any more, so without a window it answers its questions with Skip, and that is told like other trouble.
+- After an update a new window finds the place of the new program, and has a new backend at once. The old one sees that its program is another one, ends its jobs for the windows that it has, and then itself. Nobody can come to it any more, so without a window it answers its questions with Skip, and that is reported like other errors.
 
 **What still takes both for the same Mac.** A backend on another one needs an answer for each of these:
 
@@ -153,8 +153,8 @@ In the File Explorer:
 | Drags to other apps, and the clipboard | `client/drags` and `client/system/live` in the app | Give out paths |
 | Drops and pasted files from other apps | The app, which asks for a copy | The backend takes their paths for its own |
 | The share sheet | `client/panels` in the app | Gives out paths |
-| Opening files and the apps for them | `apps/blocks/plugins/file-explorer/server/browser/mac/person.blood`, in the backend | Would open them on the other Mac, with its apps |
-| Ejecting, the disks and the home in the side bar, Recents, tags | The backend | Are those of the Mac with the files. That is right, but the side bar doesn't say so |
+| Opening files and the apps for them | `apps/blocks/plugins/file-explorer/server/browser/mac/user.blood`, in the backend | Would open them on the other Mac, with its apps |
+| Ejecting, the disks and the home in the sidebar, Recents, tags | The backend | Are those of the Mac with the files. That is right, but the sidebar doesn't say so |
 | How each folder is shown, and the settings | `client/views/live` and `pkg/settings/files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
 | The clock and the calendar for the headings of dates | Both | Rows are sorted under headings where the files are, by the time zone there |
 | Starting the backend | `remote.Program` in the app | Starts a program of this Mac. `remote.Connection.handshake` takes any descriptor, but nothing encrypts it or asks who is there, and only a closed connection counts as lost, not a silent one |

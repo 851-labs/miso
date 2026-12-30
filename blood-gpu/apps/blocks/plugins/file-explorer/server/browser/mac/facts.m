@@ -174,7 +174,7 @@ static void add_details(MisoNews *n, const Held *h, int file, NSString *asked) {
     add_text(n, @"Dimensions");
     add_text(n, dimensions);
 }
-// The item, its mode, how many sources, whether its ending is hidden, the room of a volume or two times 0, and texts:
+// The item, its mode, how many sources, whether its extension is hidden, the room of a volume or two times 0, and texts:
 // owner, group, comment, target, version, the sources, and pairs of what else is known.
 void files_details(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t length) {
     @autoreleasepool {
@@ -328,8 +328,8 @@ void files_measure(uint64_t handle, uint64_t ticket, const uint8_t *path, size_t
     }
 }
 
-// Which symbol a disk has, and whether it can go: The numbers of `news.blood`.
-enum { DISK_OWN, DISK_EXTERNAL, DISK_IMAGE, DISK_SERVER, DISK_EJECTS = 8 };
+// Which symbol a disk has, and whether it can go: The numbers of `events.blood`.
+enum { DISK_INTERNAL, DISK_EXTERNAL, DISK_IMAGE, DISK_SERVER, DISK_CAN_EJECT = 8 };
 // Tells of every disk that a person sees. With `within`, only of those in that folder, for an app without a window.
 static void tell_volumes(MisoFiles *f, NSString *within) {
     NSArray *keys = @[
@@ -349,15 +349,15 @@ static void tell_volumes(MisoFiles *f, NSString *within) {
         if (!f->whole && fence_at(f, path.UTF8String) != 0) continue;
         NSURL *url = [NSURL fileURLWithPath:path isDirectory:YES];
         bool local = all[i].f_flags & MNT_LOCAL;
-        uint64_t what = root ? DISK_OWN : DISK_EXTERNAL;
+        uint64_t what = root ? DISK_INTERNAL : DISK_EXTERNAL;
         if (!local) what = DISK_SERVER;
         else {
             NSDictionary *is = [url resourceValuesForKeys:keys error:NULL];
             if (![is[NSURLVolumeIsBrowsableKey] boolValue] && !root && !within.length) continue;
-            if (!root && [is[NSURLVolumeIsInternalKey] boolValue]) what = DISK_OWN;
+            if (!root && [is[NSURLVolumeIsInternalKey] boolValue]) what = DISK_INTERNAL;
         }
         if (item_see(f, n, path.UTF8String) != 0) continue;
-        [whats addObject:@(what | (root ? 0 : DISK_EJECTS))];
+        [whats addObject:@(what | (root ? 0 : DISK_CAN_EJECT))];
     }
     if (count > 0) free(all);
     for (NSNumber *what in whats) [n number:what.unsignedLongLongValue];

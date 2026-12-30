@@ -15,8 +15,8 @@ enum { PIECE = 1000, PIECE_TEXT = 512 * 1024 };
 // So many files are looked at by one thread.
 enum { AT_ONCE = 64 };
 // `stat` leaves the birth of an unknown date before 1970, and dates go as numbers without a sign.
-// The numbers of `news.blood`.
-static const int64_t DATE_FROM = 1ll << 40;
+// The numbers of `events.blood`.
+static const int64_t DATE_OFFSET = 1ll << 40;
 
 typedef struct {
     const char *name;
@@ -79,7 +79,7 @@ static Fact fact_of(const char *entry) {
     return f;
 }
 
-bool item_is_ours(const char *name) { return strncmp(name, PART_PREFIX, strlen(PART_PREFIX)) == 0; }
+bool item_is_ours(const char *name) { return strncmp(name, TEMPORARY_PREFIX, strlen(TEMPORARY_PREFIX)) == 0; }
 
 static NSString *capital(NSString *s) {
     if (s.length == 0) return s;
@@ -178,7 +178,7 @@ static uint64_t mix(uint64_t h, uint64_t v) {
     h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
     return h * 0xff51afd7ed558ccdull;
 }
-static uint64_t date(struct timespec t) { return (uint64_t)((int64_t)t.tv_sec + DATE_FROM); }
+static uint64_t date(struct timespec t) { return (uint64_t)((int64_t)t.tv_sec + DATE_OFFSET); }
 
 // What a link leads to. One that leads out leads nowhere.
 static uint64_t link_kind(MisoFiles *f, int folder, const char *name, const char *path) {
@@ -223,7 +223,7 @@ static void add_item(MisoFiles *f, MisoNews *into, int folder, const char *at, c
     if (name[0] == '.' || it->flags & UF_HIDDEN || finder & 0x4000) flags |= FLAG_HIDDEN;
     if (it->flags & (UF_IMMUTABLE | SF_IMMUTABLE)) flags |= FLAG_LOCKED;
     if (!(it->access & W_OK)) flags |= FLAG_READ_ONLY;
-    if (it->flags & SF_DATALESS) flags |= FLAG_AWAY;
+    if (it->flags & SF_DATALESS) flags |= FLAG_IN_CLOUD;
 
     // Most names are shown as they are. The system knows the others.
     NSString *shown = nil;
@@ -242,7 +242,7 @@ static void add_item(MisoFiles *f, MisoNews *into, int folder, const char *at, c
         for (size_t i = 0; i < n && i < sizeof title; i++)
             if (title[i] == ':') title[i] = '/';
     } else strlcpy(title, shown.UTF8String, sizeof title);
-    if (kind != KIND_FOLDER && kind != KIND_VOLUME && strlen(title) < strlen(name)) flags |= FLAG_SHORT;
+    if (kind != KIND_FOLDER && kind != KIND_VOLUME && strlen(title) < strlen(name)) flags |= FLAG_EXTENSION_HIDDEN;
 
     struct timespec opened = {0};
     // Not to read it, which could fetch one that is only in iCloud.

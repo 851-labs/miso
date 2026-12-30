@@ -2,23 +2,23 @@
 namespace file_explorer.server.browser.jobs
 
 fn JobRunner.trash(s: JobRunner, m: SharedState, mut j: Job, path: str, id: file_explorer.shared.browser.FileId) needs {
-    std.sys.Fs, file_explorer.server.browser.mac.Mac, file_explorer.server.browser.mac.Person, disk.Trash
+    std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.UserEnvironment, disk.Trash
 } fails { file_explorer.shared.browser.FileErrorKind } {
     if s.forbids_deletion { fail file_explorer.shared.browser.FileErrorKind.DeletionForbidden }
     let it = file_explorer.server.browser.mac.item_at(s.files, path)?
     if it.id != id { fail file_explorer.shared.browser.FileErrorKind.Changed }
     let real = s.real_path(path)?
     // The Trash of another disk can be one that nobody may look at. That is no reason to keep this here.
-    let holds = file_explorer.server.browser.mac.Person.trashes(s.files).any(
+    let holds = file_explorer.server.browser.mac.UserEnvironment.trashes(s.files).any(
         { trash => text_rules.is_in(trash, real) || (try resolve(trash)) is .Ok(at) && text_rules.is_in(at, real) }
     )
-    if it.kind is .Volume || holds || file_explorer.server.browser.mac.Mac.stays(s.files, real) {
+    if it.kind is .Volume || holds || file_explorer.server.browser.mac.FileReads.is_immovable(s.files, real) {
         fail file_explorer.shared.browser.FileErrorKind.NoPermission
     }
     if it.flags.is_locked { fail file_explorer.shared.browser.FileErrorKind.Locked }
     let found = match move (try disk.Trash.put(real, file_explorer.server.browser.mac.only(id))) {
         .Ok(place) => move place
-        .Err(why) => fail file_explorer.server.browser.mac.fault_of_refusal(why)
+        .Err(why) => fail file_explorer.server.browser.mac.fault_from_refusal(why)
     }
     j.add_change(path, found ?? "")
     // Nobody can say where it is, so nobody can take it back. It is in the Trash.
@@ -32,7 +32,8 @@ fn JobRunner.trash(s: JobRunner, m: SharedState, mut j: Job, path: str, id: file
 /// What was replaced gets its place back, because nothing came there.
 fn JobRunner.restore_replaced(
     s: JobRunner, mut j: Job, path: str
-) needs { std.sys.Fs, file_explorer.server.browser.mac.Mac, file_explorer.server.browser.mac.Hands, disk.Calls } {
+) needs { std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.FileWrites
+disk.Calls } {
     let last = j.undo_steps.pop() catch { std.NotFound {} => return }
     // The last thing that can be taken back is something else if nobody could say where this went.
     if last is .Moved { from, to, id } && from == path
@@ -45,30 +46,31 @@ fn JobRunner.restore_replaced(
 
 /// Writes a temporary file, or deletes it.
 fn JobRunner.write_temporary_file(s: JobRunner, j: Job, part: str, bytes: Vec<u8>, is_new: bool) needs {
-    file_explorer.server.browser.mac.Hands, file_explorer.server.browser.mac.Person,
-    file_explorer.server.browser.mac.Shovel
+    file_explorer.server.browser.mac.FileWrites, file_explorer.server.browser.mac.UserEnvironment,
+    file_explorer.server.browser.mac.PermanentDeletion
 } fails { file_explorer.shared.browser.FileErrorKind } {
-    let code = file_explorer.server.browser.mac.Hands.write(s.files, part, bytes, is_new)
+    let code = file_explorer.server.browser.mac.FileWrites.write(s.files, part, bytes, is_new)
     if code == 0 { return }
     s.delete_temporary(j, part)
-    fail file_explorer.server.browser.mac.fault_of(code)
+    fail file_explorer.server.browser.mac.fault_from_errno(code)
 }
 /// Gives a file other contents, and leaves it its tags, permissions and the day it was made.
 fn JobRunner.rewrite(
     s: JobRunner, m: SharedState, mut j: Job, path: str, id: file_explorer.shared.browser.FileId, stamp: u64
     bytes: Vec<u8>
 ) needs {
-    std.sys.Fs, file_explorer.server.browser.mac.Mac, file_explorer.server.browser.mac.Hands,
-    file_explorer.server.browser.mac.Shovel, file_explorer.server.browser.mac.Person, disk.Calls, disk.Trash
+    std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.FileWrites,
+    file_explorer.server.browser.mac.PermanentDeletion, file_explorer.server.browser.mac.UserEnvironment, disk.Calls
+    disk.Trash
 } fails { file_explorer.shared.browser.FileErrorKind } {
     s.require_unchanged(path, id, stamp)?
     let real = s.real_path(path)?
     let part = s.temporary_path(m, mut j, file_explorer.shared.browser.folder_of(real))?
     let copied: [u64; 2] = [0u64; 2]
-    let code = file_explorer.server.browser.mac.Hands.copy(s.files, j.request_id.number, real, part, mut copied)
+    let code = file_explorer.server.browser.mac.FileWrites.copy(s.files, j.request_id.number, real, part, mut copied)
     if code != 0 {
         s.delete_temporary(j, part)
-        fail file_explorer.server.browser.mac.fault_of(code)
+        fail file_explorer.server.browser.mac.fault_from_errno(code)
     }
     s.write_temporary_file(j, part, bytes, false)?
     // Somebody may have written into it meanwhile.
@@ -87,27 +89,27 @@ fn JobRunner.rewrite(
     s.record_created(mut j, path)?
     // Its rules come last, since they could have forbidden the new name.
     if !olds.is_empty() {
-        check_code(file_explorer.server.browser.mac.Hands.finish(s.files, olds[olds.len() - 1], real))?
+        check_code(file_explorer.server.browser.mac.FileWrites.copy_metadata(s.files, olds[olds.len() - 1], real))?
     }
 }
 /// Whether a file is still what somebody saw.
 priv fn JobRunner.require_unchanged(
     s: JobRunner, path: str, id: file_explorer.shared.browser.FileId, stamp: u64
-) needs { file_explorer.server.browser.mac.Mac } fails { file_explorer.shared.browser.FileErrorKind } {
+) needs { file_explorer.server.browser.mac.FileReads } fails { file_explorer.shared.browser.FileErrorKind } {
     let it = file_explorer.server.browser.mac.item_at(s.files, path)?
     if it.id != id || it.version != stamp { fail file_explorer.shared.browser.FileErrorKind.Changed }
     if !(it.kind is .File) { fail file_explorer.shared.browser.FileErrorKind.WrongKind }
     if it.flags.is_locked { fail file_explorer.shared.browser.FileErrorKind.Locked }
 }
 fn JobRunner.make_folder(s: JobRunner, mut j: Job, into: str, name: str, holding: Vec<str>) needs {
-    std.sys.Fs, file_explorer.server.browser.mac.Mac, file_explorer.server.browser.mac.Hands
+    std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.FileWrites
 } fails { file_explorer.shared.browser.FileErrorKind } {
     let wanted = if name.is_empty() { "untitled folder" } else { name.clone() }
     let _ = file_explorer.shared.browser.disk_name(file_explorer.shared.browser.display_name(wanted))?
     let folder = s.destination_folder(into)?
     for _ in 0..1000 {
         let real = free_path(folder, wanted, .Numbered)
-        match file_explorer.server.browser.mac.Hands.folder(s.files, real, false) {
+        match file_explorer.server.browser.mac.FileWrites.create_folder(s.files, real, false) {
             0 => {
                 let path = file_explorer.shared.browser.join(into, text_rules.file_name(real))
                 s.record_created(mut j, path)?
@@ -121,7 +123,7 @@ fn JobRunner.make_folder(s: JobRunner, mut j: Job, into: str, name: str, holding
                 return
             }
             code => {
-                let why = file_explorer.server.browser.mac.fault_of(code)
+                let why = file_explorer.server.browser.mac.fault_from_errno(code)
                 if why != .Exists { fail why }
             }
         }
@@ -132,8 +134,8 @@ fn JobRunner.make_folder(s: JobRunner, mut j: Job, into: str, name: str, holding
 fn JobRunner.remove_empty_folder(
     s: JobRunner, m: SharedState, mut j: Job, path: str, id: file_explorer.shared.browser.FileId
 ) needs {
-    std.sys.Fs, file_explorer.server.browser.mac.Mac, file_explorer.server.browser.mac.Hands,
-    file_explorer.server.browser.mac.Person, disk.Trash
+    std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.FileWrites,
+    file_explorer.server.browser.mac.UserEnvironment, disk.Trash
 } fails { file_explorer.shared.browser.FileErrorKind } {
     // The empty folder stays.
     if s.forbids_deletion { return }
@@ -142,7 +144,7 @@ fn JobRunner.remove_empty_folder(
         fail file_explorer.shared.browser.FileErrorKind.Changed
     }
     let left = try { std.sys.Fs.list(real)? } catch {
-        std.sys.IoError { kind, .. } => fail file_explorer.server.browser.mac.fault_of(disk.code_of(kind))
+        std.sys.IoError { kind, .. } => fail file_explorer.server.browser.mac.fault_from_errno(disk.code_of(kind))
     }
     // What was skipped stays, with its folder.
     if left.any({ e => e.name != DS_STORE }) { return }
@@ -155,15 +157,15 @@ fn JobRunner.remove_empty_folder(
     // If it isn't there then, `empty_copy` says why.
     let _ = try std.sys.Fs.make_dir_all(shells)
     let empty_copy = "$shells/${s.process}-${s.worker_id}-${m.next_number()}"
-    check_code(file_explorer.server.browser.mac.Hands.shell(s.files, real, empty_copy))?
-    check_code(file_explorer.server.browser.mac.Hands.clear(s.files, real))?
+    check_code(file_explorer.server.browser.mac.FileWrites.copy_folder_metadata(s.files, real, empty_copy))?
+    check_code(file_explorer.server.browser.mac.FileWrites.remove_empty_folder(s.files, real))?
     j.undo_steps.push(.FolderRemoved { path: path.clone(), empty_copy })
     j.add_change(path, "")
 }
 
 /// All of them get their names or none. So that two can swap names, all of them get a temporary name first.
 fn JobRunner.rename(s: JobRunner, m: SharedState, mut j: Job, names: Vec<PlannedRename>) needs {
-    std.sys.Fs, file_explorer.server.browser.mac.Mac, file_explorer.server.browser.mac.Hands, disk.Calls
+    std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.FileWrites, disk.Calls
 } {
     let ways: Vec<PlannedRename> = []
     let steps_aside = false
@@ -232,7 +234,7 @@ fn JobRunner.rename(s: JobRunner, m: SharedState, mut j: Job, names: Vec<Planned
     j.undo_steps.push(.Renamed(backs))
 }
 priv fn JobRunner.swap_names(s: JobRunner, m: SharedState, ways: Vec<PlannedRename>) needs {
-    std.sys.Fs, file_explorer.server.browser.mac.Mac, file_explorer.server.browser.mac.Hands, disk.Calls
+    std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.FileWrites, disk.Calls
 } fails { file_explorer.shared.browser.FileErrorKind } {
     let files: Vec<(str, file_explorer.shared.browser.FileId)> = []
     for w in ways { files.push((w.from.clone(), w.id ?? continue)) }
@@ -253,8 +255,8 @@ priv fn JobRunner.swap_names(s: JobRunner, m: SharedState, ways: Vec<PlannedRena
 
 /// Makes one archive beside the first item.
 fn JobRunner.compress(s: JobRunner, m: SharedState, mut j: Job, items: Vec<str>) needs {
-    std.sys.Fs, file_explorer.server.browser.mac.Mac, file_explorer.server.browser.mac.Hands,
-    file_explorer.server.browser.mac.Shovel, file_explorer.server.browser.mac.Person, disk.Calls
+    std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.FileWrites,
+    file_explorer.server.browser.mac.PermanentDeletion, file_explorer.server.browser.mac.UserEnvironment, disk.Calls
 } fails { file_explorer.shared.browser.FileErrorKind } {
     let into = file_explorer.shared.browser.folder_of(items[0])
     let folder = s.destination_folder(into)?
@@ -265,25 +267,25 @@ fn JobRunner.compress(s: JobRunner, m: SharedState, mut j: Job, items: Vec<str>)
     if !is_one {
         // Side by side in a folder of their own, wherever they are from. On most disks these copies take no room.
         source = s.temporary_path(m, mut j, folder)?
-        check_code(file_explorer.server.browser.mac.Hands.folder(s.files, source, true))?
+        check_code(file_explorer.server.browser.mac.FileWrites.create_folder(s.files, source, true))?
         for path in items {
             let copied: [u64; 2] = [0u64; 2]
             let to = free_path(source, text_rules.file_name(path), .Numbered)
-            let code = file_explorer.server.browser.mac.Hands.copy(
+            let code = file_explorer.server.browser.mac.FileWrites.copy(
                 s.files, j.request_id.number, s.real_path(path)?, to, mut copied
             )
             if code != 0 {
                 s.delete_temporary(j, source)
-                fail file_explorer.server.browser.mac.fault_of(code)
+                fail file_explorer.server.browser.mac.fault_from_errno(code)
             }
         }
     }
     let part = s.temporary_path(m, mut j, folder)?
-    let code = file_explorer.server.browser.mac.Hands.pack(s.files, j.request_id.number, source, is_one, part)
+    let code = file_explorer.server.browser.mac.FileWrites.compress(s.files, j.request_id.number, source, is_one, part)
     if !is_one { s.delete_temporary(j, source) }
     if code != 0 {
         s.delete_temporary(j, part)
-        fail file_explorer.server.browser.mac.fault_of(code)
+        fail file_explorer.server.browser.mac.fault_from_errno(code)
     }
     let name = if items.len() == 1 { "${text_rules.file_name(items[0])}.zip" } else { "Archive.zip" }
     s.publish_file(mut j, part, folder, name, .Numbered, into)?
@@ -292,8 +294,8 @@ fn JobRunner.compress(s: JobRunner, m: SharedState, mut j: Job, items: Vec<str>)
 fn JobRunner.publish_file(
     s: JobRunner, mut j: Job, part: str, folder: str, name: str, how: file_explorer.shared.browser.CopyNaming, into: str
 ) needs {
-    std.sys.Fs, file_explorer.server.browser.mac.Mac, file_explorer.server.browser.mac.Hands,
-    file_explorer.server.browser.mac.Shovel, file_explorer.server.browser.mac.Person, disk.Calls
+    std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.FileWrites,
+    file_explorer.server.browser.mac.PermanentDeletion, file_explorer.server.browser.mac.UserEnvironment, disk.Calls
 } fails { file_explorer.shared.browser.FileErrorKind } {
     for _ in 0..1000 {
         let to = free_path(folder, name, how)
