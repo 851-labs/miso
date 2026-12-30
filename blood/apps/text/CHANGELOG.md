@@ -11,6 +11,7 @@
 - Fixed: the results of the search in the sidebar flickered whenever you turned “Match Case” or “Match Whole Word” on or off, or typed on. The old results stay now until the new ones are there, and change once. The chosen match, the scroll position and closed files stay as they are. A slow search shows what it has found after a moment, as before.
 - The cross that closes a tab is bolder.
 - The bars over a file turn solid while the pointer is on them, as in other Mac apps, also before the text scrolled under them. They stay so while you go over the tabs and the path.
+- Fixed: the previous match could end up behind the find bar. In a narrow window the bar leaves out the number of matches, so that there is room to type.
 
 ## 0.3.0 · 2026-12-29
 

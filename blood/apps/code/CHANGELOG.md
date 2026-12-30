@@ -17,6 +17,7 @@
 - “Check for Updates” is a button on the page “Updates” of the settings too, beside the version. The answer shows there, and once a new version is ready, the button restarts Miso Code.
 - The cross that closes a tab and the plus for a new one are bolder.
 - The title bar turns solid while the pointer is on it, as in other Mac apps, also before anything scrolled under it. It stays so while you go over its buttons and tabs. The conversation and the inspector each have their own part.
+- Find in a file (Command-F) looks and works as in Miso Text: a rounded bar of glass floats over the end of the first lines, and the text no longer moves down for it. A match that you go to never stays behind the bar if the text can scroll.
 
 ## 0.5.0 · 2026-12-30
 
