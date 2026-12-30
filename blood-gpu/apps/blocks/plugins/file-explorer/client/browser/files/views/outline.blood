@@ -1,0 +1,195 @@
+/// Folders that are open inside the list, with what is in them below them.
+namespace file_explorer.client.browser.files
+
+/// A row of the list while a folder is open in it: the file at `item_index` of the folder at `deep`, or of the place
+/// itself. With `is_heading` it is the heading of the group `item_index`.
+@derive(Copy) struct ListRow { subfolder_index: Option<u64>, item_index: u64, depth: u64, is_heading: bool = false }
+/// Before the title of a heading in the names of the list's rows. No path begins like this.
+const GROUP_ID_PREFIX: str = "group "
+/// So many folders open at once with everything in them. The next ones stay closed.
+priv const MAX_OPEN_FOLDERS: u64 = 300
+
+/// An app is one file here, and a link could lead back to where it is.
+priv fn can_open_in_list(i: file_explorer.shared.browser.Item) -> bool { i.kind is .Folder | .Volume }
+
+/// The rows of a group: its first one, and the first one after it.
+fn group_rows(r: file_explorer.shared.browser.Rows, n: u64) -> (u64, u64) {
+    (r.groups[n].from, if n + 1 < r.groups.len() { r.groups[n + 1].from } else { r.order.len() })
+}
+/// Shows what is in a group, or only its heading.
+fn State.set_group_open(mut s: State, title: str, open: bool, now: u64) {
+    s.closed_groups.retain({ t => t != title })
+    if !open { s.closed_groups.push(title.clone()) }
+    s.show_files(now)
+}
+
+/// Puts the rows together, each open folder before what is in it. Without one the listing's own order is enough.
+fn State.rebuild_rows(mut s: State) {
+    s.rows = []
+    let .Some(root) = s.listing else { return }
+    // Under headings no folder opens, as in the Finder.
+    if !root.rows.groups.is_empty() {
+        let icons = s.mode is .Icons
+        if icons && s.closed_groups.is_empty() { return }
+        for n in 0..root.rows.groups.len() {
+            if !icons { s.rows.push(ListRow { subfolder_index: .None, item_index: n, depth: 0, is_heading: true }) }
+            if s.closed_groups.contains(root.rows.groups[n].title) { continue }
+            let rows = group_rows(root.rows, n)
+            for row in rows.0..rows.1 {
+                s.rows.push(ListRow { subfolder_index: .None, item_index: root.rows.order[row], depth: 0 })
+            }
+        }
+        return
+    }
+    if s.subfolders.is_empty() { return }
+    let places = std.BTreeMap.new<str, u64>()
+    for i in 0..s.subfolders.len() { places.insert(s.subfolders[i].path.clone(), i) }
+    // The folders that are being gone through, and the next row of each.
+    let way: Vec<(Option<u64>, u64)> = [(.None, 0)]
+    while !way.is_empty() {
+        let depth = way.len() - 1
+        let (deep, row) = way[depth]
+        let l: view file_explorer.shared.browser.Listing = if deep is .Some(d) { s.subfolders[d].listing } else { root }
+        if row >= l.rows.order.len() {
+            let _ = way.try_pop()
+            continue
+        }
+        way[depth] = (deep, row + 1)
+        let item = l.rows.order[row]
+        if item >= l.items.len() { continue }
+        s.rows.push(ListRow { subfolder_index: deep, item_index: item, depth })
+        if can_open_in_list(l.items[item]) && places.get_cloned(l.items[item].path) is .Some(d) {
+            way.push((.Some(d), 0))
+        }
+    }
+}
+/// The file in this row of the list.
+fn find_row_item(
+    listing: Option<file_explorer.shared.browser.Listing>, deep: Vec<Subfolder>, lines: Vec<ListRow>, row: u64
+) -> Option<view file_explorer.shared.browser.Item> {
+    let .Some(l) = listing else { return .None }
+    if lines.is_empty() {
+        if row >= l.rows.order.len() || l.rows.order[row] >= l.items.len() { return .None }
+        return .Some(l.items[l.rows.order[row]])
+    }
+    if row >= lines.len() { return .None }
+    let at = lines[row]
+    if at.is_heading { return .None }
+    if at.subfolder_index is .Some(d) {
+        if d >= deep.len() || at.item_index >= deep[d].listing.items.len() { return .None }
+        return .Some(deep[d].listing.items[at.item_index])
+    }
+    if at.item_index < l.items.len() { .Some(l.items[at.item_index]) } else { .None }
+}
+pub fn State.row_item(s: State, row: u64) -> Option<view file_explorer.shared.browser.Item> {
+    find_row_item(s.listing, s.subfolders, s.rows, row)
+}
+/// The words of a cell, and in the first column those of a heading.
+fn row_text(
+    listing: Option<file_explorer.shared.browser.Listing>, deep: Vec<Subfolder>, lines: Vec<ListRow>
+    days: DateFormat, weights: FolderSizeQueue, row: u64, column: u64
+) -> str {
+    if row < lines.len() && lines[row].is_heading {
+        let .Some(l) = listing else { return "" }
+        let named = column == 0 && lines[row].item_index < l.rows.groups.len()
+        return if named { l.rows.groups[lines[row].item_index].title.clone() } else { "" }
+    }
+    cell_text(find_row_item(listing, deep, lines, row), days, weights, column)
+}
+/// How many files the list has, also those in closed groups. Headings don't count.
+fn State.file_count(s: State) -> u64 {
+    if s.listing is .Some(l) && !l.rows.groups.is_empty() { l.rows.order.len() } else { s.row_count() }
+}
+pub fn State.row_count(s: State) -> u64 {
+    if !s.rows.is_empty() { return s.rows.len() }
+    if s.listing is .Some(l) { l.rows.order.len() } else { 0 }
+}
+/// Gives the list its rows. What is chosen stays chosen.
+fn State.update_list(mut s: State) {
+    s.rebuild_rows()
+    s.folder_sizes.restart()
+    let (ids, targets, branches): (
+        Vec<str>, Vec<bool>, Vec<file_explorer.client.layouts.table.OutlineRow>
+    ) = ([], [], [])
+    let open: std.BTreeSet<str> = std.BTreeSet.new()
+    for d in s.subfolders { let _ = open.insert(d.path.clone()) }
+    // What was found lies in many folders, so none of them opens there.
+    let grouped = s.listing is .Some(l) && !l.rows.groups.is_empty()
+    let folds = !grouped && s.location is .Folder(_) | .Computer
+    let heads: Vec<u64> = []
+    let opened: Vec<bool> = []
+    for row in 0..s.row_count() {
+        if row < s.rows.len() && s.rows[row].is_heading {
+            heads.push(ids.len())
+            let title = row_text(s.listing, s.subfolders, s.rows, s.date_format(), s.folder_sizes, row, 0)
+            opened.push(!s.closed_groups.contains(title))
+            ids.push("$GROUP_ID_PREFIX$title")
+            targets.push(false)
+            continue
+        }
+        let .Some(i) = s.row_item(row) else { continue }
+        ids.push(i.path.clone())
+        targets.push(i.kind.is_folder_like())
+        if !folds { continue }
+        let is: Option<bool> = if can_open_in_list(i) { .Some(open.contains(i.path)) } else { .None }
+        branches.push(file_explorer.client.layouts.table.OutlineRow {
+            depth: if row < s.rows.len() { s.rows[row].depth } else { 0 }, open: is
+        })
+    }
+    s.list.set_items(move ids)
+    s.list.set_targets(move targets)
+    s.list.set_group_rows(move heads, move opened)
+    s.list.set_outline(move branches)
+}
+/// Opens folders in the list, or closes them with everything in them.
+fn State.fold(mut s: State, rows: Vec<str>, open: bool, all: bool) needs { file_explorer.shared.browser.Listings } {
+    if !(s.mode is .List) { return }
+    for path in rows { if open { s.open_folder(path, all) } else { s.close_folder(path) } }
+    s.update_list()
+}
+priv fn State.open_folder(mut s: State, path: str, all: bool) needs { file_explorer.shared.browser.Listings } {
+    if !(s.item(path) is .Some(i) && can_open_in_list(i)) || all && s.subfolders.len() >= MAX_OPEN_FOLDERS { return }
+    if s.subfolders.find_index({ d => d.path == path }) is .Some(at) {
+        if !all { return }
+        s.subfolders[at].opens_all = true
+        return for one in folders_of(s.subfolders[at].listing) { s.open_folder(one, true) }
+    }
+    let ticket = file_explorer.shared.browser.Listings.open_listing(.Folder(path.clone()), s.effective_sort())
+    s.subfolders.push(
+        Subfolder { path: path.clone(), listing: file_explorer.shared.browser.Listing.new(ticket), opens_all: all }
+    )
+}
+priv fn folders_of(l: file_explorer.shared.browser.Listing) -> Vec<str> {
+    [i.path.clone() for i in l.items if can_open_in_list(i)]
+}
+priv fn State.close_folder(mut s: State, path: str) needs { file_explorer.shared.browser.Listings } {
+    for d in s.subfolders {
+        if text_rules.is_inside(d.path, path) {
+            file_explorer.shared.browser.Listings.close_listing(d.listing.request_id)
+        }
+    }
+    s.subfolders.retain({ d => !text_rules.is_inside(d.path, path) })
+}
+/// Something in an open folder is different. What it still has to open is up to a message, because this can't ask.
+fn State.on_outline_event(mut s: State, at: u64, h: file_explorer.shared.browser.ServerMessage, mut cmds: ui.Cmds<Msg>) {
+    if h.event is .FolderMoved(to) { s.subfolders[at].path = to.clone() }
+    if s.subfolders[at].opens_all && h.event is .Listed { is_complete: true, .. } {
+        let more = folders_of(s.subfolders[at].listing)
+        if !more.is_empty() { cmds.send(.OpenAll(move more)) }
+    }
+    s.update_list()
+}
+/// Lets go of open folders that aren't in the list any more.
+pub fn State.close_removed_folders(mut s: State) needs { file_explorer.shared.browser.Listings } {
+    if !(s.mode is .List) || s.subfolders.is_empty() { return }
+    if s.sort_options.group_by is .Some(_) {
+        s.close_subfolders()
+        return s.update_list()
+    }
+    let gone: Option<str> = .None
+    for d in s.subfolders { if !(s.item(d.path) is .Some(i) && can_open_in_list(i)) { gone = .Some(d.path.clone()) } }
+    let .Some(path) = gone else { return }
+    s.close_folder(path)
+    s.update_list()
+    s.close_removed_folders()
+}
