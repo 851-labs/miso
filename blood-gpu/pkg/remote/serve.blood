@@ -1,0 +1,121 @@
+/// The other program's side: has a worker do the jobs that come over the connection. Its whole program is about this:
+///
+///     let connection = remote.Connection.inherited(hello, refusal)?
+///     remote.serve_worker(move connection, shorten, .FinishJobs) { worker_end => run_worker(worker_end) }
+///
+/// The worker is the same one that an app would have in its own process.
+namespace remote
+
+/// Lets a task wait for the worker's `Wake.notify`.
+pub shareable service WakeSignal { fn wait() -> bool }
+pub layer ChannelWake: worker.Wake, WakeSignal {
+    // One signal is enough for whoever looks after it.
+    let signal: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
+    defer close_signal(move signal)
+    fn notify() { let _ = signal.try_send(()) }
+    /// False when its task was cancelled.
+    fn wait() -> bool { (try signal.recv()) is .Ok(_) }
+}
+
+priv fn close_signal(move signal: std.sync.Channel<()>) { std.sync.Channel.release(move signal) }
+
+/// What becomes of the jobs that the worker still has when the app is gone.
+@derive(Copy, Eq) pub enum OnDisconnect {
+    /// It does them all.
+    FinishJobs
+    /// Its task is cancelled: it does what it does then.
+    CancelJobs
+}
+/// Has `run_worker` answer until the connection ends. `shorten` makes another event of one that is too long to be sent.
+pub fn serve_worker<Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack>(
+    move connection: Connection, shorten: fn(Event) -> Event, on_disconnect: OnDisconnect
+    run_worker: std.sync.Channel<worker.WorkerEnd<Job, Event>> -> ()
+) needs { ProcessStarter, std.sys.Net, std.tasks.Tasks, worker.Wake, WakeSignal } {
+    let (client_end, worker_end) = worker.open_ends<Job, Event>()
+    scope {
+        let working = fork { run_worker(worker_end) }
+        serve_app_end(move connection, move client_end, shorten)
+        if on_disconnect is .CancelJobs { std.tasks.Task.cancel(move working) } else {
+            std.tasks.Task.join_ok(move working)
+        }
+    }
+    worker.close_worker_end<Job, Event>(move worker_end)
+}
+/// Works until the connection ends or the task is cancelled, which ends the connection.
+pub fn serve_app_end<Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack>(
+    move connection: Connection, move client_end: worker.ClientEndState<Job, Event>, shorten: fn(Event) -> Event
+) needs { ProcessStarter, std.sys.Net, std.tasks.Tasks, worker.Wake, WakeSignal } {
+    let client_end = move client_end
+    let job_sender = client_end.job_sender()
+    serve_requests(
+        move connection, shorten, { move job => job_sender.send(move job) is .Ok(_) }
+        { => (client_end.flushed_id(), client_end.take_events_if({ _ => true })) }
+    )
+    std.sync.Sink.release(move job_sender)
+    worker.ClientEndState.release<Job, Event>(move client_end)
+}
+/// For jobs that no `worker.ClientEnd` brings to whoever does them. `on_job` may wait when there is no room for more,
+/// which holds back the app, and is false when nobody does them any more. `take_events` gives the number of the last
+/// `worker.ClientEnd.flush`, and the events. `Wake.notify` tells that there are some.
+pub fn serve_requests<Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack>(
+    move connection: Connection, shorten: fn(Event) -> Event, on_job: (move Job) -> bool
+    take_events: () -> (u64, Vec<Event>)
+) needs { ProcessStarter, std.sys.Net, std.tasks.Tasks, worker.Wake, WakeSignal } {
+    let Connection { fd, process, reader, max_message_bytes } = move connection
+    let is_over = std.sync.Atomic.new<bool>(false)
+    scope {
+        let reading = fork {
+            read_jobs<Job>(fd, reader, on_job)
+            is_over.store(true, .SeqCst)
+            // Nobody is there to be told anything either.
+            worker.Wake.notify()
+        }
+        defer std.tasks.Task.cancel(move reading)
+        write_events<Event>(fd, is_over, max_message_bytes, shorten, take_events)
+    }
+    Connection.close(Connection { fd: move fd, process, reader: FrameReader {}, max_message_bytes })
+}
+/// A worker without room for more holds back the connection, and with it the app's queue, which refuses aloud.
+priv fn read_jobs<Job: std.Storable + bind.Pack>(
+    fd: std.os.Fd, reader: FrameReader, on_job: (move Job) -> bool
+) needs { std.sys.Net } {
+    let reader = reader.clone()
+    loop {
+        while move (reader.next_message() ?? return) is .Some(m) {
+            if !(m.kind is .MessageEnd) { return }
+            let job = m.decode<Job>() ?? return
+            if !on_job(move job) { return }
+        }
+        if !reader.read_more(fd) { return }
+    }
+}
+priv fn write_events<Event: std.Storable + bind.Pack>(
+    fd: std.os.Fd, is_over: std.sync.Atomic<bool>, max_message_bytes: u64, shorten: fn(Event) -> Event
+    take_events: () -> (u64, Vec<Event>)
+) needs { std.sys.Net, WakeSignal } {
+    let out = std.bytes.Bytes.new()
+    let flushed_id: u64 = 0
+    while WakeSignal.wait() && !is_over.load(.SeqCst) {
+        // The number is from before the events, so all that came before it are among them.
+        let (flush_id, events) = take_events()
+        for e in events {
+            if !write_message(mut out, e, max_message_bytes) && !write_message(mut out, shorten(e), max_message_bytes) {
+                // Without this answer the app would wait forever. If it can't be told, the connection is over anyway.
+                let _ = try std.sys.Net.shutdown_write(fd)
+                return
+            }
+            if out.len() < MAX_FRAME_BYTES { continue }
+            if (try std.sys.Net.send(fd, out)) is .Err(_) { return }
+            out.clear()
+        }
+        if flush_id != flushed_id {
+            flushed_id = flush_id
+            let bytes: buf<u8> = std.buf.new<u8>()
+            flush_id.pack(mut bytes)
+            write_frame(mut out, .Flushed, std.buf.slice_u8(bytes, 0, bytes.len()))
+        }
+        // The reader sees too that the connection is over.
+        if (try std.sys.Net.send(fd, out)) is .Err(_) { return }
+        out.clear()
+    }
+}

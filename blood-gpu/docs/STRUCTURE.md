@@ -49,7 +49,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, `pkg/kit/gutter.blood` and `pkg/kit/code_color.blood` |
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the number that ties an answer to its request |
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/dev_tools/start.blood` |
-| A worker in another process | `pkg/remote`: the stream to it, the greeting, and what happens when it is lost |
+| A worker in another process | `pkg/remote`: the connection to it, the hello of both sides, and what happens when it is lost |
 | Random tests, and how a failure gets short | `pkg/random_tests`, and “Random steps” below |
 | What every app does when it is asked to quit | `pkg/quitting` |
 | The guard before an app that is tried out gets to real files | `pkg/sandbox` |
@@ -75,7 +75,7 @@ An app that works with files, programs or the network has two ends, and a folder
 | `apps/NAME/server` | What reads and changes files and runs programs. It has no window |
 | `apps/NAME/shared` | What both know: the questions and answers between them, the types in these, the services, and samples of them. Keep it small |
 
-The client and the server never use each other, only `shared`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it through a stream, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the servers of Miso Text and the terminal both have them. Inside each folder are packages, as the next part says. `./b style` checks the sides.
+The client and the server never use each other, only `shared`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it over a connection, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the servers of Miso Text and the terminal both have them. Inside each folder are packages, as the next part says. `./b style` checks the sides.
 
 In `pkg`, `./b style` checks that a model uses only models, and that screens never use a live package. The compiler refuses packages that go in a circle.
 
@@ -237,11 +237,11 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `private_files`, `core`, `disk`, `settings` |
 | `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.wire_tests` in tests |
 | `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `shell.sessions`, `terminal`, `kit`, `ui`, `text_rules` |
-| `pkg/shell/live` | Those programs on this Mac, and what they say into a stream | `shell`, `worker`, `remote` |
+| `pkg/shell/live` | Those programs on this Mac, and what they say over a connection | `shell`, `worker`, `remote` |
 | `pkg/shell/sessions` | Shells that a server keeps for windows that come and go: what they ask and hear, and what is on each screen | `core`, `shell`, `terminal`, `remote.wire_tests` in tests |
 | `pkg/shell/client` | The app’s end of the way to them | `core`, `shell`, `shell.sessions`, `worker`, `remote`, `terminal` in tests |
 | `pkg/shell/server` | The program that runs them, for all apps | `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
-| `pkg/shell/remote` | The app’s end of that stream | `shell`, `worker`, `remote` |
+| `pkg/shell/remote` | The app’s end of that connection | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
 | `pkg/disk` | Moving files without taking the place of others, and the Trash | nothing |
 | `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |
@@ -249,7 +249,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/updates/live` | Finds, downloads and checks a new version on GitHub, and puts it in the place of the app | `updates`, `worker`, `private_files` |
 | `pkg/updates/notice` | What an app says about them: the command, the button and the answers | `updates`, `ui` |
 | `pkg/worker` | A queue to a worker in the background, and what comes back from it | nothing |
-| `pkg/remote` | A `worker.ClientEnd` whose worker is in another process, over a stream | `worker` |
+| `pkg/remote` | A `worker.ClientEnd` whose worker is in another process, over a connection | `worker` |
 | `pkg/remote/daemon` | A server that goes on without the app that started it, and the way to it | `remote`, `worker`, `private_files` |
 | `pkg/random_tests` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
 | `pkg/remote/wire_tests` | For tests: what two processes say to each other, as bytes and back | nothing |

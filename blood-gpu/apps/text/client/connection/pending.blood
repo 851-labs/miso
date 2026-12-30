@@ -22,8 +22,8 @@ priv struct Pending {
 }
 priv struct Waiting { ticket: core.RequestId, path: str, changes: bool, opens: bool }
 
-impl remote.Book<miso_text.shared.project.Asked, miso_text.shared.project.Heard> for Pending {
-    fn sends(mut b: Self, job: miso_text.shared.project.Asked) {
+impl remote.ReconnectState<miso_text.shared.project.Asked, miso_text.shared.project.Heard> for Pending {
+    fn on_sent(mut b: Self, job: miso_text.shared.project.Asked) {
         match job.job {
             .Settle { round } => b.round = round
             .Close => {
@@ -40,17 +40,17 @@ impl remote.Book<miso_text.shared.project.Asked, miso_text.shared.project.Heard>
             }
         }
     }
-    fn hears(mut b: Self, event: miso_text.shared.project.Heard) {
+    fn on_event(mut b: Self, event: miso_text.shared.project.Heard) {
         let .Some(ticket) = event.ticket else { return }
         let .Some(i) = b.asked.find_index({ w => w.ticket == ticket }) else { return }
         let .Some(was) = b.asked.try_remove(i) else { return }
         if was.opens && event.event is .Opened(p) { b.root = p.root.clone() }
     }
-    fn refuses(
-        mut b: Self, job: miso_text.shared.project.Asked, why: remote.Why
+    fn reject_unsent(
+        mut b: Self, job: miso_text.shared.project.Asked, why: remote.RequestError
     ) -> Vec<miso_text.shared.project.Heard> {
         let fault: miso_text.shared.project.Fault = match why {
-            .Lost => .Lost, .OtherVersion => .OtherVersion, .TooLong => .TooLarge
+            .Disconnected => .Lost, .VersionMismatch => .OtherVersion, .TooLong => .TooLarge
         }
         match job.job {
             .Settle { round } => { b.round = round; [] }
@@ -65,7 +65,7 @@ impl remote.Book<miso_text.shared.project.Asked, miso_text.shared.project.Heard>
             }
         }
     }
-    fn loses(mut b: Self, why: remote.Why) -> Vec<miso_text.shared.project.Heard> {
+    fn fail_all(mut b: Self, why: remote.RequestError) -> Vec<miso_text.shared.project.Heard> {
         let out: Vec<miso_text.shared.project.Heard> = []
         for a in std.mem.take(mut b.asked) {
             let why: miso_text.shared.project.Fault = if a.changes { .Unknown } else { .Lost }
@@ -76,7 +76,7 @@ impl remote.Book<miso_text.shared.project.Asked, miso_text.shared.project.Heard>
         if !b.root.is_empty() { out.push(miso_text.shared.project.Heard { event: .Again }) }
         out
     }
-    fn again(b: Self) -> Vec<miso_text.shared.project.Asked> {
+    fn jobs_after_reconnect(b: Self) -> Vec<miso_text.shared.project.Asked> {
         let out: Vec<miso_text.shared.project.Asked> = []
         if !b.root.is_empty() {
             out.push(miso_text.shared.project.Asked { ticket: .new(0), job: .Open(b.root.clone()) })
@@ -95,8 +95,8 @@ priv struct Told {
     kept: Vec<miso_text.shared.definitions.Asked> = []
     asked: Vec<miso_text.shared.definitions.Asked> = []
 }
-impl remote.Book<miso_text.shared.definitions.Asked, miso_text.shared.definitions.Heard> for Told {
-    fn sends(mut b: Self, job: miso_text.shared.definitions.Asked) {
+impl remote.ReconnectState<miso_text.shared.definitions.Asked, miso_text.shared.definitions.Heard> for Told {
+    fn on_sent(mut b: Self, job: miso_text.shared.definitions.Asked) {
         match job.job {
             .Follow(root) => {
                 b.root = root.clone()
@@ -119,21 +119,21 @@ impl remote.Book<miso_text.shared.definitions.Asked, miso_text.shared.definition
             }
         }
     }
-    fn hears(
+    fn on_event(
         mut b: Self, event: miso_text.shared.definitions.Heard
     ) { b.asked.retain { a => a.ticket != event.ticket } }
-    fn refuses(
-        mut b: Self, job: miso_text.shared.definitions.Asked, why: remote.Why
+    fn reject_unsent(
+        mut b: Self, job: miso_text.shared.definitions.Asked, why: remote.RequestError
     ) -> Vec<miso_text.shared.definitions.Heard> {
         if job.job is .Find(_) | .Uses { .. } {
             return [miso_text.shared.definitions.Heard { ticket: job.ticket, event: .Busy }]
         }
         // The next one has to know of it.
-        if !(why is .TooLong) { b.sends(job) }
+        if !(why is .TooLong) { b.on_sent(job) }
         []
     }
-    fn loses(mut b: Self, why: remote.Why) -> Vec<miso_text.shared.definitions.Heard> { [] }
-    fn again(b: Self) -> Vec<miso_text.shared.definitions.Asked> {
+    fn fail_all(mut b: Self, why: remote.RequestError) -> Vec<miso_text.shared.definitions.Heard> { [] }
+    fn jobs_after_reconnect(b: Self) -> Vec<miso_text.shared.definitions.Asked> {
         if b.root.is_empty() { return [] }
         let out = [miso_text.shared.definitions.Asked { ticket: .new(0), job: .Follow(b.root.clone()) }]
         for k in b.kept { out.push(k.clone()) }
@@ -147,14 +147,14 @@ impl remote.Book<miso_text.shared.definitions.Asked, miso_text.shared.definition
 pub fn reach_files(
     way: std.sync.Channel<worker.WorkerEnd<miso_text.shared.project.Asked, miso_text.shared.project.Heard>>
     program: remote.Program
-    first: std.sync.Channel<remote.Stream>
-) needs { remote.Starter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
-    remote.reach(way, program, files_hello(), first, Pending {})
+    first: std.sync.Channel<remote.Connection>
+) needs { remote.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    remote.run_proxy_worker(way, program, files_hello(), first, Pending {})
 }
 /// The same for the definitions.
 pub fn reach_names(
     way: std.sync.Channel<worker.WorkerEnd<miso_text.shared.definitions.Asked, miso_text.shared.definitions.Heard>>
-    program: remote.Program, first: std.sync.Channel<remote.Stream>
-) needs { remote.Starter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
-    remote.reach(way, program, names_hello(), first, Told {})
+    program: remote.Program, first: std.sync.Channel<remote.Connection>
+) needs { remote.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    remote.run_proxy_worker(way, program, names_hello(), first, Told {})
 }

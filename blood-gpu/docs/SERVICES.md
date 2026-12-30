@@ -91,7 +91,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 
 ## A worker in another process
 
-An app with a `server` folder is two programs. The one with the windows starts the other, which has the workers and is the only one that touches the files, the repository or the shells. `pkg/remote` carries the line between them over a stream, so no service and no screen knows about it. Made-up samples need no server, and the tests of a worker have it in their own process.
+An app with a `server` folder is two programs. The one with the windows starts the other, which has the workers and is the only one that touches the files, the repository or the shells. `pkg/remote` carries the requests and events between them over a connection, so no service and no screen knows about it. Made-up samples need no server, and the tests of a worker have it in their own process.
 
 | App | Its server | Processes |
 |---|---|---|
@@ -101,7 +101,7 @@ An app with a `server` folder is two programs. The one with the windows starts t
 | The terminal | `pkg/shell/server` | One for all windows, which has the shells and goes on when they close, and a small one for each window that leads there |
 | Miso Code | `apps/code/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
 
-What is lost with each, and what comes back, is in a `remote.Book` in `client/connection`, and in `pkg/shell/remote` and `pkg/shell/client` for shells. For all of them:
+What is lost with each, and what comes back, is in a `remote.ReconnectState` in `client/connection`, and in `pkg/shell/remote` and `pkg/shell/client` for shells. For all of them:
 
 - Nothing that changes something is asked twice. If the server ends in the middle of it, the answer is `Unknown`, and the app says that it may be done or not. What only reads fails with `Lost`, or is asked again where nobody would notice.
 - The server starts again by itself, a few times at most, and then when something is asked. It is told what the first one knew, such as the open project.
@@ -157,7 +157,7 @@ In the File Explorer:
 | Ejecting, the disks and the home in the side bar, Recents, tags | The backend | Are those of the Mac with the files. That is right, but the side bar doesn't say so |
 | How each folder is shown, and the settings | `client/views/live` and `pkg/settings/files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
 | The clock and the calendar for the headings of dates | Both | Rows are sorted under headings where the files are, by the time zone there |
-| Starting the backend | `remote.Program` in the app | Starts a program of this Mac. `remote.Stream.over` takes any connection, but nothing encrypts it or asks who is there, and only a closed stream counts as lost, not a silent one |
+| Starting the backend | `remote.Program` in the app | Starts a program of this Mac. `remote.Connection.handshake` takes any descriptor, but nothing encrypts it or asks who is there, and only a closed connection counts as lost, not a silent one |
 
 ## What the language doesn't allow
 

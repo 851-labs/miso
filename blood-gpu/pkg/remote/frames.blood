@@ -1,100 +1,107 @@
-/// What goes over the stream. A frame is its length in four bytes, its kind in one, and the rest. A long message is
+/// What goes over a connection. A frame is its length in four bytes, its kind in one, and the rest. A long message is
 /// several frames. The other end can send anything, so whatever isn't like this is refused.
 namespace remote
 
 /// The longest frame, without its length.
-const FRAME: u64 = 262_144
+const MAX_FRAME_BYTES: u64 = 262_144
 /// The longest message. A folder with a million files comes in pieces that are shorter.
-const MOST: u64 = 268_435_456
+const MAX_MESSAGE_BYTES: u64 = 268_435_456
 /// Nothing longer counts before both ends know each other.
-const HELLO_MOST: u64 = 4096
-priv const HEAD: u64 = 4
+const MAX_HELLO_BYTES: u64 = 4096
+priv const FRAME_HEADER_BYTES: u64 = 4
 
 /// Nobody can read what came.
-@derive(Copy, Eq, Show) struct Garbled {}
+@derive(Copy, Eq, Show) struct MalformedMessage {}
 
-@derive(Copy, Eq, Show) enum Kind {
+@derive(Copy, Eq, Show) enum FrameKind {
     Hello
     /// Instead of `Hello`: why this end won't work.
-    No
+    Refusal
     /// The start of a message, or more of it.
-    Part
+    MessagePart
     /// The end of a message, or all of it.
-    Last
-    /// The worker got to this round of `worker.ClientEnd.flush`, a number in eight bytes.
-    Settled
+    MessageEnd
+    /// The worker got to this `worker.ClientEnd.flush`, a number in eight bytes.
+    Flushed
 }
-priv fn Kind.number(k: Kind) -> u8 { match k { .Hello => 1, .No => 2, .Part => 3, .Last => 4, .Settled => 5 } }
-priv fn Kind.of(n: u8) -> Kind fails { Garbled } {
-    match n { 1 => .Hello, 2 => .No, 3 => .Part, 4 => .Last, 5 => .Settled, _ => fail Garbled {} }
+priv fn FrameKind.number(k: FrameKind) -> u8 {
+    match k { .Hello => 1, .Refusal => 2, .MessagePart => 3, .MessageEnd => 4, .Flushed => 5 }
+}
+priv fn FrameKind.of(number: u8) -> FrameKind fails { MalformedMessage } {
+    match number {
+        1 => .Hello, 2 => .Refusal, 3 => .MessagePart, 4 => .MessageEnd, 5 => .Flushed
+        _ => fail MalformedMessage {}
+    }
 }
 
 /// Adds a message to what goes out. False if it is too long, and then nothing is added.
-fn put_message<T: bind.Pack>(mut out: std.bytes.Bytes, message: T, most: u64) -> bool {
+fn write_message<T: bind.Pack>(mut out: std.bytes.Bytes, message: T, max_message_bytes: u64) -> bool {
     let bytes: buf<u8> = std.buf.new<u8>()
     message.pack(mut bytes)
-    let (at, len) = (0u64, bytes.len())
-    if len > most { return false }
-    while len - at > FRAME - 1 {
-        put_frame(mut out, .Part, std.buf.slice_u8(bytes, at, at + FRAME - 1))
-        at += FRAME - 1
+    let (position, len) = (0u64, bytes.len())
+    if len > max_message_bytes { return false }
+    while len - position > MAX_FRAME_BYTES - 1 {
+        write_frame(mut out, .MessagePart, std.buf.slice_u8(bytes, position, position + MAX_FRAME_BYTES - 1))
+        position += MAX_FRAME_BYTES - 1
     }
-    put_frame(mut out, .Last, std.buf.slice_u8(bytes, at, len))
+    write_frame(mut out, .MessageEnd, std.buf.slice_u8(bytes, position, len))
     true
 }
-fn put_frame(mut out: std.bytes.Bytes, kind: Kind, bytes: [u8]) {
+fn write_frame(mut out: std.bytes.Bytes, kind: FrameKind, bytes: [u8]) {
     out.push_u32_le((bytes.len() + 1).to_u32())
     out.push_byte(kind.number())
     out.push_bytes(bytes)
 }
 
-struct Message { kind: Kind, bytes: Vec<u8> }
+struct Message { kind: FrameKind, bytes: Vec<u8> }
 /// Reads all of it as one value.
-fn Message.read<T: bind.Pack>(m: Message) -> T fails { Garbled } {
+fn Message.decode<T: bind.Pack>(m: Message) -> T fails { MalformedMessage } {
     try {
-        let r = bind.reader_with_limit(m.bytes, MOST)?
+        let r = bind.reader_with_limit(m.bytes, MAX_MESSAGE_BYTES)?
         let value: T = bind.Pack.unpack(m.bytes, mut r)?
         bind.finished(m.bytes, r)?
         value
-    } catch { bind.TooLarge { .. } | std.Malformed { .. } => fail Garbled {} }
+    } catch { bind.TooLarge { .. } | std.Malformed { .. } => fail MalformedMessage {} }
 }
 
 /// Makes messages of what comes in, whatever pieces it comes in.
-struct Inlet {
-    /// As it came. What is before `at` was read.
+struct FrameReader {
+    /// As it came. What is before `position` was read.
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
-    priv at: u64 = 0
+    priv position: u64 = 0
     /// The parts of a message so far.
-    priv whole: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv message_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     /// The longest message that counts.
-    most: u64 = HELLO_MOST
+    max_message_bytes: u64 = MAX_HELLO_BYTES
 }
 /// The next message, if all of it is there. After a failure nothing more can be read.
-fn Inlet.next(mut i: Inlet) -> Option<Message> fails { Garbled } {
+fn FrameReader.next_message(mut r: FrameReader) -> Option<Message> fails { MalformedMessage } {
     loop {
-        let there = i.bytes.len() - i.at
-        let len = if there < HEAD { 0 } else { i.length() }
-        if there >= HEAD && (len == 0 || len > FRAME) { fail Garbled {} }
-        if there < HEAD || there < HEAD + len {
-            i.bytes.consume(i.at)
-            i.at = 0
+        let available = r.bytes.len() - r.position
+        let len = if available < FRAME_HEADER_BYTES { 0 } else { r.frame_length() }
+        if available >= FRAME_HEADER_BYTES && (len == 0 || len > MAX_FRAME_BYTES) { fail MalformedMessage {} }
+        if available < FRAME_HEADER_BYTES || available < FRAME_HEADER_BYTES + len {
+            r.bytes.consume(r.position)
+            r.position = 0
             return .None
         }
-        let from = i.at + HEAD
-        i.at = from + len
-        let kind = Kind.of(i.bytes.view_of()[from])?
+        let from = r.position + FRAME_HEADER_BYTES
+        r.position = from + len
+        let kind = FrameKind.of(r.bytes.view_of()[from])?
         // Parts without anything in them would go on forever.
-        if kind is .Part && len == 1 || i.whole.len() + len - 1 > i.most { fail Garbled {} }
-        if (kind is .Hello | .No | .Settled) && !i.whole.is_empty() { fail Garbled {} }
-        i.whole.push_bytes(i.bytes.view_of()[from + 1..i.at])
-        if kind is .Part { continue }
-        let bytes = std.mem.replace(mut i.whole, std.bytes.Bytes.new())
+        if kind is .MessagePart && len == 1 || r.message_bytes.len() + len - 1 > r.max_message_bytes {
+            fail MalformedMessage {}
+        }
+        if (kind is .Hello | .Refusal | .Flushed) && !r.message_bytes.is_empty() { fail MalformedMessage {} }
+        r.message_bytes.push_bytes(r.bytes.view_of()[from + 1..r.position])
+        if kind is .MessagePart { continue }
+        let bytes = std.mem.replace(mut r.message_bytes, std.bytes.Bytes.new())
         return .Some(Message { kind, bytes: bytes.into_vec() })
     }
 }
-priv fn Inlet.length(i: Inlet) -> u64 {
-    let all = i.bytes.view_of()
+priv fn FrameReader.frame_length(r: FrameReader) -> u64 {
+    let all = r.bytes.view_of()
     let len: u64 = 0
-    for k in 0..HEAD { len = len * 256 + all[i.at + HEAD - 1 - k].to_u64() }
+    for k in 0..FRAME_HEADER_BYTES { len = len * 256 + all[r.position + FRAME_HEADER_BYTES - 1 - k].to_u64() }
     len
 }
