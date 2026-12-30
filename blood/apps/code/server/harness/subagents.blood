@@ -14,6 +14,12 @@ priv struct Subagent {
     title: str = ""
     /// Claude Code's name for its work in the background. That stays the same when it gets more work.
     task_id: str = ""
+    /// The turn of Claude Code waits for it. Then its last message comes only with the end of the call.
+    is_awaited: bool = false
+    /// That message as a notification has it.
+    report: str = ""
+    /// The last text that it wrote.
+    last_text: str = ""
     adapter: Adapter
 }
 pub struct SubagentReader {
@@ -72,8 +78,9 @@ priv fn SubagentReader.subagent_of_task(r: SubagentReader, task: miso_code.share
     for s in r.subagents { if s.id == id || s.task_id == id { return s.id.clone() } }
     ""
 }
-priv fn SubagentReader.add_events(r: SubagentReader, i: u64, did: HarnessOutput, mut w: HarnessOutput) {
+priv fn SubagentReader.add_events(mut r: SubagentReader, i: u64, did: HarnessOutput, mut w: HarnessOutput) {
     for event in did.events {
+        if event is .Text { text, .. } { r.subagents[i].last_text = text.clone() }
         w.subagent_events.push(.Did { subagent: r.subagents[i].id.clone(), event: event.clone() })
     }
 }
@@ -101,7 +108,18 @@ priv fn SubagentReader.read_claude(mut r: SubagentReader, n: std.json.DocNode, m
         if text_at(block, "type") != "tool_result" { continue }
         let i = r.index_of(text_at(block, "tool_use_id")) ?? continue
         // One in the background only says here that it began.
-        if n.get("tool_use_result") is .Some(result) && bool_at(result, "isAsync") { continue }
+        if n.get("tool_use_result") is .Some(result) {
+            if bool_at(result, "isAsync") {
+                r.subagents[i].is_awaited = false
+                continue
+            }
+            let report = claude_report(result)
+            if !report.is_empty() { r.subagents[i].report = report }
+        }
+        r.add_report(i, mut w)
+        // More work goes to it in the background.
+        r.subagents[i].is_awaited = false
+        r.subagents[i].report = ""
         r.add_end(i, if bool_at(block, "is_error") { "failed" } else { "completed" }, mut w)
     }
 }
@@ -114,14 +132,39 @@ priv fn SubagentReader.read_claude_task(mut r: SubagentReader, n: std.json.DocNo
                 let (subagent, title) = (r.subagents[i].id.clone(), r.subagents[i].title.clone())
                 return w.subagent_events.push(.Began { subagent, title, prompt: text_at(n, "prompt") })
             }
-            if r.index_of(call) is .Some(i) { r.subagents[i].task_id = task }
+            if r.index_of(call) is .Some(i) {
+                r.subagents[i].task_id = task
+                r.subagents[i].is_awaited = n.get("is_backgrounded") is .Some(_) && !bool_at(n, "is_backgrounded")
+            }
         }
         "task_notification" => {
             let i = r.subagents.find_index({ s => !task.is_empty() && s.task_id == task }) ?? r.index_of(call) ?? return
-            r.add_end(i, text_at(n, "status"), mut w)
+            let status = text_at(n, "status")
+            if r.subagents[i].is_awaited && status == "completed" {
+                // The end of the call comes next.
+                r.subagents[i].report = text_at(n, "summary")
+                return
+            }
+            r.add_end(i, status, mut w)
         }
         _ => {}
     }
+}
+/// All texts in the result of the call that began a subagent.
+priv fn claude_report(result: std.json.DocNode) -> str {
+    let .Some(content) = result.get("content") else { return "" }
+    let texts: Vec<str> = []
+    let all = content.elems()
+    while all.next(content) is .Some(block) { if text_at(block, "type") == "text" { texts.push(text_at(block, "text")) } }
+    std.text.join(texts, "\n\n")
+}
+/// Its last message, unless it was heard already.
+priv fn SubagentReader.add_report(mut r: SubagentReader, i: u64, mut w: HarnessOutput) {
+    let s = r.subagents[i]
+    if s.report.is_empty() || s.report == s.last_text { return }
+    let event = miso_code.shared.conversation.Event.Text { id: "${s.id}-report", text: s.report.clone() }
+    w.subagent_events.push(.Did { subagent: s.id.clone(), event })
+    r.subagents[i].last_text = s.report.clone()
 }
 priv fn SubagentReader.add_end(r: SubagentReader, i: u64, status: str, mut w: HarnessOutput) {
     let event: miso_code.shared.conversation.Event = match status {
