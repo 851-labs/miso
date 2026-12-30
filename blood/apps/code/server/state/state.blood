@@ -57,6 +57,9 @@ pub struct ServerState {
     /// What the windows last said of `TurnRequest.has_codex_extras`.
     priv has_codex_extras: bool = false
     priv last_run_id: u64 = 0
+    priv open_agents: Vec<OpenAgent> = []
+    /// Programs of an earlier server that the next free task takes.
+    priv follow_jobs: Vec<FollowJob> = []
     /// Turns that the next free task takes.
     priv ready_turns: Vec<TurnJob> = []
 }
@@ -107,6 +110,12 @@ priv fn ServerState.prepare_turns(mut r: ServerState) -> u64 {
                 }
                 for i in 0..r.running.len() { if r.running[i].chat == chat { r.running[i].is_stopped = true } }
             }
+            .Follow { chat, harness, folder, process } => {
+                // Its time begins once its work in the background ends.
+                r.add_open_agent(process.process_name, chat, folder, 0)
+                r.follow_jobs.push(FollowJob { chat, harness, folder, process: process.clone() })
+                started_count += 1
+            }
             .CheckOut { client_slot, request_id, chat } => {
                 if !r.add_git_request(client_slot, .CheckOut { request_id, chat }) {
                     r.all_chats.refuse_new_chat(client_slot, request_id, TOO_BUSY_TEXT)
@@ -137,7 +146,9 @@ priv fn ServerState.prepare_turns(mut r: ServerState) -> u64 {
     let later: Vec<(miso_code.shared.conversation.ChatId, TurnJob)> = []
     for w in move std.mem.take(mut r.waiting_turns) {
         let (chat, turn) = move w
-        if r.running.any({ x => x.chat == chat }) || turn.resumed_process is .None && !r.is_discovery_done {
+        // An agent that ends may still write down the session, too.
+        let is_ending = r.open_agents.any({ a => a.chat == chat && a.is_ending })
+        if is_ending || r.running.any({ x => x.chat == chat }) || turn.resumed_process is .None && !r.is_discovery_done {
             later.push((move chat, move turn))
             continue
         }
@@ -151,28 +162,33 @@ priv fn ServerState.prepare_turns(mut r: ServerState) -> u64 {
         turn.request.session = base.session.clone()
         turn.request.should_fork_session = base.should_fork_session
         turn.request.session_position = base.session_position.clone()
-        let folder = turn.request.folder.clone()
-        let is_shared = false
-        for x in r.running {
-            if !overlaps(x.folder, folder) { continue }
-            r.all_chats.update_process(x.chat, x.turn_id) { mut process => process.is_folder_shared = true }
-            is_shared = true
+        r.add_running_turn(turn, turn.is_over)
+        if move r.hand_to_open_agent(move turn) is .Some(turn) {
+            r.ready_turns.push(move turn)
+            started_count += 1
         }
-        if is_shared {
-            r.all_chats.update_process(chat, turn.turn_id) { mut process => process.is_folder_shared = true }
-        }
-        let can_resume = miso_code.server.harness.transport(turn.request.harness).can_resume()
-        r.running.push(RunningTurn {
-            run_id: turn.run_id, chat: move chat, turn_id: turn.turn_id.clone(), folder, can_resume
-            harness: turn.request.harness
-            is_stopped: turn.is_over
-        })
-        r.ready_turns.push(move turn)
-        started_count += 1
     }
     r.waiting_turns = move later
     r.request_cleanups()
     started_count
+}
+fn ServerState.add_running_turn(mut r: ServerState, turn: TurnJob, is_stopped: bool) {
+    let folder = turn.request.folder.clone()
+    let chat = miso_code.shared.conversation.ChatId.new(turn.chat)
+    let is_shared = false
+    for x in r.running {
+        if !overlaps(x.folder, folder) { continue }
+        r.all_chats.update_process(x.chat, x.turn_id) { mut process => process.is_folder_shared = true }
+        is_shared = true
+    }
+    if is_shared {
+        r.all_chats.update_process(chat, turn.turn_id) { mut process => process.is_folder_shared = true }
+    }
+    let can_resume = miso_code.server.harness.transport(turn.request.harness).can_resume()
+    r.running.push(RunningTurn {
+        run_id: turn.run_id, chat, turn_id: turn.turn_id.clone(), folder, can_resume, is_stopped
+        harness: turn.request.harness
+    })
 }
 fn ServerState.program_path(r: ServerState, harness: miso_code.shared.conversation.Harness) -> str {
     for f in r.harnesses { if f.harness == harness { return f.program.clone() ?? "" } }
@@ -192,7 +208,8 @@ priv fn ServerState.has_git_changes(r: ServerState) -> bool {
 /// Nobody is there, and nothing goes on.
 pub fn is_idle(server: std.sync.Mutex<ServerState>) -> bool {
     server.with { r =>
-        r.clients.is_empty() && r.running.is_empty() && r.waiting_turns.is_empty() && !r.has_git_changes()
+        r.clients.is_empty() && r.running.is_empty() && r.waiting_turns.is_empty() && r.open_agents.is_empty()
+            && !r.has_git_changes()
     }
 }
 /// Nobody is there, and another server can go on with everything that goes on.
