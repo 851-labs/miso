@@ -9,6 +9,7 @@
 - Two buttons at the top right are for the inspector: one opens and closes it, and the other gives it all of the room of the conversation, or gives that back (Shift-Option-Command-B).
 - The inspector opens at more than half of the window, where the conversation keeps enough room to read. Drag its edge for another width.
 - Buttons that share a capsule in the title bar are as far apart as in other Mac apps, and the light under the pointer of one no longer touches the next.
+- The name and the icon of a selected row are as bright as in a menu. What Git ignores stays fainter.
 - Fixed: when you double-clicked the title bar or chose Zoom, the window grew with an empty edge. Now what is in it grows along, as in other Mac apps.
 - Fixed: when you made the window so narrow that the sidebar went away, the content stopped following the edge, and a wider window stayed empty beside it.
 - The page “Updates” of the settings shows which version of Claude Code, Codex and OpenCode you have, and updates each with a click, in the way that you installed it. A number beside “Updates” says how many are waiting. An update begins once no chat of that harness works, and what you send meanwhile waits for it.

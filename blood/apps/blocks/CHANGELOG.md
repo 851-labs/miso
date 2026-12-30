@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- The name and the icon of a selected row are as bright as in a menu. What Git ignores stays fainter.
 - Files fold and open by a glide in Git changes, and so do unchanged lines.
 - Fixed: when you double-clicked the title bar or chose Zoom, the window grew with an empty edge. Now what is in it grows along, as in other Mac apps.
 - Fixed: panes could lag behind the edge of the window while you resized it, which left an empty part beside them.
