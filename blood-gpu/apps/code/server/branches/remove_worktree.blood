@@ -1,0 +1,93 @@
+/// The end of a worktree: it goes with the last chat that works in it. What isn't committed goes too. Commits stay in
+/// the project, on their branch.
+namespace miso_code.server.branches
+
+/// A worktree gets such a name first, which takes no time. The names of projects never begin with a dot.
+priv const DELETED_PREFIX: str = ".deleted-"
+/// The worktrees of all projects, in the folder of the app.
+pub fn worktrees_folder(data: str) -> str { "$data/worktrees" }
+
+/// The folder of the worktree in which `folder` is, if it is in one that Miso Code made.
+fn worktree_root(data: str, folder: str) -> Option<str> {
+    let start = "${worktrees_folder(data)}/"
+    if !folder.starts_with(start) { return .None }
+    let parts = folder[start.len()..].clone().split("/")
+    if parts.len() < 2 || parts.any({ p => p.is_empty() || p == "." || p == ".." }) { return .None }
+    if parts[0].starts_with(".") { return .None }
+    .Some("$start${parts[0]}/${parts[1]}")
+}
+/// What an earlier server didn't get to delete to the end.
+pub fn deleted_worktrees(data: str) -> Vec<str> needs { std.sys.Fs } {
+    let parent = worktrees_folder(data)
+    // Without the folder there never was a worktree.
+    [
+        "$parent/${e.name}" for e in std.sys.Fs.list(parent) ?? []
+        if e.kind is .Dir && e.name.starts_with(DELETED_PREFIX)
+    ]
+}
+
+/// Deletes the worktree in which `folder` is. Every other folder stays as it is. Nobody may work there any more.
+pub fn remove_worktree(data: str, folder: str, env: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deleted = "${worktrees_folder(data)}/$DELETED_PREFIX"
+    if folder.starts_with(deleted) && !folder[deleted.len()..].contains("/") { return remove_files(folder) }
+    let root = worktree_root(data, folder) ?? return
+    // The project may be gone, and then there are only files.
+    let found = find_project(root, env)
+    let branch = ""
+    if found is .Some((worktree, project)) {
+        if !worktree.keep_loose_commits(project) { return }
+        branch = worktree.unused_branch(text_rules.file_name(root)) ?? ""
+    }
+    let away = "$deleted${std.sys.Clock.wall().ns}"
+    // Nothing is lost if it can't move: all of it stays.
+    if (try std.sys.Fs.rename(root, away)) is .Err(_) { return }
+    if found is .Some((_, project)) {
+        // Git only forgets it, as its folder isn't there. Whatever stays in the list of the project is in nobody's way.
+        let _ = try project.change(["worktree", "remove", "--force", "--force", "--", root])
+        if !branch.is_empty() {
+            // Without commits of its own a branch that stays is in nobody's way either.
+            let _ = try project.change(["branch", "--quiet", "-D", "--", branch])
+        }
+    }
+    remove_files(away)
+}
+priv fn remove_files(folder: str) needs { std.sys.Fs } {
+    // What can't go now goes when the next server begins.
+    let _ = try std.sys.Fs.remove_tree(folder)
+}
+
+/// Git in the worktree, and in the repository that it belongs to.
+priv fn find_project(
+    root: str, env: [str]
+) -> Option<(ProjectGit, ProjectGit)> needs { std.sys.Fs, std.sys.Process } {
+    let worktree = ProjectGit.open(root, env)?
+    // A folder that can't be found has no commits to keep.
+    let real = std.sys.Fs.resolve(root) ?? return .None
+    // Without its own `.git` this would be about a repository around it.
+    if worktree.read_line(["rev-parse", "--path-format=absolute", "--show-toplevel"])? != real { return .None }
+    let git_folder = worktree.read_line(["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let project = worktree.at(git_folder)
+    .Some((move worktree, move project))
+}
+/// How many commits of `ref` are on no branch but `branch`, and have no tag. Nothing if git doesn't say.
+priv fn ProjectGit.count_own_commits(g: ProjectGit, ref: str, branch: str = "") -> Option<str> needs {
+    std.sys.Process
+} {
+    let args: Vec<str> = ["rev-list", "--count", ref.clone(), "--not"]
+    if !branch.is_empty() { args.push("--exclude=$branch") }
+    args.append_cloned(["--branches", "--remotes", "--tags"])
+    g.read_line(args)
+}
+/// Commits that the agent made without a branch get one. False if they would be lost.
+priv fn ProjectGit.keep_loose_commits(g: ProjectGit, project: ProjectGit) -> bool needs { std.sys.Process } {
+    if g.current_branch() is .Some(_) { return true }
+    let commit = g.read_line(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) ?? return true
+    if g.count_own_commits(commit) == .Some("0") { return true }
+    (try project.change(["branch", "--", "miso-${commit[..12]}", commit])) is .Ok(_)
+}
+/// The branch that was made for this worktree, if nothing is on it that isn't elsewhere too.
+priv fn ProjectGit.unused_branch(g: ProjectGit, name: str) -> Option<str> needs { std.sys.Process } {
+    let branch = g.current_branch()?
+    if branch != "miso/$name" && branch != "miso-$name" { return .None }
+    if g.count_own_commits("$LOCAL_PREFIX$branch", branch) == .Some("0") { .Some(branch) } else { .None }
+}
