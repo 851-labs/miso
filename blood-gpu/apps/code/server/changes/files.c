@@ -15,25 +15,25 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// As `Look` in changes.blood has them.
-enum { NOTHING = 0, PLAIN = 1, PROGRAM = 2, LINK = 3, OTHER = 4 };
+// As `FileType` in changes.blood has them.
+enum { NOTHING = 0, PLAIN = 1, EXECUTABLE = 2, LINK = 3, OTHER = 4 };
 // Below zero it is an errno.
-enum { DONE = 0, CHANGED = 1, OUTSIDE = 2, LEFT = 3 };
+enum { DONE = 0, NOT_AS_EXPECTED = 1, OUTSIDE_PROJECT = 2, CHANGED_MEANWHILE = 3 };
 
 typedef struct {
-    int look;
+    int type;
     uint8_t id[CC_SHA1_DIGEST_LENGTH];
     // As it was when its bytes had been read.
-    struct stat then;
-} State;
+    struct stat stat_when_read;
+} FileState;
 
-static State state_of(int32_t look, const uint8_t *id) {
-    State s = {.look = look};
-    if (look != NOTHING) memcpy(s.id, id, sizeof s.id);
+static FileState make_state(int32_t type, const uint8_t *id) {
+    FileState s = {.type = type};
+    if (type != NOTHING) memcpy(s.id, id, sizeof s.id);
     return s;
 }
-static bool same(State a, State b) {
-    return a.look == b.look && (a.look == NOTHING || (a.look != OTHER && memcmp(a.id, b.id, sizeof a.id) == 0));
+static bool is_same_state(FileState a, FileState b) {
+    return a.type == b.type && (a.type == NOTHING || (a.type != OTHER && memcmp(a.id, b.id, sizeof a.id) == 0));
 }
 
 // Whether the disk has `name` in letters of another case. It finds a file by any of them.
@@ -51,7 +51,7 @@ static bool is_alias(int dir, const char *name) {
 
 // The folder that `path` is in, and the name there. -1 with ENOENT if a folder is missing, and with ELOOP if one is
 // something else. With `made` it makes those that are missing, and says how long the path of the first one is.
-static int parent(int root, const char *path, size_t *made, bool *alias, char name[NAME_MAX + 1]) {
+static int open_parent(int root, const char *path, size_t *made, bool *alias, char name[NAME_MAX + 1]) {
     const char *start = path;
     int at = fcntl(root, F_DUPFD_CLOEXEC, 0);
     while (at >= 0) {
@@ -86,7 +86,7 @@ static int parent(int root, const char *path, size_t *made, bool *alias, char na
 }
 
 // What git calls a file with these bytes.
-static void begin(CC_SHA1_CTX *hash, uint64_t size) {
+static void begin_blob_hash(CC_SHA1_CTX *hash, uint64_t size) {
     char head[32];
     int n = snprintf(head, sizeof head, "blob %llu", (unsigned long long)size);
     CC_SHA1_Init(hash);
@@ -97,7 +97,7 @@ static bool is_untouched(const struct stat *a, const struct stat *b) {
            a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec && a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec &&
            a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;
 }
-static int look_at(int dir, const char *name, State *out) {
+static int inspect_file(int dir, const char *name, FileState *out) {
     struct stat s;
     memset(out, 0, sizeof *out);
     if (fstatat(dir, name, &s, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT ? 0 : -errno;
@@ -106,9 +106,9 @@ static int look_at(int dir, const char *name, State *out) {
         char to[PATH_MAX];
         ssize_t n = readlinkat(dir, name, to, sizeof to);
         if (n < 0) return -errno;
-        begin(&hash, (uint64_t)n);
+        begin_blob_hash(&hash, (uint64_t)n);
         CC_SHA1_Update(&hash, to, (CC_LONG)n);
-        out->look = LINK;
+        out->type = LINK;
     } else if (S_ISREG(s.st_mode)) {
         int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return -errno;
@@ -116,7 +116,7 @@ static int look_at(int dir, const char *name, State *out) {
         uint64_t all = 0;
         ssize_t n = room ? 0 : -1;
         if (room && fstat(fd, &s) == 0 && S_ISREG(s.st_mode)) {
-            begin(&hash, (uint64_t)s.st_size);
+            begin_blob_hash(&hash, (uint64_t)s.st_size);
             while ((n = read(fd, room, 1 << 20)) > 0) {
                 CC_SHA1_Update(&hash, room, (CC_LONG)n);
                 all += (uint64_t)n;
@@ -124,22 +124,22 @@ static int look_at(int dir, const char *name, State *out) {
         }
         int why = errno;
         struct stat now;
-        bool rests = fstat(fd, &now) == 0 && is_untouched(&s, &now);
+        bool is_unchanged = fstat(fd, &now) == 0 && is_untouched(&s, &now);
         free(room);
         close(fd);
         if (n < 0) return why ? -why : -EIO;
         // Somebody wrote to it meanwhile, so it is no state that anybody knows.
-        out->look = rests && all == (uint64_t)s.st_size ? (s.st_mode & S_IXUSR ? PROGRAM : PLAIN) : OTHER;
+        out->type = is_unchanged && all == (uint64_t)s.st_size ? (s.st_mode & S_IXUSR ? EXECUTABLE : PLAIN) : OTHER;
     } else {
-        out->look = OTHER;
+        out->type = OTHER;
         return 0;
     }
     CC_SHA1_Final(out->id, &hash);
-    out->then = s;
+    out->stat_when_read = s;
     return 0;
 }
 
-static int root_of(const uint8_t *root, uint64_t len) {
+static int open_root(const uint8_t *root, uint64_t len) {
     char path[PATH_MAX];
     if (len == 0 || len >= sizeof path) {
         errno = ENAMETOOLONG;
@@ -150,38 +150,38 @@ static int root_of(const uint8_t *root, uint64_t len) {
     // It has no link in it, so one that is there now leads to another folder.
     return open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
 }
-static bool text_of(const uint8_t *from, uint64_t len, char to[PATH_MAX]) {
+static bool copy_path(const uint8_t *from, uint64_t len, char to[PATH_MAX]) {
     if (len == 0 || len >= PATH_MAX || memchr(from, 0, len)) return false;
     memcpy(to, from, len);
     to[len] = 0;
     return true;
 }
 
-// `id` gets 20 bytes, and `look` the kind of what is at `path` in the folder `root`. The second of `look` is 1 if a
+// `id` gets 20 bytes, and `type` the kind of what is at `path` in the folder `root`. The second of `type` is 1 if a
 // name on the way has letters of another case there.
-int32_t miso_code_file_look(const uint8_t *root, uint64_t root_len, const uint8_t *path, uint64_t path_len, uint32_t *look,
-                         uint64_t look_len, uint8_t *id, uint64_t id_len) {
-    char whole[PATH_MAX], name[NAME_MAX + 1];
-    State s = {0};
-    if (look_len < 2 || id_len < sizeof s.id || !text_of(path, path_len, whole)) return -EINVAL;
-    int top = root_of(root, root_len);
+int32_t miso_code_file_inspect(const uint8_t *root, uint64_t root_len, const uint8_t *path, uint64_t path_len,
+                               uint32_t *type, uint64_t type_len, uint8_t *id, uint64_t id_len) {
+    char full_path[PATH_MAX], name[NAME_MAX + 1];
+    FileState s = {0};
+    if (type_len < 2 || id_len < sizeof s.id || !copy_path(path, path_len, full_path)) return -EINVAL;
+    int top = open_root(root, root_len);
     if (top < 0) return -errno;
     bool alias = false;
-    int dir = parent(top, whole, NULL, &alias, name);
+    int dir = open_parent(top, full_path, NULL, &alias, name);
     int why = dir < 0 ? errno : 0;
     close(top);
     int32_t r = DONE;
     if (dir >= 0) {
-        r = look_at(dir, name, &s);
+        r = inspect_file(dir, name, &s);
         alias = alias || is_alias(dir, name);
         close(dir);
     } else if (why == ELOOP) {
-        r = OUTSIDE;
+        r = OUTSIDE_PROJECT;
     } else if (why != ENOENT) {
         r = -why;
     }
-    look[0] = (uint32_t)s.look;
-    look[1] = alias;
+    type[0] = (uint32_t)s.type;
+    type[1] = alias;
     memcpy(id, s.id, sizeof s.id);
     return r;
 }
@@ -196,22 +196,22 @@ static int write_all(int fd, const uint8_t *data, uint64_t len) {
     }
     return 0;
 }
-// While it is written the new file has a name of its own, so that what is in `part` is always whole.
-static bool half_of(const char *part, char half[NAME_MAX + 1]) {
-    return snprintf(half, NAME_MAX + 1, "%s-half", part) <= NAME_MAX;
+// While it is written the new file has a name of its own, so that what is in `temporary` is always whole.
+static bool partial_name(const char *temporary, char partial[NAME_MAX + 1]) {
+    return snprintf(partial, NAME_MAX + 1, "%s-half", temporary) <= NAME_MAX;
 }
-// Writes the new file beside the old one, with the rights and the tags that the old one has. `rights` are those that it
-// had itself, or zero.
-static int put_beside(int dir, const char *name, const char *part, int look, uint32_t rights, const uint8_t *data,
-                      uint64_t len) {
-    if (look == LINK) {
+// Writes the new file beside the old one, with the permissions and the tags that the old one has. `permissions` are
+// those that it had itself, or zero.
+static int write_temporary_file(int dir, const char *name, const char *temporary, int type, uint32_t permissions,
+                                const uint8_t *data, uint64_t len) {
+    if (type == LINK) {
         char to[PATH_MAX];
-        if (!text_of(data, len, to)) return -EINVAL;
-        return symlinkat(to, dir, part) == 0 ? 0 : -errno;
+        if (!copy_path(data, len, to)) return -EINVAL;
+        return symlinkat(to, dir, temporary) == 0 ? 0 : -errno;
     }
-    char half[NAME_MAX + 1];
-    if (!half_of(part, half)) return -ENAMETOOLONG;
-    int fd = openat(dir, half, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, rights ? 0600 : 0666);
+    char partial[NAME_MAX + 1];
+    if (!partial_name(temporary, partial)) return -ENAMETOOLONG;
+    int fd = openat(dir, partial, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, permissions ? 0600 : 0666);
     if (fd < 0) return -errno;
     struct stat s;
     mode_t mode = 0644;
@@ -225,21 +225,21 @@ static int put_beside(int dir, const char *name, const char *part, int look, uin
         }
         close(old);
     }
-    mode = rights ? rights & 0777 : look == PROGRAM ? mode | S_IXUSR | (mode & 0044) >> 2 : mode & ~0111;
+    mode = permissions ? permissions & 0777 : type == EXECUTABLE ? mode | S_IXUSR | (mode & 0044) >> 2 : mode & ~0111;
     int r = write_all(fd, data, len) == 0 && fchmod(fd, mode) == 0 && fsync(fd) == 0 ? 0 : -errno;
     close(fd);
-    if (r == 0 && renameatx_np(dir, half, dir, part, RENAME_EXCL) != 0) r = -errno;
-    if (r != 0) unlinkat(dir, half, 0);
+    if (r == 0 && renameatx_np(dir, partial, dir, temporary, RENAME_EXCL) != 0) r = -errno;
+    if (r != 0) unlinkat(dir, partial, 0);
     return r;
 }
 
-// Folders that nothing is in any more go too, as git does it, but none whose path is shorter than `least`.
-static void tidy(int top, char *path, size_t least) {
+// Folders that nothing is in any more go too, as git does it, but none whose path is shorter than `min_path_length`.
+static void remove_empty_folders(int top, char *path, size_t min_path_length) {
     char *cut, name[NAME_MAX + 1];
     while ((cut = strrchr(path, '/'))) {
         *cut = 0;
-        if (strlen(path) < least) return;
-        int dir = parent(top, path, NULL, NULL, name);
+        if (strlen(path) < min_path_length) return;
+        int dir = open_parent(top, path, NULL, NULL, name);
         if (dir < 0) return;
         int gone = unlinkat(dir, name, AT_REMOVEDIR);
         close(dir);
@@ -248,113 +248,122 @@ static void tidy(int top, char *path, size_t least) {
 }
 
 // Whether what was read there is still the same. Only the moment until it goes is left then.
-static bool rests(int dir, const char *name, const State *was) {
+static bool is_unchanged_since(int dir, const char *name, const FileState *was) {
     struct stat now;
-    return fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) == 0 && is_untouched(&was->then, &now);
+    return fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) == 0 && is_untouched(&was->stat_when_read, &now);
 }
-// Puts what is in `part` where it was, in the place of `to`. If somebody has written to that too, both stay.
-static int give_back(int dir, const char *name, const char *part, State to) {
-    State now;
-    if (to.look == NOTHING) return renameatx_np(dir, part, dir, name, RENAME_EXCL) == 0 ? CHANGED : LEFT;
-    if (look_at(dir, name, &now) != 0 || !same(now, to)) return LEFT;
-    if (renameatx_np(dir, part, dir, name, RENAME_SWAP) != 0) return LEFT;
-    if (look_at(dir, part, &now) != 0 || !same(now, to) || !rests(dir, part, &now)) return LEFT;
-    unlinkat(dir, part, 0);
-    return CHANGED;
+// Puts what is in `temporary` where it was, in the place of `to`. If somebody has written to that too, both stay.
+static int swap_back(int dir, const char *name, const char *temporary, FileState to) {
+    FileState now;
+    if (to.type == NOTHING)
+        return renameatx_np(dir, temporary, dir, name, RENAME_EXCL) == 0 ? NOT_AS_EXPECTED : CHANGED_MEANWHILE;
+    if (inspect_file(dir, name, &now) != 0 || !is_same_state(now, to)) return CHANGED_MEANWHILE;
+    if (renameatx_np(dir, temporary, dir, name, RENAME_SWAP) != 0) return CHANGED_MEANWHILE;
+    if (inspect_file(dir, temporary, &now) != 0 || !is_same_state(now, to) || !is_unchanged_since(dir, temporary, &now))
+        return CHANGED_MEANWHILE;
+    unlinkat(dir, temporary, 0);
+    return NOT_AS_EXPECTED;
 }
-static int exchange(int dir, const char *name, const char *part, State from, State to) {
-    State was;
-    if (from.look == NOTHING) {
-        if (renameatx_np(dir, part, dir, name, RENAME_EXCL) == 0) return DONE;
-        int r = errno == EEXIST ? CHANGED : -errno;
-        unlinkat(dir, part, 0);
+static int swap_in(int dir, const char *name, const char *temporary, FileState from, FileState to) {
+    FileState was;
+    if (from.type == NOTHING) {
+        if (renameatx_np(dir, temporary, dir, name, RENAME_EXCL) == 0) return DONE;
+        int r = errno == EEXIST ? NOT_AS_EXPECTED : -errno;
+        unlinkat(dir, temporary, 0);
         return r;
     }
-    unsigned how = to.look == NOTHING ? RENAME_EXCL : RENAME_SWAP;
-    int moved = to.look == NOTHING ? renameatx_np(dir, name, dir, part, how) : renameatx_np(dir, part, dir, name, how);
+    unsigned how = to.type == NOTHING ? RENAME_EXCL : RENAME_SWAP;
+    int moved = to.type == NOTHING ? renameatx_np(dir, name, dir, temporary, how)
+                                   : renameatx_np(dir, temporary, dir, name, how);
     if (moved != 0) {
-        int r = errno == ENOENT ? CHANGED : -errno;
-        if (to.look != NOTHING) unlinkat(dir, part, 0);
+        int r = errno == ENOENT ? NOT_AS_EXPECTED : -errno;
+        if (to.type != NOTHING) unlinkat(dir, temporary, 0);
         return r;
     }
-    // The old one is in `part` now, and nobody finds it there.
-    int r = look_at(dir, part, &was);
-    if (r == 0 && same(was, from) && rests(dir, part, &was)) return unlinkat(dir, part, 0) == 0 ? DONE : LEFT;
-    return give_back(dir, name, part, to);
+    // The old one is in `temporary` now, and nobody finds it there.
+    int r = inspect_file(dir, temporary, &was);
+    if (r == 0 && is_same_state(was, from) && is_unchanged_since(dir, temporary, &was))
+        return unlinkat(dir, temporary, 0) == 0 ? DONE : CHANGED_MEANWHILE;
+    return swap_back(dir, name, temporary, to);
 }
 
-// Puts `data` in the place of what is at `path`, if that is still `from`. `part` is a name that nothing there has, for
-// the moment in between. `how` has the kind of the new one, its rights or zero, and 1 if folders go that are empty then.
-int32_t miso_code_file_put(const uint8_t *root, uint64_t root_len, const uint8_t *path, uint64_t path_len,
-                        const uint8_t *part, uint64_t part_len, uint32_t from_look, const uint8_t *from_id,
-                        uint64_t from_len, const uint32_t *how, uint64_t how_len, const uint8_t *data, uint64_t len) {
-    char whole[PATH_MAX], beside[PATH_MAX], name[NAME_MAX + 1];
-    if (from_len < CC_SHA1_DIGEST_LENGTH || !text_of(path, path_len, whole) || !text_of(part, part_len, beside)) {
+// Puts `data` in the place of what is at `path`, if that is still `from`. `temporary` is a name that nothing there has,
+// for the moment in between. `how` has the kind of the new one, its permissions or zero, and 1 if folders go that are
+// empty then.
+int32_t miso_code_file_replace(const uint8_t *root, uint64_t root_len, const uint8_t *path, uint64_t path_len,
+                               const uint8_t *temporary, uint64_t temporary_len, uint32_t from_type,
+                               const uint8_t *from_id, uint64_t from_len, const uint32_t *how, uint64_t how_len,
+                               const uint8_t *data, uint64_t len) {
+    char full_path[PATH_MAX], temporary_name[PATH_MAX], name[NAME_MAX + 1];
+    if (from_len < CC_SHA1_DIGEST_LENGTH || !copy_path(path, path_len, full_path) ||
+        !copy_path(temporary, temporary_len, temporary_name)) {
         return -EINVAL;
     }
-    if (strchr(beside, '/') || from_look > LINK || how_len < 3 || how[0] > LINK) return -EINVAL;
-    State from = state_of((int32_t)from_look, from_id), to = {.look = (int)how[0]}, now;
-    int top = root_of(root, root_len);
+    if (strchr(temporary_name, '/') || from_type > LINK || how_len < 3 || how[0] > LINK) return -EINVAL;
+    FileState from = make_state((int32_t)from_type, from_id), to = {.type = (int)how[0]}, now;
+    int top = open_root(root, root_len);
     if (top < 0) return -errno;
     size_t made = 0;
-    int dir = parent(top, whole, to.look != NOTHING && from.look == NOTHING ? &made : NULL, NULL, name);
+    int dir = open_parent(top, full_path, to.type != NOTHING && from.type == NOTHING ? &made : NULL, NULL, name);
     if (dir < 0) {
         int why = errno;
-        if (made) tidy(top, whole, made);
+        if (made) remove_empty_folders(top, full_path, made);
         close(top);
-        return why == ELOOP ? OUTSIDE : why == ENOENT ? CHANGED : -why;
+        return why == ELOOP ? OUTSIDE_PROJECT : why == ENOENT ? NOT_AS_EXPECTED : -why;
     }
-    int r = look_at(dir, name, &now);
-    if (r == 0 && !same(now, from)) r = CHANGED;
-    if (r == 0 && to.look != NOTHING) r = put_beside(dir, name, beside, to.look, how[1], data, len);
-    if (r == 0 && to.look != NOTHING) {
+    int r = inspect_file(dir, name, &now);
+    if (r == 0 && !is_same_state(now, from)) r = NOT_AS_EXPECTED;
+    if (r == 0 && to.type != NOTHING) r = write_temporary_file(dir, name, temporary_name, to.type, how[1], data, len);
+    if (r == 0 && to.type != NOTHING) {
         // What came of the bytes, to know it again.
-        State made;
-        r = look_at(dir, beside, &made);
+        FileState made;
+        r = inspect_file(dir, temporary_name, &made);
         memcpy(to.id, made.id, sizeof to.id);
-        if (r != 0) unlinkat(dir, beside, 0);
+        if (r != 0) unlinkat(dir, temporary_name, 0);
     }
-    if (r == 0) r = exchange(dir, name, beside, from, to);
+    if (r == 0) r = swap_in(dir, name, temporary_name, from, to);
     if (r == 0) (void)fsync(dir);
     close(dir);
-    if (r == 0 && to.look == NOTHING && how[2]) tidy(top, whole, 0);
+    if (r == 0 && to.type == NOTHING && how[2]) remove_empty_folders(top, full_path, 0);
     // Nothing came into the folders that were made for it.
-    if (r != 0 && made) tidy(top, whole, made);
+    if (r != 0 && made) remove_empty_folders(top, full_path, made);
     close(top);
     return r;
 }
 
-// Clears away what `miso_code_file_put` left when it was ended in the middle, for the same words. LEFT means that
-// something is in `part` that nobody knows, and stays there.
-int32_t miso_code_file_settle(const uint8_t *root, uint64_t root_len, const uint8_t *path, uint64_t path_len,
-                           const uint8_t *part, uint64_t part_len, uint32_t from_look, const uint8_t *from_id,
-                           uint64_t from_len, uint32_t to_look, const uint8_t *to_id, uint64_t to_len) {
-    char whole[PATH_MAX], beside[PATH_MAX], name[NAME_MAX + 1];
-    if (from_len < CC_SHA1_DIGEST_LENGTH || to_len < CC_SHA1_DIGEST_LENGTH || !text_of(path, path_len, whole) ||
-        !text_of(part, part_len, beside) || strchr(beside, '/')) {
+// Clears away what `miso_code_file_replace` left when it was ended in the middle, for the same words. CHANGED_MEANWHILE
+// means that something is in `temporary` that nobody knows, and stays there.
+int32_t miso_code_file_clean_up(const uint8_t *root, uint64_t root_len, const uint8_t *path, uint64_t path_len,
+                                const uint8_t *temporary, uint64_t temporary_len, uint32_t from_type,
+                                const uint8_t *from_id, uint64_t from_len, uint32_t to_type, const uint8_t *to_id,
+                                uint64_t to_len) {
+    char full_path[PATH_MAX], temporary_name[PATH_MAX], name[NAME_MAX + 1];
+    if (from_len < CC_SHA1_DIGEST_LENGTH || to_len < CC_SHA1_DIGEST_LENGTH || !copy_path(path, path_len, full_path) ||
+        !copy_path(temporary, temporary_len, temporary_name) || strchr(temporary_name, '/')) {
         return -EINVAL;
     }
-    State from = state_of((int32_t)from_look, from_id), to = state_of((int32_t)to_look, to_id), now, aside;
-    int top = root_of(root, root_len);
+    FileState from = make_state((int32_t)from_type, from_id), to = make_state((int32_t)to_type, to_id), now, aside;
+    int top = open_root(root, root_len);
     if (top < 0) return -errno;
-    int dir = parent(top, whole, NULL, NULL, name);
+    int dir = open_parent(top, full_path, NULL, NULL, name);
     int why = errno;
     close(top);
     // Without the folder nothing is left in it.
     if (dir < 0) return why == ENOENT || why == ELOOP ? DONE : -why;
-    char half[NAME_MAX + 1];
-    if (half_of(beside, half)) unlinkat(dir, half, 0);
-    int r = look_at(dir, beside, &aside);
-    if (r == 0) r = look_at(dir, name, &now);
-    if (r == 0 && aside.look != NOTHING) {
+    char partial[NAME_MAX + 1];
+    if (partial_name(temporary_name, partial)) unlinkat(dir, partial, 0);
+    int r = inspect_file(dir, temporary_name, &aside);
+    if (r == 0) r = inspect_file(dir, name, &now);
+    if (r == 0 && aside.type != NOTHING) {
         // The old one, which is kept elsewhere, or the new one before it was in its place.
-        if ((same(aside, from) || same(aside, to)) && rests(dir, beside, &aside)) {
-            r = unlinkat(dir, beside, 0) == 0 ? DONE : -errno;
-        } else if (same(now, to)) {
+        if ((is_same_state(aside, from) || is_same_state(aside, to)) &&
+            is_unchanged_since(dir, temporary_name, &aside)) {
+            r = unlinkat(dir, temporary_name, 0) == 0 ? DONE : -errno;
+        } else if (is_same_state(now, to)) {
             // Somebody had written to the old one, and it never got back.
-            r = give_back(dir, name, beside, to) == LEFT ? LEFT : DONE;
+            r = swap_back(dir, name, temporary_name, to) == CHANGED_MEANWHILE ? CHANGED_MEANWHILE : DONE;
         } else {
-            r = LEFT;
+            r = CHANGED_MEANWHILE;
         }
     }
     close(dir);

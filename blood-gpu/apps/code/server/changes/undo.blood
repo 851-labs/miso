@@ -2,63 +2,65 @@
 ///
 /// Only a file that still is as the turn left it changes. `files.c` looks at it right before and once more after, so
 /// what somebody writes meanwhile stays. The store has both sides, so this can be undone as well. What is about to
-/// happen is written down first, and `recover` clears up if Miso Code ends in the middle.
+/// happen is written down first, and `recover_interrupted_undos` clears up if Miso Code ends in the middle.
 namespace miso_code.server.changes
 
 /// The calls in `files.c`.
 pub shareable extern service FileCalls {
-    fn look(root: [u8], path: [u8], mut look: [u32], mut id: [u8]) -> i32 = "miso_code_file_look"
-    fn put(
+    fn inspect(root: [u8], path: [u8], mut look: [u32], mut id: [u8]) -> i32 = "miso_code_file_inspect"
+    fn replace(
         root: [u8], path: [u8], part: [u8], from_look: u32, from_id: [u8], how: [u32], data: [u8]
-    ) -> i32 = "miso_code_file_put"
-    fn settle(
+    ) -> i32 = "miso_code_file_replace"
+    fn clean_up_replace(
         root: [u8], path: [u8], part: [u8], from_look: u32, from_id: [u8], to_look: u32, to_id: [u8]
-    ) -> i32 = "miso_code_file_settle"
+    ) -> i32 = "miso_code_file_clean_up"
 }
 priv const DONE: i32 = 0
-priv const CHANGED: i32 = 1
-priv const OUTSIDE: i32 = 2
-priv const LEFT: i32 = 3
-priv const NO_COPY: i32 = 4
+priv const NOT_AS_EXPECTED: i32 = 1
+priv const OUTSIDE_PROJECT: i32 = 2
+priv const CHANGED_MEANWHILE: i32 = 3
+priv const NO_BACKUP: i32 = 4
 
-/// One path on its way from one side to the other. `part` is its name for the moment in between. A file with a new name
-/// has two, and `file` is the path that the turn has it under.
-@derive(Eq, std.Json) struct Step {
-    file: str
+/// One path on its way from one side to the other. `temporary_name` is its name for the moment in between. A file with
+/// a new name has two, and `changed_path` is the path that the turn has it under.
+@derive(Eq, std.Json) struct UndoStep {
+    @std.Json(rename: "file") changed_path: str
     path: str
-    part: str
+    @std.Json(rename: "part") temporary_name: str
     from: miso_code.shared.conversation.Side
     to: miso_code.shared.conversation.Side
     /// Whether folders go that nothing is in any more.
-    tidies: bool = true
+    @std.Json(rename: "tidies") should_remove_empty_folders: bool = true
 }
 /// What is on the disk while files go back.
-@derive(Eq, std.Json) struct Journal { chat: str, turn: str, again: bool, steps: Vec<Step> }
-priv const JOURNAL: str = "undo.json"
-priv const MOST_JOURNAL: u64 = 67_108_864
+@derive(Eq, std.Json) struct UndoJournal {
+    chat: str, turn: str, @std.Json(rename: "again") redo: bool, steps: Vec<UndoStep>
+}
+priv const UNDO_JOURNAL_FILE: str = "undo.json"
+priv const MAX_JOURNAL_BYTES: u64 = 67_108_864
 
 /// What came of it, or would. `done` are paths of files as the turn has them.
-pub struct Undone { pub done: Vec<str> = [], pub left: Vec<miso_code.shared.conversation.Stay> = [] }
-fn Undone.stay(mut u: Undone, path: str, why: str) {
+pub struct UndoResult { pub done: Vec<str> = [], pub skipped: Vec<miso_code.shared.conversation.Stay> = [] }
+fn UndoResult.skip(mut u: UndoResult, path: str, why: str) {
     u.done.retain { p => p != path }
-    if !u.left.any({ l => l.path == path }) {
-        u.left.push(miso_code.shared.conversation.Stay { path: path.clone(), why: why.clone() })
+    if !u.skipped.any({ l => l.path == path }) {
+        u.skipped.push(miso_code.shared.conversation.Stay { path: path.clone(), why: why.clone() })
     }
 }
 
 /// Those of the picked files that this is about: a file that is undone already isn't undone again. Files that go away
 /// come first, so that a folder can take the place of a file and the other way around.
-fn steps_of(
-    changes: miso_code.shared.conversation.TurnChanges, picked: miso_code.shared.conversation.Picked, again: bool
-    seed: str, mut out: Undone
-) -> Vec<Step> {
-    let gone: Vec<Step> = []
-    let rest: Vec<Step> = []
+fn undo_steps(
+    changes: miso_code.shared.conversation.TurnChanges, selection: miso_code.shared.conversation.Picked, redo: bool
+    seed: str, mut out: UndoResult
+) -> Vec<UndoStep> {
+    let gone: Vec<UndoStep> = []
+    let rest: Vec<UndoStep> = []
     let nothing = miso_code.shared.conversation.Side {}
     for f in changes.files {
-        if !picked.has(f.path) || f.is_undone != again { continue }
+        if !selection.has(f.path) || f.is_undone != redo { continue }
         if !f.is_kept() {
-            out.stay(f.path, "Miso Code has no copy of it, because it is too large or can’t be read.")
+            out.skip(f.path, "Miso Code has no copy of it, because it is too large or can’t be read.")
             continue
         }
         out.done.push(f.path.clone())
@@ -70,12 +72,12 @@ fn steps_of(
             [(f.was.clone(), f.before.clone(), nothing.clone()), (f.path.clone(), nothing.clone(), f.after.clone())]
         }
         for (path, before, after) in sides {
-            let (from, to) = if again { (before.clone(), after.clone()) } else { (after.clone(), before.clone()) }
-            let part = ".miso-undo-"
-            std.enc.push_hex(mut part, std.crypto.sha256(std.bytes.of_str("$seed $path")), 8)
-            let step = Step { 
-                file: f.path.clone(), path: path.clone(), part, from, to
-                tidies: !(if again { f.has_folder } else { f.had_folder })
+            let (from, to) = if redo { (before.clone(), after.clone()) } else { (after.clone(), before.clone()) }
+            let temporary_name = ".miso-undo-"
+            std.enc.push_hex(mut temporary_name, std.crypto.sha256(std.bytes.of_str("$seed $path")), 8)
+            let step = UndoStep {
+                changed_path: f.path.clone(), path: path.clone(), temporary_name, from, to
+                should_remove_empty_folders: !(if redo { f.has_folder } else { f.had_folder })
             }
             if step.to.look is .Nothing { gone.push(step) } else { rest.push(step) }
         }
@@ -83,33 +85,35 @@ fn steps_of(
     gone.append_move(rest)
     gone
 }
-priv fn code_of(look: miso_code.shared.conversation.Look) -> u32 {
+priv fn file_type_code(look: miso_code.shared.conversation.Look) -> u32 {
     match look { .Nothing => 0, .Plain => 1, .Program => 2, .Link => 3 }
 }
-priv fn id_of(side: miso_code.shared.conversation.Side) -> Vec<u8> {
+priv fn id_bytes(side: miso_code.shared.conversation.Side) -> Vec<u8> {
     let id = std.text.from_hex(side.id) ?? []
     // Nothing has no id, and the call wants room for one.
     while id.len() < 20 { id.push(0) }
     id
 }
 /// Where the file stands: as `from`, as `to` already, or why it can't change.
-priv enum Stand { From, To, Not(str) }
+priv enum StepState { Ready, Done, Blocked(str) }
 /// `makes_room` if the files that go away aren't gone yet.
-priv fn SnapshotStore.stand(s: SnapshotStore, step: Step, all: [Step], makes_room: bool) -> Stand needs { FileCalls } {
+priv fn SnapshotStore.step_state(
+    s: SnapshotStore, step: UndoStep, all: [UndoStep], makes_room: bool
+) -> StepState needs { FileCalls } {
     let look: [u32; 2] = [0u32, 0u32]
     let id: [u8; 20] = [0u8; 20]
-    let r = FileCalls.look(std.bytes.of_str(s.root), std.bytes.of_str(step.path), mut look, mut id)
+    let r = FileCalls.inspect(std.bytes.of_str(s.root), std.bytes.of_str(step.path), mut look, mut id)
     let known: Option<miso_code.shared.conversation.Look> = match look[0] {
         0 => .Some(.Nothing), 1 => .Some(.Plain), 2 => .Some(.Program), 3 => .Some(.Link), _ => .None
     }
-    if look[1] == 1 && has_twin(step, all) { known = .Some(.Nothing) }
+    if look[1] == 1 && has_case_variant(step, all) { known = .Some(.Nothing) }
     if r == DONE && known is .Some(kind) {
         let now = miso_code.shared.conversation.Side {
             look: kind, id: if kind is .Nothing { "" } else { std.enc.hex_str(id) }
         }
-        if now.is_like(step.from) { return .From }
-        if now.is_like(step.to) { return .To }
-        return .Not(if now.look is .Nothing { "It was deleted after the turn." }
+        if now.is_like(step.from) { return .Ready }
+        if now.is_like(step.to) { return .Done }
+        return .Blocked(if now.look is .Nothing { "It was deleted after the turn." }
             else if step.from.look is .Nothing { "There is another file in its place now." }
             else { "It was changed after the turn." })
     }
@@ -117,91 +121,98 @@ priv fn SnapshotStore.stand(s: SnapshotStore, step: Step, all: [Step], makes_roo
     let is_free = makes_room && step.from.look is .Nothing && all.any({ o =>
         o.to.look is .Nothing && (o.path.starts_with("${step.path}/") || step.path.starts_with("${o.path}/"))
     })
-    if is_free { return .From }
-    .Not(words_of(r))
+    if is_free { return .Ready }
+    .Blocked(result_message(r))
 }
 /// Whether the files have this name also in letters of another case. The disk may take one for the other.
-priv fn has_twin(step: Step, all: [Step]) -> bool {
+priv fn has_case_variant(step: UndoStep, all: [UndoStep]) -> bool {
     let low = std.text.lower(step.path)
     all.any({ o => o.path != step.path && std.text.lower(o.path) == low })
 }
 /// Tells the files that can't change.
-priv fn SnapshotStore.look_over(s: SnapshotStore, steps: [Step], mut out: Undone) needs { FileCalls } {
+priv fn SnapshotStore.check_steps(s: SnapshotStore, steps: [UndoStep], mut out: UndoResult) needs { FileCalls } {
     let there: Vec<str> = []
     let moved: Vec<str> = []
     for step in steps {
-        match s.stand(step, steps, true) {
-            .From => there.push(step.file.clone())
-            .To => moved.push(step.file.clone())
-            .Not(why) => out.stay(step.file, why)
+        match s.step_state(step, steps, true) {
+            .Ready => there.push(step.changed_path.clone())
+            .Done => moved.push(step.changed_path.clone())
+            .Blocked(why) => out.skip(step.changed_path, why)
         }
     }
     // One of the two names of a file is as it was, so somebody did something with it.
-    for file in moved { if there.contains(file) { out.stay(file, "It was moved or deleted after the turn.") } }
+    for file in moved { if there.contains(file) { out.skip(file, "It was moved or deleted after the turn.") } }
 }
-priv fn words_of(r: i32) -> str {
-    if r == DONE || r == CHANGED { "Something else is in its place now." }
-    else if r == OUTSIDE { "A link leads out of the project there." }
-    else if r == LEFT {
+priv fn result_message(r: i32) -> str {
+    if r == DONE || r == NOT_AS_EXPECTED { "Something else is in its place now." }
+    else if r == OUTSIDE_PROJECT { "A link leads out of the project there." }
+    else if r == CHANGED_MEANWHILE {
         "It was changed at the same moment. What was in it is beside it, in a file that begins with .miso-undo."
     }
-    else if r == NO_COPY { "Miso Code has no copy of what is in it now." }
+    else if r == NO_BACKUP { "Miso Code has no copy of what is in it now." }
     else { "macOS doesn’t let Miso Code change it." }
 }
 
 /// What would come of `undo`. Nothing changes.
-pub fn SnapshotStore.try_undo(
-    s: SnapshotStore, changes: miso_code.shared.conversation.TurnChanges, picked: miso_code.shared.conversation.Picked,
-    again: bool
-) -> Undone needs { FileCalls } {
-    let out = Undone {}
-    let steps = steps_of(changes, picked, again, "", mut out)
-    s.look_over(steps, mut out)
+pub fn SnapshotStore.preview_undo(
+    s: SnapshotStore, changes: miso_code.shared.conversation.TurnChanges
+    selection: miso_code.shared.conversation.Picked,
+    redo: bool
+) -> UndoResult needs { FileCalls } {
+    let out = UndoResult {}
+    let steps = undo_steps(changes, selection, redo, "", mut out)
+    s.check_steps(steps, mut out)
     out
 }
 
-/// Puts the files back, or with `again` makes the changes once more.
+/// Puts the files back, or with `redo` makes the changes once more.
 pub fn SnapshotStore.undo(
-    s: SnapshotStore, changes: miso_code.shared.conversation.TurnChanges, picked: miso_code.shared.conversation.Picked,
-    again: bool
-) -> Undone needs { std.sys.Fs, std.sys.Process, std.sys.Clock, FileCalls } fails { SnapshotError } {
+    s: SnapshotStore, changes: miso_code.shared.conversation.TurnChanges
+    selection: miso_code.shared.conversation.Picked,
+    redo: bool
+) -> UndoResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, FileCalls } fails { SnapshotError } {
     let lock = s.lock({ => true })?
-    let done = try s.put_back(changes, picked, again)
+    let done = try s.undo_locked(changes, selection, redo)
     std.sys.Fs.Lock.release(move lock)
     done?
 }
-priv fn SnapshotStore.put_back(
-    s: SnapshotStore, changes: miso_code.shared.conversation.TurnChanges, picked: miso_code.shared.conversation.Picked,
-    again: bool
-) -> Undone needs { std.sys.Fs, std.sys.Process, std.sys.Clock, FileCalls } fails { SnapshotError } {
-    let journal = "${s.store_folder}/$JOURNAL"
+priv fn SnapshotStore.undo_locked(
+    s: SnapshotStore, changes: miso_code.shared.conversation.TurnChanges
+    selection: miso_code.shared.conversation.Picked,
+    redo: bool
+) -> UndoResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, FileCalls } fails { SnapshotError } {
+    let journal = "${s.store_folder}/$UNDO_JOURNAL_FILE"
     // Whatever is in it has to be cleared up first, or nobody would do it any more.
     if std.sys.Fs.exists(journal) ?? true {
         fail SnapshotError {
             reason: "Something of the last undo has to be cleared up first. Miso Code does that when it starts."
         }
     }
-    let out = Undone {}
-    let seed = "${picked.chat.text} ${picked.turn} ${std.sys.Clock.wall().ns}"
-    let steps = steps_of(changes, picked, again, seed, mut out)
-    s.look_over(steps, mut out)
+    let out = UndoResult {}
+    let seed = "${selection.chat.text} ${selection.turn} ${std.sys.Clock.wall().ns}"
+    let steps = undo_steps(changes, selection, redo, seed, mut out)
+    s.check_steps(steps, mut out)
     // All of a file goes, or nothing of it.
-    let todo = [t.clone() for t in steps if out.done.contains(t.file)]
+    let todo = [t.clone() for t in steps if out.done.contains(t.changed_path)]
     if todo.is_empty() { return out }
-    let plan = Journal { chat: picked.chat.text.clone(), turn: picked.turn.clone(), again, steps: todo.clone() }
+    let plan = UndoJournal {
+        chat: selection.chat.text.clone(), turn: selection.turn.clone(), redo, steps: todo.clone()
+    }
     let kept = try std.sys.Fs.write_durable(journal, std.bytes.of_str(std.json.encode(plan)), .Stable)
     if kept is .Err(e) { fail SnapshotError { reason: "Miso Code can’t write down what it is about to do: $e" } }
     let is_clear = true
     for step in todo {
         // The other name of the same file stayed.
-        if !out.done.contains(step.file) { continue }
-        let r = s.go(step, todo) ?? -1
-        if r == LEFT { is_clear = false }
+        if !out.done.contains(step.changed_path) { continue }
+        let r = s.run_step(step, todo) ?? -1
+        if r == CHANGED_MEANWHILE { is_clear = false }
         if r != DONE {
-            out.stay(step.file, words_of(r))
+            out.skip(step.changed_path, result_message(r))
             // A file with two names has them both or none.
             for before in todo {
-                if before.file == step.file && before.path != step.path { let _ = try s.go(back(before), todo) }
+                if before.changed_path == step.changed_path && before.path != step.path {
+                    let _ = try s.run_step(reversed(before), todo)
+                }
             }
         }
     }
@@ -210,81 +221,97 @@ priv fn SnapshotStore.put_back(
     if is_clear { let _ = try std.sys.Fs.remove(journal) }
     out
 }
-priv fn back(step: Step) -> Step { Step { from: step.to.clone(), to: step.from.clone(), tidies: true, ..step.clone() } }
+priv fn reversed(step: UndoStep) -> UndoStep {
+    UndoStep { from: step.to.clone(), to: step.from.clone(), should_remove_empty_folders: true, ..step.clone() }
+}
 /// Takes one step. It is done also if somebody did it before.
-priv fn SnapshotStore.go(
-    s: SnapshotStore, step: Step, all: [Step]
+priv fn SnapshotStore.run_step(
+    s: SnapshotStore, step: UndoStep, all: [UndoStep]
 ) -> i32 needs { std.sys.Process, FileCalls } fails { SnapshotError } {
-    if s.stand(step, all, false) is .To { return DONE }
+    if s.step_state(step, all, false) is .Done { return DONE }
     // It can only come back from the store, which may be a new one.
     if !(step.from.look is .Nothing) && (try s.git_bytes(["cat-file", "blob", step.from.id.clone()])) is .Err(_) {
-        return NO_COPY
+        return NO_BACKUP
     }
     let data = if step.to.look is .Nothing { Vec.new<u8>() } else {
         s.git_bytes(["cat-file", "blob", step.to.id.clone()])?
     }
-    let how: [u32; 3] = [code_of(step.to.look), step.to.rights, if step.tidies { 1 } else { 0 }]
-    FileCalls.put(
-        std.bytes.of_str(s.root), std.bytes.of_str(step.path), std.bytes.of_str(step.part), code_of(step.from.look)
-        id_of(step.from), how, data
+    let how: [u32; 3] = [
+        file_type_code(step.to.look), step.to.rights, if step.should_remove_empty_folders { 1 } else { 0 }
+    ]
+    FileCalls.replace(
+        std.bytes.of_str(s.root), std.bytes.of_str(step.path), std.bytes.of_str(
+            step.temporary_name
+        ), file_type_code(step.from.look)
+        id_bytes(step.from), how, data
     )
 }
 
 /// Files that were put back when Miso Code ended in the middle.
-pub struct Recovered {
+pub struct RecoveredUndo {
     pub chat: str
     pub turn: str
-    pub again: bool
+    pub redo: bool
     /// These got there.
     pub done: Vec<str>
     /// Beside these there is a file that nobody knows.
-    pub left: Vec<str>
+    pub unknown_files: Vec<str>
 }
 /// Clears up after a server that ended while it put files back. It goes over the stores of all folders.
-pub fn recover(data: str) -> Vec<Recovered> needs { std.sys.Fs, std.sys.Process, FileCalls } {
-    let out: Vec<Recovered> = []
+pub fn recover_interrupted_undos(data: str) -> Vec<RecoveredUndo> needs { std.sys.Fs, std.sys.Process, FileCalls } {
+    let out: Vec<RecoveredUndo> = []
     // Without the folder nothing was ever kept.
     for e in std.sys.Fs.list(stores_folder(data)) ?? [] {
         let store_folder = "${stores_folder(data)}/${e.name}"
         // Without a journal there is nothing to clear up.
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$store_folder/$JOURNAL", MOST_JOURNAL) ?? continue
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(
+            "$store_folder/$UNDO_JOURNAL_FILE", MAX_JOURNAL_BYTES
+        ) ?? continue
         let root = std.sys.Fs.read_text("$store_folder/$COMPLETE_MARKER") ?? continue
         // It is written as a whole, so this is one that somebody else changed.
         let text = std.bytes.to_str(bytes.view_of()) ?? continue
-        let plan = std.json.decode<Journal>(text) ?? continue
+        let plan = std.json.decode<UndoJournal>(text) ?? continue
         // Its disk may be away. Then it waits for another start.
         if !(std.sys.Fs.exists(root) ?? false) { continue }
         let s = SnapshotStore { root, git_path: find_git(), store_folder: store_folder.clone(), env: git_env([]) }
-        out.push(s.settle(plan))
+        out.push(s.finish_journal(plan))
         // Going over it again does no harm.
-        let _ = try std.sys.Fs.remove("$store_folder/$JOURNAL")
+        let _ = try std.sys.Fs.remove("$store_folder/$UNDO_JOURNAL_FILE")
     }
     out
 }
-priv fn SnapshotStore.settle(s: SnapshotStore, plan: Journal) -> Recovered needs { std.sys.Process, FileCalls } {
-    let r = Recovered { chat: plan.chat.clone(), turn: plan.turn.clone(), again: plan.again, done: [], left: [] }
-    for step in plan.steps {
-        let came = FileCalls.settle(
-            std.bytes.of_str(s.root), std.bytes.of_str(step.path), std.bytes.of_str(step.part), code_of(step.from.look)
-            id_of(step.from), code_of(step.to.look), id_of(step.to)
-        )
-        if came != DONE { r.left.push(step.path.clone()) }
+priv fn SnapshotStore.finish_journal(
+    s: SnapshotStore, plan: UndoJournal
+) -> RecoveredUndo needs { std.sys.Process, FileCalls } {
+    let r = RecoveredUndo {
+        chat: plan.chat.clone(), turn: plan.turn.clone(), redo: plan.redo, done: [], unknown_files: []
     }
     for step in plan.steps {
-        if r.done.contains(step.file) { continue }
-        let its = [o.clone() for o in plan.steps if o.file == step.file]
-        let came = [o.clone() for o in its if s.stand(o, plan.steps, false) is .To]
-        if came.len() == its.len() { r.done.push(step.file.clone()) } else {
+        let came = FileCalls.clean_up_replace(
+            std.bytes.of_str(s.root), std.bytes.of_str(step.path), std.bytes.of_str(
+                step.temporary_name
+            ), file_type_code(step.from.look)
+            id_bytes(step.from), file_type_code(step.to.look), id_bytes(step.to)
+        )
+        if came != DONE { r.unknown_files.push(step.path.clone()) }
+    }
+    for step in plan.steps {
+        if r.done.contains(step.changed_path) { continue }
+        let its = [o.clone() for o in plan.steps if o.changed_path == step.changed_path]
+        let came = [o.clone() for o in its if s.step_state(o, plan.steps, false) is .Done]
+        if came.len() == its.len() { r.done.push(step.changed_path.clone()) } else {
             // Of a file with two names only one came, so it goes back.
-            for o in came { if (try s.go(back(o), plan.steps)) is .Ok(0) {} else { r.left.push(o.path.clone()) } }
+            for o in came {
+                if (try s.run_step(reversed(o), plan.steps)) is .Ok(0) {} else { r.unknown_files.push(o.path.clone()) }
+            }
         }
     }
     r
 }
 
-/// Removes the copies of folders that no chat works in any more, and in the others those that are of no turn. `trees`
-/// are the names that all turns have for a folder. Nobody may use a store meanwhile.
-pub fn forget(data: str, folders: [str], trees: [str]) needs { std.sys.Fs, std.sys.Process } {
+/// Removes the copies of folders that no chat works in any more, and in the others those that are of no turn.
+/// `snapshot_ids` are the names that all turns have for a folder. Nobody may use a store meanwhile.
+pub fn remove_unused_stores(data: str, folders: [str], snapshot_ids: [str]) needs { std.sys.Fs, std.sys.Process } {
     let wanted: Vec<str> = []
     let is_away = false
     for f in folders {
@@ -300,7 +327,9 @@ pub fn forget(data: str, folders: [str], trees: [str]) needs { std.sys.Fs, std.s
         // What isn't a store of ours stays.
         let root = std.sys.Fs.read_text("$store_folder/$COMPLETE_MARKER") ?? continue
         if wanted.contains(store_folder) {
-            SnapshotStore { root, git_path: find_git(), store_folder, env: git_env([]) }.thin_out(trees)
+            SnapshotStore {
+                root, git_path: find_git(), store_folder, env: git_env([])
+            }.remove_old_snapshots(snapshot_ids)
             continue
         }
         // It may be the one of a chat whose disk is away.
@@ -311,16 +340,18 @@ pub fn forget(data: str, folders: [str], trees: [str]) needs { std.sys.Fs, std.s
 }
 /// Drops what is of no turn any more, nor how the folder was last. It looks at every copy, so it only does that when a
 /// turn is gone since the last time.
-priv fn SnapshotStore.thin_out(s: SnapshotStore, trees: [str]) needs { std.sys.Fs, std.sys.Process } {
+priv fn SnapshotStore.remove_old_snapshots(
+    s: SnapshotStore, snapshot_ids: [str]
+) needs { std.sys.Fs, std.sys.Process } {
     let folder = "${s.store_folder}/objects"
     let its: Vec<str> = []
-    for t in trees {
+    for t in snapshot_ids {
         // Those of other folders aren't here. If that can't be told, nothing goes.
         if t.len() == 40 && (std.sys.Fs.exists("$folder/${t[..2]}/${t[2..]}") ?? return) { its.push(t.clone()) }
     }
     its.sort()
     its.dedup()
-    let note = "${s.store_folder}/$TURNS"
+    let note = "${s.store_folder}/$SNAPSHOT_IDS_FILE"
     let now = std.text.join(its, "\n")
     let had = (try std.sys.Fs.read_text(note)).ok()
     if had is .Some(old) && old == now { return }
@@ -330,7 +361,7 @@ priv fn SnapshotStore.thin_out(s: SnapshotStore, trees: [str]) needs { std.sys.F
         old.split("\n").any({ t => !t.is_empty() && !known.contains(t) })
     } else { true }
     if is_less {
-        if its.len() > MOST_TURNS { return }
+        if its.len() > MAX_PRUNE_IDS { return }
         let words = ["prune", "--expire=now", "--"].to_vec()
         words.append_cloned(its)
         // Without an answer everything stays until the next start.
@@ -339,6 +370,6 @@ priv fn SnapshotStore.thin_out(s: SnapshotStore, trees: [str]) needs { std.sys.F
     // Without the note it only looks once more.
     let _ = try private_files.replace(note, now, 0x180)
 }
-const TURNS: str = "turns"
+const SNAPSHOT_IDS_FILE: str = "turns"
 /// So many names fit into one command.
-priv const MOST_TURNS: u64 = 10_000
+priv const MAX_PRUNE_IDS: u64 = 10_000
