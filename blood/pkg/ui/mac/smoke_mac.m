@@ -1525,7 +1525,7 @@ static bool verify_color_emoji(void) {
          ui_metal_test_glyph_uploads(m) - up1 <= letters;
     up1 = ui_metal_test_glyph_uploads(m);
 
-    // 4. Half-opacity orange run (rgba[3] = 128): 0 new uploads, scales emoji alpha linearly.
+    // 4. Half-opacity run (rgba[3] = 128): 0 new uploads, scales emoji alpha linearly.
     tr.rgba[0] = 255u; tr.rgba[1] = 136u; tr.rgba[2] = 0u; tr.rgba[3] = 128u;
     ok = ok &&
          ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false) > 0 &&
@@ -1983,7 +1983,7 @@ static bool verify_glyph_atlas_clear(void) {
     tr.size_milli = 13u * 64u;
     tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
 
-    // First text frame with no rasterized glyphs still clears the newly created private atlas.
+    // First text frame with no rasterized glyphs still clears the newly created atlas.
     tr.byte_len = 1u;
     ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)" ", 1, NULL, 0, NULL, 0, false) > 0;
     const uint32_t want_usage = (uint32_t)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
