@@ -1,0 +1,162 @@
+/// The tree with the folder of the agent, and what is read of the disk for it.
+namespace miso_code.client.tabs
+
+/// With `needs_reload` the folder changed since it was asked for, so that the answer may be too old.
+struct FolderRequest { request_id: core.RequestId, folder: str, needs_reload: bool = false }
+/// What is in a folder, also what doesn't show. The version is 0 if it couldn't be read.
+struct Folder { path: str, entries: Vec<miso_code.shared.files.Entry> = [], version: u64 = 0 }
+
+struct FileTree {
+    /// The folder that the agent works in.
+    priv root: str
+    /// What shows of it.
+    rows: kit.tree.State
+    /// The folders that were asked for and are there, so that they can be read again.
+    priv requested_folders: Vec<str> = []
+    /// What was in them.
+    priv folders: Vec<Folder> = []
+    priv folder_requests: Vec<FolderRequest> = []
+    /// The path to choose once the folders around it are there.
+    priv reveal_path: str = ""
+    /// Whether files show whose names begin with a dot.
+    priv shows_hidden_files: bool = true
+}
+fn FileTree.new(root: str) -> FileTree {
+    let o = kit.tree.Options { allows_multiple: false, can_rename: false, can_drag: false }
+    FileTree { root: root.clone(), rows: kit.tree.State.new("Files", o) }
+}
+fn FileTree.set_shows_hidden_files(mut t: FileTree, shows_hidden: bool, now: u64) {
+    if shows_hidden == t.shows_hidden_files { return }
+    t.shows_hidden_files = shows_hidden
+    for f in t.folders { t.rows.set_children(t.tree_node_id(f.path), tree_nodes(f.path, f.entries, shows_hidden), now) }
+}
+/// The tree shows, so it needs what is in the folder.
+fn FileTree.load_root(mut t: FileTree) needs { miso_code.shared.files.Look } {
+    if !t.root.is_empty() && !t.requested_folders.contains(t.root) { t.load_folder(t.root.clone()) }
+}
+fn FileTree.load_folder(mut t: FileTree, folder: str) needs { miso_code.shared.files.Look } {
+    if !t.requested_folders.contains(folder) { t.requested_folders.push(folder.clone()) }
+    // An answer from before says less than the one to come.
+    t.folder_requests.retain { w => w.folder != folder }
+    t.folder_requests.push(
+        FolderRequest { request_id: miso_code.shared.files.Look.list(folder), folder: folder.clone() }
+    )
+}
+/// Reads every folder again, for when no server reports changes.
+fn FileTree.refresh(mut t: FileTree) needs { miso_code.shared.files.Look } {
+    for folder in t.requested_folders.clone() { t.load_folder(folder) }
+}
+/// Reads the folders that are different now. What was asked for already is asked for once more when it is there, so
+/// that a folder in which much happens has one question at a time.
+fn FileTree.reload_changed(mut t: FileTree, folders: Vec<str>) needs { miso_code.shared.files.Look } {
+    for folder in folders {
+        if !t.requested_folders.contains(folder) { continue }
+        if t.folder_requests.find_index({ w => w.folder == folder }) is .Some(i) {
+            t.folder_requests[i].needs_reload = true
+        } else {
+            t.load_folder(folder)
+        }
+    }
+}
+/// The folders as they were read last. What is still to come isn't in it.
+fn FileTree.versions(t: FileTree) -> Vec<miso_code.shared.files.Known> {
+    [miso_code.shared.files.Known { path: k.path.clone(), version: k.version } for k in t.folders]
+}
+/// Takes an answer. False if the tree hasn't asked for it.
+fn FileTree.on_answer(
+    mut t: FileTree, request_id: core.RequestId, answer: miso_code.shared.files.Answer, now: u64
+) -> bool needs { miso_code.shared.files.Look } {
+    let .Some(i) = t.folder_requests.find_index({ w => w.request_id == request_id }) else { return false }
+    let .Some(request) = t.folder_requests.try_remove(i) else { return false }
+    match answer {
+        .Listed { entries, version, .. } => t.fill_folder(request.folder, entries, version, now)
+        // What the tree shows of it stays meanwhile. Without a version it is told again.
+        .Failed { why: .Busy | .Lost, .. } => for k in mut t.folders { if k.path == request.folder { k.version = 0 } }
+        // The folder around it says whether it is back. That of the chat stays, for when it comes.
+        .Failed { why: .Missing | .WrongKind, .. } => if request.folder != t.root {
+            t.remove_folder(request.folder)
+            t.rows.remove([request.folder.clone()])
+            let parent = text_rules.parent_folder(request.folder)
+            if t.requested_folders.contains(parent) { t.reload_changed([parent]) }
+            return true
+        } else { t.clear_folder(request.folder) }
+        .Failed { .. } | .Text { .. } | .Picture { .. } | .Gathered { .. } | .Found { .. } => {
+            t.clear_folder(request.folder)
+        }
+    }
+    if request.needs_reload && t.requested_folders.contains(request.folder) { t.load_folder(request.folder) }
+    true
+}
+/// Takes what somebody else read of a folder, if that shows. It can be newer, and nobody tells of it again.
+fn FileTree.take_listing(
+    mut t: FileTree, folder: str, entries: Vec<miso_code.shared.files.Entry>, version: u64, now: u64
+) needs { miso_code.shared.files.Look } {
+    if t.folders.any({ k => k.path == folder }) { t.fill_folder(folder, entries, version, now) }
+}
+/// A folder can't be read, so it shows nothing until it can.
+fn FileTree.clear_folder(mut t: FileTree, folder: str) {
+    t.folders.retain { k => k.path != folder }
+    t.folders.push(Folder { path: folder.clone() })
+    t.rows.set_children(t.tree_node_id(folder), [])
+}
+/// A folder is gone, with all that was in it.
+fn FileTree.remove_folder(mut t: FileTree, folder: str) {
+    t.requested_folders.retain { f => !text_rules.is_inside(f, folder) }
+    t.folders.retain { k => !text_rules.is_inside(k.path, folder) }
+    t.folder_requests.retain { w => !text_rules.is_inside(w.folder, folder) }
+}
+/// Opens the folders around `path` in the tree and chooses it. It goes on with each folder that arrives.
+fn FileTree.reveal(mut t: FileTree, path: str, now: u64) needs { miso_code.shared.files.Look } {
+    t.reveal_path = ""
+    let top = miso_code.shared.files.join(t.root, "")
+    if !path.starts_with(top) { return }
+    t.reveal_path = path.clone()
+    let folder = t.root.clone()
+    let rest = "${path[top.len()..]}"
+    let parts = rest.split("/")
+    for i in 0..parts.len() {
+        if !t.requested_folders.contains(folder) { t.load_folder(folder) }
+        let next = miso_code.shared.files.join(folder, parts[i])
+        // Its folder hasn't come yet, or it is gone.
+        if t.rows.name_of(next) is .None { return }
+        if i + 1 < parts.len() && !t.rows.is_open(next) { t.rows.set_open(next, true, now) }
+        folder = next
+    }
+    t.reveal_path = ""
+    let _ = t.rows.select(path, now)
+}
+/// The tree's name for a folder.
+fn FileTree.tree_node_id(t: FileTree, folder: str) -> Option<str> {
+    if folder == t.root { .None } else { .Some(folder.clone()) }
+}
+fn FileTree.fill_folder(
+    mut t: FileTree, folder: str, entries: Vec<miso_code.shared.files.Entry>, version: u64, now: u64
+) needs { miso_code.shared.files.Look } {
+    // Of those that aren't here any more nobody tells.
+    for f in t.requested_folders.clone() {
+        if text_rules.parent_folder(f) != folder || f == t.root { continue }
+        let name = text_rules.file_name(f)
+        if !entries.any({ e => e.is_folder && e.name == name }) { t.remove_folder(f) }
+    }
+    t.rows.set_children(t.tree_node_id(folder), tree_nodes(folder, entries, t.shows_hidden_files), now)
+    let read_folder = Folder { path: folder.clone(), entries: entries.clone(), version }
+    // In its place, so that the server isn't told of another order.
+    if t.folders.find_index({ k => k.path == folder }) is .Some(i) { t.folders[i] = move read_folder } else {
+        t.folders.push(move read_folder)
+    }
+    if !t.reveal_path.is_empty() { t.reveal(t.reveal_path.clone(), now) }
+}
+/// With `hidden` also those whose names begin with a dot.
+fn tree_nodes(folder: str, entries: Vec<miso_code.shared.files.Entry>, shows_hidden: bool) -> Vec<kit.tree.Node> {
+    let nodes: Vec<kit.tree.Node> = []
+    for entry in entries {
+        if !shows_hidden && entry.name.starts_with(".") { continue }
+        let path = miso_code.shared.files.join(folder, entry.name)
+        let node = if entry.is_folder {
+            kit.tree.Node.folder(path, entry.name)
+        } else { kit.tree.Node.file(path, entry.name) }
+        if entry.is_ignored { node.status = .Ignored }
+        nodes.push(node)
+    }
+    nodes
+}
