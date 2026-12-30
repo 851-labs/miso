@@ -1,0 +1,218 @@
+/// The server's end of a program that has a keeper.
+namespace miso_code.server.agent_process
+
+/// Starts keepers. A test has its own.
+pub shareable service Keepers {
+    /// Has `keep` called with these in another process. Gives why that isn't possible, or an empty text.
+    fn start(dir: str, program: Program) -> str
+}
+/// How this program is told to be one, before the folder, the program and what that gets.
+pub const FLAG: str = "--hold"
+pub layer Processes: Keepers needs { std.sys.Process } {
+    fn start(dir: str, program: Program) -> str {
+        match try start(dir, program) { .Ok(_) => "", .Err(e) => "$e" }
+    }
+}
+priv fn start(dir: str, program: Program) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = [FLAG, dir.clone(), program.path.clone()]
+    cmd.args.append_cloned(program.args)
+    // The program gets both from its keeper, so that they are never on the disk.
+    cmd.cwd = program.folder.clone()
+    cmd.env = program.env.clone()
+    let how = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    }
+    if move std.sys.IoChild.detach(std.sys.spawn_io(cmd, how)?) is .Err(e) {
+        // Only Windows has this.
+        let std.sys.IoDetachError { child, .. } = move e
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+/// How long a keeper has to come up on a busy Mac.
+priv const START_MS: u64 = 15_000
+/// How often it is looked whether a keeper is still there that says nothing.
+priv const CHECK_MS: u64 = 1_000
+/// How much of its errors counts.
+priv const MOST_ERRORS: u64 = 16_384
+
+pub linear struct Held {
+    priv dir: str
+    priv says: std.os.Fd
+    /// What it says, once its keeper has made the file.
+    priv out: Vec<Tail>
+    /// The keys of everything that was said to it, also by earlier servers.
+    priv said: std.Set<str>
+    priv since: u64
+    priv checked: u64
+    priv is_finished: bool = false
+}
+/// What there was to read.
+@derive(Copy, Eq, Show) pub enum More { Some, Nothing, Over }
+
+/// Starts a program that goes on without this one. It hears `first` before anything else. `dir` is a new folder.
+pub fn begin(
+    dir: str, first: str, program: Program
+) -> Held needs { std.sys.Fs, std.sys.Clock, Keepers } fails { NoStart } {
+    let made = try {
+        private_files.own_folder(dir)?
+        private_files.replace("$dir/in", "", 0o600)?
+    }
+    if made is .Err(e) { fail NoStart { why: "$e" } }
+    let held = Held.open(dir)?
+    if !first.is_empty() { held.say("first", first) }
+    let why = Keepers.start(dir, program)
+    if !why.is_empty() {
+        Held.close(move held)
+        fail NoStart { why }
+    }
+    move held
+}
+@derive(Show) pub struct NoStart { pub why: str }
+
+/// Why nobody can go on with a program.
+@derive(Copy, Eq, Show) pub enum Loss {
+    /// It never ran, and never will. Whoever wants it begins anew, in another folder.
+    Never
+    /// Nobody knows.
+    Gone
+}
+@derive(Copy, Show) pub struct Lost { pub how: Loss }
+/// The program that an earlier server started in this folder.
+pub fn find(dir: str) -> Held needs { std.sys.Fs, std.sys.Clock } fails { Lost } {
+    if !is_there("$dir/in") { fail Lost { how: if is_there(dir) { .Never } else { .Gone } } }
+    let since = worker.now_ms()
+    while !is_there("$dir/out") && !is_there("$dir/end") {
+        // Its keeper may have been started a moment ago.
+        match move (try std.sys.Fs.try_lock_path("$dir/keeper")) {
+            .Ok(.Some(lock)) => {
+                // From here on none can begin. One that did in this moment has made `out` before it let go.
+                let ran = is_there("$dir/out") || is_there("$dir/end")
+                let gone = !ran && (try std.sys.Fs.remove("$dir/in")) is .Ok(_)
+                std.sys.Fs.Lock.release(move lock)
+                if ran { break }
+                fail Lost { how: if gone { .Never } else { .Gone } }
+            }
+            .Ok(.None) | .Err(_) => {}
+        }
+        if worker.now_ms() - since > START_MS { fail Lost { how: .Gone } }
+    }
+    match move (try Held.open(dir)) { .Ok(held) => move held, .Err(_) => fail Lost { how: .Gone } }
+}
+/// One that nobody can look at is as good as none.
+fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn Held.open(dir: str) -> Held needs { std.sys.Fs, std.sys.Clock } fails { NoStart } {
+    match move (try Held.open_in(dir)) { .Ok(held) => move held, .Err(e) => fail NoStart { why: "$e" } }
+}
+priv fn Held.open_in(dir: str) -> Held needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let said = std.Set.new<str>()
+    let all = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/in")?)
+    for line in all.split("\n") {
+        if (try std.json.decode<Order>(line)) is .Ok(.Say { key, .. }) { let _ = said.insert(key.clone()) }
+    }
+    let says = std.sys.Fs.open("$dir/in", .Append)?
+    // The last server ended in the middle of this line. Nobody can read it, so it is said again.
+    let mended = try {
+        if !all.is_empty() && !all.ends_with("\n") { std.sys.Fs.write_all(says, std.bytes.of_str("\n"))? }
+    }
+    if mended is .Err(e) {
+        // The failure before this one is told.
+        std.sys.Fs.close(move says) ?? ()
+        fail e
+    }
+    let now = worker.now_ms()
+    Held { dir: dir.clone(), says: move says, out: Vec.new_linear<Tail>(), said: move said, since: now, checked: now }
+}
+/// Lets go of it. The program goes on.
+pub fn Held.close(move h: Held) needs { std.sys.Fs } {
+    let Held { says, out, .. } = move h
+    // What was written is in the file already.
+    std.sys.Fs.close(move says) ?? ()
+    for t in move out { Tail.close(move t) }
+}
+priv fn Held.order(h: Held, o: Order) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write_all(h.says, std.bytes.of_str(o.line()))) is .Ok(_)
+}
+/// Says something to the program, unless this server or an earlier one has said it already: `key` is what it is. False
+/// if it can't be said.
+pub fn Held.say(mut h: Held, key: str, text: str) -> bool needs { std.sys.Fs } {
+    if text.is_empty() || h.said.contains(key) { return true }
+    if !h.order(.Say { key: key.clone(), text: text.clone() }) { return false }
+    let _ = h.said.insert(key.clone())
+    true
+}
+pub fn Held.has_said(h: Held, key: str) -> bool { h.said.contains(key) }
+/// Everything that was said, by its keys.
+pub fn Held.keys(h: Held) -> Vec<str> { h.said.items() }
+/// There is nothing more to say. It has a moment to end by itself.
+pub fn Held.finish(mut h: Held) needs { std.sys.Fs } {
+    if h.is_finished { return }
+    h.is_finished = true
+    // If this can't be written it goes on until somebody ends it.
+    let _ = h.order(.Finish)
+}
+/// Ends it now, with everything that it started.
+pub fn Held.kill(h: Held) needs { std.sys.Fs } { let _ = h.order(.Kill) }
+
+/// Adds what it said to `into`. When there is nothing, it is `Over` if the program is gone.
+pub fn Held.read(mut h: Held, mut into: std.bytes.Bytes) -> More needs { std.sys.Fs, std.sys.Clock } {
+    // Whatever it said was there before this was.
+    let is_gone = h.is_gone()
+    if h.out.len() == 0 {
+        if move (try Tail.open("${h.dir}/out")) is .Ok(t) { h.out.push_linear(move t) }
+    }
+    let n = if h.out.len() > 0 { h.out[0].more(mut into) } else { 0 }
+    if n > 0 { .Some } else if is_gone { .Over } else { .Nothing }
+}
+priv fn Held.is_gone(mut h: Held) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if is_there("${h.dir}/end") { return true }
+    let now = worker.now_ms()
+    if now - h.checked < CHECK_MS { return false }
+    h.checked = now
+    // One that is about to come up needs the lock itself.
+    if h.out.len() == 0 && now - h.since < START_MS { return false }
+    match move (try std.sys.Fs.try_lock_path("${h.dir}/keeper")) {
+        .Ok(.Some(lock)) => {
+            std.sys.Fs.Lock.release(move lock)
+            true
+        }
+        .Ok(.None) | .Err(_) => false
+    }
+}
+/// Why it could not be started, or an empty text.
+pub fn Held.trouble(h: Held) -> str needs { std.sys.Fs } {
+    if !is_there("${h.dir}/out") && !is_there("${h.dir}/end") { return "it doesn’t come up" }
+    (try std.sys.Fs.read_text("${h.dir}/end")).ok() ?? ""
+}
+/// The end of its errors.
+pub fn Held.errors(h: Held) -> str needs { std.sys.Fs } {
+    let fd = match move (try std.sys.Fs.open("${h.dir}/err", .Read)) { .Ok(fd) => move fd, .Err(_) => return "" }
+    // Without the size it is the beginning.
+    let size = std.sys.Fs.size(fd) ?? 0
+    let last = std.bytes.Bytes.new()
+    // Without the text there is no reason to tell.
+    let _ = std.sys.Fs.read_at(fd, if size > MOST_ERRORS { size - MOST_ERRORS } else { 0 }, MOST_ERRORS, mut last) ?? 0
+    // It was only read.
+    std.sys.Fs.close(move fd) ?? ()
+    std.text.from_utf8_lossy(last.view_of())
+}
+/// Ends what runs in the folders of `all` that nobody knows of any more, and removes them.
+pub fn sweep(all: str, known: [str]) needs { std.sys.Fs, std.sys.Clock } {
+    for one in (std.sys.Fs.list(all) ?? []) {
+        if !(one.kind is .Dir) || known.any({ k => k == one.name }) { continue }
+        let dir = "$all/${one.name}"
+        match move (try std.sys.Fs.try_lock_path("$dir/keeper")) {
+            .Ok(.Some(lock)) => {
+                // Without its file a keeper that comes up now does nothing.
+                remove(dir)
+                std.sys.Fs.Lock.release(move lock)
+            }
+            .Ok(.None) | .Err(_) => if move (try Held.open(dir)) is .Ok(held) {
+                let _ = held.order(.Forget)
+                Held.close(move held)
+            }
+        }
+    }
+}

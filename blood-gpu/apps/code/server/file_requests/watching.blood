@@ -1,0 +1,216 @@
+/// Tells the windows what is different in the folders and files that they show, whoever changed it. A window says what
+/// it shows and which version of that it has. Here is one watch for all of them, and none while nobody shows anything.
+///
+/// A version comes from the disk alone. So a window can say an old one to another server, or after it showed something
+/// else for a while, and hears only of what it doesn't have.
+namespace miso_code.server.file_requests
+
+/// So long nobody looks again after something was different. A program that makes a thousand files changes a folder a
+/// thousand times.
+priv const PACE_MS: i64 = 250
+struct Lookout {
+    priv places: Vec<miso_code.server.state.Place> = []
+    /// The folders that the watch has, with all that is in them.
+    priv tops: Vec<str> = []
+    priv hears: bool = false
+}
+
+/// Tells the windows what changes in what they show, until it is cancelled.
+pub fn watch_disk(
+    hall: std.sync.Mutex<miso_code.server.state.Hall>
+) needs { std.sys.Fs, std.tasks.Tasks, disk.Watches, miso_code.server.state.Bells } {
+    let lookout = std.sync.Mutex.new(Lookout {})
+    let watch = disk.Watch.new()
+    scope {
+        let hearing = fork { hear_changes(hall, lookout, watch) }
+        mind_shown(hall, lookout, watch)
+        watch.stop()
+        std.tasks.Task.cancel(move hearing)
+    }
+    let _ = std.sync.Mutex.into_inner(move lookout)
+    disk.Watch.free(move watch)
+}
+/// Has the watch follow what the windows show, until it is cancelled.
+fn mind_shown(
+    hall: std.sync.Mutex<miso_code.server.state.Hall>, lookout: std.sync.Mutex<Lookout>, watch: disk.Watch
+) needs { std.sys.Fs, disk.Watches, miso_code.server.state.Bells } {
+    while miso_code.server.state.Bells.wait_mind() { lookout.with { mut l => l.settle(hall, watch) } }
+}
+/// Waits for changes, until the watch is stopped.
+fn hear_changes(
+    hall: std.sync.Mutex<miso_code.server.state.Hall>, lookout: std.sync.Mutex<Lookout>, watch: disk.Watch
+) needs { std.sys.Fs, std.tasks.Tasks, disk.Watches, miso_code.server.state.Bells } {
+    while watch.next() is .Some(moved) {
+        // What changes meanwhile waits in the watch, each folder once.
+        if lookout.with({ mut l => l.stir(hall, watch, moved) }) { std.tasks.sleep(std.time.millis(PACE_MS)) ?? return }
+    }
+}
+
+/// The windows show something else, or have read something.
+priv fn Lookout.settle(
+    mut l: Lookout, hall: std.sync.Mutex<miso_code.server.state.Hall>, watch: disk.Watch
+) needs { std.sys.Fs, disk.Watches, miso_code.server.state.Bells } {
+    let wanted = hall.with { r => r.minded() }
+    let before = Map.new<(bool, str), u64>()
+    for i in 0..l.places.len() { let _ = before.insert((l.places[i].is_folder, l.places[i].path.clone()), i) }
+    let places: Vec<miso_code.server.state.Place> = []
+    let at = Map.new<(bool, str), u64>()
+    // Those to look at: the new ones, and where a window has another version, which may be the newer one.
+    let doubts = Set.new<u64>()
+    for m in wanted {
+        let key = (m.is_folder, m.path.clone())
+        let i = at.get(key) ?? places.len()
+        if i == places.len() {
+            let _ = at.insert(key.clone(), i)
+            if (try before.get(key)) is .Ok(old) { places.push(l.places[old].clone()) } else {
+                places.push(
+                    miso_code.server.state.Place { path: m.path.clone(), is_folder: m.is_folder, real: real_of(m.path) }
+                )
+                let _ = doubts.insert(i)
+            }
+        }
+        if m.version != places[i].version && m.told != .Some(places[i].version) { let _ = doubts.insert(i) }
+    }
+    l.places = move places
+    // First the watch and then the look, so that no change is between them.
+    let is_new = l.follow(watch)
+    for i in 0..l.places.len() { if is_new || doubts.contains(i) { look_at(mut l.places[i]) } }
+    let _ = l.tell(hall)
+}
+/// Something happened on the disk. Says whether a window has to hear of it.
+priv fn Lookout.stir(
+    mut l: Lookout, hall: std.sync.Mutex<miso_code.server.state.Hall>, watch: disk.Watch, moved: disk.Moved
+) -> bool needs { std.sys.Fs, disk.Watches, miso_code.server.state.Bells } {
+    let touched = [i for i in 0..l.places.len() if is_touched(l.places[i], moved)]
+    if touched.is_empty() { return false }
+    // A link can lead elsewhere now.
+    for i in touched { l.places[i].real = real_of(l.places[i].path) }
+    let is_new = l.follow(watch)
+    for i in 0..l.places.len() { if is_new || touched.contains(i) { look_at(mut l.places[i]) } }
+    l.tell(hall)
+}
+priv fn Lookout.tell(
+    l: Lookout, hall: std.sync.Mutex<miso_code.server.state.Hall>
+) -> bool needs { miso_code.server.state.Bells } {
+    let seats = hall.with { mut r => r.tell_different(l.places, l.hears) }
+    for s in seats { miso_code.server.state.Bells.ring(s) }
+    !seats.is_empty()
+}
+/// Has the watch listen to what is shown now. Says whether it began anew, so that something can be missed.
+priv fn Lookout.follow(mut l: Lookout, watch: disk.Watch) -> bool needs { std.sys.Fs, disk.Watches } {
+    let tops = tops_of(l.places)
+    if tops.is_empty() {
+        if !l.tops.is_empty() { watch.close() }
+        l.tops = []
+        l.hears = false
+        return false
+    }
+    let is_new = tops != l.tops || !l.hears
+    if is_new {
+        l.hears = watch.open(tops)
+        l.tops = move tops
+    }
+    // Also after a change: a file that was replaced is another one now.
+    if l.hears { watch.mind(l.minded()) }
+    is_new
+}
+/// The folders around all that shows, none of them inside another. A file elsewhere, as in the person's home, isn't
+/// worth hearing of everything around it, so it only counts when nothing else shows.
+priv fn tops_of(places: Vec<miso_code.server.state.Place>) -> Vec<str> {
+    let all = [p.real.clone() for p in places if p.is_folder]
+    if all.is_empty() { all = [std.path.parent(p.real) ?? "/" for p in places] }
+    all.sort_by { a, b => a.len().cmp(b.len()) }
+    let out: Vec<str> = []
+    for path in all { if !out.any({ top => wording.is_in(path, top) }) { out.push(path.clone()) } }
+    out
+}
+/// What the kernel is asked about too, the files first, as it takes only some.
+priv fn Lookout.minded(l: Lookout) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in l.places {
+        if p.is_folder { continue }
+        out.push(p.real.clone())
+        // It goes and comes there.
+        let folder = std.path.parent(p.real) ?? "/"
+        if !l.tops.any({ top => wording.is_in(folder, top) }) { out.push(folder) }
+    }
+    // What git leaves out can be written down above the folder of the chat.
+    for top in l.tops {
+        let above: Vec<str> = []
+        let is_git = false
+        let at = top.clone()
+        while !is_git && at != "/" {
+            // Where nobody can look there are no rules to read either.
+            is_git = std.sys.Fs.exists("$at/.git") ?? false
+            if at != top { above.append_cloned(["$at/.gitignore", at.clone()]) }
+            at = std.path.parent(at) ?? "/"
+        }
+        if is_git { out.append_move(move above) }
+    }
+    for p in l.places { if p.is_folder { out.push(p.real.clone()) } }
+    out
+}
+
+/// Whether what moved is this, something right in it, or a folder around it, which can have a `.gitignore`.
+priv fn is_touched(p: miso_code.server.state.Place, moved: disk.Moved) -> bool {
+    match moved {
+        .Anything => true
+        .Folders(all) => all.any { folder =>
+            let around = if folder.ends_with(INFO) { folder[0..folder.len() - INFO.len()].clone() } else {
+                folder.clone()
+            }
+            wording.is_in(p.real, around)
+        }
+    }
+}
+/// Where git has a list of its own of what it leaves out.
+priv const INFO: str = "/.git/info"
+priv fn look_at(mut p: miso_code.server.state.Place) needs { std.sys.Fs } {
+    p.version = if p.is_folder {
+        match try entries_of(p.path) {
+            .Ok(entries) => version_of_folder(p.real, entries)
+            .Err(why) => version_without(why)
+        }
+    } else {
+        match try led_to(p.path) { .Ok(found) => version_of_file(found), .Err(e) => version_without(fault_of(e.kind)) }
+    }
+}
+/// The path without links, also of something that isn't there.
+fn real_of(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(path)) is .Ok(real) { return real.clone() }
+    let folder = std.path.parent(path) ?? return path.clone()
+    // It can come back at this path.
+    if (try std.sys.Fs.resolve(folder)) is .Ok(real) { std.path.join(real, wording.file_name(path)) } else {
+        path.clone()
+    }
+}
+
+/// 0 stands for nothing there, as a window says it of what it couldn't read.
+priv fn version_without(why: miso_code.shared.files.Fault) -> u64 { if why is .Missing { 0 } else { 2 } }
+fn version_of_file(found: std.sys.Stat) -> u64 {
+    let v = mixed(found.inode, found.len)
+    mixed(mixed(v, found.modified.ns.to_u64()), found.changed.ns.to_u64()) | 1
+}
+/// The names in it, and what says which of them git leaves out.
+fn version_of_folder(real: str, entries: Vec<miso_code.shared.files.Entry>) -> u64 needs { std.sys.Fs } {
+    let v = rules_of(real)
+    for e in entries { v = mixed(v, mixed(std.hash.fnv1a(e.name), if e.is_folder { 1 } else { 0 })) }
+    v | 1
+}
+priv fn mixed(a: u64, b: u64) -> u64 { std.hash.mix64(a ^ std.hash.mix64(b.wrapping_add(1))) }
+/// The files with git's rules from this folder up to that of its repository. Another repository around that one has no
+/// say.
+priv fn rules_of(real: str) -> u64 needs { std.sys.Fs } {
+    let v: u64 = 0
+    let at = real.clone()
+    while at != "/" {
+        v = mixed(v, rule_at("$at/.gitignore"))
+        // The same as in `minded`.
+        if std.sys.Fs.exists("$at/.git") ?? false { return mixed(v, rule_at("$at$INFO/exclude")) }
+        at = std.path.parent(at) ?? "/"
+    }
+    0
+}
+priv fn rule_at(path: str) -> u64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(found) { version_of_file(found) } else { 0 }
+}
