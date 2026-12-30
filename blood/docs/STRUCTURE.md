@@ -238,7 +238,7 @@ Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end 
 - `Mutex`, `Atomic` and `Cell`, and so every mock layer that keeps something. Most tests of the windows of Miso Code and Miso Text have one. Only Blood can change that.
 - `ui.Scene.new` and `ui.Scene.open`. A test takes `ui.Scene.headless`, as `kit.testing.TestWindow` does.
 - `dbg`. Compare texts in the `assert`: it prints both.
-- `sort_by_key`, `std.path.join`, `std.enc.push_percent`, `std.text.reserve` and `std.text.with_capacity`, which ask the allocator. `sort_by` does the same as the first. The others matter only where many tests reach them and nothing else is in the way.
+- `sort_by_key`, `std.path.join`, `std.enc.push_percent`, `std.text.reserve`, `std.text.with_capacity` and `clear` of a text, which ask the allocator. `sort_by` does the same as the first. The others matter only where many tests reach them and nothing else is in the way.
 
 `./b test PATH --json` says for each test its `tier`, and whether it was `cached`. `Pure` and `TargetPure` can be.
 
