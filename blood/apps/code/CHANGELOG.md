@@ -9,6 +9,7 @@
 - All chats with OpenCode share one OpenCode too. Its subagents and the commands it leaves running show over the message box, each with a button that stops it, and OpenCode says in the chat what came of them.
 - Fixed: OpenCode could be ended while one of its subagents was still working.
 - Codex no longer gets the skills, apps and plugins that come with ChatGPT, such as its wallet, slides and pets. The MCP servers that you set up in Codex stay. To bring the rest back, turn on “ChatGPT Extras” in the settings of Codex.
+- Fixed: if Miso Code’s server crashed, an agent could stay open for as long as nobody opened the app. Now another server starts by itself after a moment: work that goes on is finished and kept, and the rest ends.
 
 ## 0.4.0 · 2026-12-29
 
