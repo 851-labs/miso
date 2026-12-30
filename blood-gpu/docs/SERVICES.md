@@ -60,7 +60,7 @@ No window waits for any of them. Only the workers' own tasks do.
 
 A `needs` row says what a function can do, so what reads, what changes and what deletes for good are services of their own in `file_explorer.shared.browser` and `miso_text.shared.project`. The five layers of the browser over one world share their request ids, and two worlds can run beside each other. The project has one layer that gives all five of its services.
 
-A service of a list gives the whole state once, and then typed changes. `miso_code.shared.conversation.Service` does it for each conversation that a window follows.
+A service of a list gives the whole state once, and then typed changes. `miso_code.shared.conversation.ChatService` does it for each conversation that a window follows.
 
 | Service | Asks | Hears |
 |---|---|---|
@@ -87,7 +87,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `file_explorer.client.system.Drags` | lift files off a window | how each drag ended |
 | `file_explorer.client.system.Sharing` | offer the ways to share files | whether one was chosen |
 | `file_explorer.client.thumbnails.Service` | where pictures of files come from | the source, which every picture names when it is drawn |
-| `miso_code.shared.conversation.Service` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
+| `miso_code.shared.conversation.ChatService` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 
 ## A worker in another process
 
@@ -119,7 +119,7 @@ In Miso Code:
 
 - `pkg/remote/daemon` has what a server needs that goes on without an app: its folder with a lock and a socket, and how an app connects to it. `miso_code.server --attach` is what `pkg/remote` starts. It looks for `miso_code.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Code`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
 - `apps/code/server/agent_process` has what lets an agent of Miso Code go on without that server. Each program of a turn has a supervisor, which is `miso_code.server --hold`, a process that does nothing else. It and the server meet only in a folder of the turn, in `turns` beside the chats: what the server says to the program, with a name for each thing so that nothing is said twice, and everything that the program says. A server that starts finds the turns in the chats, hears what each program said from the start, and goes on where the last one had written down. So the server may crash or be replaced at any moment. OpenCode is the exception: it speaks through a server of its own, and nobody can hear later what that said.
-- Folders and files are read by four tasks of the server, without its lock, so a slow disk holds up no message to an agent. The service is `miso_code.shared.files.Look`, and it only reads.
+- Folders and files are read by four tasks of the server, without its lock, so a slow disk holds up no message to an agent. The service is `miso_code.shared.files.FileService`, and it only reads.
 - The server ends ten seconds after the last window closed and the last agent stopped. The next window starts the one of its own version. An older one that is still at work is not disturbed: the new window says so.
 - Each turn is a new run of the harness, which goes on with its own session. `apps/code/server/harness` turns its lines into `Event`s, and needs no program for its tests. `apps/code/server/turns` starts the programs, with the environment of the person’s login shell, which `apps/code/server/harness_discovery` asks for.
 - A chat that forks, or goes back to before a message, has no session of its own until its next turn. `StoredChat.session_position` is the place in the other session where that one begins, which each turn leaves in its `Mark`. Claude Code and Codex fork after a message or a turn, OpenCode before the message that follows.

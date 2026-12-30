@@ -40,7 +40,7 @@ pub struct Chats {
     priv sidebar: miso_code.shared.conversation.Sidebar = miso_code.shared.conversation.Sidebar {}
     /// It has to be written down again.
     priv is_sidebar_unsaved: bool = false
-    priv harnesses: Vec<miso_code.shared.conversation.Found> = []
+    priv harnesses: Vec<miso_code.shared.conversation.InstalledHarness> = []
     priv commands: Vec<AgentCommand> = []
     priv last_id_number: u64 = 0
     /// What has to be written down again.
@@ -55,7 +55,7 @@ pub fn Chats.load(mut b: Chats, move kept: Vec<StoredChat>, now: u64) {
             id: k.chat.id.clone(), entries: k.entries.clone()
         }
         let chat = k.chat.clone()
-        let open_turn = if chat.standing is .Working && conversation.turn_start() is .Some(i) {
+        let open_turn = if chat.status is .Working && conversation.turn_start() is .Some(i) {
             conversation.entries[i].id.clone()
         } else {
             ""
@@ -71,13 +71,13 @@ pub fn Chats.load(mut b: Chats, move kept: Vec<StoredChat>, now: u64) {
         conversation.queue = if goes_on { k.queue.clone() } else { k.queue.after_restart() }
         if goes_on {
             conversation.phase = .Working
-            conversation.receive(.Reading(false), now)
-        } else if chat.standing is .Working {
+            conversation.apply_event(.ReadingFolder(false), now)
+        } else if chat.status is .Working {
             conversation.phase = .Working
-            conversation.receive(.Failed(INTERRUPTED_TEXT), now)
-            chat.standing = .Failed
-        } else if chat.standing is .Failed { chat.standing = .Idle }
-        if !processes.is_empty() || k.chat.standing is .Working { b.mark_unsaved(chat.id) }
+            conversation.apply_event(.Failed(INTERRUPTED_TEXT), now)
+            chat.status = .Failed
+        } else if chat.status is .Failed { chat.status = .Idle }
+        if !processes.is_empty() || k.chat.status is .Working { b.mark_unsaved(chat.id) }
         let harness = chat.harness
         for process in processes {
             if process.process_name.is_empty() { continue }
@@ -158,7 +158,7 @@ pub fn Chats.process_names(b: Chats) -> Vec<str> {
 /// given to it.
 pub fn Chats.mark_delivered(mut b: Chats, chat: miso_code.shared.conversation.ChatId, delivered: [u64]) {
     let i = b.index_of(chat) ?? return
-    b.records[i].conversation.touch_queue()
+    b.records[i].conversation.mark_queue_changed()
     b.records[i].conversation.queue.mark_delivered(delivered)
     b.mark_unsaved(chat)
 }
@@ -208,39 +208,43 @@ pub fn Chats.mark_unsaved(mut b: Chats, id: miso_code.shared.conversation.ChatId
 }
 pub fn Chats.mark_sidebar_unsaved(mut b: Chats) { b.is_sidebar_unsaved = true }
 
-pub fn Chats.handle_request(mut b: Chats, client_slot: u64, move asked: miso_code.shared.conversation.Asked, now: u64) {
-    let request_id = asked.ticket
-    match move asked.ask {
+pub fn Chats.handle_request(
+    mut b: Chats, client_slot: u64, move asked: miso_code.shared.conversation.Request, now: u64
+) {
+    let request_id = asked.request_id
+    match move asked.body {
         .Start(how) => {
             let reason = b.start_error(how)
-            let answer: miso_code.shared.conversation.Heard = if reason.is_empty() {
-                .Started { ticket: request_id, chat: b.create_chat(how, now) }
-            } else { .Refused { ticket: request_id, why: reason } }
+            let answer: miso_code.shared.conversation.ServerMessage = if reason.is_empty() {
+                .Started { request_id, chat: b.create_chat(how, now) }
+            } else { .Refused { request_id, reason } }
             if b.client_index(client_slot) is .Some(i) { b.clients[i].messages.push(move answer) }
         }
-        .Send { chat, message, now: is_steer } => if b.index_of(chat) is .Some(i) && !message.is_empty() {
+        .Send { chat, message, is_steer } => if b.index_of(chat) is .Some(i) && !message.is_empty() {
             // Whoever goes on with a chat isn't done with it.
-            if b.sidebar.arrange(.Unarchive(chat.clone()), "") { b.send_sidebar() }
+            if b.sidebar.apply(.Unarchive(chat.clone()), "") { b.send_sidebar() }
             if b.records[i].conversation.phase is .Working {
-                b.records[i].conversation.wait_with(move message, is_steer)
+                b.records[i].conversation.queue_message(move message, is_steer)
                 b.mark_unsaved(chat)
             } else { b.start_turn(i, message, now) }
         }
-        .Queue { chat, act } => if b.index_of(chat) is .Some(i) { b.edit_queue(client_slot, request_id, i, act, now) }
+        .EditQueue { chat, action: act } => if b.index_of(chat) is .Some(i) {
+            b.edit_queue(client_slot, request_id, i, act, now)
+        }
         .Retry(chat) => if b.index_of(chat) is .Some(i) { b.retry(i, now) }
         .Fork { chat, turn } => {
-            let answer: miso_code.shared.conversation.Heard = match b.fork_after(chat, turn, now) {
-                .Ok(chat) => .Started { ticket: request_id, chat: chat.clone() }
-                .Err(error) => .Refused { ticket: request_id, why: error.message() }
+            let answer: miso_code.shared.conversation.ServerMessage = match b.fork_after(chat, turn, now) {
+                .Ok(chat) => .Started { request_id, chat: chat.clone() }
+                .Err(error) => .Refused { request_id, reason: error.message() }
             }
             if b.client_index(client_slot) is .Some(i) { b.clients[i].messages.push(move answer) }
         }
         .Rewind { chat, turn } => {
-            let answer: miso_code.shared.conversation.Heard = match b.rewind(chat, turn, now) {
+            let answer: miso_code.shared.conversation.ServerMessage = match b.rewind(chat, turn, now) {
                 .Ok(back) => .Rewound {
-                    ticket: request_id, chat: chat.clone(), message: back.0.clone(), kept: back.1.clone()
+                    request_id, chat: chat.clone(), message: back.0.clone(), backup_chat: back.1.clone()
                 }
-                .Err(error) => .Refused { ticket: request_id, why: error.message() }
+                .Err(error) => .Refused { request_id, reason: error.message() }
             }
             // The list first, so that the window can name the other chat.
             let list = b.chats()
@@ -250,7 +254,7 @@ pub fn Chats.handle_request(mut b: Chats, client_slot: u64, move asked: miso_cod
         }
         .Stop(chat) => if b.index_of(chat) is .Some(i) && b.records[i].conversation.phase is .Working {
             b.commands.push(.Stop(chat.clone()))
-            b.records[i].conversation.stop(now)
+            b.records[i].conversation.stop_turn(now)
             b.on_turn_ended(i, now)
         }
         .Rename { chat, title } => if b.index_of(chat) is .Some(i) && !title.trim().is_empty() {
@@ -258,13 +262,13 @@ pub fn Chats.handle_request(mut b: Chats, client_slot: u64, move asked: miso_cod
             b.mark_unsaved(chat)
             b.mark_list_changed()
         }
-        .Choose { chat, model } => if b.index_of(chat) is .Some(i) {
+        .SetModel { chat, model } => if b.index_of(chat) is .Some(i) {
             b.records[i].chat.model = model
             b.records[i].chat.effort = b.effort_of(b.records[i].chat)
             b.mark_unsaved(chat)
             b.mark_list_changed()
         }
-        .Exert { chat, effort } => if b.index_of(chat) is .Some(i) {
+        .SetEffort { chat, effort } => if b.index_of(chat) is .Some(i) {
             b.records[i].chat.effort = effort
             b.mark_unsaved(chat)
             b.mark_list_changed()
@@ -277,22 +281,22 @@ pub fn Chats.handle_request(mut b: Chats, client_slot: u64, move asked: miso_cod
                 if !b.clients[c].subscriptions.contains(chat) { continue }
                 b.clients[c].subscriptions.retain { id => id != chat }
                 b.clients[c].needs_full_copy.retain { id => id != chat }
-                b.clients[c].messages.push(.Said { chat: chat.clone(), news: .Gone })
+                b.clients[c].messages.push(.Conversation { chat: chat.clone(), update: .Deleted })
             }
             b.mark_unsaved(chat)
-            if b.sidebar.forget(chat) { b.send_sidebar() }
+            if b.sidebar.remove_chat(chat) { b.send_sidebar() }
             b.mark_list_changed()
         }
-        .Arrange(how) => {
+        .ChangeSidebar(how) => {
             b.last_id_number += 1
-            if b.sidebar.arrange(move how, "$now-${b.last_id_number}") { b.send_sidebar() }
+            if b.sidebar.apply(move how, "$now-${b.last_id_number}") { b.send_sidebar() }
         }
-        .Follow(chats) => b.subscribe(client_slot, move chats)
+        .Subscribe(chats) => b.subscribe(client_slot, move chats)
         // Whoever has the chats answers these.
-        .Settle(_) | .Look(_) | .Change(_) | .Ready(_) => {}
+        .Flush(_) | .Files(_) | .Changes(_) | .PrepareFolder(_) => {}
     }
 }
-priv fn Chats.start_error(b: Chats, how: miso_code.shared.conversation.Start) -> str {
+priv fn Chats.start_error(b: Chats, how: miso_code.shared.conversation.NewChat) -> str {
     if how.message().is_empty() { return "There is no message." }
     if !b.harnesses.any({ f => f.harness == how.harness && f.program is .Some(_) }) {
         return "${how.harness.title()} isn’t installed on this Mac."
@@ -300,7 +304,7 @@ priv fn Chats.start_error(b: Chats, how: miso_code.shared.conversation.Start) ->
     ""
 }
 priv fn Chats.create_chat(
-    mut b: Chats, how: miso_code.shared.conversation.Start, now: u64
+    mut b: Chats, how: miso_code.shared.conversation.NewChat, now: u64
 ) -> miso_code.shared.conversation.ChatId {
     b.last_id_number += 1
     // The time tells it from those of an earlier run.
@@ -316,13 +320,13 @@ priv fn Chats.create_chat(
 }
 /// The effort of a chat, unless its model doesn't take that, as after another model or a new version of the harness.
 priv fn Chats.effort_of(b: Chats, c: miso_code.shared.conversation.Chat) -> str {
-    let is_refused = b.harnesses.any({ f => f.harness == c.harness && f.refuses(c.model, c.effort) })
+    let is_refused = b.harnesses.any({ f => f.harness == c.harness && f.rejects_effort(c.model, c.effort) })
     if is_refused { "" } else { c.effort.clone() }
 }
 fn Chats.start_turn(mut b: Chats, i: u64, message: miso_code.shared.conversation.Message, now: u64) {
-    b.records[i].conversation.begin(message, now)
-    b.records[i].chat.standing = .Working
-    b.records[i].chat.changed = now
+    b.records[i].conversation.begin_turn(message, now)
+    b.records[i].chat.status = .Working
+    b.records[i].chat.changed_at = now
     let turn = b.records[i].conversation.entries[b.records[i].conversation.entries.len() - 1].id.clone()
     b.request_start(i, turn, message)
     b.mark_list_changed()
@@ -330,9 +334,9 @@ fn Chats.start_turn(mut b: Chats, i: u64, message: miso_code.shared.conversation
 /// A turn is over. What the person wrote meanwhile is next.
 priv fn Chats.on_turn_ended(mut b: Chats, i: u64, now: u64) {
     let id = b.records[i].chat.id.clone()
-    b.records[i].chat.standing = b.records[i].conversation.phase.standing()
-    b.records[i].chat.changed = now
-    b.records[i].chat.unread = !b.clients.any({ c => c.subscriptions.contains(id) })
+    b.records[i].chat.status = b.records[i].conversation.phase.chat_status()
+    b.records[i].chat.changed_at = now
+    b.records[i].chat.is_unread = !b.clients.any({ c => c.subscriptions.contains(id) })
     b.mark_unsaved(id)
     b.mark_list_changed()
     b.start_next_message(i, now)
@@ -344,7 +348,7 @@ pub fn Chats.apply_event(
 ) {
     let i = b.index_of(chat) ?? return
     if !(b.records[i].conversation.phase is .Working) { return }
-    b.records[i].conversation.receive(move event, now)
+    b.records[i].conversation.apply_event(move event, now)
     // So that a server that crashes has the turn as far as it got.
     b.mark_unsaved(chat)
     if !(b.records[i].conversation.phase is .Working) { b.on_turn_ended(i, now) }
