@@ -18,6 +18,8 @@ linear struct OpenAgent {
     /// Where the harness has the conversation.
     session: str = ""
     has_background_tasks: bool = false
+    /// It started before its first turn.
+    is_unused: bool = false
     /// What it said and nobody has looked at yet.
     output: std.bytes.Bytes = std.bytes.Bytes.new()
     /// So much of what the program said was heard.
@@ -60,8 +62,8 @@ fn OpenAgent.seek(mut agent: OpenAgent, position: u64) {
 /// Whether the turn can go to this program. With work in the background it is used although a new one would be another.
 fn OpenAgent.can_run(agent: OpenAgent, turn: miso_code.server.state.TurnJob) -> bool needs { std.sys.Fs } {
     let request = turn.request
-    if agent.folder != request.folder || agent.session.is_empty() || agent.session != request.session
-        || request.should_fork_session { return false }
+    if agent.folder != request.folder || agent.session != request.session || request.should_fork_session
+        || agent.session.is_empty() && !agent.is_unused { return false }
     if agent.has_background_tasks { return true }
     agent.bytes_read < MAX_OUTPUT_BYTES && agent.launch is .Some(_) && launch_identity(turn) == agent.launch
 }
@@ -116,6 +118,8 @@ fn follow_open_agent(
         }
         .OwnTurn(turn) => run_turn_in(server, writer, turn, move agent, home)
         .Run(turn) => {
+            // A new chat has a name only now.
+            agent.chat = turn.chat.clone()
             if agent.can_run(turn) { return run_turn_in(server, writer, turn, move agent, home) }
             // Both would write to the same session.
             end_agent(mut agent, agent.has_background_tasks)
@@ -188,6 +192,38 @@ priv fn OpenAgent.wait_for_work(
                 return .OwnTurn(move turn)
             }
             break
+        }
+    }
+}
+/// Starts a program that waits for the first turn.
+fn prepare_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    turn: miso_code.server.state.TurnJob, home: str
+) -> AgentState needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
+} {
+    let name = new_uuid()
+    if name.is_empty() || !miso_code.server.state.add_prepared_agent(server, turn, name) { return .Gone }
+    let request = turn.request
+    let program = miso_code.server.agent_process.Program {
+        path: turn.program.clone(), args: miso_code.server.harness.launch(request).args.clone()
+        env: .Some(turn.env.clone()), folder: request.folder.clone()
+    }
+    let data = writer.with { p => p.data_folder() }
+    let launch = launch_identity(turn)
+    match move (try miso_code.server.agent_process.start(turn_folder(data, name), "", program)) {
+        .Ok(process) => .Open(OpenAgent {
+            name, process: move process, harness: request.harness, chat: turn.chat.clone()
+            folder: request.folder.clone(), launch, session: request.session.clone(), is_unused: true
+            last_request: .Some(request.clone())
+        })
+        // The turn itself says why, if it doesn't work then either.
+        .Err(_) => {
+            let next = miso_code.server.state.close_agent(server, name)
+            remove_turn_folder(server, writer, turn.chat, name)
+            if next is .Some(next) { run_turn(server, writer, next, home) } else { .Gone }
         }
     }
 }
