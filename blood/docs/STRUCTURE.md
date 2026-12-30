@@ -310,6 +310,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | `abi`, and `test_disks` in tests |
 | `pkg/file_clipboard` | Files on the clipboard: what an app can ask of it | nothing |
 | `pkg/file_clipboard/live` | The clipboard of this Mac | `file_clipboard` |
+| `pkg/video` | Plays a video with the player of macOS and gives each frame to the window, where `kit.video` draws it | `ui`, `kit` |
 | `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |
 | `pkg/updates` | New versions of an app: which releases there are, and what is said about them | nothing |
 | `pkg/updates/live` | Finds, downloads and checks a new version on GitHub, and puts it in the place of the app | `updates`, `worker`, `private_files` |
