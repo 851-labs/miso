@@ -84,9 +84,14 @@ Codex doesn't begin by itself. Its commands go on, and the next turn can ask for
 
 ## Connectors
 
-Claude Code connects to them when it starts, which takes a few seconds. So the program of a chat starts when the person
-begins to write, not when they send. That needs no model and costs nothing. After that it is there between the messages.
-If the model or the folder is changed before sending, that program is thrown away.
+Claude Code connects to them when it starts, which takes a few seconds. So the program of a chat starts when the
+person begins to write, not when they send. That needs no model and costs nothing. After that it is there between the
+messages. A program for a new chat goes to the first one that begins in its folder, and takes another model or effort
+with the message. One that nobody uses ends like any other that only waits. A new chat in a worktree or on another
+branch starts it with the message, as its folder isn't ready before.
+
+Measured with four connectors: a program that started with the message had 26 tools and no connector for its first
+answer. One that had started 5 seconds before had 887.
 
 A turn doesn't wait for a connector: one that is slow or gone would hold up every chat. The settings of Claude Code will
 say which connectors need a sign-in.
@@ -114,7 +119,7 @@ Each is a pull request that works by itself.
 1. Extras of ChatGPT are off. Built.
 2. One Claude Code for each chat, which stays between messages and while work goes on in the background. Built.
 3. What that work comes to shows in the chat, with a button that ends it. Built.
-4. Claude Code starts when the person begins to write.
+4. Claude Code starts when the person begins to write. Built.
 5. One Codex for all chats.
 6. One OpenCode for all chats.
 7. Helpers can be opened.
