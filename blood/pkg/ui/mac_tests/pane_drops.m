@@ -4,7 +4,7 @@
 #include "panes.h"
 
 enum { OVER = 1u, LEAVE = 2u, LAND = 3u, AWAIT = 4u, ARRIVE = 5u, LENT = 6u, OWN = 8u, WITH_COPY = 16u, PROMISED = 256u };
-enum { COPIES = 1u, MOVES = 2u, PATHS = 16u, LANDED = 3u, ARRIVED = 4u, GOT_DOWN = 4u, GOT_DROP = 22u };
+enum { COPIES = 1u, MOVES = 2u, PATHS = 16u, LANDED = 3u, ARRIVED = 4u, GOT_DOWN = 4u };
 
 uint64_t blood_ui_drag_private(uint64_t host, uint64_t phase, float x, float y);
 uint64_t blood_ui_promise_private(const uint8_t *bytes, uint64_t len);
@@ -78,7 +78,7 @@ static int run_app(bool files, NSString *folder) {
                     [told appendString:@" lent"];
                 }
                 if (e.kind == GOT_KEY) kill(getpid(), SIGKILL);
-                if (e.kind != GOT_DROP) continue;
+                if (e.kind != UI_EV_DROP) continue;
                 switch (e.mods & 7u) {
                     case OVER:
                         CHECK(blood_ui_answer_drop(host, e.a < 50 * 16 ? 0u : files ? MOVES | PATHS : COPIES) == 1u);
@@ -108,7 +108,7 @@ static void press_at(double x, double y) {
 }
 
 static bool told_drop(uint32_t phase) {
-    for (uint64_t i = 0u; i < g_told_n; i++) if (g_told[i].kind == GOT_DROP && (g_told[i].mods & 7u) == phase) return true;
+    for (uint64_t i = 0u; i < g_told_n; i++) if (g_told[i].kind == UI_EV_DROP && (g_told[i].mods & 7u) == phase) return true;
     return false;
 }
 

@@ -2,7 +2,7 @@
 #include "harness.h"
 #import <objc/runtime.h>
 
-enum { GOT_MODS = 14u };
+enum { GOT_MODS = UI_EV_MODS };
 
 static int g_routed;
 

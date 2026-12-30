@@ -4,7 +4,7 @@
 
 // Letters would go into the field.
 enum { CHANGE = NSF5FunctionKey, RESTART, LONG, NESTED };
-enum { GOT_LOOK = 20u, FIELD = 3u, BUTTON = 4u, VOLUME = 5u, MANY = 3000u, DEEP = 40000u };
+enum { FIELD = 3u, BUTTON = 4u, VOLUME = 5u, MANY = 3000u, DEEP = 40000u };
 
 static NSMutableArray *g_heard;  // Pairs of an element and what was said of it.
 static NSMutableArray<NSString *> *g_spoken;
@@ -64,7 +64,7 @@ static int run_app(const char *name) {
                 if (e.kind == GOT_QUIT) { blood_ui_close(host); return 0; }
                 if (e.kind == UI_EV_A11Y_ACTION) say(host, [NSString stringWithFormat:@"action %u of %d", e.mods, e.a]);
                 if (e.kind == UI_EV_SELECT) say(host, [NSString stringWithFormat:@"select %d %d", e.a, e.b]);
-                if (e.kind == GOT_LOOK) {
+                if (e.kind == UI_EV_LOOK) {
                     // Both apps speak whenever the keyboard goes from one to the other.
                     (void)blood_ui_a11y_announce(host, (const uint8_t *)name, strlen(name), 1u);
                     say(host, [NSString stringWithFormat:@"look %d", ++looks]);
