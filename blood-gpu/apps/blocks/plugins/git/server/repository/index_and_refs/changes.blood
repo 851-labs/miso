@@ -1,0 +1,218 @@
+/// Staging files, commits, and names of branches and tags.
+namespace git.server.repository.index_and_refs
+
+/// So many paths are in a line of the command log.
+priv const TOLD: u64 = 8
+/// Paths go to the standard input: there can be more of them than a command line takes, and their bytes any.
+priv fn on_paths(mut s: git.server.repository.session.Shop, words: Vec<str>, paths: Vec<str>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    // Without a path git would take all of them.
+    if paths.is_empty() { return }
+    let all = words.clone()
+    all.push("--pathspec-from-file=-")
+    all.push("--pathspec-file-nul")
+    // Each means itself, also with a "*" in it.
+    s.must(
+        move all, git.server.repository.parsing.path_list([":(top,literal)$p" for p in paths]), with_paths(words, paths)
+    )?
+}
+priv fn with_paths(words: Vec<str>, paths: Vec<str>) -> Vec<str> {
+    let told = words.clone()
+    told.push("--")
+    for p in paths.slice(0, std.num.min(paths.len(), TOLD)) { told.push(p.clone()) }
+    if paths.len() > TOLD { told.push("…") }
+    told
+}
+
+/// What `git add -A` does with these files. That one compares every path with every file, which takes it half a minute
+/// for ten thousand of them. A file that is gone is staged as gone.
+pub fn stage(mut s: git.server.repository.session.Shop, files: Vec<git.shared.repository.Change>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    s.ready()?
+    if files.is_empty() { return }
+    git.server.repository.session.same(s.status({ => true })?.has_all(files))?
+    let paths = [f.path.clone() for f in files]
+    // A repository in this one is listed as a folder, and its commit is staged.
+    let plain = [if p.ends_with("/") { p[..p.len() - 1].clone() } else { p.clone() } for p in paths]
+    let words: Vec<str> = ["update-index", "--add", "--remove", "--replace", "-z", "--stdin"]
+    s.must(move words, git.server.repository.parsing.path_list(plain), with_paths(["add", "-A"], paths))?
+}
+/// Adds a line for each to the `.gitignore` of the first folder.
+pub fn ignore(mut s: git.server.repository.session.Shop, files: Vec<git.shared.repository.Change>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    s.ready()?
+    git.server.repository.session.same(s.status({ => true })?.has_all(files))?
+    let .Some(o) = s.here() else { fail git.server.repository.session.fault(.NoRepository) }
+    let path = "${o.places.root}/.gitignore"
+    let lines = ""
+    for f in files {
+        if !f.is_new {
+            fail git.server.repository.session.fault(.Git, "Git follows “${f.path}” already, so it can’t ignore it.")
+        }
+        if !git.server.repository.parsing.is_exact(f.path) || f.path.contains("\n") {
+            fail git.server.repository.session.fault(.BadName)
+        }
+        lines.push("${git.shared.repository.ignore_line(f.path)}\n")
+    }
+    let (old, mode): (str, u32) = match git.server.repository.session.on_disk(path)? {
+        .None => ("", 0o644)
+        .Some(kind) => {
+            if !(kind is .File) {
+                fail git.server.repository.session.fault(
+                    .Git, "“.gitignore” is no plain file. ${git.server.repository.session.AS_BEFORE}"
+                )
+            }
+            let facts = std.sys.Fs.stat(path) ?? fail git.server.repository.session.fault(.Missing)
+            let text = std.text.from_utf8_slice(
+                git.server.repository.session.read_whole(path)?
+            ) ?? fail git.server.repository.session.fault(
+                .Git, "“.gitignore” is no text. ${git.server.repository.session.AS_BEFORE}"
+            )
+            (text.clone(), (facts.mode & 0o777).to_u32())
+        }
+    }
+    let gap = if old.is_empty() || old.ends_with("\n") { "" } else { "\n" }
+    if (try private_files.replace(path, "$old$gap$lines", mode)) is .Err(_) {
+        fail git.server.repository.session.fault(
+            .Git, "Nobody can write to “.gitignore”. ${git.server.repository.session.AS_BEFORE}"
+        )
+    }
+}
+pub fn unstage(mut s: git.server.repository.session.Shop, files: Vec<git.shared.repository.Change>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    s.ready()?
+    git.server.repository.session.same(s.status({ => true })?.has_all(files))?
+    let paths: Vec<str> = []
+    for f in files {
+        paths.push(f.path.clone())
+        if f.staged is .Renamed { paths.push(f.was.clone()) }
+    }
+    on_paths(mut s, ["reset", "-q"], paths)?
+}
+
+pub fn commit(
+    mut s: git.server.repository.session.Shop, message: git.shared.repository.Message,
+    how: git.shared.repository.CommitHow,
+    seen: git.shared.repository.Basis
+)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    if message.title.trim().is_empty() { fail git.server.repository.session.fault(.BadName, "A commit needs a title.") }
+    s.ready()?
+    git.server.repository.session.same(seen.changed(s.status({ => true })?))?
+    let words: Vec<str> = ["commit"]
+    if how.amends is .Some(last) {
+        git.server.repository.session.same(
+            git.shared.repository.Spot { tip: .Head, at: last.clone() }.changed(seen.stand.at)
+        )?
+        words.push("--amend")
+    }
+    if how.skips_hooks { words.push("--no-verify") }
+    let told = words.clone()
+    told.push("-m")
+    told.push(message.whole())
+    words.push("--file=-")
+    let a = s.change(move words, std.bytes.of_str("${message.whole()}\n"), move told)?
+    if a.code == 0 { return }
+    let out = std.text.from_utf8_lossy(a.out)
+    for said in ["nothing to commit", "nothing added to commit", "no changes added to commit"] {
+        if out.contains(said) { fail git.server.repository.session.fault(.NothingToCommit) }
+    }
+    fail git.server.repository.session.why(a)
+}
+
+/// Git writes over files that it ignores when another commit has files of that name. Here it says that they are in
+/// the way.
+priv const CAREFUL: str = "--no-overwrite-ignore"
+
+pub fn check_out(mut s: git.server.repository.session.Shop, to: git.shared.repository.Target)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let words: Vec<str> = ["switch", CAREFUL.clone()]
+    match to {
+        .Branch { name, at } => {
+            if !git.server.repository.session.names_exactly(name) { fail git.server.repository.session.fault(.Missing) }
+            s.ready()?
+            s.leads_there(git.shared.repository.Spot { tip: .Branch(name.clone()), at: at.clone() })?
+            git.server.repository.overwrite_check.must_have_room(
+                mut s, .Some(git.server.repository.overwrite_check.head_tree(mut s)?), "refs/heads/$name"
+            )?
+            words.push("--no-guess")
+            words.push(name.clone())
+        }
+        .At(id) => {
+            words.push("--detach")
+            words.push(git.server.repository.session.checked(id)?)
+            s.ready()?
+            if s.commit_of(id.hex)? is .None { fail git.server.repository.session.fault(.Missing) }
+            git.server.repository.overwrite_check.must_have_room(
+                mut s, .Some(git.server.repository.overwrite_check.head_tree(mut s)?), id.hex
+            )?
+        }
+    }
+    s.must(move words)?
+}
+pub fn branch(mut s: git.server.repository.session.Shop, name: str, from: Option<git.shared.repository.Spot>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    if !git.server.repository.session.names_exactly(name) { fail git.server.repository.session.fault(.BadName) }
+    let words: Vec<str> = ["switch", CAREFUL.clone(), "-c", name.clone()]
+    s.ready()?
+    match from {
+        // In a repository without a commit there is nothing to name.
+        .None => if s.commit_of("HEAD")? is .Some(_) { fail git.server.repository.session.fault(.Changed) }
+        .Some(spot) => {
+            if spot.tip is .All { fail git.server.repository.session.fault(.Missing) }
+            s.leads_there(spot)?
+            git.server.repository.overwrite_check.must_have_room(
+                mut s, .Some(git.server.repository.overwrite_check.head_tree(mut s)?), spot.at.hex
+            )?
+            words.append_move(git.server.repository.session.tip_words(spot.tip)?)
+        }
+    }
+    let a = s.change(move words)?
+    if a.code != 0 { fail git.server.repository.session.named(a) }
+}
+pub fn rename(mut s: git.server.repository.session.Shop, from: str, was: git.shared.repository.Oid, to: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    if !git.server.repository.session.names_exactly(to) { fail git.server.repository.session.fault(.BadName) }
+    if !git.server.repository.session.names_exactly(from) { fail git.server.repository.session.fault(.Missing) }
+    s.ready()?
+    s.leads_there(git.shared.repository.Spot { tip: .Branch(from.clone()), at: was.clone() })?
+    let a = s.change(["branch", "-m", from.clone(), to.clone()])?
+    if a.code != 0 { fail git.server.repository.session.named(a) }
+}
+pub fn tag(mut s: git.server.repository.session.Shop, name: str, to: git.shared.repository.Oid)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    if !git.server.repository.session.names_exactly(name) { fail git.server.repository.session.fault(.BadName) }
+    let id = git.server.repository.session.checked(to)?
+    s.ready()?
+    let a = s.change(["tag", "--no-sign", name.clone(), id])?
+    if a.code != 0 { fail git.server.repository.session.named(a) }
+}
+pub fn follow(mut s: git.server.repository.session.Shop, branch: git.shared.repository.Spot, to: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let .Branch(name) = branch.tip else { fail git.server.repository.session.fault(.Missing) }
+    if !git.server.repository.session.names_exactly(name) { fail git.server.repository.session.fault(.Missing) }
+    if !to.is_empty() && !git.server.repository.session.names_exactly(to) {
+        fail git.server.repository.session.fault(.BadName)
+    }
+    s.ready()?
+    s.leads_there(branch)?
+    if to.is_empty() { return s.must(["branch", "--unset-upstream", name.clone()])? }
+    if !s.has("refs/remotes/$to", { => true })? {
+        fail git.server.repository.session.fault(
+            .Missing, "No remote has a branch “$to”, as far as the last fetch says."
+        )
+    }
+    s.must(
+        ["branch", "--set-upstream-to=refs/remotes/$to", name.clone()], [], ["branch", "-u", to.clone(), name.clone()]
+    )?
+}

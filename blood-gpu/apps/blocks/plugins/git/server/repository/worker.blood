@@ -24,7 +24,7 @@ pub fn shorter(h: git.shared.repository.Heard) -> git.shared.repository.Heard {
 /// Does jobs in their order until the line is closed.
 pub fn serve(
     way: std.sync.Channel<worker.WorkerEnd<git.shared.repository.Asked, git.shared.repository.Heard>>
-    fence: shop.Fence, setup: shop.Setup
+    fence: session.Fence, setup: session.Setup
 ) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, worker.Wake, disk.Calls, disk.Watches } {
     let far = way.recv() ?? return
     let watch = disk.Watch.new()
@@ -34,7 +34,7 @@ pub fn serve(
     scope {
         let watching = fork { tell_changes(watch, known) }
         let fetching = fork { fetch_often(known, fence, setup) }
-        let shop = shop.Shop.new(setup.found(), fence)
+        let session = session.Shop.new(setup.found(), fence)
         // What came while another job ran. The app lets only a few wait.
         let later: Vec<git.shared.repository.Asked> = []
         loop {
@@ -47,17 +47,17 @@ pub fn serve(
             if asked.job is .Forget(_) { continue }
             if asked.job is .Close {
                 watch.close()
-                shop.leave()
+                session.leave()
                 worker.shared_lock(known).with { mut k => k.state = Known {} }
             }
             if asked.job is .Status | .Open(_) { worker.shared_lock(known).with { mut k => k.state.told = false } }
             let ticket = asked.ticket
-            let heard = heard(mut shop, asked, { => gather(jobs, mut later, ticket) })
+            let heard = heard(mut session, asked, { => gather(jobs, mut later, ticket) })
             let event: Option<git.shared.repository.Event> = match heard {
                 .Some(h) => .Some(h.event.clone()), .None => .None
             }
             let is_deaf = false
-            if event is .Some(.Opened(repo)) && shop.here() is .Some(o) {
+            if event is .Some(.Opened(repo)) && session.here() is .Some(o) {
                 // The app asks for everything after the answer, so nobody has to hear of a change before it. One after
                 // it isn't missed, as the watch has begun by then.
                 worker.shared_lock(known).with { mut k =>
@@ -72,7 +72,7 @@ pub fn serve(
                 ])
             }
             worker.shared_lock(known).with { mut k =>
-                for ran in move shop.take_ran() {
+                for ran in move session.take_ran() {
                     k.post(git.shared.repository.Heard { event: .Ran(move ran) })
                 }
                 if heard is .Some(h) { k.post(h.clone()) }
@@ -110,24 +110,26 @@ priv fn gather(
 }
 /// Nothing if nobody waits for it.
 fn answer(
-    mut s: shop.Shop, a: git.shared.repository.Asked, goes_on: () -> bool from { goes_on }
+    mut s: session.Shop, a: git.shared.repository.Asked, goes_on: () -> bool from { goes_on }
 ) -> Option<git.shared.repository.Event>
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls } {
     try { .Some(look_at(mut s, a, goes_on)?) } catch {
-        git.shared.repository.Fault { kind, text } => .Some(.Failed(shop.fault(kind, text))), shop.Stopped {} => .None
+        git.shared.repository.Fault {
+            kind, text
+        } => .Some(.Failed(session.fault(kind, text))), session.Stopped {} => .None
     }
 }
 priv fn look_at(
-    mut s: shop.Shop, a: git.shared.repository.Asked, goes_on: () -> bool from { goes_on }
+    mut s: session.Shop, a: git.shared.repository.Asked, goes_on: () -> bool from { goes_on }
 ) -> git.shared.repository.Event
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls }
-    fails { git.shared.repository.Fault, shop.Stopped } {
+    fails { git.shared.repository.Fault, session.Stopped } {
     // Before anything else: a merge also asks questions whose answers git writes down as objects.
     if a.job.changes() { s.need_changes()? }
-    if a.job.has_repository() && !(s.here() is .Some(o) && o.repo.root == a.root) { fail shop.fault(.NoRepository) }
+    if a.job.has_repository() && !(s.here() is .Some(o) && o.repo.root == a.root) { fail session.fault(.NoRepository) }
     // Git would only say that it can't begin there.
-    if a.job.has_repository() && !shop.is_folder(a.root) {
-        fail shop.fault(.NoRepository, "The folder “${a.root}” is gone.")
+    if a.job.has_repository() && !session.is_folder(a.root) {
+        fail session.fault(.NoRepository, "The folder “${a.root}” is gone.")
     }
     match a.job {
         .Recent => .Recent(s.recent())
@@ -139,56 +141,56 @@ priv fn look_at(
         }
         .Permit(may) => .Opened(s.permit(may)?), .FetchOften(does) => .Opened(s.fetch_often(does)?)
         .Status => .Status(s.status(goes_on)?)
-        .Refs => .Refs(looks.refs(mut s, goes_on)?)
-        .Log { of, skip } => looks.log(mut s, of, skip, goes_on)?
-        .Steps => .Steps(looks.steps(mut s, goes_on)?)
-        .Stashes => .Stashes(looks.stashes(mut s, goes_on)?)
-        .Worktrees => .Worktrees(looks.worktrees(mut s, goes_on)?)
-        .Submodules => .Submodules(beside.submodules(mut s, goes_on)?)
-        .Alone(branch) => .Alone { branch: branch.clone(), count: looks.alone(mut s, branch, goes_on)? }
-        .Attic => .Attic(aside.attic(s)?)
-        .Patch { of, how } => looks.patch(mut s, of, how, goes_on)?
-        .Clash(path) => .Clash(join.clash(mut s, path, goes_on)?)
-        .Merge { from, into } => done(join.merge(mut s, from, into)?)
-        .Solve(how) => .Done { kept: .Some(join.solve(mut s, how)?) }
-        .Rework { what, from } => done(join.rework(mut s, what, from)?)
-        .Search { what, from } => done(join.search(mut s, what, from)?)
-        .GoOn(seen) => done(join.go_on(mut s, seen)?)
-        .Fetch => done(share.fetch(mut s)?)
-        .Pull(into) => done(share.pull(mut s, into)?)
-        .Push { branch, to } => done(share.push(mut s, branch, to)?)
-        .PushTag { tag, remote } => done(share.push_tag(mut s, tag, remote)?)
-        .DeleteThere(branch) => done(share.delete_there(mut s, branch)?)
-        .Follow { branch, to } => done(changes.follow(mut s, branch, to)?)
-        .AddTree(tree) => done(beside.add_tree(mut s, tree)?)
-        .RemoveTree(tree) => done(beside.remove_tree(mut s, tree)?)
-        .Update(sub) => done(beside.update_submodule(mut s, sub)?), .Edit(path) => done(beside.edit(s, path)?)
-        .Ignore(files) => done(changes.ignore(mut s, files)?)
-        .Stage(files) => done(changes.stage(mut s, files)?)
-        .Unstage(files) => done(changes.unstage(mut s, files)?)
-        .MoveLines(lines) => done(changes.move_lines(mut s, lines)?)
-        .Commit { message, how, seen } => done(changes.commit(mut s, message, how, seen)?)
-        .CheckOut(to) => done(changes.check_out(mut s, to)?)
-        .Branch { name, from } => done(changes.branch(mut s, name, from)?)
-        .Rename { from, was, to } => done(changes.rename(mut s, from, was, to)?)
-        .Tag { name, to } => done(changes.tag(mut s, name, to)?)
+        .Refs => .Refs(queries.refs(mut s, goes_on)?)
+        .Log { of, skip } => queries.log(mut s, of, skip, goes_on)?
+        .Steps => .Steps(queries.steps(mut s, goes_on)?)
+        .Stashes => .Stashes(queries.stashes(mut s, goes_on)?)
+        .Worktrees => .Worktrees(queries.worktrees(mut s, goes_on)?)
+        .Submodules => .Submodules(worktrees.submodules(mut s, goes_on)?)
+        .Alone(branch) => .Alone { branch: branch.clone(), count: queries.alone(mut s, branch, goes_on)? }
+        .Attic => .Attic(discard.attic(s)?)
+        .Patch { of, how } => queries.patch(mut s, of, how, goes_on)?
+        .Clash(path) => .Clash(merge_and_rebase.clash(mut s, path, goes_on)?)
+        .Merge { from, into } => done(merge_and_rebase.merge(mut s, from, into)?)
+        .Solve(how) => .Done { kept: .Some(merge_and_rebase.solve(mut s, how)?) }
+        .Rework { what, from } => done(merge_and_rebase.rework(mut s, what, from)?)
+        .Search { what, from } => done(merge_and_rebase.search(mut s, what, from)?)
+        .GoOn(seen) => done(merge_and_rebase.go_on(mut s, seen)?)
+        .Fetch => done(remotes.fetch(mut s)?)
+        .Pull(into) => done(remotes.pull(mut s, into)?)
+        .Push { branch, to } => done(remotes.push(mut s, branch, to)?)
+        .PushTag { tag, remote } => done(remotes.push_tag(mut s, tag, remote)?)
+        .DeleteThere(branch) => done(remotes.delete_there(mut s, branch)?)
+        .Follow { branch, to } => done(index_and_refs.follow(mut s, branch, to)?)
+        .AddTree(tree) => done(worktrees.add_tree(mut s, tree)?)
+        .RemoveTree(tree) => done(worktrees.remove_tree(mut s, tree)?)
+        .Update(sub) => done(worktrees.update_submodule(mut s, sub)?), .Edit(path) => done(worktrees.edit(s, path)?)
+        .Ignore(files) => done(index_and_refs.ignore(mut s, files)?)
+        .Stage(files) => done(index_and_refs.stage(mut s, files)?)
+        .Unstage(files) => done(index_and_refs.unstage(mut s, files)?)
+        .MoveLines(lines) => done(index_and_refs.move_lines(mut s, lines)?)
+        .Commit { message, how, seen } => done(index_and_refs.commit(mut s, message, how, seen)?)
+        .CheckOut(to) => done(index_and_refs.check_out(mut s, to)?)
+        .Branch { name, from } => done(index_and_refs.branch(mut s, name, from)?)
+        .Rename { from, was, to } => done(index_and_refs.rename(mut s, from, was, to)?)
+        .Tag { name, to } => done(index_and_refs.tag(mut s, name, to)?)
         .Put { title, seen } => done(stashes.put(mut s, title, seen)?)
         .Apply { stash, onto } => done(stashes.apply(mut s, stash, .Apply, onto)?)
         .Pop { stash, onto } => done(stashes.apply(mut s, stash, .Pop, onto)?)
         .Lose(doomed) => .Done { kept: lose(mut s, doomed.named())? }
         .Restore(kept) => done(restore(mut s, kept)?)
-        .Close | .Forget(_) | .Settle { .. } => fail shop.Stopped {}
+        .Close | .Forget(_) | .Settle { .. } => fail session.Stopped {}
     }
 }
 priv fn done(_nothing: ()) -> git.shared.repository.Event { .Done { kept: .None } }
-priv fn lose(mut s: shop.Shop, loss: git.shared.repository.Loss) -> Option<git.shared.repository.Kept>
+priv fn lose(mut s: session.Shop, loss: git.shared.repository.Loss) -> Option<git.shared.repository.Kept>
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls }
-    fails { git.shared.repository.Fault, shop.Stopped } {
+    fails { git.shared.repository.Fault, session.Stopped } {
     match loss {
-        .Files(files) => .Some(aside.discard(mut s, files, .All)?)
-        .Unstaged(files) => .Some(aside.discard(mut s, files, .Unstaged)?)
-        .Lines(l) => .Some(changes.discard_lines(mut s, l)?)
-        .Course(stand) => .Some(join.give_up(mut s, stand)?)
+        .Files(files) => .Some(discard.discard(mut s, files, .All)?)
+        .Unstaged(files) => .Some(discard.discard(mut s, files, .Unstaged)?)
+        .Lines(l) => .Some(index_and_refs.discard_lines(mut s, l)?)
+        .Course(stand) => .Some(merge_and_rebase.give_up(mut s, stand)?)
         .Stash(one) => {
             s.ready()?
             stashes.drop(mut s, one.id)?
@@ -203,17 +205,17 @@ priv fn lose(mut s: shop.Shop, loss: git.shared.repository.Loss) -> Option<git.s
             .Some(.Tag(t.clone()))
         }
         .Attic(a) => {
-            aside.empty(mut s, a)?
+            discard.empty(mut s, a)?
             .None
         }
     }
 }
-priv fn restore(mut s: shop.Shop, kept: git.shared.repository.Kept)
+priv fn restore(mut s: session.Shop, kept: git.shared.repository.Kept)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls }
-    fails { git.shared.repository.Fault, shop.Stopped } {
+    fails { git.shared.repository.Fault, session.Stopped } {
     match kept {
-        .Work { place, .. } => aside.bring_back(mut s, place)?
-        .Course { place, .. } => join.take_up(mut s, place)?
+        .Work { place, .. } => discard.bring_back(mut s, place)?
+        .Course { place, .. } => merge_and_rebase.take_up(mut s, place)?
         .Stash(one) => stashes.restore_stash(mut s, one)?
         .Branch(b) => stashes.restore_branch(mut s, b)?
         .Tag(t) => stashes.restore_tag(mut s, t)?
@@ -234,9 +236,11 @@ priv fn tell_changes(
 }
 /// Has a shop of its own, and opens the repository again each time: by then the person can want it to be left alone.
 priv fn fetch_often(
-    known: std.sync.Mutex<worker.SharedState<Known, git.shared.repository.Heard>>, fence: shop.Fence, setup: shop.Setup
+    known: std.sync.Mutex<worker.SharedState<Known, git.shared.repository.Heard>>
+    fence: session.Fence
+    setup: session.Setup
 ) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, worker.Wake } {
-    let shop = shop.Shop.new(setup.found(), fence)
+    let session = session.Shop.new(setup.found(), fence)
     loop {
         std.tasks.sleep(std.time.millis(setup.fetch_pause_ms.to_i64())) ?? break
         let here: Option<git.shared.repository.Repo> = worker.shared_lock(known).with { mut k =>
@@ -246,15 +250,15 @@ priv fn fetch_often(
         if !repo.fetches { continue }
         let is_refused = false
         try {
-            let now = shop.open(repo.root, { => true })?
-            if now.fetches && !now.only_looks { share.fetch(mut shop)? }
+            let now = session.open(repo.root, { => true })?
+            if now.fetches && !now.only_looks { remotes.fetch(mut session)? }
         } catch {
             // Anything else can be better the next time, as when the Mac is back in reach of a network.
             git.shared.repository.Fault { kind, .. } => is_refused = kind == .NoLogin
-            shop.Stopped {} => break
+            session.Stopped {} => break
         }
         // These are in nobody's way, and would fill the command log.
-        let _ = shop.take_ran()
+        let _ = session.take_ran()
         worker.shared_lock(known).with { mut k =>
             if k.state.repo != .Some(repo.clone()) { return }
             if is_refused { k.state.is_cut_off = true }

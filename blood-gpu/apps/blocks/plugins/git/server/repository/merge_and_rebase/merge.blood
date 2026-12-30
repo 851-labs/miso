@@ -1,0 +1,218 @@
+/// Merges, the conflicts that stop them, and going on. What the person decides about a file is written as `discard`
+/// does it: the file from before is put aside first, with a note that says what the index had.
+namespace git.server.repository.merge_and_rebase
+
+/// Merges into the branch that is checked out. Conflicts are no trouble: the next look shows them.
+pub fn merge(
+    mut s: git.server.repository.session.Shop, from: git.shared.repository.Spot, into: git.shared.repository.Stand
+)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    s.ready()?
+    let name = match from.tip {
+        .Branch(n) | .Remote(n) | .Tag(n) => n.clone(), .At(id) => id.short()
+        .Head | .All => fail git.server.repository.session.fault(.Missing)
+    }
+    let word = git.server.repository.session.tip_words(from.tip)?[0].clone()
+    let now = s.status({ => true })?.stand()
+    if now.doing != .Nothing { fail git.server.repository.session.fault(.Git, "Something else has to end first.") }
+    git.server.repository.session.same(into.changed(now))?
+    s.leads_there(from)?
+    // The marks in a file and the message have the name as git is given it. The short one is only for a name that
+    // nothing else has.
+    let a = s.look(["rev-parse", "--verify", "--quiet", "--symbolic-full-name", name.clone()], { => true })?
+    let to = if std.text.from_utf8_lossy(a.out).trim() == word { name.clone() } else { word }
+    let from = git.server.repository.overwrite_check.head_tree(mut s)?
+    let result = git.server.repository.overwrite_check.merged(mut s, .None, from, to)?.tree
+    git.server.repository.overwrite_check.must_have_room(mut s, .Some(from), result)?
+    let words: Vec<str> = ["merge", "--no-edit", "--no-autostash", "--no-overwrite-ignore", to]
+    let a = s.change(move words, [], ["merge", name], .Agrees)?
+    went(mut s, a)?
+}
+/// Commits what the conflicts became, and does what is left.
+pub fn go_on(mut s: git.server.repository.session.Shop, seen: git.shared.repository.Basis)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    s.ready()?
+    let now = s.status({ => true })?
+    git.server.repository.session.same(seen.changed(now))?
+    let word = course_word(now.doing)?
+    let n = now.conflicts()
+    if n > 0 { fail git.server.repository.session.fault(.Git, "${wording.counted(n, "file")} still in conflict.") }
+    let picks = git.server.repository.overwrite_check.picks_left(mut s, now.doing)?
+    if !picks.is_empty() {
+        git.server.repository.overwrite_check.must_have_room_for(
+            mut s, git.server.repository.overwrite_check.index_tree(mut s)?, picks
+        )?
+    }
+    let a = s.change([word, "--continue"], [], [], .Agrees)?
+    went(mut s, a)?
+}
+/// The command that it goes on and ends with.
+fn course_word(doing: git.shared.repository.Doing) -> str fails { git.shared.repository.Fault } {
+    match doing {
+        .Merging {
+            ..
+        } => "merge", .Picking(_) => "cherry-pick", .Reverting(_) => "revert", .Rebasing { .. } => "rebase"
+        .Nothing | .Bisecting(_) => fail git.server.repository.session.fault(.Missing)
+    }
+}
+/// Git stopping at a conflict is an answer, and not trouble.
+fn went(mut s: git.server.repository.session.Shop, a: git.server.repository.session.Answer)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    if a.code != 0 && s.status({ => true })?.conflicts() == 0 { fail git.server.repository.session.why(a) }
+}
+priv fn versions_of(
+    mut s: git.server.repository.session.Shop, path: str, goes_on: () -> bool from { goes_on }
+) -> Vec<git.server.repository.discard.Version>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let a = s.look(["ls-files", "--unmerged", "-z", "--full-name"], goes_on)?
+    if a.code != 0 || a.cut { fail git.server.repository.session.said(a) }
+    let all = git.server.repository.parsing.index_entries(a.out) ?? fail git.server.repository.session.fault(
+        .Git, git.server.repository.session.NO_SENSE
+    )
+    [
+        git.server.repository.discard.Version {
+            stage: e.stage.to_u8(), entry: git.server.repository.discard.Entry {
+                mode: e.mode.clone(), id: e.id.clone()
+            }
+        }
+        for e in all if e.path == path
+    ]
+}
+/// The file in the folder with its marks. Nobody is there to say more about one that isn't in conflict.
+pub fn clash(
+    mut s: git.server.repository.session.Shop, path: str, goes_on: () -> bool from { goes_on }
+) -> git.shared.repository.Clash
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let sides = versions_of(mut s, path, goes_on)?
+    let kind = kind_of(sides) ?? fail git.server.repository.session.fault(.Missing)
+    let .Some(o) = s.here() else { fail git.server.repository.session.fault(.NoRepository) }
+    let bytes = if is_plain(o.places.root, path)? {
+        git.server.repository.session.read_whole("${o.places.root}/$path")?
+    }
+        else { [] }
+    let out = git.shared.repository.Clash { path: path.clone(), kind, seal: seal_of_clash(sides, bytes) }
+    let has_marks = kind is .BothChanged | .BothAdded && !bytes.contains(0)
+    if has_marks && git.shared.repository.parsing.clash_file(move bytes) is .Some(c) {
+        out.ours = c.ours.clone()
+        out.theirs = c.theirs.clone()
+        out.parts = c.parts()
+    }
+    out
+}
+/// Another merge can leave the same marks in it, and be about other versions.
+priv fn seal_of_clash(sides: Vec<git.server.repository.discard.Version>, bytes: [u8]) -> str {
+    let all = std.bytes.of_str("${git.server.repository.discard.sides_text(sides)}\n")
+    for b in bytes { all.push(b) }
+    git.shared.repository.seal_of(all)
+}
+priv fn is_plain(root: str, path: str) -> bool needs { std.sys.Fs } fails { git.shared.repository.Fault } {
+    git.server.repository.discard.is_file(root, path)? && git.server.repository.session.on_disk(
+        "$root/$path"
+    )? is .Some(.File)
+}
+priv fn kind_of(sides: Vec<git.server.repository.discard.Version>) -> Option<git.shared.repository.Conflict> {
+    match (sides.any({ v => v.stage == 1 }), sides.any({ v => v.stage == 2 }), sides.any({ v => v.stage == 3 })) {
+        (true, true, true) => .Some(.BothChanged), (false, true, true) => .Some(.BothAdded)
+        (true, false, false) => .Some(.BothRemoved), (false, true, false) => .Some(.OursAdded)
+        (false, false, true) => .Some(.TheirsAdded), (true, false, true) => .Some(.OursRemoved)
+        (true, true, false) => .Some(.TheirsRemoved), (false, false, false) => .None
+    }
+}
+
+/// Writes the file with what was decided. When nothing is in conflict in it any more, it is staged.
+pub fn solve(
+    mut s: git.server.repository.session.Shop, how: git.shared.repository.Solution
+) -> git.shared.repository.Kept
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    s.ready()?
+    let path = how.path.clone()
+    if !git.server.repository.parsing.is_exact(path) {
+        fail git.server.repository.session.fault(
+            .Git, "This Mac has no file of that name. ${git.server.repository.session.AS_BEFORE}"
+        )
+    }
+    let sides = versions_of(mut s, path, { => true })?
+    if sides.is_empty() { fail git.server.repository.session.fault(.Git, "“$path” isn’t in conflict any more.") }
+    // A link or a repository of its own has no lines, and its versions aren't those of a file.
+    if sides.any({ v => !v.entry.mode.starts_with("100") }) {
+        fail git.server.repository.session.fault(
+            .Git, "“$path” is no plain file. ${git.server.repository.session.AS_BEFORE}"
+        )
+    }
+    let .Some(o) = s.here() else { fail git.server.repository.session.fault(.NoRepository) }
+    let root = o.places.root.clone()
+    let whole = "$root/$path"
+    let has_file = is_plain(root, path)?
+    if !has_file && !git.server.repository.discard.has_way(root, path)? {
+        fail git.server.repository.session.fault(
+            .Git, "The folder of “$path” is gone. ${git.server.repository.session.AS_BEFORE}"
+        )
+    }
+    let old = if has_file { git.server.repository.session.read_whole(whole)? } else { [] }
+    if seal_of_clash(sides, old) != how.seal {
+        fail git.server.repository.session.fault(
+            .Changed, "“$path” isn’t what it was a moment ago. ${git.server.repository.session.AS_BEFORE}"
+        )
+    }
+    let new: Option<Vec<u8>> = match how.picks {
+        .Some(picks) => {
+            let file = git.shared.repository.parsing.clash_file(
+                old.clone()
+            ) ?? fail git.server.repository.session.fault(.Missing)
+            .Some(file.solved(picks) ?? fail git.server.repository.session.fault(.Missing))
+        }
+        .Whole(side) => side_of(mut s, path, sides, side)?
+    }
+    let is_solved = match new {
+        .Some(bytes) => git.shared.repository.parsing.clash_file(bytes.clone()) is .None, .None => true
+    }
+    let item = git.server.repository.discard.Item {
+        path: path.clone(), before: git.server.repository.discard.Entry {}
+        after: git.server.repository.discard.Entry {}
+        has_file
+    }
+    item.left = match new {
+        .Some(bytes) => git.shared.repository.seal_of(bytes)
+        .None => git.server.repository.index_and_refs.NOTHING_LEFT.clone()
+    }
+    item.sides = sides.clone()
+    item.at = git.server.repository.discard.whereabouts(mut s)?
+    let place = git.server.repository.discard.new_place(s)?
+    git.server.repository.discard.written(
+        try std.sys.Fs.write("$place/note", git.server.repository.discard.note_of([item]))
+    )?
+    let is_program = mode_of(sides, how.picks) == "100755"
+    git.server.repository.index_and_refs.swap_file(
+        place, root, path, if has_file { .Some(old) } else { .None }, new, is_program
+    )?
+    if is_solved {
+        s.must(
+            ["update-index", "--add", "--remove", "--replace", "-z", "--stdin"]
+            git.server.repository.parsing.path_list([path.clone()]), ["add", "-A", "--", path.clone()]
+        )?
+    }
+    .Work { place: std.path.file_name(place) ?? fail git.server.repository.session.fault(.Git), paths: [path] }
+}
+priv fn mode_of(sides: Vec<git.server.repository.discard.Version>, picks: git.shared.repository.Picks) -> str {
+    let stage: u8 = if picks is .Whole(.Theirs) { 3 } else { 2 }
+    let at = sides.find_index({ v => v.stage == stage }) ?? 0
+    sides[at].entry.mode.clone()
+}
+/// One side as it is in the folder: git keeps some files in another form. Nothing if that side has no file.
+priv fn side_of(
+    mut s: git.server.repository.session.Shop, path: str, sides: Vec<git.server.repository.discard.Version>,
+    side: git.shared.repository.Side
+) -> Option<Vec<u8>>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let stage: u8 = match side { .Ours => 2, .Theirs => 3 }
+    let .Some(i) = sides.find_index({ v => v.stage == stage }) else { return .None }
+    // As with a checkout, the person's own filters run.
+    .Some(git.server.repository.index_and_refs.in_folder(mut s, path, sides[i].entry.id)?)
+}

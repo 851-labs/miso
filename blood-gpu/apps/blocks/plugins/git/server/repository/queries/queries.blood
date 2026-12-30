@@ -1,0 +1,222 @@
+/// The questions of `git.shared.repository.Look`, each with what git is asked for it.
+namespace git.server.repository.queries
+
+/// A diff that is longer than this isn't shown to its end.
+priv const LONGEST_PATCH: u64 = 4_194_304
+/// So many places where HEAD was.
+priv const STEPS: u64 = 1000
+
+pub fn refs(
+    mut s: git.server.repository.session.Shop, goes_on: () -> bool from { goes_on }
+) -> git.shared.repository.Refs
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let format = "--format=${git.server.repository.parsing.refs_format()}"
+    let a = s.look(["for-each-ref", format, "refs/heads", "refs/remotes", "refs/tags"], goes_on)?
+    if a.code != 0 { fail git.server.repository.session.said(a) }
+    let .Some(o) = s.here() else { fail git.server.repository.session.fault(.NoRepository) }
+    git.server.repository.parsing.refs(
+        a.out, git.server.repository.parsing.remotes(o.settings)
+    ) ?? fail git.server.repository.session.fault(.Git, git.server.repository.session.NO_SENSE)
+}
+
+pub fn log(
+    mut s: git.server.repository.session.Shop, of: git.shared.repository.Tip, skip: u64,
+    goes_on: () -> bool from { goes_on }
+) -> git.shared.repository.Event
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let tip = git.server.repository.session.tip_words(of)?
+    let words: Vec<str> = [
+        "log", "-z", "--topo-order", "--no-color", "--encoding=UTF-8", "--decorate=full", "--clear-decorations"
+        "--format=${git.server.repository.parsing.LOG}", "--max-count=${git.shared.repository.PAGE + 1}", "--skip=$skip"
+    ]
+    words.append_cloned(tip)
+    words.push("--")
+    let a = s.look(move words, goes_on)?
+    if a.code != 0 {
+        if of is .Head && !s.has("HEAD", goes_on)? { return .Log { commits: [], whole: true } }
+        fail if of is .Head | .All { git.server.repository.session.said(a) }
+            else { git.server.repository.session.fault(.Missing) }
+    }
+    let commits = git.server.repository.parsing.log(a.out)
+    let whole = commits.len() <= git.shared.repository.PAGE
+    commits.truncate(git.shared.repository.PAGE)
+    // In the same order the ones that no remote has are among the first of their kind.
+    let words: Vec<str> = ["rev-list", "--topo-order", "--max-count=${skip + git.shared.repository.PAGE}"]
+    words.append_cloned(tip)
+    for one in ["--not", "--remotes", "--"] { words.push(one.clone()) }
+    let own = s.look(move words, goes_on)?
+    if own.code != 0 { fail git.server.repository.session.said(own) }
+    let here: Set<str> = Set.new()
+    for line in std.text.from_utf8_lossy(own.out).lines() { let _ = here.insert(line.clone()) }
+    for c in mut commits { c.is_local = here.contains(c.id.hex) }
+    .Log { commits, whole }
+}
+priv fn places(mut s: git.server.repository.session.Shop, of: str, goes_on: () -> bool from { goes_on }) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    if !s.has(of, goes_on)? { return [] }
+    let a = s.look([
+        "log", "-g", "-z", "--no-color", "--encoding=UTF-8", "--date=unix"
+        "--format=${git.server.repository.parsing.PLACES}"
+        "--max-count=$STEPS", of.clone(), "--"
+    ], goes_on)?
+    if a.code != 0 { fail git.server.repository.session.said(a) }
+    a.out
+}
+pub fn steps(
+    mut s: git.server.repository.session.Shop, goes_on: () -> bool from { goes_on }
+) -> Vec<git.shared.repository.Step>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    git.server.repository.parsing.steps(places(mut s, "HEAD", goes_on)?)
+}
+pub fn stashes(
+    mut s: git.server.repository.session.Shop, goes_on: () -> bool from { goes_on }
+) -> Vec<git.shared.repository.Stash>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    git.server.repository.parsing.stashes(places(mut s, "refs/stash", goes_on)?)
+}
+pub fn worktrees(
+    mut s: git.server.repository.session.Shop, goes_on: () -> bool from { goes_on }
+) -> Vec<git.shared.repository.Worktree>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let a = s.look(["worktree", "list", "--porcelain", "-z"], goes_on)?
+    if a.code != 0 { fail git.server.repository.session.said(a) }
+    let .Some(o) = s.here() else { fail git.server.repository.session.fault(.NoRepository) }
+    let all = git.server.repository.parsing.worktrees(a.out)
+    for one in mut all {
+        // Git has the path that it was given, which can lead over links.
+        match try std.sys.Fs.resolve(one.root) {
+            .Ok(real) => one.root = real, .Err(_) => one.is_gone = true
+        }
+        one.is_here = one.root == o.places.root
+    }
+    all
+}
+pub fn alone(
+    mut s: git.server.repository.session.Shop, branch: git.shared.repository.Branch
+    goes_on: () -> bool from { goes_on }
+) -> u64
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    if !git.shared.repository.is_ref_name(branch.name) { fail git.server.repository.session.fault(.Missing) }
+    let a = s.look([
+        "rev-list", "--count", git.server.repository.session.checked(
+            branch.at
+        )?, "--not", "--exclude=${branch.name}", "--branches", "--remotes"
+        "--tags", "--"
+    ], goes_on)?
+    if a.code != 0 { fail git.server.repository.session.fault(.Missing) }
+    std.num.parse_u64(std.text.from_utf8_lossy(a.out).trim()) ?? fail git.server.repository.session.fault(.Missing)
+}
+
+/// How a diff looks, whatever the settings say. Programs that show a file in another way stay out.
+priv fn diff_words(start: Vec<str>, how: git.shared.repository.PatchHow) -> Vec<str> {
+    let out = start.clone()
+    for one in [
+        "--patch", "--no-ext-diff", "--no-textconv", "--no-color", "--no-color-moved", "--src-prefix=a/"
+        "--dst-prefix=b/", "--unified=${how.context}", "--inter-hunk-context=0", "--find-renames"
+        "--submodule=short", "--ignore-submodules=dirty", "--word-diff=none"
+    ] { out.push(one.clone()) }
+    if how.ignores_space { out.push("--ignore-all-space") }
+    out
+}
+pub fn patch(
+    mut s: git.server.repository.session.Shop, of: git.shared.repository.Sight, how: git.shared.repository.PatchHow,
+    goes_on: () -> bool from { goes_on }
+) -> git.shared.repository.Event
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    patch_of(patch_answer(mut s, of, how, goes_on)?)
+}
+/// The same with every byte as it is.
+pub fn patch_answer(
+    mut s: git.server.repository.session.Shop, of: git.shared.repository.Sight, how: git.shared.repository.PatchHow,
+    goes_on: () -> bool from { goes_on }
+) -> git.server.repository.session.Answer
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let words = match of {
+        .Unstaged(path) => {
+            if s.is_fresh(path) { return new_file(mut s, path, how, goes_on)? }
+            with_path(diff_words(["diff"], how), [path.clone()])?
+        }
+        .Staged(path) => {
+            let paths: Vec<str> = [path.clone()]
+            // Git sees that a file has another name only when it looks at both.
+            if s.old_name(path) is .Some(was) { paths.push(was) }
+            with_path(diff_words(["diff", "--cached"], how), paths)?
+        }
+        .Commit(id) => {
+            let words = diff_words(["show", "--format=", "--diff-merges=first-parent"], how)
+            words.push(git.server.repository.session.checked(id)?)
+            words.push("--")
+            words
+        }
+        .Stash(id) => return stash_patch(mut s, git.server.repository.session.checked(id)?, how, goes_on)?
+    }
+    let a = s.look(move words, goes_on, LONGEST_PATCH)?
+    if a.code != 0 {
+        fail if of is .Commit(_) | .Stash(_) { git.server.repository.session.fault(.Missing) }
+            else { git.server.repository.session.said(a) }
+    }
+    a
+}
+/// A stash is a commit whose first parent is where it was made. New files are in the third, if there were any.
+priv fn stash_patch(
+    mut s: git.server.repository.session.Shop, id: str, how: git.shared.repository.PatchHow,
+    goes_on: () -> bool from { goes_on }
+) -> git.server.repository.session.Answer
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let words = diff_words(["diff"], how)
+    for one in ["$id^1", id.clone(), "--"] { words.push(one.clone()) }
+    let a = s.look(move words, goes_on, LONGEST_PATCH)?
+    if a.code != 0 { fail git.server.repository.session.fault(.Missing) }
+    if a.cut || !s.has("$id^3", goes_on)? { return a }
+    let words = diff_words(["show", "--format="], how)
+    for one in ["$id^3", "--"] { words.push(one.clone()) }
+    let fresh = s.look(move words, goes_on, LONGEST_PATCH)?
+    a.out.append_move(fresh.out)
+    a.cut = fresh.cut
+    a
+}
+/// Git has no version of it, so it is compared with nothing at all.
+priv fn new_file(
+    mut s: git.server.repository.session.Shop, path: str, how: git.shared.repository.PatchHow,
+    goes_on: () -> bool from { goes_on }
+) -> git.server.repository.session.Answer
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    // Another repository in this one.
+    if path.ends_with("/") { return git.server.repository.session.Answer { code: 0, out: [] } }
+    let words = diff_words(["diff", "--no-index"], how)
+    // "-" would be the standard input.
+    for one in ["--", "/dev/null"] { words.push("$one") }
+    words.push(if path == "-" { "./-" } else { path.clone() })
+    let a = s.look(move words, goes_on, LONGEST_PATCH)?
+    // A difference is no trouble.
+    if a.code > 1 { fail git.server.repository.session.fault(.Missing) }
+    a
+}
+priv fn with_path(words: Vec<str>, paths: Vec<str>) -> Vec<str> fails { git.shared.repository.Fault } {
+    let out = words.clone()
+    out.push("--")
+    for p in paths {
+        if !git.server.repository.parsing.is_exact(p) {
+            fail git.server.repository.session.fault(.Git, "This Mac can’t show a file with this name.")
+        }
+        out.push(p.clone())
+    }
+    out
+}
+/// One that was cut ends with a whole line.
+priv fn patch_of(a: git.server.repository.session.Answer) -> git.shared.repository.Event {
+    let text = std.text.from_utf8_lossy(a.out)
+    if a.cut { text = text[0..(text.rfind("\n") ?? 0)].clone() }
+    .Patch { text, cut: a.cut, seal: git.shared.repository.seal_of(a.out) }
+}

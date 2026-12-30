@@ -1,0 +1,289 @@
+/// Rebases, cherry-picks, reverts and resets, and commits that are put another way. Git does each by its own steps, and
+/// `room` looks at all of them beforehand. One that stops at a conflict goes on or ends as a merge does.
+namespace git.server.repository.merge_and_rebase
+
+/// Each says what to do whatever the person's settings are, as the alert said it.
+priv const REBASE: [str; 5] = ["rebase", "--merge", "--no-autostash", "--no-autosquash", "--no-update-refs"]
+priv const FLAT: str = "--no-rebase-merges"
+/// Merges are made once more. What only another branch led to stays where it is.
+priv const WITH_MERGES: str = "--rebase-merges=no-rebase-cousins"
+priv const HAS_IT: str = "What is checked out has all of that already."
+
+pub fn rework(
+    mut s: git.server.repository.session.Shop, what: git.shared.repository.Rework, from: git.shared.repository.Stand
+)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    s.ready()?
+    let now = s.status({ => true })?
+    if now.doing != .Nothing { fail git.server.repository.session.fault(.Git, "Something else has to end first.") }
+    git.server.repository.session.same(from.changed(now.stand()))?
+    if now.head.at is .None { fail git.server.repository.session.fault(.Missing) }
+    let is_clean = !now.files.any({ f => !f.is_new })
+    match what {
+        .Onto(spot) => {
+            if !is_clean { fail not_clean() }
+            rebase(mut s, spot)?
+        }
+        .Rewrite { commits, how } => {
+            if !is_clean { fail not_clean() }
+            rewrite(mut s, commits, how)?
+        }
+        .Pick(all) => replay(mut s, all, false)?, .Revert(all) => replay(mut s, all, true)?
+        .Back { to, keeps } => {
+            // Git has no other place for a version that is only staged.
+            if !keeps && now.staged() > 0 {
+                fail git.server.repository.session.fault(.Git, "Commit, stash or unstage what is staged first.")
+            }
+            reset(mut s, to, keeps)?
+        }
+    }
+}
+fn not_clean() -> git.shared.repository.Fault {
+    git.server.repository.session.fault(.Git, "Commit or stash your changes first.")
+}
+
+/// A commit that is there, and those before it.
+priv struct Parented { id: str, parents: Vec<str> }
+priv fn known(mut s: git.server.repository.session.Shop, words: Vec<str>) -> Vec<Parented>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let all: Vec<str> = ["rev-list", "--parents"]
+    all.append_cloned(words)
+    all.push("--")
+    let a = s.look(move all, { => true })?
+    if a.code != 0 || a.cut { fail git.server.repository.session.said(a) }
+    let out: Vec<Parented> = []
+    for line in std.text.from_utf8_lossy(a.out).lines() {
+        let ids = line.split(" ")
+        out.push(Parented { id: ids[0].clone(), parents: ids.slice(1, ids.len()) })
+    }
+    out
+}
+/// What the commit changed, as a step.
+priv fn pick_of(mut s: git.server.repository.session.Shop, k: Parented) -> git.server.repository.overwrite_check.Pick
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    git.server.repository.overwrite_check.Pick {
+        base: if k.parents.is_empty() { git.server.repository.overwrite_check.empty_tree(mut s)? }
+            else { k.parents[0].clone() }, theirs: k.id.clone()
+    }
+}
+
+priv fn rebase(mut s: git.server.repository.session.Shop, onto: git.shared.repository.Spot)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    s.leads_there(onto)?
+    let word = git.server.repository.session.tip_words(onto.tip)?[0].clone()
+    // Otherwise git would only take the merges out of the branch.
+    if known(mut s, ["--max-count=1", word.clone(), "^HEAD"])?.is_empty() {
+        fail git.server.repository.session.fault(.Git, HAS_IT)
+    }
+    let own = known(
+        mut s, ["--reverse", "--topo-order", "--no-merges", "--cherry-pick", "--right-only", "$word...HEAD"]
+    )?
+    git.server.repository.overwrite_check.must_have_room(mut s, .Some("HEAD"), word)?
+    git.server.repository.overwrite_check.must_have_room_for(mut s, word, [pick_of(mut s, k)? for k in own])?
+    let words = [one.clone() for one in REBASE]
+    words.push(FLAT.clone())
+    words.push(word.clone())
+    let name = match onto.tip {
+        .Branch(n) | .Remote(n) | .Tag(n) => n.clone(), .At(id) => id.short()
+        .Head | .All => fail git.server.repository.session.fault(.Missing)
+    }
+    let a = s.change(move words, [], ["rebase", name], .Agrees)?
+    went(mut s, a)?
+}
+/// Makes commits of what others changed, or of the opposite. One that would change nothing any more is left out.
+priv fn replay(mut s: git.server.repository.session.Shop, all: Vec<git.shared.repository.Oid>, backwards: bool)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    if all.is_empty() { fail git.server.repository.session.fault(.Missing) }
+    let a = s.look(["rev-parse", "--verify", "HEAD^{tree}"], { => true })?
+    if a.code != 0 { fail git.server.repository.session.said(a) }
+    let at = std.text.from_utf8_lossy(a.out).trim().clone()
+    let before = "HEAD"
+    let (ids, told): (Vec<str>, Vec<str>) = ([], [])
+    let (has_merge, is_torn) = (false, false)
+    for id in all {
+        let hex = git.server.repository.session.checked(id)?
+        if s.commit_of(hex)? is .None { fail git.server.repository.session.fault(.Missing) }
+        let k = known(mut s, ["--max-count=1", hex.clone()])?
+        if k.is_empty() { fail git.server.repository.session.fault(.Missing) }
+        // Nobody knows what the conflicts before it become.
+        if !is_torn {
+            let there = pick_of(mut s, k[0])?
+            let step = if backwards {
+                git.server.repository.overwrite_check.Pick { base: there.theirs, theirs: there.base }
+            }
+                else { there }
+            let result = git.server.repository.overwrite_check.merged(mut s, .Some(step.base), before, step.theirs)?
+            // Git would stop there, with nothing to decide.
+            if !result.is_torn && result.tree == at { continue }
+            git.server.repository.overwrite_check.must_have_room(mut s, .Some(before), result.tree)?
+            is_torn = result.is_torn
+            at = result.tree.clone()
+            before = result.tree
+        }
+        if k[0].parents.len() > 1 { has_merge = true }
+        ids.push(hex)
+        told.push(id.short())
+    }
+    if ids.is_empty() { fail git.server.repository.session.fault(.Git, HAS_IT) }
+    let word = if backwards { "revert" } else { "cherry-pick" }
+    let words: Vec<str> = [word.clone(), "--no-edit"]
+    // Of a merge, what it brought into its own branch counts.
+    if has_merge { words.push("--mainline=1") }
+    words.append_move(ids)
+    let say: Vec<str> = [word]
+    say.append_move(told)
+    let a = s.change(move words, [], move say, .Agrees)?
+    went(mut s, a)?
+}
+/// Git itself refuses when a changed file would have to go back.
+priv fn reset(mut s: git.server.repository.session.Shop, to: git.shared.repository.Oid, keeps: bool)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let hex = git.server.repository.session.checked(to)?
+    if s.commit_of(hex)? is .None { fail git.server.repository.session.fault(.Missing) }
+    if !keeps { git.server.repository.overwrite_check.must_have_room(mut s, .Some("HEAD"), hex)? }
+    let how = if keeps { "--soft" } else { "--keep" }
+    let a = s.change(["reset", how.clone(), hex], [], ["reset", how, to.short()])?
+    if a.code != 0 {
+        fail if a.err.contains("not uptodate") { git.server.repository.session.fault(.InTheWay) }
+            else { git.server.repository.session.why(a) }
+    }
+}
+/// Gives git the whole list of steps.
+priv fn rewrite(
+    mut s: git.server.repository.session.Shop, commits: Vec<git.shared.repository.Oid>
+    how: git.shared.repository.Rewrite
+)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let ids = [git.server.repository.session.checked(c)? for c in commits]
+    if ids.is_empty() { fail git.server.repository.session.fault(.Missing) }
+    if how is .Reword(m) && m.title.trim().is_empty() {
+        fail git.server.repository.session.fault(.BadName, "A commit needs a title.")
+    }
+    let elsewhere: Vec<str> = ["--max-count=1"]
+    elsewhere.append_cloned(ids)
+    elsewhere.push("^HEAD")
+    if !known(mut s, elsewhere)?.is_empty() { fail git.server.repository.session.fault(.Missing) }
+    let words: Vec<str> = ["merge-base", "--octopus", "HEAD"]
+    words.append_cloned(ids)
+    let a = s.look(move words, { => true })?
+    if a.code != 0 { fail merged_since() }
+    let oldest = std.text.from_utf8_lossy(a.out).trim().clone()
+    let above = known(mut s, ["HEAD", "^$oldest"])?.len()
+    let line = known(mut s, ["--first-parent", "--max-count=${above + 2}", "HEAD"])?
+    if line.slice(0, std.num.min(above + 1, line.len())).any({ k => k.parents.len() > 1 }) {
+        if ids.len() > 1 { fail merged_since() }
+        return rewrite_among(mut s, ids[0], how)?
+    }
+    let turns = how.turns(commits, [git.shared.repository.Oid { hex: k.id.clone() } for k in line]) ?? fail nowhere()
+    let picks: Vec<git.server.repository.overwrite_check.Pick> = []
+    let base: Option<str> = .None
+    for n in 0..turns.len() {
+        let i = line.find_index({ k => k.id == turns[n].at.hex }) ?? fail git.server.repository.session.fault(.Missing)
+        if line[i].parents.len() > 1 { fail is_merge() }
+        if turns[n].word != "drop" { picks.push(pick_of(mut s, line[i])?) }
+        // The lowest of them is the oldest, wherever it goes.
+        if i + 1 == turns.len() && !line[i].parents.is_empty() { base = .Some(line[i].parents[0].clone()) }
+    }
+    let start = base ?? git.server.repository.overwrite_check.empty_tree(mut s)?
+    git.server.repository.overwrite_check.must_have_room(mut s, .Some("HEAD"), start)?
+    git.server.repository.overwrite_check.must_have_room_for(mut s, start, picks)?
+    let list = std.text.join(["${t.word} ${t.at.hex}\n" for t in turns], "")
+    rebase_by(mut s, base, FLAT, list, false, how)?
+}
+/// A commit with merges after it. Git makes its own list then, with a branch for each side, and only the line of this
+/// commit changes there.
+priv fn rewrite_among(mut s: git.server.repository.session.Shop, id: str, how: git.shared.repository.Rewrite)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let one = known(mut s, ["--max-count=1", id.clone()])?
+    if one.is_empty() { fail git.server.repository.session.fault(.Missing) }
+    if one[0].parents.len() > 1 { fail is_merge() }
+    // The one below and the one above, when both have to be next to each other.
+    let (first, second) = (id.clone(), "")
+    let base: Option<str> = if one[0].parents.is_empty() { .None } else { .Some(one[0].parents[0].clone()) }
+    if how.takes_older() {
+        let older = base ?? fail nowhere()
+        let there = known(mut s, ["--max-count=1", older.clone()])?
+        if there.is_empty() || there[0].parents.len() > 1 { fail nowhere() }
+        if known(mut s, ["HEAD", "^$older"])?.count({ k => k.parents.contains(older) }) != 1 { fail nowhere() }
+        base = if there[0].parents.is_empty() { .None } else { .Some(there[0].parents[0].clone()) }
+        first = older
+        second = id.clone()
+    } else if how is .Later {
+        let after = known(mut s, ["HEAD", "^$id"])?.filter({ k => k.parents.contains(id) })
+        if after.len() != 1 || after[0].parents.len() != 1 { fail nowhere() }
+        second = after[0].id.clone()
+    }
+    git.server.repository.overwrite_check.must_have_room_among(
+        mut s, "HEAD", match base { .Some(b) => [b.clone()], .None => [] }
+    )?
+    let list = """
+        /usr/bin/awk -v one=$id -v first=$first -v second=$second -v word=${how.word()} '
+            { line[NR] = $$0; at[NR] = ($$1 == "pick" || $$1 == "p") ? $$2 : "" }
+            END {
+                for (i = 1; i <= NR; i++) if (at[i] != "" && index(one, at[i]) == 1) {
+                    sub(/^(pick|p) /, word " ", line[i]); found = 1
+                }
+                if (!found) exit 1
+                if (second != "") {
+                    for (i = 1; i < NR; i++)
+                        if (at[i] != "" && at[i + 1] != "" && index(first, at[i]) == 1 && index(second, at[i + 1]) == 1) low = i
+                    if (!low) exit 1
+                    if (word == "pick") { was = line[low]; line[low] = line[low + 1]; line[low + 1] = was }
+                }
+                for (i = 1; i <= NR; i++) print line[i]
+            }
+        ' "$$1" > "$$1.miso" && /bin/mv "$$1.miso" "$$1"
+
+    """
+    rebase_by(mut s, base, WITH_MERGES, list, true, how)?
+}
+/// `list` is what git goes by, or a script that changes the list of git.
+priv fn rebase_by(
+    mut s: git.server.repository.session.Shop, base: Option<str>, merges: str, list: str, is_script: bool,
+    how: git.shared.repository.Rewrite
+) needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let words = [one.clone() for one in REBASE]
+    words.push(merges.clone())
+    words.push("--interactive")
+    let told: Vec<str> = ["rebase", "-i"]
+    if is_script { told.push("--rebase-merges") }
+    match base {
+        .Some(b) => {
+            words.push(b.clone())
+            told.push(b[..std.num.min(b.len(), 7)].clone())
+        }
+        .None => {
+            words.push("--root")
+            told.push("--root")
+        }
+    }
+    let steps = s.note("steps", list)?
+    defer git.server.repository.session.throw_away(steps)
+    let message = if how is .Reword(m) { s.note("message", "${m.whole()}\n")? } else { "" }
+    defer git.server.repository.session.throw_away(message)
+    let editor = git.server.repository.session.Editor.Writes {
+        list: steps.clone(), message: message.clone(), is_script
+    }
+    let a = s.change(move words, [], move told, editor)?
+    went(mut s, a)?
+}
+priv fn nowhere() -> git.shared.repository.Fault {
+    git.server.repository.session.fault(.Git, "There is no commit that it could go to.")
+}
+priv fn is_merge() -> git.shared.repository.Fault {
+    git.server.repository.session.fault(.Git, "A merge itself can’t be changed so.")
+}
+priv fn merged_since() -> git.shared.repository.Fault {
+    git.server.repository.session.fault(
+        .Git, "A merge comes after these commits, and then only one at a time can change."
+    )
+}

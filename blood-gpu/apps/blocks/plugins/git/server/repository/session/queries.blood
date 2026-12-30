@@ -1,0 +1,165 @@
+/// What nearly every job asks first: what git says of the folder, what it is in the middle of, and where a name leads.
+namespace git.server.repository.session
+
+/// The settings can have changed since the last time, and so can the place of the repository.
+pub fn Shop.status(mut s: Shop, goes_on: () -> bool from { goes_on }) -> git.shared.repository.Status
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.Fault, Stopped } {
+    let .Some(o) = s.open else { fail fault(.NoRepository) }
+    let (repo, places) = (o.repo.clone(), o.places.clone())
+    if s.find(places.root, goes_on)? != places { fail fault(.NoRepository, REPLACED) }
+    let (env, settings) = s.learn(places, goes_on)?
+    let git_there = places.git.clone()
+    s.open = .Some(Opened { repo: move repo, places: move places, env: move env, settings: move settings })
+    let a = s.look([
+        "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignored=no", "--find-renames"
+        "--ignore-submodules=dirty", "--ahead-behind"
+    ], goes_on)?
+    if a.code != 0 { fail said(a) }
+    if a.cut { fail fault(.Git, "Too many files changed.") }
+    let out = git.server.repository.parsing.status(a.out) ?? fail fault(.Git, NO_SENSE)
+    out.doing = doing(git_there)?
+    s.leave_out_unsure(mut out, goes_on)?
+    s.fresh.clear()
+    s.was.clear()
+    for f in out.files {
+        if f.is_new { let _ = s.fresh.insert(f.path.clone()) }
+        if !f.was.is_empty() { s.was.insert(f.path.clone(), f.was.clone()) }
+    }
+    out
+}
+/// The version that git keeps went through a filter, so without it such a file looks changed when it isn't.
+priv fn Shop.leave_out_unsure(mut s: Shop, mut out: git.shared.repository.Status, goes_on: () -> bool from { goes_on })
+    needs { std.sys.Process, std.sys.Clock } fails { git.shared.repository.Fault, Stopped } {
+    s.unsure.clear()
+    let .Some(o) = s.open else { fail fault(.NoRepository) }
+    let off: Set<str> = Set.new()
+    for f in git.server.repository.parsing.filters(o.settings) {
+        if f.is_off() { let _ = off.insert(f.name.clone()) }
+    }
+    if off.is_empty() { return }
+    let paths = [f.path.clone() for f in out.files if f.unstaged is .Changed && !f.is_new]
+    if paths.is_empty() { return }
+    let order = Order {
+        words: ["check-attr", "-z", "--stdin", "filter"], folder: o.places.root.clone(), env: o.env.clone()
+        input: git.server.repository.parsing.path_list(paths)
+    }
+    let a = s.run(move order, goes_on)?
+    if a.code != 0 { fail said(a) }
+    let unsure: Set<str> = Set.new()
+    for (path, filter) in git.server.repository.parsing.attributes(a.out) {
+        if off.contains(filter) { let _ = unsure.insert(path.clone()) }
+    }
+    out.unsure = unsure.len()
+    for f in mut out.files { if unsure.contains(f.path) { f.unstaged = .Same } }
+    out.files.retain { f => f.has_staged() || f.has_unstaged() }
+    s.unsure = move unsure
+}
+/// Git keeps files about what it is in the middle of.
+priv fn doing(git: str) -> git.shared.repository.Doing needs { std.sys.Fs } fails { git.shared.repository.Fault } {
+    for (folder, step, of) in [("rebase-merge", "msgnum", "end"), ("rebase-apply", "next", "last")] {
+        if is_there("$git/$folder")? {
+            return .Rebasing {
+                step: number_in("$git/$folder/$step"), of: number_in("$git/$folder/$of")
+                from: id_in("$git/$folder/orig-head")?, onto: id_in("$git/$folder/onto")?
+            }
+        }
+    }
+    // It has a line for each, as a merge can be of several.
+    if noted("$git/MERGE_HEAD")? is .Some(text) {
+        return .Merging { with: [git.shared.repository.Oid { hex: line.trim().clone() } for line in text.lines()] }
+    }
+    if id_in("$git/CHERRY_PICK_HEAD")? is .Some(id) { return .Picking(id) }
+    if id_in("$git/REVERT_HEAD")? is .Some(id) { return .Reverting(id) }
+    let .Some(log) = noted("$git/BISECT_LOG")? else { return .Nothing }
+    .Bisecting(hunt_of(git, log)?)
+}
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } fails { git.shared.repository.Fault } {
+    on_disk(path)? is .Some(_)
+}
+/// One of git's notes, if there is one.
+pub fn noted(path: str) -> Option<str> needs { std.sys.Fs } fails { git.shared.repository.Fault } {
+    if !is_there(path)? { return .None }
+    .Some(small_file(path) ?? fail fault(.Git, "Nobody can read “$path”."))
+}
+priv fn id_in(path: str) -> Option<git.shared.repository.Oid> needs { std.sys.Fs } fails {
+    git.shared.repository.Fault
+} {
+    match noted(path)? { .Some(text) => .Some(git.shared.repository.Oid { hex: text.trim().clone() }), .None => .None }
+}
+/// 0 when it isn't there, as at the start and the end of a rebase. Then nobody says how far it is.
+priv fn number_in(path: str) -> u64 needs { std.sys.Fs } {
+    std.num.parse_u64((small_file(path) ?? return 0).trim()) ?? 0
+}
+
+/// The words that name a tip, so that none of them can be an option or another kind of ref.
+pub fn tip_words(of: git.shared.repository.Tip) -> Vec<str> fails { git.shared.repository.Fault } {
+    let (start, name): (str, str) = match of {
+        .Head => return ["HEAD"]
+        .All => return ["--exclude=refs/stash", "--exclude=refs/notes/*", "--all"]
+        .At(id) => return [checked(id)?]
+        .Branch(name) => ("refs/heads/", name.clone()), .Remote(name) => ("refs/remotes/", name.clone())
+        .Tag(name) => ("refs/tags/", name.clone())
+    }
+    // A name from elsewhere can't be given as words, but its commit can.
+    if !git.server.repository.parsing.is_exact(name) || !git.shared.repository.is_ref_name(name) {
+        fail fault(.Missing)
+    }
+    ["$start$name"]
+}
+pub fn checked(id: git.shared.repository.Oid) -> str fails { git.shared.repository.Fault } {
+    let digits: [u8] = id.hex
+    let fits = digits.len() == 40 || digits.len() == 64
+    if !fits || digits.any({ b => !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') }) { fail fault(.Missing) }
+    id.hex.clone()
+}
+/// Whether HEAD leads to a commit. In a new repository it doesn't yet, and git takes a question about it for a mistake.
+pub fn Shop.has(mut s: Shop, name: str, goes_on: () -> bool from { goes_on }) -> bool
+    needs { std.sys.Process, std.sys.Clock } fails { git.shared.repository.Fault, Stopped } {
+    let a = s.look(["rev-parse", "--verify", "--quiet", name.clone()], goes_on)?
+    // Any other code is trouble, and says nothing about the name.
+    if a.code > 1 { fail said(a) }
+    a.code == 0
+}
+
+/// The commit that a name leads to.
+pub fn Shop.commit_of(mut s: Shop, name: str) -> Option<git.shared.repository.Oid>
+    needs { std.sys.Process, std.sys.Clock } fails { git.shared.repository.Fault, Stopped } {
+    let a = s.look(["rev-parse", "--verify", "--quiet", "$name^{commit}"], { => true })?
+    if a.code > 1 { fail said(a) }
+    let hex = std.text.from_utf8_lossy(a.out).trim().clone()
+    if hex.is_empty() { .None } else { .Some(git.shared.repository.Oid { hex }) }
+}
+/// The bytes of a file, and not of what a link leads to.
+pub fn read_whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { git.shared.repository.Fault } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MOST) ?? fail fault(.Git, "Nobody can read “$path”.")
+    bytes.into_vec()
+}
+
+/// What is at a path, without following a link that is there. Trouble isn't the same as nothing.
+pub fn on_disk(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { git.shared.repository.Fault } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(found) => .Some(found.kind)
+        .Err(e) => {
+            if e.kind is .NotFound | .NotDir { return .None }
+            fail fault(.Git, "Nobody can look at “$path”.")
+        }
+    }
+}
+pub fn listed(folder: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { git.shared.repository.Fault } {
+    std.sys.Fs.list(folder) ?? fail unread(folder)
+}
+pub fn unread(folder: str) -> git.shared.repository.Fault { fault(.Git, "Nobody can look at “$folder”.") }
+/// Another repository in this one has a commit there and no version.
+pub const COMMIT_MODE: str = "160000"
+
+/// What the person who began it calls bad and good.
+pub fn words_of_hunt(dir: str) -> (str, str) needs { std.sys.Fs } fails { git.shared.repository.Fault } {
+    let lines = (noted("$dir/BISECT_TERMS")? ?? "").lines()
+    if lines.len() < 2 { ("bad", "good") } else { (lines[0].trim().clone(), lines[1].trim().clone()) }
+}
+priv fn hunt_of(dir: str, log: str) -> git.shared.repository.Hunt needs { std.sys.Fs } fails {
+    git.shared.repository.Fault
+} {
+    let (bad, good) = words_of_hunt(dir)?
+    git.server.repository.parsing.hunt(log, bad, good)
+}

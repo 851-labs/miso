@@ -1,0 +1,135 @@
+/// What is selected in the changes that show: single lines, or a whole change.
+namespace git.client.repository.main_panel
+
+/// What to select once the next patch is here.
+enum After { Nothing, First, Near(u64) }
+
+/// What was pressed at a line under the pointer, for these lines.
+pub enum Out { Stage(Vec<u64>), Discard(Vec<u64>) }
+priv const STAGE: str = "stage-lines"
+priv const DISCARD: str = "discard-lines"
+pub fn State.on(mut s: State, move m: diff.Msg, mut cmds: ui.Cmds<diff.Msg>) -> Option<Out> {
+    let out = s.main.diff.on(s.in_range(move m), mut cmds)
+    let .Act { id, on } = out else { return .None }
+    .Some(if id == DISCARD { .Discard(on.lines.clone()) } else { .Stage(on.lines.clone()) })
+}
+/// The file whose lines can be taken one by one: a patch of one file that was read to its end.
+pub fn State.picks_in(s: State, snapshot: git.client.repository.snapshot.State) -> Option<(str, bool)> {
+    let .File { path, staged } = s.main.of else { return .None }
+    let is_odd = snapshot.status().files.any({ f => f.path == path && f.conflict is .Some(_) })
+    if is_odd || s.main.cut || s.main.diff.file_count() != 1 { return .None }
+    .Some((path.clone(), staged))
+}
+/// The changed ones among these lines of the patch.
+pub fn State.changed(s: State, lines: [u64]) -> Vec<u64> {
+    let all: view Vec<diff.Line> = s.main.diff.file(0).lines
+    [i for i in lines if i < all.len() && !(all[i].change is .Same)]
+}
+/// Those that are selected.
+pub fn State.picked(s: State) -> Vec<u64> {
+    match s.main.diff.lines_picked() { .Some(on) => s.changed(on.lines), .None => [] }
+}
+/// As git takes them, with the patch that they are in.
+pub fn State.lines_of(
+    s: State, snapshot: git.client.repository.snapshot.State, lines: Vec<u64>
+) -> Option<git.shared.repository.Lines> {
+    let (path, is_staged) = s.picks_in(snapshot)?
+    .Some(git.shared.repository.Lines { path, is_staged, seal: s.main.seal.clone(), lines: lines.clone() })
+}
+/// Selects a whole change. The one after it is selected as a whole, too, once this one is staged.
+pub fn State.pick_change(mut s: State, to: diff.ToChange, now: u64) {
+    s.main.by_change = s.main.diff.pick_change(to, now)
+}
+/// Selects something in a file that was opened, if nothing is yet.
+pub fn State.pick_first(mut s: State, now: u64) {
+    if s.main.waits { s.main.after = .First } else if s.main.diff.lines_picked() is .None && s.main.of is .File { .. } {
+        s.pick_change(.Here, now)
+    }
+}
+/// Each step adds a line from now on, or no longer.
+pub fn State.toggle_range(mut s: State, now: u64) {
+    if s.picked().is_empty() { s.pick_change(.Here, now) }
+    s.main.by_change = false
+    s.main.by_range = !s.main.by_range
+}
+/// Says whether steps added lines until now.
+pub fn State.end_range(mut s: State) -> bool { std.mem.replace(mut s.main.by_range, false) }
+/// The key was pressed while the patch is from before. The person means the line that is next then.
+pub fn State.press(mut s: State) { if s.main.presses < PRESSES_MOST { s.main.presses += 1 } }
+/// More presses than this say nothing any more.
+priv const PRESSES_MOST: u64 = 8
+/// The patch is about to be another one, and what is near this line is selected then.
+pub fn State.turn(mut s: State, line: Option<u64>) {
+    s.main.turns = true
+    let .Some(at) = line else { return }
+    s.main.by_range = false
+    s.main.after = .Near(at)
+}
+/// The patch that was asked for. What was pressed meanwhile is said with the lines that it is about now.
+pub fn State.take_patch(
+    mut s: State, text: str, seal: str, cut: bool, is_changing: bool, now: u64
+) -> Option<Vec<u64>> {
+    s.main.waits = false
+    // The same again: what is selected in it stays.
+    if s.main.seal != seal || s.main.diff.file_count() == 0 { s.lay_patch(text, seal, cut) }
+    s.pick_again(is_changing, now)
+}
+/// The answer is the one that shows already. Gives lines as `take_patch` does.
+pub fn State.take_same(mut s: State, is_changing: bool, now: u64) -> Option<Vec<u64>> {
+    s.main.waits = false
+    if s.main.of is .Log(_) { .None } else { s.pick_again(is_changing, now) }
+}
+priv fn State.lay_patch(mut s: State, text: str, seal: str, cut: bool) {
+    if s.main.after is .Nothing && s.main.diff.lines_picked() is .Some(on) && !on.lines.is_empty() {
+        s.main.after = .Near(on.lines[0])
+    }
+    let files = diff.read_patch(text)
+    s.main.seal = seal.clone()
+    s.main.added = 0
+    s.main.removed = 0
+    for f in files {
+        let (added, removed) = f.counts()
+        s.main.added += added
+        s.main.removed += removed
+    }
+    s.main.cut = cut
+    s.main.diff.set_files(move files)
+}
+/// Selects again after another patch came.
+priv fn State.pick_again(mut s: State, is_changing: bool, now: u64) -> Option<Vec<u64>> {
+    // The patch is from before the change that git is at.
+    if s.main.turns && is_changing { return .None }
+    s.main.turns = false
+    match std.mem.replace(mut s.main.after, .Nothing) {
+        .Nothing => {}
+        .First => { s.pick_change(.Here, now) }
+        .Near(line) => {
+            let whole = s.main.by_change
+            s.main.diff.pick_near(0, line, now)
+            if whole { s.pick_change(.Here, now) }
+        }
+    }
+    if s.main.presses == 0 { return .None }
+    s.main.presses -= 1
+    .Some(s.picked())
+}
+/// What the keys of the diff itself do. While a range is on, each step adds to it.
+priv fn State.in_range(mut s: State, move m: diff.Msg) -> diff.Msg {
+    // From here on it goes by lines.
+    if m is .Key(_, _) | .Type(_) | .Press { .. } | .Pick { .. } { s.main.by_change = false }
+    if !s.main.by_range { return m }
+    let shift = ui.Mods { shift: true }
+    let is_down = m is .Key(.Down, _) || m is .Type(words) && words == "j"
+    let is_up = m is .Key(.Up, _) || m is .Type(words) && words == "k"
+    if is_down { .Key(.Down, shift) } else if is_up { .Key(.Up, shift) } else { m }
+}
+/// The buttons on the line under the pointer.
+fn line_actions(of: About) -> Vec<diff.Action> {
+    let .File { staged, .. } = of else { return [] }
+    let turn = diff.Action {
+        id: STAGE.clone(), label: if staged { "Unstage" } else { "Stage" }
+        symbol: if staged { .Minus } else { .Plus }, on: .Changed
+    }
+    if staged { return [turn] }
+    [turn, diff.Action { id: DISCARD.clone(), label: "Discard…", symbol: .Trash, on: .Changed }]
+}

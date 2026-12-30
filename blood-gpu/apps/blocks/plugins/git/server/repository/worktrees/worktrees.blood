@@ -1,0 +1,198 @@
+/// Other worktrees, submodules, and the person's editor.
+namespace git.server.repository.worktrees
+
+/// What git leaves in the folder of a worktree while it is in the middle of something.
+priv const COURSES: [str; 6] = [
+    "rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"
+]
+priv const TAKEN: [str; 2] = ["already used by worktree", "already checked out at"]
+
+pub fn add_tree(mut s: git.server.repository.session.Shop, how: git.shared.repository.NewTree)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let is_whole = how.folder.starts_with("/") && !how.folder.contains("\n")
+    if !is_whole || !git.server.repository.parsing.is_exact(how.folder) {
+        fail git.server.repository.session.fault(.BadName, "That is no path for a folder.")
+    }
+    s.ready()?
+    s.leads_there(how.from)?
+    let around = std.path.parent(how.folder) ?? fail git.server.repository.session.fault(.BadName)
+    let name = std.path.file_name(how.folder) ?? fail git.server.repository.session.fault(.BadName)
+    let real = std.sys.Fs.resolve(around) ?? fail git.server.repository.session.fault(
+        .Missing, "There is no folder “$around”."
+    )
+    if !git.server.repository.session.is_folder(real) {
+        fail git.server.repository.session.fault(.Missing, "There is no folder “$around”.")
+    }
+    let .Some(o) = s.here() else { fail git.server.repository.session.fault(.NoRepository) }
+    let folder = "$real/$name"
+    let is_gits = wording.is_in(real, o.places.common) || wording.is_in(real, o.places.git)
+    if !s.fence().holds(real) || is_gits {
+        fail git.server.repository.session.fault(.BadName, "Git makes no worktree in “$around”.")
+    }
+    if git.server.repository.session.on_disk(folder)? is .Some(_) {
+        fail git.server.repository.session.fault(.Exists, "“$folder” is there already.")
+    }
+    let words: Vec<str> = ["worktree", "add"]
+    if how.branch.is_empty() {
+        let .Branch(branch) = how.from.tip else { fail git.server.repository.session.fault(.Missing) }
+        if !git.server.repository.session.names_exactly(branch) { fail git.server.repository.session.fault(.Missing) }
+        words.append_move(["--", folder.clone(), branch.clone()])
+    } else {
+        if !git.server.repository.session.names_exactly(how.branch) {
+            fail git.server.repository.session.fault(.BadName)
+        }
+        let follows = how.from.tip is .Remote(_)
+        let start = if follows { git.server.repository.session.tip_words(how.from.tip)?[0].clone() }
+            else { git.server.repository.session.checked(how.from.at)? }
+        words.append_move([
+            "-b", how.branch.clone(), if follows { "--track" } else { "--no-track" }, "--", folder.clone(), start
+        ])
+    }
+    let a = s.change(move words)?
+    if a.code == 0 { return }
+    if TAKEN.any({ said => a.err.contains(said) }) {
+        fail git.server.repository.session.fault(.Exists, "Another worktree has that branch.")
+    }
+    fail git.server.repository.session.named(a)
+}
+pub fn remove_tree(mut s: git.server.repository.session.Shop, tree: git.shared.repository.Worktree)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    s.ready()?
+    let all = git.server.repository.queries.worktrees(mut s, { => true })?
+    let i = all.find_index({ one => one.root == tree.root }) ?? fail git.server.repository.session.fault(.Missing)
+    if all[i] != tree { git.server.repository.session.same(
+        git.shared.repository.changed("Something else is checked out there by now.")
+    )? }
+    if tree.is_here { fail git.server.repository.session.fault(.Git, "This is the worktree that is open.") }
+    if !tree.is_gone {
+        if !s.fence().holds(tree.root) {
+            fail git.server.repository.session.fault(.Git, "Git doesn’t go to “${tree.root}”.")
+        }
+        is_idle(tree.root)?
+    }
+    // Some people have git leave new files out of a status, and then it would delete them without a word.
+    let words: Vec<str> = ["-c", "status.showUntrackedFiles=all", "worktree", "remove", "--", tree.root.clone()]
+    let a = s.change(move words, [], ["worktree", "remove", tree.root.clone()])?
+    if a.code == 0 { return }
+    if a.err.contains("modified or untracked files") {
+        fail git.server.repository.session.fault(
+            .InTheWay
+            "“${wording.file_name(tree.root)}” has changes that no commit has. ${git.server.repository.session.AS_BEFORE}"
+        )
+    }
+    fail git.server.repository.session.why(a)
+}
+priv fn is_idle(root: str) needs { std.sys.Fs } fails { git.shared.repository.Fault } {
+    let note = git.server.repository.session.small_file("$root/.git") ?? fail git.server.repository.session.fault(
+        .Git, "This is the first folder of the repository, and it stays."
+    )
+    if !note.starts_with("gitdir: ") {
+        fail git.server.repository.session.fault(.Git, git.server.repository.session.NO_SENSE)
+    }
+    let dir = note[8..].trim().clone()
+    for name in COURSES {
+        if git.server.repository.session.on_disk("$dir/$name")? is .Some(_) {
+            fail git.server.repository.session.fault(
+                .Git
+                "Git is in the middle of something in “${wording.file_name(root)}”. ${git.server.repository.session.AS_BEFORE}"
+            )
+        }
+    }
+}
+
+pub fn submodules(
+    mut s: git.server.repository.session.Shop, goes_on: () -> bool from { goes_on }
+) -> Vec<git.shared.repository.Submodule>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let .Some(o) = s.here() else { fail git.server.repository.session.fault(.NoRepository) }
+    let root = o.places.root.clone()
+    // Most repositories have none, and the index can be long.
+    if !(git.server.repository.session.on_disk("$root/.gitmodules")? is .Some(.File)) { return [] }
+    let a = s.look(["config", "--file", "$root/.gitmodules", "--no-includes", "--list", "-z"], goes_on)?
+    if a.code != 0 { fail git.server.repository.session.said(a) }
+    let b = s.look(["ls-files", "--stage", "-z", "--full-name"], goes_on)?
+    if b.code != 0 || b.cut { fail git.server.repository.session.said(b) }
+    let all = git.server.repository.parsing.submodules(b.out, a.out) ?? fail git.server.repository.session.fault(
+        .Git, git.server.repository.session.NO_SENSE
+    )
+    for one in mut all { one.is_here = git.server.repository.session.on_disk("$root/${one.path}/.git")? is .Some(_) }
+    all
+}
+pub fn update_submodule(mut s: git.server.repository.session.Shop, sub: git.shared.repository.Submodule)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    s.ready()?
+    let id = git.server.repository.session.checked(sub.at)?
+    let all = submodules(mut s, { => true })?
+    let i = all.find_index({ one => one.path == sub.path }) ?? fail git.server.repository.session.fault(.Missing)
+    if all[i] != sub { git.server.repository.session.same(
+        git.shared.repository.changed("Another commit is written down for it by now.")
+    )? }
+    if !git.server.repository.parsing.is_exact(sub.path) { fail git.server.repository.session.fault(.Missing) }
+    if !s.fence().is_for_work() && !(sub.url.starts_with("/") && s.fence().holds(sub.url)) {
+        fail git.server.repository.session.fault(.Git, "A trial reaches no remote outside of it.")
+    }
+    if sub.is_here { make_way(mut s, sub.path, id)? }
+    git.server.repository.remotes.remotely(
+        mut s, ["submodule", "update", "--init", "--checkout", "--", ":(top,literal)${sub.path}"]
+        ["submodule", "update", "--init", sub.path.clone()]
+    )?
+}
+/// Git checks the commit out in there with no word about commits that nothing else leads to, nor about ignored files.
+priv fn make_way(mut s: git.server.repository.session.Shop, path: str, id: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.Fault, git.server.repository.session.Stopped } {
+    let .Some(o) = s.here() else { fail git.server.repository.session.fault(.NoRepository) }
+    let root = "${o.places.root}/$path"
+    let there = s.another()
+    if there.open(root, { => true })?.root != root { fail git.server.repository.session.fault(.Missing) }
+    let now = there.status({ => true })?
+    if now.doing != .Nothing { fail git.server.repository.session.fault(
+        .Git, "Git is in the middle of something in “$path”. ${git.server.repository.session.AS_BEFORE}"
+    ) }
+    if now.head.branch.is_empty() && now.head.at is .Some(at) {
+        let a = there.look(
+            ["rev-list", "--count", at.hex.clone(), "--not", "--branches", "--remotes", "--tags", "--"], { => true }
+        )?
+        if a.code != 0 || std.text.from_utf8_lossy(a.out).trim() != "0" {
+            fail git.server.repository.session.fault(
+                .InTheWay, "“$path” has commits that no branch has. Open it, and make a branch first. ${git.server.repository.session.AS_BEFORE}"
+            )
+        }
+    }
+    if !there.has("$id^{commit}", { => true })? {
+        git.server.repository.remotes.remotely(
+            mut s, ["-C", path.clone(), "fetch", "--no-recurse-submodules"], ["-C", path.clone(), "fetch"]
+        )?
+    }
+    if !there.has("$id^{commit}", { => true })? {
+        fail git.server.repository.session.fault(.Missing, "The remote of “$path” doesn’t have its commit.")
+    }
+    git.server.repository.overwrite_check.must_have_room(mut there, .Some("HEAD"), id)?
+}
+
+/// `open -t` gives the file to the app for text, whatever is in it. Without that it would run some.
+pub fn edit(
+    s: git.server.repository.session.Shop, path: str
+) needs { std.sys.Process, std.sys.Fs } fails { git.shared.repository.Fault } {
+    let .Some(o) = s.here() else { fail git.server.repository.session.fault(.NoRepository) }
+    let whole = "${o.places.root}/$path"
+    if !git.server.repository.parsing.is_exact(path) || !(
+        git.server.repository.session.on_disk(whole)? is .Some(.File)
+    ) {
+        fail git.server.repository.session.fault(.Missing, "There is no file “$path” to open.")
+    }
+    // A trial opens no app of the person.
+    if !s.fence().is_for_work() { return }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = ["-t", whole]
+    let done = std.sys.Process.run_status(cmd) ?? fail git.server.repository.session.fault(
+        .Git, "The Mac can’t open “$path”."
+    )
+    if !(done.status is .Code { code: 0 }) {
+        fail git.server.repository.session.fault(.Git, "The Mac can’t open “$path”.")
+    }
+}
