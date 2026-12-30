@@ -1,0 +1,139 @@
+namespace miso_code.server.branches
+
+test "a worktree starts from what the remote has now, on a branch of its own" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-worktrees")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = TestProject.with_remote(dir.path())?
+        p.push_from_elsewhere("main", "new.txt")?
+        let _ = p.sh("echo mine > a.txt; echo mine > mine.txt")?
+        let before = p.state()?
+        let done = p.check_out("Fix the search, please: it's slow on big folders", .Worktree(.Latest))?
+        assert done.chat.folder == "${p.data}/worktrees/Field-Book/fix-the-search-please-its"
+        assert done.project == p.root
+        assert done.note == "This chat works in its own worktree, on the new branch miso/fix-the-search-please-its from origin/main."
+        let there = done.chat.folder
+        assert p.sh_in(there, "git branch --show-current; cat new.txt; git status --porcelain; ls")?
+            == "miso/fix-the-search-please-its\nn\na.txt\nb.txt\nnew.txt\nsub"
+        // It follows no branch, so a push doesn't go to "main" by accident.
+        assert p.sh_in(there, "git rev-parse -q --verify '@{upstream}' 2>/dev/null || echo none")? == "none"
+        assert p.state()? == before
+        assert (std.sys.Fs.stat("${p.data}/worktrees")?).mode & 0o777 == 0o700
+        // The next one with these words gets another name, also when the folder of the first is gone.
+        let again = p.check_out("Fix the search please, its", .Worktree(.Current))?
+        assert again.chat.folder == "$there-2" && !std.sys.Fs.exists("$there-2/new.txt")?
+        std.sys.Fs.remove_tree(there)?
+        let third = p.check_out("fix THE search please its", .Worktree(.Current))?
+        assert third.chat.folder == "$there-3"
+        assert list_branches(p.root, p.env).current == "main"
+    }
+}
+test "a worktree starts from any branch, also one that is checked out or only on the remote" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-worktrees")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = TestProject.with_remote(dir.path())?
+        p.push_from_elsewhere("later", "later.txt")?
+        let _ = p.sh("git fetch -q; git branch miso; git switch -q -c lamp; echo l > lamp.txt; git add .; git commit -qm lamp")?
+        let lamp = p.check_out("Émile says hi", .Worktree(.Branch(miso_code.shared.conversation.Branch { name: "lamp" })))?
+        assert p.sh_in(lamp.chat.folder, "git branch --show-current; cat lamp.txt")? == "miso-says-hi\nl"
+        let later = miso_code.shared.conversation.Branch { name: "origin/later", is_remote: true }
+        let done = p.check_out("日本", .Worktree(.Branch(later)))?
+        assert p.sh_in(done.chat.folder, "git branch --show-current; cat later.txt")? == "miso-chat\nn"
+        assert refusal(
+            try p.check_out("Hi", .Worktree(.Branch(miso_code.shared.conversation.Branch { name: "gone" })))
+        ) == "“gone” isn’t there any more. Choose another start for the worktree."
+        let _ = p.sh("git switch -q --detach")?
+        let id = p.sh("git rev-parse HEAD")?
+        let detached = p.check_out("Hi", .Worktree(.Current))?
+        assert detached.note.ends_with("from ${id[..9]}.") && p.sh_in(detached.chat.folder, "git rev-parse HEAD")? == id
+    }
+}
+test "local changes come along as they are, and the project keeps them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-worktrees")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = TestProject.with_remote(dir.path())?
+        let _ = p.sh("echo staged >> a.txt; git add a.txt; echo later >> a.txt; rm b.txt; mkdir new; echo n > 'new/an odd é.txt'; echo s > staged.txt; git add staged.txt; echo l > left.log; git mv sub/s.txt sub/moved.txt; printf '#!/bin/sh\\n' > run.sh; chmod +x run.sh; ln -s a.txt link")?
+        let before = p.state()?
+        let status = p.sh("git status --porcelain; git diff; git diff --cached")?
+        let done = p.check_out("Go on", .Worktree(.LocalChanges))?
+        let there = done.chat.folder
+        assert done.note.contains("from main with your local changes")
+        assert p.sh_in(there, "git status --porcelain; git diff; git diff --cached")? == status
+        assert !std.sys.Fs.exists("$there/left.log")? && p.sh_in(there, "readlink link; test -x run.sh")? == "a.txt"
+        assert p.state()? == before
+        assert p.sh("git stash list")? == ""
+        // Nothing of the way there stays.
+        assert [e.name.clone() for e in std.sys.Fs.list("${p.data}/worktrees")?] == ["Field-Book"]
+        // What happens in one doesn't reach the other.
+        let _ = p.sh_in(there, "git add -A; git commit -qm done; rm -r sub")?
+        assert p.state()? == before
+    }
+}
+test "conflicts can't come along" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-worktrees")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = TestProject.with_remote(dir.path())?
+        let _ = p.sh("git switch -q -c lamp; echo l > a.txt; git commit -qam lamp; git switch -q main; echo m > a.txt; git commit -qam main; git merge -q lamp >/dev/null 2>&1 || true")?
+        let before = p.state()?
+        assert refusal(try p.check_out("Hi", .Worktree(.LocalChanges))).contains("conflicts")
+        assert p.state()? == before && std.sys.Fs.list("${p.data}/worktrees")?.is_empty()
+        assert p.sh("git worktree list | wc -l")?.trim() == "1"
+        let _ = p.check_out("Hi", .Worktree(.Current))?
+    }
+}
+test "a remote that can't be reached is said, and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-worktrees")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = TestProject.with_remote(dir.path())?
+        // Nothing listens there.
+        let _ = p.sh("git remote set-url origin http://me:secret@127.0.0.1:9/x.git")?
+        let reason = refusal(try p.check_out("Hi", .Worktree(.Latest)))
+        assert reason == "The latest origin/main didn’t arrive. The remote can’t be reached. Check the connection, or choose another start."
+        let _ = p.sh("git remote set-url origin ../gone.git")?
+        assert refusal(try p.check_out("Hi", .Worktree(.Latest))).contains("gone.git")
+        assert !std.sys.Fs.exists("${p.data}/worktrees")? && p.sh("git branch --list 'miso*'")? == ""
+        let _ = p.sh("git remote remove origin")?
+        assert list_branches(p.root, p.env).latest == ""
+        let _ = p.check_out("Hi", .Worktree(.Current))?
+    }
+}
+test "a project that is a folder in its repository stays that in the worktree, with its files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-worktrees")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = TestProject.with_remote(dir.path())?
+        let folder = "${p.root}/sub"
+        let files: Vec<miso_code.shared.conversation.Attachment> = [
+            miso_code.shared.conversation.Attachment { path: "$folder/s.txt", name: "s.txt" }
+            miso_code.shared.conversation.Attachment { path: "${p.root}/a.txt", name: "a.txt" }
+        ]
+        let how = miso_code.shared.conversation.NewChat {
+            harness: .Claude, folder: folder.clone(), text: "Hi", files, checkout: .Worktree(.Current)
+        }
+        let done = check_out(p.data, how, p.env)?
+        assert done.chat.folder == "${p.data}/worktrees/sub/hi/sub" && done.project == folder
+        assert done.chat.files[0].path == "${done.chat.folder}/s.txt" && done.chat.files[1].path == "${p.root}/a.txt"
+    }
+}
+test "a worktree with submodules says that they are empty" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-worktrees")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = TestProject.with_remote(dir.path())?
+        let _ = p.sh("git -c protocol.file.allow=always submodule --quiet add ../remote.git parts; git commit -qm parts")?
+        let done = p.check_out("Hi", .Worktree(.LocalChanges))?
+        assert done.note.ends_with(" Submodules are empty there.")
+        assert p.sh_in(done.chat.folder, "git status --porcelain; ls parts")? == ""
+    }
+}
+test "names come from the message, and only what is safe in a path stays" {
+    assert worktree_name("Fix the test\nIt fails") == "fix-the-test-it-fails"
+    assert worktree_name("  @src/App.blood: don’t crash!! ") == "src-app-blood-dont-crash"
+    assert worktree_name("") == "chat" && worktree_name("../..") == "chat"
+    assert worktree_name("x".repeat(90)) == "chat" && worktree_name("a ${"x".repeat(90)}") == "a"
+    assert project_name("/a/.config") == "config" && project_name("/a/Ünï $$x") == "n-x" && project_name("/") == "project"
+}
