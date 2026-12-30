@@ -112,6 +112,28 @@ _Static_assert(offsetof(TextSpot, at) == 0, "TextSpot.at: offset");
 _Static_assert(offsetof(TextSpot, x) == 4, "TextSpot.x: offset");
 _Static_assert(offsetof(TextSpot, y) == 8, "TextSpot.y: offset");
 
+typedef struct PaneKey {
+    uint32_t mods;
+    uint32_t key;
+} PaneKey;
+_Static_assert(sizeof(PaneKey) == 8, "PaneKey: size");
+_Static_assert(_Alignof(PaneKey) == 4, "PaneKey: align");
+_Static_assert(offsetof(PaneKey, mods) == 0, "PaneKey.mods: offset");
+_Static_assert(offsetof(PaneKey, key) == 4, "PaneKey.key: offset");
+
+typedef struct PaneArea {
+    float x;
+    float y;
+    float w;
+    float h;
+} PaneArea;
+_Static_assert(sizeof(PaneArea) == 16, "PaneArea: size");
+_Static_assert(_Alignof(PaneArea) == 4, "PaneArea: align");
+_Static_assert(offsetof(PaneArea, x) == 0, "PaneArea.x: offset");
+_Static_assert(offsetof(PaneArea, y) == 4, "PaneArea.y: offset");
+_Static_assert(offsetof(PaneArea, w) == 8, "PaneArea.w: offset");
+_Static_assert(offsetof(PaneArea, h) == 12, "PaneArea.h: offset");
+
 typedef DisplayMetrics UiDisplayMetrics;
 typedef A11yNode UiA11yNode;
 typedef ImeCursor UiImeCursor;

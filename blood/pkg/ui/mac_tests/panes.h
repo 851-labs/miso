@@ -9,8 +9,8 @@ uint64_t blood_mac_pane_start(uint64_t host, uint64_t slot, uint64_t w, uint64_t
 uint64_t blood_mac_pane_place(uint64_t pane, int64_t x, int64_t y, uint64_t w, uint64_t h, uint64_t shown);
 uint64_t blood_mac_pane_focus(uint64_t host, uint64_t pane);
 uint64_t blood_mac_pane_focused(uint64_t host);
-uint64_t blood_mac_pane_keys(uint64_t host, const uint8_t *bytes, uint64_t len);
-uint64_t blood_mac_pane_own(uint64_t host, const uint8_t *rects, uint64_t len);
+uint64_t blood_mac_pane_keys(uint64_t host, const PaneKey *keys, uint64_t count);
+uint64_t blood_mac_pane_own(uint64_t host, const PaneArea *areas, uint64_t count);
 uint64_t blood_mac_pane_picture(uint64_t pane);
 uint64_t blood_mac_pane_over(uint64_t pane);
 uint64_t blood_mac_pane_title(uint64_t pane, uint8_t *out, uint64_t cap);

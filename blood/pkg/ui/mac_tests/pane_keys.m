@@ -54,11 +54,10 @@ int main(int argc, char **argv) {
         expect_title(pane, @"- k1:6a u6a");
         CHECK(g_own.length == 0u, "%s", g_own.UTF8String);
 
-        const uint32_t keys[] = { CMD, 'j', CTRL | OPT, 'k', OPT, 'h', SHIFT, 0xF700u };
-        CHECK(blood_mac_pane_keys(g_host, (const uint8_t *)keys, sizeof keys) == 1u);
-        CHECK(blood_mac_pane_keys(g_host, (const uint8_t *)keys, 7u) == 0u, "half a shortcut");
-        CHECK(blood_mac_pane_keys(g_host, NULL, 8u) == 0u);
-        CHECK(blood_mac_pane_keys(g_host, (const uint8_t *)keys, 1u << 20) == 0u);
+        const PaneKey keys[] = { { CMD, 'j' }, { CTRL | OPT, 'k' }, { OPT, 'h' }, { SHIFT, 0xF700u } };
+        CHECK(blood_mac_pane_keys(g_host, keys, 4u) == 1u);
+        CHECK(blood_mac_pane_keys(g_host, NULL, 1u) == 0u);
+        CHECK(blood_mac_pane_keys(g_host, keys, 1u << 20) == 0u);
         tap(@"j", kVK_ANSI_J, CMD);
         tap(@"k", kVK_ANSI_K, CTRL | OPT);
         tap(@"h", kVK_ANSI_H, OPT);
