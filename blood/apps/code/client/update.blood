@@ -16,6 +16,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         s.send_watch_list()
         s.update_changes_tab()
         s.update_page_picker(mut cmds)
+        s.update_subagent_tab(cmds.now())
         s.list_branches()
         let news = miso_code.shared.conversation.ChatService.take_messages()
         let shells = shell.sessions.Sessions.take_messages()
@@ -32,11 +33,18 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
 /// What the line under the running turn says changes with time alone. One timer is on its way while a turn runs, and
 /// none otherwise.
 priv fn State.update_turn_status(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    let .Some(id) = s.visible_conversation_id() else { return }
-    let .Some(c) = s.server_data.conversation(id) else { return }
+    update_page_status(mut s.conversation, s.server_data, s.open_chat, mut cmds)
+    update_page_status(mut s.subagent.page, s.server_data, s.subagent.id, mut cmds)
+}
+priv fn update_page_status(
+    mut page: conversation.State, known: server_data.State, shown: Option<miso_code.shared.conversation.ChatId>
+    mut cmds: ui.Cmds<Msg>
+) {
+    let .Some(id) = shown else { return }
+    let .Some(c) = known.conversation(id) else { return }
     let now = cmds.now()
-    s.conversation.update_status(c, now)
-    if s.conversation.start_status_timer(c, now) is .Some(delay) { cmds.after(std.time.nanos(delay), .StatusTimer) }
+    page.update_status(c, now)
+    if page.start_status_timer(c, now) is .Some(delay) { cmds.after(std.time.nanos(delay), .StatusTimer) }
 }
 
 /// The server reads the folder of the chat once it shows, and looks again when a message begins, so that the agent
@@ -78,6 +86,7 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     match move msg {
         .Start => {
             s.conversation.allow_images(s.allowed_images)
+            s.subagent.page.allow_images(s.allowed_images)
             s.next_focus = .Some(.Composer)
             s.new_chat.change_greeting(s.server_data.time(), now)
             s.prefs.settings.watch_project(.None)
@@ -88,6 +97,7 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             if s.needs_time_update() {
                 s.refresh_sidebar(now)
                 s.conversation.update_answer_times()
+                s.subagent.page.update_answer_times()
             }
         }
         .ShellUpdates(news) => for n in move news { s.on_shell_update(move n, mut cmds) }
@@ -122,16 +132,14 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             let out = cmds.scope({ (move m: conversation.Msg) -> Msg => .Conversation(move m) }) { mut c =>
                 s.conversation.on(move m, mut c)
             }
-            match out {
-                .RunTurnAction { turn, action: deed } => s.run_turn_action(turn, deed, mut cmds)
-                .OpenLink(link) => if kit.is_web_url(link) {
-                    s.external_items.push(.Link(link))
-                }
-                .OpenFile(path) => s.open_file(path, now)
-                .OpenSubagent(link) => s.show_subagent(link.id, link.title, mut cmds)
-                .Speak(_) | .StopSpeaking => s.conversation.stop_speaking()
-                .Nothing => {}
+            s.on_conversation_out(out, mut cmds)
+        }
+        .Subagent(m) => {
+            let out = cmds.scope({ (move m: conversation.Msg) -> Msg => .Subagent(move m) }) { mut c =>
+                s.subagent.page.on(move m, mut c)
             }
+            // Its turns are those of the agent that asked it.
+            if !(out is .RunTurnAction { .. }) { s.on_conversation_out(out, mut cmds) }
         }
         .Drafts(m) => {
             // Whoever writes meanwhile goes on with that.
@@ -169,7 +177,6 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         // `on` does it after every message.
         .StatusTimer => {}
-        .CloseSubagent => s.close_subagent(now)
         .ToggleHud => s.tools.toggle_hud()
     }
 }
@@ -180,10 +187,7 @@ fn State.on_update(mut s: State, m: updates.notice.Msg, mut cmds: ui.Cmds<Msg>) 
 /// Brings a chat to the front, or a new one.
 fn State.select(mut s: State, move id: Option<miso_code.shared.conversation.ChatId>, now: u64)
     needs { miso_code.shared.conversation.ChatService, miso_code.shared.files.FileService } {
-    if id == s.open_chat { return s.close_subagent(now) }
-    if std.mem.replace(mut s.open_subagent, .None) is .Some(open) {
-        s.server_data.remove_conversation(open.conversation)
-    }
+    if id == s.open_chat { return }
     if s.open_tabs_index() is .Some(i) { s.chat_tabs[i].files.suspend() }
     if s.next_focus == .Some(.Inspector) { s.next_focus = .None }
     let was_new = s.open_chat is .None
@@ -202,6 +206,7 @@ fn State.select(mut s: State, move id: Option<miso_code.shared.conversation.Chat
         if s.open_tabs_index() is .None {
             let files = tabs.State.new(s.folder(), to.text, s.home)
             files.set_viewer_options(s.viewer_options(), now)
+            if s.harness() is .Some(h) { files.set_subagent_symbol(chrome.harness_symbol(h)) }
             s.chat_tabs.push(ChatTabs { files: move files, chat: to })
         }
         s.refresh_conversation(now)
@@ -209,12 +214,12 @@ fn State.select(mut s: State, move id: Option<miso_code.shared.conversation.Chat
     s.refresh_sidebar(now)
 }
 /// Shows the conversation as it is known now.
-fn State.refresh_conversation(mut s: State, now: u64) needs { miso_code.shared.files.FileService } {
-    let .Some(id) = s.visible_conversation_id() else { return }
+priv fn State.refresh_conversation(mut s: State, now: u64) needs { miso_code.shared.files.FileService } {
+    let .Some(id) = s.open_chat else { return }
     if s.harness() is .Some(h) { s.conversation.set_agent_name(h.title()) }
     let .Some(c) = s.server_data.conversation(id) else { return }
     s.conversation.update(c, now)
-    if s.open_subagent is .None && s.sending.animated_message is .Some(sent)
+    if s.sending.animated_message is .Some(sent)
         && last_prompt(c) == .Some(sent.text.trim()) {
         if sent.typed_position is .Some(from) { s.conversation.animate_send(sent.text, from, now) }
         s.sending.animated_message = .None
@@ -248,10 +253,7 @@ fn State.on_sidebar(mut s: State, move m: sidebar.Msg, mut cmds: ui.Cmds<Msg>)
         }
         // A new one takes its place.
         .Some(.Archived(_)) => s.select(.None, cmds.now())
-        .Some(.Typed(text)) => {
-            s.close_subagent(cmds.now())
-            s.type_into_composer(text, mut cmds)
-        }
+        .Some(.Typed(text)) => s.type_into_composer(text, mut cmds)
         .None => {}
     }
 }
@@ -262,6 +264,12 @@ priv fn last_prompt(c: miso_code.shared.conversation.Conversation) -> Option<str
     .None
 }
 
+/// VoiceOver reads the answer once all of it is there.
+priv fn State.announce_answer(
+    s: State, chat: miso_code.shared.conversation.ChatId, before: str, answer: str, mut cmds: ui.Cmds<Msg>
+) {
+    if answer != before && s.server_data.conversation(chat) is .Some(c) && c.phase is .Idle { cmds.announce(answer) }
+}
 priv fn State.on_server_update(
     mut s: State, move h: miso_code.shared.conversation.ServerMessage, mut cmds: ui.Cmds<Msg>
 )
@@ -330,24 +338,24 @@ priv fn State.on_server_update(
                 s.chat_tabs.retain { d => d.chat != chat }
                 // What was typed for it goes as soon as the list is without it.
                 if s.open_chat == .Some(chat.clone()) { s.select(.None, now) }
-                else if s.visible_conversation_id() == .Some(chat) { s.close_subagent(now) }
+                else if s.subagent.id == .Some(chat) { s.close_deleted_subagent(mut cmds) }
                 return
             }
             let .Some(before) = s.server_data.conversation(chat) else { return }
             let was_paused = before.queue.is_paused
             s.server_data.on_chat_update(chat, move news)
-            let is_visible = s.visible_conversation_id() == .Some(chat.clone())
-            if !is_visible && s.open_chat != .Some(chat.clone()) { return }
+            if s.subagent.id == .Some(chat.clone()) {
+                let old_answer = s.subagent.page.last_answer()
+                s.refresh_subagent(now)
+                return s.announce_answer(chat, old_answer, s.subagent.page.last_answer(), mut cmds)
+            }
+            if s.open_chat != .Some(chat.clone()) { return }
             if !was_paused && s.server_data.conversation(chat) is .Some(c) && c.queue.is_paused {
                 cmds.announce("Queue paused")
             }
             let old_answer = s.conversation.last_answer()
             s.refresh_conversation(now)
-            // VoiceOver reads the answer once all of it is there.
-            if is_visible && s.server_data.conversation(chat) is .Some(c) && c.phase is .Idle
-                && s.conversation.last_answer() != old_answer {
-                cmds.announce(s.conversation.last_answer())
-            }
+            s.announce_answer(chat, old_answer, s.conversation.last_answer(), mut cmds)
         }
         .MessageReturned { chat, message, .. } => s.return_to_composer(chat, message)
         // It may be for a chat that was left meanwhile.

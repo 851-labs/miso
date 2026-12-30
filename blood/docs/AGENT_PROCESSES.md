@@ -124,8 +124,8 @@ say which connectors need a sign-in.
 
 ## Subagents of an agent
 
-The call that starts a subagent can be opened. It shows what the subagent does as a conversation that can only be read: its
-messages, calls and end. It is kept with the chat and goes with it.
+The call that starts a subagent can be opened. A tab of the inspector shows what the subagent does as a conversation that
+can only be read: its messages, calls and end. It is kept with the chat and goes with it.
 
 | Agent | Where it comes from |
 | --- | --- |
