@@ -235,10 +235,11 @@ Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end 
 `./b test` keeps the verdict of a test that passed, and runs it again once anything that it can reach has changed: Blood, C, a header, or how it is built. It does that only for a test that can't come out differently, and judges by all the code that the test could get to, also by a line that never runs. These keep a test from it, with Blood 0.0.26:
 
 - What it is about: files, processes, time, C, allocations. Such a test has to run each time.
-- `Mutex`, `Atomic` and `Cell`, and so every mock layer that keeps something. Most tests of the windows of Miso Code and Miso Text have one. Only Blood can change that.
+- `Mutex`, `Atomic` and `Cell`, and so every mock layer that keeps something. Most tests of the windows of Miso Code and Miso Text have one. Only Blood can change that. In Miso Code nothing else is in the way.
 - `ui.Scene.new` and `ui.Scene.open`. A test takes `ui.Scene.headless`, as `kit.testing.TestWindow` does.
 - `dbg`. Compare texts in the `assert`: it prints both.
-- `sort_by_key`, `std.path.join`, `std.enc.push_percent`, `std.text.reserve`, `std.text.with_capacity` and `clear` of a text, which ask the allocator. `sort_by` does the same as the first. The others matter only where many tests reach them and nothing else is in the way.
+- `clear` of a `str`, which goes through an atomic cell. Write `text = ""`. `clear` of a `Vec` is fine.
+- `sort_by_key`, `std.path.join`, `std.enc.push_percent`, `std.text.reserve` and `std.text.with_capacity`, which ask the allocator. `sort_by` does the same as the first. The others matter only where many tests reach them and nothing else is in the way.
 
 `./b test PATH --json` says for each test its `tier`, and whether it was `cached`. `Pure` and `TargetPure` can be.
 
