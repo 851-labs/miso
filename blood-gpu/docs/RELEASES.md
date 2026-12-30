@@ -7,10 +7,10 @@ Miso Code and Miso Text come from [GitHub Releases](https://github.com/851-labs/
 1. Raise the number in `apps/APP/VERSION`, and `VERSION` in the code, which `scripts/release/plan.sh` names.
 2. In `apps/APP/CHANGELOG.md`, give “Unreleased” the version and the date, as in `## 0.4.0 · 2027-01-15`. The release says what is there.
 3. On a Mac that does nothing else, run `./b speed APP --record`. It adds a line to `apps/APP/speed/history.tsv`, and fails when the app got clearly slower or larger since the baseline. Then mend that, or accept it with `--save-baseline` and say why in the commit.
-4. Push to `main`, and run the workflow **Release** for the app. Without `publish` it is a trial: the same files, which stay with the run for a day.
+4. Bring it to `main`, and run the workflow **Release** for the app and the channel `stable`. It runs all tests first. Without `publish` it is a dry run: the same files, which stay with the run for a day. That also works before steps 1 and 2.
 
 ```sh
-gh workflow run release.yml -f app=code -f publish=true
+gh workflow run release.yml -f app=code -f channel=stable -f publish=true
 ```
 
 The tag is `code-v0.4.0` and the files are `Miso-Code-0.4.0.zip`, for the app itself, and `Miso-Code-0.4.0.dmg`, for people. A third file, which `scripts/release/list.sh` writes, lists the newest version of each app. Every release carries it on from the one before. The apps read it from the release that is marked as the latest, so leave that mark to the workflow. GitHub's API would know all this too, but answers only 60 questions an hour from one place.
@@ -19,9 +19,9 @@ A release can't be changed after that. When something is wrong with it, make ano
 
 ## Snapshots
 
-Whoever chooses “Snapshot” as the Update Channel in the settings gets the newest work on `main`, without waiting for a release. The workflow **Snapshot** makes one for each app once an hour at most:
+Whoever chooses “Snapshot” as the Update Channel in the settings gets the newest work on `main`, without waiting for a release. The same workflow makes one for each app once an hour at most:
 
-1. `snapshot-plan.sh` looks whether a file that goes into the app differs from its last snapshot and its last release. `changed.sh` finds those files by the packages of the app. If none does, the run ends there.
+1. `plan.sh` looks whether a file that goes into the app differs from its last snapshot and its last release. `changed.sh` finds those files by the packages of the app. If none does, the run ends there.
 2. The tests of the app have to pass. It is built, and signed like a release, but only the app goes to Apple and there is no disk image. Apple asks for no more than 75 of these a day, for all apps together.
 3. `publish-snapshot.sh` makes a release with the mark “Pre-release”, so it is never the latest, and writes the list of snapshots on the branch `snapshots`, which has nothing else. A release can’t be changed, so the list can’t be in one.
 4. `delete-old-snapshots.sh` keeps the last 20 of the app.
@@ -34,15 +34,15 @@ There are none between midnight and 8 in the morning, in the time of California.
 gh variable set SNAPSHOTS --body on
 ```
 
-Without it, one can be made by hand, or tried without `publish`:
+Without it, one can be made by hand, or as a dry run without `publish`:
 
 ```sh
-gh workflow run snapshot.yml -f app=code -f publish=true
+gh workflow run release.yml -f app=code -f channel=snapshot -f publish=true
 ```
 
 ## Who signs it
 
-The job `sign` of both workflows uses the Developer ID of our team from the environment `mac-preview-signing`, which only `main` can use. It needs the secrets `APPLE_CERTIFICATE_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY_BASE64`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER_ID`, and the variable `APPLE_TEAM_ID`. Nothing that we build runs in that job.
+The job “Sign and notarize” uses the Developer ID of our team from the environment `mac-preview-signing`, which only `main` can use. It needs the secrets `APPLE_CERTIFICATE_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY_BASE64`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER_ID`, and the variable `APPLE_TEAM_ID`. Nothing that we build runs in that job.
 
 ## How an app brings itself up to date
 

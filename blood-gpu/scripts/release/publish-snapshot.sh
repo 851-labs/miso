@@ -2,7 +2,7 @@
 # Publishes a snapshot as a release that is never the last one, and puts it into the list on the branch `snapshots`,
 # where the apps look. That branch has only this file. A second run after a failure goes on where the first one stopped.
 # Usage: scripts/release/publish-snapshot.sh FOLDER, with the zip in it. APP, NAME, VERSION, TAG and FILE are as
-# scripts/release/snapshot-plan.sh says them. GH_TOKEN, GITHUB_REPOSITORY and GITHUB_SHA come from GitHub.
+# scripts/release/plan.sh says them. GH_TOKEN, GITHUB_REPOSITORY and GITHUB_SHA come from GitHub.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 zip=${1:?}/$FILE.zip
