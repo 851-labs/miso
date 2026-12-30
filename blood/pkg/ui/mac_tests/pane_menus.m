@@ -62,7 +62,7 @@ static void show_bar_of(uint64_t host, const char *name, uint32_t token) {
 static int run_app(const char *name) {
     uint64_t host = open_window();
     show_bar_of(host, name, 1u);
-    uint32_t own = 'k' | 1u << 24;
+    uint32_t own = 'k' | CMD << 24;
     CHECK(blood_ui_set_own_keys(host, &own, 1u) == 1u);
     NSMutableString *told = [NSMutableString stringWithString:@"ready"];
     say(host, told);
