@@ -39,6 +39,8 @@ priv const TERMINAL_ID: str = "/terminal"
 priv const FILE_ID: str = "/file"
 priv const CHANGES_ID: str = "/changes"
 priv const BROWSER_ID: str = "/files"
+/// So many files that a search finds are offered with them.
+priv const MAX_FOUND_FILES: u64 = 20
 /// So many files of before are offered with them.
 priv const MAX_RECENT_FILES: u64 = 5
 /// Where it looks, and what it offers beside files.
@@ -88,8 +90,18 @@ pub fn State.icons(s: State) -> file_icons.IconSet { s.icons }
 pub fn State.is_on_page(s: State, page: Page) -> bool { s.first_page == page || s.page == page }
 /// The rows that it shows.
 pub fn State.visible_rows(s: State) -> Vec<kit.CommandPaletteItem> {
-    if s.page is .Kinds { s.tab_kinds.clone() } else { s.rows.clone() }
+    if s.page is .Files { return s.rows.clone() }
+    let out = s.tab_kinds.clone()
+    if s.palette.query().is_empty() { return out }
+    for row in s.rows {
+        if out.len() >= s.tab_kinds.len() + MAX_FOUND_FILES { break }
+        if out.any({ one => one.id == row.id }) { continue }
+        out.push(kit.CommandPaletteItem { section: "Files", keywords: row.id.clone(), ..row.clone() })
+    }
+    out
 }
+/// Whether it asks what a new tab holds, or did so first.
+pub fn State.is_for_new_tab(s: State) -> bool { s.is_open() && s.first_page is .Kinds }
 /// The files that were found the last time are there until the new ones come.
 pub fn State.open(
     mut s: State, page: Page, move context: Context, mut cmds: ui.Cmds<kit.CommandPaletteMsg>
@@ -125,10 +137,8 @@ pub fn State.close(mut s: State, mut cmds: ui.Cmds<kit.CommandPaletteMsg>) {
 priv fn State.search(mut s: State) needs { miso_code.shared.files.FileService } {
     if s.search_request_id is .Some(_) { return s.search_again = true }
     s.search_again = false
-    // Those that it asks for next are looked up already.
-    let words = if s.page is .Kinds { "" } else { s.palette.query() }
     s.search_request_id = .Some(miso_code.shared.files.FileService.search(miso_code.shared.files.FileSearch {
-        folder: s.folder.clone(), query: words, recent: s.recent.clone()
+        folder: s.folder.clone(), query: s.palette.query(), recent: s.recent.clone()
     }))
 }
 pub fn State.on(mut s: State, move m: kit.CommandPaletteMsg, mut cmds: ui.Cmds<kit.CommandPaletteMsg>) -> Option<Choice>
@@ -140,7 +150,9 @@ pub fn State.on(mut s: State, move m: kit.CommandPaletteMsg, mut cmds: ui.Cmds<k
         opened_at
     ) && cmds.now() - opened_at <= ui.DOUBLE_CLICK_NS { return .None }
     // Whoever types a name and Return means the file with that name, not the one that is still there.
-    if m is .Run && s.page is .Files && s.search_request_id is .Some(_) {
+    if m is .Run && s.search_request_id is .Some(_) && (
+        s.page is .Files || !s.palette.has_match(s.visible_rows())
+    ) {
         s.open_when_found = true
         return .None
     }
@@ -151,14 +163,16 @@ pub fn State.on(mut s: State, move m: kit.CommandPaletteMsg, mut cmds: ui.Cmds<k
         s.page = .Files
         s.files_page_opened_at = .Some(cmds.now())
         s.palette.set_presorted(true)
+        // Those that were found are for the words before.
+        if !old_query.is_empty() { s.search() }
         return .None
     }
-    if s.page is .Files && s.palette.is_open() && s.palette.query() != old_query { s.search() }
-    match move chosen_id {
-        .Some(id) => .Some(if id == CHAT_ID { .Chat } else if id == TERMINAL_ID { .Terminal }
-            else if id == CHANGES_ID { .Changes } else if id == BROWSER_ID { .Browser } else { .File(move id) })
-        .None => .None
-    }
+    if s.palette.is_open() && s.palette.query() != old_query { s.search() }
+    match move chosen_id { .Some(id) => .Some(choice_with_id(move id)), .None => .None }
+}
+priv fn choice_with_id(move id: str) -> Choice {
+    if id == CHAT_ID { .Chat } else if id == TERMINAL_ID { .Terminal } else if id == CHANGES_ID { .Changes }
+    else if id == BROWSER_ID { .Browser } else { .File(move id) }
 }
 /// Takes an answer, and gives a file to open if Return waited for it. Nothing if somebody else has asked.
 pub fn State.on_answer(
@@ -183,7 +197,7 @@ pub fn State.on_answer(
         .Found { files, is_indexed: ready, .. } => {
             s.is_indexed = ready
             s.rows = [file_row(path, s.icons) for path in files]
-            if s.page is .Files { s.palette.items_changed(s.rows) }
+            s.palette.items_changed(s.visible_rows())
             // Another folder has taken its place there, or the server is a new one.
             if !ready && s.index_request_id is .None {
                 s.index_request_id = .Some(miso_code.shared.files.FileService.index_files(s.folder))
@@ -200,9 +214,9 @@ pub fn State.on_answer(
     // The first names are still to come.
     if !s.open_when_found || !s.is_indexed && s.index_request_id is .Some(_) { return .Some(.None) }
     s.open_when_found = false
-    let chosen_id = s.palette.on(.Run, s.rows, mut cmds) { move m => move m }
+    let chosen_id = s.palette.on(.Run, s.visible_rows(), mut cmds) { move m => move m }
     match move chosen_id {
-        .Some(path) => .Some(.Some(.File(move path)))
+        .Some(id) => .Some(.Some(choice_with_id(move id)))
         .None => .Some(.None)
     }
 }
@@ -213,15 +227,21 @@ priv fn file_row(path: str, icons: file_icons.IconSet) -> kit.CommandPaletteItem
         hint: text_rules.parent_folder(path)
     }
 }
-pub fn State.draw(s: State, keys: Vec<kit.Chord>, p: kit.Palette, mut v: ui.View<kit.CommandPaletteMsg>) {
+/// Draws it over the window. One for a new tab drops down from `button`, if that shows.
+pub fn State.draw(
+    s: State, keys: Vec<kit.Chord>, button: Option<ui.Rect>, p: kit.Palette, mut v: ui.View<kit.CommandPaletteMsg>
+) {
+    let anchor: Option<ui.Rect> = if s.is_for_new_tab() { button } else { .None }
     let empty = if !s.error.is_empty() { s.error.clone() } else if !s.is_indexed { "Reading the names…" }
         else if s.has_too_many_files { "Not among the files that were read" } else { "No matching files" }
     let look = if s.page is .Kinds {
         kit.CommandPaletteStyle {
-            prompt: "Open in a new tab", label: "New Tab", empty_text: "Nothing like it", shortcuts: keys.clone()
+            prompt: "Open any file…", label: "New Tab", empty_text: empty, anchor, shortcuts: keys.clone()
         }
     } else {
-        kit.CommandPaletteStyle { prompt: "Go to file", label: "Files", empty_text: empty, shortcuts: keys.clone() }
+        kit.CommandPaletteStyle {
+            prompt: "Go to file", label: "Files", empty_text: empty, anchor, shortcuts: keys.clone()
+        }
     }
     let size = ui.Size { w: v.width(), h: v.height() }
     kit.command_palette(mut v, "finder", s.palette, s.visible_rows(), look, size, p) { move m =>
