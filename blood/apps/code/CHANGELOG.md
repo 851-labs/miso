@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- In a theme of your own, the titles of dialogs have its font, and dialogs and cards its corners.
 - Claude Code stays open between the messages of a chat, so it answers a follow-up sooner. What it runs in the background, such as a dev server or a subagent, goes on after its answer, also when you close the window.
 - Over the message box you see what Claude Code has running in the background, each with a button that stops it. When some of it is done, Claude Code says in the chat what came of it.
 - Claude Code starts when you begin to write, not when you send. So your connectors are ready for the first answer, which used to come without them. Codex and OpenCode start then too, which makes the first answer quicker.
