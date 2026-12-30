@@ -122,6 +122,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 **Scrolling**
 - Past an end, content follows the hand and comes back like in `NSScrollView` (`motion/roll.blood`, `routing/scroll_input.blood`). Upstream's `Overscroll.Stretch`, `Style.overscroll`, `Shown.scales_y` and `Ephemera.pixel_scale` are not here, so `Shown.scale_y_at` is `scale_at`.
 - A step of a mouse wheel eases, unless motion is off. Steps that follow at once stay with the view that the first one moved. They pass to the one around it only after a pause.
+- A scroll view that has only a scroller along its bottom doesn't give up or down (`only_goes_sideways`).
 - Scrollers are ours (`routing/scrollers.blood`).
 - A line of a mouse wheel is 10 points, as in `NSScrollView`. Upstream moves 40.
 - A wheel or pinch passes over controls that are gone but still on the screen (`Scene.pick_wheel`). It asks one `on_input` after the other outwards, also while content moves by itself: upstream then leaves out those beside the view that moves.
