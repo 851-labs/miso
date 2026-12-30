@@ -28,6 +28,8 @@ if [ -z "$title" ]; then
 fi
 # Main has its commits already when this is one that was shipped before.
 tip=$(git rev-parse HEAD)
+# The files that the hook checks. A merge below changes them.
+checked_files=$(git rev-parse "HEAD^{tree}")
 branch=ship/$(basename "$(git rev-parse --show-toplevel)")-$(git rev-parse --short HEAD)
 git push -q origin "HEAD:refs/heads/$branch" || fail "not pushed"
 body=$(git log --reverse --format=%B origin/main..HEAD)
@@ -61,7 +63,8 @@ if [ -n "$(git status --porcelain)" ] || [ "$(git rev-parse HEAD)" != "$tip" ]; 
     exit 0
 fi
 git reset -q --keep origin/main
-if ! said=$(./b check 2>&1); then
+# When main has nothing else, it is what the check before the push has seen.
+if [ "$(git rev-parse "HEAD^{tree}")" != "$checked_files" ] && ! said=$(./b check 2>&1); then
     echo "$said" >&2
     fail "merged, but main doesn't compile any more. Correct it now and ship again"
 fi

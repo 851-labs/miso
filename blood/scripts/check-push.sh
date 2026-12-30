@@ -22,15 +22,20 @@ if [ "${CHECK_PUSH_REVERTS:-yes}" = yes ]; then
     fi
 fi
 if ! said=$(./b check 2>&1); then echo "$said" >&2; exit 1; fi
-if ! said=$(./b style 2>&1); then echo "$said" >&2; exit 1; fi
-if [ "${CHECK_PUSH_TESTS:-yes}" = no ]; then echo "ok: types and style"; exit 0; fi
+# The style takes longest, so the ordinary tests run beside it. Live ones can take minutes and wait for its answer.
+style_output=$(mktemp)
+trap 'rm -f "$style_output"' EXIT
+./b style >"$style_output" 2>&1 &
+style_process=$!
+check_style() { if ! wait "$style_process"; then cat "$style_output" >&2; exit 1; fi; }
+if [ "${CHECK_PUSH_TESTS:-yes}" = no ]; then check_style; echo "ok: types and style"; exit 0; fi
 live=$(
     grep -v '^#' scripts/live-before-push.txt | while read -r folder; do
         if [ -n "$(git diff --name-only "$base" HEAD -- "$folder")" ]; then echo "$folder"; fi
     done
 )
 changed=$(git diff --name-only --relative "$base" HEAD -- 'apps/*.blood' 'pkg/*.blood' 'tools/*.blood')
-if [ -z "$changed$live" ]; then echo "ok: types and style"; exit 0; fi
+if [ -z "$changed$live" ]; then check_style; echo "ok: types and style"; exit 0; fi
 count=$(echo "$changed" | grep -c . || true)
 if [ "$count" -gt "$MAX_TESTED_FILES" ]; then
     echo "$count files changed, so ordinary tests don't run here: run those of the packages that matter" >&2
@@ -44,13 +49,14 @@ tests=$(
         done
     done | sort -u
 )
-if [ -z "$tests$live" ]; then echo "ok: types and style. No tests ran"; exit 0; fi
+if [ -z "$tests$live" ]; then check_style; echo "ok: types and style. No tests ran"; exit 0; fi
 passed() { echo "$said" | grep -o 'passed=[0-9]*' | tail -1 | cut -d= -f2; }
 ordinary=0 real=0
 if [ -n "$tests" ]; then
-    if ! said=$(./b test $tests 2>&1); then echo "$said" >&2; exit 1; fi
+    if ! said=$(./b test $tests 2>&1); then echo "$said" >&2; check_style; exit 1; fi
     ordinary=$(passed)
 fi
+check_style
 if [ -n "$live" ]; then
     if ! said=$(./b test $live --live 2>&1); then echo "$said" >&2; exit 1; fi
     real=$(passed)
