@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Beside the model you choose how fast it answers too: “Reasoning” and “Speed” are in one menu, for models of Codex and Claude Code that have a fast mode. The settings have a default speed for new chats.
 - Fixed: icons were up to a pixel off the middle of their buttons, such as the plus of the message box. All of them are in the exact middle now.
 - Fixed: shortcuts in the command palette and the times in the sidebar sat higher than the names beside them.
 - The project under the message box of a new chat is on glass, like the message box itself.
