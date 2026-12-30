@@ -1,6 +1,18 @@
 // How this Mac writes dates and times, for `kit.mac_calendar`, one fact on each line, and what its clock shows, for
 // `kit.local_clock`.
 #import <Foundation/Foundation.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// The same as in `mac_calendar.blood`.
+typedef struct UtcOffset {
+    int64_t since;
+    int64_t seconds;
+} UtcOffset;
+_Static_assert(sizeof(UtcOffset) == 16, "UtcOffset: size");
+_Static_assert(_Alignof(UtcOffset) == 8, "UtcOffset: align");
+_Static_assert(offsetof(UtcOffset, since) == 0, "UtcOffset.since: offset");
+_Static_assert(offsetof(UtcOffset, seconds) == 8, "UtcOffset.seconds: offset");
 
 static NSString *pattern(NSLocale *locale, NSString *fields) {
     return [NSDateFormatter dateFormatFromTemplate:fields options:0 locale:locale] ?: @"";
@@ -40,23 +52,25 @@ uint64_t kit_calendar_facts(uint8_t *out, uint64_t cap) {
     }
 }
 
-// Whether the person's clock has 24 hours, and then pairs: from this second since 1970 on it is so many seconds ahead of
-// UTC. They go from five years ago to a year from now.
-uint64_t kit_clock_facts(int64_t *out, uint64_t cap) {
+// Whether the person's clock has 24 hours.
+bool kit_clock_is_24h(void) {
     @autoreleasepool {
-        if (cap < 3) return 0;
+        NSString *time = pattern(NSLocale.autoupdatingCurrentLocale, @"jmm");
+        return [time rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"hK"]].location ==
+               NSNotFound;
+    }
+}
+// How far the person's clock is ahead of UTC, from five years ago to a year from now.
+uint64_t kit_utc_offsets(UtcOffset *out, uint64_t cap) {
+    @autoreleasepool {
         // One that only the app remembers would miss a flight.
         [NSTimeZone resetSystemTimeZone];
         NSTimeZone *zone = NSTimeZone.systemTimeZone;
-        NSString *time = pattern(NSLocale.autoupdatingCurrentLocale, @"jmm");
         NSDate *at = [NSDate dateWithTimeIntervalSinceNow:-5 * 366 * 86400.0];
         NSDate *end = [NSDate dateWithTimeIntervalSinceNow:366 * 86400.0];
-        out[0] = [time rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"hK"]].location ==
-                 NSNotFound;
-        uint64_t n = 1;
-        while (at && n + 2 <= cap && [at compare:end] == NSOrderedAscending) {
-            out[n++] = (int64_t)at.timeIntervalSince1970;
-            out[n++] = [zone secondsFromGMTForDate:at];
+        uint64_t n = 0;
+        while (at && n < cap && [at compare:end] == NSOrderedAscending) {
+            out[n++] = (UtcOffset){.since = (int64_t)at.timeIntervalSince1970, .seconds = [zone secondsFromGMTForDate:at]};
             NSDate *next = [zone nextDaylightSavingTimeTransitionAfterDate:at];
             at = [next compare:at] == NSOrderedDescending ? next : nil;
         }

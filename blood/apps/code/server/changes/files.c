@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,26 @@
 enum { NOTHING = 0, PLAIN = 1, EXECUTABLE = 2, LINK = 3, OTHER = 4 };
 // Below zero it is an errno.
 enum { DONE = 0, NOT_AS_EXPECTED = 1, OUTSIDE_PROJECT = 2, CHANGED_MEANWHILE = 3 };
+
+// The same as in `undo.blood`, field by field.
+typedef struct FileLook {
+    uint32_t file_type;
+    uint32_t has_other_case;
+} FileLook;
+_Static_assert(sizeof(FileLook) == 8, "FileLook: size");
+_Static_assert(_Alignof(FileLook) == 4, "FileLook: align");
+_Static_assert(offsetof(FileLook, file_type) == 0, "FileLook.file_type: offset");
+_Static_assert(offsetof(FileLook, has_other_case) == 4, "FileLook.has_other_case: offset");
+typedef struct NewFile {
+    uint32_t file_type;
+    uint32_t permissions;
+    uint32_t should_remove_empty_folders;
+} NewFile;
+_Static_assert(sizeof(NewFile) == 12, "NewFile: size");
+_Static_assert(_Alignof(NewFile) == 4, "NewFile: align");
+_Static_assert(offsetof(NewFile, file_type) == 0, "NewFile.file_type: offset");
+_Static_assert(offsetof(NewFile, permissions) == 4, "NewFile.permissions: offset");
+_Static_assert(offsetof(NewFile, should_remove_empty_folders) == 8, "NewFile.should_remove_empty_folders: offset");
 
 typedef struct {
     int type;
@@ -157,13 +178,13 @@ static bool copy_path(const uint8_t *from, uint64_t len, char to[PATH_MAX]) {
     return true;
 }
 
-// `id` gets 20 bytes, and `type` the kind of what is at `path` in the folder `root`. The second of `type` is 1 if a
-// name on the way has letters of another case there.
+// `id` gets 20 bytes, and `look` the kind of what is at `path` in the folder `root`, and 1 if a name on the way has
+// letters of another case there.
 int32_t miso_code_file_inspect(const uint8_t *root, uint64_t root_len, const uint8_t *path, uint64_t path_len,
-                               uint32_t *type, uint64_t type_len, uint8_t *id, uint64_t id_len) {
+                               FileLook *look, uint64_t look_len, uint8_t *id, uint64_t id_len) {
     char full_path[PATH_MAX], name[NAME_MAX + 1];
     FileState s = {0};
-    if (type_len < 2 || id_len < sizeof s.id || !copy_path(path, path_len, full_path)) return -EINVAL;
+    if (look_len < 1 || id_len < sizeof s.id || !copy_path(path, path_len, full_path)) return -EINVAL;
     int top = open_root(root, root_len);
     if (top < 0) return -errno;
     bool alias = false;
@@ -180,8 +201,7 @@ int32_t miso_code_file_inspect(const uint8_t *root, uint64_t root_len, const uin
     } else if (why != ENOENT) {
         r = -why;
     }
-    type[0] = (uint32_t)s.type;
-    type[1] = alias;
+    *look = (FileLook){.file_type = (uint32_t)s.type, .has_other_case = alias};
     memcpy(id, s.id, sizeof s.id);
     return r;
 }
@@ -292,15 +312,15 @@ static int swap_in(int dir, const char *name, const char *temporary, FileState f
 // empty then.
 int32_t miso_code_file_replace(const uint8_t *root, uint64_t root_len, const uint8_t *path, uint64_t path_len,
                                const uint8_t *temporary, uint64_t temporary_len, uint32_t from_type,
-                               const uint8_t *from_id, uint64_t from_len, const uint32_t *how, uint64_t how_len,
+                               const uint8_t *from_id, uint64_t from_len, const NewFile *new_file, uint64_t new_file_len,
                                const uint8_t *data, uint64_t len) {
     char full_path[PATH_MAX], temporary_name[PATH_MAX], name[NAME_MAX + 1];
     if (from_len < CC_SHA1_DIGEST_LENGTH || !copy_path(path, path_len, full_path) ||
         !copy_path(temporary, temporary_len, temporary_name)) {
         return -EINVAL;
     }
-    if (strchr(temporary_name, '/') || from_type > LINK || how_len < 3 || how[0] > LINK) return -EINVAL;
-    FileState from = make_state((int32_t)from_type, from_id), to = {.type = (int)how[0]}, now;
+    if (strchr(temporary_name, '/') || from_type > LINK || new_file_len < 1 || new_file->file_type > LINK) return -EINVAL;
+    FileState from = make_state((int32_t)from_type, from_id), to = {.type = (int)new_file->file_type}, now;
     int top = open_root(root, root_len);
     if (top < 0) return -errno;
     size_t made = 0;
@@ -313,7 +333,7 @@ int32_t miso_code_file_replace(const uint8_t *root, uint64_t root_len, const uin
     }
     int r = inspect_file(dir, name, &now);
     if (r == 0 && !is_same_state(now, from)) r = NOT_AS_EXPECTED;
-    if (r == 0 && to.type != NOTHING) r = write_temporary_file(dir, name, temporary_name, to.type, how[1], data, len);
+    if (r == 0 && to.type != NOTHING) r = write_temporary_file(dir, name, temporary_name, to.type, new_file->permissions, data, len);
     if (r == 0 && to.type != NOTHING) {
         // What came of the bytes, to know it again.
         FileState made;
@@ -324,7 +344,7 @@ int32_t miso_code_file_replace(const uint8_t *root, uint64_t root_len, const uin
     if (r == 0) r = swap_in(dir, name, temporary_name, from, to);
     if (r == 0) (void)fsync(dir);
     close(dir);
-    if (r == 0 && to.type == NOTHING && how[2]) remove_empty_folders(top, full_path, 0);
+    if (r == 0 && to.type == NOTHING && new_file->should_remove_empty_folders) remove_empty_folders(top, full_path, 0);
     // Nothing came into the folders that were made for it.
     if (r != 0 && made) remove_empty_folders(top, full_path, made);
     close(top);

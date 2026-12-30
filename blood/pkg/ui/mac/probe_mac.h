@@ -3,17 +3,10 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include "../ui_host_abi_gen.h"
 
-// One frame handed to the GPU; the layout of `FrameReceipt` in `window/probe.blood`.
-typedef struct UiProbeFrame {
-    uint64_t seq;       // counts from 1
-    uint64_t submit_ns; // when the CPU was done with it
-    uint64_t shown_ns;  // when the display showed it, 0 if it never did
-    uint64_t wait_ns;   // spent blocked on a free slot or drawable, not CPU work
-    uint64_t gpu_ns;
-    uint64_t draws;     // draw calls
-} UiProbeFrame;
-_Static_assert(sizeof(UiProbeFrame) == 48, "UiProbeFrame matches ui.FrameReceipt");
+// One frame handed to the GPU, which `window/probe.blood` declares.
+typedef FrameReceipt UiProbeFrame;
 
 extern bool     g_ui_probe_on;
 extern uint64_t g_ui_probe_draws;

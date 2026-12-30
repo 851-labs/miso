@@ -4,7 +4,7 @@
 
 uint64_t blood_mac_share(uint64_t host, const uint8_t *bytes, uint64_t len);
 uint64_t blood_mac_preview(uint64_t host, uint64_t op, uint64_t ticket, uint64_t at, const uint8_t *bytes, uint64_t len);
-uint64_t blood_mac_panel_news(uint64_t kind, uint64_t *out, uint64_t cap);
+uint64_t blood_mac_panel_news(uint64_t kind, PanelNews *out, uint64_t cap);
 enum { SHARE = 1u, PREVIEW = 2u, SHOW = 1u, TURN = 2u, CLOSE = 3u };
 
 static NSData *files(uint32_t count, const char *const *paths) {
@@ -29,7 +29,8 @@ static int run_app(void) {
     for (;;) {
         @autoreleasepool {
             HostEvent some[64];
-            uint64_t n = blood_ui_poll(host, 1000u, some, 64u), news[3];
+            uint64_t n = blood_ui_poll(host, 1000u, some, 64u);
+            PanelNews news;
             for (uint64_t i = 0u; i < n; i++) {
                 if (some[i].kind == GOT_QUIT) { blood_ui_close(host); return 0; }
                 if (some[i].kind != GOT_TEXT) continue;
@@ -44,8 +45,8 @@ static int run_app(void) {
                 }
                 [told appendFormat:@" %c", some[i].b];
             }
-            for (uint64_t kind = SHARE; kind <= PREVIEW; kind++) while (blood_mac_panel_news(kind, news, 3u)) {
-                [told appendFormat:@" %llu:%llu,%llu%s", kind, news[1], news[2], news[0] == ticket ? "" : "?"];
+            for (uint64_t kind = SHARE; kind <= PREVIEW; kind++) while (blood_mac_panel_news(kind, &news, 1u)) {
+                [told appendFormat:@" %llu:%llu,%llu%s", kind, news.what, news.number, news.ticket == ticket ? "" : "?"];
             }
             say(host, told);
         }
