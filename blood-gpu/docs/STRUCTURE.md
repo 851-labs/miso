@@ -26,9 +26,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The files of a project, for Miso Text | `apps/text/shared/project`, and `apps/text/server` for the program that reads and saves them. Its windows are `apps/text/client` |
 | The icons of files, the tiles beside the pages of the settings, the marks of the harnesses and our own symbols | `tools/icons`, which draws them for the packages in `pkg` that have them |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
-| The terminal of Miso Text | `apps/text/client/console` |
-| Going to where a name comes from in Miso Text, and back | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/names` reads the code and knows the answers |
-| An open file of Miso Text: its text, its picture, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/crumbs` the path over them |
+| The terminal of Miso Text | `apps/text/client/terminal_panel` |
+| Going to where a name comes from in Miso Text, and back | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/symbols` reads the code and knows the answers |
+| An open file of Miso Text: its text, its picture, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/breadcrumbs` the path over them |
 | The windows of the terminal | `apps/blocks/plugins/terminal/client`. `pkg/shell/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
 | The files of the whole Mac, for the File Explorer | `apps/blocks/plugins/file-explorer/shared/browser`, and `apps/blocks/plugins/file-explorer/client/system` for Quick Look, the clipboard, sharing and drags out. `apps/blocks/plugins/file-explorer/client/panels` and `apps/blocks/plugins/file-explorer/client/drags` do what needs the window. `apps/blocks/plugins/file-explorer/client/view_options` remembers how each folder is shown |
