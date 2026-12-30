@@ -183,6 +183,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - A list with numbered rows is a table with rows, cells and one column, as `NSTableView` has it.
 - Each control offers only the actions and states it has. The words of a control aren't said again by the text inside it. Search and secret fields have roles of their own, and only what opens says whether it is open.
 - An app in a pane sends its tree to the window, which shows it to VoiceOver inside a group with the app's name. An action there goes back as an event and gives the pane the keyboard. Only the pane with the keyboard has a focus and makes announcements (`mac/pane_access_mac.inc`).
+- Bit 16 of a node's flags is `COLLAPSED` here, and `HAS_MENU` and `MENU_BUTTON` take the bits that upstream has free (`sem.blood`). Upstream's `SELECTABLE`, which has bit 16, is gone, because the role says it. Merged code that sets the number instead of the name would call a row collapsed.
 - VoiceOver's increment and decrement move a slider, and widen the pane on either side of a divider.
 
 **Host functions**
@@ -226,7 +227,6 @@ Small additions in upstream's files, which apps or our own files use:
 
 **Limits**
 - Menus go 32 deep and hold 4096 items (`MAX_MENU_DEPTH`, `MAX_MENU_NODES`).
-- Bit 16 of a node's flags is `COLLAPSED` here (`sem.blood`), and `HAS_MENU` and `MENU_BUTTON` take the two free ones. Upstream's `SELECTABLE` has bit 16 and is gone: what a node can be selected as says its role. Merged code that sets it by its number would call a row collapsed.
 - An accessibility tree is at most 512 deep (`A11Y_MAX_DEPTH`), since it can come from another process.
 - A frame can measure more text (`MAX_MEASURE_ENTRIES`, `MAX_MEASURE_BYTES` and `MAX_MEASURE_PENDING`). `ui.Style` is larger, and tests that hold its size have ours.
 
