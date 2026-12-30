@@ -1,0 +1,217 @@
+/// Shells in rooms, with programs that the test plays.
+namespace shell.sessions
+
+priv const COMMAND: shell.Command = shell.Command { program: "/bin/sh", folder: "/w" }
+priv const VIEWPORT: Viewport = Viewport {
+    size: shell.Size { cols: 20, rows: 4 }, colors: terminal.Colors {}
+}
+priv struct Fixture { store: SessionStore, mailbox: shell.Mailbox }
+priv fn new_fixture() -> Fixture {
+    let d = Fixture { store: SessionStore.new(), mailbox: shell.Mailbox.new() }
+    for client_slot in 0..2 { set_connected(mut d, client_slot, true) }
+    d
+}
+/// A window opens in this seat, or goes.
+priv fn set_connected(mut d: Fixture, client_slot: u64, is_there: bool) {
+    let mailbox = std.sync.Mutex.new(std.mem.replace(mut d.mailbox, shell.Mailbox.new()))
+    provide { shell.Shell.Test(mailbox) } {
+        if is_there { d.store.add_client(client_slot) } else { d.store.remove_client(client_slot) }
+    }
+    d.mailbox = std.sync.Mutex.into_inner(move mailbox)
+}
+/// The window in this seat asks for something.
+priv fn send(mut d: Fixture, client_slot: u64, body: RequestBody) {
+    let mailbox = std.sync.Mutex.new(std.mem.replace(mut d.mailbox, shell.Mailbox.new()))
+    provide { shell.Shell.Test(mailbox) } { d.store.handle_request(client_slot, core.RequestId.new(1), body) }
+    d.mailbox = std.sync.Mutex.into_inner(move mailbox)
+}
+priv fn write_output(mut d: Fixture, id: shell.Id, text: str) {
+    emit(mut d, id, .Output(std.bytes.of_str(text).view_of().to_vec()))
+}
+priv fn emit(mut d: Fixture, id: shell.Id, move event: shell.Event) {
+    let mailbox = std.sync.Mutex.new(std.mem.replace(mut d.mailbox, shell.Mailbox.new()))
+    provide { shell.Shell.Test(mailbox) } { d.store.on_shell_event(shell.ShellEvent { id, event }) }
+    d.mailbox = std.sync.Mutex.into_inner(move mailbox)
+}
+priv fn open_shell(mut d: Fixture) -> shell.Id {
+    send(mut d, 0, .Subscribe(["a"]))
+    send(mut d, 0, .Open { group: "a", command: COMMAND, stdio: .Terminal(VIEWPORT) })
+    for n in d.store.take_updates(0) { if n is .Opened { id, .. } { return id } }
+    shell.Id.new(0)
+}
+/// The text that a window shows after this.
+priv fn displayed_text(messages: Vec<ServerMessage>) -> str {
+    let t = terminal.Terminal.new(20, 4)
+    for n in messages {
+        match n {
+            .Screen { size, bytes, .. } => t = t.taking_over(size.cols, size.rows, bytes)
+            .Resized { size, .. } => t.resize(size.cols, size.rows)
+            .ShellEvent { event: .Output(bytes), .. } => t.feed(bytes)
+            _ => {}
+        }
+    }
+    t.copied(terminal.Place { line: 0, col: 0 }, terminal.Place { line: t.end(), col: 0 }).trim()
+}
+
+test "a shell runs what the window says, and a window that comes later sees what is in it" {
+    let d = new_fixture()
+    let id = open_shell(mut d)
+    let asked = d.mailbox.take_requests()
+    assert asked.len() == 1 && asked[0] is .Open { command, size, .. }
+        && command == COMMAND && size == VIEWPORT.size
+    write_output(mut d, id, "one\r\ntwo")
+    assert displayed_text(d.store.take_updates(0)) == "one\ntwo" && d.store.take_updates(1).is_empty()
+    send(mut d, 1, .Subscribe(["a"]))
+    let news = d.store.take_updates(1)
+    assert news.len() == 2 && news[0] == ServerMessage.GroupShells { group: "a", ids: [id] }
+    assert displayed_text(news) == "one\ntwo"
+    // From then on both hear the same.
+    write_output(mut d, id, "!")
+    assert d.store.take_updates(1) == d.store.take_updates(0)
+}
+test "one that can't be opened says why, and to nobody else" {
+    let d = new_fixture()
+    send(mut d, 0, .Open { group: "b", command: COMMAND, stdio: .Pipes })
+    assert d.store.take_updates(0) == [ServerMessage.Refused {
+        request_id: core.RequestId.new(1), group: "b", reason: "it can’t run programs without a terminal yet"
+    }]
+    assert d.store.take_updates(1).is_empty() && d.mailbox.take_requests().is_empty()
+}
+test "a program that asks its terminal gets one answer, whoever watches" {
+    let d = new_fixture()
+    let id = open_shell(mut d)
+    send(mut d, 1, .Subscribe(["a"]))
+    let _ = d.mailbox.take_requests()
+    write_output(mut d, id, "ab\u{1b}[6n")
+    assert d.mailbox.take_requests() == [shell.Request.Write { id, text: "\u{1b}[1;3R" }]
+}
+test "a window that can't keep up gets the screen instead" {
+    let d = new_fixture()
+    let id = open_shell(mut d)
+    let line = ""
+    for _ in 0..1000 { line.push("0123456789abcdef\r\n") }
+    for _ in 0..MAX_UNREAD_BYTES / line.len() + 2 { write_output(mut d, id, line) }
+    write_output(mut d, id, "the end")
+    let news = d.store.take_updates(0)
+    assert news.len() == 1 && news[0] is .Screen { .. } && displayed_text(news).ends_with("the end")
+    write_output(mut d, id, "!")
+    assert d.store.take_updates(0).len() == 1
+}
+priv fn viewport_of(cols: u64, rows: u64) -> Viewport {
+    Viewport { size: shell.Size { cols, rows }, colors: VIEWPORT.colors }
+}
+/// The sizes that the program was given since the last call.
+priv fn take_sizes(mut d: Fixture) -> Vec<(u64, u64)> {
+    [(size.cols, size.rows) for a in d.mailbox.take_requests() if a is .Resize { size, .. }]
+}
+test "a shell has the size of the window that somebody uses, and every window hears of it" {
+    let d = new_fixture()
+    let id = open_shell(mut d)
+    send(mut d, 1, .Subscribe(["a"]))
+    // Another window alone changes nothing.
+    send(mut d, 1, .SetViewport { id, viewport: viewport_of(40, 4) })
+    assert take_sizes(mut d).is_empty()
+    let _ = d.store.take_updates(0)
+    send(mut d, 1, .Claim(id))
+    assert take_sizes(mut d) == [(40, 4)]
+    let told: ServerMessage = .Resized { group: "a", id, size: shell.Size { cols: 40, rows: 4 } }
+    assert d.store.take_updates(0) == [told]
+    // The first one says its room again and again, and it settles.
+    send(mut d, 0, .SetViewport { id, viewport: VIEWPORT })
+    send(mut d, 0, .SetViewport { id, viewport: viewport_of(30, 4) })
+    send(mut d, 1, .SetViewport { id, viewport: viewport_of(40, 4) })
+    assert take_sizes(mut d).is_empty()
+    // Without the window that has it, it belongs to the one that is left.
+    set_connected(mut d, 1, false)
+    assert take_sizes(mut d) == [(30, 4)]
+    // A window that doesn't show it any more has no say.
+    send(mut d, 0, .Subscribe([]))
+    set_connected(mut d, 1, true)
+    send(mut d, 1, .Subscribe(["a"]))
+    send(mut d, 1, .SetViewport { id, viewport: viewport_of(25, 4) })
+    assert take_sizes(mut d) == [(25, 4)]
+}
+test "two windows of other sizes show the same, also when the size changes between the lines" {
+    let d = new_fixture()
+    let id = open_shell(mut d)
+    send(mut d, 1, .Subscribe(["a"]))
+    send(mut d, 1, .SetViewport { id, viewport: viewport_of(12, 4) })
+    write_output(mut d, id, "a line of twenty let\r\n")
+    let (first, second) = (d.store.take_updates(0), d.store.take_updates(1))
+    send(mut d, 1, .Claim(id))
+    write_output(mut d, id, "and one after that\r\n$ ")
+    send(mut d, 0, .Claim(id))
+    write_output(mut d, id, "end")
+    first.append_move(d.store.take_updates(0))
+    second.append_move(d.store.take_updates(1))
+    assert displayed_text(first) == displayed_text(second) && displayed_text(first).contains("and one after")
+}
+test "what is above the screen goes in every window" {
+    let d = new_fixture()
+    let id = open_shell(mut d)
+    send(mut d, 1, .Subscribe(["a"]))
+    write_output(mut d, id, "1\r\n2\r\n3\r\n4\r\n5\r\n6")
+    let news = d.store.take_updates(1)
+    send(mut d, 0, .Clear(id))
+    news.append_move(d.store.take_updates(1))
+    assert displayed_text(news) == "3\n4\n5\n6"
+}
+test "one that ended or was closed is gone for every window" {
+    let d = new_fixture()
+    let id = open_shell(mut d)
+    send(mut d, 1, .Subscribe(["a"]))
+    write_output(mut d, id, "bye")
+    emit(mut d, id, .Ended(.Code(1)))
+    // The one that hadn't seen it yet sees it first.
+    let news = d.store.take_updates(1)
+    assert displayed_text(news) == "bye" && news[news.len() - 1] is .ShellEvent {
+        event: .Ended(_), ..
+    } && d.store.sessions.is_empty()
+    let id = open_shell(mut d)
+    let _ = d.store.take_updates(1)
+    send(mut d, 0, .Close(id))
+    assert d.store.take_updates(1) == [ServerMessage.GroupShells { group: "a", ids: [] }]
+    assert d.mailbox.take_requests().view_of().any({ a => a == shell.Request.Close(id) })
+}
+
+/// Opens a shell in this room for the window in this seat.
+priv fn open_shell_in(mut d: Fixture, client_slot: u64, group: str) -> shell.Id {
+    send(mut d, client_slot, .Open { group: group.clone(), command: COMMAND, stdio: .Terminal(VIEWPORT) })
+    for n in d.store.take_updates(client_slot) { if n is .Opened { id, .. } { return id } }
+    shell.Id.new(0)
+}
+test "a window takes the shells that no window shows, with what is in them, and no others" {
+    let d = new_fixture()
+    send(mut d, 0, .Adopt { group: "tabs/1", from: "tabs/" })
+    assert d.store.take_updates(0) == [ServerMessage.GroupShells { group: "tabs/1", ids: [] }]
+    let (one, two) = (open_shell_in(mut d, 0, "tabs/1"), open_shell_in(mut d, 0, "tabs/1"))
+    let other = open_shell_in(mut d, 0, "chat")
+    write_output(mut d, one, "still here")
+    // The first window still shows them.
+    send(mut d, 1, .Adopt { group: "tabs/2", from: "tabs/" })
+    assert d.store.take_updates(1) == [ServerMessage.GroupShells { group: "tabs/2", ids: [] }]
+    set_connected(mut d, 1, false)
+    set_connected(mut d, 0, false)
+    assert !d.store.is_empty() && d.store.has_no_clients()
+    set_connected(mut d, 1, true)
+    send(mut d, 1, .Adopt { group: "tabs/3", from: "tabs/" })
+    let news = d.store.take_updates(1)
+    assert news[0] == ServerMessage.GroupShells {
+        group: "tabs/3", ids: [one, two]
+    } && displayed_text([news[1].clone()]) == "still here"
+    write_output(mut d, other, "x")
+    assert d.store.take_updates(1).is_empty()
+    write_output(mut d, two, "y")
+    assert d.store.take_updates(1).len() == 1
+}
+test "all shells of a kind end together, and every window hears of it" {
+    let d = new_fixture()
+    send(mut d, 0, .Subscribe(["tabs/1", "chat"]))
+    let (one, other) = (open_shell_in(mut d, 0, "tabs/1"), open_shell_in(mut d, 0, "chat"))
+    let _ = d.mailbox.take_requests()
+    send(mut d, 1, .CloseGroups("tabs/"))
+    assert d.mailbox.take_requests() == [shell.Request.Close(one)]
+    assert d.store.take_updates(0) == [ServerMessage.GroupShells { group: "tabs/1", ids: [] }]
+    write_output(mut d, other, "x")
+    assert d.store.take_updates(0).len() == 1
+}

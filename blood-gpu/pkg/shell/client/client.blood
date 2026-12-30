@@ -12,12 +12,12 @@
 namespace shell.client
 
 pub fn line() -> (
-    worker.ClientEnd<shell.sessions.Asked, shell.sessions.News>
-    std.sync.Channel<worker.WorkerEnd<shell.sessions.Asked, shell.sessions.News>>
-) { worker.open<shell.sessions.Asked, shell.sessions.News>() }
+    worker.ClientEnd<shell.sessions.Request, shell.sessions.ServerMessage>
+    std.sync.Channel<worker.WorkerEnd<shell.sessions.Request, shell.sessions.ServerMessage>>
+) { worker.open<shell.sessions.Request, shell.sessions.ServerMessage>() }
 /// How both ends greet.
 pub fn hello() -> remote.Hello {
-    remote.Hello { protocol: shell.sessions.PROTOCOL, app: shell.sessions.APP, version: "" }
+    remote.Hello { protocol: shell.sessions.PROTOCOL, app: shell.sessions.PROTOCOL_NAME, version: "" }
 }
 /// The way to the server. `me` is this program. The server is beside it, and has its place in `data`, or where the
 /// shells of the person are if that is empty. A `brief` one ends with its last window, and so do its shells.
@@ -28,63 +28,67 @@ pub fn program(me: str, data: str, brief: bool = false) -> remote.Program {
     remote.Program.next_to(me, "shell.server", words)
 }
 
-pub struct Link { priv line: worker.ClientEnd<shell.sessions.Asked, shell.sessions.News>, priv made: u64 = 0 }
-pub fn Link.new(line: worker.ClientEnd<shell.sessions.Asked, shell.sessions.News>) -> Link {
+pub struct Link {
+    priv line: worker.ClientEnd<shell.sessions.Request, shell.sessions.ServerMessage>, priv made: u64 = 0
+}
+pub fn Link.new(line: worker.ClientEnd<shell.sessions.Request, shell.sessions.ServerMessage>) -> Link {
     Link { line: line.clone() }
 }
-priv fn Link.ask(mut l: Link, move ask: shell.sessions.Ask) -> core.RequestId {
+priv fn Link.ask(mut l: Link, move ask: shell.sessions.RequestBody) -> core.RequestId {
     l.made += 1
     let ticket = core.RequestId.new(l.made)
     // What isn't answered and can't get lost waits for room.
     if ask is .Open { .. } | .Write { .. } {
-        l.line.send(shell.sessions.Asked { ticket, ask: move ask }, { late => refused(late, BUSY) })
-    } else { l.line.send_latest(shell.sessions.Asked { ticket, ask: move ask }, { old => joins(old) }) }
+        l.line.send(shell.sessions.Request { request_id: ticket, body: move ask }, { late => refused(late, BUSY) })
+    } else { l.line.send_latest(shell.sessions.Request { request_id: ticket, body: move ask }, { old => joins(old) }) }
     ticket
 }
 /// Nothing but a size takes the place of an earlier one.
-priv fn joins(_old: shell.sessions.Asked) -> bool { false }
+priv fn joins(_old: shell.sessions.Request) -> bool { false }
 /// Waits until everything so far has arrived, but not after `until`, in the clock's milliseconds.
 pub fn Link.settle(l: Link, until: u64) -> bool needs { std.sys.Clock } {
     // It never had to start.
     if l.made == 0 { return true }
-    l.line.flush(until, { round => shell.sessions.Asked { ticket: .new(0), ask: .Settle(round) } })
+    l.line.flush(until, { round => shell.sessions.Request { request_id: .new(0), body: .Flush(round) } })
 }
 priv const BUSY: str = "there is too much to do"
 /// The answer to one that starts a program. What was typed and got lost is told as such by `Pending`.
-priv fn refused(asked: shell.sessions.Asked, why: str) -> shell.sessions.News {
-    match asked.ask {
-        .Open { room, .. } => .Refused { ticket: asked.ticket, room: room.clone(), why: why.clone() }
-        .Write { id, text } => .Did { room: "", id, event: .InputDropped(text.len()) }
-        .Fit { id, .. } | .Claim(id) | .Clear(id) | .Close(id) | .Look(id) => {
-            .Did { room: "", id, event: .InputDropped(0) }
+priv fn refused(asked: shell.sessions.Request, why: str) -> shell.sessions.ServerMessage {
+    match asked.body {
+        .Open { group: room, .. } => .Refused { request_id: asked.request_id, group: room.clone(), reason: why.clone() }
+        .Write { id, text } => .ShellEvent { group: "", id, event: .InputDropped(text.len()) }
+        .SetViewport { id, .. } | .Claim(id) | .Clear(id) | .Close(id) | .QueryForeground(id) => {
+            .ShellEvent { group: "", id, event: .InputDropped(0) }
         }
-        .Watch(_) | .Adopt { .. } | .End(_) | .Settle(_) => .All { room: "", ids: [] }
+        .Subscribe(_) | .Adopt { .. } | .CloseGroups(_) | .Flush(_) => .GroupShells { group: "", ids: [] }
     }
 }
 
-pub layer Keeper(held: view Mutex<Link>): shell.sessions.Keeper {
-    fn open(room: str, command: shell.Command, over: shell.sessions.Over) -> core.RequestId {
-        held.with { mut l => l.ask(.Open { room: room.clone(), command: command.clone(), over }) }
+pub layer Keeper(held: view Mutex<Link>): shell.sessions.Sessions {
+    fn open(room: str, command: shell.Command, over: shell.sessions.Stdio) -> core.RequestId {
+        held.with { mut l => l.ask(.Open { group: room.clone(), command: command.clone(), stdio: over }) }
     }
     fn write(id: shell.Id, text: str) { let _ = held.with { mut l => l.ask(.Write { id, text: text.clone() }) } }
     /// Only the last of these counts.
-    fn fit(id: shell.Id, fit: shell.sessions.Fit) {
+    fn viewport(id: shell.Id, fit: shell.sessions.Viewport) {
         held.with { mut l =>
-            l.line.send_latest(shell.sessions.Asked { ticket: .new(0), ask: .Fit { id, fit } }, { old =>
-                old.ask is .Fit { id: before, .. } && before == id
+            l.line.send_latest(shell.sessions.Request {
+                request_id: .new(0), body: .SetViewport { id, viewport: fit }
+            }, { old =>
+                old.body is .SetViewport { id: before, .. } && before == id
             })
         }
     }
     fn claim(id: shell.Id) { let _ = held.with { mut l => l.ask(.Claim(id)) } }
     fn clear(id: shell.Id) { let _ = held.with { mut l => l.ask(.Clear(id)) } }
     fn close(id: shell.Id) { let _ = held.with { mut l => l.ask(.Close(id)) } }
-    fn look(id: shell.Id) { let _ = held.with { mut l => l.ask(.Look(id)) } }
-    fn watch(rooms: Vec<str>) { let _ = held.with { mut l => l.ask(.Watch(rooms.clone())) } }
+    fn query_foreground(id: shell.Id) { let _ = held.with { mut l => l.ask(.QueryForeground(id)) } }
+    fn subscribe(rooms: Vec<str>) { let _ = held.with { mut l => l.ask(.Subscribe(rooms.clone())) } }
     fn adopt(room: str, from: str) {
-        let _ = held.with { mut l => l.ask(.Adopt { room: room.clone(), from: from.clone() }) }
+        let _ = held.with { mut l => l.ask(.Adopt { group: room.clone(), from: from.clone() }) }
     }
-    fn end(from: str) { let _ = held.with { mut l => l.ask(.End(from.clone())) } }
-    fn take() -> Vec<shell.sessions.News> { held.with { mut l => l.line.take_events() } }
+    fn close_groups(from: str) { let _ = held.with { mut l => l.ask(.CloseGroups(from.clone())) } }
+    fn take_messages() -> Vec<shell.sessions.ServerMessage> { held.with { mut l => l.line.take_events() } }
 }
 
 /// What is lost when the server is: its shells are gone with it.
@@ -97,73 +101,82 @@ priv struct Pending {
 priv fn Pending.room(b: Pending, id: shell.Id) -> str {
     if b.running.find_index({ r => r.0 == id }) is .Some(i) { b.running[i].1.clone() } else { "" }
 }
-impl remote.ReconnectState<shell.sessions.Asked, shell.sessions.News> for Pending {
-    fn on_sent(mut b: Self, job: shell.sessions.Asked) {
-        match job.ask {
-            .Open { room, .. } => b.opens.push((job.ticket, room.clone()))
-            .Watch(rooms) => b.watches = rooms.clone()
-            .Adopt { room, .. } => if !b.watches.contains(room) { b.watches.push(room.clone()) }
-            .Settle(round) => b.round = round
-            .Write { .. } | .Fit { .. } | .Claim(_) | .Clear(_) | .Close(_) | .Look(_) | .End(_) => {}
+impl remote.ReconnectState<shell.sessions.Request, shell.sessions.ServerMessage> for Pending {
+    fn on_sent(mut b: Self, job: shell.sessions.Request) {
+        match job.body {
+            .Open { group: room, .. } => b.opens.push((job.request_id, room.clone()))
+            .Subscribe(rooms) => b.watches = rooms.clone()
+            .Adopt { group: room, .. } => if !b.watches.contains(room) { b.watches.push(room.clone()) }
+            .Flush(round) => b.round = round
+            .Write {
+                ..
+            } | .SetViewport { .. } | .Claim(_) | .Clear(_) | .Close(_) | .QueryForeground(_) | .CloseGroups(_) => {}
         }
     }
-    fn on_event(mut b: Self, event: shell.sessions.News) {
+    fn on_event(mut b: Self, event: shell.sessions.ServerMessage) {
         match event {
-            .Opened { ticket, room, id } => {
+            .Opened { request_id: ticket, group: room, id } => {
                 b.opens.retain { o => o.0 != ticket }
                 b.running.push((id, room.clone()))
             }
-            .Refused { ticket, .. } => b.opens.retain { o => o.0 != ticket }
-            .All { room, ids } => {
+            .Refused { request_id: ticket, .. } => b.opens.retain { o => o.0 != ticket }
+            .GroupShells { group: room, ids } => {
                 b.running.retain { r => r.1 != room }
                 for id in ids { b.running.push((id, room.clone())) }
             }
-            .Did { id, event: .Ended(_) | .Failed(_) | .ServerLost, .. } => b.running.retain { r => r.0 != id }
-            .Did { .. } | .Screen { .. } | .Resized { .. } => {}
+            .ShellEvent { id, event: .Ended(_) | .Failed(_) | .ServerLost, .. } => b.running.retain { r => r.0 != id }
+            .ShellEvent { .. } | .Screen { .. } | .Resized { .. } => {}
         }
     }
-    fn reject_unsent(mut b: Self, job: shell.sessions.Asked, why: remote.RequestError) -> Vec<shell.sessions.News> {
-        match job.ask {
+    fn reject_unsent(
+        mut b: Self, job: shell.sessions.Request, why: remote.RequestError
+    ) -> Vec<shell.sessions.ServerMessage> {
+        match job.body {
             .Open { .. } => [refused(job, match why {
                 .Disconnected => "the program that runs shells is gone"
                 .VersionMismatch => "the program that runs shells is another version"
                 .TooLong => "there is too much in it"
             })]
-            .Write { id, text } => [shell.sessions.News.Did { room: b.room(id), id, event: .InputDropped(text.len()) }]
-            .Watch(rooms) => {
+            .Write { id, text } => [
+                shell.sessions.ServerMessage.ShellEvent { group: b.room(id), id, event: .InputDropped(text.len()) }
+            ]
+            .Subscribe(rooms) => {
                 b.watches = rooms.clone()
                 []
             }
-            .Adopt { room, .. } => {
+            .Adopt { group: room, .. } => {
                 if !b.watches.contains(room) { b.watches.push(room.clone()) }
-                [shell.sessions.News.All { room: room.clone(), ids: [] }]
+                [shell.sessions.ServerMessage.GroupShells { group: room.clone(), ids: [] }]
             }
-            .Fit { .. } | .Claim(_) | .Clear(_) | .Close(_) | .Look(_) | .End(_) | .Settle(_) => []
+            .SetViewport {
+                ..
+            } | .Claim(_) | .Clear(_) | .Close(_) | .QueryForeground(_) | .CloseGroups(_) | .Flush(_) => []
         }
     }
-    fn fail_all(mut b: Self, why: remote.RequestError) -> Vec<shell.sessions.News> {
-        let out: Vec<shell.sessions.News> = [
-            .Did { room: r.1.clone(), id: r.0, event: .ServerLost }
+    fn fail_all(mut b: Self, why: remote.RequestError) -> Vec<shell.sessions.ServerMessage> {
+        let out: Vec<shell.sessions.ServerMessage> = [
+            .ShellEvent { group: r.1.clone(), id: r.0, event: .ServerLost }
             for r in std.mem.take(mut b.running)
         ]
         for o in std.mem.take(mut b.opens) {
-            out.push(.Refused { ticket: o.0, room: o.1.clone(), why: "the program that runs shells is gone" })
+            out.push(.Refused { request_id: o.0, group: o.1.clone(), reason: "the program that runs shells is gone" })
         }
         out
     }
-    fn jobs_after_reconnect(b: Self) -> Vec<shell.sessions.Asked> {
-        let out: Vec<shell.sessions.Asked> = []
+    fn jobs_after_reconnect(b: Self) -> Vec<shell.sessions.Request> {
+        let out: Vec<shell.sessions.Request> = []
         if !b.watches.is_empty() {
-            out.push(shell.sessions.Asked { ticket: .new(0), ask: .Watch(b.watches.clone()) })
+            out.push(shell.sessions.Request { request_id: .new(0), body: .Subscribe(b.watches.clone()) })
         }
-        if b.round > 0 { out.push(shell.sessions.Asked { ticket: .new(0), ask: .Settle(b.round) }) }
+        if b.round > 0 { out.push(shell.sessions.Request { request_id: .new(0), body: .Flush(b.round) }) }
         out
     }
 }
 /// Passes on what comes through the line until it is closed. The first stream is in `first`. If that is empty, the
 /// program starts with the first thing that is asked of it.
 pub fn reach(
-    way: std.sync.Channel<worker.WorkerEnd<shell.sessions.Asked, shell.sessions.News>>, program: remote.Program
+    way: std.sync.Channel<worker.WorkerEnd<shell.sessions.Request, shell.sessions.ServerMessage>>
+    program: remote.Program
     first: std.sync.Channel<remote.Connection>
 ) needs { remote.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
     remote.run_proxy_worker(way, program, hello(), first, Pending {})

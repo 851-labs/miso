@@ -53,7 +53,7 @@ fn serve(place: remote.daemon.Daemon, brief: bool) -> u8 needs {
         .Err(e) => return gives_up("shells can’t run: $e")
     }
     defer shell.live.Hub.close(move hub)
-    let shells = std.sync.Mutex.new(shell.sessions.Shells.new())
+    let shells = std.sync.Mutex.new(shell.sessions.SessionStore.new())
     defer close_shells(move shells)
     let listener = match move (try place.listen()) { .Ok(fd) => move fd, .Err(e) => return gives_up(e.reason) }
     defer std.sys.Net.close_quiet(move listener)
@@ -75,29 +75,29 @@ fn serve(place: remote.daemon.Daemon, brief: bool) -> u8 needs {
     }
     0
 }
-priv fn close_shells(move shells: std.sync.Mutex<shell.sessions.Shells>) {
+priv fn close_shells(move shells: std.sync.Mutex<shell.sessions.SessionStore>) {
     let _ = std.sync.Mutex.into_inner(move shells)
 }
 /// Returns once nobody needs this server any more.
 priv fn linger(
-    shells: std.sync.Mutex<shell.sessions.Shells>, brief: bool, is_old: std.sync.Atomic<bool>
+    shells: std.sync.Mutex<shell.sessions.SessionStore>, brief: bool, is_old: std.sync.Atomic<bool>
 ) needs { std.tasks.Tasks } {
     let idle: u64 = 0
     while idle < LINGER && !is_old.load(.SeqCst) {
         std.tasks.sleep(std.time.millis(LOOK_MS)) ?? return
-        let is_idle = shells.with { s => s.is_alone() && (brief || s.is_empty()) }
+        let is_idle = shells.with { s => s.has_no_clients() && (brief || s.is_empty()) }
         idle = if is_idle { idle + 1 } else { 0 }
     }
 }
 /// Serves one window after the other.
 priv fn greet_guests(
-    hello: remote.Hello, shells: std.sync.Mutex<shell.sessions.Shells>, hub: shell.live.Hub, own: shell.Command
+    hello: remote.Hello, shells: std.sync.Mutex<shell.sessions.SessionStore>, hub: shell.live.Hub, own: shell.Command
     listener: std.os.Fd, seat: u64, is_old: std.sync.Atomic<bool>
 ) needs { std.sys.Net, std.tasks.Tasks, std.os.Libc, remote.ProcessStarter, Bells } {
     remote.daemon.accept_clients(
         listener, hello
         { move stream =>
-            shells.with { mut s => s.join(seat) }
+            shells.with { mut s => s.add_client(seat) }
             provide { Seat(seat) } {
                 remote.serve_requests(
                     move stream, shorter
@@ -105,7 +105,7 @@ priv fn greet_guests(
                         answer(hub, shells, own, seat, move asked)
                         true
                     }
-                    { => shells.with { mut s => (s.round(seat), s.take(seat)) } }
+                    { => shells.with { mut s => (s.flush_id(seat), s.take_updates(seat)) } }
                 )
             }
             leave(hub, shells, seat)
@@ -117,40 +117,42 @@ priv fn greet_guests(
     )
 }
 priv fn answer(
-    hub: shell.live.Hub, shells: std.sync.Mutex<shell.sessions.Shells>, own: shell.Command, seat: u64
-    move asked: shell.sessions.Asked
+    hub: shell.live.Hub, shells: std.sync.Mutex<shell.sessions.SessionStore>, own: shell.Command, seat: u64
+    move asked: shell.sessions.Request
 ) needs { Bells } {
-    let shell.sessions.Asked { ticket, ask } = move asked
-    let settles = ask is .Settle(_)
-    let ask: shell.sessions.Ask = match move ask {
-        .Open { room, command, over } => .Open { room, command: shell.live.or_own(command, own), over }
+    let shell.sessions.Request { request_id: ticket, body: ask } = move asked
+    let settles = ask is .Flush(_)
+    let ask: shell.sessions.RequestBody = match move ask {
+        .Open { group: room, command, stdio: over } => .Open {
+            group: room, command: shell.live.or_own(command, own), stdio: over
+        }
         other => other
     }
-    provide { shell.live.Programs(hub) } { shells.with { mut s => s.ask(seat, ticket, ask) } }
+    provide { shell.live.Programs(hub) } { shells.with { mut s => s.handle_request(seat, ticket, ask) } }
     if settles { Bells.ring(seat) }
     ring_all(shells)
 }
-priv fn leave(hub: shell.live.Hub, shells: std.sync.Mutex<shell.sessions.Shells>, seat: u64) needs { Bells } {
-    provide { shell.live.Programs(hub) } { shells.with { mut s => s.leave(seat) } }
+priv fn leave(hub: shell.live.Hub, shells: std.sync.Mutex<shell.sessions.SessionStore>, seat: u64) needs { Bells } {
+    provide { shell.live.Programs(hub) } { shells.with { mut s => s.remove_client(seat) } }
     ring_all(shells)
 }
 /// Passes on what the programs do, until its task is cancelled.
-priv fn pass_on(hub: shell.live.Hub, shells: std.sync.Mutex<shell.sessions.Shells>) needs { Bells } {
+priv fn pass_on(hub: shell.live.Hub, shells: std.sync.Mutex<shell.sessions.SessionStore>) needs { Bells } {
     provide { shell.live.Programs(hub) } { hear_all(shells) }
 }
-priv fn hear_all(shells: std.sync.Mutex<shell.sessions.Shells>) needs { Bells, shell.Shell } {
+priv fn hear_all(shells: std.sync.Mutex<shell.sessions.SessionStore>) needs { Bells, shell.Shell } {
     while Bells.wait_output() {
-        for h in move shell.Shell.take_events() { shells.with { mut s => s.hear(move h) } }
+        for h in move shell.Shell.take_events() { shells.with { mut s => s.on_shell_event(move h) } }
         ring_all(shells)
     }
 }
-priv fn ring_all(shells: std.sync.Mutex<shell.sessions.Shells>) needs { Bells } {
-    for seat in shells.with({ s => s.waiting() }) { Bells.ring(seat) }
+priv fn ring_all(shells: std.sync.Mutex<shell.sessions.SessionStore>) needs { Bells } {
+    for seat in shells.with({ s => s.clients_with_updates() }) { Bells.ring(seat) }
 }
 /// Instead of a screen that is too long for the stream.
-priv fn shorter(n: shell.sessions.News) -> shell.sessions.News {
+priv fn shorter(n: shell.sessions.ServerMessage) -> shell.sessions.ServerMessage {
     match n {
-        .Screen { room, id, size, .. } => .Screen { room: room.clone(), id, size, bytes: [] }
-        .Opened { .. } | .Refused { .. } | .All { .. } | .Resized { .. } | .Did { .. } => n.clone()
+        .Screen { group: room, id, size, .. } => .Screen { group: room.clone(), id, size, bytes: [] }
+        .Opened { .. } | .Refused { .. } | .GroupShells { .. } | .Resized { .. } | .ShellEvent { .. } => n.clone()
     }
 }
