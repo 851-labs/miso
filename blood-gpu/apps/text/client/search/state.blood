@@ -1,0 +1,145 @@
+/// What the search remembers, and what can happen to it.
+namespace miso_text.client.search
+
+pub enum Msg {
+    Find(kit.FindMsg)
+    /// The results: a folder of the tree is a file here, and what is in it are the matches.
+    Tree(kit.tree.Msg)
+    Responses(Vec<miso_text.shared.search.Response>)
+    /// The pause with this number is over. It counts only if it is the last one.
+    PauseEnded(u64)
+    /// This search takes long enough to say so.
+    ShowProgress(core.RequestId)
+    /// The whole project again, and not only a folder.
+    ClearFolder
+    Leave
+}
+pub enum Out {
+    /// Goes to a match. With `pin` its tab stays, and with `focuses_text` the keyboard goes there too.
+    Show { to: miso_text.client.document.CaretPosition, pin: bool, focuses_text: bool }
+    /// The keyboard goes to the field.
+    FocusField
+    /// The keyboard goes back to the text.
+    Leave
+}
+/// What the search needs to know of the window. `edit_count` counts the edits of all files.
+@derive(Copy) pub struct WindowInfo { pub edit_count: u64, pub is_visible: bool, pub icons: file_icons.IconSet }
+
+/// What a search is for: other words, or the same ones after a file changed. The results of the second replace those
+/// on screen when all of them are there.
+@derive(Copy, Eq) enum SearchKind { New, Refresh }
+
+pub struct State {
+    /// The project that is searched.
+    priv root: str = ""
+    priv find: kit.FindState = kit.FindState.new()
+    /// Only files in this folder are searched, or "" for all.
+    priv folder: str = ""
+    priv tree: kit.tree.State = kit.tree.State.new(
+        "Results", kit.tree.Options {
+            allows_multiple: false, can_rename: false, can_drag: false, keeps_order: true, empty_text: ""
+        }
+    )
+    /// What the tree shows, and how many matches that are.
+    priv files: Vec<miso_text.shared.search.FileMatches> = []
+    priv match_count: u64 = 0
+    priv icons: file_icons.IconSet = .Pierre
+    /// What the search on screen left out, once it is done.
+    priv omission: Option<miso_text.shared.search.Omission> = .None
+    priv has_failed: bool = false
+
+    /// The last search that was sent, and what it is for while it runs.
+    priv request_id: Option<core.RequestId> = .None
+    priv running: Option<SearchKind> = .None
+    priv is_slow: bool = false
+    /// Some of what the running search found is on screen.
+    priv shows_running: bool = false
+    /// What a refresh has found so far.
+    priv refreshed_files: Vec<miso_text.shared.search.FileMatches> = []
+
+    /// The search that is sent after the pause.
+    priv next: Option<SearchKind> = .None
+    priv pause_count: u64 = 0
+    priv is_pause_over: bool = false
+    /// Files have changed since the last search.
+    priv is_outdated: bool = false
+    priv needs_stop: bool = false
+    priv responses: Vec<miso_text.shared.search.Response> = []
+    /// Return was pressed before there was a result: the first one gets the keyboard.
+    priv goes_to_first: bool = false
+    /// The edits and the files with unsaved text that the last search knew of.
+    priv seen_edit_count: u64 = 0
+    priv seen_unsaved_paths: Vec<str> = []
+    priv vim_keys: miso_text.client.list_keys.State = miso_text.client.list_keys.State.new()
+}
+pub fn State.new() -> State { State {} }
+
+/// Where the field takes the keyboard. The window draws all of it at `at`.
+pub fn field_id(at: ui.Id) -> ui.Id {
+    kit.find_field_focus_id(at.child("page").child("query").child("at").child("find").child("all"))
+}
+/// The results that show. For tests of the window.
+pub fn State.files(s: State) -> view Vec<miso_text.shared.search.FileMatches> { s.files }
+pub fn State.folder(s: State) -> view str { s.folder }
+
+fn State.has_text(s: State) -> bool { !s.find.to_query().text.is_empty() }
+
+/// The line under the field.
+pub fn State.status(s: State) -> str {
+    if !s.has_text() { return "" }
+    if s.has_failed { return "The search stopped. Return tries again." }
+    let is_waiting = s.running is .Some(.New) && !s.shows_running
+    if is_waiting && s.is_slow { return "Searching…" }
+    let found = counted(s.files.len(), "file")
+    let some = "${counted(s.match_count, "result")} in $found"
+    match s.omission {
+        .None => if s.files.is_empty() { "" } else { some }
+        .Some(.Nothing) => if s.files.is_empty() { "No results" } else { some }
+        .Some(.MoreMatches) => "The first ${counted(s.match_count, "result")}, in $found"
+        .Some(.MoreFiles) => if s.files.is_empty() { "No results. Some files weren’t read." } else {
+            "$some, some not read"
+        }
+    }
+}
+priv fn counted(n: u64, what: str) -> str { "${kit.format_thousands(n.to_i64())} $what${if n == 1 { "" } else { "s" }}" }
+
+/// The rows for these files.
+fn State.folder_contents(s: State, files: [miso_text.shared.search.FileMatches]) -> Vec<kit.tree.FolderContents> {
+    [
+        kit.tree.FolderContents {
+            folder: kit.tree.Node {
+                symbol: s.icons.file_icon(text_rules.file_name(f.path)), detail: text_rules.parent_folder(f.path)
+                count: f.matches.len(), ..kit.tree.Node.folder(f.path, text_rules.file_name(f.path))
+            }
+            children: [
+                kit.tree.Node {
+                    has_symbol: false, highlight: .Some((f.matches[i].excerpt_start, f.matches[i].excerpt_end))
+                    ..kit.tree.Node.file(match_id(f.path, i), f.matches[i].excerpt.replace("\t", " "))
+                } for i in 0..f.matches.len()
+            ]
+        } for f in files
+    ]
+}
+/// A match keeps its id when lines come and go above it.
+fn match_id(path: str, i: u64) -> str { "$path\n$i" }
+/// Where the match with this id is. A file has no position.
+fn State.position_of(s: State, id: str) -> Option<miso_text.client.document.CaretPosition> {
+    let parts = id.split("\n")
+    if parts.len() != 2 { return .None }
+    let i = std.num.parse_u64(parts[1]) ?? return .None
+    let file = s.files.find_index({ f => f.path == parts[0] })?
+    if i >= s.files[file].matches.len() { return .None }
+    let m: view text.LineMatch = s.files[file].matches[i]
+    .Some(miso_text.client.document.CaretPosition {
+        path: parts[0].clone(), line: m.line, col: m.start, length: m.end - m.start
+    })
+}
+
+/// What takes the keyboard in the results.
+pub fn State.focus_id(s: State) -> ui.Id { s.tree.focus_id() }
+/// Where the chosen row and the row of a file are in the box of the results. For tests of the window.
+pub fn State.selected_top(s: State, now: u64) -> Option<f32> {
+    let all = s.tree.selected_ids()
+    if all.is_empty() { .None } else { s.tree.top_of_id(all[0], now) }
+}
+pub fn State.file_top(s: State, path: str, now: u64) -> Option<f32> { s.tree.top_of_id(path, now) }

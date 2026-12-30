@@ -28,6 +28,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
 | The terminal of Miso Text | `apps/text/client/terminal_panel` |
 | Going to where a name comes from in Miso Text, and back | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/symbols` reads the code and knows the answers |
+| Finding words in all files of a project in Miso Text | `apps/text/client/search`, which asks with `apps/text/shared/search`. `apps/text/server/search` goes through the files, and `pkg/text/find_lines.blood` finds the lines. The pages of the sidebar are in `apps/text/client/sidebar.blood` |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/breadcrumbs` the path over them |
 | The windows of the terminal | `apps/blocks/plugins/terminal/client`. `pkg/shell/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
