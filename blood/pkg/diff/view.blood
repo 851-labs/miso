@@ -10,6 +10,8 @@ struct VisibleRow {
     first: bool
     last: bool
     y: f32
+    /// What shows of it, from `clip_y` on, if that isn't all.
+    clip: Option<(f32, f32)>
     run: kit.cells.TextRun
 }
 
@@ -18,6 +20,7 @@ fn State.lay_out_rows<Msg2>(s: State, mut v: ui.View<Msg2>, down: f32, across: f
     let out: Vec<VisibleRow> = []
     let panes = s.panes()
     for r in s.visible_rows(down) {
+        if s.heights.height(r) <= 0.0 { continue }
         for pane in panes {
             let .Some(line) = s.rows[r].line_on(pane.side) else { continue }
             let file = s.rows[r].file.to_u64()
@@ -30,18 +33,24 @@ fn State.lay_out_rows<Msg2>(s: State, mut v: ui.View<Msg2>, down: f32, across: f
                 scroll_x: across - under, w: pane.w - pane.code + under, char_width: s.frame.letter
                 tab_width: s.options.tab_width
             }
-            let top = s.heights.top(r) - down
+            let (shown_top, shown_end) = (s.heights.top(r) - down, s.heights.top(r + 1) - down)
+            let cut_top = s.cut_top(r)
+            let top = shown_top - (cut_top ?? 0.0)
             s.measured(file, line) { m =>
                 // The rows above can be many.
                 for i in (std.num.max(0.0 - top, 0.0) / LINE_HEIGHT).to_u64()..m.rows.starts.len() {
                     let y = top + i.to_f32() * LINE_HEIGHT
                     if y >= s.frame.h { break }
                     if y + LINE_HEIGHT <= 0.0 { continue }
+                    let clip: Option<(f32, f32)> = if cut_top is .None { .None } else {
+                        .Some((std.num.max(y, shown_top), std.num.min(y + LINE_HEIGHT, shown_end)))
+                    }
+                    if clip is .Some((a, b)) && b <= a { continue }
                     let p = m.visible_part(i, seen)
                     let words = s.files[file].file.lines[line].text[p.from.byte..p.to]
                     let run = kit.cells.TextRun.layout(mut v, words, p, spans, seen)
                     let last = i + 1 == m.rows.starts.len()
-                    out.push(VisibleRow { pane, file, line, first: i == 0, last, y, run: move run })
+                    out.push(VisibleRow { pane, file, line, first: i == 0, last, y, clip, run: move run })
                 }
             }
         }
@@ -56,9 +65,13 @@ fn State.visible_rows(s: State, down: f32) -> std.Range {
 /// Draws it, `w` by `h`, in the open container.
 pub fn State.draw(s: State, p: kit.Palette, mut v: ui.View<Msg>, w: f32, h: f32) {
     let now = v.now_ns
-    let frame = Frame { w, h, letter: kit.cells.CodeFont {}.char_width(mut v) }
+    let frame = Frame { w, h, letter: kit.cells.CodeFont {}.char_width(mut v), is_animated: v.springs.pref is .Full }
     if frame != s.frame { v.tell_first(.Resized(frame)) }
     if s.is_coloring() { v.tell(.ContinueColors) }
+    if !s.motions.is_empty() {
+        v.tell(.StepMotions)
+        v.keep_moving()
+    }
     if s.scroll_y.is_animating(now) || s.scroll_x.is_animating(now) { v.keep_moving() }
     let down = ui.engine.on_pixels(s.scroll_y.offset(now))
     let across = ui.engine.on_pixels(s.scroll_x.offset(now))
@@ -89,6 +102,7 @@ pub fn State.draw(s: State, p: kit.Palette, mut v: ui.View<Msg>, w: f32, h: f32)
     if under { s.paint_background(mut v, p, down, .Strip) }
     s.paint_numbers(mut v, p, seen)
     s.paint_words(mut v, p, down)
+    s.draw_partial_rows(mut v, p, seen, down)
     v.end(move beside)
     s.set_pointer_shapes(mut v, down)
     v.end(move code)
@@ -163,6 +177,7 @@ priv fn State.paint_background(s: State, mut v: ui.View<Msg>, p: kit.Palette, do
     let picked = s.line_selection
     for r in s.visible_rows(down) {
         let (y, h) = (s.heights.top(r) - down, s.heights.height(r))
+        if h <= 0.0 { continue }
         let .Code { .. } = s.rows[r].kind else {
             // The blur is only for code.
             if part == .Strip {
@@ -197,28 +212,53 @@ priv fn State.paint_background(s: State, mut v: ui.View<Msg>, p: kit.Palette, do
 }
 /// The numbers and signs beside the code.
 priv fn State.paint_numbers(s: State, mut v: ui.View<Msg>, p: kit.Palette, seen: Vec<VisibleRow>) {
+    for r in seen { if r.first && r.clip is .None { s.paint_number(mut v, p, r, r.y) } }
+}
+/// The numbers and words of rows of which only a part shows.
+priv fn State.draw_partial_rows(s: State, mut v: ui.View<Msg>, p: kit.Palette, seen: Vec<VisibleRow>, down: f32) {
+    for i in 0..seen.len() {
+        let r: view VisibleRow = seen[i]
+        let .Some(shown) = r.clip else { continue }
+        if !r.first { continue }
+        clipped(mut v, "number-$i", s.frame.w, shown) { mut v, top => s.paint_number(mut v, p, r, r.y - top) }
+    }
+    for part in s.partial_rows {
+        let y = s.heights.top(part.row) - down
+        clipped(mut v, "words-${part.row}", s.frame.w, (y, y + s.heights.height(part.row))) { mut v, top =>
+            s.paint_row_words(mut v, p, part.row, y - part.cut_top - top, s.full_heights[part.row])
+        }
+    }
+}
+/// Draws in a box as high as what shows of a row that comes or goes. `body` gets where that box begins.
+priv fn clipped<M>(mut v: ui.View<M>, key: str, w: f32, shown: (f32, f32), body: (mut ui.View<M>, f32) -> ()) {
+    // A box can't begin over the top.
+    let top = std.num.max(shown.0, 0.0)
+    if shown.1 <= top { return }
+    let at = ui.Rect.new(0.0, top, w, shown.1 - top)
+    kit.place_styled(mut v, key, at, ui.Style { clip_children: true, blocks_input: false }) { mut v =>
+        body(mut v, top)
+    }
+}
+priv fn State.paint_number(s: State, mut v: ui.View<Msg>, p: kit.Palette, r: VisibleRow, y: f32) {
     let font = kit.cells.font()
     let one = s.number_width()
-    for r in seen {
-        if !r.first { continue }
-        let l: view Line = s.files[r.file].file.lines[r.line]
-        let ink = if tint(l.change, p) is .Some(ink) { ui.Color.over_srgb(p.tertiary, ink, 0.6) } else { p.tertiary }
-        let columns: Vec<u64> = match r.pane.side { .Both => [l.old, l.new], .Old => [l.old], .New => [l.new] }
-        for i in 0..columns.len() {
-            if columns[i] == 0 { continue }
-            kit.gutter_row(mut v, kit.GutterRow {
-                x: r.pane.x + EDGE_PADDING + i.to_f32() * (
-                    one + NUMBER_GAP
-                ), y: r.y, w: one, h: LINE_HEIGHT, font, color: ink
-                number: .Some(columns[i])
-            }, p)
-        }
-        if tint(l.change, p) is .Some(ink) {
-            let x = r.pane.x + r.pane.code - s.frame.letter * 1.5
-            let _ = v.paint_text(sign(l.change), ui.PaintText {
-                at: ui.Rect.new(x, r.y, s.frame.letter + 8.0, LINE_HEIGHT), color: ink, font
-            })
-        }
+    let l: view Line = s.files[r.file].file.lines[r.line]
+    let ink = if tint(l.change, p) is .Some(ink) { ui.Color.over_srgb(p.tertiary, ink, 0.6) } else { p.tertiary }
+    let columns: Vec<u64> = match r.pane.side { .Both => [l.old, l.new], .Old => [l.old], .New => [l.new] }
+    for i in 0..columns.len() {
+        if columns[i] == 0 { continue }
+        kit.gutter_row(mut v, kit.GutterRow {
+            x: r.pane.x + EDGE_PADDING + i.to_f32() * (
+                one + NUMBER_GAP
+            ), y, w: one, h: LINE_HEIGHT, font, color: ink
+            number: .Some(columns[i])
+        }, p)
+    }
+    if tint(l.change, p) is .Some(ink) {
+        let x = r.pane.x + r.pane.code - s.frame.letter * 1.5
+        let _ = v.paint_text(sign(l.change), ui.PaintText {
+            at: ui.Rect.new(x, y, s.frame.letter + 8.0, LINE_HEIGHT), color: ink, font
+        })
     }
 }
 
@@ -226,29 +266,35 @@ priv fn State.paint_numbers(s: State, mut v: ui.View<Msg>, p: kit.Palette, seen:
 priv fn State.paint_code(
     s: State, mut v: ui.View<Msg>, p: kit.Palette, seen: Vec<VisibleRow>, pane: Pane, across: f32
 ) {
-    let chosen = if p.is_key && s.focused { p.text_selection } else { p.text_selection_inactive }
-    for r in seen {
+    for r in seen { if r.pane.side == pane.side && r.clip is .None { s.paint_code_row(mut v, p, r, across, r.y) } }
+    for i in 0..seen.len() {
+        let r: view VisibleRow = seen[i]
+        let .Some(shown) = r.clip else { continue }
         if r.pane.side != pane.side { continue }
-        let l: view Line = s.files[r.file].file.lines[r.line]
-        if tint(l.change, p) is .Some(ink) {
-            for part in s.files[r.file].colors.words_of(r.line) {
-                let (a, b) = (std.num.max(part.from, r.run.lo), std.num.min(part.to, r.run.hi))
-                if a >= b { continue }
-                let x = r.run.x_of(a)
-                let at = ui.Rect.new(x - across, r.y + 1.0, r.run.x_of(b) - x, LINE_HEIGHT - 2.0)
-                let fill = ink.scale_alpha(tint_opacity(p) * 1.8)
-                let _ = v.paint_rect(ui.PaintRect { at, fill, radius: p.clamped_radius(3.0) })
-            }
+        clipped(mut v, "code-$i", pane.w, shown) { mut v, top => s.paint_code_row(mut v, p, r, across, r.y - top) }
+    }
+}
+priv fn State.paint_code_row(s: State, mut v: ui.View<Msg>, p: kit.Palette, r: VisibleRow, across: f32, y: f32) {
+    let chosen = if p.is_key && s.focused { p.text_selection } else { p.text_selection_inactive }
+    let l: view Line = s.files[r.file].file.lines[r.line]
+    if tint(l.change, p) is .Some(ink) {
+        for part in s.files[r.file].colors.words_of(r.line) {
+            let (a, b) = (std.num.max(part.from, r.run.lo), std.num.min(part.to, r.run.hi))
+            if a >= b { continue }
+            let x = r.run.x_of(a)
+            let at = ui.Rect.new(x - across, y + 1.0, r.run.x_of(b) - x, LINE_HEIGHT - 2.0)
+            let fill = ink.scale_alpha(tint_opacity(p) * 1.8)
+            let _ = v.paint_rect(ui.PaintRect { at, fill, radius: p.clamped_radius(3.0) })
         }
-        if s.text_selection is .Some(m) && m.side == pane.side && s.band(m, r) is .Some((x, w)) {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - across, r.y, w, LINE_HEIGHT), fill: chosen })
-        }
-        r.run.paint(mut v, p, 0.0 - across, r.y)
-        let end = s.end_words(r.file, r.line)
-        if !end.is_empty() && r.last {
-            let at = ui.Rect.new(r.run.x_of(r.run.hi) - across + s.frame.letter, r.y, 200.0, LINE_HEIGHT)
-            let _ = v.paint_text(end, ui.PaintText { at, color: p.tertiary, font: p.font(.Caption) })
-        }
+    }
+    if s.text_selection is .Some(m) && m.side == r.pane.side && s.band(m, r) is .Some((x, w)) {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - across, y, w, LINE_HEIGHT), fill: chosen })
+    }
+    r.run.paint(mut v, p, 0.0 - across, y)
+    let end = s.end_words(r.file, r.line)
+    if !end.is_empty() && r.last {
+        let at = ui.Rect.new(r.run.x_of(r.run.hi) - across + s.frame.letter, y, 200.0, LINE_HEIGHT)
+        let _ = v.paint_text(end, ui.PaintText { at, color: p.tertiary, font: p.font(.Caption) })
     }
 }
 /// What to say after a line that ends in another way than its neighbors or the line it was.
@@ -280,7 +326,7 @@ priv fn State.band(s: State, m: TextSelection, r: VisibleRow) -> Option<(f32, f3
 fn State.sticky_header(s: State, down: f32) -> Option<(u64, f32)> {
     if s.options.headers is .Hidden || s.rows.is_empty() || down <= 0.0 { return .None }
     let file = s.rows[s.heights.row_at(down)].file.to_u64()
-    if !s.files[file].open { return .None }
+    if !s.files[file].open && !s.is_closing(file) { return .None }
     // The next file pushes it out.
     let end = if file + 1 < s.files.len() { s.top_of(file + 1) - down } else { HEADER_HEIGHT }
     .Some((file, std.num.min(0.0, end - HEADER_HEIGHT)))
@@ -295,7 +341,11 @@ priv fn State.draw_rows(s: State, mut v: ui.View<Msg>, p: kit.Palette, down: f32
         let y = s.heights.top(i) - down
         match r.kind {
             .Header => if pinned is .Some((f, _)) && f == file { continue } else { s.draw_header(mut v, p, file, y) }
-            .Fold(k) => s.draw_fold(mut v, p, file, k.to_u64(), y)
+            .Fold(k) => if s.cut_top(i) is .Some(_) {
+                clipped(mut v, "part-$i", s.frame.w, (y, y + s.heights.height(i))) { mut v, _ =>
+                    s.draw_fold(mut v, p, file, k.to_u64(), 0.0)
+                }
+            } else if s.heights.height(i) > 0.0 { s.draw_fold(mut v, p, file, k.to_u64(), y) }
             .Note | .Gap(_) | .Code { .. } | .Slot(_) | .Space => {}
         }
     }
@@ -316,7 +366,6 @@ priv fn lines_of(n: u64, how: str) -> str { "$n ${how}line${if n == 1 { "" } els
 priv fn State.paint_words(s: State, mut v: ui.View<Msg>, p: kit.Palette, down: f32) {
     for i in s.visible_rows(down) {
         let r = s.rows[i]
-        let f: view File = s.files[r.file.to_u64()].file
         let (y, h) = (s.heights.top(i) - down, s.heights.height(i))
         if r.kind is .Gap(_) | .Fold(_) {
             let at = ui.Rect.new(0.0, y, s.frame.w, h)
@@ -326,16 +375,20 @@ priv fn State.paint_words(s: State, mut v: ui.View<Msg>, p: kit.Palette, down: f
                 let _ = v.paint_rect(ui.PaintRect { at, fill })
             }
         }
-        let words = match r.kind {
-            .Note => note(f), .Gap(k) => skipped(f.gaps[k.to_u64()])
-            .Header | .Fold(_) | .Code { .. } | .Slot(_) | .Space => continue
-        }
-        let line = p.line_height(.Subheadline)
-        let _ = v.paint_text(words, ui.PaintText {
-            at: ui.Rect.new(SIDE_PADDING, y + (h - line) / 2.0, s.frame.w - SIDE_PADDING * 2.0, line)
-            color: p.secondary, font: p.font(.Subheadline)
-        })
+        if h > 0.0 && s.cut_top(i) is .None { s.paint_row_words(mut v, p, i, y, h) }
     }
+}
+priv fn State.paint_row_words(s: State, mut v: ui.View<Msg>, p: kit.Palette, row: u64, y: f32, h: f32) {
+    let f: view File = s.files[s.rows[row].file.to_u64()].file
+    let words = match s.rows[row].kind {
+        .Note => note(f), .Gap(k) => skipped(f.gaps[k.to_u64()])
+        .Header | .Fold(_) | .Code { .. } | .Slot(_) | .Space => return
+    }
+    let line = p.line_height(.Subheadline)
+    let _ = v.paint_text(words, ui.PaintText {
+        at: ui.Rect.new(SIDE_PADDING, y + (h - line) / 2.0, s.frame.w - SIDE_PADDING * 2.0, line)
+        color: p.secondary, font: p.font(.Subheadline)
+    })
 }
 /// Whether the selection goes over a fold, whose lines are copied then.
 priv fn State.is_fold_selected(s: State, file: u64, fold: u64) -> bool {
@@ -379,8 +432,8 @@ priv fn State.draw_fold(s: State, mut v: ui.View<Msg>, p: kit.Palette, file: u64
     }
 }
 
-/// A button at the end of a header.
-priv const FILE_ACTION_SIDE: f32 = 22.0
+/// A button at the end of a header, which ends `SIDE_PADDING` before the edge.
+pub const FILE_ACTION_SIDE: f32 = 22.0
 priv fn State.draw_header(s: State, mut v: ui.View<Msg>, p: kit.Palette, file: u64, y: f32) {
     let f: view FileView = s.files[file]
     let (added, removed) = f.file.counts()
