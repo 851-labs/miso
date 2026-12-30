@@ -141,48 +141,67 @@ test "folders of a build are asked about once" {
     let ours = ScanTask { generation: 1, changes: .Some(.Folders(["/p/src"])) }
     assert r.unknown_folders(ours).is_empty() && r.set_ignored_folders(ours, []) && r.has_code_in(["/p/out/a"])
 }
-/// A text of the project, and one more in `free` if the state isn't locked.
-priv fn read_free(state: std.sync.Mutex<ServerState>, free: std.sync.Atomic<u64>, path: str) -> Option<str> {
-    if !state.is_locked() { let _ = free.fetch_add(1, .SeqCst) }
-    .Some(if path == "a.blood" { "namespace a\nfn bb() {}" } else { "namespace m\nfn f() { a.bb() }" })
+priv fn release_shared(move state: std.sync.Shared<std.sync.Mutex<ServerState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+/// A disk that gives no text while the state is locked.
+priv layer ReadsUnlocked(move state: std.sync.Shared<std.sync.Mutex<ServerState>>): std.sys.Fs needs { std.sys.Fs } {
+    defer release_shared(move state)
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if std.sync.Shared.try_with_mutex(state, { _ => () }) is .None { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+/// While a text is read, the task that reads the project comes first with a newer one of `main.blood`.
+priv layer ScansMeanwhile(move state: std.sync.Shared<std.sync.Mutex<ServerState>>, newer: FileStat): std.sys.Fs needs {
+    std.sys.Fs
+} {
+    defer release_shared(move state)
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.files.insert("main.blood", newer)
+            r.index.set_file(miso_text.shared.symbols.read_symbols("main.blood", "namespace m\nfn newer() {}"))
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
 }
 test "the state isn’t locked while a file is read, and a change that comes meanwhile isn’t lost" {
-    let room = std.sync.Mutex.new(ServerState.new("/p", 1))
-    room.with { mut r =>
+    let shared = std.sync.Shared.new_mutex<ServerState>(ServerState.new("/p", 1))
+    std.sync.Shared.with_mutex(shared) { mut r =>
         r.is_reading = false
         r.index.set_file(miso_text.shared.symbols.read_symbols("a.blood", "namespace a\nfn bb() {}"))
         r.index.set_text("main.blood", 1, "namespace m\nfn f() {}")
     }
-    let free = std.sync.Atomic.new<u64>(0)
     let asked = miso_text.shared.definitions.Request {
         request_id: .new(1), body: .FindDefinition(
             miso_text.shared.definitions.TextOffset { path: "other.blood", offset: 23 }
         )
     }
-    let event = find_definition(room, asked, 1, { _, path => read_free(room, free, path) })
-    // The file with the name, and the one with its definition.
-    assert event is .Some(.Definition(a)) && a.locations.len() == 1 && a.locations[0].text == "fn bb() {}"
-    assert free.load(.SeqCst) == 2
-    assert find_definition(room, asked, 2, { _, path => read_free(room, free, path) }) is .None
-
-    // While the text is read, the task that reads the project comes first with a newer one.
     let newer = FileStat { inode: 1, size: 9, modified: 9 }
-    clear_text(room, "main.blood") { _, path =>
-        room.with { mut r =>
-            r.files.insert(path.clone(), newer)
-            r.index.set_file(miso_text.shared.symbols.read_symbols(path, "namespace m\nfn newer() {}"))
-        }
-        .Text(FileStat { inode: 1, size: 1, modified: 1 }, "namespace m\nfn older() {}")
-    }
     let find = miso_text.shared.definitions.Request {
         request_id: .new(2), body: .FindDefinition(
             miso_text.shared.definitions.TextOffset { path: "a.blood", offset: 2 }
         )
     }
-    let known = find_definition(room, find, 1, { _, _ => .Some("m.newer()") })
-    assert known is .Some(.Definition(a)) && a.locations.len() == 1 && a.locations[0].path == "main.blood"
-    assert room.with({ r => r.files.get_cloned("main.blood") }) == .Some(newer)
-    let _ = std.sync.Mutex.into_inner(move room)
+    provide { std.sys.MemFs } {
+        put("/p/a.blood", "namespace a\nfn bb() {}")
+        put("/p/other.blood", "namespace m\nfn f() { a.bb() }")
+        provide { ReadsUnlocked(shared.share()) } {
+            let event = shared.with { room => find_definition(room, asked, 1) }
+            // It read the file with the name, and the one with its definition.
+            assert event is .Some(.Definition(a)) && a.locations.len() == 1 && a.locations[0].text == "fn bb() {}"
+            assert shared.with({ room => find_definition(room, asked, 2) }) is .None
+        }
+        put("/p/main.blood", "namespace m\nfn older() {}")
+        provide { ScansMeanwhile(shared.share(), newer) } { shared.with { room => clear_text(room, "main.blood") } }
+        put("/p/a.blood", "m.newer()")
+        let known = shared.with { room => find_definition(room, find, 1) }
+        assert known is .Some(.Definition(a)) && a.locations.len() == 1 && a.locations[0].path == "main.blood"
+        assert std.sync.Shared.with_mutex(shared, { mut r => r.files.get_cloned("main.blood") }) == .Some(newer)
+    }
+    std.sync.Shared.release_mutex(move shared)
 }
 test "changes that no task has read yet become one scan, however many there are" {
     let r = ServerState.new("/p", 3)
@@ -294,7 +313,7 @@ priv fn scan_and_report(
         // An editor gives its text back meanwhile.
         room.with { mut r => r.index.set_text("sub/a.rs", 1, "fn mine() { one() }") }
         let kept = scan_and_report(room)
-        clear_text(room, "sub/a.rs") { root, path => read_file(root, path) }
+        clear_text(room, "sub/a.rs")
         let is_planned = room.with { mut r => std.mem.replace(mut r.next_scan, .None) is .Some(_) }
         let left = scan_and_report(room)
         set_mode("$top/sub/a.rs", "600")
