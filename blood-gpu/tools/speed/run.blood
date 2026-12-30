@@ -11,14 +11,36 @@ priv const START_SCRIPT: str = "0 settle\n"
 /// Starts that are timed. One before them is not: macOS checks a new program when it first runs.
 priv const STARTS: u64 = 5
 
+/// Measures while three threads keep a core busy each. On a Mac with nothing to do the cores run slowly, and the same
+/// frame took four times as long there as beside a compiler.
+fn measure_at_full_clock(root: str, app: App, runs: u64) -> Vec<Samples>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Problem } {
+    let stop = std.sync.Atomic.new(false)
+    let samples: Result<Vec<Samples>, Problem> = .Ok([])
+    scope {
+        let one = fork { spin(stop) }
+        let two = fork { spin(stop) }
+        let three = fork { spin(stop) }
+        samples = try measure(root, app, runs)
+        stop.store(true, .Relaxed)
+        std.tasks.Task.join_ok(move one)
+        std.tasks.Task.join_ok(move two)
+        std.tasks.Task.join_ok(move three)
+    }
+    let _ = std.sync.Atomic.into_inner(move stop)
+    (move samples)?
+}
+priv fn spin(stop: std.sync.Atomic<bool>) { while !stop.load(.Relaxed) {} }
+
 /// Everything about `app`, each number as often as it was measured.
-fn measure(root: str, app: App, runs: u64) -> Vec<Samples>
+priv fn measure(root: str, app: App, runs: u64) -> Vec<Samples>
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
     // The path of a socket in it can't be long, and that of the usual folder for temporary files is.
-    let trial = std.r#test.TempDir.new_in("/tmp", "miso-speed") catch { e => fail Problem { why: "$e" } }
+    let folder = "/tmp/miso-speed-${std.sys.Process.pid()}"
+    // Only this user can open it, and one that is there already belongs to somebody else.
+    std.sys.Fs.create_dir_mode(folder, 0o700) catch { e => fail Problem { why: "can't make a folder for the trial: $e" } }
     // What stays of it is in a folder that the system clears.
-    defer { let _ = try std.r#test.TempDir.close(move trial) }
-    let folder = trial.path().clone()
+    defer { let _ = try std.sys.Fs.remove_tree(folder) }
     let t = Trial { root: root.clone(), app, folder: folder.clone() }
     let all = [Samples { metric: m.clone(), values: [] } for m in metrics(app)]
     try {
@@ -97,7 +119,11 @@ priv fn Report.add_script(r: Report, mut all: Vec<Samples>) fails { Problem } {
     for i in 0..parts.len() {
         let part = parts.at_view(i) ?? break
         let name = (part.get_view("name") ?? continue).as_str() ?? continue
+        if part.get_view("came_to_rest") is .Some(b) && b.as_bool() == .Some(false) {
+            fail Problem { why: "something still moved long after \"$name\", so its numbers mean nothing" }
+        }
         add(mut all, "${name}_ms", number(part, ["ms"])?)
+        add(mut all, "${name}_minstr", number(part, ["million_instructions"])?)
         add(mut all, "${name}_cpu_ms", number(part, ["cpu_sum"])?)
         add(mut all, "${name}_p50_ms", number(part, ["cpu_ms", "p50"])?)
         add(mut all, "${name}_p95_ms", number(part, ["cpu_ms", "p95"])?)
@@ -132,7 +158,7 @@ priv fn Trial.memory(t: Trial) -> f64 needs { std.sys.Fs, std.sys.Process } fail
     let first = std.num.parse_u64(lock.trim()) ?? fail Problem { why: "the app has no number" }
     let sum = 0.0
     for pid in family(t.run("ps", ["-axo", "pid=,ppid="])?, first) {
-        let bytes = footprint_bytes((try t.run("footprint", ["-f", "bytes", "--noCategories", "$pid"])) ?? "")
+        let bytes = footprint_bytes(t.run("footprint", ["-f", "bytes", "--noCategories", "$pid"]) ?? "")
         // What the app only ran for a moment can be gone by now.
         if bytes is .None && pid == first { fail Problem { why: "footprint says nothing of the app" } }
         sum += (bytes ?? 0).to_f64()
