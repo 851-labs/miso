@@ -23,7 +23,9 @@ priv fn Frame.top(f: Frame) -> f32 { std.num.max(f.h - STRIP, 0.0) }
 /// `part` draws a small picture, the large preview or the panel. Both are asked only for what is in sight or
 /// close to it.
 pub fn State.draw<M: std.Clone + std.Storable>(
-    s: State, c: kit.reorder.Carry, p: kit.Palette, mut v: ui.View<M>, size: ui.Size, send: (move Msg) -> M from {},
+    s: State, c: kit.reorder.DragSession, p: kit.Palette, mut v: ui.View<M>, size: ui.Size, send: (
+        move Msg
+    ) -> M from {},
     about: u64 -> Item, part: (mut ui.View<M>, move Part) -> (),
 ) {
     let now = v.now_ns
@@ -32,13 +34,15 @@ pub fn State.draw<M: std.Clone + std.Storable>(
     let w = size.w - side
     let calm = p.reduce_motion || !(v.springs.pref is .Full)
     let box = v.scope_id().child("box")
-    if s.box != box || s.strip.view != w || s.calm != calm || s.fresh { v.tell_first(send(.Sized { box, w, calm })) }
-    if s.strip.busy(now) { v.keep_moving() }
+    if s.box != box || s.strip.viewport_len != w || s.calm != calm || s.fresh {
+        v.tell_first(send(.Sized { box, w, calm }))
+    }
+    if s.strip.is_animating(now) { v.keep_moving() }
     let front = v.is_focused(cells_of(box)) && p.key
     let f = Frame { p, w, h, at: ui.engine.on_pixels(s.along(w, now)), large: s.large(), front }
     let target = s.hand(mut v, c, f, send, about)
     s.wait(mut v, target, send)
-    let lifted = !s.hand.id.is_empty() && c.holds(s.hand.id)
+    let lifted = !s.hand.id.is_empty() && c.is_dragging(s.hand.id)
 
     let all = v.open_stack("box", ui.Box {
         w: .Fixed(size.w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true })
@@ -47,8 +51,8 @@ pub fn State.draw<M: std.Clone + std.Storable>(
     s.draw_strip(mut v, f, target, lifted, send, about, part)
     if side > 0.0 { s.draw_panel(mut v, f, side, send, part) }
     s.draw_field(mut v, f, send)
-    if s.strip.knob_across(ui.Rect.new(0.0, f.top(), w, STRIP), s.wide(), f.at, now, v.scrollers_take_room)
-        is .Some(k) { s.strip.draw_knob(mut v, k, p, { (m: kit.scroll.HeldMsg) -> M => send(.Roll(m)) }) }
+    if s.strip.horizontal_scroller(ui.Rect.new(0.0, f.top(), w, STRIP), s.wide(), f.at, now, v.scrollers_take_room)
+        is .Some(k) { s.strip.draw_scroller(mut v, k, p, { (m: kit.scroll.ScrollMsg) -> M => send(.Roll(m)) }) }
     v.end(move all)
     v.describe_role(.Group)
     v.describe_name(s.name)
@@ -57,8 +61,8 @@ pub fn State.draw<M: std.Clone + std.Storable>(
 fn cells_of(box: ui.Id) -> ui.Id { box.child("strip").child("cells") }
 
 /// What the hand took from here, over everything in the window.
-pub fn State.draw_carried<M>(s: State, c: kit.reorder.Carry, p: kit.Palette, mut v: ui.View<M>) {
-    if !s.hand.id.is_empty() && c.holds(s.hand.id) {
+pub fn State.draw_carried<M>(s: State, c: kit.reorder.DragSession, p: kit.Palette, mut v: ui.View<M>) {
+    if !s.hand.id.is_empty() && c.is_dragging(s.hand.id) {
         kit.list.draw_hand(mut v, p, c, s.hand.name, .None, s.hand.all().len())
     }
 }
@@ -257,14 +261,16 @@ priv fn State.draw_field<M>(s: State, mut v: ui.View<M>, f: Frame, send: (move M
 
 /// Where what the hand holds would go, if it is over the strip. Near an end the strip scrolls.
 priv fn State.hand<M>(
-    s: State, mut v: ui.View<M>, c: kit.reorder.Carry, f: Frame, send: (move Msg) -> M from {}, about: u64 -> Item,
+    s: State, mut v: ui.View<M>, c: kit.reorder.DragSession, f: Frame, send: (
+        move Msg
+    ) -> M from {}, about: u64 -> Item,
 ) -> Option<Target> {
-    let r = c.over(mut v, s.box)?
-    let h = c.held()?
+    let r = c.hover_rect(mut v, s.box)?
+    let h = c.item()?
     let x = h.x - r.x
     if x > f.w || h.y - r.y < f.top() { return .None }
-    let pull = kit.reorder.pull(x, 0.0, f.w)
-    if pull < 0.0 && f.at > 0.0 || pull > 0.0 && f.at < s.strip.most() {
+    let pull = kit.reorder.autoscroll_speed(x, 0.0, f.w)
+    if pull < 0.0 && f.at > 0.0 || pull > 0.0 && f.at < s.strip.max_offset() {
         v.tell(send(.Creep { pull, now: v.now_ns }))
         v.keep_moving()
     }
@@ -275,7 +281,7 @@ priv fn State.hand<M>(
     }
     // What is here already doesn't move.
     let to: Target = if on is .Some(t) { t } else if own && s.find(h.id) is .Some(_) { return .None } else { .Inside }
-    c.land(mut v, send(.Land(to)))
+    c.on_drop(mut v, send(.Land(to)))
     .Some(to)
 }
 priv fn State.wait<M>(s: State, mut v: ui.View<M>, to: Option<Target>, send: (move Msg) -> M from {}) {
@@ -303,7 +309,7 @@ priv fn State.on_pointer(s: State, e: ui.InputEvent, f: Frame) -> ui.Reply<Msg> 
         .Wheel { dx, dy, precise, phase, momentum } => {
             // A wheel that only goes up and down moves the strip too.
             let by = if dx.abs() >= dy.abs() { dx } else { dy }
-            if s.strip.most() <= 0.0 { return .Pass }
+            if s.strip.max_offset() <= 0.0 { return .Pass }
             .Send(.Roll(.Wheel { by, precise, phase, momentum, at_ns: e.time_ns }))
         }
         _ => .Pass
