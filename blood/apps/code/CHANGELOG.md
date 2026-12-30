@@ -16,6 +16,7 @@
 - The page “Updates” of the settings shows which version of Claude Code, Codex and OpenCode you have, and updates each with a click, in the way that you installed it. A number beside “Updates” says how many are waiting. An update begins once no chat of that harness works, and what you send meanwhile waits for it.
 - “Check for Updates” is a button on the page “Updates” of the settings too, beside the version. The answer shows there, and once a new version is ready, the button restarts Miso Code.
 - The cross that closes a tab and the plus for a new one are bolder.
+- A command in a conversation says what it was for, in the words of the agent: “Built and opened the app” instead of its first words. Without such words a short command shows as before, but without the folder it changes to, and a long one is “Ran a command”. Open the line to read the whole command above its output. What the agent only does for itself, such as updates of its plan, no longer counts in the summary of a group.
 - Find in a file (Command-F) looks and works as in Miso Text: a rounded bar of glass floats over the end of the first lines, and the text no longer moves down for it. A match that you go to never stays behind the bar if the text can scroll.
 
 ## 0.5.0 · 2026-12-30
