@@ -124,6 +124,41 @@ Every part that keeps state has the same shape, from a menu in the kit to the wh
 
 The owner joins a part with `v.scope(key, OwnerMsg.Part)` for drawing and `cmds.scope(OwnerMsg.Part)` for messages. What lies over the whole window, such as an open menu, is in a separate `draw_over`.
 
+## Words that all apps use
+
+A name is the word that a developer would search for: no metaphors, a noun for a type, a verb with its object for a function, a unit in a constant, and one word for one idea. These are taken. Look here before you name something.
+
+| Word | What it is | For example |
+|---|---|---|
+| `Request` | What an app asks a worker or a server, with its `RequestId` | `git.shared.repository.Request` |
+| `RequestBody` | What it asks for, with the arguments, as an enum | `shell.sessions.RequestBody` |
+| `RequestId`, `request_id` | The number that ties an answer to its request | `core.RequestId` |
+| `ServerMessage` | All that a server sends: answers, and what it says by itself | `miso_code.shared.conversation.ServerMessage` |
+| `Response` | What comes back when each request has an answer, and nothing else comes | `miso_text.shared.definitions.Response` |
+| `Event` | One thing that happened, often inside a message | `shell.Event` |
+| `ClientEnd`, `WorkerEnd` | The two ends of the queue to a worker | `pkg/worker/channel.blood` |
+| `open_channel` | Makes both ends for one worker | `settings.files.open_channel` |
+| `run_worker` | The task that does the jobs of the queue | `git.server.repository.run_worker` |
+| `run_proxy_worker` | The same task when another process does the jobs | `remote.run_proxy_worker` |
+| `Client` | A window that is connected to a server, in that server | `Client` in `apps/code/server/state/state.blood` |
+| `ServerState` | All that a server knows, behind a lock | `miso_code.server.state.ServerState` |
+| `Daemon` | A server that goes on without the app that started it | `remote.daemon.Daemon` |
+| `ReconnectState` | What an app remembers for the case that its server is lost | `remote.ReconnectState` |
+| `State`, `Msg`, `Out` | What a part remembers, what can happen to it, and what its owner has to do | `miso_code.client.sidebar.State` |
+| `on`, `draw` | Changes the state for a message, and builds the frame from it | `apps/code/client/sidebar` |
+| `on_…` | Handles what its name says, such as `on_server_message` or `on_response` | `file_explorer.client.browser.State.on_server_message` |
+| `take_…` | Hands over what waits, which is then gone from there | `take_messages` of `git.shared.repository.Inbox` |
+| `flush` | Waits until everything so far is done or saved, but not after a deadline | `worker.ClientEnd.flush` |
+| `Options` | What the owner of a control or a view chooses for it | `editor.Options` |
+| `Snapshot` | How something was at one moment | `miso_code.server.changes.Snapshot` |
+| `Sandbox` | The folders that a program may use, and nothing outside of them | `file_explorer.server.browser.Sandbox` |
+| `…Error` | Why something failed. As a text it is `reason` | `disk.MoveError` |
+| `is_…`, `has_…`, `can_…` | A `bool` | `Setting.can_run_code` in `pkg/settings/catalog.blood` |
+| `…_id`, `…_index` | What names a thing, and its place in a list | `client_id`, `item_index` |
+| `MAX_…`, `MIN_…` | A limit | `worker.MAX_QUEUED_JOBS` |
+| `…_MS`, `…_NS`, `…_BYTES`, `…_WIDTH` | The unit or the direction of a number, also in small letters, as in `deadline_ms` | `core.QUIT_TIMEOUT_MS` |
+| `Fake…`, `Mock…` | Stands in for the real thing: `Fake…` in tests, `Mock…` as a layer in `samples` | `disk.FakeDisk`, `git.shared.repository.samples.MockQueries` |
+
 ## Add something
 
 - **A control or a token** that two screens need: `pkg/kit`, with a section in Pixelbook.
@@ -137,14 +172,14 @@ The owner joins a part with `v.scope(key, OwnerMsg.Part)` for drawing and `cmds.
 A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b NAME`, `./b drive start NAME` and `./b help` find it by themselves. `apps/blocks/plugins/git` is the one to look at.
 
 1. `apps/NAME/package.blood`: the name, `entry`, `caps`, and what it uses, with `ui`, `kit` and `dev_tools` among it. Its first line is what `./b help` says of the app. Keep the empty `ffi` of `apps/blocks/plugins/git/package.blood`, which `./b drive` needs.
-2. `apps/NAME/client`: `State` with a `dev_tools.tools.DevTools`, `Msg`, `windows`, `draw_window` and `on`. In `apps/blocks/plugins/git/client` they are in `state.blood`, `window.blood` and `update.blood`. `apps/NAME/main.blood` has `main`, which joins the ends. Take over the half of it that shows samples, and of `configure` in `args.blood` what reads the options. `pkg/dev_tools/start.blood` has what every `main` begins with.
+2. `apps/NAME/client`: `State` with a `dev_tools.tools.DevTools`, `Msg`, `windows`, `draw_window` and `on`. In `apps/blocks/plugins/git/client` they are in `state.blood`, `window.blood` and `update.blood`. `apps/NAME/main.blood` has `main`, which joins the ends. Take over the half of it that shows samples, and of `apply_args` in `args.blood` what reads the options. `pkg/dev_tools/start.blood` has what every `main` begins with.
 3. Its first feature: what it knows and asks for in `apps/NAME/shared/FEATURE`, what it draws in `apps/NAME/client/FEATURE`, and what does the work in `apps/NAME/server/FEATURE`. `apps/NAME/client/connection` joins the last two. `workspace.blood` gets `"apps/NAME/*"`, and `"apps/NAME/client/*"` and the like for the folders in them.
 4. On this page: a row in the first table.
 5. `./b check` and `./b style` say what is still missing.
 
 ### A setting
 
-In the File Explorer: an entry in `entries()` in `apps/blocks/plugins/file-explorer/client/settings.blood`, and the line that reads it. In Miso Code: the same in `apps/code/client/settings.blood`. In Miso Text: an entry in `entries()` in `apps/text/client/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `word`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `runs: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In the File Explorer: an entry in `entries()` in `apps/blocks/plugins/file-explorer/client/settings.blood`, and the line that reads it. In Miso Code: the same in `apps/code/client/settings.blood`. In Miso Text: an entry in `entries()` in `apps/text/client/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `choice`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `can_run_code: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 ### A service
 
@@ -210,7 +245,7 @@ To write such a test:
 - What comes before a colon is the name of the failure, as in `rows: line 3`. A shorter trial counts only if it fails by the same name, so what differs from time to time goes after the colon.
 - Take the steps with `random_tests.run_steps`, and lists with `t.vec`: then one of them can be left out without a change to the others. A step draws all its numbers from the tape, and does nothing when it can’t be taken now.
 - Say each step with `t.show`.
-- `tries` limits how often a failure runs again. Set it lower where one trial takes long.
+- `max_shrink_runs` limits how often a failure runs again. Set it lower where one trial takes long.
 
 A test of one made-up text or value, without steps, can stay with `verify.property`. That shrinks it by itself, but its token goes into the test, as `replay:`.
 

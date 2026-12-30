@@ -10,9 +10,9 @@ A package’s name is its path, so `git.shared.repository.Queries` is in `apps/b
 The loop of a part stays as [STRUCTURE.md](STRUCTURE.md) has it: `State`, `Msg`, `on`, `draw`, `Out`. There are no controllers. In the terms of MVVM, `State` with `on` is the view model, `draw` is the view, and the service is what the view model talks to.
 
 1. `on` calls the service. The call returns a `core.RequestId` at once, and never waits.
-2. The owner of the part calls `Service.take()` when there may be news, and gives each answer to the part's `hear`.
-3. `hear` drops an answer whose `RequestId` the state no longer waits for.
-4. An owner that lets a part go calls its `close`, which ends what must not run on, and keeps calling `take()`. Answers that nobody takes stay where they are.
+2. The owner of the part calls the service's `take_messages()` when something may have come, and gives each answer to the part's `on_server_message`. A service whose answers are a `Response` or an `Event` has `take_responses()` or `take_events()`.
+3. `on_server_message` drops an answer whose `RequestId` the state no longer waits for.
+4. An owner that lets a part go calls its `close`, which ends what must not run on, and keeps calling `take_messages()`. Answers that nobody takes stay where they are.
 5. `Out` is only for what the owner alone can do, such as closing the form.
 
 `draw` has no `needs`, so it can't call a service. That is checked, not agreed.
@@ -27,9 +27,9 @@ To see one whole path, read `apps/blocks/plugins/git/shared/repository/service.b
 | Mock | `samples` in the feature | A small believable world, for the galleries |
 | Test | `samples` in the feature | Notes each call, and answers what the test says |
 
-Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `SampleWorld.advance_to` in `apps/code/samples` tells it the time, and `take` gives what is due.
+Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `SampleWorld.advance_to` in `apps/code/samples` tells it the time, and `take_messages` gives what is due.
 
-A layer can also own its data: it takes it by value, `pub layer Own(move start: Notes): Pad`, and its first line puts it in a lock of its own, `let held: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `miso_text.shared.project`, `settings`, `file_explorer.shared.browser` and `file_explorer.client.views` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, `Works`, which no window has in its `needs` row.
+A layer can also own its data: it takes it by value, `pub layer SavedNotes(move start: Notes): NoteStore`, and its first line puts it in a lock of its own, `let notes: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `miso_text.shared.project`, `settings`, `file_explorer.shared.browser` and `file_explorer.client.view_options` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, which no window has in its `needs` row: `PendingWork`, `SettingsFlush`, `ConnectionStatus` and `Shutdown`.
 
 Live and Mock run the same contract, such as `apps/blocks/plugins/file-explorer/shared/browser/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
 
@@ -38,18 +38,18 @@ Live and Mock run the same contract, such as `apps/blocks/plugins/file-explorer/
 One rule for every channel and every list that one thread fills and another empties:
 
 1. It has a bound, and a line beside it says what happens when it is full. Where a list can't have one, that line says why it stays short.
-2. A channel that hands something over, such as the end of a line, has room for just that.
-3. Of a state, only the newest waits: it replaces or joins what nobody took yet. The channel is then a bell with room for one, and the state is in a lock.
+2. A channel that hands something over, such as a `worker.WorkerEnd`, has room for just that.
+3. Of a state, only the newest waits: it replaces or joins what nobody took yet. The channel then only wakes the other side and has room for one, and the state is in a lock.
 4. Work that needs an answer is never dropped without a word. A background task waits for room. The thread that draws never waits: a job that finds no room is told at once that there is too much to do already, so that it never began. It is not told as "offline", "failed" or "couldn’t confirm", since then the person looks in the wrong place.
 5. Whoever makes a channel closes it, and cancelling a task ends its wait for room.
 
-What a task tells the app is posted under the lock that it was made under: `worker.WorkerEnd.split` gives a worker's tasks a `SharedState`, which has their state and is their only way to speak. Otherwise another task can get in between, and the app ends with the older news. Answers that only one task gives, or that the app compares by their ticket, need no state in it.
+What a task tells the app is posted under the lock that it was made under: `worker.WorkerEnd.split` gives a worker's tasks a `SharedState`, which has their state and is their only way to speak. Otherwise another task can get in between, and the app ends with the older state. Answers that only one task gives, or that the app compares by their `RequestId`, need no state in it.
 
 A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/text/server/definitions/state.blood` is an example of both.
 
 These are the exception, because taking turns with the files or a server is what they are for:
 
-- `miso_text.server.project` and `settings.files` hold their ledger while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
+- `miso_text.server.project` and `settings.files` hold the lock of their `SharedState` while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
 - `file_explorer.server.browser` holds `recovery` while it writes down what is unfinished, as each version of that file has to have all of it.
 
 - `miso_text.server.project` has `watch_lock`, for the two tasks that tell the watcher what the app shows. Without it the older list could come last.
@@ -62,7 +62,7 @@ A `needs` row says what a function can do, so what reads, what changes and what 
 
 A service of a list gives the whole state once, and then typed changes. `miso_code.shared.conversation.ChatService` does it for each conversation that a window follows.
 
-| Service | Asks | Hears |
+| Service | Asks | Gets back |
 |---|---|---|
 | `settings.SettingsFiles` | follow the files with settings and keys, change entries of one, replace its text | the text of a file, also when another program wrote it, or why a change failed |
 | `miso_text.shared.project.ProjectReader` | open a project folder, list and read in it, the names of its files. It only reads | entries, texts, names, or why not |
@@ -80,6 +80,9 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `git.shared.repository.Staging`, `Committing`, `RefEditing`, `Stashing` | stage changes, commit them, create and check out branches and tags, stash. None of it loses work | `Done`, or `Failed` with the reason |
 | `git.shared.repository.MergingAndRebasing` | merge a branch, edit the history, bisect, resolve a file in conflict, and continue what git stopped at | `Done`, which can mean stopped at a conflict, or `Failed` |
 | `git.shared.repository.Discarding` | discard the changes, the stash, the branch or the tag that an alert named, and restore it | `Done`, with what restores it |
+| `git.shared.repository.Syncing` | fetch, pull and push, push a tag, delete a branch at the remote | `Done`, which can mean stopped at a conflict, or `Failed` |
+| `git.shared.repository.WorktreesAndSubmodules` | add and remove worktrees, update a submodule, open a file in the editor | `Done`, or `Failed` with the reason |
+| `git.shared.repository.RepositoryPermissions` | allow or forbid changes of a repository, and whether it fetches by itself | `Opened`, with the new permissions |
 | `git.shared.repository.Inbox` | the answers and events of all services of Git, once a turn, and each command that git ran | |
 | `file_explorer.client.view_options.ViewOptionsStore` | how a place is shown, save other options for it, the defaults | the saved options were read, or can't be saved |
 | `file_explorer.client.system.QuickLook` | show files, other files, close | an arrow pressed there, the file it went to, its end |
@@ -103,10 +106,10 @@ An app with a `server` folder is two programs. The one with the windows starts t
 
 What is lost with each, and what comes back, is in a `remote.ReconnectState` in `client/connection`, and in `pkg/shell/remote` and `pkg/shell/client` for shells. For all of them:
 
-- Nothing that changes something is asked twice. If the server ends in the middle of it, the answer is `Unknown`, and the app says that it may be done or not. What only reads fails with `Lost`, or is asked again where nobody would notice.
+- Nothing that changes something is asked twice. If the server ends in the middle of it, the answer is `OutcomeUnknown`, and the app says that it may be done or not. What only reads fails with `ServerLost`, or is asked again where nobody would notice.
 - The server starts again by itself, a few times at most, and then when something is asked. It is told what the first one knew, such as the open project.
 - A save that was asked for before the app quits is done before the server ends. The shells of Miso Text end with either program, those of the terminal and Miso Code only with their server.
-- The tests beside each `PROTOCOL` (`requests_tests.blood` for shells, `asked_tests.blood` for the apps) fail until the number is raised with a change, with `remote.wire_tests`.
+- The tests beside each `PROTOCOL_VERSION` (`protocol_tests.blood` for Miso Text, `request_tests.blood` for the other apps) and beside the `PROTOCOL` of shells (`requests_tests.blood`) fail until the number is raised with a change, with `remote.wire_tests`.
 - `./b crash-trials` ends the servers and the apps while they work.
 
 In the terminal:
@@ -139,7 +142,7 @@ In the File Explorer:
 - The backend believes nothing about folders. It checks `--own`, `--home`, `--data` and `--disk` with `pkg/sandbox` itself. With `--own` they are the files of the person, and it deletes nothing: the jobs refuse it, and so does the C in `server/browser/mac`, which looks for itself.
 - When the backend is lost, a job that ran ends with the error `OutcomeUnknown` and is never begun again by itself. Requests fail with `ServerLost`. The open listings and the sidebar are asked for again, with the same request ids. What Undo could take back is forgotten.
 - `file_explorer.server --attach` is what the app starts, and `--serve` goes on without it, as in Miso Code. The place of its lock and its socket is a small folder `s-…` in the data folder, another one for each build and each set of folders. If the path is too long for a socket, it is in the temporary folder. Two backends on the same files leave each other's work alone.
-- A job belongs to the window that began it, in `apps/blocks/plugins/file-explorer/server/browser/clients/server_state.blood`. When that goes, closed or killed, the job goes on, and the last window that came hears `JobReassigned` and everything after it: progress, questions, the end, with its Undo. Without a window that is the next one, and a question waits for it. The app settles its line before it quits, so a job that began just then, or was stopped, is known.
+- A job belongs to the window that began it, in `apps/blocks/plugins/file-explorer/server/browser/clients/server_state.blood`. When that goes, closed or killed, the job goes on, and the last window that came hears `JobReassigned` and everything after it: progress, questions, the end, with its Undo. Without a window that is the next one, and a question waits for it. The app calls `flush` on its `ClientEnd` before it quits, so a job that began just then, or was stopped, is known.
 - What went wrong without a window is in `Untold-….json` in the data folder until one has heard it, also after the backend has ended. One that was killed left the names of its jobs there, and the next window hears `OutcomeUnknown` for them. A job that ended well without a window says nothing after the backend has ended, and can't be undone then.
 - The backend ends ten seconds after the last window and the last job. While the disk is too full to write that file, it stays.
 - After an update a new window finds the place of the new program, and has a new backend at once. The old one sees that its program is another one, ends its jobs for the windows that it has, and then itself. Nobody can come to it any more, so without a window it answers its questions with Skip, and that is reported like other errors.
@@ -149,7 +152,7 @@ In the File Explorer:
 | What | Where it runs | What it needs |
 |---|---|---|
 | Quick Look | `client/panels` in the app | Reads the file by its path |
-| Pictures of files, thumbnails and icons | `client/pictures` in the app | Read the file and its app by their paths |
+| Pictures of files, thumbnails and icons | `client/thumbnails` in the app | Read the file and its app by their paths |
 | Drags to other apps, and the clipboard | `client/drags` and `client/system/live` in the app | Give out paths |
 | Drops and pasted files from other apps | The app, which asks for a copy | The backend takes their paths for its own |
 | The share sheet | `client/panels` in the app | Gives out paths |

@@ -26,7 +26,7 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
 
-`./b test pkg/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/blocks/plugins/file-explorer/server/browser`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.MacWatchCalls(.Looks)`, which looks by itself.
+`./b test pkg/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/blocks/plugins/file-explorer/server/browser`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.MacWatchCalls(.Polling)`, which looks by itself.
 
 `./b test` runs all tests as groups side by side, see `tools/test_all`. Each group has a store of its own, so its first run compiles everything. After a change, test what you touched and leave this for the end.
 
@@ -174,7 +174,7 @@ A section that crashes or never opens doesn't stop the others. The sheet and the
 
 ## Hot reload
 
-A change takes about 2.5 s to show on a busy M-series Mac. The window, the page and its state stay. When `State` changes shape, only the page and theme stay. Changes to C code, to the fields of `Kept` in `pkg/dev_tools/hot.blood` or to packages' settings need a restart. A change that doesn't compile prints the error and leaves the window as it was.
+A change takes about 2.5 s to show on a busy M-series Mac. The window, the page and its state stay. When `State` changes shape, only the page and theme stay. Changes to C code, to the fields of `Handover` in `pkg/dev_tools/hot.blood` or to packages' settings need a restart. A change that doesn't compile prints the error and leaves the window as it was.
 
 ## Build times
 
