@@ -1,5 +1,9 @@
 # Changelog of Miso Code
 
+## Unreleased
+
+- The page “Updates” of the settings shows which version of Claude Code, Codex and OpenCode you have, and updates each with a click, in the way that you installed it. A number beside “Updates” says how many are waiting. An update begins once no chat of that harness works, and what you send meanwhile waits for it.
+
 ## 0.5.0 · 2026-12-30
 
 - In a theme of your own, the titles of dialogs have its font, and dialogs and cards its corners.
