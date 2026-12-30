@@ -30,6 +30,7 @@ What we left out of v0.0.26:
 - The materials of a style behind the window (`Style.vibrancy`), and the width of a native sidebar that upstream sends with each frame.
 - `Scene.shift_list`, upstream's `FlingState` (`motion/roll.blood` has ours), and what a window does when its system says that it is hidden (`EV_HIDDEN`), which the Mac shell never sends.
 - `routing/projection_tests` whole. It tests some things that we do hold, such as what a dialog covers.
+- How upstream turns a layer (`Style.rotation`): it draws it as one of the cards above. `rotation_boundary` in `gpu/encode.blood` and `rotation_from` and `rotation_end` in `Shown` are how an earlier release did it. Nothing here sets `rotation_supported`, so they never run, and taking upstream's way needs the cards.
 - Everything for Linux, Windows, Android, iOS, the web and terminals, and the parts of shared tests that read those sources.
 - The tests of `ui.kit`, `ui.app`, the examples, the live export, the inbox and the desktop package, which we don't hold. `kit_fixture_tests.blood` has the few controls of `ui.kit` that engine tests need.
 
@@ -225,6 +226,7 @@ Small additions in upstream's files, which apps or our own files use:
 
 **Limits**
 - Menus go 32 deep and hold 4096 items (`MAX_MENU_DEPTH`, `MAX_MENU_NODES`).
+- Bit 16 of a node's flags is `COLLAPSED` here (`sem.blood`), and `HAS_MENU` and `MENU_BUTTON` take the two free ones. Upstream's `SELECTABLE` has bit 16 and is gone: what a node can be selected as says its role. Merged code that sets it by its number would call a row collapsed.
 - An accessibility tree is at most 512 deep (`A11Y_MAX_DEPTH`), since it can come from another process.
 - A frame can measure more text (`MAX_MEASURE_ENTRIES`, `MAX_MEASURE_BYTES` and `MAX_MEASURE_PENDING`). `ui.Style` is larger, and tests that hold its size have ours.
 
