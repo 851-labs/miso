@@ -1,37 +1,41 @@
 /// The tasks of a project under a clock and a scheduler that the test owns. The same seed gives the same run.
 namespace miso_text.server.project
 
-priv layer PlayedDisk: Disk {
+priv layer PlayedDisk: MacFiles {
     fn can_write(_path: [u8]) -> i32 { 0 }
     fn reveal(_path: [u8]) {}
-    fn picture_size(_bytes: [u8], mut _size: [u32]) -> bool { false }
+    fn image_size(_bytes: [u8], mut _size: [u32]) -> bool { false }
 }
 priv bundle Rehearsed = {
-    std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, disk.Calls, disk.Watches, disk.Hand, Disk
+    std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, disk.Calls, disk.Watches, disk.Hand, MacFiles
 }
 
-/// What an editor does with the news: it has the folder and one file of the open project, and asks again for whatever
-/// changed.
+/// What an editor does with the updates: it has the folder and one file of the open project, and asks again for
+/// whatever changed.
 priv struct Editor {
     asked: u64 = 0
     root: str = ""
     text: str = ""
-    stamp: Option<miso_text.shared.project.Stamp> = .None
+    stamp: Option<miso_text.shared.project.Fingerprint> = .None
     names: Vec<str> = []
-    /// News of something that this project doesn't have.
+    /// An update about something that this project doesn't have.
     strange: Vec<str> = []
 }
 /// The one file of a project: `/p` has `p`.
 priv fn file_in(root: str) -> str { text_rules.file_name(root) }
 priv fn Editor.ask(
-    mut e: Editor, mut near: worker.ClientEndState<miso_text.shared.project.Asked, miso_text.shared.project.Heard>,
-    move job: miso_text.shared.project.Job
+    mut e: Editor
+    mut near: worker.ClientEndState<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>,
+    move job: miso_text.shared.project.RequestBody
 ) {
     e.asked += 1
-    near.send(miso_text.shared.project.Asked { ticket: .new(e.asked), job: move job }, { late => late.refused(.Busy) })
+    near.send(miso_text.shared.project.Request {
+        request_id: .new(e.asked), body: move job
+    }, { late => late.failed_with(.Busy) })
 }
 priv fn Editor.look(
-    mut e: Editor, mut near: worker.ClientEndState<miso_text.shared.project.Asked, miso_text.shared.project.Heard>
+    mut e: Editor
+    mut near: worker.ClientEndState<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>
 ) {
     for h in near.take_events_if({ _ => true }) {
         match h.event {
@@ -47,14 +51,15 @@ priv fn Editor.look(
                 if !files.is_empty() { e.ask(mut near, .Read(file_in(e.root))) }
             }
             .Listed { entries, .. } => e.names = [n.name.clone() for n in entries]
-            .Read { path, contents, stamp } => if path == file_in(e.root) {
+            .Read { path, contents, fingerprint } => if path == file_in(e.root) {
                 e.text = contents.text.clone()
-                e.stamp = .Some(stamp)
+                e.stamp = .Some(fingerprint)
             }
-            .Saved { stamp, .. } => e.stamp = .Some(stamp)
-            // Another program was faster with the file, and the news of that come too.
-            .Failed { .. } | .Picture { .. } | .Moved { .. } | .Made { .. } | .Trashed { .. } | .Restored { .. }
-            | .Names { .. } | .Branch(_) | .Ignored { .. } | .Recents(_) | .NotShown { .. } | .Again => ()
+            .Saved { fingerprint, .. } => e.stamp = .Some(fingerprint)
+            // Another program was faster with the file, and the update about that comes too.
+            .Failed { .. } | .ImageRead { .. } | .Moved { .. } | .Created { .. } | .Trashed { .. } | .Restored { .. }
+            | .FileNames { .. } | .Branch(_) | .IgnoredPaths { .. } | .Recents(_) | .RevealFailed { .. }
+            | .Reopened => ()
         }
     }
 }
@@ -62,7 +67,9 @@ priv fn Editor.look(
 priv fn argue(seed: u64) -> (Editor, str, Vec<str>) needs { Rehearsed } {
     std.tasks.fiber_seed(seed)
     let rng = std.rand.seeded(seed)
-    let (near, way) = worker.open_ends<miso_text.shared.project.Asked, miso_text.shared.project.Heard>()
+    let (
+        near, worker_end
+    ) = worker.open_ends<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>()
     for root in ["/p", "/q"] {
         std.sys.Fs.make_dir_all(root) ?? ()
         std.sys.Fs.write("$root/${file_in(root)}", std.bytes.of_str("first")) ?? ()
@@ -70,7 +77,7 @@ priv fn argue(seed: u64) -> (Editor, str, Vec<str>) needs { Rehearsed } {
     let e = Editor {}
     e.ask(mut near, .Open("/p"))
     scope {
-        let work = fork { provide { NoFinder, disk.BoxTrash("/trash") } { serve_with(way, "/app") } }
+        let work = fork { provide { NoFinder, disk.BoxTrash("/trash") } { run_worker_with(worker_end, "/app") } }
         defer std.tasks.Task.cancel(move work)
         for n in 1..80u64 {
             let root = if rng.below(2) == 0 { "/p" } else { "/q" }
@@ -84,11 +91,11 @@ priv fn argue(seed: u64) -> (Editor, str, Vec<str>) needs { Rehearsed } {
                     disk.Hand.stir()
                 }
                 3 => e.ask(mut near, .Open(if e.root == "/p" { "/q" } else { "/p" }))
-                _ => if e.stamp is .Some(stamp) {
-                    let contents = miso_text.shared.project.Contents { text: "mine".repeat(n), encoding: .Utf8 }
+                _ => if e.stamp is .Some(fingerprint) {
+                    let contents = miso_text.shared.project.FileContents { text: "mine".repeat(n), encoding: .Utf8 }
                     let (root, path) = (e.root.clone(), file_in(e.root))
                     e.text = contents.text.clone()
-                    e.ask(mut near, .Save { root, path, contents, stamp })
+                    e.ask(mut near, .Save { root, path, contents, fingerprint })
                 }
             }
             if rng.below(3) == 0 { std.tasks.sleep(std.time.millis(1)) ?? () }
@@ -100,8 +107,8 @@ priv fn argue(seed: u64) -> (Editor, str, Vec<str>) needs { Rehearsed } {
             e.look(mut near)
         }
     }
-    worker.ClientEndState.release<miso_text.shared.project.Asked, miso_text.shared.project.Heard>(move near)
-    worker.close_worker_end<miso_text.shared.project.Asked, miso_text.shared.project.Heard>(move way)
+    worker.ClientEndState.release<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>(move near)
+    worker.close_worker_end<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>(move worker_end)
     let there = std.sys.Fs.read_text("${e.root}/${file_in(e.root)}") ?? ""
     let names = [n.name.clone() for n in std.sys.Fs.list(e.root) ?? []]
     names.sort()
@@ -121,7 +128,7 @@ test "whoever writes when, the editor ends with what the disk has, and hears onl
     }
 }
 
-/// A volume that takes five seconds while the watch looks at what it minds.
+/// A volume that takes five seconds while the watcher looks at its paths.
 priv layer SlowMind: disk.Watches needs { disk.Watches, std.tasks.Tasks } {
     fn watch_mind(watch: disk.Handle, paths: [u8]) {
         std.tasks.sleep(std.time.millis(5000)) ?? ()
@@ -134,11 +141,13 @@ priv fn read_early() -> u64 needs { Rehearsed } {
     std.tasks.fiber_seed(1)
     std.sys.Fs.make_dir_all("/p") ?? ()
     std.sys.Fs.write("/p/p", std.bytes.of_str("first")) ?? ()
-    let (near, way) = worker.open_ends<miso_text.shared.project.Asked, miso_text.shared.project.Heard>()
+    let (
+        near, worker_end
+    ) = worker.open_ends<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>()
     let e = Editor {}
     e.ask(mut near, .Open("/p"))
     let n = scope {
-        let work = fork { provide { NoFinder, disk.BoxTrash("/trash") } { serve_with(way, "/app") } }
+        let work = fork { provide { NoFinder, disk.BoxTrash("/trash") } { run_worker_with(worker_end, "/app") } }
         defer std.tasks.Task.cancel(move work)
         std.tasks.sleep(std.time.millis(10_000)) ?? ()
         let _ = near.take_events_if({ _ => true })
@@ -146,10 +155,10 @@ priv fn read_early() -> u64 needs { Rehearsed } {
         std.tasks.sleep(std.time.millis(100)) ?? ()
         e.ask(mut near, .Read("p"))
         std.tasks.sleep(std.time.millis(1000)) ?? ()
-        near.take_events_if({ h => h.ticket == .Some(.new(2)) }).len()
+        near.take_events_if({ h => h.request_id == .Some(.new(2)) }).len()
     }
-    worker.ClientEndState.release<miso_text.shared.project.Asked, miso_text.shared.project.Heard>(move near)
-    worker.close_worker_end<miso_text.shared.project.Asked, miso_text.shared.project.Heard>(move way)
+    worker.ClientEndState.release<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>(move near)
+    worker.close_worker_end<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>(move worker_end)
     n
 }
 test "a file is read without waiting for the watch to look at what the app shows" {

@@ -1,4 +1,4 @@
-// What the Mac knows about a folder and its files, for `disk.blood`.
+// What the Mac knows about a folder and its files, for `mac.blood`.
 #include <AppKit/AppKit.h>
 #include <Foundation/Foundation.h>
 #include <ImageIO/ImageIO.h>
@@ -32,7 +32,7 @@ void project_reveal(const uint8_t *path, size_t length) {
 }
 
 // The size of an image in pixels, as it is shown: an image can say that it has to be turned. Doesn't decode it.
-bool project_picture_size(const uint8_t *bytes, size_t length, uint32_t *size, size_t count) {
+bool project_image_size(const uint8_t *bytes, size_t length, uint32_t *size, size_t count) {
     @autoreleasepool {
         if (count != 2) return false;
         NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:length freeWhenDone:NO];

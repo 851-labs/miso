@@ -52,7 +52,7 @@ These are the exception, because taking turns with the files or a server is what
 - `miso_text.server.project` and `settings.files` hold their ledger while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
 - `file_explorer.server.browser` holds `recovery` while it writes down what is unfinished, as each version of that file has to have all of it.
 
-- `miso_text.server.project` has `minding`, for the two tasks that tell the watch what the app shows. Without it the older list could come last.
+- `miso_text.server.project` has `watch_lock`, for the two tasks that tell the watcher what the app shows. Without it the older list could come last.
 
 No window waits for any of them. Only the workers' own tasks do.
 
@@ -65,11 +65,11 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | Service | Asks | Hears |
 |---|---|---|
 | `settings.Service` | follow the files with settings and keys, change entries of one, replace its text | the text of a file, also when another program wrote it, or why a change failed |
-| `miso_text.shared.project.Look` | open a project folder, list and read in it, the names of its files. It only reads | entries, texts, names, or why not |
-| `miso_text.shared.project.Write` | save, rename and make in it, put something back from the Trash | saved, moved, made, restored, or why not |
+| `miso_text.shared.project.ProjectReader` | open a project folder, list and read in it, the names of its files. It only reads | entries, texts, names, or why not |
+| `miso_text.shared.project.ProjectWriter` | save, rename and make in it, put something back from the Trash | saved, moved, made, restored, or why not |
 | `miso_text.shared.project.Trash` | delete in it, into the Trash | trashed, or why not |
 | `miso_text.shared.project.Recents` | the projects opened last, and take one off the list | the list |
-| `miso_text.shared.project.News` | everything that the four above answer, and what other programs change, once a turn | |
+| `miso_text.shared.project.ProjectMessages` | everything that the four above answer, and what other programs change, once a turn | |
 | `miso_text.shared.definitions.Service` | read a project's code, what a name in it means, where it is used | the places, and whether it can only be those |
 | `file_explorer.shared.browser.Listings` | look at any folder, the Trash or a search, find out about a file, the sidebar. It only reads | items in pieces and in order, changes to them, sizes, details, the sidebar |
 | `file_explorer.shared.browser.Jobs` | copy, move, rename, trash, put back, tag, and take a job back | how far a job is, its questions and its end |
