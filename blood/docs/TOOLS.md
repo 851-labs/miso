@@ -4,7 +4,7 @@
 
 ```sh
 ./b check                    # type-check everything, with the tests and as an app is built
-./b test pkg/disk            # the tests of a package, a folder or a file; without a path all of them
+./b test pkg/disk            # the tests of a package, a folder or a file; without a path all of them. --live, --all: see below
 ./b crash-trials             # end the servers of the apps, and file jobs of the File Explorer, in the middle, and look for losses
 ./b lint                     # what the compiler advises
 ./b map apps/blocks/plugins/git --deps  # what is in a package, and who uses whom
@@ -30,13 +30,15 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 
 `./b test pkg/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/blocks/plugins/file-explorer/server/browser`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.MacWatchCalls(.Polling)`, which looks by itself.
 
+`./b test` leaves out the tests with `@tag("live")`, which use real files, processes, windows or clocks, see “Live tests” in [STRUCTURE.md](STRUCTURE.md). `./b test pkg/disk --live` runs only those, and `--all` both. The check before a push runs live tests only for the folders in `scripts/live-before-push.txt`, whose code deletes, moves or overwrites a person’s files. All of them run before a stable release, and those of the app before a snapshot. So run the ones of what you changed by hand.
+
 `./b test` runs all tests as groups side by side, see `tools/test_all`. Each group has a store of its own, so its first run compiles everything. After a change, test what you touched and leave this for the end.
 
 `./b test pkg/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
 
 `./b test pkg/disk` runs only the tests in that folder, by their namespace. `./b test pkg/disk --callers` adds those of the code that calls it, such as Git and the File Explorer, for minutes: Blood does that by itself for code with tests in the same file. With `-k`, `--exact` or the name of a function, `./b test` leaves everything as Blood has it.
 
-A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Each worktree and each group of `./b test` keeps its own verdicts, so the first run in a new one runs all.
+A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Each worktree and each group of `./b test` keeps its own verdicts, so the first run in a new one runs all. They are in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for a worktree where only some ran, and 14 GB after all of them. All worktrees together take at most 60 GB of the disk, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Any command of `./b` deletes the stores of worktrees that are gone.
 
 A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` and the file of the test, that takes the same few steps again: see “Random steps” in [STRUCTURE.md](STRUCTURE.md).
 
@@ -46,7 +48,7 @@ A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` an
 
 ## Bringing work to main
 
-Main takes only pull requests. `./b ship` makes one of the commits of your worktree, merges it as one commit, and puts the worktree on the new main. Without a title it takes the one of your only commit. `--no-merge` leaves the pull request open for somebody to look at.
+Main takes only pull requests. `./b ship` makes one of the commits of your worktree, merges it as one commit, and puts the worktree on the new main. Without a title it takes the one of your only commit. `--no-merge` leaves the pull request open for somebody to look at. It refuses a branch in which files are again as main had them before, because then a merge has thrown away the work of others. `--reverts` is for whoever means that.
 
 GitHub runs no checks. The hook `.githooks/pre-push` runs them here before every push: `./b check`, `./b style`, and the tests in the folders of the changed files. A change of more than 40 files runs no tests, so run those of its packages first. Any command of `./b` tells git where the hook is.
 
