@@ -2,7 +2,6 @@
 // bars, and the system colors resolved for this window. Included at the end of shell_mac.m.
 //
 // The order of look_color() is that of ui.SystemColors in look.blood.
-#define UI_EV_LOOK 20u
 // The numbers of `look.blood`.
 enum {
     LOOK_DARK = 1u, LOOK_CONTRAST = 2u, LOOK_REDUCE_MOTION = 4u, LOOK_REDUCE_TRANSPARENCY = 8u,
