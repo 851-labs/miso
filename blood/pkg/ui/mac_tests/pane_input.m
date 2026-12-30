@@ -100,10 +100,10 @@ static void pointer(void) {
 
 // What the window's app has over its panes gets the pointer, also when it opens under one that rests.
 static void own_places(void) {
-    float rects[2][4] = { { 190, 0, 20, 200 }, { 20, 20, 30, 30 } };
+    const PaneArea areas[] = { { 190, 0, 20, 200 }, { 20, 20, 30, 30 } };
     (void)heard(3u, @[ mouse(NSEventTypeMouseMoved, 40, 40) ]);
     expect_panes(@" m40,40", @"");
-    CHECK(blood_mac_pane_own(g_host, (const uint8_t *)rects, sizeof rects) == 1u);
+    CHECK(blood_mac_pane_own(g_host, areas, 2u) == 1u);
     take(3u);
     CHECK(g_count == 1u && g_got[0].a == 40 * 16 && g_got[0].b == 40 * 16);
     CHECK(heard(3u, @[ mouse(NSEventTypeMouseMoved, 205, 100) ]) == 1u && g_got[0].a == 205 * 16);
@@ -115,7 +115,7 @@ static void own_places(void) {
                        mouse(NSEventTypeLeftMouseUp, 200, 100) ]) <= 1u);
     expect_panes(@" m100,100 d100,100 m200,100 l200,100", @"");
     CHECK(blood_mac_pane_own(g_host, NULL, 0u) == 1u);
-    CHECK(blood_mac_pane_own(g_host, (const uint8_t *)rects, 7u) == 0u);
+    CHECK(blood_mac_pane_own(g_host, areas, 1u << 20) == 0u);
     (void)heard(3u, @[ mouse(NSEventTypeMouseMoved, 30, 250) ]);
     CHECK(blood_mac_pane_focus(g_host, 0u) == 1u);
     // The other pane had the pointer in between, as it lies where that came to rest.
