@@ -1,4 +1,5 @@
-// How this Mac writes dates and times, for `kit.mac_calendar`: one fact on each line.
+// How this Mac writes dates and times, for `kit.mac_calendar`, one fact on each line, and what its clock shows, for
+// `kit.local_clock`.
 #import <Foundation/Foundation.h>
 
 static NSString *pattern(NSLocale *locale, NSString *fields) {
@@ -36,5 +37,29 @@ uint64_t kit_calendar_facts(uint8_t *out, uint64_t cap) {
         if (text.length > cap) return 0;
         [text getBytes:out length:text.length];
         return text.length;
+    }
+}
+
+// Whether the person's clock has 24 hours, and then pairs: from this second since 1970 on it is so many seconds ahead of
+// UTC. They go from five years ago to a year from now.
+uint64_t kit_clock_facts(int64_t *out, uint64_t cap) {
+    @autoreleasepool {
+        if (cap < 3) return 0;
+        // One that only the app remembers would miss a flight.
+        [NSTimeZone resetSystemTimeZone];
+        NSTimeZone *zone = NSTimeZone.systemTimeZone;
+        NSString *time = pattern(NSLocale.autoupdatingCurrentLocale, @"jmm");
+        NSDate *at = [NSDate dateWithTimeIntervalSinceNow:-5 * 366 * 86400.0];
+        NSDate *end = [NSDate dateWithTimeIntervalSinceNow:366 * 86400.0];
+        out[0] = [time rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"hK"]].location ==
+                 NSNotFound;
+        uint64_t n = 1;
+        while (at && n + 2 <= cap && [at compare:end] == NSOrderedAscending) {
+            out[n++] = (int64_t)at.timeIntervalSince1970;
+            out[n++] = [zone secondsFromGMTForDate:at];
+            NSDate *next = [zone nextDaylightSavingTimeTransitionAfterDate:at];
+            at = [next compare:at] == NSOrderedDescending ? next : nil;
+        }
+        return n;
     }
 }
