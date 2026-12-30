@@ -43,7 +43,7 @@ One rule for every channel and every list that one thread fills and another empt
 4. Work that needs an answer is never dropped without a word. A background task waits for room. The thread that draws never waits: a job that finds no room is told at once that there is too much to do already, so that it never began. It is not told as "offline", "failed" or "couldn’t confirm", since then the person looks in the wrong place.
 5. Whoever makes a channel closes it, and cancelling a task ends its wait for room.
 
-What a task tells the app is posted under the lock that it was made under: `worker.Far.share` gives a worker's tasks a `Ledger`, which has their state and is their only way to speak. Otherwise another task can get in between, and the app ends with the older news. Answers that only one task gives, or that the app compares by their ticket, need no state in it.
+What a task tells the app is posted under the lock that it was made under: `worker.WorkerEnd.split` gives a worker's tasks a `SharedState`, which has their state and is their only way to speak. Otherwise another task can get in between, and the app ends with the older news. Answers that only one task gives, or that the app compares by their ticket, need no state in it.
 
 A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/text/server/definitions/room.blood` is an example of both.
 

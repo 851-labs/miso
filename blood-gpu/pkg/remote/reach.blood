@@ -10,15 +10,15 @@
 ///
 /// `first` can also stay empty. Then the program is started when there is something to do.
 ///
-/// The app's thread never waits for any of it. The jobs wait in the `worker.Line` and find no room there when the other
-/// end takes none, and what comes back is read no faster than the app takes it.
+/// The app's thread never waits for any of it. The jobs wait in the `worker.ClientEnd` and find no room there when the
+/// other end takes none, and what comes back is read no faster than the app takes it.
 ///
 /// When the other end is lost, everything that was under way gets its answer from the `Book`, and the program is
 /// started again. Nothing that was sent is ever sent again, except what the book gives for it. What wasn't sent yet
 /// goes to the new one. A program that ends again and again is only started when there is something to do.
 ///
-/// `worker.Line.settle` waits for the other end too. A book that gives its last job once more in `again` lets it end
-/// also when the program is lost meanwhile.
+/// `worker.ClientEnd.flush` waits for the other end too. A book that gives its last job once more in `again` lets it
+/// end also when the program is lost meanwhile.
 namespace remote
 
 /// Why a job has no real answer.
@@ -60,41 +60,41 @@ priv const LOOK_MS: i64 = 4
 
 /// Works until the line is closed or the task is cancelled. The stream is closed then, which ends the program.
 pub fn reach<Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack, B: Book<Job, Event> + std.Portable>(
-    way: std.sync.Channel<worker.Far<Job, Event>>, program: Program, hello: Hello, first: std.sync.Channel<Stream>
+    way: std.sync.Channel<worker.WorkerEnd<Job, Event>>, program: Program, hello: Hello, first: std.sync.Channel<Stream>
     move book: B
 ) needs { Starter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
     let far = match move (try way.recv()) {
         .Ok(far) => move far
         .Err(_) => return
     }
-    let (line, desk) = worker.Far.share<Job, Event, Desk<B>>(move far, Desk<B> { book: move book })
+    let (line, desk) = worker.WorkerEnd.split<Job, Event, Desk<B>>(move far, Desk<B> { book: move book })
     // Without a first stream it waits for something to do.
     let short = TRIES
-    let began = worker.clock_millis()
+    let began = worker.now_ms()
     if move first.try_recv() is .Ok(stream) {
         short = 0
         carry(move stream, [], line, desk)
     }
     while !std.tasks.scope_cancelled() && !desk.with({ d => d.state.is_over }) {
-        short = if worker.clock_millis() - began < SHORT_MS { short + 1 } else { 0 }
+        short = if worker.now_ms() - began < SHORT_MS { short + 1 } else { 0 }
         let all: Vec<Event> = desk.with { mut d => d.state.book.loses(.Lost) }
         for e in move all { line.post(move e) }
         let next: Option<(Stream, Vec<Job>)> = reopen(program, hello, mut short, line, desk)
         match move next {
             .Some((stream, ahead)) => {
-                began = worker.clock_millis()
+                began = worker.now_ms()
                 carry(move stream, move ahead, line, desk)
             }
             .None => break
         }
     }
-    worker.close_ledger<Desk<B>, Event>(move desk)
-    worker.Queue.hang_up<Job, Event>(move line)
+    worker.release_state<Desk<B>, Event>(move desk)
+    worker.JobReceiver.release<Job, Event>(move line)
 }
 /// Starts it again, and gives what it is told first. Nothing if the app is done.
 priv fn reopen<Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack, B: Book<Job, Event> + std.Portable>(
-    program: Program, hello: Hello, mut short: u64, line: worker.Queue<Job, Event>
-    desk: std.sync.Mutex<worker.Ledger<Desk<B>, Event>>
+    program: Program, hello: Hello, mut short: u64, line: worker.JobReceiver<Job, Event>
+    desk: std.sync.Mutex<worker.SharedState<Desk<B>, Event>>
 ) -> Option<(Stream, Vec<Job>)> needs { Starter, std.sys.Net, std.tasks.Tasks, worker.Wake } {
     loop {
         let asked: Vec<Job> = []
@@ -123,7 +123,7 @@ priv fn reopen<Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack, B
     }
 }
 priv fn refuse<Job: std.Storable, Event: std.Storable, B: Book<Job, Event> + std.Portable>(
-    line: worker.Queue<Job, Event>, desk: std.sync.Mutex<worker.Ledger<Desk<B>, Event>>, job: Job, why: Why
+    line: worker.JobReceiver<Job, Event>, desk: std.sync.Mutex<worker.SharedState<Desk<B>, Event>>, job: Job, why: Why
 ) needs { worker.Wake } {
     let all: Vec<Event> = desk.with { mut d => d.state.book.refuses(job, why) }
     for e in move all { line.post(move e) }
@@ -131,8 +131,8 @@ priv fn refuse<Job: std.Storable, Event: std.Storable, B: Book<Job, Event> + std
 
 /// Passes everything on until the stream ends, for whatever reason, and closes it.
 priv fn carry<Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack, B: Book<Job, Event> + std.Portable>(
-    move stream: Stream, move ahead: Vec<Job>, line: worker.Queue<Job, Event>
-    desk: std.sync.Mutex<worker.Ledger<Desk<B>, Event>>
+    move stream: Stream, move ahead: Vec<Job>, line: worker.JobReceiver<Job, Event>
+    desk: std.sync.Mutex<worker.SharedState<Desk<B>, Event>>
 ) needs { Starter, std.sys.Net, std.tasks.Tasks, worker.Wake } {
     let Stream { fd, process, inlet, most } = move stream
     scope {
@@ -152,8 +152,8 @@ priv fn carry<Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack, B:
     Stream.close(Stream { fd: move fd, process, inlet: Inlet {}, most })
 }
 priv fn send_jobs<Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack, B: Book<Job, Event> + std.Portable>(
-    fd: std.os.Fd, ahead: Vec<Job>, line: worker.Queue<Job, Event>
-    desk: std.sync.Mutex<worker.Ledger<Desk<B>, Event>>
+    fd: std.os.Fd, ahead: Vec<Job>, line: worker.JobReceiver<Job, Event>
+    desk: std.sync.Mutex<worker.SharedState<Desk<B>, Event>>
 ) needs { std.sys.Net, worker.Wake } {
     let out = std.bytes.Bytes.new()
     for job in ahead { put_job(mut out, job, line, desk) }
@@ -175,14 +175,14 @@ priv fn send_jobs<Job: std.Storable + bind.Pack, Event: std.Storable + bind.Pack
 }
 /// It is in the book before a byte of it goes out.
 priv fn put_job<Job: std.Storable + bind.Pack, Event: std.Storable, B: Book<Job, Event> + std.Portable>(
-    mut out: std.bytes.Bytes, job: Job, line: worker.Queue<Job, Event>
-    desk: std.sync.Mutex<worker.Ledger<Desk<B>, Event>>
+    mut out: std.bytes.Bytes, job: Job, line: worker.JobReceiver<Job, Event>
+    desk: std.sync.Mutex<worker.SharedState<Desk<B>, Event>>
 ) needs { worker.Wake } {
     if !put_message(mut out, job, MOST) { return refuse(line, desk, job, .TooLong) }
     desk.with { mut d => d.state.book.sends(job) }
 }
 priv fn hear_events<Job: std.Storable, Event: std.Storable + bind.Pack, B: Book<Job, Event> + std.Portable>(
-    fd: std.os.Fd, start: Inlet, desk: std.sync.Mutex<worker.Ledger<Desk<B>, Event>>
+    fd: std.os.Fd, start: Inlet, desk: std.sync.Mutex<worker.SharedState<Desk<B>, Event>>
 ) needs { std.sys.Net, std.tasks.Tasks, worker.Wake } {
     let inlet = start.clone()
     // Since the app had taken everything.
@@ -191,16 +191,16 @@ priv fn hear_events<Job: std.Storable, Event: std.Storable + bind.Pack, B: Book<
         while move (inlet.next() ?? return) is .Some(m) {
             if m.kind is .Settled {
                 let round = m.read<u64>() ?? return
-                desk.with { d => d.settle(round) }
+                desk.with { d => d.mark_flushed(round) }
                 continue
             }
             if !(m.kind is .Last) { return }
             let could = desk.with { mut d => pass_on<Job, Event, B>(mut d, m) }
             if !could { return }
-            worker.Wake.ring()
+            worker.Wake.notify()
             bytes += m.bytes.len()
             loop {
-                let waiting = desk.with { d => d.waiting() }
+                let waiting = desk.with { d => d.unread_count() }
                 if waiting <= 1 { bytes = m.bytes.len() }
                 if waiting < MOST_WAITING || bytes < MOST_BYTES { break }
                 std.tasks.sleep(std.time.millis(LOOK_MS)) ?? return
@@ -210,10 +210,10 @@ priv fn hear_events<Job: std.Storable, Event: std.Storable + bind.Pack, B: Book<
     }
 }
 priv fn pass_on<Job: std.Storable, Event: std.Storable + bind.Pack, B: Book<Job, Event> + std.Portable>(
-    mut desk: worker.Ledger<Desk<B>, Event>, m: Message
+    mut desk: worker.SharedState<Desk<B>, Event>, m: Message
 ) -> bool {
     let event = m.read<Event>() ?? return false
     desk.state.book.hears(event)
-    desk.put(move event)
+    desk.push_event(move event)
     true
 }

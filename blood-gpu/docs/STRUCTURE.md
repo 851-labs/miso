@@ -152,7 +152,7 @@ In the feature's folder:
 
 1. `service.blood`: what can be asked, and what comes back.
 2. `samples`: the mock, and one contract that every working layer has to keep.
-3. `live`: the layer, if it has work of its own, with a `worker.Line` for its jobs and a worker that does them. `apps/blocks/plugins/file-explorer/client/views/live` is the shortest one.
+3. `live`: the layer, if it has work of its own, with a `worker.ClientEnd` for its jobs and a worker that does them. `apps/blocks/plugins/file-explorer/client/views/live` is the shortest one.
 
 ### A transcript row
 
@@ -249,7 +249,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/updates/live` | Finds, downloads and checks a new version on GitHub, and puts it in the place of the app | `updates`, `worker`, `private_files` |
 | `pkg/updates/notice` | What an app says about them: the command, the button and the answers | `updates`, `ui` |
 | `pkg/worker` | A queue to a worker in the background, and what comes back from it | nothing |
-| `pkg/remote` | A `worker.Line` whose worker is in another process, over a stream | `worker` |
+| `pkg/remote` | A `worker.ClientEnd` whose worker is in another process, over a stream | `worker` |
 | `pkg/remote/lasting` | A server that goes on without the app that started it, and the way to it | `remote`, `worker`, `private_files` |
 | `pkg/chance` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
 | `pkg/remote/proof` | For tests: what two processes say to each other, as bytes and back | nothing |

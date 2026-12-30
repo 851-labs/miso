@@ -8,7 +8,7 @@ priv const MOST_SEARCHES: u64 = 8
 
 /// Does jobs in their order until the line is closed. `folder` is the app's own.
 pub fn serve(
-    way: std.sync.Channel<worker.Far<miso_text.shared.project.Asked, miso_text.shared.project.Heard>>
+    way: std.sync.Channel<worker.WorkerEnd<miso_text.shared.project.Asked, miso_text.shared.project.Heard>>
     folder: str
 ) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, Disk, disk.Calls, disk.Watches } {
     provide { MacFinder, disk.MacTrash } { serve_with(way, folder) }
@@ -16,14 +16,14 @@ pub fn serve(
 /// The same for an app without a window. What it deletes goes to `trash` in its own folder, so that nobody finds it in
 /// their Trash.
 pub fn serve_unseen(
-    way: std.sync.Channel<worker.Far<miso_text.shared.project.Asked, miso_text.shared.project.Heard>>
+    way: std.sync.Channel<worker.WorkerEnd<miso_text.shared.project.Asked, miso_text.shared.project.Heard>>
     folder: str
 ) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, Disk, disk.Calls, disk.Watches } {
     provide { NoFinder, disk.BoxTrash("$folder/trash") } { serve_with(way, folder) }
 }
 /// The same with another Trash.
 fn serve_with(
-    way: std.sync.Channel<worker.Far<miso_text.shared.project.Asked, miso_text.shared.project.Heard>>
+    way: std.sync.Channel<worker.WorkerEnd<miso_text.shared.project.Asked, miso_text.shared.project.Heard>>
     folder: str
 ) needs {
     std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, Disk, Finder, disk.Calls, disk.Watches, disk.Trash
@@ -31,7 +31,9 @@ fn serve_with(
     let far = way.recv() ?? return
     let watch = disk.Watch.new()
     let (jobs, project) =
-        worker.Far.share<miso_text.shared.project.Asked, miso_text.shared.project.Heard, Known>(move far, Known {})
+        worker.WorkerEnd.split<miso_text.shared.project.Asked, miso_text.shared.project.Heard, Known>(
+            move far, Known {}
+        )
     let questions = std.sync.Channel.new<Question>(MOST_SEARCHES)
     let minding = std.sync.Mutex.new(())
     scope {
@@ -39,14 +41,14 @@ fn serve_with(
         let naming = fork { find_names(questions, project) }
         while jobs.next() is .Some(asked) {
             if asked.job is .Settle { round } {
-                jobs.settle(round)
+                jobs.mark_flushed(round)
                 continue
             }
-            let root = worker.turn(project).with { mut p => p.state.open.clone() }
+            let root = worker.shared_lock(project).with { mut p => p.state.open.clone() }
             if asked.job is .Names | .Branch | .Ignored(_) && root is .Some(root) {
                 let about: About = if asked.job is .Ignored(folder) {
                     let .Some(paths) = project.with({ p => p.state.paths_in(folder) }) else {
-                        worker.turn(project).with { mut p =>
+                        worker.shared_lock(project).with { mut p =>
                             reply(p, asked, .Failed { path: folder.clone(), why: .Missing })
                         }
                         continue
@@ -56,7 +58,7 @@ fn serve_with(
                 // This task saves too, so it can't wait for room.
                 if questions.try_send(Question { ticket: asked.ticket, root, about: move about }) is .Err(_) {
                     let path = if asked.job is .Ignored(folder) { folder.clone() } else { "" }
-                    worker.turn(project).with { mut p => reply(p, asked, .Failed { path, why: .Busy }) }
+                    worker.shared_lock(project).with { mut p => reply(p, asked, .Failed { path, why: .Busy }) }
                 }
                 continue
             }
@@ -71,14 +73,14 @@ fn serve_with(
     std.sync.Channel.release(move questions)
     std.sync.Mutex.into_inner(move minding)
     disk.Watch.free(move watch)
-    worker.close_ledger<Known, miso_text.shared.project.Heard>(move project)
-    worker.Queue.hang_up<miso_text.shared.project.Asked, miso_text.shared.project.Heard>(move jobs)
+    worker.release_state<Known, miso_text.shared.project.Heard>(move project)
+    worker.JobReceiver.release<miso_text.shared.project.Asked, miso_text.shared.project.Heard>(move jobs)
 }
 
 /// Says which files and folders the app shows by now. The watch looks at each, so nobody holds the project meanwhile.
 /// The two tasks that do this take turns, or the older list could come last. Nobody else waits for `minding`.
 priv fn mind_shown(
-    watch: disk.Watch, project: std.sync.Mutex<worker.Ledger<Known, miso_text.shared.project.Heard>>,
+    watch: disk.Watch, project: std.sync.Mutex<worker.SharedState<Known, miso_text.shared.project.Heard>>,
     minding: std.sync.Mutex<()>
 ) needs { disk.Watches } {
     minding.with { _ =>
@@ -87,14 +89,14 @@ priv fn mind_shown(
     }
 }
 priv fn tell_changes(
-    watch: disk.Watch, project: std.sync.Mutex<worker.Ledger<Known, miso_text.shared.project.Heard>>,
+    watch: disk.Watch, project: std.sync.Mutex<worker.SharedState<Known, miso_text.shared.project.Heard>>,
     minding: std.sync.Mutex<()>
 ) needs { std.sys.Fs, disk.Watches, worker.Wake } {
     while watch.next() is .Some(moved) {
-        worker.turn(project).with { mut p =>
+        worker.shared_lock(project).with { mut p =>
             let (folders, files) = p.state.news(moved)
             if folders.is_empty() && files.is_empty() { return }
-            p.tell(
+            p.post_merged(
                 miso_text.shared.project.Heard { event: .Changed { folders, files } },
                 { old, new => join_news(old, mut new) }
             )
@@ -119,7 +121,8 @@ fn join_news(old: miso_text.shared.project.Heard, mut new: miso_text.shared.proj
 priv struct Question { ticket: core.Ticket, root: str, about: About }
 priv enum About { Names, Branch, Ignored { folder: str, paths: Vec<str> } }
 priv fn find_names(
-    questions: std.sync.Channel<Question>, project: std.sync.Mutex<worker.Ledger<Known, miso_text.shared.project.Heard>>
+    questions: std.sync.Channel<Question>
+    project: std.sync.Mutex<worker.SharedState<Known, miso_text.shared.project.Heard>>
 ) needs { std.sys.Fs, std.sys.Process, worker.Wake } {
     while (try questions.recv()) is .Ok(q) {
         let event: miso_text.shared.project.Event = match q.about {
@@ -138,7 +141,7 @@ priv fn find_names(
                 .Names { files, more }
             }
         }
-        worker.turn(project).with { mut p =>
+        worker.shared_lock(project).with { mut p =>
             p.post(miso_text.shared.project.Heard { ticket: .Some(q.ticket), event })
         }
     }
@@ -147,21 +150,21 @@ priv fn find_names(
 /// Answers before anybody else can change the project.
 fn do_job(
     asked: miso_text.shared.project.Asked, watch: disk.Watch, folder: str
-    project: std.sync.Mutex<worker.Ledger<Known, miso_text.shared.project.Heard>>
+    project: std.sync.Mutex<worker.SharedState<Known, miso_text.shared.project.Heard>>
 ) needs { std.sys.Fs, worker.Wake, Disk, Finder, disk.Calls, disk.Watches, disk.Trash } {
     match asked.job {
         .Open(root) => {
             let real = match move (try folder_at(root)) {
                 .Ok(real) => move real
                 .Err(why) => {
-                    worker.turn(project).with { mut p => reply(p, asked, .Failed { path: root.clone(), why }) }
+                    worker.shared_lock(project).with { mut p => reply(p, asked, .Failed { path: root.clone(), why }) }
                     return
                 }
             }
             // Before anything is read, so that no change is missed.
             let is_open = watch.open([real.clone()])
             if is_open { remember(folder, real) }
-            worker.turn(project).with { mut p =>
+            worker.shared_lock(project).with { mut p =>
                 if !is_open {
                     // Nobody would hear about changes in the project before, whose watch has ended.
                     p.state = Known {}
@@ -175,29 +178,29 @@ fn do_job(
         }
         .Close => {
             watch.close()
-            worker.turn(project).with { mut p => p.state = Known {} }
+            worker.shared_lock(project).with { mut p => p.state = Known {} }
         }
-        .LetGo(path) => worker.turn(project).with { mut p => p.state.let_go(path) }
+        .LetGo(path) => worker.shared_lock(project).with { mut p => p.state.let_go(path) }
         .Settle { .. } => ()
         // With a project open it went to `find_names`.
         .Names | .Branch | .Ignored(_) => {
             let path = if asked.job is .Ignored(folder) { folder.clone() } else { "" }
-            worker.turn(project).with { mut p => reply(p, asked, .Failed { path, why: .Missing }) }
+            worker.shared_lock(project).with { mut p => reply(p, asked, .Failed { path, why: .Missing }) }
         }
         .Recents => {
             let all = recents(folder)
-            worker.turn(project).with { mut p => reply(p, asked, .Recents(all)) }
+            worker.shared_lock(project).with { mut p => reply(p, asked, .Recents(all)) }
         }
         .Forget(root) => {
             forget(folder, root)
             let all = recents(folder)
-            worker.turn(project).with { mut p => reply(p, asked, .Recents(all)) }
+            worker.shared_lock(project).with { mut p => reply(p, asked, .Recents(all)) }
         }
         .Reveal { root, path } => {
-            let at = worker.turn(project).with { mut p => try p.state.shown_at(root, path) }
+            let at = worker.shared_lock(project).with { mut p => try p.state.shown_at(root, path) }
             match move at {
                 .Ok(real) => Finder.reveal(real)
-                .Err(why) => worker.turn(project).with { mut p =>
+                .Err(why) => worker.shared_lock(project).with { mut p =>
                     p.post(miso_text.shared.project.Heard { event: .NotShown { path: path.clone(), why } })
                 }
             }
@@ -206,23 +209,24 @@ fn do_job(
         | .Make { path, .. } | .Trash { path, .. } => answer(project, asked, path)
         .Rename { by, .. } => answer(project, asked, by.from)
         .Restore { trashed, .. } => {
-            let path = worker.turn(project).with { mut p => p.state.path_of(trashed) }
+            let path = worker.shared_lock(project).with { mut p => p.state.path_of(trashed) }
             answer(project, asked, path)
         }
     }
 }
 /// Does a job in the project and says how it went, in one turn.
 priv fn answer(
-    project: std.sync.Mutex<worker.Ledger<Known, miso_text.shared.project.Heard>>, asked: miso_text.shared.project.Asked
+    project: std.sync.Mutex<worker.SharedState<Known, miso_text.shared.project.Heard>>
+    asked: miso_text.shared.project.Asked
     path: str
 ) needs { std.sys.Fs, worker.Wake, Disk, disk.Calls, disk.Trash } {
-    worker.turn(project).with { mut p =>
+    worker.shared_lock(project).with { mut p =>
         let event = p.state.answer(asked, path)
         reply(p, asked, move event)
     }
 }
 priv fn reply(
-    p: worker.Ledger<Known, miso_text.shared.project.Heard>, asked: miso_text.shared.project.Asked
+    p: worker.SharedState<Known, miso_text.shared.project.Heard>, asked: miso_text.shared.project.Asked
     move event: miso_text.shared.project.Event
 ) needs { worker.Wake } { p.post(miso_text.shared.project.Heard { ticket: .Some(asked.ticket), event: move event }) }
 priv fn Known.answer(

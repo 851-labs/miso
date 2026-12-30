@@ -23,12 +23,12 @@ pub fn shorter(h: git.shared.repository.Heard) -> git.shared.repository.Heard {
 
 /// Does jobs in their order until the line is closed.
 pub fn serve(
-    way: std.sync.Channel<worker.Far<git.shared.repository.Asked, git.shared.repository.Heard>>
+    way: std.sync.Channel<worker.WorkerEnd<git.shared.repository.Asked, git.shared.repository.Heard>>
     fence: shop.Fence, setup: shop.Setup
 ) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, worker.Wake, disk.Calls, disk.Watches } {
     let far = way.recv() ?? return
     let watch = disk.Watch.new()
-    let (jobs, known) = worker.Far.share<git.shared.repository.Asked, git.shared.repository.Heard, Known>(
+    let (jobs, known) = worker.WorkerEnd.split<git.shared.repository.Asked, git.shared.repository.Heard, Known>(
         move far, Known {}
     )
     scope {
@@ -41,16 +41,16 @@ pub fn serve(
             let _ = gather(jobs, mut later, core.Ticket.new(0))
             let asked = later.try_remove(0) ?? jobs.next() ?? break
             if asked.job is .Settle { round } {
-                jobs.settle(round)
+                jobs.mark_flushed(round)
                 continue
             }
             if asked.job is .Forget(_) { continue }
             if asked.job is .Close {
                 watch.close()
                 shop.leave()
-                worker.turn(known).with { mut k => k.state = Known {} }
+                worker.shared_lock(known).with { mut k => k.state = Known {} }
             }
-            if asked.job is .Status | .Open(_) { worker.turn(known).with { mut k => k.state.told = false } }
+            if asked.job is .Status | .Open(_) { worker.shared_lock(known).with { mut k => k.state.told = false } }
             let ticket = asked.ticket
             let heard = heard(mut shop, asked, { => gather(jobs, mut later, ticket) })
             let event: Option<git.shared.repository.Event> = match heard {
@@ -60,7 +60,7 @@ pub fn serve(
             if event is .Some(.Opened(repo)) && shop.here() is .Some(o) {
                 // The app asks for everything after the answer, so nobody has to hear of a change before it. One after
                 // it isn't missed, as the watch has begun by then.
-                worker.turn(known).with { mut k =>
+                worker.shared_lock(known).with { mut k =>
                     k.state = Known {
                         repo: .Some(repo.clone()), objects: "${o.places.common}/objects", told: true
                     }
@@ -71,7 +71,7 @@ pub fn serve(
                     "${o.places.git}/logs/HEAD", "${o.places.common}/refs/heads", "${o.places.common}/refs/tags"
                 ])
             }
-            worker.turn(known).with { mut k =>
+            worker.shared_lock(known).with { mut k =>
                 for ran in move shop.take_ran() {
                     k.post(git.shared.repository.Heard { event: .Ran(move ran) })
                 }
@@ -91,12 +91,12 @@ pub fn serve(
         std.tasks.Task.cancel(move fetching)
     }
     disk.Watch.free(move watch)
-    worker.close_ledger<Known, git.shared.repository.Heard>(move known)
-    worker.Queue.hang_up<git.shared.repository.Asked, git.shared.repository.Heard>(move jobs)
+    worker.release_state<Known, git.shared.repository.Heard>(move known)
+    worker.JobReceiver.release<git.shared.repository.Asked, git.shared.repository.Heard>(move jobs)
 }
 /// Takes what has come into the queue. False if nobody waits any more for the answer to `now`.
 priv fn gather(
-    jobs: worker.Queue<git.shared.repository.Asked, git.shared.repository.Heard>
+    jobs: worker.JobReceiver<git.shared.repository.Asked, git.shared.repository.Heard>
     mut later: Vec<git.shared.repository.Asked>, now: core.Ticket
 ) -> bool {
     let goes_on = true
@@ -126,7 +126,9 @@ priv fn look_at(
     if a.job.changes() { s.need_changes()? }
     if a.job.has_repository() && !(s.here() is .Some(o) && o.repo.root == a.root) { fail shop.fault(.NoRepository) }
     // Git would only say that it can't begin there.
-    if a.job.has_repository() && !shop.is_folder(a.root) { fail shop.fault(.NoRepository, "The folder “${a.root}” is gone.") }
+    if a.job.has_repository() && !shop.is_folder(a.root) {
+        fail shop.fault(.NoRepository, "The folder “${a.root}” is gone.")
+    }
     match a.job {
         .Recent => .Recent(s.recent())
         .Open(path) => {
@@ -219,10 +221,10 @@ priv fn restore(mut s: shop.Shop, kept: git.shared.repository.Kept)
 }
 
 priv fn tell_changes(
-    watch: disk.Watch, known: std.sync.Mutex<worker.Ledger<Known, git.shared.repository.Heard>>
+    watch: disk.Watch, known: std.sync.Mutex<worker.SharedState<Known, git.shared.repository.Heard>>
 ) needs { disk.Watches, std.tasks.Tasks, worker.Wake } {
     while watch.next() is .Some(moved) {
-        let is_news = worker.turn(known).with { mut k =>
+        let is_news = worker.shared_lock(known).with { mut k =>
             let .Some(r) = k.state.news(moved) else { return false }
             k.post(git.shared.repository.Heard { event: .Moved(r.clone()) })
             true
@@ -232,12 +234,12 @@ priv fn tell_changes(
 }
 /// Has a shop of its own, and opens the repository again each time: by then the person can want it to be left alone.
 priv fn fetch_often(
-    known: std.sync.Mutex<worker.Ledger<Known, git.shared.repository.Heard>>, fence: shop.Fence, setup: shop.Setup
+    known: std.sync.Mutex<worker.SharedState<Known, git.shared.repository.Heard>>, fence: shop.Fence, setup: shop.Setup
 ) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, worker.Wake } {
     let shop = shop.Shop.new(setup.found(), fence)
     loop {
         std.tasks.sleep(std.time.millis(setup.fetch_pause_ms.to_i64())) ?? break
-        let here: Option<git.shared.repository.Repo> = worker.turn(known).with { mut k =>
+        let here: Option<git.shared.repository.Repo> = worker.shared_lock(known).with { mut k =>
             if k.state.is_cut_off { .None } else { k.state.repo.clone() }
         }
         let .Some(repo) = here else { continue }
@@ -253,7 +255,7 @@ priv fn fetch_often(
         }
         // These are in nobody's way, and would fill the command log.
         let _ = shop.take_ran()
-        worker.turn(known).with { mut k =>
+        worker.shared_lock(known).with { mut k =>
             if k.state.repo != .Some(repo.clone()) { return }
             if is_refused { k.state.is_cut_off = true }
             // Some remotes can have answered all the same.
