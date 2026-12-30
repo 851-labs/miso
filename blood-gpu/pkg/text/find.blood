@@ -1,8 +1,9 @@
 /// Finding words in a buffer.
 namespace text
 
-/// What to look for. Without `cased`, "A" finds "a". `whole` leaves out what is a part of a longer word.
-@derive(Eq) pub struct Query { pub words: str, pub cased: bool = false, pub whole: bool = false }
+/// What to look for. Without `is_case_sensitive`, "A" finds "a". `is_whole_word` leaves out what is a part of a longer
+/// word.
+@derive(Eq) pub struct Query { pub text: str, pub is_case_sensitive: bool = false, pub is_whole_word: bool = false }
 @derive(Copy, Eq, Show) pub struct Match { pub lo: u64, pub hi: u64 }
 
 /// The first `limit` matches from byte `from` on. They don't overlap.
@@ -10,21 +11,23 @@ pub fn Buffer.find(b: Buffer, q: Query, from: u64, limit: u64) -> Vec<Match> { b
 /// Only those that start before `to`.
 pub fn Buffer.find_in(b: Buffer, q: Query, from: u64, to: u64, limit: u64) -> Vec<Match> {
     let out: Vec<Match> = []
-    let needle: Vec<std.text.Char> = [c for c in folded(q.words, q.cased).chars()]
+    let needle: Vec<std.text.Char> = [c for c in folded(q.text, q.is_case_sensitive).chars()]
     if needle.is_empty() || limit == 0 { return move out }
     // A letter in the other case can have more bytes than this one. The one after a match counts too.
     let reach = needle.len() * 4 + 4
-    let (i, base) = b.place(from)
-    let scan = Scan { q: q.clone(), needle: move needle, to, limit }
-    let look = Look { at: from, before: if from > 0 { b.scalar_before(from) } else { 0 }, out: move out }
-    while i < b.pieces.len() && base < to && !look.done {
+    let (i, base) = b.piece_at(from)
+    let search = Search { q: q.clone(), needle: move needle, to, limit }
+    let progress = SearchProgress {
+        offset: from, before: if from > 0 { b.scalar_before(from) } else { 0 }, out: move out
+    }
+    while i < b.pieces.len() && base < to && !progress.done {
         let piece: view str = b.pieces[i].text
         i += 1
         // A match that starts further on may need the pieces after this one.
         let safe = if i < b.pieces.len() { piece.len().saturating_sub(reach) } else { piece.len() }
         let solid = piece.floor_char_boundary(safe)
-        scan.go(piece, base, solid, mut look)
-        if solid < piece.len() && !look.done {
+        search.search_window(piece, base, solid, mut progress)
+        if solid < piece.len() && !progress.done {
             let seam = piece[solid..].clone()
             let size = seam.len()
             let k = i
@@ -33,110 +36,116 @@ pub fn Buffer.find_in(b: Buffer, q: Query, from: u64, to: u64, limit: u64) -> Ve
                 seam.push(more[0..more.floor_char_boundary(std.num.min(reach, more.len()))])
                 k += 1
             }
-            scan.go(seam, base + solid, size, mut look)
+            search.search_window(seam, base + solid, size, mut progress)
         }
         base += piece.len()
     }
-    let Look { out: found, .. } = move look
+    let SearchProgress { out: found, .. } = move progress
     move found
 }
 /// What `Buffer.find_in` looks for.
-priv struct Scan { q: Query, needle: Vec<std.text.Char>, to: u64, limit: u64 }
-/// How far it came: the next match starts at `at` or later, after `before`.
-priv struct Look { at: u64, before: std.text.Char, out: Vec<Match>, done: bool = false }
+priv struct Search { q: Query, needle: Vec<std.text.Char>, to: u64, limit: u64 }
+/// How far it came: the next match starts at `offset` or later, after `before`.
+priv struct SearchProgress { offset: u64, before: std.text.Char, out: Vec<Match>, done: bool = false }
 /// Finds the matches that start in the first `size` bytes of `window`, which is at byte `base` of the buffer.
-priv fn Scan.go(s: Scan, window: str, base: u64, size: u64, mut l: Look) {
+priv fn Search.search_window(s: Search, window: str, base: u64, size: u64, mut l: SearchProgress) {
     let bytes: [u8] = window
-    let at = l.at.saturating_sub(base)
-    let hunt = Hunt.new(s.needle, s.q.cased)
-    while at < size {
-        let start = hunt.next(bytes, at, size)
-        if start > at { l.before = last_scalar(window, start) }
-        at = start
-        if at >= size { break }
-        if base + at >= s.to {
+    let offset = l.offset.saturating_sub(base)
+    let finder = CandidateFinder.new(s.needle, s.q.is_case_sensitive)
+    while offset < size {
+        let start = finder.next(bytes, offset, size)
+        if start > offset { l.before = last_scalar(window, start) }
+        offset = start
+        if offset >= size { break }
+        if base + offset >= s.to {
             l.done = true
             break
         }
-        if match_at(window, at, s.needle, s.q.cased) is .Some(end) {
-            if !s.q.whole || !(joins(l.before) && joins(s.needle[0])) && ends_word(window, end) {
-                l.out.push(Match { lo: base + at, hi: base + end })
+        if match_at(window, offset, s.needle, s.q.is_case_sensitive) is .Some(end) {
+            if !s.q.is_whole_word || !(is_word_char(l.before) && is_word_char(s.needle[0])) && ends_word(window, end) {
+                l.out.push(Match { lo: base + offset, hi: base + end })
                 l.before = last_scalar(window, end)
-                at = end
+                offset = end
                 if l.out.len() < s.limit { continue }
                 l.done = true
                 break
             }
         }
-        let d = std.text.decode_char(window, at)
+        let d = std.text.decode_char(window, offset)
         l.before = d.c
-        at += d.len
+        offset += d.len
     }
-    l.at = std.num.max(l.at, base + at)
+    l.offset = std.num.max(l.offset, base + offset)
 }
 
-priv fn folded(value: str, cased: bool) -> str { if cased { value.clone() } else { std.text.lower(value) } }
+priv fn folded(value: str, is_case_sensitive: bool) -> str {
+    if is_case_sensitive { value.clone() } else { std.text.lower(value) }
+}
 /// Goes from place to place where a match could start, in one window.
-priv struct Hunt {
+priv struct CandidateFinder {
     first: std.text.Char
     /// The first letter in both cases, or twice the same. The next place of each from where the last search began.
-    small: u8, large: u8, at_small: u64 = 0, at_large: u64 = 0, begun: bool = false
+    lower: u8, upper: u8, next_lower: u64 = 0, next_upper: u64 = 0, begun: bool = false
     /// The second letter in both cases, or 0 if anything may follow.
-    then: u8 = 0, or_then: u8 = 0
+    second_lower: u8 = 0, second_upper: u8 = 0
 }
 /// The capital of a small ASCII letter, unless case counts.
-priv fn large_of(b: u8, cased: bool) -> u8 { if !cased && b >= 'a' && b <= 'z' { b - 32 } else { b } }
-priv fn Hunt.new(needle: Vec<std.text.Char>, cased: bool) -> Hunt {
-    let first = needle[0]
-    if first >= 0x80 { return Hunt { first, small: 0, large: 0 } }
-    let small = first.to_u8()
-    let then: u8 = if needle.len() > 1 && needle[1] < 0x80 { needle[1].to_u8() } else { 0 }
-    Hunt { first, small, large: large_of(small, cased), then, or_then: large_of(then, cased) }
+priv fn upper_of(b: u8, is_case_sensitive: bool) -> u8 {
+    if !is_case_sensitive && b >= 'a' && b <= 'z' { b - 32 } else { b }
 }
-/// The next one in `at..end`.
-priv fn Hunt.next(mut h: Hunt, bytes: [u8], at: u64, end: u64) -> u64 {
+priv fn CandidateFinder.new(needle: Vec<std.text.Char>, is_case_sensitive: bool) -> CandidateFinder {
+    let first = needle[0]
+    if first >= 0x80 { return CandidateFinder { first, lower: 0, upper: 0 } }
+    let lower = first.to_u8()
+    let second_lower: u8 = if needle.len() > 1 && needle[1] < 0x80 { needle[1].to_u8() } else { 0 }
+    CandidateFinder { first, lower, upper: upper_of(lower, is_case_sensitive), second_lower, second_upper: upper_of(
+        second_lower, is_case_sensitive
+    ) }
+}
+/// The next one in `offset..end`.
+priv fn CandidateFinder.next(mut h: CandidateFinder, bytes: [u8], offset: u64, end: u64) -> u64 {
     if h.first >= 0x80 {
-        let i = at
+        let i = offset
         // An ASCII letter is never the other case of one that isn't, but for two signs nobody types.
         while i < end && bytes[i] < 0xc0 { i += 1 }
         return i
     }
-    let i = at
+    let i = offset
     loop {
-        if !h.begun || h.at_small < i { h.at_small = std.num.min(std.bytes.find_byte(bytes, i, end, h.small), end) }
-        if h.large == h.small { h.at_large = end } else if !h.begun || h.at_large < i {
-            h.at_large = std.num.min(std.bytes.find_byte(bytes, i, end, h.large), end)
+        if !h.begun || h.next_lower < i { h.next_lower = std.num.min(std.bytes.find_byte(bytes, i, end, h.lower), end) }
+        if h.upper == h.lower { h.next_upper = end } else if !h.begun || h.next_upper < i {
+            h.next_upper = std.num.min(std.bytes.find_byte(bytes, i, end, h.upper), end)
         }
         h.begun = true
-        i = std.num.min(h.at_small, h.at_large)
-        if i + 1 >= end || h.then == 0 { return i }
+        i = std.num.min(h.next_lower, h.next_upper)
+        if i + 1 >= end || h.second_lower == 0 { return i }
         // Most have another letter after them. One that isn't ASCII can be the other case of one that is.
         let b = bytes[i + 1]
-        if b == h.then || b == h.or_then || b >= 0x80 { return i }
+        if b == h.second_lower || b == h.second_upper || b >= 0x80 { return i }
         i += 1
     }
 }
-/// Where a match that starts at `at` ends.
-priv fn match_at(value: str, at: u64, needle: Vec<std.text.Char>, cased: bool) -> Option<u64> {
-    let to = at
+/// Where a match that starts at `offset` ends.
+priv fn match_at(value: str, offset: u64, needle: Vec<std.text.Char>, is_case_sensitive: bool) -> Option<u64> {
+    let to = offset
     for c in needle {
         if to >= value.len() { return .None }
         let d = std.text.decode_char(value, to)
-        if d.c != c && (cased || std.text.lower_char(d.c) != c) { return .None }
+        if d.c != c && (is_case_sensitive || std.text.lower_char(d.c) != c) { return .None }
         to += d.len
     }
     .Some(to)
 }
 /// Whether a letter belongs to the word beside it.
-priv fn joins(c: std.text.Char) -> bool { c == '_' || std.text.is_alphanumeric(c) }
+priv fn is_word_char(c: std.text.Char) -> bool { c == '_' || std.text.is_alphanumeric(c) }
 priv fn ends_word(value: str, end: u64) -> bool {
-    end >= value.len() || !joins(std.text.decode_char(value, end).c) || !joins(last_scalar(value, end))
+    end >= value.len() || !is_word_char(std.text.decode_char(value, end).c) || !is_word_char(last_scalar(value, end))
 }
 priv fn last_scalar(value: str, end: u64) -> std.text.Char {
     if end == 0 { return 0 }
     std.text.decode_char(value, value.floor_char_boundary(end - 1)).c
 }
-priv fn Buffer.scalar_before(b: Buffer, at: u64) -> std.text.Char {
-    let (i, base) = b.place(at)
-    if i < b.pieces.len() { last_scalar(b.pieces[i].text, at - base) } else { 0 }
+priv fn Buffer.scalar_before(b: Buffer, offset: u64) -> std.text.Char {
+    let (i, base) = b.piece_at(offset)
+    if i < b.pieces.len() { last_scalar(b.pieces[i].text, offset - base) } else { 0 }
 }
