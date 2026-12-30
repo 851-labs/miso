@@ -226,6 +226,7 @@ Small additions in upstream's files, which apps or our own files use:
 - `View.describe_role`, `describe_name`, `describe_help`, `describe_place` and `describe_stop` tell a screen reader what a node is, and `View.describe_heading` how deep a heading is.
 - A field that nobody measured shows its text without a caret, and `Scene.step` fails for it in tests. It also fails for something that is painted too late to show (`lost_paints`). `Scene.show` steps like a window, and `Scene.spoken` reads what a screen reader finds.
 - Tab passes a control by with `View.skip_tab`, and stops at one with `View.always_tab` also without Keyboard Navigation.
+- `View.vw` and `vh` can only be read in `pkg/ui`. An app asks with `View.width` and `View.height`, which have it drawn again when the window has another size. Upstream lets it read the fields, and a resize then only lays out again what was declared for the old size.
 - A draw can tell the app something that has to be answered before the frame shows (`View.tell_first`). The step then starts over, at most `MOST_FIRST` times a frame.
 - A binding can hear a key before what has the keyboard (`View.key_first`, `View.any_key`), or keep every key in the window (`View.hold_keys`). `KeyTurn` says which.
 - A window can be one without minimizing and tabs, as for Settings (`WINDOW_AUXILIARY`).
