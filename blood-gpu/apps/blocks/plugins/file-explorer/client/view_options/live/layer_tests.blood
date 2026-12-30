@@ -1,11 +1,11 @@
 namespace file_explorer.client.view_options.live
 
-/// Takes the news until `wanted` comes.
-priv fn hear(wanted: file_explorer.client.view_options.News) -> bool needs {
-    file_explorer.client.view_options.Service, worker.Bell
+/// Takes events until `wanted` comes.
+priv fn wait_for(wanted: file_explorer.client.view_options.StoreEvent) -> bool needs {
+    file_explorer.client.view_options.ViewOptionsStore, worker.Bell
 } {
     for _ in 0..400 {
-        if file_explorer.client.view_options.Service.take().contains(wanted) { return true }
+        if file_explorer.client.view_options.ViewOptionsStore.take_events().contains(wanted) { return true }
         worker.Bell.wait()
     }
     false
@@ -14,23 +14,23 @@ priv fn hear(wanted: file_explorer.client.view_options.News) -> bool needs {
 priv fn start(folder: str, again: bool) -> Vec<str> needs {
     std.sys.Fs, std.sys.Clock, std.tasks.Tasks, worker.Wake, worker.Bell
 } {
-    let (line, way) = line()
+    let (client_end, worker_end) = open_channel()
     let wrong = scope {
-        let work = fork { serve(way, folder) }
+        let work = fork { run_worker(worker_end, folder) }
         defer std.tasks.Task.cancel(move work)
-        provide { Views(ViewsLink.new(line)) } {
+        provide { SavedOptions(ViewOptionsClient.new(client_end)) } {
             // The first story may begin before the file is read.
-            let is_read = !again || hear(.Loaded)
-            let wrong = if again { file_explorer.client.view_options.samples.views_again() } else {
-                file_explorer.client.view_options.samples.views_story()
+            let is_read = !again || wait_for(.Loaded)
+            let wrong = if again { file_explorer.client.view_options.samples.second_start_story() } else {
+                file_explorer.client.view_options.samples.first_start_story()
             }
-            if !is_read || !again && !hear(.Loaded) { wrong.push("the file was not read") }
-            let until = worker.now_ms() + 5_000
-            if !Works.settle(until) { wrong.push("it was not saved") }
+            if !is_read || !again && !wait_for(.Loaded) { wrong.push("the file was not read") }
+            let deadline_ms = worker.now_ms() + 5_000
+            if !Shutdown.flush(deadline_ms) { wrong.push("it was not saved") }
             wrong
         }
     }
-    line.close(move way)
+    client_end.close(move worker_end)
     wrong
 }
 
@@ -43,7 +43,7 @@ test "the live layer of views keeps the contract, also over the next start" {
         assert start(own, false) == none
         assert start(own, true) == none
         // A file that can't be used is as none.
-        private_files.write(own, NAME, "{\"usual\":")?
+        private_files.write(own, FILE_NAME, "{\"usual\":")?
         assert start(own, false) == none
     }
 }
@@ -53,15 +53,15 @@ test "what changes before the file is read stands over it" {
         defer std.r#test.TempDir.close_quiet(move folder)
         let own = "${std.sys.Fs.resolve(folder.path())?}/app"
         let old = "{\"usual\":{\"key\":\"\",\"look\":\"list\"},\"places\":[{\"key\":\"/a\",\"look\":\"gallery\",\"by\":\"x\"}]}"
-        private_files.write(own, NAME, old)?
+        private_files.write(own, FILE_NAME, old)?
         assert load(own) is .Loaded(_)
-        let kept = file_explorer.client.view_options.Kept {}
-        kept.keep(.Folder("/b"), file_explorer.client.view_options.View { look: .Columns })
-        if load(own) is .Loaded(k) { kept.under(k.clone(), false) }
-        assert kept.usual.look is .List && kept.of(
+        let options = file_explorer.client.view_options.SavedViewOptions {}
+        options.save(.Folder("/b"), file_explorer.client.view_options.ViewOptions { mode: .Columns })
+        if load(own) is .Loaded(k) { options.merge_loaded(k.clone(), false) }
+        assert options.defaults.mode is .List && options.options_for(
             .Folder("/a")
-        ) is .Some(v) && v.look is .Gallery && v.order.by is .Name
-        assert kept.of(.Folder("/b")) is .Some(v) && v.look is .Columns
+        ) is .Some(v) && v.mode is .Gallery && v.order.by is .Name
+        assert options.options_for(.Folder("/b")) is .Some(v) && v.mode is .Columns
     }
 }
 test "a file that can’t be read now is never replaced, and gets the changes once it can" {
@@ -69,34 +69,34 @@ test "a file that can’t be read now is never replaced, and gets the changes on
         let folder = std.r#test.TempDir.with_prefix("miso-live")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let own = "${std.sys.Fs.resolve(folder.path())?}/app"
-        let file = "$own/$NAME"
+        let file = "$own/$FILE_NAME"
         let old = "{\"usual\":{\"key\":\"\"},\"places\":[{\"key\":\"/a\",\"look\":\"gallery\"}]}"
-        private_files.write(own, NAME, old)?
+        private_files.write(own, FILE_NAME, old)?
         // Others may read it, so it isn't trusted.
         let _ = std.sys.Process.run(std.sys.Command { args: ["0644", file.clone()], ..std.sys.command("/bin/chmod") })?
-        let (line, way) = line()
+        let (client_end, worker_end) = open_channel()
         let (refused, done) = scope {
-            let work = fork { serve(way, own) }
+            let work = fork { run_worker(worker_end, own) }
             defer std.tasks.Task.cancel(move work)
-            provide { Views(ViewsLink.new(line)) } {
-                file_explorer.client.view_options.Service.keep(
-                    .Folder("/b"), file_explorer.client.view_options.View { look: .List }
+            provide { SavedOptions(ViewOptionsClient.new(client_end)) } {
+                file_explorer.client.view_options.ViewOptionsStore.save(
+                    .Folder("/b"), file_explorer.client.view_options.ViewOptions { mode: .List }
                 )
-                assert hear(.NotSaved)
-                let failed = file_explorer.client.view_options.Service.saving() is .Failed
-                let refused = failed && !Works.settle(worker.now_ms() + 5_000)
+                assert wait_for(.NotSaved)
+                let failed = file_explorer.client.view_options.ViewOptionsStore.save_status() is .Failed
+                let refused = failed && !Shutdown.flush(worker.now_ms() + 5_000)
                 let same = std.sys.Fs.read_text(file) ?? ""
                 let mode = std.sys.Command { args: ["0600", file.clone()], ..std.sys.command("/bin/chmod") }
                 let mended: Option<std.sys.Output> = try std.sys.Process.run(mode)
                 assert mended is .Some(_)
-                file_explorer.client.view_options.Service.save_again()
-                (refused && same == old, Works.settle(worker.now_ms() + 5_000))
+                file_explorer.client.view_options.ViewOptionsStore.retry_save()
+                (refused && same == old, Shutdown.flush(worker.now_ms() + 5_000))
             }
         }
-        line.close(move way)
+        client_end.close(move worker_end)
         assert refused && done
-        assert load(own) is .Loaded(k) && k.of(.Folder("/a")) is .Some(a) && a.look is .Gallery
-            && k.of(.Folder("/b")) is .Some(b) && b.look is .List
+        assert load(own) is .Loaded(k) && k.options_for(.Folder("/a")) is .Some(a) && a.mode is .Gallery
+            && k.options_for(.Folder("/b")) is .Some(b) && b.mode is .List
     }
 }
 test "a save that failed is known until it worked after all" {
@@ -106,29 +106,29 @@ test "a save that failed is known until it worked after all" {
         let own = "${std.sys.Fs.resolve(folder.path())?}/app"
         // A file stands where the folder has to be.
         std.sys.Fs.write(own, [120u8])?
-        let (line, way) = line()
-        let ends: Vec<file_explorer.client.view_options.Saving> = scope {
-            let work = fork { serve(way, own) }
+        let (client_end, worker_end) = open_channel()
+        let ends: Vec<file_explorer.client.view_options.SaveStatus> = scope {
+            let work = fork { run_worker(worker_end, own) }
             defer std.tasks.Task.cancel(move work)
-            provide { Views(ViewsLink.new(line)) } {
-                let ends: Vec<file_explorer.client.view_options.Saving> = [
-                    file_explorer.client.view_options.Service.saving()
+            provide { SavedOptions(ViewOptionsClient.new(client_end)) } {
+                let ends: Vec<file_explorer.client.view_options.SaveStatus> = [
+                    file_explorer.client.view_options.ViewOptionsStore.save_status()
                 ]
-                file_explorer.client.view_options.Service.keep(
-                    .Folder("/a"), file_explorer.client.view_options.View { look: .List }
+                file_explorer.client.view_options.ViewOptionsStore.save(
+                    .Folder("/a"), file_explorer.client.view_options.ViewOptions { mode: .List }
                 )
-                ends.push(file_explorer.client.view_options.Service.saving())
-                assert hear(.NotSaved)
-                ends.push(file_explorer.client.view_options.Service.saving())
+                ends.push(file_explorer.client.view_options.ViewOptionsStore.save_status())
+                assert wait_for(.NotSaved)
+                ends.push(file_explorer.client.view_options.ViewOptionsStore.save_status())
                 let gone = try { std.sys.Fs.remove(own)?; true } catch { std.sys.IoError { .. } => false }
                 assert gone
-                file_explorer.client.view_options.Service.save_again()
-                assert hear(.Saved)
-                ends.push(file_explorer.client.view_options.Service.saving())
+                file_explorer.client.view_options.ViewOptionsStore.retry_save()
+                assert wait_for(.Saved)
+                ends.push(file_explorer.client.view_options.ViewOptionsStore.save_status())
                 ends
             }
         }
-        line.close(move way)
-        assert ends == [.Done, .Waits, .Failed, .Done]
+        client_end.close(move worker_end)
+        assert ends == [.Done, .Pending, .Failed, .Done]
     }
 }

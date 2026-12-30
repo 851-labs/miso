@@ -81,7 +81,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `git.shared.repository.MergingAndRebasing` | merge a branch, edit the history, bisect, resolve a file in conflict, and continue what git stopped at | `Done`, which can mean stopped at a conflict, or `Failed` |
 | `git.shared.repository.Discarding` | discard the changes, the stash, the branch or the tag that an alert named, and restore it | `Done`, with what restores it |
 | `git.shared.repository.Inbox` | the answers and events of all services of Git, once a turn, and each command that git ran | |
-| `file_explorer.client.view_options.Service` | how a place is shown, keep another view for it, the usual one | the kept views were read, or can't be saved |
+| `file_explorer.client.view_options.ViewOptionsStore` | how a place is shown, save other options for it, the defaults | the saved options were read, or can't be saved |
 | `file_explorer.client.system.QuickLook` | show files, other files, close | an arrow pressed there, the file it went to, its end |
 | `file_explorer.client.system.Clipboard` | copy files, find out whether there are some to paste, and which | |
 | `file_explorer.client.system.Drags` | lift files off a window | how each drag ended |
