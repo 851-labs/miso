@@ -14,6 +14,7 @@
 ./b pixelbook changes --bench  # replay an interaction and print a report as JSON
 ./b pictures [name ...]       # compare sections and Miso Text with the approved pictures
 ./b review [section ...]      # capture sections of Pixelbook in every look, into build/review/sheet.png
+./b dev code                 # Miso Code of this worktree beside the installed one, and again after every saved change. Also text, blocks
 ./b blocks                   # Miso Blocks, with a terminal, git and your files in its panes
 ./b code                     # Miso Code, with Claude Code, Codex and OpenCode. --samples for made-up chats
 ./b drive start text FOLDER   # run an app without a window and drive it from the command line, see below
@@ -49,6 +50,19 @@ Miso Blocks is a window whose tabs and panes have plugins: `./b blocks`. They ar
 A plugin has no window without a pane. Out of sight it runs without Miso Blocks: `./b drive start git`, `--headless`, and `--shot` or `--script`.
 
 To show a change in a plugin or in Miso Blocks, start your version with `./b blocks --data /tmp/trial`, which keeps its tabs away from those of the person. What runs in the panes is real: their own shells, repositories and files. An app has a window of its own: `./b code`, `./b text`, `./b pixelbook`.
+
+## An app that follows the code
+
+`./b dev code`, `./b dev text FOLDER` and `./b dev blocks` build the app of this worktree, start it, and after every saved change build it again and restart it with all its servers. Its terminals and agents end with that, and nobody is asked. Only Miso Text still asks about text that isn’t saved, and then the restart waits. When a build fails, the last version goes on and the error is in the terminal. Control-C ends the app and what it started, and so does quitting it.
+
+Each worktree has a copy of its own: “Miso Code (NAME)” in the Dock and the menu bar, with a band on the icon in a color of the worktree. Copies run side by side with each other and with the installed app, and don’t see each other’s chats, settings, tabs and shells. Files, repositories, and what the agents keep in the home are the real ones. A copy looks for no new version of itself.
+
+After a restart the window is where it was, with the open chat and its files, the project with its files, or the panes of Miso Blocks. It stays behind the app that you are in. Terminals, scroll positions and carets don’t come back.
+
+- The data is in `~/.miso-dev`, in a folder for each worktree. `./b dev --list` names them, also those of worktrees that are gone. Nothing deletes them.
+- `tools/dev` has the code. `scripts/bundle.sh APP --dev NAME` makes the bundle, `pkg/dev_tools/session.blood` keeps what was open, and `pkg/app_support` moves the data of the plugins of Miso Blocks.
+- All copies of an app have the bundle id of the app with `.dev`, and the signature of `./b app`. Started from a terminal, a copy may open the folders that this terminal may.
+- For a test by itself, `./b dev code --headless` shows no window. Such an app keeps nothing of what was open.
 
 ## Miso Code.app and Miso Blocks.app
 
