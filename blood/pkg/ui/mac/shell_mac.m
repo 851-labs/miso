@@ -249,6 +249,8 @@ static int32_t         g_launch_prev_pid = 0;
 static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
 
 _Static_assert((UI_COMMIT_COMPOSED & UI_MOD_REPEAT) == 0u, "UI_COMMIT_COMPOSED/UI_MOD_REPEAT overlap");
+_Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL | UI_MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/UI_MOD_* overlap");
+_Static_assert(((UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT) & ~UI_BUTTON_MASK) == 0u, "UI_BUTTON_* range");
 
 static void finish_close_shell(MacShell *s);
 
@@ -2267,9 +2269,7 @@ static void sync_displays(void) {
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s) {
-            s->left_drag_owner = 0u;
-            s->left_drag_sibling = nil;
-            s->pointer_on_sibling = false;
+            shell_clear_pointer_latch(s);
             win = s->window;
             resync = s->tabbed || g_close_menu_tabbed || g_close_menu_desired;
             sync_secure_input(s, false);
@@ -3351,7 +3351,7 @@ static uint64_t blood_ui_poll_impl(
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
                                 // A menu or a move of the window can keep a release, so the app learns that no button is down.
                                 uint32_t free_mods = t == NSEventTypeMouseMoved ? UI_MOVE_FREE : 0u;
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = free_mods, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags) | free_mods, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             // Forward standard-window motion to AppKit (matching LeftMouseDown/Up and
                             // RightMouse*) so native resize-edge tracking, titlebar hover, and cursor
@@ -3429,7 +3429,7 @@ static uint64_t blood_ui_poll_impl(
                             if (dst->metal_view) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             bool precise = e.hasPreciseScrollingDeltas;
                             // 160.0 (10 pt * 16) for each line of a mouse wheel, as NSScrollView moves (verticalLineScroll).
@@ -3447,7 +3447,7 @@ static uint64_t blood_ui_poll_impl(
                         // Like a wheel, it goes to what is under the pointer.
                         dst->pointer_on_sibling = false;
                         NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                        inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                        inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                         inbox_push(dst, (HostEvent){ .kind = 23u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(e.magnification * 65536.0), .t_ns = ts });
                     } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged) {
                         end_shell_borrow(dst);
@@ -3569,7 +3569,7 @@ static uint64_t blood_ui_poll_impl(
                             int32_t a = named;
                             if (a == 0) {
                                 uint32_t ch = chord_key(e);
-                                if (ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu)) a = (int32_t)ch;
+                                if (is_printable_key_scalar(ch)) a = (int32_t)ch;
                             }
                             inbox_push(dst, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = mods, .a = a, .b = hw_kc, .t_ns = ts });
                         }

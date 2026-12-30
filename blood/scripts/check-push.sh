@@ -13,6 +13,14 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 base=$(git merge-base HEAD origin/main)
 if [ -z "$(git diff --name-only "$base" HEAD -- .)" ]; then exit 0; fi
+if [ "${CHECK_PUSH_REVERTS:-yes}" = yes ]; then
+    reverted=$(sh scripts/find-reverts.sh "$base" HEAD)
+    if [ -n "$reverted" ]; then
+        echo "$reverted" | head -20 >&2
+        echo "check-push: $(echo "$reverted" | wc -l | tr -d ' ') files would go back to what main had before, and lose what others did since. Did a merge keep only one side? If you mean it: ./b ship --reverts" >&2
+        exit 1
+    fi
+fi
 if ! said=$(./b check 2>&1); then echo "$said" >&2; exit 1; fi
 if ! said=$(./b style 2>&1); then echo "$said" >&2; exit 1; fi
 if [ "${CHECK_PUSH_TESTS:-yes}" = no ]; then echo "ok: types and style"; exit 0; fi

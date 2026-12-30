@@ -9,11 +9,10 @@ cd "$root"
 MAX_MERGE_TRIES=6
 title=""
 merges=yes
-can_revert=no
 for word in "$@"; do
     case "$word" in
     --no-merge) merges=no ;;
-    --reverts) can_revert=yes ;;
+    --reverts) export CHECK_PUSH_REVERTS=no ;;
     -*) echo "ship: no option $word. Usage: ./b ship [\"TITLE\"] [--no-merge] [--reverts]" >&2; exit 2 ;;
     *) title=$word ;;
     esac
@@ -26,11 +25,6 @@ if [ "$count" = 0 ]; then fail "nothing here that main doesn't have"; fi
 if [ -z "$title" ]; then
     if [ "$count" != 1 ]; then fail "$count commits become one on main: give it a title, ./b ship \"TITLE\""; fi
     title=$(git log -1 --format=%s)
-fi
-reverted=$(sh scripts/find-reverts.sh "$(git merge-base origin/main HEAD)" HEAD)
-if [ -n "$reverted" ] && [ "$can_revert" = no ]; then
-    echo "$reverted" | head -20 >&2
-    fail "$(echo "$reverted" | wc -l | tr -d ' ') files would go back to what main had before, and lose what others did since. Did a merge keep only one side? If you mean it: ./b ship --reverts"
 fi
 # Main has its commits already when this is one that was shipped before.
 tip=$(git rev-parse HEAD)

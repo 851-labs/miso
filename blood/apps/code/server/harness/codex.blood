@@ -44,9 +44,8 @@ pub struct CodexAdapter {
     priv message_uuid: str
     /// The thread of this turn, once that is there.
     priv thread_id: str = ""
-    /// The commands that this turn began and that still go on, and those of earlier turns.
-    priv running_commands: Vec<miso_code.shared.conversation.BackgroundTask> = []
-    priv background_commands: Vec<miso_code.shared.conversation.BackgroundTask> = []
+    /// What goes on beside this turn, also from earlier ones.
+    priv background: CodexBackground = CodexBackground {}
     /// The turn that goes on.
     priv turn_id: str = ""
     /// The parts of the message, as JSON.
@@ -82,34 +81,14 @@ fn codex_turn_input(request: TurnRequest) -> str {
     let folder = std.json.encode(t.folder)
     "{\"id\":${t.request_id(CONFIG_REQUEST_ID)},\"method\":\"config/read\",\"params\":{\"cwd\":$folder}}\n"
 }
-/// These commands of earlier turns still go on.
+/// Only hears what this thread does.
+fn CodexAdapter.follow_thread(mut t: CodexAdapter, thread: str) { t.thread_id = thread.clone() }
+/// This still goes on from earlier turns.
 fn CodexAdapter.watch_background(
     mut t: CodexAdapter, session: str, tasks: Vec<miso_code.shared.conversation.BackgroundTask>
 ) {
     t.session = session.clone()
-    t.background_commands = tasks.clone()
-}
-/// Codex names a command by its process, and says when it ends, also after the turn.
-priv fn CodexAdapter.note_command(
-    mut t: CodexAdapter, params: std.json.DocNode, item: std.json.DocNode, is_done: bool, mut w: HarnessOutput
-) {
-    let id = text_at(item, "processId")
-    if text_at(item, "type") != "commandExecution" || id.is_empty() { return }
-    t.running_commands.retain { c => c.id != id }
-    if !is_done {
-        t.running_commands.push(miso_code.shared.conversation.BackgroundTask {
-            id, kind: .Command, title: strip_shell(text_at(item, "command"))
-            started_at: (number_at(params, "startedAtMs") ?? 0) / 1_000
-        })
-    } else if t.background_commands.any({ c => c.id == id }) {
-        t.background_commands.retain { c => c.id != id }
-        w.background_tasks = .Some(t.background_commands.clone())
-    }
-}
-fn codex_stop_task_input(session: str, task: str) -> str {
-    let which = "\"threadId\":${std.json.encode(session)},\"processId\":${std.json.encode(task)}"
-    let id = std.json.encode("task:$task")
-    "{\"id\":$id,\"method\":\"thread/backgroundTerminals/terminate\",\"params\":{$which}}\n"
+    t.background.watch(tasks)
 }
 priv fn codex_input(request: TurnRequest) -> str {
     let parts: Vec<str> = ["{\"type\":\"text\",\"text\":${std.json.encode(request.prompt_text())}}"]
@@ -127,15 +106,18 @@ fn CodexAdapter.read_line(mut t: CodexAdapter, n: std.json.DocNode) -> HarnessOu
         return w
     }
     if n.get("id") is .Some(id) {
-        // Every turn answers, as nobody knows whose helper asks. Codex takes the first answer.
+        // Every turn answers, as nobody knows whose subagent asks. Codex takes the first answer.
         w.reply = reply_to_request(method, id.encode())
         return w
     }
     let .Some(params) = n.get("params") else { return w }
     let thread = text_at(params, "threadId")
-    if (thread == t.thread_id || thread == t.session) && (method == "item/started" || method == "item/completed")
-        && params.get("item") is .Some(item) { t.note_command(params, item, method == "item/completed", mut w) }
-    // Helpers have threads of their own, and their work is the business of the call that started them.
+    if !thread.is_empty() {
+        // Before the thread of a fork is there, `session` is the one that it comes from.
+        let is_own = thread == t.thread_id || thread == t.session && !t.should_fork_session
+        t.background.read_event(method, thread, is_own, params, mut w)
+    }
+    // Subagents have threads of their own, which `SubagentReader` hears.
     if thread.is_empty() || thread != t.thread_id { return w }
     match method {
         "item/agentMessage/delta" => w.add_event(
@@ -146,10 +128,6 @@ fn CodexAdapter.read_line(mut t: CodexAdapter, n: std.json.DocNode) -> HarnessOu
         "turn/completed" => {
             // Nothing goes on from a turn that has no end.
             w.session_position = text_at(params, "turn/id")
-            if !t.running_commands.is_empty() {
-                t.background_commands.append_move(std.mem.take(mut t.running_commands))
-                w.background_tasks = .Some(t.background_commands.clone())
-            }
             match text_at(params, "turn/status") {
                 "completed" => w.add_event(.Finished)
                 "interrupted" => w.add_event(.Failed("Codex was interrupted."))
@@ -259,14 +237,18 @@ priv fn add_item(item: std.json.DocNode, is_done: bool, mut w: HarnessOutput) {
             let path = text_at(item, "savedPath")
             if path.is_empty() { .Other("Made an image") } else { image_kind(path, 0, 0) }
         }
+        "subAgentActivity" => if text_at(item, "kind") == "completed" { return } else {
+            .Subagent(codex_subagent_name(item))
+        }
         "collabAgentToolCall" => match text_at(item, "tool") {
-            "spawnAgent" => .Other("Started a helper"), "wait" => .Other("Waited for its helpers")
-            _ => .Other("Spoke with a helper")
+            "spawnAgent" => .Other("Started a subagent"), "wait" => .Other("Waited for its subagents")
+            _ => .Other("Spoke with a subagent")
         }
         _ => return
     }
     let detail = if state is .Failed { text_at(item, "error/message") } else { "" }
-    w.add_tool_call(id, miso_code.shared.conversation.ToolCall { kind, state, detail })
+    let subagent = if text_at(item, "type") == "subAgentActivity" { text_at(item, "agentThreadId") } else { "" }
+    w.add_tool_call(id, miso_code.shared.conversation.ToolCall { kind, state, detail, subagent })
 }
 
 /// Codex reads and searches with commands, and says itself what each is for. Only what it can't tell is a command here.

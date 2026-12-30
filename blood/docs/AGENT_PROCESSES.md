@@ -90,10 +90,11 @@ Two things are missing. If the person stops a turn before Claude Code has read a
 the program is killed, and its work with it. And a session that somebody goes on with in a terminal meanwhile isn't
 noticed.
 
-Codex doesn't begin by itself. A command that hasn't ended when its turn does goes on, shows in the same panel, and the
+Codex doesn't begin by itself. Its subagents can go on after the turn, each in a thread of its own; the button of one sends
+`turn/interrupt` to that thread. A command that hasn't ended when its turn does goes on, shows in the same panel, and the
 next turn can ask for what it said. Its button sends `thread/backgroundTerminals/terminate`.
 
-OpenCode begins by itself like Claude Code. Its helpers always work in the background, so before this it could be ended
+OpenCode begins by itself like Claude Code. Its subagents always work in the background, so before this it could be ended
 in the middle of their work. What runs comes with `experimental.job.updated`, and the button asks for
 `/api/experimental/job/ID/cancel`. A version without these shows no work in the background, and ends when it is idle.
 
@@ -111,16 +112,21 @@ answer. One that had started 5 seconds before had 887.
 A turn doesn't wait for a connector: one that is slow or gone would hold up every chat. The settings of Claude Code will
 say which connectors need a sign-in.
 
-## Helpers of an agent
+## Subagents of an agent
 
-The call that starts a helper can be opened. It shows what the helper does as a conversation that can only be read: its
+The call that starts a subagent can be opened. It shows what the subagent does as a conversation that can only be read: its
 messages, calls and end. It is kept with the chat and goes with it.
 
 | Agent | Where it comes from |
 | --- | --- |
 | Claude Code | lines with `parent_tool_use_id` |
-| Codex | events of the thread that the helper has |
+| Codex | events of the thread that the subagent has |
 | OpenCode | events of the session whose parent is the chat's |
+
+`SubagentReader` reads these beside the chat's own lines, also between turns, and gives each subagent an adapter of its
+own. The server follows its conversation under the name "CHAT/SUBAGENT", so a window subscribes to it like to a chat. A
+fork takes along what its turns asked for, and a rewind leaves the rest behind. If the program goes, what was at work
+says that it was interrupted. Codex doesn't say what it asked its subagent, so that begins with "Started by the agent".
 
 ## Extras of ChatGPT
 
@@ -137,6 +143,6 @@ Each is a pull request that works by itself.
 4. Claude Code starts when the person begins to write. Built.
 5. One Codex for all chats. Built.
 6. One OpenCode for all chats. Built.
-7. Helpers can be opened.
+7. Subagents can be opened. Built.
 
 A tool of our own with which one agent gives work to another comes later.

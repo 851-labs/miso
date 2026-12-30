@@ -4,6 +4,8 @@ It has no release yet.
 
 ## Unreleased
 
+- Fixed: holding Option while you make a column of the File Explorer wider did nothing. All columns get the same width now.
+- In a theme with square or very round corners, the panes and the small labels of Git have them too.
 - Fixed: icons were up to a pixel off the middle of their buttons. All of them are in the exact middle now.
 - Fixed: shortcuts in the command palette sat higher than the names beside them.
 - Fixed: closing a folder near the end of a list that was scrolled to its end made everything jump when the folder had closed. Now the list comes down with it.
