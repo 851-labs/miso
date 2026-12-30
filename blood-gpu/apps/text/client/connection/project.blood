@@ -1,8 +1,8 @@
 /// The project services over a channel to the worker that has the disk. Provide the layer on the thread that has the
 /// windows:
 ///
-///     let (line, way) = miso_text.client.connection.project_line()
-///     provide { miso_text.client.connection.Project(miso_text.client.connection.ProjectLink.new(line)) } { .. }
+///     let (line, way) = miso_text.client.connection.project_channel()
+///     provide { miso_text.client.connection.Project(miso_text.client.connection.ProjectClient.new(line)) } { .. }
 ///
 /// `run_project_proxy(way, program, first)` runs in the background meanwhile. `line.close(move way)` ends it.
 namespace miso_text.client.connection
@@ -14,26 +14,28 @@ pub fn project_channel() -> (
 
 pub struct ProjectClient {
     priv line: worker.ClientEnd<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>
-    priv made: u64 = 0
+    priv last_request_id: u64 = 0
     /// Responses that are still to come.
-    priv open: u64 = 0
+    priv unanswered: u64 = 0
 }
 pub fn ProjectClient.new(
     line: worker.ClientEnd<miso_text.shared.project.Request, miso_text.shared.project.ServerMessage>
 ) -> ProjectClient {
     ProjectClient { line: line.clone() }
 }
-priv fn ProjectClient.ask(mut a: ProjectClient, move job: miso_text.shared.project.RequestBody) -> core.RequestId {
-    a.made += 1
-    let ticket = core.RequestId.new(a.made)
-    a.open += 1
+priv fn ProjectClient.send_request(
+    mut a: ProjectClient, move job: miso_text.shared.project.RequestBody
+) -> core.RequestId {
+    a.last_request_id += 1
+    let request_id = core.RequestId.new(a.last_request_id)
+    a.unanswered += 1
     a.line.send(
-        miso_text.shared.project.Request { request_id: ticket, body: move job }, { late => late.failed_with(.Busy) }
+        miso_text.shared.project.Request { request_id, body: move job }, { late => late.failed_with(.Busy) }
     )
-    ticket
+    request_id
 }
 /// For a request without a response.
-priv fn ProjectClient.tell(
+priv fn ProjectClient.send_notification(
     mut a: ProjectClient, move job: miso_text.shared.project.RequestBody
     joins: miso_text.shared.project.RequestBody -> bool
 ) {
@@ -56,62 +58,66 @@ pub layer Project(move start: ProjectClient):
     miso_text.shared.project.Recents, miso_text.shared.project.ProjectMessages, PendingWork
     needs { std.sys.Clock }
 {
-    let held: Mutex<ProjectClient> = std.sync.Mutex.new(move start)
-    fn open(root: str) -> core.RequestId { held.with { mut a => a.ask(.Open(root.clone())) } }
-    fn close() { held.with { mut a => a.tell(.Close, { old => old is .Close }) } }
-    fn list(folder: str) -> core.RequestId { held.with { mut a => a.ask(.List(folder.clone())) } }
-    fn read(path: str) -> core.RequestId { held.with { mut a => a.ask(.Read(path.clone())) } }
+    let client: Mutex<ProjectClient> = std.sync.Mutex.new(move start)
+    fn open(root: str) -> core.RequestId { client.with { mut a => a.send_request(.Open(root.clone())) } }
+    fn close() { client.with { mut a => a.send_notification(.Close, { old => old is .Close }) } }
+    fn list(folder: str) -> core.RequestId { client.with { mut a => a.send_request(.List(folder.clone())) } }
+    fn read(path: str) -> core.RequestId { client.with { mut a => a.send_request(.Read(path.clone())) } }
     fn unwatch(path: str) {
-        held.with { mut a => a.tell(.Unwatch(path.clone()), { old => old is .Unwatch(p) && p == path }) }
+        client.with { mut a => a.send_notification(.Unwatch(path.clone()), { old => old is .Unwatch(p) && p == path }) }
     }
     fn save(
         root: str, path: str, contents: miso_text.shared.project.FileContents
-        stamp: miso_text.shared.project.Fingerprint
+        fingerprint: miso_text.shared.project.Fingerprint
     ) -> core.RequestId {
-        held.with { mut a =>
-            a.ask(.Save { root: root.clone(), path: path.clone(), contents: contents.clone(), fingerprint: stamp })
+        client.with { mut a =>
+            a.send_request(
+                .Save { root: root.clone(), path: path.clone(), contents: contents.clone(), fingerprint }
+            )
         }
     }
     fn create(root: str, path: str, contents: miso_text.shared.project.FileContents) -> core.RequestId {
-        held.with { mut a =>
-            a.ask(.Create { root: root.clone(), path: path.clone(), contents: contents.clone() })
+        client.with { mut a =>
+            a.send_request(.Create { root: root.clone(), path: path.clone(), contents: contents.clone() })
         }
     }
     fn rename(root: str, by: miso_text.shared.project.Rename) -> core.RequestId {
-        held.with { mut a => a.ask(.Rename { root: root.clone(), by: by.clone() }) }
+        client.with { mut a => a.send_request(.Rename { root: root.clone(), by: by.clone() }) }
     }
     fn create_empty(root: str, path: str, what: miso_text.shared.project.NewKind) -> core.RequestId {
-        held.with { mut a => a.ask(.CreateEmpty { root: root.clone(), path: path.clone(), kind: what }) }
+        client.with { mut a => a.send_request(.CreateEmpty { root: root.clone(), path: path.clone(), kind: what }) }
     }
     fn trash(root: str, path: str) -> core.RequestId {
-        held.with { mut a => a.ask(.Trash { root: root.clone(), path: path.clone() }) }
+        client.with { mut a => a.send_request(.Trash { root: root.clone(), path: path.clone() }) }
     }
     fn restore(root: str, trashed: core.RequestId) -> core.RequestId {
-        held.with { mut a => a.ask(.Restore { root: root.clone(), trash_request_id: trashed }) }
+        client.with { mut a => a.send_request(.Restore { root: root.clone(), trash_request_id: trashed }) }
     }
     fn reveal(root: str, path: str) {
         // The Finder comes to the front with one of them anyway.
-        held.with { mut a =>
-            a.tell(.Reveal { root: root.clone(), path: path.clone() }, { old => old is .Reveal { .. } })
+        client.with { mut a =>
+            a.send_notification(.Reveal { root: root.clone(), path: path.clone() }, { old => old is .Reveal { .. } })
         }
     }
-    fn file_names() -> core.RequestId { held.with { mut a => a.ask(.FileNames) } }
-    fn branch() -> core.RequestId { held.with { mut a => a.ask(.Branch) } }
-    fn ignored_paths(folder: str) -> core.RequestId { held.with { mut a => a.ask(.IgnoredPaths(folder.clone())) } }
-    fn recents() -> core.RequestId { held.with { mut a => a.ask(.Recents) } }
-    fn remove(root: str) -> core.RequestId { held.with { mut a => a.ask(.RemoveRecent(root.clone())) } }
+    fn file_names() -> core.RequestId { client.with { mut a => a.send_request(.FileNames) } }
+    fn branch() -> core.RequestId { client.with { mut a => a.send_request(.Branch) } }
+    fn ignored_paths(folder: str) -> core.RequestId {
+        client.with { mut a => a.send_request(.IgnoredPaths(folder.clone())) }
+    }
+    fn recents() -> core.RequestId { client.with { mut a => a.send_request(.Recents) } }
+    fn remove(root: str) -> core.RequestId { client.with { mut a => a.send_request(.RemoveRecent(root.clone())) } }
     fn take_messages() -> Vec<miso_text.shared.project.ServerMessage> {
-        held.with { mut a =>
+        client.with { mut a =>
             let all = a.line.take_events()
             // Responses to requests that the client sent by itself, when it opened the project again.
             all.retain { heard => heard.request_id != .Some(core.RequestId.new(0)) }
-            for heard in all { if heard.request_id is .Some(_) && a.open > 0 { a.open -= 1 } }
+            for heard in all { if heard.request_id is .Some(_) && a.unanswered > 0 { a.unanswered -= 1 } }
             all
         }
     }
-    fn is_waiting() -> bool { held.with { mut a => a.open > 0 } }
+    fn is_waiting() -> bool { client.with { mut a => a.unanswered > 0 } }
     fn wait_for_saves(until: u64) -> bool {
-        held.with { mut a =>
+        client.with { mut a =>
             a.line.flush(until, { round =>
                 miso_text.shared.project.Request { request_id: .new(0), body: .Flush { flush_id: round } }
             })
