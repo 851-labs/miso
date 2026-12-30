@@ -1,7 +1,7 @@
 /// The tasks behind the layer. One handles the requests, and one waits for what other programs change: they take turns
 /// with the open project, so that a save is never seen half done. The third runs git and looks for names, which can
-/// take seconds, so that no save waits for it. The fourth pulls, which can take minutes. The fifth looks for changed
-/// files, which goes through all of them.
+/// take seconds, so that no save waits for it. The fourth pulls and the fifth copies, which can take minutes. The sixth
+/// looks for changed files, which goes through all of them.
 namespace miso_text.server.project
 
 /// So many searches for names wait. One can take seconds, and nobody needs two of the same project.
@@ -15,7 +15,7 @@ pub fn run_worker(
     folder: str
 ) needs {
     std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, MacFiles, disk.FileCalls
-    disk.WatchCalls, BranchPuller, miso_text.server.changes.GitReader
+    disk.WatchCalls, disk.CopyCalls, BranchPuller, miso_text.server.changes.GitReader
 } {
     provide { MacFinder, disk.MacTrash } { run_worker_with(worker_end, folder) }
 }
@@ -28,7 +28,7 @@ pub fn run_headless_worker(
     folder: str
 ) needs {
     std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, MacFiles, disk.FileCalls
-    disk.WatchCalls, BranchPuller, miso_text.server.changes.GitReader
+    disk.WatchCalls, disk.CopyCalls, BranchPuller, miso_text.server.changes.GitReader
 } {
     provide { NoFinder, disk.FolderTrash("$folder/trash") } { run_worker_with(worker_end, folder) }
 }
@@ -40,7 +40,8 @@ fn run_worker_with(
     folder: str
 ) needs {
     std.sys.Fs, std.sys.Process, std.tasks.Tasks, worker.Wake, MacFiles, Finder
-    disk.FileCalls, disk.WatchCalls, disk.Trash, BranchPuller, miso_text.server.changes.GitReader
+    disk.FileCalls, disk.WatchCalls, disk.CopyCalls, disk.Trash, BranchPuller
+    miso_text.server.changes.GitReader
 } {
     let end = worker_end.recv() ?? return
     let watch = disk.Watch.new()
@@ -52,12 +53,14 @@ fn run_worker_with(
     let pulls = std.sync.Channel.new<miso_text.shared.project.Request>(1)
     // The app has one such request at a time. With another one waiting, the answer to this is that.
     let status_requests = std.sync.Channel.new<GitRequest>(1)
+    let copies = CopyQueue.new()
     let watch_lock = std.sync.Mutex.new(())
     scope {
         let watching = fork { watch_changes(watch, project, watch_lock) }
         let naming = fork { run_git_requests(git_requests, project) }
         let pulling = fork { run_pulls(pulls, project, folder) }
         let finding_changes = fork { run_git_requests(status_requests, project) }
+        let copying = fork { copies.run(project) }
         while jobs.next() is .Some(request) {
             if request.body is .Flush { flush_id } {
                 jobs.mark_flushed(flush_id)
@@ -69,7 +72,20 @@ fn run_worker_with(
                 }
                 continue
             }
+            if request.body is .StopCopy(id) {
+                copies.stop(id)
+                continue
+            }
             let root = worker.shared_lock(project).with { mut p => p.state.open_root.clone() }
+            if request.body is .Copy { root: wanted, from, .. } {
+                let is_open = root == .Some(wanted.clone())
+                if is_open && copies.add(request) { continue }
+                let reason: miso_text.shared.project.FileError = if is_open { .Busy } else { .Outside }
+                worker.shared_lock(project).with { mut p =>
+                    reply(p, request, .Failed { path: from.clone(), reason })
+                }
+                continue
+            }
             let is_for_git = request.body is .FileNames | .Branch | .HeadText(_) | .ChangedFiles | .IgnoredPaths(_)
             if is_for_git && root is .Some(root) {
                 let query: GitQuery = if request.body is .IgnoredPaths(folder) {
@@ -97,8 +113,11 @@ fn run_worker_with(
             update_watch(watch, project, watch_lock)
         }
         watch.stop()
+        copies.close()
         std.sync.Channel.close(git_requests)
         std.tasks.Task.join_ok(move watching)
+        // It takes away what it had of a copy.
+        std.tasks.Task.join_ok(move copying)
         std.sync.Channel.close(pulls)
         std.tasks.Task.cancel(move naming)
         std.tasks.Task.cancel(move pulling)
@@ -108,6 +127,7 @@ fn run_worker_with(
     std.sync.Channel.release(move status_requests)
     std.sync.Channel.release(move git_requests)
     std.sync.Channel.release(move pulls)
+    copies.release()
     std.sync.Mutex.into_inner(move watch_lock)
     disk.Watch.release(move watch)
     worker.release_state<OpenProject, miso_text.shared.project.ServerMessage>(move project)
@@ -170,40 +190,6 @@ priv fn merge_git_changes(
     true
 }
 
-/// The project's folder, and what to ask git about it.
-priv struct GitRequest { request_id: core.RequestId, root: str, query: GitQuery }
-priv enum GitQuery { FileNames, Branch, HeadText(str), ChangedFiles, IgnoredPaths { folder: str, paths: Vec<str> } }
-priv fn run_git_requests(
-    git_requests: std.sync.Channel<GitRequest>
-    project: std.sync.Mutex<worker.SharedState<OpenProject, miso_text.shared.project.ServerMessage>>
-) needs { std.sys.Fs, std.sys.Process, worker.Wake, miso_text.server.changes.GitReader } {
-    while (try git_requests.recv()) is .Ok(q) {
-        let event: miso_text.shared.project.Event = match q.query {
-            .Branch => .Branch(branch_of(q.root, file_names.live.GIT_PATHS))
-            .HeadText(path) => .HeadText {
-                path: path.clone(), text: miso_text.server.changes.GitReader.head_text(q.root, path)
-            }
-            .ChangedFiles => miso_text.server.changes.GitReader.changed_files(q.root)
-            .IgnoredPaths { folder, paths } => {
-                let left = file_names.live.git_ignored(q.root, file_names.live.GIT_PATHS, paths)
-                .IgnoredPaths { folder: folder.clone(), paths: left }
-            }
-            .FileNames => {
-                let (files, has_more) = file_names.live.list_files(
-                    q.root, file_names.live.GIT_PATHS, miso_text.shared.project.MAX_FILE_NAMES
-                ) { =>
-                    // Nobody wants those of a project that was closed, and the next one waits.
-                    !std.tasks.scope_cancelled() && project.with({ p => p.state.open_root == .Some(q.root.clone()) })
-                }
-                .FileNames { files, has_more }
-            }
-        }
-        worker.shared_lock(project).with { mut p =>
-            p.post(miso_text.shared.project.ServerMessage { request_id: .Some(q.request_id), event })
-        }
-    }
-}
-
 /// Pulls for one request at a time, in the folder that it names, also when another project is open by now.
 priv fn run_pulls(
     pulls: std.sync.Channel<miso_text.shared.project.Request>
@@ -261,8 +247,8 @@ fn handle_request(
         }
         .Unwatch(path) => worker.shared_lock(project).with { mut p => p.state.unwatch(path) }
         .Flush { .. } => ()
-        // It went to `run_pulls`.
-        .Pull { .. } => ()
+        // They went to `run_pulls` and to the copies.
+        .Pull { .. } | .Copy { .. } | .StopCopy(_) => ()
         // With a project open it went to `run_git_requests`.
         .FileNames | .Branch | .HeadText(_) | .ChangedFiles | .IgnoredPaths(_) => {
             let path = request.body.path()
@@ -288,9 +274,21 @@ fn handle_request(
                 }
             }
         }
+        .OpenInDefaultApp { root, path } => {
+            let at = worker.shared_lock(project).with { mut p => try p.state.path_to_open(root, path) }
+            match move at {
+                .Ok(real) => if MacFiles.is_safe_to_open(real) { Finder.open(real) } else { Finder.reveal(real) }
+                .Err(reason) => worker.shared_lock(project).with { mut p =>
+                    p.post(miso_text.shared.project.ServerMessage {
+                        event: .RevealFailed { path: path.clone(), reason, is_open: true }
+                    })
+                }
+            }
+        }
         .List(path) | .Read(path) | .Save { path, .. } | .Create { path, .. }
         | .CreateEmpty { path, .. } | .Trash { path, .. } => handle_and_reply(project, request, path)
         .Rename { by, .. } => handle_and_reply(project, request, by.from)
+        .MoveInto { from, .. } => handle_and_reply(project, request, from)
         .Restore { trash_request_id, .. } => {
             let path = worker.shared_lock(project).with { mut p => p.state.trashed_path(trash_request_id) }
             handle_and_reply(project, request, path)
@@ -370,6 +368,7 @@ priv fn handle_in_project(
             o.rename(root, by)?
             .Moved { from: by.from.clone(), to: by.to.clone() }
         }
+        .MoveInto { root, from, folder } => .Moved { from: from.clone(), to: o.move_into(root, from, folder)? }
         .CreateEmpty { root, path, kind } => {
             o.check_root(root)?
             .Created { path: path.clone(), kind, top: create_empty(root, path, kind)? }
@@ -380,9 +379,8 @@ priv fn handle_in_project(
         }
         .Restore { root, trash_request_id } => .Restored { path: o.restore(root, trash_request_id)? }
         .Open(_) | .Close | .Unwatch(_) | .FileNames | .Branch | .HeadText(_) | .ChangedFiles | .IgnoredPaths(_)
-        | .Recents | .RemoveRecent(_)
-        | .Pull { .. } | .Flush { .. }
-        | .Reveal { .. } => {
+        | .Recents | .RemoveRecent(_) | .Pull { .. } | .Copy { .. } | .StopCopy(_) | .Flush { .. }
+        | .Reveal { .. } | .OpenInDefaultApp { .. } => {
             fail miso_text.shared.project.FileError.Other
         }
     }

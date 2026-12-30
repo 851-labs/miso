@@ -2,6 +2,7 @@
 #include <AppKit/AppKit.h>
 #include <Foundation/Foundation.h>
 #include <ImageIO/ImageIO.h>
+#include <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -49,5 +50,44 @@ bool project_image_size(const uint8_t *bytes, size_t length, uint32_t *size, siz
         size[0] = turned ? height : width;
         size[1] = turned ? width : height;
         return true;
+    }
+}
+
+// Whether to open a file only shows what is in it. The Mac runs some without a question, so only a declared type for
+// documents, pictures, sound and text counts, never a script or anything executable, and never one that belongs to a
+// program that would run it.
+bool project_is_safe_to_open(const uint8_t *path, size_t length) {
+    @autoreleasepool {
+        NSString *file = text_of(path, length);
+        struct stat it;
+        if (!file || stat(file.UTF8String, &it) != 0 || !S_ISREG(it.st_mode) || it.st_mode & 0111) return false;
+        NSURL *url = [NSURL fileURLWithPath:file isDirectory:NO];
+        UTType *type = nil;
+        if (![url getResourceValue:&type forKey:NSURLContentTypeKey error:NULL] || !type || type.isDynamic) return false;
+        if (![type conformsToType:UTTypeContent]) return false;
+        for (UTType *runs in @[ UTTypeExecutable, UTTypeScript, UTTypeApplication, UTTypeInternetLocation ]) {
+            if ([type conformsToType:runs]) return false;
+        }
+        // These can hold a link to a program or commands, whatever type an app gives them.
+        NSSet *endings = [NSSet setWithObjects:@"command", @"tool", @"terminal", @"term", @"jar", @"jnlp", @"workflow", @"action",
+                                               @"scpt", @"scptd", @"applescript", @"pkg", @"mpkg", @"inetloc", @"fileloc",
+                                               @"webloc", @"ftploc", @"url", @"mobileconfig", @"shortcut", @"desktop", nil];
+        if ([endings containsObject:file.pathExtension.lowercaseString]) return false;
+        NSURL *app = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:url];
+        NSString *name = [NSBundle bundleWithURL:app].bundleIdentifier.lowercaseString;
+        if (!name) return false;
+        NSSet *shells = [NSSet setWithObjects:@"com.apple.terminal", @"com.googlecode.iterm2", @"com.mitchellh.ghostty",
+                                              @"dev.warp.warp-stable", @"net.kovidgoyal.kitty", @"org.python.pythonlauncher",
+                                              @"com.apple.javalauncher", @"com.apple.installer", nil];
+        return ![shells containsObject:name];
+    }
+}
+void project_open(const uint8_t *path, size_t length) {
+    @autoreleasepool {
+        NSString *file = text_of(path, length);
+        if (!file) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:file isDirectory:NO]];
+        });
     }
 }
