@@ -39,7 +39,8 @@ Blood, in `pkg/ui`:
 | --- | --- |
 | `anchor.blood` | keeps a panel beside a control while that moves, and tells it of a press elsewhere |
 | `coat.blood` | what a theme paints a part with: a few layers under one number |
-| `fluid.blood` | a liquid that runs down the window (`View.rain`): the boxes that it lands on, how they move, and the drops that they throw |
+| `fluid.blood` | rain that lands on boxes, splashes and drips off them again (`View.rain`) |
+| `fluid_film.blood` | how the liquid on a box spreads along its edges, runs down its sides and gathers under it |
 | `drop.blood` | files and pictures that are dropped on a node, pasted, or dragged out |
 | `file_drop.blood` | files that a browser of files takes by their paths, and lends |
 | `flair.blood` | the pointers and the sounds of a theme |
@@ -100,7 +101,7 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `frame_mac.inc` | takes the frame of a window from macOS and gives it back, for `frame.blood` |
 | `glass_mac.inc` | splits a frame where glass needs what is under it, and keeps the blurs |
 | `keys_mac.inc` | what a key press means: a shortcut, text, or a command of the person's own key bindings |
-| `fluid_mac.inc` | moves the liquid of `fluid.blood` on, as a film on the GPU whose thickness flows, and draws it over a finished frame |
+| `fluid_mac.inc` | draws the liquid of `fluid.blood` over a finished frame: how much is where, and then its surface |
 | `look_mac.inc` | reads the system for `look.blood` |
 | `menu_mac.inc` | AppKit's menus, alerts and panels, for `menu_host.blood` |
 | `offers_mac.inc`, `offers_mac.h` | tables that packages bring along, such as symbols and painters, found without code that runs at the start |

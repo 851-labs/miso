@@ -82,8 +82,7 @@ A part has layers, from the lowest up. At most 24.
 | `rows COLOR COLOR WIDTH STEP`, `columns` | thin lines |
 | `stripes COLOR COLOR WIDTH` | as on candy |
 | `brushed COLOR`, `grain COLOR` | metal, and fine noise |
-| `pool` | what `decor blood` rains lands on the part, gathers there, runs around its corners and drips from below |
-| `cover` | for a bar that the page scrolls under: it hides what lies on the page |
+| `pool DEPTH RUNS` | what `decor blood` rains lies on the part up to `DEPTH`, spreads along its edges, runs down its sides and drips from below. A little runs over its front, as far as `RUNS`. `pool 0 0` is for a bar that the page scrolls under, and hides what lies on the page |
 | `splash DROPS` | throws that many drops when the part comes or goes, such as `[switch-on]` when a switch is flicked. In a `press` state, such as `[primary press]` or `[thumb press]`, it does so when the part is let go. Without `decor blood` there are none |
 | `drips COLOR LENGTH`, `snow COLOR HEIGHT` | hangs from the top edge, or lies on it |
 

@@ -371,7 +371,7 @@ typedef struct {
     // The quads that are glass or a blur, in the order they are drawn.
     uint32_t        glass_n;
     uint32_t        glass_ix[MAX_GLASS];
-    // What the liquid over the window needs to know, behind all other quads (fluid_mac.inc).
+    // The liquid over the window, behind all other quads (fluid_mac.inc).
     uint32_t        fluid_start;
     uint32_t        fluid_n;
     // The caret as the app drew it, or UINT32_MAX. It blinks by itself (caret_mac.inc).
@@ -382,7 +382,7 @@ typedef struct {
 
 typedef enum {
     PIPE_QUAD, PIPE_TRI, PIPE_GLYPH, PIPE_GLYPH_COLOR, PIPE_ICON, PIPE_GLYPH_LESS, PIPE_ICON_LESS, PIPE_STROKE, PIPE_IMAGE, PIPE_BLUR_FIRST, PIPE_BLUR, PIPE_LOOK, PIPE_GLASS,
-    PIPE_EDGE, PIPE_EDGE_LESS, PIPE_FILM_FIRST, PIPE_FILM, PIPE_FILM_WIDE, PIPE_FLUID, PIPE_UPLOAD_MASK, PIPE_UPLOAD, PIPE_COUNT
+    PIPE_EDGE, PIPE_EDGE_LESS, PIPE_FILM_FIRST, PIPE_FILM, PIPE_FILM_WIDE, PIPE_FLUID_DROP, PIPE_FLUID, PIPE_UPLOAD_MASK, PIPE_UPLOAD, PIPE_COUNT
 } UiPipeline;
 
 // One retained snapshot per encode: a frame never mixes a reloaded shader with an old one.
@@ -483,34 +483,13 @@ typedef struct UiCaret {
 @class UiPictures;
 #include "outlines_mac.inc"
 
-// The liquid over the window, which stays on the GPU from frame to frame (fluid_mac.inc).
-enum {
-    FLUID_KERNEL_CLEAR, FLUID_KERNEL_WALLS, FLUID_KERNEL_SHIFT, FLUID_KERNEL_SETTLE, FLUID_KERNEL_MARK, FLUID_KERNEL_MARK_TILE,
-    FLUID_KERNEL_NO_TILES, FLUID_KERNEL_LIST, FLUID_KERNEL_LAND, FLUID_KERNEL_PRESS, FLUID_KERNEL_PUSH, FLUID_KERNEL_FLOW,
-    FLUID_KERNEL_LIMIT, FLUID_KERNEL_MOVE, FLUID_KERNEL_SHOW_DRY, FLUID_KERNEL_SHOW, FLUID_KERNEL_COUNT
-};
-typedef struct FluidState {
-    id<MTLComputePipelineState> kernels[FLUID_KERNEL_COUNT];
-    // They belong to these shaders, which a live reload replaces.
-    id<MTLLibrary>              library;
-    // Two of each that a step reads and writes anew: `at` says which one is the last.
-    id<MTLBuffer>               height[2], speed[2], wet[2];
-    id<MTLBuffer>               walls, scratch, flow, tiles, marks, counts;
-    uint32_t                    wide, high, at;
-    float                       cell;
-    // Seconds that were too few for a step.
-    float                       rest;
-    float                       frame;
-    uint64_t                    walls_hash;
-} FluidState;
-
 struct UiMetal {
     id<MTLDevice>              device;
     id<MTLCommandQueue>        queue;
     UiMetalPipelines           pipelines;
     UiMaterialPipelines        materials;
     GlassCut                   glass[GLASS_CUTS + LENS_CUTS];
-    FluidState                 fluid;
+    id<MTLTexture>             fluid_tex;
     // How bright it is under each watched piece, written by the GPU.
     id<MTLBuffer>              glass_seen[RING_COUNT];
     void                     (*glass_turned)(uint64_t, uint32_t, bool);
@@ -5440,7 +5419,8 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, bool wide, char
         [PIPE_FILM_FIRST]  = { @"vs_film", @"fs_film_first" },
         [PIPE_FILM]        = { @"vs_fullscreen", @"fs_film" },
         [PIPE_FILM_WIDE]   = { @"vs_film", @"fs_film_wide" },
-        [PIPE_FLUID]      = { @"fluid_vs", @"fluid_fs" },
+        [PIPE_FLUID_DROP]        = { @"fluid_drop_vs", @"fluid_drop_fs" },
+        [PIPE_FLUID]        = { @"vs_fullscreen", @"fluid_fs" },
         [PIPE_UPLOAD_MASK] = { @"upload_vs", @"upload_mask_fs" },
         [PIPE_UPLOAD]      = { @"upload_vs", @"upload_fs" },
     };
@@ -5476,9 +5456,9 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, bool wide, char
         color.destinationRGBBlendFactor = MTLBlendFactorOne;
     }
     if (pass == PIPE_EDGE_LESS) color.rgbBlendOperation = MTLBlendOperationReverseSubtract;
-    if (pass == PIPE_FLUID) {
-        color.destinationRGBBlendFactor = MTLBlendFactorSource1Color;
-        color.destinationAlphaBlendFactor = MTLBlendFactorOne;
+    if (pass == PIPE_FLUID_DROP) {
+        color.pixelFormat = MTLPixelFormatRGBA16Float;
+        color.destinationRGBBlendFactor = MTLBlendFactorOne;
     }
     if (pass == PIPE_LOOK) color.writeMask = MTLColorWriteMaskNone;
     NSError *err = nil;
@@ -5551,6 +5531,7 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool wide, UiMetal
         [PIPE_FILM] = bar,
         [PIPE_FILM_WIDE] = material,
         [PIPE_GLASS] = glass,
+        [PIPE_FLUID_DROP] = f->fluid_n,
         [PIPE_FLUID] = f->fluid_n,
     };
     return pipelines_for(m, needed, wide, out);
