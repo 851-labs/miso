@@ -3,7 +3,7 @@
 #include "harness.h"
 #import <objc/runtime.h>
 
-enum { GOT_MOVE = 3u, GOT_DOWN = 4u };
+enum { GOT_MOVE = UI_INBOX_EV_MOVE, GOT_DOWN = UI_INBOX_EV_DOWN };
 
 static int g_drags, g_zooms;
 

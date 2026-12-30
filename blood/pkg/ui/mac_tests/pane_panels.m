@@ -5,17 +5,14 @@
 uint64_t blood_mac_share(uint64_t host, const uint8_t *bytes, uint64_t len);
 uint64_t blood_mac_preview(uint64_t host, uint64_t op, uint64_t ticket, uint64_t at, const uint8_t *bytes, uint64_t len);
 uint64_t blood_mac_panel_news(uint64_t kind, PanelNews *out, uint64_t cap);
-enum { SHARE = 1u, PREVIEW = 2u, SHOW = 1u, TURN = 2u, CLOSE = 3u };
+enum { SHARE = PANEL_SHARE, PREVIEW = PANEL_PREVIEW, SHOW = PREVIEW_SHOW, TURN = PREVIEW_TURN, CLOSE = PREVIEW_CLOSE };
 
 static NSData *files(uint32_t count, const char *const *paths) {
     NSMutableData *out = [NSMutableData dataWithBytes:&count length:4];
     for (uint32_t i = 0; i < count; i++) {
-        float at[4] = { 10.0f, 20.0f, 30.0f, 40.0f };
-        uint32_t picture = 0u, size = (uint32_t)strlen(paths[i]);
-        [out appendBytes:at length:sizeof at];
-        [out appendBytes:&picture length:4];
-        [out appendBytes:&size length:4];
-        [out appendBytes:paths[i] length:size];
+        LentFile file = { .x = 10.0f, .y = 20.0f, .w = 30.0f, .h = 40.0f, .path_bytes = (uint32_t)strlen(paths[i]) };
+        [out appendBytes:&file length:sizeof file];
+        [out appendBytes:paths[i] length:file.path_bytes];
     }
     return out;
 }

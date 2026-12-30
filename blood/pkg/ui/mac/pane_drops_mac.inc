@@ -128,6 +128,13 @@ static NSRect wire_rect(Wire *w) {
     }
     return NSMakeRect(at[0], at[1], at[2], at[3]);
 }
+// A file of `lend_wire`, and its place if that can be one.
+static NSRect wire_lent_file(Wire *w, LentFile *file) {
+    wire_struct(w, file, sizeof *file);
+    const float at[4] = { file->x, file->y, file->w, file->h };
+    for (int i = 0; i < 4; i++) if (!isfinite(at[i]) || fabsf(at[i]) > 1e6f) w->bad = true;
+    return NSMakeRect(at[0], at[1], at[2], at[3]);
+}
 static void put_float(NSMutableData *out, CGFloat value) {
     float v = (float)value;
     uint32_t bits;
@@ -245,12 +252,12 @@ static uint64_t guest_lend_files(MacShell *s, uint64_t host, bool movable, const
     Wire wire = { .at = bytes, .end = bytes + len };
     NSUInteger pictures = 0;
     for (uint32_t n = wire_number(&wire, 4); n > 0 && !wire.bad; n--) {
-        NSRect at = wire_rect(&wire);
-        uint32_t picture = wire_number(&wire, 4);
-        NSString *path = wire_text(&wire, 4);
+        LentFile file;
+        NSRect at = wire_lent_file(&wire, &file);
+        NSString *path = wire_text_of(&wire, file.path_bytes);
         if (wire.bad || !path.length) continue;
-        bool draws = picture && NSIntersectsRect(at, NSMakeRect(0, 0, s->w_pt, s->h_pt)) && pictures++ < LENT_PICTURES && blob.length < PANE_BLOB_BYTES / 2;
-        NSData *image = draws ? lent_picture(s, picture, NULL, 0, NSMakeRect(0, 0, MAX(at.size.width, 1.0), MAX(at.size.height, 1.0))).TIFFRepresentation : nil;
+        bool draws = file.picture && NSIntersectsRect(at, NSMakeRect(0, 0, s->w_pt, s->h_pt)) && pictures++ < LENT_PICTURES && blob.length < PANE_BLOB_BYTES / 2;
+        NSData *image = draws ? lent_picture(s, file.picture, NULL, 0, NSMakeRect(0, 0, MAX(at.size.width, 1.0), MAX(at.size.height, 1.0))).TIFFRepresentation : nil;
         [files addObject:path];
         put_rect(blob, at);
         put_text(blob, path);
@@ -324,13 +331,13 @@ static void guest_arrival(MacShell *s, uint64_t host, const PaneSays *says, mach
         Wire wire = { .at = all.bytes, .end = (const uint8_t *)all.bytes + all.length };
         NSURL *folder = nil;
         while (!wire.bad && wire.at < wire.end) {
-            uint32_t kind = wire_number(&wire, 4);
-            for (int i = 0; i < 4; i++) (void)wire_number(&wire, 4);
+            ParcelHead head;
+            wire_struct(&wire, &head, sizeof head);
             NSString *source = wire_text(&wire, 4);
             (void)wire_text(&wire, 4);
             if (wire.bad || ![source hasPrefix:@"file:"]) break;
             NSURL *url = [NSURL fileURLWithPath:[source substringFromIndex:strlen("file:")]];
-            [parcels addObject:received_parcel(url, kind, true)];
+            [parcels addObject:received_parcel(url, head.kind, true)];
             folder = url.URLByDeletingLastPathComponent;
         }
         while (parcels.count < expected) [parcels addObject:received_parcel(nil, UI_PARCEL_OTHER, false)];

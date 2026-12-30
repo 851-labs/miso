@@ -27,7 +27,7 @@ static void put_item(Bar *b, uint32_t flags, uint32_t number, const char *title,
     if (key) { put(b, (uint8_t)key, 4); put(b, 8u, 2); }
 }
 
-enum { ASK_BAR = 1u, ASK_SHEET = 4u, GOT_MENU = 9u, ANSWER_BAR = 2u };
+enum { ASK_BAR = UI_ASK_BAR, ASK_SHEET = UI_ASK_SHEET, GOT_MENU = UI_INBOX_EV_MENU, ANSWER_BAR = UI_ANSWER_BAR };
 enum { UNDO = 1, CUT = 3, COPY = 4, PASTE = 5, ALL = 6, HIDE = 7, QUIT = 10, CLOSE = 11, MINIMIZE = 12, ZOOM = 13, ABOUT = 16 };
 
 // An app with menus like those of ours. The second bar has Save off and checked.

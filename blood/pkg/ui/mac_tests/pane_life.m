@@ -61,7 +61,7 @@ static int moving_app(int most) {
         bool draws = false;
         for (uint64_t i = 0u; i < got; i++) {
             if (some[i].kind == GOT_QUIT) { blood_ui_close(g_host); return 0; }
-            draws |= some[i].kind == 1u || some[i].kind == 2u;
+            draws |= some[i].kind == UI_INBOX_EV_TICK || some[i].kind == UI_INBOX_EV_RESIZE;
         }
         if (!draws || (most && n >= most)) continue;
         n++;

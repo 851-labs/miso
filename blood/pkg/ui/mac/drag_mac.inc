@@ -6,23 +6,7 @@
 #include <sys/stat.h>
 #include "ui_pictures.h"
 #include "pane_blob_mac.h"
-
-// The numbers of `drop.blood`.
-enum { UI_PARCEL_IMAGE = 0u, UI_PARCEL_TEXT = 1u, UI_PARCEL_FOLDER = 2u, UI_PARCEL_OTHER = 3u, UI_PARCEL_WORDS = 4u };
-// The numbers of `drop.blood`.
-enum { UI_PARCEL_LISTED = 0u, UI_PARCEL_READY = 1u, UI_PARCEL_TOO_LARGE = 2u, UI_PARCEL_UNREADABLE = 3u };
-// The numbers of `drop.blood`.
-// UI_PARCELS_ARRIVED is the low byte below the number of an arrival.
-enum { UI_PARCELS_CLIPBOARD = 1u, UI_PARCELS_OVER = 2u, UI_PARCELS_LANDED = 3u, UI_PARCELS_ARRIVED = 4u };
-// The numbers of `drop.blood`.
-// UI_DROP_OWN is added when the drag began in the same window, and UI_DROP_COPY when it can only copy, as with Option.
-enum { UI_DROP_OVER = 1u, UI_DROP_LEAVE = 2u, UI_DROP_LAND = 3u, UI_DROP_AWAIT = 4u, UI_DROP_ARRIVE = 5u, UI_DROP_OWN = 8u, UI_DROP_COPY = 16u };
-// The numbers of `drop.blood`.
-// The keys that are held, and what else is known of the drag. A drag of files out of this window began with UI_DROP_LENT.
-enum { UI_DROP_LENT = 6u, UI_DROP_OPT = 32u, UI_DROP_CMD = 64u, UI_DROP_CTRL = 128u, UI_DROP_PROMISED = 256u, UI_DROP_LINKS = 512u };
-// The numbers of `drop.blood`.
-// How the app takes a drag. UI_TAKES_PATHS is added when it wants every path and reads no file.
-enum { UI_TAKES_NOT = 0u, UI_TAKES_COPY = 1u, UI_TAKES_MOVE = 2u, UI_TAKES_LINK = 3u, UI_TAKES_PATHS = 16u };
+#include "host_numbers_mac.h"
 
 #define PARCELS_MAX 64u
 #define PARCEL_IMAGE_BYTES (64uLL * 1024 * 1024)
@@ -135,13 +119,12 @@ static void put_text(NSMutableData *out, NSString *text) {
     [out appendData:bytes];
 }
 
-// `[kind: u32][state: u32][width: u32][height: u32][bytes: u32][source][name]`, both texts after their length.
+// A `ParcelHead`, the source and the name, both texts after their length.
 static void put_parcel(NSMutableData *out, Parcel p, NSString *source, NSString *name) {
-    put_number(out, p.kind);
-    put_number(out, p.state);
-    put_number(out, p.width);
-    put_number(out, p.height);
-    put_number(out, (uint32_t)MIN(p.bytes, (uint64_t)UINT32_MAX));
+    ParcelHead head = {
+        .kind = p.kind, .state = p.state, .width = p.width, .height = p.height, .bytes = (uint32_t)MIN(p.bytes, (uint64_t)UINT32_MAX)
+    };
+    [out appendBytes:&head length:sizeof head];
     put_text(out, source);
     put_text(out, name);
 }
@@ -761,27 +744,25 @@ static NSString *image_stem(NSString *title, NSString *otherwise) {
 }
 @end
 
-// Reads `[kind: u32][width: u32][height: u32][source][name]`, and for text `[count: u32]` lines, four f32 each.
+// Reads a `CarriedHead`, the source and the name, and for text how many lines it has and a `DraggedLine` for each.
 static UiCarried *carried_from(const uint8_t *bytes, uint64_t len) {
     if (!bytes) return nil;
     Wire wire = { .at = bytes, .end = bytes + len };
     UiCarried *what = [[UiCarried alloc] init];
-    uint32_t kind = wire_number(&wire, 4);
-    what.width = wire_number(&wire, 4);
-    what.height = wire_number(&wire, 4);
+    CarriedHead head;
+    wire_struct(&wire, &head, sizeof head);
+    what.width = head.width;
+    what.height = head.height;
     what.source = wire_text(&wire, 4);
     what.name = wire_text(&wire, 4);
-    if (kind == UI_PARCEL_WORDS) {
+    if (head.kind == UI_PARCEL_WORDS) {
         what.words = what.source;
         what.source = @"";
         NSMutableArray<NSValue *> *lines = [NSMutableArray array];
         for (uint32_t n = wire_number(&wire, 4); n > 0 && !wire.bad; n--) {
-            float at[4];
-            for (int i = 0; i < 4; i++) {
-                uint32_t bits = wire_number(&wire, 4);
-                memcpy(&at[i], &bits, 4);
-            }
-            [lines addObject:[NSValue valueWithRect:NSMakeRect(at[0], at[1], at[2], at[3])]];
+            DraggedLine line;
+            wire_struct(&wire, &line, sizeof line);
+            [lines addObject:[NSValue valueWithRect:NSMakeRect(line.x, line.y, line.w, line.h)]];
         }
         what.lines = lines;
     }
@@ -832,9 +813,6 @@ static bool copy_carried(NSPasteboard *board, UiCarried *what) {
     [board clearContents];
     return [board writeObjects:@[ item ]];
 }
-
-// The files were dragged to the Trash in the Dock, which leaves it to their app to move them there.
-#define UI_LENT_DELETE 4u
 
 // The source outlives the window that the drag began in, and so gives the run loop back in any case.
 @interface UiDragSource : NSObject <NSDraggingSource>

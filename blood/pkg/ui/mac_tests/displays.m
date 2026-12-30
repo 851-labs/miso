@@ -17,7 +17,7 @@ static int frames(double seconds, bool moves) {
     for (double end = NSProcessInfo.processInfo.systemUptime + seconds; NSProcessInfo.processInfo.systemUptime < end;) {
         uint64_t got = blood_ui_poll(g_host, 20u, some, 64u);
         bool wants = false;
-        for (uint64_t i = 0u; i < got; i++) wants = wants || some[i].kind == 1u || some[i].kind == 2u;
+        for (uint64_t i = 0u; i < got; i++) wants = wants || some[i].kind == UI_INBOX_EV_TICK || some[i].kind == UI_INBOX_EV_RESIZE;
         if (!wants) continue;
         n++;
         present(moves);

@@ -6,13 +6,15 @@
 #include <stdlib.h>
 #include "ui_abi.h"
 #include "ui_host_abi.h"
+#include "ui_inbox.h"
+#include "host_numbers_mac.h"
 
 #define CHECK(what, ...) do { if (!(what)) { \
     fprintf(stderr, "%s:%d: %s: ", __FILE__, __LINE__, #what); \
     fprintf(stderr, "" __VA_ARGS__); fputc('\n', stderr); exit(1); } } while (0)
 
-enum { CMD = 1u, SHIFT = 2u, OPT = 4u, CTRL = 8u, FN = 16u };
-enum { GOT_KEY = 7u, GOT_TEXT = 8u, GOT_QUIT = 10u };
+enum { CMD = UI_MOD_CMD, SHIFT = UI_MOD_SHIFT, OPT = UI_MOD_OPT, CTRL = UI_MOD_CTRL, FN = 16u };
+enum { GOT_KEY = UI_INBOX_EV_KEY, GOT_TEXT = UI_INBOX_EV_TEXT, GOT_QUIT = UI_INBOX_EV_QUIT };
 
 static uint64_t g_host;
 static NSWindow *g_window;

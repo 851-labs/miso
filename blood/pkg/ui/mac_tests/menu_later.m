@@ -2,7 +2,7 @@
 #include "harness.h"
 
 NSMenu *ui_shell_test_popup(uint64_t host, uint32_t token, NSData *wire);
-enum { ASK_FILL = 6u, LATER = 4u, TOKEN = 7u, GOT_MENU = 9u };
+enum { ASK_FILL = UI_ASK_FILL, LATER = UI_ANSWER_LATER, TOKEN = 7u, GOT_MENU = UI_INBOX_EV_MENU };
 
 // One item in color, and a submenu with the number 2 that waits.
 static const uint8_t first[] = { 2,

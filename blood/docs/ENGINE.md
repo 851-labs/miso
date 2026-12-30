@@ -82,6 +82,7 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `a11y_parts_mac.h`, `a11y_actions_mac.inc`, `a11y_table_mac.inc`, `a11y_text_mac.inc` | what `a11y_mac.m` tells VoiceOver beyond upstream: actions and rotors, tables, and the text of fields |
 | `access_probe_mac.m` | a program that prints what VoiceOver is told, for `mac_access_tests.blood` |
 | `caret_mac.inc` | blinks the caret of a window at rest |
+| `host_numbers_mac.h` | the numbers of drags, menus and panels that the shell and `mac_tests` share |
 | `pane_wire_mac.h` | the messages between a window and an app that draws into a pane of it |
 | `share_mac.inc` | frames in memory that the GPU reads from two processes |
 | `guest_mac.inc` | the app's end: its first window is the pane |
@@ -189,6 +190,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 
 **Host functions**
 - We have more of them, and `ui_host_abi_gen.h` declares those of `ui.WindowHost`. The ones for captures and tests are declared where they are used, in `window/probe.blood` and `drop.blood`. After a change to one, or to a struct that C or Metal shares, `./b headers` writes that file, `mac/ui_types.h` and `mac/ui_types.metal.inc` from the Blood. Tests in `window_host_tests.blood` and `gpu_abi_tests.blood` fail when one is old.
+- The messages about drags are structs in front of their texts: `LentFile` (`file_drop.blood`), `ParcelHead`, `CarriedHead` and `DraggedLine` (`drop.blood`), which C reads with `wire_struct`. They go to apps in panes as they are, so another layout needs a new `PANE_VERSION`. A test in `drop_host_tests.blood` has their bytes.
 
 **Windows**
 - AppKit remembers where windows were (`mac/place_mac.inc`), for the copies of `./b dev` by the worktree in their Info.plist.
