@@ -4,7 +4,7 @@
 
 ```sh
 ./b check                    # type-check everything, with the tests and as an app is built
-./b test pkg/disk            # the tests of a package, a folder or a file; without a path all of them
+./b test pkg/disk            # the tests of a package, a folder or a file; without a path all of them. --live, --all: see below
 ./b crash-trials             # end the servers of the apps, and file jobs of the File Explorer, in the middle, and look for losses
 ./b lint                     # what the compiler advises
 ./b map apps/blocks/plugins/git --deps  # what is in a package, and who uses whom
@@ -29,6 +29,8 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ```
 
 `./b test pkg/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/blocks/plugins/file-explorer/server/browser`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.MacWatchCalls(.Polling)`, which looks by itself.
+
+`./b test` leaves out the tests with `@tag("live")`, which use real files, processes, windows or clocks, see “Live tests” in [STRUCTURE.md](STRUCTURE.md). `./b test pkg/disk --live` runs only those, and `--all` both. The check before a push runs live tests only for the folders in `scripts/live-before-push.txt`, whose code deletes, moves or overwrites a person’s files. All of them run before a stable release, and those of the app before a snapshot. So run the ones of what you changed by hand.
 
 `./b test` runs all tests as groups side by side, see `tools/test_all`. Each group has a store of its own, so its first run compiles everything. After a change, test what you touched and leave this for the end.
 
