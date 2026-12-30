@@ -1,0 +1,272 @@
+/// What a name of Blood means where it is written. It follows the types as far as they are written down, so it can lose
+/// the trail, but doesn't guess. This folder has all that knows how Blood is written: the names that a file defines,
+/// what is around a name, and the types that lead to it.
+namespace miso_text.shared.symbols
+
+/// `space` is the namespace of the file here.
+struct Resolver { x: view SymbolIndex, p: view TokenFile, current_namespace: str }
+/// What a name was found to be. `owner` is the type of the value before its dot.
+struct Resolution { target: Target, owner: str = "" }
+@derive(Copy) enum Target { InFile(u64), InIndex(SymbolId), NotFound }
+
+/// How many steps one answer can take. Code that a person is typing can lead around in circles.
+priv const MAX_STEPS: u64 = 3000
+
+fn find_blood(x: SymbolIndex, p: TokenFile, facts: Declarations, i: u64) -> miso_text.shared.definitions.Definition {
+    if i > 0 && p.is_word(name_start(p, i) - std.num.min(name_start(p, i), 1), "namespace") {
+        return miso_text.shared.definitions.Definition {}
+    }
+    if is_keyword(p.word(i)) && !(i > 0 && p.is(i - 1, '.')) { return miso_text.shared.definitions.Definition {} }
+    let space = facts.namespace_at(p.line_of(i)).to_owned()
+    let l = Resolver { x, p, current_namespace: space }
+    let span = p.span(i)
+    if facts.items.find_index({ n => n.span == span }) is .Some(k) {
+        let own = location_in_file(p, i, facts.items[k].kind)
+        own.container = facts.items[k].container.clone()
+        return miso_text.shared.definitions.Definition { locations: [move own], is_sure: true }
+    }
+    let steps = MAX_STEPS
+    let hit = l.resolve(i, mut steps)
+    match hit.target {
+        .InFile(at) => miso_text.shared.definitions.Definition {
+            locations: [location_in_file(p, at, .Local)], is_sure: true
+        }
+        .InIndex(id) => miso_text.shared.definitions.Definition { locations: [x.location(id)], is_sure: true }
+        .NotFound => {
+            let after_dot = i > 0 && p.is(i - 1, '.')
+            if p.is(i + 1, ':') && bracket_of_label(p, i) is .Some(open) {
+                // `.Case { word: 1 }` of a type that we don't know.
+                let end = ".${p.word(open - 1)}"
+                let found = [id for id in x.declarations_named(p.word(i)) if x.declaration(id).container.ends_with(end)]
+                let is_one = found.len() == 1
+                return miso_text.shared.definitions.Definition {
+                    locations: [x.location(id) for id in l.sort_by_nearness(move found)], is_sure: is_one
+                }
+            }
+            // A type that we know has no such name, or it is one of the language's own.
+            if !after_dot || !hit.owner.is_empty() || p.word(i) is "Some" | "None" | "Ok" | "Err" {
+                return miso_text.shared.definitions.Definition {}
+            }
+            let is_case = !has_value(p, i - 1)
+            let calls = p.is(i + 1, '(')
+            let found = [
+                id for id in x.declarations_named(p.word(i)) if is_candidate(x.declaration(id), is_case, calls)
+            ]
+            let is_one = found.len() == 1
+            miso_text.shared.definitions.Definition {
+                locations: [x.location(id) for id in l.sort_by_nearness(move found)], is_sure: is_one
+            }
+        }
+    }
+}
+/// Where `a.b.c` starts.
+priv fn name_start(p: TokenFile, i: u64) -> u64 {
+    let start = i
+    while start >= 2 && p.is(start - 1, '.') && p.is_name(start - 2) { start -= 2 }
+    start
+}
+priv fn is_candidate(n: Declaration, is_case: bool, calls: bool) -> bool {
+    if n.container.is_empty() { return false }
+    match n.kind {
+        .Case => is_case
+        .Field => !is_case && !calls
+        .Function => !is_case && calls
+        .Struct | .Class | .Enum | .Interface | .Alias | .Module | .Constant | .Local => false
+    }
+}
+/// Those of the same namespace, then those near it, and the rest.
+priv fn Resolver.sort_by_nearness(l: Resolver, move ids: Vec<SymbolId>) -> Vec<SymbolId> {
+    ids.sort_by { a, b => l.nearness(b).cmp(l.nearness(a)) }
+    move ids
+}
+/// How near a name's namespace is to ours.
+priv fn Resolver.nearness(l: Resolver, id: SymbolId) -> u64 {
+    shared_prefix_len(l.x.namespace_of(id), l.current_namespace)
+}
+/// How many bytes two texts begin with alike. Equal ones have the most.
+fn shared_prefix_len(a: [u8], b: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n += 1 }
+    if n == a.len() && n == b.len() { u64.MAX } else { n }
+}
+
+priv fn first_in_index(ids: Vec<SymbolId>) -> Resolution {
+    Resolution { target: if ids.is_empty() { .NotFound } else { .InIndex(ids[0]) } }
+}
+
+fn Resolver.resolve(l: Resolver, i: u64, mut steps: u64) -> Resolution {
+    let p = l.p
+    let word = p.word(i)
+    if i > 0 && p.is(i - 1, '.') { return l.resolve_after_dot(i, mut steps) }
+    if p.is(i + 1, ':') && bracket_of_label(p, i) is .Some(open) {
+        let owner = l.literal_type(open, mut steps)
+        return l.resolve_member(owner, word, mut steps)
+    }
+    if local_of(p, i) is .Some(at) { return Resolution { target: .InFile(at) } }
+    if p.is(i + 1, '.') && l.namespace_end(i) is .Some(end) {
+        return l.resolve_in_namespace(p.text_between(i, end - 1), end)
+    }
+    l.resolve_in_namespace(l.current_namespace, i)
+}
+/// The token after a namespace and its dot: of `ui.View.new` that of `View`.
+fn Resolver.namespace_end(l: Resolver, i: u64) -> Option<u64> {
+    let p = l.p
+    let end = i
+    let found: Option<u64> = .None
+    while p.is_name(end) && p.is(end + 1, '.') && l.x.is_namespace(p.text_between(i, end + 1)) {
+        end += 2
+        found = .Some(end)
+    }
+    found
+}
+/// A type, a function or a constant of a namespace. A file's own come first, as a test can have a helper of the
+/// same name.
+fn Resolver.resolve_in_namespace(l: Resolver, space: str, i: u64) -> Resolution {
+    if !l.p.is_name(i) { return Resolution { target: .NotFound } }
+    let ids = l.x.declarations_in(l.p.word(i), space, "")
+    for id in ids { if l.x.path(id) == l.p.path { return Resolution { target: .InIndex(id) } } }
+    first_in_index(ids)
+}
+/// The brace or the parenthesis whose label the word is, as in `Row { word: 1 }` and `list("a", word: 1)`.
+priv fn bracket_of_label(p: TokenFile, i: u64) -> Option<u64> {
+    if !(i > 0 && (p.is(i - 1, ',') || p.is(i - 1, '{') || p.is(i - 1, '(') || p.line_of(i - 1) != p.line_of(i))) {
+        return .None
+    }
+    let open = around(p, i)?
+    if p.is(open, '(') { return if open > 0 && ends_operand(p, open - 1) { .Some(open) } else { .None } }
+    if p.is(open, '{') && open > 0 && (is_literal(p, open) || p.is(open - 1, '.')) { .Some(open) } else { .None }
+}
+/// The type whose fields a bracket fills.
+fn Resolver.literal_type(l: Resolver, open: u64, mut steps: u64) -> str {
+    let p = l.p
+    if p.is(open, '(') {
+        let sig = l.signature(open - 1, mut steps)
+        return if sig.parameters.is_empty() { "" } else { sig.parameters[sig.parameters.len() - 1].clone() }
+    }
+    if p.is(open - 1, '.') { return l.expected(open - 1, mut steps) }
+    let start = operand_start(p, open)
+    // `.Case { field }` and `Shape.Case { field }`.
+    let name = if p.is(open - 1, '>') { operand_start(p, open) } else { open - 1 }
+    let hit = l.resolve(name, mut steps)
+    if hit.target is .InIndex(id) {
+        let n = l.x.declaration(id)
+        if n.kind is .Case { return "${l.x.namespace_of(id)}.${n.container}.${n.word}" }
+        return l.qualify_type(p.text_between(start, open), l.current_namespace)
+    }
+    ""
+}
+
+/// A type as `namespace.Name`, with those in its angles, as written in `space`.
+fn Resolver.qualify_type(l: Resolver, t: str, space: str) -> str { l.qualify_type_with(t, space, []) }
+/// The same with some names replaced: what `T` stands for.
+fn Resolver.qualify_type_with(l: Resolver, t: str, space: str, known: [(str, str)]) -> str {
+    let b: [u8] = t
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        if !(b[i] >= 'a' && b[i] <= 'z' || b[i] >= 'A' && b[i] <= 'Z' || b[i] == '_') {
+            let end = i + 1
+            while end < b.len() && b[end] >= 128 && b[end] < 192 { end += 1 }
+            out.push(t[i..end])
+            i = end
+            continue
+        }
+        let end = i
+        while end < b.len() && (
+            is_word_byte(b[end]) || b[end] == '.' && end + 1 < b.len() && is_word_byte(b[end + 1])
+        ) {
+            end += 1
+        }
+        let word = t[i..end]
+        i = end
+        if known.find_index({ k => k.0 == word }) is .Some(k) {
+            out.push(known[k].1)
+            continue
+        }
+        let first = word.byte(0)
+        let is_bare = !(first >= 'a' && first <= 'z') && !word.contains(".")
+        if is_bare && !l.x.declarations_in(word, space, "").is_empty() { out.push("$space.") }
+        out.push(word)
+    }
+    out
+}
+/// The type of this full name.
+fn Resolver.type_named(l: Resolver, head: str) -> Option<SymbolId> {
+    let at = head.rfind(".") ?? return .None
+    for id in l.x.declarations_in(head[at + 1..], head[..at], "") {
+        if l.x.declaration(id).kind.is_type() { return .Some(id) }
+    }
+    .None
+}
+/// The field, the case or the function of a type. A type can get functions in other namespaces.
+fn Resolver.resolve_member(l: Resolver, t: str, word: view str, mut steps: u64) -> Resolution {
+    l.resolve_member_as(t, word, .Value, mut steps)
+}
+/// A field and a method can have the same name.
+@derive(Copy, Eq) enum MemberUse { Value, Call }
+priv fn use_of(p: TokenFile, name: u64) -> MemberUse { if p.is(name + 1, '(') { .Call } else { .Value } }
+fn Resolver.resolve_member_as(l: Resolver, t: str, word: view str, u: MemberUse, mut steps: u64) -> Resolution {
+    if t.is_empty() || steps == 0 { return Resolution { target: .NotFound } }
+    steps -= 1
+    let parts = parts_of(t)
+    if parts.head == "Box" { return l.resolve_member_as(first_argument(parts), word, u, mut steps) }
+    let at = parts.head.rfind(".") ?? return Resolution { target: .NotFound, owner: t.clone() }
+    let holder = parts.head[at + 1..]
+    let ids = l.x.declarations_in(word, parts.head[..at], holder)
+    if ids.is_empty() {
+        // The fields of a case: `space.Shape.Pt`.
+        if (try parts.head[..at].rfind(".")) is .Ok(before) {
+            ids = l.x.declarations_in(word, parts.head[..before], parts.head[before + 1..])
+        }
+    }
+    if ids.is_empty() {
+        if l.type_named(parts.head) is .Some(id) {
+            let n = l.x.declaration(id)
+            if n.kind is .Alias && !n.signature.is_empty() {
+                return l.resolve_member_as(l.qualify_type(n.signature, l.x.namespace_of(id)), word, u, mut steps)
+            }
+        }
+        let same = [id for id in l.x.declarations_named(
+            word
+        ) if l.x.declaration(id).container == holder && l.x.declaration(id).kind is .Function]
+        ids = l.sort_by_nearness(move same)
+    }
+    let k = ids.find_index({ id => (u == .Call) == (l.x.declaration(id).kind is .Function) }) ?? 0
+    let hit = Resolution { target: if ids.is_empty() { .NotFound } else { .InIndex(ids[k]) } }
+    hit.owner = t.clone()
+    move hit
+}
+/// Whether the dot belongs to what stands before it, and doesn't begin `.Case`.
+fn has_value(p: TokenFile, dot: u64) -> bool {
+    dot > 0 && ends_operand(p, dot - 1) && (p.line_of(dot - 1) == p.line_of(dot) || continues_expression(p, dot))
+}
+/// The word after a dot.
+priv fn Resolver.resolve_after_dot(l: Resolver, i: u64, mut steps: u64) -> Resolution {
+    let p = l.p
+    let dot = i - 1
+    if !has_value(p, dot) { return l.resolve_member(l.expected(dot, mut steps), p.word(i), mut steps) }
+    // Only names and dots before it, and the first isn't a value: a namespace or a type.
+    let start = dot - 1
+    while start >= 2 && p.is_name(start) && p.is(start - 1, '.') && p.is_name(start - 2) { start -= 2 }
+    if p.is_name(start) && !(start > 0 && p.is(start - 1, '.')) && local_of(p, start) is .None {
+        let end = l.namespace_end(start) ?? start
+        if end >= i {
+            // The word is a piece of the namespace, or the first after it.
+            let space = p.text_between(start, end - 1)
+            return l.resolve_in_namespace(space, end)
+        }
+        let space = if end == start { l.current_namespace.clone() } else { p.text_between(start, end - 1) }
+        if l.resolve_in_namespace(space, end).target is .InIndex(id) {
+            let n = l.x.declaration(id)
+            if end == dot - 1 && n.kind.is_type() {
+                return l.resolve_member_as("$space.${n.word}", p.word(i), use_of(p, i), mut steps)
+            }
+        } else {
+            // `Vec.new` and what `std` has.
+            return Resolution { target: .NotFound, owner: p.text_between(start, dot) }
+        }
+    }
+    let t = l.type_to(operand_start(p, dot), dot, mut steps)
+    if t.is_empty() { return Resolution { target: .NotFound } }
+    l.resolve_member_as(t, p.word(i), use_of(p, i), mut steps)
+}
