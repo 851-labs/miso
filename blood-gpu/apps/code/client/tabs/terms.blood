@@ -1,0 +1,252 @@
+/// The tabs with shells. `shell.server` runs them, in the folder of the chat, and they go on without Miso Code.
+namespace miso_code.client.tabs
+
+/// What the server has to hear. It waits here for `tell_shells`, so nothing else needs the way there.
+priv enum Job {
+    Open { tab: u64, fit: shell.sessions.Fit }
+    Write { id: shell.Id, text: str }
+    Fit { id: shell.Id, fit: shell.sessions.Fit }
+    Claim(shell.Id), Clear(shell.Id), Close(shell.Id), Look(shell.Id)
+}
+struct Terms {
+    tabs: Vec<shell.tab.Tab> = []
+    priv made: u64 = 0
+    /// Tabs whose shell was asked for.
+    priv waiting: Vec<(core.RequestId, u64)> = []
+    /// The tab that showed when the person opened each of them.
+    priv from: Vec<(u64, str)> = []
+    priv closing: shell.tab.Closing = shell.tab.Closing.new()
+    priv jobs: Vec<Job> = []
+}
+/// Where the shells of a chat are kept. The end tells `chat/1/` from `chat/12/`.
+pub fn room_of(chat: str) -> str { "$ROOMS$chat/" }
+pub fn chat_of(room: str) -> Option<str> {
+    if room.starts_with(ROOMS) && room.ends_with("/") {
+        .Some(room[ROOMS.len()..room.len() - 1].clone())
+    } else { .None }
+}
+priv const ROOMS: str = "chat/"
+/// The id of a tab in the strip. Those of the files begin with a slash.
+priv fn key_of(tab: u64) -> str { "term:$tab" }
+fn State.term_at(s: State, id: str) -> Option<u64> { s.terms.tabs.find_index({ t => key_of(t.id) == id }) }
+priv fn State.term(s: State, tab: u64) -> Option<u64> { s.terms.tabs.find_index({ t => t.id == tab }) }
+priv fn State.running(s: State, id: shell.Id) -> Option<u64> { s.terms.tabs.find_index({ t => t.run == .Runs(id) }) }
+
+/// Opens a terminal beside the conversation, which takes the keyboard.
+pub fn State.open_terminal(mut s: State) -> Out needs { miso_code.shared.files.Look } {
+    let from = s.shown.clone()
+    let i = s.add_term(s.next_place())
+    s.terms.from.push((s.terms.tabs[i].id, from))
+    s.go(key_of(s.terms.tabs[i].id))
+}
+priv fn State.add_term(mut s: State, place: u64) -> u64 {
+    s.terms.made += 1
+    let tab = shell.tab.Tab.new(s.terms.made, s.root)
+    // These keys open the commands here.
+    tab.screen.clears_on_command_k = false
+    s.terms.tabs.push(move tab)
+    kit.reorder.insert_item(mut s.order, std.num.min(place, s.order.len()), key_of(s.terms.made))
+    s.terms.tabs.len() - 1
+}
+fn State.term_tab(s: State, i: u64) -> kit.tab_bar.Tab {
+    let t: view shell.tab.Tab = s.terms.tabs[i]
+    kit.tab_bar.Tab {
+        id: key_of(t.id), title: t.name(s.home), symbol: .Terminal, status: if t.rang { .Attention } else { .None }
+        help: t.place()
+    }
+}
+
+/// What a tab has to say to its shell. Gives what the owner has to do.
+priv fn State.obey(mut s: State, tab: u64, move orders: Vec<shell.tab.Order>, mut cmds: ui.Cmds<Msg>) -> Out
+    needs { miso_code.shared.files.Look } {
+    let out: Out = .Nothing
+    for order in move orders {
+        let .Some(i) = s.term(tab) else { break }
+        let run = s.terms.tabs[i].run
+        match move order {
+            .Start(fit) => s.terms.jobs.push(.Open { tab, fit })
+            .Write(text) => if run is .Runs(id) { s.terms.jobs.push(.Write { id, text: move text }) }
+            .Fit(fit) => if run is .Runs(id) { s.terms.jobs.push(.Fit { id, fit }) }
+            .Claim => if run is .Runs(id) { s.terms.jobs.push(.Claim(id)) }
+            .Clear => if run is .Runs(id) { s.terms.jobs.push(.Clear(id)) }
+            .Look => if run is .Runs(id) { s.terms.jobs.push(.Look(id)) }
+            .Browse(link) => out = .Browse(move link)
+            .Drop => return s.drop_terms([tab], mut cmds)
+        }
+    }
+    out
+}
+fn State.on_term(mut s: State, tab: u64, move m: kit.terminal.Msg, mut cmds: ui.Cmds<Msg>) -> Out
+    needs { miso_code.shared.files.Look } {
+    let .Some(i) = s.term(tab) else { return .Nothing }
+    let orders = cmds.scope({ (move m: kit.terminal.Msg) -> Msg => .Term(tab, move m) }) { mut c =>
+        s.terms.tabs[i].on(move m, mut c)
+    }
+    s.obey(tab, move orders, mut cmds)
+}
+/// The terminal that shows is about to be gone from the window, so nobody else tells its program.
+pub fn State.rest(mut s: State) {
+    let .Some(i) = s.term_at(s.shown) else { return }
+    if !s.terms.tabs[i].screen.is_focused { return }
+    // Leaving asks nothing of the window.
+    let cmds = ui.Cmds.new<kit.terminal.Msg>()
+    for order in s.terms.tabs[i].on(.Focus(false), mut cmds) {
+        if order is .Write(text) && s.terms.tabs[i].run is .Runs(id) {
+            s.terms.jobs.push(.Write { id, text: text.clone() })
+        }
+    }
+}
+
+/// Passes on what the shells have to hear. Call it after everything that this package was told.
+pub fn State.tell_shells(mut s: State) needs { shell.sessions.Keeper } {
+    for job in move std.mem.take(mut s.terms.jobs) {
+        match move job {
+            .Open { tab, fit } => {
+                let command = shell.Command { folder: s.root.clone(), set: [("TERM_PROGRAM", "Miso_Code")] }
+                s.terms.waiting.push((shell.sessions.Keeper.open(room_of(s.chat), command, .Terminal(fit)), tab))
+            }
+            .Write { id, text } => shell.sessions.Keeper.write(id, text)
+            .Fit { id, fit } => shell.sessions.Keeper.fit(id, fit)
+            .Claim(id) => shell.sessions.Keeper.claim(id)
+            .Clear(id) => shell.sessions.Keeper.clear(id)
+            .Close(id) => shell.sessions.Keeper.close(id)
+            .Look(id) => shell.sessions.Keeper.look(id)
+        }
+    }
+}
+
+/// Takes what is new in the shells of this chat. `shows` says whether the person sees the chat.
+pub fn State.hear_shells(
+    mut s: State, move news: shell.sessions.News, shows: bool, mut cmds: ui.Cmds<Msg>
+) -> Out needs { miso_code.shared.files.Look } {
+    let now = cmds.now()
+    match move news {
+        .Opened { ticket, id, .. } => {
+            let .Some(i) = s.answered(ticket) else {
+                // Its tab was closed meanwhile.
+                s.terms.jobs.push(.Close(id))
+                return .Nothing
+            }
+            let orders = s.terms.tabs[i].runs(id)
+            return s.obey(s.terms.tabs[i].id, move orders, mut cmds)
+        }
+        .Refused { ticket, why, .. } => if s.answered(ticket) is .Some(i) {
+            return s.fail_term(s.terms.tabs[i].id, why, mut cmds)
+        }
+        .All { ids, .. } => return s.has_shells(ids, mut cmds)
+        .Screen { id, size, bytes, .. } => if s.running(id) is .Some(i) {
+            let orders = s.terms.tabs[i].is_now(size, bytes, now)
+            return s.obey(s.terms.tabs[i].id, move orders, mut cmds)
+        }
+        .Resized { id, size, .. } => if s.running(id) is .Some(i) {
+            s.terms.tabs[i].screen.set_size(size.cols, size.rows, now)
+        }
+        .Did { id, event, .. } => {
+            let .Some(i) = s.running(id) else { return .Nothing }
+            let tab = s.terms.tabs[i].id
+            if event is .Failed(why) { return s.fail_term(tab, why, mut cmds) }
+            let did = s.terms.tabs[i].hear(move event, shows && s.shown == key_of(tab), now)
+            if did.settles { cmds.after(std.time.millis(shell.tab.SETTLE_MS), .Settled(tab)) }
+            if did.ended { return s.drop_terms([tab], mut cmds) }
+            if did.told && s.terms.closing.told(tab) { return s.go_on_closing(mut cmds) }
+        }
+    }
+    .Nothing
+}
+/// A shell didn't start. Its tab goes, and the person is where they were.
+priv fn State.fail_term(mut s: State, tab: u64, why: str, mut cmds: ui.Cmds<Msg>) -> Out
+    needs { miso_code.shared.files.Look } {
+    // Answered late: "a shell that can't start says so and leaves no tab"
+    let a = ui.Alert.new<Msg>(
+        "The terminal couldn’t open", "Miso Code couldn’t start a shell in the folder of this chat: $why."
+    )
+    a.cancel("OK")
+    cmds.alert(move a)
+    let showed = s.term_at(s.shown) is .Some(i) && s.terms.tabs[i].id == tab
+    let from = if s.terms.from.find_index({ f => f.0 == tab }) is .Some(i) { s.terms.from[i].1.clone() } else { "" }
+    let out = s.drop_terms([tab], mut cmds)
+    if showed && (from.is_empty() || s.order.contains(from)) { s.go(from) } else { out }
+}
+/// The tab that this is the answer for.
+priv fn State.answered(mut s: State, ticket: core.RequestId) -> Option<u64> {
+    let i = s.terms.waiting.find_index({ w => w.0 == ticket })?
+    let (_, tab) = s.terms.waiting.try_remove(i)?
+    s.term(tab)
+}
+/// These are all the shells of the chat. Others may have been closed or opened in another window.
+priv fn State.has_shells(mut s: State, ids: Vec<shell.Id>, mut cmds: ui.Cmds<Msg>) -> Out
+    needs { miso_code.shared.files.Look } {
+    let gone: Vec<u64> = []
+    for t in s.terms.tabs {
+        if t.run is .Runs(id) && !ids.contains(id) { gone.push(t.id) }
+    }
+    for id in ids {
+        if s.running(id) is .Some(_) { continue }
+        let i = s.add_term(s.order.len())
+        let _ = s.terms.tabs[i].runs(id)
+    }
+    if gone.is_empty() { .Nothing } else { s.drop_terms(gone, mut cmds) }
+}
+fn State.settled(mut s: State, tab: u64) {
+    let .Some(i) = s.term(tab) else { return }
+    s.terms.tabs[i].settled()
+    if s.terms.tabs[i].run is .Runs(id) { s.terms.jobs.push(.Look(id)) }
+}
+
+// Closing
+
+/// Asks first if something else than a shell runs in one of these tabs.
+fn State.close_terms(
+    mut s: State, tabs: Vec<u64>, mut cmds: ui.Cmds<Msg>
+) -> Out needs { miso_code.shared.files.Look } {
+    if tabs.is_empty() { return .Nothing }
+    for id in s.terms.closing.begin(tabs, s.terms.tabs) { s.terms.jobs.push(.Look(id)) }
+    if s.terms.closing.is_ready() { return s.go_on_closing(mut cmds) }
+    cmds.after(std.time.millis(shell.tab.LATE_MS), .Late(s.terms.closing.round()))
+    .Nothing
+}
+fn State.late(mut s: State, round: u64, mut cmds: ui.Cmds<Msg>) -> Out needs { miso_code.shared.files.Look } {
+    if s.terms.closing.late(round, mut s.terms.tabs) { s.go_on_closing(mut cmds) } else { .Nothing }
+}
+fn State.stop_closing(mut s: State) { s.terms.closing.stop() }
+priv fn State.go_on_closing(mut s: State, mut cmds: ui.Cmds<Msg>) -> Out needs { miso_code.shared.files.Look } {
+    let tabs = s.terms.closing.tabs()
+    match s.terms.closing.question(s.terms.tabs, false, Msg.CloseAnyway(tabs.clone()), Msg.KeepOpen) {
+        .Some(a) => {
+            cmds.alert(move a)
+            .Nothing
+        }
+        .None => s.drop_terms(tabs, mut cmds)
+    }
+}
+/// Closes these tabs, whatever runs in them.
+fn State.drop_terms(mut s: State, tabs: Vec<u64>, mut cmds: ui.Cmds<Msg>) -> Out needs { miso_code.shared.files.Look } {
+    let goes_on = s.terms.closing.gone(tabs)
+    s.terms.from.retain { f => !tabs.contains(f.0) }
+    let out: Out = .Nothing
+    for tab in tabs {
+        let .Some(i) = s.term(tab) else { continue }
+        if s.terms.tabs[i].run is .Runs(id) { s.terms.jobs.push(.Close(id)) }
+        let went = s.take_out(key_of(tab))
+        if !(went is .Nothing) { out = went }
+    }
+    if goes_on { s.go_on_closing(mut cmds) } else { out }
+}
+
+/// Where the terminal takes the keyboard, from the scope that `State.draw_tab` is in.
+fn State.term_id(s: State, scope: ui.Id, i: u64) -> ui.Id {
+    scope.child("term").child("at").child(s.term_scope(i)).child("terminal")
+}
+priv fn State.term_scope(s: State, i: u64) -> str { "tab ${s.chat} ${s.terms.tabs[i].id}" }
+/// Its rows go on under the bar, as the text of a file does.
+fn State.draw_term(
+    s: State, i: u64, w: f32, h: f32, top: f32, p: kit.Palette, mut v: ui.View<Msg>
+) {
+    let tab = s.terms.tabs[i].id
+    kit.place(mut v, "term", ui.Rect.new(0.0, 0.0, w, h)) { mut v =>
+        v.scope(s.term_scope(i), { (move m: kit.terminal.Msg) -> Msg => .Term(tab, move m) }) { mut v =>
+            s.terms.tabs[i].screen.draw(p, mut v, "Terminal", w, std.num.max(1.0, h - top), top)
+        }
+    }
+    kit.scroll.cover(mut v, "backdrop", top)
+}

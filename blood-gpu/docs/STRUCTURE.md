@@ -39,7 +39,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/shared/conversation` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/file_requests` |
-| The terminals of Miso Code | `apps/code/client/files/terms.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/sessions` has what both ends say and their screens |
+| The terminals of Miso Code | `apps/code/client/tabs/terms.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/sessions` has what both ends say and their screens |
 | What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/turns/changes.blood` asks it around each turn, and `apps/code/server/file_requests/undoing.blood` when a window does |
 | Forks of a chat, going back in it, and turns that run again | `apps/code/server/chats/branches.blood`, and `branches.blood` in `apps/code/shared/conversation` says where one can |
 | What a harness is told and what its words mean, and how it is run | `apps/code/server/harness`, and `apps/code/server/turns`. `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness_discovery`, and what all of them know together is in `apps/code/server/state` |
@@ -55,9 +55,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The guard before an app that is tried out gets to real files | `pkg/sandbox` |
 | Files that only this user can read | `pkg/private_files` |
 | What the screens of Miso Code draw alike | `apps/code/client/chrome` |
-| The files of a chat, as a tree and as tabs | `apps/code/client/files` |
+| The files of a chat, as a tree and as tabs | `apps/code/client/tabs` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/transcript`. It knows no conversation: `apps/code/client/conversation` makes its rows |
-| What is typed for a chat and not sent, from one start to the next | `apps/code/client/writing/unsent.blood` says when, and `apps/code/client/drafts/live` has the file |
+| What is typed for a chat and not sent, from one start to the next | `apps/code/client/drafts/unsent.blood` says when, and `apps/code/client/saved_drafts/live` has the file |
 | The messages that wait over the composer | `apps/code/client/queue`, and `apps/code/client/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/composer` |
 | Which plugins Miso Blocks has | `apps/blocks/client/plugins.blood` |

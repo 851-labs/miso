@@ -1,0 +1,86 @@
+/// The file, and the task that writes it. The app never waits for the disk, except at its start and its end.
+namespace miso_code.client.saved_drafts.live
+
+priv const NAME: str = "Drafts.json"
+
+pub enum Job { Keep(miso_code.client.saved_drafts.Draft), Settle(u64) }
+/// Drafts couldn't be written, and this is why. It never says what is in them.
+pub struct NotKept { pub why: str }
+
+pub fn line() -> (worker.ClientEnd<Job, NotKept>, std.sync.Channel<worker.WorkerEnd<Job, NotKept>>) {
+    worker.open<Job, NotKept>()
+}
+/// A later draft for the same chat takes the place of one that still waits.
+pub fn keep(line: worker.ClientEnd<Job, NotKept>, draft: miso_code.client.saved_drafts.Draft) {
+    line.send_latest(.Keep(draft.clone()), { old => old is .Keep(d) && d.chat == draft.chat })
+}
+/// Waits until all is written, but not after `until`, in the clock's milliseconds. Returns whether it is.
+pub fn settle(line: worker.ClientEnd<Job, NotKept>, until: u64) -> bool needs { std.sys.Clock } {
+    line.flush(until, { round => .Settle(round) })
+}
+
+/// The drafts of the last time, without files that are gone. It waits for the disk, so it is for the start.
+pub fn read_now(folder: str) -> Vec<miso_code.client.saved_drafts.Draft> needs { std.sys.Fs } {
+    still_there(found(folder) ?? [])
+}
+
+/// Does jobs in their order until the line is closed.
+pub fn serve(way: std.sync.Channel<worker.WorkerEnd<Job, NotKept>>, folder: str) needs { std.sys.Fs, worker.Wake } {
+    let far = way.recv() ?? return
+    // What the file had when it could last be read.
+    let known = found(folder) ?? []
+    let there = still_there(known)
+    // What isn't written yet, one for each chat. After a failure it goes with the next one.
+    let late: Vec<miso_code.client.saved_drafts.Draft> = []
+    if there != known {
+        for d in known { if !there.contains(d) { late.push(now_of(there, d.chat)) } }
+        if (try write(folder, mut known, late)) is .Ok(_) { late.clear() }
+    }
+    while far.next() is .Some(job) {
+        match job {
+            .Keep(draft) => {
+                late.retain { d => d.chat != draft.chat }
+                late.push(draft.clone())
+                match try write(folder, mut known, late) {
+                    .Ok(_) => late.clear()
+                    .Err(why) => far.post(NotKept { why: "$why" })
+                }
+            }
+            .Settle(round) => far.mark_flushed(round)
+        }
+    }
+    worker.WorkerEnd.release<Job, NotKept>(move far)
+}
+priv fn now_of(all: Vec<miso_code.client.saved_drafts.Draft>, chat: str) -> miso_code.client.saved_drafts.Draft {
+    let i = all.find_index({ d => d.chat == chat }) ?? return miso_code.client.saved_drafts.Draft { chat: chat.clone() }
+    all[i].clone()
+}
+/// Changes only the drafts in `late`: another window of Miso Code, in a process of its own, may have written the
+/// others.
+priv fn write(
+    folder: str, mut known: Vec<miso_code.client.saved_drafts.Draft>, late: Vec<miso_code.client.saved_drafts.Draft>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let was = found(folder)
+    let all = was.clone() ?? known.clone()
+    for d in late { miso_code.client.saved_drafts.put(mut all, d) }
+    if was != .Some(all.clone()) { private_files.write(folder, NAME, miso_code.client.saved_drafts.written(all))? }
+    known = all
+}
+/// Nothing when there is a file that can't be used. The next draft takes its place.
+priv fn found(folder: str) -> Option<Vec<miso_code.client.saved_drafts.Draft>> needs { std.sys.Fs } {
+    // Whoever asks goes on with what it knows, and the app without drafts.
+    let text = private_files.read(std.path.join(folder, NAME), miso_code.client.saved_drafts.LIMIT) ?? return .None
+    miso_code.client.saved_drafts.restored(text ?? return .Some([]))
+}
+priv fn still_there(
+    all: Vec<miso_code.client.saved_drafts.Draft>
+) -> Vec<miso_code.client.saved_drafts.Draft> needs { std.sys.Fs } {
+    let out: Vec<miso_code.client.saved_drafts.Draft> = []
+    for d in all {
+        // One that can’t be asked about may be there, and the composer shows what it can of it.
+        let files = [f.clone() for f in d.files if std.sys.Fs.exists(f.path) ?? true]
+        let now = miso_code.client.saved_drafts.Draft { chat: d.chat.clone(), text: d.text.clone(), files }
+        if !now.is_empty() { out.push(now) }
+    }
+    out
+}
