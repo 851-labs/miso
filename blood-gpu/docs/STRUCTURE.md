@@ -41,7 +41,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/file_requests` |
 | The terminals of Miso Code | `apps/code/client/tabs/terminals.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/sessions` has what both ends say and their screens |
 | What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/turns/changes.blood` asks it around each turn, and `apps/code/server/file_requests/undoing.blood` when a window does |
-| Forks of a chat, going back in it, and turns that run again | `apps/code/server/chats/branches.blood`, and `branches.blood` in `apps/code/shared/conversation` says where one can |
+| Forks of a chat, going back in it, and turns that run again | `apps/code/server/chats/forks.blood`, and `branches.blood` in `apps/code/shared/conversation` says where one can |
 | What a harness is told and what its words mean, and how it is run | `apps/code/server/harness`, and `apps/code/server/turns`. `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness_discovery`, and what all of them know together is in `apps/code/server/state` |
 | A control, a color, a font size | `pkg/kit` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
