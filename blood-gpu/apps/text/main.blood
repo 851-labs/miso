@@ -86,15 +86,15 @@ pub fn main() -> u8 {
                 return dev_tools.start.print_start_error("text", reason.message("the server"))
             }
         }
-        let (line, way) = client.connection.project_channel()
-        let (kept_line, kept_way) = settings.files.open_channel()
+        let (client_end, worker_end) = client.connection.project_channel()
+        let (settings_client_end, settings_worker_end) = settings.files.open_channel()
         // A trial build stays the version that it is, and in Miso Blocks that one brings new versions.
         let app = if args.contains("--data") || s.tools.headless.is_on { "" } else { me.clone() }
         let place = updates.live.Installation.locate(release_app(), app, s.client.data_folder)
-        let (news_line, news_way) = updates.live.open_channel()
-        let (names_line, names_way) = client.connection.definitions_channel()
-        let named = std.sync.Mutex.new(client.connection.DefinitionsClient.new(names_line))
-        let (shells_line, shells_way) = shell.remote.open_channel()
+        let (updates_client_end, updates_worker_end) = updates.live.open_channel()
+        let (definitions_client_end, definitions_worker_end) = client.connection.definitions_channel()
+        let named = std.sync.Mutex.new(client.connection.DefinitionsClient.new(definitions_client_end))
+        let (shells_client_end, shells_worker_end) = shell.remote.open_channel()
         let set: Vec<(str, str)> = [("TERM_PROGRAM", "Miso_Text")]
         if s.tools.headless.is_on { set.push(("HOME", dev_tools.start.temp_folder())) }
         s.client.shell = shell.Command { env: set }
@@ -106,34 +106,36 @@ pub fn main() -> u8 {
         )
             updates.live.NativeUpdateTools } {
             scope {
-                let running = fork { shell.remote.run_proxy_worker(shells_way, programs[2], first_streams[2]) }
+                let running = fork { shell.remote.run_proxy_worker(shells_worker_end, programs[2], first_streams[2]) }
                 defer std.tasks.Task.cancel(move running)
-                let work = fork { client.connection.run_project_proxy(way, programs[0], first_streams[0]) }
+                let work = fork { client.connection.run_project_proxy(worker_end, programs[0], first_streams[0]) }
                 defer std.tasks.Task.cancel(move work)
-                let keeping = fork { settings.files.run_worker(kept_way, data) }
+                let keeping = fork { settings.files.run_worker(settings_worker_end, data) }
                 defer std.tasks.Task.cancel(move keeping)
-                let naming = fork { client.connection.run_definitions_proxy(names_way, programs[1], first_streams[1]) }
+                let naming = fork {
+                    client.connection.run_definitions_proxy(definitions_worker_end, programs[1], first_streams[1])
+                }
                 defer std.tasks.Task.cancel(move naming)
-                let looking = fork { updates.live.run_worker(news_way, place) }
+                let looking = fork { updates.live.run_worker(updates_worker_end, place) }
                 defer std.tasks.Task.cancel(move looking)
                 provide {
-                    client.connection.Project(client.connection.ProjectClient.new(line))
-                    settings.files.NativeSettingsFiles(settings.files.SettingsClient.new(kept_line))
-                    client.connection.Definitions(named), shell.remote.RemoteShells(shells_line)
+                    client.connection.Project(client.connection.ProjectClient.new(client_end))
+                    settings.files.NativeSettingsFiles(settings.files.SettingsClient.new(settings_client_end))
+                    client.connection.Definitions(named), shell.remote.RemoteShells(shells_client_end)
                 } {
                     while r.next(mut s, windows, draw_window, on, { (mut s, id, mut sh, mut w, move t) -> (bool, u64) =>
                         s.tools.is_waiting = client.connection.PendingWork.is_waiting()
-                        exchange_updates(id, mut s, mut w, news_line)
+                        exchange_updates(id, mut s, mut w, updates_client_end)
                         run_turn(id, mut s, mut sh, mut w, t)
                     }) {}
                     r.close()
-                    let until = worker.now_ms() + core.QUIT_TIMEOUT_MS
+                    let deadline_ms = worker.now_ms() + core.QUIT_TIMEOUT_MS
                     // The windows are gone. Whoever is here has said to quit anyway, or was asked by nobody. Each gets
                     // its own timeout, also when the other took too long.
-                    if !client.connection.PendingWork.wait_for_saves(until) {
+                    if !client.connection.PendingWork.flush(deadline_ms) {
                         std.sys.Stdio.eprintln("code: the last changes of the project may not be saved")
                     }
-                    if !settings.files.SettingsFlush.flush(until) {
+                    if !settings.files.SettingsFlush.flush(deadline_ms) {
                         std.sys.Stdio.eprintln("code: the last changes of the settings may not be saved")
                     }
                 }
@@ -143,11 +145,11 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("text: the new version couldn’t take the place of this one")
             }
         }
-        line.close(move way)
-        news_line.close(move news_way)
-        kept_line.close(move kept_way)
-        names_line.close(move names_way)
-        shells_line.close(move shells_way)
+        client_end.close(move worker_end)
+        updates_client_end.close(move updates_worker_end)
+        settings_client_end.close(move settings_worker_end)
+        definitions_client_end.close(move definitions_worker_end)
+        shells_client_end.close(move shells_worker_end)
         for f in move first_streams { remote.close_unused(move f) }
         let _ = std.sync.Mutex.into_inner(move named)
         0
@@ -163,14 +165,14 @@ priv fn release_app() -> updates.App {
 /// Passes the messages of the update task to the window, and those of the window to the task.
 priv fn exchange_updates(
     id: client.WindowId, mut s: State, mut w: ui.Scene<client.Msg>
-    line: worker.ClientEnd<updates.Request, updates.Response>
+    client_end: worker.ClientEnd<updates.Request, updates.Response>
 ) needs {
         shared.project.ProjectReader, shared.project.ProjectWriter, shared.project.Trash, shared.project.Recents
-        shared.project.ProjectMessages
+        shared.project.Inbox
         settings.SettingsFiles, shared.definitions.Definitions, shell.Shell
     } {
-    for what in s.client.quit.updates.take_requests() { updates.live.send_request(line, what) }
-    let news = line.take_events()
+    for what in s.client.quit.updates.take_requests() { updates.live.send_request(client_end, what) }
+    let news = client_end.take_events()
     if news.is_empty() { return }
     ui.dispatch_with(mut w, mut s, .UpdateMessages(move news), { s, mut v => draw_window(id, s, mut v) }, on)
 }
@@ -178,12 +180,12 @@ priv fn run_turn(
     id: client.WindowId, mut s: State, mut sh: ui.Window, mut w: ui.Scene<client.Msg>, t: ui.Turn
 ) -> (bool, u64) needs {
         shared.project.ProjectReader, shared.project.ProjectWriter, shared.project.Trash, shared.project.Recents,
-        shared.project.ProjectMessages
+        shared.project.Inbox
         settings.SettingsFiles, shared.definitions.Definitions, shell.Shell, ui.WindowHost, ui.ProbeHost
         dev_tools.drive.Socket
         std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio
     } {
-    let news = shared.project.ProjectMessages.take_messages()
+    let news = shared.project.Inbox.take_messages()
     if !news.is_empty() {
         ui.dispatch_with(mut w, mut s, .Project(move news), { s, mut v => draw_window(id, s, mut v) }, on)
         return (false, 0)

@@ -43,9 +43,11 @@ pub fn main() -> u8 {
         defer dev_tools.tools.close_headless()
         let is_driven = !s.tools.drive_name.is_empty() || !s.tools.steps.is_empty() || !s.tools.bench.is_empty()
         let is_seen = !s.tools.headless.is_on && !is_driven
-        let asked = with_default_source(args, is_seen)
+        let args_with_source = with_default_source(args, is_seen)
         let files = provide { sandbox.UserDatabase } {
-            file_source_from_args(asked, is_seen, sandbox.real_home(asked), sandbox.sandbox_files(asked))
+            file_source_from_args(
+                args_with_source, is_seen, sandbox.real_home(args_with_source), sandbox.sandbox_files(args_with_source)
+            )
         }
         // The backend makes no folder in a home.
         if files is .User { home, .. } {
@@ -57,71 +59,71 @@ pub fn main() -> u8 {
         if files is .Invalid(why) { return dev_tools.start.print_start_error("file-explorer", why) }
         // Only the backend touches the files. It is there before any window, or says why not.
         let backend = server_program(args, files, std.sys.Process.self_path() ?? "")
-        let first = std.sync.Channel.new<remote.Connection>(1)
+        let first_stream = std.sync.Channel.new<remote.Connection>(1)
         if files is .Trial { .. } | .User { .. } {
             let hello = client.connection.handshake()
-            if (provide { std.tasks.PoolTasks } { try backend.connect_into(hello, first) }) is .Err(why) {
-                remote.close_unused(move first)
+            if (provide { std.tasks.PoolTasks } { try backend.connect_into(hello, first_stream) }) is .Err(why) {
+                remote.close_unused(move first_stream)
                 return dev_tools.start.print_start_error("file-explorer", why.message("the backend"))
             }
         }
         let r = dev_tools.start.runner<client.WindowId, client.Msg>(s.tools)
         // What the browsers run on is decided here and nowhere else. The samples and everything without a window have
         // nothing of the Mac around them: files that are on no disk are nothing for the person's clipboard.
-        let looks = std.sync.Mutex.new(client.system.samples.QuickLookWorld.new())
-        let board = std.sync.Mutex.new(client.system.samples.ClipboardWorld.new())
+        let quick_look = std.sync.Mutex.new(client.system.samples.QuickLookWorld.new())
+        let clipboard = std.sync.Mutex.new(client.system.samples.ClipboardWorld.new())
         let sharing = std.sync.Mutex.new(client.system.samples.SharingWorld.new())
         let drags = client.system.samples.DragsWorld.new()
         // The pointer never gets the files, so they are dragged inside the window.
         drags.released = true
-        let hands = std.sync.Mutex.new(move drags)
-        let places: Option<(str, str)> = match files {
+        let drags_mutex = std.sync.Mutex.new(move drags)
+        let folders: Option<(str, str)> = match files {
             .Trial { home, data, .. } => .Some((home.clone(), data.clone()))
             .User { home, .. } => .Some((home.clone(), server.browser.data_folder(home)))
             .Samples | .Invalid(_) => .None
         }
         // A trial starts no app of the person, and has a clipboard of its own.
         let is_theirs = files is .User { is_simulated: false, .. }
-        let opens: client.connection.OpenPolicy = match (is_theirs, s.tools.headless.is_on) {
+        let open_policy: client.connection.OpenPolicy = match (is_theirs, s.tools.headless.is_on) {
             (true, _) => .All
             (false, true) => .None
             (false, false) => .AppsOnly
         }
-        if places is .Some((home, data)) {
+        if folders is .Some((home, data)) {
             s.calendar = provide { kit.MacCalendar } { kit.mac_calendar() }
-            let notes = std.sync.Mutex.new(Vec.new<str>())
+            let opened_items = std.sync.Mutex.new(Vec.new<str>())
             if s.start_folder.is_empty() { s.start_folder = home.clone() }
-            let (line, way) = client.connection.open_channel()
-            let (views_line, views_way) = client.view_options.live.open_channel()
-            let (kept_line, kept_way) = settings.files.open_channel()
+            let (client_end, worker_end) = client.connection.open_channel()
+            let (view_options_client_end, view_options_worker_end) = client.view_options.live.open_channel()
+            let (settings_client_end, settings_worker_end) = settings.files.open_channel()
             for heard in settings.files.read_user_files(data) { s.load_settings(heard) }
             provide {
                 std.tasks.PoolTasks, window_wake.Native, window_wake.WindowWake, server.browser.mac.FileReads
                 disk.Native, disk.MacFileCalls, disk.MacWatchCalls(.System)
             } {
                 scope {
-                    let work = fork { client.connection.run_proxy_worker(way, backend, first) }
+                    let proxy_task = fork { client.connection.run_proxy_worker(worker_end, backend, first_stream) }
                     // The backend stops what it is doing in order, and ends. If that takes long this doesn't wait.
-                    defer std.tasks.Task.cancel(move work)
-                    let keeping = fork { client.view_options.live.run_worker(views_way, data) }
-                    defer std.tasks.Task.cancel(move keeping)
-                    let minding = fork { settings.files.run_worker(kept_way, data) }
-                    defer std.tasks.Task.cancel(move minding)
+                    defer std.tasks.Task.cancel(move proxy_task)
+                    let view_options_task = fork { client.view_options.live.run_worker(view_options_worker_end, data) }
+                    defer std.tasks.Task.cancel(move view_options_task)
+                    let settings_task = fork { settings.files.run_worker(settings_worker_end, data) }
+                    defer std.tasks.Task.cancel(move settings_task)
                     provide {
-                        client.connection.ServerServices(client.connection.FilesClient.new(line))
+                        client.connection.ServerServices(client.connection.FilesClient.new(client_end))
                         client.view_options.live.SavedOptions(
-                            client.view_options.live.ViewOptionsClient.new(views_line)
+                            client.view_options.live.ViewOptionsClient.new(view_options_client_end)
                         )
-                        settings.files.NativeSettingsFiles(settings.files.SettingsClient.new(kept_line))
+                        settings.files.NativeSettingsFiles(settings.files.SettingsClient.new(settings_client_end))
                         client.thumbnails.MacThumbnails
                     } {
-                        provide { client.connection.RecordingOpener(notes, opens) } {
+                        provide { client.connection.RecordingOpener(opened_items, open_policy) } {
                             if s.tools.headless.is_on {
                                 provide {
-                                    client.system.samples.QuickLookMock(looks),
-                                    client.system.samples.ClipboardMock(board)
+                                    client.system.samples.QuickLookMock(quick_look),
+                                    client.system.samples.ClipboardMock(clipboard)
                                     client.system.samples.SharingMock(sharing),
-                                    client.system.samples.DragsMock(hands)
+                                    client.system.samples.DragsMock(drags_mutex)
                                 } {
                                     while r.next(
                                         mut s, client.windows, client.draw_window,
@@ -129,21 +131,21 @@ pub fn main() -> u8 {
                                     ) {}
                                 }
                             } else {
-                                let board = if is_theirs { "" } else { "miso-trial-${std.sys.Process.pid()}" }
+                                let pasteboard_name = if is_theirs { "" } else { "miso-trial-${std.sys.Process.pid()}" }
                                 provide {
                                     client.system.live.Pasteboard,
-                                    client.system.live.Clipboard(board)
+                                    client.system.live.Clipboard(pasteboard_name)
                                 } {
-                                    let goes_on = true
-                                    while goes_on {
+                                    let is_running = true
+                                    while is_running {
                                         // The window is there after the first turn. Drags and panels need it.
-                                        let host = r.host(.Main(s.last_browser_window))
+                                        let window_host = r.host(.Main(s.last_browser_window))
                                         provide {
-                                            client.drags.Drags(host),
-                                            client.panels.QuickLook(host)
-                                            client.panels.Sharing(host)
+                                            client.drags.Drags(window_host),
+                                            client.panels.QuickLook(window_host)
+                                            client.panels.Sharing(window_host)
                                         } {
-                                            goes_on = r.next(
+                                            is_running = r.next(
                                                 mut s, client.windows, client.draw_window,
                                                 client.on, run_turn_on_disk
                                             )
@@ -153,42 +155,44 @@ pub fn main() -> u8 {
                             }
                         }
                         r.close()
-                        let until = worker.now_ms() + core.QUIT_TIMEOUT_MS
+                        let deadline_ms = worker.now_ms() + core.QUIT_TIMEOUT_MS
                         // The jobs that begin, stop or go on now are the server's once it has heard of them.
-                        let has_all = line.flush(until, { round =>
+                        let is_flushed = client_end.flush(deadline_ms, { round =>
                             shared.browser.Request { request_id: .new(0), body: .Flush(round) }
                         })
-                        if !has_all { std.sys.Stdio.eprintln("file-explorer: the backend didn't hear everything") }
+                        if !is_flushed { std.sys.Stdio.eprintln("file-explorer: the backend didn't hear everything") }
                         // The windows are gone. Whoever is here has said to quit anyway, or was asked by nobody.
-                        if !client.view_options.live.Shutdown.flush(until) {
+                        if !client.view_options.live.Shutdown.flush(deadline_ms) {
                             std.sys.Stdio.eprintln("file-explorer: the last changes of the views weren't saved")
                         }
-                        if !settings.files.SettingsFlush.flush(until) {
+                        if !settings.files.SettingsFlush.flush(deadline_ms) {
                             std.sys.Stdio.eprintln("file-explorer: the last changes of the settings weren't saved")
                         }
                     }
                 }
             }
-            line.close(move way)
-            views_line.close(move views_way)
-            kept_line.close(move kept_way)
-            for one in std.sync.Mutex.into_inner(move notes) { std.sys.Stdio.eprintln("file-explorer: would $one") }
+            client_end.close(move worker_end)
+            view_options_client_end.close(move view_options_worker_end)
+            settings_client_end.close(move settings_worker_end)
+            for one in std.sync.Mutex.into_inner(move opened_items) {
+                std.sys.Stdio.eprintln("file-explorer: would $one")
+            }
         } else {
-            let held = std.sync.Mutex.new(shared.browser.samples.BrowserWorld.sample())
-            let views = std.sync.Mutex.new(client.view_options.samples.ViewOptionsWorld.new())
-            let kept = std.sync.Mutex.new(settings.samples.SettingsWorld.new())
+            let browser_world = std.sync.Mutex.new(shared.browser.samples.BrowserWorld.sample())
+            let view_options_world = std.sync.Mutex.new(client.view_options.samples.ViewOptionsWorld.new())
+            let settings_world = std.sync.Mutex.new(settings.samples.SettingsWorld.new())
             provide {
-                shared.browser.samples.ListingsMock(held),
-                shared.browser.samples.JobsMock(held)
-                shared.browser.samples.PermanentDeletionMock(held),
-                shared.browser.samples.OpenerMock(held)
-                shared.browser.samples.InboxMock(held),
-                client.view_options.samples.ViewOptionsMock(views),
-                client.thumbnails.SampleThumbnails, settings.samples.SettingsMock(kept)
-                client.system.samples.QuickLookMock(looks),
-                client.system.samples.ClipboardMock(board)
+                shared.browser.samples.ListingsMock(browser_world),
+                shared.browser.samples.JobsMock(browser_world)
+                shared.browser.samples.PermanentDeletionMock(browser_world),
+                shared.browser.samples.OpenerMock(browser_world)
+                shared.browser.samples.InboxMock(browser_world),
+                client.view_options.samples.ViewOptionsMock(view_options_world),
+                client.thumbnails.SampleThumbnails, settings.samples.SettingsMock(settings_world)
+                client.system.samples.QuickLookMock(quick_look),
+                client.system.samples.ClipboardMock(clipboard)
                 client.system.samples.SharingMock(sharing),
-                client.system.samples.DragsMock(hands)
+                client.system.samples.DragsMock(drags_mutex)
             } {
                 while r.next(
                     mut s, client.windows, client.draw_window, client.on
@@ -196,15 +200,15 @@ pub fn main() -> u8 {
                 ) {}
                 r.close()
             }
-            let _ = std.sync.Mutex.into_inner(move held)
-            let _ = std.sync.Mutex.into_inner(move views)
-            let _ = std.sync.Mutex.into_inner(move kept)
+            let _ = std.sync.Mutex.into_inner(move browser_world)
+            let _ = std.sync.Mutex.into_inner(move view_options_world)
+            let _ = std.sync.Mutex.into_inner(move settings_world)
         }
-        remote.close_unused(move first)
-        let _ = std.sync.Mutex.into_inner(move looks)
-        let _ = std.sync.Mutex.into_inner(move board)
+        remote.close_unused(move first_stream)
+        let _ = std.sync.Mutex.into_inner(move quick_look)
+        let _ = std.sync.Mutex.into_inner(move clipboard)
         let _ = std.sync.Mutex.into_inner(move sharing)
-        let _ = std.sync.Mutex.into_inner(move hands)
+        let _ = std.sync.Mutex.into_inner(move drags_mutex)
         0
     }
 }
@@ -242,26 +246,26 @@ priv fn run_turn(
         ui.WindowHost, ui.ProbeHost, dev_tools.drive.Socket, std.sys.Process, std.sys.Clock
         std.sys.Fs, std.sys.Stdio
     } {
-    let news = shared.browser.Inbox.take_messages()
-    if !news.is_empty() {
+    let messages = shared.browser.Inbox.take_messages()
+    if !messages.is_empty() {
         ui.dispatch_with(
-            mut w, mut s, .ServerMessages(move news), { s, mut v => client.draw_window(id, s, mut v) }
+            mut w, mut s, .ServerMessages(move messages), { s, mut v => client.draw_window(id, s, mut v) }
             client.on
         )
         return (false, 0)
     }
-    let chosen = settings.SettingsFiles.take_updates()
-    if !chosen.is_empty() {
+    let setting_updates = settings.SettingsFiles.take_updates()
+    if !setting_updates.is_empty() {
         ui.dispatch_with(
-            mut w, mut s, .Settings(.Changed(move chosen)), { s, mut v => client.draw_window(id, s, mut v) }
+            mut w, mut s, .Settings(.Changed(move setting_updates)), { s, mut v => client.draw_window(id, s, mut v) }
             client.on
         )
         return (false, 0)
     }
-    let views = client.view_options.ViewOptionsStore.take_events()
-    if !views.is_empty() {
+    let view_options_events = client.view_options.ViewOptionsStore.take_events()
+    if !view_options_events.is_empty() {
         ui.dispatch_with(
-            mut w, mut s, .ViewOptionsEvents(move views), { s, mut v => client.draw_window(id, s, mut v) }
+            mut w, mut s, .ViewOptionsEvents(move view_options_events), { s, mut v => client.draw_window(id, s, mut v) }
             client.on
         )
         return (false, 0)
@@ -270,18 +274,18 @@ priv fn run_turn(
         s.tools.run_side_window(sh, mut w)
         return (false, 1000)
     }
-    let looks = client.system.QuickLook.take_events()
-    if !looks.is_empty() {
+    let quick_look_events = client.system.QuickLook.take_events()
+    if !quick_look_events.is_empty() {
         ui.dispatch_with(
-            mut w, mut s, .QuickLookEvents(move looks), { s, mut v => client.draw_window(id, s, mut v) }
+            mut w, mut s, .QuickLookEvents(move quick_look_events), { s, mut v => client.draw_window(id, s, mut v) }
             client.on
         )
         return (false, 0)
     }
-    let ends = client.system.Drags.take_ended()
-    if !ends.is_empty() {
+    let ended_drags = client.system.Drags.take_ended()
+    if !ended_drags.is_empty() {
         ui.dispatch_with(
-            mut w, mut s, .DragsEnded(move ends), { s, mut v => client.draw_window(id, s, mut v) }
+            mut w, mut s, .DragsEnded(move ended_drags), { s, mut v => client.draw_window(id, s, mut v) }
             client.on
         )
         return (false, 0)

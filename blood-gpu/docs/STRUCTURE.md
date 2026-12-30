@@ -122,7 +122,7 @@ Every part that keeps state has the same shape, from a menu in the kit to the wh
 - `draw(s, p, …, mut v)` reads the state and builds the frame. `p` is the palette. It changes nothing.
 - `enum Out`, returned by `on`, tells the owner what it can't do itself, such as opening Settings. The owner decides.
 
-The owner joins a part with `v.scope(key, OwnerMsg.Part)` for drawing and `cmds.scope(OwnerMsg.Part)` for messages. What lies over the whole window, such as an open menu, is in a separate `draw_over`.
+The owner joins a part with `v.scope(key, OwnerMsg.Part)` for drawing and `cmds.scope(OwnerMsg.Part)` for messages. What lies over the whole window, such as an open menu, is in a separate `draw_overlays`.
 
 ## Words that all apps use
 
