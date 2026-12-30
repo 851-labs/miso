@@ -14,6 +14,7 @@ It has no release yet.
 - Fixed: shortcuts in the command palette sat higher than the names beside them.
 - Fixed: closing a folder near the end of a list that was scrolled to its end made everything jump when the folder had closed. Now the list comes down with it.
 - The arrows and the close button of the find bar, and the close button of a tab, are a little heavier.
+- In a narrow pane the find bar of the terminal leaves out the number of matches, so that there is room to type.
 - Control-J and Control-K move down and up in the command palette, in lists with a search and in menus, like Control-N and Control-P.
 - The terminal, Git and the File Explorer are inside, as plugins. They come and are updated with Miso Blocks and have no windows of their own, and nothing is installed from files any more. A pane that had Miso Code or Miso Text offers the plugins.
 - The rows of a terminal go on under its tabs and are blurred there.
