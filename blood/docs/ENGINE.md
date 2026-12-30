@@ -1,6 +1,6 @@
 # The engine and Blood upstream
 
-`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` an unchanged one, without its `export_tests`. **They hold everything up to v0.0.26**, the version of the compiler in `workspace.blood`. Upgrade both together.
+`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` one that is unchanged but for the `@tag("live")` of its tests, without its `export_tests`. **They hold everything up to v0.0.26**, the version of the compiler in `workspace.blood`. Upgrade both together.
 
 ## Merge a newer release
 
@@ -26,7 +26,7 @@ What we left out of v0.0.26:
 - What only Android needs: marks with further descriptions (radio buttons, images, ranges), the insets, scroll position and swipe of a field, stretched layers, `scale_xy`, group opacity and the cards it is drawn in (`CardSlot`), the tint of a focused control, languages in text runs, bands of content that is kept free, hints about the frame rate, and text that snaps to where it would be without its scale.
 - Glyphs that go straight into an atlas in shared memory, and atlases that start at 256 KiB: `uploads_mac.inc` has our way.
 - The table of Kitty's placeholders in `pkg/ui/tokens`, for images in upstream's terminal.
-- `TextField.layout` with its tests: a field is measured where it is declared (see “Input” below).
+- `TextField.layout` with its tests: a field is measured where it is declared (see “Input” below). `TextField.pointer_event` and `TextField.describe` are gone too, and `TextField.preedit` has no `start` and `end`: the clause that is being converted is drawn from the ephemera (`slab/field.blood`).
 - The materials of a style behind the window (`Style.vibrancy`), and the width of a native sidebar that upstream sends with each frame.
 - `Scene.shift_list`, upstream's `FlingState` (`motion/roll.blood` has ours), and what a window does when its system says that it is hidden (`EV_HIDDEN`), which the Mac shell never sends.
 - `routing/projection_tests` whole. It tests some things that we do hold, such as what a dialog covers.
@@ -127,12 +127,12 @@ What macOS does decides. We keep our side of a conflict in these places.
 
 **Drawing**
 - Round corners bend like those of macOS, as `corner_edge` in the shaders measures them, and do so unless `Style.squircle` is off. Upstream has quarter circles, and squarer corners that end at the radius where asked. Pills and circles are plain in both.
-- What a squircle clips is cut along the inside of its border (`ClipCorners.bend`, `ClipRect.bend`). Upstream cuts a round arc, which leaves the ground bare in the corners, and has a lint rule against it (`SquircleClip`) that we took out.
+- What a squircle clips is cut along the inside of its border (`ClipCorners.bend`, `ClipRect.bend`). The functions that clip therefore take `ClipCorners` where upstream's take four radii. Upstream cuts a round arc, which leaves the ground bare in the corners, and has a lint rule against it (`SquircleClip`) that we took out.
 - Targets hold encoded sRGB and blend it as it is, as Core Animation does. Upstream blends linear light and corrects its text for that; we don't need its correction.
 - Images, icons and thumbnails keep the colors of Display P3. Their texels stay 8 bits a color and are marked as P3 (`TEXELS_P3`, `AtlasEntry.p3`), and the shaders turn them into sRGB with values below 0 and above 1. Only a frame that shows one goes to a target of 16-bit floats (`UiLastFrame.wide`), which takes twice the memory; the layer and the surfaces of panes change with it. Captures are always sRGB. A painter gets a P3 bitmap from `ui_picture_context_for`, and an outline's mesh is always P3. The colors of styles are still sRGB, and so are the light and blur of glass. Upstream shows everything in sRGB.
 - Text has CoreGraphics' weight for its color, so light text is heavier, and each weight has its own glyphs in the atlas. Ascent and descent are whole points.
 - Text moves as a shift from where it rests. Icons are up to 256 pixels.
-- System colors come from `Look`: labels, selection, and a 3 point focus ring directly around the control. `ui.Theme` has our colors.
+- System colors come from `Look`: labels, selection, and a 3 point focus ring directly around the control (`FOCUS_OUTSET`). `ui.Theme` has our colors.
 - There are raised rows with a shadow, and dotted surfaces.
 - A shadow is drawn as far as it can be seen (`shadow_reach`), and has no line where a round corner begins. The noise against banding is half a step of the encoded color.
 - Wrapped text gets a point more of height (`UI_FRAME_SLACK`), because Core Text drops a last line that misses its box by a rounding error.
@@ -179,11 +179,12 @@ What macOS does decides. We keep our side of a conflict in these places.
 - The owner doesn't want spelling, autocorrect, Writing Tools, Look Up or Services. Don't take upstream's work on them.
 
 **Accessibility**
-- A box without a name isn't in the tree; what is in it counts as its parent's. There are more roles, text ranges, help, heading levels and "open the shortcut menu". `inspect/access_lint.blood` finds controls without a name.
+- A box without a name isn't in the tree; what is in it counts as its parent's. There are more roles (their numbers are below), text ranges, help, heading levels and "open the shortcut menu". `inspect/access_lint.blood` finds controls without a name.
 - A list with numbered rows is a table with rows, cells and one column, as `NSTableView` has it.
 - Each control offers only the actions and states it has. The words of a control aren't said again by the text inside it. Search and secret fields have roles of their own, and only what opens says whether it is open.
 - An app in a pane sends its tree to the window, which shows it to VoiceOver inside a group with the app's name. An action there goes back as an event and gives the pane the keyboard. Only the pane with the keyboard has a focus and makes announcements (`mac/pane_access_mac.inc`).
 - Bit 16 of a node's flags is `COLLAPSED` here, and `HAS_MENU` and `MENU_BUTTON` take the bits that upstream has free (`sem.blood`). Upstream's `SELECTABLE`, which has bit 16, is gone, because the role says it. Merged code that sets the number instead of the name would call a row collapsed.
+- **The numbers of the roles differ from 12 on** (`UI_A11Y_ROLE_*` in `ui_host_abi.h`). 12 is a check box here and a radio button upstream; 13 is a radio button here and an image upstream; an image is 22 here. Merged code has to use the names, and a new role of upstream's needs a free number.
 - VoiceOver's increment and decrement move a slider, and widen the pane on either side of a divider.
 
 **Host functions**
@@ -211,6 +212,8 @@ Small additions in upstream's files, which apps or our own files use:
 - A spring can be held by a hand (`View.spring_held`), have two tokens at once (`View.spring_lanes`), say its speed (`View.spring_speed`), and go along with the room it is laid out in (`room` of `View.spring`).
 - `Cmds.focus_back`, `Cmds.focus_caret` and `Cmds.scroll` move the focus and scroll views. What `Cmds.scope` runs may change the caller's variables, so its result isn't said to come `from { body }`. A drag says how far it strayed and what it began with (`DragEvent.strayed`, `View.drag_from`).
 - The trackpad's pinch is an event (`EV_PINCH`), and an assistive app can select text (`EV_SELECT`).
+- **Event numbers from 1024 on are ours:** `EV_LOOK`, `EV_SELECT`, `EV_DROP`, `EV_PINCH` and `EV_GLASS`. Upstream's desktop hosts count up from 1 and its phones from 256, where it has an `EV_SELECT` and an `EV_PINCH` of its own. A new event of ours takes the next free number here, in `ui_host_abi.h` and in the Blood, and `window_host_tests.blood` checks that both agree.
+- A color in vibrant ink (`Color.vibrant`) keeps that mark in `a`, which is then 2 or more. **Merged code that reads `c.a` as the opacity is wrong here:** it has to call `Color.alpha`, and `Color.is_vibrant` tells the two apart.
 - A stroke can empty itself or fade like the spoke of a spinner (`Drift.Drain`, `Drift.Fade`).
 - A text command that a person put on a key of their own arrives as `KeyIn.Command`, while an editor has the caret. `on_input` also gets the phases of a wheel, pastes, drops and selections.
 - An app can copy and cut text itself (`Cmds.copy_text`, `Cmds.cut_text`), and ask what time the frame has (`Cmds.now`).

@@ -396,6 +396,7 @@ static bool verify_shader_startup(void) {
     // Replaying the last submission with the source-compiled shader must match
     // the embedded library. Then an actual edit must change the replay.
     ok = ok && ui_metal_reload_shaders_from_source(m, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, sizeof(diag)) &&
+        // Upstream has 9. Ours also draws glass, materials and lighter ink, and fills the atlases.
         ui_metal_test_pipeline_count(m) == 20 &&
         ui_metal_read_pixels(m, &after[0][0][0], sizeof(after)) == sizeof(after) &&
         memcmp(before, after, sizeof(before)) == 0;
@@ -1465,6 +1466,7 @@ static bool verify_instance_growth(void) {
     }
     uint8_t px[100][200][4];
     ok = ok && ui_metal_dropped_frames(m) == 0 && ui_metal_dropped_quads(m) == 0 &&
+        // One more than upstream: new glyphs are drawn into their atlas.
         ui_metal_test_pipeline_count(m) == 4 && grows > 0 && grows == ui_metal_test_instance_grows(m) &&
         ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px) &&
         px[99][199][0] == 255 && px[8][16][1] > 240;
@@ -3362,6 +3364,7 @@ static bool verify_a11y_headless(void) {
             && [[roots[1] accessibilityValue] isEqualToString:@"Hello"]
             && [roots[1] accessibilityLabel] == nil
             && [roots[1] accessibilityTitle] == nil
+            // The value of a heading is its level, so its words are the label.
             && [[roots[2] accessibilityLabel] isEqualToString:@"Title"]
             && [roots[2] accessibilityValue] == nil
             && [roots[2] accessibilityTitle] == nil;
