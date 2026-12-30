@@ -90,7 +90,8 @@ Two things are missing. If the person stops a turn before Claude Code has read a
 the program is killed, and its work with it. And a session that somebody goes on with in a terminal meanwhile isn't
 noticed.
 
-Codex doesn't begin by itself. A command that hasn't ended when its turn does goes on, shows in the same panel, and the
+Codex doesn't begin by itself. Its helpers can go on after the turn, each in a thread of its own; the button of one sends
+`turn/interrupt` to that thread. A command that hasn't ended when its turn does goes on, shows in the same panel, and the
 next turn can ask for what it said. Its button sends `thread/backgroundTerminals/terminate`.
 
 OpenCode begins by itself like Claude Code. Its helpers always work in the background, so before this it could be ended
