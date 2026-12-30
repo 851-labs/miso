@@ -629,7 +629,7 @@ void files_open(uint64_t handle, uint64_t ticket, const uint8_t *paths, size_t l
     }
 }
 // Starts apps of the Mac, or brings them to the front. In a trial all of them have to be apps in the folders of `shown`:
-// what is in the fence is somebody's file, and nothing else on the Mac may be started from here.
+// what is in the sandbox is somebody's file, and nothing else on the Mac may be started from here.
 void files_launch(uint64_t handle, uint64_t ticket, const uint8_t *paths, size_t length) {
     @autoreleasepool {
         MisoFiles *f = files_of(handle);

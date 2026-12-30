@@ -1,52 +1,55 @@
-/// The tasks behind the layers. One takes the questions and one the news of the disk. Some more do the jobs, so that a
+/// The tasks behind the layers. One takes the requests and one the events of the disk. Some more do the jobs, so that a
 /// long copy holds up nothing else.
 namespace file_explorer.server.browser
 
-priv const JOBS_AT_ONCE: u64 = 4
+priv const JOB_WORKERS: u64 = 4
 /// As many as a person can ask for while a very large folder is sorted.
-priv const WISHES_AT_ONCE: u64 = 64
+priv const MAX_QUEUED_COMMANDS: u64 = 64
 
 /// The folders that a worker stays in: a home, the app's own folder, and each disk that is named. A link, "..", or a
-/// disk that is mounted there without being named doesn't lead out. There is no worker without a fence.
-pub struct Fence {
-    priv home: str, priv data: str, priv disks: Vec<str>, priv hearing: disk.Hearing
-    priv whose: Whose = .Box
+/// disk that is mounted there without being named doesn't lead out. There is no worker without a sandbox.
+pub struct Sandbox {
+    priv home: str, priv data: str, priv disks: Vec<str>, priv watch_mode: disk.Hearing
+    priv owner: SandboxOwner = .Trial
 }
 /// Whose files are in it. Their numbers are in `mac`.
-@derive(Copy, Eq) enum Whose {
+@derive(Copy, Eq) enum SandboxOwner {
     /// Nobody's: throwaway folders.
-    Box
+    Trial
     /// The same, where nothing is ever deleted.
-    KeptBox
+    TrialWithoutDeletion
     /// Those of whoever runs the app, where nothing is ever deleted either. Their other disks belong to it, and they
     /// can look at all of the Mac.
-    Person
+    User
     /// A throwaway home, as if it were that of the person.
-    AsIfPerson
+    SimulatedUser
 }
-priv fn Whose.number(w: Whose) -> u64 {
-    match w { .Box => mac.BOX, .KeptBox => mac.KEPT_BOX, .Person => mac.PERSON, .AsIfPerson => mac.AS_IF_PERSON }
+priv fn SandboxOwner.number(w: SandboxOwner) -> u64 {
+    match w {
+        .Trial => mac.BOX, .TrialWithoutDeletion => mac.KEPT_BOX, .User => mac.PERSON
+        .SimulatedUser => mac.AS_IF_PERSON
+    }
 }
-/// `hearing` says how its looks hear of changes.
-pub fn Fence.around(home: str, data: str, disks: Vec<str>, hearing: disk.Hearing) -> Fence {
-    Fence { home: home.clone(), data: data.clone(), disks: disks.clone(), hearing }
+/// `watch_mode` says how its listings notice changes.
+pub fn Sandbox.new_for_trial(home: str, data: str, disks: Vec<str>, hearing: disk.Hearing) -> Sandbox {
+    Sandbox { home: home.clone(), data: data.clone(), disks: disks.clone(), watch_mode: hearing }
 }
 /// The same, and what would delete something there is refused.
-fn Fence.keeping(home: str, data: str, disks: Vec<str>, hearing: disk.Hearing) -> Fence {
-    Fence { whose: .KeptBox, ..Fence.around(home, data, disks, hearing) }
+fn Sandbox.new_without_deletion(home: str, data: str, disks: Vec<str>, hearing: disk.Hearing) -> Sandbox {
+    Sandbox { owner: .TrialWithoutDeletion, ..Sandbox.new_for_trial(home, data, disks, hearing) }
 }
 /// Around the files of the person. It is none if this isn't their home, or `data` isn't in it. With `as_if`, for
 /// trials, it is one only for a throwaway home.
-pub fn Fence.of_person(home: str, data: str, as_if: bool, hearing: disk.Hearing) -> Fence {
-    Fence { whose: if as_if { .AsIfPerson } else { .Person }, ..Fence.around(home, data, [], hearing) }
+pub fn Sandbox.new_for_user(home: str, data: str, as_if: bool, hearing: disk.Hearing) -> Sandbox {
+    Sandbox { owner: if as_if { .SimulatedUser } else { .User }, ..Sandbox.new_for_trial(home, data, [], hearing) }
 }
 /// What the app keeps for itself, in the person's home.
-pub fn own_data(home: str) -> str { "$home/Library/Application Support/Miso File Explorer" }
+pub fn data_folder(home: str) -> str { "$home/Library/Application Support/Miso File Explorer" }
 /// Nothing in it is ever deleted, and nothing goes to a Trash.
-priv fn Fence.keeps(f: Fence) -> bool { !(f.whose is .Box) }
-fn Fence.is_whole(f: Fence) -> bool { f.whose is .Person | .AsIfPerson }
+priv fn Sandbox.forbids_deletion(f: Sandbox) -> bool { !(f.owner is .Trial) }
+fn Sandbox.is_user_home(f: Sandbox) -> bool { f.owner is .User | .SimulatedUser }
 /// Its folders, as they were named and as they are.
-priv fn Fence.folders(f: Fence) -> Vec<str> needs { std.sys.Fs } {
+priv fn Sandbox.folders(f: Sandbox) -> Vec<str> needs { std.sys.Fs } {
     let named: Vec<str> = [f.home.clone(), f.data.clone()]
     named.append_cloned(f.disks)
     // One that isn't there has only the name that was given.
@@ -55,102 +58,102 @@ priv fn Fence.folders(f: Fence) -> Vec<str> needs { std.sys.Fs } {
     named
 }
 /// The files behind it, if it can be.
-fn Fence.files(f: Fence) -> mac.MacFiles needs { mac.Mac } {
+fn Sandbox.open_handle(f: Sandbox) -> mac.MacFiles needs { mac.Mac } {
     // One without a folder would only seem to be there.
     if f.home.is_empty() || f.data.is_empty() { return mac.MacFiles.none() }
     let folders = "${f.home}\0${f.data}\0${std.text.join(f.disks, "\0")}\0"
-    mac.MacFiles.make(folders, disk.hearing_number(f.hearing), f.whose.number())
+    mac.MacFiles.make(folders, disk.hearing_number(f.watch_mode), f.owner.number())
 }
 
-/// Works until the line is closed, for a trial, with a window or without. The home in the fence is all it knows of a
-/// person, and the Trash is a folder in `data`, the app's own.
-pub fn serve_unseen(
-    way: std.sync.Channel<
+/// Runs until the channel is closed, for a trial, with a window or without. The home in the sandbox is all it knows of
+/// a person, and the Trash is a folder in `data`, the app's own.
+pub fn run_trial_worker(
+    worker_end: std.sync.Channel<
         worker.WorkerEnd<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>
     >,
-    fence: Fence
+    sandbox: Sandbox
 ) needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, mac.Mac, mac.Hands, mac.Shovel, disk.Calls
 } {
-    // One that isn't there has no fence, and `serve_with` refuses.
-    let data = std.sys.Fs.resolve(fence.data) ?? fence.data.clone()
+    // One that isn't there has no sandbox, and `run_worker_with` refuses.
+    let data = std.sys.Fs.resolve(sandbox.data) ?? sandbox.data.clone()
     // A volume without a Trash.
-    let trash = if fence.keeps() { "" } else { "$data/trash" }
-    provide { mac.BoxPerson(fence.home, trash), disk.BoxTrash(trash) } { serve_with(way, fence) }
+    let trash = if sandbox.forbids_deletion() { "" } else { "$data/trash" }
+    provide { mac.BoxPerson(sandbox.home, trash), disk.BoxTrash(trash) } { run_worker_with(worker_end, sandbox) }
 }
 /// The same for the person who runs the app and sees it, with their own files. For now it has no Trash: theirs was
 /// never tried, see "The real Trash" in docs/SERVICES.md.
-fn serve(
-    way: std.sync.Channel<
+fn run_worker(
+    worker_end: std.sync.Channel<
         worker.WorkerEnd<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>
     >,
-    fence: Fence
+    sandbox: Sandbox
 ) needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, mac.Mac, mac.Hands, mac.Shovel, disk.Calls
 } {
-    // One that isn't there has no fence, and `serve_with` refuses.
-    let home = std.sys.Fs.resolve(fence.home) ?? fence.home.clone()
-    provide { mac.MacIndex, mac.MacPerson(home), disk.BoxTrash("") } { serve_with(way, fence) }
+    // One that isn't there has no sandbox, and `run_worker_with` refuses.
+    let home = std.sys.Fs.resolve(sandbox.home) ?? sandbox.home.clone()
+    provide { mac.MacIndex, mac.MacPerson(home), disk.BoxTrash("") } { run_worker_with(worker_end, sandbox) }
 }
-fn serve_with(
-    way: std.sync.Channel<
+fn run_worker_with(
+    worker_end: std.sync.Channel<
         worker.WorkerEnd<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>
     >,
-    fence: Fence
+    sandbox: Sandbox
 ) needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, mac.Mac, mac.Hands, mac.Shovel, mac.Person
     disk.Calls, disk.Trash
 } {
-    let far = way.recv() ?? return
+    let worker_end = worker_end.recv() ?? return
     // Before anything is read or written.
-    let files = fence.files()
-    if !files.is_there() { return refuse(move far) }
+    let files = sandbox.open_handle()
+    if !files.is_there() { return reject_all(move worker_end) }
     // From now on a link in its place is somebody else's.
-    let data = std.sys.Fs.resolve(fence.data) ?? fence.data.clone()
+    let data = std.sys.Fs.resolve(sandbox.data) ?? sandbox.data.clone()
     // The Trash of a trial. If it can't be made, listing it fails, and that is told.
-    if !fence.keeps() { let _ = try std.sys.Fs.make_dir_all("$data/trash") }
+    if !sandbox.forbids_deletion() { let _ = try std.sys.Fs.make_dir_all("$data/trash") }
     let home = mac.Person.home()
     let first: Vec<str> = [
         file_explorer.shared.browser.APPLICATIONS.clone(), "$home/Desktop", "$home/Documents", "$home/Downloads"
     ]
     let (favorites, origins) = (try storage.saved_favorites(data), try storage.saved_origins(data))
-    if favorites is .Err(why) { far.post(unreadable(std.path.join(data, storage.PLACES), why)) }
-    if origins is .Err(why) { far.post(unreadable(std.path.join(data, storage.ORIGINS), why)) }
-    let inside = fence.folders()
-    inside.push(if fence.is_whole() { "/" } else { file_explorer.shared.browser.APPLICATIONS.clone() })
-    let looks = listings.Looks.new(
-        if favorites is .Ok(.Some(all)) { all.clone() } else { first }, inside, fence.keeps()
+    if favorites is .Err(why) { worker_end.post(file_failure(std.path.join(data, storage.PLACES), why)) }
+    if origins is .Err(why) { worker_end.post(file_failure(std.path.join(data, storage.ORIGINS), why)) }
+    let folders = sandbox.folders()
+    folders.push(if sandbox.is_user_home() { "/" } else { file_explorer.shared.browser.APPLICATIONS.clone() })
+    let live = listings.Looks.new(
+        if favorites is .Ok(.Some(all)) { all.clone() } else { first }, folders, sandbox.forbids_deletion()
     )
     let (process, times): (u32, [u64; 2]) = (std.sys.Process.pid(), [0u64; 2])
     mac.Mac.began(process.to_u64(), mut times)
-    let s = jobs.Shop.new(files, data, process, times[1], fence.keeps())
-    for t in s.clean() { far.post(unreadable(t.path, t.reason)) }
+    let s = jobs.Shop.new(files, data, process, times[1], sandbox.forbids_deletion())
+    for t in s.clean() { worker_end.post(file_failure(t.path, t.reason)) }
     let (questions, memory) = worker.WorkerEnd.split<
         file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage, jobs.Memory
-    >(move far, .new(if origins is .Ok(all) { all.clone() } else { [] }))
+    >(move worker_end, .new(if origins is .Ok(all) { all.clone() } else { [] }))
     let notes = std.sync.Mutex.new(storage.Unfinished {})
     let m = jobs.Common.of(memory, notes)
-    // Each ring is for a worker that sleeps. More of them than workers would wake nobody else.
-    let bell = std.sync.Channel.new<()>(JOBS_AT_ONCE)
-    let wishes = std.sync.Channel.new<listings.Wish>(WISHES_AT_ONCE)
+    // Each signal wakes a worker that sleeps. More of them than workers would wake nobody else.
+    let wake_channel = std.sync.Channel.new<()>(JOB_WORKERS)
+    let commands = std.sync.Channel.new<listings.Wish>(MAX_QUEUED_COMMANDS)
     let started = std.sync.Channel.new<listings.Looks>(1)
     // There is room for it: it is the only one.
-    let _ = started.try_send(move looks)
+    let _ = started.try_send(move live)
     scope {
-        let telling = fork { tell_news(files, m, started, wishes) }
+        let telling = fork { run_listing_task(files, m, started, commands) }
         let working = fork {
-            std.tasks.par_for([n for n in 0..JOBS_AT_ONCE]) { _ => m.work(s, bell) }
+            std.tasks.par_for([n for n in 0..JOB_WORKERS]) { _ => m.work(s, wake_channel) }
         }
         while questions.next() is .Some(asked) {
-            for h in move ask(s, files, data, m, asked, bell, wishes) { m.post(move h) }
+            for h in move handle_request(s, files, data, m, asked, wake_channel, commands) { m.post(move h) }
         }
         mac.Mac.stop(files)
-        std.sync.Channel.close(bell)
+        std.sync.Channel.close(wake_channel)
         std.tasks.Task.join_ok(move working)
         std.tasks.Task.join_ok(move telling)
     }
-    std.sync.Channel.release(move bell)
-    std.sync.Channel.release(move wishes)
+    std.sync.Channel.release(move wake_channel)
+    std.sync.Channel.release(move commands)
     std.sync.Channel.release(move started)
     mac.Mac.free(files)
     let _ = std.sync.Mutex.into_inner(move notes)
@@ -160,135 +163,143 @@ fn serve_with(
     )
 }
 /// Something that the app had written down, which nobody asked about.
-priv fn unreadable(
+priv fn file_failure(
     path: str, why: file_explorer.shared.browser.FileErrorKind
 ) -> file_explorer.shared.browser.ServerMessage {
     file_explorer.shared.browser.ServerMessage { event: .Failed { path: path.clone(), reason: why } }
 }
-/// There is no fence, so nothing may be done. Whoever asks hears that.
-priv fn refuse(
-    move far: worker.WorkerEnd<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>
+/// There is no sandbox, so nothing may be done. Every request is answered with that.
+priv fn reject_all(
+    move worker_end: worker.WorkerEnd<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>
 ) needs { worker.Wake, mac.Person } {
     let no = file_explorer.shared.browser.FileErrorKind.NoPermission
-    while far.next() is .Some(asked) {
-        let ticket = asked.request_id
+    while worker_end.next() is .Some(asked) {
+        let request_id = asked.request_id
         match asked.body {
             .OpenListing {
                 location: at, ..
-            } => far.post(
-                file_explorer.shared.browser.failure(ticket, if at is .Folder(path) { path.clone() } else { "" }, no)
+            } => worker_end.post(
+                file_explorer.shared.browser.failure(
+                    request_id, if at is .Folder(path) { path.clone() } else { "" }, no
+                )
             )
             .Resolve { path, .. } | .Details(path) | .ReadSmartFolder(path) | .CalculateSize(path) | .Apps(path)
             | .Eject(path) => {
-                far.post(file_explorer.shared.browser.failure(ticket, path, no))
+                worker_end.post(file_explorer.shared.browser.failure(request_id, path, no))
             }
             .Open {
                 paths, ..
-            } => far.post(
-                file_explorer.shared.browser.failure(ticket, if paths.is_empty() { "" } else { paths[0].clone() }, no)
+            } => worker_end.post(
+                file_explorer.shared.browser.failure(
+                    request_id, if paths.is_empty() { "" } else { paths[0].clone() }, no
+                )
             )
             .StartJob { .. } | .DeletePermanently { .. } => {
                 let troubles: Vec<file_explorer.shared.browser.FileError> = [
                     file_explorer.shared.browser.FileError { path: "", reason: no }
                 ]
-                far.post(
+                worker_end.post(
                     file_explorer.shared.browser.response(
-                        ticket, .JobFinished(file_explorer.shared.browser.Outcome { errors: troubles })
+                        request_id, .JobFinished(file_explorer.shared.browser.Outcome { errors: troubles })
                     )
                 )
             }
-            .WatchSidebar => far.post(
+            .WatchSidebar => worker_end.post(
                 file_explorer.shared.browser.ServerMessage {
                     event: .Sidebar { items: [], standard_folders: listings.homes(mac.Person.home()) }
                 }
             )
-            .SetFavorites(_) => far.post(unreadable("", no))
+            .SetFavorites(_) => worker_end.post(file_failure("", no))
             // They are about something that was refused.
             .SortListing { .. } | .CloseListing(_) | .AnswerConflict { .. } | .StopJob(_) | .Flush(_) => ()
         }
     }
-    worker.WorkerEnd.release<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>(move far)
+    worker.WorkerEnd.release<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>(
+        move worker_end
+    )
 }
-/// The looks come through `started`, and nobody else has them after that. So all news of a listing are from here, in
-/// their order.
-priv fn tell_news(
+/// The listings come through `started`, and nobody else has them after that. So all events of a listing are from here,
+/// in their order.
+priv fn run_listing_task(
     files: mac.MacFiles, m: jobs.Common, started: std.sync.Channel<listings.Looks>,
-    wishes: std.sync.Channel<listings.Wish>
+    commands: std.sync.Channel<listings.Wish>
 ) needs { mac.Mac, mac.Person, worker.Wake } {
-    let looks = started.recv() ?? listings.Looks.new([], [], false)
+    let live = started.recv() ?? listings.Looks.new([], [], false)
     while mac.next_news(files) is .Some(n) {
         // First, as `n` can be the answer to one of them.
         let all: Vec<listings.Wish> = []
-        while move wishes.try_recv() is .Ok(w) { all.push(move w) }
-        for h in move looks.grant(files, all) { m.post(move h) }
+        while move commands.try_recv() is .Ok(w) { all.push(move w) }
+        for h in move live.grant(files, all) { m.post(move h) }
         if n.kind == .Copied {
             jobs.copied(m, n)
             continue
         }
-        for h in move looks.hear(n, files, { mut items => m.add_origins(mut items) }) { m.post(move h) }
+        for h in move live.hear(n, files, { mut items => m.add_origins(mut items) }) { m.post(move h) }
     }
 }
 
 /// Waits for room if there is none. That is soon: whoever takes them out waits for nobody.
-priv fn wish(files: mac.MacFiles, wishes: std.sync.Channel<listings.Wish>, move w: listings.Wish) needs { mac.Mac } {
-    let _ = wishes.send(move w)
+priv fn send_command(
+    files: mac.MacFiles, commands: std.sync.Channel<listings.Wish>, move w: listings.Wish
+) needs { mac.Mac } {
+    let _ = commands.send(move w)
     mac.Mac.nudge(files)
 }
-/// Passes a question on. What is known already comes back at once.
-priv fn ask(
+/// Passes a request on. What is known already comes back at once.
+priv fn handle_request(
     s: jobs.Shop, files: mac.MacFiles, data: str, m: jobs.Common, asked: file_explorer.shared.browser.Request,
-    bell: std.sync.Channel<()>,
-    wishes: std.sync.Channel<listings.Wish>
+    wake_channel: std.sync.Channel<()>,
+    commands: std.sync.Channel<listings.Wish>
 ) -> Vec<file_explorer.shared.browser.ServerMessage> needs { std.sys.Fs, mac.Mac, mac.Person } {
-    let (ticket, n) = (asked.request_id, asked.request_id.number)
+    let (request_id, n) = (asked.request_id, asked.request_id.number)
     match asked.body {
         .OpenListing { location: at, order } => {
             let trashes = if at is .Trash { mac.Person.trashes(files) } else { [] }
-            wish(files, wishes, .Look { ticket, at: at.clone(), order, trashes })
+            send_command(files, commands, .Look { ticket: request_id, at: at.clone(), order, trashes })
         }
-        .SortListing { listing: look, order } => wish(files, wishes, .Arrange { look, order })
-        .CloseListing(look) => wish(files, wishes, .Leave(look))
+        .SortListing { listing: look, order } => send_command(files, commands, .Arrange { look, order })
+        .CloseListing(look) => send_command(files, commands, .Leave(look))
         .Resolve { path, from } => mac.Mac.resolve(files, n, full_path(path, from))
         .Details(path) => mac.Mac.details(files, n, path)
         .ReadSmartFolder(path) => mac.Mac.saved(files, n, path)
         .CalculateSize(path) => {
-            wish(files, wishes, .Measure { ticket, path: path.clone() })
+            send_command(files, commands, .Measure { ticket: request_id, path: path.clone() })
             mac.Mac.measure(files, n, path)
         }
         .Apps(path) => mac.Mac.apps(files, n, path)
         .WatchSidebar => {
             mac.Mac.volumes(files, mac.Person.disks_in())
-            wish(files, wishes, .Places { has_cloud: listings.sees_cloud(files) })
+            send_command(files, commands, .Places { has_cloud: listings.sees_cloud(files) })
         }
         .SetFavorites(folders) => {
             let done = try {
                 s.has_data()?
                 storage.save_favorites(data, folders)?
             }
-            wish(files, wishes, .Favor(folders.clone()))
-            if done is .Err(why) { return [unreadable(std.path.join(data, storage.PLACES), why)] }
+            send_command(files, commands, .Favor(folders.clone()))
+            if done is .Err(why) { return [file_failure(std.path.join(data, storage.PLACES), why)] }
         }
         .StartJob {
-            action: work, expected_files: seen, ..
-        } => if m.begin(ticket, work, seen, bell) is .Some(h) { return [h.clone()] }
-        .DeletePermanently { confirmed: doomed, .. } => {
-            if m.erase(ticket, doomed, bell) is .Some(h) { return [h.clone()] }
+            action: work, expected_files, ..
+        } => if m.begin(request_id, work, expected_files, wake_channel) is .Some(h) { return [h.clone()] }
+        .DeletePermanently { confirmed, .. } => {
+            if m.erase(request_id, confirmed, wake_channel) is .Some(h) { return [h.clone()] }
         }
-        .AnswerConflict { job, choice, all } => s.take_up(m, job, .Some((choice, all)), bell)
+        .AnswerConflict { job, choice, all } => s.take_up(m, job, .Some((choice, all)), wake_channel)
         .StopJob(job) => {
             mac.Mac.leave(files, job.number)
-            s.take_up(m, job, .None, bell)
+            s.take_up(m, job, .None, wake_channel)
         }
         .Open { paths, app } => {
             if !mac.Person.open(files, n, "${std.text.join(paths, "\0")}\0", app ?? "") {
-                return [file_explorer.shared.browser.response(ticket, .Opened)]
+                return [file_explorer.shared.browser.response(request_id, .Opened)]
             }
         }
         .Eject(path) => {
-            wish(files, wishes, .Eject { ticket, path: path.clone() })
+            send_command(files, commands, .Eject { ticket: request_id, path: path.clone() })
             mac.Mac.eject(files, n, path)
         }
-        // `Hall` answers it.
+        // `ServerState` answers it.
         .Flush(_) => ()
     }
     []

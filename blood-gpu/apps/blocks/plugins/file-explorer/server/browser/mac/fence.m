@@ -1,5 +1,5 @@
 // The folders that everything here has to stay in. They are held open, and whatever is asked for is opened too and
-// compared with them, so that a link, "..", another spelling or a mounted disk doesn't lead out. Without a fence there
+// compared with them, so that a link, "..", another spelling or a mounted disk doesn't lead out. Without a sandbox there
 // is no `MisoFiles`, and nothing here works without one.
 #include "files.h"
 #include <errno.h>
@@ -52,13 +52,13 @@ static bool is_other_disk(int file) {
     return strncmp(disk.f_mntonname, DISKS, strlen(DISKS)) == 0 && !strchr(disk.f_mntonname + strlen(DISKS), '/');
 }
 bool fence_holds(MisoFiles *f, int file) {
-    return f && !is_barred(f, file) && (is_within(f->fence, file) || (f->whole && is_other_disk(file)));
+    return f && !is_barred(f, file) && (is_within(f->sandbox, file) || (f->whole && is_other_disk(file)));
 }
 bool fence_shows(MisoFiles *f, int file) {
     return fence_holds(f, file) || (f && !is_barred(f, file) && (f->whole || is_within(f->shown, file)));
 }
 bool fence_is_own(MisoFiles *f, int folder) {
-    NSData *own = [f->fence subdataWithRange:NSMakeRange(sizeof(Post), sizeof(Post))];
+    NSData *own = [f->sandbox subdataWithRange:NSMakeRange(sizeof(Post), sizeof(Post))];
     return is_within(own, folder);
 }
 bool fence_asks(MisoFiles *f, int folder, const char *name) {
@@ -67,7 +67,7 @@ bool fence_asks(MisoFiles *f, int folder, const char *name) {
     if (!f->whole) return false;
     for (size_t i = 0; i < sizeof ASKED / sizeof *ASKED; i++) {
         if (strcasecmp(name, ASKED[i]) != 0) continue;
-        int own = ((const Post *)f->fence.bytes)[0].folder;
+        int own = ((const Post *)f->sandbox.bytes)[0].folder;
         return fstat(folder, &it) == 0 && fstat(own, &home) == 0 && it.st_dev == home.st_dev && it.st_ino == home.st_ino;
     }
     return false;
@@ -142,16 +142,16 @@ int fence_open(MisoFiles *f, const char *path, int *folder) {
 }
 NSArray<NSString *> *fence_folders(MisoFiles *f) {
     NSMutableArray<NSString *> *all = [NSMutableArray new];
-    const Post *posts = f->fence.bytes;
+    const Post *posts = f->sandbox.bytes;
     char path[PATH_MAX];
-    for (size_t i = 0; i < f->fence.length / sizeof(Post); i++)
+    for (size_t i = 0; i < f->sandbox.length / sizeof(Post); i++)
         if (fcntl(posts[i].folder, F_GETPATH, path) == 0) [all addObject:@(path)];
     return all;
 }
 
 bool fence_needs(MisoFiles *f, const struct stat *it) {
-    const Post *posts = f->fence.bytes;
-    for (size_t i = 0; i < f->fence.length / sizeof(Post); i++) {
+    const Post *posts = f->sandbox.bytes;
+    for (size_t i = 0; i < f->sandbox.length / sizeof(Post); i++) {
         // Up from there, by the folders themselves: a path could be written in another way.
         int at = openat(posts[i].folder, ".", O_SEARCH | O_DIRECTORY | O_CLOEXEC);
         struct stat own, last = {0};
@@ -259,12 +259,12 @@ NSMutableData *fence_make_shown(void) {
     }
     return all;
 }
-void fence_free(NSMutableData *fence) {
-    const Post *all = fence.bytes;
-    for (size_t i = 0; i < fence.length / sizeof(Post); i++) close(all[i].folder);
+void fence_free(NSMutableData *sandbox) {
+    const Post *all = sandbox.bytes;
+    for (size_t i = 0; i < sandbox.length / sizeof(Post); i++) close(all[i].folder);
 }
 
-// Whether something can't go anywhere: a folder of the fence, what has one in it, and the top of a disk.
+// Whether something can't go anywhere: a folder of the sandbox, what has one in it, and the top of a disk.
 bool files_stays(uint64_t handle, const uint8_t *path, size_t length) {
     @autoreleasepool {
         NSString *at = text_of(path, length);

@@ -2,15 +2,17 @@
 namespace file_explorer.server.browser
 
 /// Lets in one window after the other, until no more streams come.
-priv fn let_in(hall: std.sync.Mutex<clients.Hall>, feed: std.sync.Sink<file_explorer.shared.browser.Request>) needs {
-    remote.ProcessStarter, std.sys.Net, std.tasks.Tasks, Rings
+priv fn let_in(
+    state: std.sync.Mutex<clients.ServerState>, requests: std.sync.Sink<file_explorer.shared.browser.Request>
+) needs {
+    remote.ProcessStarter, std.sys.Net, std.tasks.Tasks, ClientSignals
 } {
     scope {
         let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for seat in 0..4u64 {
+        for client_slot in 0..4u64 {
             all.push_linear(fork {
                 while move (try remote.Connection.inherited(hello(), "")) is .Ok(stream) {
-                    welcome(move stream, seat, hall, feed)
+                    serve_client(move stream, client_slot, state, requests)
                 }
             })
         }
@@ -56,24 +58,24 @@ priv fn Visit.act(v: Visit) -> Vec<str> needs {
 priv fn visit(quits: bool, v: Visit) -> Vec<str> needs {
     std.sys.Process, std.sys.Clock, std.sys.Net, std.tasks.Tasks, remote.ProcessStarter, worker.Wake, worker.Bell
 } {
-    let (line, way) = file_explorer.client.connection.line()
+    let (client_end, worker_end) = file_explorer.client.connection.line()
     let first = std.sync.Channel.new<remote.Connection>(1)
     let it = remote.Program { path: "it" }
     let _ = try it.connect_into(file_explorer.client.connection.hello(), first)
     let out = scope {
-        let work = fork { file_explorer.client.connection.reach(way, it, first) }
+        let work = fork { file_explorer.client.connection.reach(worker_end, it, first) }
         defer std.tasks.Task.cancel(move work)
-        let out = provide { file_explorer.client.connection.Files(.new(line)) } {
+        let out = provide { file_explorer.client.connection.Files(.new(client_end)) } {
             v.act()
         }
         if quits {
-            let _ = line.flush(worker.now_ms() + 5000, { round =>
+            let _ = client_end.flush(worker.now_ms() + 5000, { round =>
                 file_explorer.shared.browser.Request { request_id: .new(0), body: .Flush(round) }
             })
         }
         out
     }
-    line.close(move way)
+    client_end.close(move worker_end)
     remote.close_unused(move first)
     out
 }
@@ -105,21 +107,21 @@ test "a copy waits with its question for the next window, which answers it and c
             ends
         ), mac.Mac, mac.Hands, mac.Shovel,
         disk.Native
-        disk.MacCalls, Rings.New
+        disk.MacCalls, ChannelSignals
     } {
         let dir = std.r#test.TempDir.with_prefix("miso-files")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let camp = pitch(dir.path())?
         let home = camp.home.clone()
         assert sh(home, "mkdir to; echo new > a; echo old > to/a; echo b > b") == ""
-        let hall = std.sync.Mutex.new(clients.Hall.new())
+        let state = std.sync.Mutex.new(clients.ServerState.new())
         let (first, second) = scope {
-            let house = fork { keep_house(hall, camp.fence(), { feed => let_in(hall, feed) }) }
+            let house = fork { run_server(state, camp.sandbox(), { requests => let_in(state, requests) }) }
             defer std.tasks.Task.cancel(move house)
             let first = visit(false, .Copies { items: ["$home/a", "$home/b"], into: "$home/to", waits: true })
             (first, visit(true, .Settles { home: home.clone() }))
         }
-        let _ = std.sync.Mutex.into_inner(move hall)
+        let _ = std.sync.Mutex.into_inner(move state)
         assert first == ["asked"] && stray(home) == []
         assert second == ["Copy of 2 items", "true", "old\nnew\nb\n", "a\nold\n"]
     }
@@ -131,7 +133,7 @@ test "a copy ends without a window, and what went wrong is told to the next serv
             ends
         ), mac.Mac, mac.Hands, mac.Shovel,
         disk.Native
-        disk.MacCalls, Rings.New
+        disk.MacCalls, ChannelSignals
     } {
         let dir = std.r#test.TempDir.with_prefix("miso-files")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -139,30 +141,30 @@ test "a copy ends without a window, and what went wrong is told to the next serv
         let home = camp.home.clone()
         assert sh(home, "mkdir many to") == ""
         for n in 0..500 { std.sys.Fs.write("$home/many/$n", std.bytes.of_str("file $n"))? }
-        let hall = std.sync.Mutex.new(clients.Hall.new())
+        let state = std.sync.Mutex.new(clients.ServerState.new())
         scope {
             let house = fork {
-                keep_house(hall, camp.fence()) { feed =>
+                run_server(state, camp.sandbox()) { requests =>
                     if move (try remote.Connection.inherited(hello(), "")) is .Ok(stream) {
-                        welcome(move stream, 0, hall, feed)
+                        serve_client(move stream, 0, state, requests)
                     }
                     // So it ends as soon as the copy has.
-                    step_aside(hall, feed)
+                    stop_accepting(state, requests)
                 }
             }
             let work = Visit.Copies { items: ["$home/many", "$home/none"], into: "$home/to", waits: false }
             let _ = visit(true, work)
             std.tasks.Task.join_ok(move house)
         }
-        let _ = std.sync.Mutex.into_inner(move hall)
+        let _ = std.sync.Mutex.into_inner(move state)
         assert sh(home, "diff -r many to/many") == "" && stray(home) == []
         let notes = [e.name.clone() for e in std.sys.Fs.list(camp.data)? if e.name.starts_with("Untold-")]
         assert notes.len() == 1
         // As if that server was another process, which is gone.
         std.sys.Fs.rename("${camp.data}/${notes[0]}", "${camp.data}/${storage.untold_name(99_999_999, 0)}")?
-        let next = std.sync.Mutex.new(clients.Hall.new())
+        let next = std.sync.Mutex.new(clients.ServerState.new())
         let told = scope {
-            let house = fork { keep_house(next, camp.fence(), { feed => let_in(next, feed) }) }
+            let house = fork { run_server(next, camp.sandbox(), { requests => let_in(next, requests) }) }
             defer std.tasks.Task.cancel(move house)
             visit(true, .Finds)
         }

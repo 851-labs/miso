@@ -106,7 +106,7 @@ Packages in `pkg` are for all of them, and tests may use anything.
 7. **One thing has one name on every side,** and no package in an app is called like one in `pkg`, which it would hide.
 8. **Near names are short.** In `miso_code.client` it is `changes.State`. This works for packages below, and not for those beside or above.
 9. **Tests live with what they test.** Tests of a joint see a part by what shows, or through a `pub fn` whose comment says that it is for tests.
-10. **In a server the model has the state and guards it.** A subject takes what it changes as `mut`. If the state is in a lock, it takes the `Mutex`, copies out, works without the lock, and puts back. Moving code changes no check of a fence.
+10. **In a server the model has the state and guards it.** A subject takes what it changes as `mut`. If the state is in a lock, it takes the `Mutex`, copies out, works without the lock, and puts back. Moving code changes no check of a sandbox.
 
 **When not to cut.** A cut is right if one sentence says what the package is, its `on` takes at most three things from the joint or one struct, and the joint gets shorter by more than the glue is long. Otherwise it stays a file or a flow, and that is no fault. This beats the numbers.
 

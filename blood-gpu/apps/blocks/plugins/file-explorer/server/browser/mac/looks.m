@@ -24,7 +24,7 @@
 
 @implementation MisoFiles
 - (void)dealloc {
-    fence_free(fence);
+    fence_free(sandbox);
     fence_free(shown);
 }
 - (void)post:(MisoNews *)one {
@@ -289,8 +289,8 @@ uint64_t files_new(const uint8_t *folders, size_t length, uint64_t hearing, uint
     @autoreleasepool {
         if (whose > AS_IF_PERSON) return 0;
         NSString *named = text_of(folders, length);
-        NSMutableData *fence = whose < PERSON ? fence_make(named) : fence_make_own(named, whose == AS_IF_PERSON);
-        if (!fence) return 0;
+        NSMutableData *sandbox = whose < PERSON ? fence_make(named) : fence_make_own(named, whose == AS_IF_PERSON);
+        if (!sandbox) return 0;
         // Each folder on the way down is held open, and an app from the Finder starts with 256 files.
         struct rlimit most;
         if (getrlimit(RLIMIT_NOFILE, &most) == 0 && most.rlim_cur < OPEN_MAX) {
@@ -298,7 +298,7 @@ uint64_t files_new(const uint8_t *folders, size_t length, uint64_t hearing, uint
             setrlimit(RLIMIT_NOFILE, &most);
         }
         MisoFiles *f = [MisoFiles new];
-        f->fence = fence;
+        f->sandbox = sandbox;
         f->shown = fence_make_shown();
         f->keeps = whose != BOX;
         f->whole = whose >= PERSON;
