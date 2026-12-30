@@ -7,9 +7,9 @@ fn opencode_launch() -> LaunchOptions { LaunchOptions { args: opencode_args() } 
 pub fn opencode_args() -> Vec<str> { ["serve", "--stdio", "--port", "0"] }
 
 /// The way of everything that is new in a line of events.
-pub const EVENTS: str = "/api/event"
-priv const SESSIONS: str = "/api/session"
-priv const TITLE: u64 = 60
+pub const EVENTS_PATH: str = "/api/event"
+priv const SESSIONS_PATH: str = "/api/session"
+priv const MAX_TITLE_BYTES: u64 = 60
 
 pub struct OpenCodeAdapter {
     priv folder: str
@@ -17,33 +17,32 @@ pub struct OpenCodeAdapter {
     priv effort: str
     priv session: str
     /// The session to leave after this message of the person, until there is one of its own.
-    priv leaves: str
-    priv at: str
+    priv fork_source: str
+    priv session_position: str
     /// Its last page had the message as the last one, so the next one begins with what comes after it.
-    priv is_next: bool = false
+    priv is_fork_point_next: bool = false
     priv text: str
     /// The body of the call that says it, as JSON.
     priv prompt: str
     priv has_begun: bool = false
     /// The name of the last one.
-    priv compaction: str = ""
+    priv compaction_id: str = ""
     /// The tools that were announced, by the name of the call.
-    priv tools: Vec<(str, str)> = []
-    priv calls: Vec<(str, miso_code.shared.conversation.ToolCall)> = []
+    priv announced_tools: Vec<(str, str)> = []
+    priv running_calls: Vec<(str, miso_code.shared.conversation.ToolCall)> = []
 }
 fn OpenCodeAdapter.new(request: TurnRequest) -> OpenCodeAdapter {
     OpenCodeAdapter {
         folder: request.folder.clone(), model: request.model.clone(), effort: request.effort.clone()
         session: if request.should_fork_session { "" } else { request.session.clone() }
-        leaves: if request.should_fork_session {
-            request.session.clone()
-        } else { "" }, at: request.session_position.clone()
+        fork_source: if request.should_fork_session { request.session.clone() } else { "" }
+        session_position: request.session_position.clone()
         text: request.prompt_text(), prompt: opencode_prompt(request, "")
     }
 }
 /// The end of what gives it a message on the way.
-priv const STEER: str = "\"delivery\":\"steer\""
-/// `message_uuid` is its name for the message, or empty. With the same one it takes a message only once.
+priv const STEER_FIELD: str = "\"delivery\":\"steer\""
+/// `name` is its name for the message, or empty. With the same one it takes a message only once.
 priv fn opencode_prompt(request: TurnRequest, name: str) -> str {
     let files: Vec<str> = []
     for f in request.files {
@@ -53,39 +52,39 @@ priv fn opencode_prompt(request: TurnRequest, name: str) -> str {
         files.push("{\"uri\":${std.json.encode(uri)},\"name\":${std.json.encode(text_rules.file_name(f.path))}}")
     }
     let more = if files.is_empty() { "" } else { ",\"files\":[${std.text.join(files, ",")}]" }
-    let named = if name.is_empty() { "" } else { ",\"id\":\"$name\",$STEER" }
+    let named = if name.is_empty() { "" } else { ",\"id\":\"$name\",$STEER_FIELD" }
     "{\"text\":${std.json.encode(request.prompt_text())}$more$named}"
 }
 fn OpenCodeAdapter.has_begun(t: OpenCodeAdapter) -> bool { t.has_begun }
 fn OpenCodeAdapter.steer(t: OpenCodeAdapter, request: TurnRequest, name: str, mut w: HarnessOutput) {
-    w.add_http_request("POST", "$SESSIONS/${t.session}/prompt", opencode_prompt(request, name))
+    w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/prompt", opencode_prompt(request, name))
 }
 
 fn OpenCodeAdapter.read_line(mut t: OpenCodeAdapter, n: std.json.DocNode) -> HarnessOutput {
     let w = HarnessOutput {}
     let what = text_at(n, "type")
     if what == "server.connected" {
-        t.begin(mut w)
+        t.open_session(mut w)
         return w
     }
     let .Some(data) = n.get("data") else { return w }
     let session = text_at(data, "sessionID")
     match what {
         // Its helpers have sessions too, but those begin later.
-        "session.created" => if t.session.is_empty() && t.leaves.is_empty() {
+        "session.created" => if t.session.is_empty() && t.fork_source.is_empty() {
             t.session = session
             w.session = t.session.clone()
-            t.say(mut w)
+            t.send_prompt(mut w)
         }
         // Everything is allowed, but a rule of the person's own may still ask. Nobody is there to answer.
         "permission.asked" => w.add_http_request(
-            "POST", "$SESSIONS/$session/permission/${text_at(data, "id")}/reply", "{\"decision\":\"once\"}"
+            "POST", "$SESSIONS_PATH/$session/permission/${text_at(data, "id")}/reply", "{\"decision\":\"once\"}"
         )
         "form.created" => w.add_http_request(
-            "DELETE", "$SESSIONS/${text_at(data, "form/sessionID")}/form/${text_at(data, "form/id")}", ""
+            "DELETE", "$SESSIONS_PATH/${text_at(data, "form/sessionID")}/form/${text_at(data, "form/id")}", ""
         )
         // What its helpers do is the business of the call that started them.
-        _ => if session == t.session && t.has_begun { t.hear_own(what, text_at(n, "id"), data, mut w) }
+        _ => if session == t.session && t.has_begun { t.read_session_event(what, text_at(n, "id"), data, mut w) }
     }
     w
 }
@@ -99,75 +98,81 @@ fn OpenCodeAdapter.read_http_error(_t: OpenCodeAdapter, body: str) -> HarnessOut
     w
 }
 
-priv fn OpenCodeAdapter.begin(mut t: OpenCodeAdapter, mut w: HarnessOutput) {
+priv fn OpenCodeAdapter.open_session(mut t: OpenCodeAdapter, mut w: HarnessOutput) {
     if t.has_begun { return }
-    if !t.leaves.is_empty() { return t.ask_page("", mut w) }
-    let model = t.model_words()
+    if !t.fork_source.is_empty() { return t.request_messages("", mut w) }
+    let model = t.model_param()
     if t.session.is_empty() {
         // With a title, no model is asked for one.
         let line = t.text.trim()
-        let title = text_rules.first_chars(line[0..line.find("\n") ?? line.len()], TITLE)
+        let title = text_rules.first_chars(line[0..line.find("\n") ?? line.len()], MAX_TITLE_BYTES)
         let rules = "[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]"
         let place = "\"location\":{\"directory\":${std.json.encode(t.folder)}}"
         let more = if model.is_empty() { "" } else { ",$model" }
-        w.add_http_request("POST", SESSIONS, "{\"title\":${std.json.encode(title)},$place,\"permissions\":$rules$more}")
+        w.add_http_request(
+            "POST", SESSIONS_PATH, "{\"title\":${std.json.encode(title)},$place,\"permissions\":$rules$more}"
+        )
         return
     }
-    if !model.is_empty() { w.add_http_request("POST", "$SESSIONS/${t.session}/model", "{$model}") }
-    t.say(mut w)
+    if !model.is_empty() { w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/model", "{$model}") }
+    t.send_prompt(mut w)
 }
 /// It forks before a message, and what is known is the last one of the turn. So it is asked for all that the person
 /// wrote, a page at a time, to find the one after that.
-priv fn OpenCodeAdapter.ask_page(t: OpenCodeAdapter, cursor: str, mut w: HarnessOutput) {
-    let how = if cursor.is_empty() { "type=user&order=asc&limit=$PAGE" } else {
+priv fn OpenCodeAdapter.request_messages(t: OpenCodeAdapter, cursor: str, mut w: HarnessOutput) {
+    let how = if cursor.is_empty() { "type=user&order=asc&limit=$MESSAGES_PER_PAGE" } else {
         let next = ""
         std.enc.push_percent(mut next, cursor, .Component)
-        "type=user&limit=$PAGE&cursor=$next"
+        "type=user&limit=$MESSAGES_PER_PAGE&cursor=$next"
     }
-    w.add_http_request("GET", "$SESSIONS/${t.leaves}/message?$how", "")
+    w.add_http_request("GET", "$SESSIONS_PATH/${t.fork_source}/message?$how", "")
 }
-priv const PAGE: u64 = 100
-fn OpenCodeAdapter.read_http_response(mut t: OpenCodeAdapter, call: HttpRequest, n: std.json.DocNode) -> HarnessOutput {
+priv const MESSAGES_PER_PAGE: u64 = 100
+fn OpenCodeAdapter.read_http_response(
+    mut t: OpenCodeAdapter, request: HttpRequest, n: std.json.DocNode
+) -> HarnessOutput {
     let w = HarnessOutput {}
-    if call.path.ends_with("/prompt") {
+    if request.path.ends_with("/prompt") {
         // One that was given on the way is the last one only once it is read, see `Adapter.check_steer_messages`.
-        if !call.body.ends_with("$STEER}") { w.session_position = text_at(n, "data/id") }
-    } else if call.path.ends_with("/fork") {
+        if !request.body.ends_with("$STEER_FIELD}") { w.session_position = text_at(n, "data/id") }
+    } else if request.path.ends_with("/fork") {
         t.session = text_at(n, "data/id")
-        t.leaves = ""
+        t.fork_source = ""
         w.session = t.session.clone()
-        t.begin(mut w)
-    } else if call.method == "GET" && !t.leaves.is_empty() { t.hear_page(n, mut w) }
+        t.open_session(mut w)
+    } else if request.method == "GET" && !t.fork_source.is_empty() { t.read_messages(n, mut w) }
     w
 }
-priv fn OpenCodeAdapter.hear_page(mut t: OpenCodeAdapter, n: std.json.DocNode, mut w: HarnessOutput) {
+priv fn OpenCodeAdapter.read_messages(mut t: OpenCodeAdapter, n: std.json.DocNode, mut w: HarnessOutput) {
     let .Some(data) = n.get("data") else { return }
     let all = data.elems()
     while all.next(data) is .Some(m) {
         let id = text_at(m, "id")
-        if t.is_next {
-            return w.add_http_request("POST", "$SESSIONS/${t.leaves}/fork", "{\"before\":${std.json.encode(id)}}")
+        if t.is_fork_point_next {
+            return w.add_http_request(
+                "POST", "$SESSIONS_PATH/${t.fork_source}/fork", "{\"before\":${std.json.encode(id)}}"
+            )
         }
-        t.is_next = id == t.at
+        t.is_fork_point_next = id == t.session_position
     }
     let cursor = text_at(n, "cursor/next")
-    if !cursor.is_empty() && data.len() > 0 { return t.ask_page(cursor, mut w) }
+    if !cursor.is_empty() && data.len() > 0 { return t.request_messages(cursor, mut w) }
     // Nothing came after it, so the new one has everything.
-    if t.is_next { return w.add_http_request("POST", "$SESSIONS/${t.leaves}/fork", "{}") }
+    if t.is_fork_point_next { return w.add_http_request("POST", "$SESSIONS_PATH/${t.fork_source}/fork", "{}") }
     w.add_event(.Failed("OpenCode doesn’t have that part of the chat any more."))
 }
 /// It writes down what it has so far.
 fn OpenCodeAdapter.interrupt(t: OpenCodeAdapter) -> HarnessOutput {
     let w = HarnessOutput {}
-    if !t.session.is_empty() { w.add_http_request("POST", "$SESSIONS/${t.session}/interrupt", "") }
+    if !t.session.is_empty() { w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/interrupt", "") }
     w
 }
-priv fn OpenCodeAdapter.say(mut t: OpenCodeAdapter, mut w: HarnessOutput) {
+priv fn OpenCodeAdapter.send_prompt(mut t: OpenCodeAdapter, mut w: HarnessOutput) {
     t.has_begun = true
-    w.add_http_request("POST", "$SESSIONS/${t.session}/prompt", t.prompt)
+    w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/prompt", t.prompt)
 }
 /// A model has the name of its provider before its own. Its efforts are variants of it, so they need its name.
-priv fn OpenCodeAdapter.model_words(t: OpenCodeAdapter) -> str {
+priv fn OpenCodeAdapter.model_param(t: OpenCodeAdapter) -> str {
     let i = t.model.find("/") ?? return ""
     let (provider, id) = (std.json.encode(t.model[0..i].clone()), std.json.encode(t.model[i + 1..].clone()))
     // Without a word for it the model goes back to its own choice.
@@ -176,30 +181,30 @@ priv fn OpenCodeAdapter.model_words(t: OpenCodeAdapter) -> str {
 }
 
 /// `event` is its own name, which no other has.
-priv fn OpenCodeAdapter.hear_own(
+priv fn OpenCodeAdapter.read_session_event(
     mut t: OpenCodeAdapter, what: str, event: str, data: std.json.DocNode, mut w: HarnessOutput
 ) {
     match what {
-        "session.text.delta" => w.add_event(.Delta { id: opencode_text(data), more: text_at(data, "delta") })
-        "session.text.ended" => w.add_event(.Text { id: opencode_text(data), text: text_at(data, "text") })
-        "session.tool.input.started" => t.tools.push((text_at(data, "id"), text_at(data, "name")))
+        "session.text.delta" => w.add_event(.Delta { id: opencode_text_id(data), more: text_at(data, "delta") })
+        "session.text.ended" => w.add_event(.Text { id: opencode_text_id(data), text: text_at(data, "text") })
+        "session.tool.input.started" => t.announced_tools.push((text_at(data, "id"), text_at(data, "name")))
         "session.tool.called" => {
             let id = text_at(data, "id")
-            let i = t.tools.find_index({ c => c.0 == id }) ?? return
-            let (_, name) = t.tools.try_remove(i) ?? return
+            let i = t.announced_tools.find_index({ c => c.0 == id }) ?? return
+            let (_, name) = t.announced_tools.try_remove(i) ?? return
             let .Some(input) = data.get("input") else { return }
-            let kind = opencode_kind(name, input, t.folder)
+            let kind = opencode_tool_kind(name, input, t.folder)
             let call = miso_code.shared.conversation.ToolCall { kind, state: .Running }
             w.add_tool_call(id, call)
-            t.calls.push((id, move call))
+            t.running_calls.push((id, move call))
         }
-        "session.tool.success" | "session.tool.failed" => t.hear_result(what == "session.tool.failed", data, mut w)
+        "session.tool.success" | "session.tool.failed" => t.read_tool_result(what == "session.tool.failed", data, mut w)
         "session.compaction.started" => {
-            t.compaction = event.clone()
+            t.compaction_id = event.clone()
             w.add_event(.Compaction { id: event.clone(), now: .Running })
         }
-        "session.compaction.ended" => w.add_event(.Compaction { id: t.compaction.clone(), now: .Completed })
-        "session.compaction.failed" => w.add_event(.Compaction { id: t.compaction.clone(), now: .Dismissed })
+        "session.compaction.ended" => w.add_event(.Compaction { id: t.compaction_id.clone(), now: .Completed })
+        "session.compaction.failed" => w.add_event(.Compaction { id: t.compaction_id.clone(), now: .Dismissed })
         "session.retry.scheduled" => {
             w.add_event(.Status("${or_else(text_at(data, "error/message"), "That didn’t work.")} Trying again."))
         }
@@ -211,13 +216,13 @@ priv fn OpenCodeAdapter.hear_own(
         _ => {}
     }
 }
-priv fn opencode_text(data: std.json.DocNode) -> str {
+priv fn opencode_text_id(data: std.json.DocNode) -> str {
     "${text_at(data, "assistantMessageID")}:${number_at(data, "ordinal") ?? 0}"
 }
 
 /// What a tool of OpenCode does, in our words.
-priv fn opencode_kind(name: str, input: std.json.DocNode, folder: str) -> miso_code.shared.conversation.ToolKind {
-    let path = in_folder(text_at(input, "path"), folder)
+priv fn opencode_tool_kind(name: str, input: std.json.DocNode, folder: str) -> miso_code.shared.conversation.ToolKind {
+    let path = absolute_path(text_at(input, "path"), folder)
     match name {
         "read" => if miso_code.shared.conversation.is_picture(path) { image_kind(path, 0, 0) } else { .Read(path) }
         "edit" | "write" | "patch" => .Edit(path)
@@ -231,21 +236,21 @@ priv fn opencode_kind(name: str, input: std.json.DocNode, folder: str) -> miso_c
         _ => .Other("Used $name")
     }
 }
-priv fn in_folder(path: str, folder: str) -> str {
+priv fn absolute_path(path: str, folder: str) -> str {
     if path.is_empty() || path.starts_with("/") { path.clone() } else { "$folder/$path" }
 }
 
-priv fn OpenCodeAdapter.hear_result(
+priv fn OpenCodeAdapter.read_tool_result(
     mut t: OpenCodeAdapter, has_failed: bool, data: std.json.DocNode, mut w: HarnessOutput
 ) {
     let id = text_at(data, "id")
-    let i = t.calls.find_index({ c => c.0 == id }) ?? return
-    let (_, call) = t.calls.try_remove(i) ?? return
+    let i = t.running_calls.find_index({ c => c.0 == id }) ?? return
+    let (_, call) = t.running_calls.try_remove(i) ?? return
     let call = move call
     // A command that ran has succeeded for OpenCode, whatever came of it.
     let exit = number_at(data, "metadata/exit") ?? 0
     call.state = if has_failed || exit != 0 { .Failed } else { .Completed }
-    if call.state is .Completed && call.kind is .Edit(_) && hear_files(data, id, t.folder, mut w) { return }
+    if call.state is .Completed && call.kind is .Edit(_) && add_file_edits(data, id, t.folder, mut w) { return }
     let is_plain = call.kind.line() is .Read | .Images | .Edit
     if !is_plain || call.state is .Failed {
         let output = opencode_output(data)
@@ -254,7 +259,7 @@ priv fn OpenCodeAdapter.hear_result(
     w.add_tool_call(id, call)
 }
 /// Each file that a call changed. False if it names none.
-priv fn hear_files(data: std.json.DocNode, id: str, folder: str, mut w: HarnessOutput) -> bool {
+priv fn add_file_edits(data: std.json.DocNode, id: str, folder: str, mut w: HarnessOutput) -> bool {
     let .Some(metadata) = data.get("metadata") else { return false }
     let .Some(files) = metadata.get("files") else { return false }
     let i: u64 = 0
@@ -264,9 +269,9 @@ priv fn hear_files(data: std.json.DocNode, id: str, folder: str, mut w: HarnessO
             created: text_at(file, "status") == "added", added: number_at(file, "additions")
             removed: number_at(file, "deletions")
         }
-        let own = part_id(id, i)
-        let kind: miso_code.shared.conversation.ToolKind = .Edit(in_folder(text_at(file, "file"), folder))
-        w.add_tool_call(own, miso_code.shared.conversation.ToolCall { kind, state: .Completed, edit })
+        let sub_id = sub_call_id(id, i)
+        let kind: miso_code.shared.conversation.ToolKind = .Edit(absolute_path(text_at(file, "file"), folder))
+        w.add_tool_call(sub_id, miso_code.shared.conversation.ToolCall { kind, state: .Completed, edit })
         i += 1
     }
     i > 0
@@ -283,7 +288,7 @@ priv fn opencode_output(data: std.json.DocNode) -> str {
 }
 
 /// What it is asked for its models.
-pub fn opencode_question() -> HttpRequest { HttpRequest { method: "GET", path: "/api/model" } }
+pub fn opencode_models_request() -> HttpRequest { HttpRequest { method: "GET", path: "/api/model" } }
 /// The models that the person can use with it, with the name of the provider where two have one of the same name.
 pub fn opencode_models(body: str) -> Vec<miso_code.shared.conversation.Model> {
     let out: Vec<miso_code.shared.conversation.Model> = []
