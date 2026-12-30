@@ -5,6 +5,7 @@
 - Claude Code stays open between the messages of a chat, so it answers a follow-up sooner. What it runs in the background, such as a dev server or a subagent, goes on after its answer, also when you close the window.
 - Over the message box you see what Claude Code has running in the background, each with a button that stops it. When some of it is done, Claude Code says in the chat what came of it.
 - Claude Code starts when you begin to write, not when you send. So your connectors are ready for the first answer, which used to come without them.
+- All chats with Codex share one Codex that stays open between messages, so follow-ups are answered sooner and many chats need less memory. A command that Codex leaves running, such as a dev server, goes on after its answer, and you see and stop it over the message box too. A chat that you used here can be continued in the ChatGPT app once Codex has been idle for five minutes.
 - Codex no longer gets the skills, apps and plugins that come with ChatGPT, such as its wallet, slides and pets. The MCP servers that you set up in Codex stay. To bring the rest back, turn on “ChatGPT Extras” in the settings of Codex.
 
 ## 0.4.0 · 2026-12-29

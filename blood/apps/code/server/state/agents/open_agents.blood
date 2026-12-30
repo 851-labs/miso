@@ -2,15 +2,19 @@
 namespace miso_code.server.state
 
 /// So long one stays that has nothing to do.
-priv const IDLE_TIMEOUT_MS: u64 = 300_000
+const IDLE_TIMEOUT_MS: u64 = 300_000
 /// So many of those stay, the ones that were used last.
 priv const MAX_IDLE_AGENTS: u64 = 4
 /// Without a window none of those stays. But one whose work in the background has just ended says something about that.
 priv const RESULT_TIMEOUT_MS: u64 = 10_000
 
 struct OpenAgent {
+    /// `open_agent_key` of when it was opened. No other one has it.
+    key: str
     /// The name of its process.
-    name: str
+    process_name: str
+    /// Whether other chats have the same one.
+    is_shared: bool
     chat: miso_code.shared.conversation.ChatId, folder: str
     /// When its last turn or its work in the background ended.
     idle_since_ms: u64
@@ -40,8 +44,10 @@ pub enum AgentJob {
     Prepare(TurnJob)
 }
 
-priv fn ServerState.open_agent_index(r: ServerState, name: str) -> Option<u64> {
-    r.open_agents.find_index({ a => a.name == name })
+/// What the open agent of a chat is called here. One process may have several chats.
+pub fn open_agent_key(process_name: str, chat: str) -> str { "$process_name $chat" }
+priv fn ServerState.open_agent_index(r: ServerState, key: str) -> Option<u64> {
+    r.open_agents.find_index({ a => a.key == key })
 }
 /// The next turn of the chat goes to its open agent. Gives it back if there is none.
 fn ServerState.hand_to_open_agent(mut r: ServerState, move turn: TurnJob) -> Option<TurnJob> {
@@ -56,17 +62,22 @@ fn ServerState.hand_to_open_agent(mut r: ServerState, move turn: TurnJob) -> Opt
     r.open_agents[i].turn = .Some(move turn)
     .None
 }
-fn ServerState.add_open_agent(mut r: ServerState, name: str, chat: miso_code.shared.conversation.ChatId, folder: str
-    now_ms: u64
+fn ServerState.add_open_agent(
+    mut r: ServerState, process_name: str, harness: miso_code.shared.conversation.Harness
+    chat: miso_code.shared.conversation.ChatId, folder: str, now_ms: u64
 ) {
     r.open_agents.push(OpenAgent {
-        name: name.clone(), chat: chat.clone(), folder: folder.clone(), idle_since_ms: now_ms
+        key: open_agent_key(process_name, chat.text), process_name: process_name.clone()
+        is_shared: miso_code.server.harness.is_shared(harness), chat: chat.clone(), folder: folder.clone()
+        idle_since_ms: now_ms
         has_worked_in_background: r.all_chats.has_background_tasks(chat)
     })
 }
 /// Whether an agent with nothing to do should go.
 fn ServerState.is_idle_agent_done(r: ServerState, i: u64, now_ms: u64) -> bool {
     let agent = r.open_agents[i]
+    // Only its work in the background kept it here. Its program has a time of its own.
+    if agent.is_shared { return true }
     let idle_ms = now_ms - std.num.min(now_ms, agent.idle_since_ms)
     if r.clients.is_empty() { return !agent.has_worked_in_background || idle_ms > RESULT_TIMEOUT_MS }
     if idle_ms > IDLE_TIMEOUT_MS { return true }
@@ -79,10 +90,10 @@ fn ServerState.is_idle_agent_done(r: ServerState, i: u64, now_ms: u64) -> bool {
     }
     newer_count >= MAX_IDLE_AGENTS
 }
-pub fn next_step(server: std.sync.Mutex<ServerState>, name: str) -> OpenAgentStep needs { std.sys.Clock } {
+pub fn next_step(server: std.sync.Mutex<ServerState>, key: str) -> OpenAgentStep needs { std.sys.Clock } {
     let now_ms = worker.now_ms()
     server.with { mut r =>
-        let i = r.open_agent_index(name) ?? return .End { is_deleted: false }
+        let i = r.open_agent_index(key) ?? return .End { is_deleted: false }
         if move std.mem.replace(mut r.open_agents[i].turn, .None) is .Some(turn) {
             let _ = r.open_agents.try_remove(i)
             return .Run(move turn)
@@ -97,15 +108,15 @@ pub fn next_step(server: std.sync.Mutex<ServerState>, name: str) -> OpenAgentSte
 }
 /// The turn is over, and its program stays. `bytes_read` is how much of what it said is known.
 pub fn keep_agent(
-    server: std.sync.Mutex<ServerState>, run_id: u64, name: str, bytes_read: u64
+    server: std.sync.Mutex<ServerState>, run_id: u64, process_name: str, bytes_read: u64
 ) needs { std.sys.Clock, Signals } {
     let now_ms = worker.now_ms()
     server.with { mut r =>
         let i = r.running_index(run_id) ?? return
-        let RunningTurn { chat, turn_id, folder, .. } = r.running.try_remove(i) ?? return
+        let RunningTurn { chat, turn_id, folder, harness, .. } = r.running.try_remove(i) ?? return
         r.all_chats.remove_process(chat, turn_id)
-        r.add_open_agent(name, chat, folder, now_ms)
-        r.save_background_process(chat, name, bytes_read)
+        r.add_open_agent(process_name, harness, chat, folder, now_ms)
+        r.save_background_process(chat, process_name, bytes_read)
     }
     dispatch(server)
 }
@@ -120,13 +131,13 @@ priv fn ServerState.save_background_process(
 }
 /// What runs in the background of an open agent has changed.
 pub fn set_background_tasks(
-    server: std.sync.Mutex<ServerState>, name: str, tasks: Vec<miso_code.shared.conversation.BackgroundTask>
+    server: std.sync.Mutex<ServerState>, key: str, tasks: Vec<miso_code.shared.conversation.BackgroundTask>
     bytes_read: u64
 ) needs { std.sys.Clock, Signals } {
     let now_ms = worker.now_ms()
     server.with { mut r =>
-        let i = r.open_agent_index(name) ?? return
-        let chat = r.open_agents[i].chat.clone()
+        let i = r.open_agent_index(key) ?? return
+        let (chat, name) = (r.open_agents[i].chat.clone(), r.open_agents[i].process_name.clone())
         r.all_chats.set_background_tasks(chat, tasks.clone())
         r.open_agents[i].idle_since_ms = now_ms
         r.open_agents[i].has_worked_in_background = true
@@ -136,11 +147,11 @@ pub fn set_background_tasks(
 }
 /// The agent began by itself. Gives its turn, or nothing if the person was quicker: then it is part of theirs.
 pub fn begin_own_turn(
-    server: std.sync.Mutex<ServerState>, name: str, harness: miso_code.shared.conversation.Harness, reason: str
+    server: std.sync.Mutex<ServerState>, key: str, harness: miso_code.shared.conversation.Harness, reason: str
 ) -> Option<TurnJob> needs { std.sys.Clock, Signals } {
     let now = now_seconds()
     let turn = server.with { mut r =>
-        let i = r.open_agent_index(name) ?? return .None
+        let i = r.open_agent_index(key) ?? return .None
         if r.open_agents[i].turn is .Some(_) { return .None }
         let turn_id = r.all_chats.begin_own_turn(r.open_agents[i].chat, reason, now) ?? return .None
         let agent = r.open_agents.try_remove(i) ?? return .None
@@ -159,9 +170,9 @@ pub fn begin_own_turn(
     turn
 }
 /// The program is gone. Gives the turn that it was to get, which needs another one.
-pub fn close_agent(server: std.sync.Mutex<ServerState>, name: str) -> Option<TurnJob> needs { Signals } {
+pub fn close_agent(server: std.sync.Mutex<ServerState>, key: str) -> Option<TurnJob> needs { Signals } {
     let turn = server.with { mut r =>
-        let i = r.open_agent_index(name) ?? return .None
+        let i = r.open_agent_index(key) ?? return .None
         let agent = r.open_agents.try_remove(i) ?? return .None
         r.forget_background(agent.chat)
         agent.turn.clone()
@@ -185,6 +196,9 @@ pub fn forget_background(server: std.sync.Mutex<ServerState>, chat: str) needs {
 pub fn has_background_tasks(
     server: std.sync.Mutex<ServerState>, chat: miso_code.shared.conversation.ChatId
 ) -> bool { server.with { r => r.all_chats.has_background_tasks(chat) } }
+pub fn background_tasks(
+    server: std.sync.Mutex<ServerState>, chat: miso_code.shared.conversation.ChatId
+) -> Vec<miso_code.shared.conversation.BackgroundTask> { server.with { r => r.all_chats.background_tasks(chat) } }
 pub fn open_agent_count(server: std.sync.Mutex<ServerState>) -> u64 { server.with { r => r.open_agents.len() } }
 /// The harness's name for the conversation of this chat, or nothing.
 pub fn session_of(server: std.sync.Mutex<ServerState>, chat: miso_code.shared.conversation.ChatId) -> str {
