@@ -1,0 +1,99 @@
+namespace miso_code.server.chats
+
+priv fn began(subagent: str, prompt: str) -> miso_code.server.harness.SubagentEvent {
+    .Began { subagent: subagent.clone(), title: "Look", prompt: prompt.clone() }
+}
+priv fn did(
+    subagent: str, move event: miso_code.shared.conversation.Event
+) -> miso_code.server.harness.SubagentEvent { .Did { subagent: subagent.clone(), event } }
+/// The event with which a chat, or a subagent, asked another.
+priv fn asked(id: str, subagent: str) -> miso_code.shared.conversation.Event {
+    let call = miso_code.shared.conversation.ToolCall { kind: .Subagent("Look"), subagent: subagent.clone() }
+    .Call { id: id.clone(), call }
+}
+/// A chat with two turns. The first has the subagent A, which asked B, and the second has C, which is at work.
+priv fn chat_with_subagents() -> (Chats, miso_code.shared.conversation.ChatId) {
+    let b = chats_with_codex()
+    let id = start(mut b, "One")
+    b.set_session(id, "S")
+    b.apply_event(id, asked("c1", "A"), 11)
+    b.apply_subagent_event(id, began("A", "Find it"), 11)
+    b.apply_subagent_event(id, did("A", asked("c2", "B")), 12)
+    b.apply_subagent_event(id, began("B", ""), 12)
+    b.apply_subagent_event(id, did("B", .Finished), 13)
+    b.apply_subagent_event(id, did("A", .Text { id: "t", text: "Found" }), 14)
+    b.apply_subagent_event(id, did("A", .Finished), 14)
+    b.set_session_point(id, "entry-1", "at-1")
+    b.apply_event(id, .Finished, 15)
+    let message = miso_code.shared.conversation.Message { text: "Two" }
+    b.handle_request(1, request(.Send { chat: id.clone(), message, is_steer: false }), 16)
+    b.apply_event(id, asked("c3", "C"), 17)
+    b.apply_subagent_event(id, began("C", "Go on"), 17)
+    let _ = b.take_commands()
+    let _ = b.take_messages(1)
+    (b, id)
+}
+priv fn subagent_ids(b: Chats, id: miso_code.shared.conversation.ChatId) -> Vec<str> {
+    let .Some(k) = b.stored_chat(id) else { return [] }
+    [s.id.clone() for s in k.subagents]
+}
+/// The conversation as a window has it that asks for it now.
+priv fn followed(mut b: Chats, id: miso_code.shared.conversation.ChatId) -> miso_code.shared.conversation.Conversation {
+    let c = miso_code.shared.conversation.Conversation { id: id.clone() }
+    b.handle_request(1, request(.Subscribe([id.clone()])), 20)
+    for m in b.take_messages(1) {
+        if m is .Conversation { chat, update } && chat == id { c.apply_update(update.clone()) }
+    }
+    c
+}
+
+test "a window follows a subagent like a chat, and hears what it does next" {
+    let (b, id) = chat_with_subagents()
+    let of_c = miso_code.shared.conversation.ChatId.of_subagent(id, "C")
+    let c = followed(mut b, of_c)
+    assert c.phase is .Working && c.entries.len() == 1 && c.entries[0].block is .Prompt("Go on")
+    b.apply_subagent_event(id, did("C", .Text { id: "t", text: "Here" }), 21)
+    b.apply_subagent_event(id, did("C", .Finished), 22)
+    for m in b.take_messages(1) {
+        if m is .Conversation { chat, update } && chat == of_c { c.apply_update(update.clone()) }
+    }
+    assert c.phase is .Idle && c.entries.len() == 2 && b.running_subagents(id).is_empty()
+}
+test "subagents are kept with the chat, and one whose program is gone says so" {
+    let (b, id) = chat_with_subagents()
+    assert subagent_ids(b, id) == ["A", "B", "C"] && b.running_subagents(id) == [("C", "Look")]
+    let later = chats_with_codex()
+    later.load([b.stored_chat(id) ?? fail std.NotFound {}], 30)
+    let a = followed(mut later, .of_subagent(id, "A"))
+    assert a.phase is .Idle && a.entries.len() == 3
+    assert followed(mut later, .of_subagent(id, "C")).phase is .Failed(why) && why == INTERRUPTED_TEXT
+}
+test "a fork takes the subagents along that its turns asked, and a rewind leaves the others behind" {
+    let (b, id) = chat_with_subagents()
+    b.apply_event(id, .Finished, 21)
+    b.handle_request(1, request(.Fork { chat: id.clone(), turn: "entry-1" }), 22)
+    let fork = b.chats().find_index({ c => c.id != id }) ?? fail std.NotFound {}
+    let fork_id = b.chats()[fork].id.clone()
+    assert subagent_ids(b, fork_id) == ["A", "B"] && subagent_ids(b, id).len() == 3
+    assert followed(mut b, .of_subagent(fork_id, "A")).entries.len() == 3
+    let turn = (b.stored_chat(id) ?? fail std.NotFound {}).entries[2].id.clone()
+    b.handle_request(1, request(.Rewind { chat: id.clone(), turn }), 23)
+    assert subagent_ids(b, id) == ["A", "B"]
+}
+test "a window that shows a subagent hears that its chat was deleted" {
+    let (b, id) = chat_with_subagents()
+    let of_a = miso_code.shared.conversation.ChatId.of_subagent(id, "A")
+    let _ = followed(mut b, of_a)
+    b.handle_request(1, request(.Delete(id.clone())), 24)
+    assert b.take_messages(1).any({ m => m is .Conversation { chat, update: .Deleted } && chat == of_a })
+}
+test "a subagent goes on when it gets more work, and stops with the program" {
+    let (b, id) = chat_with_subagents()
+    b.apply_subagent_event(id, began("A", "And this"), 25)
+    assert b.running_subagents(id).len() == 2
+    b.interrupt_subagents(id, 26)
+    assert b.running_subagents(id).is_empty()
+    // What comes late begins nothing.
+    b.apply_subagent_event(id, did("A", .Finished), 27)
+    assert b.running_subagents(id).is_empty()
+}

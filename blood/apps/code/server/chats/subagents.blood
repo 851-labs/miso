@@ -1,0 +1,131 @@
+/// The conversations of subagents. Each belongs to a chat, and goes with it.
+namespace miso_code.server.chats
+
+struct SubagentRecord { id: str, title: str, conversation: miso_code.shared.conversation.Conversation }
+/// One as it is on the disk.
+@derive(Eq, bind.Pack, std.Json) pub struct StoredSubagent {
+    /// As in `ToolCall.subagent`.
+    pub id: str
+    pub title: str = ""
+    pub entries: Vec<miso_code.shared.conversation.Entry> = []
+}
+priv fn SubagentRecord.new(
+    chat: miso_code.shared.conversation.ChatId, id: str, title: str
+    move entries: Vec<miso_code.shared.conversation.Entry>
+) -> SubagentRecord {
+    let conversation_id = miso_code.shared.conversation.ChatId.of_subagent(chat, id)
+    SubagentRecord {
+        id: id.clone(), title: title.clone()
+        conversation: miso_code.shared.conversation.Conversation { id: conversation_id, entries: move entries }
+    }
+}
+/// `goes_on` if the program that has them does. Otherwise nobody hears of their ends any more.
+fn load_subagents(
+    chat: miso_code.shared.conversation.ChatId, stored: Vec<StoredSubagent>, goes_on: bool, now: u64
+) -> Vec<SubagentRecord> {
+    let out: Vec<SubagentRecord> = []
+    for s in stored {
+        let one = SubagentRecord.new(chat, s.id, s.title, s.entries.clone())
+        if one.conversation.turn_start() is .Some(i) && one.conversation.entries[i].turn is .Some(t) && t.is_running() {
+            one.conversation.phase = .Working
+            if !goes_on { one.conversation.apply_event(.Failed(INTERRUPTED_TEXT), now) }
+        }
+        out.push(move one)
+    }
+    out
+}
+fn ChatRecord.stored_subagents(r: ChatRecord) -> Vec<StoredSubagent> {
+    [StoredSubagent {
+        id: s.id.clone(), title: s.title.clone(), entries: s.conversation.entries.clone()
+    } for s in r.subagents]
+}
+/// Those that calls in these entries began, and those that they began themselves.
+fn ChatRecord.subagents_of(
+    r: ChatRecord, entries: [miso_code.shared.conversation.Entry]
+) -> Vec<StoredSubagent> {
+    let wanted = started_subagents(entries)
+    let next: u64 = 0
+    while next < wanted.len() {
+        for s in r.subagents {
+            if s.id != wanted[next] { continue }
+            for id in started_subagents(s.conversation.entries.view_of()) {
+                if !wanted.contains(id) { wanted.push(id.clone()) }
+            }
+        }
+        next += 1
+    }
+    let all = r.stored_subagents()
+    all.retain { s => wanted.contains(s.id) }
+    all
+}
+priv fn started_subagents(entries: [miso_code.shared.conversation.Entry]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries { if e.block is .Call(call) && !call.subagent.is_empty() { out.push(call.subagent.clone()) } }
+    out
+}
+
+/// What the harness reports about a subagent of a chat, also between the turns of that.
+pub fn Chats.apply_subagent_event(
+    mut b: Chats, chat: miso_code.shared.conversation.ChatId, event: miso_code.server.harness.SubagentEvent, now: u64
+) {
+    let i = b.index_of(chat) ?? return
+    match event {
+        .Began { subagent, title, prompt } => {
+            let s = b.records[i].subagents.find_index({ s => s.id == subagent }) ?? {
+                b.records[i].subagents.push(SubagentRecord.new(chat, subagent, title, []))
+                b.records[i].subagents.len() - 1
+            }
+            let message = miso_code.shared.conversation.Message { text: prompt.clone() }
+            let is_working = b.records[i].subagents[s].conversation.phase is .Working
+            if !is_working {
+                if prompt.is_empty() {
+                    b.records[i].subagents[s].conversation.begin_own_turn("Started by the agent", now)
+                } else { b.records[i].subagents[s].conversation.begin_turn(message, now) }
+            } else if !prompt.is_empty() {
+                let _ = b.records[i].subagents[s].conversation.add_block(.Steer(prompt.clone()))
+            }
+        }
+        .Did { subagent, event } => {
+            let s = b.records[i].subagents.find_index({ s => s.id == subagent }) ?? return
+            if !(b.records[i].subagents[s].conversation.phase is .Working) {
+                if !is_new_work(event) { return }
+                b.records[i].subagents[s].conversation.begin_own_turn("Background work finished", now)
+            }
+            b.records[i].subagents[s].conversation.apply_event(event.clone(), now)
+        }
+    }
+    b.mark_unsaved(chat)
+}
+/// Whether a subagent that was done is at work again, and this isn't only something late.
+priv fn is_new_work(event: miso_code.shared.conversation.Event) -> bool {
+    match event {
+        .Delta { .. } | .Text { .. } | .Answering => true, .Call { call, .. } => call.state is .Running
+        .Compaction { .. } | .Status(_) | .ReadingFolder(_) | .FilesStored(_) | .SteerAccepted(_) | .SteerDeclined(_)
+        | .Finished | .Failed(_) => false
+    }
+}
+/// Those that are at work, with their titles.
+pub fn Chats.running_subagents(b: Chats, chat: miso_code.shared.conversation.ChatId) -> Vec<(str, str)> {
+    let i = b.index_of(chat) ?? return []
+    [(s.id.clone(), s.title.clone()) for s in b.records[i].subagents if s.conversation.phase is .Working]
+}
+/// The program is gone, and they with it.
+pub fn Chats.interrupt_subagents(mut b: Chats, chat: miso_code.shared.conversation.ChatId, now: u64) {
+    let i = b.index_of(chat) ?? return
+    for s in 0..b.records[i].subagents.len() {
+        if !(b.records[i].subagents[s].conversation.phase is .Working) { continue }
+        b.records[i].subagents[s].conversation.stop_turn(now)
+        b.mark_unsaved(chat)
+    }
+}
+/// All of a conversation that a client can follow, of a chat or a subagent.
+fn Chats.full_update(
+    b: Chats, id: miso_code.shared.conversation.ChatId
+) -> Option<miso_code.shared.conversation.ConversationUpdate> {
+    for r in b.records {
+        if r.chat.id == id { return .Some(r.conversation.full_update()) }
+        if !id.text.starts_with("${r.chat.id.text}/") { continue }
+        for s in r.subagents { if s.conversation.id == id { return .Some(s.conversation.full_update()) } }
+    }
+    .None
+}
