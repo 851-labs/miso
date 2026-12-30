@@ -2,32 +2,34 @@
 namespace tools.regex
 
 /// What to do when the way that was taken leads nowhere.
-@derive(Copy) enum Later {
-    Go { op: u64, at: u64 }
+@derive(Copy) enum Backtrack {
+    Resume { op: u64, at: u64 }
     /// One character less, but not less than `low`.
-    Less { op: u64, at: u64, low: u64 }
-    /// One character more, of the `Many` at `op`.
-    More { op: u64, at: u64, left: u64 }
-    Undo { slot: u64, was: u64 }
+    TakeFewer { op: u64, at: u64, low: u64 }
+    /// One character more, of the `Repeat` at `op`.
+    TakeMore { op: u64, at: u64, left: u64 }
+    RestoreSlot { slot: u64, was: u64 }
 }
 /// What a search needs, so that the next one can use it again.
-struct Work { slots: Vec<u64>, later: Vec<Later>, whole: bool }
-fn Work.new(p: Pattern) -> Work { Work { slots: Vec.filled<u64>(p.slots, NOWHERE), later: [], whole: false } }
+struct SearchState { slots: Vec<u64>, backtracks: Vec<Backtrack>, must_match_whole: bool }
+fn SearchState.new(p: Regex) -> SearchState {
+    SearchState { slots: Vec.filled<u64>(p.slots, NO_INDEX), backtracks: [], must_match_whole: false }
+}
 
-@inline fn Chars.has_low(s: Chars, c: u8) -> bool {
+@inline fn CharSet.has_ascii(s: CharSet, c: u8) -> bool {
     let bits = if c < 64 { s.low } else { s.high }
     (bits >> (c & 63).to_u64()) & 1 == 1
 }
 /// How many bytes the character here has when it is in the set, or 0.
-@inline priv fn Chars.step(s: Chars, text: [u8], at: u64) -> u64 {
+@inline priv fn CharSet.match_length(s: CharSet, text: [u8], at: u64) -> u64 {
     if at >= text.len() { return 0 }
     let c = text[at]
-    if c < 128 { return if s.has_low(c) { 1 } else { 0 } }
+    if c < 128 { return if s.has_ascii(c) { 1 } else { 0 } }
     let one = std.bytes.decode_utf8_at(text, at) ?? return 0
-    if s.has_wide(one.c) { one.len } else { 0 }
+    if s.has_non_ascii(one.c) { one.len } else { 0 }
 }
 /// Where the character before this place begins.
-@inline priv fn before(text: [u8], at: u64) -> u64 {
+@inline priv fn previous_char(text: [u8], at: u64) -> u64 {
     let i = at - 1
     while i > 0 && text[i] & 0xC0 == 0x80 { i -= 1 }
     i
@@ -37,7 +39,7 @@ priv fn is_word_at(text: [u8], at: u64) -> bool {
     let one = std.bytes.decode_utf8_at(text, at) ?? return false
     is_word(one.c)
 }
-priv fn Edge.is_at(e: Edge, text: [u8], at: u64) -> bool {
+priv fn Assertion.is_at(e: Assertion, text: [u8], at: u64) -> bool {
     let end = text.len()
     match e {
         .TextStart => at == 0
@@ -45,50 +47,50 @@ priv fn Edge.is_at(e: Edge, text: [u8], at: u64) -> bool {
         .LineStart => at == 0 || text[at - 1] == '\n'
         .LineEnd => at == end || text[at] == '\n'
         .LastLineEnd => at == end || at + 1 == end && text[at] == '\n'
-        .Word | .NoWord => {
-            let is_edge = (at > 0 && is_word_at(text, before(text, at))) != (at < end && is_word_at(text, at))
-            is_edge == (e is .Word)
+        .WordBoundary | .NotWordBoundary => {
+            let is_edge = (at > 0 && is_word_at(text, previous_char(text, at))) != (at < end && is_word_at(text, at))
+            is_edge == (e is .WordBoundary)
         }
     }
 }
 
-fn Pattern.found(p: Pattern, start: u64, end: u64, w: Work) -> Match {
+fn Regex.to_match(p: Regex, start: u64, end: u64, w: SearchState) -> Match {
     let slots: Vec<u64> = if p.groups > 1 { w.slots.slice(0, p.groups * 2) } else { [] }
     Match { start, end, slots }
 }
 /// The first match from here on. With `moves` it can't be an empty one right here.
-fn Pattern.next(p: Pattern, text: str, from: u64, moves: bool, mut w: Work) -> Option<Match> {
+fn Regex.find_next(p: Regex, text: str, from: u64, moves: bool, mut w: SearchState) -> Option<Match> {
     let b: [u8] = text
     let at = from
-    let not_here = if moves { from } else { NOWHERE }
+    let not_here = if moves { from } else { NO_INDEX }
     while at <= b.len() {
-        if p.by_line && at > 0 && b[at - 1] != '\n' {
+        if p.starts_at_line && at > 0 && b[at - 1] != '\n' {
             at = std.bytes.find_byte(b, at, b.len(), '\n') + 1
             if at > b.len() { break }
         }
-        if p.prefix.len() > 0 && !p.by_line {
+        if p.prefix.len() > 0 && !p.starts_at_line {
             at = std.text.find_sub_in(text, at, b.len(), p.prefix) ?? return .None
-        } else if !p.first.is_empty() {
-            if p.by_line {
+        } else if !p.first_bytes.is_empty() {
+            if p.starts_at_line {
                 if at >= b.len() { break }
-                if !p.first[b[at].to_u64()] { at += 1; continue }
+                if !p.first_bytes[b[at].to_u64()] { at += 1; continue }
             } else {
-                while at < b.len() && !p.first[b[at].to_u64()] { at += 1 }
+                while at < b.len() && !p.first_bytes[b[at].to_u64()] { at += 1 }
                 if at >= b.len() { break }
             }
         }
         // It doesn't begin inside a character.
         if at >= b.len() || b[at] & 0xC0 != 0x80 {
-            if p.run(text, 0, at, not_here, mut w) is .Some(end) { return .Some(p.found(at, end, w)) }
+            if p.run(text, 0, at, not_here, mut w) is .Some(end) { return .Some(p.to_match(at, end, w)) }
         }
         at += 1
     }
     .None
 }
 /// Goes through the steps from `op` on, and says where they end. An end at `not_here` doesn't count.
-fn Pattern.run(p: Pattern, b: [u8], first: u64, from: u64, not_here: u64, mut w: Work) -> Option<u64> {
-    let base = w.later.len()
-    if base == 0 { for i in 0..w.slots.len() { w.slots[i] = NOWHERE } }
+fn Regex.run(p: Regex, b: [u8], first: u64, from: u64, not_here: u64, mut w: SearchState) -> Option<u64> {
+    let base = w.backtracks.len()
+    if base == 0 { for i in 0..w.slots.len() { w.slots[i] = NO_INDEX } }
     let (op, at) = (first, from)
     while true {
         let goes_on = match p.ops[op] {
@@ -98,53 +100,55 @@ fn Pattern.run(p: Pattern, b: [u8], first: u64, from: u64, not_here: u64, mut w:
                 op += 1
                 fits
             }
-            .One(set) => {
-                let n = p.sets[set].step(b, at)
+            .Char(set) => {
+                let n = p.sets[set].match_length(b, at)
                 at += n
                 op += 1
                 n > 0
             }
-            .Many { set, min, max, is_greedy } => {
+            .Repeat { set, min, max, is_greedy } => {
                 let (count, low): (u64, u64) = (0, at)
                 let most = if is_greedy { max } else { min }
                 while count < most {
                     if count == min { low = at }
-                    let n = p.sets[set].step(b, at)
+                    let n = p.sets[set].match_length(b, at)
                     if n == 0 { break }
                     at += n
                     count += 1
                 }
                 if count == min { low = at }
-                if is_greedy && count > min { w.later.push(.Less { op: op + 1, at, low }) }
-                if !is_greedy && max > min { w.later.push(.More { op, at, left: max - min }) }
+                if is_greedy && count > min { w.backtracks.push(.TakeFewer { op: op + 1, at, low }) }
+                if !is_greedy && max > min { w.backtracks.push(.TakeMore { op, at, left: max - min }) }
                 op += 1
                 count >= min
             }
             .Split { one, other } => {
-                w.later.push(.Go { op: other, at })
+                w.backtracks.push(.Resume { op: other, at })
                 op = one
                 true
             }
             .Jump(to) => { op = to; true }
             .Save(slot) => {
-                w.later.push(.Undo { slot, was: w.slots[slot] })
+                w.backtracks.push(.RestoreSlot { slot, was: w.slots[slot] })
                 w.slots[slot] = at
                 op += 1
                 true
             }
-            .Moved(slot) => { op += 1; w.slots[slot] != at }
-            .Edge(e) => { op += 1; e.is_at(b, at) }
-            .Look { holds, back, after } => {
+            .RequireProgress(slot) => { op += 1; w.slots[slot] != at }
+            .Assertion(e) => { op += 1; e.is_at(b, at) }
+            .Lookaround { holds, back, after } => {
                 let start: Option<u64> = .Some(at)
-                for _ in 0..back { if start is .Some(s) { start = if s == 0 { .None } else { .Some(before(b, s)) } } }
-                let is_there = if start is .Some(s) { p.looks(b, op + 1, s, mut w) } else { false }
+                for _ in 0..back {
+                    if start is .Some(s) { start = if s == 0 { .None } else { .Some(previous_char(b, s)) } }
+                }
+                let is_there = if start is .Some(s) { p.run_lookaround(b, op + 1, s, mut w) } else { false }
                 op = after
                 is_there == holds
             }
             .Found => {
                 // A look has its own end, and only the whole pattern can want all of the text.
-                if at != not_here && (!w.whole || at == b.len() || first > 0) {
-                    if first == 0 { w.later.clear() }
+                if at != not_here && (!w.must_match_whole || at == b.len() || first > 0) {
+                    if first == 0 { w.backtracks.clear() }
                     return .Some(at)
                 }
                 false
@@ -153,25 +157,25 @@ fn Pattern.run(p: Pattern, b: [u8], first: u64, from: u64, not_here: u64, mut w:
         if goes_on { continue }
         // Back to the last place with another way.
         while true {
-            if w.later.len() == base { return .None }
-            match w.later.pop() ?? return .None {
-                .Undo { slot, was } => { w.slots[slot] = was }
-                .Go { op: to, at: there } => { op = to; at = there; break }
-                .Less { op: to, at: there, low } => {
+            if w.backtracks.len() == base { return .None }
+            match w.backtracks.pop() ?? return .None {
+                .RestoreSlot { slot, was } => { w.slots[slot] = was }
+                .Resume { op: to, at: there } => { op = to; at = there; break }
+                .TakeFewer { op: to, at: there, low } => {
                     op = to
-                    at = before(b, there)
+                    at = previous_char(b, there)
                     // Most often a byte comes next. Then only places with that one are of use.
-                    if p.ops[op] is .Byte(c) { while at > low && b[at] != c { at = before(b, at) } }
-                    if at > low { w.later.push(.Less { op, at, low }) }
+                    if p.ops[op] is .Byte(c) { while at > low && b[at] != c { at = previous_char(b, at) } }
+                    if at > low { w.backtracks.push(.TakeFewer { op, at, low }) }
                     break
                 }
-                .More { op: to, at: there, left } => {
-                    if p.ops[to] is .Many { set, .. } {
-                        let n = p.sets[set].step(b, there)
+                .TakeMore { op: to, at: there, left } => {
+                    if p.ops[to] is .Repeat { set, .. } {
+                        let n = p.sets[set].match_length(b, there)
                         if n == 0 { continue }
                         at = there + n
                         op = to + 1
-                        if left > 1 { w.later.push(.More { op: to, at, left: left - 1 }) }
+                        if left > 1 { w.backtracks.push(.TakeMore { op: to, at, left: left - 1 }) }
                         break
                     }
                 }
@@ -181,18 +185,18 @@ fn Pattern.run(p: Pattern, b: [u8], first: u64, from: u64, not_here: u64, mut w:
     .None
 }
 /// Whether the steps of a look lead somewhere. Its groups stay, and go when what comes after leads nowhere.
-priv fn Pattern.looks(p: Pattern, b: [u8], op: u64, at: u64, mut w: Work) -> bool {
+priv fn Regex.run_lookaround(p: Regex, b: [u8], op: u64, at: u64, mut w: SearchState) -> bool {
     // Never the first entry, by which `run` knows a look.
-    let base = w.later.len()
-    w.later.push(.Undo { slot: 0, was: w.slots[0] })
-    let is_there = p.run(b, op, at, NOWHERE, mut w) is .Some(_)
+    let base = w.backtracks.len()
+    w.backtracks.push(.RestoreSlot { slot: 0, was: w.slots[0] })
+    let is_there = p.run(b, op, at, NO_INDEX, mut w) is .Some(_)
     let keep = base
-    for i in base..w.later.len() {
-        if w.later[i] is .Undo { .. } {
-            w.later[keep] = w.later[i]
+    for i in base..w.backtracks.len() {
+        if w.backtracks[i] is .RestoreSlot { .. } {
+            w.backtracks[keep] = w.backtracks[i]
             keep += 1
         }
     }
-    w.later.truncate(keep)
+    w.backtracks.truncate(keep)
     is_there
 }
