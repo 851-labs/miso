@@ -103,6 +103,7 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `probe_shell_mac.inc` | what a capture needs to know about a window |
 | `quit_mac.inc` | answers another program that asks the app to quit, such as the Dock or a logout, with yes or no, and takes SIGTERM for the same question |
 | `stacks_mac.c`, `stacks_mac.h` | the second stack that AppKit's menus run on, for `menu_mac.inc` |
+| `symbols_mac.inc` | puts SF Symbols in the exact middle of their box: AppKit draws them up to a pixel off, so they are drawn larger and made smaller |
 | `uploads_mac.inc` | draws new glyphs and icons into the atlases, which takes less memory than copying |
 
 ## What we do differently

@@ -479,6 +479,7 @@ typedef struct UiCaret {
 
 @class UiPictures;
 #include "outlines_mac.inc"
+#include "symbols_mac.inc"
 
 struct UiMetal {
     id<MTLDevice>              device;
@@ -4947,8 +4948,7 @@ static const AtlasEntry *lookup_or_raster_icon(
             m->icon_raster_buf, pw, ph, 8, bpr, cs,
             (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst)
         ) : NULL;
-        if (cs) CGColorSpaceRelease(cs);
-        if (!ctx) return NULL;
+        if (!ctx) { if (cs) CGColorSpaceRelease(cs); return NULL; }
         CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
 #if TARGET_OS_IOS
         CGContextTranslateCTM(ctx, 0, ph);
@@ -4982,17 +4982,31 @@ static const AtlasEntry *lookup_or_raster_icon(
 #else
         // A symbol drawn in a larger rect fits its outline to whole points and comes out squashed, so the
         // context is scaled instead, as in a view. That also fits its strokes to the display.
-        if (isz.width > 0.0 && isz.height > 0.0) {
-            CGContextTranslateCTM(ctx, dx, dy);
-            CGContextScaleCTM(ctx, dw / isz.width, dh / isz.height);
-            dx = 0.0; dy = 0.0; dw = isz.width; dh = isz.height;
-        }
-        [img drawInRect:NSMakeRect(dx, dy, dw, dh) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
-        [NSGraphicsContext setCurrentContext:prev];
+        const bool sized = isz.width > 0.0 && isz.height > 0.0;
+        void (^draw)(CGContextRef) = ^(CGContextRef into) {
+            [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:into flipped:NO]];
+            NSRect at = NSMakeRect(dx, dy, dw, dh);
+            if (sized) {
+                CGContextTranslateCTM(into, dx, dy);
+                CGContextScaleCTM(into, dw / isz.width, dh / isz.height);
+                at = NSMakeRect(0.0, 0.0, isz.width, isz.height);
+            }
+            [img drawInRect:at fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+        };
+        draw(ctx);
 #endif
         CGContextRelease(ctx);
+        bool centered = false;
+#if !TARGET_OS_IOS
+        // On a display with large pixels sharp edges count for more. One that the atlas has no room for is stretched later.
+        if (m->scale >= 1.5f && (dst_w == 0u || dst_w == pw) && (dst_h == 0u || dst_h == ph)) {
+            centered = center_symbol(m->icon_raster_buf, pw, ph, cs, draw);
+        }
+        [NSGraphicsContext setCurrentContext:prev];
+#endif
+        CGColorSpaceRelease(cs);
 
-        // Optically center SF Symbols by inked alpha bounds so baseline bearings never shift icons off-center.
+        // Optically center the others by inked alpha bounds, in whole pixels.
         int min_x = (int)pw, min_y = (int)ph, max_x = -1, max_y = -1;
         for (int y = 0; y < (int)ph; y++) {
             const uint8_t *row = m->icon_raster_buf + (size_t)y * bpr;
@@ -5005,7 +5019,7 @@ static const AtlasEntry *lookup_or_raster_icon(
                 }
             }
         }
-        if (max_x >= min_x && max_y >= min_y) {
+        if (!centered && max_x >= min_x && max_y >= min_y) {
             int sx = (((int)pw - 1) - (min_x + max_x)) / 2;
             int sy = (((int)ph - 1) - (min_y + max_y)) / 2;
             if (sx != 0 || sy != 0) {
