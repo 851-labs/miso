@@ -7,9 +7,6 @@
 
 enum { PANES_MAX = 32, PANE_KEYS_MAX = 128, PANE_OWN_MAX = 64, PANE_ASKS_MAX = 8, PANE_BAR_MS = 200 };
 
-// A shortcut that the window keeps for itself: UI_MOD_* and the key as in an EV_KEY.
-typedef struct PaneKey { uint32_t mods, key; } PaneKey;
-
 // Handles of panes where a window's could be. Those count up from one.
 #define PANE_HANDLE (1uLL << 63)
 
@@ -57,8 +54,7 @@ typedef struct ShellPanes {
     uint64_t scrolled;          // Where the scroll gesture began, which goes on there.
     uint64_t was_focused;       // `focused` when its caret was last shown.
     uint32_t buttons;           // A bit for each that is down.
-    // Places of the window's own app that lie over its panes, as x, y, width and height in points.
-    float own_at[PANE_OWN_MAX][4];
+    PaneArea own_at[PANE_OWN_MAX];  // Places of the window's own app that lie over its panes.
     uint32_t own_at_n;
     int32_t at_x, at_y;         // Where the pointer was last, in sixteenths of a point.
     uint64_t size_wait_ns;      // When the window last began to wait for the new sizes of its panes.
@@ -217,8 +213,8 @@ static bool give_pane(uint64_t host, uint32_t token, NSData *paths) {
 
 static bool panes_own_at(const MacShell *s, float x, float y) {
     for (uint32_t i = 0; s && s->panes && i < s->panes->own_at_n; i++) {
-        const float *r = s->panes->own_at[i];
-        if (x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]) return true;
+        PaneArea r = s->panes->own_at[i];
+        if (x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h) return true;
     }
     return false;
 }
@@ -940,17 +936,16 @@ uint64_t blood_mac_pane_focus(uint64_t host, uint64_t pane) {
     return 1uLL;
 }
 
-// The places of the window's own app that lie over its panes, for each its x, y, width and height as 4-byte floats, in
-// points. The pointer, drags and VoiceOver find the window's app there. They replace those from before.
-uint64_t blood_mac_pane_own(uint64_t host, const uint8_t *rects, uint64_t len) {
+// The places of the window's own app that lie over its panes. The pointer, drags and VoiceOver find the window's app
+// there. They replace those from before.
+uint64_t blood_mac_pane_own(uint64_t host, const PaneArea *areas, uint64_t count) {
     BORROW_SHELL(s, host);
-    float at[PANE_OWN_MAX][4];
-    if (!s || ![NSThread isMainThread] || len % sizeof at[0] != 0 || len > sizeof at || (len && !rects) || !panes_for(s)) return 0uLL;
-    if (len) memcpy(at, rects, (size_t)len);
+    if (!s || ![NSThread isMainThread] || count > PANE_OWN_MAX || (count && !areas) || !panes_for(s)) return 0uLL;
     ShellPanes *all = s->panes;
-    uint32_t n = (uint32_t)(len / sizeof at[0]);
-    if (n == all->own_at_n && memcmp(at, all->own_at, (size_t)len) == 0) return 1uLL;
-    if (len) memcpy(all->own_at, at, (size_t)len);
+    uint32_t n = (uint32_t)count;
+    size_t size = n * sizeof *areas;
+    if (n == all->own_at_n && (!n || memcmp(areas, all->own_at, size) == 0)) return 1uLL;
+    if (n) memcpy(all->own_at, areas, size);
     all->own_at_n = n;
     // What is under a pointer that rests may be another now.
     if (all->at_x < 0 || all->at_y < 0 || all->buttons) return 1uLL;
@@ -961,14 +956,13 @@ uint64_t blood_mac_pane_own(uint64_t host, const uint8_t *rects, uint64_t len) {
     return 1uLL;
 }
 
-// The window's own shortcuts, which reach its app also while a pane has the keyboard: for each, its modifiers and its
-// key, as in an EV_KEY, 4 bytes each. They replace those from before.
-uint64_t blood_mac_pane_keys(uint64_t host, const uint8_t *bytes, uint64_t len) {
+// The window's own shortcuts, which reach its app also while a pane has the keyboard. They replace those from before.
+uint64_t blood_mac_pane_keys(uint64_t host, const PaneKey *keys, uint64_t count) {
     BORROW_SHELL(s, host);
-    if (!s || ![NSThread isMainThread] || len % sizeof(PaneKey) != 0 || len > sizeof(PaneKey) * PANE_KEYS_MAX || (len && !bytes)) return 0uLL;
+    if (!s || ![NSThread isMainThread] || count > PANE_KEYS_MAX || (count && !keys)) return 0uLL;
     if (!panes_for(s)) return 0uLL;
-    if (len) memcpy(s->panes->keys, bytes, (size_t)len);
-    s->panes->key_n = (uint32_t)(len / sizeof(PaneKey));
+    if (count) memcpy(s->panes->keys, keys, (size_t)count * sizeof *keys);
+    s->panes->key_n = (uint32_t)count;
     return 1uLL;
 }
 
