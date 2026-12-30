@@ -12,7 +12,7 @@ namespace shell.live
 
 /// What the app and that task share.
 pub struct Hub {
-    priv board: Mutex<shell.Board>
+    priv board: Mutex<shell.Mailbox>
     priv finished: Mutex<bool>
     priv waker: std.sys.Waker
     /// What `serve` waits with. It takes it from here, since a task can't be given it.
@@ -23,7 +23,9 @@ pub struct Hub {
 pub fn Hub.open(made: u64 = 0) -> Hub needs { std.sys.Poll } fails { std.sys.IoError } {
     let queue = std.sys.Poll.open()?
     let waker = queue.waker(std.sys.Token { raw: 0 })?
-    Hub { board: std.sync.Mutex.new(shell.Board.after(made)), finished: std.sync.Mutex.new(false), waker: move waker
+    Hub { board: std.sync.Mutex.new(
+        shell.Mailbox.with_last_id(made)
+    ), finished: std.sync.Mutex.new(false), waker: move waker
         queue: std.sync.Mutex.new(.Some(move queue)) }
 }
 /// Closes every terminal. `serve` returns once the programs ended.
@@ -49,19 +51,19 @@ pub layer Programs(hub: view Hub): shell.Shell {
     fn write(id: shell.Id, text: str) { hub.ask(.Write { id, text: text.clone() }) }
     fn resize(id: shell.Id, size: shell.Size) { hub.ask(.Resize { id, size }) }
     fn close(id: shell.Id) { hub.ask(.Close(id)) }
-    fn look(id: shell.Id) { hub.ask(.Look(id)) }
-    fn take() -> Vec<shell.Heard> { hub.take() }
+    fn query_foreground(id: shell.Id) { hub.ask(.QueryForeground(id)) }
+    fn take_events() -> Vec<shell.ShellEvent> { hub.take() }
 }
-fn Hub.take(h: Hub) -> Vec<shell.Heard> {
+fn Hub.take(h: Hub) -> Vec<shell.ShellEvent> {
     let (heard, held) = h.board.with { mut b =>
-        let held = !b.behind(MOST_UNREAD).is_empty()
-        (b.take(), held)
+        let held = !b.ids_with_unread(MOST_UNREAD).is_empty()
+        (b.take_events(), held)
     }
     if held { h.waker.wake() }
     move heard
 }
-fn Hub.ask(h: Hub, move asked: shell.Asked) {
-    h.board.with { mut b => b.ask(move asked) }
+fn Hub.ask(h: Hub, move asked: shell.Request) {
+    h.board.with { mut b => b.push_request(move asked) }
     h.waker.wake()
 }
 
@@ -98,7 +100,7 @@ pub fn serve(hub: Hub) needs { std.sys.Poll, std.tasks.Tasks, worker.Wake, pty.P
     let ready: Vec<std.sys.PollEvent> = []
     while !std.tasks.scope_cancelled() {
         let finished = hub.finished.with { mut f => f }
-        let (asked, behind) = hub.board.with { mut b => (b.take_asked(), b.behind(MOST_UNREAD)) }
+        let (asked, behind) = hub.board.with { mut b => (b.take_requests(), b.ids_with_unread(MOST_UNREAD)) }
         for one in move asked { hub.answer(mut all, move one) }
         if finished { for i in 0..all.len() { all[i].hang_up() } }
         let i: u64 = 0
@@ -128,22 +130,24 @@ pub fn serve(hub: Hub) needs { std.sys.Poll, std.tasks.Tasks, worker.Wake, pty.P
 }
 
 priv fn Hub.tell(h: Hub, id: shell.Id, move event: shell.Event) needs { worker.Wake } {
-    if h.board.with({ mut b => b.tell(id, move event) }) { worker.Wake.notify() }
+    if h.board.with({ mut b => b.push_event(id, move event) }) { worker.Wake.notify() }
 }
 
 priv fn Hub.answer(
-    h: Hub, mut all: Vec<Running>, move asked: shell.Asked
+    h: Hub, mut all: Vec<Running>, move asked: shell.Request
 ) needs { worker.Wake, pty.PtySys, std.os.Libc, Mac } {
     match move asked {
         .Open { id, command, size } => match try start(id, command, size) {
             .Ok(r) => all.push(move r)
             .Err(e) => h.tell(id, .Failed("$e"))
         }
-        .Write { id, text } => if place(all, id) is .Some(i) && !all[i].take(text) { h.tell(id, .Dropped(text.len())) }
+        .Write { id, text } => if place(all, id) is .Some(i) && !all[i].take(text) {
+            h.tell(id, .InputDropped(text.len()))
+        }
         // A program that ended a moment ago has no size, and one that runs keeps the last until the next.
         .Resize { id, size } => if place(all, id) is .Some(i) { all[i].pty.resize(cells(size)) ?? () }
         .Close(id) => if place(all, id) is .Some(i) { all[i].hang_up() }
-        .Look(id) => if place(all, id) is .Some(i) { h.tell(id, .Front(all[i].front())) }
+        .QueryForeground(id) => if place(all, id) is .Some(i) { h.tell(id, .Foreground(all[i].front())) }
     }
 }
 priv fn place(all: Vec<Running>, id: shell.Id) -> Option<u64> { all.find_index({ r => r.id == id }) }
@@ -160,7 +164,7 @@ priv fn start(
     id: shell.Id, command: shell.Command, size: shell.Size,
 ) -> Running needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let set: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]
-    for pair in command.set { set.push(pair.clone()) }
+    for pair in command.env { set.push(pair.clone()) }
     let options = pty.SpawnOptions {
         cwd: command.folder.clone(), env: .Overlay { set, unset: [one.clone() for one in OURS] }, size: cells(size)
     }
@@ -181,11 +185,11 @@ priv fn start(
 pub shareable extern service Mac {
     fn front(fd: i32, shell: i32, mut name: [u8], mut folder: [u8]) -> i32 = "shell_front"
 }
-priv fn Running.front(r: Running) -> shell.Front needs { Mac } {
+priv fn Running.front(r: Running) -> shell.Foreground needs { Mac } {
     let (name, folder): ([u8; 64], [u8; 1024]) = ([0; 64], [0; 1024])
     let own = r.pty.process_id().raw().to_i32()
     let front = Mac.front(r.fd, own, mut name, mut folder)
-    shell.Front { is_busy: front != 0 && front != own, program: until_zero(name), folder: until_zero(folder) }
+    shell.Foreground { is_busy: front != 0 && front != own, program: until_zero(name), folder: until_zero(folder) }
 }
 priv fn until_zero(bytes: [u8]) -> str {
     std.text.from_utf8_lossy(bytes[0..bytes.find_index({ b => b == 0 }) ?? bytes.len()])
