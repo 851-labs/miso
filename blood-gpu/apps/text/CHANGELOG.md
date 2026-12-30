@@ -6,6 +6,7 @@
 - Find words in all files of a project: “Find in Project…” in the Edit menu, or Shift-Command-F. Results come while you type, grouped by file, and an arrow key, Return or a click shows one in its file. What you haven’t saved yet counts too.
 - The sidebar has tabs for its files and for the search. Shift-Command-E goes back to the files.
 - Lines that differ from the last commit have a mark beside their numbers: green for new ones, blue for changed ones, and red where lines are gone. The marks follow while you type.
+- A click on such a mark shows the lines of the last commit, and “Revert” puts them back. Undo works for that too. Option-F5 goes to the next change, and Shift-Option-F5 to the one before. Both are in the Go menu.
 - The sidebar shows what differs from the last commit: new files are green with a U, changed ones orange with an M, renamed ones have an R, and those in conflict are red. A folder has a dot when something in it changed.
 - Fixed: icons were up to a pixel off the middle of their buttons. All of them are in the exact middle now.
 - Fixed: shortcuts in the command palette sat higher than the names beside them.
@@ -15,6 +16,7 @@
 - “Undo in Explorer” also takes back what was pasted, duplicated or moved.
 - Control-J and Control-K move down and up in the command palette, in lists with a search and in menus, like Control-N and Control-P.
 - A click on the counts beside the branch pulls the new commits. “Pull Changes” is also in the File menu and in the command palette.
+- Fixed: what tells about a name or where it is used opened too far above that name.
 - Files in the sidebar go on under the project’s name and the folders that stay in view, and are blurred there.
 - Fixed: closing a folder near the end of a list that was scrolled to its end made everything jump when the folder had closed. Now the list comes down with it.
 - The arrows and the close button of the find bar, and the close button of a tab, are a little heavier.
