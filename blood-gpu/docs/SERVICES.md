@@ -90,7 +90,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `git.shared.repository.Inbox` | the answers and events of all services of Git, once a turn, and each command that git ran | |
 | `file_explorer.client.view_options.ViewOptionsStore` | how a place is shown, save other options for it, the defaults | the saved options were read, or can't be saved |
 | `file_explorer.client.system.QuickLook` | show files, other files, close | an arrow pressed there, the file it went to, its end |
-| `file_explorer.client.system.Clipboard` | copy files, find out whether there are some to paste, and which | |
+| `file_clipboard.Clipboard` | copy files, find out whether there are some to paste, and which | |
 | `file_explorer.client.system.Drags` | lift files off a window | how each drag ended |
 | `file_explorer.client.system.Sharing` | offer the ways to share files | whether one was chosen |
 | `file_explorer.client.thumbnails.Thumbnails` | where pictures of files come from | the source, which every picture names when it is drawn |
@@ -157,7 +157,7 @@ In the File Explorer:
 |---|---|---|
 | Quick Look | `client/panels` in the app | Reads the file by its path |
 | Pictures of files, thumbnails and icons | `client/thumbnails` in the app | Read the file and its app by their paths |
-| Drags to other apps, and the clipboard | `client/drags` and `client/system/live` in the app | Give out paths |
+| Drags to other apps, and the clipboard | `client/drags` in the app, and `pkg/file_clipboard/live` | Give out paths |
 | Drops and pasted files from other apps | The app, which asks for a copy | The backend takes their paths for its own |
 | The share sheet | `client/panels` in the app | Gives out paths |
 | Opening files and the apps for them | `apps/blocks/plugins/file-explorer/server/browser/mac/user.blood`, in the backend | Would open them on the other Mac, with its apps |

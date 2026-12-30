@@ -31,7 +31,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/breadcrumbs` the path over them |
 | The windows of the terminal | `apps/blocks/plugins/terminal/client`. `pkg/shell/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
-| The files of the whole Mac, for the File Explorer | `apps/blocks/plugins/file-explorer/shared/browser`, and `apps/blocks/plugins/file-explorer/client/system` for Quick Look, the clipboard, sharing and drags out. `apps/blocks/plugins/file-explorer/client/panels` and `apps/blocks/plugins/file-explorer/client/drags` do what needs the window. `apps/blocks/plugins/file-explorer/client/view_options` remembers how each folder is shown |
+| The files of the whole Mac, for the File Explorer | `apps/blocks/plugins/file-explorer/shared/browser`, and `apps/blocks/plugins/file-explorer/client/system` for Quick Look, sharing and drags out. `apps/blocks/plugins/file-explorer/client/panels` and `apps/blocks/plugins/file-explorer/client/drags` do what needs the window. `apps/blocks/plugins/file-explorer/client/view_options` remembers how each folder is shown |
 | The list, the icon grid, the columns and the gallery of the File Explorer | `apps/blocks/plugins/file-explorer/client/layouts` draws them for any names. `apps/blocks/plugins/file-explorer/client/browser` fills them with files |
 | The program that touches the files for the File Explorer | `apps/blocks/plugins/file-explorer/server`. It has no window, and `apps/blocks/plugins/file-explorer/shared/browser/request.blood` is what both ends agree on |
 | The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/blocks/plugins/file-explorer/server/crash-tester`. It has no window |
@@ -280,7 +280,9 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell/server` | The program that runs them, for all apps | `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
 | `pkg/shell/remote` | The client of an app for that connection | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
-| `pkg/disk` | Moving files without replacing others, the Trash, and watching folders for changes | nothing |
+| `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | nothing |
+| `pkg/file_clipboard` | Files on the clipboard: what an app can ask of it | nothing |
+| `pkg/file_clipboard/live` | The clipboard of this Mac | `file_clipboard` |
 | `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |
 | `pkg/updates` | New versions of an app: which releases there are, and what is said about them | nothing |
 | `pkg/updates/live` | Finds, downloads and checks a new version on GitHub, and puts it in the place of the app | `updates`, `worker`, `private_files` |
@@ -304,6 +306,7 @@ A package uses only those below it, and a folder in a package only those after i
 | Package | Folders |
 |---|---|
 | `apps/pixelbook` | files, `window`, `page`, `sections`, `parts` |
+| `pkg/file_clipboard` | `samples`, files |
 | `pkg/settings` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |

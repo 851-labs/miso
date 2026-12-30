@@ -67,3 +67,7 @@ uint64_t pasteboard_files(const uint8_t *name, uint64_t len, uint8_t *out, uint6
         return all.length;
     }
 }
+
+uint64_t pasteboard_change_count(const uint8_t *name, uint64_t len) {
+    @autoreleasepool { return (uint64_t)board_called(name, len).changeCount; }
+}
