@@ -8,7 +8,7 @@ struct Joining {
     from: git.shared.repository.Oid
     title: str
     apart: Vec<Apart>
-    doing: git.shared.repository.Doing
+    doing: git.shared.repository.Operation
     course: Course = Course {}
 }
 /// What `lose` kept of a merge that was given up.
@@ -43,12 +43,12 @@ priv fn GitWorld.join(mut w: GitWorld, theirs: git.shared.repository.Oid, title:
     if base == .Some(theirs.clone()) { return }
     let apart = w.blend(w.tree_at(base), w.tree_at(.Some(theirs.clone())), title)
     if !apart.is_empty() {
-        let doing = git.shared.repository.Doing.Merging { with: [theirs.clone()] }
+        let doing = git.shared.repository.Operation.Merging { with: [theirs.clone()] }
         w.joining = .Some(Joining { from: theirs.clone(), title: title.clone(), apart, doing })
     } else if base == .Some(ours.clone()) {
         w.lead(theirs, "$what: Fast-forward")
     } else {
-        let _ = w.record([ours, theirs.clone()], git.shared.repository.Message { title: title.clone() }, what)
+        let _ = w.record([ours, theirs.clone()], git.shared.repository.CommitMessage { title: title.clone() }, what)
     }
 }
 /// Brings what changed from `was` to `new` into the index and the folder. The answer is what is in conflict.
@@ -125,54 +125,58 @@ fn GitWorld.apart_at(w: GitWorld, path: str) -> Option<u64> {
     let .Some(j) = w.joining else { return .None }
     j.apart.find_index({ a => a.path == path })
 }
-fn Apart.kind(a: Apart) -> git.shared.repository.Conflict {
+fn Apart.kind(a: Apart) -> git.shared.repository.ConflictKind {
     match (a.base is .Some(_), a.ours is .Some(_), a.theirs is .Some(_)) {
-        (true, true, true) => .BothChanged, (false, true, true) => .BothAdded, (true, false, true) => .OursRemoved
-        (true, true, false) => .TheirsRemoved, (false, true, false) => .OursAdded, (false, false, true) => .TheirsAdded
-        (_, false, false) => .BothRemoved
+        (true, true, true) => .BothModified, (false, true, true) => .BothAdded, (true, false, true) => .DeletedByUs
+        (true, true, false) => .DeletedByThem, (false, true, false) => .AddedByUs, (false, false, true) => .AddedByThem
+        (_, false, false) => .BothDeleted
     }
 }
 
-fn GitWorld.clash(w: GitWorld, path: str) -> Option<git.shared.repository.Clash> {
+fn GitWorld.clash(w: GitWorld, path: str) -> Option<git.shared.repository.ConflictedFile> {
     let i = w.apart_at(path)?
     let .Some(j) = w.joining else { return .None }
     let bytes = std.bytes.of_str(w.work.get(path) ?? "")
-    let out = git.shared.repository.Clash { path: path.clone(), kind: j.apart[i].kind(), seal: w.seal_of_clash(path) }
-    if out.kind is .BothChanged | .BothAdded && git.shared.repository.parsing.clash_file(move bytes) is .Some(c) {
-        out.ours = c.ours.clone()
-        out.theirs = c.theirs.clone()
-        out.parts = c.parts()
+    let out = git.shared.repository.ConflictedFile {
+        path: path.clone(), kind: j.apart[i].kind(), digest: w.seal_of_clash(path)
+    }
+    if out.kind is .BothModified | .BothAdded && git.shared.repository.parsing.clash_file(move bytes) is .Some(c) {
+        out.ours_label = c.ours.clone()
+        out.theirs_label = c.theirs.clone()
+        out.sections = c.parts()
     }
     .Some(out)
 }
 /// Of the file, and of the versions that it comes from.
 priv fn GitWorld.seal_of_clash(w: GitWorld, path: str) -> str {
     let sides = match w.joining { .Some(j) => [a.versions() for a in j.apart if a.path == path], .None => [] }
-    git.shared.repository.seal_of(std.bytes.of_str("${std.text.join(sides, "")}\n${w.work.get(path) ?? ""}"))
+    git.shared.repository.digest_of(std.bytes.of_str("${std.text.join(sides, "")}\n${w.work.get(path) ?? ""}"))
 }
 fn Apart.versions(a: Apart) -> str { versions([a.base.clone(), a.ours.clone(), a.theirs.clone()]) }
 fn GitWorld.start_merge(
-    mut w: GitWorld, from: git.shared.repository.Spot, into: git.shared.repository.Stand
+    mut w: GitWorld, from: git.shared.repository.ResolvedRevision, into: git.shared.repository.HeadState
 ) -> core.RequestId {
-    let name = match from.tip {
-        .Branch(n) | .Remote(n) | .Tag(n) => n.clone(), .At(id) => id.short(), .Head | .All => return w.fails(.Missing)
+    let name = match from.revision {
+        .Branch(n) | .Remote(n) | .Tag(n) => n.clone(), .Commit(id) => id.short(), .Head | .All => return w.fails(
+            .Missing
+        )
     }
     let words: Vec<str> = ["merge", name.clone()]
     if w.trouble(words) is .Some(t) { return t }
     if w.joining is .Some(_) { return w.fails(.Git) }
-    if w.refuses(into.changed(w.status().stand())) is .Some(t) { return t }
+    if w.refuses(into.changed(w.status().head_state())) is .Some(t) { return t }
     if w.leads_there(from) is .Some(t) { return t }
-    if w.in_the_way(from.at) { return w.fails(.InTheWay) }
-    let kind = match from.tip {
+    if w.in_the_way(from.commit) { return w.fails(.InTheWay) }
+    let kind = match from.revision {
         .Branch(_) => "branch", .Remote(_) => "remote-tracking branch", .Tag(_) => "tag"
-        .At(_) | .Head | .All => "commit"
+        .Commit(_) | .Head | .All => "commit"
     }
-    w.join(from.at, "Merge $kind '$name'", "merge $name")
+    w.join(from.commit, "Merge $kind '$name'", "merge $name")
     w.done(words, .None)
 }
-fn GitWorld.go_on(mut w: GitWorld, seen: git.shared.repository.Basis) -> core.RequestId {
-    let doing = w.status().doing
-    let word = if doing is .Nothing { "merge" } else { doing.noun() }
+fn GitWorld.go_on(mut w: GitWorld, seen: git.shared.repository.CommitBase) -> core.RequestId {
+    let doing = w.status().operation
+    let word = if doing is .None { "merge" } else { doing.noun() }
     let words: Vec<str> = [word, "--continue"]
     if w.trouble(words) is .Some(t) { return t }
     let .Some(ours) = w.head_at() else { return w.fails(.Git) }
@@ -183,20 +187,22 @@ fn GitWorld.go_on(mut w: GitWorld, seen: git.shared.repository.Basis) -> core.Re
         w.go_on_with(j)
         return w.done(words, .None)
     }
-    let _ = w.record([ours, j.from.clone()], git.shared.repository.Message { title: j.title.clone() }, "commit (merge)")
+    let _ = w.record(
+        [ours, j.from.clone()], git.shared.repository.CommitMessage { title: j.title.clone() }, "commit (merge)"
+    )
     w.done(words, .None)
 }
-fn GitWorld.solve(mut w: GitWorld, how: git.shared.repository.Solution) -> core.RequestId {
+fn GitWorld.solve(mut w: GitWorld, how: git.shared.repository.FileResolution) -> core.RequestId {
     let words: Vec<str> = ["add", "-A", "--", how.path.clone()]
     if w.trouble(words) is .Some(t) { return t }
     let .Some(i) = w.apart_at(how.path) else { return w.fails(.Git) }
     let old = w.work.get(how.path)
-    if w.seal_of_clash(how.path) != how.seal { return w.fails(.Changed) }
+    if w.seal_of_clash(how.path) != how.digest { return w.fails(.Changed) }
     let .Some(j) = w.joining else { return w.fails(.Git) }
     let was = j.apart[i].clone()
-    let new: Option<str> = match how.picks {
-        .Whole(.Ours) => was.ours.clone(), .Whole(.Theirs) => was.theirs.clone()
-        .Some(picks) => {
+    let new: Option<str> = match how.choices {
+        .WholeFile(.Ours) => was.ours.clone(), .WholeFile(.Theirs) => was.theirs.clone()
+        .PerConflict(picks) => {
             let file = git.shared.repository.parsing.clash_file(std.bytes.of_str(old ?? ""))
             let .Some(c) = file else { return w.fails(.Missing) }
             let .Some(out) = c.solved(picks) else { return w.fails(.Missing) }
@@ -231,8 +237,8 @@ fn GitWorld.tear(mut w: GitWorld, a: Apart) {
     all.push(a.clone())
     w.joining = .Some(Joining { apart: all, ..j.clone() })
 }
-fn GitWorld.give_up(mut w: GitWorld, stand: git.shared.repository.Stand) -> core.RequestId {
-    if w.refuses(stand.changed(w.status().stand())) is .Some(t) { return t }
+fn GitWorld.give_up(mut w: GitWorld, stand: git.shared.repository.HeadState) -> core.RequestId {
+    if w.refuses(stand.changed(w.status().head_state())) is .Some(t) { return t }
     let .Some(j) = std.mem.replace(mut w.joining, .None) else { return w.fails(.Git) }
     let id = w.new_id()
     let (on, at) = (w.on.clone(), w.at.clone())
@@ -248,7 +254,7 @@ fn GitWorld.give_up(mut w: GitWorld, stand: git.shared.repository.Stand) -> core
     let last = w.tree_at(w.head_at())
     for p in all_paths([old, last.paths()]) { w.work.set(p, last.get(p)) }
     w.index = last
-    w.done([word, "--abort"], .Some(.Course { place: id.hex, doing: stand.doing.clone() }))
+    w.done([word, "--abort"], .Some(.Course { place: id.hex, doing: stand.operation.clone() }))
 }
 fn GitWorld.take_up(mut w: GitWorld, place: str) -> core.RequestId {
     let .Some(i) = w.given_up.find_index({ g => g.place == place }) else { return w.fails(.Missing) }
@@ -271,23 +277,27 @@ struct Hunting {
     skipped: Vec<git.shared.repository.Oid> = []
     found: Option<git.shared.repository.Oid> = .None
 }
-fn Hunting.hunt(h: Hunting) -> git.shared.repository.Hunt {
-    git.shared.repository.Hunt { has_good: !h.good.is_empty(), has_bad: h.bad is .Some(_), found: h.found.clone() }
+fn Hunting.hunt(h: Hunting) -> git.shared.repository.BisectState {
+    git.shared.repository.BisectState {
+        has_good: !h.good.is_empty(), has_bad: h.bad is .Some(_), first_bad_commit: h.found.clone()
+    }
 }
 fn GitWorld.search(
-    mut w: GitWorld, what: git.shared.repository.Search, from: git.shared.repository.Stand
+    mut w: GitWorld, what: git.shared.repository.BisectCommand, from: git.shared.repository.HeadState
 ) -> core.RequestId {
-    let words: Vec<str> = ["bisect", match what { .Good(_) => "good", .Bad(_) => "bad", .Skip(_) => "skip", .End => "reset" }]
+    let words: Vec<str> = [
+        "bisect", match what { .Good(_) => "good", .Bad(_) => "bad", .Skip(_) => "skip", .Reset => "reset" }
+    ]
     if w.trouble(words) is .Some(t) { return t }
     let now = w.status()
     if w.joining is .Some(_) { return w.fails(.Git) }
-    if w.refuses(from.changed(now.stand())) is .Some(t) { return t }
-    if now.files.any({ f => !f.is_new }) { return w.fails(.Git) }
+    if w.refuses(from.changed(now.head_state())) is .Some(t) { return t }
+    if now.files.any({ f => !f.is_untracked }) { return w.fails(.Git) }
     let head = w.head_at() ?? return w.fails(.Missing)
     let was = w.hunting.clone()
     let h = was ?? Hunting { home: Named { name: w.on.clone(), at: head } }
     match what {
-        .End => {
+        .Reset => {
             if w.hunting is .None { return w.fails(.Missing) }
             if !w.go(h.home.at) { return w.fails(.InTheWay) }
             w.on = h.home.name.clone()
@@ -302,7 +312,7 @@ fn GitWorld.search(
         }
     }
     let ids: Vec<git.shared.repository.Oid> = match what {
-        .Good(id) | .Bad(id) | .Skip(id) => [id.clone()], .End => []
+        .Good(id) | .Bad(id) | .Skip(id) => [id.clone()], .Reset => []
     }
     if ids.any({ id => w.find(id) is .None }) { return w.fails(.Missing) }
     if h.bad is .Some(bad) && !h.good.is_empty() {
