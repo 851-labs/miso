@@ -54,6 +54,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What every app does when it is asked to quit | `pkg/quitting` |
 | The guard before an app that is tried out gets to real files | `pkg/sandbox` |
 | Files that only this user can read | `pkg/private_files` |
+| Where the data folders of our apps are | `pkg/app_support` |
 | What the screens of Miso Code draw alike | `apps/code/client/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/tabs` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/transcript`. It knows no conversation: `apps/code/client/conversation` makes its rows |
@@ -277,7 +278,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell/live` | Those programs on this Mac, and what they say over a connection | `shell`, `worker`, `remote` |
 | `pkg/shell/sessions` | Shells that a server keeps for windows that come and go: their requests, the messages of the server, and what is on each screen | `core`, `shell`, `terminal`, `remote.wire_tests` in tests |
 | `pkg/shell/client` | The client of an app for them | `core`, `shell`, `shell.sessions`, `worker`, `remote`, `terminal` in tests |
-| `pkg/shell/server` | The program that runs them, for all apps | `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
+| `pkg/shell/server` | The program that runs them, for all apps | `app_support`, `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
 | `pkg/shell/remote` | The client of an app for that connection | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
 | `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | nothing |
@@ -296,6 +297,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/file_names` | The files of a folder by name, and which ones a part of a name means | `text_rules` |
 | `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `text_rules` |
 | `pkg/text_rules` | Small text rules that several models share | nothing |
+| `pkg/app_support` | The folder with the data folders of our apps, which is another one for `./b dev` | nothing |
 | `pkg/private_files` | Files of an app that only this user can read or change | nothing |
 | `pkg/core` | The number that ties an answer to its request, and how long an app that quits waits | nothing |
 | `pkg/text` | Markdown and source highlighting, without drawing | nothing |
