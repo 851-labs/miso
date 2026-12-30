@@ -9,14 +9,14 @@
 3. Resolve the conflicts. "What we do differently" below says which side wins. For a file that is `gone upstream`, `git log --diff-filter=D -- FILE` in the clone says where its contents went.
 4. Look at each `new upstream` file: take it with its test, or add it to the list of what we left out.
 5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
-6. Run `./b check`, `./b style`, `./b test pkg/ui pkg/abi --all`, then the other packages. Compare the Pixelbook's pictures and `--bench` with those from before.
+6. Run `./b check`, `./b test pkg/ui pkg/abi`, then the other packages. Compare the Pixelbook's pictures and `--bench` with those from before.
 7. Change the version in this file.
 
 A file that only we have shows as `only ours`. Upstream can't conflict with it, so put new things in files of our own where you can, and list them below. `./b style` compares the tables with the folders.
 
 ## Tests
 
-`./b test pkg/ui pkg/abi --all` runs upstream's tests with ours. Those that use files, programs or windows of macOS have our `@tag("live")`; after a merge `./b style` names the new ones without it. Some build small Mac programs with Apple's compiler; `b` starts them with `MISO_BACKGROUND=1`, so they open behind everything and never take the keyboard. `pkg/ui/mac/smoke_mac.m` draws into a texture and reads its pixels.
+`./b test pkg/ui pkg/abi` runs upstream's tests with ours. Some build small Mac programs with Apple's compiler; `b` starts them with `MISO_BACKGROUND=1`, so they open behind everything and never take the keyboard. `pkg/ui/mac/smoke_mac.m` draws into a texture and reads its pixels.
 
 Where we differ on purpose, the test checks what we do and says why. When one fails after a merge, first ask whether upstream found a bug of ours.
 

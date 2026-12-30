@@ -26,8 +26,9 @@ Four chats that shared a program took 237 MB instead of 794 with Codex, and 532 
 | OpenCode | one `opencode serve` for all chats | It has many sessions |
 
 A program is only used again if it would be started in the same way now: the same file (its device, inode, size and time
-of change), arguments and environment. For Claude Code the folder, the model, the effort, the speed and the session
-have to be the same as well. Otherwise the next turn gets a new program, and the old one goes once nothing runs in it.
+of change), arguments and environment. For Claude Code the folder and the session have to be the same as well; it takes
+another model, effort or speed while it runs. Otherwise the next turn gets a new program. With work in the background
+only the folder and the session count, so that an update of Claude Code doesn't end that work.
 
 A program that failed, or that had to be killed, is never used again. A message is never sent twice because of that: if
 nobody knows whether the agent has it, the turn fails and the person decides.
@@ -39,7 +40,8 @@ nobody knows whether the agent has it, the turn fails and the person decides.
    ends it. So a dev server is never cut off by a limit that nobody sees.
 3. For 5 minutes after that. Of the programs that only wait, the 4 that were used last stay.
 
-Deleting a chat ends its work in the background and its program. In a shared program only the work of that chat ends.
+Deleting a chat, or going back to an earlier message, ends its work in the background and its program. In a shared
+program only the work of that chat ends.
 
 When the last window closes, the server stays as long as there is work in the background. Programs that only wait end
 with it.
@@ -68,9 +70,15 @@ no new ones. Work in the background goes on, and has its own button.
 
 Claude Code says what runs with `background_tasks_changed`. When some of it ends, it begins a turn by itself and says
 what came of it. In the chat that is a turn without a message of the person. It begins with a line such as "Background
-command finished". What the person sends meanwhile waits, as in any turn.
+work finished". What the person sends meanwhile waits, as in any turn.
+
+What runs shows in a panel over the message box, with the messages that wait. The button of each sends `stop_task`.
 
 If the server is replaced while only such work goes on, the next one finds the program by a note in the chat.
+
+Two things are missing. If the person stops a turn before Claude Code has read a message that was meant for that turn,
+the program is killed, and its work with it. And a session that somebody goes on with in a terminal meanwhile isn't
+noticed.
 
 Codex doesn't begin by itself. Its commands go on, and the next turn can ask for what they said.
 
@@ -103,9 +111,9 @@ back. The MCP servers that the person set up stay either way.
 
 Each is a pull request that works by itself.
 
-1. Extras of ChatGPT are off.
-2. One Claude Code for each chat, which stays between messages and while work goes on in the background.
-3. What that work comes to shows in the chat, with a button that ends it.
+1. Extras of ChatGPT are off. Built.
+2. One Claude Code for each chat, which stays between messages and while work goes on in the background. Built.
+3. What that work comes to shows in the chat, with a button that ends it. Built.
 4. Claude Code starts when the person begins to write.
 5. One Codex for all chats.
 6. One OpenCode for all chats.
