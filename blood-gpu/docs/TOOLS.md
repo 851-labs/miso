@@ -34,7 +34,9 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 
 `./b test pkg/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
 
-When a folder has tests beside the code in the same file, the compiler adds the tests of all code that calls it: `./b test pkg/disk` runs those of Git and the File Explorer too, for minutes. `./b test pkg/disk -k disk.` runs its own, by their namespace.
+`./b test pkg/disk` runs only the tests in that folder, by their namespace. `./b test pkg/disk --callers` adds those of the code that calls it, such as Git and the File Explorer, for minutes: Blood does that by itself for code with tests in the same file. With `-k`, `--exact` or the name of a function, `./b test` leaves everything as Blood has it.
+
+A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Each worktree and each group of `./b test` keeps its own verdicts, so the first run in a new one runs all.
 
 A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` and the file of the test, that takes the same few steps again: see “Random steps” in [STRUCTURE.md](STRUCTURE.md).
 

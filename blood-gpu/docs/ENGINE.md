@@ -171,6 +171,10 @@ What macOS does decides. We keep our side of a conflict in these places.
 - When another program or a logout asks the app to quit, it closes its windows and then says yes (`mac/quit_mac.inc`). With `Shell.on_quit` the app is asked first and can say no, which stops a logout. SIGTERM asks the same way.
 - `ui.app.Runner` (`window/runner.blood`) runs all windows of an app as equals. It is smaller than upstream's.
 
+**Tests that Blood can cache**
+- `Scene.headless` opens a window for a test that takes nothing from the process, so `blood test` can keep its verdict (see “Tests” in [STRUCTURE.md](STRUCTURE.md)). A view counts the tokens of its groups itself, from its id (`view_gen` in `view.blood`); upstream asks `std.sync.next_unique_id` for each. `Backend.image_stamp` says when images were last live, for `FakeShell` always the same.
+- Where the engine puts text together it doesn't reserve room for it, because `std.text.reserve` has the same effect on a verdict. A splice allocates once more for that.
+
 **Limits**
 - A frame can measure more text (`MAX_MEASURE_ENTRIES`, `MAX_MEASURE_BYTES` and `MAX_MEASURE_PENDING`). `ui.Style` is larger, and tests that hold its size have ours.
 

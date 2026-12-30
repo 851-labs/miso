@@ -31,7 +31,5 @@ tests=$(
     done | sort -u
 )
 if [ -z "$tests" ]; then echo "ok: types and style. There are no tests beside these files"; exit 0; fi
-# For a file that isn't only tests Blood adds those of whatever calls it. The names of the namespaces keep them out.
-names=$(sed -n 's/^namespace \([a-z0-9_.]*\).*/-k \1./p' $tests | sort -u)
-if ! said=$(./b test $tests $names 2>&1); then echo "$said" >&2; exit 1; fi
+if ! said=$(./b test $tests 2>&1); then echo "$said" >&2; exit 1; fi
 echo "ok: types, style and $(echo "$said" | grep -o 'passed=[0-9]*' | tail -1 | cut -d= -f2) tests"
