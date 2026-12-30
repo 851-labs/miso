@@ -46,7 +46,7 @@ rm -rf "$new"
 mkdir -p "$new/Contents/MacOS" "$new/Contents/Resources"
 for program in $inside; do cp "$root/build/$program" "$new/Contents/MacOS/$program"; done
 cp "$root/../LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$new/Contents/Resources/"
-swift "$root/scripts/icon-$app.swift" "$root/build/$app.iconset"
+swift "$root/scripts/app-icon.swift" "$app" "$root/build/$app.iconset"
 iconutil -c icns "$root/build/$app.iconset" -o "$new/Contents/Resources/AppIcon.icns"
 cat >"$new/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
