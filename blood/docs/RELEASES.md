@@ -7,7 +7,7 @@ Miso Code and Miso Text come from [GitHub Releases](https://github.com/851-labs/
 1. Raise the number in `apps/APP/VERSION`, and `VERSION` in the code, which `scripts/release/plan.sh` names.
 2. In `apps/APP/CHANGELOG.md`, give “Unreleased” the version and the date, as in `## 0.4.0 · 2027-01-15`. The release says what is there.
 3. On a Mac that does nothing else, run `./b speed APP --record`. It adds a line to `apps/APP/speed/history.tsv`, and fails when the app got clearly slower or larger since the baseline. Then mend that, or accept it with `--save-baseline` and say why in the commit.
-4. Bring it to `main`, and run the workflow **Release** for the app and the channel `stable`. It runs all tests first. Without `publish` it is a dry run: the same files, which stay with the run for a day. That also works before steps 1 and 2.
+4. Bring it to `main`, and run the workflow **Release** for the app and the channel `stable`. It runs the tests of the app first. Without `publish` it is a dry run: the same files, which stay with the run for a day. That also works before steps 1 and 2.
 
 ```sh
 gh workflow run release.yml -f app=code -f channel=stable -f publish=true
