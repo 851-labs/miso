@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: a second click on a folder soon after the first did nothing. Every click on a folder opens or closes it now, however quick.
 - Miso Text opens again as you left it, after an update and after every quit: the project, the tabs, where you were in each file, the open folders, the sidebar and the terminal.
 - Find words in all files of a project: “Find in Project…” in the Edit menu, or Shift-Command-F. Results come while you type, grouped by file, and an arrow key, Return or a click shows one in its file. What you haven’t saved yet counts too.
 - The sidebar has tabs for its files and for the search. Shift-Command-E goes back to the files.
