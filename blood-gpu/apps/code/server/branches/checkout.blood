@@ -1,0 +1,107 @@
+/// Gets the folder ready in which a new chat works.
+namespace miso_code.server.branches
+
+/// The chat as it can begin.
+pub struct CheckedOut {
+    /// With the folder where the agent works.
+    pub chat: miso_code.shared.conversation.NewChat
+    /// The folder of the project, if the agent works in a worktree.
+    pub project: str = ""
+    /// What the chat says about its worktree.
+    pub note: str = ""
+}
+
+/// Does what `chat.checkout` says. `data` is the folder of the app. If it fails, the project is as it was.
+pub fn check_out(
+    data: str, chat: miso_code.shared.conversation.NewChat, env: [str]
+) -> CheckedOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CheckoutError } {
+    if chat.checkout is .AsIs { return CheckedOut { chat: chat.clone() } }
+    let g = ProjectGit.open(chat.folder, env) ?? fail CheckoutError { reason: "Git can’t be run in this folder." }
+    match chat.checkout {
+        .AsIs => CheckedOut { chat: chat.clone() }
+        .Switch(name) => {
+            g.switch_branch(name)?
+            CheckedOut { chat: chat.clone() }
+        }
+        .Worktree(start) => g.add_worktree(data, chat, start)?
+    }
+}
+
+/// Git refuses if that would lose anything, and this never insists.
+priv fn ProjectGit.switch_branch(g: ProjectGit, name: str) needs { std.sys.Process } fails { CheckoutError } {
+    let current = g.current_branch()
+    if current == .Some(name.clone()) { return }
+    if current is .None {
+        let only_here = g.read_line(["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes", "--tags"])
+        if only_here != .Some("0") {
+            fail CheckoutError {
+                reason: "The project is at commits that are on no branch. Make a branch of them first, or use a worktree."
+            }
+        }
+    }
+    match try g.change(["switch", "--quiet", "--no-guess", "--no-overwrite-ignore", name.clone()]) {
+        .Ok(_) => {}
+        .Err(error) => fail CheckoutError { reason: switch_error(name, error) }
+    }
+}
+priv fn switch_error(name: str, error: GitChangeError) -> str {
+    if error is .Failed(said) {
+        if said.contains("would be overwritten by") {
+            return "“$name” would overwrite changes that aren’t committed. Commit them first, or use a worktree."
+        }
+        if said.contains("already used by worktree") || said.contains("already checked out at") {
+            return "“$name” is checked out in another worktree. Choose another branch, or use a worktree."
+        }
+        if said.contains("invalid reference") { return "The branch “$name” isn’t there any more." }
+    }
+    "Git can’t switch to “$name”: ${error.error_line()}"
+}
+
+/// A commit, and what a person calls it.
+struct StartCommit { id: str, title: str }
+/// Finds the commit where a worktree starts. The latest one comes from the remote.
+fn ProjectGit.start_commit(
+    g: ProjectGit, start: miso_code.shared.conversation.WorktreeStart
+) -> StartCommit needs { std.sys.Process } fails { CheckoutError } {
+    let (name, title) = match start {
+        .Latest => {
+            let main = g.main_branch(g.refs()) ?? fail CheckoutError {
+                reason: "The project has no remote any more. Choose another start for the worktree."
+            }
+            g.fetch(main)?
+            ("$REMOTE_PREFIX${main.remote}/${main.branch}", "${main.remote}/${main.branch}")
+        }
+        .Current | .LocalChanges => ("HEAD", g.current_branch() ?? "")
+        .Branch(from) => (
+            "${if from.is_remote { REMOTE_PREFIX } else { LOCAL_PREFIX }}${from.name}", from.name.clone()
+        )
+    }
+    let id = g.read_line(["rev-parse", "--verify", "--quiet", "--end-of-options", "$name^{commit}"]) ?? {
+        fail CheckoutError {
+            reason: if name == "HEAD" { "The project has no commits yet, so it can’t have a worktree." } else {
+                "“$title” isn’t there any more. Choose another start for the worktree."
+            }
+        }
+    }
+    StartCommit { title: if title.is_empty() { id[..std.num.min(id.len(), 9)].clone() } else { title }, id }
+}
+priv fn ProjectGit.fetch(g: ProjectGit, main: RemoteBranch) needs { std.sys.Process } fails { CheckoutError } {
+    let RemoteBranch { remote, branch } = main
+    let error = match try g.change([
+        "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", remote.clone()
+        "+$LOCAL_PREFIX$branch:$REMOTE_PREFIX$remote/$branch"
+    ], [], FETCH_TIMEOUT_NS) { .Ok(_) => return, .Err(error) => error }
+    fail CheckoutError { reason: fetch_error("$remote/$branch", error) }
+}
+fn fetch_error(title: str, error: GitChangeError) -> str {
+    let why = match error {
+        .TimedOut => safe_git.RemoteError.Unreachable
+        .Failed(said) => safe_git.remote_error(said)
+    }
+    let what = match why {
+        .SignInNeeded => "Git isn’t signed in there. Sign in once in a terminal, or choose another start."
+        .Unreachable => "The remote can’t be reached. Check the connection, or choose another start."
+        .Other(line) => "$line. Choose another start, or try again."
+    }
+    "The latest $title didn’t arrive. $what"
+}
