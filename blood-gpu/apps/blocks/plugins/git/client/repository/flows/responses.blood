@@ -25,9 +25,9 @@ fn State.switch_repository(mut s: State, root: str) needs { git.shared.repositor
     next.panes = std.mem.replace(mut s.panes, panes.State.new())
     next.panes.go(.Files)
     next.snapshot = std.mem.replace(mut s.snapshot, snapshot.State.new())
-    next.snapshot.forget()
+    next.snapshot.reset()
     next.recent = s.recent.clone()
-    next.lists = lists.State.over(next.snapshot)
+    next.lists = lists.State.from_snapshot(next.snapshot)
     s = move next
     s.start()
 }
@@ -74,18 +74,18 @@ priv fn State.main_panel_content(s: State) -> main_panel.About {
             match one.commit { .Some(id) => .Log(.Commit(id.clone())), .None => .Nothing }
         }
         .Submodules => .Nothing
-        .Local => .Log(.Branch(s.snapshot.refs().branches[i].name.clone()))
+        .Branches => .Log(.Branch(s.snapshot.refs().branches[i].name.clone()))
         .Remotes => .Log(.Remote(s.snapshot.remotes()[i].name.clone()))
         .Tags => .Log(
             .Tag(s.snapshot.refs().tags[i].name.clone())
         ), .Commits => .Commit(s.snapshot.commits()[i].id.clone())
-        .Reflog => .Commit(s.snapshot.steps()[i].commit.clone()), .Stash => .Stash(s.snapshot.stashes()[i].id.clone())
-        .Log | .Clash | .Ran => .Nothing
+        .Reflog => .Commit(s.snapshot.reflog()[i].commit.clone()), .Stash => .Stash(s.snapshot.stashes()[i].id.clone())
+        .BranchLog | .Conflicts | .CommandLog => .Nothing
     }
 }
 /// Shows what is chosen now, if that is something else.
 fn State.update_main_panel(mut s: State) needs { git.shared.repository.Queries } {
-    if !s.main_panel.follow(s.main_panel_content(), !s.snapshot.only_looks()) { return }
+    if !s.main_panel.follow(s.main_panel_content(), !s.snapshot.is_read_only()) { return }
     for old in [RequestPurpose.Patch, RequestPurpose.ConflictedFile, RequestPurpose.Log] {
         s.requests.failed.retain { u => u.purpose != old }
     }
@@ -119,11 +119,13 @@ priv fn State.query_main_panel(mut s: State) needs { git.shared.repository.Queri
 fn State.load_more_commits(mut s: State, t: rows.Tab) needs { git.shared.repository.Queries } {
     let .Some(r) = s.snapshot.repo() else { return }
     let repo = r.clone()
-    if t is .Commits && !s.snapshot.whole() && !s.requests.pending.any({ a => a.purpose is .MoreCommits | .Commits }) {
+    if t is .Commits && !s.snapshot.has_all_commits() && !s.requests.pending.any(
+        { a => a.purpose is .MoreCommits | .Commits }
+    ) {
         s.track_query(git.shared.repository.Queries.log(repo, .Head, s.snapshot.commits().len(), ""), .MoreCommits)
     }
     let about = s.main_panel.of().to_owned()
-    if t is .Log && !s.main_panel.is_whole() && about is .Log(tip) && !s.requests.pending.any(
+    if t is .BranchLog && !s.main_panel.is_whole() && about is .Log(tip) && !s.requests.pending.any(
         { a => a.purpose is .MoreLog | .Log }
     ) {
         s.track_query(git.shared.repository.Queries.log(repo, tip, s.main_panel.commits().len(), ""), .MoreLog)
@@ -161,7 +163,7 @@ pub fn State.on_server_message(mut s: State, h: git.shared.repository.ServerMess
             s.recent = all.clone()
             if s.path.is_empty() && s.snapshot.repo() is .None {
                 if !all.is_empty() { return s.switch_repository(all[0]) }
-                s.snapshot.lack("Choose the folder of one, or press ⌘O.")
+                s.snapshot.set_open_error("Choose the folder of one, or press ⌘O.")
             }
         }
         .Status(_) => {
@@ -190,8 +192,8 @@ pub fn State.on_server_message(mut s: State, h: git.shared.repository.ServerMess
 /// What git says about the repository goes only through here, so that no list shows what was there before. With `adds`
 /// it is the next page of commits.
 fn State.update_snapshot(mut s: State, e: git.shared.repository.Event, adds: bool = false) {
-    s.snapshot.hear(e, adds)
-    s.lists.follow(s.snapshot, e)
+    s.snapshot.apply_event(e, adds)
+    s.lists.update(s.snapshot, e)
 }
 /// The repository was opened, or opened again. Everything in it is asked for.
 priv fn State.on_opened(mut s: State, repo: git.shared.repository.Repo) needs { git.shared.repository.Queries } {
@@ -213,7 +215,7 @@ priv fn State.on_event(
     if e is .RepositoryChanged(r) && s.snapshot.repo() == .Some(r.clone()) { s.refresh() }
     if e is .CommandRan(ran) && !ran.is_read_only {
         s.update_snapshot(e)
-        s.lists.reveal_ran(s.snapshot, now)
+        s.lists.reveal_last_command(s.snapshot, now)
     }
 }
 priv fn State.on_log(mut s: State, purpose: RequestPurpose, e: git.shared.repository.Event, now: u64) {
@@ -233,7 +235,7 @@ priv fn State.on_failed(
     needs { git.shared.repository.Queries } {
     match purpose {
         .Recent => {}
-        .Open => s.snapshot.lack(f.message())
+        .Open => s.snapshot.set_open_error(f.message())
         .Change(_) | .Sync(_) | .Commit(_) | .Restore(_) | .DeleteBackups(_) | .StageThenCommit => {
             s.main_panel.stop(false)
             // It is still where it was, and the person can make room for it.
@@ -263,7 +265,9 @@ priv fn State.show_error(mut s: State, f: git.shared.repository.GitError, mut cm
 /// Reads everything again, and tries once more to hear about changes.
 fn State.try_again(mut s: State) needs { git.shared.repository.Queries } {
     // Another repository can be there by now, and that one has to be opened.
-    if s.snapshot.is_deaf() || s.requests.failed.any({ u => u.purpose is .Status }) { s.start() } else { s.refresh() }
+    if s.snapshot.is_unwatched() || s.requests.failed.any({ u => u.purpose is .Status }) { s.start() } else {
+        s.refresh()
+    }
 }
 priv fn State.on_done(
     mut s: State, purpose: RequestPurpose, kept: Option<git.shared.repository.UndoEntry>, mut cmds: ui.Cmds<Msg>
