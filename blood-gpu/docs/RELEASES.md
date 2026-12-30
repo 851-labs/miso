@@ -28,7 +28,7 @@ Whoever chooses “Snapshot” as the Update Channel in the settings gets the ne
 
 The version is `0.4.1-snapshot.2728`: it leads to 0.4.1, the one after the last release, and is the commit with that number. It is newer than 0.4.0, and 0.4.1 is newer than it. An app on this channel looks every hour, and takes a finished version too when that is newer. On the way back to Stable the snapshot stays until a newer finished version is out, because an older app may not understand its data.
 
-The hourly runs do nothing until the variable `SNAPSHOTS` of the repository is `on`:
+There are none between midnight and 8 in the morning, in the time of California. What changed then is in the first one of the day. The hourly runs do nothing until the variable `SNAPSHOTS` of the repository is `on`:
 
 ```sh
 gh variable set SNAPSHOTS --body on
