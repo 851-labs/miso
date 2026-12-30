@@ -12,7 +12,7 @@ esac
 version=$(cat "$root/apps/$app/VERSION")
 echo "$version" | grep -Eqx '(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}' || { echo "$version is no version" >&2; exit 1; }
 # The app compares its own number with those of the releases.
-inside=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$root/$at")
+inside=$(sed -n 's/^pub const \(APP_\)\{0,1\}VERSION: str = "\(.*\)"$/\2/p' "$root/$at")
 [ "$inside" = "$version" ] || { echo "$at says $inside, and apps/$app/VERSION $version" >&2; exit 1; }
 echo "name=$name"
 echo "version=$version"
