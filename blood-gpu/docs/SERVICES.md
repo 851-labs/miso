@@ -81,12 +81,12 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `git.shared.repository.MergingAndRebasing` | merge a branch, edit the history, bisect, resolve a file in conflict, and continue what git stopped at | `Done`, which can mean stopped at a conflict, or `Failed` |
 | `git.shared.repository.Discarding` | discard the changes, the stash, the branch or the tag that an alert named, and restore it | `Done`, with what restores it |
 | `git.shared.repository.Inbox` | the answers and events of all services of Git, once a turn, and each command that git ran | |
-| `file_explorer.client.view_options.Service` | how a place is shown, keep another view for it, the usual one | the kept views were read, or can't be saved |
+| `file_explorer.client.view_options.ViewOptionsStore` | how a place is shown, save other options for it, the defaults | the saved options were read, or can't be saved |
 | `file_explorer.client.system.QuickLook` | show files, other files, close | an arrow pressed there, the file it went to, its end |
 | `file_explorer.client.system.Clipboard` | copy files, find out whether there are some to paste, and which | |
 | `file_explorer.client.system.Drags` | lift files off a window | how each drag ended |
 | `file_explorer.client.system.Sharing` | offer the ways to share files | whether one was chosen |
-| `file_explorer.client.thumbnails.Service` | where pictures of files come from | the source, which every picture names when it is drawn |
+| `file_explorer.client.thumbnails.Thumbnails` | where pictures of files come from | the source, which every picture names when it is drawn |
 | `miso_code.shared.conversation.ChatService` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 
 ## A worker in another process
@@ -155,7 +155,7 @@ In the File Explorer:
 | The share sheet | `client/panels` in the app | Gives out paths |
 | Opening files and the apps for them | `apps/blocks/plugins/file-explorer/server/browser/mac/user.blood`, in the backend | Would open them on the other Mac, with its apps |
 | Ejecting, the disks and the home in the sidebar, Recents, tags | The backend | Are those of the Mac with the files. That is right, but the sidebar doesn't say so |
-| How each folder is shown, and the settings | `client/views/live` and `pkg/settings/files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
+| How each folder is shown, and the settings | `client/view_options/live` and `pkg/settings/files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
 | The clock and the calendar for the headings of dates | Both | Rows are sorted under headings where the files are, by the time zone there |
 | Starting the backend | `remote.Program` in the app | Starts a program of this Mac. `remote.Connection.handshake` takes any descriptor, but nothing encrypts it or asks who is there, and only a closed connection counts as lost, not a silent one |
 

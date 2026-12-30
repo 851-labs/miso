@@ -1,91 +1,95 @@
-/// The service of views with a file behind it. Provide it on the thread that has the windows:
+/// The store of view options with a file behind it. Provide it on the thread that has the windows:
 ///
-///     let (line, way) = file_explorer.client.views.live.line()
-///     provide { file_explorer.client.views.live.Views(file_explorer.client.views.live.ViewsLink.new(line)) } { .. }
+///     let (client_end, worker_end) = file_explorer.client.view_options.live.open_channel()
+///     let client = file_explorer.client.view_options.live.ViewOptionsClient.new(client_end)
+///     provide { file_explorer.client.view_options.live.SavedOptions(client) } { .. }
 ///
-/// `file_explorer.client.view_options.live.serve(way, folder)` runs in the background meanwhile. `line.close(move way)`
-/// ends it.
+/// `file_explorer.client.view_options.live.run_worker(worker_end, folder)` runs in the background meanwhile.
+/// `client_end.close(move worker_end)` ends it.
 namespace file_explorer.client.view_options.live
 
-/// What the task with the file is told.
-pub enum Job {
-    Load, Save(file_explorer.client.view_options.Kept)
+/// A request to the task with the file.
+pub enum FileRequest {
+    Load, Save(file_explorer.client.view_options.SavedViewOptions)
     /// The app quits: says when everything before this is done.
-    Settle { round: u64 }
+    Flush { flush_id: u64 }
 }
-/// What it says to that.
-pub enum Answer {
-    Loaded(file_explorer.client.view_options.Kept)
+/// Its answer.
+pub enum FileResponse {
+    Loaded(file_explorer.client.view_options.SavedViewOptions)
     /// Nobody can read what is in the file. The next change replaces it.
-    Damaged
+    Corrupt
     /// The file may be fine, but it can't be read now. Nothing replaces it until it was read.
-    Unread
+    ReadFailed
     Saved, NotSaved
 }
 
-/// The two ends: one for `ViewsLink.new`, the other for `serve`.
-pub fn line() -> (worker.ClientEnd<Job, Answer>, std.sync.Channel<worker.WorkerEnd<Job, Answer>>) {
-    worker.open<Job, Answer>()
+/// The two ends: one for `ViewOptionsClient.new`, the other for `run_worker`.
+pub fn open_channel() -> (
+    worker.ClientEnd<FileRequest, FileResponse>, std.sync.Channel<worker.WorkerEnd<FileRequest, FileResponse>>
+) {
+    worker.open<FileRequest, FileResponse>()
 }
 
-/// All views are in memory, so an answer never waits. The file follows, at most one save at a time.
-pub struct ViewsLink {
-    priv line: worker.ClientEnd<Job, Answer>
-    priv kept: file_explorer.client.view_options.Kept = file_explorer.client.view_options.Kept {}
-    /// Nothing is written before the file was read, or old views would be lost.
-    priv file: File = .Asked
-    priv changed: bool = false
-    priv usual_changed: bool = false
-    priv saves: bool = false
+/// All options are in memory, so an answer never waits. The file follows, at most one save at a time.
+pub struct ViewOptionsClient {
+    priv client_end: worker.ClientEnd<FileRequest, FileResponse>
+    priv options: file_explorer.client.view_options.SavedViewOptions =
+        file_explorer.client.view_options.SavedViewOptions {}
+    /// Nothing is written before the file was read, or what is in it would be lost.
+    priv file_state: FileState = .Loading
+    priv has_changes: bool = false
+    priv has_new_defaults: bool = false
+    priv is_saving: bool = false
     /// The last save failed, and nothing has changed since.
-    priv failed: bool = false
+    priv has_failed: bool = false
 }
-/// `Refused`: it couldn't be read. The next change tries again.
-@derive(Copy, Eq) priv enum File { Asked, Refused, Known }
-pub fn ViewsLink.new(line: worker.ClientEnd<Job, Answer>) -> ViewsLink {
-    line.send(.Load, { _ => .Unread })
-    ViewsLink { line: line.clone() }
+/// `ReadFailed`: it couldn't be read. The next change tries again.
+@derive(Copy, Eq) priv enum FileState { Loading, ReadFailed, Loaded }
+pub fn ViewOptionsClient.new(client_end: worker.ClientEnd<FileRequest, FileResponse>) -> ViewOptionsClient {
+    client_end.send(.Load, { _ => .ReadFailed })
+    ViewOptionsClient { client_end: client_end.clone() }
 }
-priv fn ViewsLink.save(mut a: ViewsLink) {
-    if !a.changed || a.saves || a.file is .Asked { return }
-    if a.file is .Refused {
-        a.file = .Asked
-        a.line.send(.Load, { _ => .Unread })
+priv fn ViewOptionsClient.save(mut a: ViewOptionsClient) {
+    if !a.has_changes || a.is_saving || a.file_state is .Loading { return }
+    if a.file_state is .ReadFailed {
+        a.file_state = .Loading
+        a.client_end.send(.Load, { _ => .ReadFailed })
         return
     }
-    a.changed = false
-    a.failed = false
-    a.saves = true
-    a.line.send(.Save(a.kept.clone()), { _ => .NotSaved })
+    a.has_changes = false
+    a.has_failed = false
+    a.is_saving = true
+    a.client_end.send(.Save(a.options.clone()), { _ => .NotSaved })
 }
-priv fn ViewsLink.take(mut a: ViewsLink) -> Vec<file_explorer.client.view_options.News> {
-    let out: Vec<file_explorer.client.view_options.News> = []
-    for answer in move a.line.take_events() {
+priv fn ViewOptionsClient.take_events(mut a: ViewOptionsClient) -> Vec<file_explorer.client.view_options.StoreEvent> {
+    let out: Vec<file_explorer.client.view_options.StoreEvent> = []
+    for answer in move a.client_end.take_events() {
         match move answer {
             .Loaded(old) => {
-                a.file = .Known
-                a.kept.under(move old, a.usual_changed)
+                a.file_state = .Loaded
+                a.options.merge_loaded(move old, a.has_new_defaults)
                 out.push(.Loaded)
             }
-            .Damaged => {
-                a.file = .Known
+            .Corrupt => {
+                a.file_state = .Loaded
                 out.push(.Loaded)
             }
-            .Unread => {
-                a.file = .Refused
-                if a.changed {
-                    a.changed = false
-                    a.failed = true
+            .ReadFailed => {
+                a.file_state = .ReadFailed
+                if a.has_changes {
+                    a.has_changes = false
+                    a.has_failed = true
                     out.push(.NotSaved)
                 }
             }
             .Saved => {
-                a.saves = false
+                a.is_saving = false
                 out.push(.Saved)
             }
             .NotSaved => {
-                a.saves = false
-                a.failed = true
+                a.is_saving = false
+                a.has_failed = true
                 out.push(.NotSaved)
             }
         }
@@ -93,66 +97,74 @@ priv fn ViewsLink.take(mut a: ViewsLink) -> Vec<file_explorer.client.view_option
     a.save()
     out
 }
-priv fn ViewsLink.saving(a: ViewsLink) -> file_explorer.client.view_options.Saving {
-    if a.changed || a.saves { .Waits } else if a.failed { .Failed } else { .Done }
+priv fn ViewOptionsClient.save_status(a: ViewOptionsClient) -> file_explorer.client.view_options.SaveStatus {
+    if a.has_changes || a.is_saving { .Pending } else if a.has_failed { .Failed } else { .Done }
 }
-priv fn ViewsLink.settle(mut a: ViewsLink, until: u64) -> bool needs { std.sys.Clock } {
-    if !a.line.flush(until, { round => .Settle { round } }) { return false }
-    // What was read or written until now is in, and what changed meanwhile goes out. Nobody is left to hear the news.
-    let _ = a.take()
+priv fn ViewOptionsClient.flush(mut a: ViewOptionsClient, deadline_ms: u64) -> bool needs { std.sys.Clock } {
+    if !a.client_end.flush(deadline_ms, { flush_id => .Flush { flush_id } }) { return false }
+    // What was read or written until now is in, and what changed meanwhile goes out. Nobody needs the events any more.
+    let _ = a.take_events()
     // The file may have to be read once more before it is written.
     for _ in 0..2 {
-        if !a.changed && !a.saves { break }
-        if !a.line.flush(until, { round => .Settle { round } }) { return false }
-        let _ = a.take()
+        if !a.has_changes && !a.is_saving { break }
+        if !a.client_end.flush(deadline_ms, { flush_id => .Flush { flush_id } }) { return false }
+        let _ = a.take_events()
     }
-    a.saving() is .Done
+    a.save_status() is .Done
 }
 
 /// For whoever runs the app, and for no window.
-pub service Works {
-    /// Waits until every change so far is saved, but not after `until`, in the clock's milliseconds. Returns whether it
-    /// is.
-    fn settle(until: u64) -> bool
+pub service Shutdown {
+    /// Waits until every change so far is saved, but not after `deadline_ms`, in the clock's milliseconds. Returns
+    /// whether it is.
+    fn flush(deadline_ms: u64) -> bool
 }
 
-pub layer Views(move start: ViewsLink): file_explorer.client.view_options.Service, Works needs { std.sys.Clock } {
-    let held: Mutex<ViewsLink> = std.sync.Mutex.new(move start)
-    fn of(at: file_explorer.shared.browser.Location) -> Option<file_explorer.client.view_options.View> {
-        held.with { mut a => a.kept.of(at) }
+pub layer SavedOptions(
+    move start: ViewOptionsClient
+): file_explorer.client.view_options.ViewOptionsStore, Shutdown needs { std.sys.Clock } {
+    let client: Mutex<ViewOptionsClient> = std.sync.Mutex.new(move start)
+    fn options_for(
+        location: file_explorer.shared.browser.Location) -> Option<file_explorer.client.view_options.ViewOptions> {
+        client.with { mut a => a.options.options_for(location) }
     }
-    fn usual() -> file_explorer.client.view_options.View { held.with { mut a => a.kept.usual.clone() } }
-    fn keep(at: file_explorer.shared.browser.Location, view: file_explorer.client.view_options.View) {
-        held.with { mut a =>
-            a.kept.keep(at, view)
-            a.changed = true
+    fn defaults() -> file_explorer.client.view_options.ViewOptions {
+        client.with { mut a => a.options.defaults.clone() }
+    }
+    fn save(location: file_explorer.shared.browser.Location, options: file_explorer.client.view_options.ViewOptions) {
+        client.with { mut a =>
+            a.options.save(location, options)
+            a.has_changes = true
         }
     }
-    fn set_usual(view: file_explorer.client.view_options.View) {
-        held.with { mut a =>
-            a.kept.usual = view.clone()
-            a.changed = true
-            a.usual_changed = true
+    fn set_defaults(options: file_explorer.client.view_options.ViewOptions) {
+        client.with { mut a =>
+            a.options.defaults = options.clone()
+            a.has_changes = true
+            a.has_new_defaults = true
         }
     }
-    fn seats(at: file_explorer.shared.browser.Location) -> Vec<file_explorer.client.view_options.Seat> {
-        held.with { mut a => a.kept.seats(at) }
+    fn icon_positions(
+        location: file_explorer.shared.browser.Location) -> Vec<file_explorer.client.view_options.IconPosition> {
+        client.with { mut a => a.options.icon_positions(location) }
     }
-    fn seat(at: file_explorer.shared.browser.Location, seats: Vec<file_explorer.client.view_options.Seat>) {
-        held.with { mut a =>
-            a.kept.seat(at, seats)
-            a.changed = true
+    fn set_icon_positions(
+        location: file_explorer.shared.browser.Location, positions: Vec<file_explorer.client.view_options.IconPosition>
+    ) {
+        client.with { mut a =>
+            a.options.set_icon_positions(location, positions)
+            a.has_changes = true
         }
     }
-    fn moved(by: file_explorer.shared.browser.Outcome) {
-        held.with { mut a =>
-            let before = a.kept.clone()
-            a.kept.moved(by)
-            if a.kept != before { a.changed = true }
+    fn on_files_moved(by: file_explorer.shared.browser.Outcome) {
+        client.with { mut a =>
+            let before = a.options.clone()
+            a.options.on_files_moved(by)
+            if a.options != before { a.has_changes = true }
         }
     }
-    fn take() -> Vec<file_explorer.client.view_options.News> { held.with { mut a => a.take() } }
-    fn saving() -> file_explorer.client.view_options.Saving { held.with { mut a => a.saving() } }
-    fn save_again() { held.with { mut a => if a.failed { a.changed = true } } }
-    fn settle(until: u64) -> bool { held.with { mut a => a.settle(until) } }
+    fn take_events() -> Vec<file_explorer.client.view_options.StoreEvent> { client.with { mut a => a.take_events() } }
+    fn save_status() -> file_explorer.client.view_options.SaveStatus { client.with { mut a => a.save_status() } }
+    fn retry_save() { client.with { mut a => if a.has_failed { a.has_changes = true } } }
+    fn flush(deadline_ms: u64) -> bool { client.with { mut a => a.flush(deadline_ms) } }
 }

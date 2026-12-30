@@ -3,155 +3,157 @@ namespace file_explorer.client.browser.jobs
 
 /// A job that runs for this browser.
 struct Job {
-    ticket: core.RequestId
+    request_id: core.RequestId
     /// What the menu says after "Undo".
     title: str
-    then: file_explorer.client.browser.job_requests.Then = .Choose
+    on_done: file_explorer.client.browser.job_requests.AfterJob = .Select
     progress: file_explorer.shared.browser.Progress = file_explorer.shared.browser.Progress {}
     /// A window that is gone began it, so its trouble says what it was.
-    is_older: bool = false
-    seen: Seen = .Not
+    is_adopted: bool = false
+    visibility: JobVisibility = .New
 }
-/// `Since` the first frame after it began, and `Late` once it takes long enough to be shown.
-@derive(Copy, Eq) enum Seen { Not, Since(u64), Late }
+/// `Waiting` the first frame after it began, and `Late` once it takes long enough to be shown.
+@derive(Copy, Eq) enum JobVisibility { New, Waiting(u64), Visible }
 
 pub enum Msg {
     /// Jobs began, and one may have taken long enough to be shown.
-    Seen, Late
+    Drawn, ShowProgress
     Stop(core.RequestId)
     /// The answer to a job that found something in the way.
-    Question(QuestionMsg)
+    Conflict(ConflictMsg)
 }
 pub struct State {
-    priv all: Vec<Job> = []
-    priv past: file_explorer.shared.browser.UndoHistory = file_explorer.shared.browser.UndoHistory.new()
-    priv questions: Questions = Questions.new()
+    priv running: Vec<Job> = []
+    priv undo_history: file_explorer.shared.browser.UndoHistory = file_explorer.shared.browser.UndoHistory.new()
+    priv conflicts: ConflictDialog = ConflictDialog.new()
 }
 pub fn State.new() -> State { State {} }
 /// `seen` has every file that it is about as somebody saw it.
 pub fn State.begin(
-    mut s: State, wish: file_explorer.client.browser.job_requests.Wish
+    mut s: State, request: file_explorer.client.browser.job_requests.JobRequest
     seen: Vec<file_explorer.shared.browser.FileVersion>
 ) needs { file_explorer.shared.browser.Jobs } {
-    s.watch(file_explorer.shared.browser.Jobs.start(wish.work, seen, wish.title), wish.title, wish.then)
+    s.track(
+        file_explorer.shared.browser.Jobs.start(request.action, seen, request.title), request.title, request.on_done
+    )
 }
 /// A job that somebody else began goes on here.
-pub fn State.watch(
-    mut s: State, ticket: core.RequestId, title: str, then: file_explorer.client.browser.job_requests.Then
+pub fn State.track(
+    mut s: State, request_id: core.RequestId, title: str, then: file_explorer.client.browser.job_requests.AfterJob
 ) {
-    s.all.push(Job { ticket, title: title.clone(), then })
+    s.running.push(Job { request_id, title: title.clone(), on_done: then })
 }
-pub fn State.is_empty(s: State) -> bool { s.all.is_empty() }
+pub fn State.is_empty(s: State) -> bool { s.running.is_empty() }
 /// Something is in the way of a job, and the person has to say what happens.
-pub fn State.is_asking(s: State) -> bool { s.questions.is_open() }
+pub fn State.has_open_conflict(s: State) -> bool { s.conflicts.is_open() }
 /// Those that aren't done, with their names.
-pub fn State.unfinished(s: State) -> Vec<(core.RequestId, str)> { [(j.ticket, j.title.clone()) for j in s.all] }
+pub fn State.unfinished(s: State) -> Vec<(core.RequestId, str)> { [(j.request_id, j.title.clone()) for j in s.running] }
 /// Ends all of them.
 pub fn State.stop(mut s: State) needs { file_explorer.shared.browser.Jobs } {
-    for j in s.all { file_explorer.shared.browser.Jobs.stop(j.ticket) }
-    s.all = []
+    for j in s.running { file_explorer.shared.browser.Jobs.stop(j.request_id) }
+    s.running = []
 }
 
 /// What Undo takes back, or Redo does again. Nothing if there is nothing.
-pub fn State.next(s: State, back: bool) -> Option<str> {
-    let deed = (if back { s.past.undo() } else { s.past.redo() })?
+pub fn State.undo_title(s: State, back: bool) -> Option<str> {
+    let deed = (if back { s.undo_history.undo() } else { s.undo_history.redo() })?
     .Some(deed.title.clone())
 }
 /// Whether that can be done now. One goes after the other.
-pub fn State.can_step(s: State, back: bool) -> bool { !s.past.is_running() && s.next(back) is .Some(_) }
-pub fn State.step(mut s: State, back: bool) needs { file_explorer.shared.browser.Jobs } {
-    let deed = (if back { s.past.undo() } else { s.past.redo() }) ?? return
+pub fn State.can_undo(s: State, back: bool) -> bool { !s.undo_history.is_running() && s.undo_title(back) is .Some(_) }
+pub fn State.undo(mut s: State, back: bool) needs { file_explorer.shared.browser.Jobs } {
+    let deed = (if back { s.undo_history.undo() } else { s.undo_history.redo() }) ?? return
     let title = "${if back { "Undo" } else { "Redo" }} ${deed.title}"
     let job = file_explorer.shared.browser.Jobs.start(.Undo(deed.job), [], title)
-    s.past.start(job, back)
-    s.watch(job, title, .Choose)
+    s.undo_history.start(job, back)
+    s.track(job, title, .Select)
 }
 /// Nothing of before can be taken back, for tests of the browser.
-pub fn State.forget(mut s: State) { s.past = file_explorer.shared.browser.UndoHistory.new() }
+pub fn State.clear_undo_history(mut s: State) { s.undo_history = file_explorer.shared.browser.UndoHistory.new() }
 
 /// Whether its jobs can go on in another browser. One that waits for an answer stays, and so does an Undo, which is
 /// about what was done here.
-pub fn State.hands_over(s: State) -> bool { s.questions.waiting.is_empty() && !s.past.is_running() }
+pub fn State.can_transfer(s: State) -> bool { s.conflicts.queue.is_empty() && !s.undo_history.is_running() }
 /// Its jobs go on in `to`, which gets their Undo.
-pub fn State.hand_over(mut s: State, mut to: State) {
-    if !s.hands_over() { return }
+pub fn State.transfer(mut s: State, mut to: State) {
+    if !s.can_transfer() { return }
     // Nobody there waits to see the new files chosen.
-    for j in std.mem.take(mut s.all) { to.all.push(Job { then: .Nothing, ..j.clone() }) }
+    for j in std.mem.take(mut s.running) { to.running.push(Job { on_done: .Nothing, ..j.clone() }) }
 }
 
 /// A job of a window that is gone goes on here, with its questions and its Undo.
-pub fn State.take_up(mut s: State, job: core.RequestId, title: str) {
-    s.all.push(Job { ticket: job, title: title.clone(), then: .Nothing, is_older: true })
+pub fn State.adopt(mut s: State, job: core.RequestId, title: str) {
+    s.running.push(Job { request_id: job, title: title.clone(), on_done: .Nothing, is_adopted: true })
 }
 /// These go on without a window, so `stop` doesn't end them.
-pub fn State.let_go(mut s: State, goes: Vec<core.RequestId>) { s.all.retain { j => !goes.contains(j.ticket) } }
+pub fn State.detach(mut s: State, goes: Vec<core.RequestId>) { s.running.retain { j => !goes.contains(j.request_id) } }
 
-/// A job is over. `trouble` says what went wrong.
-pub struct Done { pub then: file_explorer.client.browser.job_requests.Then, pub trouble: Option<str> }
+/// A job is over. `error` says what went wrong.
+pub struct FinishedJob { pub on_done: file_explorer.client.browser.job_requests.AfterJob, pub error: Option<str> }
 /// Nothing if the event was for somebody else, and nothing inside if the job goes on.
-pub fn State.hear(
+pub fn State.on_server_message(
     mut s: State, h: file_explorer.shared.browser.ServerMessage, mut cmds: ui.Cmds<Msg>
-) -> Option<Option<Done>> {
-    let ticket = h.request_id?
-    let at = s.all.find_index({ j => j.ticket == ticket })?
-    if h.event is .Progress(p) { s.all[at].progress = p.clone() }
-    if h.event is .ConflictFound(c) { s.questions.ask(ticket, c) }
+) -> Option<Option<FinishedJob>> {
+    let request_id = h.request_id?
+    let at = s.running.find_index({ j => j.request_id == request_id })?
+    if h.event is .Progress(p) { s.running[at].progress = p.clone() }
+    if h.event is .ConflictFound(c) { s.conflicts.add(request_id, c) }
     let .JobFinished(o) = h.event else { return .Some(.None) }
-    let job = s.all.try_remove(at)?
-    s.questions.forget(ticket, mut cmds)
-    if !s.past.finish(ticket, o) { s.past.add(ticket, job.title, o) }
-    .Some(.Some(Done { then: job.then, trouble: job.trouble_words(o) }))
+    let job = s.running.try_remove(at)?
+    s.conflicts.remove_job(request_id, mut cmds)
+    if !s.undo_history.finish(request_id, o) { s.undo_history.add(request_id, job.title, o) }
+    .Some(.Some(FinishedJob { on_done: job.on_done, error: job.error_text(o) }))
 }
-priv fn Job.trouble_words(j: Job, o: file_explorer.shared.browser.Outcome) -> Option<str> {
+priv fn Job.error_text(j: Job, o: file_explorer.shared.browser.Outcome) -> Option<str> {
     if o.errors.is_empty() { return .None }
     let t: view file_explorer.shared.browser.FileError = o.errors[0]
     let more = if o.errors.len() > 1 { " ${o.errors.len() - 1} more had trouble too." } else { "" }
-    let what = if j.is_older { "“${j.title}”: " } else { "" }
-    let of = file_explorer.client.browser.formatting.named([t.path.clone()])
-    .Some("$what${file_explorer.client.browser.formatting.fault_words(t.reason, of)}$more")
+    let what = if j.is_adopted { "“${j.title}”: " } else { "" }
+    let of = file_explorer.client.browser.formatting.quoted_names([t.path.clone()])
+    .Some("$what${file_explorer.client.browser.formatting.error_message(t.reason, of)}$more")
 }
 pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { file_explorer.shared.browser.Jobs } {
     match msg {
-        .Seen => s.time(mut cmds)
-        .Late => s.show_late(cmds.now())
+        .Drawn => s.start_timers(mut cmds)
+        .ShowProgress => s.show_slow_jobs(cmds.now())
         .Stop(job) => file_explorer.shared.browser.Jobs.stop(job)
-        .Question(m) => s.questions.on(m, mut cmds)
+        .Conflict(m) => s.conflicts.on(m, mut cmds)
     }
 }
 
 /// Most are done before anybody could read about them.
-priv const LATE_MS: i64 = 500
-priv const JOB: f32 = 46.0
-priv const JOBS_MOST: u64 = 3
+priv const PROGRESS_DELAY_MS: i64 = 500
+priv const JOB_HEIGHT: f32 = 46.0
+priv const MAX_VISIBLE_JOBS: u64 = 3
 
 /// Every job is seen by the first draw after it began.
-priv fn State.see(s: State, mut v: ui.View<Msg>) {
-    if s.all.any({ j => j.seen is .Not }) { v.tell(.Seen) }
+priv fn State.report_drawn(s: State, mut v: ui.View<Msg>) {
+    if s.running.any({ j => j.visibility is .New }) { v.tell(.Drawn) }
 }
-priv fn State.time(mut s: State, mut cmds: ui.Cmds<Msg>) {
+priv fn State.start_timers(mut s: State, mut cmds: ui.Cmds<Msg>) {
     let new = false
-    for i in 0..s.all.len() {
-        if !(s.all[i].seen is .Not) { continue }
-        s.all[i].seen = .Since(cmds.now())
+    for i in 0..s.running.len() {
+        if !(s.running[i].visibility is .New) { continue }
+        s.running[i].visibility = .Waiting(cmds.now())
         new = true
     }
-    if new { cmds.after(std.time.millis(LATE_MS), .Late) }
+    if new { cmds.after(std.time.millis(PROGRESS_DELAY_MS), .ShowProgress) }
 }
-priv fn State.show_late(mut s: State, now: u64) {
-    for i in 0..s.all.len() {
-        let .Since(t) = s.all[i].seen else { continue }
-        if now + 50_000_000 >= t + LATE_MS.to_u64() * 1_000_000 { s.all[i].seen = .Late }
+priv fn State.show_slow_jobs(mut s: State, now: u64) {
+    for i in 0..s.running.len() {
+        let .Waiting(t) = s.running[i].visibility else { continue }
+        if now + 50_000_000 >= t + PROGRESS_DELAY_MS.to_u64() * 1_000_000 { s.running[i].visibility = .Visible }
     }
 }
 pub fn State.height(s: State) -> f32 {
-    std.num.min(s.all.filter({ j => j.seen is .Late }).len(), JOBS_MOST).to_f32() * JOB
+    std.num.min(s.running.filter({ j => j.visibility is .Visible }).len(), MAX_VISIBLE_JOBS).to_f32() * JOB_HEIGHT
 }
 /// "3 of 12, 1.2 MB of 5 MB".
-fn Job.words(j: Job) -> str {
+priv fn Job.progress_text(j: Job) -> str {
     let p: view file_explorer.shared.browser.Progress = j.progress
     let words = if p.total_items > 1 {
-        let all = file_explorer.client.browser.formatting.grouped(p.total_items)
-        "${file_explorer.client.browser.formatting.grouped(p.items)} of $all"
+        let all = file_explorer.client.browser.formatting.with_separators(p.total_items)
+        "${file_explorer.client.browser.formatting.with_separators(p.items)} of $all"
     } else {
         ""
     }
@@ -161,11 +163,11 @@ fn Job.words(j: Job) -> str {
 }
 pub fn State.draw(s: State, w: f32, p: kit.Palette, mut v: ui.View<Msg>) {
     let y: f32 = 0.0
-    for i in 0..s.all.len() {
-        let j: view Job = s.all[i]
-        if !(j.seen is .Late) || y >= JOB * JOBS_MOST.to_f32() { continue }
-        kit.place(mut v, "job $i", ui.Rect.new(0.0, y, w, JOB)) { mut v => draw_job(j, w, p, mut v) }
-        y += JOB
+    for i in 0..s.running.len() {
+        let j: view Job = s.running[i]
+        if !(j.visibility is .Visible) || y >= JOB_HEIGHT * MAX_VISIBLE_JOBS.to_f32() { continue }
+        kit.place(mut v, "job $i", ui.Rect.new(0.0, y, w, JOB_HEIGHT)) { mut v => draw_job(j, w, p, mut v) }
+        y += JOB_HEIGHT
     }
 }
 priv fn draw_job(j: Job, w: f32, p: kit.Palette, mut v: ui.View<Msg>) {
@@ -177,7 +179,7 @@ priv fn draw_job(j: Job, w: f32, p: kit.Palette, mut v: ui.View<Msg>) {
     let room = std.num.max(1.0, w - stop - 36.0)
     let line = p.line_height(.Subheadline)
     let font = p.font(.Subheadline)
-    let far = j.words()
+    let far = j.progress_text()
     let wide = std.num.min(v.measure_text(far, font) + 1.0, room / 2.0)
     let title = kit.truncate(mut v, j.title, font, room - wide - 12.0, .Middle)
     kit.place_text(mut v, "title", title, ui.Rect.new(12.0, 8.0, room - wide - 12.0, line), font, p.label)
@@ -188,25 +190,25 @@ priv fn draw_job(j: Job, w: f32, p: kit.Palette, mut v: ui.View<Msg>) {
         kit.progress(mut v, "progress", j.title, share, kit.Progress { w: room }, p)
     }
     let h = p.height(.Small)
-    kit.place(mut v, "end", ui.Rect.new(w - 12.0 - stop, (JOB - h) / 2.0, stop, h)) { mut v =>
-        kit.button(mut v, "stop", "Stop", b, p, .Stop(j.ticket))
+    kit.place(mut v, "end", ui.Rect.new(w - 12.0 - stop, (JOB_HEIGHT - h) / 2.0, stop, h)) { mut v =>
+        kit.button(mut v, "stop", "Stop", b, p, .Stop(j.request_id))
     }
 }
 /// What the status at the bottom says while a job runs.
-pub fn State.status(s: State) -> Option<str> {
-    if s.all.is_empty() { return .None }
-    let j: view Job = s.all[0]
+pub fn State.status_text(s: State) -> Option<str> {
+    if s.running.is_empty() { return .None }
+    let j: view Job = s.running[0]
     let of = if j.progress.total_items > 1 {
-        " (${j.progress.items} of ${file_explorer.client.browser.formatting.grouped(j.progress.total_items)})"
+        " (${j.progress.items} of ${file_explorer.client.browser.formatting.with_separators(j.progress.total_items)})"
     } else {
         ""
     }
     .Some("${j.title}$of…")
 }
-/// What goes over everything in the window: the question of the job that waits. `deletes` as in `choices`.
+/// What goes over everything in the window: the question of the job that waits. `deletes` as in `available_choices`.
 pub fn State.draw_over(
     s: State, clock: file_explorer.shared.browser.Clock, deletes: bool, p: kit.Palette, mut v: ui.View<Msg>
 ) {
-    s.questions.draw(clock, deletes, p, mut v)
-    s.see(mut v)
+    s.conflicts.draw(clock, deletes, p, mut v)
+    s.report_drawn(mut v)
 }
