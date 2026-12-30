@@ -3,67 +3,73 @@
 ///     let (line, way) = settings.files.line()
 ///     provide { settings.files.Settings(settings.files.SettingsLink.new(line)) } { .. }
 ///
-/// `settings.files.serve(way, folder)` runs in the background meanwhile, with the app's own folder.
+/// `settings.files.run_worker(way, folder)` runs in the background meanwhile, with the app's own folder.
 /// `line.close(move way)` ends it.
 namespace settings.files
 
 priv enum Job {
-    Follow(Option<str>), Change(settings.Location, Vec<settings.Change>)
-    Write { place: settings.Location, text: str, was: str }
+    WatchProject(Option<str>), ChangeValues(settings.Location, Vec<settings.Change>)
+    ReplaceText { location: settings.Location, text: str, expected_text: str }
     /// The app quits: says when everything before this is done.
-    Settle { round: u64 }
+    Flush { flush_id: u64 }
 }
-pub struct Asked { priv ticket: core.RequestId, priv job: Job }
+pub struct Request { priv request_id: core.RequestId, priv job: Job }
 
-pub fn line() -> (
-    worker.ClientEnd<Asked, settings.Update>
-    std.sync.Channel<worker.WorkerEnd<Asked, settings.Update>>
-) { worker.open<Asked, settings.Update>() }
+pub fn open_channel() -> (
+    worker.ClientEnd<Request, settings.Update>
+    std.sync.Channel<worker.WorkerEnd<Request, settings.Update>>
+) { worker.open<Request, settings.Update>() }
 
-pub struct SettingsLink {
-    priv line: worker.ClientEnd<Asked, settings.Update>
-    priv made: u64 = 0
+pub struct SettingsClient {
+    priv client_end: worker.ClientEnd<Request, settings.Update>
+    priv last_request_id: u64 = 0
 }
-pub fn SettingsLink.new(line: worker.ClientEnd<Asked, settings.Update>) -> SettingsLink {
-    SettingsLink { line: line.clone() }
+pub fn SettingsClient.new(line: worker.ClientEnd<Request, settings.Update>) -> SettingsClient {
+    SettingsClient { client_end: line.clone() }
 }
-priv fn SettingsLink.ask(mut a: SettingsLink, move job: Job) -> core.RequestId {
-    a.made += 1
-    let ticket = core.RequestId.new(a.made)
-    a.line.send(Asked { ticket, job: move job }, { late => late.refused() })
-    ticket
+priv fn SettingsClient.send_request(mut a: SettingsClient, move job: Job) -> core.RequestId {
+    a.last_request_id += 1
+    let request_id = core.RequestId.new(a.last_request_id)
+    a.client_end.send(Request { request_id, job: move job }, { late => late.refusal_update() })
+    request_id
 }
 /// The answer to one that found no room.
-fn Asked.refused(a: Asked) -> settings.Update {
-    let place: settings.Location = match a.job {
-        .Change(place, _) | .Write { place, .. } => place.clone()
+fn Request.refusal_update(a: Request) -> settings.Update {
+    let location: settings.Location = match a.job {
+        .ChangeValues(location, _) | .ReplaceText { location, .. } => location.clone()
         // They don't go with `send`.
-        .Follow(_) | .Settle { .. } => .User
+        .WatchProject(_) | .Flush { .. } => .User
     }
-    settings.Update { request_id: .Some(a.ticket), location: move place, event: .Failed(.QueueFull) }
+    settings.Update { request_id: .Some(a.request_id), location: move location, event: .Failed(.QueueFull) }
 }
 
 /// For whoever runs the app, and for no window.
-pub service Works {
-    /// Waits until every change so far is saved, but not after `until`, in the clock's milliseconds. Returns whether it
-    /// is.
-    fn settle(until: u64) -> bool
+pub service SettingsFlush {
+    /// Waits until every change so far is saved, but not after `deadline_ms`, in the clock's milliseconds. Returns
+    /// whether it is.
+    fn flush(deadline_ms: u64) -> bool
 }
 
-pub layer Settings(move start: SettingsLink): settings.SettingsFiles, Works needs { std.sys.Clock } {
-    let held: Mutex<SettingsLink> = std.sync.Mutex.new(move start)
+pub layer NativeSettingsFiles(
+    move start: SettingsClient
+): settings.SettingsFiles, SettingsFlush needs { std.sys.Clock } {
+    let held: Mutex<SettingsClient> = std.sync.Mutex.new(move start)
     fn watch_project(project: Option<str>) {
-        let job = Asked { ticket: .new(0), job: .Follow(project.clone()) }
-        held.with { mut a => a.line.send_latest(move job, { old => old.job is .Follow(_) }) }
+        let job = Request { request_id: .new(0), job: .WatchProject(project.clone()) }
+        held.with { mut a => a.client_end.send_latest(move job, { old => old.job is .WatchProject(_) }) }
     }
-    fn change_values(place: settings.Location, changes: Vec<settings.Change>) -> core.RequestId {
-        held.with { mut a => a.ask(.Change(place.clone(), changes.clone())) }
+    fn change_values(location: settings.Location, changes: Vec<settings.Change>) -> core.RequestId {
+        held.with { mut a => a.send_request(.ChangeValues(location.clone(), changes.clone())) }
     }
-    fn replace_text(place: settings.Location, text: str, was: str) -> core.RequestId {
-        held.with { mut a => a.ask(.Write { place: place.clone(), text: text.clone(), was: was.clone() }) }
+    fn replace_text(location: settings.Location, text: str, was: str) -> core.RequestId {
+        held.with { mut a =>
+            a.send_request(.ReplaceText { location: location.clone(), text: text.clone(), expected_text: was.clone() })
+        }
     }
-    fn take_updates() -> Vec<settings.Update> { held.with { mut a => a.line.take_events() } }
-    fn settle(until: u64) -> bool {
-        held.with { mut a => a.line.flush(until, { round => Asked { ticket: .new(0), job: .Settle { round } } }) }
+    fn take_updates() -> Vec<settings.Update> { held.with { mut a => a.client_end.take_events() } }
+    fn flush(deadline_ms: u64) -> bool {
+        held.with { mut a => a.client_end.flush(
+            deadline_ms, { round => Request { request_id: .new(0), job: .Flush { flush_id: round } } }
+        ) }
     }
 }
