@@ -25,7 +25,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/rows` for the rows of their window, and `pkg/settings/window` for a whole window with pages, a search and the keys |
 | The files of a project, for Miso Text | `apps/text/shared/project`, and `apps/text/server` for the program that reads and saves them. Its windows are `apps/text/client` |
 | The icons of files, the tiles beside the pages of the settings, the marks of the harnesses and our own symbols | `tools/icons`, which draws them for the packages in `pkg` that have them |
-| Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/kept` where they outlive a window, `pkg/shell/far` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
+| Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
 | The terminal of Miso Text | `apps/text/client/console` |
 | Going to where a name comes from in Miso Text, and back | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/names` reads the code and knows the answers |
 | An open file of Miso Text: its text, its picture, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/crumbs` the path over them |
@@ -39,7 +39,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/book` has all of them, and `apps/code/shared/conversation` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/looks` |
-| The terminals of Miso Code | `apps/code/client/files/terms.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/kept` has what both ends say and their screens |
+| The terminals of Miso Code | `apps/code/client/files/terms.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/sessions` has what both ends say and their screens |
 | What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/runs/changes.blood` asks it around each turn, and `apps/code/server/looks/undoing.blood` when a window does |
 | Forks of a chat, going back in it, and turns that run again | `apps/code/server/book/branches.blood`, and `branches.blood` in `apps/code/shared/conversation` says where one can |
 | What a harness is told and what its words mean, and how it is run | `apps/code/server/harness`, and `apps/code/server/runs`. `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/installed`, and what all of them know together is in `apps/code/server/state` |
@@ -50,7 +50,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the number that ties an answer to its request |
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/replay/start.blood` |
 | A worker in another process | `pkg/remote`: the stream to it, the greeting, and what happens when it is lost |
-| Random tests, and how a failure gets short | `pkg/chance`, and “Random steps” below |
+| Random tests, and how a failure gets short | `pkg/random_tests`, and “Random steps” below |
 | What every app does when it is asked to quit | `pkg/quitting` |
 | The guard before an app that is tried out gets to real files | `pkg/trial` |
 | Files that only this user can read | `pkg/private_files` |
@@ -190,7 +190,7 @@ Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end 
 
 ### Random steps
 
-`pkg/chance` runs a test many times with random steps, from a fixed seed. When one goes wrong, it takes out steps and makes numbers smaller for as long as the same thing still goes wrong, and the test fails with what is left:
+`pkg/random_tests` runs a test many times with random steps, from a fixed seed. When one goes wrong, it takes out steps and makes numbers smaller for as long as the same thing still goes wrong, and the test fails with what is left:
 
 ```
 editor: mark
@@ -206,9 +206,9 @@ First the name of the test and what is wrong, then where it began and each step.
 
 To write such a test:
 
-- `chance.check_trials` gives each trial a tape, and its body answers with what is wrong, or `""`. Say it with a return, because an `assert` or a stop in the middle ends everything before a shorter way is found. A test that stops that way names no steps.
+- `random_tests.check_trials` gives each trial a tape, and its body answers with what is wrong, or `""`. Say it with a return, because an `assert` or a stop in the middle ends everything before a shorter way is found. A test that stops that way names no steps.
 - What comes before a colon is the name of the failure, as in `rows: line 3`. A shorter trial counts only if it fails by the same name, so what differs from time to time goes after the colon.
-- Take the steps with `chance.steps`, and lists with `t.vec`: then one of them can be left out without a change to the others. A step draws all its numbers from the tape, and does nothing when it can’t be taken now.
+- Take the steps with `random_tests.steps`, and lists with `t.vec`: then one of them can be left out without a change to the others. A step draws all its numbers from the tape, and does nothing when it can’t be taken now.
 - Say each step with `t.show`.
 - `tries` limits how often a failure runs again. Set it lower where one trial takes long.
 
@@ -228,31 +228,31 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/interface_icons` | A few symbols of our own, for what no SF Symbol shows | `kit` and `ui` in tests |
 | `pkg/quitting` | Quitting an app that still has something to do: it waits a little, then asks | `core`, `ui` |
 | `pkg/block` | What a tool that fills a pane says to the app around it: its name, commands, toolbar and wishes | `kit`, `ui` |
-| `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `kit`, `text`, `ui`, and `chance` in tests |
-| `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `text`, `ui`, and `chance` in tests |
-| `pkg/kit` | Our tokens and controls | `terminal`, `text`, `ui`, and `appkit` and `chance` in tests |
+| `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `kit`, `text`, `ui`, and `random_tests` in tests |
+| `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `text`, `ui`, and `random_tests` in tests |
+| `pkg/kit` | Our tokens and controls | `terminal`, `text`, `ui`, and `appkit` and `random_tests` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
 | `pkg/settings/page_icons` | A small tile in colors of its own for each page of the settings of an app | `kit` |
 | `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
 | `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `private_files`, `core`, `disk`, `settings` |
-| `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.proof` in tests |
-| `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `shell.kept`, `terminal`, `kit`, `ui`, `wording` |
+| `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.wire_tests` in tests |
+| `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `shell.sessions`, `terminal`, `kit`, `ui`, `wording` |
 | `pkg/shell/live` | Those programs on this Mac, and what they say into a stream | `shell`, `worker`, `remote` |
-| `pkg/shell/kept` | Shells that a server keeps for windows that come and go: what they ask and hear, and what is on each screen | `core`, `shell`, `terminal`, `remote.proof` in tests |
-| `pkg/shell/client` | The app’s end of the way to them | `core`, `shell`, `shell.kept`, `worker`, `remote`, `terminal` in tests |
-| `pkg/shell/server` | The program that runs them, for all apps | `shell`, `shell.kept`, `shell.live`, `worker`, `remote`, `remote.lasting` |
-| `pkg/shell/far` | The app’s end of that stream | `shell`, `worker`, `remote` |
+| `pkg/shell/sessions` | Shells that a server keeps for windows that come and go: what they ask and hear, and what is on each screen | `core`, `shell`, `terminal`, `remote.wire_tests` in tests |
+| `pkg/shell/client` | The app’s end of the way to them | `core`, `shell`, `shell.sessions`, `worker`, `remote`, `terminal` in tests |
+| `pkg/shell/server` | The program that runs them, for all apps | `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
+| `pkg/shell/remote` | The app’s end of that stream | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
 | `pkg/disk` | Moving files without taking the place of others, and the Trash | nothing |
-| `pkg/bell` | Wakes the window of an app from its workers | `worker` |
+| `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |
 | `pkg/updates` | New versions of an app: which releases there are, and what is said about them | nothing |
 | `pkg/updates/live` | Finds, downloads and checks a new version on GitHub, and puts it in the place of the app | `updates`, `worker`, `private_files` |
 | `pkg/updates/notice` | What an app says about them: the command, the button and the answers | `updates`, `ui` |
 | `pkg/worker` | A queue to a worker in the background, and what comes back from it | nothing |
 | `pkg/remote` | A `worker.ClientEnd` whose worker is in another process, over a stream | `worker` |
-| `pkg/remote/lasting` | A server that goes on without the app that started it, and the way to it | `remote`, `worker`, `private_files` |
-| `pkg/chance` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
-| `pkg/remote/proof` | For tests: what two processes say to each other, as bytes and back | nothing |
+| `pkg/remote/daemon` | A server that goes on without the app that started it, and the way to it | `remote`, `worker`, `private_files` |
+| `pkg/random_tests` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
+| `pkg/remote/wire_tests` | For tests: what two processes say to each other, as bytes and back | nothing |
 | `pkg/trial` | Which folders an app may use while someone tries it out: throwaway ones, and never a real home | `wording` |
 | `pkg/file_names` | The files of a folder by name, and which ones a part of a name means | `wording` |
 | `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `wording` |

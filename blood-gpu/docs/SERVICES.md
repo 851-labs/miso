@@ -101,12 +101,12 @@ An app with a `server` folder is two programs. The one with the windows starts t
 | The terminal | `pkg/shell/server` | One for all windows, which has the shells and goes on when they close, and a small one for each window that leads there |
 | Miso Code | `apps/code/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
 
-What is lost with each, and what comes back, is in a `remote.Book` in `client/connection`, and in `pkg/shell/far` and `pkg/shell/client` for shells. For all of them:
+What is lost with each, and what comes back, is in a `remote.Book` in `client/connection`, and in `pkg/shell/remote` and `pkg/shell/client` for shells. For all of them:
 
 - Nothing that changes something is asked twice. If the server ends in the middle of it, the answer is `Unknown`, and the app says that it may be done or not. What only reads fails with `Lost`, or is asked again where nobody would notice.
 - The server starts again by itself, a few times at most, and then when something is asked. It is told what the first one knew, such as the open project.
 - A save that was asked for before the app quits is done before the server ends. The shells of Miso Text end with either program, those of the terminal and Miso Code only with their server.
-- `asked_tests.blood` beside each `PROTOCOL` keeps the number honest, with `remote.proof`.
+- `asked_tests.blood` beside each `PROTOCOL` keeps the number honest, with `remote.wire_tests`.
 - `./b crash-trials` ends the servers and the apps while they work.
 
 In the terminal:
@@ -117,7 +117,7 @@ In the terminal:
 
 In Miso Code:
 
-- `pkg/remote/lasting` has what a server needs that goes on without an app: its place with a lock and a socket, and the way to it. `miso_code.server --attach` is what `pkg/remote` starts. It looks for `miso_code.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Code`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
+- `pkg/remote/daemon` has what a server needs that goes on without an app: its place with a lock and a socket, and the way to it. `miso_code.server --attach` is what `pkg/remote` starts. It looks for `miso_code.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Code`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
 - `apps/code/server/held` has what lets an agent of Miso Code go on without that server. Each program of a turn has a keeper, which is `miso_code.server --hold`, a process that does nothing else. It and the server meet only in a folder of the turn, in `turns` beside the chats: what the server says to the program, with a name for each thing so that nothing is said twice, and everything that the program says. A server that starts finds the turns in the chats, hears what each program said from the start, and goes on where the last one had written down. So the server may crash or be replaced at any moment. OpenCode is the exception: it speaks through a site of its own, and nobody can hear later what that said.
 - Folders and files are read by four tasks of the server, without its lock, so a slow disk holds up no message to an agent. The service is `miso_code.shared.files.Look`, and it only reads.
 - The server ends ten seconds after the last window closed and the last agent stopped. The next window starts the one of its own version. An older one that is still at work is not disturbed: the new window says so.
