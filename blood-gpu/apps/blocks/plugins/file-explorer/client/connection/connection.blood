@@ -9,26 +9,28 @@
 namespace file_explorer.client.connection
 
 pub fn line() -> (
-    worker.ClientEnd<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>
-    std.sync.Channel<worker.WorkerEnd<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>>
-) { worker.open<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>() }
+    worker.ClientEnd<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>
+    std.sync.Channel<worker.WorkerEnd<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>>
+) { worker.open<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>() }
 
 pub struct FilesLink {
-    priv line: worker.ClientEnd<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>
+    priv line: worker.ClientEnd<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>
     priv made: u64 = 0
     /// Those with an answer that is still to come.
     priv open: Vec<core.RequestId> = []
 }
 pub fn FilesLink.new(
-    line: worker.ClientEnd<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>
+    line: worker.ClientEnd<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>
 ) -> FilesLink {
     FilesLink { line: line.clone() }
 }
-priv fn FilesLink.ask(mut l: FilesLink, move ask: file_explorer.shared.browser.Ask) -> core.RequestId {
+priv fn FilesLink.ask(mut l: FilesLink, move ask: file_explorer.shared.browser.RequestBody) -> core.RequestId {
     l.made += 1
     let ticket = core.RequestId.new(l.made)
     l.open.push(ticket)
-    l.line.send(file_explorer.shared.browser.Asked { ticket, ask: move ask }, { late => late.refused(.Crowded) })
+    l.line.send(file_explorer.shared.browser.Request {
+        request_id: ticket, body: move ask
+    }, { late => late.rejection(.Crowded) })
     ticket
 }
 /// A ticket of nothing.
@@ -37,22 +39,24 @@ priv fn FilesLink.unasked(mut l: FilesLink) -> core.RequestId {
     core.RequestId.new(l.made)
 }
 /// For what has no answer of its own. It is never refused: a person who stops a job has to be heard.
-priv fn FilesLink.tell(mut l: FilesLink, move ask: file_explorer.shared.browser.Ask) {
+priv fn FilesLink.tell(mut l: FilesLink, move ask: file_explorer.shared.browser.RequestBody) {
     let next = ask.clone()
-    let asked = file_explorer.shared.browser.Asked { ticket: .new(0), ask: move ask }
-    l.line.send_latest(move asked, { old => gives_way(old.ask, next) })
+    let asked = file_explorer.shared.browser.Request { request_id: .new(0), body: move ask }
+    l.line.send_latest(move asked, { old => gives_way(old.body, next) })
 }
 /// Whether it says nothing more once `next` was said.
-priv fn gives_way(old: file_explorer.shared.browser.Ask, next: file_explorer.shared.browser.Ask) -> bool {
+priv fn gives_way(
+    old: file_explorer.shared.browser.RequestBody, next: file_explorer.shared.browser.RequestBody
+) -> bool {
     match next {
-        .Arrange { look, .. } => old is .Arrange { look: l, .. } && l == look
-        .Leave(look) => old is .Arrange { look: l, .. } | .Leave(l) && l == look
-        .Settle { job, .. } => old is .Settle { job: j, .. } && j == job
-        .Stop(job) => old is .Settle { job: j, .. } | .Stop(j) && j == job
-        .Places => old is .Places
-        .Favor(_) => old is .Favor(_)
-        .Look { .. } | .Resolve { .. } | .Details(_) | .Saved(_) | .Measure(_) | .Apps(_) | .Begin { .. }
-        | .Erase { .. } | .Open { .. } | .Eject(_) | .Last(_) => false
+        .SortListing { listing: look, .. } => old is .SortListing { listing: l, .. } && l == look
+        .CloseListing(look) => old is .SortListing { listing: l, .. } | .CloseListing(l) && l == look
+        .AnswerConflict { job, .. } => old is .AnswerConflict { job: j, .. } && j == job
+        .StopJob(job) => old is .AnswerConflict { job: j, .. } | .StopJob(j) && j == job
+        .WatchSidebar => old is .WatchSidebar
+        .SetFavorites(_) => old is .SetFavorites(_)
+        .OpenListing { .. } | .Resolve { .. } | .Details(_) | .ReadSmartFolder(_) | .CalculateSize(_) | .Apps(_)
+        | .StartJob { .. } | .DeletePermanently { .. } | .Open { .. } | .Eject(_) | .Flush(_) => false
     }
 }
 priv fn FilesLink.end(mut l: FilesLink, ticket: core.RequestId) { l.open.retain({ t => t != ticket }) }
@@ -61,14 +65,14 @@ priv fn FilesLink.settle(
     mut l: FilesLink, job: core.RequestId, choice: file_explorer.shared.browser.Choice, all: bool
 ) {
     l.open.push(job)
-    l.tell(.Settle { job, choice, all })
+    l.tell(.AnswerConflict { job, choice, all })
 }
-priv fn FilesLink.take(mut l: FilesLink) -> Vec<file_explorer.shared.browser.Heard> {
+priv fn FilesLink.take(mut l: FilesLink) -> Vec<file_explorer.shared.browser.ServerMessage> {
     let all = l.line.take_events()
     for h in all {
-        let .Some(t) = h.ticket else { continue }
+        let .Some(t) = h.request_id else { continue }
         // Its end is still to come, as if it had begun here.
-        if h.event is .Goes(_) { l.open.push(t) } else if is_answer(h.event) { l.end(t) }
+        if h.event is .JobReassigned(_) { l.open.push(t) } else if is_answer(h.event) { l.end(t) }
     }
     all
 }
@@ -82,48 +86,53 @@ pub service Ends {
 }
 
 pub layer Files(move start: FilesLink):
-    file_explorer.shared.browser.Folders, file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Erase,
-    file_explorer.shared.browser.Opener, file_explorer.shared.browser.News, Ends
+    file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs,
+    file_explorer.shared.browser.PermanentDeletion,
+    file_explorer.shared.browser.Opener, file_explorer.shared.browser.Inbox, Ends
 {
     let held: Mutex<FilesLink> = std.sync.Mutex.new(move start)
-    fn look(at: file_explorer.shared.browser.Spot, order: file_explorer.shared.browser.Order) -> core.RequestId {
-        held.with { mut l => l.ask(.Look { at: at.clone(), order }) }
+    fn open_listing(
+        at: file_explorer.shared.browser.Location, order: file_explorer.shared.browser.Order
+    ) -> core.RequestId {
+        held.with { mut l => l.ask(.OpenListing { location: at.clone(), order }) }
     }
-    fn arrange(ticket: core.RequestId, order: file_explorer.shared.browser.Order) {
-        held.with { mut l => l.tell(.Arrange { look: ticket, order }) }
+    fn sort_listing(ticket: core.RequestId, order: file_explorer.shared.browser.Order) {
+        held.with { mut l => l.tell(.SortListing { listing: ticket, order }) }
     }
-    fn leave(ticket: core.RequestId) {
+    fn close_listing(ticket: core.RequestId) {
         held.with { mut l =>
             l.end(ticket)
-            l.tell(.Leave(ticket))
+            l.tell(.CloseListing(ticket))
         }
     }
     fn resolve(path: str, from: str) -> core.RequestId {
         held.with { mut l => l.ask(.Resolve { path: path.clone(), from: from.clone() }) }
     }
     fn details(path: str) -> core.RequestId { held.with { mut l => l.ask(.Details(path.clone())) } }
-    fn saved(path: str) -> core.RequestId { held.with { mut l => l.ask(.Saved(path.clone())) } }
-    fn measure(path: str) -> core.RequestId { held.with { mut l => l.ask(.Measure(path.clone())) } }
+    fn read_smart_folder(path: str) -> core.RequestId { held.with { mut l => l.ask(.ReadSmartFolder(path.clone())) } }
+    fn calculate_size(path: str) -> core.RequestId { held.with { mut l => l.ask(.CalculateSize(path.clone())) } }
     fn apps(path: str) -> core.RequestId { held.with { mut l => l.ask(.Apps(path.clone())) } }
-    fn places() { held.with { mut l => l.tell(.Places) } }
-    fn begin(
+    fn watch_sidebar() { held.with { mut l => l.tell(.WatchSidebar) } }
+    fn start(
         work: file_explorer.shared.browser.Work, seen: Vec<file_explorer.shared.browser.Seen>, title: str
     ) -> core.RequestId {
-        held.with { mut l => l.ask(.Begin { work: work.clone(), seen: seen.clone(), title: title.clone() }) }
+        held.with { mut l =>
+            l.ask(.StartJob { action: work.clone(), expected_files: seen.clone(), title: title.clone() })
+        }
     }
-    fn settle(job: core.RequestId, choice: file_explorer.shared.browser.Choice, all: bool) {
+    fn answer_conflict(job: core.RequestId, choice: file_explorer.shared.browser.Choice, all: bool) {
         held.with { mut l => l.settle(job, choice, all) }
     }
-    fn stop(job: core.RequestId) { held.with { mut l => l.tell(.Stop(job)) } }
-    fn erase(doomed: file_explorer.shared.browser.Doomed, title: str) -> core.RequestId {
-        held.with { mut l => l.ask(.Erase { doomed: doomed.clone(), title: title.clone() }) }
+    fn stop(job: core.RequestId) { held.with { mut l => l.tell(.StopJob(job)) } }
+    fn delete(doomed: file_explorer.shared.browser.Doomed, title: str) -> core.RequestId {
+        held.with { mut l => l.ask(.DeletePermanently { confirmed: doomed.clone(), title: title.clone() }) }
     }
     fn open(paths: Vec<str>, app: Option<str>) -> core.RequestId {
         held.with { mut l => l.ask(.Open { paths: paths.clone(), app: app.clone() }) }
     }
     fn eject(path: str) -> core.RequestId { held.with { mut l => l.ask(.Eject(path.clone())) } }
-    fn favor(folders: Vec<str>) { held.with { mut l => l.tell(.Favor(folders.clone())) } }
-    fn take() -> Vec<file_explorer.shared.browser.Heard> { held.with { mut l => l.take() } }
+    fn set_favorites(folders: Vec<str>) { held.with { mut l => l.tell(.SetFavorites(folders.clone())) } }
+    fn take_messages() -> Vec<file_explorer.shared.browser.ServerMessage> { held.with { mut l => l.take() } }
     fn awaits() -> bool { held.with { l => !l.open.is_empty() } }
     fn unasked() -> core.RequestId { held.with { mut l => l.unasked() } }
 }
@@ -142,7 +151,7 @@ pub layer NotedOpener(notes: view Mutex<Vec<str>>, opens: Opens):
     needs { file_explorer.shared.browser.Opener, Ends }
 {
     fn open(paths: Vec<str>, app: Option<str>) -> core.RequestId {
-        if opens is .All || opens is .Apps && app is .None && file_explorer.shared.browser.are_apps(paths) {
+        if opens is .All || opens is .Apps && app is .None && file_explorer.shared.browser.are_all_apps(paths) {
             return file_explorer.shared.browser.Opener.open(paths, app)
         }
         let with = if app is .Some(a) { " with $a" } else { "" }
@@ -154,12 +163,12 @@ pub layer NotedOpener(notes: view Mutex<Vec<str>>, opens: Opens):
         notes.with { mut all => all.push("eject $path") }
         Ends.unasked()
     }
-    fn favor(folders: Vec<str>) { file_explorer.shared.browser.Opener.favor(folders) }
+    fn set_favorites(folders: Vec<str>) { file_explorer.shared.browser.Opener.set_favorites(folders) }
 }
 /// Whether nothing more has to come after it.
 priv fn is_answer(e: file_explorer.shared.browser.Event) -> bool {
-    if e is .Listed { whole, .. } { return whole }
-    e is .Asks(_) || e.ends_question()
+    if e is .Listed { is_complete: whole, .. } { return whole }
+    e is .ConflictFound(_) || e.completes_request()
 }
 
 test "what a trial would open is noted, and nobody is asked to open it" {
@@ -203,22 +212,24 @@ test "a job that finds no room ends at once with a reason, and a word to stop on
     let l = FilesLink.new(line)
     for i in 0..worker.MAX_QUEUED_JOBS { let _ = l.ask(.Details("/box/$i")) }
     let open = l.open.len()
-    let late = l.ask(.Begin { work: .Trash(["/box/a.txt"]), seen: [], title: "" })
+    let late = l.ask(.StartJob { action: .Trash(["/box/a.txt"]), expected_files: [], title: "" })
     l.settle(.new(1), .Skip, false)
-    l.tell(.Stop(.new(1)))
+    l.tell(.StopJob(.new(1)))
     let heard = l.take()
-    assert heard.len() == 1 && heard[0].ticket == .Some(late)
-    assert heard[0].event is .Finished(o) && o.troubles[0].why == .Crowded && o.changes.is_empty()
+    assert heard.len() == 1 && heard[0].request_id == .Some(late)
+    assert heard[0].event is .JobFinished(o) && o.troubles[0].why == .Crowded && o.changes.is_empty()
     // Only what is on its way, and the job that was asked about.
     assert l.open.len() == open + 1
-    let said: Vec<file_explorer.shared.browser.Ask> = []
+    let said: Vec<file_explorer.shared.browser.RequestBody> = []
     if move (try way.recv()) is .Ok(far) {
         for _ in 0..worker.MAX_QUEUED_JOBS { let _ = far.next() }
         // The next look at the answers sends what waited.
         let _ = line.take_events()
-        while far.try_next() is .Some(asked) { said.push(asked.ask.clone()) }
-        worker.WorkerEnd.release<file_explorer.shared.browser.Asked, file_explorer.shared.browser.Heard>(move far)
+        while far.try_next() is .Some(asked) { said.push(asked.body.clone()) }
+        worker.WorkerEnd.release<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>(
+            move far
+        )
     }
     line.close(move way)
-    assert said.len() == 1 && said[0] is .Stop(job) && job == .new(1)
+    assert said.len() == 1 && said[0] is .StopJob(job) && job == .new(1)
 }

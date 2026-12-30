@@ -71,11 +71,11 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `miso_text.shared.project.Recents` | the projects opened last, and take one off the list | the list |
 | `miso_text.shared.project.News` | everything that the four above answer, and what other programs change, once a turn | |
 | `miso_text.shared.definitions.Service` | read a project's code, what a name in it means, where it is used | the places, and whether it can only be those |
-| `file_explorer.shared.browser.Folders` | look at any folder, the Trash or a search, find out about a file, the side bar. It only reads | items in pieces and in order, news of them, sizes, details, places |
+| `file_explorer.shared.browser.Listings` | look at any folder, the Trash or a search, find out about a file, the side bar. It only reads | items in pieces and in order, news of them, sizes, details, places |
 | `file_explorer.shared.browser.Jobs` | copy, move, rename, trash, put back, tag, and take a job back | how far a job is, its questions and its end |
-| `file_explorer.shared.browser.Erase` | empty the Trash, delete for good what an alert named | the same, without questions |
+| `file_explorer.shared.browser.PermanentDeletion` | empty the Trash, delete for good what an alert named | the same, without questions |
 | `file_explorer.shared.browser.Opener` | open files, eject a disk, choose the favorites | opened, ejected, or why not |
-| `file_explorer.shared.browser.News` | everything that the four above answer, once a turn | |
+| `file_explorer.shared.browser.Inbox` | everything that the four above answer, once a turn | |
 | `git.shared.repository.Look` | open a repository, its files, branches, commits, stashes and patches. It only reads | one answer each, and `Moved` when something changes |
 | `git.shared.repository.Stage`, `Record`, `Names`, `Shelf` | put changes in the index, commit them, make and check out branches and tags, stash. None of it loses work | done, or why not |
 | `git.shared.repository.Join` | merge a branch, decide a file in conflict, and go on with what git stopped at | done, which can mean stopped at a conflict, or why not |
@@ -135,11 +135,11 @@ In Miso Code:
 
 In the File Explorer:
 
-- Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. The other apps leave the version out. `PROTOCOL` in `apps/blocks/plugins/file-explorer/shared/browser/asked.blood` goes up with every change of a question or an answer, and `asked_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
+- Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. The other apps leave the version out. `PROTOCOL` in `apps/blocks/plugins/file-explorer/shared/browser/request.blood` goes up with every change of a question or an answer, and `asked_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
 - The backend believes nothing about folders. It checks `--own`, `--home`, `--data` and `--disk` with `pkg/sandbox` itself. With `--own` they are the files of the person, and it deletes nothing: the jobs refuse it, and so does the C in `server/browser/mac`, which looks for itself.
 - When the backend is lost, a job that ran ends with the trouble `Unknown` and is never begun again by itself. Questions fail with `Lost`. What the person looks at and the side bar are asked for again, with the same tickets. What Undo could take back is forgotten.
 - `file_explorer.server --attach` is what the app starts, and `--serve` goes on without it, as in Miso Code. The place of its lock and its socket is a small folder `s-…` in the data folder, another one for each build and each set of folders. If the path is too long for a socket, it is in the temporary folder. Two backends on the same files leave each other's work alone.
-- A job belongs to the window that began it, in `apps/blocks/plugins/file-explorer/server/browser/clients/hall.blood`. When that goes, closed or killed, the job goes on, and the last window that came hears `Goes` and everything after it: progress, questions, the end, with its Undo. Without a window that is the next one, and a question waits for it. The app settles its line before it quits, so a job that began just then, or was stopped, is known.
+- A job belongs to the window that began it, in `apps/blocks/plugins/file-explorer/server/browser/clients/hall.blood`. When that goes, closed or killed, the job goes on, and the last window that came hears `JobReassigned` and everything after it: progress, questions, the end, with its Undo. Without a window that is the next one, and a question waits for it. The app settles its line before it quits, so a job that began just then, or was stopped, is known.
 - What went wrong without a window is in `Untold-….json` in the data folder until one has heard it, also after the backend has ended. One that was killed left the names of its jobs there, and the next window hears `Unknown` for them. A job that ended well without a window says nothing after the backend has ended, and can't be undone then.
 - The backend ends ten seconds after the last window and the last job. While the disk is too full to write that file, it stays.
 - After an update a new window finds the place of the new program, and has a new backend at once. The old one sees that its program is another one, ends its jobs for the windows that it has, and then itself. Nobody can come to it any more, so without a window it answers its questions with Skip, and that is told like other trouble.
