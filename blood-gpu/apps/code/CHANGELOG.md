@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The buttons under an answer and over a block of code get a background under the pointer, as other buttons do.
 - Fixed: stopping Codex could start the same message again.
 
 ## 0.3.1 · 2026-12-29
