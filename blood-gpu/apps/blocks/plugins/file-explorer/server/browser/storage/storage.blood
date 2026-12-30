@@ -3,34 +3,47 @@
 namespace file_explorer.server.browser.storage
 
 /// Nothing larger is written, so that everything can be read again. A million files that change places fit.
-priv const LIMIT: u64 = 1_073_741_824
+priv const MAX_FILE_BYTES: u64 = 1_073_741_824
 /// Also for what is said when one of them can't be read.
-pub const PLACES: str = "Places.json"
-pub const ORIGINS: str = "Trash.json"
+pub const FAVORITES_FILE: str = "Places.json"
+pub const ORIGINS_FILE: str = "Trash.json"
 /// Every worker has its own: "Copies-123-4.json", with its process in front.
-priv const UNFINISHED: str = "Copies-"
+priv const RECOVERY_PREFIX: str = "Copies-"
 /// One for each rename on a disk like FAT, while it lasts.
-priv const HOLDS: str = "Moves-"
+priv const PLACEHOLDER_PREFIX: str = "Moves-"
 /// Older ones are forgotten.
-priv const MOST_ORIGINS: u64 = 5000
+priv const MAX_ORIGINS: u64 = 5000
 
-@derive(std.Json) priv struct SavedPlaces { favorites: Vec<str> = [] }
+@derive(std.Json) priv struct SavedFavorites { favorites: Vec<str> = [] }
 @derive(std.Json) priv struct SavedOrigins { origins: Vec<Origin> = [] }
 /// What a worker has in the middle of something. After a crash it is still there.
-@derive(std.Json) pub struct Unfinished { pub parts: Vec<Batch> = [], pub asides: Vec<Aside> = [] }
-/// Copies under way: a folder, and how the names of the parts in it start.
-@derive(Eq, std.Json) pub struct Batch { pub folder: str, pub start: str }
-/// Something of the person's that has another name for a moment, while names change places.
-@derive(Eq, std.Json) pub struct Aside { pub from: str, pub at: str }
+@derive(std.Json) pub struct RecoveryNote {
+    @std.Json(rename: "parts") pub temporary_files: Vec<TemporaryFiles> = []
+    @std.Json(rename: "asides") pub temporary_names: Vec<TemporaryName> = []
+}
+/// Copies under way: a folder, and how the names of the temporary files in it start.
+@derive(Eq, std.Json) pub struct TemporaryFiles {
+    pub folder: str
+    @std.Json(rename: "start") pub prefix: str
+}
+/// Something of the person's that has another name for a moment, while names are swapped.
+@derive(Eq, std.Json) pub struct TemporaryName {
+    @std.Json(rename: "from") pub original: str
+    @std.Json(rename: "at") pub temporary: str
+}
 
-/// Something empty can be at `to`, which keeps the place for `from`. `since` is in microseconds.
-@derive(std.Json) pub struct Hold { pub from: str, pub to: str, pub since: u64 }
+/// Something empty can be at `to`, which keeps the name for `from`. `created_us` is in microseconds.
+@derive(std.Json) pub struct NamePlaceholder {
+    pub from: str
+    pub to: str
+    @std.Json(rename: "since") pub created_us: u64
+}
 
 /// Nothing only if there is no such file.
-priv fn read<T: std.Json>(data: str, name: str) -> Option<T> needs { std.sys.Fs } fails {
+priv fn read_json<T: std.Json>(data: str, name: str) -> Option<T> needs { std.sys.Fs } fails {
     file_explorer.shared.browser.FileErrorKind
 } {
-    let found = try { private_files.read(std.path.join(data, name), LIMIT)? } catch {
+    let found = try { private_files.read(std.path.join(data, name), MAX_FILE_BYTES)? } catch {
         std.sys.IoError { kind, .. } => fail file_explorer.server.browser.mac.fault_of(disk.code_of(kind))
         std.Malformed { .. } => fail file_explorer.shared.browser.FileErrorKind.Other
     }
@@ -39,8 +52,10 @@ priv fn read<T: std.Json>(data: str, name: str) -> Option<T> needs { std.sys.Fs 
     .Some(move saved)
 }
 /// Without room for it the file stays as it was.
-fn keep(data: str, name: str, text: str) needs { std.sys.Fs } fails { file_explorer.shared.browser.FileErrorKind } {
-    if text.len() > LIMIT { fail file_explorer.shared.browser.FileErrorKind.TooLarge }
+fn write_file(
+    data: str, name: str, text: str
+) needs { std.sys.Fs } fails { file_explorer.shared.browser.FileErrorKind } {
+    if text.len() > MAX_FILE_BYTES { fail file_explorer.shared.browser.FileErrorKind.TooLarge }
     try { private_files.write(data, name, text)? } catch {
         std.sys.IoError { kind, .. } => fail file_explorer.server.browser.mac.fault_of(disk.code_of(kind))
     }
@@ -49,18 +64,18 @@ fn keep(data: str, name: str, text: str) needs { std.sys.Fs } fails { file_explo
 pub fn saved_favorites(data: str) -> Option<Vec<str>> needs { std.sys.Fs } fails {
     file_explorer.shared.browser.FileErrorKind
 } {
-    match read<SavedPlaces>(data, PLACES)? { .Some(s) => .Some(s.favorites.clone()), .None => .None }
+    match read_json<SavedFavorites>(data, FAVORITES_FILE)? { .Some(s) => .Some(s.favorites.clone()), .None => .None }
 }
 pub fn save_favorites(
     data: str, favorites: Vec<str>
 ) needs { std.sys.Fs } fails { file_explorer.shared.browser.FileErrorKind } {
     let _ = saved_favorites(data)?
-    keep(data, PLACES, std.json.encode(SavedPlaces { favorites: favorites.clone() }))?
+    write_file(data, FAVORITES_FILE, std.json.encode(SavedFavorites { favorites: favorites.clone() }))?
 }
 pub fn saved_origins(
     data: str
 ) -> Vec<Origin> needs { std.sys.Fs } fails { file_explorer.shared.browser.FileErrorKind } {
-    match read<SavedOrigins>(data, ORIGINS)? { .Some(s) => s.origins.clone(), .None => [] }
+    match read_json<SavedOrigins>(data, ORIGINS_FILE)? { .Some(s) => s.origins.clone(), .None => [] }
 }
 /// Adds these. Another app can use the same folder, and adds its own only after this: whoever calls it can wait for
 /// that one, and has no lock of ours meanwhile.
@@ -85,66 +100,72 @@ priv fn add_origins(
 ) needs { std.sys.Fs } fails { file_explorer.shared.browser.FileErrorKind } {
     let all = saved_origins(data)?
     all.append_cloned(new)
-    let from = all.len() - std.num.min(all.len(), MOST_ORIGINS)
-    keep(data, ORIGINS, std.json.encode(SavedOrigins { origins: all.slice(from, all.len()) }))?
+    let from = all.len() - std.num.min(all.len(), MAX_ORIGINS)
+    write_file(data, ORIGINS_FILE, std.json.encode(SavedOrigins { origins: all.slice(from, all.len()) }))?
 }
-pub fn unfinished_name(process: u32, turn: u64) -> str { "$UNFINISHED$process-$turn.json" }
+pub fn recovery_note_name(process: u32, worker_id: u64) -> str { "$RECOVERY_PREFIX$process-$worker_id.json" }
 /// Writes it down, for good.
-pub fn save_unfinished(
-    data: str, name: str, u: Unfinished
+pub fn save_recovery_note(
+    data: str, name: str, u: RecoveryNote
 ) needs { std.sys.Fs } fails { file_explorer.shared.browser.FileErrorKind } {
-    if !u.parts.is_empty() || !u.asides.is_empty() { return keep(data, name, std.json.encode(u))? }
+    if !u.temporary_files.is_empty() || !u.temporary_names.is_empty() {
+        return write_file(data, name, std.json.encode(u))?
+    }
     // Nothing is lost if it stays: there is nothing like that any more.
     let _ = try std.sys.Fs.remove(std.path.join(data, name))
 }
 /// What apps that don't run any more left, and the names of their files.
-pub fn left_unfinished(
-    data: str, mut bad: Vec<file_explorer.shared.browser.FileError>
-) -> Vec<(str, Unfinished)> needs { std.sys.Fs, file_explorer.server.browser.mac.Mac } {
-    left_notes<Unfinished>(data, UNFINISHED, mut bad)
+pub fn orphaned_recovery_notes(
+    data: str, mut errors: Vec<file_explorer.shared.browser.FileError>
+) -> Vec<(str, RecoveryNote)> needs { std.sys.Fs, file_explorer.server.browser.mac.Mac } {
+    orphaned_notes<RecoveryNote>(data, RECOVERY_PREFIX, mut errors)
 }
-pub fn left_holds(
-    data: str, mut bad: Vec<file_explorer.shared.browser.FileError>
-) -> Vec<(str, Hold)> needs { std.sys.Fs, file_explorer.server.browser.mac.Mac } {
-    left_notes<Hold>(data, HOLDS, mut bad)
+pub fn orphaned_placeholders(
+    data: str, mut errors: Vec<file_explorer.shared.browser.FileError>
+) -> Vec<(str, NamePlaceholder)> needs { std.sys.Fs, file_explorer.server.browser.mac.Mac } {
+    orphaned_notes<NamePlaceholder>(data, PLACEHOLDER_PREFIX, mut errors)
 }
-/// One that can't be read stays for the next start, and is in `bad`.
-fn left_notes<T: std.Json>(
-    data: str, start: str, mut bad: Vec<file_explorer.shared.browser.FileError>
+/// One that can't be read stays for the next start, and is in `errors`.
+fn orphaned_notes<T: std.Json>(
+    data: str, start: str, mut errors: Vec<file_explorer.shared.browser.FileError>
 ) -> Vec<(str, T)> needs { std.sys.Fs, file_explorer.server.browser.mac.Mac } {
     let out: Vec<(str, T)> = []
-    for name in left(data, start, ".json") {
-        match move (try read<T>(data, name)) {
+    for name in orphaned_files(data, start, ".json") {
+        match move (try read_json<T>(data, name)) {
             .Ok(.Some(note)) => out.push((name.clone(), move note))
             // Another app that started just now was quicker.
             .Ok(.None) => ()
-            .Err(why) => bad.push(
+            .Err(why) => errors.push(
                 file_explorer.shared.browser.FileError { path: std.path.join(data, name), reason: why }
             )
         }
     }
     out
 }
-pub fn save_hold(
-    data: str, name: str, h: Hold
+pub fn save_placeholder(
+    data: str, name: str, h: NamePlaceholder
 ) needs { std.sys.Fs } fails { file_explorer.shared.browser.FileErrorKind } {
-    keep(data, name, std.json.encode(h))?
+    write_file(data, name, std.json.encode(h))?
 }
-pub fn hold_name(process: u32, turn: u64, now: u64) -> str { "$HOLDS$process-$turn-$now.json" }
+pub fn placeholder_name(process: u32, worker_id: u64, now: u64) -> str {
+    "$PLACEHOLDER_PREFIX$process-$worker_id-$now.json"
+}
 /// If the note stays, the next start finds nothing more of ours at that name and removes the note then.
-pub fn forget_hold(data: str, name: str) needs { std.sys.Fs } {
+pub fn delete_placeholder(data: str, name: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove(std.path.join(data, name))
 }
 /// Notes that weren't written to their end. What they were about was never begun: that comes after the note.
 /// One that stays is in nobody's way, and the next start tries again.
-pub fn forget_drafts(data: str) needs { std.sys.Fs, file_explorer.server.browser.mac.Mac } {
-    for start in [UNFINISHED, HOLDS] {
+pub fn delete_partial_notes(data: str) needs { std.sys.Fs, file_explorer.server.browser.mac.Mac } {
+    for start in [RECOVERY_PREFIX, PLACEHOLDER_PREFIX] {
         // One that stays is in nobody's way.
-        for name in left(data, start, ".part") { let _ = try std.sys.Fs.remove(std.path.join(data, name)) }
+        for name in orphaned_files(data, start, ".part") { let _ = try std.sys.Fs.remove(std.path.join(data, name)) }
     }
 }
 /// The files of apps that don't run any more. If the folder can't be read, they stay for the next start.
-priv fn left(data: str, start: str, end: str) -> Vec<str> needs { std.sys.Fs, file_explorer.server.browser.mac.Mac } {
+priv fn orphaned_files(
+    data: str, start: str, end: str
+) -> Vec<str> needs { std.sys.Fs, file_explorer.server.browser.mac.Mac } {
     [
         // What isn't found now stays for the next start.
         e.name.clone() for e in std.sys.Fs.list(data) ?? []
@@ -158,15 +179,15 @@ pub fn is_running(name: str) -> bool needs { file_explorer.server.browser.mac.Ma
     if parts.len() < 2 { return true }
     let numbers: Option<(u64, u64)> = try { (std.num.parse_u64(parts[0])?, std.num.parse_u64(parts[1])?) }
     // Not a name of ours.
-    let .Some((process, turn)) = numbers else { return true }
+    let .Some((process, worker_id)) = numbers else { return true }
     let times: [u64; 2] = [0u64; 2]
     file_explorer.server.browser.mac.Mac.began(process, mut times)
-    times[0] != 0 && times[0] <= turn
+    times[0] != 0 && times[0] <= worker_id
 }
-/// Whether none of these parts is left, as far as anybody can see.
-pub fn Batch.is_over(b: Batch) -> bool needs { std.sys.Fs } {
+/// Whether none of these files is left, as far as anybody can see.
+pub fn TemporaryFiles.are_gone(b: TemporaryFiles) -> bool needs { std.sys.Fs } {
     match move (try std.sys.Fs.list(b.folder)) {
-        .Ok(all) => !all.any({ e => e.name.starts_with(b.start) })
+        .Ok(all) => !all.any({ e => e.name.starts_with(b.prefix) })
         // Its disk can come back.
         .Err(_) => false
     }

@@ -117,26 +117,26 @@ fn run_worker_with(
         file_explorer.shared.browser.APPLICATIONS.clone(), "$home/Desktop", "$home/Documents", "$home/Downloads"
     ]
     let (favorites, origins) = (try storage.saved_favorites(data), try storage.saved_origins(data))
-    if favorites is .Err(why) { worker_end.post(file_failure(std.path.join(data, storage.PLACES), why)) }
-    if origins is .Err(why) { worker_end.post(file_failure(std.path.join(data, storage.ORIGINS), why)) }
+    if favorites is .Err(why) { worker_end.post(file_failure(std.path.join(data, storage.FAVORITES_FILE), why)) }
+    if origins is .Err(why) { worker_end.post(file_failure(std.path.join(data, storage.ORIGINS_FILE), why)) }
     let folders = sandbox.folders()
     folders.push(if sandbox.is_user_home() { "/" } else { file_explorer.shared.browser.APPLICATIONS.clone() })
-    let live = listings.Looks.new(
+    let live = listings.LiveListings.new(
         if favorites is .Ok(.Some(all)) { all.clone() } else { first }, folders, sandbox.forbids_deletion()
     )
     let (process, times): (u32, [u64; 2]) = (std.sys.Process.pid(), [0u64; 2])
     mac.Mac.began(process.to_u64(), mut times)
     let s = jobs.JobRunner.new(files, data, process, times[1], sandbox.forbids_deletion())
     for t in s.clean_up_after_crash() { worker_end.post(file_failure(t.path, t.reason)) }
-    let (questions, memory) = worker.WorkerEnd.split<
+    let (questions, store) = worker.WorkerEnd.split<
         file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage, jobs.JobStore
     >(move worker_end, .new(if origins is .Ok(all) { all.clone() } else { [] }))
-    let notes = std.sync.Mutex.new(storage.Unfinished {})
-    let m = jobs.SharedState.of(memory, notes)
+    let recovery = std.sync.Mutex.new(storage.RecoveryNote {})
+    let m = jobs.SharedState.of(store, recovery)
     // Each signal wakes a worker that sleeps. More of them than workers would wake nobody else.
     let wake_channel = std.sync.Channel.new<()>(JOB_WORKERS)
-    let commands = std.sync.Channel.new<listings.Wish>(MAX_QUEUED_COMMANDS)
-    let started = std.sync.Channel.new<listings.Looks>(1)
+    let commands = std.sync.Channel.new<listings.ListingCommand>(MAX_QUEUED_COMMANDS)
+    let started = std.sync.Channel.new<listings.LiveListings>(1)
     // There is room for it: it is the only one.
     let _ = started.try_send(move live)
     scope {
@@ -156,8 +156,8 @@ fn run_worker_with(
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move started)
     mac.Mac.free(files)
-    let _ = std.sync.Mutex.into_inner(move notes)
-    worker.release_state<jobs.JobStore, file_explorer.shared.browser.ServerMessage>(move memory)
+    let _ = std.sync.Mutex.into_inner(move recovery)
+    worker.release_state<jobs.JobStore, file_explorer.shared.browser.ServerMessage>(move store)
     worker.JobReceiver.release<file_explorer.shared.browser.Request, file_explorer.shared.browser.ServerMessage>(
         move questions
     )
@@ -195,18 +195,18 @@ priv fn reject_all(
                 )
             )
             .StartJob { .. } | .DeletePermanently { .. } => {
-                let troubles: Vec<file_explorer.shared.browser.FileError> = [
+                let errors: Vec<file_explorer.shared.browser.FileError> = [
                     file_explorer.shared.browser.FileError { path: "", reason: no }
                 ]
                 worker_end.post(
                     file_explorer.shared.browser.response(
-                        request_id, .JobFinished(file_explorer.shared.browser.Outcome { errors: troubles })
+                        request_id, .JobFinished(file_explorer.shared.browser.Outcome { errors })
                     )
                 )
             }
             .WatchSidebar => worker_end.post(
                 file_explorer.shared.browser.ServerMessage {
-                    event: .Sidebar { items: [], standard_folders: listings.homes(mac.Person.home()) }
+                    event: .Sidebar { items: [], standard_folders: listings.standard_folders(mac.Person.home()) }
                 }
             )
             .SetFavorites(_) => worker_end.post(file_failure("", no))
@@ -221,26 +221,26 @@ priv fn reject_all(
 /// The listings come through `started`, and nobody else has them after that. So all events of a listing are from here,
 /// in their order.
 priv fn run_listing_task(
-    files: mac.MacFiles, m: jobs.SharedState, started: std.sync.Channel<listings.Looks>,
-    commands: std.sync.Channel<listings.Wish>
+    files: mac.MacFiles, m: jobs.SharedState, started: std.sync.Channel<listings.LiveListings>,
+    commands: std.sync.Channel<listings.ListingCommand>
 ) needs { mac.Mac, mac.Person, worker.Wake } {
-    let live = started.recv() ?? listings.Looks.new([], [], false)
+    let live = started.recv() ?? listings.LiveListings.new([], [], false)
     while mac.next_news(files) is .Some(n) {
         // First, as `n` can be the answer to one of them.
-        let all: Vec<listings.Wish> = []
+        let all: Vec<listings.ListingCommand> = []
         while move commands.try_recv() is .Ok(w) { all.push(move w) }
-        for h in move live.grant(files, all) { m.post(move h) }
+        for h in move live.run_commands(files, all) { m.post(move h) }
         if n.kind == .Copied {
             jobs.report_copy_progress(m, n)
             continue
         }
-        for h in move live.hear(n, files, { mut items => m.add_origins(mut items) }) { m.post(move h) }
+        for h in move live.on_disk_event(n, files, { mut items => m.add_origins(mut items) }) { m.post(move h) }
     }
 }
 
 /// Waits for room if there is none. That is soon: whoever takes them out waits for nobody.
 priv fn send_command(
-    files: mac.MacFiles, commands: std.sync.Channel<listings.Wish>, move w: listings.Wish
+    files: mac.MacFiles, commands: std.sync.Channel<listings.ListingCommand>, move w: listings.ListingCommand
 ) needs { mac.Mac } {
     let _ = commands.send(move w)
     mac.Mac.nudge(files)
@@ -249,35 +249,35 @@ priv fn send_command(
 priv fn handle_request(
     s: jobs.JobRunner, files: mac.MacFiles, data: str, m: jobs.SharedState, asked: file_explorer.shared.browser.Request,
     wake_channel: std.sync.Channel<()>,
-    commands: std.sync.Channel<listings.Wish>
+    commands: std.sync.Channel<listings.ListingCommand>
 ) -> Vec<file_explorer.shared.browser.ServerMessage> needs { std.sys.Fs, mac.Mac, mac.Person } {
     let (request_id, n) = (asked.request_id, asked.request_id.number)
     match asked.body {
         .OpenListing { location: at, order } => {
             let trashes = if at is .Trash { mac.Person.trashes(files) } else { [] }
-            send_command(files, commands, .Look { ticket: request_id, at: at.clone(), order, trashes })
+            send_command(files, commands, .Open { request_id, location: at.clone(), order, trashes })
         }
-        .SortListing { listing: look, order } => send_command(files, commands, .Arrange { look, order })
-        .CloseListing(look) => send_command(files, commands, .Leave(look))
+        .SortListing { listing: look, order } => send_command(files, commands, .Sort { request_id: look, order })
+        .CloseListing(look) => send_command(files, commands, .Close(look))
         .Resolve { path, from } => mac.Mac.resolve(files, n, full_path(path, from))
         .Details(path) => mac.Mac.details(files, n, path)
         .ReadSmartFolder(path) => mac.Mac.saved(files, n, path)
         .CalculateSize(path) => {
-            send_command(files, commands, .Measure { ticket: request_id, path: path.clone() })
+            send_command(files, commands, .Measure { request_id, path: path.clone() })
             mac.Mac.measure(files, n, path)
         }
         .Apps(path) => mac.Mac.apps(files, n, path)
         .WatchSidebar => {
             mac.Mac.volumes(files, mac.Person.disks_in())
-            send_command(files, commands, .Places { has_cloud: listings.sees_cloud(files) })
+            send_command(files, commands, .WatchSidebar { has_icloud_drive: listings.has_icloud_drive(files) })
         }
         .SetFavorites(folders) => {
             let done = try {
                 s.has_data()?
                 storage.save_favorites(data, folders)?
             }
-            send_command(files, commands, .Favor(folders.clone()))
-            if done is .Err(why) { return [file_failure(std.path.join(data, storage.PLACES), why)] }
+            send_command(files, commands, .SetFavorites(folders.clone()))
+            if done is .Err(why) { return [file_failure(std.path.join(data, storage.FAVORITES_FILE), why)] }
         }
         .StartJob {
             action: work, expected_files, ..
@@ -296,7 +296,7 @@ priv fn handle_request(
             }
         }
         .Eject(path) => {
-            send_command(files, commands, .Eject { ticket: request_id, path: path.clone() })
+            send_command(files, commands, .Eject { request_id, path: path.clone() })
             mac.Mac.eject(files, n, path)
         }
         // `ServerState` answers it.
