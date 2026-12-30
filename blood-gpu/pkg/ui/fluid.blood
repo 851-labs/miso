@@ -1,0 +1,486 @@
+/// A liquid that runs down the window. It seeps in under the top edge, gathers on every box whose coat has a `Pool`
+/// layer, runs around its corners and drips on. The renderer keeps the fluid itself, as a film on the window whose
+/// thickness flows (fluid_mac.inc). This side tells it with each frame where the boxes are, how they moved, and
+/// where more comes from.
+namespace ui
+
+/// What runs down, for `View.rain`.
+@derive(Copy)
+pub struct Rain {
+    pub ink: ui.Color
+    /// How far from the top of the window it starts.
+    pub top: f32 = 0.0
+    /// How much of it there is: 0 lets what is there run dry.
+    pub much: f32 = 1.0
+    /// Without this it stands still and the window can rest. What was in the air is gone.
+    pub moves: bool = true
+}
+
+/// Lets it rain on the window for this frame.
+pub fn View.rain<Msg>(mut v: ui.View<Msg>, r: ui.Rain) { v.decl.rain = .Some(r) }
+
+namespace ui.engine
+
+/// What the fluid needs to know of a frame, in the frame's last quads. The flags say which kind: see FluidQuad in
+/// shaders.metal.inc.
+pub const QUAD_FLUID: u32 = 8u32
+/// The first one: `rect` is the size of the window, where the fluid starts and the seconds that passed. `clip` is how
+/// much a dialog dims it, and the number of the frame.
+const FLUID_FRAME: u32 = 0u32
+/// A box that it can't get into, seen only inside of `clip`. radii: how round, whether it is only a lip along the top
+/// and the sides, and whether it lies over a dialog's shade.
+const FLUID_WALL: u32 = 1u32
+/// A bar that the boxes before it are scrolled under. They end there.
+const FLUID_BAR: u32 = 2u32
+/// More comes in here: `rect` is where, how wide, and how much in a second.
+const FLUID_SOURCE: u32 = 3u32
+/// A drop that lands: `rect` is where, how wide and how thick, `clip` how fast it goes on.
+const FLUID_LANDING: u32 = 4u32
+/// A drop in the air: `rect` is where it was and where it is, radii how wide and how thick.
+const FLUID_FLYING: u32 = 5u32
+/// All inside of `rect` moved there by `clip`.
+const FLUID_SHIFT: u32 = 6u32
+/// All near the box `rect` gets a blow of `clip`.
+const FLUID_BLOW: u32 = 7u32
+
+/// See `FluidBox.level`.
+const OVER: u32 = 0x100000u32
+priv const PULL: f32 = 1300.0
+priv const MAX_BOXES: u64 = 64
+priv const MAX_DROPS: u64 = 200
+priv const MAX_SHIFTS: u64 = 24
+/// How far apart the places under the top edge are where more comes from, and those under the lip of a card.
+priv const LEAK_STEP: f32 = 46.0
+priv const LIP_LEAK_STEP: f32 = 210.0
+/// How much comes in at one of them in a second, in cubic points.
+priv const LEAK_VOLUME: f32 = 160.0
+/// A box that holds others is only a lip if it is at least this high.
+priv const LIP_HEIGHT: f32 = 44.0
+/// How long a box that is out of sight is remembered, in seconds.
+priv const KEPT: f32 = 20.0
+/// How far from a box the fluid goes with it when it moves.
+priv const CLING: f32 = 12.0
+/// The seconds that a window that never moves gets at once, so that it is not dry.
+priv const FIRST_SECONDS: f32 = 4.0
+
+/// A box that catches the fluid or throws drops.
+@derive(Copy)
+priv struct FluidBox {
+    key: u64, at: ui.Rect, clip: ui.Rect, radius: f32
+    /// A bar that the page scrolls under.
+    covers: bool
+    /// How many drops it throws, or 0.
+    throws: f32
+    /// What is higher lies over what is lower. The boxes of a layer over the page begin at `OVER`.
+    level: u32
+    /// How much of its coat shows, how much did before that changed, and which way it goes: 1, -1 or 0.
+    shown: f32, before: f32, way: f32 = 0.0
+    /// Where it was in the last frame.
+    was: ui.Rect
+    solid: bool = true
+    here: bool = true
+    gone: f32 = 0.0
+    /// It throws its drops when the coat goes again, as when a button is let go.
+    late: bool = false
+}
+
+/// It flies for `left` more seconds, and then lies on the window.
+@derive(Copy)
+priv struct FlyingDrop { x: f32, y: f32, vx: f32, vy: f32, r: f32, left: f32 }
+
+/// A box that was let go, for the blow to what lies on it.
+@derive(Copy)
+priv struct Blow { at: ui.Rect, vy: f32 }
+
+pub struct Fluid {
+    priv on: bool = false
+    priv boxes: Vec<FluidBox> = []
+    priv drops: Vec<FlyingDrop> = []
+    priv landed: Vec<FlyingDrop> = []
+    priv blows: Vec<Blow> = []
+    /// What a dialog dims.
+    priv dim: f32 = 0.0
+    priv dim_to: u32 = 0
+    priv now: u64 = 0
+    /// The seconds since the last frame, and all that the leaks went by.
+    priv passed: f32 = 0.0
+    priv time: f32 = 0.0
+    priv frames: u32 = 0
+    priv seed: u32 = 0x9E3779B9u32
+    priv node: u64 = 0
+    priv nth: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Fluid.chance(mut l: Fluid) -> f32 {
+    let s = l.seed
+    s = s ^ s << 13
+    s = s ^ s >> 17
+    s = s ^ s << 5
+    l.seed = s
+    (s >> 8).to_f32() / 16777216.0
+}
+@budget(max_heap_allocs: 0)
+priv fn Fluid.between(mut l: Fluid, a: f32, b: f32) -> f32 { a + (b - a) * l.chance() }
+
+/// A dry one, which takes no room until it rains.
+@budget(max_heap_allocs: 0)
+fn Fluid.new() -> Fluid { Fluid {} }
+
+/// Before a frame's coats are read.
+fn Fluid.begin(mut l: Fluid, rain: Option<ui.Rain>) {
+    l.on = rain is .Some(_)
+    if !l.on {
+        l.now = 0
+        l.boxes.clear()
+        l.drops.clear()
+        return
+    }
+    if l.boxes.cap() == 0 {
+        l.boxes.reserve(MAX_BOXES)
+        l.drops.reserve(MAX_DROPS)
+        l.landed.reserve(MAX_DROPS)
+        l.blows.reserve(MAX_BOXES)
+    }
+    for i in 0..l.boxes.len() {
+        l.boxes[i].was = l.boxes[i].at
+        l.boxes[i].here = false
+    }
+    l.node = 0
+    l.nth = 0
+}
+
+/// Whether a frame has to say which boxes catch it.
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn Fluid.is_on(l: Fluid) -> bool { l.on }
+
+@budget(max_heap_allocs: 0)
+priv fn key_of(id: u64, nth: u64) -> u64 { (id ^ nth.wrapping_mul(0x9E3779B97F4A7C15)) | 1 }
+
+/// A box of the frame whose coat has a layer for it. `shown` is how much of the coat shows.
+@budget(max_heap_allocs: 0)
+fn Fluid.catch(mut l: Fluid, id: ui.Id, layer: ui.CoatLayer, at: ui.Rect, radius: f32, clip: ui.Rect, level: u32, alpha: f32, shown: f32) {
+    let splashes = layer.kind is .Splash
+    // Two coats on one box, as while a press fades in, are one place to land on.
+    if l.node == id.bits && l.nth > 0 {
+        for b in l.boxes { if b.here && b.at == at && (b.throws > 0.0) == splashes { return } }
+    }
+    if l.node != id.bits { l.nth = 0 }
+    l.node = id.bits
+    l.nth += 1
+    let key = key_of(id.bits, l.nth)
+    let now = FluidBox {
+        key, at, clip, radius, level, shown, before: shown, was: at, solid: !splashes && alpha > 0.5
+        covers: !splashes && layer.step == 0.0
+        throws: if splashes { layer.step } else { 0.0 }, late: splashes && layer.line > 0.0
+    }
+    if l.boxes.find_index({ b => b.key == key }) is .Some(i) {
+        let b = l.boxes[i]
+        // One that comes back after a while was not changed by anybody, and nothing went with it.
+        let before = if b.gone > 0.4 && shown > 0.5 { shown } else { b.before }
+        let was = if b.gone > 0.0 { at } else { b.was }
+        l.boxes[i] = FluidBox { before, was, way: b.way, ..now }
+        return
+    }
+    if shown < 0.5 { now.before = 0.0 }
+    if l.boxes.len() < MAX_BOXES { l.boxes.push(now); return }
+    // The one that is out of sight for the longest makes room.
+    let oldest: Option<u64> = .None
+    let longest: f32 = -1.0
+    for i in 0..l.boxes.len() { if !l.boxes[i].here && l.boxes[i].gone > longest { oldest = .Some(i); longest = l.boxes[i].gone } }
+    if oldest is .Some(i) { l.boxes[i] = now }
+}
+
+/// Finds the shade that a dialog lays over the window.
+@budget(max_heap_allocs: 0)
+fn Fluid.look_for_shade(mut l: Fluid, decl: Decl, shown: Shown) {
+    l.dim = 0.0
+    l.dim_to = 0
+    if !decl.has_overlay || shown.presented.len() < decl.len() { return }
+    let window = shown.presented[0]
+    for i in 0..decl.len() {
+        let .Some(cover) = modal_backdrop_cover(decl, shown, i) else { continue }
+        if cover.w < window.w * 0.95 || cover.h < window.h * 0.8 { continue }
+        let .Some(bg) = shown.style[i].bg else { continue }
+        l.dim = ui.clamp01(bg.alpha() * shown.alpha[i])
+        l.dim_to = OVER + i.to_u32()
+    }
+}
+
+/// Moves it on to `t_ns`.
+@budget(max_heap_allocs: 0)
+fn Fluid.run(mut l: Fluid, rain: ui.Rain, t_ns: u64) {
+    let first = l.now == 0
+    let passed = if first || t_ns < l.now { 0.0 } else { (t_ns - l.now).to_f32() / 1_000_000_000.0 }
+    l.now = t_ns
+    l.frames = (l.frames + 1) % 0xFFFF
+    l.landed.clear()
+    l.blows.clear()
+    if !rain.moves {
+        l.drops.clear()
+        l.passed = if first { FIRST_SECONDS } else { 0.0 }
+        l.time += l.passed
+        for i in 0..l.boxes.len() { l.boxes[i].before = l.boxes[i].shown }
+        return
+    }
+    // After a pause it goes on where it was, and doesn't catch up.
+    l.passed = std.num.min(passed, 0.04)
+    l.time += l.passed
+    l.burst()
+    l.fly(l.passed)
+    let i: u64 = 0
+    while i < l.boxes.len() {
+        if l.boxes[i].here { i += 1; continue }
+        l.boxes[i].gone += passed
+        if l.boxes[i].gone > KEPT { remove_unordered(mut l.boxes, i) } else { i += 1 }
+    }
+}
+
+/// Takes one out, and puts the last in its place.
+@budget(max_heap_allocs: 0)
+priv fn remove_unordered<T: std.Copy>(mut all: Vec<T>, i: u64) {
+    let last = all.len() - 1
+    all.swap(i, last)
+    all.truncate(last)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Fluid.fly(mut l: Fluid, dt: f32) {
+    let i: u64 = 0
+    while i < l.drops.len() {
+        let d = l.drops[i]
+        d.vy += PULL * dt
+        d.vx *= 1.0 - dt * 1.2
+        d.x += d.vx * dt
+        d.y += d.vy * dt
+        d.left -= dt
+        // In front of a box it can't land, and falls on.
+        if d.left > 0.0 || l.is_before_box(d) { l.drops[i] = d; i += 1; continue }
+        remove_unordered(mut l.drops, i)
+        l.landed.push(d)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Fluid.is_before_box(l: Fluid, d: FlyingDrop) -> bool {
+    for b in l.boxes {
+        if !b.here || !b.solid || b.covers || !(d.x > b.at.x && d.x < b.at.right() && d.y > b.at.y - d.r && d.y < b.at.bottom() + d.r) { continue }
+        if !l.is_lip(b) { break true }
+    } else { false }
+}
+
+/// A finger of a splash: drops on one way, the first the fastest and the thickest, so that it stretches and tears. A
+/// few are heavy and slow, and the thin ones fly far. `turn` is the way from straight up, to the right.
+@budget(max_heap_allocs: 0)
+priv fn Fluid.throw(mut l: Fluid, x: f32, y: f32, turn: f32) {
+    let c = l.chance()
+    let heavy = c * c
+    let fast = (520.0 - 250.0 * heavy) * l.between(0.5, 1.0) * (0.7 + 0.3 * std.f32.cos(turn))
+    let r = 1.1 + 2.5 * heavy
+    let n: u64 = if l.chance() < 0.5 { 5 } else { 3 }
+    let left = l.between(0.12, 0.42)
+    for i in 0..n {
+        if l.drops.len() >= MAX_DROPS { return }
+        let t = 1.0 - i.to_f32() / n.to_f32() * 0.55
+        let v = fast * t * l.between(0.86, 1.14)
+        let way = turn + l.between(-0.07, 0.07)
+        let (dx, dy) = (std.f32.sin(way), -std.f32.cos(way))
+        let far = (n - i).to_f32() * r * 0.8
+        l.drops.push(FlyingDrop {
+            x: x + dx * far, y: y + dy * far, vx: dx * v, vy: dy * v, r: r * (0.4 + 0.6 * t * t) * l.between(0.7, 1.25), left: left * l.between(0.7, 1.1)
+        })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn FluidBox.is_seen(b: FluidBox) -> bool {
+    let (x, y) = (b.at.x + b.at.w / 2.0, b.at.y + b.at.h / 2.0)
+    is_no_clip(b.clip) || x >= b.clip.x && x <= b.clip.right() && y >= b.clip.y && y <= b.clip.bottom()
+}
+/// Drops fly from what was just switched, the way that its thumb went, and from a button that was let go.
+@budget(max_heap_allocs: 0)
+priv fn Fluid.burst(mut l: Fluid) {
+    for i in 0..l.boxes.len() {
+        let b = l.boxes[i]
+        if !(b.throws > 0.0) || !b.here && !b.late { continue }
+        if b.late { l.let_go(i); continue }
+        let by = b.shown - b.before
+        // It begins when the thumb leaves, and again when it turns around on the way.
+        if by == 0.0 || by * b.way > 0.0 {
+            l.boxes[i].before = b.shown
+            if by == 0.0 { l.boxes[i].way = 0.0 }
+            continue
+        }
+        if by.abs() < 0.05 { continue }
+        let to: f32 = if by > 0.0 { 1.0 } else { -1.0 }
+        l.boxes[i].before = b.shown
+        l.boxes[i].way = to
+        if !b.is_seen() { continue }
+        let wide = b.at.w > b.at.h * 1.3
+        let way = if wide { to } else { 0.0 }
+        let x = b.at.x + b.at.w / 2.0 + (if wide { (b.shown - 0.5) * (b.at.w - b.at.h) } else { 0.0 })
+        let n = std.num.max(b.throws / 2.0, 1.0).to_u64()
+        for k in 0..n {
+            let turn = ((k.to_f32() + l.between(-0.4, 1.4)) / n.to_f32() * 2.0 - 1.0) * 0.95 + way * 0.35
+            l.throw(x + turn * b.at.h * l.between(0.1, 0.45), b.at.y + b.at.h * 0.4, turn)
+        }
+        l.blows.push(Blow { at: b.at, vy: -160.0 })
+    }
+}
+
+/// What was held down is let go: drops jump off all along its top edge, and what lies there gets a blow.
+@budget(max_heap_allocs: 0)
+priv fn Fluid.let_go(mut l: Fluid, i: u64) {
+    let b = l.boxes[i]
+    let shown = if b.here { b.shown } else { 0.0 }
+    if shown >= b.before {
+        l.boxes[i].before = shown
+        l.boxes[i].way = 0.0
+        return
+    }
+    if b.way < 0.0 { l.boxes[i].before = shown; return }
+    if b.before < 0.12 || b.before - shown < 0.04 { return }
+    l.boxes[i].before = shown
+    l.boxes[i].way = -1.0
+    if !b.is_seen() { return }
+    let n = std.num.max(b.throws / 2.0, 1.0).to_u64()
+    for k in 0..n {
+        let part = (k.to_f32() + l.between(0.15, 0.85)) / n.to_f32()
+        let turn = (part * 2.0 - 1.0) * 0.8 + l.between(-0.4, 0.4)
+        l.throw(b.at.x + b.at.w * (0.05 + 0.9 * part), b.at.y, turn)
+    }
+    l.blows.push(Blow { at: b.at, vy: -430.0 })
+}
+
+/// Whether it holds another one that the fluid lands on, as a card holds its buttons. Then it is only a lip.
+@budget(max_heap_allocs: 0)
+priv fn Fluid.is_lip(l: Fluid, b: FluidBox) -> bool {
+    if b.at.h < LIP_HEIGHT { return false }
+    for o in l.boxes {
+        if !o.here || !o.solid || o.covers || o.key == b.key || o.level <= b.level { continue }
+        if o.at.x >= b.at.x && o.at.y >= b.at.y && o.at.right() <= b.at.right() && o.at.bottom() <= b.at.bottom() { break true }
+    } else { false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn leaks_along(w: f32, step: f32) -> u64 { std.num.max(w / step, 1.0).to_u64() }
+
+/// The most quads that it needs now.
+@budget(max_heap_allocs: 0)
+fn Fluid.quads(l: Fluid, size: ui.Size) -> u64 {
+    if !l.on { return 0 }
+    let lips: u64 = 0
+    for b in l.boxes { if b.here { lips += leaks_along(b.at.w, LIP_LEAK_STEP) } }
+    1 + l.boxes.len() + leaks_along(size.w, LEAK_STEP) + lips + l.drops.len() + l.landed.len() + l.blows.len() + MAX_SHIFTS
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fluid_quad(part: u32, a: f32, b: f32, c: f32, d: f32, clip: ui.Rect = ui.Rect.zero()) -> QuadInst {
+    QuadInst {
+        rect: std.simd.f32x4.from_array([a, b, c, d]), clip: std.simd.f32x4.from_array([clip.x, clip.y, clip.w, clip.h]), flags: part
+        ..quad(ui.Rect.zero(), ui.Rect.zero(), QUAD_FLUID, 0u32, 0.0, 0.0, ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
+    }
+}
+
+/// Adds what it knows of a frame, as the frame's last quads.
+@budget(max_heap_allocs: 0)
+fn Fluid.draw(l: Fluid, rain: ui.Rain, size: ui.Size, mut out: Vec<QuadInst>) {
+    let start = fluid_quad(FLUID_FRAME, size.w, size.h, rain.top, l.passed, ui.Rect.new(l.dim, 0.0, 0.0, l.frames.to_f32()))
+    out.push(QuadInst { fill: premul(rain.ink, 1.0), ..start })
+    l.shift(mut out)
+    // The lower ones first, for the bars that cover them.
+    let after: Option<u32> = .None
+    loop {
+        let next = std.u32.MAX
+        for b in l.boxes {
+            if b.here && b.solid && (after is .None || b.level > (after ?? 0u32)) { next = std.num.min(next, b.level) }
+        }
+        if next == std.u32.MAX { break }
+        for b in l.boxes { if b.here && b.solid && b.level == next { l.wall(b, rain, mut out) } }
+        after = .Some(next)
+    }
+    if rain.much > 0.0 {
+        // A few pour, a gush after the other, and most only seep. Each has its own times.
+        let n = leaks_along(size.w, LEAK_STEP)
+        for i in 0..n {
+            let k = i.to_f32()
+            let x = (k + 0.5 + 0.38 * std.f32.sin(k * 12.675 + 0.7)) * size.w / n.to_f32()
+            let beat = 0.5 + 0.5 * std.f32.sin(l.time * (0.31 + 0.047 * (i % 7).to_f32()) + k * 4.0)
+            let big = ((i * 7 + 3) % 5).to_f32()
+            let gush = beat * beat * beat
+            let pulse = 0.5 + 0.5 * std.f32.sin(l.time * (2.3 + 0.37 * (i % 5).to_f32()) + k * 2.0)
+            let much = 0.12 + 5.0 * gush * gush * pulse * pulse * pulse * big * big / 8.0
+            out.push(fluid_quad(FLUID_SOURCE, x, rain.top + 1.5, 2.4 + 0.5 * (i % 3).to_f32(), rain.much * LEAK_VOLUME * much))
+        }
+    }
+    for d in l.landed {
+        out.push(fluid_quad(FLUID_LANDING, d.x, d.y, d.r, d.r * 0.7, ui.Rect.new(d.vx * 0.35, d.vy * 0.35, 0.0, 0.0)))
+    }
+    for d in l.drops {
+        let long = std.num.min(0.02, d.r * 4.5 / std.num.max(std.f32.sqrt(d.vx * d.vx + d.vy * d.vy), 1.0))
+        let q = fluid_quad(FLUID_FLYING, d.x - d.vx * long, d.y - d.vy * long, d.x, d.y)
+        out.push(QuadInst { radii: half4(d.r, d.r * 1.3, 0.0, 0.0), ..q })
+    }
+    for b in l.blows {
+        out.push(fluid_quad(FLUID_BLOW, b.at.x, b.at.y, b.at.w, b.at.h, ui.Rect.new(0.0, b.vy, 0.0, 0.0)))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Fluid.wall(l: Fluid, b: FluidBox, rain: ui.Rain, mut out: Vec<QuadInst>) {
+    let part = if !b.covers || b.level >= OVER { FLUID_WALL } else { FLUID_BAR }
+    let clip = if is_no_clip(b.clip) { ui.Rect.new(-1000.0, -1000.0, 100000.0, 100000.0) } else { b.clip }
+    let lip = part == FLUID_WALL && l.is_lip(b)
+    // One right where it seeps in, as a toolbar, has no lip above that it could land on.
+    if lip && b.at.y < rain.top + 6.0 { return }
+    let over = l.dim > 0.0 && b.level >= l.dim_to
+    out.push(QuadInst {
+        radii: half4(b.radius, bool_to_f32(lip), bool_to_f32(over), 0.0)
+        ..fluid_quad(part, b.at.x, b.at.y, b.at.w, b.at.h, clip)
+    })
+    if !lip || !(rain.much > 0.0) { return }
+    let n = leaks_along(b.at.w, LIP_LEAK_STEP)
+    for i in 0..n {
+        let turn = ((b.key >> (8 + i % 5 * 8)) & 0xFF).to_f32() / 255.0
+        let x = b.at.x + (i.to_f32() + 0.12 + 0.76 * turn) * b.at.w / n.to_f32()
+        let y = b.at.y + 4.5
+        if y < clip.y || y > clip.bottom() { continue }
+        let beat = 0.5 + 0.5 * std.f32.sin(l.time * (0.23 + 0.2 * turn) + turn * 40.0)
+        out.push(fluid_quad(FLUID_SOURCE, x, y, 2.2, rain.much * LEAK_VOLUME * (0.05 + 0.75 * beat * beat * beat)))
+    }
+}
+@budget(max_heap_allocs: 0)
+priv fn bool_to_f32(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
+
+/// Says what went where. A page that scrolls takes all in its view with it, and a box that moves alone what clings
+/// to it.
+@budget(max_heap_allocs: 0)
+priv fn Fluid.shift(l: Fluid, mut out: Vec<QuadInst>) {
+    let made: u64 = 0
+    for i in 0..l.boxes.len() {
+        let b = l.boxes[i]
+        let (dx, dy) = (b.at.x - b.was.x, b.at.y - b.was.y)
+        if !b.here || !b.solid || dx == 0.0 && dy == 0.0 || made >= MAX_SHIFTS { continue }
+        let scrolls = !is_no_clip(b.clip) && b.clip.w > 0.0
+        let same: u64 = 0
+        let first = true
+        for k in 0..l.boxes.len() {
+            let o = l.boxes[k]
+            if !o.here || !o.solid || o.clip != b.clip || (o.at.x - o.was.x - dx).abs() > 0.01 || (o.at.y - o.was.y - dy).abs() > 0.01 { continue }
+            same += 1
+            if k < i { first = false }
+        }
+        if scrolls && same > 1 {
+            if !first { continue }
+            out.push(fluid_quad(FLUID_SHIFT, b.clip.x, b.clip.y, b.clip.w, b.clip.h, ui.Rect.new(dx, dy, 0.0, 0.0)))
+        } else {
+            let at = ui.Rect.new(b.at.x - CLING, b.at.y - CLING, b.at.w + CLING * 2.0, b.at.h + CLING * 2.0)
+            out.push(fluid_quad(FLUID_SHIFT, at.x, at.y, at.w, at.h, ui.Rect.new(dx, dy, 1.0, 0.0)))
+        }
+        made += 1
+    }
+}
+
+// For the tests.
+fn Fluid.flying(l: Fluid) -> u64 { l.drops.len() }

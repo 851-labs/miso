@@ -1842,128 +1842,508 @@ fragment float4 upload_fs(
     return float4(float(bgra[2]), float(bgra[1]), float(bgra[0]), float(bgra[3])) / 255.0f;
 }
 
-// What rains on the window (liquid.blood, liquid_mac.inc). A drop is a stroke from rect.xy to rect.zw whose ends have
-// the radii border.xy. A film is a piece of an outline from rect.xy to rect.zw, border.xy deep at its two ends, where
-// shadow.xy and shadow.zw say which way is out. It laps second_ink.xy over the edge. Each adds how much liquid there is
-// to a texture: 1 in the middle, a half at its edge, and nothing a little farther out.
-struct DropVOut {
-    float4 pos [[position]];
-    float2 pt;
-    // How far along a film, from 0 to 1, and how far out.
-    float2 on;
-    uint iid [[flat]];
+// The fluid that runs down the window (fluid.blood, fluid_mac.inc). It is a film whose thickness and speed are kept
+// for each cell of a grid, in points and seconds:
+//     dh/dt + div(h v) = what comes in
+//     dv/dt + v grad v = gravity - grad p - drag(h) v - what holds a thin film
+//     p = -tension laplace(h) - what the window's surface does to a thin film
+// Drops hang, tear off, run together and leave a trail only because of these. A dry window holds the edge of a drop
+// back more than a wet one (`wet`), so it stops here and slips there. Only tiles with fluid in them are worked on.
+struct FluidUniforms {
+    uint2 grid;
+    uint quads;
+    float cell;
+    float dt;
+    float top;
+    float fade;
+    float dim;
+    // How many seconds of what comes in are added at once, and whether drops land now.
+    float inflow;
+    uint lands;
+    // Which quads are drops in the air.
+    uint air;
+    uint airs;
 };
 
-constant float LIQUID_REACH = 1.848f;
+constant uint FLUID_WALL = 1u, FLUID_BAR = 2u, FLUID_SOURCE = 3u, FLUID_LANDING = 4u, FLUID_FLYING = 5u, FLUID_SHIFT = 6u, FLUID_BLOW = 7u;
+constant int FLUID_TILE = 16;
 
-vertex DropVOut drop_vs(
-    uint vid [[vertex_id]], uint iid [[instance_id]],
-    device const QuadInst *quads [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]]
-) {
-    device const QuadInst &q = quads[iid];
-    float2 a = q.rect.xy, b = q.rect.zw;
-    float most = max(float(q.border.x), float(q.border.y));
-    bool right = vid == 1u || vid == 3u || vid == 4u, down = vid == 2u || vid == 4u || vid == 5u;
-    DropVOut out;
-    float2 pt;
-    if (q.border.z < 0.5h) {
-        float r = most * LIQUID_REACH * (q.border.w > 0.5h ? 1.7f : 1.0f) + 1.5f;
-        float2 lo = min(a, b) - r, hi = max(a, b) + r;
-        pt = float2(right ? hi.x : lo.x, down ? hi.y : lo.y);
-        out.on = float2(0.0f);
-    } else {
-        // The pieces of a film meet, so that no place is counted twice.
-        float far = down ? most + 5.0f : -max(float(q.second_ink.x), float(q.second_ink.y)) - 5.0f;
-        pt = right ? b + float2(q.shadow.zw) * far : a + float2(q.shadow.xy) * far;
-        out.on = float2(right ? 1.0f : 0.0f, far);
+constant float FLUID_GRAVITY = 1200.0f;
+constant float FLUID_TENSION = 26000.0f;
+constant float FLUID_VISCOSITY = 30.0f;
+// How far it slides on the window without friction.
+constant float FLUID_SLIP = 0.35f;
+// How thick the film is that every dry place has.
+constant float FLUID_DRY_FILM = 0.15f;
+// The angle of its edge on the dry window and on the wet one.
+constant float FLUID_DRY_ANGLE = 0.95f;
+constant float FLUID_WET_ANGLE = 0.16f;
+// How steep it climbs at a wall.
+constant float FLUID_WALL_SLOPE = 0.3f;
+constant float FLUID_YIELD = 22.0f;
+constant float FLUID_LIP = 2.4f;
+
+#define FLUID_FIELDS                                                  \
+    constant FluidUniforms &u          [[buffer(0)]],                 \
+    device const QuadInst *quads        [[buffer(1)]],                 \
+    device float *height                [[buffer(2)]],                 \
+    device float *next_height           [[buffer(3)]],                 \
+    device half2 *speed                 [[buffer(4)]],                 \
+    device half2 *next_speed            [[buffer(5)]],                 \
+    device half *wet                    [[buffer(6)]],                 \
+    device half *next_wet               [[buffer(7)]],                 \
+    device half2 *walls                 [[buffer(8)]],                 \
+    device float *scratch               [[buffer(9)]],                 \
+    device half2 *flow                  [[buffer(10)]],                \
+    device uint *tiles                  [[buffer(11)]]
+#define FLUID_TILED                                                   \
+    uint2 group [[threadgroup_position_in_grid]], uint2 in_tile [[thread_position_in_threadgroup]]
+
+// Where a cell is, clamped to the grid.
+static inline int fluid_at(int x, int y, constant FluidUniforms &u) {
+    return clamp(y, 0, int(u.grid.y) - 1) * int(u.grid.x) + clamp(x, 0, int(u.grid.x) - 1);
+}
+static inline int2 fluid_place(uint tile, uint2 in_tile, constant FluidUniforms &u) {
+    uint wide = u.grid.x / uint(FLUID_TILE);
+    return int2(uint2(tile % wide, tile / wide) * uint(FLUID_TILE) + in_tile);
+}
+#define FLUID_CELL int2 p = fluid_place(tiles[group.x], in_tile, u); int i = p.y * int(u.grid.x) + p.x;
+
+static inline float fluid_chance(float2 p) {
+    p = fract(p * float2(123.34f, 456.21f));
+    p += dot(p, p + 45.32f);
+    return fract(p.x * p.y);
+}
+static inline float fluid_noise(float2 p) {
+    float2 i = floor(p), f = fract(p);
+    f = f * f * (3.0f - 2.0f * f);
+    return mix(mix(fluid_chance(i), fluid_chance(i + float2(1.0f, 0.0f)), f.x),
+               mix(fluid_chance(i + float2(0.0f, 1.0f)), fluid_chance(i + 1.0f), f.x), f.y);
+}
+static inline float fluid_box(float2 p, float4 at, float round) {
+    float2 h = at.zw * 0.5f;
+    round = min(round, min(h.x, h.y));
+    float2 q = abs(p - at.xy - h) - h + round;
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - round;
+}
+
+kernel void fluid_clear(FLUID_FIELDS, uint i [[thread_position_in_grid]]) {
+    height[i] = next_height[i] = FLUID_DRY_FILM;
+    speed[i] = next_speed[i] = half2(0.0h);
+    wet[i] = next_wet[i] = 0.0h;
+}
+
+// x: how far it is to the next wall, less than 0 inside of one. y: how much the window's surface holds.
+kernel void fluid_walls(FLUID_FIELDS, uint2 at [[thread_position_in_grid]]) {
+    float2 p = (float2(at) + 0.5f) * u.cell;
+    float d = 1000.0f;
+    for (uint k = 0u; k < u.quads; k++) {
+        device const QuadInst &q = quads[k];
+        if (q.flags != FLUID_WALL && q.flags != FLUID_BAR) continue;
+        float box = fluid_box(p, q.rect, float(q.radii.x));
+        if (q.flags == FLUID_BAR) {
+            d = max(d, -box);
+            continue;
+        }
+        if (q.radii.y > 0.5h) {
+            float below = p.y - (q.rect.y + q.rect.w - max(float(q.radii.x), 4.0f));
+            box = max(max(box, -box - FLUID_LIP), below);
+        }
+        d = min(d, max(box, fluid_box(p, q.clip, 0.0f)));
     }
-    out.pos = float4(to_ndc_pt(pt, u.viewport_pt), 0.0f, 1.0f);
-    out.pt = pt;
-    out.iid = iid;
+    d = min(d, p.y - u.top);
+    float rough = 0.5f * fluid_noise(p * 0.11f) + 0.3f * fluid_noise(p * 0.31f + 7.0f) + 0.2f * fluid_noise(p * 0.9f + 3.0f);
+    walls[at.y * u.grid.x + at.x] = half2(half(d), half(rough));
+}
+
+// A smooth value between the cells that never leaves the range of its neighbors, for what moves again and again.
+template <typename Field>
+static float fluid_moved(Field field, float2 cell, constant FluidUniforms &u) {
+    float2 x = cell - 0.5f;
+    int2 b = int2(floor(x));
+    float2 f = x - float2(b);
+    float2 w[4] = {
+        f * (-0.5f + f * (1.0f - 0.5f * f)), 1.0f + f * f * (-2.5f + 1.5f * f),
+        f * (0.5f + f * (2.0f - 1.5f * f)), f * f * (-0.5f + 0.5f * f),
+    };
+    float sum = 0.0f, low = 1e9f, high = -1e9f;
+    for (int j = 0; j < 4; j++) for (int k = 0; k < 4; k++) {
+        float c = float(field[fluid_at(b.x + k - 1, b.y + j - 1, u)]);
+        sum += w[k].x * w[j].y * c;
+        low = min(low, c);
+        high = max(high, c);
+    }
+    return clamp(sum, low, high);
+}
+
+// What a page that scrolls or a box that moves takes with it.
+kernel void fluid_shift(FLUID_FIELDS, uint2 at [[thread_position_in_grid]]) {
+    uint i = at.y * u.grid.x + at.x;
+    float2 p = (float2(at) + 0.5f) * u.cell;
+    float h = height[i], w = float(wet[i]);
+    half2 v = speed[i];
+    for (uint k = 0u; k < u.quads; k++) {
+        device const QuadInst &q = quads[k];
+        if (q.flags != FLUID_SHIFT) continue;
+        bool clings = q.clip.z > 0.5f;
+        float2 from = p - q.clip.xy;
+        bool here = fluid_box(p, q.rect, 0.0f) <= 0.0f;
+        bool was = fluid_box(clings ? p : from, q.rect - float4(clings ? q.clip.xy : float2(0.0f), 0.0f, 0.0f), 0.0f) <= 0.0f;
+        if (here && (clings || was)) {
+            float2 cell = from / u.cell;
+            h = fluid_moved(height, cell, u);
+            w = fluid_moved(wet, cell, u);
+            v = speed[fluid_at(int(cell.x), int(cell.y), u)];
+        } else if (here || (clings && was)) {
+            h = FLUID_DRY_FILM;
+            w = 0.0f;
+            v = half2(0.0h);
+        }
+    }
+    next_height[i] = h;
+    next_wet[i] = half(w);
+    next_speed[i] = v;
+}
+kernel void fluid_settle(FLUID_FIELDS, uint i [[thread_position_in_grid]]) {
+    height[i] = next_height[i];
+    wet[i] = next_wet[i];
+    speed[i] = next_speed[i];
+}
+
+// Of each tile: 2 or more has fluid, which takes two rounds to go to 0, and 4 has something to see.
+static void fluid_mark_near(int2 cell, uint what, device atomic_uint *marks, constant FluidUniforms &u) {
+    int2 all = int2(u.grid) / FLUID_TILE;
+    int2 a = max((cell - 9) / FLUID_TILE, 0), b = min((cell + 9) / FLUID_TILE, all - 1);
+    for (int y = a.y; y <= b.y; y++) for (int x = a.x; x <= b.x; x++) {
+        atomic_fetch_or_explicit(&marks[y * all.x + x], what, memory_order_relaxed);
+    }
+}
+static inline uint fluid_mark_of(float height, half wet, half wall) {
+    if (wall <= 0.0h) return 0u;
+    return height > FLUID_DRY_FILM * 1.3f ? 6u : wet > 0.03h ? 4u : 0u;
+}
+kernel void fluid_mark(FLUID_FIELDS, device atomic_uint *marks [[buffer(12)]], uint2 at [[thread_position_in_grid]]) {
+    uint i = at.y * u.grid.x + at.x;
+    uint what = fluid_mark_of(height[i], wet[i], walls[i].x);
+    if (what > 0u) fluid_mark_near(int2(at), what, marks, u);
+}
+kernel void fluid_mark_tile(FLUID_FIELDS, device atomic_uint *marks [[buffer(12)]], FLUID_TILED) {
+    FLUID_CELL
+    uint what = fluid_mark_of(height[i], wet[i], walls[i].x);
+    if (what > 0u) fluid_mark_near(p, what, marks, u);
+}
+
+// The threads for the tiles with fluid, those for what is seen, and the triangles for what is seen.
+struct FluidCounts {
+    atomic_uint flows;
+    uint flows_yz[2];
+    uint gap;
+    atomic_uint seen;
+    uint seen_yz[2];
+    uint gap2;
+    uint corners;
+    atomic_uint drawn;
+    uint first[2];
+};
+kernel void fluid_no_tiles(device uint *counts [[buffer(13)]], uint i [[thread_position_in_grid]]) {
+    const uint start[12] = { 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 6u, 0u, 0u, 0u };
+    counts[i] = start[i];
+}
+kernel void fluid_list(FLUID_FIELDS, device uint *marks [[buffer(12)]], device FluidCounts *counts [[buffer(13)]], uint i [[thread_position_in_grid]]) {
+    uint wide = u.grid.x / uint(FLUID_TILE), all = wide * (u.grid.y / uint(FLUID_TILE));
+    float side = float(FLUID_TILE) * u.cell;
+    float4 at = float4(float2(i % wide, i / wide) * side, side, side);
+    uint mark = marks[i];
+    for (uint k = 0u; k < u.quads && mark < 6u; k++) {
+        device const QuadInst &q = quads[k];
+        if (q.flags == FLUID_SOURCE || q.flags == FLUID_LANDING) {
+            if (fluid_box(q.rect.xy, at, 0.0f) < q.rect.z * 2.0f + 2.0f) mark = 6u;
+        } else if (q.flags == FLUID_FLYING) {
+            if (fluid_box(q.rect.zw, at, 0.0f) < float(q.radii.x) * 5.0f + 3.0f) mark |= 4u;
+        }
+    }
+    uint left = mark & 3u;
+    if (left > 0u) tiles[atomic_fetch_add_explicit(&counts->flows, 1u, memory_order_relaxed)] = i;
+    if (mark & 4u) {
+        tiles[all + atomic_fetch_add_explicit(&counts->seen, 1u, memory_order_relaxed)] = i;
+        atomic_fetch_add_explicit(&counts->drawn, 1u, memory_order_relaxed);
+    }
+    marks[i] = left > 0u ? min(left, 2u) - 1u : 0u;
+}
+
+// More seeps in, a drop that lands is added with the way it had, and a blow moves what is thick.
+static inline float fluid_cap(float d, float r, float thick) { return thick * max(1.0f - d * d / (r * r), 0.0f); }
+kernel void fluid_land(FLUID_FIELDS, FLUID_TILED) {
+    FLUID_CELL
+    if (walls[i].x <= 0.0h) return;
+    float2 at = (float2(p) + 0.5f) * u.cell;
+    float h = height[i];
+    float2 v = float2(speed[i]);
+    for (uint k = 0u; k < u.quads; k++) {
+        device const QuadInst &q = quads[k];
+        if (q.flags == FLUID_SOURCE) {
+            float2 off = at - q.rect.xy;
+            float r = dot(off, off) / (q.rect.z * q.rect.z);
+            if (r < 4.0f) h += q.rect.w * u.inflow * exp(-r) / (3.14159f * q.rect.z * q.rect.z);
+        } else if (u.lands == 0u) {
+            continue;
+        } else if (q.flags == FLUID_LANDING) {
+            float more = fluid_cap(length(at - q.rect.xy), q.rect.z * 1.15f, q.rect.w);
+            v = (v * h + q.clip.xy * more) / (h + more);
+            h += more;
+        } else if (q.flags == FLUID_BLOW) {
+            float near = fluid_box(at, q.rect, 6.0f);
+            v += q.clip.xy * (1.0f - smoothstep(0.0f, 9.0f, near)) * smoothstep(0.5f, 2.0f, h) * (0.4f + 1.2f * fluid_noise(at * 0.3f));
+        }
+    }
+    height[i] = h;
+    speed[i] = half2(v);
+}
+
+kernel void fluid_press(FLUID_FIELDS, FLUID_TILED) {
+    FLUID_CELL
+    if (walls[i].x <= 0.0h) {
+        scratch[i] = 0.0f;
+        return;
+    }
+    float h = height[i];
+    float damp = max(float(wet[i]), smoothstep(0.35f, 0.8f, h));
+    wet[i] = half(damp);
+    float angle = mix(FLUID_DRY_ANGLE * (0.75f + 0.5f * float(walls[i].y)), FLUID_WET_ANGLE, damp);
+    float climb = u.cell * FLUID_WALL_SLOPE * smoothstep(0.2f, 1.5f, h);
+    float bend = 0.0f;
+    for (int j = -1; j <= 1; j++) for (int k = -1; k <= 1; k++) {
+        if (j == 0 && k == 0) continue;
+        bool corner = j != 0 && k != 0;
+        int n = fluid_at(p.x + k, p.y + j, u);
+        float beside = walls[n].x <= 0.0h ? h + climb * (corner ? 1.4f : 1.0f) : height[n];
+        bend += (corner ? 1.0f / 6.0f : 2.0f / 3.0f) * (beside - h);
+    }
+    float r = min(FLUID_DRY_FILM / h, 1.4f);
+    scratch[i] = -FLUID_TENSION * (bend / (u.cell * u.cell) + 2.0f * (1.0f - cos(angle)) / FLUID_DRY_FILM * (r * r * r - r * r));
+}
+
+// The speed is kept on the sides between two cells: x on the right one and y on the lower one.
+static float2 fluid_speed(device const half2 *speed, float2 cell, constant FluidUniforms &u) {
+    float2 a = cell - float2(1.0f, 0.5f), b = cell - float2(0.5f, 1.0f);
+    int2 ia = int2(floor(a)), ib = int2(floor(b));
+    a -= float2(ia);
+    b -= float2(ib);
+    float x = mix(mix(float(speed[fluid_at(ia.x, ia.y, u)].x), float(speed[fluid_at(ia.x + 1, ia.y, u)].x), a.x),
+                  mix(float(speed[fluid_at(ia.x, ia.y + 1, u)].x), float(speed[fluid_at(ia.x + 1, ia.y + 1, u)].x), a.x), a.y);
+    float y = mix(mix(float(speed[fluid_at(ib.x, ib.y, u)].y), float(speed[fluid_at(ib.x + 1, ib.y, u)].y), b.x),
+                  mix(float(speed[fluid_at(ib.x, ib.y + 1, u)].y), float(speed[fluid_at(ib.x + 1, ib.y + 1, u)].y), b.x), b.y);
+    return float2(x, y);
+}
+kernel void fluid_push(FLUID_FIELDS, FLUID_TILED) {
+    FLUID_CELL
+    float2 out = 0.0f;
+    const int2 beside[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+    for (int a = 0; a < 2; a++) {
+        int2 to = a == 0 ? int2(1, 0) : int2(0, 1);
+        int n = fluid_at(p.x + to.x, p.y + to.y, u);
+        if (walls[i].x <= 0.0h || walls[n].x <= 0.0h) continue;
+        float2 side = float2(p) + 0.5f + float2(to) * 0.5f;
+        float2 v = fluid_speed(speed, side, u);
+        float s = fluid_speed(speed, side - v * u.dt / u.cell, u)[a];
+        float h = max(0.5f * (height[i] + height[n]), FLUID_DRY_FILM);
+        float rub = 0.0f;
+        for (int k = 0; k < 4; k++) {
+            int o = fluid_at(p.x + beside[k].x, p.y + beside[k].y, u);
+            rub += smoothstep(FLUID_DRY_FILM, 1.0f, height[o]) * (float(speed[o][a]) - float(speed[i][a]));
+        }
+        s += u.dt * ((a == 1 ? FLUID_GRAVITY : 0.0f) - (scratch[n] - scratch[i]) / u.cell + FLUID_VISCOSITY * rub / (u.cell * u.cell));
+        v[a] = s;
+        s *= max(0.0f, 1.0f - u.dt * FLUID_YIELD * (0.5f + float(walls[i].y)) / (h * max(length(v), 1e-6f)));
+        s /= 1.0f + u.dt * 6.0f * FLUID_VISCOSITY / (2.0f * h * h + 6.0f * FLUID_SLIP * h + 3.0f * FLUID_SLIP * FLUID_SLIP);
+        float most = 0.35f * u.cell / u.dt;
+        out[a] = clamp(s, -most, most);
+    }
+    next_speed[i] = half2(out);
+}
+
+// How thick it is on the side that it flows over, seen from where it comes from.
+static float fluid_upwind(device const float *height, int2 p, int2 to, float s, constant FluidUniforms &u) {
+    int2 from = s > 0.0f ? p : p + to, behind = s > 0.0f ? p - to : p + 2 * to, ahead = s > 0.0f ? p + to : p;
+    float h = height[fluid_at(from.x, from.y, u)];
+    float a = h - height[fluid_at(behind.x, behind.y, u)], b = height[fluid_at(ahead.x, ahead.y, u)] - h;
+    float slope = a * b > 0.0f ? (abs(a) < abs(b) ? a : b) : 0.0f;
+    return max(h + 0.5f * slope, 0.0f);
+}
+kernel void fluid_flow(FLUID_FIELDS, FLUID_TILED) {
+    FLUID_CELL
+    float2 v = float2(next_speed[i]);
+    flow[i] = half2(float2(v.x * fluid_upwind(height, p, int2(1, 0), v.x, u), v.y * fluid_upwind(height, p, int2(0, 1), v.y, u)) * u.dt / u.cell);
+}
+// The part of what wants to leave a cell that is there.
+kernel void fluid_limit(FLUID_FIELDS, FLUID_TILED) {
+    FLUID_CELL
+    float2 f = float2(flow[i]);
+    float left = p.x > 0 ? float(flow[i - 1].x) : 0.0f, above = p.y > 0 ? float(flow[i - int(u.grid.x)].y) : 0.0f;
+    float out = max(f.x, 0.0f) + max(f.y, 0.0f) + max(-left, 0.0f) + max(-above, 0.0f);
+    scratch[i] = min(1.0f, max(height[i] - FLUID_DRY_FILM * 0.5f, 0.0f) / max(out, 1e-9f));
+}
+static inline float fluid_over(device const half2 *flow, device const float *part, int2 p, int a, constant FluidUniforms &u) {
+    int i = fluid_at(p.x, p.y, u);
+    float f = float(flow[i][a]);
+    return f * part[f > 0.0f ? i : fluid_at(p.x + (a == 0 ? 1 : 0), p.y + (a == 0 ? 0 : 1), u)];
+}
+kernel void fluid_move(FLUID_FIELDS, FLUID_TILED) {
+    FLUID_CELL
+    float h = height[i] - fluid_over(flow, scratch, p, 0, u) - fluid_over(flow, scratch, p, 1, u);
+    if (p.x > 0) h += fluid_over(flow, scratch, p - int2(1, 0), 0, u);
+    if (p.y > 0) h += fluid_over(flow, scratch, p - int2(0, 1), 1, u);
+    // What gets to the lower end is gone.
+    next_height[i] = p.y > int(u.grid.y) - 4 ? FLUID_DRY_FILM : h;
+}
+
+// The tiles without anything are never shown, but those beside them look over the edge.
+kernel void fluid_show_dry(FLUID_FIELDS, uint i [[thread_position_in_grid]]) { scratch[i] = FLUID_DRY_FILM; }
+
+// What is seen of it: under a wall what is beside it, so that nothing dips there.
+kernel void fluid_show(FLUID_FIELDS, FLUID_TILED) {
+    FLUID_CELL
+    wet[i] = half(float(wet[i]) * u.fade);
+    float h = height[i];
+    if (walls[i].x <= 0.0h) {
+        float sum = 0.0f, all = 0.0f;
+        for (int j = -2; j <= 2; j++) for (int k = -2; k <= 2; k++) {
+            int n = fluid_at(p.x + k, p.y + j, u);
+            if (walls[n].x <= 0.0h) continue;
+            float w = exp(-float(j * j + k * k) * 0.7f);
+            sum += w * height[n];
+            all += w;
+        }
+        h = all > 0.0f ? sum / all : FLUID_DRY_FILM;
+    }
+    scratch[i] = h;
+}
+
+// How thick the drops in the air are here, which fly in front of all.
+static float fluid_air(float2 at, device const QuadInst *quads, constant FluidUniforms &u) {
+    float h = 0.0f;
+    for (uint k = u.air; k < u.air + u.airs; k++) {
+        device const QuadInst &q = quads[k];
+        float2 a = q.rect.xy, way = q.rect.zw - a;
+        float t = saturate(dot(at - a, way) / max(dot(way, way), 1e-4f));
+        h += fluid_cap(length(at - a - way * t), float(q.radii.x) * (0.45f + 0.7f * t), float(q.radii.y) * (0.5f + 0.5f * t));
+    }
+    return min(h, 5.0f);
+}
+
+struct FluidVOut {
+    float4 pos [[position]];
+    float2 pt;
+};
+vertex FluidVOut fluid_vs(
+    uint vid [[vertex_id]], uint iid [[instance_id]], constant FluidUniforms &u [[buffer(0)]],
+    device const uint *tiles [[buffer(1)]], constant FrameUniforms &frame [[buffer(2)]]
+) {
+    uint wide = u.grid.x / uint(FLUID_TILE), tile = tiles[wide * (u.grid.y / uint(FLUID_TILE)) + iid];
+    float2 corner = float2(vid == 1u || vid == 3u || vid == 4u, vid == 2u || vid == 4u || vid == 5u);
+    FluidVOut out;
+    out.pt = (float2(tile % wide, tile / wide) + corner) * float(FLUID_TILE) * u.cell;
+    out.pos = float4(to_ndc_pt(out.pt, frame.viewport_pt), 0.0f, 1.0f);
     return out;
 }
 
-static inline float liquid_falloff(float d, float r) {
-    float t = saturate(d / (r * LIQUID_REACH));
-    return (1.0f - t * t) * (1.0f - t * t);
+template <typename Field>
+static float fluid_smooth(Field field, float2 pt, constant FluidUniforms &u) {
+    float2 x = pt / u.cell - 0.5f;
+    int2 b = int2(floor(x));
+    float2 f = x - float2(b), g = 1.0f - f;
+    float2 w[4] = { g * g * g / 6.0f, (4.0f - 6.0f * f * f + 3.0f * f * f * f) / 6.0f, (4.0f - 6.0f * g * g + 3.0f * g * g * g) / 6.0f, f * f * f / 6.0f };
+    float sum = 0.0f;
+    for (int j = 0; j < 4; j++) for (int k = 0; k < 4; k++) sum += w[k].x * w[j].y * float(field[fluid_at(b.x + k - 1, b.y + j - 1, u)]);
+    return sum;
+}
+static float fluid_smooth_wall(device const half2 *walls, float2 pt, constant FluidUniforms &u) {
+    float2 x = pt / u.cell - 0.5f;
+    int2 b = int2(floor(x));
+    float2 f = x - float2(b);
+    return mix(mix(float(walls[fluid_at(b.x, b.y, u)].x), float(walls[fluid_at(b.x + 1, b.y, u)].x), f.x),
+               mix(float(walls[fluid_at(b.x, b.y + 1, u)].x), float(walls[fluid_at(b.x + 1, b.y + 1, u)].x), f.x), f.y);
+}
+static inline float fluid_lamp(float2 q, float2 at, float2 half_size, float soft) {
+    float2 d = abs(q - at) - half_size;
+    return (1.0f - smoothstep(-soft, soft, d.x)) * (1.0f - smoothstep(-soft, soft, d.y));
+}
+static inline float3 fluid_encode(float3 c) {
+    return float3(txb_srgb_encode(c.r), txb_srgb_encode(c.g), txb_srgb_encode(c.b));
 }
 
-fragment float4 drop_fs(DropVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]]) {
-    device const QuadInst &q = quads[in.iid];
-    float2 p = in.pt;
-    if (p.x < q.clip.x || p.y < q.clip.y || p.x > q.clip.x + q.clip.z || p.y > q.clip.y + q.clip.w) discard_fragment();
-    float2 a = q.rect.xy, b = q.rect.zw;
-    // Light from above doesn't get to where a film hangs from an edge.
-    float gloss = 1.0f;
-    float much;
-    if (q.border.z < 0.5h) {
-        float2 way = b - a;
-        float t = saturate(dot(p - a, way) / max(dot(way, way), 1e-4f));
-        float r = mix(float(q.border.x), float(q.border.y), t);
-        float2 off = p - a - way * t;
-        float rough = float(q.border.w);
-        if (rough > 0.5f) {
-            // A trail winds a little, and is thick where more of it dried.
-            float y = p.y - a.y;
-            off.x += 0.5f * sin(y * 0.13f + rough) + 0.3f * sin(y * 0.29f + rough * 1.7f);
-            float thick = 0.5f + 0.5f * sin(y * 0.093f + rough * 2.1f) * sin(y * 0.047f + rough);
-            r *= 0.42f + 1.1f * thick * thick;
-        }
-        much = liquid_falloff(length(off), max(r, 0.05f));
-    } else {
-        float deep = mix(float(q.border.x), float(q.border.y), in.on.x);
-        float lap = mix(float(q.second_ink.x), float(q.second_ink.y), in.on.x);
-        gloss = 1.0f - 0.85f * saturate(mix(float(q.shadow.y), float(q.shadow.w), in.on.x) * 1.4f);
-        float half_deep = clamp((deep + lap) * 0.5f, 0.05f, 4.5f);
-        float over = in.on.y - (deep - half_deep);
-        float under = -in.on.y - (lap - half_deep);
-        much = liquid_falloff(max(over, 0.0f), half_deep) * liquid_falloff(max(under, 0.0f), half_deep);
-    }
-    much *= float(q.radii.x);
-    // How bright it is goes along, for what a dialog dims.
-    return float4(much, much * float(q.radii.w), much * gloss, 0.0f);
-}
-
-// The body of it, with a shadow under it and a light from the top left.
-fragment float4 fs_pour(
-    FullscreenVOut in [[stage_in]], texture2d<float> much [[texture(0)]],
-    device const QuadInst *quads [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]]
+// Deep places take all light but red, and then that too. A lamp above on the left shines in the wet surface, a tall
+// one on each side draws a line down what runs, and some of the light comes out again on the other side. `mask` is how much of what is behind still shows, for each color.
+fragment QuadFOut fluid_fs(
+    FluidVOut in [[stage_in]], constant FluidUniforms &u [[buffer(0)]], device const QuadInst *quads [[buffer(1)]],
+    device const float *shown [[buffer(2)]], device const half *wet [[buffer(3)]], device const half2 *walls [[buffer(4)]]
 ) {
-    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float2 px = 1.0f / float2(much.get_width(), much.get_height());
-    float2 pt = px * max(u.scale, 1.0f);
-    float3 here = much.sample(s, in.uv).rgb;
-    float d = here.r;
-    float cast = much.sample(s, in.uv - pt * float2(0.7f, 2.0f)).r;
-    if (d < 0.02f && cast < 0.1f) discard_fragment();
-    // How it changes over a point, from both sides.
-    float2 slope = float2(
-        much.sample(s, in.uv + float2(px.x, 0.0f)).r - much.sample(s, in.uv - float2(px.x, 0.0f)).r,
-        much.sample(s, in.uv + float2(0.0f, px.y)).r - much.sample(s, in.uv - float2(0.0f, px.y)).r) * 0.5f;
-    float steep = length(slope);
-    float soft = max(steep * 0.7f, 0.01f);
-    float body = smoothstep(0.5f - soft, 0.5f + soft, d);
-    float shade = smoothstep(0.2f, 0.75f, cast) * 0.42f * (1.0f - body);
-
-    // It is round at its edge and flat where there is much. `tilt` is how far it leans there, out_way where to.
-    float in_by = saturate((d - 0.5f) * 2.0f);
-    float2 out_way = steep > 1e-5f ? -slope / steep : float2(0.0f);
-    float tilt = (1.0f - in_by) * saturate(steep * u.scale * 14.0f);
-    float up = dot(out_way, float2(-0.36f, -0.93f)) * tilt;
-    // A bright window above shows in it, a little way in from the edge, and what is below gives some light back.
-    float gleam = smoothstep(0.22f, 0.42f, up) * (1.0f - smoothstep(0.62f, 0.9f, up));
-    float glint = smoothstep(0.4f, 0.5f, up) * (1.0f - smoothstep(0.54f, 0.66f, up));
-    float back = smoothstep(0.3f, 0.75f, -up);
-
-    float gloss = here.b / max(d, 1e-3f);
-    gleam *= gloss;
-    glint *= gloss;
+    float2 p = in.pt;
+    float outside = smoothstep(-0.35f, 0.35f, fluid_smooth_wall(walls, p, u));
     float3 ink = float3(quads[0].fill.rgb);
-    // Dark where it is thick, and red where the light comes through.
-    float thin = 1.0f - in_by;
-    float3 c = ink * mix(0.5f, 1.05f, thin * thin) + ink * back * 0.75f;
-    c = mix(c, float3(1.0f, 0.5f, 0.45f) * 0.5f, gleam * 0.55f) + float3(1.0f, 0.86f, 0.82f) * glint * 0.42f;
-    c *= here.g / max(d, 1e-3f);
-    float4 over = to_target(float4(c * body, body));
-    return over + float4(0.0f, 0.0f, 0.0f, shade);
+
+    // Where it ran it leaves a stain, darker along its rim.
+    float damp = fluid_smooth(wet, p, u) * outside;
+    float stain = smoothstep(0.06f, 0.45f, damp);
+    float rim = stain * (1.0f - smoothstep(0.35f, 0.95f, damp));
+    stain *= (0.52f + 0.34f * rim) * (0.75f + 0.5f * fluid_noise(p * 0.5f) * fluid_noise(p * 0.13f + 4.0f));
+    float3 color = fluid_encode(ink * float3(0.095f, 0.6f, 0.45f)) * stain;
+    float3 behind = 1.0f - stain * float3(0.42f, 0.68f, 0.66f);
+
+    float cast = fluid_smooth(shown, p - float2(0.7f, 1.5f), u) - FLUID_DRY_FILM * 1.3f;
+    behind *= 1.0f - 0.42f * smoothstep(0.0f, 2.0f, cast) * outside;
+    color *= 1.0f - 0.42f * smoothstep(0.0f, 2.0f, cast);
+
+    float h = max(fluid_smooth(shown, p, u) - FLUID_DRY_FILM * 1.3f, 0.0f);
+    float air = fluid_air(p, quads, u);
+    if (air > 0.0f) {
+        h = h * outside + air;
+        outside = max(outside, smoothstep(0.0f, 0.3f, air));
+    }
+    float body = smoothstep(0.01f, 0.22f, h) * outside;
+    if (body > 0.0f) {
+        const float e = 0.8f;
+        float2 slope = float2(
+            fluid_smooth(shown, p + float2(e, 0.0f), u) - fluid_smooth(shown, p - float2(e, 0.0f), u),
+            fluid_smooth(shown, p + float2(0.0f, e), u) - fluid_smooth(shown, p - float2(0.0f, e), u)) / (2.0f * e);
+        if (air > 0.0f) {
+            slope += float2(
+                fluid_air(p + float2(e, 0.0f), quads, u) - fluid_air(p - float2(e, 0.0f), quads, u),
+                fluid_air(p + float2(0.0f, e), quads, u) - fluid_air(p - float2(0.0f, e), quads, u)) / (2.0f * e);
+        }
+        // As round as a drop is, without an edge where it begins.
+        float3 n = normalize(float3(-3.5f * slope, sqrt(7.0f * h + 2.9f)));
+        float deep = h * 0.13f;
+        float3 through = exp(-float3(4.0f, 38.0f, 60.0f) * deep);
+        float2 lamp = float2(-0.447f, -0.894f);
+        float lit = 0.22f + 1.05f * pow(saturate(dot(n, normalize(float3(lamp * 0.75f, 0.66f)))), 1.5f);
+        float glow = 2.4f * saturate(dot(slope / (length(slope) + 0.15f), lamp)) * smoothstep(0.0f, 0.6f, h) * (1.0f - smoothstep(1.5f, 5.0f, h));
+        float3 c = ink * float3(0.30f, 0.8f, 0.7f) * (1.0f - exp(-float3(4.5f, 40.0f, 60.0f) * deep)) * lit;
+        c += 0.045f * (lit + glow) * through * through * float3(1.0f, 0.12f, 0.1f) + ink * float3(0.27f, 0.9f, 0.5f) * glow * (1.0f - through.r);
+
+        float mirror = 0.026f + 0.974f * pow(1.0f - n.z, 5.0f);
+        float3 to = 2.0f * n.z * n - float3(0.0f, 0.0f, 1.0f);
+        float2 q = to.xy / (1.0f + to.z);
+        float soft = 0.035f + 0.03f * fluid_noise(p * 0.35f);
+        float shine = 30.0f * fluid_lamp(q, float2(-0.17f, -0.36f), float2(0.12f, 0.085f), soft)
+            + 17.0f * fluid_lamp(q, float2(-0.2f, -0.04f), float2(0.05f, 0.17f), 0.05f) * smoothstep(0.22f, 0.66f, fluid_noise(p * float2(0.12f, 0.055f))) * smoothstep(0.7f, 2.2f, h)
+            + 1.6f * fluid_lamp(q, float2(0.36f, 0.05f), float2(0.07f, 0.30f), 0.1f) + 0.04f + 0.5f * pow(saturate(-to.y), 4.0f);
+        c += mirror * shine * float3(1.0f, 0.96f, 0.93f);
+        c /= 1.0f + 0.22f * c;
+        float3 clear = fluid_encode(through * (1.0f - mirror)) * mix(1.0f, 0.55f, smoothstep(0.0f, 1.2f, h));
+        color = mix(color, fluid_encode(c) + color * clear, body);
+        behind = mix(behind, behind * clear, body);
+    }
+    if (u.dim > 0.0f) {
+        // What a dialog dims, but for what is on the dialog.
+        float near = 0.0f;
+        for (uint k = 0u; k < u.quads; k++) {
+            if (quads[k].flags == FLUID_WALL && quads[k].radii.z > 0.5h) near = max(near, 1.0f - smoothstep(14.0f, 44.0f, fluid_box(p, quads[k].rect, float(quads[k].radii.x))));
+        }
+        color *= 1.0f - u.dim * (1.0f - near);
+    }
+    QuadFOut out;
+    out.color = float4(color, 0.0f);
+    out.mask = float4(behind, 1.0f);
+    return out;
 }

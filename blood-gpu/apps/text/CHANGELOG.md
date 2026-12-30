@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Pick a theme that changes how everything looks: Aqua, Aero, Metro, Christmas and Blood paint every control themselves, their windows, menus and alerts too. Put a theme of your own, with fonts and icons, in `~/Library/Application Support/Miso Themes`.
+- Pick a theme that changes how everything looks: Aqua, Aero, Metro, Christmas and Blood paint every control themselves, their windows, menus and alerts too. In Blood it runs down the window, gathers on the buttons and drips on. Put a theme of your own, with fonts and icons, in `~/Library/Application Support/Miso Themes`.
 - The text of a file, and a picture, goes on under the tabs and the path and is blurred there, as in Miso Code.
 
 ## 0.2.1 · 2026-12-29

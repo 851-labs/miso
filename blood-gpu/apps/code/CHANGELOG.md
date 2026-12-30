@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Pick a theme that changes how everything looks: Aqua, Aero, Metro, Christmas and Blood paint every control themselves, their windows, menus and alerts too. Put a theme of your own, with fonts and icons, in `~/Library/Application Support/Miso Themes`.
+- Pick a theme that changes how everything looks: Aqua, Aero, Metro, Christmas and Blood paint every control themselves, their windows, menus and alerts too. In Blood it runs down the window, gathers on the buttons and drips on. Put a theme of your own, with fonts and icons, in `~/Library/Application Support/Miso Themes`.
 - The buttons under an answer and over a block of code get a background under the pointer, as other buttons do.
 - Fixed: stopping Codex could start the same message again.
 
