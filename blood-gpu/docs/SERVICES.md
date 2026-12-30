@@ -64,7 +64,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 
 | Service | Asks | Hears |
 |---|---|---|
-| `settings.Service` | follow the files with settings and keys, change entries of one, replace its text | the text of a file, also when another program wrote it, or why a change failed |
+| `settings.SettingsFiles` | follow the files with settings and keys, change entries of one, replace its text | the text of a file, also when another program wrote it, or why a change failed |
 | `miso_text.shared.project.ProjectReader` | open a project folder, list and read in it, the names of its files. It only reads | entries, texts, names, or why not |
 | `miso_text.shared.project.ProjectWriter` | save, rename and make in it, put something back from the Trash | saved, moved, made, restored, or why not |
 | `miso_text.shared.project.Trash` | delete in it, into the Trash | trashed, or why not |
