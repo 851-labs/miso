@@ -169,7 +169,7 @@ In the File Explorer:
 
 `disk.MacTrash` moves files to the Trash of whoever runs the program, and `--home` doesn't change that. **A window of Miso Text uses it**: Delete there moves real files to the real Trash. The File Explorer doesn't use it: on the person's own files it has no Trash, and refuses whatever needs one.
 
-It has no test, and nobody may try it, not even with files on a disk image: if macOS refuses the image's own Trash, the files could land in the person's. Tests and apps without a window use `disk.BoxTrash`, a folder of their own.
+It has no test, and nobody may try it, not even with files on a disk image: if macOS refuses the image's own Trash, the files could land in the person's. Tests and apps without a window use `disk.FolderTrash`, a folder of their own.
 
 A test would need one of these, and which one is for the owner to decide:
 
