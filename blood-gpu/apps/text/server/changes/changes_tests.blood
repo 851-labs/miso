@@ -1,0 +1,182 @@
+/// Real repositories in folders of the test. Nothing here uses the settings of the person.
+namespace miso_text.server.changes
+
+priv struct Repository { root: str, env: Vec<str>, programs: Vec<str> }
+priv fn Repository.new(folder: str) -> Repository needs { std.sys.Fs, std.sys.Process } fails {
+    std.sys.IoError, std.sys.Nonzero
+} {
+    let top = std.sys.Fs.resolve(folder)?
+    let r = Repository {
+        root: "$top/p", programs: [p.clone() for p in file_names.live.GIT_PATHS if std.sys.Fs.exists(p)?]
+        env: ["HOME=$top/home", "PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1"]
+    }
+    for folder in [r.root.clone(), "$top/home"] { std.sys.Fs.make_dir_all(folder)? }
+    r.git(["init", "-q", "-b", "main"])?
+    move r
+}
+priv fn Repository.git(r: Repository, args: [str]) needs { std.sys.Process } fails {
+    std.sys.IoError, std.sys.Nonzero
+} {
+    let c = std.sys.command(r.programs[0])
+    c.args = ["-c", "user.name=A", "-c", "user.email=a@example.com", "-c", "protocol.file.allow=always"]
+    c.args.append_cloned(args.to_vec())
+    c.cwd = r.root.clone()
+    c.env = .Some(r.env.clone())
+    let _ = std.sys.Process.run(c)?
+}
+priv fn Repository.write(r: Repository, path: str, words: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent("${r.root}/$path") ?? r.root)?
+    std.sys.Fs.write("${r.root}/$path", std.bytes.of_str(words))?
+}
+priv fn Repository.head(r: Repository, path: str) -> Option<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} { head_text(r.root, path, r.programs, r.env) }
+/// Each file with the first letter of what happened to it.
+priv fn Repository.changed(r: Repository, folder: str = "") -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
+    let (files, _) = changed_files(std.path.join(r.root, folder), r.programs, r.env) ?? return "none"
+    let all = ["${match f.change {
+        .Added => "A", .Modified => "M", .Renamed => "R", .Deleted => "D", .Conflict => "C"
+    }} ${f.path}" for f in files]
+    all.sort()
+    std.text.join(all, ", ")
+}
+
+test "the text of the last commit stays the same until somebody commits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = Repository.new(dir.path())?
+        assert r.head("a.txt") is .None
+        r.write("a.txt", "one\n")?
+        r.write("sub/\u{e4} b:c.txt", "\u{feff}two\r\n")?
+        assert r.head("a.txt") is .None
+        r.git(["add", "."])?
+        assert r.head("a.txt") is .None
+        r.git(["commit", "-qm", "first"])?
+        r.write("a.txt", "other\n")?
+        r.write("new.txt", "new\n")?
+        assert r.head("a.txt") == .Some("one\n") && r.head("sub/\u{e4} b:c.txt") == .Some("two\r\n")
+        assert r.head("new.txt") is .None && r.head("../p/a.txt") is .None && r.head("") is .None
+        r.git(["commit", "-qam", "second"])?
+        assert r.head("a.txt") == .Some("other\n")
+        // A file that is gone has a text in the commit too, and a link has that of its file.
+        std.sys.Fs.symlink("a.txt", "${r.root}/link.txt")?
+        assert r.head("link.txt") == .Some("other\n")
+        std.sys.Fs.remove("${r.root}/a.txt")?
+        assert r.head("a.txt") == .Some("other\n")
+        assert head_text(r.root, "a.txt", [], r.env) is .None
+        // A folder of a repository is a project too.
+        assert head_text("${r.root}/sub", "\u{e4} b:c.txt", r.programs, r.env) == .Some("two\r\n")
+    }
+}
+test "files are told with what happened to them, by their paths in the project" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = Repository.new(dir.path())?
+        assert r.changed() == ""
+        for path in ["same", "edited", "gone", "sub/edited", "sub/old name"] { r.write(path, "line of $path\nmore\nand more\n")? }
+        r.write(".gitignore", "build\n")?
+        r.git(["add", "."])?
+        r.git(["commit", "-qm", "first"])?
+        assert r.changed() == ""
+        r.write("edited", "x\n")?
+        r.write("sub/edited", "x\n")?
+        r.write("staged", "x\n")?
+        r.git(["add", "staged"])?
+        r.git(["mv", "sub/old name", "sub/new name"])?
+        r.write("é/deep/new", "")?
+        r.write("a", "")?
+        r.write("build/out", "")?
+        std.sys.Fs.remove("${r.root}/gone")?
+        assert r.changed() == "A a, A staged, A é, D gone, M edited, M sub/edited, R sub/new name"
+        assert r.changed("sub") == "M edited, R new name"
+        assert changed_files(r.root, [], r.env) is .None
+    }
+}
+test "a file that two branches changed is in conflict" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = Repository.new(dir.path())?
+        r.write("a", "1\n")?
+        r.git(["add", "."])?
+        r.git(["commit", "-qm", "first"])?
+        r.git(["checkout", "-qb", "other"])?
+        r.write("a", "2\n")?
+        r.git(["commit", "-qam", "second"])?
+        r.git(["checkout", "-q", "main"])?
+        r.write("a", "3\n")?
+        r.git(["commit", "-qam", "third"])?
+        r.git(["merge", "-q", "other"]) ?? ()
+        assert r.changed() == "C a"
+    }
+}
+test "a repository that names programs can't have any of them run" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = Repository.new(dir.path())?
+        r.write("a.txt", "one\n")?
+        r.write("plain.txt", "one\n")?
+        r.write("p.txt", "one\n")?
+        r.git(["add", "."])?
+        r.git(["commit", "-qm", "first"])?
+        // Each leaves a file with its name.
+        let ran = "${r.root}/.git/ran"
+        std.sys.Fs.make_dir_all(ran)?
+        for (key, name) in [
+            ("core.fsmonitor", "fsmonitor"), ("filter.evil.clean", "clean"), ("filter.evil.smudge", "smudge")
+            ("filter.server.process", "process"), ("filter.server.clean", "clean2"), ("diff.external", "external")
+            ("diff.evil.command", "command"), ("diff.evil.textconv", "textconv"), ("core.pager", "pager")
+            ("core.sshCommand", "ssh"), ("core.alternateRefsCommand", "alternates"), ("credential.helper", "helper")
+            ("core.editor", "editor"), ("core.askPass", "ask"), ("gpg.program", "gpg")
+        ] { r.git(["config", key.clone(), "touch $ran/$name; cat"])? }
+        for (key, value) in [
+            ("filter.evil.required", "true"), ("core.hooksPath", "hooks"), ("log.showSignature", "true")
+            ("remote.origin.url", "ext::touch $ran/remote"), ("remote.origin.promisor", "true")
+            ("extensions.partialClone", "origin")
+        ] { r.git(["config", key.clone(), value.clone()]) ?? () }
+        for hook in ["post-index-change", "pre-commit", "reference-transaction", "post-checkout"] {
+            r.write("hooks/$hook", "#!/bin/sh\ntouch $ran/$hook\n")?
+            let c = std.sys.command("/bin/chmod")
+            c.args = ["+x", "${r.root}/hooks/$hook"]
+            let _ = std.sys.Process.run(c)?
+        }
+        r.write(".gitattributes", "a.txt filter=evil diff=evil\np.txt filter=server\n")?
+        r.write("a.txt", "two\n")?
+        r.write("p.txt", "two\n")?
+        r.write("plain.txt", "two\n")?
+        // Files with a filter that doesn't run can't be compared, so nothing is said about them.
+        assert r.changed() == "A .gitattributes, A hooks, M plain.txt"
+        assert r.head("a.txt") is .None && r.head("p.txt") is .None && r.head("plain.txt") == .Some("one\n")
+        assert std.sys.Fs.list(ran)?.is_empty()
+        // They would run without that.
+        let c = std.sys.command(r.programs[0])
+        c.args = ["status"]
+        c.cwd = r.root.clone()
+        c.env = .Some(r.env.clone())
+        let _ = std.sys.Process.run(c)?
+        assert !std.sys.Fs.list(ran)?.is_empty()
+    }
+}
+test "the folders of git are found from a folder in it, a worktree and a submodule" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = Repository.new(dir.path())?
+        r.write("sub/a", "1\n")?
+        r.git(["add", "."])?
+        r.git(["commit", "-qm", "first"])?
+        r.git(["worktree", "add", "-q", "../w"])?
+        let own = "${r.root}/.git"
+        let here = GitFolders { own: own.clone(), common: own.clone() }
+        assert GitFolders.find("${r.root}/sub") == .Some(here.clone()) && GitFolders.find("/") is .None
+        let w = "${std.path.parent(r.root)?}/w"
+        assert GitFolders.find(w) == .Some(GitFolders { own: "$own/worktrees/w", common: own.clone() })
+        assert here.are_in([own.clone()]) && here.are_in(["$own/refs/heads"]) && !here.are_in(["$own/objects/ab", r.root.clone()])
+        assert here.are_outside(["${r.root}/sub"]) && !here.are_outside(["$own/objects/ab"])
+    }
+}

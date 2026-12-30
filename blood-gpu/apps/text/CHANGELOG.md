@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Lines that differ from the last commit have a mark beside their numbers: green for new ones, blue for changed ones, and red where lines are gone. The marks follow while you type.
 - Control-J and Control-K move down and up in the command palette, in lists with a search and in menus, like Control-N and Control-P.
 - A click on the counts beside the branch pulls the new commits. “Pull Changes” is also in the File menu and in the command palette.
 - Files in the sidebar go on under the project’s name and the folders that stay in view, and are blurred there.

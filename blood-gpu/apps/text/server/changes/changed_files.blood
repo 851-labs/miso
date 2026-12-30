@@ -1,0 +1,96 @@
+/// Which files differ from the last commit.
+namespace miso_text.server.changes
+
+priv const MAX_STATUS_BYTES: u64 = 64 * 1024 * 1024
+/// Git's settings are never as long.
+priv const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024
+
+/// Paths in `root`. True when there are more than `MAX_CHANGED_FILES`. Nothing if git has no answer.
+fn changed_files(root: str, programs: [str], env: Vec<str>) -> Option<(
+    Vec<miso_text.shared.project.ChangedFile>, bool
+)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let git = Git.find(root, programs, env, safe_git.reading_config([])?)?
+    let prefix_line = std.text.from_utf8_slice(git.read(["rev-parse", "--show-prefix"], MAX_SETTINGS_BYTES)?)
+        ?? return .None
+    let prefix = prefix_line.strip_suffix("\n") ?? prefix_line
+    let settings = safe_git.parse_settings(
+        git.read(["config", "--list", "--includes", "--show-scope", "-z"], MAX_SETTINGS_BYTES)?
+    )?
+    let filters = safe_git.filters(settings)
+    let git = Git.find(root, programs, env, safe_git.reading_config(filters)?)?
+    let said = git.read([
+        "status", "--porcelain=v2", "-z", "--untracked-files=normal", "--ignored=no", "--find-renames"
+        "--ignore-submodules=dirty", "--", "."
+    ], MAX_STATUS_BYTES)?
+    let (files, unsure) = parse_status(said, prefix)?
+    let off = [f.name.clone() for f in filters if f.is_off()]
+    if !off.is_empty() { git.remove_unverified_files(mut files, unsure, off) }
+    let has_more = files.len() > miso_text.shared.project.MAX_CHANGED_FILES
+    files.truncate(miso_text.shared.project.MAX_CHANGED_FILES)
+    .Some((files, has_more))
+}
+/// Also gives the files that only their content on the disk tells apart from the index.
+fn parse_status(d: [u8], prefix: str) -> Option<(
+    Vec<miso_text.shared.project.ChangedFile>, std.BTreeSet<str>
+)> {
+    let out: Vec<miso_text.shared.project.ChangedFile> = []
+    let unsure = std.BTreeSet.new<str>()
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), 0)
+        let line = d[at..end]
+        at = end + 1
+        if line.len() < 3 { return .None }
+        let spaces: u64 = match line[0] { '1' => 8, '2' => 9, 'u' => 10, '?' => 1, _ => return .None }
+        // The old path of a renamed file comes after it.
+        if line[0] == '2' { at = std.bytes.find_byte(d, at, d.len(), 0) + 1 }
+        let start: u64 = 0
+        for _ in 0..spaces { start = std.bytes.find_byte(line, start, line.len(), ' ') + 1 }
+        if start >= line.len() { return .None }
+        // The explorer shows no name that isn't UTF-8.
+        let whole = std.text.from_utf8_slice(line[start..line.len()]) ?? continue
+        if !whole.starts_with(prefix) { continue }
+        // A new folder has a slash at its end.
+        let rest = whole[prefix.len()..].clone()
+        let path = rest.strip_suffix("/") ?? rest
+        if path.is_empty() { continue }
+        // A line with a path after so many words is longer than that.
+        let (staged, unstaged) = (line[2], if line[0] == '?' { ' ' } else { line[3] })
+        let change: miso_text.shared.project.FileChange = match line[0] {
+            'u' => .Conflict, '?' => .Added, '2' => .Renamed
+            _ => if staged == 'D' || unstaged == 'D' { .Deleted }
+                else if staged == 'A' || unstaged == 'A' { .Added } else { .Modified }
+        }
+        if line[0] == '1' && staged == '.' && unstaged == 'M' { let _ = unsure.insert(path.clone()) }
+        out.push(miso_text.shared.project.ChangedFile { path, change })
+    }
+    .Some((out, unsure))
+}
+/// A program can't be given more than a megabyte of words.
+priv const MAX_PATHS_PER_CALL: u64 = 500
+/// Git's version went through a filter that is off here, so such a file looks changed also when it isn't.
+priv fn Git.remove_unverified_files(
+    g: Git, mut files: Vec<miso_text.shared.project.ChangedFile>, unsure: std.BTreeSet<str>, off: Vec<str>
+) needs { std.sys.Process, std.sys.Clock } {
+    let paths = [f.path.clone() for f in files if unsure.contains(f.path)]
+    let filtered = std.BTreeSet.new<str>()
+    let from: u64 = 0
+    while from < paths.len() {
+        let to = std.num.min(from + MAX_PATHS_PER_CALL, paths.len())
+        let args: Vec<str> = ["check-attr", "-z", "filter", "--"]
+        args.append_cloned(paths[from..to].to_vec())
+        let said = g.read(args, MAX_STATUS_BYTES)
+        // Without an answer nobody knows, and a wrong letter is worse than none.
+        if said is .None { for path in paths[from..to] { let _ = filtered.insert(path.clone()) } }
+        if said is .Some(bytes) {
+            let words = std.text.from_utf8_lossy(bytes).split("\0")
+            let i: u64 = 0
+            while i + 2 < words.len() {
+                if off.contains(words[i + 2]) { let _ = filtered.insert(words[i].clone()) }
+                i += 3
+            }
+        }
+        from = to
+    }
+    files.retain { f => !filtered.contains(f.path) }
+}
