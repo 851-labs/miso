@@ -9,6 +9,7 @@
 - If a chat with Codex is also open in the ChatGPT app, Miso Code says so when you send a message, and what to do.
 - Fixed: a tooltip could stay on the screen after what it was about had gone.
 - Fixed: stopping Codex could start the same message again.
+- Fixed: when Miso Code quit or updated just as an agent finished, the chat could say that nothing had changed, so you couldn’t see or undo what the agent did.
 
 ## 0.3.1 · 2026-12-29
 
