@@ -1,7 +1,7 @@
 // The mailbox that all news comes through, and the folders that are looked at. Each look has a queue of its own: it
 // reads the folder there, and hears there what other programs change.
 #include "files.h"
-#include "../../../../../pkg/disk/hear.h"
+#include "../../../../../../../pkg/disk/hear.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>

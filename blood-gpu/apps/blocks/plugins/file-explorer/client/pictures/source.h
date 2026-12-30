@@ -2,7 +2,7 @@
 // ending of the path counts.
 #pragma once
 #import <AppKit/AppKit.h>
-#include "../../../../pkg/ui/mac/ui_pictures.h"
+#include "../../../../../../pkg/ui/mac/ui_pictures.h"
 
 typedef enum { LOOK_ICON, LOOK_THUMBNAIL, LOOK_PREVIEW } Look;
 typedef enum { KIND_FILE, KIND_FOLDER, KIND_PACKAGE } Kind;
