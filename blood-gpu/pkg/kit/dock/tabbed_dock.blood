@@ -1,0 +1,215 @@
+/// Panes with tabs that can be dragged from one to another, or to an edge to open a pane there, as in an editor.
+///
+/// ```blood
+/// let dock_style = kit.dock.DockStyle { w, h }
+/// v.stack("dock", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+///     let name = { (id) -> str => s.docks.name_of(id, tab_of) }
+///     let send = { (move m) -> Msg => .Docks(.Panes(m)) }
+///     kit.dock.panes(mut v, "panes", s.docks.panes, dock_style, p, send, name) { mut v, move one =>
+///         v.col("pane", ui.Box { w: .Fixed(one.final_size.w), h: .Fixed(one.final_size.h) }) { mut v =>
+///             let below = s.docks.draw_tabs(mut v, one, s.drag, p, Msg.Docks, tab_of)
+///             s.draw_file(s.docks.selected_in(one.pane), below, p, mut v)
+///         }
+///     }
+///     s.docks.draw_drop_preview(mut v, "panes", s.drag, dock_style, p) { move m => .Docks(move m) }
+/// }
+/// // over the whole window, at the end of its root:
+/// s.docks.draw_dragged(mut v, s.drag, p, tab_of)
+/// s.drag.on_drop_outside(mut v, .Nowhere) { move m => .Drag(move m) }
+/// // in `on`:
+/// match s.docks.on(mut s.drag, move m, mut cmds) {
+///     .Some(.Close(tab)) => if s.docks.close(tab, mut cmds) is .Some(next) { s.focus(next, mut cmds) }
+///     …
+/// }
+/// ```
+namespace kit.dock
+
+priv struct PaneTabs { pane: PaneId, tab_bar: kit.strip.Strip }
+
+pub struct TabbedDock {
+    pub panes: State
+    pub groups: TabGroups
+    priv pane_tabs: Vec<PaneTabs> = []
+}
+/// Panes without tabs. Open some with `open`.
+pub fn TabbedDock.new(move tree: Tree) -> TabbedDock {
+    let groups = TabGroups.new(tree)
+    let d = TabbedDock { panes: State.new(move tree), groups: move groups }
+    d.sync_groups()
+    move d
+}
+
+@derive(Eq) pub enum TabbedDockMsg {
+    Panes(Msg)
+    TabBar { pane: PaneId, m: kit.strip.TabMsg }
+    /// A pane is dragged by the empty part of its tabs.
+    Drag(kit.reorder.DragMsg)
+    /// What the pointer drags was dropped on a pane, below its tabs.
+    Drop(DropPosition)
+}
+
+/// What the owner does after a message.
+@derive(Eq) pub enum TabbedDockOut {
+    /// Somebody chose a tab. Give the keyboard to what is in it.
+    Selected(str)
+    /// The keyboard came to a tab in its tab bar, or moved it there, and stays in the tab bar.
+    TabFocused(str)
+    /// Somebody wants to close a tab. Answer with `close`, now or after asking.
+    Close(str)
+    /// Answer with `cmds.context_menu`.
+    Menu(str)
+    /// A new pane without tabs opened. Answer with `open`.
+    Opened(PaneId)
+    /// Something was dropped that isn't one of these tabs, such as a file from a list. Answer with `put` to make a
+    /// tab for it there, or do nothing.
+    Dropped { id: str, to: DropPosition }
+    /// A pane without tabs is gone.
+    Closed(PaneId)
+    /// The last pane doesn't close by itself, and has no tabs. An app may close its window.
+    CloseLast(PaneId)
+}
+
+/// The tab that has the keyboard, or "" in a pane without.
+pub fn TabbedDock.selected(d: TabbedDock) -> str { d.selected_in(d.panes.focused()) }
+/// The tab that shows in this pane, or "" in one without tabs.
+pub fn TabbedDock.selected_in(d: TabbedDock, pane: PaneId) -> str {
+    match d.groups.group(pane) { .Some(one) => one.selected.clone(), .None => "" }
+}
+
+/// Changes panes and tabs in one go, with the motion that belongs to it. Says what `work` said.
+pub fn TabbedDock.change(mut d: TabbedDock, now: u64, work: (mut TabGroups, mut Tree) -> bool) -> bool {
+    let groups = std.mem.replace(mut d.groups, TabGroups { all: [] })
+    let out = d.panes.change(now) { mut t => work(mut groups, mut t) }
+    d.groups = move groups
+    d.sync_groups()
+    out
+}
+/// Opens a tab in the pane with the keyboard, or shows it where it is already.
+pub fn TabbedDock.open(mut d: TabbedDock, tab: str, now: u64) -> bool {
+    let pane = d.panes.focused()
+    d.change(now) { mut g, mut t => g.open(mut t, tab, pane) }
+}
+/// Closes a tab. If the keyboard was in it, gives the tab that comes next, for the owner to give it the keyboard, or
+/// "" when the pane has none left.
+pub fn TabbedDock.close<Msg2>(mut d: TabbedDock, tab: str, mut cmds: ui.Cmds<Msg2>) -> Option<str> {
+    let (pane, was) = (d.panes.focused(), d.selected())
+    let _ = d.change(cmds.now()) { mut g, mut t => g.close(mut t, tab) }
+    if d.panes.focused() != pane { let _ = d.panes.focus_changed(mut cmds) }
+    if d.selected() == was { .None } else { .Some(d.selected()) }
+}
+
+/// Every pane has a group and a tab bar, and nothing else has.
+priv fn TabbedDock.sync_groups(mut d: TabbedDock) {
+    d.groups.sync_panes(d.panes.tree)
+    let tree: view Tree = d.panes.tree
+    d.pane_tabs.retain({ one => tree.has(one.pane) })
+    for pane in tree.panes() {
+        if !d.pane_tabs.any({ one => one.pane == pane }) {
+            d.pane_tabs.push(PaneTabs { pane, tab_bar: kit.strip.Strip.new() })
+        }
+    }
+}
+fn TabbedDock.tab_bar_of(d: TabbedDock, pane: PaneId) -> Option<view kit.strip.Strip> from { d } {
+    for one in d.pane_tabs { if one.pane == pane { return .Some(one.tab_bar) } }
+    .None
+}
+
+/// For all messages of the dock. Tabs that move in it have moved already when this says so.
+pub fn TabbedDock.on<Msg2>(
+    mut d: TabbedDock, mut drag: kit.reorder.DragSession, move m: TabbedDockMsg, mut cmds: ui.Cmds<Msg2>
+) -> Option<TabbedDockOut> {
+    match move m {
+        .Panes(m) => d.on_panes(m, mut cmds)
+        .TabBar { pane, m } => {
+            let .Some(i) = d.pane_tabs.find_index({ one => one.pane == pane }) else { return .None }
+            let by_keyboard = m is .Walk { .. } | .Shift { .. }
+            let .Some(e) = d.pane_tabs[i].tab_bar.on(mut drag, move m, mut cmds) else { return .None }
+            match move e {
+                .Select(id) => {
+                    if !d.change(cmds.now(), { mut g, mut t => g.select(mut t, id) }) { return .None }
+                    .Some(if by_keyboard { .TabFocused(move id) } else { .Selected(move id) })
+                }
+                .Close(id) => .Some(.Close(move id))
+                .Menu(id) => .Some(.Menu(move id))
+                .Place { id, to } if by_keyboard => {
+                    let _ = d.change(cmds.now()) { mut g, mut t => g.move_tab(mut t, id, pane, to) }
+                    .Some(.TabFocused(move id))
+                }
+                .Place { id, to } => d.drop(move id, .Tabs { pane, to }, mut cmds)
+            }
+        }
+        .Drag(m) => {
+            drag.on(move m, mut cmds)
+            .None
+        }
+        .Drop(to) => match drag.take_dropped() {
+            .Some(item) => d.drop(item.id.clone(), to, mut cmds)
+            .None => .None
+        }
+    }
+}
+
+/// What was dropped is a pane, one of the tabs, or something that only the owner knows.
+priv fn TabbedDock.drop<Msg2>(
+    mut d: TabbedDock, move id: str, to: DropPosition, mut cmds: ui.Cmds<Msg2>
+) -> Option<TabbedDockOut> {
+    let done = if d.panes.pane_with(id) is .Some(from) {
+        d.drop_pane(from, to, mut cmds)
+    } else if d.groups.pane_of(id) is .Some(_) {
+        d.drop_tab(id, to, mut cmds)
+    } else {
+        return .Some(.Dropped { id: move id, to })
+    }
+    if done && d.selected() != "" { .Some(.Selected(d.selected())) } else { .None }
+}
+
+/// Puts a tab where something was dropped, and gives it the keyboard. It can be a new one, or come from another pane.
+pub fn TabbedDock.drop_tab<Msg2>(mut d: TabbedDock, tab: str, to: DropPosition, mut cmds: ui.Cmds<Msg2>) -> bool {
+    let now = cmds.now()
+    let done = match to {
+        .Tabs { pane, to } => d.change(now, { mut g, mut t => g.move_tab(mut t, tab, pane, to) })
+        .Zone { pane, zone } => {
+            let min_size = d.panes.tree.min_size_of(pane) ?? MIN_PANE_SIZE
+            match zone {
+                .Join => d.change(now, { mut g, mut t => g.move_tab(mut t, tab, pane, std.u64.MAX) })
+                .Split(side) => d.change(now, { mut g, mut t =>
+                    g.split_off(mut t, tab, .Beside(pane, side), NewPane { min_size })
+                })
+                .DockEdge(side) => d.change(now, { mut g, mut t =>
+                    g.split_off(mut t, tab, .Edge(side), NewPane { min_size, size: .Some(.Share(DOCK_EDGE_SHARE)) })
+                })
+            }
+        }
+    }
+    if done { let _ = d.panes.focus_changed(mut cmds) }
+    done
+}
+
+/// A pane that is dropped in another gives it all its tabs.
+priv fn TabbedDock.drop_pane<Msg2>(mut d: TabbedDock, from: PaneId, to: DropPosition, mut cmds: ui.Cmds<Msg2>) -> bool {
+    let now = cmds.now()
+    let done = match to {
+        .Tabs { pane, to } => d.change(now, { mut g, mut t => g.merge(mut t, from, pane, to) })
+        .Zone { pane, zone } => match zone {
+            .Join => d.change(now, { mut g, mut t => g.merge(mut t, from, pane, std.u64.MAX) })
+            .Split(side) => d.change(now, { mut _g, mut t => t.move_to(from, .Beside(pane, side)) })
+            .DockEdge(side) => d.change(now, { mut _g, mut t => t.move_to(from, .Edge(side)) })
+        }
+    }
+    if done { let _ = d.panes.focus_changed(mut cmds) }
+    done
+}
+
+priv fn TabbedDock.on_panes<Msg2>(mut d: TabbedDock, m: Msg, mut cmds: ui.Cmds<Msg2>) -> Option<TabbedDockOut> {
+    // Closing goes tab by tab, and the pane goes with its last.
+    if m is .Command(.Close) && d.selected() != "" { return .Some(.Close(d.selected())) }
+    let out = d.panes.on(m, mut cmds)
+    d.sync_groups()
+    match out {
+        .Some(.Opened(pane)) => .Some(.Opened(pane))
+        .Some(.Closed(pane)) => .Some(.Closed(pane))
+        .Some(.CloseLast(pane)) => .Some(.CloseLast(pane))
+        .Some(.Focused(_)) => if d.selected() == "" { .None } else { .Some(.Selected(d.selected())) }
+        .None => .None
+    }
+}

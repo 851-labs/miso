@@ -2,30 +2,32 @@
 namespace kit.dock
 
 /// The text isn't a layout.
-@derive(Eq, Show) pub struct BadLayout { pub why: str }
+@derive(Eq, Show) pub struct LayoutError { pub reason: str }
 
-/// A pane has an ID and a least size. A split has parts instead, and an axis.
+/// A pane has an ID and a smallest size. A split has parts instead, and an axis.
 @derive(std.Json) struct SavedNode {
     @std.Json(omit_empty) pane: Option<u64> = .None
     @std.Json(omit_empty) axis: str = ""
     @std.Json(omit_empty) share: Option<f32> = .None
-    /// The size of a side panel, and its usual one.
+    /// The size of a side panel, and its default one.
     @std.Json(omit_empty) points: Vec<f32> = []
-    @std.Json(omit_empty) least: Vec<f32> = []
+    @std.Json(omit_empty, rename: "least") min_size: Vec<f32> = []
     @std.Json(omit_empty) parts: Vec<SavedNode> = []
 }
 @derive(std.Json) struct SavedTree { root: SavedNode, focus: u64, @std.Json(omit_empty) zoom: Option<u64> = .None }
 
 /// More splits in splits than anyone makes. A text with more is broken.
-priv const DEEPEST: u64 = 64
+priv const MAX_DEPTH: u64 = 64
 /// Larger than any screen, and exact as an `f32`.
-priv const FAR: f32 = 100_000.0
+priv const MAX_LENGTH: f32 = 100_000.0
 
 fn Tree.save(t: Tree) -> str { std.json.encode(t.saved()) }
 /// The tree that `save` wrote.
-fn Tree.restore(text: str) -> Tree fails { BadLayout } {
-    let saved = std.json.decode<SavedTree>(text) catch { std.json.Bad { at, .. } => fail BadLayout { why: "not JSON at $at" } }
-    Tree.of_saved(saved)?
+fn Tree.restore(text: str) -> Tree fails { LayoutError } {
+    let saved = std.json.decode<SavedTree>(text) catch {
+        std.json.Bad { at, .. } => fail LayoutError { reason: "not JSON at $at" }
+    }
+    Tree.from_saved(saved)?
 }
 
 priv fn Tree.saved(t: Tree) -> SavedTree {
@@ -35,11 +37,11 @@ priv fn Node.saved(n: Node) -> SavedNode {
     let out = SavedNode {}
     match n.size {
         .Share(s) => out.share = .Some(s)
-        .Points { now, usual } => out.points = [now, usual]
+        .Points { now, default: usual } => out.points = [now, usual]
     }
     if n.is_pane() {
         out.pane = .Some(n.id)
-        out.least = [n.least.w, n.least.h]
+        out.min_size = [n.min_size.w, n.min_size.h]
     } else {
         out.axis = if n.axis is .Row { "row" } else { "column" }
         out.parts = [part.saved() for part in n.parts]
@@ -48,49 +50,53 @@ priv fn Node.saved(n: Node) -> SavedNode {
 }
 
 /// Takes only what makes a sound tree. Focus on a pane that isn't there goes to the first.
-priv fn Tree.of_saved(s: SavedTree) -> Tree fails { BadLayout } {
+priv fn Tree.from_saved(s: SavedTree) -> Tree fails { LayoutError } {
     let seen: Set<u64> = Set.new()
     let highest: u64 = 0
-    check(s.root, 0, mut seen, mut highest)?
+    check_saved(s.root, 0, mut seen, mut highest)?
     let next = highest + 1
-    let root = node_of(s.root, mut next)
+    let root = node_from_saved(s.root, mut next)
     let t = Tree { root: move root, next, focus: PaneId { n: s.focus } }
-    t.settle()
+    t.normalize()
     if !t.has(t.focus) { t.focus = t.panes()[0] }
     if s.zoom is .Some(z) { t.toggle_zoom(PaneId { n: z }) }
     move t
 }
-priv fn check(s: SavedNode, depth: u64, mut seen: Set<u64>, mut highest: u64) fails { BadLayout } {
-    if depth > DEEPEST { fail BadLayout { why: "too many splits in splits" } }
-    if !(s.points.is_empty() && fits(s.share ?? 1.0) || s.points.len() == 2 && s.points.all({ x => fits(x) })) {
-        fail BadLayout { why: "a size that can't be" }
+priv fn check_saved(s: SavedNode, depth: u64, mut seen: Set<u64>, mut highest: u64) fails { LayoutError } {
+    if depth > MAX_DEPTH { fail LayoutError { reason: "too many splits in splits" } }
+    if !(s.points.is_empty() && is_valid_size(s.share ?? 1.0) || s.points.len() == 2 && s.points.all(
+        { x => is_valid_size(x) }
+    )) {
+        fail LayoutError { reason: "a size that can't be" }
     }
     if s.pane is .Some(id) {
-        if s.least.len() != 2 || !s.least.all({ x => fits(x) }) { fail BadLayout { why: "a least size that can't be" } }
-        if !s.parts.is_empty() { fail BadLayout { why: "pane $id has parts" } }
+        if s.min_size.len() != 2 || !s.min_size.all({ x => is_valid_size(x) }) {
+            fail LayoutError { reason: "a least size that can't be" }
+        }
+        if !s.parts.is_empty() { fail LayoutError { reason: "pane $id has parts" } }
         // IDs go on from the highest, so there has to be room above it.
-        if id > std.u32.MAX.to_u64() { fail BadLayout { why: "an ID that is too large" } }
-        if !seen.insert(id) { fail BadLayout { why: "pane $id is there twice" } }
+        if id > std.u32.MAX.to_u64() { fail LayoutError { reason: "an ID that is too large" } }
+        if !seen.insert(id) { fail LayoutError { reason: "pane $id is there twice" } }
         highest = std.num.max(highest, id)
         return
     }
-    if s.parts.is_empty() { fail BadLayout { why: "a split without parts" } }
-    if s.axis != "row" && s.axis != "column" { fail BadLayout { why: "a split that is no row and no column" } }
-    for part in s.parts { check(part, depth + 1, mut seen, mut highest)? }
+    if s.parts.is_empty() { fail LayoutError { reason: "a split without parts" } }
+    if s.axis != "row" && s.axis != "column" { fail LayoutError { reason: "a split that is no row and no column" } }
+    for part in s.parts { check_saved(part, depth + 1, mut seen, mut highest)? }
 }
-priv fn fits(x: f32) -> bool { x >= 0.0 && x <= FAR }
+priv fn is_valid_size(x: f32) -> bool { x >= 0.0 && x <= MAX_LENGTH }
 
-priv fn node_of(s: SavedNode, mut next: u64) -> Node {
+priv fn node_from_saved(s: SavedNode, mut next: u64) -> Node {
     let id = s.pane ?? next
     if s.pane is .None { next += 1 }
     Node {
         id
         size: if s.points.len() == 2 {
-            .Points { now: s.points[0], usual: s.points[1] }
+            .Points { now: s.points[0], default: s.points[1] }
         } else { .Share(s.share ?? 1.0) }
-        least: if s.least.len() == 2 { ui.Size { w: s.least[0], h: s.least[1] } } else { LEAST }
+        min_size: if s.min_size.len() == 2 { ui.Size { w: s.min_size[0], h: s.min_size[1] } } else { MIN_PANE_SIZE }
         axis: if s.axis == "column" { .Column } else { .Row }
-        parts: [node_of(part, mut next) for part in s.parts]
+        parts: [node_from_saved(part, mut next) for part in s.parts]
     }
 }
 
@@ -98,40 +104,42 @@ priv fn node_of(s: SavedNode, mut next: u64) -> Node {
     pane: u64
     @std.Json(omit_empty) tabs: Vec<str> = []
     @std.Json(omit_empty) selected: str = ""
-    @std.Json(omit_empty) stays: Option<bool> = .None
+    @std.Json(omit_empty, rename: "stays") is_permanent: Option<bool> = .None
 }
-@derive(std.Json) struct SavedDocks { panes: SavedTree, groups: Vec<SavedGroup> }
+@derive(std.Json) struct SavedTabbedDock { panes: SavedTree, groups: Vec<SavedGroup> }
 
 /// Panes, tabs and sizes as a text, to keep until the app starts again.
-pub fn Docks.save(d: Docks) -> str {
-    std.json.encode(SavedDocks {
+pub fn TabbedDock.save(d: TabbedDock) -> str {
+    std.json.encode(SavedTabbedDock {
         panes: d.panes.tree.saved()
         groups: [
             SavedGroup {
                 pane: g.pane.n, tabs: g.tabs.clone(), selected: g.selected.clone()
-                stays: if g.stays { .Some(true) } else { .None }
-            } for g in d.groups.views()
+                is_permanent: if g.is_permanent { .Some(true) } else { .None }
+            } for g in d.groups.as_slice()
         ]
     })
 }
 /// The panes and tabs that `save` wrote, without the tabs that `known` doesn't know, such as files that are gone.
-fn Docks.restore(text: str, known: str -> bool) -> Docks fails { BadLayout } {
-    let saved = std.json.decode<SavedDocks>(text) catch { std.json.Bad { at, .. } => fail BadLayout { why: "not JSON at $at" } }
-    let d = Docks.new(Tree.of_saved(saved.panes)?)
+fn TabbedDock.restore(text: str, known: str -> bool) -> TabbedDock fails { LayoutError } {
+    let saved = std.json.decode<SavedTabbedDock>(text) catch {
+        std.json.Bad { at, .. } => fail LayoutError { reason: "not JSON at $at" }
+    }
+    let d = TabbedDock.new(Tree.from_saved(saved.panes)?)
     let (focus, zoom) = (d.panes.tree.focused(), d.panes.tree.zoomed())
     for one in saved.groups {
         let pane = PaneId { n: one.pane }
-        d.groups.keep(pane, one.stays ?? false)
+        d.groups.set_permanent(pane, one.is_permanent ?? false)
         for tab in one.tabs {
             if known(tab) && d.groups.pane_of(tab) is .None { let _ = d.groups.open(mut d.panes.tree, tab, pane) }
         }
-        if d.groups.of(pane) is .Some(g) && g.tabs.contains(one.selected) {
+        if d.groups.group(pane) is .Some(g) && g.tabs.contains(one.selected) {
             let _ = d.groups.select(mut d.panes.tree, one.selected)
         }
     }
     // A pane that lost all its tabs goes too.
     for pane in d.panes.tree.panes() {
-        let empty = d.groups.of(pane) is .Some(g) && g.tabs.is_empty() && !g.stays
+        let empty = d.groups.group(pane) is .Some(g) && g.tabs.is_empty() && !g.is_permanent
         if empty { let _ = d.groups.close_pane(mut d.panes.tree, pane) }
     }
     let _ = d.panes.tree.focus_on(focus)
