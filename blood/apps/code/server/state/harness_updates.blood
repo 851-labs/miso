@@ -1,0 +1,115 @@
+/// The updates of the harnesses: who asked for one, and when it may begin. `miso_code.server.harness_updates` does
+/// them.
+namespace miso_code.server.state
+
+pub enum HarnessJob {
+    Check
+    Update { harness: miso_code.shared.conversation.Harness, program: str }
+}
+
+/// What a window asked for. Unknown harnesses and those without a newer version stay as they are.
+fn ServerState.request_harness_update(
+    mut r: ServerState, request: miso_code.shared.conversation.HarnessUpdateRequest
+) {
+    match request {
+        .Check => {
+            r.is_harness_check_wanted = true
+            r.harness_updates.is_checking = true
+        }
+        .Update(h) => {
+            let i = r.harness_updates.index_of(h) ?? return
+            if r.harness_updates.harnesses[i].can_update() { r.harness_updates.harnesses[i].update = .Waiting }
+        }
+        .Cancel(h) => {
+            let i = r.harness_updates.index_of(h) ?? return
+            if r.harness_updates.harnesses[i].update is .Waiting { r.harness_updates.harnesses[i].update = .None }
+        }
+    }
+    r.all_chats.set_harness_updates(r.harness_updates.clone())
+}
+/// Whether an agent of it does something. It may start its program again for that, which has to be the same then.
+priv fn ServerState.is_harness_in_use(r: ServerState, h: miso_code.shared.conversation.Harness) -> bool {
+    r.running.any({ x => x.harness == h }) || r.prepare_jobs.any({ t => t.request.harness == h })
+        || r.all_chats.chats().any({ c => c.harness == h && !c.background_tasks.is_empty() })
+}
+/// Its turns wait meanwhile.
+fn ServerState.is_harness_updating(r: ServerState, h: miso_code.shared.conversation.Harness) -> bool {
+    r.harness_updates.harnesses.any({ v => v.harness == h && v.update is .Running })
+}
+fn ServerState.has_harness_update(r: ServerState) -> bool {
+    r.harness_updates.harnesses.any({ v => v.update is .Running })
+}
+
+/// What to do next. An update that is given here runs from now on.
+pub fn next_harness_job(server: std.sync.Mutex<ServerState>) -> Option<HarnessJob> needs { Signals } {
+    let job = server.with { mut r =>
+        if r.is_harness_check_wanted { return Option<HarnessJob>.Some(.Check) }
+        for i in 0..r.harness_updates.harnesses.len() {
+            let harness = r.harness_updates.harnesses[i].harness
+            if !(r.harness_updates.harnesses[i].update is .Waiting) || r.is_harness_in_use(harness) { continue }
+            r.harness_updates.harnesses[i].update = .Running
+            r.all_chats.set_harness_updates(r.harness_updates.clone())
+            return Option<HarnessJob>.Some(.Update { harness, program: r.program_path(harness) })
+        }
+        Option<HarnessJob>.None
+    }
+    if job is .Some(.Update { .. }) { dispatch(server) }
+    move job
+}
+/// Gives the harnesses that are there, with their programs.
+pub fn begin_harness_check(
+    server: std.sync.Mutex<ServerState>
+) -> Vec<(miso_code.shared.conversation.Harness, str)> needs { Signals } {
+    let found = server.with { mut r =>
+        r.is_harness_check_wanted = false
+        r.harness_updates.is_checking = true
+        r.all_chats.set_harness_updates(r.harness_updates.clone())
+        [(f.harness, f.program.clone() ?? "") for f in r.harnesses if f.program is .Some(_)]
+    }
+    dispatch(server)
+    move found
+}
+pub fn finish_harness_check(
+    server: std.sync.Mutex<ServerState>, versions: Vec<miso_code.shared.conversation.HarnessVersion>
+) needs { std.sys.Clock, Signals } {
+    let now = now_seconds()
+    server.with { mut r =>
+        let all = versions.clone()
+        for i in 0..all.len() {
+            // Somebody may have asked for its update meanwhile.
+            let old = r.harness_updates.index_of(all[i].harness) ?? continue
+            let update = r.harness_updates.harnesses[old].update.clone()
+            if !all[i].newer.is_empty() { all[i].update = update }
+        }
+        r.harness_updates = miso_code.shared.conversation.HarnessUpdates {
+            checked_at: .Some(now), is_checking: r.is_harness_check_wanted, harnesses: move all
+        }
+        r.all_chats.set_harness_updates(r.harness_updates.clone())
+    }
+    dispatch(server)
+}
+/// Turns of it can begin again. An empty `error` means that it went well.
+pub fn finish_harness_update(
+    server: std.sync.Mutex<ServerState>, harness: miso_code.shared.conversation.Harness
+    version: miso_code.shared.conversation.HarnessVersion, error: str
+) needs { Signals } {
+    server.with { mut r =>
+        if r.harness_updates.index_of(harness) is .Some(i) {
+            let version = version.clone()
+            version.update = if error.is_empty() { .None } else { .Failed(error.clone()) }
+            r.harness_updates.harnesses[i] = move version
+        }
+        r.all_chats.set_harness_updates(r.harness_updates.clone())
+    }
+    dispatch(server)
+}
+/// Another version may have other models.
+pub fn replace_harness(
+    server: std.sync.Mutex<ServerState>, found: miso_code.shared.conversation.InstalledHarness
+) needs { Signals } {
+    server.with { mut r =>
+        for i in 0..r.harnesses.len() { if r.harnesses[i].harness == found.harness { r.harnesses[i] = found.clone() } }
+        r.all_chats.set_harnesses(r.harnesses.clone())
+    }
+    dispatch(server)
+}

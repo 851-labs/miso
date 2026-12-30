@@ -33,6 +33,16 @@ only the folder and the session count, so that an update of Claude Code doesn't 
 A program that failed, or that had to be killed, is never used again. A message is never sent twice because of that: if
 nobody knows whether the agent has it, the turn fails and the person decides.
 
+## Updates
+
+`miso_code.server.harness_updates` looks every 4 hours, and when a person asks, whether a harness has a newer version. It
+never installs one by itself. Where the program is says how it was installed: Homebrew updates its own packages, and
+any other harness updates itself with its own command.
+
+An update begins once no turn and no work in the background of that harness is left. Homebrew deletes the old version,
+and an agent may start its own program again, for a subagent or an edit. New turns of the harness wait until the update
+is over. A program that only waits may stay: its file is another one then, so the next turn starts a new one.
+
 ## How long it stays
 
 1. While a turn runs in it.
