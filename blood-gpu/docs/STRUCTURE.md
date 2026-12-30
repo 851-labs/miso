@@ -186,7 +186,7 @@ Add it to `Symbol` and `Symbol.info` in `pkg/kit/symbols/symbol.blood`. `swift s
 
 ## Tests
 
-Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end of the file they test instead. They are in the namespace of the code they test. In `kit` itself, whose folders share one namespace, a test file has its own, named after the file: `kit.forms_tests`. They run a real `ui.Scene` and find things by key or by accessible name. `kit.testing.Desk` opens a page in a window that nobody sees, and clicks, types and waits in it.
+Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end of the file they test instead. They are in the namespace of the code they test. In `kit` itself, whose folders share one namespace, a test file has its own, named after the file: `kit.forms_tests`. They run a real `ui.Scene` and find things by key or by accessible name. `kit.testing.TestWindow` opens a page in a window that nobody sees, and clicks, types and waits in it.
 
 ### Random steps
 
@@ -270,7 +270,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/settings` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |
-| `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `strip`, `bars`, `panels`, `pages`, `viewer`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
+| `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `tab_bar`, `bars`, `panels`, `pages`, `viewer`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
 
 In `apps/blocks/plugins/file-explorer/client/layouts` and `pkg/kit` a folder is a namespace too, such as `file_explorer.client.layouts.grid` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
 
