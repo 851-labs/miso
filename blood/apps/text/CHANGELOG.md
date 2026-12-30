@@ -9,6 +9,7 @@
 - Back and forward also remember jumps within a file: a click more than ten lines away, a match, a change or a definition far away, and the start or the end of the text. The caret and the view come back as they were. Moving with the arrows, by pages or by typing adds nothing.
 - “Check for Updates” is a button on the page “Updates” of the settings too, beside the version. The answer shows there, and once a new version is ready, the button restarts Miso Text.
 - Fixed: the results of the search in the sidebar flickered whenever you turned “Match Case” or “Match Whole Word” on or off, or typed on. The old results stay now until the new ones are there, and change once. The chosen match, the scroll position and closed files stay as they are. A slow search shows what it has found after a moment, as before.
+- The cross that closes a tab is bolder.
 
 ## 0.3.0 · 2026-12-29
 
