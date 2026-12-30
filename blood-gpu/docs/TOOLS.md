@@ -152,7 +152,7 @@ Everything is in milliseconds. `with_a_gap` in `frames` says how many frames had
 
 ## Speed and size
 
-`./b speed` builds Miso Blocks, Miso Code and Miso Text, plays `speed/APP.txt` in each without a window, and compares the numbers with `speed/baseline.json`. It ends with 1 and a line for everything that got clearly slower or larger. It only sees data that it makes: a project with a large file, the made-up chats with a very long one (`--long`), and for the panes of Miso Blocks a `/bin/sh` in an empty home.
+`./b speed` builds Miso Blocks, Miso Code and Miso Text, plays `apps/APP/speed/script.txt` in each without a window, and compares the numbers with `apps/APP/speed/baseline.json`. It ends with 1 and a line for everything that got clearly slower or larger. It only sees data that it makes: a project with a large file, the made-up chats with a very long one (`--long`), and for the panes of Miso Blocks a `/bin/sh` in an empty home.
 
 | Number | What it is |
 | --- | --- |
@@ -166,7 +166,7 @@ Everything is in milliseconds. `with_a_gap` in `frames` says how many frames had
 
 It refuses to measure while other programs keep the Mac busy. `--busy` goes on anyway, and then compares only instructions, memory and size. While it measures, it keeps three cores busy itself, because the cores of an idle Mac run slowly. It only compares numbers from Macs with the same chip. `tools/speed/metrics.blood` has the limits and how they were found. The frame times of Miso Blocks vary too much for a limit and are only shown.
 
-`./b speed --save-baseline` makes what it measures the new baseline. Do that when a change is worth what it costs, or when a script changed, and say why in the commit. `--record` adds a line for each app to `speed/history.tsv`, which each release does. It is no part of `./b check`, and nothing runs it by itself.
+`./b speed --save-baseline` makes what it measures the new baseline. Do that when a change is worth what it costs, or when a script changed, and say why in the commit. `--record` adds a line to `apps/APP/speed/history.tsv` of each app, which each release does. It is no part of `./b check`, and nothing runs it by itself.
 
 ## Review
 
