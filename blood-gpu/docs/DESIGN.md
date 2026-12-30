@@ -27,6 +27,6 @@ Everything is drawn in one Metal layer, glass and materials too. What a view dec
 
 ## Checking
 
-`./b pictures [NAME ...]` compares what Pixelbook and Miso Text draw with the approved pictures in `pictures/` and shows each difference in `build/pictures`. After looking at them, `./b pictures [NAME ...] --approve` keeps the new ones.
+`./b pictures [NAME ...]` compares what Pixelbook and Miso Text draw with the approved pictures in `pictures` in the folder of each app and shows each difference in `build/pictures`. After looking at them, `./b pictures [NAME ...] --approve` keeps the new ones.
 
 [TOOLS.md](TOOLS.md) has the rest. To see a page as the screen shows it, run `build/pixelbook SECTION` and then `scripts/shot.sh PID out.png`. Set `MISO_BACKGROUND=1` first and the window opens behind everything without taking the keyboard.
