@@ -23,18 +23,18 @@ fn Place.sh(p: Place, line: str) -> str needs { std.sys.Process } fails { std.sy
     if !(out.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, "$line: ${out.stderr}") }
     out.stdout.clone()
 }
-fn Place.store(p: Place) -> Store needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+fn Place.store(p: Place) -> SnapshotStore needs { std.sys.Fs, std.sys.Process } fails { SnapshotError } {
     open(p.data, p.root, "/nobody", ["PATH=/usr/bin:/bin"])?
 }
 /// What a turn that runs these lines changes.
 fn Place.turn(
     p: Place, line: str
 ) -> miso_code.shared.conversation.TurnChanges needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
-    fails { Trouble, std.sys.IoError } {
+    fails { SnapshotError, std.sys.IoError } {
     let s = p.store()?
-    let before = s.before({ => true })?
+    let before = s.snapshot_before_turn({ => true })?
     let _ = p.sh(line)?
-    s.since(before)?
+    s.changes_since(before)?
 }
 /// Every path in the project with what it is and what is in it, but not what git has there.
 fn Place.all(p: Place) -> str needs { std.sys.Process } fails { std.sys.IoError } {
@@ -112,7 +112,7 @@ test "a turn is told with everything that its commands changed, and goes back an
             assert p.all()? == second
             // Nothing in the project's own repository moved.
             if is_repo { assert p.sh("shasum .git/index; ls -R .git | shasum")? == index }
-            assert p.sh("find . -name '.miso*'")? == "" && !std.sys.Fs.exists("${s.place}/$JOURNAL")?
+            assert p.sh("find . -name '.miso*'")? == "" && !std.sys.Fs.exists("${s.store_folder}/$JOURNAL")?
         }
     }
 }
@@ -207,7 +207,7 @@ test "after Miso Code ended in the middle, each file is as before or as after, a
         let s = p.store()?
         let steps = steps_of(c, everything(), false, "seed", mut Undone {})
         let plan = Journal { chat: "c", turn: "entry-1", again: false, steps: steps.clone() }
-        std.sys.Fs.write("${s.place}/$JOURNAL", std.bytes.of_str(std.json.encode(plan)))?
+        std.sys.Fs.write("${s.store_folder}/$JOURNAL", std.bytes.of_str(std.json.encode(plan)))?
         // While the journal is there nobody starts another one.
         assert (try s.undo(c, only("e"), false)) is .Err(_)
         priv_line(p, steps, "a", "echo 1 > @; mv @ a")?
@@ -288,11 +288,11 @@ test "a folder that is everything the person has isn't kept, and copies go with 
         assert (try open(p.data, std.sys.Fs.resolve(dir.path())?, p.root, [])) is .Err(_)
         assert (try open(p.data, "${p.root}/none", "/nobody", [])) is .Err(_)
         let s = p.store()?
-        assert std.sys.Fs.stat(s.place)?.mode & 0x3f == 0
+        assert std.sys.Fs.stat(s.store_folder)?.mode & 0x3f == 0
         forget(p.data, [p.root], [])
-        assert std.sys.Fs.exists(s.place)?
+        assert std.sys.Fs.exists(s.store_folder)?
         forget(p.data, ["/elsewhere"], [])
-        assert !std.sys.Fs.exists(s.place)?
+        assert !std.sys.Fs.exists(s.store_folder)?
     }
 }
 test "what was read ahead stays when it has to make way, and a turn sees what is newer" {
@@ -304,13 +304,15 @@ test "what was read ahead stays when it has to make way, and a turn sees what is
         let _ = p.sh("for d in 1 2 3 4 5; do mkdir $$d; (cd $$d; seq 1 1000 | split -l 1 -a 3 -); done")?
         let s = p.store()?
         let asked = std.sync.Atomic.new<u64>(0)
-        let done = try s.ahead { =>
+        let done = try s.prepare_snapshot { =>
             let _ = asked.fetch_add(1, .SeqCst)
-            split(s.ask(["ls-files", "-z"]) ?? "").is_empty()
+            split_at_nul(s.git_text(["ls-files", "-z"]) ?? "").is_empty()
         }
-        assert done is .Err(e) && e.why == STOPPED && split(s.ask(["ls-files", "-z"])?).len() == PART_FILES
-        s.ahead({ => true })?
-        assert split(s.ask(["ls-files", "-z"])?).len() == 5000
+        assert done is .Err(e) && e.reason == CANCELLED_TEXT && split_at_nul(
+            s.git_text(["ls-files", "-z"])?
+        ).len() == BATCH_FILES
+        s.prepare_snapshot({ => true })?
+        assert split_at_nul(s.git_text(["ls-files", "-z"])?).len() == 5000
         // By hand, between that and the turn.
         let _ = p.sh("echo mine > 1/xaaa; echo mine > new")?
         let c = p.turn("echo 2 > 2/xaaa")?
@@ -327,14 +329,14 @@ test "a turn goes back also when Miso Code started again after its folder was re
             let p = Place.new(dir.path(), false)?
             let _ = p.sh("mkdir in; echo 1 > a; echo 1 > in/b; echo 1 > in/c")?
             let s = p.store()?
-            s.ahead({ => true })?
-            let ids = [line.split(" ")[1].clone() for line in split(s.ask(["ls-files", "-z", "-s"])?)]
+            s.prepare_snapshot({ => true })?
+            let ids = [line.split(" ")[1].clone() for line in split_at_nul(s.git_text(["ls-files", "-z", "-s"])?)]
             assert ids.len() == 3
             // Somebody writes to one meanwhile, so its copy is of nothing any more.
             let _ = p.sh("echo mine > in/c")?
             forget(p.data, if has_chat { [p.root.clone()] } else { ["/elsewhere"] }, [])
-            assert std.sys.Fs.exists(s.place)? == has_chat
-            if has_chat { for id in ids { let _ = s.ask(["cat-file", "-e", id.clone()])? } }
+            assert std.sys.Fs.exists(s.store_folder)? == has_chat
+            if has_chat { for id in ids { let _ = s.git_text(["cat-file", "-e", id.clone()])? } }
             let first = p.all()?
             let c = p.turn("echo 2 > a; rm -r in; echo 2 > new")?
             same(told(c), ["a Plain-Plain", "in/b Plain-Nothing", "in/c Plain-Nothing", "new Nothing-Plain"])
@@ -353,10 +355,12 @@ test "a read ahead that was cut off by the end of Miso Code is done again" {
         let _ = p.sh("for i in 1 2 3 4 5; do echo $$i > f$$i; done")?
         let s = p.store()?
         // What a git that was ended in the middle leaves, with some files already in.
-        assert s.tell(
-            ["update-index", "-z", "--add", "--stdin"], ["f1", "f2"], std.sys.Clock.now() + PATIENCE, { => true }
+        assert s.git_write(
+            [
+                "update-index", "-z", "--add", "--stdin"
+            ], ["f1", "f2"], std.sys.Clock.now() + FIRST_SNAPSHOT_TIMEOUT_NS, { => true }
         )?
-        std.sys.Fs.write("${s.place}/index.lock", std.bytes.of_str("half"))?
+        std.sys.Fs.write("${s.store_folder}/index.lock", std.bytes.of_str("half"))?
         forget(p.data, [p.root.clone()], [])
         let first = p.all()?
         let c = p.turn("rm f1 f5; echo 2 > f3")?
@@ -371,12 +375,12 @@ test "one that took too long is read ahead for the next turn" {
         let p = Place.new(dir.path(), false)?
         let _ = p.sh("echo 1 > a")?
         let s = p.store()?
-        s.note_slow(BY_TIME)
-        assert (try s.before({ => true })) is .Err(e) && e.why == SLOW
-        s.ahead({ => true })?
-        assert s.before({ => true })?.tree.len() == 40
-        s.note_slow("size")
-        assert (try s.ahead({ => true })) is .Err(_) && (try s.before({ => true })) is .Err(_)
+        s.mark_slow(TOOK_TOO_LONG)
+        assert (try s.snapshot_before_turn({ => true })) is .Err(e) && e.reason == TOO_LARGE_TEXT
+        s.prepare_snapshot({ => true })?
+        assert s.snapshot_before_turn({ => true })?.id.len() == 40
+        s.mark_slow("size")
+        assert (try s.prepare_snapshot({ => true })) is .Err(_) && (try s.snapshot_before_turn({ => true })) is .Err(_)
     }
 }
 test "a stopped turn doesn't wait until everything is read" {
@@ -386,7 +390,7 @@ test "a stopped turn doesn't wait until everything is read" {
         let p = Place.new(dir.path(), false)?
         let _ = p.sh("echo 1 > a")?
         let s = p.store()?
-        assert (try s.before({ => false })) is .Err(e) && e.why == STOPPED
-        assert s.before({ => true })?.tree.len() == 40
+        assert (try s.snapshot_before_turn({ => false })) is .Err(e) && e.reason == CANCELLED_TEXT
+        assert s.snapshot_before_turn({ => true })?.id.len() == 40
     }
 }
