@@ -1,0 +1,70 @@
+/// Copies into the open project, on a task of their own, so that no save waits for a large folder.
+namespace miso_text.server.project
+
+/// So many copies wait for the one that runs. The app asks for the next one when it has the response.
+priv const MAX_QUEUED_COPIES: u64 = 8
+
+struct CopyQueue { priv requests: std.sync.Channel<miso_text.shared.project.Request>, priv stop: disk.CopyStop }
+fn CopyQueue.new() -> CopyQueue needs { disk.CopyCalls } {
+    CopyQueue {
+        requests: std.sync.Channel.new<miso_text.shared.project.Request>(MAX_QUEUED_COPIES), stop: disk.CopyStop.new()
+    }
+}
+/// Returns whether there was room for it.
+fn CopyQueue.add(q: CopyQueue, request: miso_text.shared.project.Request) -> bool {
+    q.requests.try_send(request.clone()) is .Ok(_)
+}
+fn CopyQueue.stop(q: CopyQueue, copying: core.RequestId) needs { disk.CopyCalls } { q.stop.stop(copying.number) }
+/// Stops everything. `run` ends once nothing of it is left.
+fn CopyQueue.close(q: CopyQueue) needs { disk.CopyCalls } {
+    q.stop.stop_all()
+    std.sync.Channel.close(q.requests)
+}
+fn CopyQueue.release(move q: CopyQueue) needs { disk.CopyCalls } {
+    let CopyQueue { requests, stop } = move q
+    std.sync.Channel.release(move requests)
+    disk.CopyStop.release(move stop)
+}
+/// Copies for one request at a time, also when another project is open by now.
+fn CopyQueue.run(
+    q: CopyQueue
+    project: std.sync.Mutex<worker.SharedState<OpenProject, miso_text.shared.project.ServerMessage>>
+) needs { std.sys.Fs, disk.FileCalls, disk.CopyCalls, worker.Wake } {
+    while (try q.requests.recv()) is .Ok(request) {
+        let .Copy { root, from, folder } = request.body else { continue }
+        let event: miso_text.shared.project.Event =
+            match move (try copy_into(q.stop, request.request_id, root, from, folder)) {
+                .Ok(path) => .Copied { path }
+                .Err(reason) => .Failed { path: from.clone(), reason }
+            }
+        worker.shared_lock(project).with { mut p => reply(p, request, move event) }
+    }
+}
+/// Copies what is at the full path `from` into a folder of the project, and returns its path there. It is copied beside
+/// the project first and gets its place when it is whole.
+fn copy_into(
+    stop: disk.CopyStop, request_id: core.RequestId, root: str, from: str, folder: str
+) -> str needs {
+    std.sys.Fs, disk.FileCalls, disk.CopyCalls
+} fails { miso_text.shared.project.FileError } {
+    let name = text_rules.file_name(from)
+    if !from.starts_with("/") || !miso_text.shared.project.is_inside(name) || name.is_empty() {
+        fail miso_text.shared.project.FileError.Outside
+    }
+    // A link at the end stays itself.
+    let around = try { std.sys.Fs.resolve(std.path.parent(from) ?? "/")? } catch {
+        std.sys.IoError { kind, .. } => fail file_error_of(kind)
+    }
+    let real = std.path.join(around, name)
+    let staged = match move (try disk.stage_copy(
+        stop, request_id.number, real, folder_for_new(root, real, folder)?
+    )) {
+        .Ok(staged) => move staged
+        .Err(reason) => fail file_error_of_refusal(reason)
+    }
+    defer staged.discard()
+    if stop.is_stopped(request_id.number) { fail miso_text.shared.project.FileError.Stopped }
+    // The folder can have moved meanwhile.
+    let into = folder_for_new(root, real, folder)?
+    miso_text.shared.project.join(folder, place_in(into, name, { to => try staged.place(to) })?)
+}

@@ -8,18 +8,35 @@ pub enum Msg {
     /// A moment after its last output, which may have been about git.
     OutputSettled
     Terminal(kit.terminal.Msg), Divider(kit.panes.DividerMsg), Hide
+    /// Ends the shell and starts another one in this folder.
+    Restart(str)
 }
 pub enum Out {
     /// A moment passed since the last output, which may have been about git.
     OutputSettled
     /// The panel went away, and the keyboard needs another place.
     Hidden
+    /// The shell can't go to this folder by itself, because `program` runs in it. Without a program the folder's name
+    /// can't be typed.
+    AskRestart { folder: str, program: str }
+    /// A new shell starts, for the keyboard too.
+    Restarted
 }
 
 pub struct State {
     /// The project that it is for.
     priv root: str = ""
     priv open: bool = false
+    /// Where the next shell starts, or "" for the project.
+    priv start_folder: str = ""
+    /// Where the shell that runs should go, once it says whether it is free.
+    priv pending_folder: str = ""
+    /// The size of the screen, for a shell that starts in the same place.
+    priv size: Option<shell.Size> = .None
+    /// The folder of the question whether the shell may end. It goes when another project opens.
+    priv asked_folder: Option<str> = .None
+    /// The shell that ends before the next one starts.
+    priv closing: Option<shell.Id> = .None
     priv status: ShellStatus = .NotStarted
     /// The commands that go to the shell once the message is handled.
     priv queued_commands: Vec<ShellCommand> = []
@@ -32,7 +49,7 @@ pub struct State {
 }
 /// `Starting` once the panel knows how much room the shell has. One that couldn't start leaves its message.
 @derive(Copy, Eq) pub enum ShellStatus { NotStarted, Starting(shell.Size), Running(shell.Id), Failed }
-priv enum ShellCommand { Write(str), Resize(shell.Size), Browse(str) }
+priv enum ShellCommand { Write(str), Resize(shell.Size), Browse(str), QueryForeground }
 
 priv const DEFAULT_HEIGHT: f32 = 240.0
 priv const MIN_HEIGHT: f32 = 100.0
@@ -63,6 +80,38 @@ pub fn State.toggle(mut c: State) -> bool {
     c.open = true
     true
 }
+/// Shows a shell in this folder, given by its full path: a new one, or the one that runs goes there.
+pub fn State.open_folder(mut c: State, folder: str) {
+    if c.status is .Failed { c.reset() }
+    if c.screens.is_empty() { c.screens.push(kit.terminal.State.new()) }
+    c.open = true
+    if c.status is .Running(_) {
+        c.pending_folder = folder.clone()
+        c.queued_commands.push(.QueryForeground)
+    } else { c.start_folder = folder.clone() }
+}
+/// Without a shell. The panel stays as it is.
+priv fn State.reset(mut c: State) {
+    c = State { root: c.root.clone(), open: c.open, height: c.height, size: c.size }
+}
+/// Types the way to a folder for the shell, over what stands in its line.
+priv fn cd_line(folder: str) -> str { "\u{5}\u{15}cd '${folder.replace("'", "'\\''")}'\r" }
+priv fn can_be_typed(folder: str) -> bool {
+    let bytes: [u8] = folder
+    !bytes.any({ b => b < ' ' || b == 0x7f })
+}
+/// The shell said what runs in it.
+priv fn State.go_to_pending_folder(mut c: State, f: shell.Foreground) -> Option<Out> {
+    let folder = std.mem.replace(mut c.pending_folder, "")
+    if folder.is_empty() || !f.is_busy && f.folder == folder { return .None }
+    if !f.is_busy && can_be_typed(folder) {
+        c.queued_commands.push(.Write(cd_line(folder)))
+        return .None
+    }
+    let program = if !f.is_busy { "" } else if f.program.is_empty() { "A program" } else { f.program.clone() }
+    c.asked_folder = .Some(folder.clone())
+    .Some(.AskRestart { folder, program })
+}
 pub fn State.hide(mut c: State) {
     c.open = false
     for t in mut c.screens { t.is_focused = false }
@@ -72,7 +121,13 @@ pub fn State.on(mut c: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<O
     match move msg {
         .Heard(all) => {
             let out: Option<Out> = .None
-            for heard in move all { if c.hear(move heard, mut cmds) { out = .Some(.Hidden) } }
+            for heard in move all {
+                if heard.event is .Foreground(f) && c.status == .Running(heard.id) {
+                    if c.go_to_pending_folder(f) is .Some(asks) { out = .Some(asks) }
+                    continue
+                }
+                if c.hear(move heard, mut cmds) { out = .Some(.Hidden) }
+            }
             return move out
         }
         .OutputSettled => {
@@ -82,6 +137,20 @@ pub fn State.on(mut c: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<O
         .Hide => {
             c.hide()
             return .Some(.Hidden)
+        }
+        .Restart(folder) => {
+            if c.asked_folder != .Some(folder.clone()) { return .None }
+            c.asked_folder = .None
+            let old: Option<shell.Id> = if c.status is .Running(id) { .Some(id) } else { .None }
+            let had_keyboard = c.is_focused()
+            c.reset()
+            c.closing = old
+            c.open_folder(folder)
+            // Its place on screen stays, so nothing tells the new one.
+            for t in mut c.screens { t.is_focused = had_keyboard }
+            // The room is the same, so nothing would say so again.
+            if c.size is .Some(size) { c.status = .Starting(size) }
+            return .Some(.Restarted)
         }
         .Divider(m) => match c.grip.on(m) {
             .Some(.To(h)) => c.height = h
@@ -94,8 +163,9 @@ pub fn State.on(mut c: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<O
 }
 priv fn State.on_term(mut c: State, move m: kit.terminal.Msg, mut cmds: ui.Cmds<Msg>) {
     if c.screens.is_empty() { return }
-    if m is .Sized { cols, rows, .. } && c.status is .NotStarted {
-        c.status = .Starting(shell.Size { cols, rows })
+    if m is .Sized { cols, rows, .. } {
+        c.size = .Some(shell.Size { cols, rows })
+        if c.status is .NotStarted { c.status = .Starting(shell.Size { cols, rows }) }
     }
     let out = cmds.scope({ (move m: kit.terminal.Msg) -> Msg => .Terminal(move m) }) { mut inner =>
         c.screens[0].on(move m, mut inner)
@@ -149,14 +219,19 @@ pub fn State.send_to_shell(mut c: State, root: str, command: shell.Command) need
         if c.status is .Running(id) { shell.Shell.close(id) }
         c = State { root: root.clone(), height: c.height }
     }
+    if std.mem.replace(mut c.closing, .None) is .Some(old) { shell.Shell.close(old) }
     if c.status is .Starting(size) {
         c.status = .Running(shell.Shell.open(
-            shell.Command { folder: root.clone(), ..command.clone() }, size
+            shell.Command {
+                folder: if c.start_folder.is_empty() { root.clone() } else { c.start_folder.clone() }
+                ..command.clone()
+            }, size
         ))
     }
     for order in std.mem.replace(mut c.queued_commands, []) {
         let .Running(id) = c.status else { continue }
         match order {
+            .QueryForeground => shell.Shell.query_foreground(id)
             .Write(text) => shell.Shell.write(id, text)
             .Resize(size) => shell.Shell.resize(id, size)
             .Browse(link) => {
