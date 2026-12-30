@@ -15,6 +15,7 @@
 - Fixed: when you made the window so narrow that the sidebar went away, the content stopped following the edge, and a wider window stayed empty beside it.
 - The page “Updates” of the settings shows which version of Claude Code, Codex and OpenCode you have, and updates each with a click, in the way that you installed it. A number beside “Updates” says how many are waiting. An update begins once no chat of that harness works, and what you send meanwhile waits for it.
 - “Check for Updates” is a button on the page “Updates” of the settings too, beside the version. The answer shows there, and once a new version is ready, the button restarts Miso Code.
+- The cross that closes a tab and the plus for a new one are bolder.
 
 ## 0.5.0 · 2026-12-30
 
