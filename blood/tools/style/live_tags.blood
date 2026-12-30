@@ -1,0 +1,98 @@
+/// Whether each test that uses the real Mac says so with `@tag("live")`, and no other one does.
+///
+/// ./b test leaves those out, so that what it runs only depends on the code. Who uses what is the compiler's answer,
+/// also through layers made of others, so a test can't become live unnoticed. A mock that keeps its data in a Mutex
+/// isn't live, although Blood keeps no result of its tests.
+namespace tools.style
+
+/// The layers that do the real thing, and what they stand on: files, processes, the network, terminals, chance, clocks
+/// and threads. `std.sys.Host` has most of them. The standard library also has made-up ones, such as `std.sys.MemFs`
+/// and `std.sys.Clock.Test`.
+priv const LIVE_LAYERS: [str; 12] = [
+    "std.sys.FsSys", "std.sys.SystemFs", "std.sys.SystemProcess", "std.sys.Clock.Live", "std.sys.Net.Live"
+    "std.sys.Unix.Live", "std.sys.Dns.Live", "std.sys.Poll.Live", "std.sys.Signals.Live", "std.sys.Random.Live"
+    "std.sys.Threads.Live", "std.tasks.PoolTasks"
+]
+/// The windows, panels, letters and pasteboards of macOS. What else of ours is live also uses something above.
+priv const LIVE_ENGINE_SERVICES: [str; 4] = ["WindowHost", "ProbeHost", "MacPanelHost", "PrivateBoard"]
+/// Reads the clock without a layer.
+priv const LIVE_FUNCTION: str = "std.perf.now_ns"
+
+/// A test, by the line where it begins, with its comment.
+@derive(Eq, Hash) struct TestPlace { file: str, line: u64 }
+
+@derive(std.Json) priv struct ItemUser { name: str, kind: str, file: str = "", line: u64 = 0 }
+@derive(std.Json) priv struct UsersOfItem { callers: Vec<ItemUser> }
+@derive(std.Json) priv struct UsersOutput { items: Vec<UsersOfItem> }
+
+/// Who uses the items, as `how` asks for it.
+priv fn users(root: str, names: Vec<str>, how: Vec<str>) -> Vec<ItemUser>
+    needs { std.sys.Process } fails { StyleError } {
+    let words: Vec<str> = ["show"]
+    words.append_cloned(names)
+    // For one name the compiler answers in another form.
+    if names.len() == 1 { words.push(names[0].clone()) }
+    words.append_cloned(how)
+    let ran = tools.common.run("$root/b", words)
+    // It also fails when it doesn't know one of the names, and what uses that one would be missing.
+    if !ran.is_success { fail StyleError { reason: "style: the compiler doesn't say who uses what\n${last_part(ran)}" } }
+    let answer = std.json.decode<UsersOutput>(ran.stdout) ?? fail StyleError {
+        reason: "style: the compiler says in another way who uses what"
+    }
+    let out: Vec<ItemUser> = []
+    for item in answer.items { out.append_cloned(item.callers) }
+    out
+}
+/// Each test that uses something live. Only a test and a `main` can provide a layer, or one made of others, so
+/// functions between them don't matter: they only name the service, and whoever calls them chooses its layer.
+fn Repo.live_tests(r: Repo) -> Set<TestPlace> needs { std.sys.Process } fails { StyleError } {
+    let ahead = [item.clone() for item in LIVE_LAYERS]
+    for name in LIVE_ENGINE_SERVICES {
+        if r.engine.values_view().any({ code => code.contains("extern service $name ") }) { ahead.push("ui.$name") }
+    }
+    let found = users(r.root, [LIVE_FUNCTION.clone()], ["--callers", "--kind", "calls", "--all", "--json"])?
+    let seen = Set.new<str>()
+    while !ahead.is_empty() {
+        for name in ahead { seen.insert(name.clone()) }
+        let direct = users(r.root, ahead, ["--callers", "--json"])?
+        ahead = [
+            u.name.clone() for u in direct if (u.kind == "layer" || u.kind == "bundle") && !seen.contains(u.name)
+        ]
+        found.append_move(move direct)
+    }
+    let out = Set.new<TestPlace>()
+    for u in found { if u.kind == "test" { out.insert(TestPlace { file: u.file.clone(), line: u.line }) } }
+    out
+}
+/// The tests of a file, by the line where each begins, and whether they are tagged as live.
+priv fn tests_with_tags(text: str) -> Vec<(u64, bool)> {
+    let start = tools.regex.Regex.new(r#"(?m)^(?:///[^\n]*\n)*((?:@\w+(?:\([^)\n]*\))?\s+)*)test ""#)
+    let out: Vec<(u64, bool)> = []
+    for m in start.find_all(text) {
+        let tags = m.group(text, 1)
+        let is_live = tags.contains("@tag(\"live\")") || tags.contains("@tag(\"real-watch\")")
+        out.push((tools.regex.line_number(text, m.start), is_live))
+    }
+    out
+}
+/// The rule `live`. It counts for the engine too.
+fn Findings.add_live_tags(mut f: Findings, r: Repo, live: Set<TestPlace>) needs { std.sys.Fs } fails { StyleError } {
+    let left = live.clone()
+    for path in r.paths {
+        let text = tools.common.read_text("${r.root}/$path") ?? fail StyleError { reason: "style: $path can't be read" }
+        let wrong: Vec<str> = []
+        for (line, is_tagged) in tests_with_tags(text) {
+            let is_live = left.remove(TestPlace { file: path.clone(), line })
+            if is_live && !is_tagged {
+                wrong.push("$path:$line: this test uses the real Mac: give it made-up layers, or `@tag(\"live\")`")
+            } else if is_tagged && !is_live {
+                wrong.push("$path:$line: nothing in this test is live: take its tag away")
+            }
+        }
+        f.add(r.package(path), "live", wrong)
+    }
+    // Whoever reads the files in another way than the compiler would miss a test.
+    for one in left.items_view() {
+        fail StyleError { reason: "style: there is no test at ${one.file}:${one.line}, where the compiler sees one" }
+    }
+}

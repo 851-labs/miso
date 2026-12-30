@@ -4309,8 +4309,8 @@ static uint64_t fnv1a_icon_key(uint8_t kind, uint8_t weight, uint16_t size_milli
     return h == 0 ? 1uLL : h;
 }
 
-// Align icon shelf origins to even texels with a 4 px zeroed gutter: _Float16 has 10 mantissa
-// bits, so 2k / 2048 = k / 1024 is bit-exact across 0..2048 whereas odd texels >= 1024 round +/-1 px.
+// Keep icon shelf origins even-aligned with a 4 px zeroed gutter for bilinear sampling.
+// Binary16 (_Float16) has 11 significand bits, so every k / size with size <= 2048 is exact.
 static bool icon_shelf_alloc(UiMetal *m, uint16_t w, uint16_t h, uint16_t *out_x, uint16_t *out_y) {
     uint32_t atlas_size = m->icon_atlas_size;
     if (atlas_size == 0u) return false;

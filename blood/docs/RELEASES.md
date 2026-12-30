@@ -7,7 +7,7 @@ Miso Code and Miso Text come from [GitHub Releases](https://github.com/851-labs/
 1. Raise the number in `apps/APP/VERSION`, and `VERSION` in the code, which `scripts/release/plan.sh` names.
 2. In `apps/APP/CHANGELOG.md`, give “Unreleased” the version and the date, as in `## 0.4.0 · 2027-01-15`. The release says what is there.
 3. On a Mac that does nothing else, run `./b speed APP --record`. It adds a line to `apps/APP/speed/history.tsv`, and fails when the app got clearly slower or larger since the baseline. Then mend that, or accept it with `--save-baseline` and say why in the commit.
-4. Bring it to `main`, and run the workflow **Release** for the app and the channel `stable`. It runs all tests first. Without `publish` it is a dry run: the same files, which stay with the run for a day. That also works before steps 1 and 2.
+4. Bring it to `main`, and run the workflow **Release** for the app and the channel `stable`. It runs the tests of the app first, the ordinary ones and then the live ones. Without `publish` it is a dry run: the same files, which stay with the run for a day. That also works before steps 1 and 2.
 
 ```sh
 gh workflow run release.yml -f app=code -f channel=stable -f publish=true
@@ -24,7 +24,7 @@ A release can't be changed after that. When something is wrong with it, make ano
 Whoever chooses “Snapshot” as the Update Channel in the settings gets the newest work on `main`, without waiting for a release. The same workflow makes one for each app once an hour at most:
 
 1. `plan.sh` looks whether a file that goes into the app differs from its last snapshot and its last release. `changed.sh` finds those files by the packages of the app. If none does, the run ends there.
-2. The tests of the app have to pass. It is built, and signed like a release, but only the app goes to Apple and there is no disk image. Apple asks for no more than 75 of these a day, for all apps together.
+2. The tests of the app have to pass, the ordinary ones and then the live ones. It is built, and signed like a release, but only the app goes to Apple and there is no disk image. Apple asks for no more than 75 of these a day, for all apps together.
 3. `publish-snapshot.sh` makes a release with the mark “Pre-release”, so it is never the latest, and writes the list of snapshots on the branch `snapshots`, which has nothing else. A release can’t be changed, so the list can’t be in one.
 4. `delete-old-snapshots.sh` keeps the last 20 of the app.
 

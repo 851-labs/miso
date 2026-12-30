@@ -1,6 +1,6 @@
 # The engine and Blood upstream
 
-`pkg/ui` and `pkg/abi` are changed copies of the packages of the same name in [Blood](https://github.com/anomalyco/blood). **They hold everything up to v0.0.26**, the version of the compiler in `workspace.blood`. Upgrade both together.
+`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` an unchanged one, without its `export_tests`. **They hold everything up to v0.0.26**, the version of the compiler in `workspace.blood`. Upgrade both together.
 
 ## Merge a newer release
 
@@ -9,14 +9,14 @@
 3. Resolve the conflicts. "What we do differently" below says which side wins. For a file that is `gone upstream`, `git log --diff-filter=D -- FILE` in the clone says where its contents went.
 4. Look at each `new upstream` file: take it with its test, or add it to the list of what we left out.
 5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
-6. Run `./b check`, `./b test pkg/ui pkg/abi`, then the other packages. Compare the Pixelbook's pictures and `--bench` with those from before.
+6. Run `./b check`, `./b style`, `./b test pkg/ui pkg/abi --all`, then the other packages. Compare the Pixelbook's pictures and `--bench` with those from before.
 7. Change the version in this file.
 
 A file that only we have shows as `only ours`. Upstream can't conflict with it, so put new things in files of our own where you can, and list them below. `./b style` compares the tables with the folders.
 
 ## Tests
 
-`./b test pkg/ui pkg/abi` runs upstream's tests with ours. Some build small Mac programs with Apple's compiler; `b` starts them with `MISO_BACKGROUND=1`, so they open behind everything and never take the keyboard. `pkg/ui/mac/smoke_mac.m` draws into a texture and reads its pixels.
+`./b test pkg/ui pkg/abi --all` runs upstream's tests with ours. Those that use files, programs or windows of macOS have our `@tag("live")`; after a merge `./b style` names the new ones without it. Some build small Mac programs with Apple's compiler; `b` starts them with `MISO_BACKGROUND=1`, so they open behind everything and never take the keyboard. `pkg/ui/mac/smoke_mac.m` draws into a texture and reads its pixels.
 
 Where we differ on purpose, the test checks what we do and says why. When one fails after a merge, first ask whether upstream found a bug of ours.
 
@@ -26,6 +26,8 @@ What we left out of v0.0.26:
 - What only Android needs: marks with further descriptions (radio buttons, images, ranges), the insets, scroll position and swipe of a field, stretched layers, `scale_xy`, group opacity and the cards it is drawn in (`CardSlot`), the tint of a focused control, languages in text runs, bands of content that is kept free, hints about the frame rate, and text that snaps to where it would be without its scale.
 - Glyphs that go straight into an atlas in shared memory, and atlases that start at 256 KiB: `uploads_mac.inc` has our way.
 - The table of Kitty's placeholders in `pkg/ui/tokens`, for images in upstream's terminal.
+- `TextField.layout` with its tests: a field is measured where it is declared (see “Input” below).
+- The materials of a style behind the window (`Style.vibrancy`), and the width of a native sidebar that upstream sends with each frame.
 - Everything for Linux, Windows, Android, iOS, the web and terminals, and the parts of shared tests that read those sources.
 - The tests of `ui.kit`, `ui.app`, the examples, the live export, the inbox and the desktop package, which we don't hold. `kit_fixture_tests.blood` has the few controls of `ui.kit` that engine tests need.
 
@@ -114,6 +116,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - Past an end, content follows the hand and comes back like in `NSScrollView` (`motion/roll.blood`, `routing/scroll_input.blood`). Upstream's `Overscroll.Stretch`, `Style.overscroll`, `Shown.scales_y` and `Ephemera.pixel_scale` are not here, so `Shown.scale_y_at` is `scale_at`.
 - A step of a mouse wheel eases, unless motion is off. Steps that follow at once stay with the view that the first one moved. They pass to the one around it only after a pause.
 - Scrollers are ours (`routing/scrollers.blood`).
+- A scroll view with a scroller along its bottom also moves sideways (`ScrollAt.x`).
 - With a sheet open, keys scroll only what is in it. `Routing.prepare_at` therefore stages `top_modal` without shortcuts too.
 
 **Drawing**
@@ -175,7 +178,27 @@ What macOS does decides. We keep our side of a conflict in these places.
 - `Scene.headless` opens a window for a test that takes nothing from the process, so `blood test` can keep its verdict (see “Tests” in [STRUCTURE.md](STRUCTURE.md)). A view counts the tokens of its groups itself, from its id (`view_gen` in `view.blood`); upstream asks `std.sync.next_unique_id` for each. `Backend.image_stamp` says when images were last live, for `FakeShell` always the same.
 - Where the engine puts text together it doesn't reserve room for it, because `std.text.reserve` has the same effect on a verdict. A splice allocates once more for that.
 
+**What apps can also ask for**
+
+Small additions in upstream's files, which apps or our own files use:
+
+- Text has italic faces (`FACE_ITALIC`, `FACE_BOLD_ITALIC`), and `Window.font` takes a face with its weight (`WindowFace`). Symbols have nine weights and AppKit's three scales (`SYMBOL_*`).
+- A place in a line knows both edges of its letter (`GlyphStop.lo` and `hi`), for text of two directions.
+- Double-clicks and Option with an arrow go by the words of the Mac: kana, Kanji and Hangul apart, and `main.rs` as one (`EditClass`).
+- A spring can be held by a hand (`View.spring_held`), have two tokens at once (`View.spring_lanes`), say its speed (`View.spring_speed`), and go along with the room it is laid out in (`room` of `View.spring`).
+- `Cmds.focus_back`, `Cmds.focus_caret` and `Cmds.scroll` move the focus and scroll views. What `Cmds.scope` runs may change the caller's variables, so its result isn't said to come `from { body }`. A drag says how far it strayed and what it began with (`DragEvent.strayed`, `View.drag_from`).
+- The trackpad's pinch is an event (`EV_PINCH`), and an assistive app can select text (`EV_SELECT`).
+- A stroke can empty itself or fade like the spoke of a spinner (`Drift.Drain`, `Drift.Fade`).
+- Tab passes a control by with `View.skip_tab`, and stops at one with `View.always_tab` also without Keyboard Navigation.
+- A draw can tell the app something that has to be answered before the frame shows (`View.tell_first`). The step then starts over, at most `MOST_FIRST` times a frame.
+- A binding can hear a key before what has the keyboard (`View.key_first`, `View.any_key`), or keep every key in the window (`View.hold_keys`). `KeyTurn` says which.
+- A window can be one without minimizing and tabs, as for Settings (`WINDOW_AUXILIARY`).
+- Of the boxes with the same `Style.exit_group`, one that left goes at once while another is here, so that a menu doesn't fade over the next one.
+- `View.drop_memos` forgets every row that `col_rev` and `row_rev` kept.
+- Scrolling past the end gives way as `NSScrollView` does for a trackpad (`RUBBER` is 0.075), not as UIKit does for a finger.
+
 **Limits**
+- Menus go 32 deep and hold 4096 items (`MAX_MENU_DEPTH`, `MAX_MENU_NODES`).
 - A frame can measure more text (`MAX_MEASURE_ENTRIES`, `MAX_MEASURE_BYTES` and `MAX_MEASURE_PENDING`). `ui.Style` is larger, and tests that hold its size have ours.
 
 ## Our changes inside upstream's Mac files
