@@ -39,7 +39,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/shared/conversation` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/file_requests` |
-| The terminals of Miso Code | `apps/code/client/tabs/terms.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/sessions` has what both ends say and their screens |
+| The terminals of Miso Code | `apps/code/client/tabs/terminals.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/sessions` has what both ends say and their screens |
 | What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/turns/changes.blood` asks it around each turn, and `apps/code/server/file_requests/undoing.blood` when a window does |
 | Forks of a chat, going back in it, and turns that run again | `apps/code/server/chats/branches.blood`, and `branches.blood` in `apps/code/shared/conversation` says where one can |
 | What a harness is told and what its words mean, and how it is run | `apps/code/server/harness`, and `apps/code/server/turns`. `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness_discovery`, and what all of them know together is in `apps/code/server/state` |
@@ -57,7 +57,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What the screens of Miso Code draw alike | `apps/code/client/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/tabs` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/transcript`. It knows no conversation: `apps/code/client/conversation` makes its rows |
-| What is typed for a chat and not sent, from one start to the next | `apps/code/client/drafts/unsent.blood` says when, and `apps/code/client/saved_drafts/live` has the file |
+| What is typed for a chat and not sent, from one start to the next | `apps/code/client/drafts/save_state.blood` says when, and `apps/code/client/saved_drafts/live` has the file |
 | The messages that wait over the composer | `apps/code/client/queue`, and `apps/code/client/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/composer` |
 | Which plugins Miso Blocks has | `apps/blocks/client/plugins.blood` |
@@ -99,7 +99,7 @@ Packages in `pkg` are for all of them, and tests may use anything.
 
 1. **What must be kept is a package.** Only that seals `priv` fields, makes `deps` say what is used, and refuses circles. A folder inside a package only sorts files. It is for packages with more than 10 files, and for folders that callers name as a namespace, such as `file_explorer.client.layouts.grid`. The first line of its main file says what is in it.
 2. **A part never names a joint.** It is given what it needs, asks services through `needs`, and says with `Out` what others should do. To change another part it has that one in `deps` and takes it as a `mut` argument.
-3. **What is known has one owner.** The model has the answers, and nothing that a person chose. What is chosen belongs to the part with the list. Arguments are single fields of the joint, as in `s.changes.on(s.known, move m, mut c)`, never a method of the whole joint, which Blood refuses, and never copies. Or they are one struct such as `Now` in `apps/code/client/sidebar/state.blood`, made in the call, with a `view` of whatever is long.
+3. **What is known has one owner.** The model has the answers, and nothing that a person chose. What is chosen belongs to the part with the list. Arguments are single fields of the joint, as in `s.changes.on(s.server_data, move m, mut c)`, never a method of the whole joint, which Blood refuses, and never copies. Or they are one struct such as `SidebarInput` in `apps/code/client/sidebar/state.blood`, made in the call, with a `view` of whatever is long.
 4. **A joint has the same files everywhere:** `state`, `update` with an arm for each message and what each `Out` means, `window` or `draw`, `commands`, `menus`, `settings`, `layout` for where things are, and flows. A flow goes through several parts and has a file with its name, such as `send`. More than three flows go to `flows/`. What only a flow remembers is one struct in its file, and one field of the `State`.
 5. **A file is named for what it holds.** What shows has a file for each thing on screen, with its drawing and its messages, such as `list` and `sheet`. A small package is one file with its own name.
 6. **Room:** at most 10 files side by side and 400 lines in one, without tests. More than three files of tests go to `tests/`. Only the galleries in `apps/pixelbook/sections` may have more files, one for each page.
@@ -156,9 +156,9 @@ In the feature's folder:
 
 ### A transcript row
 
-1. What an agent does is an `Event` in `apps/code/shared/conversation/events.blood`, and what is kept of it a `Block` in `conversation.blood` beside it. `apps/code/client/conversation/plan.blood` decides where the block goes in its turn.
-2. `row_of` in `apps/code/client/conversation/rows.blood` turns it into a `Row` of `apps/code/client/transcript`. Use one of the shapes there are, if one fits.
-3. A new look is a `Shape` with a constructor in `apps/code/client/transcript/rows/rows.blood`. The compiler then asks for its text in `Row.read`, its height in `layout.blood` and its drawing in `view.blood`.
+1. What an agent does is an `Event` in `apps/code/shared/conversation/events.blood`, and what is kept of it a `Block` in `conversation.blood` beside it. `apps/code/client/conversation/row_tree.blood` decides where the block goes in its turn.
+2. `row_of` in `apps/code/client/conversation/rows.blood` turns it into a `Row` of `apps/code/client/transcript`. Use one of the kinds there are, if one fits.
+3. A new look is a `RowKind` with a constructor in `apps/code/client/transcript/rows/rows.blood`. The compiler then asks for its text in `Row.parse_doc`, its height in `layout.blood` and its drawing in `view.blood`.
 
 ### A host function
 
