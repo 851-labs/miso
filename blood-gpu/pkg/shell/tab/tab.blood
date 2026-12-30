@@ -9,31 +9,31 @@
 /// ```
 namespace shell.tab
 
-/// `Never` until the first frame says how much room there is.
-@derive(Copy, Eq) pub enum Run { Never, Starts, Runs(shell.Id), Over }
+/// `NotStarted` until the first frame says how much room there is.
+@derive(Copy, Eq) pub enum Status { NotStarted, Starting, Running(shell.Id), Ended }
 
 /// Tabs have numbers that no other tab of the window ever had.
 pub struct Tab {
     pub id: u64
     /// Where its shell starts.
     pub folder: str
-    pub run: Run = .Never
+    pub status: Status = .NotStarted
     pub screen: kit.terminal.State
     /// What the program calls the window. Empty until one does.
     pub title: str = ""
-    pub front: shell.Foreground = shell.Foreground {}
+    pub foreground: shell.Foreground = shell.Foreground {}
     /// The person typed something, or pasted it.
-    pub typed: bool = false
+    pub has_typed: bool = false
     /// Its program has written something.
-    pub wrote: bool = false
+    pub has_output: bool = false
     /// It rang while nobody saw it.
-    pub rang: bool = false
+    pub has_alert: bool = false
     /// The owner looks what runs in it in a moment.
-    priv settles: bool = false
+    priv is_check_scheduled: bool = false
     /// Typed before the shell was there.
-    priv early: str = ""
+    priv pending_input: str = ""
     /// What the shell was told of the room here.
-    priv told: Option<shell.sessions.Viewport> = .None
+    priv sent_viewport: Option<shell.sessions.Viewport> = .None
 }
 pub fn Tab.new(id: u64, folder: str) -> Tab {
     let t = Tab { id, folder: folder.clone(), screen: kit.terminal.State.new() }
@@ -42,147 +42,151 @@ pub fn Tab.new(id: u64, folder: str) -> Tab {
 }
 
 /// What the shell has to be told.
-@derive(Eq, Show) pub enum Order {
-    Start(shell.sessions.Viewport), Write(str), Fit(shell.sessions.Viewport)
+@derive(Eq, Show) pub enum Action {
+    Start(shell.sessions.Viewport), Write(str), SetViewport(shell.sessions.Viewport)
     /// Somebody uses it here, so it gets the size of this window.
     Claim
     Clear
     /// Ask what runs in it.
-    Look
+    QueryForeground
     /// A page of the web, for the browser.
-    Browse(str)
+    OpenUrl(str)
     /// A key was pressed in a tab whose shell is over, so it can go.
-    Drop
+    CloseTab
 }
 
 /// How long after the first output to look at what runs.
-pub const SETTLE_MS: i64 = 300
+pub const FOREGROUND_CHECK_DELAY_MS: i64 = 300
 /// How long an answer to that may take when a tab is about to close.
-pub const LATE_MS: i64 = 1000
+pub const CLOSE_CHECK_TIMEOUT_MS: i64 = 1000
 
-pub fn Tab.on(mut t: Tab, move m: kit.terminal.Msg, mut cmds: ui.Cmds<kit.terminal.Msg>) -> Vec<Order> {
-    let out: Vec<Order> = []
-    let is_first = m is .Sized { .. } && t.run is .Never
-    let (clears, recolors) = (m is .Clear, m is .Colors(_))
+pub fn Tab.on(mut t: Tab, move m: kit.terminal.Msg, mut cmds: ui.Cmds<kit.terminal.Msg>) -> Vec<Action> {
+    let out: Vec<Action> = []
+    let is_first = m is .Sized { .. } && t.status is .NotStarted
+    let (is_clear, is_recolor) = (m is .Clear, m is .Colors(_))
     let is_used = m is .Focus(true) | .Press { .. } | .Mouse { kind: .Press(_), .. } | .Key(_, _) | .Text(_) | .Paste(_)
-    if m is .Text(_) | .Paste(_) | .Key(_, _) { t.typed = true }
-    let wants = t.screen.on(move m, mut cmds)
+    if m is .Text(_) | .Paste(_) | .Key(_, _) { t.has_typed = true }
+    let terminal_action = t.screen.on(move m, mut cmds)
     if is_first {
-        t.run = .Starts
-        let fit = t.fit()
-        t.told = .Some(fit)
-        out.push(.Start(fit))
+        t.status = .Starting
+        let viewport = t.viewport()
+        t.sent_viewport = .Some(viewport)
+        out.push(.Start(viewport))
     }
-    if t.run is .Runs(_) {
-        if recolors { t.refit(mut out) }
+    if t.status is .Running(_) {
+        if is_recolor { t.send_viewport(mut out) }
         if is_used && t.screen.is_size_mismatched() { out.push(.Claim) }
-        if clears { out.push(.Clear) }
+        if is_clear { out.push(.Clear) }
     }
-    match move wants {
-        .Some(.Send(bytes)) => match t.run {
-            .Runs(_) => out.push(.Write(move bytes))
-            .Starts => t.early.push(bytes)
+    match move terminal_action {
+        .Some(.Send(bytes)) => match t.status {
+            .Running(_) => out.push(.Write(move bytes))
+            .Starting => t.pending_input.push(bytes)
             // Any key closes what is over.
-            .Over => if t.typed { out.push(.Drop) }
-            .Never => {}
+            .Ended => if t.has_typed { out.push(.CloseTab) }
+            .NotStarted => {}
         }
         // One that only starts now gets its size once it is there.
-        .Some(.Resize { .. }) => if t.run is .Runs(_) { t.refit(mut out) }
+        .Some(.Resize { .. }) => if t.status is .Running(_) { t.send_viewport(mut out) }
         // A program can write any link. Those of the web go to the browser, and no others.
         .Some(.Open(link)) => if kit.is_web_url(link) {
-            out.push(.Browse(move link))
+            out.push(.OpenUrl(move link))
         }
         .None => {}
     }
     out
 }
 /// The shell is there. It may have to hear what happened since `.Start`.
-pub fn Tab.runs(mut t: Tab, id: shell.Id) -> Vec<Order> {
-    t.run = .Runs(id)
-    let out: Vec<Order> = []
-    if t.told != .Some(t.fit()) { t.refit(mut out) }
-    let early = std.mem.take(mut t.early)
-    if !early.is_empty() { out.push(.Write(move early)) }
+pub fn Tab.on_started(mut t: Tab, id: shell.Id) -> Vec<Action> {
+    t.status = .Running(id)
+    let out: Vec<Action> = []
+    if t.sent_viewport != .Some(t.viewport()) { t.send_viewport(mut out) }
+    let pending_input = std.mem.take(mut t.pending_input)
+    if !pending_input.is_empty() { out.push(.Write(move pending_input)) }
     out
 }
 /// This is on its screen, from a server that may never have heard of this window.
-pub fn Tab.is_now(mut t: Tab, size: shell.Size, bytes: [u8], now: u64) -> Vec<Order> {
+pub fn Tab.on_screen(mut t: Tab, size: shell.Size, bytes: [u8], now: u64) -> Vec<Action> {
     t.screen.restore(size.cols, size.rows, bytes, now)
-    t.wrote = true
-    t.see_events(true)
-    let out: Vec<Order> = [.Look]
-    t.refit(mut out)
+    t.has_output = true
+    t.apply_terminal_events(true)
+    let out: Vec<Action> = [.QueryForeground]
+    t.send_viewport(mut out)
     out
 }
-priv fn Tab.fit(t: Tab) -> shell.sessions.Viewport {
+priv fn Tab.viewport(t: Tab) -> shell.sessions.Viewport {
     let (cols, rows) = t.screen.available_size()
     shell.sessions.Viewport { size: shell.Size { cols, rows }, colors: t.screen.screen().colors() }
 }
 /// Nothing before it is known how much room there is.
-priv fn Tab.refit(mut t: Tab, mut out: Vec<Order>) {
+priv fn Tab.send_viewport(mut t: Tab, mut out: Vec<Action>) {
     if t.screen.available_size() == (0, 0) { return }
-    t.told = .Some(t.fit())
-    out.push(.Fit(t.fit()))
+    t.sent_viewport = .Some(t.viewport())
+    out.push(.SetViewport(t.viewport()))
 }
 
 /// What came of something that the shell did.
-@derive(Eq) pub struct Did {
-    /// Look what runs in it, `SETTLE_MS` from now: another program may be in front, or the folder changed. Call
-    /// `settled` then.
-    pub settles: bool = false
+@derive(Eq) pub struct EventResult {
+    /// Look what runs in it, `FOREGROUND_CHECK_DELAY_MS` from now: another program may be in front, or the folder
+    /// changed. Call `on_foreground_checked` then.
+    pub should_check_foreground: bool = false
     /// It said what runs in it.
-    pub told: bool = false
+    pub has_foreground: bool = false
     /// The person ended it, so its tab goes too.
-    pub ended: bool = false
+    pub should_close: bool = false
 }
-/// `shows` says whether the person sees the tab.
-pub fn Tab.hear(mut t: Tab, move event: shell.Event, shows: bool, now: u64) -> Did {
-    let did = Did {}
+/// `is_visible` says whether the person sees the tab.
+pub fn Tab.on_shell_event(mut t: Tab, move event: shell.Event, is_visible: bool, now: u64) -> EventResult {
+    let result = EventResult {}
     match move event {
         .Output(bytes) => {
-            t.wrote = true
+            t.has_output = true
             // The server has answered what it asked the terminal.
             let _ = t.screen.feed(bytes, now)
-            t.see_events(shows)
-            did.settles = !std.mem.replace(mut t.settles, true)
+            t.apply_terminal_events(is_visible)
+            result.should_check_foreground = !std.mem.replace(mut t.is_check_scheduled, true)
         }
-        .InputDropped(_) => t.rang = true
-        .Foreground(front) => {
-            t.front = move front
-            did.told = true
+        .InputDropped(_) => t.has_alert = true
+        .Foreground(foreground) => {
+            t.foreground = move foreground
+            result.has_foreground = true
         }
         // One that nobody ever used says why it ended. Otherwise the person ended it.
-        .Ended(_) => if t.typed || !t.wrote { did.ended = true } else { t.finish("The shell has ended.", now) }
-        .ServerLost => t.finish("The shell is gone, because the program that ran it has ended.", now)
-        .Failed(why) => t.finish("The shell couldn’t start: $why.", now)
+        .Ended(_) => if t.has_typed || !t.has_output { result.should_close = true } else {
+            t.show_ended("The shell has ended.", now)
+        }
+        .ServerLost => t.show_ended("The shell is gone, because the program that ran it has ended.", now)
+        .Failed(reason) => t.show_ended("The shell couldn’t start: $reason.", now)
     }
-    did
+    result
 }
-pub fn Tab.settled(mut t: Tab) { t.settles = false }
+pub fn Tab.on_foreground_checked(mut t: Tab) { t.is_check_scheduled = false }
 /// What the program said of itself with its output.
-pub fn Tab.see_events(mut t: Tab, shows: bool) {
+pub fn Tab.apply_terminal_events(mut t: Tab, is_visible: bool) {
     for e in t.screen.take_events() {
         match e {
             .Title(title) => t.title = title.clone()
-            .Bell => if !shows { t.rang = true }
+            .Bell => if !is_visible { t.has_alert = true }
             // Whoever writes here can be another computer, so the clipboard stays the person's.
             .Copy(_) | .Folder(_) | .Notify { .. } => {}
         }
     }
 }
-priv fn Tab.finish(mut t: Tab, words: str, now: u64) {
-    t.run = .Over
-    t.typed = false
-    let _ = t.screen.feed(std.bytes.of_str("\r\n$words Press any key to close this tab.\r\n").view_of(), now)
+priv fn Tab.show_ended(mut t: Tab, message: str, now: u64) {
+    t.status = .Ended
+    t.has_typed = false
+    let _ = t.screen.feed(std.bytes.of_str("\r\n$message Press any key to close this tab.\r\n").view_of(), now)
 }
 
 /// The folder that the shell is in, as far as it is known.
-pub fn Tab.place(t: Tab) -> str { if t.front.folder.is_empty() { t.folder.clone() } else { t.front.folder.clone() } }
+pub fn Tab.current_folder(t: Tab) -> str {
+    if t.foreground.folder.is_empty() { t.folder.clone() } else { t.foreground.folder.clone() }
+}
 /// What a tab is called: what its program says, or the program, or the folder that the shell is in.
 pub fn Tab.name(t: Tab, home: str) -> str {
     if !t.title.is_empty() { return t.title.clone() }
-    if t.front.is_busy && !t.front.program.is_empty() { return t.front.program.clone() }
-    let folder = t.place()
+    if t.foreground.is_busy && !t.foreground.program.is_empty() { return t.foreground.program.clone() }
+    let folder = t.current_folder()
     if folder == home { return "~" }
     let name = text_rules.file_name(folder)
     if name.is_empty() { folder } else { name }

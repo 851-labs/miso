@@ -15,8 +15,8 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs 
         .Screen(tab, m) => s.on_term(tab, move m, mut cmds)
         .ShellUpdates(all) => for h in move all { s.on_update(move h, mut cmds) }
         .CheckForeground(tab) => if s.index_of(tab) is .Some(i) {
-            s.tabs[i].settled()
-            if s.tabs[i].run is .Runs(id) { shell.sessions.Sessions.query_foreground(id) }
+            s.tabs[i].on_foreground_checked()
+            if s.tabs[i].status is .Running(id) { shell.sessions.Sessions.query_foreground(id) }
         }
         .RunAction(id) => if action_by_id(id) is .Some(a) { s.run(a, 0, mut cmds) }
         .Shortcut(m) => {
@@ -34,9 +34,9 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs 
         }
         .CloseTab(tab) => s.close([tab], mut cmds)
         .CloseOthers(tab) => s.close([t.id for t in s.tabs if t.id != tab], mut cmds)
-        .CloseCheckTimedOut(round) => if s.closing.late(round, mut s.tabs) { s.continue_close(mut cmds) }
+        .CloseCheckTimedOut(round) => if s.closing.on_timeout(round, mut s.tabs) { s.continue_close(mut cmds) }
         .CloseAnyway(tabs) => s.remove_tabs(tabs, mut cmds)
-        .CancelClose => s.closing.stop()
+        .CancelClose => s.closing.cancel()
         .Look(look) => s.look = look
         .ToggleHud => s.tools.toggle_hud()
     }
@@ -54,7 +54,7 @@ priv fn State.run(mut s: State, a: Action, nth: u64, mut cmds: ui.Cmds<Msg>) nee
     let n = s.tabs.len()
     match a {
         // Where the shell is now, as far as it is known.
-        .NewTab => s.open(s.tabs[i].place(), mut cmds)
+        .NewTab => s.open(s.tabs[i].current_folder(), mut cmds)
         .CloseTab => s.close([s.shown_tab], mut cmds)
         .NextTab => s.show(s.tabs[(i + 1) % n].id, mut cmds)
         .PreviousTab => s.show(s.tabs[(i + n - 1) % n].id, mut cmds)
@@ -96,7 +96,7 @@ priv fn State.show(mut s: State, tab: u64, mut cmds: ui.Cmds<Msg>) needs { shell
         s.match_position = .None
     }
     s.shown_tab = tab
-    s.tabs[i].rang = false
+    s.tabs[i].has_alert = false
     s.pending_focus = .Some(term_id(tab))
 }
 
@@ -131,23 +131,23 @@ priv fn State.on_term(
 }
 /// Passes on what the shell of a tab has to hear.
 priv fn State.run_actions(
-    mut s: State, tab: u64, move orders: Vec<shell.tab.Order>, mut cmds: ui.Cmds<Msg>
+    mut s: State, tab: u64, move orders: Vec<shell.tab.Action>, mut cmds: ui.Cmds<Msg>
 ) needs { shell.sessions.Sessions } {
     for order in move orders {
         let .Some(i) = s.index_of(tab) else { return }
-        let run = s.tabs[i].run
+        let run = s.tabs[i].status
         match move order {
             .Start(fit) => {
                 let command = shell.Command { folder: s.tabs[i].folder.clone(), ..s.command.clone() }
                 s.pending_opens.push((shell.sessions.Sessions.open(s.group, command, .Terminal(fit)), tab))
             }
-            .Write(text) => if run is .Runs(id) { shell.sessions.Sessions.write(id, text) }
-            .Fit(fit) => if run is .Runs(id) { shell.sessions.Sessions.viewport(id, fit) }
-            .Claim => if run is .Runs(id) { shell.sessions.Sessions.claim(id) }
-            .Clear => if run is .Runs(id) { shell.sessions.Sessions.clear(id) }
-            .Look => if run is .Runs(id) { shell.sessions.Sessions.query_foreground(id) }
-            .Browse(link) => s.links_to_open.push(move link)
-            .Drop => return s.remove_tabs([tab], mut cmds)
+            .Write(text) => if run is .Running(id) { shell.sessions.Sessions.write(id, text) }
+            .SetViewport(fit) => if run is .Running(id) { shell.sessions.Sessions.viewport(id, fit) }
+            .Claim => if run is .Running(id) { shell.sessions.Sessions.claim(id) }
+            .Clear => if run is .Running(id) { shell.sessions.Sessions.clear(id) }
+            .QueryForeground => if run is .Running(id) { shell.sessions.Sessions.query_foreground(id) }
+            .OpenUrl(link) => s.links_to_open.push(move link)
+            .CloseTab => return s.remove_tabs([tab], mut cmds)
         }
     }
 }
@@ -162,14 +162,14 @@ priv fn State.on_update(
                 // Its tab was closed meanwhile.
                 return shell.sessions.Sessions.close(id)
             }
-            let orders = s.tabs[i].runs(id)
+            let orders = s.tabs[i].on_started(id)
             s.run_actions(s.tabs[i].id, move orders, mut cmds)
         }
         .Refused { request_id: ticket, reason: why, .. } => if s.take_pending_tab(ticket) is .Some(i) {
-            let _ = s.tabs[i].hear(.Failed(move why), true, cmds.now())
+            let _ = s.tabs[i].on_shell_event(.Failed(move why), true, cmds.now())
         }
         .Screen { id, size, bytes, .. } => if s.tab_of_shell(id) is .Some(i) {
-            let orders = s.tabs[i].is_now(size, bytes, cmds.now())
+            let orders = s.tabs[i].on_screen(size, bytes, cmds.now())
             s.run_actions(s.tabs[i].id, move orders, mut cmds)
         }
         .Resized { id, size, .. } => if s.tab_of_shell(id) is .Some(i) {
@@ -178,10 +178,12 @@ priv fn State.on_update(
         .ShellEvent { id, event, .. } => {
             let .Some(i) = s.tab_of_shell(id) else { return }
             let tab = s.tabs[i].id
-            let did = s.tabs[i].hear(move event, tab == s.shown_tab, cmds.now())
-            if did.settles { cmds.after(std.time.millis(shell.tab.SETTLE_MS), .CheckForeground(tab)) }
-            if did.told && s.closing.told(tab) { s.continue_close(mut cmds) }
-            if did.ended { s.remove_tabs([tab], mut cmds) }
+            let did = s.tabs[i].on_shell_event(move event, tab == s.shown_tab, cmds.now())
+            if did.should_check_foreground {
+                cmds.after(std.time.millis(shell.tab.FOREGROUND_CHECK_DELAY_MS), .CheckForeground(tab))
+            }
+            if did.has_foreground && s.closing.on_answer(tab) { s.continue_close(mut cmds) }
+            if did.should_close { s.remove_tabs([tab], mut cmds) }
         }
     }
 }
@@ -193,12 +195,12 @@ priv fn State.take_pending_tab(mut s: State, ticket: core.RequestId) -> Option<u
 }
 /// These are all the shells of this window.
 priv fn State.sync_tabs(mut s: State, ids: Vec<shell.Id>, mut cmds: ui.Cmds<Msg>) needs { shell.sessions.Sessions } {
-    let gone = [t.id for t in s.tabs if t.run is .Runs(id) && !ids.contains(id)]
+    let gone = [t.id for t in s.tabs if t.status is .Running(id) && !ids.contains(id)]
     if !gone.is_empty() { s.remove_tabs(gone, mut cmds) }
     for id in ids {
         if s.tab_of_shell(id) is .Some(_) { continue }
         let tab = s.add(s.home, s.tabs.len())
-        if s.index_of(tab) is .Some(i) { let _ = s.tabs[i].runs(id) }
+        if s.index_of(tab) is .Some(i) { let _ = s.tabs[i].on_started(id) }
     }
     if s.has_shell_list { return }
     s.has_shell_list = true
@@ -212,7 +214,7 @@ priv fn State.sync_tabs(mut s: State, ids: Vec<shell.Id>, mut cmds: ui.Cmds<Msg>
 priv fn State.close(mut s: State, tabs: Vec<u64>, mut cmds: ui.Cmds<Msg>) needs { shell.sessions.Sessions } {
     for id in s.closing.begin(tabs, s.tabs) { shell.sessions.Sessions.query_foreground(id) }
     if s.closing.is_ready() { s.continue_close(mut cmds) } else {
-        cmds.after(std.time.millis(shell.tab.LATE_MS), .CloseCheckTimedOut(s.closing.round()))
+        cmds.after(std.time.millis(shell.tab.CLOSE_CHECK_TIMEOUT_MS), .CloseCheckTimedOut(s.closing.attempt()))
     }
 }
 priv fn State.continue_close(mut s: State, mut cmds: ui.Cmds<Msg>) needs { shell.sessions.Sessions } {
@@ -225,10 +227,10 @@ priv fn State.continue_close(mut s: State, mut cmds: ui.Cmds<Msg>) needs { shell
 /// Without a tab there is no window.
 priv fn State.remove_tabs(mut s: State, tabs: Vec<u64>, mut cmds: ui.Cmds<Msg>) needs { shell.sessions.Sessions } {
     // One that had yet to answer may have ended by itself.
-    let goes_on = s.closing.gone(tabs)
+    let goes_on = s.closing.remove_tabs(tabs)
     for tab in tabs {
         let .Some(i) = s.index_of(tab) else { continue }
-        if s.tabs[i].run is .Runs(id) { shell.sessions.Sessions.close(id) }
+        if s.tabs[i].status is .Running(id) { shell.sessions.Sessions.close(id) }
         let _ = s.tabs.try_remove(i)
         if tab == s.shown_tab && !s.tabs.is_empty() { s.show(s.tabs[std.num.min(i, s.tabs.len() - 1)].id, mut cmds) }
     }
