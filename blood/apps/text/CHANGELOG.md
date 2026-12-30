@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: with the sidebar closed, the text didn’t follow the edge of the window while you resized it, and a wider window stayed empty beside it.
 - Back and forward buttons at the left of the title bar go through the files and places where you were, with the caret where you left it. Control-Minus and Control-Shift-Minus still do the same.
 - Back and forward also remember jumps within a file: a click more than ten lines away, a match, a change or a definition far away, and the start or the end of the text. The caret and the view come back as they were. Moving with the arrows, by pages or by typing adds nothing.
 - “Check for Updates” is a button on the page “Updates” of the settings too, beside the version. The answer shows there, and once a new version is ready, the button restarts Miso Text.
