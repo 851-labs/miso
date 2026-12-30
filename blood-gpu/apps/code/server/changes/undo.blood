@@ -27,8 +27,8 @@ priv const NO_BACKUP: i32 = 4
     @std.Json(rename: "file") changed_path: str
     path: str
     @std.Json(rename: "part") temporary_name: str
-    from: miso_code.shared.conversation.Side
-    to: miso_code.shared.conversation.Side
+    from: miso_code.shared.conversation.FileVersion
+    to: miso_code.shared.conversation.FileVersion
     /// Whether folders go that nothing is in any more.
     @std.Json(rename: "tidies") should_remove_empty_folders: bool = true
 }
@@ -40,36 +40,39 @@ priv const UNDO_JOURNAL_FILE: str = "undo.json"
 priv const MAX_JOURNAL_BYTES: u64 = 67_108_864
 
 /// What came of it, or would. `done` are paths of files as the turn has them.
-pub struct UndoResult { pub done: Vec<str> = [], pub skipped: Vec<miso_code.shared.conversation.Stay> = [] }
+pub struct UndoResult { pub done: Vec<str> = [], pub skipped: Vec<miso_code.shared.conversation.SkippedFile> = [] }
 fn UndoResult.skip(mut u: UndoResult, path: str, why: str) {
     u.done.retain { p => p != path }
     if !u.skipped.any({ l => l.path == path }) {
-        u.skipped.push(miso_code.shared.conversation.Stay { path: path.clone(), why: why.clone() })
+        u.skipped.push(miso_code.shared.conversation.SkippedFile { path: path.clone(), reason: why.clone() })
     }
 }
 
 /// Those of the picked files that this is about: a file that is undone already isn't undone again. Files that go away
 /// come first, so that a folder can take the place of a file and the other way around.
 fn undo_steps(
-    changes: miso_code.shared.conversation.TurnChanges, selection: miso_code.shared.conversation.Picked, redo: bool
+    changes: miso_code.shared.conversation.TurnChanges, selection: miso_code.shared.conversation.ChangeSelection
+    redo: bool
     seed: str, mut out: UndoResult
 ) -> Vec<UndoStep> {
     let gone: Vec<UndoStep> = []
     let rest: Vec<UndoStep> = []
-    let nothing = miso_code.shared.conversation.Side {}
+    let nothing = miso_code.shared.conversation.FileVersion {}
     for f in changes.files {
-        if !selection.has(f.path) || f.is_undone != redo { continue }
-        if !f.is_kept() {
+        if !selection.includes(f.path) || f.is_undone != redo { continue }
+        if !f.can_undo() {
             out.skip(f.path, "Miso Code has no copy of it, because it is too large or can’t be read.")
             continue
         }
         out.done.push(f.path.clone())
         let sides: Vec<(
-            str, miso_code.shared.conversation.Side, miso_code.shared.conversation.Side
-        )> = if f.was.is_empty() {
+            str, miso_code.shared.conversation.FileVersion, miso_code.shared.conversation.FileVersion
+        )> = if f.old_path.is_empty() {
             [(f.path.clone(), f.before.clone(), f.after.clone())]
         } else {
-            [(f.was.clone(), f.before.clone(), nothing.clone()), (f.path.clone(), nothing.clone(), f.after.clone())]
+            [(
+                f.old_path.clone(), f.before.clone(), nothing.clone()
+            ), (f.path.clone(), nothing.clone(), f.after.clone())]
         }
         for (path, before, after) in sides {
             let (from, to) = if redo { (before.clone(), after.clone()) } else { (after.clone(), before.clone()) }
@@ -77,18 +80,18 @@ fn undo_steps(
             std.enc.push_hex(mut temporary_name, std.crypto.sha256(std.bytes.of_str("$seed $path")), 8)
             let step = UndoStep {
                 changed_path: f.path.clone(), path: path.clone(), temporary_name, from, to
-                should_remove_empty_folders: !(if redo { f.has_folder } else { f.had_folder })
+                should_remove_empty_folders: !(if redo { f.has_empty_parent } else { f.had_empty_parent })
             }
-            if step.to.look is .Nothing { gone.push(step) } else { rest.push(step) }
+            if step.to.file_type is .Nothing { gone.push(step) } else { rest.push(step) }
         }
     }
     gone.append_move(rest)
     gone
 }
-priv fn file_type_code(look: miso_code.shared.conversation.Look) -> u32 {
-    match look { .Nothing => 0, .Plain => 1, .Program => 2, .Link => 3 }
+priv fn file_type_code(look: miso_code.shared.conversation.FileType) -> u32 {
+    match look { .Nothing => 0, .Plain => 1, .Executable => 2, .Link => 3 }
 }
-priv fn id_bytes(side: miso_code.shared.conversation.Side) -> Vec<u8> {
+priv fn id_bytes(side: miso_code.shared.conversation.FileVersion) -> Vec<u8> {
     let id = std.text.from_hex(side.id) ?? []
     // Nothing has no id, and the call wants room for one.
     while id.len() < 20 { id.push(0) }
@@ -103,23 +106,23 @@ priv fn SnapshotStore.step_state(
     let look: [u32; 2] = [0u32, 0u32]
     let id: [u8; 20] = [0u8; 20]
     let r = FileCalls.inspect(std.bytes.of_str(s.root), std.bytes.of_str(step.path), mut look, mut id)
-    let known: Option<miso_code.shared.conversation.Look> = match look[0] {
-        0 => .Some(.Nothing), 1 => .Some(.Plain), 2 => .Some(.Program), 3 => .Some(.Link), _ => .None
+    let known: Option<miso_code.shared.conversation.FileType> = match look[0] {
+        0 => .Some(.Nothing), 1 => .Some(.Plain), 2 => .Some(.Executable), 3 => .Some(.Link), _ => .None
     }
     if look[1] == 1 && has_case_variant(step, all) { known = .Some(.Nothing) }
     if r == DONE && known is .Some(kind) {
-        let now = miso_code.shared.conversation.Side {
-            look: kind, id: if kind is .Nothing { "" } else { std.enc.hex_str(id) }
+        let now = miso_code.shared.conversation.FileVersion {
+            file_type: kind, id: if kind is .Nothing { "" } else { std.enc.hex_str(id) }
         }
-        if now.is_like(step.from) { return .Ready }
-        if now.is_like(step.to) { return .Done }
-        return .Blocked(if now.look is .Nothing { "It was deleted after the turn." }
-            else if step.from.look is .Nothing { "There is another file in its place now." }
+        if now.has_same_content(step.from) { return .Ready }
+        if now.has_same_content(step.to) { return .Done }
+        return .Blocked(if now.file_type is .Nothing { "It was deleted after the turn." }
+            else if step.from.file_type is .Nothing { "There is another file in its place now." }
             else { "It was changed after the turn." })
     }
     // A file of the turn is in the way, and goes before this one comes.
-    let is_free = makes_room && step.from.look is .Nothing && all.any({ o =>
-        o.to.look is .Nothing && (o.path.starts_with("${step.path}/") || step.path.starts_with("${o.path}/"))
+    let is_free = makes_room && step.from.file_type is .Nothing && all.any({ o =>
+        o.to.file_type is .Nothing && (o.path.starts_with("${step.path}/") || step.path.starts_with("${o.path}/"))
     })
     if is_free { return .Ready }
     .Blocked(result_message(r))
@@ -156,7 +159,7 @@ priv fn result_message(r: i32) -> str {
 /// What would come of `undo`. Nothing changes.
 pub fn SnapshotStore.preview_undo(
     s: SnapshotStore, changes: miso_code.shared.conversation.TurnChanges
-    selection: miso_code.shared.conversation.Picked,
+    selection: miso_code.shared.conversation.ChangeSelection,
     redo: bool
 ) -> UndoResult needs { FileCalls } {
     let out = UndoResult {}
@@ -168,7 +171,7 @@ pub fn SnapshotStore.preview_undo(
 /// Puts the files back, or with `redo` makes the changes once more.
 pub fn SnapshotStore.undo(
     s: SnapshotStore, changes: miso_code.shared.conversation.TurnChanges
-    selection: miso_code.shared.conversation.Picked,
+    selection: miso_code.shared.conversation.ChangeSelection,
     redo: bool
 ) -> UndoResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, FileCalls } fails { SnapshotError } {
     let lock = s.lock({ => true })?
@@ -178,7 +181,7 @@ pub fn SnapshotStore.undo(
 }
 priv fn SnapshotStore.undo_locked(
     s: SnapshotStore, changes: miso_code.shared.conversation.TurnChanges
-    selection: miso_code.shared.conversation.Picked,
+    selection: miso_code.shared.conversation.ChangeSelection,
     redo: bool
 ) -> UndoResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, FileCalls } fails { SnapshotError } {
     let journal = "${s.store_folder}/$UNDO_JOURNAL_FILE"
@@ -230,19 +233,19 @@ priv fn SnapshotStore.run_step(
 ) -> i32 needs { std.sys.Process, FileCalls } fails { SnapshotError } {
     if s.step_state(step, all, false) is .Done { return DONE }
     // It can only come back from the store, which may be a new one.
-    if !(step.from.look is .Nothing) && (try s.git_bytes(["cat-file", "blob", step.from.id.clone()])) is .Err(_) {
+    if !(step.from.file_type is .Nothing) && (try s.git_bytes(["cat-file", "blob", step.from.id.clone()])) is .Err(_) {
         return NO_BACKUP
     }
-    let data = if step.to.look is .Nothing { Vec.new<u8>() } else {
+    let data = if step.to.file_type is .Nothing { Vec.new<u8>() } else {
         s.git_bytes(["cat-file", "blob", step.to.id.clone()])?
     }
     let how: [u32; 3] = [
-        file_type_code(step.to.look), step.to.rights, if step.should_remove_empty_folders { 1 } else { 0 }
+        file_type_code(step.to.file_type), step.to.permissions, if step.should_remove_empty_folders { 1 } else { 0 }
     ]
     FileCalls.replace(
         std.bytes.of_str(s.root), std.bytes.of_str(step.path), std.bytes.of_str(
             step.temporary_name
-        ), file_type_code(step.from.look)
+        ), file_type_code(step.from.file_type)
         id_bytes(step.from), how, data
     )
 }
@@ -290,8 +293,8 @@ priv fn SnapshotStore.finish_journal(
         let came = FileCalls.clean_up_replace(
             std.bytes.of_str(s.root), std.bytes.of_str(step.path), std.bytes.of_str(
                 step.temporary_name
-            ), file_type_code(step.from.look)
-            id_bytes(step.from), file_type_code(step.to.look), id_bytes(step.to)
+            ), file_type_code(step.from.file_type)
+            id_bytes(step.from), file_type_code(step.to.file_type), id_bytes(step.to)
         )
         if came != DONE { r.unknown_files.push(step.path.clone()) }
     }

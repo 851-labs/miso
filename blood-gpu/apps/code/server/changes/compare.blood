@@ -14,7 +14,9 @@ std.sys.Clock } fails { SnapshotError } {
 priv fn SnapshotStore.compare(
     s: SnapshotStore, before: Snapshot, after: Snapshot
 ) -> miso_code.shared.conversation.TurnChanges needs { std.sys.Fs, std.sys.Process } fails { SnapshotError } {
-    let out = miso_code.shared.conversation.TurnChanges { before: before.id.clone(), after: after.id.clone() }
+    let out = miso_code.shared.conversation.TurnChanges {
+        snapshot_before: before.id.clone(), snapshot_after: after.id.clone()
+    }
     let notes: Vec<str> = []
     if before.id != after.id {
         let words = ["diff-tree", "-r", "-z", "-M", "--no-ext-diff", "--no-textconv"].to_vec()
@@ -31,7 +33,7 @@ priv fn SnapshotStore.compare(
     let moved = std.Map.new<str, bool>()
     let old = std.Set.new<str>()
     for f in out.files {
-        if !(f.before.look is .Nothing) || is_large(before, f.path) { continue }
+        if !(f.before.file_type is .Nothing) || is_large(before, f.path) { continue }
         if is_ignored(before.ignored, f.path) || s.was_ignored_before(before.ignored_file_ids, f.path, mut moved) {
             let _ = old.insert(f.path.clone())
         }
@@ -41,19 +43,21 @@ priv fn SnapshotStore.compare(
         notes.push("Files that git left out before the turn aren’t shown.")
     }
     let now = std.Set.new<str>()
-    for f in out.files { if !(f.after.look is .Nothing) { let _ = now.insert(std.text.lower(f.path)) } }
+    for f in out.files { if !(f.after.file_type is .Nothing) { let _ = now.insert(std.text.lower(f.path)) } }
     for f in mut out.files {
-        let was = if f.was.is_empty() { f.path.clone() } else { f.was.clone() }
-        f.before.rights = before.permissions.get_cloned(was) ?? 0
-        f.after.rights = after.permissions.get_cloned(f.path) ?? 0
+        let was = if f.old_path.is_empty() { f.path.clone() } else { f.old_path.clone() }
+        f.before.permissions = before.permissions.get_cloned(was) ?? 0
+        f.after.permissions = after.permissions.get_cloned(f.path) ?? 0
         // Usual ones count as well where the others aren't.
-        if f.before.rights != f.after.rights {
-            if f.before.rights == 0 { f.before.rights = default_permissions(f.before.look) }
-            if f.after.rights == 0 { f.after.rights = default_permissions(f.after.look) }
+        if f.before.permissions != f.after.permissions {
+            if f.before.permissions == 0 { f.before.permissions = default_permissions(f.before.file_type) }
+            if f.after.permissions == 0 { f.after.permissions = default_permissions(f.after.file_type) }
         }
-        f.had_folder = before.empty_folders.any({ one => f.path.starts_with(one) })
+        f.had_empty_parent = before.empty_folders.any({ one => f.path.starts_with(one) })
         // With the same name in other letters the folder may be the one of that.
-        f.has_folder = (f.after.look is .Nothing || !f.was.is_empty()) && !now.contains(std.text.lower(was))
+        f.has_empty_parent = (
+            f.after.file_type is .Nothing || !f.old_path.is_empty()
+        ) && !now.contains(std.text.lower(was))
             && (try std.sys.Fs.lstat("${s.root}/${std.path.parent(was) ?? ""}")).ok() is .Some(_)
     }
     // A file that wasn't kept on one side at least is told without its lines.
@@ -71,18 +75,18 @@ priv fn SnapshotStore.compare(
             change.before = o.before.clone()
             change.after = o.after.clone()
         }
-        let unkept = miso_code.shared.conversation.Side { look: .Plain }
+        let unkept = miso_code.shared.conversation.FileVersion { file_type: .Plain }
         if was is .Some(_) { change.before = unkept.clone() }
         if now is .Some(_) { change.after = unkept }
         out.files.push(change)
     }
     out.files.sort_by { a, b => text_rules.compare_names(a.path, b.path) }
-    let most = miso_code.shared.conversation.MOST_CHANGES
+    let most = miso_code.shared.conversation.MAX_CHANGED_FILES
     if out.files.len() > most {
         notes.push("${out.files.len() - most} more files changed.")
         out.files.truncate(most)
     }
-    out.note = std.text.join(notes, " ")
+    out.incomplete_reason = std.text.join(notes, " ")
     out
 }
 /// Whether the file, or a folder that it is in, was there before under a name that isn't kept.
@@ -122,7 +126,7 @@ priv fn parse_changes(said: str) -> Vec<miso_code.shared.conversation.FileChange
         }
         i += 2
         if words[4].starts_with("R") && i < parts.len() {
-            change.was = change.path.clone()
+            change.old_path = change.path.clone()
             change.path = parts[i].clone()
             i += 1
         }
@@ -130,10 +134,12 @@ priv fn parse_changes(said: str) -> Vec<miso_code.shared.conversation.FileChange
     }
     out
 }
-fn parse_file_version(mode: str, id: str) -> miso_code.shared.conversation.Side {
-    let look: miso_code.shared.conversation.Look = if mode == "100644" { .Plain } else if mode == "100755" { .Program }
+fn parse_file_version(mode: str, id: str) -> miso_code.shared.conversation.FileVersion {
+    let look: miso_code.shared.conversation.FileType = if mode == "100644" { .Plain } else if mode == "100755" {
+        .Executable
+    }
         else if mode == "120000" { .Link } else { .Nothing }
-    miso_code.shared.conversation.Side { look, id: if look is .Nothing { "" } else { id.clone() } }
+    miso_code.shared.conversation.FileVersion { file_type: look, id: if look is .Nothing { "" } else { id.clone() } }
 }
 /// Reads `--numstat -z`: "3\t1\tpath", or "3\t1\t" and then both paths. "-" stands for a file without lines.
 fn add_line_counts(mut files: Vec<miso_code.shared.conversation.FileChange>, said: str) {
@@ -153,8 +159,8 @@ fn add_line_counts(mut files: Vec<miso_code.shared.conversation.FileChange>, sai
     }
     for f in mut files {
         if lines.get_cloned(f.path) is .Some(n) {
-            f.added = n.0
-            f.removed = n.1
+            f.added_lines = n.0
+            f.removed_lines = n.1
         }
     }
 }
@@ -163,17 +169,17 @@ priv fn parse_count(word: str) -> Option<u64> { (try std.num.parse_u64(word)).ok
 /// The lines that changed in these files, as a patch.
 pub fn SnapshotStore.patch(
     s: SnapshotStore, changes: miso_code.shared.conversation.TurnChanges
-    selection: miso_code.shared.conversation.Picked
+    selection: miso_code.shared.conversation.ChangeSelection
 ) -> str needs { std.sys.Process } fails { SnapshotError } {
-    if changes.before.is_empty() || changes.before == changes.after { return "" }
+    if changes.snapshot_before.is_empty() || changes.snapshot_before == changes.snapshot_after { return "" }
     let words = [
         "--literal-pathspecs", "diff-tree", "-r", "-p", "-M", "--no-ext-diff", "--no-textconv", "--full-index"
-        changes.before.clone(), changes.after.clone(), "--"
+        changes.snapshot_before.clone(), changes.snapshot_after.clone(), "--"
     ].to_vec()
     for f in changes.files {
-        if selection.paths.is_empty() || !selection.has(f.path) { continue }
+        if selection.paths.is_empty() || !selection.includes(f.path) { continue }
         words.push(f.path.clone())
-        if !f.was.is_empty() { words.push(f.was.clone()) }
+        if !f.old_path.is_empty() { words.push(f.old_path.clone()) }
     }
     let said = s.git_text(words)?
     if said.len() > MAX_PATCH_BYTES {
