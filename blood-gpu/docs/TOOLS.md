@@ -122,7 +122,7 @@ Menus, alerts and file dialogs of macOS don't open. The tree shows what they wou
 
 What it can't show or do: the title bar, the menu bar and its shortcuts that macOS handles itself, input methods, dragging files in, and VoiceOver. The clipboard is the app's own and starts empty. Pictures don't have what macOS draws. Links and Reveal in Finder do nothing, and Pixelbook's Benchmarks page needs a window. What Miso Text deletes goes to `trash` in its `--data` folder and not to the person's Trash. Undo brings it back while the app runs. After that the folder is gone, unless `--data` named it.
 
-The app listens on a socket in `miso-drive` in the person's folder for temporary files, which nobody else can open. `pkg/replay/drive.blood` has the requests. A bench without a window doesn’t wait for pictures, unless its script has a `shot`: like in a window, they come some frames later. Everything else without a window waits, so captures are complete. In the report of `--headless --bench` a timer makes the gaps, and nothing was shown. Compare its CPU times only with those of other headless runs.
+The app listens on a socket in `miso-drive` in the person's folder for temporary files, which nobody else can open. `pkg/dev_tools/drive.blood` has the requests. A bench without a window doesn’t wait for pictures, unless its script has a `shot`: like in a window, they come some frames later. Everything else without a window waits, so captures are complete. In the report of `--headless --bench` a timer makes the gaps, and nothing was shown. Compare its CPU times only with those of other headless runs.
 
 ## Pictures
 
@@ -140,7 +140,7 @@ When the HUD is off, the hooks in the engine are one branch each.
 
 ## Replays
 
-One line is a time in seconds and an action. The start of `pkg/replay/script.blood` lists them. `press Send` clicks what VoiceOver calls "Send", so a replay survives a new layout. `side press Accounts` does it in the window beside the main one, and `side shot NAME` captures that window. `shot NAME` stops the app's clock while it captures, which gives sharp pictures from the middle of an animation. It captures twice and keeps the second picture, because macOS brings a covered window up to date only when somebody looks at it. `scripts/shot.sh` does the same.
+One line is a time in seconds and an action. The start of `pkg/dev_tools/script.blood` lists them. `press Send` clicks what VoiceOver calls "Send", so a replay survives a new layout. `side press Accounts` does it in the window beside the main one, and `side shot NAME` captures that window. `shot NAME` stops the app's clock while it captures, which gives sharp pictures from the middle of an animation. It captures twice and keeps the second picture, because macOS brings a covered window up to date only when somebody looks at it. `scripts/shot.sh` does the same.
 
 `--bench` plays the script of its section in the `bench` folder of the app. Pixelbook scrolls through its whole page when no section is named. The script stops after 14 s, also when it still waits for a page to settle. The report then says `cut_short`. With the rest around it, a bench window is gone after about 20 s.
 
@@ -173,7 +173,7 @@ A section that crashes or never opens doesn't stop the others. The sheet and the
 
 ## Hot reload
 
-A change takes about 2.5 s to show on a busy M-series Mac. The window, the page and its state stay. When `State` changes shape, only the page and theme stay. Changes to C code, to the fields of `Kept` in `pkg/replay/hot.blood` or to packages' settings need a restart. A change that doesn't compile prints the error and leaves the window as it was.
+A change takes about 2.5 s to show on a busy M-series Mac. The window, the page and its state stay. When `State` changes shape, only the page and theme stay. Changes to C code, to the fields of `Kept` in `pkg/dev_tools/hot.blood` or to packages' settings need a restart. A change that doesn't compile prints the error and leaves the window as it was.
 
 ## Build times
 

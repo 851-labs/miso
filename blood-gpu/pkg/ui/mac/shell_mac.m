@@ -2533,7 +2533,7 @@ static void sync_close_menu_for_key_window(NSWindow *ignoring) {
 @end
 
 // A window opened for captures never is the active one, but has to look like it. The class that does so asks for
-// private methods, so it comes with the capture tools (replay/capture.m) and not with an app that people install.
+// private methods, so it comes with the capture tools (dev_tools/capture.m) and not with an app that people install.
 static Class window_class(void) {
     return (getenv("MISO_BACKGROUND") ? NSClassFromString(@"UiCaptureWindow") : nil) ?: UiWindow.class;
 }

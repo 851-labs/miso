@@ -48,11 +48,11 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The view of changes in files, and patches | `pkg/diff` |
 | Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, `pkg/kit/gutter.blood` and `pkg/kit/code_color.blood` |
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the number that ties an answer to its request |
-| How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/replay/start.blood` |
+| How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/dev_tools/start.blood` |
 | A worker in another process | `pkg/remote`: the stream to it, the greeting, and what happens when it is lost |
 | Random tests, and how a failure gets short | `pkg/random_tests`, and “Random steps” below |
 | What every app does when it is asked to quit | `pkg/quitting` |
-| The guard before an app that is tried out gets to real files | `pkg/trial` |
+| The guard before an app that is tried out gets to real files | `pkg/sandbox` |
 | Files that only this user can read | `pkg/private_files` |
 | What the screens of Miso Code draw alike | `apps/code/client/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/files` |
@@ -129,15 +129,15 @@ The owner joins a part with `v.scope(key, OwnerMsg.Part)` for drawing and `cmds.
 - **A control or a token** that two screens need: `pkg/kit`, with a section in Pixelbook.
 - **An app:** see below.
 - **A feature:** a package in `client`, `server` or `shared` of its app, of one of the kinds above. A folder with packages in it needs a line in `workspace.blood`. [SERVICES.md](SERVICES.md) has the pattern.
-- **A flag, a replay step or a number in the report:** `pkg/replay`.
+- **A flag, a replay step or a number in the report:** `pkg/dev_tools`.
 - **What every app needs** of layout, text, input or rendering: `pkg/ui`. It follows upstream, so keep changes there small.
 
 ### An app
 
-A folder in `apps` with a `main.blood` that uses `pkg/replay` is an app: `./b NAME`, `./b drive start NAME` and `./b help` find it by themselves. `apps/blocks/plugins/git` is the one to look at.
+A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b NAME`, `./b drive start NAME` and `./b help` find it by themselves. `apps/blocks/plugins/git` is the one to look at.
 
-1. `apps/NAME/package.blood`: the name, `entry`, `caps`, and what it uses, with `ui`, `kit` and `replay` among it. Its first line is what `./b help` says of the app. Keep the empty `ffi` of `apps/blocks/plugins/git/package.blood`, which `./b drive` needs.
-2. `apps/NAME/client`: `State` with a `replay.tools.Tools`, `Msg`, `windows`, `draw_window` and `on`. In `apps/blocks/plugins/git/client` they are in `state.blood`, `window.blood` and `update.blood`. `apps/NAME/main.blood` has `main`, which joins the ends. Take over the half of it that shows samples, and of `configure` in `args.blood` what reads the options. `pkg/replay/start.blood` has what every `main` begins with.
+1. `apps/NAME/package.blood`: the name, `entry`, `caps`, and what it uses, with `ui`, `kit` and `dev_tools` among it. Its first line is what `./b help` says of the app. Keep the empty `ffi` of `apps/blocks/plugins/git/package.blood`, which `./b drive` needs.
+2. `apps/NAME/client`: `State` with a `dev_tools.tools.Tools`, `Msg`, `windows`, `draw_window` and `on`. In `apps/blocks/plugins/git/client` they are in `state.blood`, `window.blood` and `update.blood`. `apps/NAME/main.blood` has `main`, which joins the ends. Take over the half of it that shows samples, and of `configure` in `args.blood` what reads the options. `pkg/dev_tools/start.blood` has what every `main` begins with.
 3. Its first feature: what it knows and asks for in `apps/NAME/shared/FEATURE`, what it draws in `apps/NAME/client/FEATURE`, and what does the work in `apps/NAME/server/FEATURE`. `apps/NAME/client/connection` joins the last two. `workspace.blood` gets `"apps/NAME/*"`, and `"apps/NAME/client/*"` and the like for the folders in them.
 4. On this page: a row in the first table.
 5. `./b check` and `./b style` say what is still missing.
@@ -220,7 +220,7 @@ A package uses only those below it, and a folder in a package only those after i
 
 | Package | What it is | Uses |
 |---|---|---|
-| `pkg/replay` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
+| `pkg/dev_tools` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
 | `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
 | `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
@@ -236,7 +236,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
 | `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `private_files`, `core`, `disk`, `settings` |
 | `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.wire_tests` in tests |
-| `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `shell.sessions`, `terminal`, `kit`, `ui`, `wording` |
+| `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `shell.sessions`, `terminal`, `kit`, `ui`, `text_rules` |
 | `pkg/shell/live` | Those programs on this Mac, and what they say into a stream | `shell`, `worker`, `remote` |
 | `pkg/shell/sessions` | Shells that a server keeps for windows that come and go: what they ask and hear, and what is on each screen | `core`, `shell`, `terminal`, `remote.wire_tests` in tests |
 | `pkg/shell/client` | The app’s end of the way to them | `core`, `shell`, `shell.sessions`, `worker`, `remote`, `terminal` in tests |
@@ -253,10 +253,10 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/remote/daemon` | A server that goes on without the app that started it, and the way to it | `remote`, `worker`, `private_files` |
 | `pkg/random_tests` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
 | `pkg/remote/wire_tests` | For tests: what two processes say to each other, as bytes and back | nothing |
-| `pkg/trial` | Which folders an app may use while someone tries it out: throwaway ones, and never a real home | `wording` |
-| `pkg/file_names` | The files of a folder by name, and which ones a part of a name means | `wording` |
-| `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `wording` |
-| `pkg/wording` | Small text rules that several models share | nothing |
+| `pkg/sandbox` | Which folders an app may use while someone tries it out: throwaway ones, and never a real home | `text_rules` |
+| `pkg/file_names` | The files of a folder by name, and which ones a part of a name means | `text_rules` |
+| `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `text_rules` |
+| `pkg/text_rules` | Small text rules that several models share | nothing |
 | `pkg/private_files` | Files of an app that only this user can read or change | nothing |
 | `pkg/core` | The number that ties an answer to its request, and how long an app that quits waits | nothing |
 | `pkg/text` | Markdown and source highlighting, without drawing | nothing |
@@ -276,7 +276,7 @@ In `apps/blocks/plugins/file-explorer/client/layouts` and `pkg/kit` a folder is 
 
 Blood has packages for four things that we do ourselves:
 
-- **Pictures.** Its `image` writes PNG files without a palette, which keeps the approved pictures small, and brings every other format along. `pkg/replay` needs one format.
+- **Pictures.** Its `image` writes PNG files without a palette, which keeps the approved pictures small, and brings every other format along. `pkg/dev_tools` needs one format.
 - **Watching folders.** Its `watch` refuses a folder that isn't there yet, and tells of single files. `disk.Watch` waits for the folder, tells which folders to read again, and can be stopped from another thread.
 - **Comparing texts.** Its `diff` is as fast, and also tells more than 1500 changes apart, where ours calls everything between them new. But for its interface to C it asks for `allow_ffi` and ten callbacks, which the kit would have to grant.
 - **Searching in lists.** Its `fuzzy` takes letters in the order they were typed. `pkg/kit/overlays/matching.blood` takes words in any order, finds them in hints and keywords, ignores accents, and drops matches that are too scattered. `pkg/file_names` knows paths: the name of a file counts more than its folders.
