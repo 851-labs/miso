@@ -5,7 +5,6 @@
 
 typedef struct { NSString *text; uint16_t code; uint32_t mods; } Key;
 
-enum { GOT_LOOK = 20u };
 
 static int g_offered;
 
@@ -25,7 +24,7 @@ static void hear(Key key) {
     g_count = 0u;
     for (int i = 0; i < 3; i++) {
         uint64_t n = blood_ui_poll(g_host, 5u, some, 64u);
-        for (uint64_t k = 0u; k < n && g_count < 64u; k++) if (some[k].kind != GOT_LOOK) g_got[g_count++] = some[k];
+        for (uint64_t k = 0u; k < n && g_count < 64u; k++) if (some[k].kind != UI_EV_LOOK) g_got[g_count++] = some[k];
     }
 }
 
