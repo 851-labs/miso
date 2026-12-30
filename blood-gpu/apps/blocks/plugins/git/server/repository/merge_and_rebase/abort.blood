@@ -13,16 +13,16 @@ priv const NOTES: [str; 12] = [
 priv struct Course { word: str, before: Standing, after: Standing, paths: Vec<str> }
 
 pub fn give_up(
-    mut s: git.server.repository.session.Shop, stand: git.shared.repository.HeadState
+    mut s: git.server.repository.session.Session, stand: git.shared.repository.HeadState
 ) -> git.shared.repository.UndoEntry
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls }
-    fails { git.shared.repository.GitError, git.server.repository.session.Stopped } {
-    s.ready()?
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    s.require_ready_to_change()?
     let now = s.status({ => true })?
-    git.server.repository.session.same(stand.outdated_error(now.head_state()))?
+    git.server.repository.session.require_unchanged(stand.outdated_error(now.head_state()))?
     let word = course_word(stand.operation)?
-    let .Some(o) = s.here() else { fail git.server.repository.session.fault(.NoRepository) }
-    let (root, dir) = (o.places.root.clone(), o.places.git.clone())
+    let .Some(o) = s.repository() else { fail git.server.repository.session.error(.NoRepository) }
+    let (root, dir) = (o.paths.worktree.clone(), o.paths.git_dir.clone())
     let before = standing(mut s)?
     let seen: Set<str> = Set.new()
     for f in now.files {
@@ -40,16 +40,16 @@ pub fn give_up(
     )?
     if back is .Some(id) {
         let words: Vec<str> = ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "HEAD", id.clone()]
-        let a = s.look(move words, { => true })?
-        if a.code != 0 || a.cut { fail git.server.repository.session.said(a) }
-        for p in git.server.repository.parsing.paths_in(a.out) { let _ = seen.insert(p.clone()) }
+        let a = s.query(move words, { => true })?
+        if a.exit_code != 0 || a.is_truncated { fail git.server.repository.session.query_error(a) }
+        for p in git.server.repository.parsing.paths_in(a.stdout) { let _ = seen.insert(p.clone()) }
     }
     let paths = [p.clone() for p in seen.items_view()]
     let place = git.server.repository.discard.new_place(s)?
     // The note is there before anything happens. If this app ends in the middle, it says how the rest will be.
     let after = Standing { branch: before.branch.clone(), at: back ?? before.at.clone() }
     for folder in ["rebase-merge", "rebase-apply"] {
-        let .Some(name) = git.server.repository.session.noted("$dir/$folder/head-name")? else { continue }
+        let .Some(name) = git.server.repository.session.read_git_file("$dir/$folder/head-name")? else { continue }
         after.branch = if name.starts_with("refs/") { name.trim().clone() } else { "" }
     }
     let note = Course { word: word.clone(), before, after, paths }
@@ -60,10 +60,10 @@ pub fn give_up(
         git.shared.repository.GitError { kind, text } => {
             // It holds copies and nothing else, and git was asked for nothing yet.
             let _ = try std.sys.Fs.remove_tree(place)
-            fail git.server.repository.session.fault(kind, text)
+            fail git.server.repository.session.error(kind, text)
         }
     }
-    s.must([word.clone(), "--abort"])?
+    s.change_or_fail([word.clone(), "--abort"])?
     let after = standing(mut s)?
     // Git stays where it is if a commit was made since the conflict.
     if after != note.after {
@@ -73,13 +73,15 @@ pub fn give_up(
     .Operation {
         backup_id: std.path.file_name(
             place
-        ) ?? fail git.server.repository.session.fault(.Git), operation: stand.operation.clone()
+        ) ?? fail git.server.repository.session.error(.Git), operation: stand.operation.clone()
     }
 }
 /// The commit that HEAD was at before all of it, if git notes one: then it has several steps.
 priv fn goes_back_to(dir: str) -> Option<str> needs { std.sys.Fs } fails { git.shared.repository.GitError } {
     for name in ["sequencer/head", "rebase-merge/orig-head", "rebase-apply/orig-head"] {
-        if git.server.repository.session.noted("$dir/$name")? is .Some(text) { return .Some(text.trim().clone()) }
+        if git.server.repository.session.read_git_file("$dir/$name")? is .Some(text) {
+            return .Some(text.trim().clone())
+        }
     }
     .None
 }
@@ -87,59 +89,59 @@ priv fn keep_course(place: str, root: str, dir: str, paths: Vec<str>)
     needs { std.sys.Fs, disk.Calls } fails { git.shared.repository.GitError } {
     for i in 0..paths.len() {
         // A repository in this one stays as it is.
-        if git.server.repository.session.on_disk("$root/${paths[i]}")? is .Some(.Dir)
+        if git.server.repository.session.file_kind_at("$root/${paths[i]}")? is .Some(.Dir)
             || !git.server.repository.discard.is_file(root, paths[i])? { continue }
         copied(try disk.copy("$root/${paths[i]}", "$place/files/$i"))?
     }
     copied(try disk.copy("$dir/index", "$place/course/index"))?
-    for name in NOTES { if git.server.repository.session.on_disk("$dir/$name")? is .Some(_) {
+    for name in NOTES { if git.server.repository.session.file_kind_at("$dir/$name")? is .Some(_) {
         copy_all("$dir/$name", "$place/course/$name")?
     } }
 }
 priv fn copied(r: Result<(), disk.Refusal>) fails { git.shared.repository.GitError } {
-    if r is .Err(_) { fail git.server.repository.session.fault(.Git, git.server.repository.session.NO_PLACE) }
+    if r is .Err(_) { fail git.server.repository.session.error(.Git, git.server.repository.session.BACKUP_FAILED) }
 }
 /// A file, or a folder with all that is in it.
 priv fn copy_all(from: str, to: str) needs { std.sys.Fs, disk.Calls } fails { git.shared.repository.GitError } {
-    if !(git.server.repository.session.on_disk(from)? is .Some(.Dir)) { return copied(try disk.copy(from, to))? }
+    if !(git.server.repository.session.file_kind_at(from)? is .Some(.Dir)) { return copied(try disk.copy(from, to))? }
     git.server.repository.discard.written(try std.sys.Fs.create_dir_mode(to, 0o755))?
-    for e in git.server.repository.session.listed(from)? { copy_all("$from/${e.name}", "$to/${e.name}")? }
+    for e in git.server.repository.session.list_folder(from)? { copy_all("$from/${e.name}", "$to/${e.name}")? }
 }
-priv fn standing(mut s: git.server.repository.session.Shop) -> Standing
+priv fn standing(mut s: git.server.repository.session.Session) -> Standing
     needs { std.sys.Process, std.sys.Clock }
-    fails { git.shared.repository.GitError, git.server.repository.session.Stopped } {
-    let a = s.look(["symbolic-ref", "--quiet", "HEAD"], { => true })?
-    if a.code > 1 { fail git.server.repository.session.said(a) }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let a = s.query(["symbolic-ref", "--quiet", "HEAD"], { => true })?
+    if a.exit_code > 1 { fail git.server.repository.session.query_error(a) }
     Standing {
-        branch: std.text.from_utf8_lossy(a.out).trim().clone(), at: git.server.repository.discard.head_id(mut s)?
+        branch: std.text.from_utf8_lossy(a.stdout).trim().clone(), at: git.server.repository.discard.head_id(mut s)?
     }
 }
 
 /// Everything as it was before it was given up, if nothing happened since.
-pub fn take_up(mut s: git.server.repository.session.Shop, name: str)
+pub fn take_up(mut s: git.server.repository.session.Session, name: str)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls }
-    fails { git.shared.repository.GitError, git.server.repository.session.Stopped } {
-    if !git.server.repository.discard.is_place(name) { fail git.server.repository.session.fault(.NotFound) }
-    s.ready()?
-    let .Some(o) = s.here() else { fail git.server.repository.session.fault(.NoRepository) }
-    let (root, dir) = (o.places.root.clone(), o.places.git.clone())
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    if !git.server.repository.discard.is_place(name) { fail git.server.repository.session.error(.NotFound) }
+    s.require_ready_to_change()?
+    let .Some(o) = s.repository() else { fail git.server.repository.session.error(.NoRepository) }
+    let (root, dir) = (o.paths.worktree.clone(), o.paths.git_dir.clone())
     let place = "$dir/${git.server.repository.discard.KEPT}/$name"
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(
-        "$place/note", git.server.repository.session.MOST
-    ) ?? fail git.server.repository.session.fault(.NotFound)
-    let c = read_course(bytes) ?? fail git.server.repository.session.fault(.NotFound)
+        "$place/note", git.server.repository.session.MAX_OUTPUT_BYTES
+    ) ?? fail git.server.repository.session.error(.NotFound)
+    let c = read_course(bytes) ?? fail git.server.repository.session.error(.NotFound)
     let now = s.status({ => true })?
     let is_calm = now.operation == .None && now.staged_count() == 0 && now.conflict_count() == 0
-    if !is_calm || standing(mut s)? != c.after { fail git.server.repository.session.fault(.WouldOverwrite) }
+    if !is_calm || standing(mut s)? != c.after { fail git.server.repository.session.error(.WouldOverwrite) }
     let ours: Set<str> = Set.new()
     for p in c.paths { let _ = ours.insert(p.clone()) }
-    let is_new = now.files.any({ f => ours.contains(f.path) }) || c.paths.any({ p => s.is_unsure(p) })
-    if is_new { fail git.server.repository.session.fault(.WouldOverwrite) }
+    let is_new = now.files.any({ f => ours.contains(f.path) }) || c.paths.any({ p => s.is_unverified(p) })
+    if is_new { fail git.server.repository.session.error(.WouldOverwrite) }
     let back: Vec<str> = []
     for i in 0..c.paths.len() {
-        if git.server.repository.session.on_disk("$place/files/$i")? is .None { continue }
+        if git.server.repository.session.file_kind_at("$place/files/$i")? is .None { continue }
         if !git.server.repository.discard.has_way(root, c.paths[i])? {
-            fail git.server.repository.session.fault(.WouldOverwrite)
+            fail git.server.repository.session.error(.WouldOverwrite)
         }
         back.push(c.paths[i].clone())
     }
@@ -147,39 +149,39 @@ pub fn take_up(mut s: git.server.repository.session.Shop, name: str)
     // Another git that works here has the lock, and then nothing happens.
     let lock = "$dir/index.lock"
     if (try disk.copy("$place/course/index", lock)) is .Err(why) {
-        fail if why is .Taken { git.server.repository.session.fault(.Locked) }
-            else { git.server.repository.session.fault(
-                .Git, "Nobody can write to git’s folder. ${git.server.repository.session.AS_BEFORE}"
+        fail if why is .Taken { git.server.repository.session.error(.Locked) }
+            else { git.server.repository.session.error(
+                .Git, "Nobody can write to git’s folder. ${git.server.repository.session.NOTHING_HAPPENED}"
             ) }
     }
     try { lay_course(mut s, place, root, dir, c)? } catch {
         git.shared.repository.GitError { text, .. } => {
             // If it stays, git itself says that the index is locked.
             let _ = try std.sys.Fs.remove(lock)
-            fail git.server.repository.session.fault(.Git, "$text All of it is still in “$place”.")
+            fail git.server.repository.session.error(.Git, "$text All of it is still in “$place”.")
         }
-        git.server.repository.session.Stopped {} => {
+        git.server.repository.session.Cancelled {} => {
             // The same here.
             let _ = try std.sys.Fs.remove(lock)
-            fail git.server.repository.session.Stopped {}
+            fail git.server.repository.session.Cancelled {}
         }
     }
     // Everything is back. The copies only take room.
     let _ = try std.sys.Fs.remove_tree(place)
 }
 /// The files, HEAD, the index and at last the notes: until then git is in the middle of nothing.
-priv fn lay_course(mut s: git.server.repository.session.Shop, place: str, root: str, dir: str, c: Course)
+priv fn lay_course(mut s: git.server.repository.session.Session, place: str, root: str, dir: str, c: Course)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls }
-    fails { git.shared.repository.GitError, git.server.repository.session.Stopped } {
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
     for i in 0..c.paths.len() {
         let whole = "$root/${c.paths[i]}"
-        if git.server.repository.session.on_disk(whole)? is .Some(.Dir) { continue }
-        if git.server.repository.session.on_disk(whole)? is .Some(_) {
+        if git.server.repository.session.file_kind_at(whole)? is .Some(.Dir) { continue }
+        if git.server.repository.session.file_kind_at(whole)? is .Some(_) {
             if (try disk.rename(whole, "$place/since/$i")) is .Err(why) {
                 fail git.server.repository.discard.moved_badly(c.paths[i], why)
             }
         }
-        if git.server.repository.session.on_disk("$place/files/$i")? is .None { continue }
+        if git.server.repository.session.file_kind_at("$place/files/$i")? is .None { continue }
         git.server.repository.discard.written(try std.sys.Fs.make_dir_all(std.path.parent(whole) ?? "$root"))?
         if (try disk.copy("$place/files/$i", whole)) is .Err(why) {
             fail git.server.repository.discard.moved_badly(c.paths[i], why)
@@ -190,15 +192,15 @@ priv fn lay_course(mut s: git.server.repository.session.Shop, place: str, root: 
         // On a branch, HEAD takes it along. Otherwise only HEAD goes there.
         if c.before.branch.is_empty() { words.push("--no-deref") }
         for one in ["HEAD", c.before.at.clone()] { words.push(one.clone()) }
-        s.must(move words)?
+        s.change_or_fail(move words)?
     }
     if (try std.sys.Fs.rename("$dir/index.lock", "$dir/index")) is .Err(_) {
-        fail git.server.repository.session.fault(.Git, git.server.repository.session.NO_PLACE)
+        fail git.server.repository.session.error(.Git, git.server.repository.session.BACKUP_FAILED)
     }
-    for e in git.server.repository.session.listed("$place/course")? {
+    for e in git.server.repository.session.list_folder("$place/course")? {
         if e.name == "index" { continue }
         // Git keeps some of them, such as ORIG_HEAD, when nothing is going on.
-        if git.server.repository.session.on_disk("$dir/${e.name}")? is .Some(_) {
+        if git.server.repository.session.file_kind_at("$dir/${e.name}")? is .Some(_) {
             if (try disk.rename("$dir/${e.name}", "$place/since/${e.name}")) is .Err(why) {
                 fail git.server.repository.discard.moved_badly(e.name, why)
             }

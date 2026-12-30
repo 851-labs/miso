@@ -2,7 +2,7 @@
 /// person asked for it. Nothing waits for an answer that nobody could give, and only `share` reaches a remote.
 namespace git.server.repository.session
 
-priv const GIVEN: [(str, str); 8] = [
+priv const CHANGE_CONFIG: [(str, str); 8] = [
     ("core.pager", "cat"), ("core.editor", "false"), ("sequence.editor", "false"), ("core.quotePath", "false")
     // What was given up is in objects that no name leads to, and these would clear them away.
     ("maintenance.auto", "false"), ("gc.auto", "0")
@@ -10,38 +10,39 @@ priv const GIVEN: [(str, str); 8] = [
     ("submodule.recurse", "false"), ("commit.cleanup", "whitespace")
 ]
 /// Nobody uses the person's keys unless a remote is what the command is about.
-priv const ALONE: [(str, str); 4] = [
+priv const NO_REMOTE_CONFIG: [(str, str); 4] = [
     ("credential.helper", ""), ("core.askPass", "false"), ("core.sshCommand", "false"), ("protocol.allow", "never")
 ]
-priv const CHANGES: [str; 2] = ["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none"]
+priv const NO_REMOTE_ENV: [str; 2] = ["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none"]
 /// What git gets when it wants a person to edit a message. Nobody can, so it ends, unless the one that it made is fine.
 /// Or it gets a list of steps and a message from these files. The one with the list can be a script that changes it.
-@derive(Eq) pub enum Editor { Ends, Agrees, Writes { list: str, message: str, is_script: bool } }
+@derive(Eq) pub enum Editor { Fails, AcceptsMessage, WritesFiles { todo_list: str, message: str, is_script: bool } }
 /// What a hook says can be long, and only its end shows.
-priv const WORDS: u64 = 800
+priv const MAX_HOOK_OUTPUT_CHARS: u64 = 800
 
 /// Looks again whether the open repository is where it was, and all of it inside the fence. Every change begins so.
-pub fn Shop.ready(mut s: Shop)
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.GitError, Stopped } {
-    s.need_changes()?
-    let .Some(o) = s.open else { fail fault(.NoRepository) }
-    let places = o.places.clone()
-    if s.find(places.root, { => true })? != places { fail fault(.NoRepository, REPLACED) }
+pub fn Session.require_ready_to_change(mut s: Session)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.GitError, Cancelled } {
+    s.require_changes_allowed()?
+    let .Some(o) = s.open else { fail error(.NoRepository) }
+    let paths = o.paths.clone()
+    if s.find_paths(paths.worktree, { => true })? != paths { fail error(.NoRepository, REPOSITORY_REPLACED) }
 }
 /// Runs git to its end, whoever waits for it. Git finds the repository from its folder as in a terminal: hooks would
-/// inherit a GIT_DIR. `told` is what the log shows instead of `words`.
-pub fn Shop.change(
-    mut s: Shop, move words: Vec<str>, move input: Vec<u8> = [], move told: Vec<str> = [], editor: Editor = .Ends
-    reach: Reach = .Here
-) -> Answer
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.GitError, Stopped } {
-    s.need_changes()?
-    let .Some(o) = s.open else { fail fault(.NoRepository) }
-    let own = if reach is .Remotes { s.ways() } else { [one.clone() for one in CHANGES] }
-    let env = s.setup.for_changes().env(s.fence, own)
+/// inherit a GIT_DIR. `logged_args` is what the log shows instead of `args`.
+pub fn Session.change(
+    mut s: Session, move words: Vec<str>, move input: Vec<u8> = [], move logged_args: Vec<str> = []
+    editor: Editor = .Fails
+    network_access: NetworkAccess = .None
+) -> GitOutput
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.GitError, Cancelled } {
+    s.require_changes_allowed()?
+    let .Some(o) = s.open else { fail error(.NoRepository) }
+    let own = if network_access is .Remotes { s.remote_env() } else { [one.clone() for one in NO_REMOTE_ENV] }
+    let env = s.environment.for_changes().env(s.sandbox, own)
     match editor {
-        .Ends => env.push("GIT_EDITOR=false"), .Agrees => env.push("GIT_EDITOR=true")
-        .Writes { list, message, is_script } => {
+        .Fails => env.push("GIT_EDITOR=false"), .AcceptsMessage => env.push("GIT_EDITOR=true")
+        .WritesFiles { todo_list: list, message, is_script } => {
             // Git gives such a line to a shell, with the file to edit after it.
             env.push("MISO_GIT_LIST=$list")
             let program = if is_script { "/bin/sh" } else { "/bin/cp" }
@@ -50,104 +51,116 @@ pub fn Shop.change(
             env.push("MISO_GIT_MESSAGE=$message")
         }
     }
-    let given = [Given { key: g.0.clone(), value: g.1.clone() } for g in GIVEN]
-    if reach is .Remotes { given.append_move(far_settings()) }
-        else { for g in ALONE { given.push(Given { key: g.0.clone(), value: g.1.clone() }) } }
+    let overrides = [ConfigOverride { key: g.0.clone(), value: g.1.clone() } for g in CHANGE_CONFIG]
+    if network_access is .Remotes { overrides.append_move(remote_config()) }
+        else { for g in NO_REMOTE_CONFIG { overrides.push(ConfigOverride { key: g.0.clone(), value: g.1.clone() }) } }
     // Git writes notes for the person into its own messages, and takes them out again only then.
-    let is_gits_own = match editor { .Ends => false, .Agrees => true, .Writes { message, .. } => message.is_empty() }
-    if is_gits_own { given.push(Given { key: "commit.cleanup", value: "strip" }) }
-    with_settings(mut env, given)
-    let order = Order {
-        words: move words, folder: o.places.root.clone(), env: move env, input: move input
-        told: move told
+    let is_gits_own = match editor {
+        .Fails => false, .AcceptsMessage => true, .WritesFiles { message, .. } => message.is_empty()
     }
-    let words = order.told_words()
-    let a = try { s.setup.change(move order)? } catch {
-        std.sys.IoError { kind, .. } => fail no_git(kind)
+    if is_gits_own { overrides.push(ConfigOverride { key: "commit.cleanup", value: "strip" }) }
+    with_settings(mut env, overrides)
+    let order = GitCommand {
+        args: move words, folder: o.paths.worktree.clone(), env: move env, input: move input
+        logged_args: move logged_args
+    }
+    let words = order.command_log_args()
+    let a = try { s.environment.change(move order)? } catch {
+        std.sys.IoError { kind, .. } => fail git_not_runnable(kind)
         _ => ?
     }
-    s.ran.push(git.shared.repository.CommandLogEntry {
-        args: move words, exit_code: a.code, duration_ms: a.ms, is_read_only: false
+    s.command_log.push(git.shared.repository.CommandLogEntry {
+        args: move words, exit_code: a.exit_code, duration_ms: a.duration_ms, is_read_only: false
     })
-    if a.cut { fail fault(.Git, "Git says too much. Look whether it did what you wanted.") }
+    if a.is_truncated { fail error(.Git, "Git says too much. Look whether it did what you wanted.") }
     a
 }
 /// The same, when any code but 0 is trouble.
-pub fn Shop.must(mut s: Shop, move words: Vec<str>, move input: Vec<u8> = [], move told: Vec<str> = [])
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.GitError, Stopped } {
-    let a = s.change(move words, move input, move told)?
-    if a.code != 0 { fail why(a) }
+pub fn Session.change_or_fail(
+    mut s: Session, move words: Vec<str>, move input: Vec<u8> = [], move logged_args: Vec<str> = []
+)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.GitError, Cancelled } {
+    let a = s.change(move words, move input, move logged_args)?
+    if a.exit_code != 0 { fail change_error(a) }
 }
 
 /// Goes on if nothing changed since the person looked.
-pub fn same(changed: Option<git.shared.repository.GitError>) fails { git.shared.repository.GitError } {
-    if changed is .Some(f) { fail fault(f.kind, f.text) }
+pub fn require_unchanged(changed: Option<git.shared.repository.GitError>) fails { git.shared.repository.GitError } {
+    if changed is .Some(f) { fail error(f.kind, f.text) }
 }
 /// The same for a name.
-pub fn Shop.leads_there(mut s: Shop, seen: git.shared.repository.ResolvedRevision)
-    needs { std.sys.Process, std.sys.Clock } fails { git.shared.repository.GitError, Stopped } {
-    let now = s.commit_of(tip_words(seen.revision)?[0])? ?? fail fault(.NotFound)
-    same(seen.outdated_error(.Some(now)))?
+pub fn Session.require_same_commit(mut s: Session, seen: git.shared.repository.ResolvedRevision)
+    needs { std.sys.Process, std.sys.Clock } fails { git.shared.repository.GitError, Cancelled } {
+    let now = s.commit_of(revision_args(seen.revision)?[0])? ?? fail error(.NotFound)
+    require_unchanged(seen.outdated_error(.Some(now)))?
 }
 
 /// What went wrong with a change.
-pub fn why(a: Answer) -> git.shared.repository.GitError {
-    if a.err.contains(".lock': File exists") { return fault(.Locked) }
+pub fn change_error(a: GitOutput) -> git.shared.repository.GitError {
+    if a.stderr.contains(".lock': File exists") { return error(.Locked) }
     for words in ["would be overwritten by", "commit your changes or stash them", "already exists, no checkout"] {
-        if a.err.contains(words) { return fault(.WouldOverwrite) }
+        if a.stderr.contains(words) { return error(.WouldOverwrite) }
     }
-    if a.err.contains("did not match any file") || a.err.contains("invalid reference") { return fault(.NotFound) }
-    let f = said(a)
-    if f.text.is_empty() { f.text = std.text.from_utf8_lossy(a.out).trim().clone() }
-    if f.text.len() > WORDS {
-        let start = f.text.len() - WORDS
+    if a.stderr.contains("did not match any file") || a.stderr.contains("invalid reference") { return error(.NotFound) }
+    let f = query_error(a)
+    if f.text.is_empty() { f.text = std.text.from_utf8_lossy(a.stdout).trim().clone() }
+    if f.text.len() > MAX_HOOK_OUTPUT_CHARS {
+        let start = f.text.len() - MAX_HOOK_OUTPUT_CHARS
         while !f.text.is_char_boundary(start) { start += 1 }
         f.text = "…${f.text[start..]}"
     }
     f
 }
-pub fn names_exactly(name: str) -> bool {
+pub fn is_valid_ref_name(name: str) -> bool {
     git.shared.repository.is_ref_name(name) && git.server.repository.parsing.is_exact(name)
 }
-pub fn named(a: Answer) -> git.shared.repository.GitError {
-    if a.err.contains("already exists") && !a.err.contains("no checkout") { fault(.AlreadyExists) } else { why(a) }
+pub fn ref_name_error(a: GitOutput) -> git.shared.repository.GitError {
+    if a.stderr.contains("already exists") && !a.stderr.contains("no checkout") {
+        error(.AlreadyExists)
+    } else { change_error(a) }
 }
-pub const NO_PLACE: str = "There is no place to put the changes aside. Nothing was discarded."
-pub const AS_BEFORE: str = "Nothing happened."
-pub fn Shop.note(s: Shop, what: str, text: str) -> str
+pub const BACKUP_FAILED: str = "There is no place to put the changes aside. Nothing was discarded."
+pub const NOTHING_HAPPENED: str = "Nothing happened."
+pub fn Session.write_temp_file(s: Session, what: str, text: str) -> str
     needs { std.sys.Clock, std.sys.Fs } fails { git.shared.repository.GitError } {
-    try { s.setup.note(what, text)? } catch { std.sys.IoError { .. } => fail fault(.Git, NO_PLACE) }
+    try { s.environment.write_temp_file(what, text)? } catch {
+        std.sys.IoError { .. } => fail error(.Git, BACKUP_FAILED)
+    }
 }
 
 /// What a run of git may reach.
-@derive(Copy, Eq) priv enum Reach { Here, Remotes }
+@derive(Copy, Eq) priv enum NetworkAccess { None, Remotes }
 /// Over which ways an app reaches remotes.
-pub const EVERY_WAY: str = "https:ssh:http:git:file"
+pub const ALL_PROTOCOLS: str = "https:ssh:http:git:file"
 /// A line that is silent for so many seconds is dead. Nothing else goes on until git is done.
-priv const PATIENCE: str = "60"
+priv const REMOTE_TIMEOUT_SECONDS: str = "60"
 /// So many milliseconds a fetch waits for another one that writes the same branch.
-priv const LOCK_MS: str = "3000"
-priv const SSH: str = "-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+priv const REF_LOCK_TIMEOUT_MS: str = "3000"
+priv const SSH_OPTIONS: str = "-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
 
 /// For the environment of a run that talks to a remote.
-priv fn Shop.ways(s: Shop) -> Vec<str> {
-    let out: Vec<str> = ["GIT_ALLOW_PROTOCOL=${s.setup.ways}", "SSH_ASKPASS_REQUIRE=never", "GCM_INTERACTIVE=never"]
+priv fn Session.remote_env(s: Session) -> Vec<str> {
+    let out: Vec<str> = [
+        "GIT_ALLOW_PROTOCOL=${s.environment.allowed_protocols}", "SSH_ASKPASS_REQUIRE=never", "GCM_INTERACTIVE=never"
+    ]
     let ssh = s.setting("core.sshcommand") ?? "ssh"
     // Another program than `ssh` doesn't know these.
     let program = text_rules.file_name(ssh.split(" ")[0])
-    out.push(if program == "ssh" { "GIT_SSH_COMMAND=$ssh $SSH" } else { "GIT_SSH_COMMAND=$ssh" })
+    out.push(if program == "ssh" { "GIT_SSH_COMMAND=$ssh $SSH_OPTIONS" } else { "GIT_SSH_COMMAND=$ssh" })
     out
 }
 /// Settings for such a run.
-priv fn far_settings() -> Vec<Given> {
+priv fn remote_config() -> Vec<ConfigOverride> {
     [
-        Given { key: "core.filesRefLockTimeout", value: "$LOCK_MS" }
-        Given { key: "http.lowSpeedLimit", value: "1" }, Given { key: "http.lowSpeedTime", value: "$PATIENCE" }
+        ConfigOverride { key: "core.filesRefLockTimeout", value: "$REF_LOCK_TIMEOUT_MS" }
+        ConfigOverride { key: "http.lowSpeedLimit", value: "1" }, ConfigOverride {
+            key: "http.lowSpeedTime", value: "$REMOTE_TIMEOUT_SECONDS"
+        }
         // It runs only when git has no other way to a password, and there it gives none.
-        Given { key: "core.askPass", value: "false" }
+        ConfigOverride { key: "core.askPass", value: "false" }
     ]
 }
-pub fn Shop.setting(s: Shop, key: str) -> Option<str> {
+pub fn Session.setting(s: Session, key: str) -> Option<str> {
     match s.open { .Some(o) => git.server.repository.parsing.value_of(o.settings, key), .None => .None }
 }
 pub fn without_logins(text: str) -> str {

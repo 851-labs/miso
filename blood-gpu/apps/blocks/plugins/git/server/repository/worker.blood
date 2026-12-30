@@ -24,7 +24,7 @@ pub fn shorter(h: git.shared.repository.ServerMessage) -> git.shared.repository.
 /// Does jobs in their order until the line is closed.
 pub fn serve(
     way: std.sync.Channel<worker.WorkerEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>>
-    fence: session.Fence, setup: session.Setup
+    fence: session.Sandbox, setup: session.GitEnvironment
 ) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, worker.Wake, disk.Calls, disk.Watches } {
     let far = way.recv() ?? return
     let watch = disk.Watch.new()
@@ -36,7 +36,7 @@ pub fn serve(
     scope {
         let watching = fork { tell_changes(watch, known) }
         let fetching = fork { fetch_often(known, fence, setup) }
-        let session = session.Shop.new(setup.found(), fence)
+        let session = session.Session.new(setup.with_real_git(), fence)
         // What came while another job ran. The app lets only a few wait.
         let later: Vec<git.shared.repository.Request> = []
         loop {
@@ -49,7 +49,7 @@ pub fn serve(
             if asked.body is .Cancel(_) { continue }
             if asked.body is .Close {
                 watch.close()
-                session.leave()
+                session.close()
                 worker.shared_lock(known).with { mut k => k.state = Known {} }
             }
             if asked.body is .Status | .Open(_) { worker.shared_lock(known).with { mut k => k.state.told = false } }
@@ -59,22 +59,23 @@ pub fn serve(
                 .Some(h) => .Some(h.event.clone()), .None => .None
             }
             let is_deaf = false
-            if event is .Some(.Opened(repo)) && session.here() is .Some(o) {
+            if event is .Some(.Opened(repo)) && session.repository() is .Some(o) {
                 // The app asks for everything after the answer, so nobody has to hear of a change before it. One after
                 // it isn't missed, as the watch has begun by then.
                 worker.shared_lock(known).with { mut k =>
                     k.state = Known {
-                        repo: .Some(repo.clone()), objects: "${o.places.common}/objects", told: true
+                        repo: .Some(repo.clone()), objects: "${o.paths.common_dir}/objects", told: true
                     }
                 }
-                is_deaf = !watch.open([o.places.root.clone(), o.places.git.clone(), o.places.common.clone()])
+                is_deaf = !watch.open([o.paths.worktree.clone(), o.paths.git_dir.clone(), o.paths.common_dir.clone()])
                 // What a commit, a fetch or another branch writes.
                 watch.mind([
-                    "${o.places.git}/logs/HEAD", "${o.places.common}/refs/heads", "${o.places.common}/refs/tags"
+                    "${o.paths.git_dir}/logs/HEAD", "${o.paths.common_dir}/refs/heads"
+                    "${o.paths.common_dir}/refs/tags"
                 ])
             }
             worker.shared_lock(known).with { mut k =>
-                for ran in move session.take_ran() {
+                for ran in move session.take_command_log() {
                     k.post(git.shared.repository.ServerMessage { event: .CommandRan(move ran) })
                 }
                 if heard is .Some(h) { k.post(h.clone()) }
@@ -112,38 +113,40 @@ priv fn gather(
 }
 /// Nothing if nobody waits for it.
 fn answer(
-    mut s: session.Shop, a: git.shared.repository.Request, goes_on: () -> bool from { goes_on }
+    mut s: session.Session, a: git.shared.repository.Request, goes_on: () -> bool from { goes_on }
 ) -> Option<git.shared.repository.Event>
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls } {
     try { .Some(look_at(mut s, a, goes_on)?) } catch {
         git.shared.repository.GitError {
             kind, text
-        } => .Some(.Failed(session.fault(kind, text))), session.Stopped {} => .None
+        } => .Some(.Failed(session.error(kind, text))), session.Cancelled {} => .None
     }
 }
 priv fn look_at(
-    mut s: session.Shop, a: git.shared.repository.Request, goes_on: () -> bool from { goes_on }
+    mut s: session.Session, a: git.shared.repository.Request, goes_on: () -> bool from { goes_on }
 ) -> git.shared.repository.Event
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls }
-    fails { git.shared.repository.GitError, session.Stopped } {
+    fails { git.shared.repository.GitError, session.Cancelled } {
     // Before anything else: a merge also asks questions whose answers git writes down as objects.
-    if a.body.changes() { s.need_changes()? }
-    if a.body.needs_repository() && !(s.here() is .Some(o) && o.repo.root == a.root) {
-        fail session.fault(.NoRepository)
+    if a.body.changes() { s.require_changes_allowed()? }
+    if a.body.needs_repository() && !(s.repository() is .Some(o) && o.repo.root == a.root) {
+        fail session.error(.NoRepository)
     }
     // Git would only say that it can't begin there.
     if a.body.needs_repository() && !session.is_folder(a.root) {
-        fail session.fault(.NoRepository, "The folder “${a.root}” is gone.")
+        fail session.error(.NoRepository, "The folder “${a.root}” is gone.")
     }
     match a.body {
         .Recent => .Recent(s.recent())
         .Open(path) => {
             let repo = s.open(path, goes_on)?
             // It opens all the same when that can’t be written down.
-            let _ = s.remember()
+            let _ = s.save_as_recent()
             .Opened(repo)
         }
-        .AllowChanges(may) => .Opened(s.permit(may)?), .SetAutoFetch(does) => .Opened(s.fetch_often(does)?)
+        .AllowChanges(may) => .Opened(
+            s.set_changes_allowed(may)?
+        ), .SetAutoFetch(does) => .Opened(s.set_auto_fetch(does)?)
         .Status => .Status(s.status(goes_on)?)
         .Refs => .Refs(queries.refs(mut s, goes_on)?)
         .Log { of, skip } => queries.log(mut s, of, skip, goes_on)?
@@ -187,20 +190,22 @@ priv fn look_at(
         .StashPop { stash, onto } => done(stashes.apply(mut s, stash, .Pop, onto)?)
         .Discard(doomed) => .Done { undo_entry: lose(mut s, doomed.target())? }
         .Restore(kept) => done(restore(mut s, kept)?)
-        .Close | .Cancel(_) | .Flush { .. } => fail session.Stopped {}
+        .Close | .Cancel(_) | .Flush { .. } => fail session.Cancelled {}
     }
 }
 priv fn done(_nothing: ()) -> git.shared.repository.Event { .Done { undo_entry: .None } }
-priv fn lose(mut s: session.Shop, loss: git.shared.repository.DiscardTarget) -> Option<git.shared.repository.UndoEntry>
+priv fn lose(
+    mut s: session.Session, loss: git.shared.repository.DiscardTarget
+) -> Option<git.shared.repository.UndoEntry>
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls }
-    fails { git.shared.repository.GitError, session.Stopped } {
+    fails { git.shared.repository.GitError, session.Cancelled } {
     match loss {
         .Files(files) => .Some(discard.discard(mut s, files, .All)?)
         .Unstaged(files) => .Some(discard.discard(mut s, files, .Unstaged)?)
         .Lines(l) => .Some(index_and_refs.discard_lines(mut s, l)?)
         .Operation(stand) => .Some(merge_and_rebase.give_up(mut s, stand)?)
         .Stash(one) => {
-            s.ready()?
+            s.require_ready_to_change()?
             stashes.drop(mut s, one.id)?
             .Some(.Stash(one.clone()))
         }
@@ -218,9 +223,9 @@ priv fn lose(mut s: session.Shop, loss: git.shared.repository.DiscardTarget) -> 
         }
     }
 }
-priv fn restore(mut s: session.Shop, kept: git.shared.repository.UndoEntry)
+priv fn restore(mut s: session.Session, kept: git.shared.repository.UndoEntry)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.Calls }
-    fails { git.shared.repository.GitError, session.Stopped } {
+    fails { git.shared.repository.GitError, session.Cancelled } {
     match kept {
         .Files { backup_id: place, .. } => discard.bring_back(mut s, place)?
         .Operation { backup_id: place, .. } => merge_and_rebase.take_up(mut s, place)?
@@ -245,12 +250,12 @@ priv fn tell_changes(
 /// Has a shop of its own, and opens the repository again each time: by then the person can want it to be left alone.
 priv fn fetch_often(
     known: std.sync.Mutex<worker.SharedState<Known, git.shared.repository.ServerMessage>>
-    fence: session.Fence
-    setup: session.Setup
+    fence: session.Sandbox
+    setup: session.GitEnvironment
 ) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, worker.Wake } {
-    let session = session.Shop.new(setup.found(), fence)
+    let session = session.Session.new(setup.with_real_git(), fence)
     loop {
-        std.tasks.sleep(std.time.millis(setup.fetch_pause_ms.to_i64())) ?? break
+        std.tasks.sleep(std.time.millis(setup.fetch_interval_ms.to_i64())) ?? break
         let here: Option<git.shared.repository.Repo> = worker.shared_lock(known).with { mut k =>
             if k.state.is_cut_off { .None } else { k.state.repo.clone() }
         }
@@ -263,10 +268,10 @@ priv fn fetch_often(
         } catch {
             // Anything else can be better the next time, as when the Mac is back in reach of a network.
             git.shared.repository.GitError { kind, .. } => is_refused = kind == .AuthenticationFailed
-            session.Stopped {} => break
+            session.Cancelled {} => break
         }
         // These are in nobody's way, and would fill the command log.
-        let _ = session.take_ran()
+        let _ = session.take_command_log()
         worker.shared_lock(known).with { mut k =>
             if k.state.repo != .Some(repo.clone()) { return }
             if is_refused { k.state.is_cut_off = true }
