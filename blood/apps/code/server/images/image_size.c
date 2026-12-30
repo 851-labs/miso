@@ -3,6 +3,7 @@
 #include <ImageIO/ImageIO.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include "records_gen.h"
 
 static uint32_t number_in(CFDictionaryRef all, CFStringRef key) {
     CFNumberRef n = CFDictionaryGetValue(all, key);
@@ -15,8 +16,8 @@ static uint32_t number_in(CFDictionaryRef all, CFStringRef key) {
 void miso_code_load_bundle_info(void) { (void)CFBundleGetMainBundle(); }
 
 // `size` gets the width and the height in pixels. False if there is no image that this Mac can read.
-bool miso_code_image_size(const uint8_t *path, uint64_t len, uint32_t *size, uint64_t room) {
-    if (room < 2) return false;
+bool miso_code_image_size(const uint8_t *path, uint64_t len, ImageSize *size, uint64_t room) {
+    if (room < 1) return false;
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, path, (CFIndex)len, false);
     CGImageSourceRef file = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
     if (url) CFRelease(url);
@@ -27,7 +28,6 @@ bool miso_code_image_size(const uint8_t *path, uint64_t len, uint32_t *size, uin
     // From 5 on it lies on its side.
     bool turned = number_in(all, kCGImagePropertyOrientation) >= 5;
     CFRelease(all);
-    size[0] = turned ? h : w;
-    size[1] = turned ? w : h;
+    *size = (ImageSize){.width = turned ? h : w, .height = turned ? w : h};
     return w > 0 && h > 0;
 }

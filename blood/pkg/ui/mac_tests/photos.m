@@ -101,7 +101,7 @@ int main(void) {
         bool heard = false;
         for (int i = 0; i < 200 && !heard; i++) {
             uint64_t n = blood_ui_poll(g_host, 10u, some, 64u);
-            for (uint64_t k = 0; k < n; k++) heard = heard || (some[k].kind == 9u && some[k].mods == UI_ANSWER_DIALOG && some[k].a == 1 && some[k].b == 7);
+            for (uint64_t k = 0; k < n; k++) heard = heard || (some[k].kind == UI_INBOX_EV_MENU && some[k].mods == UI_ANSWER_DIALOG && some[k].a == 1 && some[k].b == 7);
         }
         CHECK(heard);
         uint8_t wire[2048];
@@ -115,7 +115,7 @@ int main(void) {
         heard = false;
         for (int i = 0; i < 50 && !heard; i++) {
             n = blood_ui_poll(g_host, 10u, some, 64u);
-            for (uint64_t k = 0; k < n; k++) heard = heard || (some[k].kind == 9u && some[k].a == 0 && some[k].b == 8);
+            for (uint64_t k = 0; k < n; k++) heard = heard || (some[k].kind == UI_INBOX_EV_MENU && some[k].a == 0 && some[k].b == 8);
         }
         CHECK(heard && ![NSFileManager.defaultManager fileExistsAtPath:folder]);
 

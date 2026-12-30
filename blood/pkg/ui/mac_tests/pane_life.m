@@ -61,7 +61,7 @@ static int moving_app(int most) {
         bool draws = false;
         for (uint64_t i = 0u; i < got; i++) {
             if (some[i].kind == GOT_QUIT) { blood_ui_close(g_host); return 0; }
-            draws |= some[i].kind == 1u || some[i].kind == 2u;
+            draws |= some[i].kind == UI_INBOX_EV_TICK || some[i].kind == UI_INBOX_EV_RESIZE;
         }
         if (!draws || (most && n >= most)) continue;
         n++;
@@ -215,7 +215,7 @@ static void hangs(void) {
     double longest = 0;
     for (uint32_t i = 0; i < 3000u; i++) {
         double began = now();
-        HostEvent ev = { .kind = 3u, .a = (int32_t)(i % 100u) * 16, .b = 100 };
+        HostEvent ev = { .kind = UI_INBOX_EV_MOVE, .a = (int32_t)(i % 100u) * 16, .b = 100 };
         (void)pane_event(pane_of(pane), ev, NULL, 0);
         if (i % 30u == 0u) (void)blood_mac_pane_place(pane, 0, 0, 100u + i / 30u, 200u, 1u);
         longest = MAX(longest, now() - began);

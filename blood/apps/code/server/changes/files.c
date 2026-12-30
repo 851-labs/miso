@@ -7,7 +7,6 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
-#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,31 +14,12 @@
 #include <sys/attr.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "records_gen.h"
 
 // As `FileType` in changes.blood has them.
 enum { NOTHING = 0, PLAIN = 1, EXECUTABLE = 2, LINK = 3, OTHER = 4 };
 // Below zero it is an errno.
 enum { DONE = 0, NOT_AS_EXPECTED = 1, OUTSIDE_PROJECT = 2, CHANGED_MEANWHILE = 3 };
-
-// The same as in `undo.blood`, field by field.
-typedef struct FileLook {
-    uint32_t file_type;
-    uint32_t has_other_case;
-} FileLook;
-_Static_assert(sizeof(FileLook) == 8, "FileLook: size");
-_Static_assert(_Alignof(FileLook) == 4, "FileLook: align");
-_Static_assert(offsetof(FileLook, file_type) == 0, "FileLook.file_type: offset");
-_Static_assert(offsetof(FileLook, has_other_case) == 4, "FileLook.has_other_case: offset");
-typedef struct NewFile {
-    uint32_t file_type;
-    uint32_t permissions;
-    uint32_t should_remove_empty_folders;
-} NewFile;
-_Static_assert(sizeof(NewFile) == 12, "NewFile: size");
-_Static_assert(_Alignof(NewFile) == 4, "NewFile: align");
-_Static_assert(offsetof(NewFile, file_type) == 0, "NewFile.file_type: offset");
-_Static_assert(offsetof(NewFile, permissions) == 4, "NewFile.permissions: offset");
-_Static_assert(offsetof(NewFile, should_remove_empty_folders) == 8, "NewFile.should_remove_empty_folders: offset");
 
 typedef struct {
     int type;

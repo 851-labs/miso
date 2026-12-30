@@ -15,11 +15,10 @@
     n->kind = kind;
     n->request_id = request_id;
     n->items = [NSMutableData new];
-    n->numbers = [NSMutableData new];
+    n->volume_kinds = [NSMutableData new];
     n->text = [NSMutableData new];
     return n;
 }
-- (void)number:(uint64_t)n { [numbers appendBytes:&n length:sizeof n]; }
 - (void)chars:(const char *)chars { [text appendBytes:chars length:strlen(chars)]; }
 @end
 
@@ -111,8 +110,8 @@ void add_free_space(MisoEvent *into, NSString *path) {
     ] error:NULL];
     uint64_t free = [room[NSURLVolumeAvailableCapacityForImportantUsageKey] unsignedLongLongValue];
     // Only the Mac's own disk knows what it could make free.
-    [into number:free ?: [room[NSURLVolumeAvailableCapacityKey] unsignedLongLongValue]];
-    [into number:[room[NSURLVolumeTotalCapacityKey] unsignedLongLongValue]];
+    into->facts.volume_free = free ?: [room[NSURLVolumeAvailableCapacityKey] unsignedLongLongValue];
+    into->facts.volume_total = [room[NSURLVolumeTotalCapacityKey] unsignedLongLongValue];
 }
 static void post_free_space(MisoFiles *f, MisoWatchedFolder *l) {
     if (l->folders.count != 1) return;
@@ -421,8 +420,9 @@ bool files_wait(uint64_t handle, DiskEventHead *head, size_t count) {
                 .request_id = n->request_id,
                 .flags = n->extra,
                 .item_count = n->items.length / sizeof(DiskItem),
-                .number_count = n->numbers.length / 8,
+                .volume_kind_count = n->volume_kinds.length / sizeof(uint64_t),
                 .text_bytes = n->text.length,
+                .facts = n->facts,
             };
         }
         [f->condition unlock];
@@ -430,17 +430,17 @@ bool files_wait(uint64_t handle, DiskEventHead *head, size_t count) {
     }
 }
 // Takes what `files_wait` told of.
-bool files_take(uint64_t handle, DiskItem *items, size_t item_count, uint64_t *numbers, size_t count, uint8_t *text,
-                size_t length) {
+bool files_take(uint64_t handle, DiskItem *items, size_t item_count, uint64_t *volume_kinds, size_t count,
+                uint8_t *text, size_t length) {
     @autoreleasepool {
         MisoFiles *f = files_of(handle);
         [f->condition lock];
         MisoEvent *n = f->events.firstObject;
-        bool fits = n && n->items.length / sizeof(DiskItem) == item_count && n->numbers.length / 8 == count &&
-                    n->text.length == length;
+        bool fits = n && n->items.length / sizeof(DiskItem) == item_count &&
+                    n->volume_kinds.length / sizeof(uint64_t) == count && n->text.length == length;
         if (fits) {
             if (item_count) memcpy(items, n->items.bytes, item_count * sizeof(DiskItem));
-            if (count) memcpy(numbers, n->numbers.bytes, count * 8);
+            if (count) memcpy(volume_kinds, n->volume_kinds.bytes, count * sizeof(uint64_t));
             if (length) memcpy(text, n->text.bytes, length);
             [f->events removeObjectAtIndex:0];
         }

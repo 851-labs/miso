@@ -21,7 +21,7 @@
 ./b hot [flags]              # open Pixelbook and load every saved change into it
 ./b speed [blocks|code|text]  # how fast and how large the apps are, against the baseline, about a minute each
 sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
-./b headers                  # write the headers that the engine's C and Metal share with its Blood
+./b headers                  # write the headers that C and Metal share with Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
 ./b tree git                 # what each package of an app is, or of all apps without a name
 ./b ship "Title"             # check your commits, and bring them to main as one pull request

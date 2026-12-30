@@ -2,10 +2,10 @@
 #pragma once
 #include <Foundation/Foundation.h>
 #include <errno.h>
-#include <stddef.h>
 #include <stdint.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include "records_gen.h"
 
 // What an event is. In the order of `DiskEventKind` in `events.blood`.
 enum {
@@ -14,77 +14,16 @@ enum {
     EVENT_MOVED = 3,    // the text is the new path
     EVENT_FAILED = 4,   // `extra` is the number of what went wrong
     EVENT_FOUND = 5,    // one item
-    EVENT_DETAILS = 6,  // one item, numbers and other texts: `files_details`
-    EVENT_MEASURED = 7, // size, size on the disk, items
-    EVENT_VOLUMES = 8,  // an item for each volume, and as many numbers: what it is
-    EVENT_FREE_SPACE = 9, // free, total
+    EVENT_DETAILS = 6,  // one item, facts and other texts: `files_details`
+    EVENT_MEASURED = 7, // facts: size, size on the disk, items
+    EVENT_VOLUMES = 8,  // an item for each volume, and as many `volume_kinds`
+    EVENT_FREE_SPACE = 9, // facts: free, total
     EVENT_COPIED = 10,  // bytes and items of a job so far
     EVENT_DONE = 11,    // opened or ejected
     EVENT_APPS = 12,    // path and title of each, with a 0 after both; `extra` is 1 if the first is the usual one
     EVENT_RESOLVED = 13, // nothing in it: whoever waits has something else to look at
     EVENT_SAVED = 14,   // one item, and texts: the question and where it looks; `extra` is 1 if nothing else is in it
 };
-// The same as in `mac.blood`, field by field.
-typedef struct DiskEventHead {
-    uint64_t kind;
-    uint64_t request_id;
-    uint64_t flags;
-    uint64_t item_count;
-    uint64_t number_count;
-    uint64_t text_bytes;
-} DiskEventHead;
-_Static_assert(sizeof(DiskEventHead) == 48, "DiskEventHead: size");
-_Static_assert(_Alignof(DiskEventHead) == 8, "DiskEventHead: align");
-_Static_assert(offsetof(DiskEventHead, kind) == 0, "DiskEventHead.kind: offset");
-_Static_assert(offsetof(DiskEventHead, request_id) == 8, "DiskEventHead.request_id: offset");
-_Static_assert(offsetof(DiskEventHead, flags) == 16, "DiskEventHead.flags: offset");
-_Static_assert(offsetof(DiskEventHead, item_count) == 24, "DiskEventHead.item_count: offset");
-_Static_assert(offsetof(DiskEventHead, number_count) == 32, "DiskEventHead.number_count: offset");
-_Static_assert(offsetof(DiskEventHead, text_bytes) == 40, "DiskEventHead.text_bytes: offset");
-typedef struct DiskItem {
-    uint64_t kind;
-    uint64_t flags;
-    uint64_t size_plus_one;
-    uint64_t on_disk_plus_one;
-    uint64_t created;
-    uint64_t modified;
-    uint64_t added;
-    uint64_t opened;
-    uint64_t disk;
-    uint64_t file;
-    uint64_t version;
-    uint64_t path_bytes;
-    uint64_t title_bytes;
-    uint64_t uti_bytes;
-    uint64_t description_bytes;
-    uint64_t tags_bytes;
-} DiskItem;
-_Static_assert(sizeof(DiskItem) == 128, "DiskItem: size");
-_Static_assert(_Alignof(DiskItem) == 8, "DiskItem: align");
-_Static_assert(offsetof(DiskItem, kind) == 0, "DiskItem.kind: offset");
-_Static_assert(offsetof(DiskItem, flags) == 8, "DiskItem.flags: offset");
-_Static_assert(offsetof(DiskItem, size_plus_one) == 16, "DiskItem.size_plus_one: offset");
-_Static_assert(offsetof(DiskItem, on_disk_plus_one) == 24, "DiskItem.on_disk_plus_one: offset");
-_Static_assert(offsetof(DiskItem, created) == 32, "DiskItem.created: offset");
-_Static_assert(offsetof(DiskItem, modified) == 40, "DiskItem.modified: offset");
-_Static_assert(offsetof(DiskItem, added) == 48, "DiskItem.added: offset");
-_Static_assert(offsetof(DiskItem, opened) == 56, "DiskItem.opened: offset");
-_Static_assert(offsetof(DiskItem, disk) == 64, "DiskItem.disk: offset");
-_Static_assert(offsetof(DiskItem, file) == 72, "DiskItem.file: offset");
-_Static_assert(offsetof(DiskItem, version) == 80, "DiskItem.version: offset");
-_Static_assert(offsetof(DiskItem, path_bytes) == 88, "DiskItem.path_bytes: offset");
-_Static_assert(offsetof(DiskItem, title_bytes) == 96, "DiskItem.title_bytes: offset");
-_Static_assert(offsetof(DiskItem, uti_bytes) == 104, "DiskItem.uti_bytes: offset");
-_Static_assert(offsetof(DiskItem, description_bytes) == 112, "DiskItem.description_bytes: offset");
-_Static_assert(offsetof(DiskItem, tags_bytes) == 120, "DiskItem.tags_bytes: offset");
-typedef struct DiskClock {
-    int64_t now;
-    int64_t utc_offset_seconds;
-} DiskClock;
-_Static_assert(sizeof(DiskClock) == 16, "DiskClock: size");
-_Static_assert(_Alignof(DiskClock) == 8, "DiskClock: align");
-_Static_assert(offsetof(DiskClock, now) == 0, "DiskClock.now: offset");
-_Static_assert(offsetof(DiskClock, utc_offset_seconds) == 8, "DiskClock.utc_offset_seconds: offset");
 // The numbers of `events.blood`.
 enum { KIND_FOLDER, KIND_FILE, KIND_PACKAGE, KIND_VOLUME, KIND_LINK_FOLDER, KIND_LINK_FILE, KIND_LINK_NOTHING, KIND_ALIAS, KIND_GONE = 99 };
 // The numbers of `events.blood`.
@@ -97,11 +36,11 @@ enum { FLAG_HIDDEN = 1, FLAG_LOCKED = 2, FLAG_READ_ONLY = 4, FLAG_EXTENSION_HIDD
 @interface MisoEvent : NSObject {
 @public
     uint64_t kind, request_id, extra;
-    // `DiskItem`s, other numbers, and the texts of both.
-    NSMutableData *items, *numbers, *text;
+    DiskEventFacts facts;
+    // `DiskItem`s, what each volume is, and texts.
+    NSMutableData *items, *volume_kinds, *text;
 }
 + (MisoEvent *)kind:(uint64_t)kind request_id:(uint64_t)request_id;
-- (void)number:(uint64_t)n;
 // Without a length: the texts of an item have theirs in its `DiskItem`.
 - (void)chars:(const char *)text;
 @end
@@ -235,8 +174,8 @@ bool item_is_ours(const char *name);
 // From `pkg/disk`, which says what they do.
 bool disk_makes_up(const struct statfs *volume);
 uint64_t disk_number(uint64_t inode, bool is_empty, struct timespec born, bool made_up);
-int disk_wanted(const uint64_t **id, size_t count);
-int disk_open(const char *path, const uint64_t *id, int *folder, struct stat *it);
+int disk_wanted(const FileIdentity **id, size_t count);
+int disk_open(const char *path, const FileIdentity *id, int *folder, struct stat *it);
 static inline uint64_t number_of(const struct stat *it, bool made_up) {
     return disk_number(it->st_ino, S_ISREG(it->st_mode) && it->st_size == 0, it->st_birthtimespec, made_up);
 }

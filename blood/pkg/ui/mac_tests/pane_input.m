@@ -47,7 +47,7 @@ static void expect_panes(NSString *a, NSString *b) {
 
 static void scroll(uint32_t phase, uint32_t momentum) {
     BORROW_SHELL(s, g_host);
-    inbox_push(s, (HostEvent){ .kind = 6u, .mods = phase << UI_WHEEL_PHASE_SHIFT | momentum << UI_WHEEL_MOMENTUM_SHIFT, .b = 16 });
+    inbox_push(s, (HostEvent){ .kind = UI_INBOX_EV_SCROLL, .mods = phase << UI_WHEEL_PHASE_SHIFT | momentum << UI_WHEEL_MOMENTUM_SHIFT, .b = 16 });
 }
 
 static uint32_t cursor_now(void) { BORROW_SHELL(s, g_host); return s->cursor_kind; }

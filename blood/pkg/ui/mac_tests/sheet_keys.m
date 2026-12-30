@@ -1,7 +1,7 @@
 // Which items of the menu bar work while the window has a sheet, one that Metal draws or one of macOS.
 #include "harness.h"
 
-enum { ASK_BAR = 1u, ASK_SHEET = 4u, GOT_MENU = 9u, NEXT = 1, SETTINGS = 2 };
+enum { ASK_BAR = UI_ASK_BAR, ASK_SHEET = UI_ASK_SHEET, GOT_MENU = UI_INBOX_EV_MENU, NEXT = 1, SETTINGS = 2 };
 
 static uint8_t g_wire[256];
 static uint64_t g_size;

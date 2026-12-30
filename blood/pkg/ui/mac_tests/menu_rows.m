@@ -1,7 +1,7 @@
 // The row of symbols in a menu, each with its own color, as for the tags of the Finder.
 #include "harness.h"
 
-enum { ASK_BAR = 1u };
+enum { ASK_BAR = UI_ASK_BAR };
 
 int main(void) {
     @autoreleasepool {

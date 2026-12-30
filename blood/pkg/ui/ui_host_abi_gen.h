@@ -162,6 +162,62 @@ _Static_assert(offsetof(FrameReceipt, wait_ns) == 24, "FrameReceipt.wait_ns: off
 _Static_assert(offsetof(FrameReceipt, gpu_ns) == 32, "FrameReceipt.gpu_ns: offset");
 _Static_assert(offsetof(FrameReceipt, draws) == 40, "FrameReceipt.draws: offset");
 
+typedef struct LentFile {
+    float x;
+    float y;
+    float w;
+    float h;
+    uint32_t picture;
+    uint32_t path_bytes;
+} LentFile;
+_Static_assert(sizeof(LentFile) == 24, "LentFile: size");
+_Static_assert(_Alignof(LentFile) == 4, "LentFile: align");
+_Static_assert(offsetof(LentFile, x) == 0, "LentFile.x: offset");
+_Static_assert(offsetof(LentFile, y) == 4, "LentFile.y: offset");
+_Static_assert(offsetof(LentFile, w) == 8, "LentFile.w: offset");
+_Static_assert(offsetof(LentFile, h) == 12, "LentFile.h: offset");
+_Static_assert(offsetof(LentFile, picture) == 16, "LentFile.picture: offset");
+_Static_assert(offsetof(LentFile, path_bytes) == 20, "LentFile.path_bytes: offset");
+
+typedef struct ParcelHead {
+    uint32_t kind;
+    uint32_t state;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bytes;
+} ParcelHead;
+_Static_assert(sizeof(ParcelHead) == 20, "ParcelHead: size");
+_Static_assert(_Alignof(ParcelHead) == 4, "ParcelHead: align");
+_Static_assert(offsetof(ParcelHead, kind) == 0, "ParcelHead.kind: offset");
+_Static_assert(offsetof(ParcelHead, state) == 4, "ParcelHead.state: offset");
+_Static_assert(offsetof(ParcelHead, width) == 8, "ParcelHead.width: offset");
+_Static_assert(offsetof(ParcelHead, height) == 12, "ParcelHead.height: offset");
+_Static_assert(offsetof(ParcelHead, bytes) == 16, "ParcelHead.bytes: offset");
+
+typedef struct CarriedHead {
+    uint32_t kind;
+    uint32_t width;
+    uint32_t height;
+} CarriedHead;
+_Static_assert(sizeof(CarriedHead) == 12, "CarriedHead: size");
+_Static_assert(_Alignof(CarriedHead) == 4, "CarriedHead: align");
+_Static_assert(offsetof(CarriedHead, kind) == 0, "CarriedHead.kind: offset");
+_Static_assert(offsetof(CarriedHead, width) == 4, "CarriedHead.width: offset");
+_Static_assert(offsetof(CarriedHead, height) == 8, "CarriedHead.height: offset");
+
+typedef struct DraggedLine {
+    float x;
+    float y;
+    float w;
+    float h;
+} DraggedLine;
+_Static_assert(sizeof(DraggedLine) == 16, "DraggedLine: size");
+_Static_assert(_Alignof(DraggedLine) == 4, "DraggedLine: align");
+_Static_assert(offsetof(DraggedLine, x) == 0, "DraggedLine.x: offset");
+_Static_assert(offsetof(DraggedLine, y) == 4, "DraggedLine.y: offset");
+_Static_assert(offsetof(DraggedLine, w) == 8, "DraggedLine.w: offset");
+_Static_assert(offsetof(DraggedLine, h) == 12, "DraggedLine.h: offset");
+
 typedef DisplayMetrics UiDisplayMetrics;
 typedef A11yNode UiA11yNode;
 typedef ImeCursor UiImeCursor;

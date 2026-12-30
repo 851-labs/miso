@@ -3,11 +3,8 @@
 // Both belong to a window with the keyboard. An app in a pane has none, so it sends what it wants to the process with
 // the window. That one shows the panel and says what happens in it. Everything here is on the main thread.
 #import <Quartz/Quartz.h>
+#include "host_numbers_mac.h"
 
-typedef enum PanelKind { PANEL_SHARE = 1, PANEL_PREVIEW = 2 } PanelKind;
-typedef enum PreviewOp { PREVIEW_SHOW = 1, PREVIEW_TURN = 2, PREVIEW_CLOSE = 3 } PreviewOp;
-// The numbers of MacPanelHost.
-enum { NEWS_ENDED = 0, NEWS_CHOSEN = 1, NEWS_TURNED = 2, NEWS_PRESSED = 3 };
 enum { PANEL_FILES_MAX = 10000 };
 
 // Whoever opened a panel: a pane, or 0 for this process, and its number there.
@@ -44,9 +41,9 @@ static NSArray<UiPanelFile *> *panel_files(const uint8_t *bytes, size_t len, NSP
     Wire wire = { .at = bytes, .end = bytes + len };
     uint32_t count = wire_number(&wire, 4);
     for (uint32_t n = MIN(count, PANEL_FILES_MAX); n > 0 && !wire.bad; n--) {
-        NSRect at = wire_rect(&wire);
-        (void)wire_number(&wire, 4);
-        NSString *path = wire_text(&wire, 4);
+        LentFile lent;
+        NSRect at = wire_lent_file(&wire, &lent);
+        NSString *path = wire_text_of(&wire, lent.path_bytes);
         if (wire.bad || !path.isAbsolutePath) continue;
         UiPanelFile *file = [[UiPanelFile alloc] init];
         file.url = [NSURL fileURLWithPath:path];

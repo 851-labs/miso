@@ -1,7 +1,7 @@
 // What Hide and Quit in the menu bar call the app.
 #include "harness.h"
 
-enum { ASK_BAR = 1u };
+enum { ASK_BAR = UI_ASK_BAR };
 
 static NSString *title(SEL action) {
     for (NSMenuItem *item in NSApp.mainMenu.itemArray.firstObject.submenu.itemArray) {

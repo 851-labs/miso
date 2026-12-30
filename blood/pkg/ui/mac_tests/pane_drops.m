@@ -3,8 +3,10 @@
 #include <signal.h>
 #include "panes.h"
 
-enum { OVER = 1u, LEAVE = 2u, LAND = 3u, AWAIT = 4u, ARRIVE = 5u, LENT = 6u, OWN = 8u, WITH_COPY = 16u, PROMISED = 256u };
-enum { COPIES = 1u, MOVES = 2u, PATHS = 16u, LANDED = 3u, ARRIVED = 4u, GOT_DOWN = 4u };
+enum { OVER = UI_DROP_OVER, LEAVE = UI_DROP_LEAVE, LAND = UI_DROP_LAND, AWAIT = UI_DROP_AWAIT, ARRIVE = UI_DROP_ARRIVE };
+enum { LENT = UI_DROP_LENT, OWN = UI_DROP_OWN, WITH_COPY = UI_DROP_COPY, PROMISED = UI_DROP_PROMISED };
+enum { COPIES = UI_TAKES_COPY, MOVES = UI_TAKES_MOVE, PATHS = UI_TAKES_PATHS, LANDED = UI_PARCELS_LANDED, ARRIVED = UI_PARCELS_ARRIVED };
+enum { GOT_DOWN = UI_INBOX_EV_DOWN };
 
 uint64_t blood_ui_drag_private(uint64_t host, uint64_t phase, float x, float y);
 uint64_t blood_ui_promise_private(const uint8_t *bytes, uint64_t len);
@@ -12,13 +14,12 @@ uint64_t blood_ui_promise_private(const uint8_t *bytes, uint64_t len);
 typedef struct Bytes { uint8_t at[65536]; uint64_t size; } Bytes;
 static Bytes g_out, g_in;
 
-static void number(uint32_t v) { memcpy(g_out.at + g_out.size, &v, 4); g_out.size += 4; }
-static void real(float v) { memcpy(g_out.at + g_out.size, &v, 4); g_out.size += 4; }
+static void put(const void *some, size_t size) { memcpy(g_out.at + g_out.size, some, size); g_out.size += size; }
+static void number(uint32_t v) { put(&v, sizeof v); }
 static void words(NSString *text) {
     NSData *d = [text dataUsingEncoding:NSUTF8StringEncoding];
     number((uint32_t)d.length);
-    memcpy(g_out.at + g_out.size, d.bytes, d.length);
-    g_out.size += d.length;
+    put(d.bytes, d.length);
 }
 static uint32_t read_number(uint64_t *at) { uint32_t v; memcpy(&v, g_in.at + *at, 4); *at += 4; return v; }
 static NSString *read_words(uint64_t *at) {
@@ -33,14 +34,15 @@ static NSString *parcels(uint64_t host, uint64_t from) {
     g_in.size = blood_ui_parcels(host, from, g_in.at, sizeof g_in.at);
     NSMutableString *all = [NSMutableString string];
     for (uint64_t at = 0; at < g_in.size;) {
-        uint32_t kind = read_number(&at), state = read_number(&at);
-        at += 12;
+        ParcelHead head;
+        memcpy(&head, g_in.at + at, sizeof head);
+        at += sizeof head;
         NSString *source = read_words(&at), *name = read_words(&at);
         bool file = [source hasPrefix:@"file:"], held = [source hasPrefix:@"held:"];
         if (file) CHECK([NSFileManager.defaultManager fileExistsAtPath:[source substringFromIndex:5]]);
         // Nobody else deletes what another program wrote for an app that wants paths.
         if (file && (from & 255u) == ARRIVED) [NSFileManager.defaultManager removeItemAtPath:[source substringFromIndex:5].stringByDeletingLastPathComponent error:NULL];
-        [all appendFormat:@" %u%u%@", kind, state, file ? name : held ? [@"held " stringByAppendingString:name] : source];
+        [all appendFormat:@" %u%u%@", head.kind, head.state, file ? name : held ? [@"held " stringByAppendingString:name] : source];
     }
     return all;
 }
@@ -62,18 +64,19 @@ static int run_app(bool files, NSString *folder) {
                     g_out.size = 0u;
                     number(2u);
                     for (NSString *name in @[ @"one.txt", @"two.txt" ]) {
-                        for (int k = 0; k < 4; k++) real(20.0f);
-                        number(0u);
-                        words([folder stringByAppendingPathComponent:name]);
+                        NSData *path = [[folder stringByAppendingPathComponent:name] dataUsingEncoding:NSUTF8StringEncoding];
+                        LentFile file = { .x = 20.0f, .y = 20.0f, .w = 20.0f, .h = 20.0f, .path_bytes = (uint32_t)path.length };
+                        put(&file, sizeof file);
+                        put(path.bytes, path.length);
                     }
                     CHECK(blood_ui_lend_files(host, 1u, g_out.at, g_out.size) != 0u);
                     [told appendString:@" lent"];
                 } else if (e.kind == GOT_DOWN) {
                     g_out.size = 0u;
-                    number(4u); number(0u); number(0u);
+                    put(&(CarriedHead){ .kind = UI_PARCEL_WORDS }, sizeof(CarriedHead));
                     words(@"some words"); words(@"");
                     number(1u);
-                    for (int k = 0; k < 4; k++) real(10.0f);
+                    put(&(DraggedLine){ .x = 10.0f, .y = 10.0f, .w = 10.0f, .h = 10.0f }, sizeof(DraggedLine));
                     CHECK(blood_ui_send_parcel(host, 0.0f, 0.0f, 100.0f, 100.0f, 0.0f, g_out.at, g_out.size) == 1u);
                     [told appendString:@" lent"];
                 }
@@ -204,7 +207,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 2; i++) {
             g_out.size = 0u;
             // One this large has no pixels on the board, only the promise of a file.
-            number(0u); number(5000u); number(5000u);
+            put(&(CarriedHead){ .kind = UI_PARCEL_IMAGE, .width = 5000u, .height = 5000u }, sizeof(CarriedHead));
             words([@"file:" stringByAppendingString:png]); words(@"Drawn");
             CHECK(blood_ui_promise_private(g_out.at, g_out.size) == 1u);
             float x = i ? 300.0f : 150.0f;

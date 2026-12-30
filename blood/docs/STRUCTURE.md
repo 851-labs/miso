@@ -207,6 +207,7 @@ In the feature's folder:
 1. Declare it in `WindowHost` in `pkg/ui/host/abi.blood`, with its C name, and write it in `pkg/ui/mac/shell_mac.m` or an `.inc` beside it.
 2. Run `./b headers`, and add the C name to `all_blood_ui_syms` in `pkg/ui/window_host_tests.blood`, in the order of `WindowHost`.
 3. What only one package needs is no host function: that package has a `.m` file and an `extern service` of its own. Each function in it has an `@autoreleasepool` around its body, because Blood's threads never empty one. `disk.leaves_pool_empty` tests that.
+4. Several values together are a struct with `@repr(C, nopad) @derive(abi.C, Copy, Eq)`. The package's `records_c_header` lists its structs, `scripts/headers.sh` writes them to `records_gen.h`, and a live test compares the two.
 
 ### A symbol
 
@@ -293,7 +294,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/block` | What a tool that fills a pane says to the app around it: its name, commands, toolbar and requests | `kit`, `ui` |
 | `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `text`, `ui`, and `random_tests` in tests |
 | `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `text`, `ui`, and `random_tests` in tests |
-| `pkg/kit` | Our tokens and controls | `terminal`, `text`, `ui`, and `appkit` and `random_tests` in tests |
+| `pkg/kit` | Our tokens and controls | `abi`, `terminal`, `text`, `ui`, and `appkit` and `random_tests` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
 | `pkg/settings/page_icons` | A small tile in colors of its own for each page of the settings of an app | `kit` |
 | `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
@@ -306,7 +307,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell/server` | The program that runs them, for all apps | `app_support`, `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
 | `pkg/shell/remote` | The client of an app for that connection | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
-| `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | nothing, and `test_disks` in tests |
+| `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | `abi`, and `test_disks` in tests |
 | `pkg/file_clipboard` | Files on the clipboard: what an app can ask of it | nothing |
 | `pkg/file_clipboard/live` | The clipboard of this Mac | `file_clipboard` |
 | `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |

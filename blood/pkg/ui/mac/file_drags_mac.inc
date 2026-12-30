@@ -166,9 +166,9 @@ uint64_t blood_ui_lend_files(uint64_t host, uint64_t movable, const uint8_t *byt
         Wire wire = { .at = bytes, .end = bytes + len };
         NSUInteger pictures = 0;
         for (uint32_t n = wire_number(&wire, 4); n > 0 && !wire.bad; n--) {
-            CGFloat x = wire_float(&wire), y = wire_float(&wire), w = wire_float(&wire), h = wire_float(&wire);
-            uint32_t picture = wire_number(&wire, 4);
-            NSString *path = wire_text(&wire, 4);
+            LentFile file;
+            wire_struct(&wire, &file, sizeof file);
+            NSString *path = wire_text_of(&wire, file.path_bytes);
             if (wire.bad || !path.length) continue;
             NSPasteboardItem *writer = [NSPasteboardItem new];
             [writer setString:address_of(path) forType:NSPasteboardTypeFileURL];
@@ -176,9 +176,9 @@ uint64_t blood_ui_lend_files(uint64_t host, uint64_t movable, const uint8_t *byt
             [writers addObject:writer];
             if (privately) continue;
             NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:writer];
-            NSRect frame = NSMakeRect(x * zoom, y * zoom, MAX(w * zoom, 1.0), MAX(h * zoom, 1.0));
+            NSRect frame = NSMakeRect(file.x * zoom, file.y * zoom, MAX(file.w * zoom, 1.0), MAX(file.h * zoom, 1.0));
             bool draws = NSIntersectsRect(frame, seen) && pictures++ < LENT_PICTURES;
-            [item setDraggingFrame:frame contents:draws ? lent_picture(s, picture, shown, scale, frame) : nil];
+            [item setDraggingFrame:frame contents:draws ? lent_picture(s, file.picture, shown, scale, frame) : nil];
             [items addObject:item];
         }
         CGImageRelease(shown);

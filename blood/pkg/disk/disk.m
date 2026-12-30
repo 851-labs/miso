@@ -11,6 +11,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "records_gen.h"
 
 static NSString *text_of(const uint8_t *path, size_t length) {
     return [[NSString alloc] initWithBytes:path length:length encoding:NSUTF8StringEncoding];
@@ -35,20 +36,22 @@ static uint64_t number_of(const struct stat *it, bool made_up) {
     return disk_number(it->st_ino, S_ISREG(it->st_mode) && it->st_size == 0, it->st_birthtimespec, made_up);
 }
 // The volume of something in an open folder, and its number there.
-static void tell_id(int folder, const struct stat *it, uint64_t *id) {
+static void tell_id(int folder, const struct stat *it, FileIdentity *id) {
     struct statfs volume;
-    id[0] = (uint64_t)(uint32_t)it->st_dev;
-    id[1] = number_of(it, fstatfs(folder, &volume) == 0 && disk_makes_up(&volume));
+    *id = (FileIdentity){
+        .volume = (uint64_t)(uint32_t)it->st_dev,
+        .number = number_of(it, fstatfs(folder, &volume) == 0 && disk_makes_up(&volume)),
+    };
 }
 // Which file a call may touch: a list with nothing in it means any, and becomes NULL here. A number of 0 is one that
 // nobody knows, so it is refused.
-int disk_wanted(const uint64_t **id, size_t count) {
+int disk_wanted(const FileIdentity **id, size_t count) {
     if (count == 0) *id = NULL;
-    return count == 0 || (count == 2 && (*id)[1] != 0) ? 0 : EINVAL;
+    return count == 0 || (count == 1 && (*id)->number != 0) ? 0 : EINVAL;
 }
 // Opens the folder of something, without a link anywhere in its path, and looks at it there: 0, or why not. ESTALE if
-// it isn't the file `id`, its volume and number. Without one any will do. The caller closes `folder` if it isn't -1.
-int disk_open(const char *path, const uint64_t *id, int *folder, struct stat *it) {
+// it isn't the file `id`. Without one any will do. The caller closes `folder` if it isn't -1.
+int disk_open(const char *path, const FileIdentity *id, int *folder, struct stat *it) {
     *folder = -1;
     const char *name = strrchr(path, '/');
     if (path[0] != '/' || !name[1] || strcmp(name, "/.") == 0 || strcmp(name, "/..") == 0) return EINVAL;
@@ -62,15 +65,15 @@ int disk_open(const char *path, const uint64_t *id, int *folder, struct stat *it
     if (!it) return 0;
     if (fstatat(*folder, name + 1, it, AT_SYMLINK_NOFOLLOW) != 0) return errno;
     if (!id) return 0;
-    uint64_t own[2];
-    tell_id(*folder, it, own);
-    return id[0] == own[0] && id[1] == own[1] ? 0 : ESTALE;
+    FileIdentity own;
+    tell_id(*folder, it, &own);
+    return id->volume == own.volume && id->number == own.number ? 0 : ESTALE;
 }
 // The volume and the number of what is at a path without links. 0, or why not.
-int32_t disk_id(const uint8_t *path, size_t length, uint64_t *id, size_t count) {
+int32_t disk_id(const uint8_t *path, size_t length, FileIdentity *id, size_t count) {
     @autoreleasepool {
         NSString *file = text_of(path, length);
-        if (!file || count != 2) return EINVAL;
+        if (!file || count != 1) return EINVAL;
         int folder;
         struct stat it;
         int why = disk_open(file.UTF8String, NULL, &folder, &it);
@@ -115,7 +118,7 @@ static int rename_in(int from, const char *a, int to, const char *b, const struc
     return errno == ENOTSUP || errno == EINVAL ? rename_with_placeholder(from, a, to, b, it) : errno;
 }
 typedef int (*Rename)(int from, const char *a, int to, const char *b, const struct stat *it);
-static int change_path(const char *a, const char *b, const uint64_t *id, Rename rename) {
+static int change_path(const char *a, const char *b, const FileIdentity *id, Rename rename) {
     int from = -1, to = -1;
     struct stat it;
     int why = disk_open(a, id, &from, &it);
@@ -127,9 +130,9 @@ static int change_path(const char *a, const char *b, const uint64_t *id, Rename 
 }
 // Gives something another path, both without links in them. 0, or why not: EEXIST if there is something already, also
 // when another program made it a moment ago. The same name in other capitals is not something else. ESTALE if it isn't
-// the file `id`, unless that is zeros.
-int32_t disk_rename(const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length, const uint64_t *id,
-                    size_t count) {
+// the file `id`, if there is one.
+int32_t disk_rename(const uint8_t *from, size_t from_length, const uint8_t *to, size_t to_length,
+                    const FileIdentity *id, size_t count) {
     @autoreleasepool {
         NSString *old = text_of(from, from_length), *new = text_of(to, to_length);
         if (!old || !new || disk_wanted(&id, count)) return EINVAL;
@@ -147,7 +150,7 @@ int32_t disk_rename_with_placeholder(const uint8_t *from, size_t from_length, co
 
 // Moves something to the Trash and writes where it is now. 0, -1 when the volume has none, or what went wrong.
 // It has to be the file `id`, if there is one.
-int32_t disk_trash(const uint8_t *path, size_t length, const uint64_t *id, size_t ids, uint8_t *place, size_t room,
+int32_t disk_trash(const uint8_t *path, size_t length, const FileIdentity *id, size_t ids, uint8_t *place, size_t room,
                    uint64_t *used, size_t count) {
     @autoreleasepool {
         NSString *file = text_of(path, length);

@@ -1,18 +1,7 @@
 // How this Mac writes dates and times, for `kit.mac_calendar`, one fact on each line, and what its clock shows, for
 // `kit.local_clock`.
 #import <Foundation/Foundation.h>
-#include <stddef.h>
-#include <stdint.h>
-
-// The same as in `mac_calendar.blood`.
-typedef struct UtcOffset {
-    int64_t since;
-    int64_t seconds;
-} UtcOffset;
-_Static_assert(sizeof(UtcOffset) == 16, "UtcOffset: size");
-_Static_assert(_Alignof(UtcOffset) == 8, "UtcOffset: align");
-_Static_assert(offsetof(UtcOffset, since) == 0, "UtcOffset.since: offset");
-_Static_assert(offsetof(UtcOffset, seconds) == 8, "UtcOffset.seconds: offset");
+#include "records_gen.h"
 
 static NSString *pattern(NSLocale *locale, NSString *fields) {
     return [NSDateFormatter dateFormatFromTemplate:fields options:0 locale:locale] ?: @"";

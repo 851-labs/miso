@@ -6,8 +6,7 @@
 // window then draws and updates as usual, and the next poll switches to the menu again. Both stacks
 // are on the main thread. Each side leaves its autorelease pools balanced before it switches.
 
-enum { UI_ANSWER_POPUP = 1u, UI_ANSWER_BAR = 2u, UI_ANSWER_DIALOG = 3u, UI_ANSWER_LATER = 4u };
-enum { UI_ASK_BAR = 1u, UI_ASK_ALERT = 2u, UI_ASK_FILES = 3u, UI_ASK_SHEET = 4u, UI_ASK_PHOTOS = 5u, UI_ASK_FILL = 6u };
+#include "host_numbers_mac.h"
 
 // ---- Two stacks
 
@@ -196,13 +195,22 @@ static uint32_t wire_number(Wire *w, size_t bytes) {
     w->at += bytes;
     return v;
 }
-static NSString *wire_text(Wire *w, size_t bytes) {
-    size_t n = wire_number(w, bytes);
+// The next struct, or zeros if there is less left.
+static void wire_struct(Wire *w, void *out, size_t bytes) {
+    memset(out, 0, bytes);
+    if (w->bad || (size_t)(w->end - w->at) < bytes) { w->bad = true; return; }
+    memcpy(out, w->at, bytes);
+    w->at += bytes;
+}
+// A text of `n` bytes.
+static NSString *wire_text_of(Wire *w, size_t n) {
     if (w->bad || (size_t)(w->end - w->at) < n) { w->bad = true; return @""; }
     NSString *text = [[NSString alloc] initWithBytes:w->at length:n encoding:NSUTF8StringEncoding];
     w->at += n;
     return text ?: @"";
 }
+// A text after its length, which has `bytes` bytes.
+static NSString *wire_text(Wire *w, size_t bytes) { return wire_text_of(w, wire_number(w, bytes)); }
 
 // ---- Menus
 

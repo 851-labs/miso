@@ -16,7 +16,7 @@ static int ticks(double seconds, bool moves) {
     for (double end = NSProcessInfo.processInfo.systemUptime + seconds; NSProcessInfo.processInfo.systemUptime < end;) {
         uint64_t got = blood_ui_poll(g_host, 20u, some, 64u);
         bool ticked = false;
-        for (uint64_t i = 0u; i < got; i++) ticked = ticked || some[i].kind == 1u;
+        for (uint64_t i = 0u; i < got; i++) ticked = ticked || some[i].kind == UI_INBOX_EV_TICK;
         if (!ticked) continue;
         n++;
         present(moves);
