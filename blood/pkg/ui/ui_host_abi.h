@@ -75,15 +75,18 @@
 // Wayland zwlr_layer_surface_v1.closed on output removal); mods and a are 0.
 // Matches ui.EV_HIDDEN in pkg/ui/host/abi.blood.
 #define UI_EV_HIDDEN      20u
+// Miso's own kinds start at 1024: the hosts of Blood count up from 1, and its phones from 256.
+// Something in ui.Look changed. Matches ui.engine.EV_LOOK.
+#define UI_EV_LOOK        1024u
 // Selects a and up to b, in UTF-16 units, in the text area that has the keyboard: what an input
 // method or a screen reader asks for before it types over a range.
-#define UI_EV_SELECT      21u
+#define UI_EV_SELECT      1025u
 // Something from another app is over the window or was dropped on it. Matches ui.engine.EV_DROP.
-#define UI_EV_DROP        22u
+#define UI_EV_DROP        1026u
 // Two fingers pinch on a trackpad: a = how much larger, in 65536ths.
-#define UI_EV_PINCH       23u
+#define UI_EV_PINCH       1027u
 // The watched glass a lies over something dark (b = 1) or bright (b = 0) now. Matches ui.engine.EV_GLASS.
-#define UI_EV_GLASS       24u
+#define UI_EV_GLASS       1028u
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.
