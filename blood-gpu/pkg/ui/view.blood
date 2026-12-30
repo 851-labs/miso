@@ -99,15 +99,19 @@ pub struct View<Msg> {
     priv memo_poisoned: bool = false
     /// Set on scoped child views whose `MemoBook` is discarded on exit, skipping memo claim/capture.
     priv memo_uncached: bool = false
-    /// Process-unique nonzero token stamped on `ui.Group` handles for this view and draw/scope.
-    priv group_gen: u64 = 0u64
+    /// Nonzero token stamped on `ui.Group` handles for this view and draw/scope. No other view has it, see `view_gen`.
+    priv group_gen: u64
+    /// The last token given out in this view and its scopes.
+    priv last_group_gen: u64
 }
 
-@budget(max_heap_allocs: 0)
-priv fn next_group_gen() -> u64 {
-    let id = std.sync.next_unique_id()
-    if id == 0u64 { std.sync.next_unique_id() } else { id }
-}
+/// Ours: where the tokens of the view with this id begin. The view counts on from here for each draw and scope.
+/// Upstream asks the process for every one, and a test that does that can't be cached.
+priv fn view_gen(view_id: u64) -> u64 { (view_id << VIEW_GEN_BITS) | 1u64 }
+/// Room for years of draws in one view, and for the ids of 16 million views.
+priv const VIEW_GEN_BITS: u64 = 40
+/// Set in the tokens of a view for a probe.
+priv const PROBE_GEN_BIT: u64 = 1u64 << 39u64
 
 /// An open container, closed exactly once by `View.end`.
 pub linear struct Group {
@@ -138,6 +142,13 @@ pub fn Scene.new<Msg>(vw: f32, vh: f32) -> ui.Scene<Msg> {
     ui.Scene.open<Msg>(64u64, vw, vh)
 }
 
+/// Ours: a window that nobody sees, for a test. It draws and answers as one from `Scene.open` does, and with
+/// `ui.FakeShell` and `ui.OutlineText` nothing in it depends on the process, so `blood test` can cache the verdict.
+/// Containers of one headless scene must not be closed in another: their tokens are the same.
+pub fn Scene.headless<Msg>(vw: f32, vh: f32, cap: u64 = 64u64) -> ui.Scene<Msg> {
+    open_scene<Msg>(1u64, cap, vw, vh, 1u64, 2u64)
+}
+
 /// Opens a window with id `window` of `vw` by `vh` and the default initial node capacity (64).
 pub fn Scene.new_in<Msg>(window: u64, vw: f32, vh: f32) -> ui.Scene<Msg> {
     ui.Scene.open_in<Msg>(window, 64u64, vw, vh)
@@ -149,6 +160,10 @@ pub fn View.empty<Msg>(vw: f32, vh: f32) -> ui.View<Msg> {
 }
 
 pub fn View.new<Msg>(cap: u64, vw: f32, vh: f32) -> ui.View<Msg> {
+    new_view<Msg>(cap, vw, vh, std.sync.next_unique_id())
+}
+
+priv fn new_view<Msg>(cap: u64, vw: f32, vh: f32, view_id: u64) -> ui.View<Msg> {
     let open_cap = ui.engine.sub_cap(cap, 64u64, cap)
     let ord_cap = if cap == 0u64 { 1u64 } else { open_cap + 1u64 }
     let next_ord = Vec.with_capacity<u32>(ord_cap)
@@ -169,7 +184,8 @@ pub fn View.new<Msg>(cap: u64, vw: f32, vh: f32) -> ui.View<Msg> {
         hovered: ui.Id.none()
         reads_viewport: false
         reads_hover: false
-        group_gen: next_group_gen()
+        group_gen: view_gen(view_id)
+        last_group_gen: view_gen(view_id)
     }
 }
 
@@ -216,7 +232,13 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.edit_gen = v.edit_gen.wrapping_add(1u64)
     v.memo_edit_floor = std.u64.MAX
     v.memo_poisoned = false
-    v.group_gen = next_group_gen()
+    v.group_gen = v.take_group_gen()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn View.take_group_gen<Msg>(mut v: ui.View<Msg>) -> u64 {
+    v.last_group_gen = v.last_group_gen.wrapping_add(1u64)
+    v.last_group_gen
 }
 
 /// The viewport's size without marking the frame viewport-dependent, so resizes can relayout.
@@ -1201,6 +1223,7 @@ priv fn scope_enter<Msg, Child>(mut v: ui.View<Msg>, key: str, start_open: u64, 
     v.next_ord[start_open] = 0u32
     let msg_floor = v.decl.len()
     v.scopes.push(ui.engine.KeyScope { depth: start_open, id: child_scope_id })
+    let group_gen = v.take_group_gen()
     ui.View<Child> {
         window: v.window
         decl: std.mem.replace(mut v.decl, ui.engine.decl_empty())
@@ -1243,7 +1266,8 @@ priv fn scope_enter<Msg, Child>(mut v: ui.View<Msg>, key: str, start_open: u64, 
         measure_fill_rev: v.measure_fill_rev
         edit_gen: v.edit_gen
         memo_uncached: true
-        group_gen: next_group_gen()
+        group_gen
+        last_group_gen: group_gen
     }
 }
 
@@ -1289,6 +1313,7 @@ priv fn scope_restore_buffers<Msg, Child>(
     v.reads_measure = v.reads_measure || child.reads_measure
     v.measure_miss = v.measure_miss || child.measure_miss
     v.edit_gen = child.edit_gen
+    v.last_group_gen = child.last_group_gen
     if child.memo_poisoned {
         v.memo.recording = .None
         v.memo_poisoned = true
