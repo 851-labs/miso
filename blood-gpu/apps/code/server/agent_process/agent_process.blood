@@ -1,0 +1,234 @@
+/// The server's side of an agent's program, which has a supervisor.
+namespace miso_code.server.agent_process
+
+/// Starts supervisors. A test has its own.
+pub shareable service SupervisorLauncher {
+    /// Has `supervise` called with these in another process. Gives why that isn't possible, or an empty text.
+    fn spawn_supervisor(folder: str, program: Program) -> str
+}
+/// How this program is told to be one, before the folder, the program and what that gets.
+pub const SUPERVISE_FLAG: str = "--hold"
+pub layer ProcessLauncher: SupervisorLauncher needs { std.sys.Process } {
+    fn spawn_supervisor(folder: str, program: Program) -> str {
+        match try spawn_supervisor(folder, program) { .Ok(_) => "", .Err(e) => "$e" }
+    }
+}
+priv fn spawn_supervisor(folder: str, program: Program) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = [SUPERVISE_FLAG, folder.clone(), program.path.clone()]
+    cmd.args.append_cloned(program.args)
+    // The program gets both from its supervisor, so that they are never on the disk.
+    cmd.cwd = program.folder.clone()
+    cmd.env = program.env.clone()
+    let how = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    }
+    if move std.sys.IoChild.detach(std.sys.spawn_io(cmd, how)?) is .Err(e) {
+        // Only Windows has this.
+        let std.sys.IoDetachError { child, .. } = move e
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+/// How long a supervisor has to come up on a busy Mac.
+priv const START_TIMEOUT_MS: u64 = 15_000
+/// How often it is looked whether a supervisor is still there that says nothing.
+priv const ALIVE_CHECK_MS: u64 = 1_000
+/// How much of its errors counts.
+priv const MAX_STDERR_BYTES: u64 = 16_384
+
+pub linear struct AgentProcess {
+    priv folder: str
+    priv input_file: std.os.Fd
+    /// What it says, once its supervisor has made the file.
+    priv output: Vec<LogReader>
+    /// The keys of everything that was said to it, also by earlier servers.
+    priv sent_keys: std.Set<str>
+    priv started_at_ms: u64
+    priv last_check_ms: u64
+    priv is_input_closed: bool = false
+}
+/// What there was to read.
+@derive(Copy, Eq, Show) pub enum ReadResult { Data, Empty, Ended }
+
+/// Starts a program that goes on without this one. It hears `first` before anything else. `folder` is a new folder.
+pub fn start(
+    folder: str, first: str, program: Program
+) -> AgentProcess needs { std.sys.Fs, std.sys.Clock, SupervisorLauncher } fails { StartError } {
+    let made = try {
+        private_files.ensure_private_folder(folder)?
+        private_files.replace("$folder/in", "", 0o600)?
+    }
+    if made is .Err(e) { fail StartError { reason: "$e" } }
+    let process = AgentProcess.open(folder)?
+    if !first.is_empty() { process.send("first", first) }
+    let reason = SupervisorLauncher.spawn_supervisor(folder, program)
+    if !reason.is_empty() {
+        AgentProcess.close(move process)
+        fail StartError { reason }
+    }
+    move process
+}
+@derive(Show) pub struct StartError { pub reason: str }
+
+/// Why nobody can go on with a program.
+@derive(Copy, Eq, Show) pub enum ReattachErrorKind {
+    /// It never ran, and never will. Whoever wants it begins anew, in another folder.
+    NeverStarted
+    /// Nobody knows.
+    NotFound
+}
+@derive(Copy, Show) pub struct ReattachError { pub kind: ReattachErrorKind }
+/// The program that an earlier server started in this folder.
+pub fn reattach(folder: str) -> AgentProcess needs { std.sys.Fs, std.sys.Clock } fails { ReattachError } {
+    if !file_exists("$folder/in") {
+        fail ReattachError { kind: if file_exists(folder) { .NeverStarted } else { .NotFound } }
+    }
+    let started_at_ms = worker.now_ms()
+    while !file_exists("$folder/out") && !file_exists("$folder/end") {
+        // Its supervisor may have been started a moment ago.
+        match move (try std.sys.Fs.try_lock_path("$folder/keeper")) {
+            .Ok(.Some(lock)) => {
+                // From here on none can begin. One that did in this moment has made `out` before it let go.
+                let ran = file_exists("$folder/out") || file_exists("$folder/end")
+                let gone = !ran && (try std.sys.Fs.remove("$folder/in")) is .Ok(_)
+                std.sys.Fs.Lock.release(move lock)
+                if ran { break }
+                fail ReattachError { kind: if gone { .NeverStarted } else { .NotFound } }
+            }
+            .Ok(.None) | .Err(_) => {}
+        }
+        if worker.now_ms() - started_at_ms > START_TIMEOUT_MS { fail ReattachError { kind: .NotFound } }
+    }
+    match move (try AgentProcess.open(folder)) {
+        .Ok(process) => move process, .Err(_) => fail ReattachError { kind: .NotFound }
+    }
+}
+/// One that nobody can look at is as good as none.
+fn file_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn AgentProcess.open(folder: str) -> AgentProcess needs { std.sys.Fs, std.sys.Clock } fails { StartError } {
+    match move (try AgentProcess.open_files(folder)) {
+        .Ok(process) => move process, .Err(e) => fail StartError { reason: "$e" }
+    }
+}
+priv fn AgentProcess.open_files(
+    folder: str
+) -> AgentProcess needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let sent_keys = std.Set.new<str>()
+    let all = std.text.from_utf8_lossy(std.sys.Fs.read("$folder/in")?)
+    for line in all.split("\n") {
+        if (try std.json.decode<ProcessCommand>(line)) is .Ok(.Send { key, .. }) {
+            let _ = sent_keys.insert(key.clone())
+        }
+    }
+    let input_file = std.sys.Fs.open("$folder/in", .Append)?
+    // The last server ended in the middle of this line. Nobody can read it, so it is said again.
+    let mended = try {
+        if !all.is_empty() && !all.ends_with("\n") { std.sys.Fs.write_all(input_file, std.bytes.of_str("\n"))? }
+    }
+    if mended is .Err(e) {
+        // The failure before this one is told.
+        std.sys.Fs.close(move input_file) ?? ()
+        fail e
+    }
+    let now = worker.now_ms()
+    AgentProcess {
+        folder: folder.clone(), input_file: move input_file, output: Vec.new_linear<LogReader>()
+        sent_keys: move sent_keys, started_at_ms: now, last_check_ms: now
+    }
+}
+/// Lets go of it. The program goes on.
+pub fn AgentProcess.close(move h: AgentProcess) needs { std.sys.Fs } {
+    let AgentProcess { input_file, output, .. } = move h
+    // What was written is in the file already.
+    std.sys.Fs.close(move input_file) ?? ()
+    for t in move output { LogReader.close(move t) }
+}
+priv fn AgentProcess.send_command(h: AgentProcess, command: ProcessCommand) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write_all(h.input_file, std.bytes.of_str(command.to_json_line()))) is .Ok(_)
+}
+/// Says something to the program, unless this server or an earlier one has said it already: `key` is what it is. False
+/// if it can't be said.
+pub fn AgentProcess.send(mut h: AgentProcess, key: str, text: str) -> bool needs { std.sys.Fs } {
+    if text.is_empty() || h.sent_keys.contains(key) { return true }
+    if !h.send_command(.Send { key: key.clone(), text: text.clone() }) { return false }
+    let _ = h.sent_keys.insert(key.clone())
+    true
+}
+pub fn AgentProcess.has_sent(h: AgentProcess, key: str) -> bool { h.sent_keys.contains(key) }
+/// Everything that was said, by its keys.
+pub fn AgentProcess.sent_keys(h: AgentProcess) -> Vec<str> { h.sent_keys.items() }
+/// There is nothing more to say. It has a moment to end by itself.
+pub fn AgentProcess.close_input(mut h: AgentProcess) needs { std.sys.Fs } {
+    if h.is_input_closed { return }
+    h.is_input_closed = true
+    // If this can't be written it goes on until somebody ends it.
+    let _ = h.send_command(.CloseInput)
+}
+/// Ends it now, with everything that it started.
+pub fn AgentProcess.kill(h: AgentProcess) needs { std.sys.Fs } { let _ = h.send_command(.Kill) }
+
+/// Adds what it said to `into`. When there is nothing, it is `Ended` if the program is gone.
+pub fn AgentProcess.read(
+    mut h: AgentProcess, mut into: std.bytes.Bytes
+) -> ReadResult needs { std.sys.Fs, std.sys.Clock } {
+    // Whatever it said was there before this was.
+    let has_exited = h.has_exited()
+    if h.output.len() == 0 {
+        if move (try LogReader.open("${h.folder}/out")) is .Ok(t) { h.output.push_linear(move t) }
+    }
+    let n = if h.output.len() > 0 { h.output[0].read(mut into) } else { 0 }
+    if n > 0 { .Data } else if has_exited { .Ended } else { .Empty }
+}
+priv fn AgentProcess.has_exited(mut h: AgentProcess) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if file_exists("${h.folder}/end") { return true }
+    let now = worker.now_ms()
+    if now - h.last_check_ms < ALIVE_CHECK_MS { return false }
+    h.last_check_ms = now
+    // One that is about to come up needs the lock itself.
+    if h.output.len() == 0 && now - h.started_at_ms < START_TIMEOUT_MS { return false }
+    match move (try std.sys.Fs.try_lock_path("${h.folder}/keeper")) {
+        .Ok(.Some(lock)) => {
+            std.sys.Fs.Lock.release(move lock)
+            true
+        }
+        .Ok(.None) | .Err(_) => false
+    }
+}
+/// Why it could not be started, or an empty text.
+pub fn AgentProcess.start_error(h: AgentProcess) -> str needs { std.sys.Fs } {
+    if !file_exists("${h.folder}/out") && !file_exists("${h.folder}/end") { return "it doesn’t come up" }
+    (try std.sys.Fs.read_text("${h.folder}/end")).ok() ?? ""
+}
+/// The end of its errors.
+pub fn AgentProcess.stderr_text(h: AgentProcess) -> str needs { std.sys.Fs } {
+    let fd = match move (try std.sys.Fs.open("${h.folder}/err", .Read)) { .Ok(fd) => move fd, .Err(_) => return "" }
+    // Without the size it is the beginning.
+    let size = std.sys.Fs.size(fd) ?? 0
+    let last = std.bytes.Bytes.new()
+    let from = if size > MAX_STDERR_BYTES { size - MAX_STDERR_BYTES } else { 0 }
+    // Without the text there is no reason to tell.
+    let _ = std.sys.Fs.read_at(fd, from, MAX_STDERR_BYTES, mut last) ?? 0
+    // It was only read.
+    std.sys.Fs.close(move fd) ?? ()
+    std.text.from_utf8_lossy(last.view_of())
+}
+/// Ends what runs in the folders of `all` that nobody knows of any more, and removes them.
+pub fn remove_leftovers(all: str, known: [str]) needs { std.sys.Fs, std.sys.Clock } {
+    for one in (std.sys.Fs.list(all) ?? []) {
+        if !(one.kind is .Dir) || known.any({ k => k == one.name }) { continue }
+        let folder = "$all/${one.name}"
+        match move (try std.sys.Fs.try_lock_path("$folder/keeper")) {
+            .Ok(.Some(lock)) => {
+                // Without its file a supervisor that comes up now does nothing.
+                remove_folder(folder)
+                std.sys.Fs.Lock.release(move lock)
+            }
+            .Ok(.None) | .Err(_) => if move (try AgentProcess.open(folder)) is .Ok(process) {
+                let _ = process.send_command(.Abandon)
+                AgentProcess.close(move process)
+            }
+        }
+    }
+}

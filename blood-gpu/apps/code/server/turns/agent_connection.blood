@@ -1,8 +1,8 @@
 /// Hears what the program of a turn says and answers it, until it is gone.
 namespace miso_code.server.turns
 
-/// How long a program may still take that was told to end. Its keeper is quicker.
-priv const LAST_MS: u64 = 2 * miso_code.server.agent_process.LAST_MS
+/// How long a program may still take that was told to end. Its supervisor is quicker.
+priv const LAST_MS: u64 = 2 * miso_code.server.agent_process.EXIT_TIMEOUT_MS
 /// A person who stops an agent waits for this if they wrote something else already.
 priv const FAREWELL_MS: u64 = 1_500
 /// The longest line. A picture that an agent looks at is one.
@@ -15,7 +15,7 @@ priv const SITE_WAIT_NS: u64 = 40_000_000
 
 /// A program that is heard, and all that this server remembers of it meanwhile.
 priv linear struct AgentConnection {
-    held: miso_code.server.agent_process.Held
+    held: miso_code.server.agent_process.AgentProcess
     talk: miso_code.server.harness.Talk
     transport: miso_code.server.harness.Transport
     title: str
@@ -44,13 +44,13 @@ priv linear struct AgentConnection {
 priv fn AgentConnection.close(move c: AgentConnection) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let AgentConnection { held, ears, .. } = move c
     for ear in move ears { miso_code.server.opencode_http.Ear.close(move ear) }
-    miso_code.server.agent_process.Held.close(move held)
+    miso_code.server.agent_process.AgentProcess.close(move held)
 }
 
 fn attend(
     hall: std.sync.Mutex<miso_code.server.state.Hall>, pen: std.sync.Mutex<Pen>, turn: miso_code.server.state.Turn
     order: miso_code.server.harness.Order
-    move held: miso_code.server.agent_process.Held, password: str
+    move held: miso_code.server.agent_process.AgentProcess, password: str
 ) -> Way needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, miso_code.server.state.Bells
     miso_code.server.images.PictureCalls
@@ -69,14 +69,14 @@ fn attend(
         if c.should_kill(hall, turn) { break .Forced }
         c.send_waiting_messages(hall, pen, turn)
         match c.read_output() {
-            .Over => break .Itself
-            .Nothing => {
+            .Ended => break .Itself
+            .Empty => {
                 // This is as far as anybody has heard it.
                 c.is_new = true
                 c.wait_for_output() ?? break .Left
                 continue
             }
-            .Some => c.last = worker.now_ms()
+            .Data => c.last = worker.now_ms()
         }
         let words = c.handle_lines()
         if words.any(ends_turn) { c.is_over = true }
@@ -103,7 +103,7 @@ priv fn AgentConnection.should_kill(
         if c.is_over || last.answer.is_empty() && last.calls.is_empty() { return true }
         c.farewell = now + FAREWELL_MS
         if c.site is .Some(there) { let _ = there.ask_all(last.calls, mut c.talk) }
-        if !c.held.say("farewell", last.answer) { return true }
+        if !c.held.send("farewell", last.answer) { return true }
     }
     c.farewell > 0 && now > c.farewell || c.is_over && now > c.until
 }
@@ -123,7 +123,7 @@ priv fn AgentConnection.send_waiting_messages(
         }
         let words = [word.clone()].to_vec()
         // Nobody has read it, so it can be the next turn.
-        if !c.held.say(steer_key(one.id), word.answer) { words = [c.talk.declined(one.id)] }
+        if !c.held.send(steer_key(one.id), word.answer) { words = [c.talk.declined(one.id)] }
         if c.site is .Some(there) {
             let came = there.ask_all(word.calls, mut c.talk)
             // Without an answer it may have it all the same.
@@ -137,20 +137,22 @@ priv fn AgentConnection.send_waiting_messages(
 /// Adds what is new to `said`. A site is waited for a moment.
 priv fn AgentConnection.read_output(
     mut c: AgentConnection
-) -> miso_code.server.agent_process.More needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) -> miso_code.server.agent_process.ReadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if c.ears.len() == 0 { return c.held.read(mut c.said) }
     let before = c.said.len()
     match try c.ears[0].more(mut c.said, SITE_WAIT_NS) {
         // It also comes back when its time is up.
-        .Ok(is_more) => if !is_more { .Over } else if c.said.len() == before { .Nothing } else { .Some }
-        .Err(e) => if e.kind == .TimedOut { .Nothing } else { .Over }
+        .Ok(is_more) => if !is_more { .Ended } else if c.said.len() == before { .Empty } else { .Data }
+        .Err(e) => if e.kind == .TimedOut { .Empty } else { .Ended }
     }
 }
 /// Waits before the next look. It fails when this server ends.
 priv fn AgentConnection.wait_for_output(
     c: AgentConnection
 ) needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
-    let pause = if c.ears.len() > 0 { 1 } else { miso_code.server.agent_process.pause_ms(worker.now_ms() - c.last) }
+    let pause = if c.ears.len() > 0 { 1 } else {
+        miso_code.server.agent_process.poll_interval_ms(worker.now_ms() - c.last)
+    }
     std.tasks.sleep(std.time.millis(pause.to_i64()))?
 }
 /// Hears the whole lines in `said`, and answers them. Gives what they come to, without what an earlier server knew.
@@ -168,7 +170,7 @@ priv fn AgentConnection.handle_lines(
         let line = if c.site is .None { all.clone() } else { miso_code.server.opencode_http.event_of(all) ?? continue }
         let w = c.talk.hear(line)
         // If it doesn't listen any more, it is about to end, and that is noticed.
-        let _ = c.held.say("line:${c.heard}", w.answer)
+        let _ = c.held.send("line:${c.heard}", w.answer)
         let calls = w.calls.clone()
         // Also an end that an earlier server knew is one.
         if ends_turn(w) { c.is_over = true }
@@ -218,15 +220,15 @@ priv fn AgentConnection.start_exit(mut c: AgentConnection) -> bool needs { std.s
     c.until = worker.now_ms() + LAST_MS
     // It would go on with what it hasn't read yet.
     if c.talk.owes() { return false }
-    c.held.finish()
+    c.held.close_input()
     true
 }
 /// Why the turn has no proper end, or nothing.
 priv fn AgentConnection.exit_error(c: AgentConnection) -> str needs { std.sys.Fs } {
     if c.is_over { return "" }
-    let trouble = c.held.trouble()
+    let trouble = c.held.start_error()
     if !trouble.is_empty() { return "${c.title} can’t be started: $trouble" }
-    ended_early(c.title, c.held.errors())
+    ended_early(c.title, c.held.stderr_text())
 }
 /// A message for the turn that runs, ready for the agent. Nothing if it can't have it now.
 priv fn steered(
