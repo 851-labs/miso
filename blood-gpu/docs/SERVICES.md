@@ -155,7 +155,7 @@ In the File Explorer:
 | The share sheet | `client/panels` in the app | Gives out paths |
 | Opening files and the apps for them | `apps/blocks/plugins/file-explorer/server/browser/mac/user.blood`, in the backend | Would open them on the other Mac, with its apps |
 | Ejecting, the disks and the home in the sidebar, Recents, tags | The backend | Are those of the Mac with the files. That is right, but the sidebar doesn't say so |
-| How each folder is shown, and the settings | `client/views/live` and `pkg/settings/files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
+| How each folder is shown, and the settings | `client/view_options/live` and `pkg/settings/files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
 | The clock and the calendar for the headings of dates | Both | Rows are sorted under headings where the files are, by the time zone there |
 | Starting the backend | `remote.Program` in the app | Starts a program of this Mac. `remote.Connection.handshake` takes any descriptor, but nothing encrypts it or asks who is there, and only a closed connection counts as lost, not a silent one |
 

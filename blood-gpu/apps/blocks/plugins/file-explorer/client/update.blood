@@ -13,19 +13,21 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         thumbnails.Thumbnails, view_options.ViewOptionsStore, settings.SettingsFiles
     } {
     s.handle(move msg, mut cmds)
-    if !s.early.is_empty() && !s.tab_ids().is_empty() { s.hear(std.mem.take(mut s.early), mut cmds) }
+    if !s.undelivered.is_empty() && !s.tab_ids().is_empty() {
+        s.on_server_messages(std.mem.take(mut s.undelivered), mut cmds)
+    }
     loop {
         let news = file_explorer.shared.browser.Inbox.take_messages()
         if news.is_empty() { break }
-        s.hear(news, mut cmds)
+        s.on_server_messages(news, mut cmds)
     }
     loop {
         let heard = settings.SettingsFiles.take_updates()
         if heard.is_empty() { break }
-        s.on_desk(.Heard(move heard), mut cmds)
+        s.on_settings(.Changed(move heard), mut cmds)
     }
     s.is_unsaved = !(view_options.ViewOptionsStore.save_status() is .Done)
-    s.show_bar(mut cmds)
+    s.update_menu_bar(mut cmds)
     move cmds
 }
 
@@ -41,147 +43,151 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     } {
     match move msg {
         .Start => {
-            if !s.desk.follows {
-                s.desk.follows = true
-                s.desk.all.watch_project(.None)
+            if !s.settings_window.is_watching_file {
+                s.settings_window.is_watching_file = true
+                s.settings_window.settings.watch_project(.None)
             }
-            for id in [w.id for w in s.wins if w.tabs.is_empty()] {
-                let first = std.mem.take(mut s.first)
+            for id in [w.id for w in s.windows if w.tabs.is_empty()] {
+                let first = std.mem.take(mut s.start_folder)
                 let begins = first.is_empty()
-                s.add(id, if begins { s.start_spot() } else { .Folder(move first) }, true)
-                if begins && s.front_tab() is .Some((w, i)) { s.waits = .Some(s.wins[w].tabs[i].id) }
+                s.add_tab(id, if begins { s.start_location() } else { .Folder(move first) }, true)
+                if begins && s.front_tab() is .Some((w, i)) { s.tab_awaiting_folders = .Some(s.windows[w].tabs[i].id) }
             }
         }
-        .In(id, m) => {
-            let .Some((w, i)) = s.at(id) else { return }
-            let asks = cmds.scope({ (move m: browser.Msg) -> Msg => .In(id, move m) }) { mut c =>
-                s.wins[w].tabs[i].browser.on(move m, mut c)
+        .Browser(id, m) => {
+            let .Some((w, i)) = s.tab_position(id) else { return }
+            let asks = cmds.scope({ (move m: browser.Msg) -> Msg => .Browser(id, move m) }) { mut c =>
+                s.windows[w].tabs[i].browser.on(move m, mut c)
             }
-            s.answer(id, move asks, mut cmds)
+            s.handle_host_requests(id, move asks, mut cmds)
         }
-        .Heard(news) => s.hear(news, mut cmds)
-        .Looked(news) => for l in news {
-            for id in s.tab_ids() { s.handle(.In(id, .QuickLook(l)), mut cmds) }
+        .ServerMessages(news) => s.on_server_messages(news, mut cmds)
+        .QuickLookEvents(news) => for l in news {
+            for id in s.tab_ids() { s.handle(.Browser(id, .QuickLook(l)), mut cmds) }
         }
-        .Lent(ends) => for d in ends {
-            for id in s.tab_ids() { s.handle(.In(id, .DragEnded(d)), mut cmds) }
+        .DragsEnded(ends) => for d in ends {
+            for id in s.tab_ids() { s.handle(.Browser(id, .DragEnded(d)), mut cmds) }
         }
-        .Run(command) => s.run(s.lead, command, mut cmds)
-        .At(id, m) => s.on_win(id, move m, mut cmds)
-        .Close { tabs, stops, goes } => s.close(tabs, stops, mut cmds, goes)
+        .Run(command) => s.run(s.last_browser_window, command, mut cmds)
+        .Window(id, m) => s.on_window(id, move m, mut cmds)
+        .Close { tabs, stopped_jobs: stops, background_jobs: goes } => s.close(tabs, stops, mut cmds, goes)
         .Detach(tab) => s.detach(tab)
-        .Look(look) => s.choose("window.appearance", .Some(.Text(kit.appearance_id(look))), cmds.now())
-        .Desk(m) => s.on_desk(move m, mut cmds)
+        .SetAppearance(look) => s.set_setting("window.appearance", .Some(.Text(kit.appearance_id(look))), cmds.now())
+        .Settings(m) => s.on_settings(move m, mut cmds)
         .ToggleHud => s.tools.toggle_hud()
-        .Front(id) => {
-            s.front = id
-            if id is .Main(w) && s.win(w) is .Some(_) { s.lead = w }
+        .WindowFocused(id) => {
+            s.focused_window = id
+            if id is .Main(w) && s.window_index(w) is .Some(_) { s.last_browser_window = w }
             let .Info(n) = id else { return }
             // Another program may have changed the file. What was just asked for is on its way.
-            for i in 0..s.infos.len() {
-                if s.infos[i].id == n && !s.infos[i].info.is_waiting() { s.infos[i].info.refresh() }
+            for i in 0..s.info_windows.len() {
+                if s.info_windows[i].id == n && !s.info_windows[i].info.is_waiting() {
+                    s.info_windows[i].info.refresh()
+                }
             }
         }
         .Info(id, m) => {
-            let .Some(i) = s.infos.find_index({ i => i.id == id }) else { return }
-            let wish = cmds.scope(
+            let .Some(i) = s.info_windows.find_index({ i => i.id == id }) else { return }
+            let request = cmds.scope(
                 { (move m: browser.info.Msg) -> Msg => .Info(id, move m) }
             ) { mut c =>
-                s.infos[i].info.on(move m, mut c)
+                s.info_windows[i].info.on(move m, mut c)
             }
-            s.grant(move wish)
+            s.start_job(move request)
         }
         .CloseInfo(id) => {
-            let .Some(i) = s.infos.find_index({ i => i.id == id }) else { return }
-            let wish = s.infos[i].info.save_comment()
-            s.grant(move wish)
-            s.infos[i].info.close()
-            let _ = s.infos.try_remove(i)
-            s.step_back(.Info(id))
+            let .Some(i) = s.info_windows.find_index({ i => i.id == id }) else { return }
+            let request = s.info_windows[i].info.save_comment()
+            s.start_job(move request)
+            s.info_windows[i].info.close()
+            let _ = s.info_windows.try_remove(i)
+            s.focus_last_browser_window(.Info(id))
         }
-        .Summary(id, m) => for i in 0..s.summaries.len() {
-            if s.summaries[i].id == id { s.summaries[i].summary.on(m) }
+        .Summary(id, m) => for i in 0..s.summary_windows.len() {
+            if s.summary_windows[i].id == id { s.summary_windows[i].summary.on(m) }
         }
         .CloseSummary(id) => {
-            let .Some(i) = s.summaries.find_index({ i => i.id == id }) else { return }
-            s.summaries[i].summary.close()
-            let _ = s.summaries.try_remove(i)
-            s.step_back(.Summary(id))
+            let .Some(i) = s.summary_windows.find_index({ i => i.id == id }) else { return }
+            s.summary_windows[i].summary.close()
+            let _ = s.summary_windows.try_remove(i)
+            s.focus_last_browser_window(.Summary(id))
         }
         .CloseOptions => {
-            s.options = false
-            s.step_back(.Options)
+            s.is_options_open = false
+            s.focus_last_browser_window(.Options)
         }
-        .End(m) => s.on_end(m, mut cmds)
+        .Quitting(m) => s.on_quitting(m, mut cmds)
         // Until the app quits, views go on in memory when they can't be saved, and nobody has to act on it.
-        .Viewed(news) => {
+        .ViewOptionsEvents(news) => {
             if news.contains(.Loaded) {
-                for w in mut s.wins { for t in mut w.tabs { t.browser.on_view_options_loaded(cmds.now()) } }
+                for w in mut s.windows { for t in mut w.tabs { t.browser.on_view_options_loaded(cmds.now()) } }
             }
-            s.end_after(mut cmds)
+            s.continue_quitting(mut cmds)
         }
     }
 }
-priv fn State.on_win(mut s: State, id: u64, move m: WinMsg, mut cmds: ui.Cmds<Msg>)
+priv fn State.on_window(mut s: State, id: u64, move m: WindowMsg, mut cmds: ui.Cmds<Msg>)
     needs {
         file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Opener,
         system.QuickLook
         system.Clipboard, thumbnails.Thumbnails,
         view_options.ViewOptionsStore
     } {
-    let .Some(w) = s.win(id) else { return }
+    let .Some(w) = s.window_index(id) else { return }
     match move m {
         .Run(command) => s.run(id, command, mut cmds)
         .Key(m) => {
-            let .Some(i) = s.wins[w].at(s.wins[w].shown) else { return }
-            let places = s.wins[w].tabs[i].browser.key_contexts()
-            let run = s.strokes.on(m, s.map, places, mut cmds) { move m => .At(id, .Key(m)) }
+            let .Some(i) = s.windows[w].index_of(s.windows[w].active_tab_id) else { return }
+            let places = s.windows[w].tabs[i].browser.key_contexts()
+            let run = s.strokes.on(m, s.keymap, places, mut cmds) { move m => .Window(id, .Key(m)) }
             if run is .Some(r) { s.run(id, r.command, mut cmds) }
         }
-        .Strip(m) => {
-            let e = cmds.scope({ (move m: WinMsg) -> Msg => .At(id, move m) }) { mut c =>
-                s.wins[w].strip.on(mut s.wins[w].carry, move m, mut c)
+        .TabStrip(m) => {
+            let e = cmds.scope({ (move m: WindowMsg) -> Msg => .Window(id, move m) }) { mut c =>
+                s.windows[w].tab_strip.on(mut s.windows[w].drag, move m, mut c)
             }
-            if move e is .Some(e) { s.on_strip(w, move e, mut cmds) }
+            if move e is .Some(e) { s.on_tab_strip(w, move e, mut cmds) }
         }
-        .Carry(m) => cmds.scope({ (move m: WinMsg) -> Msg => .At(id, move m) }) { mut c =>
-            s.wins[w].carry.on(move m, mut c)
+        .Drag(m) => cmds.scope({ (move m: WindowMsg) -> Msg => .Window(id, move m) }) { mut c =>
+            s.windows[w].drag.on(move m, mut c)
         }
-        .Drop(m) => s.wins[w].on_drop(move m, mut cmds)
-        .CloseOthers(tab) => s.close([t.id for t in s.wins[w].tabs if t.id != tab], [], mut cmds)
+        .TabDrop(m) => s.windows[w].on_drop(move m, mut cmds)
+        .CloseOthers(tab) => s.close([t.id for t in s.windows[w].tabs if t.id != tab], [], mut cmds)
     }
 }
-priv fn State.on_strip(mut s: State, w: u64, move e: kit.tab_bar.Event, mut cmds: ui.Cmds<Msg>)
+priv fn State.on_tab_strip(mut s: State, w: u64, move e: kit.tab_bar.Event, mut cmds: ui.Cmds<Msg>)
     needs {
         file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, system.QuickLook
         view_options.ViewOptionsStore
     } {
-    let win = s.wins[w].id
+    let win = s.windows[w].id
     match move e {
-        .Select(id) => s.wins[w].show(s.wins[w].number(id))
-        .Close(id) => s.close([s.wins[w].number(id)], [], mut cmds)
+        .Select(id) => s.windows[w].select_tab(s.windows[w].tab_id_from_text(id))
+        .Close(id) => s.close([s.windows[w].tab_id_from_text(id)], [], mut cmds)
         .Menu(id) => {
             let menu = ui.Menu.new<Msg>()
-            let n = s.wins[w].number(id)
-            menu.item("New Tab", .At(win, .Run(Act.NewTab.command().id)))
+            let n = s.windows[w].tab_id_from_text(id)
+            menu.item("New Tab", .Window(win, .Run(Act.NewTab.command().id)))
             menu.line()
-            menu.item("Close Tab", .At(win, .Strip(.Close { id: move id, next: ui.NO_KEY })))
-            menu.item("Close Other Tabs", .At(win, .CloseOthers(n)))
+            menu.item("Close Tab", .Window(win, .TabStrip(.Close { id: move id, next: ui.NO_KEY })))
+            menu.item("Close Other Tabs", .Window(win, .CloseOthers(n)))
             menu.item("Move Tab to New Window", .Detach(n))
             cmds.context_menu(move menu)
         }
         .Move { id, to } => {
-            let .Some(i) = s.wins[w].at(s.wins[w].number(id)) else { return }
-            let .Some(t) = s.wins[w].tabs.try_remove(i) else { return }
-            kit.reorder.insert_item(mut s.wins[w].tabs, std.num.min(to, s.wins[w].tabs.len()), move t)
+            let .Some(i) = s.windows[w].index_of(s.windows[w].tab_id_from_text(id)) else { return }
+            let .Some(t) = s.windows[w].tabs.try_remove(i) else { return }
+            kit.reorder.insert_item(mut s.windows[w].tabs, std.num.min(to, s.windows[w].tabs.len()), move t)
         }
     }
 }
 /// The tab that shows does it, so that its Undo takes it back.
-priv fn State.grant(
-    mut s: State, move wish: Option<browser.job_requests.JobRequest>
+priv fn State.start_job(
+    mut s: State, move request: Option<browser.job_requests.JobRequest>
 ) needs { file_explorer.shared.browser.Jobs } {
-    if move wish is .Some(wish) && s.front_tab() is .Some((w, i)) { s.wins[w].tabs[i].browser.start_job(wish) }
+    if move request is .Some(request) && s.front_tab() is .Some((w, i)) {
+        s.windows[w].tabs[i].browser.start_job(request)
+    }
 }
 
 priv fn State.run(mut s: State, win: u64, command: str, mut cmds: ui.Cmds<Msg>)
@@ -191,62 +197,64 @@ priv fn State.run(mut s: State, win: u64, command: str, mut cmds: ui.Cmds<Msg>)
         system.Clipboard, thumbnails.Thumbnails,
         view_options.ViewOptionsStore
     } {
-    let .Some(w) = s.win(win) else { return }
-    let shown = s.wins[w].shown
-    let .Some(i) = s.wins[w].at(shown) else { return }
-    if act_called(command) is .Some(a) {
-        let n = s.wins[w].tabs.len()
+    let .Some(w) = s.window_index(win) else { return }
+    let shown = s.windows[w].active_tab_id
+    let .Some(i) = s.windows[w].index_of(shown) else { return }
+    if act_from_id(command) is .Some(a) {
+        let n = s.windows[w].tabs.len()
         match a {
             .NewWindow => {
-                let at = s.start_spot()
-                let look = s.wins[w].tabs[i].browser.like(at)
+                let at = s.start_location()
+                let look = s.windows[w].tabs[i].browser.like(at)
                 look.load()
                 let _ = s.open_window()
-                s.put(s.wins.len() - 1, Tab { id: s.number(), browser: move look }, true)
+                s.insert_tab(s.windows.len() - 1, Tab { id: s.new_id(), browser: move look }, true)
             }
-            .NewTab => s.add(win, s.start_spot(), true)
+            .NewTab => s.add_tab(win, s.start_location(), true)
             .CloseTab => s.close([shown], [], mut cmds)
-            .NextTab => s.wins[w].show(s.wins[w].tabs[(i + 1) % n].id)
-            .PreviousTab => s.wins[w].show(s.wins[w].tabs[(i + n - 1) % n].id)
+            .NextTab => s.windows[w].select_tab(s.windows[w].tabs[(i + 1) % n].id)
+            .PreviousTab => s.windows[w].select_tab(s.windows[w].tabs[(i + n - 1) % n].id)
             .Detach => s.detach(shown)
             .Merge => s.merge(win)
             .Settings => s.open_settings()
-            .CloseWindow if s.wins.len() > 1 => s.close([t.id for t in s.wins[w].tabs], [], mut cmds)
+            .CloseWindow if s.windows.len() > 1 => s.close([t.id for t in s.windows[w].tabs], [], mut cmds)
             .CloseWindow | .Quit => {
                 let writes = false
-                for k in 0..s.infos.len() {
-                    if s.infos[k].info.save_comment() is .Some(w) {
-                        s.grant(.Some(w.clone()))
+                for k in 0..s.info_windows.len() {
+                    if s.info_windows[k].info.save_comment() is .Some(w) {
+                        s.start_job(.Some(w.clone()))
                         writes = true
                     }
                 }
                 // Once that is done, or it is said to be unfinished.
-                if writes { return cmds.send(.At(win, .Run(command.clone()))) }
+                if writes { return cmds.send(.Window(win, .Run(command.clone()))) }
                 s.close(s.tab_ids(), [], mut cmds)
             }
         }
         return
     }
     let id = shown
-    let asks = cmds.scope({ (move m: browser.Msg) -> Msg => .In(id, move m) }) { mut c =>
-        s.wins[w].tabs[i].browser.run(command, mut c)
+    let asks = cmds.scope({ (move m: browser.Msg) -> Msg => .Browser(id, move m) }) { mut c =>
+        s.windows[w].tabs[i].browser.run(command, mut c)
     }
-    s.answer(id, move asks, mut cmds)
+    s.handle_host_requests(id, move asks, mut cmds)
 }
 
-priv fn State.hear(mut s: State, news: Vec<file_explorer.shared.browser.ServerMessage>, mut cmds: ui.Cmds<Msg>)
+priv fn State.on_server_messages(
+    mut s: State, news: Vec<file_explorer.shared.browser.ServerMessage>, mut cmds: ui.Cmds<Msg>
+)
     needs {
         file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Opener,
         system.QuickLook
         thumbnails.Thumbnails, view_options.ViewOptionsStore
     } {
-    if s.tab_ids().is_empty() { return s.early.append_cloned(news) }
+    if s.tab_ids().is_empty() { return s.undelivered.append_cloned(news) }
     for h in news {
         if h.event is .JobReassigned(title) && h.request_id is .Some(job) && s.front_tab() is .Some((w, i)) {
-            s.wins[w].tabs[i].browser.adopt_job(job, title)
+            s.windows[w].tabs[i].browser.adopt_job(job, title)
             continue
         }
-        // Once, and not in each browser, so that a folder keeps its view although nobody shows it.
+        // Once, and not in each browser, so that a folder keeps its options although nobody shows it.
         if h.event is .JobFinished(o) { view_options.ViewOptionsStore.on_files_moved(o) }
         if browser.formatting.app_file_error(h) is .Some((title, text)) {
             // Only tells.
@@ -254,54 +262,56 @@ priv fn State.hear(mut s: State, news: Vec<file_explorer.shared.browser.ServerMe
             a.cancel("OK")
             cmds.alert(move a)
         }
-        for i in 0..s.infos.len() { s.infos[i].info.on_server_message(h) }
-        for i in 0..s.summaries.len() { s.summaries[i].summary.on_server_message(h) }
+        for i in 0..s.info_windows.len() { s.info_windows[i].info.on_server_message(h) }
+        for i in 0..s.summary_windows.len() { s.summary_windows[i].summary.on_server_message(h) }
         for id in s.tab_ids() {
-            let .Some((w, i)) = s.at(id) else { continue }
-            let asks = cmds.scope({ (move m: browser.Msg) -> Msg => .In(id, move m) }) { mut c =>
-                s.wins[w].tabs[i].browser.on_server_message(h, mut c)
+            let .Some((w, i)) = s.tab_position(id) else { continue }
+            let asks = cmds.scope({ (move m: browser.Msg) -> Msg => .Browser(id, move m) }) { mut c =>
+                s.windows[w].tabs[i].browser.on_server_message(h, mut c)
             }
-            s.answer(id, move asks, mut cmds)
+            s.handle_host_requests(id, move asks, mut cmds)
         }
         // Now it is known where the first tab was meant to begin.
-        if h.event is .Sidebar { .. } && std.mem.replace(mut s.waits, .None) is .Some(id) && s.at(id) is .Some((w, i)) {
-            let spot = s.start_spot()
-            cmds.scope({ (move m: browser.Msg) -> Msg => .In(id, move m) }) { mut c =>
-                s.wins[w].tabs[i].browser.set_start_location(spot, mut c)
+        if h.event is .Sidebar { .. } && std.mem.replace(
+            mut s.tab_awaiting_folders, .None
+        ) is .Some(id) && s.tab_position(id) is .Some((w, i)) {
+            let spot = s.start_location()
+            cmds.scope({ (move m: browser.Msg) -> Msg => .Browser(id, move m) }) { mut c =>
+                s.windows[w].tabs[i].browser.set_start_location(spot, mut c)
             }
         }
     }
 }
 /// What only the window can do for the browser with this number.
-priv fn State.answer(mut s: State, id: u64, move asks: Vec<block.HostRequest>, mut cmds: ui.Cmds<Msg>)
+priv fn State.handle_host_requests(mut s: State, id: u64, move asks: Vec<block.HostRequest>, mut cmds: ui.Cmds<Msg>)
     needs {
         file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Opener,
         system.QuickLook
         thumbnails.Thumbnails, view_options.ViewOptionsStore
     } {
-    let .Some((w, i)) = s.at(id) else { return }
-    let win = s.wins[w].id
+    let .Some((w, i)) = s.tab_position(id) else { return }
+    let win = s.windows[w].id
     for a in move asks {
         match move a {
             .Open(paths) => {
-                let ticket = file_explorer.shared.browser.Opener.open(paths, .None)
-                s.wins[w].tabs[i].browser.track_request(ticket)
+                let request_id = file_explorer.shared.browser.Opener.open(paths, .None)
+                s.windows[w].tabs[i].browser.track_request(request_id)
             }
-            .OpenSibling { at, front } => if s.desk.all.is_on("window.foldersInTabs") {
-                s.add(win, .Folder(move at), front)
+            .OpenSibling { at, front } => if s.settings_window.settings.is_on("window.foldersInTabs") {
+                s.add_tab(win, .Folder(move at), front)
             } else {
-                let b = s.wins[w].tabs[i].browser.like(.Folder(move at))
+                let b = s.windows[w].tabs[i].browser.like(.Folder(move at))
                 b.load()
                 let _ = s.open_window()
-                s.put(s.wins.len() - 1, Tab { id: s.number(), browser: move b }, true)
+                s.insert_tab(s.windows.len() - 1, Tab { id: s.new_id(), browser: move b }, true)
             }
-            .Reveal(path) => s.add(win, .Folder(file_explorer.shared.browser.folder_of(path)), true)
-            .ShowInfo(paths) => if paths.len() > browser.info.MAX_INFO_WINDOWS { s.sum_up(id, paths) } else {
-                s.inform(paths)
+            .Reveal(path) => s.add_tab(win, .Folder(file_explorer.shared.browser.folder_of(path)), true)
+            .ShowInfo(paths) => if paths.len() > browser.info.MAX_INFO_WINDOWS { s.open_summary(id, paths) } else {
+                s.open_info(paths)
             }
             .ToggleViewOptions => {
-                s.options = !s.options
-                s.step_back(.Options)
+                s.is_options_open = !s.is_options_open
+                s.focus_last_browser_window(.Options)
             }
             .Close => s.close([id], [], mut cmds)
         }
