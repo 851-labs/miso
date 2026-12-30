@@ -8,7 +8,8 @@ namespace miso_code.client.transcript
 /// Where a message was typed: the top left corner of its first line, from the column's left edge and the
 /// transcript's top, and how it was wrapped, scrolled and cut off there.
 @derive(Copy, Eq) pub struct TypedPosition {
-    pub x: f32, pub y: f32, pub w: f32, pub line_h: f32 = 16.0, pub scroll: f32 = 0.0, pub room: f32 = 1.0e6
+    pub x: f32, pub y: f32, pub width: f32, pub line_height: f32 = 16.0, pub scroll_offset: f32 = 0.0
+    pub visible_height: f32 = 1.0e6
 }
 
 /// Up and across. Across is softer, so the message leaves the composer before it swings to its side.
@@ -21,49 +22,51 @@ struct SendAnimation {
     from: TypedPosition
     /// The text as it was typed, and where the row's text starts in it.
     typed: str
-    skip: u64 = 0
+    leading_blanks: u64 = 0
     /// 0 in the composer, 1 in the bubble.
-    rise: ui.motion.Track = ui.motion.Track.rest(0.0)
-    swing: ui.motion.Track = ui.motion.Track.rest(0.0)
+    vertical: ui.motion.Track = ui.motion.Track.rest(0.0)
+    horizontal: ui.motion.Track = ui.motion.Track.rest(0.0)
 }
 
-priv fn SendAnimation.moves(f: SendAnimation, now: u64) -> bool { f.rise.is_active(now) || f.swing.is_active(now) }
+priv fn SendAnimation.moves(f: SendAnimation, now: u64) -> bool {
+    f.vertical.is_active(now) || f.horizontal.is_active(now)
+}
 
 /// Whether the row is still opening or closing.
 priv fn Row.opens(row: Row, now: u64) -> bool {
-    match row.grow { .Some(track) => track.is_active(now), .None => false }
+    match row.open_animation { .Some(track) => track.is_active(now), .None => false }
 }
 
 /// Moves the last message from where it was typed to its row. Another message than `typed` stays where it is.
 pub fn State.fly(mut s: State, typed: str, from: TypedPosition, now: u64) {
     let i = s.rows.len()
     while i > 0 && !(s.rows[i - 1].shape is .Prompt) { i -= 1 }
-    if i == 0 || s.rows[i - 1].source != std.text.trim(typed) { return }
+    if i == 0 || s.rows[i - 1].text != std.text.trim(typed) { return }
     let b: [u8] = typed
     let skip: u64 = 0
     while skip < b.len() && (b[skip] == 32 || b[skip] == 10 || b[skip] == 9) { skip += 1 }
     s.follow(now)
     // A conversation that begins with it doesn't fade in around it.
-    s.came = 0
-    let f = SendAnimation { row: s.rows[i - 1].id, from, typed: typed.clone(), skip }
-    f.rise.retarget(1.0, .Spring(VERTICAL_SPRING), now)
-    f.swing.retarget(1.0, .Spring(HORIZONTAL_SPRING), now)
-    s.flights.push(move f)
+    s.appeared_at = 0
+    let f = SendAnimation { row: s.rows[i - 1].id, from, typed: typed.clone(), leading_blanks: skip }
+    f.vertical.retarget(1.0, .Spring(VERTICAL_SPRING), now)
+    f.horizontal.retarget(1.0, .Spring(HORIZONTAL_SPRING), now)
+    s.send_animations.push(move f)
 }
 /// Whether a message still moves to its row.
-pub fn State.is_flying(s: State) -> bool { !s.flights.is_empty() }
+pub fn State.is_flying(s: State) -> bool { !s.send_animations.is_empty() }
 /// The message has arrived.
-fn State.land(mut s: State, id: RowId) { s.flights.retain { f => f.row != id } }
+fn State.land(mut s: State, id: RowId) { s.send_animations.retain { f => f.row != id } }
 
 /// Whether `row` is drawn by its send animation instead of the list.
 fn State.in_flight(s: State, id: RowId, full: bool) -> bool {
-    if full { for f in s.flights { if f.row == id { return true } } }
+    if full { for f in s.send_animations { if f.row == id { return true } } }
     false
 }
 
 priv fn between(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 
-/// The bubble around the message at `x` and `y` of its way, from the text it had in the composer.
+/// The bubble around the message at `x` and `top` of its way, from the text it had in the composer.
 fn hull(from: ui.Rect, to: ui.Rect, x: f32, y: f32) -> ui.Rect {
     // The size follows the way up and stops at its goal, or the bubble would grow and shrink at the end.
     let size = ui.clamp01(x)
@@ -77,13 +80,13 @@ fn hull(from: ui.Rect, to: ui.Rect, x: f32, y: f32) -> ui.Rect {
 /// goes beside what cuts the rows off.
 fn draw_flights(mut v: ui.View<Msg>, g: DrawContext) {
     let s = g.s
-    if s.flights.is_empty() { return }
-    for f in s.flights {
+    if s.send_animations.is_empty() { return }
+    for f in s.send_animations {
         let opens = match s.row_of(f.row) { .Some(i) => s.rows[i].opens(g.now), .None => false }
-        if g.full && (f.moves(g.now) || opens) { v.keep_moving() } else { v.tell(.SendAnimationDone(f.row)) }
+        if g.animates && (f.moves(g.now) || opens) { v.keep_moving() } else { v.tell(.SendAnimationDone(f.row)) }
     }
-    if !g.full { return }
-    let deep = std.num.max(g.plan.f.h, v.vh)
+    if !g.animates { return }
+    let deep = std.num.max(g.plan.page_size.h, v.vh)
     let over = v.style(ui.Style { overlay: true, blocks_input: false })
     let sky = v.open_stack("flights", ui.Box { w: .Fill, h: .Fixed(deep), pad: ui.Insets { top: s.top }, style: over })
     v.decorative()
@@ -91,9 +94,9 @@ fn draw_flights(mut v: ui.View<Msg>, g: DrawContext) {
     let clip = v.open_stack(
         "clip", ui.Box { w: .Fill, h: .Fixed(deep), style: v.style(ui.Style { clip_children: true }) },
     )
-    for f in s.flights {
+    for f in s.send_animations {
         for shown in g.plan.rows {
-            if s.rows[shown.row].id == f.row && !shown.laid.texts.is_empty() { draw_flight(mut v, g, shown, f) }
+            if s.rows[shown.row].id == f.row && !shown.text_layout.texts.is_empty() { draw_flight(mut v, g, shown, f) }
         }
     }
     v.end(move clip)
@@ -101,17 +104,19 @@ fn draw_flights(mut v: ui.View<Msg>, g: DrawContext) {
 }
 
 priv fn draw_flight(mut v: ui.View<Msg>, g: DrawContext, shown: RowLayout, f: SendAnimation) {
-    let flow = v.text_flow(f.typed, g.p.font(.Body), f.from.line_h, f.from.w)
-    let x = f.swing.sample(g.now).x
-    let y = f.rise.sample(g.now).x
+    let flow = v.text_flow(f.typed, g.p.font(.Body), f.from.line_height, f.from.width)
+    let x = f.horizontal.sample(g.now).x
+    let y = f.vertical.sample(g.now).x
     // Everything here counts from below the bars.
-    let left = g.plan.f.x + f.from.x
+    let left = g.plan.page_size.x + f.from.x
     let top = f.from.y - g.s.top
     let wide: f32 = 0.0
     for line in flow.lines { wide = std.num.max(wide, line.x + line.w) }
-    let tall = std.num.min(flow.height(), f.from.room)
-    let row_y = shown.y + shown.gap - g.s.top
-    let to = ui.Rect.new(g.plan.f.x + shown.whole.x, row_y + shown.whole.y, shown.whole.w, shown.whole.h)
+    let tall = std.num.min(flow.height(), f.from.visible_height)
+    let row_y = shown.y + shown.gap_above - g.s.top
+    let to = ui.Rect.new(
+        g.plan.page_size.x + shown.full_bubble.x, row_y + shown.full_bubble.y, shown.full_bubble.w, shown.full_bubble.h
+    )
     let more = bubble_more(flow.lines.len())
     let from = ui.Rect.new(
         left - BUBBLE_SIDE_PADDING, top - BUBBLE_TOP_PADDING - more, wide + BUBBLE_SIDE_PADDING * 2.0
@@ -131,19 +136,21 @@ priv fn draw_flight(mut v: ui.View<Msg>, g: DrawContext, shown: RowLayout, f: Se
         v.rect("bubble", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(bubble) })
     }
     let words = v.open_stack("words", ui.Box { w: .Fill, h: .Fill })
-    SendPath { f, flow, from, to, row_y, hull: r, left, top, size: g.p.size(.Body), x, y }.draw_words(mut v, g, shown)
+    SendPath {
+        f, typed_layout: flow, from, to, row_y, bubble: r, left, top, size: g.p.size(.Body), x, y
+    }.draw_words(mut v, g, shown)
     v.end(move words)
     v.end(move hold)
 }
 
-/// The words of a message between the two places where they are laid out: `flow` as typed and the row's own.
+/// The words of a message between the two places where they are laid out: `typed_layout` as typed and the row's own.
 priv struct SendPath {
     f: view SendAnimation
-    flow: view ui.TextFlow
+    typed_layout: view ui.TextFlow
     /// The bubble in the composer, in the page, and now.
     from: ui.Rect
     to: ui.Rect
-    hull: ui.Rect
+    bubble: ui.Rect
     /// The top of the row, over its files.
     row_y: f32
     /// Where the typed text starts.
@@ -154,27 +161,29 @@ priv struct SendPath {
     x: f32
     y: f32
 }
-/// Some words that stay side by side on the way: bytes `i..z`, on line `l` as typed and `k` in the bubble,
-/// with their left edge in both.
-@derive(Copy) priv struct WordRun { i: u64, z: u64, l: u64, k: u64, near_x: f32, far: f32, line: RunKind = .Plain }
+/// Some words that stay side by side on the way: bytes `start..z`, on line `typed_line` as typed and `bubble_line` in
+/// the bubble, with their left edge in both.
+@derive(Copy) priv struct WordRun {
+    start: u64, end: u64, typed_line: u64, bubble_line: u64, typed_x: f32, bubble_x: f32, line: RunKind = .Plain
+}
 /// What a line of the bubble has to do with the words of others.
 @derive(Copy) priv enum RunKind {
     Plain
     /// Its words make room at the start for some of the line above.
     MakesRoom
-    /// These words are the ones that come. They keep their distance to `far`, where the line's own words start.
+    /// These words are the ones that come. They keep their distance to `bubble_x`, where the line's own words start.
     ChangesLine { near_x: f32, far: f32 }
 }
 
 /// Words that stay side by side move as one piece, so a short message is set once, as it was.
 priv fn SendPath.draw_words(w: SendPath, mut v: ui.View<Msg>, g: DrawContext, shown: RowLayout) {
     let doc = shown.doc(g.s)
-    let b: view kit.markdown.LaidText = shown.laid.texts[0]
+    let b: view kit.markdown.LaidText = shown.text_layout.texts[0]
     let piece: view kit.markdown.Piece = doc.pieces[b.piece]
     let value = doc.piece_text(piece)
     let bytes: [u8] = value
-    let edge = g.plan.f.x + b.x
-    let skip = w.f.skip
+    let edge = g.plan.page_size.x + b.x
+    let skip = w.f.leading_blanks
     let chunks: Vec<WordRun> = []
     let joins = false
     let l: u64 = 0
@@ -184,27 +193,27 @@ priv fn SendPath.draw_words(w: SendPath, mut v: ui.View<Msg>, g: DrawContext, sh
         let i = after_blanks(bytes, line.start.to_u64(), end)
         let first = chunks.len()
         while i < end {
-            while l + 1 < w.flow.lines.len() && w.flow.lines[l + 1].start <= i + skip { l += 1 }
-            let typed_end = w.flow.lines[l].end - skip
+            while l + 1 < w.typed_layout.lines.len() && w.typed_layout.lines[l + 1].start <= i + skip { l += 1 }
+            let typed_end = w.typed_layout.lines[l].end - skip
             let far = edge + v.rich_x(b.text, value, b.spans(piece)[0..], line, i.to_u32())
-            let near_x = w.left + w.flow.x_on(l, i + skip)
+            let near_x = w.left + w.typed_layout.x_on(l, i + skip)
             let z = word_end(bytes, i, end, typed_end)
             loop {
                 let next = after_blanks(bytes, z, end)
                 if next == z || next >= end || next >= typed_end { break }
                 let far_next = edge + v.rich_x(b.text, value, b.spans(piece)[0..], line, next.to_u32())
-                let shift = far_next - w.left - w.flow.x_on(l, next + skip)
+                let shift = far_next - w.left - w.typed_layout.x_on(l, next + skip)
                 if (shift - (far - near_x)).abs() > 0.5 { break }
                 z = word_end(bytes, next, end, typed_end)
             }
-            chunks.push(WordRun { i, z, l, k, near_x, far })
+            chunks.push(WordRun { start: i, end: z, typed_line: l, bubble_line: k, typed_x: near_x, bubble_x: far })
             i = after_blanks(bytes, z, end)
         }
-        if chunks.len() == first || chunks[first].l >= k { continue }
+        if chunks.len() == first || chunks[first].typed_line >= k { continue }
         let own = first
-        while own < chunks.len() && chunks[own].l < k { own += 1 }
-        if own == chunks.len() || chunks[own].l != k { continue }
-        let (near_x, far) = (chunks[own].near_x, chunks[own].far)
+        while own < chunks.len() && chunks[own].typed_line < k { own += 1 }
+        if own == chunks.len() || chunks[own].typed_line != k { continue }
+        let (near_x, far) = (chunks[own].typed_x, chunks[own].bubble_x)
         for c in first..chunks.len() {
             chunks[c].line = if c < own { .ChangesLine { near_x, far } } else { .MakesRoom }
         }
@@ -214,19 +223,21 @@ priv fn SendPath.draw_words(w: SendPath, mut v: ui.View<Msg>, g: DrawContext, sh
     if !joins { return }
     // They slide in with their line from under the bubble's edge.
     let ink = kit.markdown.TextColor.Label.color(g.p).scale_alpha(ui.clamp01((w.x - LINE_CHANGE_FADE_END) / 0.08))
-    kit.place_styled(mut v, "joining", w.hull, ui.Style { clip_children: true }) { mut v =>
+    kit.place_styled(mut v, "joining", w.bubble, ui.Style { clip_children: true }) { mut v =>
         for c in chunks {
             let .ChangesLine { near_x, far } = c.line else { continue }
-            let x = w.line_x(near_x, far, true) - (far - c.far) - w.hull.x
-            let base = between(w.start_y(c.k), w.end_y(b, c.k), w.y) - w.hull.y
-            kit.paint_text(mut v, value[c.i..c.z], x, base, 1200.0, g.p.font(.Body), ink)
+            let x = w.line_x(near_x, far, true) - (far - c.bubble_x) - w.bubble.x
+            let base = between(w.start_y(c.bubble_line), w.end_y(b, c.bubble_line), w.y) - w.bubble.y
+            kit.paint_text(mut v, value[c.start..c.end], x, base, 1200.0, g.p.font(.Body), ink)
         }
     }
 }
-/// The baseline of line `l` as typed, and of line `k` in the bubble.
+/// The baseline of line `typed_line` as typed, and of line `bubble_line` in the bubble.
 priv fn SendPath.start_y(w: SendPath, l: u64) -> f32 {
-    let h = w.f.from.line_h
-    w.top + std.num.clamp(l.to_f32() * h - w.f.from.scroll, 0.0 - h, w.f.from.room) + typed_baseline(h, w.size)
+    let h = w.f.from.line_height
+    w.top + std.num.clamp(
+        l.to_f32() * h - w.f.from.scroll_offset, 0.0 - h, w.f.from.visible_height
+    ) + typed_baseline(h, w.size)
 }
 priv fn SendPath.end_y(w: SendPath, b: kit.markdown.LaidText, k: u64) -> f32 { w.row_y + b.y + b.line_baseline(k) }
 /// Where words that stay on their line are. A line is in place early. One that `takes` words in waits for them
@@ -234,7 +245,7 @@ priv fn SendPath.end_y(w: SendPath, b: kit.markdown.LaidText, k: u64) -> f32 { w
 priv fn SendPath.line_x(w: SendPath, near_x: f32, far: f32, takes: bool) -> f32 {
     let wait = if takes { 0.1 } else { 0.0 }
     let q = ui.clamp01((w.x - wait) / (0.6 - wait))
-    w.hull.x + between(near_x - w.from.x, far - w.to.x, q * q * (3.0 - 2.0 * q))
+    w.bubble.x + between(near_x - w.from.x, far - w.to.x, q * q * (3.0 - 2.0 * q))
 }
 priv fn after_blanks(b: [u8], from: u64, end: u64) -> u64 {
     let i = from
@@ -244,31 +255,31 @@ priv fn after_blanks(b: [u8], from: u64, end: u64) -> u64 {
 priv fn SendPath.draw_chunk(
     w: SendPath, mut v: ui.View<Msg>, g: DrawContext, b: kit.markdown.LaidText, value: str, c: WordRun
 ) {
-    let line_h = w.f.from.line_h
-    let room = w.f.from.room
-    let line_y = c.l.to_f32() * line_h - w.f.from.scroll
+    let line_h = w.f.from.line_height
+    let room = w.f.from.visible_height
+    let line_y = c.typed_line.to_f32() * line_h - w.f.from.scroll_offset
     // Lines that were scrolled out of the composer appear on the way.
     let seen = if line_y > -8.0 && line_y + 8.0 < room { 1.0 } else { ui.clamp01(w.y * 1.5 - 0.3) }
-    let (start_y, end_y) = (w.start_y(c.l), w.end_y(b, c.k))
+    let (start_y, end_y) = (w.start_y(c.typed_line), w.end_y(b, c.bubble_line))
     let color = kit.markdown.TextColor.Label.color(g.p)
-    let words: view str = value[c.i..c.z]
+    let words: view str = value[c.start..c.end]
     let font = g.p.font(.Body)
-    if c.l == c.k {
-        let x = w.line_x(c.near_x, c.far, c.line is .MakesRoom)
+    if c.typed_line == c.bubble_line {
+        let x = w.line_x(c.typed_x, c.bubble_x, c.line is .MakesRoom)
         kit.paint_text(mut v, words, x, between(start_y, end_y, w.y), 1200.0, font, color.scale_alpha(seen))
         return
     }
     // Words that change lines would cross the others. They stay level with the line they are on. They go out
     // where they were, and come in where they belong once the line has made room.
     let (out, in) = trade(w.x)
-    let lines_up = c.l.to_f32() - c.k.to_f32()
+    let lines_up = c.typed_line.to_f32() - c.bubble_line.to_f32()
     if out > 0.0 {
         let base = between(start_y, end_y + lines_up * b.line_height, w.y)
-        kit.paint_text(mut v, words, c.near_x + w.hull.x - w.from.x, base, 1200.0, font, color.scale_alpha(seen * out))
+        kit.paint_text(mut v, words, c.typed_x + w.bubble.x - w.from.x, base, 1200.0, font, color.scale_alpha(seen * out))
     }
     if in > 0.0 && !(c.line is .ChangesLine { .. }) {
         let base = between(start_y - lines_up * line_h, end_y, w.y)
-        kit.paint_text(mut v, words, c.far + w.hull.x - w.to.x, base, 1200.0, font, color.scale_alpha(in))
+        kit.paint_text(mut v, words, c.bubble_x + w.bubble.x - w.to.x, base, 1200.0, font, color.scale_alpha(in))
     }
 }
 /// How far across a word that changes lines has left its old place.
@@ -278,7 +289,7 @@ fn trade(x: f32) -> (f32, f32) { (ui.clamp01(1.0 - x / LINE_CHANGE_FADE_END), ui
 /// Where the composer's own text sits in a line of `h`.
 priv fn typed_baseline(h: f32, size: f32) -> f32 { (h + size * (kit.ASCENT - kit.DESCENT)) / 2.0 }
 
-/// The end of the word at `i`, cut where either layout breaks its line.
+/// The end of the word at `start`, cut where either layout breaks its line.
 priv fn word_end(b: [u8], i: u64, end: u64, other: u64) -> u64 {
     let z = i
     while z < end && z < other && b[z] != 32 && b[z] != 9 { z += 1 }
