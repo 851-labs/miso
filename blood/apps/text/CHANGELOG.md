@@ -1,6 +1,6 @@
 # Changelog of Miso Text
 
-## Unreleased
+## 0.3.0 · 2026-12-29
 
 - Settings, Updates, has an “Update Channel”: “Stable” brings finished versions, as before, and “Snapshot” the newest work, up to once an hour. Whoever goes back to Stable keeps the snapshot until a newer stable version is out.
 - Fixed: a second click on a folder soon after the first did nothing. Every click on a folder opens or closes it now, however quick.

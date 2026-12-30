@@ -1,6 +1,6 @@
 # Changelog of Miso Code
 
-## Unreleased
+## 0.4.0 · 2026-12-29
 
 - Deleting a chat deletes the conversation in Claude Code, Codex or OpenCode too, so it can’t be resumed in a terminal either. What you did there without Miso Code stays.
 - Deleting a chat deletes its worktree too, with everything in it that isn’t committed; the question before it says so. Commits stay in the project, on their branch, and a branch without any goes. A chat’s images went with it already.
