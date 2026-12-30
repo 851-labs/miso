@@ -336,6 +336,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `apps/pixelbook` | files, `window`, `page`, `sections`, `parts` |
 | `pkg/file_clipboard` | `samples`, files |
 | `pkg/settings` | `samples`, files |
+| `pkg/shell` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |
 | `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `tab_bar`, `bars`, `panels`, `pages`, `viewer`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
