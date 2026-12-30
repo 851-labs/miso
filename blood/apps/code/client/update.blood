@@ -33,7 +33,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
 /// What the line under the running turn says changes with time alone. One timer is on its way while a turn runs, and
 /// none otherwise.
 priv fn State.update_turn_status(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    let .Some(id) = s.open_chat else { return }
+    let .Some(id) = s.visible_conversation_id() else { return }
     let .Some(c) = s.server_data.conversation(id) else { return }
     let now = cmds.now()
     s.conversation.update_status(c, now)
@@ -131,6 +131,7 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                     s.links_to_open.push(link)
                 }
                 .OpenFile(path) => s.open_file(path, now)
+                .OpenSubagent(link) => s.show_subagent(link.id, link.title, mut cmds)
                 .Speak(_) | .StopSpeaking => s.conversation.stop_speaking()
                 .Nothing => {}
             }
@@ -163,6 +164,7 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         // `on` does it after every message.
         .StatusTimer => {}
+        .CloseSubagent => s.close_subagent(now)
         .ToggleHud => s.tools.toggle_hud()
     }
 }
@@ -173,7 +175,10 @@ fn State.on_update(mut s: State, m: updates.notice.Msg, mut cmds: ui.Cmds<Msg>) 
 /// Brings a chat to the front, or a new one.
 fn State.select(mut s: State, move id: Option<miso_code.shared.conversation.ChatId>, now: u64)
     needs { miso_code.shared.conversation.ChatService, miso_code.shared.files.FileService } {
-    if id == s.open_chat { return }
+    if id == s.open_chat { return s.close_subagent(now) }
+    if std.mem.replace(mut s.open_subagent, .None) is .Some(open) {
+        s.server_data.remove_conversation(open.conversation)
+    }
     if s.open_tabs_index() is .Some(i) { s.chat_tabs[i].files.suspend() }
     let was_new = s.open_chat is .None
     s.drafts.switch_to(if id is .Some(to) { to.text.clone() } else { "" })
@@ -183,10 +188,10 @@ fn State.select(mut s: State, move id: Option<miso_code.shared.conversation.Chat
     if was_new != (s.open_chat is .None) { s.composer_moved_at = .Some(now) }
     if s.open_chat is .None { s.new_chat.change_greeting(s.server_data.time(), now) }
     if s.open_chat is .None { s.panes.close_inspector() }
-    miso_code.shared.conversation.ChatService.subscribe(if s.open_chat is .Some(to) { [to.clone()] } else { [] })
+    s.subscribe()
     if s.open_chat.clone() is .Some(to) {
         // Its tabs go with the conversation.
-        if s.server_data.add_conversation(to) is .Some(gone) { s.chat_tabs.retain { d => d.chat != gone } }
+        if s.server_data.add_conversation(to, to) is .Some(gone) { s.chat_tabs.retain { d => d.chat != gone } }
         if s.open_tabs_index() is .None {
             let files = tabs.State.new(s.folder(), to.text, s.home)
             files.set_viewer_options(s.viewer_options(), now)
@@ -197,12 +202,13 @@ fn State.select(mut s: State, move id: Option<miso_code.shared.conversation.Chat
     s.refresh_sidebar(now)
 }
 /// Shows the conversation as it is known now.
-priv fn State.refresh_conversation(mut s: State, now: u64) needs { miso_code.shared.files.FileService } {
-    let .Some(id) = s.open_chat else { return }
+fn State.refresh_conversation(mut s: State, now: u64) needs { miso_code.shared.files.FileService } {
+    let .Some(id) = s.visible_conversation_id() else { return }
     if s.harness() is .Some(h) { s.conversation.set_agent_name(h.title()) }
     let .Some(c) = s.server_data.conversation(id) else { return }
     s.conversation.update(c, now)
-    if s.sending.animated_message is .Some(sent) && last_prompt(c) == .Some(sent.text.trim()) {
+    if s.open_subagent is .None && s.sending.animated_message is .Some(sent)
+        && last_prompt(c) == .Some(sent.text.trim()) {
         if sent.typed_position is .Some(from) { s.conversation.animate_send(sent.text, from, now) }
         s.sending.animated_message = .None
     }
@@ -236,7 +242,10 @@ fn State.on_sidebar(mut s: State, move m: sidebar.Msg, mut cmds: ui.Cmds<Msg>)
         }
         // A new one takes its place.
         .Some(.Archived(_)) => s.select(.None, cmds.now())
-        .Some(.Typed(text)) => s.type_into_composer(text, mut cmds)
+        .Some(.Typed(text)) => {
+            s.close_subagent(cmds.now())
+            s.type_into_composer(text, mut cmds)
+        }
         .None => {}
     }
 }
@@ -282,8 +291,8 @@ priv fn State.on_server_update(
             s.update_model_picks()
         }
         .Started { request_id, chat } => {
-            if s.fork_request_id == .Some(request_id) {
-                s.fork_request_id = .None
+            if s.sending.fork_request_id == .Some(request_id) {
+                s.sending.fork_request_id = .None
                 s.select(.Some(chat), now)
                 s.focus_composer = true
                 return
@@ -299,8 +308,8 @@ priv fn State.on_server_update(
             s.sending.animated_message = .Some(move sent)
             s.focus_composer = true
         }
-        .Refused { request_id, reason: why } => if s.fork_request_id == .Some(request_id) {
-            s.fork_request_id = .None
+        .Refused { request_id, reason: why } => if s.sending.fork_request_id == .Some(request_id) {
+            s.sending.fork_request_id = .None
             s.notice = why
         } else if s.sending.new_chat_message is .Some(sent) && sent.request_id == request_id {
             s.sending.new_chat_message = .None
@@ -309,8 +318,8 @@ priv fn State.on_server_update(
             s.new_chat.refresh_branches()
         }
         .ChangeResponse { request_id, response: answer } => s.changes.on_change_answer(request_id, move answer)
-        .Rewound { request_id, chat, message, backup_chat: kept } => if s.fork_request_id == .Some(request_id) {
-            s.fork_request_id = .None
+        .Rewound { request_id, chat, message, backup_chat: kept } => if s.sending.fork_request_id == .Some(request_id) {
+            s.sending.fork_request_id = .None
             s.on_rewound(chat, message, kept)
         }
         .Conversation { chat, update: news } => {
@@ -319,21 +328,22 @@ priv fn State.on_server_update(
                 s.chat_tabs.retain { d => d.chat != chat }
                 // What was typed for it goes as soon as the list is without it.
                 if s.open_chat == .Some(chat.clone()) { s.select(.None, now) }
+                else if s.visible_conversation_id() == .Some(chat) { s.close_subagent(now) }
                 return
             }
             let .Some(before) = s.server_data.conversation(chat) else { return }
             let was_paused = before.queue.is_paused
             s.server_data.on_chat_update(chat, move news)
-            if s.open_chat != .Some(chat.clone()) { return }
+            let is_visible = s.visible_conversation_id() == .Some(chat.clone())
+            if !is_visible && s.open_chat != .Some(chat.clone()) { return }
             if !was_paused && s.server_data.conversation(chat) is .Some(c) && c.queue.is_paused {
                 cmds.announce("Queue paused")
             }
             let old_answer = s.conversation.last_answer()
             s.refresh_conversation(now)
             // VoiceOver reads the answer once all of it is there.
-            if s.server_data.conversation(
-                chat
-            ) is .Some(c) && c.phase is .Idle && s.conversation.last_answer() != old_answer {
+            if is_visible && s.server_data.conversation(chat) is .Some(c) && c.phase is .Idle
+                && s.conversation.last_answer() != old_answer {
                 cmds.announce(s.conversation.last_answer())
             }
         }
@@ -362,7 +372,7 @@ priv fn State.on_server_update(
             if is_up || s.server_data.connection() is .Connecting { s.sent_watch_list.is_watching = false }
             if is_up { s.new_chat.refresh_branches() }
             // A server that is new knows nothing of who follows what.
-            if is_up && s.open_chat.clone() is .Some(id) { miso_code.shared.conversation.ChatService.subscribe([id]) }
+            if is_up && s.open_chat is .Some(_) { s.subscribe() }
         }
     }
 }
