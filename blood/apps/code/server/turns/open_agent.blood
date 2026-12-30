@@ -1,0 +1,221 @@
+/// The program of an agent, which may stay after a turn for the next one of its chat. See `docs/AGENT_PROCESSES.md`.
+namespace miso_code.server.turns
+
+/// One that said more than this gets no new turn, as the file with it only grows.
+priv const MAX_OUTPUT_BYTES: u64 = 268_435_456
+
+linear struct OpenAgent {
+    /// What its process and the folder of that are called.
+    name: str
+    process: miso_code.server.agent_process.AgentProcess
+    harness: miso_code.shared.conversation.Harness
+    chat: str
+    folder: str
+    /// How it was started, or nothing if an earlier server did that.
+    launch: Option<LaunchIdentity> = .None
+    /// Its last turn.
+    last_request: Option<miso_code.server.harness.TurnRequest> = .None
+    /// Where the harness has the conversation.
+    session: str = ""
+    has_background_tasks: bool = false
+    /// What it said and nobody has looked at yet.
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// So much of what the program said was heard.
+    bytes_read: u64 = 0
+}
+/// A program that would be started in another way now isn’t used again, such as an older version of the harness.
+@derive(Eq) struct LaunchIdentity { program: str, file: std.sys.Stat, env: Vec<str>, has_codex_extras: bool }
+fn launch_identity(turn: miso_code.server.state.TurnJob) -> Option<LaunchIdentity> needs { std.sys.Fs } {
+    // Without the file there is nothing to compare, and the next turn says that it's gone.
+    let file = std.sys.Fs.stat(turn.program) ?? return .None
+    .Some(LaunchIdentity {
+        program: turn.program.clone(), file, env: turn.env.clone()
+        has_codex_extras: turn.request.has_codex_extras
+    })
+}
+fn OpenAgent.close(move agent: OpenAgent) needs { std.sys.Fs } {
+    let OpenAgent { process, .. } = move agent
+    miso_code.server.agent_process.AgentProcess.close(move process)
+}
+/// Remembers what the lines say of its session and its work in the background.
+fn OpenAgent.note_output(mut agent: OpenAgent, w: miso_code.server.harness.HarnessOutput) {
+    if !w.session.is_empty() { agent.session = w.session.clone() }
+    if w.background_tasks is .Some(tasks) { agent.has_background_tasks = !tasks.is_empty() }
+}
+fn OpenAgent.stop_tasks(
+    mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>
+) needs { std.sys.Fs } {
+    if !agent.has_background_tasks { return }
+    for task in miso_code.server.state.take_tasks_to_stop(server, agent.chat) {
+        // One that is gone takes its tasks along.
+        let _ = agent.process.send("task:$task", miso_code.server.harness.stop_task_input(agent.harness, task))
+    }
+}
+/// Reads again from so many bytes on.
+fn OpenAgent.seek(mut agent: OpenAgent, position: u64) {
+    agent.bytes_read = position
+    agent.output.clear()
+    agent.process.seek(position)
+}
+/// Whether the turn can go to this program. With work in the background it is used although a new one would be another.
+fn OpenAgent.can_run(agent: OpenAgent, turn: miso_code.server.state.TurnJob) -> bool needs { std.sys.Fs } {
+    let request = turn.request
+    if agent.folder != request.folder || agent.session.is_empty() || agent.session != request.session
+        || request.should_fork_session { return false }
+    if agent.has_background_tasks { return true }
+    agent.bytes_read < MAX_OUTPUT_BYTES && agent.launch is .Some(_) && launch_identity(turn) == agent.launch
+}
+/// Lets it end by itself, or ends it now with everything that it started. Waits until it is gone.
+priv fn end_agent(
+    mut agent: OpenAgent, is_now: bool
+) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if !is_now {
+        agent.process.close_input()
+        let deadline_ms = worker.now_ms() + EXIT_TIMEOUT_MS
+        while worker.now_ms() < deadline_ms {
+            agent.output.clear()
+            match agent.process.read(mut agent.output) {
+                .Ended => return
+                .Data => {}
+                .Empty => std.tasks.sleep(std.time.millis(5)) ?? return
+            }
+        }
+    }
+    kill_and_wait(mut agent.process)
+}
+
+/// What became of an agent.
+linear enum AgentState {
+    /// Its program is gone.
+    Gone
+    /// This server ends, and the next one goes on.
+    Detached
+    /// It waits for the next turn.
+    Open(OpenAgent)
+}
+/// Why an open agent doesn’t wait any more.
+priv enum WaitEnd {
+    Detached, Exited, End { is_deleted: bool }, Run(miso_code.server.state.TurnJob)
+    /// The agent began by itself.
+    OwnTurn(miso_code.server.state.TurnJob)
+}
+/// Keeps the program until there is something to do for it, and does that.
+fn follow_open_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    move agent: OpenAgent, home: str
+) -> AgentState needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
+} {
+    let agent = move agent
+    match agent.wait_for_work(server) {
+        .Detached => {
+            OpenAgent.close(move agent)
+            .Detached
+        }
+        .OwnTurn(turn) => run_turn_in(server, writer, turn, move agent, home)
+        .Run(turn) => {
+            if agent.can_run(turn) { return run_turn_in(server, writer, turn, move agent, home) }
+            // Both would write to the same session.
+            end_agent(mut agent, agent.has_background_tasks)
+            let name = agent.name.clone()
+            OpenAgent.close(move agent)
+            miso_code.server.state.forget_background(server, turn.chat)
+            remove_turn_folder(server, writer, turn.chat, name)
+            run_turn(server, writer, turn, home)
+        }
+        .Exited => close_open_agent(server, writer, move agent, home)
+        .End { is_deleted } => {
+            end_agent(mut agent, is_deleted)
+            close_open_agent(server, writer, move agent, home)
+        }
+    }
+}
+/// The program is gone. A turn that was to get it gets a new one.
+priv fn close_open_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    move agent: OpenAgent, home: str
+) -> AgentState needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
+} {
+    let (name, chat) = (agent.name.clone(), agent.chat.clone())
+    OpenAgent.close(move agent)
+    let next = miso_code.server.state.close_agent(server, name)
+    remove_turn_folder(server, writer, chat, name)
+    if next is .Some(turn) { run_turn(server, writer, turn, home) } else { .Gone }
+}
+priv fn OpenAgent.wait_for_work(
+    mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>
+) -> WaitEnd needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, miso_code.server.state.Signals } {
+    // It only listens: what belongs to a turn is heard again by that.
+    let adapter = miso_code.server.harness.Adapter.new(miso_code.server.harness.TurnRequest {
+        harness: agent.harness, folder: agent.folder.clone(), text: "", is_own_turn: true
+    })
+    let reason = "Background work finished"
+    let last_output_ms = worker.now_ms()
+    loop {
+        match move miso_code.server.state.next_step(server, agent.name) {
+            .Run(turn) => return .Run(move turn)
+            .End { is_deleted } => return .End { is_deleted }
+            .Wait => {}
+        }
+        agent.stop_tasks(server)
+        match agent.process.read(mut agent.output) {
+            .Ended => return .Exited
+            .Empty => {
+                let pause = miso_code.server.agent_process.poll_interval_ms(worker.now_ms() - last_output_ms)
+                std.tasks.sleep(std.time.millis(pause.to_i64())) ?? return .Detached
+                continue
+            }
+            .Data => last_output_ms = worker.now_ms()
+        }
+        for (line, size) in miso_code.server.harness.take_lines(mut agent.output) {
+            let start = agent.bytes_read
+            agent.bytes_read += size
+            let w = adapter.read_line(line)
+            agent.note_output(w)
+            if w.background_tasks is .Some(tasks) {
+                miso_code.server.state.set_background_tasks(server, agent.name, tasks, agent.bytes_read)
+            }
+            if !w.background_result.is_empty() { reason = w.background_result.clone() }
+            if !w.begins_turn { continue }
+            // All of it belongs to the turn. If the person was quicker, that is theirs.
+            agent.seek(start)
+            if move miso_code.server.state.begin_own_turn(server, agent.name, agent.harness, reason) is .Some(turn) {
+                return .OwnTurn(move turn)
+            }
+            break
+        }
+    }
+}
+/// Goes on with a program that an earlier server left with work in the background.
+fn reattach_open_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    job: miso_code.server.state.FollowJob, home: str
+) -> AgentState needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
+} {
+    let name = job.process.process_name.clone()
+    let data = writer.with { p => p.data_folder() }
+    match move (try miso_code.server.agent_process.reattach(turn_folder(data, name))) {
+        .Ok(process) => {
+            let agent = OpenAgent {
+                name, process: move process, harness: job.harness, chat: job.chat.text.clone()
+                folder: job.folder.clone(), session: miso_code.server.state.session_of(server, job.chat)
+                has_background_tasks: true
+            }
+            agent.seek(job.process.bytes_read)
+            .Open(move agent)
+        }
+        .Err(_) => {
+            let next = miso_code.server.state.close_agent(server, name)
+            remove_turn_folder(server, writer, job.chat.text, name)
+            if next is .Some(turn) { run_turn(server, writer, turn, home) } else { .Gone }
+        }
+    }
+}
