@@ -24,6 +24,7 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b headers                  # write the headers that the engine's C and Metal share with its Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
 ./b tree git                 # what each package of an app is, or of all apps without a name
+./b ship "Title"             # check your commits, and bring them to main as one pull request
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
 
@@ -38,6 +39,14 @@ A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` an
 `./b sanitize` runs the tests of each folder with C in it under each sanitizer, one after the other. Of the engine it runs the test files that build small Mac programs, and checks those programs. Run it with the folder or the test file after a change to its C, and as a whole before a release. A failure leaves its whole output in `build`. Tests on virtual time can’t run this way, and it says how many.
 
 `./b style` checks the rules at the start of `tools/style/main.blood`: long lines, open names, who uses whom, whether what these documents name exists, and more. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. `./b test tools/style` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example in `tools/style/bad_tests.blood`, and something close to it that is fine in `tools/style/good_tests.blood`. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
+
+## Bringing work to main
+
+Main takes only pull requests. `./b ship` makes one of the commits of your worktree, merges it as one commit, and puts the worktree on the new main. Without a title it takes the one of your only commit. `--no-merge` leaves the pull request open for somebody to look at.
+
+GitHub runs no checks. The hook `.githooks/pre-push` runs them here before every push: `./b check`, `./b style`, and the tests in the folders of the changed files. A change of more than 40 files runs no tests, so run those of its packages first. Any command of `./b` tells git where the hook is.
+
+Main can move on while you work. Don’t rebase and don’t test again for that: only a change of the same lines stops a merge, and then `./b ship` says what to do. Lines that two add to the same changelog are no conflict. What git can’t see, such as a call of a function that somebody renamed, shows when `./b ship` checks main after the merge. Whoever sees that main is broken corrects it at once.
 
 ## Tools of the repository
 
