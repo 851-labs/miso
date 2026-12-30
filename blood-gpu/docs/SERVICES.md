@@ -9,7 +9,7 @@ A package’s name is its path, so `git.shared.repository.Look` is in `apps/bloc
 
 The loop of a part stays as [STRUCTURE.md](STRUCTURE.md) has it: `State`, `Msg`, `on`, `draw`, `Out`. There are no controllers. In the terms of MVVM, `State` with `on` is the view model, `draw` is the view, and the service is what the view model talks to.
 
-1. `on` calls the service. The call returns a `core.Ticket` at once, and never waits.
+1. `on` calls the service. The call returns a `core.RequestId` at once, and never waits.
 2. The owner of the part calls `Service.take()` when there may be news, and gives each answer to the part's `hear`.
 3. `hear` drops an answer whose ticket the state no longer waits for.
 4. An owner that lets a part go calls its `close`, which ends what must not run on, and keeps calling `take()`. Answers that nobody takes stay where they are.

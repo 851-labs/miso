@@ -47,7 +47,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
 | The view of changes in files, and patches | `pkg/diff` |
 | Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, `pkg/kit/gutter.blood` and `pkg/kit/code_ink.blood` |
-| The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the tickets of answers |
+| The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the number that ties an answer to its request |
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/replay/start.blood` |
 | A worker in another process | `pkg/remote`: the stream to it, the greeting, and what happens when it is lost |
 | Random tests, and how a failure gets short | `pkg/chance`, and “Random steps” below |
@@ -258,7 +258,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `wording` |
 | `pkg/wording` | Small text rules that several models share | nothing |
 | `pkg/private_files` | Files of an app that only this user can read or change | nothing |
-| `pkg/core` | Tickets, which bring the answer of a service back to what asked, and how long an app that quits waits | nothing |
+| `pkg/core` | The number that ties an answer to its request, and how long an app that quits waits | nothing |
 | `pkg/text` | Markdown and source highlighting, without drawing | nothing |
 | `pkg/terminal` | What command-line programs write, and the screen of a terminal, without drawing | nothing |
 | `pkg/appkit` | AppKit's own colors and fonts, to hold the tokens against | nothing |
