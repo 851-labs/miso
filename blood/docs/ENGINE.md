@@ -1,11 +1,11 @@
 # The engine and Blood upstream
 
-`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` one that is unchanged but for the `@tag("live")` of its tests, without its `export_tests`. **They hold everything up to v0.0.26**, the version of the compiler in `workspace.blood`. Upgrade both together.
+`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` one that is unchanged but for the `@tag("live")` of its tests, without its `export_tests`. **They hold everything up to v0.0.27**, the version of the compiler in `workspace.blood`. Upgrade both together.
 
 ## Merge a newer release
 
 1. Clone Blood somewhere outside this repository, with the tags of both releases.
-2. `sh scripts/tool.sh merge_upstream CLONE v0.0.26 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
+2. `sh scripts/tool.sh merge_upstream CLONE v0.0.27 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
 3. Resolve the conflicts. "What we do differently" below says which side wins. For a file that is `gone upstream`, `git log --diff-filter=D -- FILE` in the clone says where its contents went.
 4. Look at each `new upstream` file: take it with its test, or add it to the list of what we left out.
 5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
@@ -20,11 +20,13 @@ A file that only we have shows as `only ours`. Upstream can't conflict with it, 
 
 Where we differ on purpose, the test checks what we do and says why. When one fails after a merge, first ask whether upstream found a bug of ours.
 
-What we left out of v0.0.26:
+What we left out of v0.0.27:
 
 - `overscroll_*`: we have no stretch (see below).
 - What only Android needs: marks with further descriptions (radio buttons, images, ranges), the insets, scroll position and swipe of a field, stretched layers, `scale_xy`, group opacity and the cards it is drawn in (`CardSlot`), the tint of a focused control, languages in text runs, bands of content that is kept free, hints about the frame rate, and text that snaps to where it would be without its scale.
 - Glyphs that go straight into an atlas in shared memory, and atlases that start at 256 KiB: `uploads_mac.inc` has our way.
+- Alerts of macOS as an event with a number (`Window.show_alert`, `EV_ALERT`), and what the shell does while one is open: `menu_host.blood` has ours.
+- What measures the letters of fields that nobody measured, and keeps that (`FieldStopCache`): declaring a field measures it here.
 - The table of Kitty's placeholders in `pkg/ui/tokens`, for images in upstream's terminal.
 - `TextField.layout` with its tests: a field is measured where it is declared (see “Input” below). `TextField.pointer_event` and `TextField.describe` are gone too, and `TextField.preedit` has no `start` and `end`: the clause that is being converted is drawn from the ephemera (`slab/field.blood`).
 - The materials of a style behind the window (`Style.vibrancy`), and the width of a native sidebar that upstream sends with each frame.
@@ -110,6 +112,7 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `quit_mac.inc` | answers another program that asks the app to quit, such as the Dock or a logout, with yes or no, and takes SIGTERM for the same question |
 | `stacks_mac.c`, `stacks_mac.h` | the second stack that AppKit's menus run on, for `menu_mac.inc` |
 | `symbols_mac.inc` | puts SF Symbols in the exact middle of their box: AppKit draws them up to a pixel off, so they are drawn larger and made smaller |
+| `build-metallib.sh` | builds the shaders. Upstream does it with a command of its own tools since v0.0.27 |
 | `uploads_mac.inc` | draws new glyphs and icons into the atlases, which takes less memory than copying |
 
 ## What we do differently
@@ -121,7 +124,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - A step of a mouse wheel eases, unless motion is off. Steps that follow at once stay with the view that the first one moved. They pass to the one around it only after a pause.
 - Scrollers are ours (`routing/scrollers.blood`).
 - A line of a mouse wheel is 10 points, as in `NSScrollView`. Upstream moves 40.
-- A wheel passes over controls that are gone but still on the screen (`Scene.pick_wheel`).
+- A wheel or pinch passes over controls that are gone but still on the screen (`Scene.pick_wheel`). It asks one `on_input` after the other outwards, also while content moves by itself: upstream then leaves out those beside the view that moves.
 - `Style.stays_in_sight` keeps one thing in a scroll view visible when the view gets smaller (`routing/scroll_hold.blood`).
 - A scroll view with a scroller along its bottom also moves sideways (`ScrollAt.x`).
 - With a sheet open, keys scroll only what is in it. `Routing.prepare_at` therefore stages `top_modal` without shortcuts too.
@@ -253,4 +256,4 @@ These are the edits in `shell_mac.m`, `metal_mac.m` and `a11y_mac.m` themselves,
 | Windows remember their place, and move by free parts of the title bar | as in other Mac apps | no |
 | More roles, actions, tables, rotors and text for VoiceOver | see "Accessibility" above | no |
 
-Sizes of text and symbols are in 64ths of a point (`size_milli`). Those of symbols have our three flags in the top bits, so a symbol is at most 128 points large.
+Sizes of text and symbols are in 64ths of a point (`size_milli`). Those of symbols have our three flags in the top bits, so a symbol is at most 128 points large, and `IconRun.size_pt` leaves the flags out.

@@ -130,6 +130,9 @@ pub enum Input {
     /// The VoiceOver cursor moved to `id`.
     Voice { id: ui.Id }
     Resize { width: f32, height: f32 }
+    /// Monotonic clock tick; timestamps earlier than `Scene.now_ns` are ignored.
+    /// Must share one monotonic clock domain with host events; once `Scene.now_ns != 0`,
+    /// `Scene.rebase_clock` does not rewind a far-future tick.
     Tick { now_ns: u64 }
 }
 
@@ -1948,7 +1951,7 @@ priv enum ProbeRole {
     MoveHover { target: InputTarget, x: f32, y: f32 }
     UpCaptured { target: InputTarget, button: ui.Button, started_on_top: bool, x: f32, y: f32 }
     CancelCaptured
-    Wheel { x: f32, y: f32 }
+    Wheel { x: f32, y: f32, idx: u64, owner: ui.authority.Owner }
     Key
     Composing { key: u64, empty: bool }
     CommitText { key: u64 }
@@ -3084,6 +3087,9 @@ fn InputDriver.begin_input<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, s
 }
 
 fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, serial: u64, meta: InputMeta) -> (InputDriver, Pump<Msg>) {
+    if ev is ui.Input.Tick { now_ns } && now_ns < w.now_ns {
+        return (InputDriver { flags: DRV_SKIP }, .Done)
+    }
     w.firsts = 0u8
     // A letter that an editor's input method let through, although the window waits for a key.
     if ev is ui.Input.Commit { text, composed: false } && one_key(text) is .Some(key)
@@ -3370,32 +3376,24 @@ fn InputDriver.start_input<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, s
             let p = apply_input_plan(mut d, mut w, move plan)
             return (move d, move p)
         }
-        ui.Input.Wheel { x, y, dy, dx, precise, phase, momentum_phase } => {
-            if w.pick_wheel(x, y) is .Some((p, rect)) {
-                w.input_stashed = .Some(clone_input(ev))
-                let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y }, make_pos_ev(.Wheel { dx, dy, precise, phase, momentum: momentum_phase }, x, y, rect, meta.mods, meta.time_ns))
-                return (move d, move pr)
-            }
-            let plan = ui.input_begin(mut w, ev, serial)
-            let p = apply_input_plan(mut d, mut w, move plan)
-            return (move d, move p)
-        }
-        ui.Input.Pan { x, y, dy } => {
-            if w.pick_wheel(x, y) is .Some((p, rect)) {
-                w.input_stashed = .Some(clone_input(ev))
-                let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y }, make_pos_ev(.Wheel { dx: 0.0, dy, precise: true, phase: .None, momentum: .None }, x, y, rect, meta.mods, meta.time_ns))
-                return (move d, move pr)
-            }
-            let plan = ui.input_begin(mut w, ev, serial)
-            let p = apply_input_plan(mut d, mut w, move plan)
-            return (move d, move p)
-        }
-        ui.Input.Pinch { x, y, by } => {
-            // Only a node with `on_input` does something with it.
-            let .Some((p, rect)) = w.pick_wheel(x, y) else { return (move d, .Done) }
+        ui.Input.Wheel { x, y, .. } | ui.Input.Pan { x, y, .. } => {
+            let before = w.pointer_routes_len()
             w.input_stashed = .Some(clone_input(ev))
-            let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y }, make_pos_ev(.Pinch { by }, x, y, rect, meta.mods, meta.time_ns))
-            return (move d, move pr)
+            if next_wheel_probe(mut d, mut w, x, y, before, .None) is .Some(pr) {
+                return (move d, move pr)
+            }
+            w.input_stashed = .None
+            let plan = ui.input_begin(mut w, ev, serial)
+            let p = apply_input_plan(mut d, mut w, move plan)
+            return (move d, move p)
+        }
+        ui.Input.Pinch { x, y, .. } => {
+            // Only a node with `on_input` does something with it.
+            let before = w.pointer_routes_len()
+            w.input_stashed = .Some(clone_input(ev))
+            if next_wheel_probe(mut d, mut w, x, y, before, .None) is .Some(pr) { return (move d, move pr) }
+            w.input_stashed = .None
+            return (move d, .Done)
         }
         ui.Input.Key { .. } | ui.Input.Preedit { .. } | ui.Input.Commit { .. } | ui.Input.Select { .. } => {
             let is_hotkey = if ev is ui.Input.Key { key, .. } {
@@ -3501,6 +3499,32 @@ priv fn finish_up_captured_hover<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, 
         }
     }
     w.input_down_passed.clear()
+}
+
+/// Asks the next node with `on_input` under a stashed wheel, pan or pinch, from the route `before` down. With
+/// `enclosing_of`, which let it pass, only those around that one.
+priv fn next_wheel_probe<Msg>(
+    mut d: InputDriver, mut w: ui.Scene<Msg>, x: f32, y: f32, before: u64,
+    enclosing_of: Option<ui.authority.Owner>,
+) -> Option<Pump<Msg>> {
+    let cursor = before
+    loop {
+        let (p, rect, idx) = w.pick_wheel(x, y, cursor)?
+        cursor = idx
+        let owner = p.target.owner
+        if enclosing_of is .Some(passed) && !in_subtree(w.members, passed, owner) { continue }
+        let kind: ui.InputKind = match w.input_stashed {
+            .Some(ui.Input.Wheel { dx, dy, precise, phase, momentum_phase, .. }) => {
+                .Wheel { dx, dy, precise, phase, momentum: momentum_phase }
+            }
+            .Some(ui.Input.Pan { dy, .. }) => .Wheel { dx: 0.0, dy, precise: true, phase: .None, momentum: .None }
+            .Some(ui.Input.Pinch { by, .. }) => .Pinch { by }
+            _ => return .None
+        }
+        let meta = d.input_meta
+        let ev = make_pos_ev(move kind, x, y, rect, meta.mods, meta.time_ns)
+        return .Some(start_probe(mut d, mut w, owner.key, .Wheel { x, y, idx, owner }, move ev))
+    }
 }
 
 priv fn replay_stashed_input<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> {
@@ -3721,7 +3745,7 @@ priv fn InputDriver.go_on<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                         return .On { msg: move msg }
                     }
                 }
-                .Wheel { x, y } => {
+                .Wheel { x, y, idx, owner } => {
                     if handled {
                         let taken = std.mem.replace(mut w.input_stashed, .None)
                         // The fingers are off, whoever took the event: content they had stretched comes back.
@@ -3735,6 +3759,8 @@ priv fn InputDriver.go_on<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                             d.phase = .AfterDraw
                             return .On { msg: move msg }
                         }
+                    } else if next_wheel_probe(mut d, mut w, x, y, idx, .Some(owner)) is .Some(p) {
+                        return p
                     } else if replay_stashed_input(mut d, mut w) is .Some(p) {
                         return p
                     }
@@ -4721,6 +4747,10 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             (if w.slab.v.reads_viewport { ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport } } else { ui.engine.FrameKind.Relayout }, .Done)
         }
         ui.Input.Tick { now_ns } => {
+            if now_ns < w.now_ns {
+                w.hover_only_paint = prev_hover_only
+                return .Skip
+            }
             w.now_ns = now_ns
             let _ = w.clock.advance(now_ns)
             ui.engine.tick_focus_wait(mut w)
