@@ -101,7 +101,7 @@ in the middle of their work. What runs comes with `experimental.job.updated`, an
 
 Claude Code connects to them when it starts, which takes a few seconds. So the program of a chat starts when the
 person begins to write, not when they send. That needs no model and costs nothing. After that it is there between the
-messages. A program for a new chat goes to the first one that begins in its folder, and takes another model or effort
+messages. Codex and OpenCode start then too, if they don’t run for another chat yet. A program of Claude Code for a new chat goes to the first one that begins in its folder, and takes another model or effort
 with the message. One that nobody uses ends like any other that only waits. A new chat in a worktree or on another
 branch starts it with the message, as its folder isn't ready before.
 
