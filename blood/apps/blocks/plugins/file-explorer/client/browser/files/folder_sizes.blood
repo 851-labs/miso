@@ -1,0 +1,88 @@
+/// How large the folders in the list are, which takes a while to count.
+namespace file_explorer.client.browser.files
+
+/// The list moves no more often than this while folders are counted.
+priv const RESORT_INTERVAL_NS: u64 = 1_000_000_000
+/// So many folders are counted at once.
+priv const MAX_SIZE_REQUESTS: u64 = 3
+
+/// `size` is nothing for a folder that can't be read.
+@derive(Copy) priv struct CachedSize { version: u64, size: Option<u64> }
+priv struct SizeRequest { request_id: core.RequestId, path: str, version: u64 }
+struct FolderSizeQueue {
+    is_enabled: bool = false
+    priv cache: std.BTreeMap<str, CachedSize> = std.BTreeMap.new<str, CachedSize>()
+    priv pending: Vec<SizeRequest> = []
+    /// The rows before this one need nothing.
+    priv next_row: u64 = 0
+    /// Something was counted since the list was sorted at `sorted_at`.
+    priv has_new_sizes: bool = false
+    priv sorted_at: u64 = 0
+}
+/// The size to show for a file. Folders have one once they are counted.
+fn FolderSizeQueue.size_of(w: FolderSizeQueue, i: file_explorer.shared.browser.Item) -> Option<u64> {
+    if i.size is .Some(n) { return .Some(n) }
+    if !w.is_enabled && !is_app(i) { return .None }
+    if w.cache.get_cloned(i.path) is .Some(known) { known.size } else { .None }
+}
+/// The rows are other ones now.
+fn FolderSizeQueue.restart(mut w: FolderSizeQueue) { w.next_row = 0 }
+
+/// Disks are left out: everything on them would have to be read.
+priv fn needs_calculation(i: file_explorer.shared.browser.Item) -> bool {
+    i.size is .None && i.kind is .Folder | .Package
+}
+
+/// The size of an app is always shown, as in the Finder. Spotlight knows it of most of them. The others are counted.
+priv fn is_app(i: file_explorer.shared.browser.Item) -> bool {
+    i.kind is .Package && file_explorer.shared.browser.is_in_applications(i.path)
+}
+
+/// Asks for the next folders of the list, from the top.
+pub fn State.request_sizes(mut s: State) needs { file_explorer.shared.browser.Listings } {
+    let apps = s.folder() is .Some(path) && file_explorer.shared.browser.is_in_applications(path)
+    if !s.folder_sizes.is_enabled && !apps || !(s.mode is .List) { return s.cancel_sizes() }
+    while s.folder_sizes.pending.len() < MAX_SIZE_REQUESTS && s.folder_sizes.next_row < s.row_count() {
+        let row = s.folder_sizes.next_row
+        s.folder_sizes.next_row += 1
+        let .Some(i) = s.row_item(row) else { continue }
+        if !needs_calculation(i) || !s.folder_sizes.is_enabled && !is_app(i) { continue }
+        let (path, stamp) = (i.path.clone(), i.version)
+        if s.folder_sizes.cache.get_cloned(path) is .Some(known) && known.version == stamp { continue }
+        if s.folder_sizes.pending.any({ a => a.path == path }) { continue }
+        s.folder_sizes.pending.push(
+            SizeRequest { request_id: file_explorer.shared.browser.Listings.calculate_size(path), path, version: stamp }
+        )
+    }
+}
+/// Ends what is being counted. What is known stays.
+fn State.cancel_sizes(mut s: State) needs { file_explorer.shared.browser.Listings } {
+    for a in s.folder_sizes.pending { file_explorer.shared.browser.Listings.close_listing(a.request_id) }
+    s.folder_sizes.pending = []
+    s.folder_sizes.next_row = 0
+}
+/// Whether this was the answer about a folder. The next one is up to a message, because this can't ask.
+fn State.on_size_calculated(
+    mut s: State, h: file_explorer.shared.browser.ServerMessage, mut cmds: ui.Cmds<Msg>
+) -> bool {
+    let .Some(at) = s.folder_sizes.pending.find_index({ a => h.request_id == .Some(a.request_id) }) else {
+        return false
+    }
+    let .Some(a) = s.folder_sizes.pending.try_remove(at) else { return false }
+    let size: Option<u64> = if h.event is .SizeCalculated { size, .. } { .Some(size) } else { .None }
+    s.folder_sizes.cache.insert(a.path, CachedSize { version: a.version, size })
+    s.folder_sizes.has_new_sizes = true
+    cmds.send(.CalculateNextSize)
+    true
+}
+/// Asks for the next folder, and puts those that are counted where they belong.
+fn State.resort_by_size(mut s: State, now: u64) needs { file_explorer.shared.browser.Listings } {
+    s.request_sizes()
+    let matters = s.sort_options.by is .Size || s.sort_options.group_by is .Some(.Size)
+    if !s.folder_sizes.has_new_sizes || !matters { return }
+    if s.is_calculating_sizes() && now < s.folder_sizes.sorted_at + RESORT_INTERVAL_NS { return }
+    s.folder_sizes.has_new_sizes = false
+    s.folder_sizes.sorted_at = now
+    s.request_sort()
+}
+pub fn State.is_calculating_sizes(s: State) -> bool { !s.folder_sizes.pending.is_empty() }

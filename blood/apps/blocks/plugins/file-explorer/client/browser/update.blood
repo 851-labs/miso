@@ -1,0 +1,352 @@
+/// What the browser does with each message, command and answer.
+namespace file_explorer.client.browser
+
+/// Loads its folder for the first time.
+pub fn State.load(mut s: State) needs {
+    file_explorer.shared.browser.Listings, file_explorer.client.view_options.ViewOptionsStore
+    file_explorer.client.thumbnails.Thumbnails
+} {
+    s.sync_view_options(0)
+    s.history.add_recent(s.files.location())
+    s.files.load(file_explorer.client.thumbnails.Thumbnails.source())
+    file_explorer.shared.browser.Listings.watch_sidebar()
+    s.reload()
+    s.pending_focus = .Some(.Files)
+}
+/// It is gone for good: what it has asked for ends.
+pub fn State.close(mut s: State) needs {
+    file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, file_explorer.client.system.QuickLook
+} {
+    s.close_quick_look()
+    s.files.close()
+    s.cancel_empty_trash()
+    s.jobs.stop()
+}
+/// How the person writes dates. The host asks the Mac for it.
+pub fn State.set_calendar(mut s: State, c: kit.CalendarFormat) { s.calendar = c.clone() }
+/// The time now, for "Today". Give it once a minute.
+pub fn State.tick(mut s: State, clock: file_explorer.shared.browser.Clock) { s.files.tick(clock) }
+/// A smart folder is as its file says, without changes that weren't saved.
+priv fn State.current_visit(s: State) -> history.Visit {
+    let spot = if s.smart_folders.shown() is .Some(m) {
+        file_explorer.shared.browser.Location.Search(m.query.clone())
+    } else {
+        s.files.location().to_owned()
+    }
+    history.Visit { location: spot, selected: s.files.selected(), smart_folder: s.smart_folders.shown().to_owned() }
+}
+/// Remembers the way back from here.
+fn State.push_history(mut s: State) {
+    // A search is one step, however many words it had.
+    let stays = !(s.files.location() is .Search(_)) || s.smart_folders.shown() is .Some(_)
+    let from: Option<history.Visit> = if stays { .Some(s.current_visit()) } else { .None }
+    s.history.push(move from)
+}
+/// Goes there. The way back is remembered.
+fn State.go_to(mut s: State, move spot: file_explorer.shared.browser.Location, mut cmds: ui.Cmds<Msg>)
+    needs { file_explorer.shared.browser.Listings } {
+    if spot == s.files.location() {
+        // Its columns may be far from it.
+        if s.files.mode() is .Columns && !s.files.subfolders().is_empty() { s.reload() }
+        return
+    }
+    s.push_history()
+    s.restore_visit(history.Visit { location: move spot, selected: [] }, mut cmds)
+}
+/// Goes there and chooses a file: now, if it is on screen already, or else as soon as it is listed. Going forgets what
+/// was to be chosen, so that comes last.
+fn State.reveal(
+    mut s: State, move spot: file_explorer.shared.browser.Location, path: str, mut cmds: ui.Cmds<Msg>
+) needs { file_explorer.shared.browser.Listings } {
+    s.go_to(move spot, mut cmds)
+    if s.files.item(path) is .Some(_) { return s.files.select_files([path.clone()], cmds.now()) }
+    s.files.select_when_listed([path.clone()])
+}
+fn State.restore_visit(
+    mut s: State, move to: history.Visit, mut cmds: ui.Cmds<Msg>
+) needs { file_explorer.shared.browser.Listings } {
+    let history.Visit { location: spot, selected: chosen, smart_folder: smart } = move to
+    s.search.close()
+    s.smart_folders.set_shown(move smart)
+    s.history.add_recent(spot)
+    s.files.select_when_listed(move chosen)
+    s.show_location(move spot, cmds.now())
+}
+
+/// Handles what happens in it. What it asks for is up to the host.
+pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Vec<block.HostRequest>
+    needs {
+        file_explorer.shared.browser.RequestServices, file_explorer.client.system.QuickLook, file_clipboard.Clipboard
+        file_explorer.client.system.Sharing, file_explorer.client.system.Drags
+        file_explorer.client.view_options.ViewOptionsStore
+    } {
+    let asks = s.handle(move msg, mut cmds)
+    s.files.close_removed_folders()
+    s.sync_view_options(cmds.now())
+    s.files.request_sizes()
+    s.update_quick_look()
+    s.update_open_with(mut cmds)
+    asks
+}
+priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Vec<block.HostRequest>
+    needs {
+        file_explorer.shared.browser.RequestServices, file_explorer.client.system.QuickLook, file_clipboard.Clipboard
+        file_explorer.client.system.Sharing, file_explorer.client.system.Drags
+        file_explorer.client.view_options.ViewOptionsStore
+    } {
+    match move msg {
+        .Resized { view_id: box, width: w } => {
+            s.view_id = box
+            s.width = w
+        }
+        .TakeFocus => if s.pending_focus is .Some(w) {
+            s.pending_focus = .None
+            cmds.focus(s.focus_id(w))
+        }
+        .Sidebar(m) => {
+            let out = cmds.scope({ (move m: sidebar.Msg) -> Msg => .Sidebar(move m) }) { mut c =>
+                s.sidebar.on(move m, mut c)
+            }
+            let .Some(o) = out else { return [] }
+            if o is .Selected { id, .. } && s.sidebar.item_by_id(id) is .Some(at) {
+                s.go_to(at.location, mut cmds)
+            }
+            if o is .OpenedBeside(id) && s.sidebar.item_by_id(id) is .Some(at) && at.location is .Folder(path) {
+                return [.OpenSibling { at: path, front: true }]
+            }
+            if o is .Menu(row) {
+                let m = s.sidebar_menu(row)
+                if !m.is_empty() { cmds.context_menu_at(s.sidebar.nav().menu_id(row), move m) }
+                return []
+            }
+            if o is .Dropped { id, before, .. } { s.sidebar.move_favorite(id, before) }
+            if o is .ActionPressed { id, .. } && s.sidebar.item_by_id(id) is .Some(at) && at.location is .Folder(path) {
+                s.other_requests.push(file_explorer.shared.browser.Opener.eject(path))
+            }
+        }
+        .PreviewDivider(m) => if s.preview_pane.divider.on(m) is .Some(to) {
+            s.preview_pane.width = match to { .To(w) => w, .Reset => DEFAULT_PREVIEW_WIDTH }
+        }
+        .Toolbar(b) => {
+            if b.is_context_menu {
+                cmds.context_menu_at(b.at, s.history_menu(b.command == Command.Back.id()))
+                return []
+            }
+            return s.perform(b.command, mut cmds)
+        }
+        .GoHistory { back, steps } => s.go_history(back, steps, mut cmds)
+        .TitleMenu => {
+            let m = s.title_menu()
+            if !m.is_empty() { cmds.context_menu(move m) }
+        }
+        .Run(command) => return s.perform(command, mut cmds)
+        .Go(spot) => s.go_to(move spot, mut cmds)
+        .Drag(m) => s.on_drag(move m, mut cmds)
+        .Files(m) => return s.on_files_msg(move m, mut cmds)
+        .OpenWith(app) => s.other_requests.push(
+            file_explorer.shared.browser.Opener.open(s.files.selected(), .Some(app))
+        )
+        .QuickLook(l) => return s.on_quick_look(l, mut cmds)
+        .ShareFrom(at) => if std.mem.replace(mut s.is_sharing, false) {
+            let _ = file_explorer.client.system.Sharing.open(s.files.selected(), at)
+        }
+        .DragOver(c) => s.on_drag_over(move c, mut cmds)
+        .Drop(c) => s.drop_incoming(move c, mut cmds)
+        .DragLeft => s.cancel_drop(mut cmds)
+        .SpringLoad(m) => s.on_spring_load(move m, mut cmds)
+        .DragEnded(d) => s.on_drag_ended(d)
+        .OpenWithMenu(m) => s.on_open_with(m, mut cmds)
+        .PathBar(m) => match kit.bars.handle_bar_msg(move m, mut cmds) {
+            .Some(.Item(path)) => if !path.is_empty() && !(s.files.item(path) is .Some(i) && !i.kind.is_folder_like()) {
+                s.go_to(.Folder(move path), mut cmds)
+            }
+            .Some(.Overflow(hidden)) => {
+                let steps = s.path_items()
+                cmds.pull_down(kit.bars.steps_overflow_menu(steps, hidden) { move path => .Go(.Folder(move path)) })
+            }
+            .Some(.Menu(path)) => cmds.context_menu(s.path_item_menu(path))
+            .None => {}
+        }
+        .SidebarAction { path, action } => return s.on_sidebar_action(path, action, mut cmds)
+        .Search(m) => s.on_search(move m, mut cmds)
+        .Jobs(m) => cmds.scope({ (move m: jobs.Msg) -> Msg => .Jobs(move m) }) { mut c => s.jobs.on(m, mut c) }
+        .GoToFolder(m) => {
+            let here = s.files.folder() ?? s.sidebar.standard_folders().home.clone()
+            cmds.scope({ (move m: go_to_folder.Msg) -> Msg => .GoToFolder(move m) }) { mut c =>
+                s.go_to_folder.on(move m, here, mut c)
+            }
+        }
+        .SmartFolders(m) => s.on_smart_folder(move m, mut cmds)
+        .OpenResolved(i) => s.open_resolved(i, mut cmds)
+        .RevealFile(path) => s.reveal_file(path, mut cmds)
+        .ConfirmDeletion(doomed) => s.delete_permanently(doomed)
+        .ConfirmEmptyTrash => s.confirm_empty_trash(mut cmds)
+        .ConfirmExtension { was, name } => s.rename_to(was, name)
+        .Tags(m) => s.on_tags(move m, mut cmds)
+        .Renaming(m) => {
+            let request = cmds.scope({ (move m: renaming.Msg) -> Msg => .Renaming(move m) }) { mut c =>
+                s.batch_rename.on(move m, mut c)
+            }
+            if move request is .Some(w) { s.start_job(w) }
+        }
+    }
+    []
+}
+/// The answer of the alert that named these paths, and never anything else.
+priv fn State.delete_permanently(mut s: State, doomed: file_explorer.shared.browser.ConfirmedDeletion) needs {
+    file_explorer.shared.browser.PermanentDeletion
+} {
+    let title = if doomed.is_trash() { "Empty Trash" } else { "Delete of ${formatting.quoted_names(doomed.paths())}" }
+    let request_id = file_explorer.shared.browser.PermanentDeletion.delete(doomed, title)
+    s.jobs.track(request_id, title, .Select)
+}
+
+/// What Backspace does with exactly these keys held, as in the menus. With any others it does nothing.
+priv fn delete_shortcut(mods: ui.Mods) -> Option<Command> {
+    if !mods.cmd || mods.ctrl { return .None }
+    if mods.shift && mods.opt { return .None }
+    if mods.shift { .Some(.EmptyTrash) } else if mods.opt { .Some(.DeleteImmediately) } else { .Some(.Trash) }
+}
+
+/// Does the command with this name, from a menu, a key or a button.
+pub fn State.run(mut s: State, command: str, mut cmds: ui.Cmds<Msg>) -> Vec<block.HostRequest>
+    needs {
+        file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Opener,
+        file_explorer.client.system.QuickLook
+        file_clipboard.Clipboard, file_explorer.client.view_options.ViewOptionsStore
+    } {
+    let asks = s.perform(command, mut cmds)
+    s.files.close_removed_folders()
+    s.sync_view_options(cmds.now())
+    s.files.request_sizes()
+    s.update_quick_look()
+    s.update_open_with(mut cmds)
+    asks
+}
+priv fn State.perform(mut s: State, command: str, mut cmds: ui.Cmds<Msg>) -> Vec<block.HostRequest>
+    needs {
+        file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Opener,
+        file_explorer.client.system.QuickLook
+        file_clipboard.Clipboard
+    } {
+    match parse_command(command) ?? return [] {
+        .Command(a) => return s.run_command(a, mut cmds)
+        .Sort(by) => s.files.sort(by)
+        .Group(by) => s.files.group(by)
+        .ArrangeIcons(stand) => s.files.arrange_icons(stand)
+        .CleanUpBy(by) => if s.files.mode() is .Icons && s.files.has_free_icons() { s.files.clean_up_by(by) }
+        .ToggleTag(n) => if s.menu_tag_name(n) is .Some(name) { s.toggle_tag(name) }
+        .OpenWith(n) => if s.open_with.app_path(n) is .Some(app) {
+            s.other_requests.push(file_explorer.shared.browser.Opener.open(s.files.selected(), .Some(app)))
+        }
+        .RecentFolder(n) => if n < s.history.recent().len() {
+            s.go_to(.Folder(s.history.recent()[n].clone()), mut cmds)
+        }
+        .ClearRecent => s.history.forget_recent()
+        .EndSearch => {
+            let searched = s.search.start_location() is .Some(_)
+            let last: Option<history.Visit> = if s.smart_folders.shown() is .Some(_) {
+                .Some(s.current_visit())
+            } else if searched {
+                s.history.pop_back()
+            }
+                else { .None }
+            if move last is .Some(to) { s.restore_visit(move to, mut cmds) } else { s.search.close() }
+            s.pending_focus = .Some(.Files)
+        }
+    }
+    []
+}
+/// So many steps back or ahead.
+fn State.go_history(
+    mut s: State, back: bool, steps: u64, mut cmds: ui.Cmds<Msg>
+) needs { file_explorer.shared.browser.Listings } {
+    let here = s.current_visit()
+    if s.history.go(back, steps, here) is .Some(to) { s.restore_visit(move to, mut cmds) }
+}
+/// Asks for the files of the place where it is.
+priv fn State.reload(mut s: State) needs { file_explorer.shared.browser.Listings } {
+    s.files.reload()
+    s.focus_columns()
+}
+/// Shows another place, and marks it in the side bar.
+fn State.show_location(
+    mut s: State, move spot: file_explorer.shared.browser.Location, now: u64
+) needs { file_explorer.shared.browser.Listings } {
+    s.files.set_location(move spot)
+    s.focus_columns()
+    s.update_sidebar(now)
+}
+/// Every column takes the keyboard for itself, so it went with the old ones.
+priv fn State.focus_columns(mut s: State) {
+    if s.files.mode() is .Columns && !(s.files.location() is .Search(_)) { s.pending_focus = .Some(.Files) }
+}
+/// Another view of the same files, with the same ones chosen.
+fn State.show_as(
+    mut s: State, look: file_explorer.client.view_options.ViewMode, now: u64
+) needs { file_explorer.shared.browser.Listings } {
+    let turned = s.files.show_as(look, now)
+    s.after_view_change(turned, now)
+}
+/// Applies the view options of a place that is new here, and saves what was changed in it.
+fn State.sync_view_options(mut s: State, now: u64) needs {
+    file_explorer.shared.browser.Listings, file_explorer.client.view_options.ViewOptionsStore
+} {
+    let turned = s.files.sync_view_options(now)
+    s.after_view_change(turned, now)
+}
+/// The saved view options are known now. The host tells every browser after
+/// `file_explorer.client.view_options.StoreEvent.Loaded`.
+pub fn State.on_view_options_loaded(mut s: State, now: u64) needs {
+    file_explorer.shared.browser.Listings, file_explorer.client.view_options.ViewOptionsStore
+} {
+    let turned = s.files.on_view_options_loaded(now)
+    s.after_view_change(turned, now)
+}
+priv fn State.after_view_change(mut s: State, turned: files.ViewChange, now: u64) {
+    if turned is .None { return }
+    if turned is .Location { s.update_sidebar(now) }
+    s.pending_focus = .Some(.Files)
+}
+
+priv fn State.on_files_msg(mut s: State, move m: files.Msg, mut cmds: ui.Cmds<Msg>) -> Vec<block.HostRequest>
+    needs {
+        file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, file_explorer.client.system.Drags,
+        file_explorer.client.view_options.ViewOptionsStore
+    } {
+    let out = cmds.scope({ (move m: files.Msg) -> Msg => .Files(move m) }) { mut c => s.files.on(move m, mut c) }
+    if move out is .Some(o) { s.on_files_out(move o, mut cmds) } else { [] }
+}
+fn State.on_files_out(mut s: State, move out: files.Out, mut cmds: ui.Cmds<Msg>) -> Vec<block.HostRequest>
+    needs {
+        file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, file_explorer.client.system.Drags
+    } {
+    match move out {
+        .Opened(path) => return s.open([move path], mut cmds)
+        .OpenedInTab(path) => return s.open_in_tab(path, mut cmds)
+        .Menu(on_file) => s.open_menu(on_file, mut cmds)
+        .Renamed(all) => for (path, name) in all { s.rename(path, name, mut cmds) }
+        .Drag(m) => s.on_drag(move m, mut cmds)
+        .Arranged => { let _ = s.drag.carry.take_dropped() }
+        .IconsMoved => {
+            let _ = s.drag.carry.take_dropped()
+            s.drag.dragged_versions = []
+        }
+        .Dropped(row) => s.drop_internal(move row)
+        .SpringOpened(path) => s.go_to(.Folder(move path), mut cmds)
+        .Key { key, mods } => {
+            let a: Option<Command> = match key {
+                .Enter => .Some(.Rename), .Up => .Some(
+                    .EnclosingFolder
+                ), .Down => .Some(.Open), .Space => .Some(.QuickLook)
+                .Backspace => delete_shortcut(mods)
+            }
+            if a is .Some(a) { cmds.send(.Run(a.id())) }
+        }
+    }
+    []
+}
+/// Puts the field for a name over the one that is there.
+fn State.begin_rename(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) {
+    cmds.scope({ (move m: files.Msg) -> Msg => .Files(move m) }) { mut c => s.files.begin_rename(path, mut c) }
+}

@@ -1,0 +1,143 @@
+/// Shells and other programs on pseudo-terminals.
+///
+/// `Shell` is what the app talks to, from the thread that draws. Nothing there waits. `shell.live` runs the
+/// programs, in the server of the app, and `shell.remote` is the client for it.
+namespace shell
+
+/// Raise it with every change of the bytes on the connection. `requests_tests.blood` fails until then.
+pub const PROTOCOL_VERSION: u64 = 1
+/// Both ends send this in the handshake, whichever app they belong to.
+pub const PROTOCOL_NAME: str = "shell"
+
+/// A running program and its terminal.
+@derive(Copy, Eq, Show, bind.Pack) pub struct Id { priv number: u64 }
+/// Whoever counts them never gives one twice.
+pub fn Id.new(number: u64) -> Id { Id { number } }
+pub fn Id.raw(id: Id) -> u64 { id.number }
+
+@derive(Copy, Eq, Show, bind.Pack) pub struct Size { pub cols: u64, pub rows: u64 }
+
+/// What to run. It gets the environment of whoever runs it, `env` on top, and `TERM` for what `terminal` understands.
+@derive(Eq, Show, bind.Pack)
+pub struct Command {
+    /// Empty is the person's own shell, which starts as Terminal starts it.
+    pub program: str = ""
+    pub args: Vec<str> = []
+    /// Where it starts. Empty is where the app runs.
+    pub folder: str = ""
+    pub env: Vec<(str, str)> = []
+}
+
+pub service Shell {
+    /// Starts a program. If that isn't possible, `Event.Failed` says why.
+    fn open(command: Command, size: Size) -> Id
+    /// Types into it. What a program doesn't read waits, up to 16 MB. A piece that would go beyond that is dropped,
+    /// and `Event.InputDropped` says so.
+    fn write(id: Id, text: str)
+    fn resize(id: Id, size: Size)
+    /// Closes the terminal, as closing its window does. A program that doesn't end is killed after a while. What it
+    /// still writes is dropped, but its `Event.Ended` comes.
+    fn close(id: Id)
+    /// Asks what runs in it now, which `Event.Foreground` answers. One that has ended answers nothing.
+    fn query_foreground(id: Id)
+    /// What happened since the last call.
+    fn take_events() -> Vec<ShellEvent>
+}
+
+@derive(Eq, bind.Pack) pub struct ShellEvent { pub id: Id, pub event: Event }
+@derive(Eq, bind.Pack) pub enum Event {
+    /// Bytes for `Terminal.feed`.
+    Output(Vec<u8>)
+    /// The program doesn't read, so this many bytes of what was typed are lost. Let the person hear it.
+    InputDropped(u64)
+    /// Nothing comes after this, nor after the next two.
+    Ended(Exit)
+    Failed(str)
+    /// Whoever ran it is gone, and it with them.
+    ServerLost
+    Foreground(Foreground)
+}
+/// What has the terminal now.
+@derive(Eq, Show, bind.Pack)
+pub struct Foreground {
+    /// The program that was started, such as the shell, runs another one.
+    pub is_busy: bool = false
+    /// The name of the program that is in front. Empty when nobody knows.
+    pub program: str = ""
+    /// The folder that the program that was started is in. Empty when nobody knows.
+    pub folder: str = ""
+}
+@derive(Copy, Eq, Show, bind.Pack) pub enum Exit { Code(u32), Signal(u32), Unknown }
+
+/// What someone asked of the service.
+@derive(Eq, Show, bind.Pack)
+pub enum Request {
+    Open { id: Id, command: Command, size: Size }
+    Write { id: Id, text: str }
+    Resize { id: Id, size: Size }
+    Close(Id)
+    QueryForeground(Id)
+}
+
+/// Both directions between the app and the programs.
+pub struct Mailbox {
+    priv last_id: u64 = 0
+    /// The task takes it at once, whatever the programs do.
+    priv requests: Vec<Request> = []
+    priv events: Vec<ShellEvent> = []
+    /// How many bytes of output nobody took yet, of each program that has some.
+    priv unread_bytes: Vec<(Id, u64)> = []
+}
+pub fn Mailbox.new() -> Mailbox { Mailbox {} }
+/// One whose ids go on after `last_id`, so that they aren't those of an earlier one.
+pub fn Mailbox.with_last_id(last_id: u64) -> Mailbox { Mailbox { last_id } }
+pub fn Mailbox.open(mut b: Mailbox, command: Command, size: Size) -> Id {
+    b.last_id += 1
+    let id = Id { number: b.last_id }
+    b.requests.push(.Open { id, command: command.clone(), size })
+    id
+}
+/// Of sizes that follow each other, as while someone drags a window's edge, only the last counts.
+pub fn Mailbox.push_request(mut b: Mailbox, move request: Request) {
+    let n = b.requests.len()
+    if request is .Resize { id, .. } && n > 0 && b.requests[n - 1] is .Resize { id: before, .. } && before == id {
+        b.requests[n - 1] = move request
+    } else { b.requests.push(move request) }
+}
+/// What was asked since the last call.
+pub fn Mailbox.take_requests(mut b: Mailbox) -> Vec<Request> { std.mem.replace(mut b.requests, []) }
+/// A program that prints line by line makes thousands of small pieces, which go together up to this.
+priv const MAX_MERGED_OUTPUT_BYTES: u64 = 65_536
+/// Adds an event. Whether that's the first since the last `take_events`.
+pub fn Mailbox.push_event(mut b: Mailbox, id: Id, move event: Event) -> bool {
+    let n = b.events.len()
+    if event is .Output(bytes) {
+        if b.unread_bytes.find_index({ u => u.0 == id }) is .Some(i) { b.unread_bytes[i].1 += bytes.len() } else {
+            b.unread_bytes.push((id, bytes.len()))
+        }
+        if n > 0 && b.events[n - 1].id == id && b.events[n - 1].event is .Output(
+            before
+        ) && before.len() < MAX_MERGED_OUTPUT_BYTES {
+            let whole = match move (try b.events.pop()) {
+                .Ok(ShellEvent { event: .Output(before), .. }) => move before
+                _ => []
+            }
+            whole.append_copy(bytes)
+            b.events.push(ShellEvent { id, event: .Output(move whole) })
+            return false
+        }
+    }
+    b.events.push(ShellEvent { id, event: move event })
+    n == 0
+}
+pub fn Mailbox.take_events(mut b: Mailbox) -> Vec<ShellEvent> {
+    b.unread_bytes.clear()
+    std.mem.replace(mut b.events, [])
+}
+
+/// How many bytes of output of this program nobody took yet.
+pub fn Mailbox.unread_bytes(b: Mailbox, id: Id) -> u64 {
+    if b.unread_bytes.find_index({ u => u.0 == id }) is .Some(i) { b.unread_bytes[i].1 } else { 0 }
+}
+/// The programs with at least so many bytes that nobody took yet.
+pub fn Mailbox.ids_with_unread(b: Mailbox, most: u64) -> Vec<Id> { [u.0 for u in b.unread_bytes if u.1 >= most] }

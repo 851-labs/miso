@@ -1,0 +1,91 @@
+/// The search of a project over a channel, as the definitions have it. Its server starts with the first search.
+namespace miso_text.client.connection
+
+pub fn search_channel() -> (
+    worker.ClientEnd<miso_text.shared.search.Request, miso_text.shared.search.Response>
+    std.sync.Channel<worker.WorkerEnd<miso_text.shared.search.Request, miso_text.shared.search.Response>>
+) { worker.open<miso_text.shared.search.Request, miso_text.shared.search.Response>() }
+
+pub struct SearchClient {
+    priv client_end: worker.ClientEnd<miso_text.shared.search.Request, miso_text.shared.search.Response>
+    priv last_request_id: u64 = 0
+}
+pub fn SearchClient.new(
+    client_end: worker.ClientEnd<miso_text.shared.search.Request, miso_text.shared.search.Response>
+) -> SearchClient { SearchClient { client_end: client_end.clone() } }
+priv fn SearchClient.send(mut a: SearchClient, move body: miso_text.shared.search.RequestBody) -> core.RequestId {
+    a.last_request_id += 1
+    let request_id = core.RequestId.new(a.last_request_id)
+    a.client_end.send(miso_text.shared.search.Request { request_id, body: move body }, { late =>
+        miso_text.shared.search.Response { request_id: late.request_id, event: .Failed }
+    })
+    request_id
+}
+pub layer ProjectSearch(client: view Mutex<SearchClient>): miso_text.shared.search.ProjectSearch {
+    fn search(request: miso_text.shared.search.SearchRequest) -> core.RequestId {
+        client.with { mut a => a.send(.Search(request.clone())) }
+    }
+    fn stop() { client.with { mut a => let _ = a.send(.Stop) } }
+    fn take_responses() -> Vec<miso_text.shared.search.Response> { client.with { mut a => a.client_end.take_events() } }
+}
+
+/// The handshake with the process that searches.
+pub fn search_handshake() -> remote.Hello {
+    remote.Hello {
+        protocol: miso_text.shared.search.PROTOCOL_VERSION, app: miso_text.shared.search.PROTOCOL_NAME, version: ""
+    }
+}
+/// The last search, and whether it still runs. Nothing is searched again by itself: a file that ends the server would
+/// end the next one too.
+priv struct SearchReconnectState { request_id: core.RequestId = core.RequestId.new(0), is_running: bool = false }
+impl remote.ReconnectState<
+    miso_text.shared.search.Request, miso_text.shared.search.Response
+> for SearchReconnectState {
+    fn on_sent(mut b: Self, job: miso_text.shared.search.Request) {
+        b.is_running = job.body is .Search(_)
+        b.request_id = if b.is_running { job.request_id } else { .new(0) }
+    }
+    fn on_event(mut b: Self, event: miso_text.shared.search.Response) {
+        if event.request_id == b.request_id && event.event is .Finished(_) { b.is_running = false }
+    }
+    fn reject_unsent(
+        mut b: Self, job: miso_text.shared.search.Request, reason: remote.RequestError
+    ) -> Vec<miso_text.shared.search.Response> {
+        if job.body is .Search(_) {
+            [miso_text.shared.search.Response { request_id: job.request_id, event: .Failed }]
+        } else { [] }
+    }
+    fn fail_all(mut b: Self, reason: remote.RequestError) -> Vec<miso_text.shared.search.Response> {
+        if b.request_id == core.RequestId.new(0) { return [] }
+        let request_id = b.request_id
+        // Nobody notices changes any more, so what was found counts as old.
+        let event: miso_text.shared.search.Event = if b.is_running { .Failed } else { .Changed }
+        b = SearchReconnectState {}
+        [miso_text.shared.search.Response { request_id, event: move event }]
+    }
+    fn jobs_after_reconnect(b: Self) -> Vec<miso_text.shared.search.Request> { [] }
+}
+/// Passes on what comes through the channel until it is closed. `program` is started when there is something to search,
+/// so `first` can stay empty.
+pub fn run_search_proxy(
+    worker_end: std.sync.Channel<worker.WorkerEnd<miso_text.shared.search.Request, miso_text.shared.search.Response>>
+    program: remote.Program, first: std.sync.Channel<remote.Connection>
+) needs { remote.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    remote.run_proxy_worker(worker_end, program, search_handshake(), first, SearchReconnectState {})
+}
+
+test "a lost server ends the search that runs, and makes old what was found" {
+    let b = SearchReconnectState {}
+    assert b.fail_all(.Disconnected).is_empty()
+    let search = miso_text.shared.search.Request {
+        request_id: .new(1), body: .Search(miso_text.shared.search.SearchRequest { root: "/p", text: "a" })
+    }
+    b.on_sent(search)
+    assert b.fail_all(.Disconnected)[0].event is .Failed && b.fail_all(.Disconnected).is_empty()
+    b.on_sent(search)
+    b.on_event(miso_text.shared.search.Response { request_id: .new(1), event: .Finished(.Nothing) })
+    assert b.fail_all(.Disconnected)[0].event is .Changed && b.jobs_after_reconnect().is_empty()
+    b.on_sent(search)
+    b.on_sent(miso_text.shared.search.Request { request_id: .new(2), body: .Stop })
+    assert b.fail_all(.Disconnected).is_empty() && b.reject_unsent(search, .Disconnected)[0].event is .Failed
+}

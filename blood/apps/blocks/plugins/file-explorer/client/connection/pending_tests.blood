@@ -1,0 +1,79 @@
+/// The answer to each request when the server is lost, or never got it.
+namespace file_explorer.client.connection
+
+priv fn asked(n: u64, ask: file_explorer.shared.browser.RequestBody) -> file_explorer.shared.browser.Request {
+    file_explorer.shared.browser.Request { request_id: .new(n), body: ask.clone() }
+}
+priv fn told(all: Vec<file_explorer.shared.browser.ServerMessage>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in all {
+        let who = if h.request_id is .Some(t) { "${t.number}" } else { "all" }
+        out.push(match h.event {
+            .Failed { path, reason } => "$who failed $path $reason"
+            .JobFinished(o) => "$who finished ${std.text.join(["${t.path} ${t.reason}" for t in o.errors], ", ")}"
+            .Listed { .. } | .Changed { .. } | .Sorted(_) | .FolderMoved(_) | .VolumeSpace(_) | .Progress(_)
+            | .ConflictFound(_) | .Resolved(_) | .Details(_) | .SmartFolder(_) | .SizeCalculated { .. } | .Opened
+            | .Ejected | .Apps(_) | .Sidebar { .. }
+            | .JobReassigned(_) => "$who other"
+        })
+    }
+    out
+}
+test "every pending request gets an answer when the backend is lost, and only listings are requested again" {
+    let p = Pending.new()
+    let order = file_explorer.shared.browser.SortOptions {}
+    let sorted = file_explorer.shared.browser.SortOptions { by: .Size }
+    p.on_sent(asked(1, .OpenListing { location: .Folder("/h"), order }))
+    p.on_sent(asked(2, .OpenListing { location: .Folder("/h/gone"), order }))
+    p.on_sent(asked(3, .OpenListing { location: .Recents, order }))
+    p.on_sent(asked(0, .SortListing { listing: .new(1), order: sorted }))
+    p.on_sent(asked(0, .CloseListing(.new(3))))
+    p.on_sent(asked(0, .WatchSidebar))
+    p.on_sent(asked(4, .StartJob { action: .Trash(["/h/a"]), expected_files: [], title: "" }))
+    p.on_sent(asked(5, .StartJob { action: .Trash(["/h/b"]), expected_files: [], title: "" }))
+    p.on_sent(asked(6, .Open { paths: ["/h/a"], app: .None }))
+    p.on_sent(asked(7, .Details("/h/a")))
+    p.on_sent(asked(8, .Details("/h/b")))
+    p.on_event(file_explorer.shared.browser.response(.new(1), .FolderMoved("/i")))
+    p.on_event(file_explorer.shared.browser.failure(.new(2), "/h/gone", .VolumeGone))
+    let end = file_explorer.shared.browser.Outcome { can_undo: true }
+    p.on_event(file_explorer.shared.browser.response(.new(4), .JobFinished(move end)))
+    let item = file_explorer.shared.browser.Item { path: "/h/a", title: "a" }
+    p.on_event(file_explorer.shared.browser.response(.new(7), .Resolved(move item)))
+    assert told(p.fail_all(.Disconnected)) == [
+        "1 failed /i FileErrorKind.ServerLost", "6 failed /h/a FileErrorKind.ServerLost"
+        "8 failed /h/b FileErrorKind.ServerLost", "5 finished  FileErrorKind.OutcomeUnknown"
+    ]
+    assert p.jobs_after_reconnect() == [
+        asked(1, .OpenListing { location: .Folder("/i"), order: sorted }), asked(0, .WatchSidebar)
+    ]
+    // What is asked again is only there once, and nothing is answered twice.
+    for a in p.jobs_after_reconnect() { p.on_sent(a) }
+    assert told(p.fail_all(.Disconnected)) == ["1 failed /i FileErrorKind.ServerLost"]
+}
+priv fn refused_as(mut p: Pending, a: file_explorer.shared.browser.Request, reason: remote.RequestError) -> Vec<str> {
+    told(p.reject_unsent(a, reason))
+}
+test "what was never sent is answered as not begun, and a listing comes back later" {
+    let p = Pending.new()
+    let order = file_explorer.shared.browser.SortOptions {}
+    assert refused_as(
+        mut p, asked(1, .OpenListing { location: .Folder("/h"), order }), .Disconnected
+    ) == ["1 failed /h FileErrorKind.ServerLost"]
+    assert refused_as(
+        mut p, asked(2, .StartJob { action: .Trash(["/h/a"]), expected_files: [], title: "" }), .Disconnected
+    ) == ["2 finished  FileErrorKind.ServerLost"]
+    assert refused_as(
+        mut p, asked(3, .Details("/h/a")), .VersionMismatch) == ["3 failed /h/a FileErrorKind.VersionMismatch"]
+    assert refused_as(
+        mut p, asked(4, .StartJob { action: .Trash(["/h/a"]), expected_files: [], title: "" }), .TooLong
+    ) == ["4 finished  FileErrorKind.TooManyRequests"]
+    assert refused_as(
+        mut p, asked(0, .AnswerConflict { job: .new(5), choice: .Skip, all: false }), .Disconnected
+    ) == ["5 failed  FileErrorKind.ServerLost"]
+    assert refused_as(mut p, asked(0, .SetFavorites(["/h"])), .Disconnected) == ["all failed  FileErrorKind.ServerLost"]
+    assert refused_as(mut p, asked(0, .StopJob(.new(5))), .Disconnected) == []
+    assert p.jobs_after_reconnect() == [
+        asked(1, .OpenListing { location: .Folder("/h"), order })
+    ] && p.fail_all(.Disconnected).len() == 1
+}

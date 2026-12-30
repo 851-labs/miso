@@ -1,0 +1,186 @@
+/// Reads the drawings of Material Icon Theme, which move, turn and scale their shapes and have colors of their own.
+namespace tools.icons
+
+/// Everything is drawn on this grid, whatever grid the original has.
+const GRID: f64 = 32.0
+
+/// a b c d e f, as SVG has them.
+@derive(Copy) struct Matrix { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }
+priv fn matrix(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Matrix { Matrix { a, b, c, d, e, f } }
+/// First the other one, then this one.
+fn Matrix.compose(m: Matrix, o: Matrix) -> Matrix {
+    let (x, y, to) = (m.map_direction(o.a, o.b), m.map_direction(o.c, o.d), m.map_point(point(o.e, o.f)))
+    matrix(x.x, x.y, y.x, y.y, to.x, to.y)
+}
+priv fn Matrix.map_direction(m: Matrix, x: f64, y: f64) -> Point {
+    point(m.a * x + m.c * y, m.b * x + m.d * y)
+}
+priv fn Matrix.map_point(m: Matrix, p: Point) -> Point {
+    point(m.a * p.x + m.c * p.y + m.e, m.b * p.x + m.d * p.y + m.f)
+}
+/// What a `transform` says, after `points`.
+priv fn apply_transform(to: Matrix, text: Option<str>) -> Matrix fails { DrawError } {
+    let .Some(all) = text else { return to }
+    let out = to
+    for one in all.split(")") {
+        if one.trim().is_empty() { continue }
+        let call = std.text.split_once(one, "(") ?? fail DrawError { reason: "$all is no transform" }
+        let n = numbers(call.after)?
+        let what = std.text.trim_matches(call.before, " ,\n\t")
+        let next = match what {
+            "matrix" if n.len() == 6 => matrix(n[0], n[1], n[2], n[3], n[4], n[5]),
+            "translate" if !n.is_empty() => matrix(1.0, 0.0, 0.0, 1.0, n[0], n.get_cloned(1) ?? 0.0),
+            "scale" if !n.is_empty() => matrix(n[0], 0.0, 0.0, n[n.len() - 1], 0.0, 0.0),
+            "rotate" if n.len() == 1 => {
+                let (sin, cos) = std.f64.sin_cos(n[0] * std.f64.PI / 180.0)
+                matrix(cos, sin, -sin, cos, 0.0, 0.0)
+            },
+            _ => fail DrawError { reason: "this can’t do $one)" },
+        }
+        out = out.compose(next)
+    }
+    out
+}
+
+/// #abc or #aabbcc.
+fn color(text: str) -> u32 fails { DrawError } {
+    let long = text[0..std.num.min(text.len(), 1)].clone()
+    for i in 1..text.len() { long.push(text[i..i + 1].clone().repeat(if text.len() == 4 { 2 } else { 1 })) }
+    let bytes: [u8; 3] = [0, 0, 0]
+    ensure(long.len() == 7 && long.starts_with("#"), "$text is no color")?
+    std.enc.hex_decode(long[1..7], mut bytes[..]) ?? fail DrawError { reason: "$text is no color" }
+    std.bytes.load_u24_be(bytes, 0)
+}
+/// Points that a shape goes through, close enough together for its box.
+priv fn sampled_points(shape: [PathCommand]) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for s in shape {
+        if s.letter == "C" {
+            out.append_move(along(out[out.len() - 1], s.points, 16))
+        } else { out.append_copy(s.points) }
+    }
+    out
+}
+priv fn gradient_of(n: Node, shape: [PathCommand], place: Matrix) -> LinearGradient
+    fails { DrawError }
+{
+    let from = point(n.number("x1")?, n.number("y1")?)
+    let way = point(n.number("x2", 1.0)?, n.number("y2")?).minus(from)
+    let to = place
+    if !n.is("gradientUnits", "userSpaceOnUse") {
+        let (low, high) = box_of(sampled_points(shape))
+        to = to.compose(matrix(high.x - low.x, 0.0, 0.0, high.y - low.y, low.x, low.y))
+    }
+    to = apply_transform(to, n.get("gradientTransform"))?
+    // How fast the gradient goes on across and down the grid. Its lines of one color stay straight through every
+    // matrix, but no longer at a right angle to the line from start to end, so the end is a new one.
+    let (length, area) = (way.x * way.x + way.y * way.y, to.a * to.d - to.b * to.c)
+    let g = way.scale(1.0 / length)
+    let across = point((g.x * to.d - g.y * to.b) / area, (g.y * to.a - g.x * to.c) / area)
+    let start = to.map_point(from)
+    let end = start.plus(across.scale(1.0 / (across.x * across.x + across.y * across.y)))
+    let stops: Vec<(f64, u32)> = []
+    for s in n.children {
+        ensure(s.number("stop-opacity", 1.0)? == 1.0, "a color of a gradient is let through")?
+        let at = s.get("offset") ?? "0"
+        let where_to = if (try at.strip_suffix("%")) is .Ok(percent) { numbers(percent)?[0] / 100.0 } else {
+            s.number("offset")?
+        }
+        stops.push((where_to, color(s.get("stop-color") ?? "")?))
+    }
+    ensure(stops.len() >= 2 && stops.len() <= 8, "a gradient has ${stops.len()} colors")?
+    LinearGradient { start, end, stops }
+}
+/// The band along a path. Each piece goes around the same way, so where they lie over one another stays full.
+priv fn stroke_outline(shape: [PathCommand], half: f64) -> Vec<PathCommand> {
+    let out: Vec<PathCommand> = []
+    let (here, start) = (point(0.0, 0.0), point(0.0, 0.0))
+    for s in shape {
+        if s.letter == "M" {
+            here = s.points[0]
+            start = here
+            continue
+        }
+        let way: Vec<Point> = match s.letter { "C" => along(here, s.points, 10), "Z" => [start], _ => s.points.clone() }
+        for to in way {
+            let far = here.distance(to)
+            if far > 0.0 {
+                let side = point((to.y - here.y) / far * half, (here.x - to.x) / far * half)
+                out.push(move_to(here.plus(side)))
+                for p in [to.plus(side), to.minus(side), here.minus(side)] { out.push(line_to(p)) }
+                out.push(close())
+            }
+            here = to
+        }
+    }
+    out
+}
+
+/// What an element takes from those around it.
+@derive(Copy) struct InheritedStyle { to: Matrix, cover: f64, fill: view str, even_odd: bool }
+/// The layers of a drawing.
+fn material_layers(svg: str) -> Vec<Layer> fails { DrawError } {
+    let root = Node.read(svg)?
+    let grid = numbers(root.get("viewBox") ?? "")?
+    ensure(grid.len() == 4, "an icon has no grid")?
+    let scale = GRID / std.f64.max(grid[2], grid[3])
+    let whole = matrix(scale, 0.0, 0.0, scale,
+        GRID / 2.0 - (grid[0] + grid[2] / 2.0) * scale, GRID / 2.0 - (grid[1] + grid[3] / 2.0) * scale)
+    let out: Vec<Layer> = []
+    add_material_layers(root, root, InheritedStyle { to: whole, cover: 1.0, fill: "#000", even_odd: false }, mut out)?
+    out
+}
+priv fn add_material_layers(n: Node, root: Node, around: InheritedStyle, mut out: Vec<Layer>)
+    fails { DrawError }
+{
+    if n.tag == "defs" || n.tag == "linearGradient" || n.tag == "title" { return }
+    let holds = n.tag == "svg" || n.tag == "g" || n.tag == "use"
+    // A group that is let through as a whole isn't the same as each of its shapes.
+    ensure(if holds { n.get("opacity") is .None } else { n.children.is_empty() }, "this can’t draw such a ${n.tag}")?
+    let to = apply_transform(around.to, n.get("transform"))?
+    let fill = n.get("fill") ?? around.fill.clone()
+    let even_odd = if n.get("fill-rule") is .Some(rule) { rule == "evenodd" } else { around.even_odd }
+    let cover = around.cover * n.number("opacity", 1.0)?
+    if n.tag == "use" {
+        let link = n.get("href") ?? n.get("xlink:href") ?? "#"
+        let target = root.find_by_id(link[1..link.len()]) ?? fail DrawError { reason: "an icon has no $link" }
+        let place = to.compose(matrix(1.0, 0.0, 0.0, 1.0, n.number("x")?, n.number("y")?))
+        add_material_layers(target, root, InheritedStyle { to: place, cover, fill, even_odd }, mut out)?
+        return
+    }
+    if !holds {
+        let shape = path(path_of(n)?)?
+        let part = percent(cover * n.number("fill-opacity", 1.0)?)
+        if fill != "none" && part > 0 {
+            let ink = if fill.starts_with("url(#") {
+                let id = fill[5..fill.len() - 1]
+                ensure(part == 100, "what fades is let through")?
+                let gradient = root.find_by_id(id) ?? fail DrawError { reason: "an icon has no $id" }
+                Fill.Gradient(gradient_of(gradient, shape, to)?)
+            } else { Fill.Color(color(fill)?) }
+            out.push(Layer { shape: map_points(shape) { p => to.map_point(p) }, cover: part, even_odd, ink })
+        }
+        let stroke = n.get("stroke") ?? "none"
+        if stroke != "none" {
+            let band = stroke_outline(shape, n.number("stroke-width", 1.0)? / 2.0)
+            out.push(Layer {
+                shape: map_points(band) { p => to.map_point(p) }, cover: percent(cover), ink: .Color(color(stroke)?)
+            })
+        }
+    }
+    for i in n.children { add_material_layers(i, root, InheritedStyle { to, cover, fill, even_odd }, mut out)? }
+}
+
+test "a shape is where its groups and its own transform put it" {
+    let all = material_layers("<svg viewBox=\"0 0 16 16\"><g transform=\"translate(2)\" fill=\"#f00\"><path transform=\"scale(2 3)\" d=\"M1 1H2\"/></g></svg>")?
+    assert all[0].shape == path("M8 6H12")? && all[0].ink == .Color(0xff0000)
+}
+test "a short color is each of its digits twice" {
+    assert color("#1aF")? == 0x11aaff && color("#102030")? == 0x102030
+    for wrong in ["red", "#12", "#12345g", ""] { assert (try color(wrong)) is .Err(_) }
+}
+test "a gradient in the units of its shape reaches over the box of it" {
+    let all = material_layers("<svg viewBox=\"0 0 32 32\"><path fill=\"url(#a)\" d=\"M4 0H12V8H4Z\"/><linearGradient id=\"a\"><stop stop-color=\"#000\"/><stop offset=\"100%\" stop-color=\"#fff\"/></linearGradient></svg>")?
+    let fade = LinearGradient { start: point(4.0, 0.0), end: point(12.0, 0.0), stops: [(0.0, 0), (1.0, 0xffffff)] }
+    assert all[0].ink == .Gradient(fade)
+}

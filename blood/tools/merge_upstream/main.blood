@@ -1,0 +1,183 @@
+/// Merges a newer Blood release into our changed copies of pkg/ui and pkg/abi.
+///
+///     sh scripts/tool.sh merge_upstream CLONE FROM TO [--write]
+///
+/// CLONE is a git clone of github.com/anomalyco/blood that has both tags, such as v0.0.26 and v0.0.27. Without
+/// --write it only reports. It ends with what the tables of our own files in docs/ENGINE.md have wrong.
+/// docs/ENGINE.md has the whole procedure.
+namespace tools.merge_upstream
+
+priv const USAGE: str = "Usage: merge_upstream CLONE FROM TO [--write], see docs/ENGINE.md"
+/// More than this isn't a number of conflicts but a failure of git.
+priv const MAX_CONFLICTS: u8 = 127
+
+@derive(Eq, Show) struct MergeError { reason: str }
+
+/// `temp_folder` is for the versions of the file that is merged.
+struct Merge { root: str, clone_folder: str, temp_folder: str, should_write: bool }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let words = tools.common.args()
+        let given = [w.clone() for w in words if !w.starts_with("-")]
+        let writes = words.contains("--write")
+        if given.len() != 3 || words.len() != given.len() + (if writes { 1 } else { 0 }) {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let folder = std.r#test.TempDir.with_prefix("merge-upstream") catch { e =>
+            return tools.common.print_error("$e")
+        }
+        let root = tools.common.root()
+        let m = Merge { root, clone_folder: given[0].clone(), temp_folder: folder.path().clone(), should_write: writes }
+        let result = try m.run(given[1], given[2])
+        // What stays of it is in a folder that the system clears.
+        let _ = try folder.close()
+        if result is .Err(e) { return tools.common.print_error(e.reason) }
+        0
+    }
+}
+priv fn print_line(line: str) needs { std.sys.Stdio } fails { MergeError } {
+    std.sys.Stdio.write_out("$line\n") catch { e => fail MergeError { reason: "$e" } }
+}
+/// These come from the merged shaders, by pkg/ui/mac/build-metallib.sh.
+priv fn is_built(path: str) -> bool { path is "pkg/ui/mac/shaders.metallib" | "pkg/ui/mac/shaders_metallib.inc" }
+
+priv fn Merge.run(
+    m: Merge, from: str, to: str
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MergeError } {
+    let (old, new) = (m.files_at(from)?, m.files_at(to)?)
+    let held = m.our_files()?
+    let is_held = Set.new<str>()
+    for path in held { let _ = is_held.insert(path.clone()) }
+    let moved = renames(
+        m.git(["diff", "-M45%", "--diff-filter=R", "--name-status", from.clone(), to.clone(), "--"])?, is_held
+    )
+    for path in held {
+        if !old.contains(path) && !new.contains(path) { print_line("only ours    $path")? }
+    }
+    for path in held {
+        let before = old.get_cloned(path) ?? continue
+        let target = moved.get_cloned(path) ?? path.clone()
+        let .Some(after) = new.get_cloned(target) else {
+            print_line("gone upstream  $path")?
+            continue
+        }
+        if before == after && target == path { continue }
+        if is_built(path) {
+            print_line("build again  $path")?
+            continue
+        }
+        let conflicts = m.merge(path, before, after)?
+        let what = if conflicts > 0 { pad_right("$conflicts conflicts") } else { pad_right("merged") }
+        print_line("$what $path${if target == path { "" } else { " -> $target" }}")?
+        if m.should_write { m.write_merged(path, target)? }
+    }
+    let arrived = Set.new<str>()
+    for path in moved.values_view() { let _ = arrived.insert(path.clone()) }
+    let paths = [p.clone() for p in new.keys_view()]
+    paths.sort()
+    for path in paths {
+        if old.contains(path) || arrived.contains(path) { continue }
+        print_line("${pad_right(if is_held.contains(path) { "both added" } else { "new upstream" })} $path")?
+    }
+    if m.should_write {
+        tools.engine_files.write_upstream_list(m.root, paths) catch { e => fail MergeError { reason: "$e" } }
+    }
+    for wrong in tools.engine_files.check_guide_with(m.root, paths) { print_line(wrong)? }
+}
+priv fn pad_right(word: str) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, word, 12, std.text.Char(' '))
+    out
+}
+
+/// What git says about both packages.
+priv fn Merge.git(m: Merge, words: [str]) -> str needs { std.sys.Process } fails { MergeError } {
+    let args: Vec<str> = ["-C", m.clone_folder.clone()]
+    for w in words { args.push(w.clone()) }
+    args.append_cloned(tools.engine_files.packages())
+    output_or_error(tools.common.run("git", args))?
+}
+priv fn output_or_error(r: tools.common.ProcessResult) -> str fails { MergeError } {
+    if !r.is_success { fail MergeError { reason: "git: ${r.stderr.trim()}" } }
+    r.stdout.clone()
+}
+/// The files that git has of ours, sorted.
+priv fn Merge.our_files(m: Merge) -> Vec<str> needs { std.sys.Process } fails { MergeError } {
+    let args: Vec<str> = ["ls-files"]
+    args.append_cloned(tools.engine_files.packages())
+    let out = output_or_error(tools.common.run("git", args, m.root))?.lines()
+    out.sort()
+    out
+}
+/// Path to blob id, so unchanged files need no reading.
+priv fn Merge.files_at(m: Merge, tag: str) -> Map<str, str> needs { std.sys.Process } fails { MergeError } {
+    let out = Map.new<str, str>()
+    for line in m.git(["ls-tree", "-r", tag.clone()])?.lines() {
+        let halves = line.split("\t")
+        if halves.len() == 2 { out.insert(halves[1].clone(), halves[0].split(" ")[2].clone()) }
+    }
+    out
+}
+/// Where upstream moved files that we hold to a path that we don't, from the old path to the new one.
+priv fn renames(said: str, held: Set<str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for line in said.lines() {
+        let row = line.split("\t")
+        if row.len() == 3 && held.contains(row[1]) && !held.contains(row[2]) {
+            out.insert(row[1].clone(), row[2].clone())
+        }
+    }
+    out
+}
+
+/// Runs git with its words going to a file, because a file needn't be text.
+priv fn run_to_file(args: [str], file: str) -> std.sys.Output needs { std.sys.Process } fails { MergeError } {
+    let c = std.sys.command("git")
+    for a in args { c.args.push(a.clone()) }
+    c.stdout = .File { path: file.clone() }
+    std.sys.Process.run_status(c) catch {
+        std.sys.IoError { kind, .. } => fail MergeError { reason: "git can't run: $kind" }
+    }
+}
+priv fn Merge.write_blob(m: Merge, id: str, file: str) needs { std.sys.Process } fails { MergeError } {
+    let o = run_to_file(["-C", m.clone_folder.clone(), "cat-file", "blob", id.clone()], file)?
+    if !(o.status is .Code(0)) { fail MergeError { reason: "git: ${o.stderr.trim()}" } }
+}
+/// The three-way merge into the file `merged`, and its number of conflicts.
+priv fn Merge.merge(m: Merge, path: str, before: str, after: str) -> u8 needs { std.sys.Process } fails { MergeError } {
+    let (base, theirs) = ("${m.temp_folder}/base", "${m.temp_folder}/theirs")
+    m.write_blob(before, base)?
+    m.write_blob(after, theirs)?
+    let labels: Vec<str> = ["-L", "ours", "-L", "base", "-L", "upstream"]
+    let args: Vec<str> = ["merge-file", "-p", "--diff3"]
+    args.append_move(move labels)
+    args.append_cloned(["${m.root}/$path", base, theirs])
+    let o = run_to_file(args, "${m.temp_folder}/merged")?
+    match o.status {
+        .Code(n) if n <= MAX_CONFLICTS => n
+        _ => fail MergeError { reason: "git: ${o.stderr.trim()}" }
+    }
+}
+/// Writes what `merge` made to its place upstream.
+priv fn Merge.write_merged(m: Merge, path: str, target: str) needs { std.sys.Fs } fails { MergeError } {
+    let to = "${m.root}/$target"
+    try {
+        let merged = std.sys.Fs.read("${m.temp_folder}/merged")?
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? m.root)?
+        // It keeps the mode of a file that is there.
+        let fd = std.sys.Fs.open(to, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, merged)?
+        if target != path { std.sys.Fs.remove("${m.root}/$path")? }
+    } catch { std.sys.IoError { kind, path } => fail MergeError { reason: "$path: $kind" } }
+}
+
+test "only a file that we hold moves, and only to a place that is free" {
+    let held = Set.new<str>()
+    for p in ["a", "b", "taken"] { let _ = held.insert(p.clone()) }
+    let all = renames("R100\ta\tdeep/a\nR060\tb\ttaken\nR050\tnot-ours\tx\n", held)
+    assert all.len() == 1
+    assert all.get_cloned("a") == .Some("deep/a")
+}

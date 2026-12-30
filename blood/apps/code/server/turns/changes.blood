@@ -1,0 +1,119 @@
+/// What each turn changed in its folder: it is found out around the turn, and windows can see and undo it.
+namespace miso_code.server.turns
+
+/// The folder as it was before a turn, or why nobody knows.
+priv enum FolderBefore {
+    Snapshot { store: miso_code.server.changes.SnapshotStore, snapshot: miso_code.server.changes.Snapshot }
+    Unknown(str)
+}
+/// Who waits longer than this for an agent to begin is told why.
+priv const PROGRESS_DELAY_MS: u64 = 400
+/// Looks at the folder before the agent begins. The first time all of it is read, and later only what is new.
+fn snapshot_before_turn(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, turn: miso_code.server.state.TurnJob, data: str
+    home: str
+) -> FolderBefore needs { std.sys.Fs, std.sys.Process, std.sys.Clock, miso_code.server.state.Signals } {
+    let started_at_ms = worker.now_ms()
+    let is_told = std.sync.Atomic.new<bool>(false)
+    let done = try {
+        let store = miso_code.server.changes.open(data, turn.request.folder, home, turn.env)?
+        let before = store.snapshot_before_turn { =>
+            if !is_told.load(.SeqCst) && worker.now_ms() - started_at_ms > PROGRESS_DELAY_MS {
+                is_told.store(true, .SeqCst)
+                miso_code.server.state.apply_output(
+                    server, turn.run_id, [miso_code.server.harness.HarnessOutput { events: [.ReadingFolder(true)] }]
+                )
+            }
+            miso_code.server.state.is_wanted(server, turn.run_id)
+        }?
+        FolderBefore.Snapshot { store, snapshot: before }
+    }
+    if is_told.load(.SeqCst) {
+        miso_code.server.state.apply_output(
+            server, turn.run_id, [miso_code.server.harness.HarnessOutput { events: [.ReadingFolder(false)] }]
+        )
+    }
+    match move done { .Ok(before) => move before, .Err(e) => .Unknown(e.reason) }
+}
+
+/// The folder as an earlier server saw it before this turn. That needs what the login shell says, for git.
+fn restore_snapshot(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, info: ResumeInfo, data: str, home: str
+) -> FolderBefore needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let before = miso_code.server.changes.Snapshot.from_json(info.snapshot) ?? return .Unknown(
+        info.snapshot_error.clone()
+    )
+    let deadline_ms = worker.now_ms() + SHELL_ENV_TIMEOUT_MS
+    let env = miso_code.server.state.shell_env(server)
+    while env is .None && worker.now_ms() < deadline_ms {
+        std.tasks.sleep(std.time.millis(50)) ?? break
+        env = miso_code.server.state.shell_env(server)
+    }
+    match move (try miso_code.server.changes.open(data, info.request.folder, home, env ?? [])) {
+        .Ok(store) => .Snapshot { store, snapshot: before }
+        .Err(e) => .Unknown(e.reason)
+    }
+}
+priv const SHELL_ENV_TIMEOUT_MS: u64 = 30_000
+/// Reads folders before a turn has to wait for it, until it is cancelled. Only one task does this, so that it is one
+/// folder at a time. A turn there, or a folder that was asked for later, comes first.
+pub fn prepare_snapshots(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, data: str, home: str
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, miso_code.server.state.Signals } {
+    while miso_code.server.state.Signals.wait_for_prepare() {
+        while miso_code.server.state.next_folder_to_prepare(server) is .Some(next) {
+            let (folder, env) = next
+            let done = try {
+                let store = miso_code.server.changes.open(data, folder, home, env)?
+                store.prepare_snapshot({ => miso_code.server.state.can_keep_preparing(server, folder) })?
+            }
+            // What is wrong is said by the turn, which looks again. One that stopped for another folder goes on later.
+            if done is .Err(e) && e.is_cancelled() { miso_code.server.state.requeue_folder(server, folder) }
+        }
+    }
+}
+/// Puts what is different now down for the turn. The next one of the chat waits for it. False if this server ends
+/// before it is known, and then the next server has to do it.
+fn record_changes(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, run_id: u64, before: FolderBefore
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return false }
+    let changes = match before {
+        .Snapshot { store, snapshot } => match try store.changes_since(snapshot) {
+            .Ok(changes_found) => changes_found
+            .Err(e) => {
+                if e.is_cancelled() { return false }
+                miso_code.shared.conversation.TurnChanges { incomplete_reason: e.reason }
+            }
+        }
+        .Unknown(reason) => miso_code.shared.conversation.TurnChanges { incomplete_reason: reason.clone() }
+    }
+    miso_code.server.state.set_changes(server, run_id, changes)
+    true
+}
+
+/// Before anybody asks for anything: files that a server left halfway get where they belong, and copies go whose folder
+/// no chat works in any more.
+pub fn clean_up_at_start(mut h: miso_code.server.state.ServerState, data: str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, miso_code.server.changes.FileCalls
+} {
+    for one in miso_code.server.changes.recover_interrupted_undos(data) {
+        let chat = miso_code.shared.conversation.ChatId.new(one.chat)
+        h.mark_undone(chat, one.turn, one.done, one.redo)
+        if one.unknown_files.is_empty() { continue }
+        let names = std.text.join(one.unknown_files, ", ")
+        h.add_status(
+            chat
+            "Miso Code quit while it put files back. Something is left beside $names, in a file that begins with .miso-undo."
+        )
+    }
+    let folders = h.folders()
+    // A chat that can't be read has a folder too, which nobody knows.
+    if miso_code.server.storage.count_chats(data) != .Some(folders.len()) { return }
+    // The programs of these go on. Nobody will ever ask for the others.
+    let names = h.process_names()
+    miso_code.server.agent_process.remove_leftovers(turns_folder(data), names)
+    let snapshot_ids = h.snapshot_ids()
+    snapshot_ids.append_move(snapshots_in_use(data, names))
+    miso_code.server.changes.remove_unused_stores(data, folders, snapshot_ids)
+}

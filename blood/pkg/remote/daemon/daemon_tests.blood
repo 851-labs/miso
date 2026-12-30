@@ -1,0 +1,75 @@
+/// A server with its lock, and apps that connect to its socket.
+namespace remote.daemon
+
+priv fn hello(protocol: u64) -> remote.Hello { remote.Hello { protocol, app: "lasting", version: "" } }
+priv layer NoStart: remote.ProcessStarter {
+    fn start(_words: [u8], mut _end: [i32]) -> i32 { -1 }
+    fn wait_for_exit(_process: i32, _most: u64) -> bool { true }
+    fn inherited_fd() -> i32 { -1 }
+}
+
+priv fn is_accepted(daemon: Daemon, protocol: u64) -> bool needs {
+    std.sys.Net, std.tasks.Tasks, std.os.Libc, remote.ProcessStarter
+} {
+    let end = move (std.os.unix_connect(daemon.socket()) ?? return false)
+    match move (try remote.Connection.handshake(move end, hello(protocol))) {
+        .Ok(connection) => {
+            connection.close()
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// There is only the lock in it by then, and the socket.
+priv fn remove_folder(folder: str) needs { std.sys.Fs } {
+    // The folder last, once it is empty.
+    for path in ["$folder/.server.lock.lock", "$folder/server.sock", folder.clone()] {
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+@tag("live") test "of two servers one has the lock, and it serves every app with the right handshake" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, NoStart } {
+        // The folder that a test has for itself is too long for a socket.
+        let folder = "/tmp/miso-lasting-${std.perf.now_ns()}"
+        defer remove_folder(folder)
+        let daemon = Daemon { program: "a.server", app: "A", folder: folder.clone(), args: [], hello: hello(2) }
+        let .Some(lock) = move daemon.lock()? else { assert false; return }
+        defer std.sys.Fs.Lock.release(move lock)
+        match move daemon.lock()? {
+            .Some(second) => {
+                std.sys.Fs.Lock.release(move second)
+                assert false
+            }
+            .None => {}
+        }
+        let listener = daemon.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        // Whether each that came was served.
+        let served = std.sync.Channel.new<bool>(4)
+        defer std.sync.Channel.release(move served)
+        let (accepted, outcomes): (Vec<bool>, Vec<bool>) = ([], [])
+        scope {
+            let work = fork {
+                accept_clients(
+                    listener, daemon.hello
+                    { move connection =>
+                        let _ = served.try_send(true)
+                        connection.close()
+                    }
+                    { why => { let _ = served.try_send(!(why is .VersionMismatch { .. })) } }
+                )
+            }
+            for protocol in [2u64, 1, 2] {
+                accepted.push(is_accepted(daemon, protocol))
+            }
+            for _ in 0..3 { outcomes.push(served.recv() ?? break) }
+            std.tasks.Task.cancel(move work)
+            // While it waits for the next one to come, it doesn't see that it is over.
+            if move (try std.os.unix_connect(daemon.socket())) is .Ok(end) { std.sys.Net.close_quiet(move end) }
+        }
+        assert accepted == [true, false, true]
+        assert outcomes == [true, false, true]
+    }
+}

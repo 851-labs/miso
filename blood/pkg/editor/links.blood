@@ -1,0 +1,139 @@
+/// Names that link to a definition. With Command held the one under the pointer looks like a link, and a click on it is
+/// `Out.GoToDefinition`. The owner knows where it leads, and shows that place with `State.show`.
+namespace editor
+
+/// The name at a place or right before it. A word of the language, a text, a number and a comment aren't names.
+pub fn State.name_at(s: State, at: u64) -> Option<(u64, u64)> {
+    let line = s.buffer.line_of(at)
+    let start = s.buffer.line_start(line)
+    let words = s.buffer.line(line)
+    let bytes: [u8] = words
+    let lo = std.text.rskip_bytes(words, at - start, { c => is_name(c) })
+    let hi = std.text.skip_bytes(words, at - start, { c => is_name(c) })
+    if lo == hi || std.text.is_ascii_digit(bytes[lo]) { return .None }
+    let leads = true
+    s.spans_of(line) { spans =>
+        for i in std.slice.partition_point(spans, { x => x.end <= lo })..spans.len() {
+            if spans[i].start >= hi { break }
+            if !is_linkable(spans[i].role) { leads = false }
+        }
+    }
+    if leads { .Some((start + lo, start + hi)) } else { .None }
+}
+priv fn is_name(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 0x80
+}
+priv fn is_linkable(role: text.HighlightRole) -> bool {
+    match role {
+        .Plain | .Type | .Call | .Property | .Variable | .Attribute | .Tag | .Operator | .Punctuation => true
+        .Keyword | .String | .Escape | .Number | .Constant | .Comment => false
+        .Heading | .Strong | .Emphasis | .Link | .Added | .Removed => false
+    }
+}
+/// The name under a point of the text, whose letters are really there.
+fn State.link_under(s: State, rows: Vec<VisibleRow>, x: f32, y: f32) -> Option<(u64, u64)> {
+    if !s.options.links || rows.is_empty() || y < rows[0].y || y >= rows[rows.len() - 1].y + s.line() { return .None }
+    let (lo, hi) = s.name_at(under(rows, x, y))?
+    if rows.any({ r => y >= r.y && y < r.y + s.line() && band(r, lo, hi, 0.0) is .Some(at) && at.contains(x, y) }) {
+        .Some((lo, hi))
+    } else { .None }
+}
+
+/// Whether Command is held, and the name under the pointer then.
+@derive(Copy, Eq) pub struct LinkHover { priv is_command_down: bool = false, priv name: Option<(u64, u64)> = .None }
+
+fn LinkHover.is_off(a: LinkHover) -> bool { !a.is_command_down && a.name is .None }
+
+/// A line under the name.
+fn State.paint_link(s: State, mut v: ui.View<Msg>, p: kit.Palette, rows: Vec<VisibleRow>, across: f32) {
+    let .Some((lo, hi)) = s.link_hover.name else { return }
+    for r in rows {
+        if band(r, lo, hi, 0.0) is .Some(at) {
+            let line = at.offset(-across, s.line() - 3.0).with_h(1.0)
+            let _ = v.paint_rect(ui.PaintRect { at: line, fill: p.link })
+        }
+    }
+}
+
+/// The last press set a caret there. The owner does the rest.
+fn State.request_definition(mut s: State, at: u64) {
+    s.commit_composition()
+    s.history.end_step()
+    s.link_hover = LinkHover {}
+    s.set_cursors([Cursor.at(at)], 0)
+}
+/// Where the main caret is.
+pub fn State.caret_offset(s: State) -> u64 { s.cursors[s.main_cursor].caret.head }
+/// Whether the whole text is selected, which says nothing about where the person is in it.
+pub fn State.is_all_selected(s: State) -> bool {
+    let c = s.cursors[s.main_cursor].caret
+    s.cursors.len() == 1 && !c.is_empty() && c.lo() == 0 && c.hi() == s.buffer.len()
+}
+/// Whether the whole row of the main caret is in sight, or will be once the view stops moving.
+pub fn State.is_caret_in_sight(s: State) -> bool {
+    let (at, up) = s.main_position()
+    let from = s.scroll_y.target()
+    let y = PAD_Y + s.row_and_column(at, up).0.to_f32() * s.line() - from
+    y >= s.sticky_height(from) - 0.5 && y + s.line() <= s.scroll_y.viewport_len + 0.5
+}
+/// The box of some text in the editor's, if its row is in sight: for a panel beside it.
+pub fn State.rect_of(s: State, lo: u64, hi: u64, now: u64) -> Option<ui.Rect> {
+    let (row, col) = s.row_and_column(lo, false)
+    let y = PAD_Y + row.to_f32() * s.line() - s.scroll_y.offset(now)
+    if y < s.sticky_height(s.scroll_y.offset(now)) - 0.5 || y + s.line() > s.frame.h { return .None }
+    let x = s.gutter() + col.to_f32() * s.frame.letter - s.scroll_x.offset(now)
+    let wide = std.num.max(hi - lo, 1).to_f32() * s.frame.letter
+    if x < s.gutter() - 0.5 || x > s.frame.w { return .None }
+    .Some(ui.Rect.new(x, y, wide, s.line()))
+}
+
+/// The same place in the window, or that of `rect_of_change`. `box` is where the editor is, which goes on under the
+/// bars over it: they take what it has more than the view.
+@budget(max_heap_allocs: 0)
+pub fn State.in_window(s: State, r: ui.Rect, box: ui.Rect) -> ui.Rect {
+    r.offset(box.x, box.bottom() - s.frame.h)
+}
+
+/// This many rows stay around the line that is shown.
+priv const SCROLL_MARGIN_ROWS: f32 = 4.0
+/// Puts the caret at a byte of a line, both from 0, and selects so many bytes of the line from there. What isn't in
+/// sight already comes to lie well inside the view.
+pub fn State.show(mut s: State, line: u64, col: u64, now: u64, length: u64 = 0) {
+    s.commit_composition()
+    s.history.end_step()
+    let line = std.num.min(line, s.buffer.line_count() - 1)
+    // Whoever counted may have had another text, so it can be inside a letter.
+    let words = s.buffer.line(line)
+    let at = ui.snap_utf8_cluster(words, 0, words.len(), std.num.min(col, words.len()))
+    let end = ui.snap_utf8_cluster(words, 0, words.len(), std.num.min(col + length, words.len()))
+    let start = s.buffer.line_start(line)
+    s.set_cursors([Cursor { caret: text.Caret { anchor: start + at, head: start + std.num.max(at, end) } }], 0)
+    let (row, _) = s.row_and_column(s.caret_offset(), false)
+    let top = PAD_Y + row.to_f32() * s.line()
+    let from = s.scroll_y.target()
+    let room = std.num.min(SCROLL_MARGIN_ROWS * s.line(), s.scroll_y.viewport_len / 4.0)
+    if top < from + s.sticky_height(from) + room || top + s.line() > from + s.scroll_y.viewport_len - room {
+        s.scroll_y.jump_to(std.num.max(top - s.scroll_y.viewport_len / 3.0, 0.0))
+    }
+    s.reveal(now)
+    s.update_colors()
+}
+
+/// The line at the top of the view, and how to come back to it. For who opens the text again later.
+pub fn State.top_line(s: State) -> u64 {
+    let row = (std.num.max(s.scroll_y.target() - PAD_Y, 0.0) / s.line()).to_u64()
+    s.rows.at(row).0
+}
+pub fn State.scroll_to_line(mut s: State, line: u64) {
+    let row = s.rows.first(std.num.min(line, s.buffer.line_count() - 1))
+    s.scroll_y.jump_to(if row == 0 { 0.0 } else { PAD_Y + row.to_f32() * s.line() })
+    s.update_colors()
+}
+/// The line to scroll to so that `line` is in sight: `top_line`, or a later one if the view is too low for both.
+pub fn State.top_line_showing(s: State, line: u64, top_line: u64) -> u64 {
+    let last = s.buffer.line_count() - 1
+    let row = s.rows.first(std.num.min(line, last))
+    let rows_in_view = std.num.max((s.scroll_y.viewport_len / s.line()).to_u64(), 1)
+    let top = std.num.max(s.rows.first(std.num.min(top_line, last)), (row + 1).saturating_sub(rows_in_view))
+    s.rows.at(top).0
+}

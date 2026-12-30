@@ -1,0 +1,139 @@
+/// The chats on the disk: a file for each, so that a long one doesn't hold up the others.
+namespace miso_code.server.storage
+
+/// The first line of a file. What follows is JSON, where a field that isn't there has its default.
+// The files on the disk begin with the name that the app had first.
+priv const HEADER: str = "Miso Agents 3\n"
+priv const FILE_EXTENSION: str = ".chat"
+pub const MAX_CHAT_BYTES: u64 = 536_870_912
+
+/// The folder with the chats, in the one of the app.
+pub fn chats_folder(data: str) -> str { "$data/chats" }
+
+/// Every chat that this version can read. The others stay as they are.
+pub fn load_chats(data: str) -> Vec<miso_code.server.chats.StoredChat> needs { std.sys.Fs } {
+    let out: Vec<miso_code.server.chats.StoredChat> = []
+    let folder = chats_folder(data)
+    // Without the folder there are none yet. One that can't be read says so as soon as a chat is written.
+    for file in (std.sys.Fs.list(folder) ?? []) {
+        if !(file.kind is .File) || !file.name.ends_with(FILE_EXTENSION) { continue }
+        // It stays where it is, for another time.
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$folder/${file.name}", MAX_CHAT_BYTES) ?? continue
+        let .Some(stored) = read_chat(bytes.view_of()) else { continue }
+        if "${stored.chat.id.text}$FILE_EXTENSION" == file.name { out.push(stored) }
+    }
+    out
+}
+/// So many chats are on the disk, also those that this version can't read. Nothing if nobody knows.
+pub fn count_chats(data: str) -> Option<u64> needs { std.sys.Fs } {
+    let folder = chats_folder(data)
+    // Before the first chat there is no folder. If nobody knows that either, the list says so.
+    if !(std.sys.Fs.exists(folder) ?? true) { return .Some(0) }
+    // One that can't be read may have any number.
+    let all = std.sys.Fs.list(folder) ?? return .None
+    .Some(all.count({ f => f.name.ends_with(FILE_EXTENSION) }))
+}
+fn read_chat(bytes: [u8]) -> Option<miso_code.server.chats.StoredChat> {
+    if !std.bytes.starts_with(bytes, std.bytes.of_str(HEADER)) { return read_chat_v2(bytes) }
+    let text = std.bytes.to_str(bytes[HEADER.len()..]) ?? return .None
+    .Some(std.json.decode<miso_code.server.chats.StoredChat>(text) ?? return .None)
+}
+fn write_chat(stored: miso_code.server.chats.StoredChat) -> str { "$HEADER${std.json.encode(stored)}" }
+/// Writes down what is different. Gives the chats for which that didn't work, and why.
+pub fn save_chats(
+    data: str, changed: Vec<(miso_code.shared.conversation.ChatId, Option<miso_code.server.chats.StoredChat>)>
+) -> Vec<(miso_code.shared.conversation.ChatId, str)> needs { std.sys.Fs } {
+    let folder = chats_folder(data)
+    let failed: Vec<(miso_code.shared.conversation.ChatId, str)> = []
+    if changed.is_empty() { return failed }
+    if (try private_files.ensure_private_folder(folder)) is .Err(e) {
+        return [(c.0.clone(), "$folder: $e") for c in changed]
+    }
+    let deleted: Vec<str> = []
+    for c in changed {
+        let reason = ""
+        let path = "$folder/${c.0.text}$FILE_EXTENSION"
+        match c.1 {
+            .Some(stored) => {
+                let done = try std.sys.Fs.write_atomic(path, std.bytes.of_str(write_chat(stored)))
+                if done is .Err(e) { reason = "$path: $e" }
+            }
+            .None => {
+                deleted.push(c.0.text.clone())
+                deleted.append_move(image_owners(read_chat_text(path)))
+                if (try std.sys.Fs.remove(path)) is .Err(e) && e.kind != .NotFound { reason = "$path: $e" }
+            }
+        }
+        if !reason.is_empty() { failed.push((c.0.clone(), reason)) }
+    }
+    // What stays by mistake is only in the way.
+    remove_unused_images(data, deleted)
+    failed
+}
+/// Nothing for one that can’t be read.
+priv fn read_chat_text(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CHAT_BYTES) ?? return ""
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+/// The chats whose folders have the images that are in the text of this one. A fork shows those of the chat it is from.
+priv fn image_owners(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = text.split("/pictures/")
+    for i in 1..parts.len() {
+        let end = parts[i].find("/") ?? continue
+        let name = parts[i][0..end].clone()
+        // A path in a message may lead anywhere, and what is named here may be deleted.
+        let is_chat = !name.is_empty() && std.bytes.of_str(name).all({ b =>
+            b == '-' || std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b)
+        })
+        if is_chat && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+/// Deletes the images of these chats, unless the chat is still there or another one shows them.
+priv fn remove_unused_images(data: str, chats: [str]) needs { std.sys.Fs } {
+    if chats.is_empty() { return }
+    let folder = chats_folder(data)
+    let needed: Vec<str> = []
+    // Without the list, images that nobody needs stay.
+    for file in (std.sys.Fs.list(folder) ?? return) {
+        needed.push(file.name.strip_suffix(FILE_EXTENSION) ?? continue)
+        needed.append_move(image_owners(read_chat_text("$folder/${file.name}")))
+    }
+    for chat in chats {
+        if needed.contains(chat) { continue }
+        // What can't go is only in the way.
+        let _ = try std.sys.Fs.remove_tree(images_folder(data, chat))
+    }
+}
+
+@tag("live") test "the images of a chat stay as long as a fork shows them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = std.sys.Fs.resolve(dir.path())?
+        let seen = miso_code.shared.conversation.Attachment {
+            path: "/tmp/a.png", kind: .Image, image_id: "file:${images_folder(data, "7-1")}/a.png"
+        }
+        let entry = miso_code.shared.conversation.Entry {
+            id: "entry-1", block: .Prompt("/pictures/../"), files: [seen]
+        }
+        let chat = miso_code.shared.conversation.Chat { id: .new("7-1"), harness: .Claude, folder: "/", title: "A" }
+        let first = miso_code.server.chats.StoredChat { chat, entries: [entry] }
+        let fork = first.clone()
+        fork.chat.id = .new("7-2")
+        std.sys.Fs.make_dir_all(images_folder(data, "7-1"))?
+        for one in [first.clone(), fork.clone()] {
+            assert save_chats(data, [(one.chat.id.clone(), .Some(one.clone()))]).is_empty()
+        }
+        assert image_owners(write_chat(first)) == ["7-1"]
+        assert save_chats(data, [(first.chat.id.clone(), .None)]).is_empty()
+        assert std.sys.Fs.exists(images_folder(data, "7-1"))?
+        // The last one that shows them takes them with it.
+        assert save_chats(data, [(fork.chat.id.clone(), .None)]).is_empty()
+        assert !std.sys.Fs.exists(images_folder(data, "7-1"))? && std.sys.Fs.exists(chats_folder(data))?
+    }
+}
+
+/// The images of a chat go with it.
+pub fn images_folder(data: str, chat: str) -> str { "$data/pictures/$chat" }

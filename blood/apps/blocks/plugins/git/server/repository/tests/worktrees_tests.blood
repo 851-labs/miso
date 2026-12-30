@@ -1,0 +1,121 @@
+/// Worktrees and submodules with the system's git, and what they must not lose.
+namespace git.server.repository
+
+priv const TWO: str = """
+    git init -q -b main; printf '.env\\n' > .gitignore; echo a > a.txt; git add .; git commit -qm One
+    git branch side; git worktree add -q ../side side
+"""
+priv fn tree_at(mut s: session.Session, root: str) -> git.shared.repository.Worktree
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { git.shared.repository.GitError, session.Cancelled } {
+    let all = queries.worktrees(mut s, always)?
+    all[all.find_index({ w => w.root == root }) ?? fail session.error(.NotFound)].clone()
+}
+@tag("live") test "a worktree with changes in it stays, also when git is told to hide new files" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = new_test_repository(dir.path())?
+        assert c.sh(c.repo, TWO) == ""
+        assert c.sh(c.repo, "git config status.showUntrackedFiles no; echo n > ../side/new.txt") == ""
+        let session = c.new_session()?
+        let _ = session.open(c.repo, always)?
+        let side = "${c.top}/side"
+        let tree = tree_at(mut session, side)?
+        assert does(mut session, .RemoveWorktree(tree.clone())).contains("changes that no commit has")
+        assert c.sh(side, "cat new.txt; mv new.txt ../aside.txt; git checkout -q --detach") == "n"
+        // Another branch than the alert named.
+        assert does(mut session, .RemoveWorktree(tree.clone())).contains("Something else is checked out")
+        let _ = c.sh(side, "git switch -q side; git bisect start 2>&1")
+        assert does(mut session, .RemoveWorktree(tree_at(mut session, side)?)).contains("in the middle")
+        let _ = c.sh(side, "git bisect reset 2>&1; echo secret > .env")
+        let first = tree_at(mut session, c.repo)?
+        assert does(mut session, .RemoveWorktree(first)) != ""
+        assert does(mut session, .RemoveWorktree(tree_at(mut session, side)?)) == ""
+        assert c.sh(c.repo, "git branch --list side").contains("side") && !git.server.repository.session.is_folder(side)
+        // The folder was moved, and git forgets the worktree.
+        assert c.sh(c.repo, "git worktree add -q ../side side; mv ../side ../moved") == ""
+        let gone = tree_at(mut session, side)?
+        assert gone.is_missing && does(
+            mut session, .RemoveWorktree(gone)
+        ) == "" && queries.worktrees(mut session, always)?.len() == 1
+    }
+}
+@tag("live") test "a worktree is never made in a folder with something in it, nor in git's own folder" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = new_test_repository(dir.path())?
+        assert c.sh(c.repo, "$TWO\nmkdir ../empty; git update-ref refs/remotes/origin/far HEAD") == ""
+        assert c.sh(c.repo, "git remote add origin ../far.git") == ""
+        let session = c.new_session()?
+        let _ = session.open(c.repo, always)?
+        let from = branch_spot(mut session, "main")
+        for folder in ["${c.top}/empty", "${c.repo}/.git/x", "/x", "${c.top}/no/x", "relative"] {
+            let how = git.shared.repository.NewWorktree { folder: folder.clone(), from: from.clone(), branch: "fresh" }
+            let said = does(mut session, .AddWorktree(how))
+            if said == "" { assert folder == "refused" }
+        }
+        assert c.sh(c.repo, "git branch --list fresh; ls ../empty") == ""
+        // One that begins at a remote branch has it as its upstream.
+        let far = git.shared.repository.ResolvedRevision {
+            revision: .Remote("origin/far"), commit: from.commit
+        }
+        assert does(mut session, .AddWorktree(.{ folder: "${c.top}/far", from: far, branch: "far" })) == ""
+        assert c.sh(c.repo, "git rev-parse --abbrev-ref far@{u}") == "origin/far"
+    }
+}
+@tag("live") test "a new line of .gitignore keeps the others, and a tracked file is refused" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = new_test_repository(dir.path())?
+        assert c.sh(c.repo, """
+            $TWO
+            printf 'one' > .gitignore; chmod 600 .gitignore; echo b >> a.txt; mkdir s; echo > 's/[x] '
+        """) == ""
+        let session = c.new_session()?
+        let _ = session.open(c.repo, always)?
+        let files = status_now(mut session).files
+        assert does(mut session, .Ignore(files.clone())).contains("follows")
+        assert does(mut session, .Ignore([f.clone() for f in files if f.is_untracked])) == ""
+        assert !status_now(mut session).files.any({ f => f.is_untracked })
+        assert c.sh(c.repo, "head -1 .gitignore; stat -f %Lp .gitignore; ls -A | wc -l | tr -d ' '") == "one\n600\n4"
+        // A link could lead out of the repository.
+        assert c.sh(c.repo, "mv .gitignore ../old; ln -s ../elsewhere .gitignore; echo > y") == ""
+        let new = [f.clone() for f in status_now(mut session).files if f.path == "y"]
+        assert does(mut session, .Ignore(new)).contains("no plain file") && !c.sh(c.top, "ls").contains("elsewhere")
+    }
+}
+@tag("live") test "a submodule is cloned from its remote, and updated without losing anything" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = new_test_repository(dir.path())?
+        assert c.sh(c.top, """
+            git init -q -b main lib; cd lib; echo '.env' > .gitignore; echo 1 > l.txt; git add .; git commit -qm L1
+            cd ../repo; git init -q -b main; git -c protocol.file.allow=always submodule --quiet add "$$TOP/lib" libs/x
+            git commit -qm One; git submodule --quiet deinit libs/x
+        """) == ""
+        let session = c.new_session()?
+        let _ = session.open(c.repo, always)?
+        let one = worktrees.submodules(mut session, always)?
+        assert one.len() == 1 && one[0].path == "libs/x" && !one[0].is_initialized && one[0].url == "${c.top}/lib"
+        assert does(mut session, .UpdateSubmodule(one[0].clone())) == "" && c.sh(c.repo, "cat libs/x/l.txt") == "1"
+        // The next commit has a file where an ignored one is.
+        assert c.sh(c.top, """
+            cd lib; echo in > .env; echo 2 > l.txt; git add -f .; git commit -qm L2; ID=$$(git rev-parse HEAD)
+            cd ../repo; git update-index --cacheinfo 160000,$$ID,libs/x; echo mine > libs/x/.env
+        """) == ""
+        assert does(mut session, .UpdateSubmodule(one[0].clone())).contains("Another commit")
+        let two = worktrees.submodules(mut session, always)?[0].clone()
+        assert two.is_initialized && does(mut session, .UpdateSubmodule(two.clone())).contains(".env")
+        assert c.sh(c.repo, "cat libs/x/.env libs/x/l.txt; mv libs/x/.env ../env") == "mine\n1"
+        // Commits that no branch has.
+        assert c.sh("${c.repo}/libs/x", "git checkout -q --detach; echo z > z; git add z; git commit -qm Z") == ""
+        assert does(mut session, .UpdateSubmodule(two.clone())).contains("no branch has")
+        assert c.sh("${c.repo}/libs/x", "git branch saved") == "" && does(
+            mut session, .UpdateSubmodule(two.clone())
+        ) == ""
+        assert c.sh(c.repo, "cat libs/x/l.txt") == "2" && session.open("${c.repo}/libs/x", always)?.name == "x"
+    }
+}

@@ -1,0 +1,91 @@
+/// What a thread of Codex has running beside its turn: commands that haven't ended, and subagents with their own.
+namespace miso_code.server.harness
+
+/// A task has the process of its command as its name. What belongs to a subagent has the subagent's thread before that,
+/// as in "THREAD/12", and the subagent itself is "THREAD/turn/TURN". So whoever ends one needs nothing but the name.
+struct CodexBackground {
+    /// The subagents' threads, with what the subagents are called.
+    subagents: Vec<(str, str)> = []
+    /// Commands of turns that still go on, each with its thread.
+    running_commands: Vec<(str, miso_code.shared.conversation.BackgroundTask)> = []
+    tasks: Vec<miso_code.shared.conversation.BackgroundTask> = []
+}
+priv const SUBAGENT_TURN: str = "/turn/"
+
+/// These still go on from earlier turns.
+fn CodexBackground.watch(mut b: CodexBackground, tasks: Vec<miso_code.shared.conversation.BackgroundTask>) {
+    b.tasks = tasks.clone()
+    for task in tasks {
+        let end = task.id.find("/") ?? continue
+        let title = if task.kind is .Agent { task.title.clone() } else { "" }
+        b.add_subagent(task.id[0..end].clone(), title)
+    }
+}
+priv fn CodexBackground.add_subagent(mut b: CodexBackground, thread: str, title: str) {
+    if !thread.is_empty() && !b.is_subagent(thread) { b.subagents.push((thread.clone(), title.clone())) }
+}
+priv fn CodexBackground.is_subagent(b: CodexBackground, thread: str) -> bool {
+    b.subagents.any({ s => s.0 == thread })
+}
+/// Hears what `thread` did. `is_own` is the one of the chat; others only count if one of its subagents has them.
+fn CodexBackground.read_event(
+    mut b: CodexBackground, method: str, thread: str, is_own: bool, params: std.json.DocNode, mut w: HarnessOutput
+) {
+    if !is_own && !b.is_subagent(thread) { return }
+    let before = b.tasks.clone()
+    match method {
+        "item/started" | "item/completed" => if params.get("item") is .Some(item) {
+            match text_at(item, "type") {
+                "subAgentActivity" => b.add_subagent(text_at(item, "agentThreadId"), codex_subagent_name(item))
+                "commandExecution" => b.read_command(thread, is_own, params, item, method == "item/completed")
+                _ => {}
+            }
+        }
+        "turn/started" => if !is_own { b.start_subagent(thread, params) }
+        "turn/completed" => {
+            b.tasks.retain { t => !t.id.starts_with("$thread$SUBAGENT_TURN") }
+            for (owner, task) in b.running_commands { if owner == thread { b.tasks.push(task.clone()) } }
+            b.running_commands.retain { c => c.0 != thread }
+        }
+        _ => {}
+    }
+    if b.tasks != before { w.background_tasks = .Some(b.tasks.clone()) }
+}
+priv fn CodexBackground.start_subagent(mut b: CodexBackground, thread: str, params: std.json.DocNode) {
+    let i = b.subagents.find_index({ s => s.0 == thread }) ?? return
+    b.tasks.retain { t => !t.id.starts_with("$thread$SUBAGENT_TURN") }
+    b.tasks.push(miso_code.shared.conversation.BackgroundTask {
+        id: "$thread$SUBAGENT_TURN${text_at(params, "turn/id")}", kind: .Agent, title: b.subagents[i].1.clone()
+        started_at: number_at(params, "turn/startedAt") ?? 0
+    })
+}
+/// Codex names a command by its process, and says when it ends, also after the turn.
+priv fn CodexBackground.read_command(
+    mut b: CodexBackground, thread: str, is_own: bool, params: std.json.DocNode, item: std.json.DocNode, is_done: bool
+) {
+    let process = text_at(item, "processId")
+    if process.is_empty() { return }
+    let id = if is_own { process } else { "$thread/$process" }
+    b.running_commands.retain { c => c.1.id != id }
+    if is_done { return b.tasks.retain { t => t.id != id } }
+    b.running_commands.push((thread.clone(), miso_code.shared.conversation.BackgroundTask {
+        id, kind: .Command, title: strip_shell(text_at(item, "command"))
+        started_at: (number_at(params, "startedAtMs") ?? 0) / 1_000
+    }))
+}
+/// "/root/find_tests" is "find tests" to a person.
+fn codex_subagent_name(item: std.json.DocNode) -> str {
+    or_else(text_rules.file_name(text_at(item, "agentPath")).replace("_", " "), "Subagent")
+}
+/// `session` is the thread of the chat.
+fn codex_stop_task_input(session: str, task: str) -> str {
+    let id = std.json.encode("task:$task")
+    let parts = task.split("/")
+    let thread_id: view str = if parts.len() > 1 { parts[0] } else { session }
+    let thread = std.json.encode(thread_id)
+    let last = std.json.encode(parts[parts.len() - 1])
+    let (method, key) = if parts.len() == 3 { ("turn/interrupt", "turnId") } else {
+        ("thread/backgroundTerminals/terminate", "processId")
+    }
+    "{\"id\":$id,\"method\":\"$method\",\"params\":{\"threadId\":$thread,\"$key\":$last}}\n"
+}

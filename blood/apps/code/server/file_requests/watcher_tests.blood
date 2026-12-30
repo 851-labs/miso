@@ -1,0 +1,193 @@
+/// What windows hear of changes in real folders, which other programs make.
+namespace miso_code.server.file_requests
+
+/// What a window has read of these, as it says it.
+priv fn read_now(folders: [str], files: [str]) -> miso_code.shared.files.WatchedPaths
+    needs { std.sys.Fs, std.sys.Process, miso_code.server.images.ImageCalls } {
+    let shown = miso_code.shared.files.WatchedPaths {}
+    for path in folders { shown.folders.push(known(path, answer_file_request(.List(path.clone())))) }
+    for path in files { shown.files.push(known(path, answer_file_request(.Read(path.clone())))) }
+    shown
+}
+priv fn known(path: str, response: miso_code.shared.files.FileResponse) -> miso_code.shared.files.PathVersion {
+    let version = match response {
+        .Listed { version, .. } | .Text { version, .. } | .Image { version, .. } => version
+        .Indexed { .. } | .Found { .. } | .Failed { .. } => 0
+    }
+    miso_code.shared.files.PathVersion { path: path.clone(), version }
+}
+/// What this window is told until it was told of `path`, for some seconds at most, and how often. The names are from
+/// `top`, with a slash after a folder.
+priv fn updates_until(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, client_slot: u64, top: str, path: str
+) -> (Vec<str>, u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let all: Vec<str> = []
+    let times: u64 = 0
+    let deadline_ms = worker.now_ms() + 10_000
+    while !all.contains(path) && worker.now_ms() < deadline_ms {
+        for h in miso_code.server.state.take_messages(server, client_slot).1 {
+            let .FileUpdate(.Changed { folders, files }) = h else { continue }
+            times += 1
+            for f in folders { all.push("${std.text.replace(f, top, "")}/") }
+            for f in files { all.push(std.text.replace(f, top, "")) }
+        }
+        std.tasks.sleep(std.time.millis(5)) ?? break
+    }
+    if !all.contains(path) { all.push("nothing of $path") }
+    all.sort()
+    (all, times)
+}
+/// The window in this slot shows this.
+fn send_watch_list(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, client_slot: u64
+    shown: miso_code.shared.files.WatchedPaths
+) needs { std.sys.Clock, miso_code.server.state.Signals } {
+    let body: miso_code.shared.conversation.RequestBody = .Files(.Watch(shown.clone()))
+    miso_code.server.state.handle_request(
+        server, client_slot, miso_code.shared.conversation.Request { request_id: .new(1), body }
+    )
+}
+/// Whether a window that reads what it is told ends up with what is there, and hears nothing more then.
+priv fn catches_up(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, client_slot: u64, folders: [str], files: [str]
+) -> bool needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls
+} {
+    for _ in 0..8 {
+        let shown = read_now(folders, files)
+        send_watch_list(server, client_slot, shown)
+        std.tasks.sleep(std.time.millis(1000)) ?? return false
+        let messages = miso_code.server.state.take_messages(server, client_slot).1
+        if !messages.any({ h => h is .FileUpdate(.Changed { .. }) }) { return read_now(folders, files) == shown }
+    }
+    false
+}
+/// Waits until the watch is on so many folders.
+priv fn wait_for_roots(
+    watcher: std.sync.Mutex<FolderWatcher>, count: u64
+) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline_ms = worker.now_ms() + 10_000
+    while worker.now_ms() < deadline_ms {
+        if watcher.with({ l => l.root_folders.len() }) == count { return true }
+        std.tasks.sleep(std.time.millis(5)) ?? break
+    }
+    false
+}
+priv fn let_go(move watcher: std.sync.Mutex<FolderWatcher>) { let _ = std.sync.Mutex.into_inner(move watcher) }
+/// Two windows, with the watch behind them. Says what is wrong.
+///
+/// One write can be told twice: it makes a file with another name first, which gets its own name then. A look between
+/// the two sees a folder that is really different, and the next one has to be told too, or the window would keep that
+/// name.
+priv fn wrongs_heard() -> Vec<str> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls, disk.WatchCalls
+} fails { std.sys.IoError } {
+    let seen: Vec<(str, bool)> = []
+    let dir = std.r#test.TempDir.with_prefix("miso-code")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let resolved_path = std.sys.Fs.resolve(dir.path())?
+    for folder in ["work/.git/info", "work/src", "work/in/.git", "other"] {
+        std.sys.Fs.make_dir_all("$resolved_path/$folder")?
+    }
+    for file in ["work/a.txt", "work/src/b.txt"] { std.sys.Fs.write_atomic("$resolved_path/$file", "Hello")? }
+    // The window calls it by a link, and macOS by its real path.
+    std.sys.Fs.symlink("$resolved_path/work", "$resolved_path/link")?
+    let top = "$resolved_path/link"
+    let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+    defer miso_code.server.state.close(move server)
+    let watcher = std.sync.Mutex.new(FolderWatcher {})
+    defer let_go(move watcher)
+    let watch = disk.Watch.new()
+    defer disk.Watch.release(move watch)
+    scope {
+        let minding = fork { follow_watch_list(server, watcher, watch) }
+        defer std.tasks.Task.cancel(move minding)
+        let hearing = fork { follow_disk_changes(server, watcher, watch) }
+        defer std.tasks.Task.cancel(move hearing)
+        defer watch.stop()
+        for client_slot in 0..2 { miso_code.server.state.add_client(server, client_slot) }
+        let all = [top.clone(), "$top/src", "$top/in"]
+        // Only what isn't as the window has it is told, as after another server or another chat.
+        let old = read_now(all, ["$top/a.txt"])
+        old.folders[1].version = 9
+        send_watch_list(server, 0, old)
+        seen.push(("an old version", updates_until(server, 0, top, "/src/").0 == ["/src/"]))
+        let now = read_now(all, ["$top/a.txt"])
+        for client_slot in 0..2 { send_watch_list(server, client_slot, now) }
+        std.sys.Fs.write_atomic("$top/src/new.txt", "x")?
+        for client_slot in 0..2 {
+            seen.push(("a new file", updates_until(server, client_slot, top, "/src/").0 == ["/src/"]))
+        }
+        for client_slot in 0..2 {
+            seen.push(("a new file is read", catches_up(server, client_slot, all, ["$top/a.txt"])))
+        }
+        // One watch for both, and only the folder around the others.
+        seen.push(("one watch", watcher.with({ l => l.root_folders.clone() }) == ["$resolved_path/work"]))
+
+        std.sys.Fs.write_atomic("$top/a.txt", "Bye")?
+        let of_file = updates_until(server, 0, top, "/a.txt").0
+        // Its folder can be told too, but nothing beside it.
+        seen.push(("a file with other text", of_file.contains("/a.txt") && !of_file.contains("/src/")))
+        for client_slot in 0..2 {
+            seen.push(("the text is read", catches_up(server, client_slot, all, ["$top/a.txt"])))
+        }
+
+        // Many changes that nobody took yet are one update.
+        for i in 0..300 { std.sys.Fs.write("$top/src/$i", [])? }
+        let _ = updates_until(server, 1, top, "/src/")
+        std.tasks.sleep(std.time.millis(1500)) ?? ()
+        let (many, times) = updates_until(server, 0, top, "/src/")
+        seen.push(("many changes at once, $times: ${std.text.join(many, " ")}", many == ["/src/"] && times == 1))
+
+        // What git leaves out is written down above it, but another repository has rules of its own.
+        for client_slot in 0..2 { send_watch_list(server, client_slot, read_now(all, ["$top/a.txt"])) }
+        std.sys.Fs.write_atomic("$top/.gitignore", "*.txt\n")?
+        let ruled = updates_until(server, 0, top, "/src/").0
+        seen.push(("rules above: ${std.text.join(ruled, " ")}", ruled.contains("/") && !ruled.contains("/in/")))
+        send_watch_list(server, 0, read_now(all, []))
+        std.sys.Fs.write("$top/.git/info/exclude", std.bytes.of_str("*.log\n"))?
+        let listed = updates_until(server, 0, top, "/src/").0
+        let is_right = listed.contains("/") && listed.contains("/src/") && !listed.contains("/in/")
+        seen.push(("git's own list: ${std.text.join(listed, " ")}", is_right))
+
+        // A file elsewhere, that goes and comes back.
+        let far = "$resolved_path/other/c.txt"
+        std.sys.Fs.write_atomic(far, "1")?
+        seen.push(("a file elsewhere", catches_up(server, 0, all, [far.clone()])))
+        std.sys.Fs.remove(far)?
+        seen.push(("a file that goes", updates_until(server, 0, resolved_path, "/other/c.txt").0 == ["/other/c.txt"]))
+        send_watch_list(server, 0, read_now(all, [far.clone()]))
+        std.sys.Fs.write_atomic(far, "2")?
+        seen.push(
+            ("a file that comes back", updates_until(server, 0, resolved_path, "/other/c.txt").0 == ["/other/c.txt"])
+        )
+
+        seen.push(("in the end", catches_up(server, 0, all, [far])))
+
+        miso_code.server.state.remove_client(server, 0)
+        seen.push(("who is left", wait_for_roots(watcher, 1)))
+        send_watch_list(server, 1, miso_code.shared.files.WatchedPaths {})
+        seen.push(("nobody", wait_for_roots(watcher, 0)))
+    }
+    [name.clone() for (name, is_right) in seen if !is_right]
+}
+@tag("live") test "windows hear once of what is different from what they have, and of nothing else" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        disk.Native, disk.MacWatchCalls(.Polling)
+    } {
+        let wrongs = wrongs_heard()?
+        if !wrongs.is_empty() { std.r#test.fail_msg(std.text.join(wrongs, ", ")) }
+    }
+}
+@tag("real-watch") test "so they do with what macOS tells" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        disk.Native, disk.MacWatchCalls(.System)
+    } {
+        let wrongs = wrongs_heard()?
+        if !wrongs.is_empty() { std.r#test.fail_msg(std.text.join(wrongs, ", ")) }
+    }
+}

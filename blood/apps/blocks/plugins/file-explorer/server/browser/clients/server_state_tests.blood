@@ -1,0 +1,139 @@
+/// Who hears what of a job, without a disk.
+namespace file_explorer.server.browser.clients
+
+fn t(n: u64) -> core.RequestId { core.RequestId.new(n) }
+fn asked(n: u64, move ask: file_explorer.shared.browser.RequestBody) -> file_explorer.shared.browser.Request {
+    file_explorer.shared.browser.Request { request_id: t(n), body: move ask }
+}
+priv fn copy(title: str) -> file_explorer.shared.browser.RequestBody {
+    .StartJob { action: .Copy { items: ["/h/a"], into: "/h/b" }, expected_files: [], title: title.clone() }
+}
+priv fn in_the_way() -> file_explorer.shared.browser.Event {
+    let it = file_explorer.shared.browser.Item { path: "/h/a", title: "a" }
+    .ConflictFound(file_explorer.shared.browser.Conflict {
+        incoming: it.clone(), existing: it, can_merge: false, remaining_count: 0
+    })
+}
+/// What a window hears, in short.
+fn hears(mut h: ServerState, client_slot: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for heard in h.take_events(client_slot).1 {
+        let who = if heard.request_id is .Some(one) {
+            if one.number < CLIENT_ID_FACTOR { "${one.number}" } else { "far" }
+        } else { "all" }
+        let what = match heard.event {
+            .JobReassigned(title) => "goes $title", .Progress(p) => "at ${p.bytes}", .ConflictFound(_) => "asks"
+            .JobFinished(o) => "ends ${std.text.join(["${s.reason}" for s in o.errors], " ")}".trim()
+            .Sidebar { .. } => "places", .Failed { path, .. } => "failed $path", _ => "other"
+        }
+        out.push("$who $what")
+    }
+    out
+}
+/// Begins a copy in a slot, and gives the worker's id for it.
+fn begins(mut h: ServerState, client_slot: u64, n: u64, title: str) -> core.RequestId {
+    if h.translate_request(client_slot, asked(n, copy(title))) is .Some(a) { a.request_id } else { t(0) }
+}
+fn at(bytes: u64) -> file_explorer.shared.browser.Event {
+    .Progress(file_explorer.shared.browser.Progress { bytes })
+}
+fn done() -> file_explorer.shared.browser.Event {
+    .JobFinished(file_explorer.shared.browser.Outcome { can_undo: true })
+}
+
+test "each window hears its own answers under its own request ids" {
+    let h = ServerState.new()
+    assert h.connect(0) && h.connect(1)
+    let (first, second) = (begins(mut h, 0, 1, "one"), begins(mut h, 1, 1, "two"))
+    assert first != second
+    let _ = h.route_event(file_explorer.shared.browser.response(first, at(1)))
+    let _ = h.route_event(file_explorer.shared.browser.response(first, at(2)))
+    let _ = h.route_event(file_explorer.shared.browser.response(second, done()))
+    let _ = h.route_event(file_explorer.shared.browser.ServerMessage { event: .Failed { path: "/x", reason: .Other } })
+    // A window that is busy finds the last progress.
+    assert hears(mut h, 0) == ["1 at 2", "all failed /x"] && hears(mut h, 1) == ["1 ends", "all failed /x"]
+    // Nobody stops or answers what another window does.
+    assert h.translate_request(1, asked(0, .StopJob(first))) is .None
+    assert h.translate_request(1, asked(0, .AnswerConflict { job: first, choice: .Skip, all: true })) is .None
+    assert h.translate_request(0, asked(0, .StopJob(t(1)))) is .Some(a) && a.body == .StopJob(first)
+}
+test "a job goes on without its window, and the next one hears all that matters of it" {
+    let h = ServerState.new()
+    let _ = h.connect(0)
+    let job = begins(mut h, 0, 5, "Copy of a")
+    assert h.disconnect(0) == [] && !h.is_idle()
+    let _ = h.route_event(file_explorer.shared.browser.response(job, at(7)))
+    let _ = h.route_event(file_explorer.shared.browser.response(job, in_the_way()))
+    assert !h.is_idle() && !h.close()
+    let _ = h.connect(3)
+    assert hears(mut h, 3) == ["far goes Copy of a", "far at 7", "far asks"]
+    // It answers under the number that it heard.
+    assert h.translate_request(3, asked(0, .AnswerConflict { job, choice: .Skip, all: false })) is .Some(a)
+        && a.body == .AnswerConflict { job, choice: .Skip, all: false }
+    let _ = h.route_event(file_explorer.shared.browser.response(job, done()))
+    assert hears(mut h, 3) == ["far ends"]
+    // The way back is in the worker, under the same number.
+    let undo = h.translate_request(3, asked(1, .StartJob { action: .Undo(job), expected_files: [], title: "" }))
+    assert undo is .Some(a) && a.body is .StartJob { action: .Undo(which), .. } && which == job
+}
+test "a job goes to a window that is there, and listings end with their own" {
+    let h = ServerState.new()
+    let (_, _) = (h.connect(0), h.connect(1))
+    let job = begins(mut h, 0, 1, "one")
+    let look = h.translate_request(
+        0, asked(2, .OpenListing { location: .Folder("/h"), order: file_explorer.shared.browser.SortOptions {} })
+    )
+    let left = h.disconnect(0)
+    assert look is .Some(l) && left == [internal_request(.CloseListing(l.request_id))]
+    assert hears(mut h, 1) == ["far goes one"] && h.unreported_results().is_empty()
+    // What was on its way to the window that is gone is for nobody.
+    if look is .Some(l) { let _ = h.route_event(file_explorer.shared.browser.failure(l.request_id, "/h", .VolumeGone)) }
+    let _ = h.route_event(file_explorer.shared.browser.response(job, done()))
+    assert hears(mut h, 1) == ["far ends"]
+}
+test "the server closes only without windows and work, and then nobody comes in" {
+    let h = ServerState.new()
+    let _ = h.connect(0)
+    assert !h.close()
+    let job = begins(mut h, 0, 1, "one")
+    let _ = h.disconnect(0)
+    assert !h.close()
+    let _ = h.route_event(file_explorer.shared.browser.response(job, done()))
+    assert h.close() && !h.connect(0)
+}
+test "beside a newer server what is in the way is left out, and that is told" {
+    let h = ServerState.new()
+    let _ = h.connect(0)
+    let job = begins(mut h, 0, 1, "Copy of a")
+    let _ = h.route_event(file_explorer.shared.browser.response(job, in_the_way()))
+    // The window that is there can still answer.
+    assert h.stop_accepting() == [] && !h.connect(1)
+    let skip = internal_request(.AnswerConflict { job, choice: .Skip, all: false })
+    assert h.disconnect(0) == [skip.clone()]
+    assert h.route_event(file_explorer.shared.browser.response(job, in_the_way())) == [skip]
+    let _ = h.route_event(file_explorer.shared.browser.response(job, done()))
+    let left = h.unreported_results()
+    assert left.len() == 1 && left[0].title == "Copy of a" && left[0].errors.len() == 2
+    let next = ServerState.new()
+    next.restore_unreported(left)
+    let _ = next.connect(0)
+    assert hears(mut next, 0) == [
+        "far goes Copy of a", "far ends FileErrorKind.Exists FileErrorKind.Exists"
+    ] && next.unreported_results().is_empty()
+}
+test "a job that is cut off is told as unknown, and one that went well isn't told" {
+    let h = ServerState.new()
+    let _ = h.connect(0)
+    let (cut, well) = (begins(mut h, 0, 1, "cut"), begins(mut h, 0, 2, "well"))
+    assert h.unreported_results().is_empty()
+    let _ = h.disconnect(0)
+    let _ = h.route_event(file_explorer.shared.browser.response(well, done()))
+    assert h.unreported_results() == [
+        file_explorer.server.browser.storage.UnreportedResult {
+            title: "cut", errors: [
+                file_explorer.server.browser.storage.SavedError { path: "", reason: "Fault.Unknown" }
+            ]
+        }
+    ]
+    assert h.stop_orphaned_jobs() == [internal_request(.StopJob(cut))]
+}

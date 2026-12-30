@@ -1,0 +1,129 @@
+/// Programs that have the turns of many chats at once. The turn that starts one is only the first to use it, and the
+/// last one to leave waits with it until somebody else comes, or its time is over.
+namespace miso_code.server.state
+
+/// How a program was started. One that would be started in another way now gets no new turns, such as an older version
+/// of the harness.
+@derive(Eq) pub struct LaunchIdentity {
+    pub program: str, pub file: std.sys.Stat, pub env: Vec<str>, pub has_codex_extras: bool
+}
+struct SharedAgent {
+    /// The name of its process.
+    name: str
+    harness: miso_code.shared.conversation.Harness
+    /// Nothing if an earlier server started it.
+    launch: Option<LaunchIdentity>
+    /// What its server asks for, if it has one.
+    password: str = ""
+    /// The chats that have a turn or work in the background there.
+    chats: Vec<str> = []
+    /// Its process has a folder.
+    is_ready: bool = false
+    /// It is broken, or another server started it. Nobody else gets it.
+    is_retired: bool = false
+    /// Somebody ends it.
+    is_ending: bool = false
+    idle_since_ms: u64 = 0
+}
+pub enum SharedAgentUse {
+    /// This turn starts it, by the name that it brought, and says `mark_shared_agent_ready` after that.
+    Start
+    Join { name: str, password: str }
+    /// Another turn is about to start it.
+    Wait
+}
+/// What the last one to leave does next.
+@derive(Copy, Eq, Show) pub enum SharedAgentStep {
+    Wait
+    /// Another one has it now.
+    Leave
+    /// Its time is over, and nobody else can get it. `remove_shared_agent` comes once it is gone.
+    End
+}
+priv fn ServerState.shared_agent_index(r: ServerState, name: str) -> Option<u64> {
+    r.shared_agents.find_index({ a => a.name == name })
+}
+/// Whether new turns of the harness have a program.
+fn ServerState.has_shared_agent(r: ServerState, harness: miso_code.shared.conversation.Harness) -> bool {
+    r.shared_agents.any({ a => a.harness == harness && !a.is_retired && a.launch is .Some(_) })
+}
+/// Gives a chat the program of its harness. `new_name` and `new_password` are for one that has to be started.
+pub fn use_shared_agent(
+    server: std.sync.Mutex<ServerState>, chat: str, harness: miso_code.shared.conversation.Harness
+    launch: Option<LaunchIdentity>, new_name: str, new_password: str
+) -> SharedAgentUse {
+    server.with { mut r =>
+        let found = r.shared_agents.find_index({ a =>
+            a.harness == harness && !a.is_retired && a.launch is .Some(_) && a.launch == launch
+        })
+        if found is .Some(i) {
+            if !r.shared_agents[i].is_ready { return .Wait }
+            r.shared_agents[i].chats.push(chat.clone())
+            return .Join {
+                name: r.shared_agents[i].name.clone(), password: r.shared_agents[i].password.clone()
+            }
+        }
+        r.shared_agents.push(SharedAgent {
+            name: new_name.clone(), harness, launch: launch.clone(), password: new_password.clone()
+            chats: [chat.clone()]
+        })
+        .Start
+    }
+}
+pub fn mark_shared_agent_ready(server: std.sync.Mutex<ServerState>, name: str) {
+    server.with { mut r =>
+        let i = r.shared_agent_index(name) ?? return
+        r.shared_agents[i].is_ready = true
+    }
+}
+/// The chat goes on in a program that an earlier server started.
+pub fn adopt_shared_agent(
+    server: std.sync.Mutex<ServerState>, name: str, harness: miso_code.shared.conversation.Harness, chat: str
+) {
+    server.with { mut r =>
+        if r.shared_agent_index(name) is .Some(i) { return r.shared_agents[i].chats.push(chat.clone()) }
+        r.shared_agents.push(SharedAgent {
+            name: name.clone(), harness, launch: .None, chats: [chat.clone()], is_ready: true, is_retired: true
+        })
+    }
+}
+/// The chat has nothing more in this program. One that is broken gets no more turns. True if it was the last chat: then
+/// the caller asks for `next_shared_agent_step` from here on.
+pub fn leave_shared_agent(
+    server: std.sync.Mutex<ServerState>, name: str, chat: str, is_broken: bool
+) -> bool needs { std.sys.Clock } {
+    let now_ms = worker.now_ms()
+    server.with { mut r =>
+        let i = r.shared_agent_index(name) ?? return false
+        if r.shared_agents[i].chats.find_index({ c => c == chat }) is .Some(k) {
+            let _ = r.shared_agents[i].chats.try_remove(k)
+        }
+        if is_broken { r.shared_agents[i].is_retired = true }
+        r.shared_agents[i].idle_since_ms = now_ms
+        r.shared_agents[i].chats.is_empty()
+    }
+}
+/// Whether another chat has something in this program.
+pub fn has_other_chats(server: std.sync.Mutex<ServerState>, name: str, chat: str) -> bool {
+    server.with { r =>
+        if r.shared_agent_index(name) is .Some(i) { r.shared_agents[i].chats.any({ c => c != chat }) } else { false }
+    }
+}
+pub fn next_shared_agent_step(
+    server: std.sync.Mutex<ServerState>, name: str
+) -> SharedAgentStep needs { std.sys.Clock } {
+    let now_ms = worker.now_ms()
+    server.with { mut r =>
+        let i = r.shared_agent_index(name) ?? return .Leave
+        if !r.shared_agents[i].chats.is_empty() || r.shared_agents[i].is_ending { return .Leave }
+        let idle_ms = now_ms.saturating_sub(r.shared_agents[i].idle_since_ms)
+        if !r.shared_agents[i].is_retired && !r.clients.is_empty() && idle_ms <= IDLE_TIMEOUT_MS { return .Wait }
+        r.shared_agents[i].is_retired = true
+        r.shared_agents[i].is_ending = true
+        .End
+    }
+}
+pub fn remove_shared_agent(server: std.sync.Mutex<ServerState>, name: str) {
+    server.with { mut r => r.shared_agents.retain { a => a.name != name } }
+}
+pub fn shared_agent_count(server: std.sync.Mutex<ServerState>) -> u64 { server.with { r => r.shared_agents.len() } }

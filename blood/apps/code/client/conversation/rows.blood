@@ -1,0 +1,157 @@
+/// Turns the nodes of a transcript plan into rows of the kit's transcript.
+namespace miso_code.client.conversation
+
+/// A row's id for good: the same turn, entry and part always give the same one.
+pub fn row_id(id: NodeId) -> miso_code.client.transcript.RowId {
+    let part = match id.part {
+        .Message => "content", .Work => "work", .Group => "group", .ToolCall => "call", .Detail => "detail"
+        .Images => "images", .Actions => "actions"
+    }
+    let text = "${id.turn}\n${id.entry}\n$part"
+    let bytes: [u8] = text
+    miso_code.client.transcript.RowId.from_key(std.hash.fnv1a_from(std.hash.FNV_BASIS, bytes))
+}
+/// The row under the turn: what it is at, or why it failed.
+priv fn status_row_id() -> miso_code.client.transcript.RowId { .from_key(1) }
+
+/// How the turn of a row stands: over, with this reply still growing, or ended by a person.
+@derive(Copy, Eq) priv enum TurnState { Done, Streaming, Stopped }
+
+priv fn row_of(
+    node: Node, assets: kit.markdown.Assets, can_open_files: bool, icons: file_icons.IconSet, turn: TurnState
+    times: AnswerTimes
+) -> miso_code.client.transcript.Row {
+    let row: miso_code.client.transcript.Row = match node.body {
+        .Message(.Prompt(text) | .Steer(text)) => {
+            let prompt = miso_code.client.transcript.Row.prompt(text)
+            prompt.attachments = row_attachments(node.files, assets, can_open_files, icons)
+            move prompt
+        }
+        .Message(.Reply(text)) => {
+            let reply = miso_code.client.transcript.Row.reply(text)
+            if turn is .Streaming { reply.streaming() } else { reply }
+        }
+        .Message(.Status(text)) => miso_code.client.transcript.Row.note(text)
+        .Actions(text) => {
+            let r = miso_code.client.transcript.Row.actions(text)
+            r.can_speak = !(turn is .Stopped)
+            r.time = times.label(node.finished_at)
+            move r
+        }
+        .Message(.Call(_) | .Compaction(_)) | .WorkLine(_) | .Detail(_) | .Images(_) => {
+            miso_code.client.transcript.Row.work_with_assets(work_step(node, assets, can_open_files), assets)
+        }
+    }
+    let row = move row
+    if node.actions is .Some(w) { row.extra_actions = w.row_actions() }
+    row.with_id(row_id(node.id))
+}
+
+/// The files of a message, pictures first. With `can_open_files` a click on any other file shows it.
+priv fn row_attachments(
+    files: [
+        miso_code.shared.conversation.Attachment
+    ], assets: kit.markdown.Assets, can_open_files: bool, icons: file_icons.IconSet
+) -> Vec<miso_code.client.transcript.RowAttachment> {
+    let images: Vec<miso_code.client.transcript.RowAttachment> = []
+    let others: Vec<miso_code.client.transcript.RowAttachment> = []
+    for f in files {
+        let name = f.title()
+        match f.kind {
+            .Image => {
+                let image: Option<kit.images.Image> = .Some(image_of(f.viewed_image(), assets))
+                images.push(miso_code.client.transcript.RowAttachment { image, name })
+            }
+            .File => {
+                let symbol = icons.file_icon(name)
+                let path = if can_open_files { f.path.clone() } else { "" }
+                others.push(miso_code.client.transcript.RowAttachment { path, symbol, name })
+            }
+            .Folder => {
+                let symbol = icons.symbol(name, .Folder)
+                others.push(miso_code.client.transcript.RowAttachment { symbol, name })
+            }
+        }
+    }
+    images.append_move(others)
+    images
+}
+priv fn image_of(i: miso_code.shared.conversation.ViewedImage, assets: kit.markdown.Assets) -> kit.images.Image {
+    kit.images.Image {
+        source: i.id.clone(), name: i.name.clone(), width: i.width, height: i.height
+        // The server only names a file that it could read.
+        load_state: if i.id.starts_with("file:") { .Ready } else { assets.load_state(i.id) }
+    }
+}
+
+/// With `can_open_files` the name of any file opens it, and otherwise only of one that `assets` has.
+priv fn work_step(
+    node: Node, assets: kit.markdown.Assets, can_open_files: bool
+) -> miso_code.client.transcript.WorkStep {
+    let step = miso_code.client.transcript.WorkStep { id: .Some(row_id(node.id)), open: node.is_open_at_first }
+    match node.body {
+        .WorkLine(line) => {
+            step.title = one_line(line.title)
+            step.symbol = miso_code.client.chrome.line_symbol(line.kind)
+            if can_open_files || assets.files.contains(line.file) { step.file = line.file.clone() }
+            step.subagent = line.subagent.clone()
+        }
+        .Message(.Reply(text)) => { step.note = text.clone() }
+        .Message(.Call(call)) => { step.title = one_line(call.label()) }
+        .Message(.Compaction(phase)) => { step.title = phase.label() }
+        .Message(.Status(text)) => { step.title = one_line(text) }
+        // These are rows of their own, or belong to the step above.
+        .Message(.Prompt(_) | .Steer(_)) | .Detail(_) | .Images(_) | .Actions(_) => {}
+    }
+    for child in node.children {
+        match child.body {
+            .Detail(text) => { step.detail = text.clone() }
+            .Images(images) => {
+                step.images = [image_of(i, assets) for i in images]
+            }
+            .Message(_) | .WorkLine(_) | .Actions(_) => step.children.push(work_step(child, assets, can_open_files))
+        }
+    }
+    step
+}
+/// A title never breaks its line.
+priv fn one_line(text: str) -> str {
+    let parts = [line.clone() for line in text.split("\n") if !line.is_empty()]
+    std.text.join(parts, " ")
+}
+
+/// Whether both nodes show the same, down to their last child.
+priv fn same_node(a: Node, b: Node) -> bool {
+    if a.id != b.id || a.is_open_at_first != b.is_open_at_first || a.children.len() != b.children.len()
+        || a.body != b.body || a.files != b.files || a.actions != b.actions
+        || a.finished_at != b.finished_at {
+        return false
+    }
+    for i in 0..a.children.len() { if !same_node(a.children[i], b.children[i]) { return false } }
+    true
+}
+
+/// What stands under the conversation while a turn runs or after it failed.
+fn State.status_row(
+    s: State, c: miso_code.shared.conversation.Conversation, now: u64
+) -> Option<miso_code.client.transcript.Row> {
+    let row: miso_code.client.transcript.Row = match c.phase {
+        .Idle => return .None
+        .Working => return s.turn_progress.status_line(c, now).map({ move line => line.row() })
+        // It says so in the row above.
+        .Failed(_) if c.id.is_subagent() => return .None
+        .Failed(reason) => miso_code.client.transcript.Row.card(miso_code.client.transcript.Card {
+            symbol: .ExclamationmarkTriangle, title: "${s.agent_name} couldn’t finish", detail: reason.clone()
+            accept_title: "Retry"
+            can_accept: true, accept_tooltip: "Send the message again"
+        })
+    }
+    .Some(row.with_id(status_row_id()))
+}
+fn StatusLine.row(line: StatusLine) -> miso_code.client.transcript.Row {
+    let row = miso_code.client.transcript.Row.status(line.text).with_id(status_row_id())
+    if line.is_hidden { row.hidden() } else { row }
+}
+fn is_streaming(c: miso_code.shared.conversation.Conversation) -> bool {
+    c.phase is .Working && !c.entries.is_empty() && c.entries[c.entries.len() - 1].block is .Reply(_)
+}

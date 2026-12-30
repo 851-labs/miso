@@ -1,0 +1,642 @@
+/// Nothing gets out of the sandbox. What lies outside is here only a folder beside the home, in the test's own place.
+namespace file_explorer.server.browser
+
+/// The kind of the answer to this request, and the number of what went wrong. A look tells of its new path and its
+/// room first, and one that is over can still have told of a change, as in the apps of the Mac.
+fn answer(files: mac.SandboxHandle, request_id: u64) -> (mac.DiskEventKind, u64) needs { mac.FileReads } {
+    loop {
+        let n = mac.next_event(files) ?? return (mac.DiskEventKind.Failed, 0)
+        if n.request_id != core.RequestId.new(request_id) { continue }
+        if n.kind is .Listed && n.flags & 1 == 0 || n.kind is .Moved | .FreeSpace { continue }
+        return (n.kind, n.flags)
+    }
+}
+/// Every question about this path, and what came back.
+fn questions(files: mac.SandboxHandle, path: str) -> Vec<(str, mac.DiskEventKind, u64)> needs { mac.FileReads } {
+    let out: Vec<(str, mac.DiskEventKind, u64)> = []
+    for name in [
+        "look", "resolve", "details", "saved", "measure", "find", "spotlight", "apps", "open", "eject", "known"
+    ] {
+        let request_id = out.len() + 1
+        match name {
+            "look" => mac.FileReads.watch_folder(files, request_id, "$path\0")
+            "resolve" => mac.FileReads.resolve(files, request_id, path)
+            "details" => mac.FileReads.details(files, request_id, path)
+            "saved" => mac.FileReads.read_smart_folder(files, request_id, path)
+            "measure" => mac.FileReads.measure(files, request_id, path)
+            "find" => mac.FileReads.find(files, request_id, path, 0, "a")
+            "spotlight" => mac.FileReads.spotlight(files, request_id, "kMDItemFSName == \"a\"", path)
+            "apps" => mac.FileReads.apps(files, request_id, path)
+            // No such app, so that a hole in the sandbox opens nothing.
+            "open" => mac.FileReads.open(files, request_id, "$path\0", "$path/none.app")
+            "eject" => mac.FileReads.eject(files, request_id, path)
+            _ => mac.FileReads.read_items(files, request_id, "$path\0")
+        }
+        let (kind, extra) = answer(files, request_id)
+        out.push((name.clone(), kind, extra))
+        mac.FileReads.unwatch_folder(files, request_id)
+        mac.FileReads.cancel(files, request_id)
+    }
+    out
+}
+/// A home with a link out of it, and a disk that nobody named. `outside` is beside it.
+priv fn yard(test_folders: TestFolders) -> str needs { std.sys.Process } {
+    let make = "mkdir -p ../outside/sub in/sub loose; echo secret > ../outside/a; echo b > ../outside/sub/b; mkdir ../home2; echo c > ../home2/a"
+    let links = "echo mine > in/a; ln -s ../outside door; ln -s ../outside/a window; ln -s in way"
+    let said = sh(test_folders.home, "$make; $links")
+    said.push(mount(test_folders, "loose", 20))
+    said.push(sh(test_folders.home, "echo far > loose/a"))
+    said
+}
+/// Paths that lead out, each in another way.
+priv fn ways_out(test_folders: TestFolders) -> Vec<str> needs { std.sys.Process } {
+    let (home, outside) = (
+        test_folders.home.clone(), "${file_explorer.shared.browser.folder_of(test_folders.home)}/outside"
+    )
+    let by_number = sh(home, "stat -f '/.vol/%d/%i' ../outside").trim()
+    [
+        // Its name begins like that of the home.
+        "${home}2", outside, "$home/../outside", "$home/in/../../outside", "$home/door/sub", "$home/door/."
+        "$home/loose"
+        "/System/Volumes/Data$outside", by_number, "$home/.."
+    ]
+}
+
+@tag("live") test "no question gets an answer about a place outside" {
+    provide { std.sys.Host, mac.FileReads } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let ready = yard(test_folders)
+        let files = test_folders.sandbox().open_handle()
+        let wrong: Vec<str> = []
+        for path in ways_out(test_folders) {
+            for (name, kind, why) in questions(files, path) {
+                // What the index knew of is left out without a word.
+                let good = if name == "known" { kind is .Listed } else { kind is .Failed && why == 1 }
+                if !good { wrong.push("$name $path $why") }
+            }
+            if mac.FileReads.allows(files, path) != 1 { wrong.push("allows $path") }
+            if (try mac.item_at(files, path)) is .Ok(_) { wrong.push("item $path") }
+        }
+        // The last part is a link: it is inside, and what it leads to isn't.
+        for path in ["${test_folders.home}/door", "${test_folders.home}/window"] {
+            for (name, kind, why) in questions(files, path) {
+                let about_link = name == "details" || name == "known" || name == "find"
+                // A link is no smart folder, whatever it leads to.
+                let expected: u64 = if name == "saved" { 21 } else { 1 }
+                if !about_link && !(kind is .Failed && why == expected) { wrong.push("$name $path $why") }
+            }
+            let it = try mac.item_at(files, path)
+            if !(it is .Ok(i) && i.kind is .Link(.Broken)) { wrong.push("link $path") }
+        }
+        // Only this is asked of the whole disk: through a hole, the others would read it.
+        if mac.FileReads.allows(files, "/") != 1 { wrong.push("allows /") }
+        // A missing one outside looks like any other.
+        if mac.FileReads.allows(files, "${test_folders.home}/door/none/deep") != 1 { wrong.push("missing outside") }
+        // Other names for places inside are fine.
+        let short = test_folders.home["/private".len()..test_folders.home.len()]
+        let inside: Vec<str> = [
+            test_folders.home.clone(), "${test_folders.home}/in/../in/sub", "${test_folders.home}/way/a"
+            "${test_folders.home}/IN/a", "$short/in"
+            "/System/Volumes/Data${test_folders.home}/in", test_folders.data.clone(), "${test_folders.home}/in/none"
+        ]
+        for path in inside { if mac.FileReads.allows(files, path) != 0 { wrong.push("refused $path") } }
+        mac.FileReads.stop(files)
+        mac.FileReads.free(files)
+        unmount(test_folders, "loose")
+        assert ready == ""
+        assert std.text.join(wrong, "; ") == ""
+    }
+}
+
+@tag("live") test "no call that changes files does it outside" {
+    provide { std.sys.Host, mac.FileReads, mac.FileWrites, mac.PermanentDeletion } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let ready = yard(test_folders)
+        let files = test_folders.sandbox().open_handle()
+        let (home, wrong): (str, Vec<str>) = (test_folders.home.clone(), [])
+        let list = "ls -lRaO@ ../outside loose; cat ../outside/a loose/a"
+        let before = sh(home, list)
+        for folder in ways_out(test_folders) {
+            let (at, new, own) = ("$folder/a", "$folder/new", "$home/in/a")
+            let much = [mac.CopyCount {}]
+            let ends: [u64; 2] = [0; 2]
+            let one: [u64; 1] = [0]
+            // The very file, so that only the sandbox can refuse it.
+            let its = if (try std.sys.Fs.stat(at)) is .Ok(it) {
+                [disk.FileIdentity { volume: it.dev, number: it.inode }]
+            } else { [disk.FileIdentity { volume: 1, number: 1 }] }
+            let text: Vec<u8> = Vec.filled(1000, 0)
+            let codes: Vec<i32> = [
+                mac.FileWrites.copy(
+                    files, 1, at, "$home/in/new", mut much
+                ), mac.FileWrites.copy(files, 1, own, new, mut much)
+                mac.FileWrites.check_fits(files, 1, at, home), mac.FileWrites.check_fits(files, 1, own, folder),
+                mac.FileWrites.count(files, 1, at, mut much)
+                mac.FileWrites.check(
+                    files, at, own
+                ), mac.FileWrites.check(files, own, at), mac.FileWrites.copy_folder_metadata(
+                    files, folder, "$home/in/new"
+                )
+                mac.FileWrites.copy_folder_metadata(
+                    files, "$home/in", new
+                ), mac.FileWrites.remove_empty_folder(
+                    files, "$folder/sub"
+                ), mac.FileWrites.copy_metadata(files, at, own)
+                mac.FileWrites.copy_metadata(
+                    files, own, at
+                ), mac.FileWrites.check_deletable(files, at), mac.FileWrites.lock(files, at, true, its)
+                mac.FileWrites.tag(files, at, "Red\n6\0", "", "", its, mut text, mut ends)
+                mac.FileWrites.hide_extension(files, at, true, its, mut one)
+                mac.FileWrites.comment(
+                    files, at, "x", "", its, mut text, mut one
+                ), mac.FileWrites.alias(files, at, "$home/in/new")
+                mac.FileWrites.alias(files, own, new), mac.FileWrites.compress(files, 1, folder, false, "$home/in/new")
+                mac.FileWrites.compress(files, 1, "$home/in", false, new), mac.PermanentDeletion.remove(
+                    files, 1, 0, at, "", disk.ExpectedFile.Any.identities()
+                )
+            ]
+            for i in 0..codes.len() { if codes[i] == 0 { wrong.push("$i $folder") } }
+        }
+        let after = sh(home, list)
+        let made = jobs.is_there("$home/in/new")
+        // A disk in a folder that is copied, counted or packed isn't a part of it.
+        let much = [mac.CopyCount {}]
+        assert mac.FileWrites.copy(files, 1, home, "${test_folders.data}/all", mut much) == 1
+        assert !jobs.is_there("${test_folders.data}/all/loose/a")
+        mac.FileReads.stop(files)
+        mac.FileReads.free(files)
+        unmount(test_folders, "loose")
+        assert ready == "" && wrong == [] && before == after && !made && before.contains("secret")
+    }
+}
+
+@tag("live") test "no job takes or changes something outside, also not one that was dropped from there" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let ready = yard(test_folders)
+        let home = test_folders.home
+        let list = "ls -lRaO@ ../outside loose; cat ../outside/a loose/a; find in | sort"
+        let before = sh(home, list)
+        let (own, red) = ("$home/in/a", file_explorer.shared.browser.Tag { name: "Red", color: .Red })
+        let works: Vec<file_explorer.shared.browser.FileAction> = []
+        for folder in ways_out(test_folders) {
+            let (at, into) = ("$folder/a", "$home/in/sub")
+            works.append_move([
+                .Copy { items: [at.clone()], into: into.clone() }, .Copy { items: [own.clone()], into: folder.clone() }
+                .Move { items: [at.clone()], into: into.clone() }, .Move { items: [own.clone()], into: folder.clone() }
+                .Duplicate([at.clone()]), .Alias { items: [at.clone()], into: into.clone() }
+                .Alias { items: [own.clone()], into: folder.clone() }, .Compress([at.clone()])
+                .NewFolder { into: folder.clone(), name: "new", items: [] }
+                .NewFolder { into, name: "new", items: [at.clone()] }, .Rename([(at.clone(), "new")])
+                .Trash([at.clone()]), .PutBack([at.clone()]), .Tag([.adding(at.clone(), [red.clone()])])
+                .Lock { items: [at.clone()], on: true }, .HideExtension { items: [at.clone()], on: true }
+                .Comment { path: at.clone(), text: "x", was: "" }
+                .Write { into: folder.clone(), name: "new", bytes: b"x".to_vec() }
+                .Rewrite {
+                    path: at.clone(), id: file_explorer.shared.browser.FileId {}, version: 0, bytes: b"x".to_vec()
+                }
+            ])
+        }
+        let (client_end, worker_end) = file_explorer.client.connection.open_channel()
+        let wrong: Vec<str> = []
+        scope {
+            let work = fork { run_trial_worker(worker_end, test_folders.sandbox()) }
+            defer std.tasks.Task.cancel(move work)
+            provide {
+                file_explorer.client.connection.ServerServices(
+                    file_explorer.client.connection.FilesClient.new(client_end)
+                )
+            } {
+                for i in 0..works.len() {
+                    let o = does(works[i], .Replace)
+                    if !o.errors.any({ t => t.reason == .NoPermission }) || !o.changes.is_empty() {
+                        wrong.push("$i ${why(o)}")
+                    }
+                }
+                let it = file_explorer.shared.browser.Item { path: "$home/door/a", title: "a", kind: .File }
+                let erased = until_asked(
+                    file_explorer.shared.browser.PermanentDeletion.delete(
+                        file_explorer.shared.browser.ConfirmedDeletion.of([it]), ""
+                    )
+                )
+                if !(erased is .Some(o) && o.errors.len() == 1) { wrong.push("erase") }
+            }
+        }
+        client_end.close(move worker_end)
+        let after = sh(home, list)
+        unmount(test_folders, "loose")
+        assert ready == "" && wrong == [] && before == after
+    }
+}
+
+@tag("live") test "there is no worker without a sandbox" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        assert mac.FileReads.open_sandbox("", 1, 0) == 0 && mac.FileReads.open_sandbox("\0\0", 1, 0) == 0
+        // The whole disk has the home of whoever runs this in it.
+        for wrong in ["/", ""] {
+            assert !Sandbox.new_for_trial(wrong, test_folders.data, [], .Polling).open_handle().is_there()
+            assert !Sandbox.new_for_trial(test_folders.home, wrong, [], .Polling).open_handle().is_there()
+        }
+        assert !Sandbox.new_for_trial(
+            test_folders.home, test_folders.data, ["${test_folders.home}/none"], .Polling
+        ).open_handle().is_there()
+        let (client_end, worker_end) = file_explorer.client.connection.open_channel()
+        let is_listed = scope {
+            let work = fork {
+                run_trial_worker(worker_end, .new_for_trial("/", "${test_folders.data}/new", [], .Polling))
+            }
+            defer std.tasks.Task.cancel(move work)
+            provide {
+                file_explorer.client.connection.ServerServices(
+                    file_explorer.client.connection.FilesClient.new(client_end)
+                )
+            } {
+                until_listed(
+                    file_explorer.shared.browser.Listings.open_listing(
+                        .Folder(test_folders.home.clone()), file_explorer.shared.browser.SortOptions {}
+                    )
+                )
+            }
+        }
+        client_end.close(move worker_end)
+        assert !is_listed && !jobs.is_there("${test_folders.data}/new")
+    }
+}
+
+@tag("live") test "a Trash that is a link leads nothing out" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let trash = "${test_folders.data}/trash"
+        let link = "rmdir '$trash'; ln -s '${test_folders.home}/../outside' '$trash'"
+        assert sh(test_folders.home, "mkdir ../outside; echo a > a; $link") == ""
+        let out = tries(test_folders, [.Trash(["${test_folders.home}/a"])], .Stop, "")
+        let left = sh(test_folders.home, "ls; ls ../outside")
+        assert left == "a\n" && out[0].errors.len() == 1
+    }
+}
+@tag("live") test "a link in the place of the app's own folder gets no Trash and no notes" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        assert sh(test_folders.home, "mkdir ../outside to; echo a > a; echo b > b") == ""
+        let (client_end, worker_end) = file_explorer.client.connection.open_channel()
+        let troubles = scope {
+            let work = fork { run_trial_worker(worker_end, test_folders.sandbox()) }
+            defer std.tasks.Task.cancel(move work)
+            provide {
+                file_explorer.client.connection.ServerServices(
+                    file_explorer.client.connection.FilesClient.new(client_end)
+                )
+            } {
+                let before = does(.Trash(["${test_folders.home}/a"]), .Stop).errors.len()
+                let _ = sh(test_folders.home, "mv ../data ../data2; ln -s outside ../data")
+                let after = does(.Trash(["${test_folders.home}/b"]), .Stop).errors.len()
+                let copied = does(
+                    .Copy { items: ["${test_folders.home}/b"], into: "${test_folders.home}/to" }, .Stop
+                ).errors.len()
+                (before, after, copied)
+            }
+        }
+        client_end.close(move worker_end)
+        assert troubles == (0, 1, 1) && sh(
+            test_folders.home, "ls . to ../outside"
+        ) == ".:\nb\nto\n\n../outside:\n\nto:\n"
+    }
+}
+@tag("live") test "undo and put back don't lead out" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let home = test_folders.home
+        assert sh(home, "mkdir ../outside to from; echo a > from/a; echo b > from/b") == ""
+        let (client_end, worker_end) = file_explorer.client.connection.open_channel()
+        let seen = scope {
+            let work = fork { run_trial_worker(worker_end, test_folders.sandbox()) }
+            defer std.tasks.Task.cancel(move work)
+            provide {
+                file_explorer.client.connection.ServerServices(
+                    file_explorer.client.connection.FilesClient.new(client_end)
+                )
+            } {
+                let moved = file_explorer.shared.browser.Jobs.start(
+                    .Move { items: ["$home/from/a"], into: "$home/to" }, [], ""
+                )
+                let _ = until_asked(moved)
+                let gone = does(.Trash(["$home/from/b"]), .Stop)
+                let _ = sh(home, "mv to from ../outside; ln -s ../outside/to to; ln -s ../outside/from from")
+                let undone = does(.Undo(moved), .Replace)
+                let back = does(.PutBack([gone.changes[0].to.clone()]), .Replace)
+                (undone.errors.len(), back.errors.len())
+            }
+        }
+        client_end.close(move worker_end)
+        assert seen == (1, 1) && sh(home, "cd ../outside; find . | sort") == ".\n./from\n./to\n./to/a\n"
+    }
+}
+@tag("live") test "a home that a link replaced, and an alias to what went out, tell nothing" {
+    provide { std.sys.Host, mac.FileReads, mac.FileWrites } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let home = test_folders.home
+        assert sh(home, "mkdir ../outside in; echo a > in/a; echo s > ../outside/a") == ""
+        let files = test_folders.sandbox().open_handle()
+        let made = mac.FileWrites.alias(files, "$home/in/a", "$home/alias")
+        let _ = sh(home, "mv in/a ../outside/went")
+        mac.FileReads.resolve(files, 1, "$home/alias")
+        let (kind, why) = answer(files, 1)
+        let _ = sh(home, "cd ..; mv home home2; ln -s outside home")
+        let swapped = mac.FileReads.allows(files, "$home/a")
+        mac.FileReads.stop(files)
+        mac.FileReads.free(files)
+        assert "$made ${kind == .Failed} $why $swapped" == "0 true 1 1"
+    }
+}
+/// Asks only for what isn't there, or what leaves everything as it is: with a hole in the sandbox nothing would happen
+/// to the apps of the Mac either.
+@tag("live") test "the apps of the Mac can be looked at, and nothing else" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let files = test_folders.sandbox().open_handle()
+        let wrong: Vec<str> = []
+        mac.FileReads.watch_folder(files, 1, "/Applications\0/System/Applications\0")
+        let (looked, _) = answer(files, 1)
+        mac.FileReads.unwatch_folder(files, 1)
+        mac.FileReads.cancel(files, 1)
+        if looked is .Failed { wrong.push("look") }
+        let app = "/System/Applications/Calculator.app"
+        mac.FileReads.resolve(files, 2, app)
+        if answer(files, 2).0 is .Failed { wrong.push("resolve") }
+        mac.FileReads.details(files, 3, app)
+        if answer(files, 3).0 is .Failed { wrong.push("details") }
+        mac.FileReads.measure(files, 4, app)
+        if answer(files, 4).0 is .Failed { wrong.push("measure") }
+        for (name, place) in [("open", "/Applications/none.app"), ("eject", "/Applications")] {
+            if name == "open" {
+                mac.FileReads.open(files, 5, "$place\0", "$place/none.app")
+            } else { mac.FileReads.eject(files, 6, place) }
+            let (kind, why) = answer(files, if name == "open" { 5 } else { 6 })
+            if !(kind is .Failed && why == 1) { wrong.push("$name $why") }
+        }
+        for path in [app.clone(), "/Applications", "/Applications/none.app"] {
+            if mac.FileReads.allows(files, path) != 1 { wrong.push("allows $path") }
+            if (try mac.item_at(files, path)) is .Ok(_) { wrong.push("item $path") }
+        }
+        // Nothing here would start through a hole either: they are empty, missing or no apps.
+        assert sh(test_folders.home, "mkdir Mine.app; ln -s /Applications/none.app Link.app") == ""
+        for path in [
+            "${test_folders.home}/Mine.app", "${test_folders.home}/Link.app", "/Applications/none.app", "/Applications"
+            "$app/Contents/Info.plist", "/System/Library/none.app", "/Applications/../Library"
+        ] {
+            mac.FileReads.launch(files, 8, "$path\0")
+            if !(answer(files, 8).0 is .Failed) { wrong.push("launch $path") }
+        }
+        assert sh(test_folders.home, "rm Link.app; rmdir Mine.app") == ""
+        // Beside them, and through them, it goes nowhere.
+        for path in ["/System/Library", "/Applications/../Library", "/System/Applications/../Library", "/Library"] {
+            mac.FileReads.watch_folder(files, 7, "$path\0")
+            let (kind, why) = answer(files, 7)
+            if !(kind is .Failed && why == 1) { wrong.push("look $path $why") }
+            mac.FileReads.unwatch_folder(files, 7)
+            mac.FileReads.cancel(files, 7)
+        }
+        mac.FileReads.stop(files)
+        mac.FileReads.free(files)
+        assert std.text.join(wrong, "; ") == ""
+        let (none, home) = ("/Applications/none.app", test_folders.home.clone())
+        let works: Vec<file_explorer.shared.browser.FileAction> = [
+            .Copy { items: [none.clone()], into: home.clone() }, .Move { items: [none.clone()], into: home.clone() }
+            .Trash([none.clone()]), .Rename([(none.clone(), "other.app")]), .Duplicate([none.clone()])
+            .Compress([none.clone()]), .Lock { items: [none.clone()], on: true }
+            .NewFolder { into: "$none/none", name: "new", items: [] }
+            .Tag([.adding(none, [file_explorer.shared.browser.Tag { name: "Red", color: .Red }])])
+        ]
+        for o in tries(test_folders, works, .Stop, "") {
+            assert o.errors.len() == 1 && o.errors[0].reason == .NoPermission
+        }
+        assert sh(home, "ls -A") == ""
+    }
+}
+@tag("live") test "a sandbox can't be wide" {
+    provide { std.sys.Host, mac.FileReads } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let wide: Vec<str> = []
+        for place in [
+            "/System/Volumes/Data", "/System/Volumes", "/Volumes", "/Applications", "/Library", "/private"
+            "/private/var"
+            "/private/tmp", "/usr", "/opt"
+        ] {
+            let files = Sandbox.new_for_trial(
+                test_folders.home, test_folders.data, [place.clone()], .Polling
+            ).open_handle()
+            let as_home = Sandbox.new_for_trial(place, test_folders.data, [], .Polling).open_handle()
+            if !files.is_there() && !as_home.is_there() { continue }
+            wide.push(place.clone())
+            for one in [files, as_home] {
+                if !one.is_there() { continue }
+                mac.FileReads.stop(one)
+                mac.FileReads.free(one)
+            }
+        }
+        assert std.text.join(wide, " ") == ""
+    }
+}
+
+@tag("live") test "what has a second name elsewhere isn't changed, and an alias that leads out isn't opened" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let home = test_folders.home
+        assert sh(home, "mkdir ../outside; echo a > ../outside/a; ln ../outside/a a; echo b > b") == ""
+        let red = file_explorer.shared.browser.Tag { name: "Red", color: .Red }
+        let works: Vec<file_explorer.shared.browser.FileAction> = [
+            .Tag([.adding("$home/a", [red])]), .Lock { items: ["$home/a"], on: true }, .Comment {
+                path: "$home/a", text: "x", was: ""
+            }
+            .HideExtension { items: ["$home/a"], on: true }
+        ]
+        for o in tries(test_folders, works, .Stop, "") { assert o.errors[0].reason == .HasHardLinks }
+        assert sh(home, "xattr ../outside/a | grep -c metadata; ls -lO ../outside/a | grep -c uchg; true") == "0\n0\n"
+        let files = test_folders.sandbox().open_handle()
+        let made = mac.FileWrites.alias(files, "$home/b", "$home/alias")
+        let _ = sh(home, "mv b ../outside/b")
+        // No such app, so that a hole in the sandbox opens nothing.
+        mac.FileReads.open(files, 1, "$home/alias\0", "$home/none.app")
+        let (kind, why) = answer(files, 1)
+        mac.FileReads.stop(files)
+        mac.FileReads.free(files)
+        assert "$made ${kind == .Failed} $why" == "0 true 1"
+    }
+}
+/// Starts a program that lets two paths change places over and over, until `stop` is there.
+const FLIP: str = """
+cat > flip.c <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int n, char **v) {
+    for (int i = 0; access(v[3], F_OK) != 0 && i < 4000000; i++) {
+        renamex_np(v[1], v[2], RENAME_SWAP);
+        if (arc4random_uniform(4) == 0) usleep(arc4random_uniform(60));
+    }
+}
+C
+/usr/bin/clang -o flip flip.c
+"""
+@tag("live") test "copies stay inside while a folder and a link change places" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mac.FileReads, mac.FileWrites, mac.PermanentDeletion } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let home = test_folders.home
+        assert sh(test_folders.data, FLIP) == ""
+        let fill = "for i in 1 2 3 4 5 6 7 8 9; do echo mine > src/d/$$i; echo secret > ../outside/d/$$i; done"
+        let links = "ln -s $$PWD/../outside/d link; ln -s $$PWD/../outside/to tolink; echo x > one"
+        assert sh(home, "mkdir -p src/d to out ../outside/d ../outside/to; $fill; $links") == ""
+        let files = test_folders.sandbox().open_handle()
+        let _ = sh(home, "'${test_folders.data}/flip' src/d link '${test_folders.data}/stop' >/dev/null 2>&1 & echo")
+        let much = [mac.CopyCount {}]
+        for n in 0..400 { let _ = mac.FileWrites.copy(files, 1, "$home/src", "$home/out/$n", mut much) }
+        let _ = sh(home, "touch '${test_folders.data}/stop'; sleep 0.2; rm '${test_folders.data}/stop'")
+        let _ = sh(home, "'${test_folders.data}/flip' to tolink '${test_folders.data}/stop' >/dev/null 2>&1 & echo")
+        for n in 0..1500 { let _ = mac.FileWrites.copy(files, 1, "$home/one", "$home/to/$n", mut much) }
+        for n in 0..200 {
+            let _ = mac.FileWrites.alias(files, "$home/one", "$home/to/alias $n")
+            let _ = mac.FileWrites.create_folder(files, "$home/to/folder $n", false)
+            let _ = mac.FileWrites.copy_folder_metadata(files, "$home/src", "$home/to/shell $n")
+        }
+        for n in 0..20 { let _ = mac.FileWrites.compress(files, 1, "$home/one", true, "$home/to/$n.zip") }
+        let _ = sh(home, "touch '${test_folders.data}/stop'; sleep 0.2")
+        let read = sh(home, "grep -rl secret out | wc -l | tr -d ' \\n'")
+        let wrote = sh(home, "ls ../outside/to | wc -l | tr -d ' \\n'")
+        mac.FileReads.stop(files)
+        mac.FileReads.free(files)
+        assert "$read read, $wrote written" == "0 read, 0 written"
+    }
+}
+@tag("live") test "an archive has nothing of the folder around a file" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        assert sh(test_folders.home, "mkdir d; echo a > d/-a; echo b > d/b") == ""
+        let works: Vec<file_explorer.shared.browser.FileAction> = [
+            .Compress(["${test_folders.home}/d/-a"]), .Compress(["${test_folders.home}/d"])
+        ]
+        for o in tries(test_folders, works, .Stop, "") { assert o.errors.is_empty() }
+        assert sh(test_folders.home, "zipinfo -1 d/-a.zip -x '__MACOSX*'") == "-a\n"
+        assert sh(test_folders.home, "zipinfo -1 d.zip -x '__MACOSX*' | sort") == "d/\nd/-a\nd/-a.zip\nd/b\n"
+    }
+}
+@tag("live") test "deleting stays inside while a folder and a link change places" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mac.FileReads, mac.FileWrites, mac.PermanentDeletion } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let home = test_folders.home
+        assert sh(test_folders.data, FLIP) == ""
+        let fill = "seq 2000 | split -l 1 -a 4 - x; cp x* ../../../outside/d"
+        assert sh(home, "mkdir -p src/d ../outside/d; ln -s $$PWD/../outside/d link; cd src/d; $fill") == ""
+        let files = test_folders.sandbox().open_handle()
+        let _ = sh(home, "'${test_folders.data}/flip' src/d link '${test_folders.data}/stop' >/dev/null 2>&1 & echo")
+        for e in std.sys.Fs.list("${file_explorer.shared.browser.folder_of(home)}/outside/d")? {
+            let _ = mac.PermanentDeletion.remove(files, 1, 0, "$home/src/d/${e.name}", "", disk.ExpectedFile.Any.identities())
+        }
+        let _ = sh(home, "touch '${test_folders.data}/stop'; sleep 0.2")
+        let left = sh(home, "ls ../outside/d | wc -l | tr -d ' \\n'")
+        mac.FileReads.stop(files)
+        mac.FileReads.free(files)
+        let gone = 2000 - std.sys.Fs.list("$home/src/d")?.len()
+        let gone2 = 2000 - std.sys.Fs.list("$home/link")?.len()
+        assert left == "2000" && gone + gone2 > 0
+    }
+}
+@tag("live") test "an app that starts leaves the copies of another one alone" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let home = test_folders.home
+        assert sh(home, "mkdir many to; cd many; seq 3000 | split -l 1 -a 4 -") == ""
+        let (client_end, worker_end) = file_explorer.client.connection.open_channel()
+        let troubles = scope {
+            let work = fork { run_trial_worker(worker_end, test_folders.sandbox()) }
+            defer std.tasks.Task.cancel(move work)
+            provide {
+                file_explorer.client.connection.ServerServices(
+                    file_explorer.client.connection.FilesClient.new(client_end)
+                )
+            } {
+                let job = file_explorer.shared.browser.Jobs.start(
+                    .Copy { items: ["$home/many"], into: "$home/to" }, [], ""
+                )
+                for _ in 0..200 {
+                    if file_explorer.shared.browser.Inbox.take_messages().any(
+                        { h => h.event is .Progress(p) && p.items > 0 }
+                    ) {
+                        break
+                    }
+                    worker.WakeSignal.wait()
+                }
+                let _ = tries(test_folders, [.NewFolder { into: home.clone(), name: "x", items: [] }], .Stop, "")
+                match until_asked(job) { .Some(o) => o.errors.len(), .None => 99 }
+            }
+        }
+        client_end.close(move worker_end)
+        assert troubles == 0 && sh(home, "ls to/many | wc -l | tr -d ' \\n'") == "3000"
+    }
+}

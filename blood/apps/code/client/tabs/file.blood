@@ -1,0 +1,145 @@
+/// An open file: what it shows, and the answer it waits for. It can only be read.
+namespace miso_code.client.tabs
+
+/// One struct and not a case for each kind: a text in a case would have to be taken out and put back for every message,
+/// see "A part of the screen" in docs/STRUCTURE.md.
+struct File {
+    /// The whole path, which is also the name of its tab.
+    path: str
+    name: str
+    /// Only looked at. The next file takes its place.
+    is_preview: bool
+    content: FileContent = .Loading
+    /// Its text, once `content` is `.Code`.
+    editor: editor.State = editor.State.open("", editor.Options {})
+    request_id: Option<core.RequestId> = .None
+    /// It changed since it was asked for.
+    needs_reload: bool = false
+    /// The one that shows. 0 if it couldn't be read.
+    version: u64 = 0
+    /// The bar to find something in the text.
+    find_bar: editor.FindSession = editor.FindSession.new(true)
+}
+enum FileContent {
+    Loading, Text
+    Image(ImageView)
+    /// Why it can't be shown.
+    Error(miso_code.shared.files.FileError)
+}
+/// `reload_count` counts how often it changed on disk.
+@derive(Copy) struct ImageView {
+    zoom: kit.viewer.ZoomState, width: u32, height: u32, version: u64, reload_count: u64 = 0
+}
+
+fn File.new(path: str, is_preview: bool) -> File {
+    File { path: path.clone(), name: text_rules.file_name(path), is_preview }
+}
+fn File.load(mut f: File) needs { miso_code.shared.files.FileService } {
+    f.request_id = .Some(miso_code.shared.files.FileService.read(f.path))
+}
+fn File.on_answer(mut f: File, answer: miso_code.shared.files.FileResponse, options: ViewerOptions) {
+    f.request_id = .None
+    match answer {
+        .Text { text: content, version, .. } => {
+            f.version = version
+            if f.content is .Text {
+                f.editor.reload(content)
+                return
+            }
+            f.content = .Text
+            f.editor = editor.State.open(content, editor.Options {
+                language: text.Language.of_file(f.path).name(), name: f.name.clone(), read_only: true
+                ..options.options()
+            })
+        }
+        .Image { width, height, version, .. } => {
+            f.version = version
+            let next = ImageView { zoom: kit.viewer.ZoomState.new(.Never), width, height, version }
+            if f.content is .Image(old) {
+                if old.version == version { return }
+                next.reload_count = old.reload_count + 1
+                // It is likely the same picture, a little different.
+                if (old.width, old.height) == (width, height) { next.zoom = old.zoom }
+            }
+            f.content = .Image(next)
+        }
+        .Failed { error: why, .. } => {
+            f.version = 0
+            // These say nothing about the file, so what is there may stay.
+            let keeps_content = why is .Busy | .Disconnected && f.content is .Text | .Image(_)
+            if !keeps_content { f.content = .Error(why) }
+        }
+        .Listed { .. } | .Indexed { .. } | .Found { .. } => f.content = .Error(.WrongKind)
+    }
+}
+/// Where the window finds it. The engine keeps what it painted under a name, so a new version needs another one: the
+/// same path with more dots.
+priv fn ImageView.source(i: ImageView, path: str) -> str {
+    let dots = "./".repeat(i.reload_count % 16)
+    "file:/$dots${path[1..]}"
+}
+
+/// The name on its tab, with its folder if another open file has the same name.
+fn tab_title(files: Vec<File>, index: u64) -> str {
+    let f: view File = files[index]
+    for i in 0..files.len() {
+        if i != index && files[i].name == f.name {
+            return "${f.name} — ${text_rules.file_name(text_rules.parent_folder(f.path))}"
+        }
+    }
+    f.name.clone()
+}
+
+/// Its symbol, and the words for one that can't be shown.
+priv fn error_message(error: miso_code.shared.files.FileError) -> (kit.Symbol, str, str) {
+    match error {
+        .Missing => (.QuestionmarkBubble, "The File Is Gone", "It was moved or deleted.")
+        .NoPermission => (.Lock, "No Permission", "Your account can’t read this file.")
+        .WrongKind => (.Folder, "Not a File", "There is something else at this place now.")
+        .Binary => (.Cpu, "Binary File", "It has no text to show.")
+        .NotUtf8 => (.Textformat, "Unknown Encoding", "Only text in UTF-8 can be shown.")
+        .TooLarge => (.DocText, "The File Is Too Large", "Files of more than 20 MB aren’t opened.")
+        .Busy => (.ExclamationmarkTriangle, "Too Much to Do", "Try again in a moment.")
+        .Disconnected | .Other => (.ExclamationmarkTriangle, "The File Can’t Be Read", "")
+    }
+}
+/// Whether another try could go better.
+priv fn can_retry(error: miso_code.shared.files.FileError) -> bool {
+    error is .Missing | .NoPermission | .WrongKind | .Busy | .Disconnected | .Other
+}
+
+/// Draws it in `r`, below the bars that reach down to there from the top of the page.
+fn File.draw(f: File, r: ui.Rect, p: kit.Palette, mut v: ui.View<Msg>) {
+    let path = f.path.clone()
+    match f.content {
+        // It takes a moment at most, and a word that only flashes would be in the way.
+        .Loading => {}
+        .Text => kit.place(mut v, "text", ui.Rect.new(r.x, 0.0, r.w, r.bottom())) { mut v =>
+            v.scope("file $path", { (move m: editor.Msg) -> Msg => .File(path.clone(), .Text(move m)) }) { mut v =>
+                f.editor.draw(p, mut v, r.w, r.h, r.y)
+            }
+        }
+        .Image(i) => kit.place(mut v, "picture", ui.Rect.new(r.x, 0.0, r.w, r.bottom())) { mut v =>
+            let image = kit.images.Image {
+                source: i.source(path), name: f.name.clone(), width: i.width.to_u64(), height: i.height.to_u64()
+            }
+            kit.viewer.image(mut v, "image", i.zoom, image, ui.Size { w: r.w, h: r.h }, p, r.y) { m =>
+                .File(path.clone(), .Zoom(m))
+            }
+        }
+        .Error(why) => kit.place(mut v, "excuse", r) { mut v =>
+            let (symbol, title, text) = error_message(why)
+            let can_retry = can_retry(why)
+            let e = kit.EmptyState { symbol, title, text, action: if can_retry { "Try Again" } else { "" } }
+            kit.empty_state(mut v, "words", e, p, if can_retry { .Some(.File(path, .Retry)) } else { .None }, .None)
+        }
+    }
+}
+/// What has the keyboard in the text of a file, from the scope that `State.draw` is in.
+fn editor_focus_id(scope: ui.Id, path: str) -> ui.Id {
+    scope.child("text").child("at").child("file $path").child("editor").child("code")
+}
+/// Where the bar to find something takes the keyboard, from the same scope.
+fn find_focus_id(scope: ui.Id, path: str) -> ui.Id {
+    editor.find_focus_id(scope.child("find $path"), "over")
+}

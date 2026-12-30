@@ -1,0 +1,261 @@
+/// Miso Text: a small editor for the files of one folder. ./b text [FOLDER]
+/// See docs/TOOLS.md for --light, --dark, --shot and --script.
+namespace miso_text
+
+priv const USAGE: str = """
+Usage: text [FOLDER]
+       text --list
+       text --settings
+
+A small code editor. Without a folder it opens what was open last, or asks for one.
+--data FOLDER keeps the settings, the list of recent projects and what was open in another place.
+--list shows the names for --pictures.
+--settings prints all settings with what they can be, as a settings.json.
+--light, --dark, --theme, --hud, --shot and --script are explained in docs/TOOLS.md.
+"""
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, ui.WindowHost, ui.ProbeHost, ui.PrivateBoard
+        dev_tools.drive.Socket, std.os.Libc
+        remote.Native, remote.MacProcessStarter
+    } {
+        let args = std.os.args()
+        if dev_tools.start.print_help(args, USAGE) { return 0 }
+        if args.contains("--list") {
+            for p in Picture.values() { dev_tools.tools.print("${p.name()}\n") }
+            return 0
+        }
+        if args.contains("--settings") {
+            dev_tools.tools.print(settings.default_file_text(client.entries(kit.theme_names())))
+            return 0
+        }
+        let home = std.sys.Env.var("HOME") ?? ""
+        let s = State { client: client.State.new(home) }
+        s.tools.find_own_themes(args, home)
+        s.client.know_themes([t.name.clone() for t in s.tools.themes])
+        let problem = apply_args(mut s, args, try std.sys.Fs.resolve("."))
+        if problem.len > 0 { return dev_tools.start.print_start_error("text", problem) }
+        if s.tools.pictures.is_on {
+            // They show a project that isn't on any disk.
+            s.tools.pictures.begin()
+            let world = sample_project()
+            let named = std.sync.Mutex.new(shared.symbols.samples.DefinitionsWorld.new(world.texts()))
+            let searched = std.sync.Mutex.new(shared.search.samples.SearchWorld.new(world.texts()))
+            let held = std.sync.Mutex.new(move world)
+            let kept = std.sync.Mutex.new(settings.samples.SettingsWorld.new())
+            let typed = std.sync.Mutex.new(shell.Mailbox.new())
+            let clipboard = std.sync.Mutex.new(file_clipboard.samples.ClipboardWorld.new())
+            let r = ui.app.Runner.headless<client.WindowId, client.Msg>(.Scale1x)
+            provide {
+                shared.project.samples.ProjectMock(held), settings.samples.SettingsMock(kept)
+                shared.symbols.samples.DefinitionsMock(named), shell.samples.ShellMock(typed)
+                shared.search.samples.ProjectSearchMock(searched)
+                file_clipboard.samples.ClipboardMock(clipboard)
+            } {
+                while r.next(mut s, windows, draw_window, on, { (mut s, id, mut sh, mut w, move t) -> (bool, u64) =>
+                    run_turn(id, mut s, mut sh, mut w, t)
+                }) {}
+                r.close()
+            }
+            let _ = std.sync.Mutex.into_inner(move held)
+            let _ = std.sync.Mutex.into_inner(move kept)
+            let _ = std.sync.Mutex.into_inner(move named)
+            let _ = std.sync.Mutex.into_inner(move typed)
+            let _ = std.sync.Mutex.into_inner(move searched)
+            let _ = std.sync.Mutex.into_inner(move clipboard)
+            return s.tools.pictures.finish([p.name().to_owned() for p in Picture.values()])
+        }
+        if s.tools.open_headless(dev_tools.start.temp_folder()) is .Some(reason) {
+            return dev_tools.start.print_start_error("text", reason)
+        }
+        defer dev_tools.tools.close_headless()
+        let data = s.data_folder()
+        // A folder on the command line is what the person wants. A test without a folder for its data has none to keep.
+        let keeps_session = s.tools.session_file.is_empty() && (args.contains("--data") || !s.tools.headless.is_on)
+        s.restore_session(if keeps_session && s.client.initial_folder.is_empty() { read_saved_session(data) } else {
+            dev_tools.session.read<client.Session>(s.tools)
+        })
+        // On the first start it isn't there yet.
+        s.client.data_folder = std.sys.Fs.resolve(data) ?? data.clone()
+        // The server is there before any window, or says why not. The project, the definitions and the shells have a
+        // process each. The one for the search starts with the first search.
+        let words: Vec<str> = ["files", data.clone()]
+        if s.tools.headless.is_on { words.push("--headless") }
+        // Without a path no program is found, and it says so.
+        let me = std.sys.Process.self_path() ?? ""
+        let programs = [
+            remote.Program.next_to(me, "miso_text.server", w) for w in [words, ["definitions"], ["shells"], ["search"]]
+        ]
+        let handshakes = [
+            client.connection.files_handshake(), client.connection.definitions_handshake(), shell.remote.hello()
+        ]
+        let first_streams = [std.sync.Channel.new<remote.Connection>(1) for _ in programs]
+        for i in 0..handshakes.len() {
+            if (
+                provide { std.tasks.PoolTasks } { try programs[i].connect_into(handshakes[i], first_streams[i]) }
+            ) is .Err(reason) {
+                for f in move first_streams { remote.close_unused(move f) }
+                return dev_tools.start.print_start_error("text", reason.message("the server"))
+            }
+        }
+        let (client_end, worker_end) = client.connection.project_channel()
+        let (settings_client_end, settings_worker_end) = settings.files.open_channel()
+        // A trial build stays the version that it is, and in Miso Blocks that one brings new versions.
+        let app = if args.contains("--data") || s.tools.headless.is_on { "" } else { me }
+        let place = updates.live.Installation.locate(release_app(), app, s.client.data_folder)
+        let (updates_client_end, updates_worker_end) = updates.live.open_channel()
+        let (definitions_client_end, definitions_worker_end) = client.connection.definitions_channel()
+        let named = std.sync.Mutex.new(client.connection.DefinitionsClient.new(definitions_client_end))
+        let (search_client_end, search_worker_end) = client.connection.search_channel()
+        let searching = std.sync.Mutex.new(client.connection.SearchClient.new(search_client_end))
+        let (shells_client_end, shells_worker_end) = shell.remote.open_channel()
+        let set: Vec<(str, str)> = [("TERM_PROGRAM", "Miso_Text")]
+        if s.tools.headless.is_on { set.push(("HOME", dev_tools.start.temp_folder())) }
+        s.client.shell = shell.Command { env: set }
+        for heard in settings.files.read_user_files(data) { s.client.load_settings(heard) }
+        s.tools.theme = s.client.theme_index
+        // A trial without a window has a clipboard of its own.
+        let pasteboard_name = if s.tools.headless.is_on { "miso-trial-${std.sys.Process.pid()}" } else { "" }
+        let r = dev_tools.start.runner<client.WindowId, client.Msg>(s.tools)
+        provide { std.tasks.PoolTasks, window_wake.Native, window_wake.WindowWake, disk.Native, disk.MacWatchCalls(
+            .System
+        )
+            updates.live.NativeUpdateTools } {
+            scope {
+                let running = fork { shell.remote.run_proxy_worker(shells_worker_end, programs[2], first_streams[2]) }
+                defer std.tasks.Task.cancel(move running)
+                let work = fork { client.connection.run_project_proxy(worker_end, programs[0], first_streams[0]) }
+                defer std.tasks.Task.cancel(move work)
+                let keeping = fork { settings.files.run_worker(settings_worker_end, data) }
+                defer std.tasks.Task.cancel(move keeping)
+                let naming = fork {
+                    client.connection.run_definitions_proxy(definitions_worker_end, programs[1], first_streams[1])
+                }
+                defer std.tasks.Task.cancel(move naming)
+                let finding = fork {
+                    client.connection.run_search_proxy(search_worker_end, programs[3], first_streams[3])
+                }
+                defer std.tasks.Task.cancel(move finding)
+                let looking = fork { updates.live.run_worker(updates_worker_end, place) }
+                defer std.tasks.Task.cancel(move looking)
+                provide {
+                    client.connection.Project(client.connection.ProjectClient.new(client_end))
+                    settings.files.NativeSettingsFiles(settings.files.SettingsClient.new(settings_client_end))
+                    client.connection.Definitions(named), shell.remote.RemoteShells(shells_client_end)
+                    client.connection.ProjectSearch(searching)
+                    file_clipboard.live.Pasteboard, file_clipboard.live.Clipboard(pasteboard_name)
+                } {
+                    while r.next(mut s, windows, draw_window, on, { (mut s, id, mut sh, mut w, move t) -> (bool, u64) =>
+                        s.tools.is_waiting = client.connection.PendingWork.is_waiting()
+                        exchange_updates(id, mut s, mut w, updates_client_end)
+                        run_turn(id, mut s, mut sh, mut w, t)
+                    }) {}
+                    r.close()
+                    dev_tools.session.write(s.tools, s.current_session(s.given_folder))
+                    if keeps_session { write_saved_session(data, s.current_session("")) }
+                    let deadline_ms = worker.now_ms() + core.QUIT_TIMEOUT_MS
+                    // The windows are gone. Whoever is here has said to quit anyway, or was asked by nobody. Each gets
+                    // its own timeout, also when the other took too long.
+                    if !client.connection.PendingWork.flush(deadline_ms) {
+                        std.sys.Stdio.eprintln("code: the last changes of the project may not be saved")
+                    }
+                    if !settings.files.SettingsFlush.flush(deadline_ms) {
+                        std.sys.Stdio.eprintln("code: the last changes of the settings may not be saved")
+                    }
+                }
+            }
+            // Nothing is started from the app after this.
+            if s.client.quit.updates.is_ready() && !place.install(s.client.quit.updates.should_reopen()) {
+                std.sys.Stdio.eprintln("text: the new version couldn’t take the place of this one")
+            }
+        }
+        client_end.close(move worker_end)
+        updates_client_end.close(move updates_worker_end)
+        settings_client_end.close(move settings_worker_end)
+        definitions_client_end.close(move definitions_worker_end)
+        search_client_end.close(move search_worker_end)
+        shells_client_end.close(move shells_worker_end)
+        for f in move first_streams { remote.close_unused(move f) }
+        let _ = std.sync.Mutex.into_inner(move named)
+        let _ = std.sync.Mutex.into_inner(move searching)
+        0
+    }
+}
+/// Its app id among the releases.
+priv fn release_app() -> updates.App {
+    updates.App {
+        name: "Miso Text", id: "com.dylanplayer.miso.text", tag_prefix: "text"
+        version: updates.Version.parse(client.VERSION) ?? updates.Version.ZERO
+    }
+}
+/// Passes the messages of the update task to the window, and those of the window to the task.
+priv fn exchange_updates(
+    id: client.WindowId, mut s: State, mut w: ui.Scene<client.Msg>
+    client_end: worker.ClientEnd<updates.Request, updates.Response>
+) needs {
+        shared.project.ProjectReader, shared.project.ProjectWriter, shared.project.Trash, shared.project.Recents
+        shared.project.Inbox
+        settings.SettingsFiles, shared.definitions.Definitions, shared.search.ProjectSearch
+        shell.Shell, file_clipboard.Clipboard
+    } {
+    for what in s.client.quit.updates.take_requests() { updates.live.send_request(client_end, what) }
+    let news = client_end.take_events()
+    if news.is_empty() { return }
+    ui.dispatch_with(mut w, mut s, .UpdateMessages(move news), { s, mut v => draw_window(id, s, mut v) }, on)
+}
+priv fn run_turn(
+    id: client.WindowId, mut s: State, mut sh: ui.Window, mut w: ui.Scene<client.Msg>, t: ui.Turn
+) -> (bool, u64) needs {
+        shared.project.ProjectReader, shared.project.ProjectWriter, shared.project.Trash, shared.project.Recents,
+        shared.project.Inbox
+        settings.SettingsFiles, shared.definitions.Definitions, shared.search.ProjectSearch
+        shell.Shell, file_clipboard.Clipboard
+        ui.WindowHost, ui.ProbeHost
+        dev_tools.drive.Socket
+        std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio
+    } {
+    let news = shared.project.Inbox.take_messages()
+    if !news.is_empty() {
+        ui.dispatch_with(mut w, mut s, .Project(move news), { s, mut v => draw_window(id, s, mut v) }, on)
+        return (false, 0)
+    }
+    let chosen = settings.SettingsFiles.take_updates()
+    if !chosen.is_empty() {
+        ui.dispatch_with(mut w, mut s, .Settings(move chosen), { s, mut v => draw_window(id, s, mut v) }, on)
+        return (false, 0)
+    }
+    let names = shared.definitions.Definitions.take_responses()
+    if !names.is_empty() {
+        ui.dispatch_with(
+            mut w, mut s, .Definitions(.Responses(move names)), { s, mut v => draw_window(id, s, mut v) }, on
+        )
+        return (false, 0)
+    }
+    let found = shared.search.ProjectSearch.take_responses()
+    if !found.is_empty() {
+        ui.dispatch_with(
+            mut w, mut s, .Search(.Responses(move found)), { s, mut v => draw_window(id, s, mut v) }, on
+        )
+        return (false, 0)
+    }
+    let wrote = shell.Shell.take_events()
+    if !wrote.is_empty() {
+        ui.dispatch_with(
+            mut w, mut s, .TerminalPanel(.Heard(move wrote)), { s, mut v => draw_window(id, s, mut v) }, on
+        )
+        return (false, 0)
+    }
+    if id is .Settings {
+        s.tools.apply_theme(mut sh, mut w)
+        s.tools.run_side_window(sh, mut w)
+        return (false, 1000)
+    }
+    if s.tools.pictures.is_on && !s.next_picture(mut w) {
+        let _ = sh.post_event(ui.engine.EV_QUIT, ui.QUIT_APP, 0, 0)
+    }
+    let did = dev_tools.tools.run_after_turn(mut s.tools, mut sh, mut w, t)
+    // The other window reports it again when it is polled.
+    s.tools.side_window = .None
+    did
+}

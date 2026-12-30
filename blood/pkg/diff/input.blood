@@ -1,0 +1,503 @@
+/// What the pointer and the keyboard do.
+namespace diff
+
+pub enum Msg {
+    Resized(Frame)
+    /// Goes on reading the colors.
+    ContinueColors
+    /// Moves what opens and closes on.
+    StepMotions
+    Wheel { dx: f32, dy: f32, precise: bool, phase: ui.ScrollPhase, momentum: ui.ScrollPhase, at_ns: u64 }
+    ScrollY(kit.scroll.ScrollMsg), ScrollX(kit.scroll.ScrollMsg)
+    /// What the owner drew in a slot is this tall.
+    SlotResized { id: str, h: f32 }
+    SlotFocusChanged { id: str, has: bool }
+    Toggle(u64)
+    Unfold { file: u64, fold: u64, how: UnfoldPart }
+    Over(Option<Hover>)
+    Press { on: TextPosition, side: Side, clicks: u32, extend: bool, x: f32, y: f32 }
+    Pick { on: LinePosition, extend: bool }
+    Drag { to: TextPosition, x: f32, y: f32 }
+    DragLines(LinePosition)
+    /// The pointer is held past an edge, over `to`.
+    ScrollAtEdge { to: TextPosition, now: u64 }
+    Up
+    Key(ui.KeyIn, ui.Mods)
+    Type(str)
+    Focus(bool)
+    /// For the line at `at`, with the word to select first if the press was outside the selection.
+    Menu { on: Option<(TextPosition, Side)>, at: Option<LinePosition> }
+    Copy, SelectAll
+    RunAction { action: u64, at: LinePosition }
+    RunFileAction { action: u64, file: u64 }
+}
+/// Whether a person did something, so not for a size, the keyboard that comes back, or where the pointer happens to be.
+pub fn Msg.is_by_person(m: Msg) -> bool {
+    match m {
+        .ScrollY(h) | .ScrollX(h) => h.is_by_person()
+        .Wheel { .. } | .Toggle(_) | .Unfold { .. } | .Press { .. } | .Pick { .. } | .Drag { .. } | .DragLines(_)
+        | .ScrollAtEdge {
+            ..
+        } | .Up | .Key(_, _) | .Type(_) | .Menu { .. } | .Copy | .SelectAll | .RunAction { .. } | .RunFileAction {
+            ..
+        } => true
+        .Resized(_) | .ContinueColors | .StepMotions | .SlotResized { .. } | .SlotFocusChanged { .. } | .Over(_)
+        | .Focus(_) => false
+    }
+}
+
+/// The lines from the top to the bottom of the box when a page is scrolled.
+priv const PAGE_OVERLAP_HEIGHT: f32 = 2.0 * LINE_HEIGHT
+
+/// Says what is left to the owner, such as an action that was pressed on a line.
+pub fn State.on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Out {
+    let now = cmds.now_ns
+    match move msg {
+        .Resized(frame) => s.resize(frame)
+        .ContinueColors => s.update_colors()
+        .StepMotions => s.step_motions(now)
+        .Wheel { dx, dy, precise, phase, momentum, at_ns } => {
+            if phase is .MayBegin | .Began { s.scroll_axis = .Free }
+            if s.scroll_axis == .Free && precise && (dx != 0.0 || dy != 0.0) {
+                if dy.abs() > 2.0 * dx.abs() { s.scroll_axis = .Vertical } else if dx.abs() > 2.0 * dy.abs() {
+                    s.scroll_axis = .Horizontal
+                }
+            }
+            if s.scroll_axis != .Horizontal { s.scroll_y.on(.Wheel { by: dy, precise, phase, momentum, at_ns }, now) }
+            if s.scroll_axis != .Vertical { s.scroll_x.on(.Wheel { by: dx, precise, phase, momentum, at_ns }, now) }
+            if phase is .None && momentum is .None || momentum is .Ended | .Cancelled { s.scroll_axis = .Free }
+        }
+        .ScrollY(m) => s.scroll_y.on(m, now)
+        .ScrollX(m) => s.scroll_x.on(m, now)
+        .SlotResized { id, h } => s.set_slot_height(id, h, now)
+        .SlotFocusChanged { id, has } => s.set_slot_focus(id, has)
+        .Toggle(file) => if file < s.files.len() { s.animate_open(file, !s.files[file].open, now) }
+        .Unfold { file, fold, how } => s.animate_unfold(file, fold, how, now)
+        .Over(at) => { s.hover = at }
+        .Press { on, side, clicks, extend, x, y } => s.pressed(on, side, clicks, extend, x, y)
+        .Pick { on, extend } => {
+            s.text_selection = .None
+            let from: Option<u64> = match s.line_selection {
+                .Some(q) => if extend && q.file == on.file && q.side == on.side { .Some(q.anchor) } else { .None }
+                .None => .None
+            }
+            // A press on the only line that is selected lets it go.
+            let lone = s.line_selection == .Some(
+                LineSelection { side: on.side, file: on.file, anchor: on.line, head: on.line }
+            )
+            s.line_selection = if lone && !extend {
+                .None
+            } else {
+                .Some(LineSelection { side: on.side, file: on.file, anchor: from ?? on.line, head: on.line })
+            }
+            s.press = .Some(.Numbers)
+            s.point(on, now)
+        }
+        .Drag { to, x, y } => {
+            if s.press is .Some(.Text { grip, lo, hi, .. }) { s.press = .Some(.Text { grip, lo, hi, x, y }) }
+            s.dragged(to)
+            if s.text_selection is .Some(m) {
+                s.point(LinePosition { file: to.file, line: to.line, side: m.side }, now)
+            }
+        }
+        .DragLines(at) => {
+            if s.line_selection is .Some(q) && q.file == at.file {
+                s.line_selection = .Some(LineSelection { head: at.line, ..q })
+            }
+            s.point(at, now)
+        }
+        .ScrollAtEdge { to, now: at } => {
+            let since = at.saturating_sub(s.last_edge_scroll)
+            s.last_edge_scroll = at
+            s.dragged(to)
+            // The first frame past an edge only starts the clock.
+            if since < 100_000_000 {
+                let (x, y) = s.edge_scroll_speed()
+                let frames = since.to_f32() / 16.0e6
+                s.scroll_y.jump_to(s.scroll_y.offset(now) + y * frames)
+                s.scroll_x.jump_to(s.scroll_x.offset(now) + x * frames)
+            }
+        }
+        .Up => {
+            s.press = .None
+            if s.text_selection is .Some(m) && m.anchor == m.head { s.text_selection = .None }
+        }
+        .Key(key, mods) => return s.key(key, mods, now, mut cmds)
+        .Type(words) => {
+            match words {
+                "j" => s.step_line(.Below, .Line, now)
+                "k" => s.step_line(.Above, .Line, now)
+                "]" => s.go_to_change(true, now)
+                "[" => s.go_to_change(false, now)
+                _ => {}
+            }
+        }
+        .Focus(on) => { s.focused = on }
+        .Menu { on, at } => {
+            if on is .Some((spot, side)) { s.pressed(spot, side, 2, false, 0.0, 0.0) }
+            s.press = .None
+            cmds.context_menu(s.menu(at))
+        }
+        .Copy => {
+            let words = s.selected()
+            if !words.is_empty() { cmds.copy_text(move words) }
+        }
+        .SelectAll => s.select_all()
+        .RunFileAction { action, file } => if file < s.files.len() && action < s.options.file_actions.len() {
+            return .RunFileAction { id: s.options.file_actions[action].id.clone(), file }
+        }
+        .RunAction { action, at } => {
+            // Other files can have come while a menu was open.
+            let there = at.file < s.files.len() && at.line < s.files[at.file].file.lines.len()
+            if there && action < s.options.actions.len() {
+                return .RunAction { id: s.options.actions[action].id.clone(), on: s.lines_at(at) }
+            }
+        }
+    }
+    .Nothing
+}
+
+/// The pointer is on a line.
+priv fn State.point(mut s: State, at: LinePosition, now: u64) {
+    s.hover = .Some(Hover { line: at, down: ui.engine.on_pixels(s.scroll_y.offset(now)) })
+}
+priv fn State.resize(mut s: State, frame: Frame) {
+    let cols = s.cols()
+    let first = s.frame.letter != frame.letter
+    s.frame = frame
+    if s.cols() != cols || first {
+        s.motions = []
+        s.rebuild_rows()
+    } else { s.update_scroll_size() }
+}
+
+priv fn State.pressed(mut s: State, on: TextPosition, side: Side, clicks: u32, extend: bool, x: f32, y: f32) {
+    s.line_selection = .None
+    if extend && s.text_selection is .Some(m) && m.side == side {
+        let (lo, hi) = m.ends()
+        // Nearer the end that stays, as in a text field.
+        let keep = if on.before(lo) { hi } else if hi.before(on) { lo } else { m.anchor }
+        s.text_selection = .Some(TextSelection { side, anchor: keep, head: on })
+        s.press = .Some(.Text { grip: .Letter, lo: keep, hi: keep, x, y })
+        return
+    }
+    let grip: ui.TextGrip = if clicks >= 3 { .Paragraph } else if clicks == 2 { .Word } else { .Letter }
+    let (lo, hi) = s.unit_at(on, grip)
+    s.text_selection = .Some(TextSelection { side, anchor: lo, head: hi })
+    s.press = .Some(.Text { grip, lo, hi, x, y })
+}
+/// What a click, a double or a triple click at `on` takes.
+priv fn State.unit_at(s: State, on: TextPosition, grip: ui.TextGrip) -> (TextPosition, TextPosition) {
+    let words: [u8] = s.files[on.file].file.lines[on.line].text
+    match grip {
+        .Letter | .Lift => (on, on)
+        .Paragraph => (TextPosition { offset: 0, ..on }, TextPosition { offset: words.len(), ..on })
+        .Word => {
+            let (from, to) = ui.edit_run(words, 0, words.len(), std.num.min(on.offset, words.len()))
+            (TextPosition { offset: from, ..on }, TextPosition { offset: to, ..on })
+        }
+    }
+}
+priv fn State.dragged(mut s: State, to: TextPosition) {
+    let .Some(.Text { grip, lo, hi, .. }) = s.press else { return }
+    let .Some(m) = s.text_selection else { return }
+    let (from, end) = s.unit_at(to, grip)
+    s.text_selection = .Some(if from.before(lo) {
+        TextSelection { anchor: hi, head: from, ..m }
+    } else {
+        TextSelection { anchor: lo, head: if end.before(hi) { hi } else { end }, ..m }
+    })
+}
+/// How far a selection held past an edge scrolls in a 60th of a second.
+@budget(max_heap_allocs: 0)
+priv fn State.edge_scroll_speed(s: State) -> (f32, f32) {
+    let .Some(.Text { x, y, .. }) = s.press else { return (0.0, 0.0) }
+    let .Some(m) = s.text_selection else { return (0.0, 0.0) }
+    let .Some(pane) = s.pane_of(m.side) else { return (0.0, 0.0) }
+    (
+        if s.scroll_x.max_offset() > 0.0 {
+            kit.cells.autoscroll_speed(x, pane.x + pane.code, pane.x + pane.w)
+        } else { 0.0 },
+        if s.scroll_y.max_offset() > 0.0 { kit.cells.autoscroll_speed(y, 0.0, s.frame.h) } else { 0.0 },
+    )
+}
+/// Scrolls on while the pointer is held past an edge.
+fn State.scroll_at_edge(s: State, mut v: ui.View<Msg>, seen: Vec<VisibleRow>, across: f32) {
+    if s.edge_scroll_speed() == (0.0, 0.0) { return }
+    let .Some(.Text { x, y, .. }) = s.press else { return }
+    let .Some(m) = s.text_selection else { return }
+    let .Some(to) = near(seen, m.side, x, y, across) else { return }
+    v.tell(.ScrollAtEdge { to, now: v.now_ns })
+    v.keep_moving()
+}
+
+priv fn State.select_all(mut s: State) {
+    let side: Side = match s.text_selection {
+        .Some(m) => m.side
+        .None => if s.options.layout is .Unified { .Both } else { .New }
+    }
+    let first: Option<TextPosition> = .None
+    let last: Option<TextPosition> = .None
+    for file in 0..s.files.len() {
+        let lines = s.files[file].file.lines
+        for line in 0..lines.len() {
+            if !side.has(lines[line].change) { continue }
+            if first is .None { first = .Some(TextPosition { file, line, offset: 0 }) }
+            last = .Some(TextPosition { file, line, offset: lines[line].text.len() })
+        }
+    }
+    let (.Some(anchor), .Some(head)) = (first, last) else { return }
+    s.line_selection = .None
+    s.text_selection = .Some(TextSelection { side, anchor, head })
+}
+
+/// The menu over the text, with what can be done with the line at `at`. macOS draws it.
+priv fn State.menu(s: State, at: Option<LinePosition>) -> ui.Menu<Msg> {
+    let m = ui.Menu.new<Msg>()
+    m.item("Copy", .Copy)
+    kit.add_menu_symbol(mut m, .DocOnDoc)
+    m.enabled(!s.selected().is_empty())
+    m.item("Select All", .SelectAll)
+    kit.add_menu_symbol(mut m, .SelectionPinInOut)
+    if at is .Some(at) {
+        let lines = s.lines_at(at)
+        let first = true
+        for i in 0..s.options.actions.len() {
+            let a: view Action = s.options.actions[i]
+            if !s.offers(a, lines) { continue }
+            if first { m.line() }
+            first = false
+            m.item(a.label, .RunAction { action: i, at })
+            kit.add_menu_symbol(mut m, a.symbol)
+        }
+    }
+    move m
+}
+
+priv fn State.key(mut s: State, key: ui.KeyIn, mods: ui.Mods, now: u64, mut cmds: ui.Cmds<Msg>) -> Out {
+    match key {
+        .Up => s.step_line(.Above, if mods.shift { .Range } else { .Line }, now)
+        .Down => s.step_line(.Below, if mods.shift { .Range } else { .Line }, now)
+        .PageUp => s.scroll_y.animate_to(s.scroll_y.target() - s.frame.h + PAGE_OVERLAP_HEIGHT, now)
+        .PageDown | .Space => {
+            let by = if mods.shift && key is .Space {
+                PAGE_OVERLAP_HEIGHT - s.frame.h
+            } else { s.frame.h - PAGE_OVERLAP_HEIGHT }
+            s.scroll_y.animate_to(s.scroll_y.target() + by, now)
+        }
+        .Home => s.scroll_y.animate_to(0.0, now)
+        .End => s.scroll_y.animate_to(s.scroll_y.max_offset(), now)
+        .Escape => {
+            s.text_selection = .None
+            s.line_selection = .None
+        }
+        .Char { ch } => {
+            if ch == 'a' { s.select_all() } else {
+                let words = s.selected()
+                if !words.is_empty() { cmds.copy_text(move words) }
+            }
+        }
+        _ => {}
+    }
+    .Nothing
+}
+/// Whether a key does something here.
+priv fn State.takes(s: State, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Char { ch } => mods.cmd && !mods.opt && !mods.ctrl
+            && (ch == 'a' || ch == 'c' && (s.text_selection is .Some(_) || s.line_selection is .Some(_)))
+        .Up | .Down => !mods.cmd && !mods.opt && !mods.ctrl
+        .PageUp | .PageDown | .Home | .End | .Space => !mods.cmd && !mods.opt && !mods.ctrl
+        .Escape => s.text_selection is .Some(_) || s.line_selection is .Some(_)
+        _ => false
+    }
+}
+@derive(Copy, Eq) priv enum Direction { Above, Below }
+/// What is selected after a step: only the new line, or all from where the selection started.
+@derive(Copy, Eq) priv enum SelectMode { Line, Range }
+
+/// Selects the line above or below the selected one, or the first one in sight.
+priv fn State.step_line(mut s: State, to: Direction, takes: SelectMode, now: u64) {
+    let side: Side = match s.line_selection {
+        .Some(q) => q.side
+        .None => if s.options.layout is .Unified { .Both } else { .New }
+    }
+    let row: Option<u64> = match s.line_selection {
+        .Some(q) => s.row_of(LinePosition { file: q.file, line: q.head, side })
+        .None => .None
+    }
+    let next = match row {
+        .Some(r) => s.next_line(r, side, to)
+        .None => s.first_line(side)
+    }
+    let .Some(r) = next else { return }
+    let file = s.rows[r].file.to_u64()
+    let line = s.rows[r].line_on(side) ?? return
+    let anchor = if takes is .Range && s.line_selection is .Some(q) && q.file == file { q.anchor } else { line }
+    s.text_selection = .None
+    s.line_selection = .Some(LineSelection { side, file, anchor, head: line })
+    s.show_row(r, now)
+}
+/// The first row with a line that shows all of it, below the header that stays at the top.
+priv fn State.first_line(s: State, side: Side) -> Option<u64> {
+    if s.rows.is_empty() { return .None }
+    let top = s.scroll_y.target() + if s.options.headers is .Shown { HEADER_HEIGHT } else { 0.0 }
+    let r = s.heights.row_at(top)
+    let whole = s.heights.top(r) >= top - 0.5
+    if whole && s.rows[r].line_on(side) is .Some(_) { .Some(r) } else { s.next_line(r, side, .Below) }
+}
+priv fn State.next_line(s: State, from: u64, side: Side, to: Direction) -> Option<u64> {
+    let r = from
+    loop {
+        if to is .Below {
+            r += 1
+            if r >= s.rows.len() { return .None }
+        } else {
+            if r == 0 { return .None }
+            r -= 1
+        }
+        if s.rows[r].line_on(side) is .Some(_) { return .Some(r) }
+    }
+}
+/// Brings a row into sight, clear of the header that stays at the top.
+fn State.show_row(mut s: State, r: u64, now: u64) {
+    let head = if s.options.headers is .Shown { HEADER_HEIGHT } else { 0.0 }
+    s.scroll_y.reveal(s.heights.top(r) - head, s.heights.top(r) + s.heights.height(r), now)
+}
+/// Goes to the next run of changed lines, or the one before.
+priv fn State.go_to_change(mut s: State, on: bool, now: u64) {
+    let head = if s.options.headers is .Shown { HEADER_HEIGHT } else { 0.0 }
+    let here = s.scroll_y.target() + head + LINE_HEIGHT
+    let found: Option<f32> = .None
+    let before = false
+    for i in 0..s.rows.len() {
+        if s.rows[i].kind is .Slot(_) { continue }
+        let changed = s.rows[i].line() is .Some(l) && !(s.files[s.rows[i].file.to_u64()].file.lines[l].change is .Same)
+        if changed && !before {
+            let y = s.heights.top(i)
+            if on && y > here + 1.0 {
+                found = .Some(y)
+                break
+            }
+            if !on && y < here - 1.0 { found = .Some(y) }
+        }
+        before = changed
+    }
+    if found is .Some(y) { s.scroll_y.animate_to(y - head - LINE_HEIGHT, now) }
+}
+
+/// How far into the code `x` of the box is. Beside it, that is the first letter in sight, not one under the numbers.
+@budget(max_heap_allocs: 0)
+priv fn Pane.at_x(q: Pane, x: f32, across: f32) -> f32 { std.num.max(x - q.x - q.code, 0.0) + across }
+/// The place in a column nearest a point.
+priv fn near(seen: Vec<VisibleRow>, side: Side, x: f32, y: f32, across: f32) -> Option<TextPosition> {
+    let .Some(r) = nearest(seen, side, y) else { return .None }
+    let at = seen[r].run.caret_at(seen[r].pane.at_x(x, across))
+    .Some(TextPosition { file: seen[r].file, line: seen[r].line, offset: at })
+}
+priv fn nearest(seen: Vec<VisibleRow>, side: Side, y: f32) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..seen.len() {
+        if seen[i].pane.side != side { continue }
+        if found is .None || seen[i].y <= y { found = .Some(i) }
+    }
+    found
+}
+/// What is under the pointer.
+@derive(Copy) priv enum HitTarget { Nothing, Header(u64), Numbers(LinePosition), Code(LinePosition) }
+priv fn State.under(s: State, x: f32, y: f32, down: f32) -> HitTarget {
+    if s.rows.is_empty() || y < 0.0 || y >= s.frame.h || y + down >= s.heights.total() { return .Nothing }
+    if s.sticky_header(down) is .Some((file, top)) && y < top + HEADER_HEIGHT { return .Header(file) }
+    let r = s.rows[s.heights.row_at(y + down)]
+    let file = r.file.to_u64()
+    if r.kind == .Header { return .Header(file) }
+    let pane = s.pane_at(x)
+    let .Some(line) = r.line_on(pane.side) else { return .Nothing }
+    let at = LinePosition { file, line, side: pane.side }
+    if x < pane.x + pane.code { .Numbers(at) } else { .Code(at) }
+}
+
+/// What a wheel does here, also over a slot.
+fn State.wheel(s: State, e: ui.InputEvent) -> Option<Msg> {
+    let .Wheel { dx, dy, precise, phase, momentum } = e.kind else { return .None }
+    if !kit.scroll.takes_wheel(s.scroll_y, s.scroll_x, e) { return .None }
+    .Some(.Wheel { dx, dy, precise, phase, momentum, at_ns: e.time_ns })
+}
+
+fn State.reply(s: State, move e: ui.InputEvent, seen: Vec<VisibleRow>, down: f32, across: f32) -> ui.Reply<Msg> {
+    let under = s.under(e.x, e.y, down)
+    if ui.engine.asks_for_menu(e, false) {
+        if e.kind is .Key { .. } {
+            let at: Option<LinePosition> = match s.line_selection {
+                .Some(q) => .Some(LinePosition { file: q.file, line: q.head, side: q.side })
+                .None => s.hovered(down)
+            }
+            return .Menu(.Menu { on: .None, at })
+        }
+        if under is .Numbers(at) { return .Menu(.Menu { on: .None, at: .Some(at) }) }
+        let .Code(at) = under else { return .Menu(.Menu { on: .None, at: .None }) }
+        let .Some(i) = nearest(seen, at.side, e.y) else { return .Pass }
+        let byte = seen[i].run.byte_at(seen[i].pane.at_x(e.x, across))
+        let spot = TextPosition { file: at.file, line: at.line, offset: byte }
+        return .Menu(.Menu { on: if s.is_selected(spot, at) { .None } else { .Some((spot, at.side)) }, at: .Some(at) })
+    }
+    if e.kind is .Wheel { .. } { return if s.wheel(e) is .Some(m) { .Send(move m) } else { .Pass } }
+    match move e.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            match under {
+                .Header(file) => .Send(.Toggle(file))
+                .Numbers(at) => .Send(.Pick { on: at, extend: e.mods.shift })
+                .Nothing | .Code(_) => {
+                    let side = s.pane_at(e.x).side
+                    let .Some(on) = near(seen, side, e.x, e.y, across) else { return .Pass }
+                    if clicks == 2 && nearest(seen, side, e.y) is .Some(i) {
+                        on.offset = seen[i].run.byte_at(seen[i].pane.at_x(e.x, across))
+                    }
+                    .Send(.Press { on, side, clicks, extend: e.mods.shift, x: e.x, y: e.y })
+                }
+            }
+        }
+        .Move => match s.press {
+            .Some(.Text { .. }) => {
+                let .Some(m) = s.text_selection else { return .Take }
+                let .Some(to) = near(seen, m.side, e.x, e.y, across) else { return .Take }
+                .Send(.Drag { to, x: e.x, y: e.y })
+            }
+            .Some(.Numbers) => {
+                let .Some(q) = s.line_selection else { return .Take }
+                let .Some(i) = nearest(seen, q.side, e.y) else { return .Take }
+                .Send(.DragLines(LinePosition { file: seen[i].file, line: seen[i].line, side: q.side }))
+            }
+            .None => {
+                let over: Option<Hover> = match under {
+                    .Numbers(at) | .Code(at) => .Some(Hover { line: at, down })
+                    .Nothing | .Header(_) => .None
+                }
+                if over == s.hover { .Pass } else { .Send(.Over(over)) }
+            }
+        }
+        .Up { .. } | .Cancel => if s.press is .None { .Pass } else { .Send(.Up) }
+        .Leave => if s.hover is .None { .Pass } else { .Send(.Over(.None)) }
+        .Key { key, .. } => if s.takes(key, e.mods) { .Send(.Key(key, e.mods)) } else { .Pass }
+        .Text { text } => {
+            if text == "j" || text == "k" || text == "[" || text == "]" { .Send(.Type(move text)) } else { .Pass }
+        }
+        .Focus => .Send(.Focus(true))
+        .Blur => .Send(.Focus(false))
+        _ => .Pass
+    }
+}
+priv fn State.pane_at(s: State, x: f32) -> Pane {
+    let panes = s.panes()
+    if panes.len() > 1 && x >= panes[1].x { panes[1] } else { panes[0] }
+}
+/// Whether a press there is on what is selected already.
+priv fn State.is_selected(s: State, spot: TextPosition, at: LinePosition) -> bool {
+    if s.text_selection is .Some(m) && m.side == at.side {
+        let (lo, hi) = m.ends()
+        return !spot.before(lo) && spot.before(hi)
+    }
+    s.line_selection is .Some(q) && q.side == at.side && s.selected_lines() is .Some(all) && all.file == at.file
+        && all.lines.contains(at.line)
+}

@@ -1,0 +1,128 @@
+namespace settings
+
+priv fn some_entries() -> Vec<Setting> {
+    [
+        Setting {
+            id: "view.size", group: "View", title: "Size", description: "How large it is."
+            kind: .Number { range: NumberRange { min: 8.0, max: 32.0 }, default: 13.0 }
+        }
+        Setting {
+            id: "tool", group: "Tools", title: "Tool", description: "What runs.", can_run_code: true
+            kind: .Choice { default: ChoiceOption.new("none", "None"), others: [ChoiceOption.new("all", "Everything")] }
+        }
+        Setting.switch("wrap", "View", "Wrap", "Breaks lines.", false)
+    ]
+}
+/// An app's settings and the files behind them.
+priv struct TestSettings {
+    s: Settings = Settings.new(some_entries())
+    world: samples.SettingsWorld = samples.SettingsWorld.new()
+}
+priv enum Step { Follow(Option<str>), Choose(Scope, str, Option<Value>), Hear }
+priv fn TestSettings.does(mut d: TestSettings, move steps: Vec<Step>) {
+    let held = std.sync.Mutex.new(std.mem.replace(mut d.world, samples.SettingsWorld.new()))
+    provide { samples.SettingsMock(held) } {
+        for step in move steps {
+            match move step {
+                .Follow(root) => d.s.watch_project(root)
+                .Choose(scope, id, to) => d.s.set(scope, id, move to)
+                .Hear => ()
+            }
+        }
+        for heard in SettingsFiles.take_updates() { let _ = d.s.on_update(heard) }
+    }
+    d.world = std.sync.Mutex.into_inner(move held)
+}
+
+test "the project’s choice holds before the person’s, except for what could run something" {
+    let d = TestSettings {}
+    d.world.edit(.User, "{ \"view.size\": 15, \"wrap\": true }")
+    d.world.edit(.Project("/p"), "{ \"view.size\": 20, \"tool\": \"all\", \"wrap\": 3, \"other\": 1 }")
+    d.does([.Follow(.Some("/p"))])
+    assert d.s.number("view.size") == 20.0 && d.s.choice("tool") == "none" && d.s.is_on("wrap")
+    assert d.s.value_in(.User, "view.size") == .Number(15.0) && d.s.own_value(.Project, "wrap") is .None
+    assert std.text.join(
+        d.s.ignored_lines(.Project), "\n"
+    ) == ".miso/settings.json, line 1: “Tool” only counts in your own settings.\n.miso/settings.json, line 1: “Wrap” needs true or false."
+    d.does([.Choose(.Project, "view.size", .None)])
+    assert d.s.number("view.size") == 15.0
+    assert d.world.text(.Project("/p")) == "{ \"tool\": \"all\", \"wrap\": 3, \"other\": 1 }"
+    d.does([.Follow(.None)])
+    assert !d.s.has_project() && d.s.number("view.size") == 15.0
+}
+
+test "a file has only what differs, and a value that doesn’t fit isn’t put there" {
+    let d = TestSettings {}
+    d.does([.Follow(.None)])
+    d.does([.Choose(.User, "wrap", .Some(.Switch(true))), .Choose(.User, "view.size", .Some(.Number(14.5)))])
+    assert d.world.text(.User) == "{\n    \"wrap\": true,\n    \"view.size\": 14.5\n}\n"
+    d.does([.Choose(.User, "wrap", .Some(.Switch(false))), .Choose(.User, "view.size", .Some(.Number(99.0)))])
+    assert d.world.text(.User) == "{\n    \"view.size\": 14.5\n}\n" && !d.s.is_on("wrap")
+}
+
+test "a broken file changes nothing, says where, and is never overwritten" {
+    let d = TestSettings {}
+    d.world.edit(.User, "{ \"wrap\": true }")
+    d.does([.Follow(.None)])
+    let bad = "{\n  \"wrap\": tru\n}"
+    d.world.edit(.User, bad)
+    d.does([.Hear])
+    assert d.s.is_on(
+        "wrap"
+    ) && d.s.user_file.syntax_error_text() == "settings.json, line 2, column 11: a value is missing here"
+    d.does([.Choose(.User, "view.size", .Some(.Number(20.0)))])
+    assert d.s.number("view.size") == 13.0 && d.world.text(.User) == bad
+    d.world.edit(.User, "{}")
+    d.does([.Hear])
+    assert !d.s.is_on("wrap") && d.s.user_file.syntax_error_text().is_empty()
+}
+
+test "a change that isn’t saved goes back and says so" {
+    let d = TestSettings {}
+    d.does([.Follow(.None)])
+    d.world.error = .Some(.CannotSave)
+    d.does([.Choose(.User, "wrap", .Some(.Switch(true)))])
+    assert !d.s.is_on("wrap") && d.s.user_file.save_error == "settings.json couldn’t be saved."
+    d.world.error = .None
+    d.does([.Choose(.User, "wrap", .Some(.Switch(true)))])
+    assert d.s.is_on("wrap") && d.s.user_file.save_error.is_empty()
+}
+
+test "an entry is found by every word it has, and reads as a person would say it" {
+    let all = some_entries()
+    assert all[1].matches("everything TOOL") && !all[1].matches("everything view") && all[0].matches("")
+    assert all[0].display_text(.Number(14.5)) == "14.5" && all[1].display_text(.Text("all")) == "Everything"
+    assert all[2].display_text(.Switch(true)) == "On" && groups(all) == ["View", "Tools"]
+    assert all[1].rejection_reason(.Text("x")) == .Some("needs one of \"none\", \"all\"")
+}
+
+test "the answer to an earlier change doesn’t take back a later one" {
+    let held = std.sync.Mutex.new(samples.SettingsWorld.new())
+    let f = File.new(.User)
+    let was_there = provide { samples.SettingsMock(held) } {
+        f.change([Change { key: "a", new_value: .Some(.Switch(true)) }])
+        f.change([Change { key: "b", new_value: .Some(.Switch(true)) }])
+        let all: Vec<bool> = []
+        for heard in SettingsFiles.take_updates() {
+            let _ = f.on_update(heard)
+            all.push(f.find("b") is .Some(_))
+        }
+        all
+    }
+    let _ = std.sync.Mutex.into_inner(move held)
+    assert was_there == [true, true] && !f.is_saving()
+}
+
+test "an open setting takes any name, and the usual one isn't written down" {
+    let d = TestSettings {
+        s: Settings.new([Setting.open_choice("model", "Tools", "Model", "Who answers.", ("own", "Its Own"))])
+    }
+    d.does([.Follow(.None)])
+    d.does([.Choose(.User, "model", .Some(.Text("large")))])
+    assert d.s.choice("model") == "large" && d.world.text(.User) == "{\n    \"model\": \"large\"\n}\n"
+    d.does([.Choose(.User, "model", .Some(.Text("own")))])
+    assert d.s.choice("model") == "own" && !d.world.text(.User).contains("model")
+    d.world.edit(.User, "{ \"model\": 3 }")
+    d.does([.Hear])
+    assert d.s.choice("model") == "own" && d.s.ignored_lines(.User).len() == 1
+}

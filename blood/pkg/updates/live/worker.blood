@@ -1,0 +1,148 @@
+/// The task that looks for new versions: a little after the start and then every few hours, or when the person asks.
+///
+///     let installation = updates.live.Installation.locate(app, program, folder)
+///     let (client_end, worker_end) = updates.live.open_channel()
+///     provide { updates.live.NativeUpdateTools } {
+///         scope {
+///             let updating = fork { updates.live.run_worker(worker_end, installation) }
+///             defer std.tasks.Task.cancel(move updating)
+///             ..
+///         }
+///         if is_ready { let _ = installation.install(should_reopen) }
+///     }
+///     client_end.close(move worker_end)
+namespace updates.live
+
+/// The start of the app has better things to do.
+priv const FIRST_CHECK_DELAY_MS: u64 = 10_000
+priv const CHECK_INTERVAL_MS: u64 = 14_400_000
+/// As often as there can be one.
+priv const SNAPSHOT_CHECK_INTERVAL_MS: u64 = 3_600_000
+/// After a failure sooner, and later each time.
+priv const RETRY_DELAY_MS: u64 = 600_000
+/// The list with all releases is far from that.
+priv const MAX_LIST_BYTES: u64 = 65_536
+
+pub fn open_channel() -> (
+    worker.ClientEnd<updates.Request, updates.Response>
+    std.sync.Channel<worker.WorkerEnd<updates.Request, updates.Response>>
+) {
+    worker.open<updates.Request, updates.Response>()
+}
+/// Sends a request to the task. It replaces an earlier one of the same kind that still waits.
+pub fn send_request(client_end: worker.ClientEnd<updates.Request, updates.Response>, request: updates.Request) {
+    client_end.send_latest(request, { old => is_same_kind(old, request) })
+}
+priv fn is_same_kind(a: updates.Request, b: updates.Request) -> bool {
+    match (a, b) {
+        (.CheckNow, .CheckNow) | (.SetAutomatic(_), .SetAutomatic(_)) | (.SetChannel(_), .SetChannel(_)) => true
+        _ => false
+    }
+}
+
+struct UpdaterState {
+    installation: Installation
+    is_official: bool = false
+    is_automatic: bool = false
+    channel: updates.Channel = .Stable
+    /// When it looks by itself again.
+    next_check_ms: u64
+    failure_count: u64 = 0
+    /// What waits in the folder.
+    ready_version: Option<updates.Version> = .None
+}
+
+/// Works until the channel is closed or the task is cancelled.
+pub fn run_worker(
+    worker_end: std.sync.Channel<worker.WorkerEnd<updates.Request, updates.Response>>, installation: Installation
+) needs { std.sys.Fs, std.sys.Clock, worker.Wake, UpdateTools } {
+    let worker_end = worker_end.recv() ?? return
+    // What an earlier run left there is not known to be whole.
+    installation.clear_staging()
+    let has_bundle = !installation.bundle.is_empty()
+    let is_official = has_bundle && UpdateTools.is_signed_by_us(installation.bundle, installation.app)
+    let w = UpdaterState {
+        installation: installation.clone(), is_official, next_check_ms: worker.now_ms() + FIRST_CHECK_DELAY_MS
+    }
+    loop {
+        let was_requested = match move worker_end.next_within(w.wait_ms()) {
+            .Job(.CheckNow) => true
+            .Job(.SetAutomatic(is_automatic)) => {
+                w.is_automatic = is_automatic
+                continue
+            }
+            .Job(.SetChannel(channel)) => {
+                w.set_channel(channel)
+                continue
+            }
+            .TimedOut => false
+            .Closed => break
+        }
+        if !was_requested && !w.is_due() { continue }
+        let status = w.check()
+        if was_requested || status is .Ready(_) { worker_end.post(updates.Response { status, was_requested }) }
+    }
+    worker.WorkerEnd.release<updates.Request, updates.Response>(move worker_end)
+}
+/// Takes effect soon, and not only at the next check of the old channel.
+fn UpdaterState.set_channel(mut w: UpdaterState, channel: updates.Channel) needs { std.sys.Fs, std.sys.Clock } {
+    if w.channel == channel { return }
+    w.channel = channel
+    w.failure_count = 0
+    w.next_check_ms = worker.now_ms() + FIRST_CHECK_DELAY_MS
+    if w.ready_version is .Some(v) && !channel.includes(v) {
+        w.installation.clear_staging()
+        w.ready_version = .None
+    }
+}
+priv fn UpdaterState.check_interval_ms(w: UpdaterState) -> u64 {
+    match w.channel { .Stable => CHECK_INTERVAL_MS, .Snapshot => SNAPSHOT_CHECK_INTERVAL_MS }
+}
+priv fn UpdaterState.can_check(w: UpdaterState) -> bool { w.is_official && w.is_automatic }
+priv fn UpdaterState.is_due(w: UpdaterState) -> bool needs { std.sys.Clock } {
+    w.can_check() && worker.now_ms() >= w.next_check_ms
+}
+priv fn UpdaterState.wait_ms(w: UpdaterState) -> u64 needs { std.sys.Clock } {
+    let now = worker.now_ms()
+    if !w.can_check() { CHECK_INTERVAL_MS } else { w.next_check_ms.saturating_sub(now) }
+}
+fn UpdaterState.check(mut w: UpdaterState) -> updates.UpdateStatus needs { std.sys.Fs, std.sys.Clock, UpdateTools } {
+    let status = w.find_update()
+    if status is .Failed(_) { w.failure_count += 1 } else { w.failure_count = 0 }
+    let interval = w.check_interval_ms()
+    let wait = if w.failure_count == 0 { interval } else { std.num.min(RETRY_DELAY_MS * w.failure_count, interval) }
+    w.next_check_ms = worker.now_ms() + wait
+    status
+}
+priv fn UpdaterState.find_update(mut w: UpdaterState) -> updates.UpdateStatus needs { std.sys.Fs, UpdateTools } {
+    if !w.is_official { return .Failed(.NotOurs) }
+    let app: view updates.App = w.installation.app
+    let current = w.ready_version ?? app.version
+    let newest: Option<updates.Release> = .None
+    let has_failed = false
+    for source in w.channel.sources() {
+        let list = UpdateTools.fetch_text(app.list_url(source), MAX_LIST_BYTES) ?? ""
+        match app.newest(source, list, current) {
+            .Malformed => has_failed = true
+            .UpToDate => {}
+            .Newer(release) => {
+                current = release.version
+                newest = .Some(release)
+            }
+        }
+    }
+    let .Some(release) = newest else {
+        if has_failed { return w.ready_or_failed(.Unreachable) }
+        return if w.ready_version is .Some(v) { .Ready(v) } else { .UpToDate }
+    }
+    if !UpdateTools.can_replace(w.installation.bundle) { return w.ready_or_failed(.NotAllowed) }
+    // The one that waits makes room for it.
+    w.ready_version = .None
+    if w.installation.prepare(release) is .Some(error) { return .Failed(error) }
+    w.ready_version = .Some(release.version)
+    .Ready(release.version)
+}
+/// One that is ready stays so without the network.
+priv fn UpdaterState.ready_or_failed(w: UpdaterState, error: updates.UpdateError) -> updates.UpdateStatus {
+    if w.ready_version is .Some(v) { .Ready(v) } else { .Failed(error) }
+}

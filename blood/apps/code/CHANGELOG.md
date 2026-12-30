@@ -1,0 +1,71 @@
+# Changelog of Miso Code
+
+## Unreleased
+
+- Pick a theme that changes how everything looks: Aqua, Aero, Metro, Christmas and Blood paint every control themselves, their windows, menus and alerts too. In Blood it runs down the window, coats the buttons and splashes on the screen when you click. Put a theme of your own, with fonts and icons, in `~/Library/Application Support/Miso Themes`.
+- Terminals and files open in tabs in the inspector on the right, beside the conversation, which always stays in sight. Their tabs are in the title bar, in Liquid Glass, with a plus for a new one. Drag one to another place in the row. The page “Info” is gone.
+- The plus drops down a search: type a part of a name to open any file of the chat’s folder, or choose a terminal, “File” with the list of files, the changes or a new chat (Command-T). Without any tabs the inspector shows that search itself.
+- “Changes” is a tab there: the lines of every file that the chat changed, one file under the other, for all turns or for one. Each file folds and opens from its header, and the lines can show side by side (Shift-Command-D). The changes of a turn open there too, no longer in a sheet over the window. Files fold and open by a glide.
+- A subagent opens in a tab there too, beside its chat: click its name in the work of a turn, or its line over the message box. You read along while you go on writing to the chat, and several can be open at once, each with the logo of its harness. “Back to Chat” is gone.
+- “Files” is a tab to browse the folder of the chat (Shift-Command-E). A file that you choose shows with the list beside it, and a button over the file hides the list or brings it back.
+- Two buttons at the top right are for the inspector: one opens and closes it, and the other gives it all of the room of the conversation, or gives that back (Shift-Option-Command-B). It slides over the conversation and its title, which stay as they are under it. The second one shows only while the inspector is open. The keyboard goes to the inspector as it opens, so you can type in its search or go through the changes with the arrow keys, and back to the message as it closes.
+- The inspector opens at more than half of the window, where the conversation keeps enough room to read. Drag its edge for another width.
+- Buttons that share a capsule in the title bar are as far apart as in other Mac apps, and the light under the pointer of one no longer touches the next.
+- The name and the icon of a selected row are as bright as in a menu. What Git ignores stays fainter.
+- Fixed: when you double-clicked the title bar or chose Zoom, the window grew with an empty edge. Now what is in it grows along, as in other Mac apps.
+- Fixed: when you made the window so narrow that the sidebar went away, the content stopped following the edge, and a wider window stayed empty beside it.
+- The page “Updates” of the settings shows which version of Claude Code, Codex and OpenCode you have, and updates each with a click, in the way that you installed it. A number beside “Updates” says how many are waiting. An update begins once no chat of that harness works, and what you send meanwhile waits for it.
+- “Check for Updates” is a button on the page “Updates” of the settings too, beside the version. The answer shows there, and once a new version is ready, the button restarts Miso Code.
+- The cross that closes a tab and the plus for a new one are bolder.
+- Find in a file (Command-F) looks and works as in Miso Text: a rounded bar of glass floats over the end of the first lines, and the text no longer moves down for it. A match that you go to never stays behind the bar if the text can scroll.
+
+## 0.5.0 · 2026-12-30
+
+- In a theme of your own, the titles of dialogs have its font, and dialogs and cards its corners.
+- Claude Code stays open between the messages of a chat, so it answers a follow-up sooner. What it runs in the background, such as a dev server or a subagent, goes on after its answer, also when you close the window.
+- Over the message box you see what Claude Code has running in the background, each with a button that stops it. When some of it is done, Claude Code says in the chat what came of it.
+- Claude Code starts when you begin to write, not when you send. So your connectors are ready for the first answer, which used to come without them. Codex and OpenCode start then too, which makes the first answer quicker.
+- All chats with Codex share one Codex that stays open between messages, so follow-ups are answered sooner and many chats need less memory. A subagent of Codex, or a command that it leaves running, such as a dev server, goes on after its answer, and you see and stop it over the message box too. A chat that you used here can be continued in the ChatGPT app once Codex has been idle for five minutes.
+- All chats with OpenCode share one OpenCode too. Its subagents and the commands it leaves running show over the message box, each with a button that stops it, and OpenCode says in the chat what came of them.
+- You can open a subagent: click its name in the work of a turn, or its line over the message box while it works. You see what it was asked, what it does and what it answered, live and later too. Escape, Command-[ or “Back to Chat” goes back.
+- Fixed: OpenCode could be ended while one of its subagents was still working.
+- Codex no longer gets the skills, apps and plugins that come with ChatGPT, such as its wallet, slides and pets. The MCP servers that you set up in Codex stay. To bring the rest back, turn on “ChatGPT Extras” in the settings of Codex.
+- Fixed: if Miso Code’s server crashed, an agent could stay open for as long as nobody opened the app. Now another server starts by itself after a moment: work that goes on is finished and kept, and the rest ends.
+
+## 0.4.0 · 2026-12-29
+
+- Deleting a chat deletes the conversation in Claude Code, Codex or OpenCode too, so it can’t be resumed in a terminal either. What you did there without Miso Code stays.
+- Deleting a chat deletes its worktree too, with everything in it that isn’t committed; the question before it says so. Commits stay in the project, on their branch, and a branch without any goes. A chat’s images went with it already.
+- Settings, Updates, has an “Update Channel”: “Stable” brings finished versions, as before, and “Snapshot” the newest work, up to once an hour. Whoever goes back to Stable keeps the snapshot until a newer stable version is out.
+- Fixed: a second click on a folder soon after the first did nothing. Every click on a folder opens or closes it now, however quick.
+- Beside the model you choose how fast it answers too: “Reasoning” and “Speed” are in one menu, for models of Codex and Claude Code that have a fast mode. The settings have a default speed for new chats.
+- Fixed: icons were up to a pixel off the middle of their buttons, such as the plus of the message box. All of them are in the exact middle now.
+- Fixed: shortcuts in the command palette and the times in the sidebar sat higher than the names beside them.
+- Under the message box of a new chat you choose the branch too. The project switches to it when you send the message, and never if that would lose changes.
+- With “Worktree” on, a new chat works in a copy of the project with a branch of its own, so it doesn’t get in the way of your work or of other chats. It starts from the latest version on the remote, from your branch with or without your local changes, or from any other branch. Miso Code remembers the choice for each project.
+- The project under the message box of a new chat is on glass, like the message box itself.
+- Control-J and Control-K move down and up in the command palette, in lists with a search and in menus, like Control-N and Control-P.
+- Beside the buttons under an answer you see when it was finished, such as “2 minutes ago” or “Yesterday at 14:05”.
+- While an agent works, the line at the end says what goes on, such as “Running a command · 12s”. It also comes back when the agent goes on after a short update, where the chat used to look stuck.
+- The buttons under an answer and over a block of code get a background under the pointer, as other buttons do.
+- If a chat with Codex is also open in the ChatGPT app, Miso Code says so when you send a message, and what to do.
+- Fixed: closing a folder near the end of a list that was scrolled to its end made everything jump when the folder had closed. Now the list comes down with it.
+- The arrows and the close button of the find bar, and the close button of a tab, are a little heavier.
+- Fixed: when Claude Code had left a command running at the end of its answer, the answer to your next message was missing.
+- Fixed: a tooltip could stay on the screen after what it was about had gone.
+- Fixed: stopping Codex could start the same message again.
+- Fixed: when Miso Code quit or updated just as an agent finished, the chat could say that nothing had changed, so you couldn’t see or undo what the agent did.
+
+## 0.3.1 · 2026-12-29
+
+- Updates arrive also where many people share one internet connection.
+
+## 0.3.0 · 2026-12-29
+
+The first release. Miso Code is a Mac app for Claude Code, Codex and OpenCode.
+
+- Each chat works in a folder, with the agent, the model and the effort that you choose. It uses the agents that are installed on your Mac, with your own sign-in.
+- Agents go on when you close the window.
+- See what an agent changed, open the files beside the chat, and run terminals in tabs.
+- Agents run without asking for permission first, so use folders where you are fine with that.
+- Miso Code brings itself up to date. You can turn that off in the settings.

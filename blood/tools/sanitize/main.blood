@@ -1,0 +1,178 @@
+/// Runs the tests that reach C of ours under Apple's sanitizers: ./b sanitize [asan|ubsan|tsan ...] [PATH ...].
+/// asan finds bad and freed memory, ubsan undefined arithmetic in the C, and tsan data races. Without a path it takes
+/// each folder with C in it, but for tables of shapes, and the threads of the connection to the server. Of the engine
+/// it takes the test files that build small Mac programs out of its C, because the other thousands of tests never reach
+/// it.
+///
+/// Each path runs on its own under each sanitizer, so a run needs little memory and says what is wrong where. Tests on
+/// virtual time can't run natively. They are counted, and don't fail the run.
+///
+/// `b` gives the path of the compiler as the first word.
+namespace tools.sanitize
+
+/// The sanitizers, each as Blood calls it and as clang does.
+priv const TOOLS: [(str, str); 3] = [("asan", "address"), ("ubsan", "undefined"), ("tsan", "thread")]
+/// What only holds tables of shapes.
+priv const GENERATED_TABLES: [str; 5] = ["shapes.c", "turns.c", "own.c", "marks.c", "sources.c"]
+/// A block that goes to dispatch_apply or to Metal is copied on the way, where tsan sees no order between that copy and
+/// the thread that runs it. Only the copy itself is left out, and not what the block does.
+priv const SUPPRESSIONS: str = "race:__copy_helper_block_\n"
+/// The engine's tests build small Mac programs with `xcrun clang`. This stands in for xcrun and has them checked too.
+priv const XCRUN: str = "#!/bin/sh
+case \"$$*\" in
+*-fsyntax-only*) ;;
+*clang*pkg/ui/mac*) exec /usr/bin/xcrun \"$$@\" -g -fno-sanitize-recover=all -fsanitize=\"$$MISO_SANITIZER\" ;;
+esac
+exec /usr/bin/xcrun \"$$@\"
+"
+
+struct Sanitizer { root: str, blood: str, env: Vec<str> }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let words = tools.common.args()
+        if words.is_empty() { return tools.common.print_error("sanitize: this starts with ./b sanitize") }
+        let root = tools.common.root()
+        let names = [t.0.clone() for t in TOOLS]
+        let given = words.slice(1, words.len())
+        let chosen = [(w.strip_suffix("/") ?? w).clone() for w in given if !names.contains(w)]
+        for path in chosen {
+            // What can’t be looked at can’t be tested either.
+            if !(std.sys.Fs.exists("$root/$path") ?? false) {
+                let hint = "Give the path of a folder or a file of tests, such as pkg/disk"
+                return tools.common.print_error("sanitize: there is no $path. $hint")
+            }
+        }
+        if chosen.is_empty() { chosen = test_paths(root) }
+        let wanted = [w.clone() for w in given if names.contains(w)]
+        if wanted.is_empty() { wanted = move names }
+        let env = prepare_environment(root) catch { e => return tools.common.print_error("sanitize: $e") }
+        let s = Sanitizer { root, blood: words[0].clone(), env }
+        let is_ok = true
+        for tool in wanted {
+            for path in chosen { if !s.run(tool, path) { is_ok = false } }
+        }
+        if is_ok { 0 } else { 1 }
+    }
+}
+
+/// All that has C of ours, sorted.
+priv fn test_paths(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let found = Set.new<str>()
+    for top in ["apps", "pkg"] {
+        for file in tools.common.files("$root/$top", "") {
+            if !file.ends_with(".m") && !file.ends_with(".c") { continue }
+            let path = file[root.len() + 1..file.len()]
+            let name = std.path.file_name(path) ?? continue
+            if path.starts_with("pkg/ui") || path.starts_with("pkg/abi") || GENERATED_TABLES.any(
+                { t => t == name }
+            ) { continue }
+            let _ = found.insert(path[0..path.len() - name.len() - 1].clone())
+        }
+    }
+    // Only those beside each other: the packages in it have no such tests.
+    for e in std.sys.Fs.list("$root/pkg/ui") ?? [] {
+        let path = "pkg/ui/${e.name}"
+        if path.ends_with("_tests.blood") && (tools.common.read_text("$root/$path") ?? "").contains("\"xcrun\"") {
+            let _ = found.insert(path)
+        }
+    }
+    let out = [p.clone() for p in found.items_view()]
+    out.sort()
+    out
+}
+/// Writes what the tests need into build/, and gives their environment.
+priv fn prepare_environment(root: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let folder = "$root/build/sanitized"
+    std.sys.Fs.make_dir_all(folder)?
+    let quiet = "$root/build/tsan-quiet.txt"
+    std.sys.write_text(quiet, SUPPRESSIONS)?
+    std.sys.Fs.remove_tree("$folder/xcrun")?
+    let xcrun = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/xcrun"), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move xcrun)
+    std.sys.Fs.write_all(xcrun, std.bytes.of_str(XCRUN))?
+    let ours: Vec<str> = ["MISO_BACKGROUND", "MISO_ROOT", "PATH", "TSAN_OPTIONS"]
+    let out = ["$key=$value" for (key, value) in std.sys.Env.vars() if !ours.contains(key)]
+    out.push("MISO_BACKGROUND=1")
+    out.push("PATH=$folder:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}")
+    out.push("TSAN_OPTIONS=suppressions=$quiet")
+    out
+}
+
+/// Runs the tests of one path under one sanitizer, and says how that went. Gives whether it went well.
+priv fn Sanitizer.run(s: Sanitizer, tool: str, path: str) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let began = std.sys.Clock.now()
+    let c = std.sys.command(s.blood)
+    // Everything takes many times as long, tsan most of all.
+    c.args = ["test", path.clone(), "--$tool", "--timeout", "180", "--skip-tag", "real-watch"]
+    c.cwd = s.root.clone()
+    let env = s.env.clone()
+    for t in TOOLS { if t.0 == tool { env.push("MISO_SANITIZER=${t.1}") } }
+    c.env = .Some(env)
+    let (went_well, text) = match try std.sys.Process.run_status(c) {
+        .Ok(o) => (o.status is .Code(0), "${o.stdout}${o.stderr}")
+        .Err(e) => (false, "$e\n")
+    }
+    let n = Counts.parse(text)
+    let is_ok = went_well || n.is_fine()
+    let took = (std.sys.Clock.now() - began + 500_000_000) / 1_000_000_000
+    let result = if is_ok { "ok    " } else { "FAILED" }
+    let gap = if tool.len() < 5 { " " } else { "" }
+    print_line("$result $tool$gap $path: ${n.passed} passed, ${n.failed} failed, ${n.refused} can't run, $took s")
+    if !is_ok {
+        let log = "build/$tool-${path.replace("/", "-")}.log"
+        match try std.sys.write_text("${s.root}/$log", text) {
+            .Ok(_) => print_line("       all of it: $log")
+            .Err(e) => print_line("       $log can't be written: $e")
+        }
+    }
+    is_ok
+}
+/// Without anybody who reads it the run still goes on, for its status and its logs.
+priv fn print_line(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// What Blood counted, and how many of the refused tests are on virtual time.
+@derive(Copy, Eq, Show) struct Counts { passed: u64 = 0, failed: u64 = 0, refused: u64 = 0, on_virtual_time: u64 = 0 }
+
+priv fn Counts.parse(text: str) -> Counts {
+    let out = Counts {}
+    // The last line with numbers is the one of the whole run.
+    let parts = text.split("listed=")
+    let last = parts[parts.len() - 1]
+    for m in tools.regex.Regex.new(r"\b(passed|failed|refused)=(\d+)").find_all(last) {
+        // More digits than a number has are none of Blood's.
+        let n = std.num.parse_u64(m.group(last, 2)) ?? 0
+        match m.group(last, 1) {
+            "passed" => out.passed = n
+            "failed" => out.failed = n
+            _ => out.refused = n
+        }
+    }
+    out.on_virtual_time = tools.regex.Regex.new(r"(?m)^refused .*(?:virtual|native).*").find_all(text).len()
+    out
+}
+priv fn Counts.is_fine(n: Counts) -> bool { n.failed == 0 && n.refused == n.on_virtual_time && n.passed > 0 }
+
+test "only tests on virtual time may be refused" {
+    let text = "refused a.b: needs virtual time\nlisted=1\nok listed=0 picked=3 passed=2 failed=0 refused=1 cached=1\n"
+    let n = Counts.parse(text)
+    assert n == Counts { passed: 2, refused: 1, on_virtual_time: 1 }
+    assert n.is_fine()
+    assert !Counts.parse(text.replace("virtual", "other")).is_fine()
+    assert !Counts.parse(text.replace("failed=0", "failed=1")).is_fine()
+    assert !Counts.parse("it broke\n").is_fine()
+}
+test "what has C of ours is found, but for tables and the engine" {
+    provide { std.sys.MemFs } {
+        for (file, text) in [
+            ("pkg/disk/a.m", ""), ("pkg/disk/b.c", ""), ("pkg/icons/shapes.c", ""), ("pkg/ui/mac/a.m", ""), ("pkg/abi/a.c", "")
+            ("apps/blocks/plugins/git/deep/a.c", ""), ("apps/x/a.blood", ""), ("pkg/ui/a_tests.blood", "\"xcrun\"")
+            ("pkg/ui/b_tests.blood", ""), ("pkg/ui/in/c_tests.blood", "\"xcrun\"")
+        ] {
+            std.sys.Fs.make_dir_all(std.path.parent("/$file")?)?
+            std.sys.write_text("/$file", text)?
+        }
+        assert test_paths("") == ["apps/blocks/plugins/git/deep", "pkg/disk", "pkg/ui/a_tests.blood"]
+    }
+}

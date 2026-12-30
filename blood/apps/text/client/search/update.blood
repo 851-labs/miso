@@ -1,0 +1,227 @@
+/// When the project is searched, and what a person and the results do.
+namespace miso_text.client.search
+
+priv const TYPING_PAUSE_MS: i64 = 150
+/// After an edit, and after a change on the disk.
+priv const REFRESH_PAUSE_MS: i64 = 500
+/// Most searches are done sooner. Until then the old results stay, so that they change only once, and nothing says that
+/// it searches.
+priv const PROGRESS_DELAY_MS: i64 = 300
+
+/// Gets ready to search with `selected` in the field, or with what it had if that is empty. `folder` is the only one
+/// that is searched, or "" for all.
+pub fn State.start(mut s: State, selected: str, folder: str, mut cmds: ui.Cmds<Msg>) {
+    let before = s.find.to_query().text
+    s.find.start(selected, false)
+    if s.find.to_query().text == before && s.folder == folder { return }
+    s.folder = folder.clone()
+    s.on_new_query(0, mut cmds)
+}
+priv fn State.on_new_query(mut s: State, pause_ms: i64, mut cmds: ui.Cmds<Msg>) {
+    s.goes_to_first = false
+    s.has_failed = false
+    if s.has_text() { return s.schedule(.New, pause_ms, mut cmds) }
+    s.pause_count += 1
+    s.next = .None
+    s.is_pause_over = false
+    s.running = .None
+    s.request_id = .None
+    s.is_outdated = false
+    s.shows_progress = false
+    s.needs_stop = true
+    s.clear_files()
+    s.omission = .None
+}
+priv fn State.schedule(mut s: State, kind: SearchKind, pause_ms: i64, mut cmds: ui.Cmds<Msg>) {
+    // Other words need a search in any case.
+    if !(s.next is .Some(.New)) { s.next = .Some(kind) }
+    s.pause_count += 1
+    s.is_pause_over = pause_ms == 0
+    if pause_ms > 0 { cmds.after(std.time.millis(pause_ms), .PauseEnded(s.pause_count)) }
+}
+
+/// With `vim` its keys move through the results.
+pub fn State.on(mut s: State, vim: bool, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
+    match move m {
+        .Find(m) => match s.find.on(move m) {
+            .Search => s.on_new_query(TYPING_PAUSE_MS, mut cmds)
+            .Next => return s.go_to_results(mut cmds)
+            .Close => return .Some(.Leave)
+            .Nothing | .Previous | .Replace | .ReplaceAll => {}
+        }
+        .Tree(.Rows(.Type(text))) if vim => {
+            let out: Option<Out> = .None
+            for step in s.vim_keys.press(text) {
+                if step is .Search { return .Some(.FocusField) }
+                let keys: Vec<ui.KeyIn> = if step is .Open { [.Enter] } else { step.arrow_keys() }
+                for key in keys {
+                    if s.on_tree(.Rows(.Key { key, mods: ui.Mods {} }), mut cmds) is .Some(o) { out = .Some(move o) }
+                }
+            }
+            return move out
+        }
+        .Tree(m) => return s.on_tree(move m, mut cmds)
+        // `update` has them all.
+        .Responses(all) => s.responses.append_move(move all)
+        .PauseEnded(n) => if n == s.pause_count { s.is_pause_over = true }
+        .ShowProgress(t) => if s.awaits(t) && s.running is .Some(kind) {
+            s.is_slow = true
+            s.shows_progress = true
+            return s.show_slow_files(kind, mut cmds)
+        }
+        .ClearFolder => {
+            s.folder = ""
+            s.on_new_query(0, mut cmds)
+        }
+        .Leave => return .Some(.Leave)
+    }
+    .None
+}
+/// From the field to the first match, or to the one that was chosen before.
+priv fn State.go_to_results(mut s: State, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
+    if s.has_failed { s.on_new_query(0, mut cmds) }
+    if s.next is .Some(.New) || s.running is .Some(.New) && s.new_file_count == 0 {
+        s.is_pause_over = s.next is .Some(_)
+        s.goes_to_first = true
+        return .None
+    }
+    if s.files.is_empty() { return .None }
+    cmds.focus(s.tree.focus_id())
+    if !s.tree.selected_ids().is_empty() { return .None }
+    let first = match_id(s.files[0].found.path, s.files[0].numbers[0])
+    let _ = s.tree.select(first, cmds.now())
+    .Some(.Show { to: s.position_of(first)?, pin: false, focuses_text: false })
+}
+priv fn State.on_tree(mut s: State, move m: kit.tree.Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
+    let is_return = m is .Rows(.Key { key: .Enter, .. })
+    let out = cmds.scope({ (move m: kit.tree.Msg) -> Msg => .Tree(move m) }) { mut c => s.tree.on(move m, mut c) }
+    match move out {
+        .Some(.Opened { id, is_permanent }) => .Some(
+            .Show { to: s.position_of(id)?, pin: is_permanent, focuses_text: is_permanent || is_return }
+        )
+        .Some(.SelectionChanged) => {
+            let all = s.tree.selected_ids()
+            if all.is_empty() { return .None }
+            .Some(.Show { to: s.position_of(all[0])?, pin: false, focuses_text: false })
+        }
+        // The files are read already, and none of the rest can be done here.
+        .Some(.Load(_) | .Renamed { .. } | .Created { .. } | .Remove | .Menu(_) | .Drag(_) | .Dropped { .. })
+        | .None => .None
+    }
+}
+
+/// Sends searches and handles their responses, once everything else of a message is done.
+pub fn State.update(
+    mut s: State, now: WindowInfo, root: str, tabs: miso_text.client.tabs.State, mut cmds: ui.Cmds<Msg>
+) -> Option<Out> needs { miso_text.shared.search.ProjectSearch } {
+    if s.root != root {
+        let had_search = s.request_id is .Some(_)
+        s = State { root: root.clone(), pause_count: s.pause_count + 1, needs_stop: had_search }
+    }
+    if std.mem.replace(mut s.needs_stop, false) { miso_text.shared.search.ProjectSearch.stop() }
+    if s.icons != now.icons {
+        s.icons = now.icons
+        s.tree.replace_folders(s.folder_contents(s.files), cmds.now())
+    }
+    if now.is_visible && s.has_text() {
+        s.notice_edits(now.edit_count, tabs, mut cmds)
+        if s.is_pause_over && s.next is .Some(kind) { s.send(kind, tabs, mut cmds) }
+    }
+    let out: Option<Out> = .None
+    loop {
+        let news = std.mem.replace(mut s.responses, [])
+        news.append_move(miso_text.shared.search.ProjectSearch.take_responses())
+        if news.is_empty() { break }
+        for heard in move news { if s.on_response(move heard, mut cmds) is .Some(o) { out = .Some(move o) } }
+    }
+    if now.is_visible && s.is_outdated && s.running is .None && s.next is .None {
+        s.is_outdated = false
+        s.schedule(.Refresh, REFRESH_PAUSE_MS, mut cmds)
+    }
+    out
+}
+/// What is typed counts, and not what is on the disk.
+priv fn State.notice_edits(
+    mut s: State, edit_count: u64, tabs: miso_text.client.tabs.State, mut cmds: ui.Cmds<Msg>
+) {
+    let paths = [f.path().to_owned() for f in tabs.files() if is_unsaved(f)]
+    if s.seen_edit_count == edit_count && s.seen_unsaved_paths == paths { return }
+    s.seen_edit_count = edit_count
+    s.seen_unsaved_paths = move paths
+    if s.request_id is .Some(_) { s.schedule(.Refresh, REFRESH_PAUSE_MS, mut cmds) }
+}
+priv fn is_unsaved(f: miso_text.client.document.State) -> bool { f.is_changed() && !f.is_settings_file() }
+priv fn State.send(
+    mut s: State, kind: SearchKind, tabs: miso_text.client.tabs.State, mut cmds: ui.Cmds<Msg>
+) needs { miso_text.shared.search.ProjectSearch } {
+    // What shows may still be from other words when a file changes during a slow search.
+    let kind: SearchKind = if s.running is .Some(.New) { .New } else { kind }
+    let wanted = s.find.to_query()
+    let request_id = miso_text.shared.search.ProjectSearch.search(miso_text.shared.search.SearchRequest {
+        root: s.root.clone(), text: wanted.text, is_case_sensitive: wanted.options.case
+        is_whole_word: wanted.options.word, folder: s.folder.clone()
+        unsaved_texts: [
+            miso_text.shared.search.UnsavedText { path: f.path().to_owned(), text: f.text().buffer.to_str() }
+            for f in tabs.files() if is_unsaved(f)
+        ]
+    })
+    s.next = .None
+    s.is_pause_over = false
+    s.is_outdated = false
+    s.request_id = .Some(request_id)
+    s.running = .Some(kind)
+    s.is_slow = false
+    s.new_file_count = 0
+    s.found_files = []
+    cmds.after(std.time.millis(PROGRESS_DELAY_MS), .ShowProgress(request_id))
+}
+
+/// Whether what this search says still counts. It doesn't once the person asked for other words.
+priv fn State.awaits(s: State, request_id: core.RequestId) -> bool {
+    s.request_id == .Some(request_id) && !(s.next is .Some(.New))
+}
+/// Shows what a slow search for other words has found so far.
+priv fn State.show_slow_files(mut s: State, kind: SearchKind, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
+    if kind is .Refresh || !s.is_slow { return .None }
+    s.show_found_files(kind, false, cmds.now())
+    if s.new_file_count == 0 { return .None }
+    s.omission = .None
+    if !std.mem.replace(mut s.goes_to_first, false) { return .None }
+    s.go_to_results(mut cmds)
+}
+priv fn State.on_response(
+    mut s: State, move heard: miso_text.shared.search.Response, mut cmds: ui.Cmds<Msg>
+) -> Option<Out> {
+    let miso_text.shared.search.Response { request_id, event } = move heard
+    if !s.awaits(request_id) { return .None }
+    match move event {
+        .Matches(files) => if s.running is .Some(kind) {
+            s.found_files.append_move(move files)
+            return s.show_slow_files(kind, mut cmds)
+        }
+        .Finished(omission) => {
+            let kind = std.mem.replace(mut s.running, .None)
+            s.shows_progress = false
+            if kind is .Some(kind) { s.show_found_files(kind, true, cmds.now()) }
+            s.omission = .Some(omission)
+            if kind is .Some(.New) { cmds.announce(s.status()) }
+            if std.mem.replace(mut s.goes_to_first, false) { return s.go_to_results(mut cmds) }
+        }
+        .Changed => s.is_outdated = true
+        .Failed => {
+            if s.running is .Some(.New) { s.show_found_files(.New, true, cmds.now()) }
+            s.running = .None
+            s.shows_progress = false
+            s.has_failed = true
+            s.goes_to_first = false
+        }
+    }
+    .None
+}
+priv fn State.clear_files(mut s: State) {
+    s.tree.clear()
+    s.match_count = 0
+    s.files = []
+    s.new_file_count = 0
+    s.found_files = []
+}

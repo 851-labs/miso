@@ -1,0 +1,21 @@
+# Changelog of Miso Blocks
+
+It has no release yet.
+
+## Unreleased
+
+- The name and the icon of a selected row are as bright as in a menu. What Git ignores stays fainter.
+- Files fold and open by a glide in Git changes, and so do unchanged lines.
+- Fixed: when you double-clicked the title bar or chose Zoom, the window grew with an empty edge. Now what is in it grows along, as in other Mac apps.
+- Fixed: panes could lag behind the edge of the window while you resized it, which left an empty part beside them.
+- Fixed: holding Option while you make a column of the File Explorer wider did nothing. All columns get the same width now.
+- In a theme with square or very round corners, the panes and the small labels of Git have them too.
+- Fixed: icons were up to a pixel off the middle of their buttons. All of them are in the exact middle now.
+- Fixed: shortcuts in the command palette sat higher than the names beside them.
+- Fixed: closing a folder near the end of a list that was scrolled to its end made everything jump when the folder had closed. Now the list comes down with it.
+- The arrows and the close button of the find bar, and the close button of a tab, are a little heavier.
+- In a narrow pane the find bar of the terminal leaves out the number of matches, so that there is room to type.
+- Control-J and Control-K move down and up in the command palette, in lists with a search and in menus, like Control-N and Control-P.
+- The terminal, Git and the File Explorer are inside, as plugins. They come and are updated with Miso Blocks and have no windows of their own, and nothing is installed from files any more. A pane that had Miso Code or Miso Text offers the plugins.
+- The rows of a terminal go on under its tabs and are blurred there.
+- The cross that closes a tab and the plus for a new one are bolder.

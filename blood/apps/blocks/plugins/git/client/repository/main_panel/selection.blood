@@ -1,0 +1,141 @@
+/// What is selected in the patch: single lines, or a whole change.
+namespace git.client.repository.main_panel
+
+/// What to select once the next patch is here.
+@derive(Copy) enum NextSelection { Nothing, FirstChange, NearLine(u64) }
+
+/// A button at a line under the pointer, for these lines.
+pub enum Out { Stage(Vec<u64>), Discard(Vec<u64>) }
+priv const STAGE_ACTION_ID: str = "stage-lines"
+priv const DISCARD_ACTION_ID: str = "discard-lines"
+pub fn State.on(mut s: State, move m: diff.Msg, mut cmds: ui.Cmds<diff.Msg>) -> Option<Out> {
+    let out = s.content.diff.on(s.extend_range(move m), mut cmds)
+    let .RunAction { id, on } = out else { return .None }
+    .Some(if id == DISCARD_ACTION_ID { .Discard(on.lines) } else { .Stage(on.lines) })
+}
+/// The file whose lines can be staged one by one: a patch of one file that isn't truncated.
+pub fn State.stageable_file(s: State, snapshot: git.client.repository.snapshot.State) -> Option<(str, bool)> {
+    let .File { path, is_staged: staged } = s.content.content else { return .None }
+    let is_odd = snapshot.status().files.any({ f => f.path == path && f.conflict is .Some(_) })
+    if is_odd || s.content.is_truncated || s.content.diff.file_count() != 1 { return .None }
+    .Some((path.clone(), staged))
+}
+/// The changed ones among these lines of the patch.
+pub fn State.only_changed(s: State, lines: [u64]) -> Vec<u64> {
+    let all: view Vec<diff.Line> = s.content.diff.file(0).lines
+    [i for i in lines if i < all.len() && !(all[i].change is .Same)]
+}
+/// The selected changed lines.
+pub fn State.selected_changes(s: State) -> Vec<u64> {
+    match s.content.diff.selected_lines() { .Some(on) => s.only_changed(on.lines), .None => [] }
+}
+/// The lines as git needs them, with the patch that they are in.
+pub fn State.selected_lines(
+    s: State, snapshot: git.client.repository.snapshot.State, lines: Vec<u64>
+) -> Option<git.shared.repository.SelectedLines> {
+    let (path, is_staged) = s.stageable_file(snapshot)?
+    .Some(
+        git.shared.repository.SelectedLines { path, is_staged, digest: s.content.digest.clone(), lines: lines.clone() }
+    )
+}
+/// Selects a whole change. After it is staged, the next one is selected as a whole, too.
+pub fn State.select_change(mut s: State, to: diff.ChangeTarget, now: u64) {
+    s.content.is_change_selected = s.content.diff.select_change(to, now)
+}
+/// Selects something in a file that was opened, if nothing is selected yet.
+pub fn State.select_first_change(mut s: State, now: u64) {
+    if s.content.is_loading {
+        s.content.next_selection = .FirstChange
+    } else if s.content.diff.selected_lines() is .None && s.content.content is .File { .. } {
+        s.select_change(.Current, now)
+    }
+}
+/// Turns on or off that each step adds a line.
+pub fn State.toggle_range(mut s: State, now: u64) {
+    if s.selected_changes().is_empty() { s.select_change(.Current, now) }
+    s.content.is_change_selected = false
+    s.content.is_range_selecting = !s.content.is_range_selecting
+}
+/// Ends the range. Gives whether there was one.
+pub fn State.end_range(mut s: State) -> bool { std.mem.replace(mut s.content.is_range_selecting, false) }
+/// The key was pressed while the patch is outdated. The person means the line that is next then.
+pub fn State.queue_press(mut s: State) {
+    if s.content.queued_presses < MAX_QUEUED_PRESSES { s.content.queued_presses += 1 }
+}
+/// More presses than this are ignored.
+priv const MAX_QUEUED_PRESSES: u64 = 8
+/// Lines are being staged, and what is near this line is selected in the next patch.
+pub fn State.staging_started(mut s: State, line: Option<u64>) {
+    s.content.is_staging = true
+    let .Some(at) = line else { return }
+    s.content.is_range_selecting = false
+    s.content.next_selection = .NearLine(at)
+}
+/// The patch that was requested. Queued presses are given back with the lines that they are about now.
+pub fn State.show_patch(
+    mut s: State, text: str, digest: str, cut: bool, is_changing: bool, now: u64
+) -> Option<Vec<u64>> {
+    s.content.is_loading = false
+    // The same patch again: the selection stays.
+    if s.content.digest != digest || s.content.diff.file_count() == 0 { s.load_patch(text, digest, cut) }
+    s.restore_selection(is_changing, now)
+}
+/// The patch isn't modified. Gives lines as `show_patch` does.
+pub fn State.on_not_modified(mut s: State, is_changing: bool, now: u64) -> Option<Vec<u64>> {
+    s.content.is_loading = false
+    if s.content.content is .Log(_) { .None } else { s.restore_selection(is_changing, now) }
+}
+priv fn State.load_patch(mut s: State, text: str, digest: str, cut: bool) {
+    if s.content.next_selection is .Nothing && s.content.diff.selected_lines() is .Some(on) && !on.lines.is_empty() {
+        s.content.next_selection = .NearLine(on.lines[0])
+    }
+    let files = diff.read_patch(text)
+    s.content.digest = digest.clone()
+    s.content.added = 0
+    s.content.removed = 0
+    for f in files {
+        let (added, removed) = f.counts()
+        s.content.added += added
+        s.content.removed += removed
+    }
+    s.content.is_truncated = cut
+    s.content.diff.set_files(move files)
+}
+/// Selects again after another patch came.
+priv fn State.restore_selection(mut s: State, is_changing: bool, now: u64) -> Option<Vec<u64>> {
+    // The patch is from before the change that git is making.
+    if s.content.is_staging && is_changing { return .None }
+    s.content.is_staging = false
+    match std.mem.replace(mut s.content.next_selection, .Nothing) {
+        .Nothing => {}
+        .FirstChange => { s.select_change(.Current, now) }
+        .NearLine(line) => {
+            let whole = s.content.is_change_selected
+            s.content.diff.select_nearest_change(0, line, now)
+            if whole { s.select_change(.Current, now) }
+        }
+    }
+    if s.content.queued_presses == 0 { return .None }
+    s.content.queued_presses -= 1
+    .Some(s.selected_changes())
+}
+/// Handles the keys of the diff itself. While a range is on, each step adds to it.
+priv fn State.extend_range(mut s: State, move m: diff.Msg) -> diff.Msg {
+    // From here on single lines are selected.
+    if m is .Key(_, _) | .Type(_) | .Press { .. } | .Pick { .. } { s.content.is_change_selected = false }
+    if !s.content.is_range_selecting { return m }
+    let shift = ui.Mods { shift: true }
+    let is_down = m is .Key(.Down, _) || m is .Type(words) && words == "j"
+    let is_up = m is .Key(.Up, _) || m is .Type(words) && words == "k"
+    if is_down { .Key(.Down, shift) } else if is_up { .Key(.Up, shift) } else { m }
+}
+/// The buttons on the line under the pointer.
+fn line_actions(of: Content) -> Vec<diff.Action> {
+    let .File { is_staged: staged, .. } = of else { return [] }
+    let turn = diff.Action {
+        id: STAGE_ACTION_ID, label: if staged { "Unstage" } else { "Stage" }
+        symbol: if staged { .Minus } else { .Plus }, on: .Changed
+    }
+    if staged { return [turn] }
+    [turn, diff.Action { id: DISCARD_ACTION_ID, label: "Discard…", symbol: .Trash, on: .Changed }]
+}

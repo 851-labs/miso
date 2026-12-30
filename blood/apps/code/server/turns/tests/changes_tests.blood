@@ -1,0 +1,130 @@
+namespace miso_code.server.turns
+
+/// Changes files with a command, which is what a snapshot is for.
+priv const WORKS: str = """
+echo '{"type":"system","subtype":"init","session_id":"s1"}'
+echo new > made; echo changed > kept; rm gone
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}'
+"""
+@tag("live") test "what a turn did with a command is known, can be undone but for what somebody changed since" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.changes.FileCalls
+        miso_code.server.agent_process.TestLauncher
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let folder = "$root/work"
+        std.sys.Fs.make_dir_all(folder)?
+        for name in ["kept", "gone"] { std.sys.Fs.write("$folder/$name", std.bytes.of_str("old\n"))? }
+        private_files.replace("$root/claude", "#!/bin/sh\nread -r line\n$WORKS", 0o700)?
+        let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+        defer miso_code.server.state.close(move server)
+        let writer = std.sync.Mutex.new(ChatWriter.new(root))
+        defer close_writer(move writer)
+        let names = std.sync.Mutex.new(miso_code.server.file_index.FileIndexes.new())
+        defer miso_code.server.file_index.release_indexes(move names)
+        scope {
+            let supervisor = fork { miso_code.server.agent_process.supervise_next() }
+            defer std.tasks.Task.cancel(move supervisor)
+            let running = fork { run_turns(server, writer, "/nobody") }
+            defer std.tasks.Task.cancel(move running)
+            let looking = fork { miso_code.server.file_requests.run_file_requests(server, names, root, "/nobody") }
+            defer std.tasks.Task.cancel(move looking)
+            miso_code.server.state.set_harnesses(server, [
+                miso_code.shared.conversation.InstalledHarness { harness: .Claude, program: .Some("$root/claude") }
+            ], ["PATH=/usr/bin:/bin"])
+            miso_code.server.state.add_client(server, 0)
+            let start = miso_code.shared.conversation.NewChat { harness: .Claude, folder: folder.clone(), text: "Hi" }
+            miso_code.server.state.handle_request(server, 0, asked(1, .Start(start)))
+            let _ = hear(server, { c => c.status is .Idle })?
+            let deadline_ms = worker.now_ms() + 10_000
+            while worker.now_ms() < deadline_ms {
+                if kept_of(server)?.entries[0].turn is .Some(t) && t.changes is .Some(_) { break }
+                pause()
+            }
+            let kept = kept_of(server)?
+            let .Some(turn) = kept.entries[0].turn else { fail std.NotFound {} }
+            let .Some(changes) = turn.changes else { fail std.NotFound {} }
+            assert [
+                f.path.clone() for f in changes.files
+            ] == ["gone", "kept", "made"] && changes.incomplete_reason.is_empty()
+            let (chat, entry) = (kept.chat.id, kept.entries[0].id.clone())
+            let what = miso_code.shared.conversation.ChangeSelection { chat: chat.clone(), turn: entry }
+            // What somebody wrote since stays.
+            std.sys.Fs.write("$folder/made", std.bytes.of_str("mine\n"))?
+            miso_code.server.state.handle_request(
+                server, 0, asked(2, .Changes(.Undo { selection: what.clone(), redo: false }))
+            )
+            let came = heard_change(server)?
+            assert came is .Undone { done, skipped: left } && done == ["gone", "kept"] && left[0].path == "made"
+            assert std.sys.Fs.read_text("$folder/kept")? == "old\n" && std.sys.Fs.exists("$folder/gone")?
+            assert std.sys.Fs.read_text("$folder/made")? == "mine\n"
+            assert miso_code.server.state.change_context(server, what) is .Some((_, c, _, _))
+                && [f.is_undone for f in c.files] == [true, true, false]
+            // Without a turn it is what is left of the whole chat, which can only be shown.
+            let whole_chat = miso_code.shared.conversation.ChangeSelection { chat: chat.clone(), turn: "" }
+            miso_code.server.state.handle_request(server, 0, asked(4, .Changes(.ShowPatch(whole_chat.clone()))))
+            let shown = heard_change(server)?
+            assert shown is .Patch(patch) && patch.contains("b/made") && !patch.contains("kept") && !patch.contains("gone")
+            miso_code.server.state.handle_request(
+                server, 0, asked(5, .Changes(.Undo { selection: whole_chat, redo: false }))
+            )
+            assert heard_change(server)? is .Failed(_)
+            // While an agent works there, nothing goes back.
+            server.with { mut r => r.add_test_agent(chat, root) }
+            miso_code.server.state.handle_request(server, 0, asked(3, .Changes(.Undo { selection: what, redo: true })))
+            assert heard_change(server)? is .Failed(_) && std.sys.Fs.read_text("$folder/kept")? == "old\n"
+        }
+    }
+}
+@tag("live") test "a folder is read ahead once its environment is known" {
+    provide { std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$root/work")?
+        std.sys.Fs.write("$root/work/a", std.bytes.of_str("old\n"))?
+        let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+        defer miso_code.server.state.close(move server)
+        miso_code.server.state.add_client(server, 0)
+        scope {
+            let reading = fork { prepare_snapshots(server, root, "/nobody") }
+            defer std.tasks.Task.cancel(move reading)
+            miso_code.server.state.handle_request(server, 0, asked(1, .PrepareFolder("$root/work")))
+            // It begins once the environment is known.
+            miso_code.server.state.set_harnesses(server, [], ["PATH=/usr/bin:/bin"])
+            let deadline_ms = worker.now_ms() + 10_000
+            while !is_read("$root/changes") && worker.now_ms() < deadline_ms { pause() }
+            assert is_read("$root/changes")
+        }
+    }
+}
+/// Whether a store in this folder has seen its folder.
+priv fn is_read(stores: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.list(stores) ?? []).any({ e => std.sys.Fs.exists("$stores/${e.name}/index") ?? false })
+}
+priv fn heard_change(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>
+) -> miso_code.shared.conversation.ChangeResponse needs { std.sys.Clock, std.tasks.Tasks } fails { std.NotFound } {
+    let deadline_ms = worker.now_ms() + 10_000
+    while worker.now_ms() < deadline_ms {
+        for h in miso_code.server.state.take_messages(server, 0).1 {
+            if h is .ChangeResponse { response: answer, .. } { return answer.clone() }
+        }
+        pause()
+    }
+    fail std.NotFound {}
+}
+@tag("live") test "a server that ends leaves it to the next one to say what a turn changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+        defer miso_code.server.state.close(move server)
+        assert record_changes(server, 1, .Unknown("The folder isn’t there."))
+        scope {
+            std.tasks.CancelToken.cancel(std.tasks.scope_token())
+            assert !record_changes(server, 1, .Unknown("The folder isn’t there."))
+        }
+    }
+}

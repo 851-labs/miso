@@ -1,0 +1,145 @@
+namespace miso_code.server.branches
+
+/// A made-up project beside its remote, in a folder that goes away. Git sees none of the person's settings.
+struct TestProject { top: str, root: str, data: str, env: Vec<str> }
+fn TestProject.new(dir: str) -> TestProject needs { std.sys.Fs } fails { std.sys.IoError } {
+    let top = std.sys.Fs.resolve(dir)?
+    let p = TestProject {
+        root: "$top/Field Book", data: "$top/data", env: ["HOME=$top/home", "PATH=/usr/bin:/bin"], top: top.clone()
+    }
+    for one in [p.root.clone(), "$top/home"] { std.sys.Fs.make_dir_all(one)? }
+    std.sys.Fs.write("$top/home/.gitconfig", std.bytes.of_str("[user]\nname = a\nemail = a@b.c\n[init]\ndefaultBranch = main\n"))?
+    p
+}
+/// The same with a commit on "main", which a bare repository beside it has too.
+fn TestProject.with_remote(dir: str) -> TestProject needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let p = TestProject.new(dir)?
+    let _ = p.sh(
+        "git init -q; echo '*.log' > .gitignore; seq 1 20 > a.txt; echo b > b.txt; mkdir sub; echo s > sub/s.txt; git add .; git commit -qm one; git init -q --bare ../remote.git; git remote add origin ../remote.git; git push -q -u origin main; git remote set-head origin main"
+    )?
+    p
+}
+/// Somebody else pushes a commit to `branch`, which has the file `name` in it.
+fn TestProject.push_from_elsewhere(
+    p: TestProject, branch: str, name: str
+) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = p.sh(
+        "cd ..; rm -rf other; git clone -q remote.git other; cd other; git switch -q $branch 2>/dev/null || git switch -q -c $branch; echo n > $name; git add .; git commit -qm $name; git push -q origin $branch"
+    )?
+}
+fn TestProject.sh(p: TestProject, line: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    p.sh_in(p.root, line)?
+}
+fn TestProject.sh_in(
+    p: TestProject, folder: str, line: str
+) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "set -e; $line"]
+    cmd.cwd = folder.clone()
+    cmd.env = .Some(p.env.clone())
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, "$line: ${out.stderr}") }
+    out.stdout.trim()
+}
+/// Everything in the project and its index, but not what git keeps of commits.
+fn TestProject.state(p: TestProject) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    p.sh("shasum .git/index; git status --porcelain; git rev-parse HEAD; git symbolic-ref -q HEAD || true; find . -name .git -prune -o -type f -print | sort | tr '\\n' '\\0' | xargs -0 shasum")?
+}
+fn TestProject.check_out(
+    p: TestProject, text: str, how: miso_code.shared.conversation.Checkout
+) -> CheckedOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CheckoutError } {
+    check_out(p.data, miso_code.shared.conversation.NewChat {
+        harness: .Codex, folder: p.root.clone(), text: text.clone(), checkout: how.clone()
+    }, p.env)?
+}
+fn names(all: Vec<miso_code.shared.conversation.Branch>) -> str { std.text.join([b.name.clone() for b in all], " ") }
+fn refusal(done: Result<CheckedOut, CheckoutError>) -> str {
+    match done { .Ok(_) => "", .Err(error) => error.reason.clone() }
+}
+
+@tag("live") test "the picker hears of all branches, and of a remote only what isn't here" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-branches")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = TestProject.with_remote(dir.path())?
+        p.push_from_elsewhere("later", "later.txt")?
+        let _ = p.sh("git fetch -q; git branch zoo; git branch Ant; git branch busy; git worktree add -q ../busy busy")?
+        let all = list_branches(p.root, p.env)
+        assert all.is_repository && all.current == "main" && !all.is_detached && all.has_commits
+        assert all.latest == "origin/main" && !all.has_local_changes
+        assert names(all.branches) == "Ant busy main origin/later zoo"
+        assert all.branches[1].is_in_other_worktree && !all.branches[2].is_in_other_worktree
+        assert all.branches[3].is_remote && !all.branches[4].is_remote
+        // A folder in it is the same project.
+        assert list_branches("${p.root}/sub", p.env).current == "main"
+        let _ = p.sh("echo x > x.log")?
+        assert !list_branches(p.root, p.env).has_local_changes
+        let _ = p.sh("echo x > x.txt; git checkout -q --detach")?
+        let detached = list_branches(p.root, p.env)
+        assert detached.is_detached && detached.has_local_changes
+        assert detached.current == p.sh("git rev-parse --short HEAD")?
+        // The other worktree is a project too.
+        let other = list_branches("${p.top}/busy", p.env)
+        assert other.current == "busy" && !other.branches[1].is_in_other_worktree
+    }
+}
+@tag("live") test "a folder without git, and one without commits, are no trouble" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-branches")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = TestProject.new(dir.path())?
+        let none = miso_code.shared.conversation.ProjectBranches { folder: p.root.clone() }
+        assert list_branches(p.root, p.env) == none
+        assert list_branches("${p.top}/gone", p.env).is_repository == false && !list_branches("", p.env).is_repository
+        assert refusal(try p.check_out("Hi", .Worktree(.Current))) != ""
+        let _ = p.sh("git init -q; echo a > a.txt")?
+        let empty = list_branches(p.root, p.env)
+        assert empty.is_repository && empty.current == "main" && !empty.has_commits && !empty.can_add_worktree()
+        assert refusal(try p.check_out("Hi", .Worktree(.Current))).contains("no commits yet")
+        assert refusal(try p.check_out("Hi", .Worktree(.LocalChanges))).contains("no commits yet")
+        assert refusal(try p.check_out("Hi", .Worktree(.Latest))).contains("no remote")
+        assert !(std.sys.Fs.exists("${p.data}/worktrees")?)
+    }
+}
+@tag("live") test "looking at the branches runs nothing that the repository names" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-branches")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = TestProject.with_remote(dir.path())?
+        let _ = p.sh("echo '*.txt filter=odd' > .gitattributes; git config filter.odd.clean 'touch ../ran; cat'; git config core.fsmonitor 'touch ../ran; false'; echo more >> a.txt")?
+        let before = p.sh("shasum .git/index")?
+        assert list_branches(p.root, p.env).has_local_changes
+        assert !std.sys.Fs.exists("${p.top}/ran")? && p.sh("shasum .git/index")? == before
+    }
+}
+@tag("live") test "the folder goes to another branch, and never at the cost of a change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-branches")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = TestProject.with_remote(dir.path())?
+        let _ = p.sh("git switch -q -c lamp; echo other > a.txt; echo '!x.log' >> .gitignore; echo theirs > x.log; git add .; git commit -qm lamp; git switch -q main")?
+        let _ = p.sh("echo mine > b.txt")?
+        let done = p.check_out("Hi", .Switch("lamp"))?
+        assert done.chat.folder == p.root && done.project == "" && done.note == ""
+        // What is in nobody's way comes along.
+        assert p.sh("git branch --show-current; cat b.txt")? == "lamp\nmine"
+        let _ = p.check_out("Hi", .Switch("main"))?
+        let _ = p.sh("echo mine > a.txt")?
+        let before = p.state()?
+        assert refusal(try p.check_out("Hi", .Switch("lamp"))) == "“lamp” would overwrite changes that aren’t committed. Commit them first, or use a worktree."
+        assert p.state()? == before
+        // Not even a file that git leaves out.
+        let _ = p.sh("git checkout -q a.txt; echo mine > x.log")?
+        assert refusal(try p.check_out("Hi", .Switch("lamp"))) != "" && p.sh("cat x.log")? == "mine"
+        let _ = p.sh("rm x.log; git branch busy; git worktree add -q ../busy busy")?
+        assert refusal(try p.check_out("Hi", .Switch("busy"))).contains("another worktree")
+        assert refusal(try p.check_out("Hi", .Switch("gone"))) == "The branch “gone” isn’t there any more."
+        assert p.sh("git stash list; git branch --show-current")? == "main"
+        // Commits that no branch has would be hard to find again.
+        let _ = p.sh("git switch -q --detach; git commit -q --allow-empty -m alone")?
+        assert refusal(try p.check_out("Hi", .Switch("main"))).contains("on no branch")
+        let _ = p.sh("git switch -q --detach main")?
+        let _ = p.check_out("Hi", .Switch("main"))?
+        assert p.sh("git branch --show-current")? == "main"
+    }
+}

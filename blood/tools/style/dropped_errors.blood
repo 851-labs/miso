@@ -1,0 +1,111 @@
+/// The rules `dropped` and `asks`: what a person would never hear of.
+namespace tools.style
+
+/// The failures that turn into nothing without a reason beside them.
+fn find_dropped_errors(path: str, source: str, code: str) -> Vec<str> {
+    // What can fail outside the app.
+    let fallible = tools.regex.Regex.new(
+        r"\b(?:std\.sys\.(?:Fs|Net|Poll|Process|Random)\.\w+|std\.sys\.(?:(?:read|write)_|spawn)\w*|private_files\.\w+|std\.json\.decode(?:<[^()]*?>)?)\("
+    )
+    // What comes after `??` or `=>` and still says what happened.
+    let said = tools.regex.Regex.new(r"\s*(?:fail\b|return (?:\.Err\b|\.(?!None\b)[A-Z])|\.(?!None\b)[A-Z]|\{|\?)")
+    let falls = tools.regex.Regex.new(r"\s*\)*\s*\?\?")
+    let empty = tools.regex.Regex.new("\\s*return \"\"")
+    let sentence = tools.regex.Regex.new(r#"\?\? return "\w"#)
+    let lines = std.text.split_views(source, "\n")
+    let places = [m.start for m in tools.regex.Regex.new(r"\blet _ = \(?try\b|\?\? \(\)").find_all(code)]
+    for m in tools.regex.Regex.new(r"\b(?:IoError|Nonzero) \{[^{}]*\} =>").find_all(code) {
+        if said.match_at(code, m.end) is .None { places.push(m.start) }
+    }
+    for m in fallible.find_all(code) {
+        let (end, deep): (u64, i64) = (m.end, 1)
+        while end < code.len() && deep > 0 {
+            if code.byte(end) == '(' { deep += 1 }
+            if code.byte(end) == ')' { deep -= 1 }
+            end += 1
+        }
+        let after = falls.match_at(code, end) ?? continue
+        if said.match_at(code, after.end) is .Some(_) { continue }
+        // A sentence is told.
+        let line = tools.regex.line_number(code, end) - 1
+        if empty.match_at(code, after.end) is .Some(_) && sentence.matches(lines[line]) { continue }
+        if starts(code, after.end, " return tools.common.print_error(") { continue }
+        // Text that can't be read as JSON gives nothing: that is what such a function is for.
+        if m.group(code, 0).starts_with("std.json") && starts(code, after.end, " return .None") { continue }
+        places.push(after.end)
+    }
+    let numbers = [tools.regex.line_number(code, place) for place in places]
+    numbers.sort()
+    numbers.dedup()
+    [
+        "$path:$n: a failure is dropped: tell it, handle it, or say in a comment why nothing is lost"
+        for n in numbers if !has_reason(lines, n - 1)
+    ]
+}
+/// Whether a comment in words is on line n, counted from 0, or on one of the two above.
+priv fn has_reason(lines: Vec<view str>, n: u64) -> bool {
+    let comment = tools.regex.Regex.new(r"(?:^\s*|\s)//+(.*)")
+    let words = tools.regex.Regex.new("[A-Za-z’']+,? [A-Za-z’']+,? [A-Za-z’']+")
+    for i in n.saturating_sub(2)..n + 1 {
+        if comment.find(lines[i]) is .Some(m) { if words.matches(m.group(lines[i], 1)) { return true } }
+    }
+    false
+}
+
+/// The words of the comment right above a line, in one piece.
+priv fn comment_above(text: str, line: u64) -> str {
+    let slashes = tools.regex.Regex.new(r"^\s*/+")
+    let lines = std.text.split_views(text, "\n")
+    let above = line - 1
+    while above > 0 && std.text.trim_start_view(lines[above - 1]).starts_with("//") { above -= 1 }
+    let out = ""
+    for i in above..line - 1 {
+        if !out.is_empty() { out.push(" ") }
+        if slashes.find(lines[i]) is .Some(m) { out.push(std.text.trim_view(lines[i][m.end..])) }
+    }
+    out
+}
+
+/// The alerts and dialogs that name no test for a late answer, or one that isn't there. An app or a package of pkg/ is
+/// its first two folders here.
+fn Repo.check_dropped_errors(r: Repo) -> Vec<tools.common.Violation> {
+    let test_name = tools.regex.Regex.new(r#"(?m)^(?:@.* )?test "((?:[^"\\]|\\.)*)""#)
+    let tests = Map.new<str, Set<str>>()
+    for path in r.texts.keys_view() {
+        let home = first_of(path, 2)
+        let i = tests.ensure_str(home, Set.new<str>())
+        for name in test_name.find_groups(r.texts.get_view(path) ?? continue, 1) {
+            tests.with_value_mut(i) { mut all => let _ = all.insert(name.clone()) }
+        }
+    }
+    let asked = tools.regex.Regex.new(r"\bui\.Alert\.new\b|\bkit\.dialog\(")
+    let answered = tools.regex.Regex.new(r#"Answered late: "((?:[^"\\]|\\.)*)""#)
+    let tells = tools.regex.Regex.new(r"\bOnly tells\.")
+    let out: Vec<tools.common.Violation> = []
+    for path in r.sources.keys_view() {
+        let home = first_of(path, 2)
+        if is_tests(path) || path.contains("/samples/") || home == GALLERY_FOLDER { continue }
+        let code = r.sources.get_view(path) ?? continue
+        let all = asked.find_all(code)
+        if all.is_empty() { continue }
+        for m in all {
+            let note = comment_above(r.texts.get_view(path) ?? continue, tools.regex.line_number(code, m.start))
+            let named = answered.find_groups(note, 1)
+            let known = tests.get_view_str(home) ?? continue
+            for name in named {
+                if !known.contains(name) {
+                    out.push(
+                        tools.common.violation(
+                            r.package(path), line_message(path, code, m.start, "$home has no test \"$name\"")
+                        )
+                    )
+                }
+            }
+            if named.is_empty() && !tells.matches(note) {
+                let says = "name the test that answers this late: `// Answered late: \"…\"`, or `// Only tells.`"
+                out.push(tools.common.violation(r.package(path), line_message(path, code, m.start, says)))
+            }
+        }
+    }
+    out
+}

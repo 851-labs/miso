@@ -1,0 +1,169 @@
+/// What becomes of a request when the server is lost. The agents may go on without the window, so nothing is asked
+/// twice: the list that the next server sends says what there is.
+namespace miso_code.client.connection
+
+pub fn handshake() -> remote.Hello {
+    remote.Hello {
+        protocol: miso_code.shared.conversation.PROTOCOL_VERSION, app: miso_code.shared.conversation.PROTOCOL_NAME
+        version: ""
+    }
+}
+/// How to reach the server. `app_path` is this program, and an empty `data_folder` is where the person's chats are.
+pub fn server_program(app_path: str, data_folder: str) -> remote.Program {
+    let args: Vec<str> = ["--attach"]
+    if !data_folder.is_empty() { args.append_cloned(["--data", data_folder.clone()]) }
+    remote.Program.next_to(app_path, "miso_code.server", args)
+}
+
+pub struct ReconnectState {
+    /// New chats that nobody has confirmed yet, each with what is said if nobody does.
+    priv start_requests: Vec<(core.RequestId, str)> = []
+    /// What it wants to see of the disk.
+    priv file_requests: Vec<(core.RequestId, str)> = []
+    /// What it asked about the changes of a turn.
+    priv change_requests: Vec<core.RequestId> = []
+    /// What the window shows.
+    priv open_chats: Vec<miso_code.shared.conversation.ChatId> = []
+    priv watch_list: miso_code.shared.files.WatchedPaths = miso_code.shared.files.WatchedPaths {}
+    priv flush_id: u64 = 0
+}
+fn ReconnectState.new() -> ReconnectState { ReconnectState {} }
+
+impl remote.ReconnectState<
+    miso_code.shared.conversation.Request, miso_code.shared.conversation.ServerMessage> for ReconnectState {
+    fn on_sent(mut s: Self, request: miso_code.shared.conversation.Request) {
+        match request.body {
+            .Start(_) => s.start_requests.push((request.request_id, "The new chat may have begun: look in the list."))
+            .Fork { .. } => s.start_requests.push((request.request_id, "The fork may be there: look in the list."))
+            .Rewind { .. } => s.start_requests.push(
+                (request.request_id, "The chat may have gone back: look at how it ends.")
+            )
+            .Subscribe(chats) => s.open_chats = chats.clone()
+            .Files(.Watch(shown)) => s.watch_list = shown.clone()
+            .Flush(round) => s.flush_id = round
+            .Files(ask) => s.file_requests.push((request.request_id, ask.path()))
+            .Changes(_) => s.change_requests.push(request.request_id)
+            .Send {
+                ..
+            } | .EditQueue { .. } | .Retry(_) | .PrepareFolder(_) | .PrepareAgent(_) | .ListBranches(_) | .Stop(_)
+            | .StopBackgroundTask { .. } | .Rename { .. }
+            | .SetModel { .. } | .SetEffort { .. } | .SetSpeed { .. } | .SetCodexExtras(_)
+            | .UpdateHarnesses(_) | .Delete(_)
+            | .ChangeSidebar(_) => {}
+        }
+    }
+    fn on_event(mut s: Self, event: miso_code.shared.conversation.ServerMessage) {
+        match event {
+            .Started {
+                request_id, ..
+            } | .Refused { request_id, .. } | .Rewound { request_id, .. } => {
+                s.start_requests.retain { t => t.0 != request_id }
+            }
+            .ChangeResponse { request_id, .. } => s.change_requests.retain { t => t != request_id }
+            .FileResponse { request_id, .. } => s.file_requests.retain { l => l.0 != request_id }
+            .Chats(_) | .Sidebar(_) | .Branches(_) | .Harnesses(_) | .HarnessUpdates(_) | .Conversation {
+                ..
+            } | .MessageReturned { .. } | .FileUpdate(_) | .ConnectionChanged(_) => {}
+        }
+    }
+    fn reject_unsent(
+        mut s: Self, request: miso_code.shared.conversation.Request, reason: remote.RequestError
+    ) -> Vec<miso_code.shared.conversation.ServerMessage> {
+        if request.body is .Subscribe(chats) { s.open_chats = chats.clone() }
+        if request.body is .Files(.Watch(shown)) { s.watch_list = shown.clone() }
+        let text = error_text(reason)
+        if reason is .TooLong { return [failure_reply(request, text)] }
+        [failure_reply(request, text), .ConnectionChanged(.Disconnected(text))]
+    }
+    fn fail_all(mut s: Self, reason: remote.RequestError) -> Vec<miso_code.shared.conversation.ServerMessage> {
+        let out: Vec<miso_code.shared.conversation.ServerMessage> = [
+            .Refused { request_id: t.0, reason: "Miso Code lost its server. ${t.1}" }
+            for t in std.mem.take(mut s.start_requests)
+        ]
+        // The window asks again when there is a server.
+        for l in s.file_requests {
+            out.push(.FileResponse { request_id: l.0, response: .Failed { path: l.1.clone(), error: .Disconnected } })
+        }
+        s.file_requests.clear()
+        for t in std.mem.take(mut s.change_requests) {
+            // An undo may have begun. The next server says what it finds.
+            out.push(
+                .ChangeResponse {
+                    request_id: t, response: .Failed("Miso Code lost its server. Look at the files, and try again.")
+                }
+            )
+        }
+        out.push(.ConnectionChanged(.Connecting))
+        out
+    }
+    fn jobs_after_reconnect(s: Self) -> Vec<miso_code.shared.conversation.Request> {
+        let out: Vec<miso_code.shared.conversation.Request> = []
+        if !s.open_chats.is_empty() {
+            out.push(
+                miso_code.shared.conversation.Request { request_id: .new(0), body: .Subscribe(s.open_chats.clone()) }
+            )
+        }
+        // What it has of them is still from before, and the next server compares.
+        if !s.watch_list.folders.is_empty() || !s.watch_list.files.is_empty() {
+            out.push(
+                miso_code.shared.conversation.Request {
+                    request_id: .new(0), body: .Files(.Watch(s.watch_list.clone()))
+                }
+            )
+        }
+        if s.flush_id > 0 {
+            out.push(miso_code.shared.conversation.Request { request_id: .new(0), body: .Flush(s.flush_id) })
+        }
+        out
+    }
+}
+priv fn error_text(reason: remote.RequestError) -> str {
+    match reason {
+        .Disconnected => "The server that runs the agents can’t be started."
+        .VersionMismatch => "Another version of Miso Code is still at work. Close its windows, and wait for its agents."
+        .TooLong => "That is too much at once."
+    }
+}
+
+/// Passes on what comes through the channel until it is closed. The first stream is in `first_stream`.
+pub fn run_proxy_worker(
+    worker_channel: std.sync.Channel<
+        worker.WorkerEnd<
+        miso_code.shared.conversation.Request, miso_code.shared.conversation.ServerMessage
+    >
+    >
+    program: remote.Program, first_stream: std.sync.Channel<remote.Connection>
+) needs { remote.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    remote.run_proxy_worker(worker_channel, program, handshake(), first_stream, ReconnectState.new())
+}
+
+test "a new chat gets its answer also when the server is lost, and what shows is followed again" {
+    let id = miso_code.shared.conversation.ChatId.new("a")
+    let s = ReconnectState.new()
+    let start = miso_code.shared.conversation.NewChat { harness: .Codex, folder: "/w", text: "Hi" }
+    s.on_sent(miso_code.shared.conversation.Request { request_id: .new(1), body: .Start(start.clone()) })
+    s.on_sent(miso_code.shared.conversation.Request { request_id: .new(2), body: .Start(start) })
+    s.on_sent(miso_code.shared.conversation.Request { request_id: .new(3), body: .Subscribe([id.clone()]) })
+    s.on_sent(miso_code.shared.conversation.Request { request_id: .new(4), body: .Files(.Read("/a")) })
+    let shown = miso_code.shared.files.WatchedPaths {
+        folders: [miso_code.shared.files.PathVersion { path: "/w", version: 3 }]
+    }
+    s.on_sent(miso_code.shared.conversation.Request { request_id: .new(6), body: .Files(.Watch(shown.clone())) })
+    s.on_event(.Started { request_id: .new(1), chat: id.clone() })
+    let messages = s.fail_all(.Disconnected)
+    assert messages.len() == 3 && messages[0] is .Refused { request_id, .. } && request_id == .new(2)
+    assert messages[1] is .FileResponse {
+        request_id, response: .Failed { error: .Disconnected, .. }
+    } && request_id == .new(4)
+    assert messages[2] == miso_code.shared.conversation.ServerMessage.ConnectionChanged(.Connecting)
+    // Nothing that changes something is asked again.
+    assert s.jobs_after_reconnect() == [
+        miso_code.shared.conversation.Request { request_id: .new(0), body: .Subscribe([id]) }
+        miso_code.shared.conversation.Request { request_id: .new(0), body: .Files(.Watch(shown)) }
+    ]
+}
+test "a window looks for the server beside itself" {
+    let program = server_program("/x/miso_code", "")
+    assert program.path == "/x/miso_code.server" && program.args == ["--attach"]
+    assert server_program("/x/miso_code", "/tmp/a").args == ["--attach", "--data", "/tmp/a"]
+}

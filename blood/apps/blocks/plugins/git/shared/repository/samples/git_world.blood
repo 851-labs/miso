@@ -1,0 +1,308 @@
+/// A repository without git, for galleries and tests. The caller keeps it between calls, as with
+/// `miso_text.shared.project.samples.ProjectWorld`. It is as simple as it can be: every commit has all of its files,
+/// and a patch is made when someone asks for it.
+namespace git.shared.repository.samples
+
+/// Files by their paths.
+struct Tree { files: Map<str, str> = Map.new() }
+struct CommitEntry { commit: git.shared.repository.Commit, tree: Tree }
+struct NamedRef { name: str, at: git.shared.repository.Oid, upstream: str = "" }
+struct StashEntry { stash: git.shared.repository.Stash, base: Tree, index: Tree, work: Tree }
+/// What `discard` took from the index and the folder.
+struct Backup { place: str, files: Vec<BackupFile> }
+/// `left` is what stayed in the folder when only some lines were discarded.
+struct BackupFile {
+    path: str
+    index: Option<str>
+    work: Option<str>
+    left: Option<str> = .None
+    /// It was in conflict.
+    conflicts: Option<FileConflict> = .None
+}
+
+/// A worktree that isn't open, and what is checked out there.
+struct OtherWorktree { root: str, on: str, at: Option<git.shared.repository.Oid>, index: Tree, work: Tree }
+
+pub struct GitWorld {
+    pub repo: git.shared.repository.Repo
+    priv commits: Vec<CommitEntry> = []
+    priv branches: Vec<NamedRef> = []
+    /// With the name of the remote: "origin/main".
+    priv remotes: Vec<NamedRef> = []
+    /// Where the remote branches are by now, which shows only after the next fetch.
+    priv there: Vec<NamedRef> = []
+    priv tags: Vec<NamedRef> = []
+    priv remote_tags: Vec<NamedRef> = []
+    /// The branch, or nothing with a commit checked out.
+    priv on: str = "main"
+    priv at: Option<git.shared.repository.Oid> = .None
+    priv index: Tree = Tree {}
+    priv work: Tree = Tree {}
+    priv stashes: Vec<StashEntry> = []
+    priv other_worktrees: Vec<OtherWorktree> = []
+    priv backups: Vec<Backup> = []
+    priv subs: Vec<git.shared.repository.Submodule> = []
+    /// What was opened in the editor.
+    pub edited: Vec<str> = []
+    priv paused_operation: Option<PausedOperation> = .None
+    priv aborted_operations: Vec<AbortedOperation> = []
+    priv bisect_run: Option<BisectRun> = .None
+    /// Dropped stashes.
+    priv dropped: Vec<StashEntry> = []
+    priv steps: Vec<git.shared.repository.ReflogEntry> = []
+    pub now: i64 = 1_798_286_400
+    pub person: git.shared.repository.Person
+    /// The next change does nothing and fails with this.
+    pub change_error: Option<git.shared.repository.GitError> = .None
+    /// Every read fails with this.
+    pub read_error: Option<git.shared.repository.GitError> = .None
+    /// No answers are sent until this is over.
+    pub is_slow: bool = false
+    /// Changes by other programs aren't reported.
+    pub is_unwatched: bool = false
+    /// The number of files with a filter that isn't run.
+    pub unsure: u64 = 0
+    priv made: u64 = 0
+    priv ids: u64 = 0
+    priv outbox: Vec<git.shared.repository.ServerMessage> = []
+}
+
+pub fn GitWorld.new(root: str) -> GitWorld {
+    let name = root[(last_slash(root) ?? 0)..].clone().replace("/", "")
+    GitWorld {
+        repo: git.shared.repository.Repo { root: root.clone(), name }
+        person: git.shared.repository.Person { name: "Sam Rivera", email: "sam@example.com" }
+    }
+}
+priv fn last_slash(path: str) -> Option<u64> {
+    let at: Option<u64> = .None
+    let bytes: [u8] = path
+    for i in 0..bytes.len() { if bytes[i] == '/' { at = .Some(i) } }
+    at
+}
+
+fn Tree.get(t: Tree, path: str) -> Option<str> { t.files.lookup(path) }
+fn Tree.set(mut t: Tree, path: str, text: Option<str>) {
+    match text {
+        .Some(words) => t.files.insert(path.clone(), words.clone())
+        .None => { let _ = t.files.remove(path) }
+    }
+}
+fn Tree.paths(t: Tree) -> Vec<str> { [p.clone() for p in t.files.keys_view()] }
+/// The paths of all these, once each and in order.
+fn all_paths(trees: Vec<Vec<str>>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for paths in trees { for p in paths { let _ = seen.insert(p.clone()) } }
+    let out = [p.clone() for p in seen.items_view()]
+    out.sort()
+    out
+}
+
+fn GitWorld.set_permission(mut w: GitWorld, may: bool) -> core.RequestId {
+    w.repo.is_read_only = !may
+    w.answer_read(.Opened(w.repo.clone()))
+}
+fn GitWorld.set_auto_fetch(mut w: GitWorld, does: bool) -> core.RequestId {
+    w.repo.auto_fetches = does
+    w.answer_read(.Opened(w.repo.clone()))
+}
+/// Makes a worktree next to this one, with a branch as it was committed.
+fn GitWorld.add_worktree(mut w: GitWorld, root: str, branch: str) {
+    let tree = w.tree_at(w.branch_at(branch))
+    w.other_worktrees.push(
+        OtherWorktree { root: root.clone(), on: branch.clone(), at: .None, index: tree.clone(), work: tree }
+    )
+}
+fn GitWorld.worktrees(w: GitWorld) -> Vec<git.shared.repository.Worktree> {
+    let all: Vec<git.shared.repository.Worktree> = [
+        .{ root: w.repo.root.clone(), branch: w.on.clone(), commit: w.head_at(), is_current: true }
+    ]
+    for e in w.other_worktrees {
+        let at = if e.on.is_empty() { e.at.clone() } else { w.branch_at(e.on) }
+        all.push(git.shared.repository.Worktree { root: e.root.clone(), branch: e.on.clone(), commit: at })
+    }
+    all.sort_by { a, b => std.Ord.cmp(a.root, b.root) }
+    all
+}
+/// Opens the worktree that this folder is in, if it is another one.
+fn GitWorld.open_worktree(mut w: GitWorld, path: str) {
+    let i = w.other_worktrees.find_index({ e => text_rules.is_inside(path, e.root) }) ?? return
+    let to = w.other_worktrees.try_remove(i) ?? return
+    w.other_worktrees.push(OtherWorktree {
+        root: w.repo.root, on: w.on, at: w.at, index: w.index, work: w.work
+    })
+    w.repo.root = to.root.clone()
+    w.repo.name = text_rules.file_name(to.root)
+    w.on = to.on
+    w.at = to.at
+    w.index = to.index
+    w.work = to.work
+}
+
+// What other programs do. Only a later read shows it.
+
+/// Writes a file of the folder, or deletes it.
+pub fn GitWorld.write(mut w: GitWorld, path: str, text: Option<str>) {
+    w.work.set(path, text)
+    w.send_change_event()
+}
+pub fn GitWorld.read(w: GitWorld, path: str) -> Option<str> { w.work.get(path) }
+fn GitWorld.wait(mut w: GitWorld, seconds: i64) { w.now += seconds }
+/// As `git push` leaves it: the remote has what the branch has.
+fn GitWorld.pushed(mut w: GitWorld, branch: str) {
+    let .Some(i) = w.branches.find_index({ b => b.name == branch }) else { return }
+    let (name, at) = ("origin/$branch", w.branches[i].at.clone())
+    w.branches[i].upstream = name.clone()
+    match w.remotes.find_index({ r => r.name == name }) {
+        .Some(r) => w.remotes[r].at = at
+        .None => w.remotes.push(NamedRef { name, at })
+    }
+}
+fn GitWorld.branch_at(w: GitWorld, name: str) -> Option<git.shared.repository.Oid> {
+    match w.branches.find_index({ b => b.name == name }) { .Some(i) => .Some(w.branches[i].at.clone()), .None => .None }
+}
+fn GitWorld.head_at(w: GitWorld) -> Option<git.shared.repository.Oid> {
+    if w.on.is_empty() { w.at.clone() } else { w.branch_at(w.on) }
+}
+fn GitWorld.find(w: GitWorld, id: git.shared.repository.Oid) -> Option<u64> {
+    w.commits.find_index({ c => c.commit.id == id })
+}
+fn GitWorld.tree_at(w: GitWorld, id: Option<git.shared.repository.Oid>) -> Tree {
+    if id is .Some(one) && w.find(one) is .Some(i) { w.commits[i].tree.clone() } else { Tree {} }
+}
+fn GitWorld.new_id(mut w: GitWorld) -> git.shared.repository.Oid {
+    w.ids += 1
+    let hex = ""
+    let x: u64 = w.ids.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    for _ in 0..40 {
+        x = (x ^ (x >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        x = x ^ (x >> 32)
+        hex.push_hex_u64(x % 16, 1)
+    }
+    git.shared.repository.Oid { hex }
+}
+/// Every commit that leads to these, themselves too.
+fn GitWorld.reach(w: GitWorld, from: Vec<git.shared.repository.Oid>) -> Vec<bool> {
+    let seen = Vec.filled<bool>(w.commits.len(), false)
+    let left = from.clone()
+    while !left.is_empty() {
+        let id = left.pop() ?? break
+        let .Some(i) = w.find(id) else { continue }
+        if seen[i] { continue }
+        seen[i] = true
+        left.append_cloned(w.commits[i].commit.parents)
+    }
+    seen
+}
+/// How many commits lead to `a` and not to any of `others`.
+fn GitWorld.unmerged_from(w: GitWorld, a: git.shared.repository.Oid, others: Vec<git.shared.repository.Oid>) -> u64 {
+    let (mine, theirs) = (w.reach([a.clone()]), w.reach(others))
+    let count: u64 = 0
+    for i in 0..mine.len() { if mine[i] && !theirs[i] { count += 1 } }
+    count
+}
+/// The newest commit that leads to both.
+fn GitWorld.common(
+    w: GitWorld, a: git.shared.repository.Oid, b: git.shared.repository.Oid
+) -> Option<git.shared.repository.Oid> {
+    let (one, two) = (w.reach([a.clone()]), w.reach([b.clone()]))
+    let best: Option<git.shared.repository.Oid> = .None
+    // Commits are kept in the order in which they were made.
+    for i in 0..one.len() { if one[i] && two[i] { best = .Some(w.commits[i].commit.id.clone()) } }
+    best
+}
+/// A commit of what is in the index, where HEAD goes.
+fn GitWorld.record(
+    mut w: GitWorld, parents: Vec<git.shared.repository.Oid>, message: git.shared.repository.CommitMessage, what: str
+) -> git.shared.repository.Oid {
+    let id = w.new_id()
+    let commit = git.shared.repository.Commit {
+        id: id.clone(), parents: parents.clone(), author: w.person.clone(), time: w.now
+        subject: message.title.trim(), body: message.body.trim()
+    }
+    w.commits.push(CommitEntry { commit, tree: w.index.clone() })
+    w.move_head(id, "$what: ${message.title}")
+    id
+}
+/// HEAD leads there from now on, and the branch with it.
+fn GitWorld.move_head(mut w: GitWorld, to: git.shared.repository.Oid, what: str) {
+    if w.on.is_empty() {
+        w.at = .Some(to.clone())
+    } else if w.branches.find_index({ b => b.name == w.on }) is .Some(i) {
+        w.branches[i].at = to.clone()
+    } else {
+        w.branches.push(NamedRef { name: w.on.clone(), at: to.clone() })
+    }
+    w.steps.push(git.shared.repository.ReflogEntry { commit: to.clone(), action: what.clone(), time: w.now })
+}
+
+// How the layers answer.
+
+fn GitWorld.answer(mut w: GitWorld, move event: git.shared.repository.Event, etag: str = "") -> core.RequestId {
+    w.made += 1
+    let request_id = core.RequestId.new(w.made)
+    w.outbox.push(git.shared.repository.ServerMessage {
+        request_id: .Some(request_id), event: move event, etag: etag.clone()
+    })
+    request_id
+}
+fn GitWorld.fail_with(mut w: GitWorld, kind: git.shared.repository.GitErrorKind) -> core.RequestId {
+    w.answer(.Failed(git.shared.repository.GitError { kind }))
+}
+/// Nothing if the repository is as the person saw it.
+fn GitWorld.refuse(mut w: GitWorld, changed: Option<git.shared.repository.GitError>) -> Option<core.RequestId> {
+    match changed { .Some(f) => .Some(w.answer(.Failed(f.clone()))), .None => .None }
+}
+/// The same for a ref.
+fn GitWorld.check_revision(mut w: GitWorld, seen: git.shared.repository.ResolvedRevision) -> Option<core.RequestId> {
+    let tips = w.start_commits(seen.revision)
+    if tips.is_empty() { return .Some(w.fail_with(.NotFound)) }
+    w.refuse(seen.outdated_error(.Some(tips[0].clone())))
+}
+fn GitWorld.send_change_event(mut w: GitWorld) {
+    let repo = w.repo.clone()
+    w.outbox.push(git.shared.repository.ServerMessage { event: .RepositoryChanged(repo) })
+}
+struct ReadOptions {
+    /// What the client has already.
+    known_etag: str = ""
+    /// What it is told to remember. Empty for that of the event.
+    etag: str = ""
+}
+/// The answer to a read, for a caller that has one with `known_etag`.
+fn GitWorld.answer_read(
+    mut w: GitWorld, move event: git.shared.repository.Event, o: ReadOptions = ReadOptions {}
+) -> core.RequestId {
+    if w.read_error is .Some(f) { return w.answer(.Failed(f.clone())) }
+    let own = if o.etag.is_empty() { event.etag() } else { o.etag.clone() }
+    if own == o.known_etag { event = .NotModified }
+    w.answer(move event, own)
+}
+/// This command changed something.
+fn GitWorld.done(
+    mut w: GitWorld, words: Vec<str>, undo_entry: Option<git.shared.repository.UndoEntry>
+) -> core.RequestId {
+    w.ran(words, 0)
+    let request_id = w.answer(.Done { undo_entry: undo_entry.clone() })
+    w.send_change_event()
+    request_id
+}
+priv fn GitWorld.ran(mut w: GitWorld, words: Vec<str>, code: i32) {
+    let all: Vec<str> = ["git"]
+    all.append_cloned(words)
+    let ms = 4 + w.made * 7 % 23
+    w.outbox.push(git.shared.repository.ServerMessage {
+        event: .CommandRan(git.shared.repository.CommandLogEntry { args: all, exit_code: code, duration_ms: ms })
+    })
+}
+fn GitWorld.take(mut w: GitWorld) -> Vec<git.shared.repository.ServerMessage> {
+    if w.is_slow { [] } else { std.mem.replace(mut w.outbox, []) }
+}
+/// The error that a test asked for.
+fn GitWorld.take_change_error(mut w: GitWorld, words: Vec<str>) -> Option<core.RequestId> {
+    let .Some(fault) = std.mem.replace(mut w.change_error, .None) else { return .None }
+    w.ran(words, 1)
+    .Some(w.answer(.Failed(fault)))
+}
+/// An event, for the next `take_messages`.
+pub fn GitWorld.send(mut w: GitWorld, messages: git.shared.repository.ServerMessage) { w.outbox.push(messages.clone()) }

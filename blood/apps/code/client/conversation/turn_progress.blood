@@ -1,0 +1,121 @@
+/// What the line under a running turn says, and when that changes by itself: after a pause in the text, and with each
+/// second that a tool call takes. The protocol has no times for either, so they count from when this window saw them.
+namespace miso_code.client.conversation
+
+/// A reply without new text for this long is finished or stuck, and the line comes back.
+const REPLY_PAUSE_MS: u64 = 700
+/// A call that ends sooner changes no words, as they would only flash.
+const CALL_LABEL_DELAY_MS: u64 = 300
+/// From then on the line says how long a call has taken.
+const CALL_DURATION_DELAY_MS: u64 = 5000
+priv const NS_PER_MS: u64 = 1_000_000
+priv const NS_PER_S: u64 = 1_000_000_000
+
+/// An entry of a turn. A harness may use the name of an entry again in another turn.
+@derive(Eq) priv struct EntryKey { turn: str, entry: str }
+/// The last reply. All times are in nanoseconds.
+priv struct ReplyProgress {
+    key: EntryKey
+    length: u64
+    changed_at: u64
+    /// The line has shown under it. From then on it keeps its room, so that the text doesn't move with each pause.
+    has_paused: bool = false
+}
+priv struct RunningCall { key: EntryKey, started_at: u64 }
+
+struct TurnProgress {
+    priv reply: Option<ReplyProgress> = .None
+    /// The call that runs in each chat, so that its time goes on while another chat shows.
+    priv calls: Map<miso_code.shared.conversation.ChatId, RunningCall> = Map.new()
+}
+/// The line under the turn. One that is hidden only keeps its room.
+@derive(Eq) struct StatusLine { text: str, is_hidden: bool = false }
+
+/// Looks at the end of the conversation. Call it after each change, and when `next_change` is due.
+fn TurnProgress.observe(mut t: TurnProgress, c: miso_code.shared.conversation.Conversation, now: u64) {
+    let n = c.entries.len()
+    let start = c.turn_start()
+    if !(c.phase is .Working) || n == 0 || start is .None {
+        t.reply = .None
+        let _ = t.calls.remove(c.id)
+        return
+    }
+    let last = c.entries[n - 1]
+    let turn = c.entries[start ?? 0]
+    if last.block is .Reply(text) {
+        let _ = t.calls.remove(c.id)
+        if t.reply is .Some(reply) && reply.key.entry == last.id && reply.key.turn == turn.id {
+            if text.len() != reply.length {
+                t.reply = .Some(ReplyProgress {
+                    key: reply.key.clone(), length: text.len(), changed_at: now, has_paused: reply.has_paused
+                })
+            } else if !reply.has_paused && t.is_paused(c, now) {
+                t.reply = .Some(ReplyProgress {
+                    key: reply.key.clone(), length: reply.length, changed_at: reply.changed_at, has_paused: true
+                })
+            }
+            return
+        }
+        let key = EntryKey { turn: turn.id.clone(), entry: last.id.clone() }
+        t.reply = .Some(ReplyProgress { key, length: text.len(), changed_at: now })
+        return
+    }
+    t.reply = .None
+    if !(last.block is .Call(miso_code.shared.conversation.ToolCall { state: .Running, .. })) {
+        let _ = t.calls.remove(c.id)
+        return
+    }
+    let key = EntryKey { turn: turn.id.clone(), entry: last.id.clone() }
+    if t.calls.get_view(c.id) is .Some(call) && call.key == key { return }
+    t.calls.insert(c.id.clone(), RunningCall { key, started_at: now })
+}
+/// Whether the last reply has stopped, as far as anyone can tell. The final answer never pauses.
+priv fn TurnProgress.is_paused(t: TurnProgress, c: miso_code.shared.conversation.Conversation, now: u64) -> bool {
+    t.reply is .Some(reply) && !is_answering(c) && now >= reply.changed_at + REPLY_PAUSE_MS * NS_PER_MS
+}
+priv fn is_answering(c: miso_code.shared.conversation.Conversation) -> bool {
+    c.turn_start() is .Some(i) && c.entries[i].turn is .Some(t) && t.outcome is .Answering
+}
+priv fn is_reading_folder(c: miso_code.shared.conversation.Conversation) -> bool {
+    c.turn_start() is .Some(i) && c.entries[i].turn is .Some(t) && t.is_reading_folder
+}
+
+priv const READING_FOLDER: str = "Reading the folder, so that you can undo this turn"
+/// What the line says about `c`, as it was observed last. Words that arrive say enough.
+fn TurnProgress.status_line(
+    t: TurnProgress, c: miso_code.shared.conversation.Conversation, now: u64
+) -> Option<StatusLine> {
+    if !(c.phase is .Working) { return .None }
+    let text = if is_reading_folder(c) { READING_FOLDER } else { t.call_label(c, now) ?? "Thinking" }
+    if !is_streaming(c) || t.is_paused(c, now) { return .Some(StatusLine { text }) }
+    if t.reply is .Some(reply) && reply.has_paused { .Some(StatusLine { text, is_hidden: true }) } else { .None }
+}
+/// "Running a command · 12s", once the call has run for a moment.
+priv fn TurnProgress.call_label(
+    t: TurnProgress, c: miso_code.shared.conversation.Conversation, now: u64
+) -> Option<str> {
+    let running = t.calls.get_cloned(c.id)?
+    let .Call(call) = c.entries[c.entries.len() - 1].block else { return .None }
+    let elapsed = now.saturating_sub(running.started_at)
+    if elapsed < CALL_LABEL_DELAY_MS * NS_PER_MS { return .None }
+    let label = call.kind.progress_label()
+    if elapsed < CALL_DURATION_DELAY_MS * NS_PER_MS { return .Some(label) }
+    .Some("$label · ${miso_code.shared.conversation.duration(elapsed / NS_PER_S)}")
+}
+/// When the line says something else although nothing happens, if it does.
+fn TurnProgress.next_change(
+    t: TurnProgress, c: miso_code.shared.conversation.Conversation, now: u64
+) -> Option<u64> {
+    if !(c.phase is .Working) { return .None }
+    if t.reply is .Some(reply) {
+        let due = reply.changed_at + REPLY_PAUSE_MS * NS_PER_MS
+        return if is_answering(c) || due <= now { .None } else { .Some(due) }
+    }
+    let running = t.calls.get_cloned(c.id)?
+    if is_reading_folder(c) { return .None }
+    for delay_ms in [CALL_LABEL_DELAY_MS, CALL_DURATION_DELAY_MS] {
+        let due = running.started_at + delay_ms * NS_PER_MS
+        if now < due { return .Some(due) }
+    }
+    .Some(running.started_at + (now.saturating_sub(running.started_at) / NS_PER_S + 1) * NS_PER_S)
+}

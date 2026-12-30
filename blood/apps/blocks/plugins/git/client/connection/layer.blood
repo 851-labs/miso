@@ -1,0 +1,275 @@
+/// The app's end of the channel to the program that runs git, and the git services on top of it. Provide them on the
+/// thread that has the windows:
+///
+///     let (client_end, worker_end) = git.client.connection.open_channel()
+///     let connection = std.sync.Mutex.new(git.client.connection.GitClient.new(client_end))
+///     provide { git.client.connection.ServerServices(connection) } { .. }
+///
+/// A background task answers at `worker_end`. In the app that is `run_proxy_worker`, which asks the program that runs
+/// git, and in tests it is `git.server.repository.run_worker`. `client_end.close(move worker_end)` ends it.
+namespace git.client.connection
+
+/// Both ends of the channel.
+pub fn open_channel() -> (
+    worker.ClientEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>
+    std.sync.Channel<worker.WorkerEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>>
+) { worker.open<git.shared.repository.Request, git.shared.repository.ServerMessage>() }
+
+/// The limit of open requests. The worker takes them out of the channel while git runs, and has no more than these.
+priv const MAX_PENDING_REQUESTS: u64 = 256
+
+pub struct GitClient {
+    priv client_end: worker.ClientEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>
+    priv last_request_id: u64 = 0
+    /// The requests without an answer. They are few.
+    priv pending_ids: Vec<core.RequestId> = []
+    /// Answers that don't come from the worker.
+    priv local_messages: Vec<git.shared.repository.ServerMessage> = []
+}
+pub fn GitClient.new(
+    client_end: worker.ClientEnd<git.shared.repository.Request, git.shared.repository.ServerMessage>
+) -> GitClient {
+    GitClient { client_end: client_end.clone() }
+}
+/// The answer to a request over the limit.
+priv fn too_many_requests(request_id: core.RequestId) -> git.shared.repository.ServerMessage {
+    git.shared.repository.ServerMessage {
+        request_id: .Some(request_id), event: .Failed(git.shared.repository.GitError { kind: .TooManyRequests })
+    }
+}
+priv fn GitClient.send(
+    mut l: GitClient, root: str, move body: git.shared.repository.RequestBody, known_etag: str = ""
+) -> core.RequestId {
+    l.last_request_id += 1
+    let request_id = core.RequestId.new(l.last_request_id)
+    if l.pending_ids.len() >= MAX_PENDING_REQUESTS {
+        l.local_messages.push(too_many_requests(request_id))
+        return request_id
+    }
+    l.pending_ids.push(request_id)
+    l.client_end.send(git.shared.repository.Request {
+        request_id, root: root.clone(), body: move body, known_etag: known_etag.clone()
+    }, { late =>
+        too_many_requests(late.request_id)
+    })
+    request_id
+}
+priv fn GitClient.cancel(mut l: GitClient, asked: core.RequestId) {
+    l.local_messages.retain { h => h.request_id != .Some(asked) }
+    let .Some(i) = l.pending_ids.find_index({ t => t == asked }) else { return }
+    let _ = l.pending_ids.try_remove(i)
+    l.client_end.send_latest(git.shared.repository.Request {
+        request_id: asked, root: "", body: .Cancel(asked)
+    }, { old =>
+        old.request_id == asked && old.body is .Cancel(_)
+    })
+}
+/// It has no answer.
+priv fn GitClient.close(l: GitClient, root: str) {
+    l.client_end.send_latest(git.shared.repository.Request {
+        request_id: .new(0), root: root.clone(), body: .Close
+    }, { old =>
+        old.body is .Close
+    })
+}
+/// Answers to cancelled requests can still come.
+priv fn GitClient.take_messages(mut l: GitClient) -> Vec<git.shared.repository.ServerMessage> {
+    let out = std.mem.take(mut l.local_messages)
+    for h in move l.client_end.take_events() {
+        if h.request_id == .Some(REOPEN_REQUEST_ID) {
+            // When it can't be opened any more, the next request says why.
+            if h.event is .Opened(_) { out.push(git.shared.repository.ServerMessage { event: h.event }) }
+            continue
+        }
+        if h.request_id is .Some(request_id) {
+            let .Some(i) = l.pending_ids.find_index({ t => t == request_id }) else { continue }
+            let _ = l.pending_ids.try_remove(i)
+        }
+        out.push(move h)
+    }
+    out
+}
+/// Whether an answer is still to come.
+pub fn GitClient.is_waiting(l: GitClient) -> bool { !l.pending_ids.is_empty() || !l.local_messages.is_empty() }
+/// Waits until every request so far is done, but not after `deadline_ms`, in the clock's milliseconds.
+pub fn GitClient.flush(l: GitClient, deadline_ms: u64) -> bool needs { std.sys.Clock } {
+    l.client_end.flush(deadline_ms, { round =>
+        git.shared.repository.Request { request_id: .new(0), root: "", body: .Flush { flush_id: round } }
+    })
+}
+
+pub layer ServerServices(connection: view Mutex<GitClient>):
+    git.shared.repository.Queries, git.shared.repository.Staging, git.shared.repository.Committing,
+    git.shared.repository.RefEditing, git.shared.repository.MergingAndRebasing, git.shared.repository.Stashing,
+    git.shared.repository.Discarding, git.shared.repository.Syncing, git.shared.repository.WorktreesAndSubmodules,
+    git.shared.repository.RepositoryPermissions, git.shared.repository.Inbox
+{
+    fn recent() -> core.RequestId { connection.with { mut l => l.send("", .Recent) } }
+    fn open(path: str) -> core.RequestId { connection.with { mut l => l.send("", .Open(path.clone())) } }
+    fn close(at: git.shared.repository.Repo) { connection.with { mut l => l.close(at.root) } }
+    fn status(at: git.shared.repository.Repo, known_etag: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Status, known_etag) }
+    }
+    fn refs(at: git.shared.repository.Repo, known_etag: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Refs, known_etag) }
+    }
+    fn log(
+        at: git.shared.repository.Repo, of: git.shared.repository.Revision, skip: u64, known_etag: str
+    ) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Log { of: of.clone(), skip }, known_etag) }
+    }
+    fn reflog(at: git.shared.repository.Repo, known_etag: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Reflog, known_etag) }
+    }
+    fn stashes(at: git.shared.repository.Repo, known_etag: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Stashes, known_etag) }
+    }
+    fn worktrees(at: git.shared.repository.Repo, known_etag: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Worktrees, known_etag) }
+    }
+    fn submodules(at: git.shared.repository.Repo, known_etag: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Submodules, known_etag) }
+    }
+    fn unmerged_count(at: git.shared.repository.Repo, branch: git.shared.repository.Branch) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .UnmergedCount(branch.clone())) }
+    }
+    fn backups(at: git.shared.repository.Repo) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Backups) }
+    }
+    fn patch(
+        at: git.shared.repository.Repo, of: git.shared.repository.DiffSource, how: git.shared.repository.DiffOptions
+        known_etag: str
+    ) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Patch { of: of.clone(), how }, known_etag) }
+    }
+    fn conflicted_file(at: git.shared.repository.Repo, path: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .ConflictedFile(path.clone())) }
+    }
+    fn cancel(asked: core.RequestId) { connection.with { mut l => l.cancel(asked) } }
+    fn ignore(at: git.shared.repository.Repo, files: Vec<git.shared.repository.FileChange>) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Ignore(files.clone())) }
+    }
+    fn stage(at: git.shared.repository.Repo, files: Vec<git.shared.repository.FileChange>) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Stage(files.clone())) }
+    }
+    fn unstage(at: git.shared.repository.Repo, files: Vec<git.shared.repository.FileChange>) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Unstage(files.clone())) }
+    }
+    fn stage_lines(at: git.shared.repository.Repo, lines: git.shared.repository.SelectedLines) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .StageLines(lines.clone())) }
+    }
+    fn commit(
+        at: git.shared.repository.Repo, message: git.shared.repository.CommitMessage
+        how: git.shared.repository.CommitOptions
+        seen: git.shared.repository.CommitBase
+    ) -> core.RequestId {
+        let body = git.shared.repository.RequestBody.Commit {
+            message: message.clone(), how: how.clone(), seen: seen.clone()
+        }
+        connection.with { mut l => l.send(at.root, body) }
+    }
+    fn check_out(at: git.shared.repository.Repo, to: git.shared.repository.CheckoutTarget) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .CheckOut(to.clone())) }
+    }
+    fn create_branch(
+        at: git.shared.repository.Repo, name: str, from: Option<git.shared.repository.ResolvedRevision>
+    ) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .CreateBranch { name: name.clone(), from: from.clone() }) }
+    }
+    fn rename_branch(
+        at: git.shared.repository.Repo, from: str, was: git.shared.repository.Oid, to: str
+    ) -> core.RequestId {
+        connection.with { mut l =>
+            l.send(at.root, .RenameBranch { from: from.clone(), was: was.clone(), to: to.clone() })
+        }
+    }
+    fn create_tag(at: git.shared.repository.Repo, name: str, to: git.shared.repository.Oid) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .CreateTag { name: name.clone(), to: to.clone() }) }
+    }
+    fn set_upstream(
+        at: git.shared.repository.Repo, branch: git.shared.repository.ResolvedRevision, to: str
+    ) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .SetUpstream { branch: branch.clone(), to: to.clone() }) }
+    }
+    fn merge(
+        at: git.shared.repository.Repo, from: git.shared.repository.ResolvedRevision
+        into: git.shared.repository.HeadState
+    ) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Merge { from: from.clone(), into: into.clone() }) }
+    }
+    fn resolve_conflicts(at: git.shared.repository.Repo, how: git.shared.repository.FileResolution) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .ResolveConflicts(how.clone())) }
+    }
+    fn bisect(
+        at: git.shared.repository.Repo, what: git.shared.repository.BisectCommand, from: git.shared.repository.HeadState
+    ) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Bisect { what: what.clone(), from: from.clone() }) }
+    }
+    fn edit_history(
+        at: git.shared.repository.Repo, what: git.shared.repository.HistoryEdit, from: git.shared.repository.HeadState
+    ) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .EditHistory { what: what.clone(), from: from.clone() }) }
+    }
+    fn continue_operation(at: git.shared.repository.Repo, seen: git.shared.repository.CommitBase) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .ContinueOperation(seen.clone())) }
+    }
+    fn stash_changes(at: git.shared.repository.Repo, title: str, seen: git.shared.repository.Status) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .StashPush { title: title.clone(), seen: seen.clone() }) }
+    }
+    fn apply(
+        at: git.shared.repository.Repo, stash: git.shared.repository.Oid, onto: git.shared.repository.HeadState
+    ) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .StashApply { stash: stash.clone(), onto: onto.clone() }) }
+    }
+    fn pop(
+        at: git.shared.repository.Repo, stash: git.shared.repository.Oid, onto: git.shared.repository.HeadState
+    ) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .StashPop { stash: stash.clone(), onto: onto.clone() }) }
+    }
+    fn discard(at: git.shared.repository.Repo, confirmed: git.shared.repository.ConfirmedDiscard) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Discard(confirmed.clone())) }
+    }
+    fn restore(at: git.shared.repository.Repo, undo_entry: git.shared.repository.UndoEntry) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Restore(undo_entry.clone())) }
+    }
+    fn fetch(at: git.shared.repository.Repo) -> core.RequestId { connection.with { mut l => l.send(at.root, .Fetch) } }
+    fn pull(at: git.shared.repository.Repo, into: git.shared.repository.HeadState) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Pull(into.clone())) }
+    }
+    fn push(
+        at: git.shared.repository.Repo, branch: git.shared.repository.ResolvedRevision
+        to: git.shared.repository.PushTarget
+    ) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .Push { branch: branch.clone(), to: to.clone() }) }
+    }
+    fn push_tag(at: git.shared.repository.Repo, tag: git.shared.repository.Tag, remote: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .PushTag { tag: tag.clone(), remote: remote.clone() }) }
+    }
+    fn delete_remote_branch(
+        at: git.shared.repository.Repo, branch: git.shared.repository.ResolvedRevision
+    ) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .DeleteRemoteBranch(branch.clone())) }
+    }
+    fn add_worktree(at: git.shared.repository.Repo, tree: git.shared.repository.NewWorktree) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .AddWorktree(tree.clone())) }
+    }
+    fn remove_worktree(at: git.shared.repository.Repo, tree: git.shared.repository.Worktree) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .RemoveWorktree(tree.clone())) }
+    }
+    fn update_submodule(at: git.shared.repository.Repo, sub: git.shared.repository.Submodule) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .UpdateSubmodule(sub.clone())) }
+    }
+    fn open_in_editor(at: git.shared.repository.Repo, path: str) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .OpenInEditor(path.clone())) }
+    }
+    fn allow(at: git.shared.repository.Repo) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .AllowChanges(true)) }
+    }
+    fn forbid(at: git.shared.repository.Repo) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .AllowChanges(false)) }
+    }
+    fn set_auto_fetch(at: git.shared.repository.Repo, does: bool) -> core.RequestId {
+        connection.with { mut l => l.send(at.root, .SetAutoFetch(does)) }
+    }
+    fn take_messages() -> Vec<git.shared.repository.ServerMessage> { connection.with { mut l => l.take_messages() } }
+}

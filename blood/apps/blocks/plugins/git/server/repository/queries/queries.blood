@@ -1,0 +1,232 @@
+/// The requests of `git.shared.repository.Queries`, each with the git commands for it.
+namespace git.server.repository.queries
+
+/// The limit of a patch. A longer one is truncated.
+priv const MAX_PATCH_BYTES: u64 = 4_194_304
+/// The limit of the reflog.
+priv const MAX_REFLOG_ENTRIES: u64 = 1000
+
+pub fn refs(
+    mut s: git.server.repository.session.Session, should_continue: () -> bool from { should_continue }
+) -> git.shared.repository.Refs
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let format = "--format=${git.server.repository.parsing.refs_format()}"
+    let a = s.query(["for-each-ref", format, "refs/heads", "refs/remotes", "refs/tags"], should_continue)?
+    if a.exit_code != 0 { fail git.server.repository.session.query_error(a) }
+    let .Some(o) = s.repository() else { fail git.server.repository.session.error(.NoRepository) }
+    git.server.repository.parsing.parse_refs(
+        a.stdout, git.server.repository.parsing.remote_configs(o.settings)
+    ) ?? fail git.server.repository.session.error(.Git, git.server.repository.session.UNPARSABLE_OUTPUT)
+}
+
+pub fn log(
+    mut s: git.server.repository.session.Session, of: git.shared.repository.Revision, skip: u64,
+    should_continue: () -> bool from { should_continue }
+) -> git.shared.repository.Event
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let tip = git.server.repository.session.revision_args(of)?
+    let words: Vec<str> = [
+        "log", "-z", "--topo-order", "--no-color", "--encoding=UTF-8", "--decorate=full", "--clear-decorations"
+        "--format=${git.server.repository.parsing.LOG_FORMAT}"
+        "--max-count=${git.shared.repository.MAX_LOG_PAGE_COMMITS + 1}"
+        "--skip=$skip"
+    ]
+    words.append_cloned(tip)
+    words.push("--")
+    let a = s.query(move words, should_continue)?
+    if a.exit_code != 0 {
+        if of is .Head && !s.has_revision("HEAD", should_continue)? { return .Log { commits: [], is_complete: true } }
+        fail if of is .Head | .All { git.server.repository.session.query_error(a) }
+            else { git.server.repository.session.error(.NotFound) }
+    }
+    let commits = git.server.repository.parsing.parse_log(a.stdout)
+    let whole = commits.len() <= git.shared.repository.MAX_LOG_PAGE_COMMITS
+    commits.truncate(git.shared.repository.MAX_LOG_PAGE_COMMITS)
+    // In the same order the ones that no remote has are among the first of their kind.
+    let words: Vec<str> = [
+        "rev-list", "--topo-order", "--max-count=${skip + git.shared.repository.MAX_LOG_PAGE_COMMITS}"
+    ]
+    words.append_cloned(tip)
+    words.append_cloned(["--not", "--remotes", "--"])
+    let own = s.query(move words, should_continue)?
+    if own.exit_code != 0 { fail git.server.repository.session.query_error(own) }
+    let here: Set<str> = Set.new()
+    for line in std.text.from_utf8_lossy(own.stdout).lines() { let _ = here.insert(line.clone()) }
+    for c in mut commits { c.is_unpushed = here.contains(c.id.hex) }
+    .Log { commits, is_complete: whole }
+}
+priv fn read_reflog(
+    mut s: git.server.repository.session.Session, of: str, should_continue: () -> bool from { should_continue }
+) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    if !s.has_revision(of, should_continue)? { return [] }
+    let a = s.query([
+        "log", "-g", "-z", "--no-color", "--encoding=UTF-8", "--date=unix"
+        "--format=${git.server.repository.parsing.REFLOG_FORMAT}"
+        "--max-count=$MAX_REFLOG_ENTRIES", of.clone(), "--"
+    ], should_continue)?
+    if a.exit_code != 0 { fail git.server.repository.session.query_error(a) }
+    a.stdout
+}
+pub fn reflog(
+    mut s: git.server.repository.session.Session, should_continue: () -> bool from { should_continue }
+) -> Vec<git.shared.repository.ReflogEntry>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    git.server.repository.parsing.parse_reflog(read_reflog(mut s, "HEAD", should_continue)?)
+}
+pub fn stashes(
+    mut s: git.server.repository.session.Session, should_continue: () -> bool from { should_continue }
+) -> Vec<git.shared.repository.Stash>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    git.server.repository.parsing.parse_stashes(read_reflog(mut s, "refs/stash", should_continue)?)
+}
+pub fn worktrees(
+    mut s: git.server.repository.session.Session, should_continue: () -> bool from { should_continue }
+) -> Vec<git.shared.repository.Worktree>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let a = s.query(["worktree", "list", "--porcelain", "-z"], should_continue)?
+    if a.exit_code != 0 { fail git.server.repository.session.query_error(a) }
+    let .Some(o) = s.repository() else { fail git.server.repository.session.error(.NoRepository) }
+    let all = git.server.repository.parsing.parse_worktrees(a.stdout)
+    for one in mut all {
+        // Git has the path that it was given, which can go through links.
+        match try std.sys.Fs.resolve(one.root) {
+            .Ok(real) => one.root = real, .Err(_) => one.is_missing = true
+        }
+        one.is_current = one.root == o.paths.worktree
+    }
+    all
+}
+pub fn unmerged_count(
+    mut s: git.server.repository.session.Session, branch: git.shared.repository.Branch
+    should_continue: () -> bool from { should_continue }
+) -> u64
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    if !git.shared.repository.is_ref_name(branch.name) { fail git.server.repository.session.error(.NotFound) }
+    let a = s.query([
+        "rev-list", "--count", git.server.repository.session.valid_commit_id(
+            branch.commit
+        )?, "--not", "--exclude=${branch.name}", "--branches", "--remotes"
+        "--tags", "--"
+    ], should_continue)?
+    if a.exit_code != 0 { fail git.server.repository.session.error(.NotFound) }
+    std.num.parse_u64(std.text.from_utf8_lossy(a.stdout).trim()) ?? fail git.server.repository.session.error(.NotFound)
+}
+
+/// The format of a diff, whatever the settings say. Programs that show a file in another way aren't used.
+fn diff_args(start: Vec<str>, how: git.shared.repository.DiffOptions) -> Vec<str> {
+    let out = start.clone()
+    for one in [
+        "--patch", "--no-ext-diff", "--no-textconv", "--no-color", "--no-color-moved", "--src-prefix=a/"
+        "--dst-prefix=b/", "--unified=${how.context}", "--inter-hunk-context=0", "--find-renames"
+        "--submodule=short", "--ignore-submodules=dirty", "--word-diff=none"
+    ] { out.push(one.clone()) }
+    if how.ignores_space { out.push("--ignore-all-space") }
+    out
+}
+pub fn patch(
+    mut s: git.server.repository.session.Session, of: git.shared.repository.DiffSource
+    how: git.shared.repository.DiffOptions,
+    should_continue: () -> bool from { should_continue }
+) -> git.shared.repository.Event
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    patch_event(patch_output(mut s, of, how, should_continue)?)
+}
+/// The same with every byte as it is.
+pub fn patch_output(
+    mut s: git.server.repository.session.Session, of: git.shared.repository.DiffSource
+    how: git.shared.repository.DiffOptions,
+    should_continue: () -> bool from { should_continue }
+) -> git.server.repository.session.GitOutput
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let words = match of {
+        .Unstaged(path) => {
+            if s.is_untracked(path) { return untracked_patch(mut s, path, how, should_continue)? }
+            with_paths(diff_args(["diff"], how), [path.clone()])?
+        }
+        .Staged(path) => {
+            let paths: Vec<str> = [path.clone()]
+            // Git detects a rename only when it gets both paths.
+            if s.old_path(path) is .Some(was) { paths.push(was) }
+            with_paths(diff_args(["diff", "--cached"], how), paths)?
+        }
+        .Commit(id) => {
+            let words = diff_args(["show", "--format=", "--diff-merges=first-parent"], how)
+            words.push(git.server.repository.session.valid_commit_id(id)?)
+            words.push("--")
+            words
+        }
+        .Stash(id) => return stash_patch(
+            mut s, git.server.repository.session.valid_commit_id(id)?, how, should_continue
+        )?
+    }
+    let a = s.query(move words, should_continue, MAX_PATCH_BYTES)?
+    if a.exit_code != 0 {
+        fail if of is .Commit(_) | .Stash(_) { git.server.repository.session.error(.NotFound) }
+            else { git.server.repository.session.query_error(a) }
+    }
+    a
+}
+/// A stash is a commit whose first parent is the commit it was made at. New files are in the third, if there were any.
+priv fn stash_patch(
+    mut s: git.server.repository.session.Session, id: str, how: git.shared.repository.DiffOptions,
+    should_continue: () -> bool from { should_continue }
+) -> git.server.repository.session.GitOutput
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let words = diff_args(["diff"], how)
+    words.append_cloned(["$id^1", id.clone(), "--"])
+    let a = s.query(move words, should_continue, MAX_PATCH_BYTES)?
+    if a.exit_code != 0 { fail git.server.repository.session.error(.NotFound) }
+    if a.is_truncated || !s.has_revision("$id^3", should_continue)? { return a }
+    let words = diff_args(["show", "--format="], how)
+    words.append_cloned(["$id^3", "--"])
+    let fresh = s.query(move words, should_continue, MAX_PATCH_BYTES)?
+    a.stdout.append_move(fresh.stdout)
+    a.is_truncated = fresh.is_truncated
+    a
+}
+/// Git has no version of it, so it is compared with an empty file.
+priv fn untracked_patch(
+    mut s: git.server.repository.session.Session, path: str, how: git.shared.repository.DiffOptions,
+    should_continue: () -> bool from { should_continue }
+) -> git.server.repository.session.GitOutput
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    // A submodule.
+    if path.ends_with("/") { return git.server.repository.session.GitOutput { exit_code: 0, stdout: [] } }
+    let words = diff_args(["diff", "--no-index"], how)
+    // "-" would be the standard input.
+    for one in ["--", "/dev/null"] { words.push("$one") }
+    words.push(if path == "-" { "./-" } else { path.clone() })
+    let a = s.query(move words, should_continue, MAX_PATCH_BYTES)?
+    // A difference is no error.
+    if a.exit_code > 1 { fail git.server.repository.session.error(.NotFound) }
+    a
+}
+fn with_paths(words: Vec<str>, paths: Vec<str>) -> Vec<str> fails { git.shared.repository.GitError } {
+    let out = words.clone()
+    out.push("--")
+    for p in paths {
+        if !git.server.repository.parsing.is_utf8_path(p) {
+            fail git.server.repository.session.error(.Git, "This Mac can’t show a file with this name.")
+        }
+        out.push(p.clone())
+    }
+    out
+}
+/// A truncated one ends with a whole line.
+fn patch_event(a: git.server.repository.session.GitOutput) -> git.shared.repository.Event {
+    let text = std.text.from_utf8_lossy(a.stdout)
+    if a.is_truncated { text = text[0..(text.rfind("\n") ?? 0)].clone() }
+    .Patch { text, is_truncated: a.is_truncated, digest: git.shared.repository.digest_of(a.stdout) }
+}

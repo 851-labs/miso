@@ -1,0 +1,148 @@
+/// Files over the places around the files: a row of the side bar, or a step of the path. They light up, take what is
+/// dropped there, and open when it stays over them.
+namespace file_explorer.client.browser
+
+/// What is under the hand.
+@derive(Eq) pub enum SidebarDropTarget {
+    /// A place, by the id of its row or step.
+    Item { location: file_explorer.shared.browser.Location, id: str }
+    /// Between two rows of the favorites, in front of the folder `before` or at the end.
+    Gap { gap: kit.navigation.InsertionPoint, before: Option<str> }
+}
+struct SpringLoad { target: SidebarDropTarget, since_ns: u64, has_opened: bool = false }
+/// Files are held over a place of the side bar or the path.
+pub enum SpringLoadMsg {
+    /// Another place, or none, is under the hand.
+    Over(Option<SidebarDropTarget>)
+    /// The hand stayed there.
+    Open
+    /// It let go there.
+    Drop
+}
+priv const SPRING_LOAD_DELAY_NS: u64 = 700_000_000
+
+fn State.path_id(s: State) -> ui.Id {
+    let foot = s.view_id.child("files").child("at").child("path").child("at")
+    foot.child("under").child("at").child("steps")
+}
+
+/// What is held, whoever holds it. A title of the list is no file.
+priv fn State.dragged_files(s: State) -> Option<IncomingDrag> {
+    if s.drag.incoming is .Some(c) { return .Some(c.clone()) }
+    let .Some(h) = s.drag.carry.item() else { return .None }
+    if !s.drag.dragged_versions.any({ one => one.path == h.id }) { return .None }
+    .Some(
+        IncomingDrag {
+            paths: [
+                one.path.clone() for one in s.drag.dragged_versions
+            ], versions: s.drag.dragged_versions.clone(), is_from_this_window: true, is_over_sidebar: true
+        }
+    )
+}
+/// The folders in the hand, if there is nothing else in it: only those can be favorites.
+priv fn State.has_only_folders(s: State, c: IncomingDrag) -> bool {
+    !c.paths.is_empty() && c.paths.len() <= MAX_NEW_FAVORITES && c.paths.all({ path => s.files.opens(path) })
+}
+/// The place between two favorites, if this is one.
+priv fn State.gap_target(s: State, gap: kit.navigation.InsertionPoint) -> Option<SidebarDropTarget> {
+    let all = s.sidebar.favorites()
+    let (.Before(row) | .After(row)) = gap
+    let next: u64 = if row == sidebar.heading(.Favorites) { 0 } else {
+        let at = s.sidebar.item_by_id(row)?
+        if !(at.section is .Favorites) { return .None }
+        let .Folder(path) = at.location else { return .None }
+        let i = all.find_index({ f => f == path })?
+        if gap is .Before(_) { i } else { i + 1 }
+    }
+    .Some(.Gap { gap: gap.clone(), before: all.get_cloned(next) })
+}
+/// The place that would take it.
+priv fn State.drop_target_at_pointer(s: State, mut v: ui.View<Msg>) -> Option<SidebarDropTarget> {
+    let .Some(c) = s.dragged_files() else { return .None }
+    let .Some(h) = s.drag.carry.item() else { return .None }
+    if s.drag.carry.hover_rect(mut v, s.sidebar.nav().focus_id()) is .Some(r) {
+        let y = h.y - r.y
+        if s.has_only_folders(c) && s.sidebar.nav().insertion_point_at(
+            y, v.now_ns
+        ) is .Some(gap) && s.gap_target(gap) is .Some(u) {
+            return .Some(move u)
+        }
+        let id = s.sidebar.nav().row_at(y, v.now_ns)?
+        let at = s.sidebar.item_by_id(id)?
+        return if s.drop_action_at(c, at.location) is .Some(_) {
+            .Some(.Item { location: at.location, id: move id })
+        } else { .None }
+    }
+    if !s.shows_path_bar { return .None }
+    let bar = s.path_id()
+    for step in s.path_items() {
+        if step.id.is_empty() || s.drag.carry.hover_rect(mut v, kit.bars.step_id(bar, step.id)) is .None { continue }
+        // The last step can be a file.
+        if s.files.item(step.id) is .Some(i) && !i.kind.is_folder_like() { return .None }
+        let spot: file_explorer.shared.browser.Location = .Folder(step.id.clone())
+        return if s.drop_action_at(c, spot) is .Some(_) {
+            .Some(.Item { location: move spot, id: step.id.clone() })
+        } else { .None }
+    }
+    .None
+}
+/// Says what is under the hand. Draw it after the places.
+fn State.report_drop_target(s: State, mut v: ui.View<Msg>) {
+    let under = s.drop_target_at_pointer(mut v)
+    let same = match under {
+        .Some(u) => s.drag.spring_target is .Some(a) && a.target == u
+        .None => s.drag.spring_target is .None
+    }
+    if same && s.drag.spring_target is .Some(a) && !a.has_opened && a.target is .Item { .. } {
+        if v.now_ns >= a.since_ns + SPRING_LOAD_DELAY_NS { v.tell(.SpringLoad(.Open)) } else { v.keep_moving() }
+    }
+    let takes = under is .Some(_)
+    if !same { v.tell(.SpringLoad(.Over(move under))) }
+    if takes { s.drag.carry.on_drop(mut v, .SpringLoad(.Drop)) }
+}
+/// What becomes of files that are let go where the hand is.
+fn State.drop_action_for_target(s: State, c: IncomingDrag, a: SpringLoad) -> Option<DropAction> {
+    match a.target {
+        .Item { location: spot, .. } => s.drop_action_at(c, spot)
+        .Gap { before, .. } => if s.has_only_folders(c) { .Some(.AddFavorite(before.clone())) } else { .None }
+    }
+}
+fn State.on_spring_load(mut s: State, move m: SpringLoadMsg, mut cmds: ui.Cmds<Msg>)
+    needs {
+        file_explorer.shared.browser.Listings, file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Opener
+    } {
+    match move m {
+        .Over(under) => s.set_drop_target(match move under {
+            .Some(u) => .Some(SpringLoad { target: move u, since_ns: cmds.now() })
+            .None => .None
+        })
+        .Open => {
+            let .Some(a) = std.mem.replace(mut s.drag.spring_target, .None) else { return }
+            let to: Option<file_explorer.shared.browser.Location> = match a.target {
+                .Item { location: spot, .. } => .Some(spot.clone()), .Gap { .. } => .None
+            }
+            s.drag.spring_target = .Some(
+                SpringLoad { target: a.target.clone(), since_ns: a.since_ns, has_opened: true }
+            )
+            if move to is .Some(spot) && spot is .Folder(_) { s.go_to(move spot, mut cmds) }
+        }
+        .Drop => {
+            let .Some(a) = std.mem.replace(mut s.drag.spring_target, .None) else { return }
+            s.set_drop_target(.None)
+            let c = s.dragged_files()
+            if s.drag.carry.take_dropped() is .None { return }
+            if c is .Some(c) {
+                let goes = s.drop_action_for_target(c, a)
+                s.perform_drop(c, move goes)
+            }
+        }
+    }
+}
+fn State.set_drop_target(mut s: State, move to: Option<SpringLoad>) {
+    match to {
+        .Some(SpringLoad { target: .Item { id, .. }, .. }) => s.sidebar.mark_drop_target(id, .None)
+        .Some(SpringLoad { target: .Gap { gap, .. }, .. }) => s.sidebar.mark_drop_target("", .Some(gap.clone()))
+        .None => s.sidebar.mark_drop_target("", .None)
+    }
+    s.drag.spring_target = move to
+}

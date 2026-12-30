@@ -1,0 +1,363 @@
+/// Draws the large preview with its name, the squares of the strip in sight, and the panel.
+namespace file_explorer.client.layouts.gallery
+
+/// Squares this far outside the strip are drawn too, so that their pictures are there when they come into sight.
+priv const OVERSCAN: f32 = 120.0
+/// The name under the large preview.
+const TITLE_HEIGHT: f32 = 32.0
+priv const FIELD_HEIGHT: f32 = 22.0
+priv const MIN_FIELD_WIDTH: f32 = 200.0
+/// With less than this beside it, the panel isn't shown.
+priv const MIN_PREVIEW_WIDTH: f32 = 240.0
+priv const RESIZE_HANDLE_WIDTH: f32 = 8.0
+/// How far the arrow keys of a screen reader move the edge of the panel.
+priv const KEY_RESIZE_STEP: f32 = 10.0
+priv const DIMMED_OPACITY: f32 = 0.5
+priv const SPRING_LOAD_DELAY_NS: u64 = 700_000_000
+
+/// What the parts of a frame share: the strip is `w` wide and scrolled by `scroll_x`, and the file `preview_index` is
+/// shown large.
+@derive(Copy) struct FrameContext {
+    p: kit.Palette, w: f32, h: f32, scroll_x: f32, preview_index: Option<u64>, front: bool
+}
+@budget(max_heap_allocs: 0)
+priv fn FrameContext.top(f: FrameContext) -> f32 { std.num.max(f.h - STRIP_HEIGHT, 0.0) }
+
+/// Draws the gallery in the open stack. `c` is what the window's hand holds. `item_at` says what something is, and
+/// `part` draws a small picture, the large preview or the panel. Both are asked only for what is in sight or
+/// close to it.
+pub fn State.draw<M: std.Clone + std.Storable>(
+    s: State, c: kit.reorder.DragSession, p: kit.Palette, mut v: ui.View<M>, size: ui.Size, send: (
+        move Msg
+    ) -> M from {},
+    item_at: u64 -> Item, part: (mut ui.View<M>, move Part) -> (),
+) {
+    let now = v.now_ns
+    let h = size.h
+    let side = if s.info_panel.is_visible && size.w - MIN_INFO_WIDTH >= MIN_PREVIEW_WIDTH {
+        std.num.min(s.info_panel.width, size.w - MIN_PREVIEW_WIDTH)
+    } else { 0.0 }
+    let w = size.w - side
+    let calm = p.reduce_motion || !(v.springs.pref is .Full)
+    let box = v.scope_id().child("box")
+    if s.box != box || s.strip_scroll.viewport_len != w || s.is_motion_reduced != calm || s.is_first_draw {
+        v.tell_first(send(.Sized { box, w, is_motion_reduced: calm }))
+    }
+    if s.strip_scroll.is_animating(now) { v.keep_moving() }
+    let front = v.is_focused(cells_id(box)) && p.is_key
+    let f = FrameContext {
+        p, w, h, scroll_x: ui.engine.on_pixels(s.scroll_offset(w, now)), preview_index: s.preview_index(), front
+    }
+    let target = s.update_drop_target(mut v, c, f, send, item_at)
+    s.check_timeouts(mut v, target, send)
+    let lifted = !s.drag.id.is_empty() && c.is_dragging(s.drag.id)
+
+    let all = v.open_stack("box", ui.Box {
+        w: .Fixed(size.w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true })
+    })
+    s.draw_preview(mut v, f, send, item_at, part)
+    s.draw_strip(mut v, f, target, lifted, send, item_at, part)
+    if side > 0.0 { s.draw_info(mut v, f, side, send, part) }
+    s.draw_field(mut v, f, send)
+    if s.strip_scroll.horizontal_scroller(
+        ui.Rect.new(0.0, f.top(), w, STRIP_HEIGHT), s.content_width(), f.scroll_x, now, v.scrollers_take_room
+    )
+        is .Some(k) {
+            s.strip_scroll.draw_scroller(mut v, k, p, { (m: kit.scroll.ScrollMsg) -> M => send(.Scroll(m)) })
+        }
+    v.end(move all)
+    v.describe_role(.Group)
+    v.describe_name(s.name)
+}
+
+fn cells_id(box: ui.Id) -> ui.Id { box.child("strip").child("cells") }
+
+/// What the hand took from here, over everything in the window.
+pub fn State.draw_dragged<M>(s: State, c: kit.reorder.DragSession, p: kit.Palette, mut v: ui.View<M>) {
+    if !s.drag.id.is_empty() && c.is_dragging(s.drag.id) {
+        kit.list.draw_drag_badge(mut v, p, c, s.drag.name, .None, s.drag.ids().len())
+    }
+}
+
+priv fn State.draw_preview<M: std.Clone>(
+    s: State, mut v: ui.View<M>, f: FrameContext, send: (move Msg) -> M from {}, item_at: u64 -> Item,
+    part: (mut ui.View<M>, move Part) -> (),
+) {
+    let p = f.p
+    let line = p.line_height(.Body)
+    let h = std.num.max(f.top() - TITLE_HEIGHT, 0.0)
+    // This one stays whatever it shows, so a drag that began here goes on.
+    let hold = v.open_stack("preview", ui.Box {
+        w: .Fixed(f.w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true })
+    })
+    if f.preview_index is .Some(i) {
+        // Keyed by what it shows, so that a preview keeps nothing of the one before it.
+        let own = v.open_stack_at("large", s.ids[i].hash(), ui.Box { w: .Fixed(f.w), h: .Fixed(h) })
+        part(mut v, .Preview { index: i, w: f.w, h })
+        v.end(move own)
+        v.describe_role(.Image)
+        v.describe_name(item_at(i).name)
+    }
+    v.end(move hold)
+    v.on_input { move e => map_reply(s.on_preview_pointer(e, f), send) }
+    v.skip_tab()
+    v.keep_focus()
+    let .Some(i) = f.preview_index else {
+        kit.place_text(
+            mut v, "empty", s.options.empty_text, ui.Rect.new(
+                0.0, (f.h - line) / 2.0, f.w, line
+            ), p.centered(.Body), p.secondary,
+        )
+        return
+    }
+    let item = item_at(i)
+    if s.edit is .Some(_) { return }
+    let font = p.font(.Headline)
+    let short = kit.truncate(mut v, item.name, font, std.num.max(f.w - STRIP_PADDING * 4.0, 0.0), .Middle)
+    let wide = std.f32.ceil(v.measure_text(short, font)) + 1.0
+    let tall = p.line_height(.Headline)
+    let hold = kit.open_place_at(mut v, "title", std.num.max((f.w - wide) / 2.0, 0.0), h + (TITLE_HEIGHT - tall) / 2.0)
+    let words = v.open_stack("words", ui.Box { w: .Fixed(wide), h: .Fixed(tall) })
+    let _ = v.paint_text(short, ui.PaintText { at: ui.Rect.new(0.0, 0.0, wide, tall), color: p.label, font })
+    v.end(move words)
+    v.describe_role(.Label)
+    v.describe_name(item.name)
+    if s.options.can_rename {
+        v.on_click(send(.Rename))
+        v.skip_tab()
+        v.keep_focus()
+    }
+    v.end(move hold)
+}
+
+priv fn State.draw_strip<M: std.Clone + std.Storable>(
+    s: State, mut v: ui.View<M>, f: FrameContext, to: Option<DropPosition>, lifted: bool, send: (move Msg) -> M from {},
+    item_at: u64 -> Item, part: (mut ui.View<M>, move Part) -> (),
+) {
+    let p = f.p
+    let strip = v.open_stack("strip", ui.Box {
+        w: .Fixed(f.w), h: .Fixed(f.top() + STRIP_HEIGHT), pad: ui.Insets {
+            left: 0.0, right: 0.0, top: f.top(), bottom: 0.0
+        }
+        style: v.style(ui.Style { clip_children: true })
+    })
+    let room = ui.Box { w: .Fixed(f.w), h: .Fixed(STRIP_HEIGHT) }
+    let lead = s.leading_space(f.w)
+    let cells = v.open_stack("cells", room)
+    let n = s.ids.len()
+    let first = (std.num.max(f.scroll_x - OVERSCAN - lead, 0.0) / THUMBNAIL_PITCH).to_u64()
+    let end = std.num.min((std.num.max(f.scroll_x + f.w + OVERSCAN - lead, 0.0) / THUMBNAIL_PITCH).to_u64() + 1, n)
+    for i in first..end {
+        let look = CellStyle {
+            x: lead + i.to_f32() * THUMBNAIL_PITCH - f.scroll_x, is_drop_target: to == .Some(.On(i))
+            is_dimmed: item_at(i).is_dimmed || lifted && s.drag.contains(s.ids[i])
+        }
+        s.draw_cell(mut v, f, i, look, send, item_at, part)
+    }
+    v.end(move cells)
+    v.describe_role(.List)
+    v.describe_name(s.name)
+    let now = v.now_ns
+    v.on_input { move e => map_reply(s.on_keys(move e, now), send) }
+    v.always_tab()
+
+    let layer = v.open_stack("pointer", room)
+    if to is .Some(.Inside) {
+        let at = ui.Rect.new(0.0, 0.0, f.w, STRIP_HEIGHT)
+        let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), border_w: 2.0, border_color: p.accent })
+    }
+    v.end(move layer)
+    v.on_input { move e => map_reply(s.on_pointer(e, f), send) }
+    v.skip_tab()
+    v.keep_focus()
+    v.decorative()
+    v.end(move strip)
+}
+@derive(Copy) struct CellStyle { x: f32, is_drop_target: bool, is_dimmed: bool }
+
+priv fn State.draw_cell<M: std.Clone>(
+    s: State, mut v: ui.View<M>, f: FrameContext, i: u64, look: CellStyle, send: (move Msg) -> M from {},
+    item_at: u64 -> Item, part: (mut ui.View<M>, move Part) -> (),
+) {
+    let p = f.p
+    let x = look.x
+    // One that starts left of the strip keeps its end where it is.
+    let shown = std.num.clamp(if x < 0.0 { x + THUMBNAIL_PITCH } else { THUMBNAIL_PITCH }, 0.0, THUMBNAIL_PITCH)
+    let pad = ui.Insets { left: std.num.max(x, 0.0), right: 0.0, top: 0.0, bottom: 0.0 }
+    let hold = v.open_row_at("cell", s.ids[i].hash(), ui.Box {
+        w: .Fixed(pad.left + shown), h: .Fixed(STRIP_HEIGHT), pad, justify: if x < 0.0 { .End } else { .Start }
+        style: v.style(ui.Style { clip_children: true, opacity: if look.is_dimmed { DIMMED_OPACITY } else { 1.0 } })
+    })
+    let own = v.open_stack("own", ui.Box { w: .Fixed(THUMBNAIL_PITCH), h: .Fixed(STRIP_HEIGHT) })
+    // What is shown large looks chosen, also as long as nothing is.
+    let chosen = s.selection.contains(i) || f.preview_index == .Some(i)
+    let edge = (THUMBNAIL_PITCH - THUMBNAIL_SIZE) / 2.0
+    let top = (STRIP_HEIGHT - THUMBNAIL_SIZE) / 2.0
+    if chosen || look.is_drop_target {
+        let at = ui.Rect.new(edge, top, THUMBNAIL_SIZE, THUMBNAIL_SIZE).inset(-kit.SPACE_XS)
+        let fill = p.selection(f.front || look.is_drop_target).fill
+        let _ = v.paint_rect(ui.PaintRect { at, fill, radius: p.clamped_radius(THUMBNAIL_BACKGROUND_RADIUS) })
+    }
+    kit.place(mut v, "picture", ui.Rect.new(edge, top, THUMBNAIL_SIZE, THUMBNAIL_SIZE)) { mut v =>
+        part(mut v, .Thumbnail { index: i, side: THUMBNAIL_SIZE, is_selected: chosen, is_strip_focused: f.front })
+    }
+    v.decorative()
+    v.end(move own)
+    v.describe_role(.ListItem)
+    v.describe_name(item_at(i).name)
+    v.describe(if chosen { ui.SELECTED } else { 0 }, "")
+    v.describe_place(i + 1, s.ids.len())
+    v.on_click(send(.AccessibilityPress(i)))
+    v.skip_tab()
+    v.keep_focus()
+    v.end(move hold)
+}
+priv const THUMBNAIL_BACKGROUND_RADIUS: f32 = 6.0
+
+priv fn State.draw_info<M>(
+    s: State, mut v: ui.View<M>, f: FrameContext, w: f32, send: (move Msg) -> M from {},
+    part: (mut ui.View<M>, move Part) -> (),
+) {
+    let p = f.p
+    let hold = kit.open_place_at(mut v, "panel", f.w, 0.0)
+    let own = v.open_stack("room", ui.Box {
+        w: .Fixed(w), h: .Fixed(f.h), style: v.style(ui.Style { clip_children: true })
+    })
+    if f.preview_index is .Some(i) { part(mut v, .Info { index: i, w, h: f.h }) }
+    v.end(move own)
+    v.end(move hold)
+    let held = s.panel_resize is .Some(_)
+    let at = kit.open_place_at(mut v, "edge", f.w - RESIZE_HANDLE_WIDTH / 2.0, 0.0)
+    let g = v.open_stack("grip", ui.Box { w: .Fixed(RESIZE_HANDLE_WIDTH), h: .Fixed(f.h) })
+    let line = ui.Rect.new(RESIZE_HANDLE_WIDTH / 2.0, 0.0, 1.0, f.h)
+    let _ = v.paint_rect(ui.PaintRect { at: line, fill: if held { p.accent } else { p.separator } })
+    v.end(move g)
+    v.describe_role(.Splitter)
+    v.describe_name("Resize panel")
+    v.describe_u64(0, std.f32.round(w).to_u64())
+    v.on_input { move e => map_reply(match e.kind {
+        .Down { button, .. } => if button is .Left { .Send(.StartResize { w, x: e.rect.x + e.x }) } else { .Pass }
+        .Move => if held { .Send(.Resize(e.rect.x + e.x)) } else { .Pass }
+        .Up { .. } | .Cancel => if held { .Send(.EndResize) } else { .Pass }
+        // VoiceOver's more and less.
+        .Key { key: .Up, .. } => .Send(.SetInfoWidth(w + KEY_RESIZE_STEP))
+        .Key { key: .Down, .. } => .Send(.SetInfoWidth(w - KEY_RESIZE_STEP))
+        _ => .Pass
+    }, send) }
+    v.skip_tab()
+    v.keep_focus()
+    v.end(move at)
+}
+
+/// The field for a name, where the name is.
+priv fn State.draw_field<M>(s: State, mut v: ui.View<M>, f: FrameContext, send: (move Msg) -> M from {}) {
+    let .Some(e) = s.edit else { return }
+    let font = f.p.font(.Body)
+    let most = std.num.max(f.w - STRIP_PADDING * 2.0, 40.0)
+    let words = v.measure_text(e.name.field.value, font)
+    let wide = std.num.min(std.num.max(words + kit.SPACE_M * 2.0, MIN_FIELD_WIDTH), most)
+    let y = std.num.max(f.top() - TITLE_HEIGHT, 0.0) + (TITLE_HEIGHT - FIELD_HEIGHT) / 2.0
+    kit.place(mut v, "edit", ui.Rect.new((f.w - wide) / 2.0, y, wide, FIELD_HEIGHT)) { mut v =>
+        let id = kit.field_id(v.scope_id().child("name"))
+        let look = kit.TextField { w: wide, h: FIELD_HEIGHT, error: e.name.error.clone() }
+        kit.text_field_with_state(mut v, "name", "Name", e.name.field, look, f.p) { move c => send(.Field(move c)) }
+        let here = v.is_focused(id)
+        let at = v.focused_id()
+        // Somebody may have gone elsewhere in the meantime.
+        if !here && !e.name.had_focus {
+            v.tell(send(if at.is_none() || at == s.focus_id() { .FieldReady } else { .FieldBlurred }))
+        }
+        if here && !e.name.had_focus { v.tell(send(.FieldFocused)) }
+        if !here && e.name.had_focus { v.tell(send(.FieldBlurred)) }
+    }
+    let at = ui.Rect.new((f.w - wide) / 2.0, y, wide, FIELD_HEIGHT)
+    kit.rename_error(mut v, e.name.error, at, ui.Size { w: f.w, h: f.h }, f.p)
+}
+
+// What the hand and the clock do
+
+/// Where what the hand holds would go, if it is over the strip. Near an end the strip scrolls.
+priv fn State.update_drop_target<M>(
+    s: State, mut v: ui.View<M>, c: kit.reorder.DragSession, f: FrameContext, send: (
+        move Msg
+    ) -> M from {}, item_at: u64 -> Item,
+) -> Option<DropPosition> {
+    let r = c.hover_rect(mut v, s.box)?
+    let h = c.item()?
+    let x = h.x - r.x
+    if x > f.w || h.y - r.y < f.top() { return .None }
+    let pull = kit.reorder.autoscroll_speed(x, 0.0, f.w)
+    if pull < 0.0 && f.scroll_x > 0.0 || pull > 0.0 && f.scroll_x < s.strip_scroll.max_offset() {
+        v.tell(send(.AutoScroll { pull, now: v.now_ns }))
+        v.keep_moving()
+    }
+    let own = h.id == s.drag.id
+    let on: Option<DropPosition> = match s.cell_at(x, f.w, f.scroll_x) {
+        .Some(i) => if item_at(i).accepts_drops && !(own && s.drag.contains(s.ids[i])) { .Some(.On(i)) } else { .None }
+        .None => .None
+    }
+    // What is here already doesn't move.
+    let to: DropPosition = if on is .Some(t) { t } else if own && s.find(h.id) is .Some(_) {
+        return .None
+    } else { .Inside }
+    c.on_drop(mut v, send(.Drop(to)))
+    .Some(to)
+}
+priv fn State.check_timeouts<M>(s: State, mut v: ui.View<M>, to: Option<DropPosition>, send: (move Msg) -> M from {}) {
+    let over: Option<u64> = match to { .Some(.On(i)) => .Some(i), _ => .None }
+    let was: Option<u64> = match s.spring_load { .Some(a) => .Some(a.cell), .None => .None }
+    if over != was { v.tell(send(.DropTargetChanged(over))) } else if s.spring_load is .Some(a) && !a.has_opened {
+        if v.now_ns >= a.since_ns + SPRING_LOAD_DELAY_NS { v.tell(send(.SpringLoadTimeout)) } else { v.keep_moving() }
+    }
+}
+
+// Input
+
+priv fn State.on_pointer(s: State, e: ui.InputEvent, f: FrameContext) -> ui.Reply<Msg> {
+    let at = PointerPosition { x: e.x, y: e.y, left: e.rect.x, top: e.rect.y }
+    let busy = s.press is .Some(_)
+    match e.kind {
+        .Down { button, clicks } => {
+            let cell = s.cell_at(e.x, f.w, f.scroll_x)
+            if kit.opens_menu(button, e.mods) { return .Menu(.Menu { cell, keys: false }) }
+            if button is .Left { .Send(.Press { cell, at, clicks, mods: e.mods }) } else { .Pass }
+        }
+        .Move => if busy { .Send(.PointerMove(at)) } else { .Pass }
+        .Up { .. } => if busy { .Send(.Release(at)) } else { .Pass }
+        .Cancel => if busy { .Send(.PressCancelled) } else { .Pass }
+        .Wheel { dx, dy, precise, phase, momentum } => {
+            // A wheel that only goes up and down moves the strip too.
+            let by = if dx.abs() >= dy.abs() { dx } else { dy }
+            if s.strip_scroll.max_offset() <= 0.0 { return .Pass }
+            .Send(.Scroll(.Wheel { by, precise, phase, momentum, at_ns: e.time_ns }))
+        }
+        _ => .Pass
+    }
+}
+/// The large preview, which is clicked and dragged like its square in the strip.
+priv fn State.on_preview_pointer(s: State, e: ui.InputEvent, f: FrameContext) -> ui.Reply<Msg> {
+    let at = PointerPosition { x: e.x, y: e.y, left: e.rect.x, top: e.rect.y }
+    match e.kind {
+        .Down { button, clicks } => if kit.opens_menu(button, e.mods) {
+            .Menu(.Menu { cell: f.preview_index, keys: false })
+        } else if button is .Left && f.preview_index is .Some(_) { .Send(.PreviewPress { at, clicks }) } else { .Pass }
+        .Move | .Up { .. } | .Cancel => s.on_pointer(e, f)
+        _ => .Pass
+    }
+}
+priv fn State.on_keys(s: State, move e: ui.InputEvent, now: u64) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key, .. } => {
+            if key is .F { n } && n == 10 && e.mods.shift || key is .Enter && e.mods.ctrl {
+                return .Menu(.Menu { cell: s.preview_index(), keys: true })
+            }
+            if s.handles_key(key, e.mods, now) { .Send(.Key { key, mods: e.mods }) } else { .Pass }
+        }
+        .Text { text } => if text.is_empty() { .Pass } else { .Send(.Type(move text)) }
+        _ => .Pass
+    }
+}
+/// The reply with the owner's message.
+priv fn map_reply<M>(move r: ui.Reply<Msg>, send: (move Msg) -> M from {}) -> ui.Reply<M> from {} {
+    match move r { .Send(a) => .Send(send(move a)), .Menu(a) => .Menu(send(move a)), .Take => .Take, .Pass => .Pass }
+}

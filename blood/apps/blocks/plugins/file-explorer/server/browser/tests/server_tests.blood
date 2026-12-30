@@ -1,0 +1,180 @@
+/// Windows that come and go while the server works, each through a stream of its own.
+namespace file_explorer.server.browser
+
+/// Lets in one window after the other, until no more streams come.
+priv fn let_in(
+    state: std.sync.Mutex<clients.ServerState>, requests: std.sync.Sink<file_explorer.shared.browser.Request>
+) needs {
+    remote.ProcessStarter, std.sys.Net, std.tasks.Tasks, ClientSignals
+} {
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for client_slot in 0..4u64 {
+            all.push_linear(fork {
+                while move (try remote.Connection.inherited(hello(), "")) is .Ok(stream) {
+                    serve_client(move stream, client_slot, state, requests)
+                }
+            })
+        }
+        for one in move all { std.tasks.Task.join_ok(move one) }
+    }
+}
+/// Lets in a single window. The server ends by itself once that is gone and nothing is left to do.
+priv fn let_in_one(
+    state: std.sync.Mutex<clients.ServerState>, requests: std.sync.Sink<file_explorer.shared.browser.Request>
+) needs { remote.ProcessStarter, std.sys.Net, std.tasks.Tasks, ClientSignals } {
+    if move (try remote.Connection.inherited(hello(), "")) is .Ok(stream) {
+        serve_client(move stream, 0, state, requests)
+    }
+    stop_accepting(state, requests)
+}
+enum Visit {
+    /// Goes as soon as a copy has begun, or once that asks. Its title is always the same.
+    Copies { items: Vec<str>, into: str, waits: bool }
+    /// Answers what it finds, and takes it back.
+    Settles { home: str }
+    Finds
+}
+/// What it saw, in words.
+priv fn Visit.act(v: Visit) -> Vec<str> needs {
+    std.sys.Process, file_explorer.shared.browser.Jobs, file_explorer.shared.browser.Inbox, worker.WakeSignal
+} {
+    match v {
+        .Copies { items, into, waits } => {
+            let work = file_explorer.shared.browser.FileAction.Copy { items: items.clone(), into: into.clone() }
+            let job = file_explorer.shared.browser.Jobs.start(work, [], "Copy of 2 items")
+            [if waits && until_asked(job) is .None { "asked" } else { "" }]
+        }
+        .Settles { home } => {
+            let (job, title, end) = found()
+            if end is .Some(_) { return ["ended already"] }
+            file_explorer.shared.browser.Jobs.answer_conflict(job, .KeepBoth, false)
+            let is_done = until_asked(job) is .Some(o) && o.errors.is_empty() && o.can_undo
+            let after = sh(home, "cat to/a 'to/a 2' to/b")
+            let _ = until_asked(file_explorer.shared.browser.Jobs.start(.Undo(job), [], ""))
+            [title, "$is_done", after, sh(home, "ls to; cat to/a")]
+        }
+        .Finds => {
+            let (_, title, end) = found()
+            let o = end ?? file_explorer.shared.browser.Outcome {}
+            let all = [title]
+            for t in o.errors { all.push("${text_rules.file_name(t.path)} ${t.reason}") }
+            all
+        }
+    }
+}
+/// A window, from its start until it goes. It goes as one that is killed does, unless `quits`.
+priv fn visit(quits: bool, v: Visit) -> Vec<str> needs {
+    std.sys.Process, std.sys.Clock, std.sys.Net, std.tasks.Tasks, remote.ProcessStarter, worker.Wake, worker.WakeSignal
+} {
+    let (client_end, worker_end) = file_explorer.client.connection.open_channel()
+    let first = std.sync.Channel.new<remote.Connection>(1)
+    let it = remote.Program { path: "it" }
+    let _ = try it.connect_into(file_explorer.client.connection.handshake(), first)
+    let out = scope {
+        let work = fork { file_explorer.client.connection.run_proxy_worker(worker_end, it, first) }
+        defer std.tasks.Task.cancel(move work)
+        let out = provide { file_explorer.client.connection.ServerServices(.new(client_end)) } {
+            v.act()
+        }
+        if quits {
+            let _ = client_end.flush(worker.now_ms() + 5000, { round =>
+                file_explorer.shared.browser.Request { request_id: .new(0), body: .Flush(round) }
+            })
+        }
+        out
+    }
+    client_end.close(move worker_end)
+    remote.close_unused(move first)
+    out
+}
+/// The job that a window finds, once it asks or has ended.
+fn found() -> (core.RequestId, str, Option<file_explorer.shared.browser.Outcome>) needs {
+    file_explorer.shared.browser.Inbox, worker.WakeSignal
+} {
+    let (job, title) = (core.RequestId.new(0), "nothing")
+    for _ in 0..2000 {
+        let news = file_explorer.shared.browser.Inbox.take_messages()
+        if news.is_empty() { worker.WakeSignal.wait() }
+        for h in news {
+            if h.event is .JobReassigned(t) {
+                job = h.request_id ?? job
+                title = t.clone()
+            }
+            if h.request_id != .Some(job) { continue }
+            if h.event is .ConflictFound(_) { return (job, title, .None) }
+            if h.event is .JobFinished(o) { return (job, title, .Some(o.clone())) }
+        }
+    }
+    (job, "$title, without an end", .None)
+}
+
+@tag("live") test "a copy waits with its question for the next window, which answers it and can take it back" {
+    let ends = provide { std.sys.Host } { remote.open_socket_pairs(2)? }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, remote.SocketPairStarter(
+            ends
+        ), mac.FileReads, mac.FileWrites, mac.PermanentDeletion,
+        disk.Native
+        disk.MacFileCalls, ChannelSignals
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let home = test_folders.home
+        assert sh(home, "mkdir to; echo new > a; echo old > to/a; echo b > b") == ""
+        let state = std.sync.Mutex.new(clients.ServerState.new())
+        let (first, second) = scope {
+            let house = fork { run_server(state, test_folders.sandbox(), { requests => let_in(state, requests) }) }
+            defer std.tasks.Task.cancel(move house)
+            let first = visit(false, .Copies { items: ["$home/a", "$home/b"], into: "$home/to", waits: true })
+            (first, visit(true, .Settles { home: home.clone() }))
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        assert first == ["asked"] && temporary_files_in(home) == []
+        assert second == ["Copy of 2 items", "true", "old\nnew\nb\n", "a\nold\n"]
+    }
+}
+@tag("live") test "a copy ends without a window, and what went wrong is told to the next server's first window" {
+    let ends = provide { std.sys.Host } { remote.open_socket_pairs(2)? }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, remote.SocketPairStarter(
+            ends
+        ), mac.FileReads, mac.FileWrites, mac.PermanentDeletion,
+        disk.Native
+        disk.MacFileCalls, ChannelSignals
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let home = test_folders.home
+        assert sh(home, "mkdir many to") == ""
+        for n in 0..500 { std.sys.Fs.write("$home/many/$n", std.bytes.of_str("file $n"))? }
+        let state = std.sync.Mutex.new(clients.ServerState.new())
+        scope {
+            let house = fork { run_server(state, test_folders.sandbox(), { requests => let_in_one(state, requests) }) }
+            let work = Visit.Copies { items: ["$home/many", "$home/none"], into: "$home/to", waits: false }
+            let _ = visit(true, work)
+            std.tasks.Task.join_ok(move house)
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        assert sh(home, "diff -r many to/many") == "" && temporary_files_in(home) == []
+        let notes = [e.name.clone() for e in std.sys.Fs.list(test_folders.data)? if e.name.starts_with("Untold-")]
+        assert notes.len() == 1
+        // As if that server was another process, which is gone.
+        std.sys.Fs.rename(
+            "${test_folders.data}/${notes[0]}", "${test_folders.data}/${storage.results_name(99_999_999, 0)}"
+        )?
+        let next = std.sync.Mutex.new(clients.ServerState.new())
+        let told = scope {
+            let house = fork { run_server(next, test_folders.sandbox(), { requests => let_in_one(next, requests) }) }
+            let told = visit(true, .Finds)
+            // It deletes the note only after the window has heard it.
+            std.tasks.Task.join_ok(move house)
+            told
+        }
+        let _ = std.sync.Mutex.into_inner(move next)
+        assert told == ["Copy of 2 items", "none FileErrorKind.NotFound"]
+        assert !std.sys.Fs.list(test_folders.data)?.any({ e => e.name.starts_with("Untold-") })
+    }
+}

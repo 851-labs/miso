@@ -1,0 +1,138 @@
+/// Every test has a folder of its own in the temporary directory, and touches nothing else.
+namespace miso_text.server.project
+
+priv const FIRST: core.RequestId = core.RequestId.new(1)
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "nothing" }
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(folder) ?? []]
+    names.sort()
+    names
+}
+
+@tag("live") test "links are copied themselves, and nothing goes through one that leads out" {
+    provide { std.sys.Host, disk.Native, disk.MacFileCalls, disk.NativeCopies, disk.MacCopyCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        let root = "$top/project"
+        for folder in ["$top/far", "$root/in/deep"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write("$top/far/secret", b"far".to_vec())?
+        for (to, name) in [("../far", "out"), ("nowhere", "lost"), ("in", "near")] {
+            std.sys.Fs.symlink(to, "$root/$name")?
+        }
+        let stop = disk.CopyStop.new()
+        defer disk.CopyStop.release(move stop)
+        assert copy_into(stop, FIRST, root, "$root/out", "in")? == "in/out"
+        assert std.sys.Fs.read_link("$root/in/out")? == "../far"
+        assert copy_into(stop, FIRST, root, "$root/lost", "")? == "lost copy"
+        assert (try copy_into(stop, FIRST, root, "$root/in", "out")) == .Err(.Outside)
+        // The same folder by another name.
+        assert (try copy_into(stop, FIRST, root, "$root/in", "near/deep")) == .Err(.IntoItself)
+        assert (try copy_into(stop, FIRST, root, "$root/near/deep", "in/deep")) == .Err(.IntoItself)
+        assert (try copy_into(stop, FIRST, root, "$root/in/..", "in")) == .Err(.Outside)
+        // The project's own folder doesn't fit into itself either.
+        assert (try copy_into(stop, FIRST, root, root, "in")) == .Err(.IntoItself)
+        let known = OpenProject.of(root)
+        assert (try known.move_into(root, "in", "near/deep")) == .Err(.IntoItself)
+        assert (try known.move_into(root, "lost", "out")) == .Err(.Outside)
+        assert known.move_into(root, "lost", "in")? == "in/lost"
+        assert names_in("$top/far") == ["secret"] && names_in("$root/in") == ["deep", "lost", "out"]
+        assert names_in(root) == ["in", "lost copy", "near", "out"]
+    }
+}
+@tag("live") test "a name that somebody takes meanwhile stays theirs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let first: Vec<str> = []
+        let tried = std.sync.Mutex.new(move first)
+        let name = try place_in(root, "a.txt", { to =>
+            let count = tried.with { mut all =>
+                all.push(text_rules.file_name(to))
+                all.len()
+            }
+            if count == 3 { return .Ok(()) }
+            // Another program is faster.
+            let _ = try std.sys.Fs.write(to, b"theirs".to_vec())
+            .Err(disk.MoveError.NameTaken)
+        })
+        let all = std.sync.Mutex.into_inner(move tried)
+        assert all == ["a.txt", "a copy.txt", "a copy 2.txt"] && name == .Ok("a copy 2.txt")
+        assert text_at("$root/a.txt") == "theirs" && text_at("$root/a copy.txt") == "theirs"
+    }
+}
+
+/// A disk on which every copy goes on until it is stopped.
+priv layer EndlessCopies: disk.CopyCalls needs { disk.CopyCalls, std.tasks.Tasks } {
+    fn copy_item(stop: disk.CopyStopHandle, copy: u64, from: [u8], to: [u8]) -> i32 {
+        while !disk.CopyCalls.is_stopped(stop, copy) { std.tasks.sleep(std.time.millis(5)) ?? () }
+        disk.CopyCalls.copy_item(stop, copy, from, to)
+    }
+    ..
+}
+/// The response to this request, waiting for at most ten seconds.
+priv fn response_to(
+    request_id: core.RequestId
+) -> Option<miso_text.shared.project.Event> needs { miso_text.shared.project.Inbox, std.tasks.Tasks } {
+    for _ in 0..1000 {
+        for heard in move miso_text.shared.project.Inbox.take_messages() {
+            if heard.request_id == .Some(request_id) { return .Some(heard.event) }
+        }
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+    }
+    .None
+}
+@tag("live") test "saves go on during a copy, a stop leaves nothing of it, and so does the end of the app" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, MacFilesCalls, NativeMacFiles, disk.Native
+        disk.MacFileCalls, disk.NativeCopies, disk.MacCopyCalls, disk.MacWatchCalls(.Polling), EndlessCopies
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = furnish(dir.path())?
+        let top = std.sys.Fs.resolve(dir.path())?
+        let before = names_in(root)
+        let (client_end, worker_end) = miso_text.client.connection.project_channel()
+        let (saved, stopped) = scope {
+            let work = fork {
+                provide { NoFinder, NoBranchPuller, miso_text.server.changes.NoGit, disk.FolderTrash("$top/trash") } {
+                    run_worker_with(worker_end, "$top/app")
+                }
+            }
+            defer std.tasks.Task.cancel(move work)
+            provide { miso_text.client.connection.Project(miso_text.client.connection.ProjectClient.new(client_end)) } {
+                let _ = miso_text.shared.project.ProjectReader.open(root)
+                let copying = miso_text.shared.project.ProjectWriter.copy(root, "$root/src", "")
+                let contents = miso_text.shared.project.FileContents { text: "10 and more" }
+                let saved = response_to(miso_text.shared.project.ProjectWriter.save(
+                    root, "file 10.txt", contents, fingerprint_of(b"10")
+                ))
+                miso_text.shared.project.ProjectWriter.stop_copy(copying)
+                let stopped = response_to(copying)
+                // This one runs when the app ends.
+                let _ = miso_text.shared.project.ProjectWriter.copy(root, "$root/src", "")
+                let _ = response_to(miso_text.shared.project.ProjectReader.list(""))
+                (saved, stopped)
+            }
+        }
+        client_end.close(move worker_end)
+        assert saved is .Some(.Saved { .. }) && text_at("$root/file 10.txt") == "10 and more"
+        assert stopped is .Some(.Failed { reason: .Stopped, .. })
+        assert names_in(root) == before
+    }
+}
+@tag("live") test "only what is no program is opened" {
+    provide { std.sys.Host, MacFilesCalls, NativeMacFiles } {
+        let dir = std.r#test.TempDir.with_prefix("miso-project")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        for name in ["a.txt", "a.command", "a.sh", "a.py", "a.terminal", "a.webloc", "a.jar", "a", "a.unknown-kind"] {
+            std.sys.Fs.write("$root/$name", b"echo".to_vec())?
+        }
+        make("$root/run.txt", 0x1ed, b"echo")?
+        std.sys.Fs.make_dir_all("$root/a.app")?
+        let safe: Vec<str> = [name.clone() for name in names_in(root) if MacFiles.is_safe_to_open("$root/$name")]
+        assert safe == ["a.txt"]
+    }
+}

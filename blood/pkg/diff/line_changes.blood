@@ -1,0 +1,208 @@
+/// Which lines of a text that is being edited differ from another version of it, such as the one of the last commit.
+///
+/// Every edit compares only the lines around it again, so typing in a long file costs no more than in a short one.
+namespace diff
+
+/// Lines that took the place of others: `new_count` of them from `new_start` on, for the `old_count` from `old_start`
+/// on. Lines count from 0. Without new lines the old ones were above `new_start`.
+@derive(Copy, Eq, Show) pub struct Hunk {
+    pub old_start: u64
+    pub old_count: u64
+    pub new_start: u64
+    pub new_count: u64
+}
+fn Hunk.old_end(h: Hunk) -> u64 { h.old_start + h.old_count }
+fn Hunk.new_end(h: Hunk) -> u64 { h.new_start + h.new_count }
+
+pub struct LineChanges {
+    priv base: text.Buffer
+    /// In order, with at least one equal line between two.
+    priv hunks: Vec<Hunk> = []
+    /// A part is known to have changed, but was too long to compare in an edit.
+    priv is_rough: bool = false
+}
+
+priv const CHUNK_BYTES: u64 = 4096
+/// An edit compares as many lines at once. With more, `refine` does it when there is time.
+priv const MAX_LINES_PER_EDIT: u64 = 600
+
+/// Compares two texts from the start.
+pub fn LineChanges.between(base: str, now: text.Buffer) -> LineChanges {
+    let c = LineChanges { base: text.Buffer.of(base) }
+    c.compare_all(now)
+    move c
+}
+priv fn LineChanges.compare_all(mut c: LineChanges, now: text.Buffer) {
+    c.is_rough = false
+    c.hunks = []
+    if c.is_unchanged(now) { return }
+    let hunks: Vec<Hunk> = []
+    c.compare(now, c.differing_part(now), mut hunks)
+    c.hunks = move hunks
+}
+/// The texts without most of what is equal at their starts and ends. It is quick to find, and reading lines isn't.
+priv fn LineChanges.differing_part(c: LineChanges, now: text.Buffer) -> Hunk {
+    let (old, new) = (c.base.to_str(), now.to_str())
+    let a: [u8] = old
+    let b: [u8] = new
+    let most = std.num.min(a.len(), b.len())
+    let start: u64 = 0
+    while start + CHUNK_BYTES <= most && a[start..start + CHUNK_BYTES] == b[start..start + CHUNK_BYTES] {
+        start += CHUNK_BYTES
+    }
+    let end: u64 = 0
+    while start + end + CHUNK_BYTES <= most {
+        let (i, j) = (a.len() - end - CHUNK_BYTES, b.len() - end - CHUNK_BYTES)
+        if a[i..i + CHUNK_BYTES] != b[j..j + CHUNK_BYTES] { break }
+        end += CHUNK_BYTES
+    }
+    let first = now.line_of(start)
+    let last = now.line_of(b.len() - end)
+    let after = now.line_count() - last - 1
+    Hunk {
+        old_start: first, old_count: c.base.line_count() - after - first, new_start: first, new_count: last + 1 - first
+    }
+}
+priv fn LineChanges.is_unchanged(c: LineChanges, now: text.Buffer) -> bool {
+    c.base.len() == now.len() && now.equals(c.base.to_str())
+}
+
+pub fn LineChanges.hunks(c: LineChanges) -> view Vec<Hunk> { c.hunks }
+/// Whether it is the comparison with this text. One with other line endings is the same.
+pub fn LineChanges.has_base(c: LineChanges, base: str) -> bool {
+    c.base.equals(base) || base.contains("\r") && c.base.equals(text.normalize_line_endings(base))
+}
+/// The hunk that a line is in, or whose lines are gone from above it. After the last line that also goes for those that
+/// are gone from below.
+pub fn LineChanges.hunk_at(c: LineChanges, line: u64, line_count: u64) -> Option<Hunk> {
+    let i = std.slice.partition_point(c.hunks, { h => h.new_end() < line || h.new_end() == line && h.new_count > 0 })
+    if i >= c.hunks.len() { return .None }
+    let h = c.hunks[i]
+    let is_below = h.new_count == 0 && h.new_start == line_count && line + 1 == line_count
+    if h.new_start <= line || is_below { .Some(h) } else { .None }
+}
+/// Whether any of the lines `from` to `to`, or the place between two of them, changed.
+pub fn LineChanges.has_change_in(c: LineChanges, from: u64, to: u64) -> bool {
+    let i = std.slice.partition_point(c.hunks, { h => h.new_end() < from })
+    i < c.hunks.len() && c.hunks[i].new_start <= to
+}
+/// The lines that a hunk replaced, without the last line break.
+pub fn LineChanges.old_text(c: LineChanges, h: Hunk) -> str {
+    if h.old_count == 0 { return "" }
+    c.base.slice(c.base.line_start(h.old_start), c.base.line_end(h.old_end() - 1))
+}
+/// The edit that puts the old lines of a hunk back.
+pub fn LineChanges.edit_to_revert(c: LineChanges, h: Hunk, now: text.Buffer) -> text.Edit {
+    let lines = now.line_count()
+    let with = c.old_text(h)
+    if h.new_end() < lines {
+        // Whole lines, with their breaks.
+        if h.old_count > 0 { with.push("\n") }
+        return text.Edit { lo: now.line_start(h.new_start), hi: now.line_start(h.new_end()), with: move with }
+    }
+    // The last line has no break after it, so the one before goes or comes with it.
+    if h.new_start == 0 { return text.Edit { lo: 0, hi: now.len(), with: move with } }
+    let lo = now.line_end(h.new_start - 1)
+    text.Edit { lo, hi: now.len(), with: if h.old_count > 0 { "\n$with" } else { "" } }
+}
+
+/// Follows edits that were made one after another. `now` is the text after all of them.
+pub fn LineChanges.edited(mut c: LineChanges, now: text.Buffer, edits: [text.LineEdit]) {
+    let touched: Vec<bool> = Vec.filled(c.hunks.len(), false)
+    let edited_lines: u64 = 0
+    for e in edits {
+        c.move_hunks(e, mut touched)
+        edited_lines += e.removed_lines + e.added_lines + 1
+    }
+    if c.is_unchanged(now) {
+        c.hunks = []
+        c.is_rough = false
+        return
+    }
+    let hunks: Vec<Hunk> = []
+    for i in 0..c.hunks.len() {
+        let h = c.hunks[i]
+        if !touched[i] {
+            hunks.push(h)
+        } else if h.old_count + h.new_count <= std.num.max(MAX_LINES_PER_EDIT, edited_lines * 2) {
+            c.compare(now, h, mut hunks)
+        } else {
+            hunks.push(h)
+            c.is_rough = true
+        }
+    }
+    c.hunks = move hunks
+}
+/// Makes one hunk of the lines of an edit and the hunks that touch them, and moves those after it along.
+priv fn LineChanges.move_hunks(mut c: LineChanges, e: text.LineEdit, mut touched: Vec<bool>) {
+    let (from, to) = (e.line, e.line + e.removed_lines + 1)
+    let first = std.slice.partition_point(c.hunks, { h => h.new_end() < from })
+    let end = std.slice.partition_point(c.hunks, { h => h.new_start <= to })
+    let (old_from, old_to, new_from, new_to) = if first < end {
+        let (a, b) = (c.hunks[first], c.hunks[end - 1])
+        let (new_from, new_to) = (std.num.min(from, a.new_start), std.num.max(to, b.new_end()))
+        (a.old_start - (a.new_start - new_from), b.old_end() + (new_to - b.new_end()), new_from, new_to)
+    } else {
+        // As far apart as after the hunk before.
+        let (old, new): (u64, u64) = if first > 0 {
+            (c.hunks[first - 1].old_end(), c.hunks[first - 1].new_end())
+        } else { (0, 0) }
+        (from - new + old, to - new + old, from, to)
+    }
+    let merged = Hunk {
+        old_start: old_from, old_count: old_to - old_from, new_start: new_from
+        new_count: new_to - new_from + e.added_lines - e.removed_lines
+    }
+    let hunks: Vec<Hunk> = Vec.with_capacity<Hunk>(c.hunks.len() + 1)
+    let marks: Vec<bool> = Vec.with_capacity<bool>(c.hunks.len() + 1)
+    for i in 0..first {
+        hunks.push(c.hunks[i])
+        marks.push(touched[i])
+    }
+    hunks.push(merged)
+    marks.push(true)
+    for i in end..c.hunks.len() {
+        let h = c.hunks[i]
+        hunks.push(Hunk { new_start: h.new_start + e.added_lines - e.removed_lines, ..h })
+        marks.push(touched[i])
+    }
+    c.hunks = move hunks
+    touched = move marks
+}
+
+/// Whether a part is only roughly compared. `refine` compares it, once nobody types.
+pub fn LineChanges.is_rough(c: LineChanges) -> bool { c.is_rough }
+pub fn LineChanges.refine(mut c: LineChanges, now: text.Buffer) { if c.is_rough { c.compare_all(now) } }
+
+priv const LOW_HALF: u64 = 0xffff_ffff
+/// Compares the lines of a hunk, and adds the hunks that are in it.
+priv fn LineChanges.compare(c: LineChanges, now: text.Buffer, h: Hunk, mut out: Vec<Hunk>) {
+    let old = line_hashes(c.base, h.old_start, h.old_count)
+    let new = line_hashes(now, h.new_start, h.new_count)
+    // Half of a hash finds the pairs, and all of it tells whether they are equal.
+    let pairs = matches([(x & LOW_HALF).to_u32() for x in old], [(x & LOW_HALF).to_u32() for x in new], MAX_CHANGES)
+    pairs.push((old.len(), new.len()))
+    let (i, j): (u64, u64) = (0, 0)
+    for (p, q) in pairs {
+        if p < old.len() && old[p] != new[q] { continue }
+        if i < p || j < q {
+            out.push(Hunk {
+                old_start: h.old_start + i, old_count: p - i, new_start: h.new_start + j, new_count: q - j
+            })
+        }
+        i = p + 1
+        j = q + 1
+    }
+}
+/// A number for each of these lines, the same for equal ones and, but for a rare accident, only for those.
+priv fn line_hashes(b: text.Buffer, from: u64, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(count)
+    if count == 0 { return move out }
+    b.each_line(from) { _line, words =>
+        let hasher = std.hash.WyHash.new(0)
+        hasher.update(words)
+        out.push(hasher.finish())
+        out.len() < count
+    }
+    move out
+}

@@ -1,0 +1,89 @@
+/// `git for-each-ref`.
+namespace git.server.repository.parsing
+
+/// The fields for `--format`. A line feed follows the last one of each ref.
+priv const REF_FIELDS: [str; 10] = [
+    "refname", "objectname", "*objectname", "symref", "HEAD", "upstream", "upstream:track,nobracket", "creatordate:unix"
+    "contents:subject", "push:remotename"
+]
+
+/// A remote from the settings of the repository.
+@derive(Eq) pub struct RemoteConfig { pub name: str, pub url: str }
+
+pub fn refs_format() -> str { std.text.join(["%($f)%00" for f in REF_FIELDS], "") }
+
+/// The current branch comes first, and then the newest. Nothing when it can't be parsed.
+pub fn parse_refs(d: [u8], remotes: Vec<RemoteConfig>) -> Option<git.shared.repository.Refs> {
+    let known = [git.shared.repository.Remote { name: r.name.clone(), url: r.url.clone() } for r in remotes]
+    let out = git.shared.repository.Refs { remotes: move known }
+    let at: u64 = 0
+    while at + 1 < d.len() {
+        let name = path_of(next_field(d, mut at)).replace("\n", "")
+        let (id, peeled, points) = (next_text(d, mut at), next_text(d, mut at), next_text(d, mut at))
+        let (head, follows, far) = (next_text(d, mut at), path_of(next_field(d, mut at)), next_text(d, mut at))
+        let (when, subject, sends_to) = (parse_time(next_text(d, mut at)), next_text(d, mut at), next_text(d, mut at))
+        // "origin/HEAD" only says which branch is the default one.
+        if !points.is_empty() { continue }
+        let b = git.shared.repository.Branch {
+            name: "", commit: git.shared.repository.Oid { hex: id.clone() }, is_head: head == "*",
+            upstream: parse_upstream(follows, far)?, time: when
+            subject: subject.clone(), push_remote: sends_to
+        }
+        if (try std.text.strip_prefix(name, "refs/heads/")) is .Ok(short) {
+            b.name = short
+            out.branches.push(move b)
+        } else if (try std.text.strip_prefix(name, "refs/tags/")) is .Ok(short) {
+            let own: Option<git.shared.repository.Oid> = if peeled.is_empty() { .None } else {
+                .Some(git.shared.repository.Oid { hex: id })
+            }
+            let to = if peeled.is_empty() { b.commit } else { git.shared.repository.Oid { hex: peeled } }
+            out.tags.push(
+                git.shared.repository.Tag { name: short, commit: to, time: when, subject, tag_object: own }
+            )
+        } else if (try std.text.strip_prefix(name, "refs/remotes/")) is .Ok(short) {
+            add_remote_branch(mut out.remotes, short, move b)
+        }
+    }
+    out.branches.sort_by { a, b => if a.is_head { .Less } else if b.is_head { .Greater } else {
+        compare_newest_first(a.time, b.time, a.name, b.name)
+    } }
+    out.tags.sort_by { a, b => compare_newest_first(a.time, b.time, a.name, b.name) }
+    .Some(move out)
+}
+priv fn compare_newest_first(a: i64, b: i64, first: str, second: str) -> std.Ordering {
+    if a == b { std.Ord.cmp(first, second) } else { std.Ord.cmp(b, a) }
+}
+/// Names of remotes can have a "/", so the longest match counts.
+priv fn add_remote_branch(
+    mut remotes: Vec<git.shared.repository.Remote>, name: str, move b: git.shared.repository.Branch
+) {
+    let best: Option<u64> = .None
+    for i in 0..remotes.len() {
+        let longer = if best is .Some(j) { remotes[i].name.len() > remotes[j].name.len() } else { true }
+        if longer && name.starts_with("${remotes[i].name}/") { best = .Some(i) }
+    }
+    let at = best ?? {
+        remotes.push(git.shared.repository.Remote { name: name.split("/")[0].clone(), url: "" })
+        remotes.len() - 1
+    }
+    let start = std.num.min(remotes[at].name.len() + 1, name.len())
+    b.name = name[start..name.len()].clone()
+    remotes[at].branches.push(move b)
+}
+/// "ahead 1, behind 2", "gone", or nothing when both are the same. The outer nothing is for counts that can't be
+/// parsed.
+priv fn parse_upstream(follows: str, far: str) -> Option<Option<git.shared.repository.Upstream>> {
+    if follows.is_empty() { return .Some(.None) }
+    let t = git.shared.repository.Upstream { name: short_name(follows), is_gone: far == "gone" }
+    for part in far.split(", ") {
+        if (try std.text.strip_prefix(part, "ahead ")) is .Ok(n) { t.ahead = parse_count(n)? }
+        if (try std.text.strip_prefix(part, "behind ")) is .Ok(n) { t.behind = parse_count(n)? }
+    }
+    .Some(.Some(move t))
+}
+fn short_name(name: str) -> str {
+    for start in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+        if (try std.text.strip_prefix(name, start)) is .Ok(short) { return short.clone() }
+    }
+    name.clone()
+}

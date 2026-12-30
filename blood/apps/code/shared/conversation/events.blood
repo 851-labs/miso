@@ -1,0 +1,204 @@
+/// How what a harness reports changes the conversation. No view and no process takes part in these decisions.
+namespace miso_code.shared.conversation
+
+/// What a harness reports while a turn runs. `id` names an item of the turn, so that a later event can go on with it.
+@derive(Eq) pub enum Event {
+    /// More of a text that the agent writes.
+    Delta { id: str, more: str }
+    /// All of a text. It takes the place of what `Delta` gave.
+    Text { id: str, text: str }
+    /// A call as it stands now.
+    Call { id: str, call: ToolCall }
+    Compaction { id: str, now: Compaction }
+    Status(str)
+    /// Whether Miso Code still reads the folder, for which the agent waits.
+    ReadingFolder(bool)
+    /// The files of the message that began the turn, as they are kept with the chat.
+    FilesStored(Vec<Attachment>)
+    /// The work is done, and what the agent writes from here on is its answer.
+    Answering
+    /// The agent has this message of the queue, and goes on with it.
+    SteerAccepted(u64)
+    /// It can't have it while this turn runs.
+    SteerDeclined(u64)
+    Finished
+    Failed(str)
+}
+
+/// The person said something, and the agent begins. `now` is in seconds.
+pub fn Conversation.begin_turn(mut c: Conversation, message: Message, now: u64) {
+    let _ = c.add_block(.Prompt(message.text.clone()))
+    let last = c.entries.len() - 1
+    c.entries[last].files = message.files.clone()
+    c.entries[last].turn = .Some(TurnRecord { outcome: .Running, started_at: .Some(now) })
+    c.phase = .Working
+}
+/// The agent begins by itself, as something in the background has ended. `reason` says what.
+pub fn Conversation.begin_own_turn(mut c: Conversation, reason: str, now: u64) {
+    let _ = c.add_block(.Status(reason.clone()))
+    let last = c.entries.len() - 1
+    c.entries[last].turn = .Some(TurnRecord { outcome: .Running, started_at: .Some(now) })
+    c.phase = .Working
+}
+/// Where the current turn begins.
+pub fn Conversation.turn_start(c: Conversation) -> Option<u64> {
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        if c.entries[i].starts_turn() { return .Some(i) }
+    }
+    .None
+}
+
+/// Nothing changes a turn that has ended: what a harness says late is about a turn that the person stopped.
+pub fn Conversation.apply_event(mut c: Conversation, move event: Event, now: u64) {
+    if !(c.phase is .Working) { return }
+    match move event {
+        .Delta { id, more } => {
+            if more.is_empty() { return }
+            c.dismiss_compaction()
+            c.append_text(id, more)
+        }
+        .Text { id, text } => {
+            c.dismiss_compaction()
+            if !text.is_empty() { c.set_block(id, .Reply(move text)) }
+        }
+        .Call { id, call } => {
+            c.dismiss_compaction()
+            // A call that is only told once more isn’t new work.
+            if c.entry_index(id) is .None { c.set_answering(false, now) }
+            c.set_block(id, .Call(move call))
+        }
+        .Compaction { id, now: state } => {
+            if state is .Running { c.dismiss_compaction() }
+            c.set_block(id, .Compaction(state))
+        }
+        .FilesStored(files) => if c.turn_start() is .Some(i) {
+            c.mark_changed(i)
+            c.entries[i].files = move files
+            c.revision += 1
+        }
+        .SteerAccepted(id) => if c.queue.index_of(id) is .Some(i) {
+            let message = c.queue.messages[i].message.clone()
+            let _ = c.queue.remove(id)
+            c.dismiss_compaction()
+            c.set_answering(false, now)
+            let _ = c.add_block(.Steer(move message.text))
+            let last = c.entries.len() - 1
+            c.entries[last].files = move message.files
+        }
+        .SteerDeclined(id) => {
+            c.mark_changed(c.entries.len())
+            c.queue.return_to_queue(id)
+        }
+        .ReadingFolder(is_reading) => if c.turn_start() is .Some(i) && c.entries[i].turn is .Some(t) {
+            c.mark_changed(i)
+            c.entries[i].turn = .Some(TurnRecord { is_reading_folder: is_reading, ..t.clone() })
+            c.revision += 1
+        }
+        .Status(words) => { let _ = c.add_block(.Status(move words)) }
+        .Answering => c.set_answering(true, now)
+        .Finished => c.finish_turn(.Completed, now)
+        .Failed(reason) => {
+            c.finish_turn(.Failed, now)
+            c.phase = .Failed(move reason)
+        }
+    }
+}
+/// The person stopped the turn.
+pub fn Conversation.stop_turn(mut c: Conversation, now: u64) {
+    if !(c.phase is .Working) { return }
+    let notice = c.add_block(.Status("Stopped"))
+    c.finish_turn(.Stopped { notice_entry_id: notice }, now)
+}
+
+priv fn Conversation.set_answering(mut c: Conversation, is_answer: bool, now: u64) {
+    let .Some(start) = c.turn_start() else { return }
+    let .Some(record) = c.entries[start].turn.clone() else { return }
+    if is_answer == (record.outcome is .Answering) { return }
+    record.set_answering(is_answer, now)
+    c.mark_changed(start)
+    c.entries[start].turn = .Some(move record)
+    c.revision += 1
+}
+/// Closes the current turn's record. What still ran in it doesn't any more.
+priv fn Conversation.finish_turn(mut c: Conversation, move outcome: Outcome, now: u64) {
+    c.dismiss_compaction()
+    c.mark_changed(c.entries.len())
+    c.phase = .Idle
+    c.revision += 1
+    c.queue.on_turn_ended(outcome)
+    let .Some(start) = c.turn_start() else { return }
+    c.mark_changed(start)
+    let left = if outcome is .Completed { ToolState.Completed } else { ToolState.Interrupted }
+    for i in start..c.entries.len() {
+        if c.entries[i].block is .Call(call) && call.state is .Running {
+            c.entries[i].block = .Call(ToolCall { state: left, ..call.clone() })
+        }
+    }
+    let .Some(record) = c.entries[start].turn.clone() else { return }
+    record.finish(move outcome, now)
+    record.is_reading_folder = false
+    c.entries[start].turn = .Some(move record)
+}
+
+/// The entry of this turn that has the item. IDs may repeat in another turn.
+priv fn Conversation.entry_index(c: Conversation, id: str) -> Option<u64> {
+    let start = c.turn_start() ?? 0
+    let i = c.entries.len()
+    while i > start {
+        i -= 1
+        if c.entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+/// What is there keeps its place. A call never moves to the end when it completes.
+priv fn Conversation.set_block(mut c: Conversation, id: str, move block: Block) {
+    let .Some(i) = c.entry_index(id) else {
+        c.add_block_with_id(id, move block)
+        return
+    }
+    if c.entries[i].block == block { return }
+    let grows = i + 1 == c.entries.len() && c.entries[i].block is .Reply(_) && block is .Reply(_)
+    c.mark_changed(i)
+    c.entries[i].block = move block
+    if !grows { c.revision += 1 }
+}
+priv fn Conversation.append_text(mut c: Conversation, id: str, more: str) {
+    let .Some(i) = c.entry_index(id) else {
+        c.add_block_with_id(id, .Reply(more.clone()))
+        return
+    }
+    let last = i + 1 == c.entries.len()
+    if last && c.entries[i].block is .Reply(text) { c.mark_last_text_growing(text.len()) } else { c.mark_changed(i) }
+    // Out and in again, so that it grows in place instead of being copied for every word.
+    if move std.mem.replace(mut c.entries[i].block, Block.Reply("")) is .Reply(text) {
+        text.push(more)
+        c.entries[i].block = .Reply(move text)
+    }
+    if !last { c.revision += 1 }
+}
+
+/// The notice goes away as soon as the agent does something else.
+priv fn Conversation.dismiss_compaction(mut c: Conversation) {
+    if c.entries.is_empty() { return }
+    let last = c.entries.len() - 1
+    if c.entries[last].block is .Compaction(.Running) {
+        c.mark_changed(last)
+        c.entries[last].block = .Compaction(.Dismissed)
+        c.revision += 1
+    }
+}
+
+test "a turn says that the folder is read, until that or the turn is over" {
+    let c = Conversation { id: .new("a") }
+    c.begin_turn(Message { text: "Hi" }, 1)
+    c.apply_event(.ReadingFolder(true), 1)
+    assert c.entries[0].turn is .Some(t) && t.is_reading_folder && t.is_running()
+    c.apply_event(.ReadingFolder(false), 2)
+    assert c.entries[0].turn is .Some(t) && !t.is_reading_folder
+    c.apply_event(.ReadingFolder(true), 2)
+    c.stop_turn(3)
+    c.apply_event(.ReadingFolder(true), 4)
+    assert c.entries[0].turn is .Some(t) && !t.is_reading_folder && !t.is_running()
+}

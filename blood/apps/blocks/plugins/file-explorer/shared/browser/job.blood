@@ -1,0 +1,309 @@
+/// What can be done with files. Everything is a job with a request id: it tells how far it is, may ask, and ends with
+/// `JobFinished`. Nothing in here can overwrite: what is in the way is asked about.
+namespace file_explorer.shared.browser
+
+/// What a job does.
+@derive(Eq, bind.Pack) pub enum FileAction {
+    /// Into the folder `into`. In the folder where they are already, copies get names of their own.
+    Copy { items: Vec<str>, into: str }
+    Move { items: Vec<str>, into: str }
+    Duplicate(Vec<str>)
+    Alias { items: Vec<str>, into: str }
+    /// One archive beside the first item.
+    Compress(Vec<str>)
+    /// An empty name is "untitled folder". `items` moves into it.
+    NewFolder { into: str, name: str, items: Vec<str> }
+    /// Paths and their new names on the disk. All of them or none, so that two can change places.
+    Rename(Vec<(str, str)>)
+    Trash(Vec<str>)
+    PutBack(Vec<str>)
+    Tag(Vec<TagChange>)
+    Lock { items: Vec<str>, on: bool }
+    /// Their titles leave the extension out, or show it. Their names stay.
+    HideExtension { items: Vec<str>, on: bool }
+    /// Another comment instead of `was`, which the person had before them. An empty one goes.
+    Comment { path: str, text: str, was: str }
+    /// A new file of the app's own, like a smart folder. If the name is taken, it gets the next free one.
+    Write { into: str, name: str, bytes: Vec<u8> }
+    /// Other contents for the file that somebody saw with this `version`. What it was goes to the Trash.
+    Rewrite { path: str, id: FileId, version: u64, bytes: Vec<u8> }
+    /// Takes back a finished job. That is a job like any other, so taking it back in turn is Redo.
+    Undo(core.RequestId)
+}
+/// What one file gets and loses. Its other tags stay, also those that it got since it was looked at.
+@derive(Eq, bind.Pack) pub struct TagChange { pub path: str, pub add: Vec<Tag> = [], pub remove: Vec<str> = [] }
+/// From the tags that it had to those that it should have.
+pub fn TagChange.diff(path: str, old: Vec<Tag>, new: Vec<Tag>) -> TagChange {
+    TagChange {
+        path: path.clone(), add: [t.clone() for t in new if !old.contains(t)]
+        remove: [t.name.clone() for t in old if !new.any({ n => n.name == t.name })]
+    }
+}
+pub fn TagChange.adding(path: str, add: Vec<Tag>) -> TagChange { TagChange { path: path.clone(), add: add.clone() } }
+/// All that it has then. One with another color takes the place of the old one.
+fn TagChange.apply_to(r: TagChange, had: Vec<Tag>) -> Vec<Tag> {
+    let more = [t.clone() for t in r.add if !had.contains(t)]
+    let out = [t.clone() for t in had if !r.remove.contains(t.name) && !more.any({ new => new.name == t.name })]
+    out.append_move(more)
+    out
+}
+
+/// What the person had before them at a path. By the time of the work something else can be there.
+@derive(Eq, bind.Pack) pub struct FileVersion {
+    pub path: str
+    pub id: FileId
+    /// As in `Item`, so another one if it was written since.
+    pub version: u64 = 0
+}
+pub fn FileVersion.of(i: Item) -> FileVersion { FileVersion { path: i.path.clone(), id: i.id, version: i.version } }
+/// Whether it is still that, with the same in it. What is in a folder can be different.
+pub fn FileVersion.matches(s: FileVersion, i: Item) -> bool {
+    s.id == i.id && (i.kind.is_folder_like() || s.version == i.version)
+}
+
+/// What the person agreed to lose, in an alert that named it. There is no other way to make one.
+/// What was changed or came to one of these paths since the alert stays. Of a folder only a change right in it counts:
+/// nobody sees that a file deeper inside is another one.
+@derive(Eq, bind.Pack) pub struct ConfirmedDeletion { priv files: Vec<FileVersion>, priv is_empty_trash: bool = false }
+pub fn ConfirmedDeletion.of(items: Vec<Item>) -> ConfirmedDeletion {
+    ConfirmedDeletion { files: [FileVersion.of(i) for i in items] }
+}
+/// For an alert that named the Trash, with all that is right in it. Locked things go too. Nothing else does.
+pub fn ConfirmedDeletion.all_of_trash(items: Vec<Item>) -> ConfirmedDeletion {
+    ConfirmedDeletion { is_empty_trash: true, ..ConfirmedDeletion.of(items) }
+}
+pub fn ConfirmedDeletion.is_trash(d: ConfirmedDeletion) -> bool { d.is_empty_trash }
+/// As it was when the alert came.
+pub fn ConfirmedDeletion.versions(d: ConfirmedDeletion) -> Vec<FileVersion> { d.files.clone() }
+pub fn ConfirmedDeletion.paths(d: ConfirmedDeletion) -> Vec<str> { [one.path.clone() for one in d.files] }
+
+/// The files that it is about, and the folder that they go to. One that was made of other paths has them from there.
+pub fn FileAction.affected_paths(w: FileAction) -> Vec<str> {
+    let (all, into): (Vec<str>, Option<str>) = match w {
+        .Copy { items, into } | .Move { items, into } | .Alias { items, into }
+        | .NewFolder { items, into, .. } => (items.clone(), .Some(into.clone()))
+        .Duplicate(items) | .Compress(items) | .Trash(items) | .PutBack(items) | .Lock { items, .. }
+        | .HideExtension { items, .. } => (items.clone(), .None)
+        .Rename(names) => ([from.clone() for (from, _) in names], .None)
+        .Tag(all) => ([r.path.clone() for r in all], .None)
+        .Comment { path, .. } | .Rewrite { path, .. } => ([path.clone()], .None)
+        .Write { into, .. } => ([], .Some(into.clone()))
+        .Undo(_) => ([], .None)
+    }
+    if into is .Some(folder) { all.push(folder) }
+    all
+}
+
+/// Something is in the way. The job waits for `Jobs.answer_conflict`.
+@derive(Eq, bind.Pack) pub struct Conflict {
+    pub incoming: Item
+    pub existing: Item
+    /// Both are folders.
+    pub can_merge: bool
+    /// How many that are known by now will ask the same, for "Do the same". None if a file and a folder are in each
+    /// other's way: that is always asked.
+    pub remaining_count: u64
+}
+/// What is in the way of what.
+@derive(Copy, Eq, Show) pub enum ConflictType { Files, Folders, FileAndFolder }
+pub fn ConflictType.between(incoming: Item, existing: Item) -> ConflictType {
+    let (new, old) = (incoming.kind is .Folder, existing.kind is .Folder)
+    if new != old { .FileAndFolder } else if new { .Folders } else { .Files }
+}
+/// What "Do the same" was said to in a job. An answer about files says nothing about folders.
+pub struct RememberedChoices { pub files: Option<ConflictChoice> = .None, pub folders: Option<ConflictChoice> = .None }
+/// The answer that was given for all of these. A file and a folder in each other's way are always asked about.
+pub fn RememberedChoices.choice_for(a: RememberedChoices, m: ConflictType) -> Option<ConflictChoice> {
+    match m { .Files => a.files, .Folders => a.folders, .FileAndFolder => .None }
+}
+pub fn RememberedChoices.remember(mut a: RememberedChoices, m: ConflictType, choice: ConflictChoice) {
+    match m {
+        .Files => a.files = .Some(choice)
+        .Folders => a.folders = .Some(choice)
+        .FileAndFolder => ()
+    }
+}
+/// The answer to a `Conflict`.
+@derive(Copy, Eq, Show, std.Variants, bind.Pack) pub enum ConflictChoice {
+    /// What is there goes to the Trash, so that Undo brings it back.
+    Replace
+    KeepBoth
+    /// What is in both is asked about in turn.
+    Merge
+    Skip
+    /// What is done stays, the rest is left.
+    Stop
+}
+
+/// How far a job is. The totals grow while it still counts.
+@derive(Eq, bind.Pack) pub struct Progress {
+    pub items: u64 = 0
+    pub total_items: u64 = 0
+    pub bytes: u64 = 0
+    pub total_bytes: u64 = 0
+    /// The name of what it is at.
+    pub current_name: str = ""
+}
+/// What became of one thing. `from` is empty for something new, `to` for what is gone for good. In the Trash it has a
+/// path there. Both are the same for a file that is where it was, with other tags for example.
+@derive(Eq, bind.Pack) pub struct PathChange { pub from: str, pub to: str }
+/// Something that stayed as it was, and why.
+@derive(Eq, bind.Pack) pub struct FileError { pub path: str, pub reason: FileErrorKind }
+/// How a job ended.
+@derive(Eq, bind.Pack) pub struct Outcome {
+    pub changes: Vec<PathChange> = []
+    /// What stayed as it was. The others are done.
+    pub errors: Vec<FileError> = []
+    pub is_stopped: bool = false
+    /// `FileAction.Undo` can take it back.
+    pub can_undo: bool = false
+}
+/// Where `path` is after all of it. Nothing if it is gone for good.
+pub fn Outcome.new_path(o: Outcome, path: str) -> Option<str> {
+    for c in o.changes {
+        if c.from.is_empty() || !text_rules.is_inside(path, c.from) { continue }
+        return if c.to.is_empty() { .None } else { c.new_path(path) }
+    }
+    .Some(path.clone())
+}
+
+/// Why something can't be done or shown.
+@derive(Copy, Eq, Show, std.Variants, bind.Pack) pub enum FileErrorKind {
+    NotFound, NoPermission, WrongKind
+    /// The disk is full.
+    DiskFull
+    /// The volume can only be read.
+    ReadOnly
+    Exists, BadName
+    /// A folder can't go into itself.
+    IntoItself
+    Locked
+    /// The volume has none, and nothing was deleted.
+    NoTrash
+    /// It would have deleted something, and here nothing is.
+    DeletionForbidden
+    /// macOS keeps it to itself until the person allows it.
+    NeedsPrivacyPermission
+    /// Something on the volume is in use.
+    Busy
+    /// The volume or the server went away.
+    VolumeGone
+    /// The file is larger than the volume takes.
+    TooLarge
+    /// Another program changed it meanwhile.
+    Changed
+    /// The file has another name somewhere, and would change there too.
+    HasHardLinks
+    /// So much was asked before this that it didn't even begin.
+    TooManyRequests
+    /// It is in iCloud, and reading it would download it.
+    InCloud
+    /// Only an index knows what is written in files, and there is none here.
+    NeedsIndex
+    /// The process that has the files ended, or can't be reached. What was asked is not done, or was only a question.
+    ServerLost
+    /// It ended in the middle of a job, so nobody knows how much of that is done. It isn't tried again by itself.
+    OutcomeUnknown
+    /// The process that has the files is of another version of the app, as after an update.
+    VersionMismatch
+    Other
+}
+
+/// What one browser can take back and do again. Each keeps its own.
+@derive(Eq) pub struct UndoHistory {
+    priv done: Vec<UndoEntry> = []
+    priv undone: Vec<UndoEntry> = []
+    priv running: Option<RunningUndo> = .None
+}
+/// `title` is what the menu says after Undo: "Move of “a.txt”".
+@derive(Eq) pub struct UndoEntry { pub job: core.RequestId, pub title: str }
+@derive(Eq) priv struct RunningUndo { job: core.RequestId, title: str, is_undo: bool }
+/// How many it remembers.
+priv const MAX_UNDO_ENTRIES: u64 = 100
+
+pub fn UndoHistory.new() -> UndoHistory { UndoHistory {} }
+/// What Undo takes back next, for the menu.
+pub fn UndoHistory.undo(p: UndoHistory) -> Option<UndoEntry> { last(p.done) }
+pub fn UndoHistory.redo(p: UndoHistory) -> Option<UndoEntry> { last(p.undone) }
+priv fn last(all: Vec<UndoEntry>) -> Option<UndoEntry> {
+    if all.is_empty() { .None } else { .Some(all[all.len() - 1].clone()) }
+}
+/// A job of this browser ended.
+pub fn UndoHistory.add(mut p: UndoHistory, job: core.RequestId, title: str, o: Outcome) {
+    if !o.can_undo {
+        // The person means the last thing that they did. Undo would take back the one before that.
+        if o.changes.any({ c => c.from.is_empty() }) {
+            p.done = []
+            p.undone = []
+        }
+        return
+    }
+    p.undone = []
+    p.done.push(UndoEntry { job, title: title.clone() })
+    if p.done.len() > MAX_UNDO_ENTRIES { let _ = p.done.remove(0) catch { std.NotFound {} => return } }
+}
+/// `job` was begun to take back the last one, or without `is_undo` to do the last undone one again. No other can start
+/// until it ends.
+pub fn UndoHistory.start(mut p: UndoHistory, job: core.RequestId, is_undo: bool) {
+    let next = if is_undo { p.undo() } else { p.redo() }
+    if p.running is .None && next is .Some(d) {
+        p.running = .Some(RunningUndo { job, title: d.title, is_undo })
+    }
+}
+/// Something is being taken back or done again, so the menu offers neither.
+pub fn UndoHistory.is_running(p: UndoHistory) -> bool { p.running is .Some(_) }
+/// Whether that was the job it waited for. One that did nothing is forgotten if what it was about is gone. Otherwise it
+/// can be tried again.
+pub fn UndoHistory.finish(mut p: UndoHistory, job: core.RequestId, o: Outcome) -> bool {
+    let .Some(g) = p.running else { return false }
+    if g.job != job { return false }
+    let deed = UndoEntry { job, title: g.title.clone() }
+    let is_undo = g.is_undo
+    p.running = .None
+    if !o.can_undo && (o.is_stopped || o.errors.any({ trouble => trouble.reason != .NotFound })) { return true }
+    if is_undo { let _ = p.done.pop() catch { std.NotFound {} => return true } } else {
+        let _ = p.undone.pop() catch { std.NotFound {} => return true }
+    }
+    if o.can_undo { if is_undo { p.undone.push(move deed) } else { p.done.push(move deed) } }
+    true
+}
+
+priv fn t(n: u64) -> core.RequestId { core.RequestId.new(n) }
+test "undo and redo go back and forth, and something new ends redo" {
+    let ok = Outcome { can_undo: true }
+    let p = UndoHistory.new()
+    p.add(t(1), "Move", ok)
+    p.add(t(2), "Copy", ok)
+    p.start(t(3), true)
+    assert p.is_running() && !p.finish(t(9), ok) && p.finish(t(3), ok)
+    assert p.undo() == .Some(
+        UndoEntry { job: t(1), title: "Move" }
+    ) && p.redo() == .Some(UndoEntry { job: t(3), title: "Copy" })
+    p.start(t(4), false)
+    assert p.finish(t(4), ok) && p.undo() == .Some(UndoEntry { job: t(4), title: "Copy" }) && p.redo() is .None
+    // The Trash was emptied meanwhile.
+    p.start(t(5), true)
+    let busy = Outcome { errors: [FileError { path: "/a", reason: .NoPermission }] }
+    assert p.finish(t(5), busy) && p.undo() == .Some(UndoEntry { job: t(4), title: "Copy" })
+    p.start(t(5), true)
+    assert p.finish(t(5), Outcome {}) && p.redo() is .None && p.undo() == .Some(UndoEntry { job: t(1), title: "Move" })
+    p.start(t(6), true)
+    let _ = p.finish(t(6), ok)
+    p.add(t(7), "Rename", ok)
+    assert p.redo() is .None
+}
+test "after something new that can't be taken back, Undo offers nothing older" {
+    let p = UndoHistory.new()
+    p.add(t(1), "Move", Outcome { can_undo: true })
+    p.add(t(2), "Delete", Outcome { changes: [PathChange { from: "/a", to: "" }] })
+    p.add(t(3), "Copy", Outcome { errors: [FileError { path: "/a", reason: .DiskFull }] })
+    assert p.undo() is .Some(_)
+    p.add(t(4), "Copy", Outcome { changes: [PathChange { from: "", to: "/b" }] })
+    assert p.undo() is .None
+}
+test "paths follow what a job did" {
+    let o = Outcome { changes: [
+        PathChange { from: "/a", to: "/b/a" }, PathChange { from: "/c", to: "" }, PathChange { from: "", to: "/d" }
+    ] }
+    assert o.new_path("/a/x") == .Some("/b/a/x") && o.new_path("/c/x") is .None && o.new_path("/e") == .Some("/e")
+}

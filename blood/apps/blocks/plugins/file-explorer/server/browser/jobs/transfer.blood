@@ -1,0 +1,243 @@
+/// One thing comes to a folder, and what happens if something is in its way.
+namespace file_explorer.server.browser.jobs
+
+/// Copies or moves to a place that may be taken. Then the job asks.
+fn JobRunner.transfer(s: JobRunner, m: SharedState, mut j: Job, b: Transfer) needs {
+    std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.FileWrites,
+    file_explorer.server.browser.mac.PermanentDeletion, file_explorer.server.browser.mac.UserEnvironment, disk.FileCalls
+    disk.Trash
+} fails { file_explorer.shared.browser.FileErrorKind } {
+    let (from, to, copies) = (b.from.clone(), b.to.clone(), b.is_copy)
+    if b.parent_ids is .Some((out, into)) {
+        // A link in the place of one of them would lead elsewhere.
+        let same = file_explorer.server.browser.mac.item_at(
+            s.files, file_explorer.shared.browser.folder_of(from)
+        )?.id == out
+            && file_explorer.server.browser.mac.item_at(s.files, file_explorer.shared.browser.folder_of(to))?.id == into
+        if !same { fail file_explorer.shared.browser.FileErrorKind.Changed }
+    }
+    let coming = s.check_source(j, from)?
+    let folder = s.destination_folder(file_explorer.shared.browser.folder_of(to))?
+    if s.is_below(folder, coming.id)? { fail file_explorer.shared.browser.FileErrorKind.IntoItself }
+    if !copies && coming.flags.is_locked { fail file_explorer.shared.browser.FileErrorKind.Locked }
+    if !copies && file_explorer.server.browser.mac.FileReads.is_immovable(s.files, s.real_path(from)?) {
+        fail file_explorer.shared.browser.FileErrorKind.NoPermission
+    }
+    let found = try file_explorer.server.browser.mac.item_at(s.files, to)
+    if found is .Err(.NotFound) {
+        let done = try s.put_in_place(m, mut j, coming, to, if copies { .Copy } else { .Move })
+        // Otherwise it turned up just now.
+        if !(done is .Err(.Exists)) { return done? }
+        found = try file_explorer.server.browser.mac.item_at(s.files, to)
+    }
+    let there = found?
+    // Over a folder that it is in, it would go along to the Trash.
+    if s.is_below(s.destination_folder(file_explorer.shared.browser.folder_of(from))?, there.id)? {
+        fail file_explorer.shared.browser.FileErrorKind.IntoItself
+    }
+    let meeting = file_explorer.shared.browser.ConflictType.between(coming, there)
+    if j.remembered_choices.choice_for(meeting) is .Some(choice) {
+        return s.apply_choice(m, mut j, b, coming, there, choice)?
+    }
+    let more: u64 = 0
+    if !(meeting is .FileAndFolder) {
+        for step in j.steps {
+            if step is .Transfer(o) {
+                if is_there(o.to) && s.conflict_type(o.from, o.to) == .Some(meeting) { more += 1 }
+            }
+        }
+    }
+    let conflict = PendingConflict {
+        transfer: b.clone(), incoming: .of(coming), existing: .of(there), conflict_type: meeting
+    }
+    let question = file_explorer.shared.browser.Conflict {
+        incoming: coming, existing: there, can_merge: meeting is .Folders, remaining_count: more
+    }
+    j.state = .HasQuestion { conflict: move conflict, question: move question }
+}
+priv fn JobRunner.conflict_type(
+    s: JobRunner, from: str, to: str
+) -> Option<file_explorer.shared.browser.ConflictType> needs {
+    file_explorer.server.browser.mac.FileReads
+} {
+    let both = try {
+        (
+            file_explorer.server.browser.mac.item_at(s.files, from)?,
+            file_explorer.server.browser.mac.item_at(s.files, to)?
+        )
+    }
+    match both {
+        .Ok((coming, there)) => .Some(
+            file_explorer.shared.browser.ConflictType.between(coming, there)
+        ), .Err(_) => .None
+    }
+}
+/// The person's answer is about what they were shown. If something else is there by now, they are asked about that.
+fn JobRunner.apply_answer(
+    s: JobRunner, m: SharedState, mut j: Job, conflict: PendingConflict
+    choice: file_explorer.shared.browser.ConflictChoice
+) needs {
+    std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.FileWrites,
+    file_explorer.server.browser.mac.PermanentDeletion, file_explorer.server.browser.mac.UserEnvironment, disk.FileCalls
+    disk.Trash
+} fails { file_explorer.shared.browser.FileErrorKind } {
+    let b = conflict.transfer
+    let found = try { (s.check_source(j, b.from)?, file_explorer.server.browser.mac.item_at(s.files, b.to)?) }
+    if found is .Ok((coming, there)) && conflict.incoming.matches(coming) && conflict.existing.matches(there) {
+        return s.apply_choice(m, mut j, b, coming, there, choice)?
+    }
+    if choice is .Skip { return }
+    if choice is .Stop { return j.stop() }
+    j.remembered_choices = file_explorer.shared.browser.RememberedChoices {}
+    s.transfer(m, mut j, b)?
+}
+priv fn Job.stop(mut j: Job) {
+    j.steps = []
+    j.outcome.is_stopped = true
+}
+priv fn JobRunner.apply_choice(
+    s: JobRunner, m: SharedState, mut j: Job, b: Transfer, coming: file_explorer.shared.browser.Item,
+    there: file_explorer.shared.browser.Item
+    choice: file_explorer.shared.browser.ConflictChoice
+) needs {
+    std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.FileWrites,
+    file_explorer.server.browser.mac.PermanentDeletion, file_explorer.server.browser.mac.UserEnvironment, disk.FileCalls
+    disk.Trash
+} fails { file_explorer.shared.browser.FileErrorKind } {
+    match choice {
+        .Skip => ()
+        .Stop => j.stop()
+        .Replace => s.put_in_place(
+            m, mut j, coming, b.to, if b.is_copy { .CopyReplacing(there.id) } else { .MoveReplacing(there.id) }
+        )?
+        .KeepBoth => {
+            let folder = file_explorer.shared.browser.folder_of(b.to)
+            for _ in 0..1000 {
+                let free = free_path(folder, text_rules.file_name(b.to), .Numbered)
+                match try s.put_in_place(m, mut j, coming, free, if b.is_copy { .Copy } else { .Move }) {
+                    .Ok(_) => return
+                    .Err(.Exists) => ()
+                    .Err(why) => fail why
+                }
+            }
+            fail file_explorer.shared.browser.FileErrorKind.Exists
+        }
+        .Merge => {
+            if !(coming.kind is .Folder && there.kind is .Folder) {
+                fail file_explorer.shared.browser.FileErrorKind.WrongKind
+            }
+            let all = try { std.sys.Fs.list(b.from)? } catch {
+                std.sys.IoError { kind, .. } => fail file_explorer.server.browser.mac.fault_from_errno(
+                    disk.errno_of(kind)
+                )
+            }
+            if !b.is_copy { j.steps.push(.RemoveMergedFolder { path: b.from.clone(), id: coming.id }) }
+            let names = std.BTreeSet.new<str>()
+            if file_explorer.server.browser.mac.FileWrites.has_appledouble_files(s.files, b.from) {
+                for e in all { names.insert(e.name.clone()) }
+            }
+            for e in all {
+                // It goes with the first one.
+                if e.name.starts_with("._") && names.contains(e.name[2..e.name.len()]) { continue }
+                let to = file_explorer.shared.browser.join(b.to, e.name)
+                if e.name == DS_STORE && is_there(to) { continue }
+                let from = file_explorer.shared.browser.join(b.from, e.name)
+                let within = Option.Some((coming.id, there.id))
+                j.steps.push(.Transfer(Transfer { from, to, is_copy: b.is_copy, parent_ids: within }))
+                j.progress.total_items += 1
+            }
+        }
+    }
+}
+
+/// How something gets to its place. `…Replacing` is after the person said so.
+@derive(Copy, Eq) priv enum TransferMode {
+    Copy, CopyReplacing(file_explorer.shared.browser.FileId), Move, MoveReplacing(file_explorer.shared.browser.FileId)
+}
+/// Puts something where nothing is, or where this one file may go to the Trash.
+fn JobRunner.put_in_place(
+    s: JobRunner, m: SharedState, mut j: Job, coming: file_explorer.shared.browser.Item, to: str, mode: TransferMode
+) needs {
+    std.sys.Fs, file_explorer.server.browser.mac.FileReads, file_explorer.server.browser.mac.FileWrites,
+    file_explorer.server.browser.mac.PermanentDeletion, file_explorer.server.browser.mac.UserEnvironment, disk.FileCalls
+    disk.Trash
+} fails { file_explorer.shared.browser.FileErrorKind } {
+    let from = s.real_path(coming.path)?
+    let folder = s.destination_folder(file_explorer.shared.browser.folder_of(to))?
+    let place = file_explorer.shared.browser.join(folder, text_rules.file_name(to))
+    let copies = mode is .Copy | .CopyReplacing(_)
+    let is_far = !copies && stat_at(folder)?.dev != coming.id.disk
+    let over: Option<file_explorer.shared.browser.FileId> = match mode {
+        .CopyReplacing(id) | .MoveReplacing(id) => .Some(id)
+        .Copy | .Move => .None
+    }
+    let is_over = over is .Some(_)
+    // The same name in other capitals is no other thing.
+    let is_free = is_over || !is_there(place)
+        || (!copies && file_explorer.shared.browser.is_same_name(from, place) && id_at(s.files, place)? == coming.id)
+    if !is_free { fail file_explorer.shared.browser.FileErrorKind.Exists }
+    // The one that is there would go, or the one that moves to another disk would be deleted here.
+    if s.forbids_deletion && (is_over || is_far) { fail file_explorer.shared.browser.FileErrorKind.DeletionForbidden }
+    let ready = from.clone()
+    if copies || is_far {
+        if is_far { check_code(file_explorer.server.browser.mac.FileWrites.check_deletable(s.files, from))? }
+        if stat_at(folder)?.dev != coming.id.disk {
+            check_code(
+                file_explorer.server.browser.mac.FileWrites.check_fits(s.files, j.request_id.number, from, folder)
+            )?
+        }
+        ready = s.temporary_path(m, mut j, folder)?
+        let copied = [file_explorer.server.browser.mac.CopyCount {}]
+        m.store.with { mut a => a.state.queue.update_progress(j) }
+        let code = file_explorer.server.browser.mac.FileWrites.copy(
+            s.files, j.request_id.number, from, ready, mut copied
+        )
+        if code == 0 && is_far { code = file_explorer.server.browser.mac.FileWrites.check(s.files, from, ready) }
+        if code != 0 {
+            s.delete_temporary(j, ready)
+            fail file_explorer.server.browser.mac.fault_from_errno(code)
+        }
+        j.progress.bytes += copied[0].bytes
+        j.progress.items += copied[0].items
+        j.progress.current_copy = CopyProgress {}
+    } else { j.progress.items += 1 }
+    let replaced: Result<(), file_explorer.shared.browser.FileErrorKind> = match over {
+        .Some(id) => try s.trash(m, mut j, to, id)
+        .None => .Ok(())
+    }
+    let mover = if copies || is_far { disk.ExpectedFile.Any } else { file_explorer.server.browser.mac.only(coming.id) }
+    let done = if replaced is .Ok(_) { try s.move_to(mover, ready, place) } else { replaced }
+    if done is .Err(why) {
+        if copies || is_far { s.delete_temporary(j, ready) }
+        if is_over && replaced is .Ok(_) { s.restore_replaced(mut j, to) }
+        fail why
+    }
+    if copies {
+        s.record_created(mut j, to)?
+        return check_code(file_explorer.server.browser.mac.FileWrites.copy_metadata(s.files, from, place))?
+    }
+    if is_far {
+        // It is there and complete. What can't go here stays, and so does the copy.
+        let left = file_explorer.server.browser.mac.FileWrites.copy_metadata(s.files, from, place)
+        if left == 0 {
+            left = file_explorer.server.browser.mac.delete_permanently(
+                s.files, j.request_id, .MovedToOtherDisk { from, to: place, id: coming.id }
+            )
+        }
+        if left != 0 {
+            j.add_change("", to)
+            fail file_explorer.server.browser.mac.fault_from_errno(left)
+        }
+    }
+    let id = file_explorer.server.browser.mac.item_at(s.files, to)?.id
+    j.add_change(coming.path, to)
+    j.undo_steps.push(.Moved { from: coming.path.clone(), to: to.clone(), id })
+}
+/// A temporary file of ours that nobody wants. If it can't go now, it goes when the app starts again.
+fn JobRunner.delete_temporary(s: JobRunner, j: Job, part: str) needs {
+    file_explorer.server.browser.mac.FileWrites, file_explorer.server.browser.mac.UserEnvironment,
+    file_explorer.server.browser.mac.PermanentDeletion
+} {
+    // Without a request id: that of a stopped job would stop this too.
+    let _ = file_explorer.server.browser.mac.delete_permanently(s.files, .new(0), .Temporary(part.clone()))
+}

@@ -1,0 +1,173 @@
+/// The program that has the turns of all chats of a harness. Each turn hears it for itself, from where its output ended
+/// when the turn began, and leaves out what is about other chats. See `docs/AGENT_PROCESSES.md`.
+namespace miso_code.server.turns
+
+/// How often the last one to leave looks whether somebody else came.
+priv const KEEP_INTERVAL_MS: i64 = 200
+
+linear enum JoinResult {
+    Joined(OpenAgent)
+    /// Why there is no program.
+    Failed(str)
+    /// This server ends.
+    Detached
+}
+/// Gives the turn the program of its harness, and starts that if there is none.
+fn join_shared_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    turn: miso_code.server.state.TurnJob
+) -> JoinResult needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
+    std.sys.Random, std.tasks.Tasks, miso_code.server.state.Signals
+    miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
+} {
+    let (harness, title) = (turn.request.harness, turn.request.harness.title())
+    if turn.program.is_empty() { return .Failed("$title isn’t installed on this Mac.") }
+    let data = writer.with { p => p.data_folder() }
+    let launch = launch_identity(turn)
+    let new_name = new_uuid()
+    // Other programs of the person could use a server without one.
+    let has_server = miso_code.server.harness.transport(harness) is .Http
+    let new_password = if has_server { miso_code.server.opencode_http.new_password() ?? "" } else { "" }
+    if new_name.is_empty() || has_server && new_password.is_empty() {
+        return .Failed("$title can’t be given a name.")
+    }
+    loop {
+        let (name, password) = match miso_code.server.state.use_shared_agent(
+            server, turn.chat, harness, launch, new_name, new_password
+        ) {
+            .Start => return start_shared_agent(server, data, turn, new_name, new_password)
+            .Wait => {
+                std.tasks.sleep(std.time.millis(5)) ?? return .Detached
+                continue
+            }
+            .Join { name, password } => (name, password)
+        }
+        match move (try miso_code.server.agent_process.join(turn_folder(data, name))) {
+            .Ok(process) => {
+                let agent = OpenAgent {
+                    name, process: move process, harness, chat: turn.chat.clone(), folder: turn.request.folder.clone()
+                    session: turn.request.session.clone(), password
+                }
+                let output_size = agent.process.output_size()
+                // Where a server is, is the first that its program says.
+                agent.bytes_read = if has_server { 0 } else { output_size }
+                if output_size < MAX_OUTPUT_BYTES { return .Joined(move agent) }
+                leave_broken_agent(server, writer, move agent)
+            }
+            .Err(_) => leave_missing_agent(server, data, name, turn.chat)
+        }
+    }
+}
+priv fn start_shared_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, data: str, turn: miso_code.server.state.TurnJob
+    name: str, password: str
+) -> JoinResult needs {
+    std.sys.Clock, std.sys.Fs, miso_code.server.agent_process.SupervisorLauncher
+} {
+    let request = turn.request
+    let launch = miso_code.server.harness.launch(request)
+    let env = turn.env.clone()
+    if !password.is_empty() { env.push(miso_code.server.opencode_http.password_env(password)) }
+    // Each turn says where it works.
+    let program = miso_code.server.agent_process.Program {
+        path: turn.program.clone(), args: launch.args.clone(), env: .Some(move env), folder: data.clone()
+    }
+    match move (try miso_code.server.agent_process.start(turn_folder(data, name), launch.first_input, program)) {
+        .Ok(process) => {
+            miso_code.server.state.mark_shared_agent_ready(server, name)
+            .Joined(OpenAgent {
+                name: name.clone(), process: move process, harness: request.harness, chat: turn.chat.clone()
+                folder: request.folder.clone(), session: request.session.clone(), password: password.clone()
+                is_unused: true
+            })
+        }
+        .Err(e) => {
+            leave_missing_agent(server, data, name, turn.chat)
+            .Failed("${request.harness.title()} can’t be started: ${e.reason}")
+        }
+    }
+}
+/// The chat has nothing more there. If it was the last one, the caller goes on with `keep_shared_agent`.
+fn leave_shared_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, move agent: OpenAgent, is_broken: bool
+) -> AgentState needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if miso_code.server.state.leave_shared_agent(server, agent.name, agent.chat, is_broken) {
+        let agent = move agent
+        agent.close_event_stream()
+        return .Shared(move agent)
+    }
+    OpenAgent.close(move agent)
+    .Gone
+}
+/// The same for one that nobody can use any more. If nobody else is there, it ends at once.
+fn leave_broken_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    move agent: OpenAgent
+) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
+    std.tasks.Tasks, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
+} {
+    if miso_code.server.state.leave_shared_agent(server, agent.name, agent.chat, true)
+        && miso_code.server.state.next_shared_agent_step(server, agent.name) is .End {
+        end_shared_agent(server, writer, move agent)
+    } else { OpenAgent.close(move agent) }
+}
+/// The same for one of which there is no process.
+fn leave_missing_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, data: str, name: str, chat: str
+) needs { std.sys.Clock, std.sys.Fs } {
+    if miso_code.server.state.leave_shared_agent(server, name, chat, true)
+        && miso_code.server.state.next_shared_agent_step(server, name) is .End {
+        miso_code.server.agent_process.remove_folder(turn_folder(data, name))
+        miso_code.server.state.remove_shared_agent(server, name)
+    }
+}
+/// Waits with a program that no chat uses, until one does or its time is over.
+fn keep_shared_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    move agent: OpenAgent
+) -> AgentState needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
+    std.tasks.Tasks, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
+} {
+    let agent = move agent
+    loop {
+        match miso_code.server.state.next_shared_agent_step(server, agent.name) {
+            .Leave => {
+                OpenAgent.close(move agent)
+                return .Gone
+            }
+            .End => {
+                end_shared_agent(server, writer, move agent)
+                return .Gone
+            }
+            .Wait => {}
+        }
+        if agent.process.has_exited() {
+            leave_broken_agent(server, writer, move agent)
+            return .Gone
+        }
+        if (try std.tasks.sleep(std.time.millis(KEEP_INTERVAL_MS))) is .Err(_) {
+            OpenAgent.close(move agent)
+            return .Detached
+        }
+    }
+}
+priv fn end_shared_agent(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
+    move agent: OpenAgent
+) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
+    std.tasks.Tasks, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
+} {
+    let agent = move agent
+    end_agent(mut agent, false)
+    let name = agent.name.clone()
+    OpenAgent.close(move agent)
+    // A chat that couldn't be written still names it. The next server removes it then.
+    if save_changed_chats(server, writer).is_empty() {
+        miso_code.server.agent_process.remove_folder(turn_folder(writer.with({ p => p.data_folder() }), name))
+    }
+    miso_code.server.state.remove_shared_agent(server, name)
+}

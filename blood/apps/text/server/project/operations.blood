@@ -1,0 +1,171 @@
+/// Renaming, making and deleting in the open project. Nothing here ever takes the place of something else.
+namespace miso_text.server.project
+
+/// The real path of something in the project. A link at the end stays itself, so that nobody moves what it leads to.
+priv fn OpenProject.path_without_following(
+    o: OpenProject, root: str, path: str
+) -> str needs { std.sys.Fs } fails { miso_text.shared.project.FileError } {
+    o.check_root(root)?
+    new_path(root, path)?
+}
+/// Where the Finder finds something, or the project itself with `""`. It says nothing itself about what is gone.
+fn OpenProject.finder_path(
+    o: OpenProject, root: str, path: str
+) -> str needs { std.sys.Fs, disk.FileCalls } fails { miso_text.shared.project.FileError } {
+    let real = if path.is_empty() { o.root()? } else { o.path_without_following(root, path)? }
+    let _ = identity_at(real)?
+    real
+}
+/// The real path of a file that an app can open, also where a link in the project leads.
+fn OpenProject.path_to_open(
+    o: OpenProject, root: str, path: str
+) -> str needs { std.sys.Fs } fails { miso_text.shared.project.FileError } {
+    o.check_root(root)?
+    let real = real_path(root, path)?
+    let kind = try { std.sys.Fs.stat(real)?.kind } catch { std.sys.IoError { kind, .. } => fail file_error_of(kind) }
+    if !(kind is .File) { fail miso_text.shared.project.FileError.WrongKind }
+    real
+}
+/// Where something with this path is or would be. Its folder has to be there. The project's own folder has no place.
+priv fn new_path(root: str, path: str) -> str needs { std.sys.Fs } fails { miso_text.shared.project.FileError } {
+    if path.is_empty() || !miso_text.shared.project.is_inside(path) { fail miso_text.shared.project.FileError.Outside }
+    std.path.join(real_path(root, text_rules.parent_folder(path))?, text_rules.file_name(path))
+}
+priv fn identity_at(
+    real: str
+) -> disk.ExpectedFile needs { disk.FileCalls } fails { miso_text.shared.project.FileError } {
+    match try disk.file_at(real) { .Ok(identity) => identity, .Err(reason) => fail file_error_of_refusal(reason) }
+}
+priv fn move_to(real: str, to: str) needs { disk.FileCalls } fails { miso_text.shared.project.FileError } {
+    if (try disk.rename(real, to)) is .Err(reason) { fail file_error_of_refusal(reason) }
+}
+
+fn OpenProject.rename(
+    mut o: OpenProject, root: str, by: miso_text.shared.project.Rename
+) needs { std.sys.Fs, disk.FileCalls } fails { miso_text.shared.project.FileError } {
+    let real = o.path_without_following(root, by.from)?
+    move_to(real, new_path(root, by.to)?)?
+    o.rename_paths(by.from, by.to)
+}
+
+/// Moves something into another folder, and returns where it is.
+fn OpenProject.move_into(
+    mut o: OpenProject, root: str, from: str, folder: str
+) -> str needs { std.sys.Fs, disk.FileCalls } fails { miso_text.shared.project.FileError } {
+    let real = o.path_without_following(root, from)?
+    let _ = identity_at(real)?
+    let into = folder_for_new(root, real, folder)?
+    if text_rules.parent_folder(real) == into { return from.clone() }
+    let name = place_in(into, text_rules.file_name(from), { to => try disk.rename(real, to) })?
+    let to = miso_text.shared.project.join(folder, name)
+    o.rename_paths(from, to)
+    to
+}
+/// The real path of a folder in the project that `real` can go into.
+fn folder_for_new(
+    root: str, real: str, folder: str
+) -> str needs { std.sys.Fs } fails { miso_text.shared.project.FileError } {
+    let into = real_path(root, folder)?
+    let kinds = try { (std.sys.Fs.stat(into)?.kind, std.sys.Fs.lstat(real)?.kind) } catch {
+        std.sys.IoError { kind, .. } => fail file_error_of(kind)
+    }
+    if !(kinds.0 is .Dir) { fail miso_text.shared.project.FileError.WrongKind }
+    if kinds.1 is .Dir && text_rules.is_inside(into, real) { fail miso_text.shared.project.FileError.IntoItself }
+    into
+}
+/// Gives something `name` in the folder at the real path `into`, or the next free name. `put` refuses a taken one, so
+/// what turns up meanwhile stays. Returns the name that it got.
+fn place_in(
+    into: str, name: str, put: str -> Result<(), disk.MoveError>
+) -> str needs { std.sys.Fs } fails { miso_text.shared.project.FileError } {
+    let free = name.clone()
+    for _ in 0..MAX_NAME_ATTEMPTS {
+        match put(std.path.join(into, free)) {
+            .Ok(_) => return free
+            .Err(.NameTaken) => ()
+            .Err(reason) => fail file_error_of_refusal(reason)
+        }
+        free = text_rules.free_name(name, .Copy) { n => (try std.sys.Fs.lstat(std.path.join(into, n))).is_ok() }
+    }
+    fail miso_text.shared.project.FileError.Exists
+}
+/// Others can take the free name again and again, but not forever.
+priv const MAX_NAME_ATTEMPTS: u64 = 1000
+
+/// Returns the outermost folder that wasn't there, or `path`.
+fn create_empty(
+    root: str, path: str, new_kind: miso_text.shared.project.NewKind
+) -> str needs { std.sys.Fs } fails { miso_text.shared.project.FileError } {
+    if path.is_empty() || !miso_text.shared.project.is_inside(path) { fail miso_text.shared.project.FileError.Outside }
+    let made: Vec<str> = []
+    let top = ""
+    let done = try {
+        let folder = ""
+        let around = text_rules.parent_folder(path)
+        if !around.is_empty() {
+            for part in around.split("/") {
+                folder = miso_text.shared.project.join(folder, part)
+                let real = new_path(root, folder)?
+                match move (try std.sys.Fs.create_dir_mode(real, 0x1ff)) {
+                    .Ok(_) => {
+                        if top.is_empty() { top = folder.clone() }
+                        made.push(move real)
+                    }
+                    // It is there, or it is a file: then the next step can't be made in it.
+                    .Err(e) => if e.kind != .Exists { fail file_error_of(e.kind) }
+                }
+            }
+        }
+        let real = new_path(root, path)?
+        try {
+            match new_kind {
+                .Folder => std.sys.Fs.create_dir_mode(real, 0x1ff)?
+                .File => std.sys.Fs.close(
+                    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(real), .CreateNew, 0x1b6)?
+                )?
+            }
+        } catch { std.sys.IoError { kind, .. } => fail file_error_of(kind) }
+    }
+    if done is .Err(reason) {
+        // Only empty ones go. In one that stays another program has put something by now.
+        while made.try_pop() is .Some(real) { let _ = try std.sys.Fs.remove(real) }
+        fail reason
+    }
+    if top.is_empty() { path.clone() } else { top }
+}
+
+fn OpenProject.trash(
+    mut o: OpenProject, request_id: core.RequestId, root: str, path: str
+) needs { std.sys.Fs, disk.FileCalls, disk.Trash } fails { miso_text.shared.project.FileError } {
+    let real = o.path_without_following(root, path)?
+    let identity = identity_at(real)?
+    let trash_path = match move (try disk.Trash.move_to_trash(real, identity)) {
+        .Ok(trash_path) => move trash_path
+        .Err(reason) => fail file_error_of_refusal(reason)
+    }
+    o.forget_path(path)
+    o.trashed.push(TrashedItem { request_id, path: path.clone(), trash_path, identity })
+}
+fn OpenProject.trashed_path(o: OpenProject, trash_request_id: core.RequestId) -> str {
+    for t in o.trashed { if t.request_id == trash_request_id { return t.path.clone() } }
+    ""
+}
+/// Returns where it is again.
+fn OpenProject.restore(
+    mut o: OpenProject, root: str, trash_request_id: core.RequestId
+) -> str needs { std.sys.Fs, disk.FileCalls } fails { miso_text.shared.project.FileError } {
+    o.check_root(root)?
+    let i = o.trashed.find_index(
+        { t => t.request_id == trash_request_id }
+    ) ?? fail miso_text.shared.project.FileError.Missing
+    let (path, identity) = (o.trashed[i].path.clone(), o.trashed[i].identity)
+    let trash_path = o.trashed[i].trash_path ?? fail miso_text.shared.project.FileError.Missing
+    // After the Trash was emptied, another file can have this name in it.
+    match try disk.rename_expected(identity, trash_path, new_path(root, path)?) {
+        .Ok(_) => ()
+        .Err(.FileReplaced) => fail miso_text.shared.project.FileError.Missing
+        .Err(reason) => fail file_error_of_refusal(reason)
+    }
+    o.trashed.retain({ t => t.request_id != trash_request_id })
+    path
+}

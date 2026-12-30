@@ -1,0 +1,250 @@
+/// Watches folders for changes that other programs make.
+///
+///     let watch = disk.Watch.new()
+///     let _ = watch.open(["/a/folder"])
+///     while watch.next_change() is .Some(change) { .. } // on a thread of its own, until `watch.stop()`
+///     disk.Watch.release(move watch)                    // once that thread has ended
+///
+/// Changes are reported within 3 s, also on a busy Mac. But while many watches are opened and closed, macOS loses whole
+/// seconds of changes, for every program and without a word, and its own log doesn't have them either. So the kernel is
+/// asked too, about the watched folders themselves and what `watch_paths` names. If macOS says nothing of such a change
+/// for 5 s, or tells of very many, `next_change` says `Unknown`. So it does each time the app comes to the front.
+namespace disk
+
+/// The C side of a watch.
+@repr(transparent) @derive(Copy, Eq) pub struct WatchHandle { priv raw: u64 }
+/// It belongs to whoever made it. Others borrow it, and `release` takes it away.
+pub struct Watch { priv handle: WatchHandle }
+/// Where a watch gets changes from.
+@derive(Copy) pub enum WatchBackend {
+    /// macOS reports them.
+    System
+    /// For tests: it reads everything in the folders again and again. macOS loses changes, for every program, while
+    /// tests open and close many watches.
+    Polling
+    /// For tests: like macOS while it loses everything, so that only the paths of `watch_paths` are reported.
+    PathsOnly
+}
+/// As `DISK_EVENTS_…` in `folder_events.h`.
+pub fn backend_number(h: WatchBackend) -> u64 {
+    match h {
+        .System => 0
+        .Polling => 1
+        .PathsOnly => 2
+    }
+}
+/// Folders with changes, by their real paths, or any of them.
+pub enum Change { Folders(Vec<str>), Unknown }
+
+/// How long changes are gathered, in seconds.
+priv const GATHER_SECONDS: f64 = 0.1
+
+pub fn Watch.new() -> Watch needs { WatchCalls } { Watch { handle: WatchCalls.watch_new() } }
+/// Listens to these folders, by their real paths, and to everything in them, instead of the last ones. One that isn't
+/// there is reported when it comes.
+pub fn Watch.open(w: Watch, roots: [str]) -> bool needs { WatchCalls } {
+    let all = ""
+    for root in roots { all.push("$root\0") }
+    WatchCalls.watch_open(w.handle, all, GATHER_SECONDS)
+}
+/// The files and folders that somebody sees, by their real paths, instead of the last ones. Their changes are reported
+/// also when macOS loses them, except of what comes after the first 64. A file that was replaced has to be named again.
+pub fn Watch.watch_paths(w: Watch, paths: [str]) needs { WatchCalls } {
+    let all = ""
+    for path in paths { all.push("$path\0") }
+    WatchCalls.watch_paths(w.handle, all)
+}
+/// Ends what `open` began, and forgets what nobody took.
+pub fn Watch.close(w: Watch) needs { WatchCalls } { WatchCalls.watch_close(w.handle) }
+/// Ends the wait of `next_change`, now and from now on.
+pub fn Watch.stop(w: Watch) needs { WatchCalls } { WatchCalls.watch_stop(w.handle) }
+pub fn Watch.release(move w: Watch) needs { WatchCalls } {
+    let Watch { handle } = move w
+    WatchCalls.watch_free(handle)
+}
+
+/// Waits for changes. Nothing means that the watch was stopped.
+pub fn Watch.next_change(w: Watch) -> Option<Change> needs { WatchCalls } {
+    let out: Vec<u8> = Vec.filled(65_536, 0)
+    let n = WatchCalls.watch_wait(w.handle, mut out)
+    if n == 0 { return .None }
+    let all = std.text.from_utf8_lossy(out[0..n])
+    if all == "*" { return .Some(.Unknown) }
+    .Some(.Folders([folder_path(path) for path in all.split("\0") if !path.is_empty()]))
+}
+/// The system puts a slash at the end.
+priv fn folder_path(path: str) -> str {
+    path.strip_suffix("/") ?? path.clone()
+}
+
+/// Writes there until a change of this folder was reported. It isn't in `watch_paths`, so only a watch that gets
+/// everything reports it.
+priv fn reports_change_in(
+    watch: Watch, folder: str
+) -> bool needs { WatchCalls, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    loop {
+        std.sys.Fs.write("$folder/x", [])?
+        let is_in_doubt = false
+        while !is_in_doubt {
+            match watch.next_change() {
+                .Some(.Folders(some)) => if some.contains(folder) { return true }
+                // The name can have been among what is in doubt now.
+                .Some(.Unknown) => is_in_doubt = true
+                .None => return false
+            }
+        }
+    }
+}
+/// The same for each `WatchBackend`.
+priv fn reports_all_folders() -> bool needs { WatchCalls, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("miso-watch")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let top = std.sys.Fs.resolve(dir.path())?
+    std.sys.Fs.make_dir_all("$top/a")?
+    let watch = Watch.new()
+    defer Watch.release(move watch)
+    if watch.open([]) || !watch.open(["$top/a", "$top/b"]) { return false }
+    for folder in ["a", "b"] { if !reports_change_in(watch, "$top/$folder/deep")? { return false } }
+    watch.stop()
+    watch.next_change() is .None
+}
+@tag("live") test "a watch tells about each of its folders, also one that comes later" {
+    provide { std.sys.Host, Native, MacWatchCalls(.Polling) } { assert reports_all_folders()? }
+}
+@tag("real-watch") test "so does macOS" {
+    provide { std.sys.Host, Native, MacWatchCalls(.System) } { assert reports_all_folders()? }
+}
+@tag("real-watch") test "waiting for changes leaves nothing behind on its thread" {
+    provide { std.sys.Host, Native, MacFileCalls, MacWatchCalls(.System), AutoreleasePools } {
+        let dir = std.r#test.TempDir.with_prefix("miso-watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        // The letters matter: the text of a plain name needs no copy.
+        let folder = "$top/été 日本"
+        std.sys.Fs.make_dir_all(folder)?
+        let watch = Watch.new()
+        defer Watch.release(move watch)
+        assert leaves_pool_empty({ => let _ = watch.open([folder.clone()]) })
+        std.sys.Fs.write("$folder/x", [])?
+        assert leaves_pool_empty({ => let _ = watch.next_change() })
+        assert leaves_pool_empty({ => watch.close() })
+        assert leaves_pool_empty({ => assert (try rename("$folder/x", "$folder/é")) is .Ok(_) })
+    }
+}
+/// The system's side of a watch.
+priv shareable extern service System {
+    fn simulate_events(watch: WatchHandle, paths: [u8], flags: u32) = "disk_watch_simulate_events"
+    fn to_front() = "disk_watch_to_front"
+    fn set_front_on_stat(watch: WatchHandle) = "disk_watch_set_front_on_stat"
+    fn file_count(watch: WatchHandle) -> u64 = "disk_watch_file_count"
+}
+@tag("live") test "when the app comes to the front, anything can have changed" {
+    provide { std.sys.Host, Native, MacWatchCalls(.PathsOnly), System } {
+        let dir = std.r#test.TempDir.with_prefix("miso-watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let watch = Watch.new()
+        defer Watch.release(move watch)
+        assert watch.open([std.sys.Fs.resolve(dir.path())?])
+        System.to_front()
+        assert watch.next_change() is .Some(.Unknown)
+        // One that watches nothing has nothing to say.
+        watch.close()
+        System.to_front()
+        System.simulate_events(watch.handle, "/a/\0", 0)
+        assert watch.next_change() is .Some(.Folders(_))
+    }
+}
+@tag("live") test "whoever comes to the front never waits for a disk that a watch asks" {
+    provide { std.sys.Host, Native, MacWatchCalls(.PathsOnly), System } {
+        let dir = std.r#test.TempDir.with_prefix("miso-watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$top/a")?
+        let watch = Watch.new()
+        defer Watch.release(move watch)
+        // It would wait for itself.
+        System.set_front_on_stat(watch.handle)
+        assert watch.open([top.clone()])
+        watch.watch_paths(["$top/a"])
+        assert watch.next_change() is .Some(.Unknown) && System.file_count(watch.handle) == 2
+    }
+}
+@tag("live") test "changes of the watched paths are reported also when the system says nothing, and then everything is in doubt" {
+    provide { std.sys.Host, Native, MacWatchCalls(.PathsOnly), System } {
+        let dir = std.r#test.TempDir.with_prefix("miso-watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        for folder in ["a", "b", "c"] { std.sys.Fs.make_dir_all("$top/$folder")? }
+        for file in ["a/text", "b/text"] { std.sys.Fs.write("$top/$file", [])? }
+        let watch = Watch.new()
+        defer Watch.release(move watch)
+        assert watch.open([top.clone()])
+        watch.watch_paths(["$top/b", "$top/c", "$top/not there"])
+        watch.watch_paths(["$top/a/text", "$top/c"])
+        // This one isn't watched any more, so it isn't among the folders.
+        std.sys.Fs.write("$top/b/new", [])?
+        let minded = [("$top/a/text", "$top/a"), ("$top/c/new", "$top/c"), ("$top/new", top.clone())]
+        for (path, _) in minded { std.sys.Fs.write(path, b"x".to_vec())? }
+        let told: Vec<str> = []
+        while watch.next_change() is .Some(.Folders(some)) { told.append_cloned(some) }
+        told.sort()
+        assert std.text.join([std.text.replace(t, top, "") for t in told], ",") == ",/a,/c"
+    }
+}
+@tag("live") test "a watch holds only some files open, and none after its end" {
+    provide { std.sys.Host, Native, MacWatchCalls(.PathsOnly), System } {
+        let dir = std.r#test.TempDir.with_prefix("miso-watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        let all = ["$top/$n" for n in 0..80]
+        for path in all { std.sys.Fs.write(path, [])? }
+        let watch = Watch.new()
+        defer Watch.release(move watch)
+        assert watch.open([top.clone()])
+        watch.watch_paths(all)
+        // With the folder itself.
+        assert System.file_count(watch.handle) == 65
+        watch.watch_paths(["$top/70"])
+        assert System.file_count(watch.handle) == 2
+        watch.close()
+        watch.watch_paths(all)
+        assert System.file_count(watch.handle) == 0
+    }
+}
+@tag("live") test "after changes that got lost, or too many to name, any folder can have changed" {
+    provide { std.sys.Host, Native, MacWatchCalls(.PathsOnly), System } {
+        let watch = Watch.new()
+        defer Watch.release(move watch)
+        System.simulate_events(watch.handle, "/a/\0/b/\0", 0)
+        assert watch.next_change() is .Some(
+            .Folders(some)
+        ) && some.len() == 2 && some.contains("/a") && some.contains("/b")
+        // `kFSEventStreamEventFlag`: MustScanSubDirs, UserDropped, KernelDropped, RootChanged.
+        for flag in [1u32, 2, 4, 32] {
+            System.simulate_events(watch.handle, "/a/\0", 0)
+            System.simulate_events(watch.handle, "/b/\0", flag)
+            assert watch.next_change() is .Some(.Unknown)
+        }
+        // As many names as there is room for, and one byte more.
+        for more in [0u64, 1] {
+            for n in 0u64..4 {
+                let name = "$n".repeat(16_382 + if n == 3 { more } else { 0 })
+                System.simulate_events(watch.handle, "$name/\0", 0)
+            }
+            let next = watch.next_change()
+            assert if more == 0 { next is .Some(.Folders(all)) && all.len() == 4 } else { next is .Some(.Unknown) }
+        }
+        let many = ""
+        for n in 0..3000 { many.push("/a folder with a long name/$n/\0") }
+        System.simulate_events(watch.handle, many, 0)
+        assert watch.next_change() is .Some(.Unknown)
+        // The system can have left out some, and the end of them too.
+        assert watch.next_change() is .Some(.Unknown) && watch.next_change() is .Some(.Unknown)
+        // Nothing of that is reported again.
+        System.simulate_events(watch.handle, "/c/\0", 0)
+        assert watch.next_change() is .Some(.Folders(last)) && last.len() == 1 && last[0] == "/c"
+        watch.stop()
+        assert watch.next_change() is .None
+    }
+}

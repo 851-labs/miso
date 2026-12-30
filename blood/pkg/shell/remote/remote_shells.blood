@@ -1,0 +1,84 @@
+/// The shells of an app, which another program runs. Provide the layer on the thread that has the windows:
+///
+///     let (client_end, worker_end) = shell.remote.open_channel()
+///     scope {
+///         let proxy = fork { shell.remote.run_proxy_worker(worker_end, program, first_connection) }
+///         provide { shell.remote.RemoteShells(client_end) } { .. }
+///         std.tasks.Task.cancel(move proxy)
+///     }
+///     client_end.close(move worker_end)
+namespace shell.remote
+
+pub fn open_channel() -> (
+    worker.ClientEnd<shell.Request, shell.ShellEvent>
+    std.sync.Channel<worker.WorkerEnd<shell.Request, shell.ShellEvent>>
+) {
+    worker.open<shell.Request, shell.ShellEvent>()
+}
+/// The handshake of this end.
+pub fn hello() -> remote.Hello {
+    remote.Hello { protocol: shell.PROTOCOL_VERSION, app: shell.PROTOCOL_NAME, version: "" }
+}
+
+pub layer RemoteShells(client_end: worker.ClientEnd<shell.Request, shell.ShellEvent>): shell.Shell {
+    let last_id: Mutex<u64> = std.sync.Mutex.new(0)
+    fn open(command: shell.Command, size: shell.Size) -> shell.Id {
+        let id = shell.Id.new(last_id.with { mut n => { n += 1; n } })
+        client_end.send(
+            .Open { id, command: command.clone(), size }, { late => refusal_event(late, "there is too much to do") }
+        )
+        id
+    }
+    fn write(id: shell.Id, text: str) {
+        client_end.send(.Write { id, text: text.clone() }, { late => refusal_event(late, "") })
+    }
+    // Of sizes that wait only the last counts.
+    fn resize(id: shell.Id, size: shell.Size) {
+        client_end.send_latest(.Resize { id, size }, { old => old is .Resize { id: other, .. } && other == id })
+    }
+    fn close(id: shell.Id) {
+        client_end.send_latest(.Close(id), { old => old is .Resize { id: other, .. } && other == id })
+    }
+    fn query_foreground(id: shell.Id) {
+        client_end.send_latest(.QueryForeground(id), { old => old is .QueryForeground(other) && other == id })
+    }
+    fn take_events() -> Vec<shell.ShellEvent> { client_end.take_events() }
+}
+/// The answer to one that starts a program or types into it.
+priv fn refusal_event(request: shell.Request, reason: str) -> shell.ShellEvent {
+    match request {
+        .Write { id, text } => shell.ShellEvent { id, event: .InputDropped(text.len()) }
+        .Open { id, .. } | .Resize { id, .. } | .Close(id) | .QueryForeground(id) => {
+            shell.ShellEvent { id, event: .Failed(reason.clone()) }
+        }
+    }
+}
+
+/// The programs that run, as far as this end knows. They are gone with the process that has them.
+priv struct RunningShells { all: Vec<shell.Id> = [] }
+impl remote.ReconnectState<shell.Request, shell.ShellEvent> for RunningShells {
+    fn on_sent(mut b: Self, request: shell.Request) { if request is .Open { id, .. } { b.all.push(id) } }
+    fn on_event(mut b: Self, event: shell.ShellEvent) {
+        if event.event is .Ended(_) | .Failed(_) { b.all.retain { id => id != event.id } }
+    }
+    fn reject_unsent(mut b: Self, request: shell.Request, reason: remote.RequestError) -> Vec<shell.ShellEvent> {
+        if !(request is .Open { .. } | .Write { .. }) { return [] }
+        [refusal_event(request, match reason {
+            .Disconnected => "the program that runs shells is gone"
+            .VersionMismatch => "the program that runs shells is another version. Open this app again"
+            .TooLong => "there is too much in it"
+        })]
+    }
+    fn fail_all(mut b: Self, reason: remote.RequestError) -> Vec<shell.ShellEvent> {
+        [shell.ShellEvent { id, event: .ServerLost } for id in std.mem.take(mut b.all)]
+    }
+    fn jobs_after_reconnect(b: Self) -> Vec<shell.Request> { [] }
+}
+/// Forwards requests and events until the channel is closed. `program` runs the shells, and its first connection is in
+/// `first_connection`.
+pub fn run_proxy_worker(
+    worker_end: std.sync.Channel<worker.WorkerEnd<shell.Request, shell.ShellEvent>>, program: remote.Program
+    first_connection: std.sync.Channel<remote.Connection>
+) needs { remote.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    remote.run_proxy_worker(worker_end, program, hello(), first_connection, RunningShells {})
+}

@@ -1,0 +1,384 @@
+/// Both ends in one process, with real sockets between them. The programs that `Program.start_and_connect` starts are
+/// only the other ends of sockets here, and a test does with them what it likes.
+namespace remote
+
+@derive(bind.Pack) priv enum Job { Add(u64), Read(u64), Blob(u64), Leave, Last(u64) }
+@derive(bind.Pack) priv enum Event { Added(u64), Got(u64), Unknown(u64), Never(u64), Bytes(Vec<u8>), Short(u64) }
+priv fn Event.words(e: Event) -> str {
+    match e {
+        .Added(n) => "added $n", .Got(n) => "got $n", .Unknown(n) => "unknown $n", .Never(n) => "never $n"
+        .Bytes(b) => "bytes ${b.len()}", .Short(n) => "short $n"
+    }
+}
+
+/// A `Read` changes nothing, so it is asked again.
+priv struct TestRequests { adds: Vec<u64> = [], reads: Vec<u64> = [], flush_id: u64 = 0 }
+impl ReconnectState<Job, Event> for TestRequests {
+    fn on_sent(mut b: Self, job: Job) {
+        match job {
+            .Add(n) => b.adds.push(n), .Read(n) => b.reads.push(n), .Last(n) => b.flush_id = n
+            .Blob(_) | .Leave => ()
+        }
+    }
+    fn on_event(mut b: Self, event: Event) {
+        match event {
+            .Added(n) => b.adds.retain { x => x != n }
+            .Got(n) => b.reads.retain { x => x != n }
+            .Unknown(_) | .Never(_) | .Bytes(_) | .Short(_) => ()
+        }
+    }
+    fn reject_unsent(mut b: Self, job: Job, reason: RequestError) -> Vec<Event> {
+        if job is .Add(n) { [.Never(n)] } else { [] }
+    }
+    fn fail_all(mut b: Self, reason: RequestError) -> Vec<Event> { [.Unknown(n) for n in std.mem.take(mut b.adds)] }
+    fn jobs_after_reconnect(b: Self) -> Vec<Job> {
+        let out: Vec<Job> = [.Read(n) for n in b.reads]
+        if b.flush_id > 0 { out.push(.Last(b.flush_id)) }
+        out
+    }
+}
+
+/// Both ends of so many sockets, in turn.
+fn open_socket_pairs(count: u64) -> Vec<i32> needs { std.sys.Unix } fails { std.sys.IoError } {
+    let out: Vec<i32> = []
+    for _ in 0..count {
+        let (ours, theirs) = std.sys.Unix.pair()?
+        out.push(std.os.into_raw(move ours))
+        out.push(std.os.into_raw(move theirs))
+    }
+    out
+}
+/// Starts nothing. Whoever calls `inherited_fd` gets the other end of the next socket.
+layer SocketPairStarter(pairs: Vec<i32>): ProcessStarter {
+    let ends: std.sync.Channel<i32> = std.sync.Channel.new<i32>(16)
+    let begun: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    defer release_ends(move ends)
+    fn start(words: [u8], mut end: [i32]) -> i32 {
+        let at = begun.fetch_add(1, .SeqCst) * 2
+        if at >= pairs.len() { return -2 }
+        end[0] = pairs[at]
+        let _ = ends.try_send(pairs[at + 1])
+        1
+    }
+    fn wait_for_exit(process: i32, timeout_ms: u64) -> bool { true }
+    fn inherited_fd() -> i32 { ends.recv() ?? -1 }
+}
+priv fn release_ends(move ends: std.sync.Channel<i32>) { std.sync.Channel.release(move ends) }
+
+priv const HI: Hello = Hello { protocol: 1, app: "test", version: "1" }
+
+/// The longest answer here.
+priv const LONG: u64 = 2_500_000
+
+/// The worker behind it. `done` counts what it did, in all its lives.
+priv fn serve(
+    worker_end: std.sync.Channel<worker.WorkerEnd<Job, Event>>, done: std.sync.Atomic<u64>
+) needs { worker.Wake } {
+    let end = worker_end.recv() ?? return
+    while end.next() is .Some(job) {
+        match job {
+            .Add(n) => {
+                let _ = done.fetch_add(1, .SeqCst)
+                // Its answer never comes.
+                if n == 13 { break }
+                end.post(.Added(n))
+            }
+            .Read(n) => if n != 7 || done.load(.SeqCst) > 0 { end.post(.Got(n)) }
+            .Blob(n) => end.post(.Bytes(Vec.filled(n, 1)))
+            .Leave => break
+            .Last(flush_id) => end.mark_flushed(flush_id)
+        }
+    }
+    worker.WorkerEnd.release<Job, Event>(move end)
+}
+priv fn live_once(hello: Hello, refusal: str, done: std.sync.Atomic<u64>) -> bool needs {
+    ProcessStarter, std.sys.Net, std.tasks.Tasks
+} {
+    let connection = match move (try Connection.inherited(hello, refusal)) {
+        .Ok(s) => {
+            let s = move s
+            s.max_message_bytes = LONG
+            move s
+        }
+        .Err(error) => return !(error is .Disconnected)
+    }
+    provide { ChannelWake } {
+        let (client_end, worker_end) = worker.open_ends<Job, Event>()
+        scope {
+            let whole = std.tasks.scope_token()
+            scope {
+                let work = fork {
+                    serve(worker_end, done)
+                    // As if the whole program had ended.
+                    whole.cancel()
+                }
+                serve_app_end(
+                    move connection, move client_end, { e => .Short(if e is .Bytes(b) { b.len() } else { 0 }) }
+                )
+                std.tasks.Task.cancel(move work)
+            }
+        }
+        worker.close_worker_end<Job, Event>(move worker_end)
+    }
+    true
+}
+priv fn live(done: std.sync.Atomic<u64>) needs { ProcessStarter, std.sys.Net, std.tasks.Tasks } {
+    while live_once(HI, "", done) {}
+}
+/// Needs somebody who says hello at the other end meanwhile.
+priv fn connect(channel: std.sync.Channel<Connection>) -> bool needs { ProcessStarter, std.sys.Net, std.tasks.Tasks } {
+    (try Program { path: "it" }.connect_into(HI, channel)) is .Ok(_)
+}
+/// Why there is no connection.
+priv fn connection_error(path: str) -> Option<ConnectionError> needs { ProcessStarter, std.sys.Net, std.tasks.Tasks } {
+    match move (try Program { path: path.clone() }.start_and_connect(HI)) {
+        .Ok(s) => {
+            s.close()
+            .None
+        }
+        .Err(error) => .Some(error)
+    }
+}
+/// Waits for so many events.
+priv fn take_events(client_end: worker.ClientEnd<Job, Event>, count: u64) -> Vec<str> needs { worker.WakeSignal } {
+    let out: Vec<str> = []
+    for _ in 0..20_000 {
+        for e in client_end.take_events() { out.push(e.words()) }
+        if out.len() >= count { break }
+        worker.WakeSignal.wait()
+    }
+    out
+}
+
+@tag("live") test "every answer comes back, in the order of the questions" {
+    let ends = provide { std.sys.Host } { open_socket_pairs(1)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, SocketPairStarter(ends) } {
+        let done = std.sync.Atomic.new<u64>(0)
+        let (client_end, worker_end) = worker.open<Job, Event>()
+        let first_connection = std.sync.Channel.new<Connection>(1)
+        scope {
+            let there = fork { live_once(HI, "", done) }
+            assert connect(first_connection)
+            let work = fork {
+                run_proxy_worker(worker_end, Program { path: "it" }, HI, first_connection, TestRequests {})
+            }
+            for n in 100..900 { client_end.send(.Add(n), { _ => .Never(0) }) }
+            assert take_events(client_end, 800) == ["added $n" for n in 100..900]
+            client_end.send(.Blob(MAX_FRAME_BYTES * 9), { _ => .Never(0) })
+            assert take_events(client_end, 1) == ["bytes ${MAX_FRAME_BYTES * 9}"]
+            client_end.send(.Blob(LONG + 1), { _ => .Never(0) })
+            assert take_events(client_end, 1) == ["short ${LONG + 1}"]
+            std.tasks.Task.cancel(move work)
+            assert std.tasks.Task.join_ok(move there)
+        }
+        client_end.close(move worker_end)
+        close_unused(move first_connection)
+    }
+}
+
+@tag("live") test "what is lost is unknown, only what changes nothing is asked again, and nothing runs twice" {
+    let ends = provide { std.sys.Host } { open_socket_pairs(2)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, SocketPairStarter(ends) } {
+        let done = std.sync.Atomic.new<u64>(0)
+        let (client_end, worker_end) = worker.open<Job, Event>()
+        let first_connection = std.sync.Channel.new<Connection>(1)
+        scope {
+            let there = fork {
+                live_once(HI, "", done)
+                live_once(HI, "", done)
+            }
+            assert connect(first_connection)
+            let work = fork {
+                run_proxy_worker(worker_end, Program { path: "it" }, HI, first_connection, TestRequests {})
+            }
+            client_end.send(.Read(7), { _ => .Never(0) })
+            client_end.send(.Add(13), { _ => .Never(0) })
+            client_end.send(.Add(2), { _ => .Never(0) })
+            let all = take_events(client_end, 3)
+            assert all.contains("unknown 13") && all.contains("got 7")
+            // It may have waited for the first one, which never took it, or still have been here.
+            let was_done = all.contains("added 2")
+            assert was_done != all.contains("unknown 2")
+            client_end.send(.Add(3), { _ => .Never(0) })
+            assert take_events(client_end, 1) == ["added 3"]
+            assert done.load(.SeqCst) == if was_done { 3 } else { 2 }
+            std.tasks.Task.cancel(move work)
+            assert std.tasks.Task.join_ok(move there)
+        }
+        client_end.close(move worker_end)
+        close_unused(move first_connection)
+    }
+}
+@tag("live") test "a program that nobody opened starts with the first job" {
+    let ends = provide { std.sys.Host } { open_socket_pairs(1)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, SocketPairStarter(ends) } {
+        let done = std.sync.Atomic.new<u64>(0)
+        let (client_end, worker_end) = worker.open<Job, Event>()
+        let first_connection = std.sync.Channel.new<Connection>(1)
+        scope {
+            let there = fork { live_once(HI, "", done) }
+            let work = fork {
+                run_proxy_worker(worker_end, Program { path: "it" }, HI, first_connection, TestRequests {})
+            }
+            client_end.send(.Add(2), { _ => .Never(0) })
+            client_end.send(.Add(3), { _ => .Never(0) })
+            assert take_events(client_end, 2) == ["added 2", "added 3"]
+            std.tasks.Task.cancel(move work)
+            assert std.tasks.Task.join_ok(move there)
+        }
+        client_end.close(move worker_end)
+        close_unused(move first_connection)
+    }
+}
+@tag("live") test "without a program that can be started every job is answered as never begun" {
+    let ends = provide { std.sys.Host } { open_socket_pairs(1)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, SocketPairStarter(ends) } {
+        let done = std.sync.Atomic.new<u64>(0)
+        let (client_end, worker_end) = worker.open<Job, Event>()
+        let first_connection = std.sync.Channel.new<Connection>(1)
+        scope {
+            let there = fork { live_once(HI, "", done) }
+            assert connect(first_connection)
+            let work = fork {
+                run_proxy_worker(worker_end, Program { path: "it" }, HI, first_connection, TestRequests {})
+            }
+            client_end.send(.Leave, { _ => .Never(0) })
+            client_end.send(.Read(1), { _ => .Never(0) })
+            assert std.tasks.Task.join_ok(move there)
+            for n in 20..23 {
+                client_end.send(.Add(n), { _ => .Never(0) })
+                let heard = take_events(client_end, 1)
+                // The first can still have gone to the one that left.
+                assert heard == ["never $n"] || n == 20 && heard == ["unknown 20"]
+            }
+            assert done.load(.SeqCst) == 0
+            std.tasks.Task.cancel(move work)
+        }
+        client_end.close(move worker_end)
+        close_unused(move first_connection)
+    }
+}
+@tag("live") test "one that says what nobody understands is lost" {
+    let ends = provide { std.sys.Host } { open_socket_pairs(2)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, SocketPairStarter(ends) } {
+        let done = std.sync.Atomic.new<u64>(0)
+        let (client_end, worker_end) = worker.open<Job, Event>()
+        let first_connection = std.sync.Channel.new<Connection>(1)
+        scope {
+            let there = fork {
+                if move (try Connection.inherited(HI, "")) is .Ok(s) {
+                    // A frame of a kind that there isn't, after the first job came.
+                    let some = std.bytes.Bytes.new()
+                    let _ = try std.sys.Net.recv_upto(s.fd, mut some, 100)
+                    let _ = try std.sys.Net.send(s.fd, std.bytes.of_str("\u{1}\0\0\0?"))
+                    // Its end stays open, and that doesn't matter.
+                    let _ = try std.sys.Net.recv_upto(s.fd, mut some, 100)
+                    s.close()
+                }
+                live_once(HI, "", done)
+            }
+            assert connect(first_connection)
+            let work = fork {
+                run_proxy_worker(worker_end, Program { path: "it" }, HI, first_connection, TestRequests {})
+            }
+            client_end.send(.Add(1), { _ => .Never(0) })
+            assert take_events(client_end, 1) == ["unknown 1"]
+            client_end.send(.Add(2), { _ => .Never(0) })
+            assert take_events(client_end, 1) == ["added 2"]
+            std.tasks.Task.cancel(move work)
+            assert std.tasks.Task.join_ok(move there)
+        }
+        client_end.close(move worker_end)
+        close_unused(move first_connection)
+    }
+}
+@tag("live") test "an app that is busy gets no more than it can take, and later the rest" {
+    let ends = provide { std.sys.Host } { open_socket_pairs(1)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, SocketPairStarter(ends) } {
+        let done = std.sync.Atomic.new<u64>(0)
+        let (client_end, worker_end) = worker.open<Job, Event>()
+        let first_connection = std.sync.Channel.new<Connection>(1)
+        scope {
+            let there = fork { live_once(HI, "", done) }
+            assert connect(first_connection)
+            let work = fork {
+                run_proxy_worker(worker_end, Program { path: "it" }, HI, first_connection, TestRequests {})
+            }
+            for _ in 0..600 { client_end.send(.Blob(20_000), { _ => .Never(0) }) }
+            client_end.send(.Add(1), { _ => .Never(0) })
+            // By now all of it is done, and most of it waits at the other end or on the way.
+            while done.load(.SeqCst) < 1 { std.tasks.fiber_yield() }
+            let early = [e.words() for e in client_end.take_events()]
+            let first_few = early.len()
+            assert first_few <= MAX_UNREAD_EVENTS
+            early.append_move(take_events(client_end, 601 - first_few))
+            let all = ["bytes 20000" for _ in 0..600]
+            all.push("added 1")
+            assert early == all
+            // Small ones wait for nothing.
+            for n in 100..700 { client_end.send(.Add(n), { _ => .Never(0) }) }
+            assert take_events(client_end, 600) == ["added $n" for n in 100..700]
+            std.tasks.Task.cancel(move work)
+            assert std.tasks.Task.join_ok(move there)
+        }
+        client_end.close(move worker_end)
+        close_unused(move first_connection)
+    }
+}
+
+@tag("live") test "a flush waits for the other end, also when that is lost meanwhile and when nobody takes the answers" {
+    let ends = provide { std.sys.Host } { open_socket_pairs(2)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, SocketPairStarter(ends) } {
+        let done = std.sync.Atomic.new<u64>(0)
+        let (client_end, worker_end) = worker.open<Job, Event>()
+        let first_connection = std.sync.Channel.new<Connection>(1)
+        scope {
+            let there = fork {
+                live_once(HI, "", done)
+                live_once(HI, "", done)
+            }
+            assert connect(first_connection)
+            let work = fork {
+                run_proxy_worker(worker_end, Program { path: "it" }, HI, first_connection, TestRequests {})
+            }
+            for n in 100..500 { client_end.send(.Add(n), { _ => .Never(0) }) }
+            assert client_end.flush(worker.now_ms() + 20_000, { flush_id => .Last(flush_id) })
+            assert done.load(.SeqCst) == 400
+            assert [e.words() for e in client_end.take_events()] == ["added $n" for n in 100..500]
+            client_end.send(.Add(13), { _ => .Never(0) })
+            assert client_end.flush(worker.now_ms() + 20_000, { flush_id => .Last(flush_id) })
+            assert [e.words() for e in client_end.take_events()] == ["unknown 13"]
+            std.tasks.Task.cancel(move work)
+            assert std.tasks.Task.join_ok(move there)
+        }
+        client_end.close(move worker_end)
+        close_unused(move first_connection)
+    }
+}
+@tag("live") test "both ends are told of another version and of a refusal" {
+    let ends = provide { std.sys.Host } { open_socket_pairs(3)? }
+    provide { std.sys.Host, std.tasks.PoolTasks, SocketPairStarter(ends) } {
+        let done = std.sync.Atomic.new<u64>(0)
+        scope {
+            let other = Hello { protocol: 2, app: "test", version: "1" }
+            let there = fork { live_once(other, "", done) && live_once(HI, "not here", done) }
+            let error = connection_error("it") ?? ConnectionError.Disconnected
+            assert error.message("it")
+                == "it is another version: it is test 1 with protocol 2, and this is test 1 with protocol 1"
+            assert connection_error("it") == .Some(.Refused("not here"))
+            assert std.tasks.Task.join_ok(move there)
+        }
+    }
+}
+@tag("live") test "a real program gets a connection, and one that isn't there or says nothing is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, MacProcessStarter } {
+        // It says back whatever it hears, so it says the same hello.
+        let same = Program { path: "/bin/cat" }.start_and_connect(HI)?
+        let process = same.process ?? 0
+        assert process > 0 && !ProcessStarter.wait_for_exit(process, 0)
+        same.close()
+        assert ProcessStarter.wait_for_exit(process, 0)
+        assert connection_error("/usr/bin/true") == .Some(.Disconnected)
+        assert connection_error("/nowhere/it") == .Some(.CannotStart { path: "/nowhere/it", code: 2 })
+    }
+}

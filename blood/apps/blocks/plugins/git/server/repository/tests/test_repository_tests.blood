@@ -1,0 +1,175 @@
+/// Every test has a repository of its own in the temporary directory, and a home without a person's settings.
+namespace git.server.repository
+
+struct TestRepository { top: str, home: str, repo: str, git: str }
+/// `git` is the program behind `/usr/bin/git`, as the app has it. The one of the system looks for it in every run, and
+/// takes twice as long.
+fn new_test_repository(
+    dir: str
+) -> TestRepository needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let top = std.sys.Fs.resolve(dir)?
+    let git = session.GitEnvironment { home: "$top/home" }.with_real_git().program
+    let c = TestRepository { top, home: "$top/home", repo: "$top/repo", git }
+    for folder in [c.home.clone(), c.repo.clone()] { std.sys.Fs.make_dir_all(folder)? }
+    c
+}
+priv const PERSON: [str; 6] = [
+    "GIT_AUTHOR_NAME=Sam Rivera", "GIT_AUTHOR_EMAIL=sam@example.com", "GIT_COMMITTER_NAME=Sam Rivera"
+    "GIT_COMMITTER_EMAIL=sam@example.com", "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=file"
+]
+fn TestRepository.setup(c: TestRepository) -> session.GitEnvironment {
+    session.GitEnvironment { program: c.git.clone(), home: c.home.clone(), extra_env: [one.clone() for one in PERSON] }
+}
+fn TestRepository.new_session(
+    c: TestRepository
+) -> git.server.repository.session.Session needs { std.sys.Fs } fails { git.server.repository.session.OutsideSandbox } {
+    git.server.repository.session.Session.new(c.setup(), git.server.repository.session.Sandbox.new_for_trial(c.top)?)
+}
+/// The output of a shell command in a folder, with a git that knows only the test's own folder.
+fn TestRepository.sh(c: TestRepository, folder: str, script: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "set -e; $script"]
+    cmd.cwd = folder.clone()
+    let git_folder = std.path.parent(c.git) ?? "/usr/bin"
+    cmd.env = .Some(["HOME=${c.home}", "PATH=$git_folder:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "TOP=${c.top}"])
+    if cmd.env is .Some(env) {
+        let all = env.clone()
+        for one in PERSON { all.push(one.clone()) }
+        cmd.env = .Some(all)
+    }
+    let o = std.sys.Process.run_status(cmd) ?? return "it doesn't run"
+    if (o.status is .Code { code }) && code == 0 { o.stdout.trim() } else { "failed: ${o.stderr}${o.stdout}" }
+}
+/// Many tests begin with the same repository, so it is made once and copied. The index knows its files by more than
+/// their content, so git looks at the copy once.
+fn TestRepository.copy_repository(c: TestRepository, from: str, to: str) needs { std.sys.Process } {
+    assert c.sh(c.top, "cp -Rp '$from' '$to'; git -C '$to' status > /dev/null") == ""
+}
+/// Each file with its size and a checksum, by one program for all of them.
+const FILE_SUMS: str = "find . -name .git -prune -o -type f -print0 | sort -z | xargs -0 cksum"
+fn always() -> bool { true }
+
+/// Every read of a repository, as one text. Errors are in it too.
+fn everything(
+    mut s: session.Session, path: str
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.FileCalls } {
+    let out = ""
+    let r = try { s.open(path, { => true })? } catch {
+        git.shared.repository.GitError {
+            kind, text
+        } => return "open: $kind $text", session.Cancelled {} => return "stopped"
+    }
+    let ask = git.shared.repository.Request { request_id: .new(1), root: r.root, body: .Status }
+    let id = git.shared.repository.Oid { hex: "" }
+    let files: Vec<git.shared.repository.FileChange> = []
+    for request in [
+        git.shared.repository.RequestBody.Status, git.shared.repository.RequestBody.Refs
+        git.shared.repository.RequestBody.Log {
+            of: .Head, skip: 0
+        }, git.shared.repository.RequestBody.Log { of: .All, skip: 0 }
+        git.shared.repository.RequestBody.Reflog, git.shared.repository.RequestBody.Stashes
+        git.shared.repository.RequestBody.Worktrees
+    ] {
+        ask.body = request.clone()
+        let event = respond(mut s, ask, { => true }) ?? continue
+        match event {
+            .Status(st) => {
+                files = st.files.clone()
+                out.push("${st.head.title()} ${st.operation.noun()}\n")
+                for f in st.files { out.push("${f.path}: ${f.description()}\n") }
+            }
+            .Refs(refs) => {
+                for b in refs.branches { out.push("branch ${b.name} ${b.subject}\n") }
+                for m in refs.remotes { for b in m.branches { out.push("remote ${m.name} ${b.name}\n") } }
+                for t in refs.tags { out.push("tag ${t.name} ${t.subject}\n") }
+            }
+            .Log { commits, .. } => {
+                for c in commits { out.push("commit ${c.subject} ${c.labels.len()} ${c.is_unpushed}\n") }
+                if !commits.is_empty() { id = commits[0].id.clone() }
+            }
+            .Reflog(all) => out.push("${all.len()} steps\n")
+            .Stashes(all) => for one in all {
+                out.push("stash ${one.branch}: ${one.title}\n${patch_words(mut s, ask, .Stash(one.id.clone()))}")
+            }
+            .Worktrees(all) => for one in all { out.push("worktree ${one.branch} ${one.is_current}\n") }
+            .Failed(f) => out.push("failed: ${f.kind} ${f.text}\n")
+            .NotModified | .Opened(_) | .UnmergedCount {
+                ..
+            } | .Backups(_) | .Patch { .. } | .Done { .. } | .RepositoryChanged(_) | .WatchFailed(_)
+                | .CommandRan(_) | .ConflictedFile(_) | .Recent(_) | .Submodules(_) => {}
+        }
+    }
+    for f in files {
+        if f.has_unstaged() { out.push(patch_words(mut s, ask, .Unstaged(f.path.clone()))) }
+        if f.has_staged() { out.push(patch_words(mut s, ask, .Staged(f.path.clone()))) }
+    }
+    out.push(patch_words(mut s, ask, .Commit(id)))
+    out
+}
+priv fn patch_words(
+    mut s: session.Session, ask: git.shared.repository.Request, of: git.shared.repository.DiffSource
+) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.FileCalls } {
+    let a = git.shared.repository.Request {
+        request_id: ask.request_id, root: ask.root.clone(), body: .Patch { of: of.clone(), how: .{} }
+    }
+    match respond(mut s, a, { => true }) {
+        .Some(.Patch { text, .. }) => text, .Some(.Failed(f)) => "no patch: ${f.kind} ${f.text}\n"
+        _ => "no patch\n"
+    }
+}
+/// Does a request in the open repository. Gives the error, or an empty text.
+fn does(mut s: session.Session, move request: git.shared.repository.RequestBody) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.FileCalls } {
+    let root = match s.repository() { .Some(o) => o.repo.root.clone(), .None => "" }
+    match respond(mut s, git.shared.repository.Request { request_id: .new(1), root, body: move request }, { => true }) {
+        .Some(.Done { .. }) => "", .Some(.Failed(f)) => "${f.kind}: ${f.message()}", _ => "another answer"
+    }
+}
+
+// The state that a person sees right now, for the requests that carry it.
+
+fn status_now(
+    mut s: session.Session
+) -> git.shared.repository.Status needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    s.status(always) ?? git.shared.repository.Status {}
+}
+/// Files as the list has them. One that isn't there is made up.
+fn files_of(mut s: session.Session, paths: Vec<str>) -> Vec<git.shared.repository.FileChange>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let all = status_now(mut s).files
+    [match all.find_index({ f => f.path == p }) {
+        .Some(i) => all[i].clone(), .None => git.shared.repository.FileChange { path: p.clone(), unstaged: .Modified }
+    } for p in paths]
+}
+/// A branch and its commit. One that isn't there is nowhere.
+fn branch_spot(
+    mut s: session.Session, name: str
+) -> git.shared.repository.ResolvedRevision needs { std.sys.Process, std.sys.Clock } {
+    let nowhere = git.shared.repository.Oid { hex: std.text.repeat("1", 40) }
+    let at: Option<Option<git.shared.repository.Oid>> = try s.commit_of("refs/heads/$name")
+    git.shared.repository.ResolvedRevision { revision: .Branch(name.clone()), commit: (at ?? .None) ?? nowhere }
+}
+fn head_now(
+    mut s: session.Session
+) -> Option<git.shared.repository.ResolvedRevision> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    match status_now(
+        mut s
+    ).head.commit {
+        .Some(at) => .Some(git.shared.repository.ResolvedRevision { revision: .Head, commit: at }), .None => .None
+    }
+}
+fn going(
+    mut s: session.Session, name: str
+) -> git.shared.repository.RequestBody needs { std.sys.Process, std.sys.Clock } {
+    .CheckOut(.Branch { name: name.clone(), commit: branch_spot(mut s, name).commit })
+}
+fn merging(mut s: session.Session, name: str) -> git.shared.repository.RequestBody
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    .Merge { from: branch_spot(mut s, name), into: status_now(mut s).head_state() }
+}
+fn committing(mut s: session.Session, title: str, body: str = "") -> git.shared.repository.RequestBody
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let message = git.shared.repository.CommitMessage { title: title.clone(), body: body.clone() }
+    .Commit { message, how: git.shared.repository.CommitOptions {}, seen: status_now(mut s).commit_base() }
+}

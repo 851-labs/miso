@@ -1,0 +1,375 @@
+namespace miso_code.server.chats
+
+priv fn chats_with_codex() -> Chats {
+    let b = Chats.new()
+    b.set_harnesses(
+        [
+            miso_code.shared.conversation.InstalledHarness {
+                harness: .Codex, program: .Some("/bin/codex")
+            }, miso_code.shared.conversation.InstalledHarness {
+                harness: .Claude, program: .None
+            }
+        ]
+    )
+    b.add_client(1)
+    move b
+}
+fn request(move body: miso_code.shared.conversation.RequestBody) -> miso_code.shared.conversation.Request {
+    miso_code.shared.conversation.Request { request_id: .new(7), body: move body }
+}
+fn start(mut b: Chats, text: str) -> miso_code.shared.conversation.ChatId {
+    b.handle_request(
+        1, request(
+            .Start(miso_code.shared.conversation.NewChat { harness: .Codex, folder: "/work", text: text.clone() })
+        ), 10
+    )
+    for h in b.take_messages(1) { if h is .Started { chat, .. } { return chat.clone() } }
+    miso_code.shared.conversation.ChatId.new("")
+}
+
+test "a chat starts with a turn, and goes on in the same session" {
+    let b = chats_with_codex()
+    let id = start(mut b, "Fix it")
+    assert b.take_commands() == [AgentCommand.Start {
+        chat: id.clone(), turn: "entry-1", harness: .Codex, folder: "/work", model: "", effort: "", speed: ""
+        message: miso_code.shared.conversation.Message { text: "Fix it" }
+    }]
+    assert b.session_start(id) == SessionStart {}
+    b.set_session(id, "s-1")
+    b.apply_event(id, .Finished, 12)
+    b.handle_request(
+        1, request(
+            .Send {
+                chat: id.clone(), message: miso_code.shared.conversation.Message { text: "Thanks" }, is_steer: false
+            }
+        ), 20
+    )
+    let commands = b.take_commands()
+    assert commands.len() == 1 && commands[0] is .Start { message, .. } && message.text == "Thanks"
+    assert b.session_start(id) == SessionStart { session: "s-1" }
+}
+test "an effort and a speed count from the next turn on, and go with a model that doesn't take them" {
+    let b = chats_with_codex()
+    let quick = miso_code.shared.conversation.Model { id: "quick", name: "Quick" }
+    let fast = miso_code.shared.conversation.Speed { id: "priority", name: "Fast" }
+    let deep = miso_code.shared.conversation.Model {
+        id: "deep", name: "Deep", efforts: ["low", "high"], speeds: [fast]
+    }
+    b.set_harnesses(
+        [
+            miso_code.shared.conversation.InstalledHarness {
+                harness: .Codex, program: .Some("/bin/codex"), models: [deep.clone(), quick], default_model: deep
+            }
+        ]
+    )
+    let id = start(mut b, "One")
+    b.handle_request(1, request(.SetEffort { chat: id.clone(), effort: "high" }), 11)
+    b.handle_request(1, request(.SetSpeed { chat: id.clone(), speed: "priority" }), 11)
+    assert b.take_commands()[0] is .Start { effort, .. } && effort.is_empty()
+    b.apply_event(id, .Finished, 12)
+    b.handle_request(
+        1, request(
+            .Send { chat: id.clone(), message: miso_code.shared.conversation.Message { text: "Two" }, is_steer: false }
+        ), 13
+    )
+    assert b.take_commands()[0] is .Start { effort, speed, .. } && effort == "high" && speed == "priority"
+    b.handle_request(1, request(.SetModel { chat: id.clone(), model: "deep" }), 14)
+    assert b.chats()[0].effort == "high" && b.chats()[0].speed == "priority"
+    b.handle_request(1, request(.SetModel { chat: id, model: "quick" }), 15)
+    assert b.chats()[0].effort.is_empty() && b.chats()[0].speed.is_empty()
+}
+test "a harness that isn't there is refused" {
+    let b = chats_with_codex()
+    b.handle_request(
+        1, request(.Start(miso_code.shared.conversation.NewChat { harness: .Claude, folder: "/", text: "Hi" })), 1
+    )
+    assert b.take_messages(1).any(
+        { h => h is .Refused { reason: why, .. } && why.starts_with("Claude Code") }
+    ) && b.chats().is_empty()
+    b.handle_request(
+        1, request(.Start(miso_code.shared.conversation.NewChat { harness: .Codex, folder: "/", text: " \n" })), 1
+    )
+    assert b.take_messages(1).any({ h => h is .Refused { .. } }) && b.take_commands().is_empty()
+}
+priv fn send(mut b: Chats, id: miso_code.shared.conversation.ChatId, text: str, now: bool = false) {
+    b.handle_request(
+        1, request(
+            .Send {
+                chat: id.clone(), message: miso_code.shared.conversation.Message { text: text.clone() }, is_steer: now
+            }
+        ), 11
+    )
+}
+fn act(mut b: Chats, id: miso_code.shared.conversation.ChatId, act: miso_code.shared.conversation.QueueAction) {
+    b.handle_request(1, request(.EditQueue { chat: id.clone(), action: act }), 12)
+}
+/// The words of the turns that begin.
+fn started_turns(mut b: Chats) -> Vec<str> {
+    let out: Vec<str> = []
+    for command in b.take_commands() { if command is .Start { message, .. } { out.push(message.text.clone()) } }
+    out
+}
+/// What waits, a "?" behind what may have been sent.
+fn queued_messages(b: Chats, id: miso_code.shared.conversation.ChatId) -> Vec<str> {
+    let .Some(stored) = b.stored_chat(id) else { return [] }
+    ["${w.message.text}${if w.delivery is .Unknown { "?" } else { "" }}" for w in stored.queue.messages]
+}
+test "what is written while the agent works is the next turn" {
+    let b = chats_with_codex()
+    let id = start(mut b, "One")
+    send(mut b, id, "Two")
+    send(mut b, id, "Three")
+    assert started_turns(mut b) == ["One"] && queued_messages(b, id) == ["Two", "Three"]
+    b.apply_event(id, .Finished, 12)
+    assert started_turns(mut b) == ["Two"] && queued_messages(b, id) == ["Three"] && b.chats()[0].status is .Working
+}
+test "a queue waits for the person after a stop and after a failure" {
+    for stops in [false, true] {
+        let b = chats_with_codex()
+        let id = start(mut b, "One")
+        send(mut b, id, "Two")
+        send(mut b, id, "Three")
+        let _ = b.take_commands()
+        if stops { b.handle_request(1, request(.Stop(id.clone())), 12) } else { b.apply_event(id, .Failed("No"), 12) }
+        assert started_turns(mut b).is_empty() && queued_messages(b, id) == ["Two", "Three"] && !b.is_busy()
+        // What is written now goes at once, and the others still wait after it.
+        send(mut b, id, "Instead")
+        b.apply_event(id, .Finished, 13)
+        assert started_turns(mut b) == ["Instead"] && queued_messages(b, id) == ["Two", "Three"]
+        act(mut b, id, .Resume)
+        b.apply_event(id, .Finished, 14)
+        assert started_turns(mut b) == ["Two", "Three"] && queued_messages(b, id).is_empty()
+    }
+}
+test "the person takes a message out, moves one, and sends one now" {
+    let b = chats_with_codex()
+    let id = start(mut b, "One")
+    for text in ["a", "b", "c"] { send(mut b, id, text) }
+    let _ = b.take_messages(1)
+    act(mut b, id, .Move { id: 3, to: 0 })
+    act(mut b, id, .Remove(1))
+    assert queued_messages(b, id) == ["c", "b"]
+    act(mut b, id, .Edit(3))
+    assert b.take_messages(1).any(
+        { h => h is .MessageReturned { message, .. } && message.text == "c" }
+    ) && queued_messages(b, id) == ["b"]
+    b.handle_request(1, request(.Stop(id.clone())), 12)
+    let _ = b.take_commands()
+    act(mut b, id, .SendNow(2))
+    assert started_turns(mut b) == ["b"] && b.is_busy()
+}
+test "what the agent gets while it works stands where it got it, and doesn't go out again" {
+    let b = chats_with_codex()
+    let id = start(mut b, "One")
+    b.apply_event(id, .Text { id: "t", text: "First" }, 11)
+    send(mut b, id, "Later")
+    send(mut b, id, "Now", true)
+    assert [
+        w.message.text.clone() for w in b.take_steer_messages(id)
+    ] == ["Now"] && b.take_steer_messages(id).is_empty()
+    // It is on its way, so nobody takes it back.
+    act(mut b, id, .Remove(2))
+    b.apply_event(id, .SteerAccepted(2), 12)
+    b.apply_event(id, .Text { id: "u", text: "Then" }, 12)
+    let .Some(stored) = b.stored_chat(id) else { fail NotFound {} }
+    assert [e.block.clone() for e in stored.entries] == [
+        miso_code.shared.conversation.Block.Prompt("One"), .Reply("First"), .Steer("Now"), .Reply("Then")
+    ]
+    b.apply_event(id, .Finished, 13)
+    assert started_turns(mut b) == ["One", "Later"]
+}
+test "an agent that can't take a message now has it as the next turn" {
+    let b = chats_with_codex()
+    let id = start(mut b, "One")
+    send(mut b, id, "Now", true)
+    let _ = b.take_steer_messages(id)
+    b.apply_event(id, .SteerDeclined(1), 12)
+    b.apply_event(id, .Finished, 12)
+    assert started_turns(mut b) == ["One", "Now"]
+}
+test "whenever a server ends whose program is gone, what waited is there again, and nothing goes out by itself" {
+    let b = chats_with_codex()
+    let id = start(mut b, "One")
+    b.remove_process(id, "entry-1")
+    send(mut b, id, "Next")
+    send(mut b, id, "Now", true)
+    let stored: Vec<(Option<StoredChat>, Vec<str>)> = [(b.stored_chat(id), ["Now", "Next"])]
+    let _ = b.take_steer_messages(id)
+    stored.push((b.stored_chat(id), ["Now?", "Next"]))
+    b.apply_event(id, .SteerAccepted(2), 12)
+    stored.push((b.stored_chat(id), ["Next"]))
+    b.apply_event(id, .Finished, 13)
+    b.remove_process(id, "entry-3")
+    stored.push((b.stored_chat(id), []))
+    for (was, left) in stored {
+        let .Some(was) = was else { fail NotFound {} }
+        let restarted = chats_with_codex()
+        restarted.load([was.clone()], 99)
+        assert restarted.take_commands().is_empty() && queued_messages(restarted, id) == left
+    }
+}
+test "each client hears what it follows, and all of it once" {
+    let b = chats_with_codex()
+    b.add_client(2)
+    let id = start(mut b, "One")
+    b.apply_event(id, .Delta { id: "t", more: "Hel" }, 11)
+    b.handle_request(2, request(.Subscribe([id.clone()])), 11)
+    b.apply_event(id, .Delta { id: "t", more: "lo" }, 11)
+    let here = miso_code.shared.conversation.Conversation { id: id.clone() }
+    for h in b.take_messages(2) { if h is .Conversation { update, .. } { here.apply_update(update.clone()) } }
+    assert here.entries[1].block == miso_code.shared.conversation.Block.Reply("Hello")
+    assert !b.take_messages(1).any({ h => h is .Conversation { .. } })
+    b.handle_request(1, request(.Delete(id)), 12)
+    assert b.take_messages(2).any({ h => h is .Conversation { update: .Deleted, .. } }) && b.chats().is_empty()
+}
+test "a client that takes nothing for long has the same chat afterwards, and little waits for it" {
+    let b = chats_with_codex()
+    b.add_client(2)
+    let (id, other) = (start(mut b, "One"), start(mut b, "Two"))
+    let here: Vec<miso_code.shared.conversation.Conversation> = [
+        miso_code.shared.conversation.Conversation { id: id.clone() }, miso_code.shared.conversation.Conversation {
+            id: other.clone()
+        }
+    ]
+    for client in 1..3 { b.handle_request(client, request(.Subscribe([id.clone(), other.clone()])), 11) }
+    apply_messages(mut b, 1, mut here)
+    let piece = "0123456789".repeat(1000)
+    let most: u64 = 0
+    for i in 0..2000 {
+        b.apply_event(if i % 2 == 0 { id } else { other }, .Delta { id: "t", more: piece.clone() }, 12)
+        // The other client takes all of it at once.
+        let _ = b.take_messages(2)
+        let at = b.client_index(1) ?? 0
+        most = std.num.max(most, b.clients[at].messages.fold(0, { sum, h =>
+            sum + if h is .Conversation { update, .. } { update.approximate_bytes() } else { 0 }
+        }))
+    }
+    assert most <= MAX_UNSENT_BYTES + 20_000
+    // What it asked for stays.
+    b.send_file_response(1, .new(9), .Failed { path: "/a", error: .Disconnected })
+    b.apply_event(id, .Finished, 13)
+    assert apply_messages(mut b, 1, mut here)
+    for c in here { assert c.entries == said_in(b, c.id) && c.entries[1].block == .Reply(piece.repeat(1000)) }
+    b.apply_event(other, .Delta { id: "t", more: "end" }, 14)
+    apply_messages(mut b, 1, mut here)
+    assert here[1].entries == said_in(b, other)
+}
+priv fn said_in(b: Chats, id: miso_code.shared.conversation.ChatId) -> Vec<miso_code.shared.conversation.Entry> {
+    if b.stored_chat(id) is .Some(stored) { stored.entries } else { [] }
+}
+/// Takes what is new. Whether something that was asked for was in it.
+priv fn apply_messages(
+    mut b: Chats, client_slot: u64, mut here: Vec<miso_code.shared.conversation.Conversation>
+) -> bool {
+    let seen = false
+    for h in b.take_messages(client_slot) {
+        if h is .FileResponse { .. } { seen = true }
+        if h is .Conversation { chat, update } {
+            for c in mut here { if c.id == chat { c.apply_update(update.clone()) } }
+        }
+    }
+    seen
+}
+test "a turn that ends where nobody looks is unread until somebody does" {
+    let b = chats_with_codex()
+    let id = start(mut b, "One")
+    b.apply_event(id, .Finished, 12)
+    assert b.chats()[0].is_unread
+    b.handle_request(1, request(.Subscribe([id])), 13)
+    assert !b.chats()[0].is_unread
+}
+test "what is kept comes back, and a turn that was cut off says so" {
+    let b = chats_with_codex()
+    let id = start(mut b, "One")
+    b.remove_process(id, "entry-1")
+    b.set_session(id, "s-1")
+    b.apply_event(id, .Delta { id: "t", more: "Half" }, 11)
+    let .Some(stored) = b.stored_chat(id) else { fail NotFound {} }
+    assert b.take_unsaved() == [id.clone()]
+    let restarted = Chats.new()
+    restarted.load([stored], 99)
+    let .Some(now) = restarted.stored_chat(id) else { fail NotFound {} }
+    assert now.session == "s-1" && now.entries.len() == 2 && now.chat.status is .Failed && !restarted.is_busy()
+    assert restarted.take_unsaved() == [id]
+}
+/// The chats of the next server.
+priv fn after_restart(b: Chats, id: miso_code.shared.conversation.ChatId) -> Chats fails { NotFound } {
+    let restarted = chats_with_codex()
+    restarted.load([b.stored_chat(id) ?? fail NotFound {}], 99)
+    restarted
+}
+test "a turn whose program began goes on with it, and one that never did begins" {
+    let b = chats_with_codex()
+    let id = start(mut b, "One")
+    let restarted = after_restart(b, id)?
+    let commands = restarted.take_commands()
+    assert commands.len() == 1 && commands[0] is .Start {
+        turn, message, ..
+    } && turn == "entry-1" && message.text == "One"
+    b.update_process(id, "entry-1") { mut r =>
+        r.process_name = "n"
+        r.bytes_saved = 7
+    }
+    send(mut b, id, "Now", true)
+    let _ = b.take_steer_messages(id)
+    let restarted = after_restart(b, id)?
+    let commands = restarted.take_commands()
+    assert commands.len() == 1 && commands[0] is .Resume {
+        process: run, is_over, ..
+    } && run.process_name == "n" && run.bytes_saved == 7 && !is_over
+    assert restarted.is_busy() && restarted.process_names() == ["n"]
+    // The agent has it, or it is still to be given.
+    restarted.mark_delivered(id, [1])
+    assert restarted.take_steer_messages(id).is_empty()
+    restarted.mark_delivered(id, [])
+    assert restarted.take_steer_messages(id).len() == 1
+    // Its program never came up, so it begins from the start.
+    restarted.restart_turn(id, "entry-1")
+    assert restarted.take_commands().len() == 1 && restarted.process_names().is_empty()
+}
+test "a turn begins while the program of the last one still ends, and the next server knows both" {
+    let b = chats_with_codex()
+    let id = start(mut b, "One")
+    b.update_process(id, "entry-1") { mut r => r.process_name = "n" }
+    send(mut b, id, "Two")
+    b.apply_event(id, .Finished, 12)
+    let restarted = after_restart(b, id)?
+    let commands = restarted.take_commands()
+    assert commands.len() == 2 && commands[0] is .Resume {
+        is_over, ..
+    } && is_over && commands[1] is .Start { message, .. }
+        && message.text == "Two"
+    // A server that ends again and again because of it doesn't do so for ever.
+    let last = b.stored_chat(id) ?? fail NotFound {}
+    for _ in 0..30 {
+        let next = chats_with_codex()
+        next.load([last], 99)
+        last = next.stored_chat(id) ?? fail NotFound {}
+    }
+    assert last.processes.is_empty() && !(last.chat.status is .Working)
+}
+
+test "a deleted chat names every session that it had, and one stays as long as another chat has it" {
+    let turn = miso_code.shared.conversation.TurnRecord {
+        outcome: .Completed
+        session_point: .Some(miso_code.shared.conversation.SessionPoint { session: "first", position: "a" })
+    }
+    let entry = miso_code.shared.conversation.Entry { id: "entry-1", block: .Prompt("Hi"), turn: .Some(turn) }
+    let one = StoredChat {
+        chat: miso_code.shared.conversation.Chat { id: .new("1-1"), harness: .Codex, folder: "/w", title: "A" }
+        session: "second", entries: [entry]
+    }
+    let fork = StoredChat { session: "third", ..one.clone() }
+    fork.chat.id = .new("1-2")
+    let b = Chats.new()
+    b.load([one, fork], 1)
+    b.set_session(.new("1-1"), "last")
+    let kept = if b.stored_chat(.new("1-1")) is .Some(kept) { kept.past_sessions } else { [] }
+    assert kept == ["second"]
+    b.handle_request(1, request(.Delete(.new("1-1"))), 2)
+    let commands = b.take_commands()
+    let sessions = if commands[0] is .Delete { sessions, .. } { sessions.clone() } else { [] }
+    assert [s.id.clone() for s in sessions] == ["first", "last", "second"]
+    // The fork began in the first one.
+    assert [s.id.clone() for s in b.unused_sessions(sessions)] == ["last", "second"]
+}

@@ -1,0 +1,172 @@
+/// Searches, tags and disks. The real index knows nothing of temporary folders, so a stand-in answers for it.
+namespace file_explorer.server.browser
+
+/// It writes down where it was asked to look, in the folder `log`.
+layer BoxIndex(log: str, found: str): mac.SearchIndex needs { std.sys.Fs, mac.FileReads } {
+    fn search(files: mac.SandboxHandle, request_id: u64, _query: str, within: str) {
+        let _ = try std.sys.Fs.write("$log/asked $request_id", std.bytes.of_str(within))
+        mac.FileReads.read_items(files, request_id, found)
+    }
+}
+/// The names that a place has, in order.
+priv fn names_at(at: file_explorer.shared.browser.Location) -> Vec<str> needs {
+    file_explorer.shared.browser.Listings, file_explorer.shared.browser.Inbox, worker.WakeSignal
+} {
+    let l = file_explorer.shared.browser.Listing.new(
+        file_explorer.shared.browser.Listings.open_listing(at, file_explorer.shared.browser.SortOptions {})
+    )
+    for _ in 0..400 {
+        if l.state is .Failed(why) { return ["failed: $why"] }
+        if l.state is .Complete { return [l.items[i].title.clone() for i in l.rows.order] }
+        let news = file_explorer.shared.browser.Inbox.take_messages()
+        if news.is_empty() { worker.WakeSignal.wait() }
+        for h in news { let _ = l.apply_message(h) }
+    }
+    ["no answer"]
+}
+
+@tag("live") test "searches and tags find files, with the index and without" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let home = test_folders.home.clone()
+        assert sh(home, "mkdir -p in/deep .hid; touch in/'Big plan.txt' in/deep/'plan big' in/other .hid/'big plan'") == ""
+        let red = file_explorer.shared.browser.Tag { name: "Red", color: .Red }
+        let seen: Vec<Vec<str>> = []
+        for with_index in [false, true] {
+            let (client_end, worker_end) = file_explorer.client.connection.open_channel()
+            scope {
+                let work = fork {
+                    if with_index {
+                        // One of them went since the index saw it.
+                        provide { BoxIndex(
+                            test_folders.data, "$home/in/other\0$home/in/gone"
+                        ), mac.MacEnvironment(home), disk.FolderTrash("") } {
+                            run_worker_with(worker_end, test_folders.sandbox())
+                        }
+                    } else { run_trial_worker(worker_end, test_folders.sandbox()) }
+                }
+                defer std.tasks.Task.cancel(move work)
+                provide {
+                    file_explorer.client.connection.ServerServices(
+                    file_explorer.client.connection.FilesClient.new(client_end)
+                )
+                } {
+                    let _ = does(.Tag([.adding("$home/in/other", [red.clone()])]), .Stop)
+                    seen.push(
+                        names_at(
+                            .Search(
+                                file_explorer.shared.browser.Query { words: "PLAN big", within: .Some(home.clone()) }
+                            )
+                        )
+                    )
+                    seen.push(names_at(.Tag("Red")))
+                    seen.push(names_at(.Search(file_explorer.shared.browser.Query { words: "" })))
+                }
+            }
+            client_end.close(move worker_end)
+        }
+        assert seen == [["Big plan.txt", "plan big"], ["other"], [], ["other"], ["other"], []]
+        // The first request was the job's.
+        assert std.sys.Fs.read_text(
+            "${test_folders.data}/asked 2"
+        )? == home && std.sys.Fs.read_text("${test_folders.data}/asked 3")? == ""
+    }
+}
+
+priv fn ruled(home: str, move rules: Vec<file_explorer.shared.browser.Rule>) -> file_explorer.shared.browser.Location {
+    .Search(file_explorer.shared.browser.Query { words: "", within: .Some("$home/in"), rules })
+}
+@tag("live") test "rules find files without an index, and one that needs it says so" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let home = test_folders.home
+        assert sh(home, "mkdir -p in/deep; head -c 3000 /dev/zero > in/a.png; touch in/deep/b.png in/c.txt .d.png") == ""
+        assert sh(home, "touch -t 200001020304 in/c.txt; ln -s / in/out") == ""
+        let (client_end, worker_end) = file_explorer.client.connection.open_channel()
+        let seen: Vec<str> = []
+        scope {
+            let work = fork { run_trial_worker(worker_end, test_folders.sandbox()) }
+            defer std.tasks.Task.cancel(move work)
+            provide {
+                file_explorer.client.connection.ServerServices(
+                    file_explorer.client.connection.FilesClient.new(client_end)
+                )
+            } {
+                seen.push(std.text.join(names_at(ruled(home, [.Kind(.Image)])), " "))
+                seen.push(std.text.join(names_at(ruled(home, [.Kind(.Image), .Larger(2000)])), " "))
+                seen.push(std.text.join(names_at(ruled(home, [.Date(.Modified, .Before(20_000))])), " "))
+                let others: file_explorer.shared.browser.Rule = .None([.Kind(.Image), .Kind(.Folder), .Name(.Is, "out")])
+                seen.push(std.text.join(names_at(ruled(home, [others])), " "))
+                seen.push(std.text.join(names_at(ruled(home, [.Contents("x")])), " "))
+            }
+        }
+        client_end.close(move worker_end)
+        assert std.text.join(seen, "; ") == "a.png b.png; a.png; c.txt; c.txt; failed: FileErrorKind.NeedsIndex"
+    }
+}
+
+@tag("live") test "a disk is in the sidebar until it is ejected, and one in use stays" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, mac.FileReads, mac.FileWrites, mac.PermanentDeletion
+        disk.Native
+        disk.MacFileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let test_folders = create_test_folders(dir.path())?
+        let home = test_folders.home
+        std.sys.Fs.make_dir_all("$home/far")?
+        assert mount(test_folders, "far", 20) == ""
+        std.sys.Fs.write("$home/far/open", [])?
+        let (client_end, worker_end) = file_explorer.client.connection.open_channel()
+        let seen = scope {
+            let work = fork { run_trial_worker(worker_end, test_folders.sandbox()) }
+            defer std.tasks.Task.cancel(move work)
+            provide {
+                file_explorer.client.connection.ServerServices(
+                    file_explorer.client.connection.FilesClient.new(client_end)
+                )
+            } {
+                let before = names_at(.Computer)
+                let fd: Option<std.os.Fd> = try std.sys.Fs.open("$home/far/open", .Read)
+                let busy = ejects("$home/far")
+                if move fd is .Some(fd) { let _ = try std.sys.Fs.close(move fd) }
+                let done = ejects("$home/far")
+                let after = names_at(.Computer)
+                // The disks are counted again after the answer.
+                for _ in 0..200 { if !after.is_empty() { after = names_at(.Computer) } }
+                (before, busy, done, after, jobs.is_there("$home/far/open"))
+            }
+        }
+        client_end.close(move worker_end)
+        unmount(test_folders, "far")
+        assert seen.0.len() == 1 && seen.1 == "FileErrorKind.Busy" && seen.2 == "" && seen.3.is_empty() && !seen.4
+    }
+}
+priv fn ejects(path: str) -> str needs {
+    file_explorer.shared.browser.Opener, file_explorer.shared.browser.Inbox, worker.WakeSignal
+} {
+    let request_id = file_explorer.shared.browser.Opener.eject(path)
+    for _ in 0..400 {
+        let news = file_explorer.shared.browser.Inbox.take_messages()
+        if news.is_empty() { worker.WakeSignal.wait() }
+        for h in news {
+            if h.request_id != .Some(request_id) { continue }
+            if h.event is .Ejected { return "" }
+            if h.event is .Failed { reason: why, .. } { return std.text.show(why) }
+        }
+    }
+    "no answer"
+}

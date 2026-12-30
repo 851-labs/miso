@@ -1,0 +1,124 @@
+/// The processes of a trial. The person has the same programs open, so a name says nothing: what belongs to a trial has
+/// its throwaway folder in its command line, or comes from a process that has.
+namespace tools.crash_trials.processes
+
+pub const KILL: i32 = 9
+pub const TERM: i32 = 15
+pub const STOP: i32 = 17
+
+/// A process, and its command line.
+@derive(Eq, Show) pub struct ProcessInfo { pub pid: u64, pub parent: u64, pub command_line: str }
+
+/// What `ps` says with these columns.
+priv fn parse_processes(said: str) -> Vec<ProcessInfo> {
+    let out: Vec<ProcessInfo> = []
+    for line in said.lines() {
+        // Whoever is no number is no process.
+        let (pid, rest) = first_word(line) ?? continue
+        let (parent, words) = first_word(rest) ?? continue
+        out.push(ProcessInfo { pid, parent, command_line: words.trim() })
+    }
+    out
+}
+priv fn first_word(line: str) -> Option<(u64, str)> {
+    let text = line.trim()
+    let end = text.find(" ") ?? text.len()
+    let number: Option<u64> = try std.num.parse_u64(text[0..end])
+    .Some((number ?? return .None, text[end..text.len()].clone()))
+}
+pub fn all() -> Vec<ProcessInfo> needs { std.sys.Process } {
+    parse_processes(tools.common.run("/bin/ps", ["-axww", "-o", "pid=,ppid=,command="]).stdout)
+}
+/// What a process started.
+pub fn children(pid: u64) -> Vec<ProcessInfo> needs { std.sys.Process } {
+    all().filter { p => p.parent == pid && pid > 1 }
+}
+pub fn is_running(pid: u64) -> bool needs { std.sys.Process } {
+    pid > 1 && (try std.sys.Process.kill(pid, 0)) is .Ok(_)
+}
+
+/// The end of the names that `TempDir` gives. A folder without it isn't a throwaway one.
+priv const TEMP_FOLDER_MARKER: str = ".blood-tmp-"
+/// Whether a process belongs to the trial in this folder.
+priv fn belongs_to(all: Vec<ProcessInfo>, pid: u64, folder: str) -> bool {
+    if !folder.starts_with("/") || !folder.contains(TEMP_FOLDER_MARKER) { return false }
+    let at = pid
+    // Its way up has no circle, but the list isn't from one moment.
+    for _ in 0..64 {
+        if at <= 1 { return false }
+        let i = all.find_index { p => p.pid == at } ?? return false
+        if mentions_folder(all[i].command_line, folder) { return true }
+        at = all[i].parent
+    }
+    false
+}
+/// The folder itself or something in it, and not one whose name goes on.
+priv fn mentions_folder(words: str, folder: str) -> bool {
+    let rest = words.split(folder)
+    rest[1..].any({ after => after.is_empty() || after.starts_with("/") || after.starts_with(" ") })
+}
+/// Sends a signal to a process of the trial in this folder. Any other one is left alone, and that is told.
+pub fn send(pid: u64, signal: i32, folder: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if !belongs_to(all(), pid, folder) {
+        std.sys.Stdio.eprintln("Process $pid is none of this trial, so it is left alone")
+        return false
+    }
+    (try std.sys.Process.kill(pid, signal)) is .Ok(_)
+}
+/// Whether something comes true in this time. It is looked at again after each pause.
+pub fn wait_until(seconds: u64, pause_ms: i64, what: () -> bool) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + seconds * 1_000_000_000
+    while !what() {
+        if std.sys.Clock.now() >= end { return false }
+        std.sys.Clock.sleep(std.time.millis(pause_ms))
+    }
+    true
+}
+
+test "the columns are read, with spaces in a command line" {
+    let said = "    1     0 /sbin/launchd\n 4005     1 /Applications/Miso Code.app/a --data /x y\n odd\n"
+    assert parse_processes(said) == [
+        ProcessInfo { pid: 1, parent: 0, command_line: "/sbin/launchd" }
+        ProcessInfo { pid: 4005, parent: 1, command_line: "/Applications/Miso Code.app/a --data /x y" }
+    ]
+}
+test "only what comes from the folder of the trial belongs to it" {
+    let top = "/private/tmp/.miso-lost.blood-tmp-a-b"
+    let all: Vec<ProcessInfo> = [
+        ProcessInfo { pid: 10, parent: 1, command_line: "/build/miso_text $top/lamp" }
+        ProcessInfo { pid: 11, parent: 10, command_line: "/build/miso_text.server files" }
+        ProcessInfo { pid: 12, parent: 11, command_line: "sh" }, ProcessInfo {
+            pid: 20, parent: 1, command_line: "/Applications/miso_text"
+        }
+        ProcessInfo { pid: 21, parent: 20, command_line: "/build/miso_text.server files" }
+        ProcessInfo { pid: 30, parent: 1, command_line: "/build/miso_text ${top}2/lamp" }
+        ProcessInfo { pid: 40, parent: 1, command_line: "/build/shell.server --serve --data $top" }
+        ProcessInfo { pid: 50, parent: 51, command_line: "a" }
+        ProcessInfo { pid: 51, parent: 50, command_line: "b" }
+    ]
+    assert [p.pid for p in all if belongs_to(all, p.pid, top)] == [10, 11, 12, 40]
+    // Not everything when there is no folder, and never one of the person.
+    for folder in ["", "/", "/Applications", "/build", "miso_text"] {
+        for p in all { assert !belongs_to(all, p.pid, folder) }
+    }
+    assert !belongs_to(all, 1, top) && !belongs_to(all, 0, top) && !belongs_to(all, 99, top)
+}
+@tag("live") test "a process of the trial can be ended, and another one can't" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-processes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c", "sleep 60; true", dir.path()]
+        let options = std.sys.SpawnOptions.piped()
+        let child = std.sys.spawn_io(c, options)?
+        let pid = child.pid().to_u64()
+        assert children(std.sys.Process.pid().to_u64()).any({ p => p.pid == pid })
+        assert wait_until(5, 10, { => children(pid).len() == 1 })
+        let below = children(pid)[0].pid
+        assert !send(below, KILL, "${dir.path()}x") && !send(std.sys.Process.pid().to_u64(), KILL, dir.path())
+        assert is_running(below) && is_running(pid)
+        assert send(below, KILL, dir.path())
+        assert std.sys.IoChild.close_exit(move child)? is .Code(0)
+        assert !is_running(pid) && !is_running(0) && !wait_until(0, 1, { => is_running(pid) })
+    }
+}

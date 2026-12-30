@@ -1,0 +1,134 @@
+/// Small scripts instead of agents, and their supervisors in tasks.
+namespace miso_code.server.agent_process
+
+/// Everything that it says until it is over, or until it has said `expected`.
+priv fn read_until(
+    mut h: AgentProcess, expected: str = "\0"
+) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.NotFound } {
+    let output = std.bytes.Bytes.new()
+    let deadline_ms = worker.now_ms() + 20_000
+    while worker.now_ms() < deadline_ms {
+        match h.read(mut output) {
+            .Ended => return std.text.from_utf8_lossy(output.view_of())
+            .Data => {
+                let text = std.text.from_utf8_lossy(output.view_of())
+                if text.contains(expected) { return text }
+            }
+            .Empty => std.tasks.sleep(std.time.millis(5)) ?? ()
+        }
+    }
+    fail std.NotFound {}
+}
+priv fn start_in(
+    folder: str, script: str
+) -> AgentProcess needs { std.sys.Fs, std.sys.Clock, SupervisorLauncher } fails { StartError } {
+    start(folder, "first\n", Program { path: "/bin/sh", args: ["-c", script.clone()] })?
+}
+priv fn reattach_error(folder: str) -> Option<ReattachErrorKind> needs { std.sys.Fs, std.sys.Clock } {
+    match move (try reattach(folder)) {
+        .Ok(process) => {
+            AgentProcess.close(move process)
+            .None
+        }
+        .Err(e) => .Some(e.kind)
+    }
+}
+/// Whether the supervisor removes the folder soon.
+priv fn is_folder_removed_soon(folder: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let deadline_ms = worker.now_ms() + 10_000
+    while file_exists(folder) && worker.now_ms() < deadline_ms { std.tasks.sleep(std.time.millis(5)) ?? () }
+    !file_exists(folder)
+}
+priv const ECHO: str = "while read -r l; do echo \"got $$l\"; done; echo bye; echo sorry >&2"
+
+@tag("live") test "the next server hears everything from the start, and says nothing twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLauncher } {
+        let top = std.r#test.TempDir.with_prefix("miso-agent-process")?
+        defer std.r#test.TempDir.close_quiet(move top)
+        let folder = "${top.path()}/a"
+        scope {
+            let supervisor = fork { supervise_next() }
+            defer std.tasks.Task.cancel(move supervisor)
+            let process = start_in(folder, ECHO)?
+            defer AgentProcess.close(move process)
+            assert process.send("a", "one\n") && process.send("a", "again\n")
+            assert read_until(mut process, "one\n")? == "got first\ngot one\n"
+            // This server is gone in the middle of a line.
+            std.sys.Fs.write_all(process.input_file, std.bytes.of_str("{\"Say\":{\"key\":\"b\",\"te"))?
+            let next = reattach(folder)?
+            defer AgentProcess.close(move next)
+            assert next.has_sent("first") && next.has_sent("a") && !next.has_sent("b")
+            assert next.send("a", "one\n") && next.send("b", "two\n")
+            next.close_input()
+            assert read_until(mut next)? == "got first\ngot one\ngot two\nbye\n"
+            assert next.stderr_text() == "sorry\n" && next.start_error().is_empty()
+        }
+    }
+}
+@tag("live") test "one that never began never does, and one that can't be started says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLauncher } {
+        let top = std.r#test.TempDir.with_prefix("miso-agent-process")?
+        defer std.r#test.TempDir.close_quiet(move top)
+        let folder = "${top.path()}/a"
+        assert reattach_error(folder) == .Some(.NotFound)
+        AgentProcess.close(start_in(folder, "echo ran")?)
+        assert reattach_error(folder) == .Some(.NeverStarted) && reattach_error(folder) == .Some(.NeverStarted)
+        // Its supervisor comes too late.
+        assert supervise_next()
+        assert !file_exists("$folder/out") && !file_exists("$folder/end")
+        let other = "${top.path()}/b"
+        let process = start(other, "", Program { path: "/nobody/there" })?
+        defer AgentProcess.close(move process)
+        assert supervise_next()
+        assert read_until(mut process)?.is_empty() && !process.start_error().is_empty()
+    }
+}
+@tag("live") test "what nobody knows of any more ends, and is removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLauncher } {
+        let top = std.r#test.TempDir.with_prefix("miso-agent-process")?
+        defer std.r#test.TempDir.close_quiet(move top)
+        let folder = "${top.path()}/a"
+        scope {
+            let supervisor = fork { supervise_next() }
+            defer std.tasks.Task.cancel(move supervisor)
+            let process = start_in(folder, "echo on; sleep 60")?
+            defer AgentProcess.close(move process)
+            let _ = read_until(mut process, "on\n")?
+            remove_leftovers(top.path(), ["a"])
+            assert file_exists(folder)
+            remove_leftovers(top.path(), [])
+            assert is_folder_removed_soon(folder)
+        }
+    }
+}
+test "a supervisor that an older server started understands what this one asks" {
+    let all = [ProcessCommand.Send { key: "k", text: "t\n" }, .CloseInput, .Kill, .Abandon]
+    let lines = ["{\"Say\":{\"key\":\"k\",\"text\":\"t\\n\"}}", "\"Finish\"", "\"Kill\"", "\"Forget\""]
+    for i in 0..4 {
+        assert all[i].to_json_line() == "${lines[i]}\n" && std.json.decode<ProcessCommand>(lines[i])? == all[i]
+    }
+    assert SUPERVISE_FLAG == "--hold"
+}
+test "a supervisor whose server is gone for long starts one, and gives up after a few that don't come up" {
+    let w = ServerWatch.new(0)
+    assert !w.is_due(4_999) && w.is_due(5_000) && w.next_step(true, 600_000) == .Wait
+    // A newer server takes its place in time.
+    assert w.next_step(false, 610_000) == .Wait && w.next_step(true, 619_000) == .Wait
+    assert w.next_step(false, 630_000) == .Wait && w.next_step(false, 639_000) == .StartServer
+    // The next try comes only after the same time.
+    assert w.next_step(false, 650_000) == .Wait
+    for n in 1..MAX_SERVER_STARTS { assert w.next_step(false, 639_000 + n * SERVER_TIMEOUT_MS) == .StartServer }
+    assert w.next_step(false, 639_000 + MAX_SERVER_STARTS * SERVER_TIMEOUT_MS) == .GiveUp
+}
+test "servers that leave without the program count, and one that stays with it begins the count anew" {
+    let w = ServerWatch.new(0)
+    let now: u64 = 0
+    for _ in 0..MAX_SERVER_STARTS {
+        now += SERVER_TIMEOUT_MS
+        assert w.next_step(false, now) == .StartServer && w.next_step(true, now + 5_000) == .Wait
+        now += 5_000
+    }
+    assert w.next_step(false, now + SERVER_TIMEOUT_MS) == .GiveUp
+    now += SERVER_TIMEOUT_MS + SERVER_STAY_MS
+    assert w.next_step(true, now) == .Wait && w.next_step(false, now + SERVER_TIMEOUT_MS) == .StartServer
+}

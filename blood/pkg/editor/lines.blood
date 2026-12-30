@@ -1,0 +1,231 @@
+/// Changing whole lines.
+namespace editor
+
+/// The first and last line of each selection. A selection that ends before the first letter of a line leaves that
+/// line out, and selections that share a line are one.
+fn State.spans(s: State) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for p in s.cursors {
+        let c = p.caret
+        let first = s.buffer.line_of(c.lo())
+        let last = s.buffer.line_of(c.hi())
+        if last > first && s.buffer.line_start(last) == c.hi() { last -= 1 }
+        let n = out.len()
+        if n > 0 && out[n - 1].1 >= first {
+            out[n - 1].1 = std.num.max(out[n - 1].1, last)
+        } else {
+            out.push((first, last))
+        }
+    }
+    move out
+}
+/// The same, with those that touch as one.
+priv fn State.blocks(s: State) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for x in s.spans() {
+        let n = out.len()
+        if n > 0 && out[n - 1].1 + 1 == x.0 { out[n - 1].1 = x.1 } else { out.push(x) }
+    }
+    move out
+}
+/// Does `edits`, in order, and moves the ends of the selections along with the text around them.
+fn State.apply_edits(mut s: State, move edits: Vec<text.Edit>) {
+    if edits.is_empty() { return }
+    let after = s.mapped_cursors(edits)
+    s.apply_edits_with_cursors(move edits, move after)
+}
+/// Does `edits`, in order, as one step, and puts the carets where `after` says.
+priv fn State.apply_edits_with_cursors(mut s: State, move edits: Vec<text.Edit>, move after: Vec<Cursor>) {
+    let main = s.main_cursor
+    // A selection with the line break of what is now the last line has nothing to end at.
+    let len = s.buffer.len()
+    for e in edits { len = len + e.with.len() - (e.hi - e.lo) }
+    for i in 0..after.len() {
+        let c = after[i].caret
+        after[i].caret = text.Caret { anchor: std.num.min(c.anchor, len), head: std.num.min(c.head, len) }
+    }
+    let step = text.Transaction { edits: move edits, before: s.carets(), after: [p.caret for p in after] }
+    let lines = s.history.apply(mut s.buffer, move step)
+    s.edited(lines)
+    s.set_cursors(move after, main)
+}
+/// Where edits, in order, move the offsets in a text. Looking one up is quick after any number of edits.
+struct PositionMap {
+    /// How many bytes were added and removed before each edit.
+    priv before: Vec<(u64, u64)>
+}
+fn PositionMap.of(edits: [text.Edit]) -> PositionMap {
+    let before = Vec.with_capacity<(u64, u64)>(edits.len())
+    let (added, removed): (u64, u64) = (0, 0)
+    for e in edits {
+        before.push((added, removed))
+        added += e.with.len()
+        removed += e.hi - e.lo
+    }
+    PositionMap { before: move before }
+}
+/// Where `at` is after `edits`, the ones this was made of. What is put in at that very place comes before it.
+fn PositionMap.map(m: PositionMap, edits: [text.Edit], at: u64) -> u64 {
+    let n = std.slice.partition_point(edits, { e => e.lo <= at })
+    if n == 0 { return at }
+    let e: view text.Edit = edits[n - 1]
+    let (added, removed) = m.before[n - 1]
+    if at < e.hi { return e.lo + added - removed + e.with.floor_char_boundary(std.num.min(e.with.len(), at - e.lo)) }
+    at + added + e.with.len() - removed - (e.hi - e.lo)
+}
+/// The carets after `edits`.
+priv fn State.mapped_cursors(s: State, edits: [text.Edit]) -> Vec<Cursor> {
+    let m = PositionMap.of(edits)
+    [Cursor { caret: text.Caret { anchor: m.map(edits, p.caret.anchor), head: m.map(edits, p.caret.head) } }
+        for p in s.cursors]
+}
+/// The same for a single offset.
+fn map_offset(edits: [text.Edit], at: u64) -> u64 { PositionMap.of(edits).map(edits, at) }
+
+/// Moves the lines of the selections a step in, or out.
+fn State.shift_lines(mut s: State, right: bool) {
+    let edits: Vec<text.Edit> = []
+    for span in s.spans() {
+        for line in span.0..span.1 + 1 {
+            let at = s.buffer.line_start(line)
+            let words = s.buffer.line(line)
+            let blanks = kit.cells.indent_bytes(words)
+            if right {
+                if !words.is_empty() { edits.push(text.Edit { lo: at, hi: at, with: s.unit() }) }
+                continue
+            }
+            let less = match s.indent { .Tab => 1, .Spaces(n) => n }
+            let n: u64 = if blanks > 0 && words.starts_with("\t") { 1 } else { std.num.min(less, blanks) }
+            if n > 0 { edits.push(text.Edit { lo: at, hi: at + n, with: "" }) }
+        }
+    }
+    s.apply_edits(move edits)
+}
+/// Selects the lines the selections are on. Again it takes the next line too.
+fn State.select_lines(mut s: State) {
+    let next: Vec<Cursor> = []
+    for p in s.cursors {
+        let (lo, hi) = s.lines_at(p.caret.lo(), p.caret.hi())
+        next.push(Cursor { caret: text.Caret { anchor: lo, head: hi } })
+    }
+    let main = s.main_cursor
+    s.set_cursors(move next, main)
+}
+fn State.delete_lines(mut s: State) {
+    let edits: Vec<text.Edit> = []
+    for span in s.blocks() {
+        let (lo, hi) = (s.buffer.line_start(span.0), s.buffer.line_start(span.1 + 1))
+        // The last line goes with the line break before it.
+        let from = if span.1 + 1 == s.buffer.line_count() && lo > 0 { lo - 1 } else { lo }
+        edits.push(text.Edit { lo: from, hi, with: "" })
+    }
+    s.apply_edits(move edits)
+}
+
+/// The carets, each moved with the lines it's on: those of the first span by the first of `by` and so on.
+priv fn State.carried(s: State, spans: Vec<(u64, u64)>, by: Vec<i64>) -> Vec<Cursor> {
+    let out: Vec<Cursor> = []
+    for p in s.cursors {
+        let line = s.buffer.line_of(p.caret.lo())
+        let i = std.num.min(std.slice.partition_point(spans, { x => x.1 < line }), spans.len() - 1)
+        let anchor = (p.caret.anchor.to_i64() + by[i]).to_u64()
+        out.push(Cursor { caret: text.Caret { anchor, head: (p.caret.head.to_i64() + by[i]).to_u64() } })
+    }
+    move out
+}
+/// Trades places between the lines of the selections and the line above or below them.
+fn State.move_lines(mut s: State, down: bool) {
+    let spans = s.blocks()
+    if down && spans[spans.len() - 1].1 + 1 >= s.buffer.line_count() || !down && spans[0].0 == 0 { return }
+    let edits: Vec<text.Edit> = []
+    let by: Vec<i64> = []
+    for x in spans {
+        let (start, end) = (s.buffer.line_start(x.0), s.buffer.line_end(x.1))
+        if down {
+            let other = s.buffer.line(x.1 + 1)
+            by.push(other.len().to_i64() + 1)
+            edits.push(text.Edit { lo: start, hi: start, with: "$other\n" })
+            edits.push(text.Edit { lo: end, hi: end + other.len() + 1, with: "" })
+        } else {
+            let other = s.buffer.line(x.0 - 1)
+            by.push(0 - other.len().to_i64() - 1)
+            edits.push(text.Edit { lo: start - other.len() - 1, hi: start, with: "" })
+            edits.push(text.Edit { lo: end, hi: end, with: "\n$other" })
+        }
+    }
+    let after = s.carried(spans, by)
+    s.apply_edits_with_cursors(move edits, move after)
+}
+/// Copies the lines of the selections. The carets go with the copy above, or the one below.
+fn State.copy_lines_beside(mut s: State, down: bool) {
+    let spans = s.spans()
+    let edits: Vec<text.Edit> = []
+    let by: Vec<i64> = []
+    let sum: i64 = 0
+    for x in spans {
+        let end = s.buffer.line_end(x.1)
+        let words = s.buffer.slice(s.buffer.line_start(x.0), end)
+        if !down { by.push(sum) }
+        sum += words.len().to_i64() + 1
+        if down { by.push(sum) }
+        edits.push(text.Edit { lo: end, hi: end, with: "\n$words" })
+    }
+    let after = s.carried(spans, by)
+    s.apply_edits_with_cursors(move edits, move after)
+}
+/// Starts a new line above or below each caret's, wherever in its line the caret is.
+fn State.open_line(mut s: State, above: bool) {
+    let next: Vec<Cursor> = []
+    for x in s.spans() {
+        next.push(Cursor.at(if above && x.0 == 0 { 0 } else { s.buffer.line_end(if above { x.0 - 1 } else { x.1 }) }))
+    }
+    let last = next.len() - 1
+    let first = above && next[0].caret.head == 0
+    s.set_cursors(move next, last)
+    if first && s.cursors.len() == 1 {
+        s.apply_caret_edits([CaretEdit { anchor: 0, head: 0, ..CaretEdit.of(0, 0, "\n") }], .Other)
+        return
+    }
+    s.new_line()
+}
+/// Adds a caret on the row above or below each one.
+fn State.add_caret(mut s: State, down: bool) {
+    let next = s.cursors.clone()
+    let main = next.len() + s.main_cursor
+    for p in s.cursors {
+        let edge = s.row_and_column(p.caret.head, p.is_at_row_end).0 == if down { s.rows.total - 1 } else { 0 }
+        next.push(if edge { p } else { s.moved(p, if down { .Down } else { .Up }) })
+    }
+    s.set_cursors(move next, main)
+}
+
+/// What `State.clean_up` does. `skips_caret_lines` leaves the lines with a caret alone, for a save that nobody
+/// asked for.
+@derive(Copy, Eq) pub struct SaveCleanup {
+    pub trims_blanks: bool = false, pub ends_last_line: bool = false, pub skips_caret_lines: bool = false
+}
+/// Takes the blanks from the ends of the lines, and ends the last line. The carets stay where they are, and Undo
+/// takes it back.
+pub fn State.clean_up(mut s: State, t: SaveCleanup) {
+    let busy: Vec<u64> = if t.skips_caret_lines { [s.buffer.line_of(p.caret.head) for p in s.cursors] } else { [] }
+    // The carets are in order, so the next line with one is all there is to know.
+    let next: u64 = 0
+    let edits: Vec<text.Edit> = []
+    let last = s.buffer.line_count() - 1
+    let ended = true
+    s.buffer.each_line(0) { line, words =>
+        let len = std.text.rskip_bytes(words, words.len(), { c => c == ' ' || c == '\t' })
+        while next < busy.len() && busy[next] < line { next += 1 }
+        let trims = t.trims_blanks && len < words.len() && !(next < busy.len() && busy[next] == line)
+        if trims {
+            let lo = s.buffer.line_start(line)
+            edits.push(text.Edit { lo: lo + len, hi: lo + words.len(), with: "" })
+        }
+        if line == last { ended = if trims { len == 0 } else { words.is_empty() } }
+        true
+    }
+    let after = s.mapped_cursors(edits)
+    let end = s.buffer.len()
+    if t.ends_last_line && !ended { edits.push(text.Edit { lo: end, hi: end, with: "\n" }) }
+    if !edits.is_empty() { s.apply_edits_with_cursors(move edits, move after) }
+}

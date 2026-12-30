@@ -1,0 +1,165 @@
+/// A git worktree for one chat, with a branch of its own. It is in the folder of the app, and goes
+/// with its chat.
+namespace miso_code.server.branches
+
+priv const MAX_NAME_WORDS: u64 = 5
+priv const MAX_NAME_BYTES: u64 = 40
+/// So many chats that begin with the same words.
+priv const MAX_NAME_NUMBER: u64 = 10_000
+
+/// The first words of a message, for a folder and a branch: "fix-the-search".
+fn worktree_name(message: str) -> str {
+    // "don't" is one word.
+    let text = "${std.text.lower(message).replace("'", "").replace("’", "")} "
+    let bytes = std.bytes.of_str(text)
+    let words: Vec<str> = []
+    let len: u64 = 0
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if std.text.is_ascii_alnum(bytes[i]) || bytes[i] >= 0x80 { continue }
+        // Part of a word would be odd, and not every tool takes other letters in a path.
+        if i > start && std.text.is_ascii(text[start..i]) {
+            len += i - start + 1
+            if len > MAX_NAME_BYTES || words.len() == MAX_NAME_WORDS { break }
+            words.push(text[start..i].clone())
+        }
+        start = i + 1
+    }
+    if words.is_empty() { "chat" } else { std.text.join(words, "-") }
+}
+/// The name of the project's folder, without what a shell or a build would stumble over.
+fn project_name(folder: str) -> str {
+    let name = text_rules.file_name(folder)
+    let bytes = std.bytes.of_str(name)
+    let out = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let is_plain = std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' && !out.is_empty()
+        if is_plain { out.push(name[i..i + 1]) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    if out.is_empty() { "project" } else { out }
+}
+
+/// A folder that this chat has for itself, still empty, and the name of its branch.
+priv struct ClaimedWorktree { folder: str, branch: str }
+priv fn ProjectGit.claim_worktree(
+    g: ProjectGit, data: str, message: str
+) -> ClaimedWorktree needs { std.sys.Fs, std.sys.Process } fails { CheckoutError } {
+    let parent = "$data/worktrees/${project_name(g.folder)}"
+    if (try private_files.ensure_private_folder(parent)) is .Err(e) { fail folder_error(e) }
+    // The disk of most Macs takes "A" and "a" for the same.
+    let taken = [std.text.lower(r.name) for r in g.refs()]
+    // Git keeps a branch in a file, so with one called "miso" there can't be a "miso/x".
+    let start = if taken.contains("${LOCAL_PREFIX}miso") { "miso-" } else { "miso/" }
+    let words = worktree_name(message)
+    for n in 1..MAX_NAME_NUMBER {
+        let name = "$words${if n == 1 { "" } else { "-$n" }}"
+        let ref = "$LOCAL_PREFIX$start$name"
+        if taken.any({ t => t == ref || t.starts_with("$ref/") }) { continue }
+        match try std.sys.Fs.create_dir_mode("$parent/$name", 0o700) {
+            .Ok(_) => return ClaimedWorktree { folder: "$parent/$name", branch: "$start$name" }
+            .Err(e) => if e.kind != .Exists { fail folder_error(e) }
+        }
+    }
+    fail CheckoutError { reason: "There is no name left for another worktree." }
+}
+priv fn folder_error(e: std.sys.IoError) -> CheckoutError {
+    CheckoutError { reason: "Miso Code can’t make a folder for the worktree: $e" }
+}
+
+fn ProjectGit.add_worktree(
+    g: ProjectGit, data: str, chat: miso_code.shared.conversation.NewChat
+    start: miso_code.shared.conversation.WorktreeStart
+) -> CheckedOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CheckoutError } {
+    let commit = g.start_commit(start)?
+    // Before anything is made, as this is what can go wrong.
+    let changes: Option<LocalChanges> = if start is .LocalChanges { .Some(g.save_local_changes(data)?) } else { .None }
+    // The project can be a folder in its repository.
+    let prefix = std.text.trim(g.read(["rev-parse", "--show-prefix"]) ?? "")
+    let made = g.claim_worktree(data, chat.message().summary())?
+    let args: Vec<str> = ["worktree", "add", "--quiet", "--no-track", "-b", made.branch.clone()]
+    if changes is .Some(_) { args.push("--no-checkout") }
+    args.append_cloned(["--", made.folder.clone(), commit.id])
+    if (try g.change(args)) is .Err(error) {
+        // Only if it is still empty. Without this the next one gets another name.
+        let _ = try std.sys.Fs.remove(made.folder)
+        fail worktree_error(error)
+    }
+    if changes is .Some(changes) { g.at(made.folder).apply_local_changes(changes)? }
+    let folder = if prefix.is_empty() { made.folder.clone() } else {
+        "${made.folder}/${prefix[..prefix.len() - 1]}"
+    }
+    // Git has no empty folders.
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err(e) { fail folder_error(e) }
+    let from = if start is .LocalChanges { "${commit.title} with your local changes" } else { commit.title }
+    let note = "This chat works in its own worktree, on the new branch ${made.branch} from $from."
+    // Without a look at it the chat only says less.
+    if std.sys.Fs.exists("${made.folder}/.gitmodules") ?? false { note.push(" Submodules are empty there.") }
+    let out = chat.clone()
+    out.folder = folder.clone()
+    for f in mut out.files { f.path = path_in_worktree(f.path, g.folder, folder) }
+    CheckedOut { chat: move out, project: g.folder.clone(), note: move note }
+}
+priv fn worktree_error(error: GitChangeError) -> CheckoutError {
+    CheckoutError { reason: "Git can’t make the worktree: ${error.error_line()}" }
+}
+/// The same file in the worktree, if it is one of the project and there too. The agent should leave the other alone.
+priv fn path_in_worktree(path: str, project: str, worktree: str) -> str needs { std.sys.Fs } {
+    if !path.starts_with("$project/") { return path.clone() }
+    let there = "$worktree${path[project.len()..]}"
+    // The agent gets the one that the person chose then.
+    if std.sys.Fs.exists(there) ?? false { there } else { path.clone() }
+}
+fn ProjectGit.at(g: ProjectGit, folder: str) -> ProjectGit { ProjectGit { folder: folder.clone(), ..g.clone() } }
+
+/// What isn't committed, as two trees in the repository: with all files as they are, and with what is staged.
+priv struct LocalChanges { all_tree: str, staged_tree: str }
+/// Works on a copy of the index, so the project and its own index stay as they are.
+priv fn ProjectGit.save_local_changes(
+    g: ProjectGit, data: str
+) -> LocalChanges needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CheckoutError } {
+    let parent = "$data/worktrees"
+    if (try private_files.ensure_private_folder(parent)) is .Err(e) { fail folder_error(e) }
+    let copy = "$parent/index-${std.sys.Clock.wall().ns}"
+    defer {
+        // One that stays is in nobody's way: no other gets its name.
+        let _ = try std.sys.Fs.remove(copy)
+    }
+    let unread = CheckoutError { reason: "Git can’t read the changes of the project." }
+    let index = g.read_line(["rev-parse", "--path-format=absolute", "--git-path", "index"]) ?? fail unread
+    let top = g.read_line(["rev-parse", "--show-toplevel"]) ?? fail unread
+    // Without an index nothing is staged, and every file is new.
+    if std.sys.Fs.exists(index) ?? true {
+        if (try std.sys.Fs.copy_file(index, copy)) is .Err(_) { fail unread }
+    }
+    let root = g.at(top)
+    let env: Vec<str> = ["GIT_INDEX_FILE=$copy", "GIT_OPTIONAL_LOCKS=0"]
+    let done = try {
+        let staged_tree = std.text.trim(root.change(["write-tree"], extra_env: env.clone())?)
+        let _ = root.change(["-c", "advice.addEmbeddedRepo=false", "add", "--all"], extra_env: env.clone())?
+        LocalChanges { staged_tree, all_tree: std.text.trim(root.change(["write-tree"], extra_env: move env)?) }
+    }
+    match done {
+        .Ok(changes) => changes
+        .Err(error) => {
+            if error is .Failed(said) && said.contains("unmerged") {
+                fail CheckoutError {
+                    reason: "The project has conflicts that aren’t resolved. Resolve them, or choose another start."
+                }
+            }
+            fail CheckoutError { reason: "Git can’t take the local changes along: ${error.error_line()}" }
+        }
+    }
+}
+/// In the new worktree, which has no files yet. What was staged is staged again, and the rest isn't.
+priv fn ProjectGit.apply_local_changes(
+    g: ProjectGit, changes: LocalChanges
+) needs { std.sys.Process } fails { CheckoutError } {
+    let done = try {
+        let _ = g.change(["read-tree", "--reset", "-u", changes.all_tree.clone()])?
+        let _ = g.change(["read-tree", changes.staged_tree.clone()])?
+    }
+    if done is .Err(error) { fail worktree_error(error) }
+    // It fails when a file differs from what is staged, which is right here.
+    let _ = try g.change(["update-index", "-q", "--refresh"])
+}

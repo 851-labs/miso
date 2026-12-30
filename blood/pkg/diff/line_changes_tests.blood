@@ -1,0 +1,96 @@
+namespace diff
+
+/// The hunks as `old lines>new lines@line`.
+priv fn hunks_between(base: str, now: str) -> str {
+    let c = LineChanges.between(base, text.Buffer.of(now))
+    std.text.join(["${h.old_count}>${h.new_count}@${h.new_start}" for h in c.hunks()], " ")
+}
+test "lines that were added, changed and removed are told apart" {
+    assert hunks_between("a\nb\nc\n", "a\nb\nc\n") == "" && hunks_between("a\nb\nc\n", "a\nx\ny\nb\nc\n") == "0>2@1"
+    assert hunks_between("a\nb\nc\n", "a\nX\nc\n") == "1>1@1" && hunks_between("a\nb\nc\n", "a\nc\n") == "1>0@1"
+    assert hunks_between("a\nb\nc", "a\nb") == "1>0@2" && hunks_between("a\nb\nc\nd\ne", "b\nc\nX\ne\nf") == "1>0@0 1>1@2 0>1@4"
+    assert hunks_between("", "a\n") == "0>1@0" && hunks_between("a\n", "") == "1>0@0"
+}
+test "other line endings change no line" {
+    assert hunks_between("a\r\nb\r\n", "a\nb\n") == "" && hunks_between("a\nb\n", "a\r\nX\r\n") == "1>1@1"
+    let c = LineChanges.between("a\r\nb\r\n", text.Buffer.of("a\nb\n"))
+    assert c.has_base("a\nb\n") && c.has_base("a\r\nb\r\n") && !c.has_base("a\nc\n")
+}
+test "a line finds the hunk that it is in or that is gone above it" {
+    let now = text.Buffer.of("b\nc\nX\nY\ne")
+    let c = LineChanges.between("a\nb\nc\nd\ne\nf", now)
+    let found = [c.hunk_at(i, 5) is .Some(h) && { h.new_start == i || i == 3 || i == 4 } for i in 0..5u64]
+    assert found == [true, false, true, true, true]
+    assert c.has_change_in(0, 0) && !c.has_change_in(1, 1) && c.has_change_in(1, 2) && c.has_change_in(3, 3)
+}
+
+priv const LINES: [str; 7] = ["a", "b", "", "}", "    x", "é", "a"]
+priv fn any_lines_of(mut t: std.Tape, most: u64) -> str {
+    let all = t.vec(most) { mut t => LINES[t.pick(LINES.len())].clone() }
+    std.text.join(all, "\n")
+}
+/// What is wrong with the hunks, or nothing.
+priv fn hunk_fault(c: LineChanges, base: text.Buffer, now: text.Buffer) -> str {
+    let (old, new): (u64, u64) = (0, 0)
+    let first = true
+    for h in c.hunks() {
+        if h.old_count == 0 && h.new_count == 0 { return "an empty hunk" }
+        if h.old_start < old || h.new_start < new || h.old_start - old != h.new_start - new { return "hunks that don't line up" }
+        if !first && h.new_start == new { return "hunks that touch" }
+        for i in 0..h.new_start - new { if base.line(old + i) != now.line(new + i) { return "line ${new + i} isn't equal" } }
+        old = h.old_end()
+        new = h.new_end()
+        first = false
+    }
+    if base.line_count() - old != now.line_count() - new { return "another end" }
+    for i in 0..now.line_count() - new { if base.line(old + i) != now.line(new + i) { return "line ${new + i} isn't equal" } }
+    ""
+}
+test "the hunks fit both texts after any edits, and reverting all of them gives the old text" {
+    provide { std.sys.SystemEnv } {
+        random_tests.check_trials(name: "line changes", seed: 43, trials: 3000) { mut t =>
+            let source = any_lines_of(mut t, 14)
+            let base = text.Buffer.of(source)
+            let now = text.Buffer.of(if t.bool() { source.clone() } else { any_lines_of(mut t, 14) })
+            t.show("base", source)
+            t.show("now", now.to_str())
+            let c = LineChanges.between(source, now)
+            let wrong = random_tests.run_steps(mut t, 12) { mut t =>
+                let edits: Vec<text.LineEdit> = []
+                for _ in 0..1 + t.pick(3) {
+                    let (a, b) = (t.pick(now.len() + 1), t.pick(now.len() + 1))
+                    let whole = now.to_str()
+                    let lo = whole.floor_char_boundary(std.num.min(a, b))
+                    let hi = whole.floor_char_boundary(std.num.max(a, b))
+                    let with = any_lines_of(mut t, 3)
+                    t.show("edit", "$lo..$hi $with")
+                    edits.push(now.edit(lo, hi, with))
+                }
+                c.edited(now, edits)
+                hunk_fault(c, base, now)
+            }
+            if !wrong.is_empty() { return wrong }
+            while !c.hunks().is_empty() {
+                let left = c.hunks().len()
+                let e = c.edit_to_revert(c.hunks()[t.pick(left)], now)
+                let did = now.edit(e.lo, e.hi, e.with)
+                c.edited(now, [did])
+                let wrong = hunk_fault(c, base, now)
+                if !wrong.is_empty() { return "reverted, $wrong" }
+                if c.hunks().len() >= left { return "a hunk that stays" }
+            }
+            if now.to_str() == source { "" } else { "another text" }
+        }
+    }
+}
+test "a long part that changed is compared later, and typing in it doesn't wait" {
+    let base = std.text.join(["line $i" for i in 0..400u64], "\n")
+    let now = text.Buffer.of(std.text.join(["other $i" for i in 0..400u64], "\n"))
+    let c = LineChanges.between(base, now)
+    assert c.hunks().len() == 1 && !c.is_rough()
+    let e = now.edit(now.line_start(100), now.line_end(100), "line 100")
+    c.edited(now, [e])
+    assert c.hunks().len() == 1 && c.is_rough()
+    c.refine(now)
+    assert c.hunks().len() == 2 && !c.is_rough()
+}

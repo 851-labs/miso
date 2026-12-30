@@ -1,0 +1,250 @@
+/// Runs git, with its arguments in a list and never through a shell.
+namespace git.server.repository.session
+
+/// Which git, and its environment.
+pub struct GitEnvironment {
+    pub program: str = "/usr/bin/git"
+    /// Where the person's own settings are, and where filters and hooks look for programs.
+    pub home: str
+    pub path: str = "/usr/bin:/bin:/usr/sbin:/sbin"
+    /// The protocols for remotes, as for `GIT_ALLOW_PROTOCOL`. Trials only have folders.
+    pub allowed_protocols: str = "file"
+    /// The folder for temporary files.
+    pub temp_folder: str = "/tmp"
+    /// More variables, as "NAME=VALUE". Nothing of this app's own environment gets there.
+    pub extra_env: Vec<str> = []
+    /// The same for changes only, where hooks and signatures run as in the person's terminal. A `PATH` in it counts.
+    pub terminal_env: Vec<str> = []
+    /// The time between two automatic fetches.
+    pub fetch_interval_ms: u64 = 300_000
+}
+
+/// The output of a run of git.
+pub struct GitOutput {
+    pub exit_code: i32
+    pub stdout: Vec<u8>
+    pub stderr: str = ""
+    /// It was longer than the limit, and git was stopped.
+    pub is_truncated: bool = false
+    pub duration_ms: u64 = 0
+}
+pub struct GitCommand {
+    pub args: Vec<str>
+    pub folder: str
+    /// "NAME=VALUE"
+    pub env: Vec<str>
+    /// What it reads from its standard input.
+    pub input: Vec<u8> = []
+    /// The limit of its output.
+    pub max_output_bytes: u64 = MAX_OUTPUT_BYTES
+    /// What the log shows instead of the arguments, when a person would type it otherwise.
+    pub logged_args: Vec<str> = []
+}
+/// The request was cancelled.
+@derive(Copy) pub struct Cancelled {}
+
+pub const MAX_OUTPUT_BYTES: u64 = 268_435_456
+priv const MAX_ERROR_BYTES: u64 = 65_536
+/// How often it checks whether the request was cancelled.
+priv const CANCEL_CHECK_INTERVAL_NS: u64 = 30_000_000
+
+/// `Detached` when git is done and a program that it began still has its output.
+priv enum RunEnd { Finished, Detached(std.sys.Exit), Truncated, Cancelled, Failed(std.sys.IoError) }
+
+/// The program behind `/usr/bin/git`, which only looks for it and takes longer than most reads do. When that can't be
+/// found, git stays what it was.
+pub fn GitEnvironment.with_real_git(
+    s: GitEnvironment
+) -> GitEnvironment needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let same = s.clone()
+    let env: Vec<str> = ["HOME=${s.home}", "PATH=${s.path}", "LC_ALL=C"]
+    let a = try { s.query(GitCommand { args: ["--exec-path"], folder: "/", env: move env }, { => true })? } catch {
+        // The first read fails in the same way, and reports it.
+        std.sys.IoError { .. } | Cancelled {} => return same
+    }
+    let program = "${std.text.from_utf8_lossy(a.stdout).trim()}/git"
+    // One that can't be checked is not used, and the shim finds git by itself.
+    if a.exit_code != 0 || !program.starts_with("/") || !(std.sys.Fs.exists(program) ?? false) { return same }
+    GitEnvironment { program, ..same }
+}
+
+/// Runs git to read. `should_continue` is called again and again, and false stops git.
+pub fn GitEnvironment.query(
+    s: GitEnvironment, move o: GitCommand, should_continue: () -> bool from { should_continue }
+) -> GitOutput
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Cancelled } {
+    let began = worker.now_ms()
+    let max_bytes = o.max_output_bytes
+    let how = std.sys.SpawnOptions.piped()
+    let child = s.spawn(move o, move how)?
+    let out = std.bytes.Bytes.new()
+    let gone: Option<std.sys.Exit> = .None
+    let end: RunEnd = loop {
+        if !should_continue() { break .Cancelled }
+        match try child.read_stdout_within(mut out, CANCEL_CHECK_INTERVAL_NS) {
+            .Ok(n) => if n == 0 { break .Finished } else if out.len() > max_bytes { break .Truncated }
+            .Err(e) => {
+                if e.kind != .TimedOut { break .Failed(e) }
+                // What it wrote just before its end is still to be read, so only the next silence counts.
+                if gone is .Some(exit) { break .Detached(exit) }
+                if (try child.try_wait()) is .Ok(.Some(exit)) { gone = .Some(exit) }
+            }
+        }
+    }
+    let is_whole = end is .Finished | .Detached(_)
+    if !is_whole {
+        std.sys.IoChild.abort(move child)
+        if end is .Failed(e) { fail e.clone() }
+        if end is .Cancelled { fail Cancelled {} }
+        out.truncate(max_bytes)
+        return GitOutput {
+            exit_code: 0, stdout: out.into_vec(), is_truncated: true, duration_ms: worker.now_ms() - began
+        }
+    }
+    let err = std.bytes.Bytes.new()
+    while (
+        try child.read_stderr_within(mut err, CANCEL_CHECK_INTERVAL_NS)
+    ) is .Ok(n) && n > 0 && err.len() < MAX_ERROR_BYTES {}
+    let exit = if end is .Detached(exit) {
+        detach(move child)
+        exit
+    } else { std.sys.IoChild.close_exit(move child)? }
+    let words = std.text.from_utf8_lossy(err.view_of())
+    GitOutput {
+        exit_code: exit_code_of(exit), stdout: out.into_vec(), stderr: words, duration_ms: worker.now_ms() - began
+    }
+}
+/// Runs git for a change, to its end. Its output goes to files and it has a session of its own, so git and its hooks go
+/// on undisturbed when this app quits. Then this fails with `Cancelled`.
+pub fn GitEnvironment.change(s: GitEnvironment, move o: GitCommand) -> GitOutput
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Cancelled } {
+    let began = worker.now_ms()
+    // They are deleted also when git goes on alone: it has them open, and they last until it closes them.
+    let (out_path, out) = s.create_temp_file("out")?
+    defer delete_temp_file(out_path)
+    defer std.sys.Fs.close_quiet(move out)
+    let (err_path, err) = s.create_temp_file("err")?
+    defer delete_temp_file(err_path)
+    defer std.sys.Fs.close_quiet(move err)
+    let how = std.sys.SpawnOptions {
+        stdout: .File { path: out_path.clone(), append: true }, stderr: .File { path: err_path.clone(), append: true }
+        detached: true, ..std.sys.SpawnOptions.piped()
+    }
+    let child = s.spawn(move o, move how)?
+    let end = loop {
+        match try child.wait_within(CANCEL_CHECK_INTERVAL_NS) {
+            .Ok(.Some(exit)) => break Option.Some(exit)
+            .Ok(.None) => if std.tasks.scope_cancelled() { break .None }
+            .Err(e) => if e.kind != .TimedOut || std.tasks.scope_cancelled() { break .None }
+        }
+    }
+    detach(move child)
+    let exit = end ?? fail Cancelled {}
+    let words: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_fd(err, MAX_OUTPUT_BYTES)
+    let stdout: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_fd(out, MAX_OUTPUT_BYTES)
+    let logged_args = match words {
+        .Some(w) => std.text.from_utf8_lossy(w.view_of()), .None => "Nobody can read what git said."
+    }
+    let ms = worker.now_ms() - began
+    match move stdout {
+        .Some(bytes) => GitOutput {
+            exit_code: exit_code_of(exit), stdout: bytes.into_vec(), stderr: logged_args, duration_ms: ms
+        }
+        .None => GitOutput {
+            exit_code: exit_code_of(exit), stdout: [], stderr: logged_args, is_truncated: true, duration_ms: ms
+        }
+    }
+}
+pub fn delete_temp_file(path: str) needs { std.sys.Fs } {
+    // A file that stays is in a folder that the system clears.
+    let _ = try std.sys.Fs.remove(path)
+}
+/// A new file that only this person can read, and its path.
+priv fn GitEnvironment.create_temp_file(
+    s: GitEnvironment, what: str
+) -> (str, std.os.Fd) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall().ns
+    for n in 0..100 {
+        let path = "${s.temp_folder}/miso-git-$now-$n-$what"
+        match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)) {
+            .Ok(fd) => {
+                std.sys.Fs.close(move fd)?
+                return (path, std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, 0)?)
+            }
+            .Err(e) => if e.kind != .Exists { fail e }
+        }
+    }
+    fail std.sys.io(.Exists, s.temp_folder)
+}
+/// A new file with this text. The caller deletes it.
+fn GitEnvironment.write_temp_file(
+    s: GitEnvironment, what: str, text: str
+) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let (path, fd) = s.create_temp_file(what)?
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    path
+}
+priv fn GitEnvironment.spawn(s: GitEnvironment, move o: GitCommand, move how: std.sys.SpawnOptions) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let GitCommand { args: words, folder, env, input, .. } = move o
+    let cmd = std.sys.command(s.program)
+    cmd.args = move words
+    cmd.cwd = move folder
+    cmd.env = .Some(move env)
+    if input.is_empty() { how.stdin = .Null }
+    let child = std.sys.spawn_io(cmd, how)?
+    if !input.is_empty() {
+        // A git that ends before it has read all of it closes its input. Its exit code and its output say why.
+        let _ = try child.write_all(input)
+        child.close_stdin()
+    }
+    move child
+}
+priv fn exit_code_of(e: std.sys.Exit) -> i32 {
+    match e { .Code { code } => code.to_i32(), .Signal { number } => 128 + number.to_i32(), .Unknown => 255 }
+}
+/// Lets a program go on by itself.
+priv fn detach(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        // Only Windows has this.
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}
+/// With the environment of the person's terminal, for programs that are theirs.
+fn GitEnvironment.for_changes(s: GitEnvironment) -> GitEnvironment {
+    let more = s.extra_env.clone()
+    let path = s.path.clone()
+    for one in s.terminal_env {
+        if (try one.strip_prefix("PATH=")) is .Ok(folders) {
+            path = folders
+        } else if !one.starts_with("GIT_") { more.push(one.clone()) }
+    }
+    GitEnvironment { extra_env: more, path, ..s.clone() }
+}
+/// The environment of every git. Nothing named GIT_* gets there from outside: such a variable could name another
+/// repository. `own` comes before `extra_env`.
+fn GitEnvironment.env(s: GitEnvironment, sandbox: Sandbox, own: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [
+        "HOME=${s.home}", "PATH=${s.path}", "LC_ALL=C", "TERM=dumb", "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat"
+        "GIT_CEILING_DIRECTORIES=${sandbox.ceiling()}"
+    ]
+    out.append_cloned(own)
+    for one in s.extra_env {
+        let name = one[0..(one.find("=") ?? continue) + 1]
+        if !out.any({ e => e.starts_with(name) }) { out.push(one.clone()) }
+    }
+    out
+}
+/// The environment for reading, in which git runs nothing that the repository names.
+pub fn GitEnvironment.reading_env(
+    s: GitEnvironment, sandbox: Sandbox, overrides: Vec<safe_git.ConfigOverride>
+) -> Vec<str> {
+    let out = s.env(sandbox, [one.clone() for one in safe_git.READ_ONLY_ENV])
+    safe_git.push_overrides(mut out, overrides)
+    out
+}

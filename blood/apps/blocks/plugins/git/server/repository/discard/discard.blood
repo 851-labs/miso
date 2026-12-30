@@ -1,0 +1,392 @@
+/// Discards changes, and restores them. The files themselves are moved into a backup on the same disk, so nothing of
+/// them can be lost on the way, and nothing that a program writes in the meantime is taken for them.
+///
+/// Each time gets a folder in git's own one: `miso-kept/NAME`, with the files as `files/0`, `files/1` and so on, their
+/// staged versions in `staged`, and a `note` with their paths and what the index had. The note is written before
+/// anything else happens.
+namespace git.server.repository.discard
+
+pub const BACKUPS_FOLDER: str = "miso-kept"
+priv const PRIVATE_MODE: u32 = 0o700
+/// The limit of a note, for a million files.
+priv const MAX_NOTE_BYTES: u64 = 268_435_456
+
+/// The version of a path in the index. An empty id if there is none.
+@derive(Eq) pub struct IndexVersion { pub mode: str = "", pub id: str = "" }
+/// One path that is discarded.
+@derive(Eq) pub struct BackupItem {
+    pub path: str
+    /// The index before and after.
+    pub before: IndexVersion
+    pub after: IndexVersion
+    /// The backup has a file for it. Otherwise there was none.
+    pub has_file: bool = false
+    /// Only some lines were discarded or resolved, and the file that stayed has this digest. The index stayed too, but
+    /// for `conflict_stages`.
+    pub remaining_digest: str = ""
+    /// It was in conflict, with these versions in the index, and `at` is the state of the repository.
+    pub conflict_stages: Vec<ConflictStage> = []
+    pub at: str = ""
+}
+
+pub fn discard(
+    mut s: git.server.repository.session.Session, files: Vec<git.shared.repository.FileChange>, what: DiscardScope
+) -> git.shared.repository.UndoEntry
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.FileCalls }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    s.require_ready_to_change()?
+    git.server.repository.session.require_unchanged(s.status({ => true })?.outdated_error_for(files))?
+    for f in files { check_discardable(f)? }
+    let items = backup_items(mut s, files, what)?
+    let backup_folder = create_backup_folder(s)?
+    let .Some(o) = s.repository() else { fail git.server.repository.session.error(.NoRepository) }
+    let root = o.paths.worktree.clone()
+    for i in mut items { i.has_file = is_repository_file(root, i.path)? }
+    check_write(try std.sys.Fs.write("$backup_folder/note", format_note(items)))?
+    let name = std.path.file_name(backup_folder) ?? fail git.server.repository.session.error(.Git)
+    try { back_up_blobs(mut s, backup_folder, items)? } catch {
+        git.shared.repository.GitError { kind, text } => {
+            // It has only copies, and without them nothing is discarded.
+            let _ = try std.sys.Fs.remove_tree(backup_folder)
+            fail git.server.repository.session.error(kind, text)
+        }
+        git.server.repository.session.Cancelled {} => fail git.server.repository.session.Cancelled {}
+    }
+    let undo_entry = git.shared.repository.UndoEntry.Files {
+        backup_id: name.clone(), paths: [f.path.clone() for f in files]
+    }
+    try { back_up_files(mut s, root, backup_folder, items)? } catch {
+        git.shared.repository.GitError { kind, text } => {
+            // What was moved already is restored. If that fails it is still there, and the person learns where.
+            let back: Option<()> = try restore(mut s, name)
+            if back is .Some(_) { fail git.server.repository.session.error(kind, text) }
+            fail git.server.repository.session.error(
+                .Git, "Not everything could be discarded. What is missing is in “$backup_folder”."
+            )
+        }
+        git.server.repository.session.Cancelled {} => fail git.server.repository.session.Cancelled {}
+    }
+    undo_entry
+}
+/// Fails for a file that couldn't be restored.
+fn check_discardable(f: git.shared.repository.FileChange) fails { git.shared.repository.GitError } {
+    if f.conflict is .Some(_) {
+        fail git.server.repository.session.error(.Git, "“${f.path}” is in conflict. $NOTHING_DISCARDED")
+    }
+    if f.path.ends_with("/") {
+        fail git.server.repository.session.error(.Git, "“${f.path}” is a repository of its own. $NOTHING_DISCARDED")
+    }
+    // Git has only their names, so there is no version to go back to.
+    let is_promised = f.unstaged is .Renamed | .Copied || f.unstaged is .Added && !f.is_untracked
+    if is_promised { fail git.server.repository.session.error(.Git, "Stage “${f.path}” first. $NOTHING_DISCARDED") }
+    if !git.server.repository.parsing.is_utf8_path(f.path) {
+        fail git.server.repository.session.error(.Git, "This Mac has no file of that name. $NOTHING_DISCARDED")
+    }
+}
+@derive(Copy, Eq) priv enum DiscardScope {
+    /// Back to the last commit.
+    All
+    /// Back to what is staged.
+    Unstaged
+}
+pub const NOTHING_DISCARDED: str = "Nothing was discarded."
+
+/// The paths that are discarded, each with its version in the index before and after.
+priv fn backup_items(
+    mut s: git.server.repository.session.Session, files: Vec<git.shared.repository.FileChange>, what: DiscardScope
+) -> Vec<BackupItem>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let paths = discarded_paths(files, what)
+    let before = index_versions(mut s, paths)?
+    let last = if what is .All { staged_changes(mut s)? } else { Map.new() }
+    let out: Vec<BackupItem> = []
+    for i in 0..paths.len() {
+        // What isn't staged is the same in the index and in the last commit.
+        let after = last.get_view(paths[i])
+        out.push(BackupItem {
+            path: paths[i].clone(), before: before[i].clone()
+            after: match after { .Some(e) => e.to_owned(), .None => before[i].clone() }
+        })
+    }
+    out
+}
+/// Each path once. Back to the last commit, a renamed file has its old path again.
+fn discarded_paths(files: Vec<git.shared.repository.FileChange>, what: DiscardScope) -> Vec<str> {
+    let out: Vec<str> = []
+    // A path can be there twice: removed from the index, and still there as a new file.
+    let seen: Set<str> = Set.new()
+    for f in files {
+        if seen.insert(f.path.clone()) { out.push(f.path.clone()) }
+        if what is .All && f.staged is .Renamed && seen.insert(f.old_path.clone()) { out.push(f.old_path.clone()) }
+    }
+    out
+}
+/// The versions of these paths in the index.
+pub fn index_versions(mut s: git.server.repository.session.Session, paths: Vec<str>) -> Vec<IndexVersion>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let (out, torn) = read_index_versions(mut s, paths)?
+    for p in paths { if torn.contains(p) { fail git.server.repository.session.error(.Git, "“$p” is in conflict.") } }
+    out
+}
+/// Also gives those that are in conflict. They have no version here.
+priv fn read_index_versions(
+    mut s: git.server.repository.session.Session, paths: Vec<str>
+) -> (Vec<IndexVersion>, Set<str>)
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let torn: Set<str> = Set.new()
+    let a = s.query(["ls-files", "--stage", "-z", "--full-name"], { => true })?
+    if a.exit_code != 0 || a.is_truncated { fail git.server.repository.session.query_error(a) }
+    let wanted: Map<str, u64> = Map.new()
+    for i in 0..paths.len() { wanted.insert(paths[i].clone(), i) }
+    let out = [IndexVersion {} for _ in paths]
+    let index = git.server.repository.parsing.parse_index(a.stdout) ?? fail git.server.repository.session.error(
+        .Git, git.server.repository.session.UNPARSABLE_OUTPUT
+    )
+    for e in index {
+        let .Some(i) = wanted.lookup(e.path) else { continue }
+        if e.stage != 0 { let _ = torn.insert(e.path.clone()) } else {
+            out[i] = IndexVersion { mode: e.mode.clone(), id: e.id.clone() }
+        }
+    }
+    (out, torn)
+}
+/// The version in the last commit of each path that is staged as something else.
+priv fn staged_changes(mut s: git.server.repository.session.Session) -> Map<str, IndexVersion>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    // Before the first commit everything is new.
+    let base = git.server.repository.overwrite_check.head_tree(mut s)?
+    let a = s.query(["diff-index", "--cached", "--raw", "--no-renames", "--no-abbrev", "-z", base, "--"], { => true })?
+    if a.exit_code != 0 || a.is_truncated { fail git.server.repository.session.query_error(a) }
+    let out: Map<str, IndexVersion> = Map.new()
+    let changes = git.server.repository.parsing.parse_raw_diff(a.stdout) ?? fail git.server.repository.session.error(
+        .Git, git.server.repository.session.UNPARSABLE_OUTPUT
+    )
+    for e in changes { out.insert(e.path.clone(), IndexVersion { mode: e.mode.clone(), id: e.id.clone() }) }
+    out
+}
+
+pub fn create_backup_folder(
+    s: git.server.repository.session.Session
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { git.shared.repository.GitError } {
+    let .Some(o) = s.repository() else { fail git.server.repository.session.error(.NoRepository) }
+    let top = "${o.paths.git_dir}/$BACKUPS_FOLDER"
+    let made = try {
+        if !std.sys.Fs.exists(top)? { std.sys.Fs.create_dir_mode(top, PRIVATE_MODE)? }
+        std.sys.Fs.resolve(top)?
+    } catch { std.sys.IoError { .. } => fail git.server.repository.session.error(
+        .Git, git.server.repository.session.BACKUP_FAILED
+    ) }
+    // A link would lead elsewhere.
+    if made != top { fail git.server.repository.session.error(.Git, git.server.repository.session.BACKUP_FAILED) }
+    let backup_folder = "$top/${std.sys.Clock.wall().ns}"
+    check_write(try std.sys.Fs.create_dir_mode(backup_folder, PRIVATE_MODE))?
+    for name in BACKUP_SUBFOLDERS { check_write(try std.sys.Fs.create_dir_mode("$backup_folder/$name", PRIVATE_MODE))? }
+    backup_folder
+}
+/// `new` has a file until it is moved to its place, and `course` git's files about an operation.
+const BACKUP_SUBFOLDERS: [str; 5] = ["files", "since", "staged", "new", "course"]
+pub fn check_write(r: Result<(), std.sys.IoError>) fails { git.shared.repository.GitError } {
+    if r is .Err(_) { fail git.server.repository.session.error(.Git, git.server.repository.session.BACKUP_FAILED) }
+}
+
+/// First the index is set, then the files are moved away, and then git writes its versions. Nothing is overwritten.
+priv fn back_up_files(
+    mut s: git.server.repository.session.Session, root: str, backup_folder: str, items: Vec<BackupItem>
+)
+    needs { std.sys.Process, std.sys.Clock, disk.FileCalls, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let moves = [(i.path.clone(), i.before.clone(), i.after.clone()) for i in items if i.before != i.after]
+    set_index(mut s, moves)?
+    for i in 0..items.len() {
+        if !items[i].has_file { continue }
+        if (try disk.rename("$root/${items[i].path}", "$backup_folder/files/$i")) is .Err(reason) {
+            fail move_error(items[i].path, reason)
+        }
+    }
+    let wanted = [i.path.clone() for i in items if !i.after.id.is_empty()]
+    if wanted.is_empty() { return }
+    let logged_args: Vec<str> = ["restore", "--"]
+    logged_args.append_cloned(wanted)
+    s.change_or_fail(
+        ["checkout-index", "-u", "-z", "--stdin"]
+        input: git.server.repository.parsing.join_paths(wanted)
+        logged_args: move logged_args
+    )?
+}
+pub fn move_error(path: str, reason: disk.MoveError) -> git.shared.repository.GitError {
+    let words = match reason {
+        .OtherVolume => "it is on another disk than the repository"
+        .NameTaken => "something is there already"
+        .FileReplaced => "another program has just replaced it"
+        .NoTrash => "its disk has no Trash"
+        .System(code) => "macOS doesn’t let anybody move it ($code)"
+    }
+    git.server.repository.session.error(.Git, "“$path” stays, because $words.")
+}
+/// Sets the index from one version to another. Deleted ones are first, so that a folder can come where a file was.
+pub fn set_index(mut s: git.server.repository.session.Session, moves: Vec<(str, IndexVersion, IndexVersion)>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    if moves.is_empty() { return }
+    let input: Vec<u8> = []
+    for (path, was, e) in moves { if e.id.is_empty() {
+        input.append_move(std.bytes.of_str("0 ${std.text.repeat("0", was.id.len())}\t"))
+        input.append_move(git.server.repository.parsing.join_paths([path.clone()]))
+    } }
+    for (path, _was, e) in moves { if !e.id.is_empty() {
+        input.append_move(std.bytes.of_str("${e.mode} ${e.id}\t"))
+        input.append_move(git.server.repository.parsing.join_paths([path.clone()]))
+    } }
+    s.change_or_fail(["update-index", "-z", "--index-info"], input: move input)?
+}
+
+/// Puts the conflict of a file back into the index.
+priv fn mark_conflicted(mut s: git.server.repository.session.Session, path: str, stages: Vec<ConflictStage>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let end = git.server.repository.parsing.join_paths([path.clone()])
+    let input = std.bytes.of_str("0 ${std.text.repeat("0", stages[0].version.id.len())}\t")
+    input.append_cloned(end)
+    for v in stages {
+        input.append_move(std.bytes.of_str("${v.version.mode} ${v.version.id} ${v.stage}\t"))
+        input.append_cloned(end)
+    }
+    s.change_or_fail(["update-index", "-z", "--index-info"], input: move input)?
+}
+/// Whether the repository has a file or a link there. A folder in its place, or a path that leads out of the
+/// repository, is an error.
+pub fn is_repository_file(root: str, path: str) -> bool needs { std.sys.Fs } fails { git.shared.repository.GitError } {
+    let whole = "$root/$path"
+    let .Some(kind) = git.server.repository.session.file_kind_at(whole)? else { return false }
+    let around = std.path.parent(whole) ?? root.clone()
+    let is_ours = match try std.sys.Fs.resolve(around) { .Ok(real) => real == around, .Err(_) => false }
+    let is_kept = kind is .File | .Symlink
+    if !is_ours || !is_kept {
+        fail git.server.repository.session.error(.Git, "“$path” is no file of this repository. $NOTHING_DISCARDED")
+    }
+    true
+}
+
+/// Whether the parent folders of a file exist, or can be made.
+pub fn has_parent_folders(root: str, path: str) -> bool needs { std.sys.Fs } fails { git.shared.repository.GitError } {
+    let at = "$root/$path"
+    while at.len() > root.len() {
+        at = std.path.parent(at) ?? return false
+        // A folder that can't be resolved doesn't count.
+        if git.server.repository.session.file_kind_at(at)? is .Some(kind) {
+            return kind is .Dir && (std.sys.Fs.resolve(at) ?? "") == at
+        }
+    }
+    false
+}
+
+/// Restores everything, if nothing was changed in the meantime.
+pub fn restore(mut s: git.server.repository.session.Session, name: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, disk.FileCalls }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    if !is_backup_id(name) { fail git.server.repository.session.error(.NotFound) }
+    s.require_ready_to_change()?
+    let .Some(o) = s.repository() else { fail git.server.repository.session.error(.NoRepository) }
+    let (root, backup_folder) = (o.paths.worktree.clone(), "${o.paths.git_dir}/$BACKUPS_FOLDER/$name")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(
+        "$backup_folder/note", MAX_NOTE_BYTES
+    ) ?? fail git.server.repository.session.error(.NotFound)
+    let items = parse_note(bytes) ?? fail git.server.repository.session.error(.NotFound)
+    let paths = [i.path.clone() for i in items]
+    let ((index, torn), now) = (read_index_versions(mut s, paths)?, s.status({ => true })?)
+    let changed: Set<str> = Set.new()
+    for f in now.files { if f.has_unstaged() { let _ = changed.insert(f.path.clone()) } }
+    let still: Vec<bool> = []
+    let there: Vec<bool> = []
+    for i in 0..items.len() {
+        let it: view BackupItem = items[i]
+        // After an error halfway, some of it was never moved.
+        let went = !it.has_file || git.server.repository.session.file_kind_at("$backup_folder/files/$i")? is .Some(_)
+        let is_here = is_repository_file(root, it.path)?
+        still.push(!went)
+        there.push(is_here)
+        if !it.conflict_stages.is_empty() && head_state_text(
+            mut s
+        )? != it.at || it.remaining_digest.is_empty() && torn.contains(it.path) {
+            fail git.server.repository.session.error(.WouldOverwrite)
+        }
+        if !it.remaining_digest.is_empty() {
+            let is_ours = !is_here
+                || git.shared.repository.digest_of(
+                    git.server.repository.session.read_file("$root/${it.path}")?
+                ) == it.remaining_digest
+            if !is_ours || it.has_file && !has_parent_folders(root, it.path)? {
+                fail git.server.repository.session.error(.WouldOverwrite)
+            }
+            continue
+        }
+        if index[i] != it.after && index[i] != it.before { fail git.server.repository.session.error(.WouldOverwrite) }
+        if !went { continue }
+        // Either there is no file, or it is just what git has.
+        let is_missing = !index[i].id.is_empty() && !is_here
+        let is_clean = if index[i].id.is_empty() { !is_here } else { is_missing || !changed.contains(it.path) }
+        if !is_clean || s.is_unverified(it.path) { fail git.server.repository.session.error(.WouldOverwrite) }
+        if it.has_file && !has_parent_folders(root, it.path)? {
+            fail git.server.repository.session.error(.WouldOverwrite)
+        }
+    }
+    restore_blobs(mut s, backup_folder, items)?
+    for i in 0..items.len() {
+        if still[i] || !there[i] { continue }
+        if (try disk.rename("$root/${items[i].path}", "$backup_folder/since/$i")) is .Err(reason) {
+            fail move_error(items[i].path, reason)
+        }
+    }
+    set_index(mut s, [
+        (items[i].path.clone(), index[i].clone(), items[i].before.clone()) for i in 0..items.len()
+        if items[i].remaining_digest.is_empty() && index[i] != items[i].before
+    ])?
+    for i in items { if !i.conflict_stages.is_empty() { mark_conflicted(mut s, i.path, i.conflict_stages)? } }
+    for i in 0..items.len() {
+        if still[i] || !items[i].has_file { continue }
+        let to = "$root/${items[i].path}"
+        if (try std.path.parent(to)) is .Ok(around) {
+            let made = try std.sys.Fs.make_dir_all(around)
+            // The same if it can't be made.
+            let is_ours = made is .Ok(_) && (std.sys.Fs.resolve(around) ?? "") == around
+            if !is_ours { fail git.server.repository.session.error(
+                .Git, "The folder of “${items[i].path}” is gone. Its file is in “$backup_folder”."
+            ) }
+        }
+        if (try disk.rename("$backup_folder/files/$i", to)) is .Err(reason) {
+            fail git.server.repository.session.error(
+                .Git, "${move_error(items[i].path, reason).text} The other version is in “$backup_folder”."
+            )
+        }
+    }
+    // Everything is restored, and what the backup still has is in git too. It only takes room, and restoring it a
+    // second time is refused, because its files are gone.
+    let _ = try std.sys.Fs.remove_tree(backup_folder)
+}
+
+/// A file in conflict in the index: 1 is the common ancestor, 2 is ours, and 3 is theirs.
+@derive(Eq) pub struct ConflictStage { pub stage: u8, pub version: IndexVersion }
+/// Which commit is checked out, and the operation in progress. Undo only works in the same state.
+pub fn head_state_text(mut s: git.server.repository.session.Session) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let now = s.status({ => true })?
+    let what: Vec<str> = match now.operation {
+        .None => ["nothing"], .Bisecting(_) => ["search"], .CherryPicking(id) => ["pick", id.hex]
+        .Reverting(id) => ["revert", id.hex.clone()], .Merging { with } => [id.hex.clone() for id in with]
+        .Rebasing { step, of, .. } => ["rebase", "$step", "$of"]
+    }
+    "${std.text.join(what, " ")} ${head_commit(mut s)?}"
+}
+/// The commit of HEAD, and nothing before the first one.
+pub fn head_commit(mut s: git.server.repository.session.Session) -> str
+    needs { std.sys.Process, std.sys.Clock }
+    fails { git.shared.repository.GitError, git.server.repository.session.Cancelled } {
+    let a = s.query(["rev-parse", "--verify", "--quiet", "HEAD"], { => true })?
+    if a.exit_code > 1 { fail git.server.repository.session.query_error(a) }
+    std.text.from_utf8_lossy(a.stdout).trim()
+}
