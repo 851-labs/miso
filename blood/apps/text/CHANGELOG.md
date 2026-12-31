@@ -4,6 +4,7 @@
 
 - The row to replace in the find bar opens and closes smoothly, with its arrow turning along.
 - “Match Case” and “Match Whole Word” fade in and out when you turn them on or off, in the find bar and in the search of the sidebar.
+- The round buttons “Match Case” and “Match Whole Word” in the find bar and in the search of the sidebar are larger, the same size as the arrows of the find bar, and easier to hit.
 - The red edge around a name that a file can’t have fades in and out while you rename it.
 - The panel that finds files and commands fades out when it closes, and grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter.

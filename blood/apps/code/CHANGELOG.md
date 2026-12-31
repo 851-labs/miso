@@ -11,6 +11,7 @@
 - The plus for a new tab is a round button of glass, like the other buttons in the title bar.
 - The symbol of a button fades into the next one when it changes, as from the two pages of “Copy” to the check, or between “Read aloud” and “Stop reading”.
 - “Match Case” and “Match Whole Word” in the find bar of a file fade in and out when you turn them on or off.
+- The round buttons “Match Case” and “Match Whole Word” in the find bar of a file are larger, the same size as the arrows beside the field, and easier to hit.
 - The command palette fades out when it closes, and its panel grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter and when the models of a harness arrive.
 
