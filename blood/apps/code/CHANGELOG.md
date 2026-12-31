@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The settings of each harness show its version under “Program”, and have a section “Models” with a switch for each model it offers. One that is off is no longer in the model picker of a new chat or in “Model” under “Defaults”. The last one that is on stays on. When the model that a harness takes by itself is off, “Default” stands for the first one that is on and says which, as “Default (Quick)”. A chat that has such a model keeps it. OpenCode has a section for each provider, as “Models: Anthropic”, and the search finds a model by its name.
 - The settings of each harness and the page “Chats” have a section “Defaults” with “Model”, “Effort” and “Speed”, or “Harness” and “Folder”, instead of a “Default” before each title. Every setting has a symbol before its title. Your settings stay as they were.
 - The settings have new tiles for “Appearance”, a circle that is half filled on violet, and for “Chats”, two speech bubbles on a softer green, in the look of “Files”, “Updates” and “Keyboard Shortcuts”.
 - The tabs of the inspector in the title bar and the plus beside them are as tall as the buttons there, and line up with them at the top and the bottom, in every theme.
