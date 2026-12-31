@@ -21,6 +21,7 @@
 - The box in the settings that says what is wrong with a file keeps its round corners and its edge while it opens and closes.
 - Menus with a search, such as those for the model and the folder, grow and shrink smoothly with what you type. They, the other panels and the menus that Miso draws close faster.
 - The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
+- A small picture in a conversation, over the message box or in the row under a large one fades in when it takes a moment to load, instead of popping up. One that is loaded already is there at once.
 - Fixed: a double-click, or Option with an arrow or Delete, took words of Arabic, Hebrew, Hindi and other languages together with the punctuation between them, and signs such as ™ and № with the word beside them. Now they end where the word does, as in other Mac apps.
 
 ## 0.6.0 · 2026-12-31

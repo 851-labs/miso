@@ -6911,6 +6911,7 @@ uint64_t ui_metal_render_frame(
         }
 
         pictures_collect(m, icons, icon_count, text_bytes, text_len);
+        pictures_fade(m, idst, base_i_count + ov_i_count);
 
         // Pre-scan icons and text runs for band occupancy per layer so unbanded frames keep the
         // single-pass fast path without touching per-band range tables.
