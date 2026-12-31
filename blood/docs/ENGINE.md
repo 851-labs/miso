@@ -120,7 +120,7 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 What macOS does decides. We keep our side of a conflict in these places.
 
 **Scrolling**
-- Past an end, content follows the hand and comes back like in `NSScrollView` (`motion/roll.blood`, `routing/scroll_input.blood`). Upstream's `Overscroll.Stretch`, `Style.overscroll`, `Shown.scales_y` and `Ephemera.pixel_scale` are not here, so `Shown.scale_y_at` is `scale_at`. `LOCK_WAY` and `UNLOCK_NS` are public, because `kit.scroll.HorizontalAreas` picks the way of a gesture by them too.
+- Past an end, content follows the hand and comes back like in `NSScrollView` (`motion/roll.blood`, `routing/scroll_input.blood`). Upstream's `Overscroll.Stretch`, `Style.overscroll`, `Shown.scales_y` and `Ephemera.pixel_scale` are not here, so `Shown.scale_y_at` is `scale_at`. `LOCK_WAY` and `UNLOCK_NS` are public, because `kit.scroll.HorizontalAreas` picks the way of a gesture by them too. `InputEvent.is_swipe_locked` tells a handler under the pointer that a scroll view has the gesture, so code in a page of the engine lets a swipe down the page go by.
 - A step of a mouse wheel eases, unless motion is off. Steps that follow at once stay with the view that the first one moved. They pass to the one around it only after a pause.
 - A scroll view that has only a scroller along its bottom doesn't give up or down (`only_goes_sideways`).
 - Scrollers are ours (`routing/scrollers.blood`).
