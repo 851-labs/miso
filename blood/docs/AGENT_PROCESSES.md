@@ -66,6 +66,25 @@ broken. A new server doesn't know of a broken harness, and its turns fail then w
 Somebody can also update a harness in a terminal while its agents work. Those go on, and the next turn that needs a
 program gets one of the new version. The next section says what that means for Codex.
 
+## Access to folders
+
+macOS asks before a program reads Documents, Desktop or Downloads, and keeps the answer for the app that is responsible
+for the program. A program gets the responsible app from the one that starts it. The server, the supervisors and the
+agents are all started in the plain way, without a LaunchAgent, and none of them gives that up. So Miso Code is
+responsible for all of them, and the settings of macOS list “Miso Code” and not the agents.
+
+That stays so when the window closes and the server goes on: macOS remembers the path of the app. It also stays so when
+a supervisor starts a new server, or when a new version of Miso Code is in the same place, as its signature names the
+same app and team. An update of an agent changes only the path of the agent, which doesn't count here.
+
+The access can be missing in these cases:
+
+- Something else started the server, such as `./b code` in a terminal. Then the terminal is responsible, also for a
+  Miso Code that is opened later and finds this server. It is over once that server has ended.
+- The app was moved or deleted while its server works, or the new one has another signature.
+- The file of a running agent was deleted, see “Updates”.
+- Claude Code runs what it calls a background session. Such a session is responsible for itself.
+
 ## How long it stays
 
 1. While a turn runs in it.
