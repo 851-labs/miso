@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The models on the page of a harness begin at the edge of their panel, without an empty space before them.
 - The plus for a new tab is a round button of glass, like the other buttons in the title bar.
 
 ## 0.6.0 · 2026-12-31
