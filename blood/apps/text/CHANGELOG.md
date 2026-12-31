@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: an image could turn empty for a moment when you zoomed in or made the window much larger. Now it stays there until it is sharper.
 - The menu of the first folder in the path over a file opens exactly where macOS opens the menu of a button, and over it when there is no room below.
 - VoiceOver says “Expand” and “Collapse” for the arrows of folders in the sidebar.
 - In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
