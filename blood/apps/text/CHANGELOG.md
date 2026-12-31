@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The row to replace in the find bar opens and closes smoothly, with its arrow turning along.
+- Fixed: where the tabs in the title bar went on past an end, a darker rectangle lay over them and stuck out of the round ends. Now the tabs themselves fade out there.
 - “Match Case” and “Match Whole Word” fade in and out when you turn them on or off, in the find bar and in the search of the sidebar.
 - The red edge around a name that a file can’t have fades in and out while you rename it.
 - The panel that finds files and commands fades out when it closes, and grows and shrinks smoothly with what the search finds.
