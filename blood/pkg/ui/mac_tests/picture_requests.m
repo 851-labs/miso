@@ -83,7 +83,74 @@ static void check_fades(UiMetal *m) {
     }
 }
 
+// Each side of what `solid:` paints is of one color, and it says how often it painted.
+static _Atomic int g_painted;
+static dispatch_semaphore_t g_go;
+static bool solid(CGContextRef c, const char *name, uint32_t w, uint32_t h) {
+    if (strstr(name, "slow")) dispatch_semaphore_wait(g_go, DISPATCH_TIME_FOREVER);
+    g_painted++;
+    CGContextSetRGBFillColor(c, 1, 0, 0, 1);
+    CGContextFillRect(c, CGRectMake(0, 0, w, h));
+    return true;
+}
+// A frame that asks for `name`, `side` pixels large, as a picture of the thing `thing`. How wide the one is that shows,
+// or 0. All of it has to show.
+static uint32_t width_shown(UiMetal *m, uint32_t number, uint32_t side, uint32_t thing, const char *name) {
+    char text[100];
+    uint32_t texels = 0u, len = (uint32_t)snprintf(text, sizeof text, "%s%u %u %u %u 0 0 0 0 0 %u %s", picture_tag, number, side, side, PICTURE_FADES, thing, name);
+    IconRun run = { .byte_len = len, .kind = UI_ICON_PREWARM };
+    m->frame_ix++;
+    pictures_collect(m, &run, 1u, (const uint8_t *)text, len);
+    ImageInst image = { .image = UI_IMAGE_PICTURE | number, .tint = { 1, 1, 1, 1 } };
+    pictures_fade(m, &image, 1u);
+    id<MTLTexture> shown = picture_texture(m, number, &texels);
+    CHECK(!shown || (float)image.tint[3] == 1.0f);
+    return (uint32_t)shown.width;
+}
+static void check_sizes(UiMetal *m) {
+    g_go = dispatch_semaphore_create(0);
+    // The one before shows until the new size is there, and what nobody wants any more is never painted.
+    (void)width_shown(m, 60u, 100u, 7u, "solid:slow");
+    dispatch_semaphore_signal(g_go);
+    dispatch_sync(m->pictures->queue, ^{});
+    CHECK(width_shown(m, 60u, 100u, 7u, "solid:slow") == 100u && g_painted == 1);
+    dispatch_async(m->pictures->queue, ^{ dispatch_semaphore_wait(g_go, DISPATCH_TIME_FOREVER); });
+    for (uint32_t i = 1u; i < 20u; i++) CHECK(width_shown(m, 60u + i, 100u + i, 7u, "solid:slow") == 100u, "size %u", i);
+    for (int i = 0; i < 20; i++) dispatch_semaphore_signal(g_go);
+    dispatch_sync(m->pictures->queue, ^{});
+    // The last two were in sight.
+    CHECK(g_painted == 3, "%d", g_painted);
+    CHECK(width_shown(m, 79u, 119u, 7u, "solid:slow") == 119u);
+    // One that was given up is painted once a frame shows it again.
+    CHECK(width_shown(m, 65u, 105u, 7u, "solid:slow") == 119u);
+    dispatch_sync(m->pictures->queue, ^{});
+    CHECK(width_shown(m, 65u, 105u, 7u, "solid:slow") == 105u);
+
+    // An icon that a source gives first doesn't take the place of the thumbnail in another size.
+    g_jobs = 0;
+    CHECK(width_shown(m, 90u, 200u, 8u, "late:a") == 0u);
+    answer(g_asked[0]);
+    CHECK(width_shown(m, 90u, 200u, 8u, "late:a") == 8u);
+    (void)width_shown(m, 91u, 300u, 8u, "late:a");
+    CGContextRef c = ui_picture_context(4, 4);
+    ui_picture_give(g_asked[1], c);
+    CHECK(width_shown(m, 91u, 300u, 8u, "late:a") == 8u);
+    ui_picture_give(g_asked[1], c);
+    ui_picture_end(g_asked[1]);
+    CGContextRelease(c);
+    CHECK(width_shown(m, 91u, 300u, 8u, "late:a") == 4u);
+    // The thing changed: the new one takes over, also for sizes that come after it.
+    (void)width_shown(m, 92u, 200u, 8u, "late:b");
+    c = ui_picture_context(6, 6);
+    ui_picture_give(g_asked[2], c);
+    ui_picture_end(g_asked[2]);
+    CGContextRelease(c);
+    CHECK(width_shown(m, 93u, 250u, 8u, "late:b") == 6u);
+    answer(g_asked[3]);
+}
+
 UI_PICTURE_SOURCE(late_source, "late:", ask);
+UI_PICTURE_PAINTER(solid_painter, "solid:", solid);
 
 int main(void) {
     @autoreleasepool {
@@ -118,6 +185,7 @@ int main(void) {
         CHECK(picture_texture(m, 20u, &texels));
 
         check_fades(m);
+        check_sizes(m);
 
         // Too much memory: what the last frame showed stays, and what is older goes.
         frame(m, 30u, 8u, 8u, 100u);

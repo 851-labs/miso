@@ -9,6 +9,49 @@ const PICTURE_SIDE: f32 = 4096.0
 /// How far outside of what shows a picture is painted already.
 const PICTURE_NEAR: f32 = 120.0
 
+/// The size that the picture of one place is painted at. While its box changes in every frame, the picture stays as it
+/// is and the renderer stretches it. It is painted again, at the size of the box, once that rests.
+@derive(Copy, Eq, Show) struct PaintedSize { box: ui.Size, painted: ui.Size, changed_ns: u64 = 0 }
+struct PicturePlace { id: ui.Id, size: PaintedSize, seen: u64 }
+
+/// How long a box keeps its size before its picture is painted for it.
+priv const PICTURE_RESTS_NS: u64 = 150_000_000
+/// A box this much larger than its picture doesn't wait. What it gets then has room to grow into, so that a long drag
+/// asks for few.
+priv const PICTURE_MOST_STRETCHED: f32 = 1.25
+priv const PICTURE_ROOM_TO_GROW: f32 = 1.5
+
+@budget(max_heap_allocs: 0)
+fn PaintedSize.follow(s: PaintedSize, box: ui.Size, now_ns: u64) -> PaintedSize {
+    if box == s.painted { return PaintedSize { box, painted: box, changed_ns: now_ns } }
+    let changed_ns = if box == s.box { s.changed_ns } else { now_ns }
+    let painted = if now_ns >= changed_ns + PICTURE_RESTS_NS { box }
+    else if box.w > s.painted.w * PICTURE_MOST_STRETCHED || box.h > s.painted.h * PICTURE_MOST_STRETCHED {
+        ui.Size { w: box.w * PICTURE_ROOM_TO_GROW, h: box.h * PICTURE_ROOM_TO_GROW }
+    } else { s.painted }
+    PaintedSize { box, painted, changed_ns }
+}
+
+/// The size to paint the picture `id` at, whose box is `box` now. A new one gets the size of its box.
+fn SpringBook.painted_size(mut b: ui.engine.SpringBook, id: ui.Id, box: ui.Size, now_ns: u64) -> ui.Size {
+    let at = if b.next_picture < b.pictures.len() && b.pictures[b.next_picture].id == id { Option.Some(b.next_picture) } else {
+        b.pictures.find_index({ p => p.id == id })
+    }
+    let .Some(i) = at else {
+        if !b.probing {
+            b.pictures.push(PicturePlace { id, size: PaintedSize { box, painted: box }, seen: b.draw })
+            b.next_picture = b.pictures.len()
+        }
+        return box
+    }
+    b.next_picture = i + 1
+    if !b.probing {
+        b.pictures[i].size = b.pictures[i].size.follow(box, now_ns)
+        b.pictures[i].seen = b.draw
+    }
+    b.pictures[i].size.painted
+}
+
 namespace ui
 
 /// What to paint. `file:` and a path names a picture on disk; anything else is the program's.
@@ -25,9 +68,10 @@ pub struct Picture {
     /// The name of a picture that shows until this one is there. Best one that many share.
     until: str = ""
     /// The same number for each picture of one thing, which may change its name when the thing does. The one before
-    /// then shows until the new one is there. 0 is none.
+    /// then shows until the new one is there. 0 is for one whose name stays: its other sizes are the same thing.
     same: u64 = 0
-    /// Fades in if its place was empty for more than a moment. One that is there already shows at once.
+    /// Fades in if its place was empty for more than a moment. One that is there already shows at once, and so does a
+    /// sharper one of the same thing.
     fades: bool = false
 }
 
@@ -42,26 +86,42 @@ fn picture_pixels(s: ui.Size) -> (u32, u32) {
 /// The number under which the renderer keeps what `View.picture` shows at this size, unless it is `own`. For drags.
 pub fn Picture.number(p: ui.Picture, size: ui.Size) -> u32 {
     let (w, h) = picture_pixels(p.detail ?? size)
-    picture_id(0, w, h, p.name)
+    sized_id(name_hash(0, p.name), w, h)
 }
 
-/// The number of a picture for the renderer, or 0 without a name. `whose` is 0 for one that boxes share.
-priv fn picture_id(whose: u64, w: u32, h: u32, name: str) -> u32 {
+/// The name of a picture as a number, or 0 without one. `whose` is 0 for one that boxes share.
+priv fn name_hash(whose: u64, name: str) -> u64 {
     if name.is_empty() { return 0 }
-    sized_id(std.hash.fnv1a_from(std.hash.FNV_BASIS ^ std.hash.mix64(whose), name), w, h)
+    std.hash.fnv1a_from(std.hash.FNV_BASIS ^ std.hash.mix64(whose), name)
 }
+/// The number of a picture for the renderer, or 0 without a name.
 priv fn sized_id(name: u64, w: u32, h: u32) -> u32 {
-    let hash = std.hash.mix64(name ^ std.hash.mix64(w.to_u64() << 32 | h.to_u64()))
+    if name == 0 { 0 } else { short_id(name ^ std.hash.mix64(w.to_u64() << 32 | h.to_u64())) }
+}
+priv fn short_id(n: u64) -> u32 {
+    let hash = std.hash.mix64(n)
     ((hash ^ (hash >> 30)) & 0x3FFFFFFF).to_u32()
 }
 
 /// A box `size` points large with a picture stretched over it. Until the picture is there the box is empty, so
-/// draw what stands in for it underneath. `style` can round and clip it.
+/// draw what stands in for it underneath. `style` can round and clip it. It is never empty again when `size` changes:
+/// the picture stretches with the box, and a sharper one takes its place once the box rests.
 pub fn View.picture<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, p: ui.Picture, style: ui.StyleId) {
-    let (w, h) = picture_pixels(p.detail ?? size)
-    let until = picture_id(0, w, h, p.until)
-    let same = if p.same == 0 { 0 } else { sized_id(std.hash.mix64(p.same), w, h) }
-    let id = picture_id(if p.own { v.scope_id().child(key).hash() } else { 0 }, w, h, p.name)
+    let place = v.scope_id().child(key)
+    let painted = match p.detail {
+        .Some(detail) => detail
+        .None => {
+            let painted = v.springs.painted_size(place, size, v.now_ns)
+            // Nothing else draws again once the size rests.
+            if painted != size { v.keep_moving() }
+            painted
+        }
+    }
+    let (w, h) = picture_pixels(painted)
+    let until = sized_id(name_hash(0, p.until), w, h)
+    let name = name_hash(if p.own { place.hash() } else { 0 }, p.name)
+    let id = sized_id(name, w, h)
+    let same = short_id(if p.same == 0 { name } else { p.same })
     let how: u32 = (if p.hold { 1 } else { 0 }) | if p.fades { 2 } else { 0 }
     let outer = v.open_stack(key, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style })
     v.decorative()
