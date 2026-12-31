@@ -1,0 +1,129 @@
+/// Looks for newer versions now and then, and updates a harness when a person asks for it and none of its agents works.
+namespace miso_code.server.harness.updater
+
+/// How often it looks by itself while the server runs.
+priv const CHECK_INTERVAL_MS: u64 = 14_400_000
+/// How often it asks whether there is something to do.
+priv const POLL_INTERVAL_MS: i64 = 500
+priv const VERSION_TIMEOUT_NS: u64 = 15_000_000_000
+/// Homebrew may fetch its lists first.
+priv const CHECK_TIMEOUT_NS: u64 = 120_000_000_000
+priv const UPDATE_TIMEOUT_NS: u64 = 900_000_000_000
+/// So old Homebrew's lists may be, in seconds: when nobody asked, and when a person waits for the answer.
+priv const MAX_LIST_AGE_S: str = "14400"
+priv const MAX_REQUESTED_LIST_AGE_S: str = "60"
+priv const MAX_REASON_BYTES: u64 = 200
+
+/// What it needs of this Mac.
+pub struct HarnessPrograms { pub home: str, pub env: Vec<str> }
+
+/// Goes on until its task is cancelled. `on_updated` hears of each harness that has another version now.
+pub fn run_updates(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, programs: HarnessPrograms
+    on_updated: (miso_code.shared.conversation.Harness) -> ()
+) needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, miso_code.server.state.Signals
+} {
+    let next_check_ms: u64 = 0
+    loop {
+        let now = worker.now_ms()
+        if now >= next_check_ms {
+            next_check_ms = now + CHECK_INTERVAL_MS
+            check_all(server, programs, MAX_LIST_AGE_S)
+        }
+        match miso_code.server.state.next_harness_job(server) {
+            .Some(.Check) => check_all(server, programs, MAX_REQUESTED_LIST_AGE_S)
+            .Some(.Update { harness, program }) => {
+                let result = programs.update(harness, program)
+                // Turns of it wait until this is known.
+                let is_updated = result.is_updated
+                miso_code.server.state.finish_harness_update(server, harness, result.version, result.error)
+                if is_updated { on_updated(harness) }
+            }
+            .None => std.tasks.sleep(std.time.millis(POLL_INTERVAL_MS)) ?? return
+        }
+    }
+}
+priv fn check_all(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, programs: HarnessPrograms, max_list_age_s: str
+) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, miso_code.server.state.Signals } {
+    let found = miso_code.server.state.begin_harness_check(server)
+    let versions = [programs.check(harness, program, max_list_age_s) for (harness, program) in found]
+    miso_code.server.state.finish_harness_check(server, versions)
+}
+
+/// The version of a harness, and what is newer.
+fn HarnessPrograms.check(
+    p: HarnessPrograms, harness: miso_code.shared.conversation.Harness, program: str, max_list_age_s: str
+) -> miso_code.shared.conversation.HarnessVersion needs { std.sys.Process, std.sys.Fs } {
+    let out = miso_code.shared.conversation.HarnessVersion { harness }
+    let installed = p.installed_version(program) ?? {
+        out.is_check_failed = true
+        return out
+    }
+    out.installed = installed.text()
+    // A link that leads nowhere has said no version before.
+    let installer = Installer.of(std.sys.Fs.resolve(program) ?? program.clone())
+    let channel = if harness is .Claude { claude_channel(p.claude_settings()) } else { "" }
+    let answer = p.run(installer.check_call(harness, channel), CHECK_TIMEOUT_NS, max_list_age_s)
+    // Homebrew ends with 1 when it found something.
+    match installer.newest_version(answer.stdout, installed) {
+        .Some(v) => if v.is_after(installed) { out.newer = v.text() }
+        .None => out.is_check_failed = true
+    }
+    out
+}
+struct UpdateResult {
+    version: miso_code.shared.conversation.HarnessVersion, is_updated: bool, error: str
+}
+fn HarnessPrograms.update(
+    p: HarnessPrograms, harness: miso_code.shared.conversation.Harness, program: str
+) -> UpdateResult needs { std.sys.Process, std.sys.Fs } {
+    let before = p.installed_version(program)
+    // A link that leads nowhere can't be started either, and that is told.
+    let installer = Installer.of(std.sys.Fs.resolve(program) ?? program.clone())
+    let answer = p.run(installer.update_call(harness, program), UPDATE_TIMEOUT_NS, MAX_REQUESTED_LIST_AGE_S)
+    let version = p.check(harness, program, MAX_REQUESTED_LIST_AGE_S)
+    let is_updated = p.installed_version(program) != before
+    // What counts is the version that is there now. Homebrew also fails when only its cleanup after that did.
+    let error = if is_updated || version.newer.is_empty() && answer.is_done { "" } else { answer.failure() }
+    UpdateResult { version, is_updated, error }
+}
+priv fn HarnessPrograms.installed_version(
+    p: HarnessPrograms, program: str
+) -> Option<updates.Version> needs { std.sys.Process } {
+    find_version(p.run(ToolCall { program: program.clone(), args: ["--version"] }, VERSION_TIMEOUT_NS, "").stdout)
+}
+priv fn HarnessPrograms.claude_settings(p: HarnessPrograms) -> str needs { std.sys.Fs } {
+    let folder = "${p.home}/.claude"
+    for e in p.env { if (try e.strip_prefix("CLAUDE_CONFIG_DIR=")) is .Ok(f) && !f.is_empty() { folder = f } }
+    // Without the file there is no other choice than the usual one.
+    std.sys.Fs.read_text("$folder/settings.json") ?? ""
+}
+
+priv struct Answer { stdout: str = "", stderr: str = "", is_done: bool = false }
+/// The last thing that the program said, as that is where such tools say what went wrong.
+priv fn Answer.failure(a: Answer) -> str {
+    for text in [a.stderr.clone(), a.stdout.clone()] {
+        let lines = [line.trim() for line in text.split("\n") if !line.trim().is_empty()]
+        if lines.is_empty() { continue }
+        let last = lines[lines.len() - 1].strip_prefix("Error: ") ?? lines[lines.len() - 1].clone()
+        return last[..last.floor_char_boundary(MAX_REASON_BYTES)].clone()
+    }
+    "The update didn’t say why it failed."
+}
+priv fn HarnessPrograms.run(
+    p: HarnessPrograms, call: ToolCall, timeout_ns: u64, max_list_age_s: str
+) -> Answer needs { std.sys.Process } {
+    let cmd = std.sys.command(call.program)
+    cmd.args = call.args.clone()
+    cmd.cwd = p.home.clone()
+    let env = p.env.clone()
+    // Nobody is there to answer a question.
+    env.append_cloned(["CI=1", "NO_COLOR=1", "NONINTERACTIVE=1", "HOMEBREW_NO_ASK=1", "HOMEBREW_NO_ENV_HINTS=1"])
+    if !max_list_age_s.is_empty() { env.push("HOMEBREW_AUTO_UPDATE_SECS=$max_list_age_s") }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = timeout_ns
+    let out = (try std.sys.Process.run_status(cmd)).ok() ?? return Answer { stderr: "It didn’t answer in time." }
+    Answer { stdout: out.stdout, stderr: out.stderr, is_done: out.status is .Code { code: 0 } }
+}
