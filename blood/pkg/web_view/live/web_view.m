@@ -53,6 +53,8 @@ static bool is_loadable_url(NSURL *url) {
     NSMutableArray<NSString *> *opened;
     // The newest picture of the page, which the window takes, and whether one is being made.
     CVPixelBufferRef snapshot;
+    // How large the page was in it, in points. The page may have another size by now.
+    NSSize snapshot_size;
     bool is_snapshotting;
     bool has_snapshot;
 }
@@ -234,12 +236,15 @@ void web_view_stop(uint64_t page) { [page_at(page)->view stopLoading]; }
 /// Counts what changed. Another number than the last time means that the rest is to be read again.
 uint64_t web_view_changes(uint64_t page) { return page_at(page)->changes; }
 
-/// The bits of STATUS_*, with the progress from 0 to 1 and the code of the failure in `out`.
+/// The bits of STATUS_*, with the progress from 0 to 1, the code of the failure, and the width and the height of its
+/// newest picture in points in `out`.
 uint64_t web_view_status(uint64_t page, double *out, uint64_t room) {
     MisoWebPage *p = page_at(page);
-    if (room >= 2) {
+    if (room >= 4) {
         out[0] = p->view.estimatedProgress;
         out[1] = (double)p->failure_code;
+        out[2] = p->snapshot_size.width;
+        out[3] = p->snapshot_size.height;
     }
     return (p->view.loading ? STATUS_LOADING : 0) | (p->view.canGoBack ? STATUS_CAN_GO_BACK : 0)
         | (p->view.canGoForward ? STATUS_CAN_GO_FORWARD : 0) | (p->has_failed ? STATUS_FAILED : 0)
@@ -310,6 +315,7 @@ void web_view_snapshot(uint64_t page) {
     __weak MisoWebPage *weak = p;
     [p->view takeSnapshotWithConfiguration:config completionHandler:^(NSImage *picture, NSError *error) {
         (void)error;
+        NSSize size = picture ? picture.size : NSZeroSize;
         CGImageRef image = [picture CGImageForProposedRect:NULL context:nil hints:nil];
         if (image) CGImageRetain(image);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -325,6 +331,7 @@ void web_view_snapshot(uint64_t page) {
                 if (!buffer) return;
                 if (q->snapshot) CVPixelBufferRelease(q->snapshot);
                 q->snapshot = buffer;
+                q->snapshot_size = size;
                 q->has_snapshot = true;
                 [q changed];
             });
