@@ -6,6 +6,7 @@
 - Fixed: where the tabs in the title bar went on past an end, a darker rectangle lay over them and stuck out of the round ends. Now the tabs themselves fade out there.
 - “Match Case” and “Match Whole Word” fade in and out when you turn them on or off, in the find bar and in the search of the sidebar.
 - The round buttons “Match Case” and “Match Whole Word” in the find bar and in the search of the sidebar are larger, the same size as the arrows of the find bar, and easier to hit.
+- In the sidebar, the row for the name of a new file or folder opens between the others and closes again if you give it up. Once you press Return, it glides to its place among the other files. What is wrong with a name fades in and out, and so does the spinner of a folder that takes long to read.
 - The red edge around a name that a file can’t have fades in and out while you rename it.
 - The panel that finds files and commands fades out when it closes, and grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter.
