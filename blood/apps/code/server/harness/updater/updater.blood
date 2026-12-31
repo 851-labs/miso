@@ -3,16 +3,24 @@ namespace miso_code.server.harness.updater
 
 /// How often it looks by itself while the server runs.
 priv const CHECK_INTERVAL_MS: u64 = 14_400_000
+/// When it looks again after a check that failed. Each pause after that is `RETRY_FACTOR` times as long.
+priv const FIRST_RETRY_MS: u64 = 60_000
+priv const RETRY_FACTOR: u64 = 4
 /// How often it asks whether there is something to do.
 priv const POLL_INTERVAL_MS: i64 = 500
 priv const VERSION_TIMEOUT_NS: u64 = 15_000_000_000
+/// macOS looks at a new program before its first start.
+priv const FIRST_START_TIMEOUT_NS: u64 = 60_000_000_000
 /// Homebrew may fetch its lists first.
 priv const CHECK_TIMEOUT_NS: u64 = 120_000_000_000
 priv const UPDATE_TIMEOUT_NS: u64 = 900_000_000_000
 /// So old Homebrew's lists may be, in seconds: when nobody asked, and when a person waits for the answer.
 priv const MAX_LIST_AGE_S: str = "14400"
 priv const MAX_REQUESTED_LIST_AGE_S: str = "60"
-priv const MAX_REASON_BYTES: u64 = 200
+/// A script of pnpm is far smaller, and a program far larger.
+priv const MAX_SCRIPT_BYTES: u64 = 65_536
+/// Where a company says how Claude Code is to be used.
+priv const MANAGED_CLAUDE_SETTINGS: str = "/Library/Application Support/ClaudeCode/managed-settings.json"
 
 /// What it needs of this Mac.
 pub struct HarnessPrograms { pub home: str, pub env: Vec<str> }
@@ -25,105 +33,246 @@ pub fn run_updates(
     std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, miso_code.server.state.Signals
 } {
     let next_check_ms: u64 = 0
+    let retry_ms: u64 = 0
     loop {
-        let now = worker.now_ms()
-        if now >= next_check_ms {
-            next_check_ms = now + CHECK_INTERVAL_MS
-            check_all(server, programs, MAX_LIST_AGE_S)
+        if worker.now_ms() >= next_check_ms {
+            retry_ms = if check_all(server, programs, MAX_LIST_AGE_S) { 0 } else { next_retry_ms(retry_ms) }
+            next_check_ms = worker.now_ms() + if retry_ms > 0 { retry_ms } else { CHECK_INTERVAL_MS }
         }
         match miso_code.server.state.next_harness_job(server) {
-            .Some(.Check) => check_all(server, programs, MAX_REQUESTED_LIST_AGE_S)
+            .Some(.Check) => {
+                retry_ms = if check_all(server, programs, MAX_REQUESTED_LIST_AGE_S) { 0 } else { FIRST_RETRY_MS }
+                next_check_ms = worker.now_ms() + if retry_ms > 0 { retry_ms } else { CHECK_INTERVAL_MS }
+            }
             .Some(.Update { harness, program }) => {
                 let result = programs.update(harness, program)
+                if result.version.is_check_failed {
+                    retry_ms = FIRST_RETRY_MS
+                    next_check_ms = worker.now_ms() + retry_ms
+                }
                 // Turns of it wait until this is known.
-                let is_updated = result.is_updated
+                let is_changed = result.is_changed
                 miso_code.server.state.finish_harness_update(server, harness, result.version, result.error)
-                if is_updated { on_updated(harness) }
+                if is_changed { on_updated(harness) }
             }
             .None => std.tasks.sleep(std.time.millis(POLL_INTERVAL_MS)) ?? return
         }
     }
 }
+/// `last_ms` is the pause before, or 0 if the check before that went well.
+priv fn next_retry_ms(last_ms: u64) -> u64 {
+    if last_ms == 0 { FIRST_RETRY_MS } else { std.num.min(last_ms * RETRY_FACTOR, CHECK_INTERVAL_MS) }
+}
+/// False if one of them couldn't be checked.
 priv fn check_all(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, programs: HarnessPrograms, max_list_age_s: str
-) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, miso_code.server.state.Signals } {
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, miso_code.server.state.Signals } {
     let found = miso_code.server.state.begin_harness_check(server)
     let versions = [programs.check(harness, program, max_list_age_s) for (harness, program) in found]
     miso_code.server.state.finish_harness_check(server, versions)
+    versions.all({ v => !v.is_check_failed })
 }
 
 /// The version of a harness, and what is newer.
 fn HarnessPrograms.check(
     p: HarnessPrograms, harness: miso_code.shared.conversation.Harness, program: str, max_list_age_s: str
 ) -> miso_code.shared.conversation.HarnessVersion needs { std.sys.Process, std.sys.Fs } {
-    let out = miso_code.shared.conversation.HarnessVersion { harness }
-    let installed = p.installed_version(program) ?? {
-        out.is_check_failed = true
-        return out
+    p.check_file(find_program_file(harness, program), max_list_age_s, VERSION_TIMEOUT_NS)
+}
+priv fn HarnessPrograms.check_file(
+    p: HarnessPrograms, f: ProgramFile, max_list_age_s: str, start_timeout_ns: u64
+) -> miso_code.shared.conversation.HarnessVersion needs { std.sys.Process, std.sys.Fs } {
+    let installer = Installer.of(f)
+    let out = miso_code.shared.conversation.HarnessVersion {
+        harness: f.harness, manual_update: installer.manual_update()
+    }
+    let settings = if f.harness is .Claude { p.claude_settings() } else { "" }
+    let all_settings: Vec<str> = [settings.clone(), read_or_empty(MANAGED_CLAUDE_SETTINGS)]
+    if f.harness is .Claude && are_claude_updates_off(p.env, all_settings) {
+        out.manual_update = .TurnedOff
+    }
+    let installed = match p.installed_version(f.program, start_timeout_ns) {
+        .Known(v) => v
+        .Unknown { is_broken } => {
+            out.is_check_failed = true
+            out.is_broken = is_broken
+            return out
+        }
     }
     out.installed = installed.text()
-    // A link that leads nowhere has said no version before.
-    let installer = Installer.of(std.sys.Fs.resolve(program) ?? program.clone())
-    let channel = if harness is .Claude { claude_channel(p.claude_settings()) } else { "" }
-    let answer = p.run(installer.check_call(harness, channel), CHECK_TIMEOUT_NS, max_list_age_s)
+    if is_too_old(f.harness, installed) {
+        let major = OPENCODE_MAJOR
+        out.manual_update = .TooOld { needed: "OpenCode $major", command: installer.opencode_2_command() }
+        return out
+    }
+    // Only the app knows what it brings next.
+    if out.manual_update is .TurnedOff | .PartOf(_) { return out }
+    let call = installer.check_call(f.harness, claude_channel(settings))
+    let answer = p.run(call, CHECK_TIMEOUT_NS, .Check, max_list_age_s)
     // Homebrew ends with 1 when it found something.
     match installer.newest_version(answer.stdout, installed) {
-        .Some(v) => if v.is_after(installed) { out.newer = v.text() }
+        .Some(newest) => if is_offered(f.harness, installed, newest) { out.newer = newest.text() }
         .None => out.is_check_failed = true
     }
     out
 }
 struct UpdateResult {
-    version: miso_code.shared.conversation.HarnessVersion, is_updated: bool, error: str
+    version: miso_code.shared.conversation.HarnessVersion
+    /// It starts, and may be another one than before.
+    is_changed: bool = false
+    /// Empty if it went well.
+    error: str = ""
 }
 fn HarnessPrograms.update(
     p: HarnessPrograms, harness: miso_code.shared.conversation.Harness, program: str
 ) -> UpdateResult needs { std.sys.Process, std.sys.Fs } {
-    let before = p.installed_version(program)
-    // A link that leads nowhere can't be started either, and that is told.
-    let installer = Installer.of(std.sys.Fs.resolve(program) ?? program.clone())
-    let answer = p.run(installer.update_call(harness, program), UPDATE_TIMEOUT_NS, MAX_REQUESTED_LIST_AGE_S)
-    let version = p.check(harness, program, MAX_REQUESTED_LIST_AGE_S)
-    let is_updated = p.installed_version(program) != before
-    // What counts is the version that is there now. Homebrew also fails when only its cleanup after that did.
-    let error = if is_updated || version.newer.is_empty() && answer.is_done { "" } else { answer.failure() }
-    UpdateResult { version, is_updated, error }
+    let f = find_program_file(harness, program)
+    let before = p.check_file(f, MAX_REQUESTED_LIST_AGE_S, VERSION_TIMEOUT_NS)
+    // The person may have turned them off meanwhile.
+    if !(before.manual_update is .None) { return UpdateResult { version: before } }
+    // Somebody else may have been quicker.
+    if before.newer.is_empty() && !before.is_check_failed { return UpdateResult { version: before, is_changed: true } }
+    let is_stable = harness is .Claude && claude_channel(p.claude_settings()) == "stable"
+    let version = if before.newer.is_empty() && is_stable { "stable" } else { before.newer.clone() }
+    let installer = with_found_manager(.of(f))
+    let folder = if installer is .Package { manager: .Some(m), .. } { m.folder.clone() } else {
+        text_rules.parent_folder(f.file).clone()
+    }
+    let call = installer.update_call(f, version) ?? return UpdateResult { version: before }
+    let answer = p.run(call, UPDATE_TIMEOUT_NS, .Update, MAX_REQUESTED_LIST_AGE_S)
+    // Another version may lie elsewhere.
+    let after = p.check_file(find_program_file(harness, program), MAX_REQUESTED_LIST_AGE_S, FIRST_START_TIMEOUT_NS)
+    let error = update_error(before, after, program, answer.reason(folder), answer.end is .Done)
+    // So that the person sees what it is about.
+    if !error.is_empty() && after.newer.is_empty() { after.newer = before.newer.clone() }
+    let is_changed = !after.installed.is_empty() && after.installed != before.installed
+    UpdateResult { version: after, is_changed, error }
 }
+/// Why the update failed, or nothing. What counts is the version that is there now: tools also end well without a
+/// change, and Homebrew fails when only its cleanup after the update did. `reason` is what the installer said.
+priv fn update_error(
+    before: miso_code.shared.conversation.HarnessVersion, after: miso_code.shared.conversation.HarnessVersion
+    program: str, reason: str, is_done: bool
+) -> str {
+    let title = after.harness.title()
+    let is_still_old = "The installer is done, but $program is still ${after.installed}."
+    let now = find_version(after.installed) ?? {
+        let what = if after.is_broken { "$title doesn’t start any more." } else { "$title doesn’t say its version." }
+        return if reason.is_empty() { what } else { "$what $reason" }
+    }
+    let is_changed = after.installed != before.installed
+    if find_version(before.installed) is .Some(old) && old.is_after(now) {
+        return "$title is older than before now: ${after.installed} instead of ${before.installed}."
+    }
+    // Without an answer about the newest one, it is the version that was offered.
+    let is_behind = if after.is_check_failed {
+        find_version(before.newer) is .Some(offered) && offered.is_after(now)
+    } else { !after.newer.is_empty() }
+    if is_behind { return if reason.is_empty() { is_still_old } else { reason.clone() } }
+    if after.is_check_failed && !is_changed && !is_done { reason.clone() } else { "" }
+}
+
+priv fn find_program_file(
+    harness: miso_code.shared.conversation.Harness, program: str
+) -> ProgramFile needs { std.sys.Fs } {
+    // A link that leads nowhere is its own file. It can't be started, and that is told.
+    let file = std.sys.Fs.resolve(program) ?? program.clone()
+    let is_small = if (try std.sys.Fs.stat(file)) is .Ok(s) { s.len <= MAX_SCRIPT_BYTES } else { false }
+    ProgramFile { harness, program: program.clone(), script: if is_small { read_or_empty(file) } else { "" }, file }
+}
+/// Without a package manager whose program isn't where it should be. The harness knows better then.
+priv fn with_found_manager(i: Installer) -> Installer needs { std.sys.Fs } {
+    if i is .Package { name, manager: .Some(m) } && (try std.sys.Fs.resolve(m.program)) is .Err(_) {
+        return .Package { name: name.clone(), manager: .None }
+    }
+    i.clone()
+}
+/// `is_broken` if it can't be started or fails, and not if it only takes long or says something unknown.
+@derive(Eq, Show) priv enum InstalledVersion { Known(updates.Version), Unknown { is_broken: bool } }
 priv fn HarnessPrograms.installed_version(
-    p: HarnessPrograms, program: str
-) -> Option<updates.Version> needs { std.sys.Process } {
-    find_version(p.run(ToolCall { program: program.clone(), args: ["--version"] }, VERSION_TIMEOUT_NS, "").stdout)
+    p: HarnessPrograms, program: str, timeout_ns: u64
+) -> InstalledVersion needs { std.sys.Process } {
+    let answer = p.run(ToolCall { program: program.clone(), args: ["--version"] }, timeout_ns, .Check, "")
+    // One that failed may have said the version of something else.
+    if !(answer.end is .Done) { return .Unknown { is_broken: !(answer.end is .TimedOut) } }
+    if find_version(answer.stdout) is .Some(v) { .Known(v) } else { .Unknown { is_broken: false } }
 }
 priv fn HarnessPrograms.claude_settings(p: HarnessPrograms) -> str needs { std.sys.Fs } {
     let folder = "${p.home}/.claude"
     for e in p.env { if (try e.strip_prefix("CLAUDE_CONFIG_DIR=")) is .Ok(f) && !f.is_empty() { folder = f } }
-    // Without the file there is no other choice than the usual one.
-    std.sys.Fs.read_text("$folder/settings.json") ?? ""
+    read_or_empty("$folder/settings.json")
 }
+/// Without the file there is no other choice than the usual one.
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
 
-priv struct Answer { stdout: str = "", stderr: str = "", is_done: bool = false }
-/// The last thing that the program said, as that is where such tools say what went wrong.
-priv fn Answer.failure(a: Answer) -> str {
-    for text in [a.stderr.clone(), a.stdout.clone()] {
-        let lines = [line.trim() for line in text.split("\n") if !line.trim().is_empty()]
-        if lines.is_empty() { continue }
-        let last = lines[lines.len() - 1].strip_prefix("Error: ") ?? lines[lines.len() - 1].clone()
-        return last[..last.floor_char_boundary(MAX_REASON_BYTES)].clone()
-    }
-    "The update didn’t say why it failed."
+@derive(Copy, Eq) enum RunPurpose {
+    /// Nothing is installed for it, also not by a version manager that would do so when a program is first used.
+    Check
+    Update
 }
 priv fn HarnessPrograms.run(
-    p: HarnessPrograms, call: ToolCall, timeout_ns: u64, max_list_age_s: str
+    p: HarnessPrograms, call: ToolCall, timeout_ns: u64, purpose: RunPurpose, max_list_age_s: str
 ) -> Answer needs { std.sys.Process } {
     let cmd = std.sys.command(call.program)
     cmd.args = call.args.clone()
     cmd.cwd = p.home.clone()
-    let env = p.env.clone()
+    let env = [with_first_folder(e, call.first_folder) for e in p.env]
     // Nobody is there to answer a question.
     env.append_cloned(["CI=1", "NO_COLOR=1", "NONINTERACTIVE=1", "HOMEBREW_NO_ASK=1", "HOMEBREW_NO_ENV_HINTS=1"])
+    if purpose is .Check { env.push("MISE_OFFLINE=1") }
     if !max_list_age_s.is_empty() { env.push("HOMEBREW_AUTO_UPDATE_SECS=$max_list_age_s") }
     cmd.env = .Some(move env)
     cmd.timeout_ns = timeout_ns
-    let out = (try std.sys.Process.run_status(cmd)).ok() ?? return Answer { stderr: "It didn’t answer in time." }
-    Answer { stdout: out.stdout, stderr: out.stderr, is_done: out.status is .Code { code: 0 } }
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => out, .Err(e) => return Answer { end: start_failure(e) }
+    }
+    let end = if out.timed_out { ProgramEnd.TimedOut } else { program_end(out.status) }
+    Answer { stdout: out.stdout, stderr: out.stderr, end }
+}
+/// `variable` with this folder as the first of PATH, if it is that.
+priv fn with_first_folder(variable: str, folder: str) -> str {
+    let rest = variable.strip_prefix("PATH=") ?? return variable.clone()
+    if folder.is_empty() { variable.clone() } else { "PATH=$folder:$rest" }
+}
+
+priv fn codex(installed: str, newer: str) -> miso_code.shared.conversation.HarnessVersion {
+    miso_code.shared.conversation.HarnessVersion {
+        harness: .Codex, installed: installed.clone(), newer: newer.clone(), is_check_failed: installed.is_empty()
+    }
+}
+test "an update went well if the newest version is there, whatever the installer says" {
+    let before = codex("1.0.0", "1.1.0")
+    assert update_error(before, codex("1.1.0", ""), "/codex", "The cleanup failed", false).is_empty()
+    // Nobody could be asked for the newest one, but this is the one that was offered.
+    let unchecked = codex("1.1.0", "")
+    unchecked.is_check_failed = true
+    assert update_error(before, unchecked, "/codex", "", true).is_empty()
+}
+test "an update failed if the version can't be read, is older, or isn't the newest" {
+    let before = codex("1.0.0", "1.1.0")
+    let broken = codex("", "")
+    assert update_error(before, broken, "/codex", "", true) == "Codex doesn’t say its version."
+    broken.is_broken = true
+    assert update_error(before, broken, "/codex", "No space", false) == "Codex doesn’t start any more. No space"
+    assert update_error(before, codex("0.9.0", ""), "/codex", "", true)
+        == "Codex is older than before now: 0.9.0 instead of 1.0.0."
+    assert update_error(before, codex("1.0.0", "1.1.0"), "/codex", "No network", false) == "No network"
+    let is_still_old = "The installer is done, but /codex is still 1.0.0."
+    assert update_error(before, codex("1.0.0", "1.1.0"), "/codex", "", true) == is_still_old
+    let unchecked = codex("1.0.0", "")
+    unchecked.is_check_failed = true
+    assert update_error(before, unchecked, "/codex", "", true) == is_still_old
+}
+test "after a failed check the next one comes after a minute, and then later and later" {
+    let pauses: Vec<u64> = []
+    let last: u64 = 0
+    for _ in 0..6 {
+        last = next_retry_ms(last)
+        pauses.push(last / 60_000)
+    }
+    assert pauses == [1, 4, 16, 64, 240, 240]
+}
+test "the folder of an installer comes first in PATH" {
+    assert with_first_folder("PATH=/a:/b", "/n/bin") == "PATH=/n/bin:/a:/b" && with_first_folder("PATH=/a", "") == "PATH=/a"
+    assert with_first_folder("MANPATH=/a", "/n/bin") == "MANPATH=/a"
 }

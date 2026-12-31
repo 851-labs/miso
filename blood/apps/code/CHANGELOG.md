@@ -4,6 +4,11 @@
 
 - Fixed: after an update of Codex, a change of “ChatGPT Extras” or a new version of Miso Code, the next message in a Codex chat could fail for some minutes and say that the chat is open in another app. Now it goes on. If other chats still work in the replaced Codex, the chat says “Waiting for other chats to finish in the earlier Codex”, and you can stop that.
 - Before Miso Code updates Claude Code, Codex or OpenCode, it ends their programs that only wait, so none is left without its files.
+- “Updates” in the settings says who keeps a harness that Miso Code can’t update itself, such as mise, Volta, asdf or an app, and what to run in a terminal. If you turned the updates of Claude Code off, it says “Updates Are Off”. What npm, pnpm or bun installed is updated by the one that installed it.
+- OpenCode 1 shows “Needs OpenCode 2” in “Updates”, with what to run for it, and another major version of OpenCode is no longer offered as an ordinary update.
+- Fixed: an update after which a harness didn’t start anymore, or still had its old version, looked as if it had gone well. Now “Updates” says what went wrong, with “Try Again”, and messages to a harness that doesn’t start wait, say so in their chat, and go on once it starts again.
+- Fixed: when a look for updates failed, for example without a network, “Updates” forgot the newer version, an update that you had asked for and why the last one failed. Now it keeps them, and looks again after a minute.
+- When an update fails, “Updates” gives the reason instead of the last line of the installer, and says so when it isn’t allowed to change a folder or took too long.
 - The sidebar and the inspector turn around smoothly when you open or close them again on the way, also while the inspector grows to the whole window: they go on from where they are, as fast as they were. The line at their edge moves out of the window with them, where it stood a little before the side and then was gone.
 - A terminal beside the conversation keeps its lines while the inspector grows to the whole window or shrinks again, and gets its new size once.
 - Numbers that change in their place don’t push the words beside them anymore, because all digits are equally wide: the seconds of a running step, “Ran 5 commands”, the changed lines in “Changes”, the matches in the find bar and the zoom of a picture.

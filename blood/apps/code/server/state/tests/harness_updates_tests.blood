@@ -10,6 +10,22 @@ priv fn ask(
 priv fn update_of(server: std.sync.Mutex<ServerState>) -> miso_code.shared.conversation.HarnessUpdate {
     server.with { r => r.harness_updates.harnesses[0].update.clone() }
 }
+/// What the newest turn of the only chat says that it waits for.
+priv fn waiting_text(server: std.sync.Mutex<ServerState>) -> str {
+    server.with { r =>
+        let stored = r.all_chats.stored_chat(r.all_chats.chats()[0].id) ?? return "no chat"
+        for e in stored.entries { if e.turn is .Some(t) { return t.waiting_for.clone() } }
+        "no turn"
+    }
+}
+/// Somebody opens a new chat. Gives how many programs are to be made ready.
+priv fn prepare_codex(server: std.sync.Mutex<ServerState>) -> u64 needs { std.sys.Clock, Signals } {
+    let how = miso_code.shared.conversation.NewChat { harness: .Codex, folder: "/f", text: "" }
+    handle_request(server, 0, miso_code.shared.conversation.Request {
+        request_id: core.RequestId.new(3), body: .PrepareAgent(.OfNewChat(how))
+    })
+    server.with { r => r.prepare_jobs.len() }
+}
 priv fn version(newer: str) -> miso_code.shared.conversation.HarnessVersion {
     miso_code.shared.conversation.HarnessVersion { harness: .Codex, installed: "1.0.0", newer: newer.clone() }
 }
@@ -72,5 +88,76 @@ priv fn add_codex(server: std.sync.Mutex<ServerState>) needs { std.sys.Clock, Si
         ask(server, .Update(.Codex))
         finish_harness_check(server, [version("1.2.0")])
         assert update_of(server) == .Waiting && next_harness_job(server) is .Some(.Update { .. })
+    }
+}
+test "a failed check takes nothing back" {
+    let old = version("1.1.0")
+    old.update = .Waiting
+    let unread = miso_code.shared.conversation.HarnessVersion { harness: .Codex, is_check_failed: true }
+    let kept = version_after_check(old, unread)
+    assert (kept.installed, kept.newer, kept.is_check_failed) == ("1.0.0", "1.1.0", true) && kept.update == .Waiting
+    old.update = .Failed("The disk is full")
+    let unasked = version("")
+    unasked.is_check_failed = true
+    let kept = version_after_check(old, unasked)
+    assert kept.newer == "1.1.0" && kept.update == .Failed("The disk is full")
+    // Somebody updated it elsewhere, so that isn't newer anymore.
+    unasked.installed = "1.1.0"
+    assert version_after_check(old, unasked).newer.is_empty()
+    assert version_after_check(old, version("")).update == .None
+}
+test "a harness is broken only since an update, and until it says its version" {
+    let unread = miso_code.shared.conversation.HarnessVersion {
+        harness: .Codex, is_check_failed: true, is_broken: true
+    }
+    assert !version_after_check(version(""), unread).is_broken
+    let broken = version("1.1.0")
+    broken.is_broken = true
+    // This time it only took too long.
+    unread.is_broken = false
+    assert version_after_check(broken, unread).is_broken && !version_after_check(broken, version("1.1.0")).is_broken
+}
+@tag("live") test "turns of a harness that an update broke wait, say so, and go on once it starts again" {
+    provide { std.sys.Host, Signals.Channels } {
+        let server = std.sync.Mutex.new(ServerState.new([]))
+        defer close(move server)
+        add_codex(server)
+        ask(server, .Update(.Codex))
+        assert next_harness_job(server) is .Some(.Update { .. })
+        let how = miso_code.shared.conversation.NewChat { harness: .Codex, folder: "/f", text: "Hi" }
+        handle_request(server, 0, miso_code.shared.conversation.Request {
+            request_id: core.RequestId.new(2), body: .Start(how)
+        })
+        assert waiting_text(server) == "Waiting for the update of Codex"
+
+        let broken = miso_code.shared.conversation.HarnessVersion {
+            harness: .Codex, newer: "1.1.0", is_check_failed: true, is_broken: true
+        }
+        finish_harness_update(server, .Codex, broken, "Codex doesn’t start any more.")
+        assert server.with { r => (r.waiting_turns.len(), r.ready_turns.len()) } == (1, 0)
+        assert waiting_text(server) == "Codex doesn’t start since its update: see Updates in Settings"
+        assert prepare_codex(server) == 0
+        finish_harness_check(server, [broken])
+        assert server.with { r => r.waiting_turns.len() } == 1
+
+        finish_harness_check(server, [version("")])
+        assert server.with { r => (r.waiting_turns.len(), r.ready_turns.len()) } == (0, 1)
+        assert waiting_text(server).is_empty() && prepare_codex(server) == 1
+    }
+}
+@tag("live") test "turns don't wait because a version couldn't be read in time" {
+    provide { std.sys.Host, Signals.Channels } {
+        let server = std.sync.Mutex.new(ServerState.new([]))
+        defer close(move server)
+        add_codex(server)
+        ask(server, .Update(.Codex))
+        assert next_harness_job(server) is .Some(.Update { .. })
+        let unread = miso_code.shared.conversation.HarnessVersion { harness: .Codex, is_check_failed: true }
+        finish_harness_update(server, .Codex, unread, "Codex doesn’t say its version.")
+        let how = miso_code.shared.conversation.NewChat { harness: .Codex, folder: "/f", text: "Hi" }
+        handle_request(server, 0, miso_code.shared.conversation.Request {
+            request_id: core.RequestId.new(2), body: .Start(how)
+        })
+        assert server.with { r => (r.waiting_turns.len(), r.ready_turns.len()) } == (0, 1)
     }
 }

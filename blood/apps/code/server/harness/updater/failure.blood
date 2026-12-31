@@ -1,0 +1,181 @@
+/// What a person is told when an update went wrong.
+namespace miso_code.server.harness.updater
+
+priv const MAX_REASON_BYTES: u64 = 200
+/// npm ends with this when it may not write to a folder. It is 256 minus the number of `EACCES`.
+priv const NO_PERMISSION_CODE: u8 = 243
+
+/// How a program ended.
+@derive(Eq) enum ProgramEnd { Done, Failed, NoPermission, TimedOut, NotStarted(str) }
+struct Answer { stdout: str = "", stderr: str = "", end: ProgramEnd }
+
+fn program_end(status: std.sys.Exit) -> ProgramEnd {
+    match status {
+        .Code { code } => if code == 0 { .Done } else if code == NO_PERMISSION_CODE { .NoPermission } else { .Failed }
+        .Signal { .. } | .Unknown => .Failed
+    }
+}
+/// Why it couldn't be started.
+fn start_failure(e: std.sys.IoError) -> ProgramEnd {
+    if e.kind is .TimedOut { return .TimedOut }
+    if e.kind is .NotFound { .NotStarted("${e.path} isn’t there.") } else { .NotStarted("$e") }
+}
+
+/// Why it failed, in a line. Empty if it said nothing of the kind and ended well. `folder` is where the harness is.
+fn Answer.reason(a: Answer, folder: str) -> str {
+    match a.end {
+        .TimedOut => return "It took too long, so it was stopped."
+        .NotStarted(why) => return "The installer couldn’t be started: ${hide_secrets(why)}"
+        .Done | .Failed | .NoPermission => {}
+    }
+    let lines = useful_lines(a.stderr)
+    let count = lines.len()
+    lines.append_move(useful_lines(a.stdout))
+    let problem = lines.find(names_problem)
+    let is_denied = problem is .Some(line) && names_missing_permission(line)
+    if a.end is .NoPermission || is_denied { return "It isn’t allowed to change the folder $folder." }
+    if problem is .Some(line) { return line }
+    if a.end is .Done { return "" }
+    // Without a better one it is the last thing that the program said, first of its errors.
+    if lines.is_empty() { return "The update didn’t say why it failed." }
+    lines[if count > 0 { count - 1 } else { lines.len() - 1 }].clone()
+}
+
+/// The lines that could say why, without what tools put around them.
+priv fn useful_lines(output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in output.split("\n") {
+        let text = without_marks(line)
+        if !text.is_empty() && !is_noise(text) { out.push(shortened(hide_secrets(text))) }
+    }
+    out
+}
+/// "npm error code E404" and "■  Error: No network" without what stands before the words.
+priv fn without_marks(line: str) -> str {
+    // A line that is written again and again shows its last text.
+    let all = [part.clone() for part in without_colors(line).split("\r") if !part.trim().is_empty()]
+    if all.is_empty() { return "" }
+    let text = all[all.len() - 1].trim()
+    let bytes = std.bytes.of_str(text)
+    let start = bytes.find_index({ b => std.text.is_ascii_alnum(b) || b == '/' || b == '"' || b == '\'' }) ?? return ""
+    let text = text[start..].clone()
+    for mark in ["npm error ", "npm ERR! ", "Error: ", "error: ", "ERROR: "] {
+        text = (text.strip_prefix(mark) ?? text.clone()).trim()
+    }
+    text
+}
+/// Without what a terminal takes as "from here on in red".
+priv fn without_colors(line: str) -> str {
+    let parts = line.split("\u{1b}[")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let end = std.bytes.of_str(parts[i]).find_index({ b => b >= '@' && b <= '~' })
+        if end is .Some(at) { out.push(parts[i][at + 1..]) }
+    }
+    out
+}
+/// What closes the output, tells the person what to do, or is only for a machine.
+priv fn is_noise(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    let word = low.strip_suffix(".") ?? low.clone()
+    let last_words: Vec<str> = ["done", "failed", "error", "cancelled", "upgrade", "npm error"]
+    if last_words.contains(word) { return true }
+    let starts: Vec<str> = [
+        "hint", "try ", "run ", "please ", "you can ", "to ", "see ", "for more", "warning", "npm warn", "npm notice"
+        "code ", "errno ", "syscall ", "path ", "dest ", "a complete log", "usage"
+    ]
+    starts.any({ start => low.starts_with(start) }) || low.contains("_logs/") || low.contains("complete log of this run")
+        || low.ends_with(".log")
+}
+priv fn names_problem(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    let words: Vec<str> = [
+        "error", "fail", "can't", "can’t", "cannot", "could not", "couldn't", "couldn’t", "unable", "denied", "refus"
+        "not found", "no such", "not permitted", "no space", "disk is full", "eacces", "eperm", "enospc", "enotempty"
+        "enotfound", "etimedout", "econn", "notarget", "404", "invalid", "conflict", "timed out"
+    ]
+    words.any({ word => low.contains(word) })
+}
+priv fn names_missing_permission(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    ["eacces", "eperm", "permission denied", "operation not permitted"].any({ word => low.contains(word) })
+}
+priv fn shortened(text: str) -> str {
+    if text.len() <= MAX_REASON_BYTES { return text.clone() }
+    "${text[..text.floor_char_boundary(MAX_REASON_BYTES)]}…"
+}
+
+/// Tools name the address of a registry, which may have a password in it, and sometimes a token.
+priv fn hide_secrets(text: str) -> str {
+    let out: Vec<str> = []
+    let is_next_secret = false
+    for word in text.split(" ") {
+        out.push(if is_next_secret && !word.is_empty() { "…" } else { hide_secret(word) })
+        let low = std.text.ascii_lower_str(word)
+        is_next_secret = low == "bearer" || low == "basic"
+            || names_secret(low) && (low.ends_with(":") || low.ends_with("="))
+    }
+    std.text.join(out, " ")
+}
+priv fn names_secret(low: str) -> bool {
+    let names: Vec<str> = ["token", "password", "passwd", "secret", "_auth", "api_key", "apikey"]
+    names.any({ name => low.contains(name) })
+}
+priv fn hide_secret(word: str) -> str {
+    let low = std.text.ascii_lower_str(word)
+    for mark in ["npm_", "ghp_", "gho_", "github_pat_"] { if low.contains(mark) { return "…" } }
+    if low.starts_with("sk-") || low.starts_with("\"sk-") || low.starts_with("'sk-") { return "…" }
+    let word = word.clone()
+    if (try word.find("://")) is .Ok(at) {
+        let scheme = word[..at + 3].clone()
+        let rest = word[at + 3..].clone()
+        if (try rest.find("?")) is .Ok(end) { rest = "${rest[..end]}?…" }
+        let host_end = rest.find("/") ?? rest.len()
+        if (try rest[..host_end].rfind("@")) is .Ok(end) { rest = "…${rest[end..]}" }
+        return "$scheme$rest"
+    }
+    if names_secret(low) {
+        for mark in ["=", ":"] { if (try word.find(mark)) is .Ok(at) { return "${word[..at + 1]}…" } }
+    }
+    word
+}
+
+priv fn failed(stderr: str, stdout: str = "") -> str {
+    Answer { stdout: stdout.clone(), stderr: stderr.clone(), end: .Failed }.reason("/n/bin")
+}
+test "the reason is the line that says what went wrong" {
+    let npm = """
+npm warn deprecated something@1.0.0
+npm error code ENOTEMPTY
+npm error syscall rename
+npm error path /n/lib/node_modules/x
+npm error ENOTEMPTY: directory not empty, rename '/n/x' -> '/n/y'
+npm error A complete log of this run can be found in: /Users/sam/.npm/_logs/2026-12-31-debug-0.log
+"""
+    assert failed(npm) == "ENOTEMPTY: directory not empty, rename '/n/x' -> '/n/y'"
+    assert failed("", "┌  Upgrade\n│\n■  The release isn't there: 404\n│\n└  Failed\n") == "The release isn't there: 404"
+    assert failed("Error: The disk is full\nTry again later.\n") == "The disk is full"
+    assert failed("\u{1b}[31mError: No network\u{1b}[0m\n") == "No network"
+    // Without such a line it is the last one, and otherwise there is no reason.
+    assert failed("One\nTwo\nDone\n", "Three") == "Two" && failed("", "10%\r80%\n") == "80%"
+    assert failed("Failed\n") == "The update didn’t say why it failed."
+}
+test "a missing permission, a time limit and a missing installer have words of their own" {
+    let denied = "It isn’t allowed to change the folder /n/bin."
+    assert failed("npm error code EACCES\nnpm error Error: EACCES: permission denied, mkdir '/n/x'\n") == denied
+    assert Answer { end: program_end(.Code { code: 243 }) }.reason("/n/bin") == denied
+    assert Answer { stderr: "Error: x", end: .TimedOut }.reason("/n") == "It took too long, so it was stopped."
+    let missing = start_failure(std.sys.IoError { kind: .NotFound, path: "/n/bin/npm" })
+    assert Answer { end: missing }.reason("/n") == "The installer couldn’t be started: /n/bin/npm isn’t there."
+    assert start_failure(std.sys.IoError { kind: .TimedOut, path: "" }) == .TimedOut
+}
+test "an installer that ended well only has a reason if it names a problem" {
+    assert Answer { stdout: "Downloading\nUpdated", end: .Done }.reason("/n").is_empty()
+    assert Answer { stdout: "Upgrade failed: no network", end: .Done }.reason("/n") == "Upgrade failed: no network"
+}
+test "the reason has no secrets in it" {
+    assert hide_secrets("404 from https://sam:pw@npm.example.com/x?token=abc now") == "404 from https://…@npm.example.com/x?… now"
+    assert hide_secrets("bad _authToken=abc and Bearer xyz") == "bad _authToken=… and Bearer …"
+    assert hide_secrets("password: abc in /a/task-1") == "password:… … in /a/task-1" && hide_secrets("sk-abc") == "…"
+    assert hide_secrets("key npm_abc123") == "key …" && hide_secrets("no such file /a/b") == "no such file /a/b"
+}
