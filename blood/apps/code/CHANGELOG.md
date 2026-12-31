@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The play button on a video is the round Liquid Glass button of the title bar, only larger: with the light along its rim, it lights up under the pointer, turns light or dark with the video, grows a little with a click and springs back before it fades.
+- VoiceOver says “Expand” and “Collapse” for the arrows of folders, and “selected” for the choice that a list has now, such as the model or the branch.
 - In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
 - In “Keyboard Shortcuts”, the rows below make way smoothly for a shortcut that you add, which shows once there is room for it, and one that you remove closes up. While you search, the panel around the rows follows what is found.
 - In a narrow window a wide table in a conversation moves sideways before its columns get only a few letters wide, and its rows are no higher than their text.
