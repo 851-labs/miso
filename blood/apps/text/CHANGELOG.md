@@ -12,6 +12,7 @@
 - The cross that closes a tab is bolder.
 - The bars over a file turn solid while the pointer is on them, as in other Mac apps, also before the text scrolled under them. They stay so while you go over the tabs and the path.
 - Fixed: the previous match could end up behind the find bar. In a narrow window the bar leaves out the number of matches, so that there is room to type.
+- “Record Shortcut” in the keys of the settings is a little larger and easier to read.
 
 ## 0.3.0 · 2026-12-29
 
