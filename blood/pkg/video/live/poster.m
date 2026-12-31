@@ -2,7 +2,7 @@
 #import <AVFoundation/AVFoundation.h>
 #include <math.h>
 #include <string.h>
-#include "../ui/mac/ui_pictures.h"
+#include "../../ui/mac/ui_pictures.h"
 #include "sample_film.h"
 
 // A file on a slow disk may take a while. The picture stays empty after that.
