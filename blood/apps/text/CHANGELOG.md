@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- When you remove a project from the recent ones in an empty window, it fades while the others close the gap, and what is around the list glides along. The note about a folder that couldn’t be opened makes room for itself smoothly too.
 - The row to replace in the find bar opens and closes smoothly, with its arrow turning along.
 - “Match Case” and “Match Whole Word” fade in and out when you turn them on or off, in the find bar and in the search of the sidebar.
 - The red edge around a name that a file can’t have fades in and out while you rename it.
