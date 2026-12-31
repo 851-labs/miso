@@ -1,0 +1,147 @@
+/// The end where somebody wants to know something about a worktree.
+namespace tools.test_folders
+
+/// In git's settings, which all worktrees of a checkout share and nobody commits.
+priv const HOST_SETTING: str = "miso.testHost"
+/// Another machine has as many folders as it can take. When they are busy for longer than this, this Mac does it. A run
+/// of all tests waits instead.
+priv const BUSY_TIMEOUT_MS: u64 = 30_000
+/// What a shell gives for a program that Control-C ended.
+priv const STOPPED_EXIT_CODE: u8 = 130
+priv const CHILD_POLL_NS: u64 = 20_000_000
+/// After a stop, for what the other end puts back.
+priv const END_TIMEOUT_NS: u64 = 6_000_000_000
+
+fn run(words: Vec<str>) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio
+} {
+    let root = std.sys.Fs.resolve(tools.common.root()) catch { e => return tools.common.print_error("$e") }
+    let watch = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => return tools.common.print_error("$e") }
+    let session = RunSession { root, watch }
+    let result = session.run_plan(plan_run(words, session.root)) catch { e => tools.common.print_error("test: $e") }
+    let RunSession { watch, .. } = move session
+    // It ends with this program at the latest.
+    let _ = try std.sys.Signals.close(move watch)
+    result
+}
+
+struct RunSession { root: str, watch: std.sys.SignalWatcher }
+
+priv fn RunSession.run_plan(s: RunSession, plan: RunPlan) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio
+} fails { std.sys.IoError } {
+    if plan.place == .Worktree { return s.run_in_worktree(plan.words)? }
+    let result = s.run_in_folder(plan)?
+    if plan.place == .Folder || result == STOPPED_EXIT_CODE { return result }
+    print_note("the live ones run in this worktree")
+    let live = s.run_in_worktree(plan.worktree_words)?
+    if result == 0 { live } else { result }
+}
+/// As `b` alone does it.
+priv fn RunSession.run_in_worktree(s: RunSession, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["${s.root}/b"]
+    c.args.append_cloned(words)
+    let env = ["$key=$value" for (key, value) in std.sys.Env.vars() if !(key is "MISO_ROOT" | "MISO_IN_PLACE")]
+    env.push("MISO_IN_PLACE=1")
+    c.env = .Some(env)
+    s.wait_for(c)?
+}
+priv fn RunSession.run_in_folder(s: RunSession, plan: RunPlan) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let commit = take_snapshot(s.root) catch {
+        SnapshotError { reason: why } => {
+            print_note("runs in this worktree, as there is no snapshot of it: $why")
+            return s.run_in_worktree(plan.words)?
+        }
+        std.sys.IoError { kind, path } => {
+            print_note("runs in this worktree, as there is no snapshot of it: $path: $kind")
+            return s.run_in_worktree(plan.words)?
+        }
+    }
+    let machines: Vec<Machine> = []
+    let host = run_git(s.root, ["config", "--get", HOST_SETTING.clone()]).stdout.trim().clone()
+    // One that begins with a dash would be an option of ssh.
+    if !host.is_empty() && !host.starts_with("-") { machines.push(Machine.remote(host)) }
+    machines.push(Machine.local())
+    for m in machines {
+        let else_where = if m.is_local() { "this runs in the worktree" } else { "this runs here" }
+        let result = s.run_on(m, plan, commit) catch {
+            MachineError { reason: why } => {
+                print_note("${m.name()} can’t take it, so $else_where: $why")
+                continue
+            }
+            std.sys.IoError { kind, path } => {
+                print_note("${m.name()} can’t take it, so $else_where: $path: $kind")
+                continue
+            }
+        }
+        match result {
+            NOT_RUN_EXIT_CODE | SSH_EXIT_CODE => print_note("${m.name()} didn’t finish it, so $else_where")
+            BUSY_EXIT_CODE => print_note("all test folders on ${m.name()} are busy, so $else_where")
+            _ => return result
+        }
+    }
+    s.run_in_worktree(plan.words)?
+}
+/// When the connection fails, also in the middle.
+priv const SSH_EXIT_CODE: u8 = 255
+priv fn RunSession.run_on(s: RunSession, m: Machine, plan: RunPlan, commit: str) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals
+} fails { MachineError, std.sys.IoError } {
+    let program = std.sys.Process.self_path()?
+    m.prepare(program)?
+    let ref_name = snapshot_ref(commit, std.sys.Process.pid().to_u64())
+    m.send_snapshot(commit, ref_name, s.root)?
+    let request = WorkRequest {
+        commit: commit.clone(), ref_name, folder: m.folder.clone(), machine: m.name()
+        checkout: s.root.strip_suffix("/blood") ?? s.root, is_large: plan.is_large
+        max_wait_ms: if m.is_local() || plan.is_large { .None } else { .Some(BUSY_TIMEOUT_MS) }
+        variables: passed_variables(std.sys.Env.vars()), words: plan.words.clone()
+    }
+    let given: Vec<str> = ["${m.folder}/bin/${std.path.file_name(program) ?? program}", "work"]
+    given.append_move(move request.to_words())
+    let words = m.command(given)
+    let c = std.sys.command(words[0])
+    c.args = words.slice(1, words.len())
+    s.wait_for(c)?
+}
+/// Those of the compiler that somebody set for this run. `scripts/compiler-env.sh` sets the others.
+fn passed_variables(all: Vec<(str, str)>) -> Vec<str> {
+    [
+        "$key=$value" for (key, value) in all
+        if key.starts_with("BLOOD_TEST_") || key is "BLOOD_NO_VERDICT_CACHE" | "BLOOD_JOBS"
+    ]
+}
+
+/// Waits for a program, and says so to it from time to time. After a signal it closes the pipe, on which the program
+/// ends what it does.
+priv fn RunSession.wait_for(s: RunSession, c: std.sys.Command) -> u8
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+    errdefer std.sys.IoChild.abort(move child)
+    let spoke_at_ms = now_ms()
+    loop {
+        if child.wait_within(CHILD_POLL_NS)? is .Some(exit) {
+            std.sys.IoChild.abort(move child)
+            return exit_code(exit)
+        }
+        // While a signal can't be read none has come.
+        if (std.sys.Signals.try_recv(s.watch) ?? .None) is .Some(_) {
+            child.close_stdin()
+            // Whether it ended by itself or not, nothing of it stays.
+            let _ = try child.wait_within(END_TIMEOUT_NS)
+            std.sys.IoChild.abort(move child)
+            return STOPPED_EXIT_CODE
+        }
+        if now_ms() - spoke_at_ms > HEARTBEAT_MS {
+            // One that has ended is noticed above.
+            let _ = try child.write_all(std.bytes.of_str("."))
+            spoke_at_ms = now_ms()
+        }
+    }
+}
