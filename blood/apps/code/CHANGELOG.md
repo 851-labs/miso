@@ -9,6 +9,7 @@
 - A link in a conversation to a video on your Mac, an .mp4, .mov or .m4v file, from the folder of the chat or with its whole path, plays the video over the whole window, as a click on a picture shows the picture. Escape closes it. Its menu has “Show in Finder” and “Copy Path”. A video that you open in a tab, from “Files” or the search, plays there instead of saying that it isn’t text. One that is gone or can’t be played says “Can’t Play”, with “Try Again”.
 - “Send With” and “Wrap Code” in the settings have no icons before them anymore.
 - Fixed: the edges of the sidebar and the inspector couldn’t be dragged where they cross the title bar. Now you can take them at any height.
+- In “Changes”, files and folded lines open and close as fast as everything else in the theme: faster in Grid, more slowly in Clay.
 - The settings have a new tile for “Chats”: one plain round speech bubble, which stays clear when it is small.
 - The models on the page of a harness begin at the edge of their panel, without an empty space before them.
 - The plus for a new tab is a round button of glass, like the other buttons in the title bar.
@@ -19,6 +20,7 @@
 - The round buttons “Match Case” and “Match Whole Word” in the find bar of a file are larger, the same size as the arrows beside the field, and easier to hit.
 - The command palette fades out when it closes, and its panel grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter and when the models of a harness arrive.
+- In “Files”, the spinner of a folder that takes long to read fades in and out.
 - The box in the settings that says what is wrong with a file keeps its round corners and its edge while it opens and closes.
 - Menus with a search, such as those for the model and the folder, grow and shrink smoothly with what you type. They, the other panels and the menus that Miso draws close faster.
 - The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
