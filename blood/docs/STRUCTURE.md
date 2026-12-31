@@ -345,7 +345,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |
-| `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `tab_bar`, `bars`, `panels`, `pages`, `viewer`, `video`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
+| `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `tab_bar`, `bars`, `panels`, `viewer`, `video`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
 
 In `apps/blocks/plugins/file-explorer/client/layouts` and `pkg/kit` a folder is a namespace too, such as `file_explorer.client.layouts.grid` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
 
