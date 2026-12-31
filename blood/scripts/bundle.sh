@@ -7,6 +7,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 app=${1:-}
+web_pages=""
 # `inside` are its programs in build/. The first is the app, and it looks for the others beside itself.
 case "$app" in
 blocks)
@@ -16,6 +17,8 @@ blocks)
     ;;
 code)
     name="Miso Code" id=com.dylanplayer.miso.code inside="miso_code miso_code.server shell.server"
+    # Its tabs show pages of the web, also over plain http, as from a server on this Mac. That holds for pages alone.
+    web_pages=1
     ;;
 text)
     name="Miso Text" id=com.dylanplayer.miso.text inside="miso_text miso_text.server"
@@ -88,6 +91,7 @@ cat >"$new/Contents/Info.plist" <<EOF
     <string>A program that you run in $xml_name wants to control another app.</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
+    ${web_pages:+<key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>}
 </dict>
 </plist>
 EOF

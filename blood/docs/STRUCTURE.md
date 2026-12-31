@@ -70,7 +70,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | A plugin in a pane, which is another process | `apps/blocks/client/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
 | A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
-| A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, and `pkg/ui/window/surface_views.blood` for where the shell puts them |
+| A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, `pkg/web_view/live`, and `pkg/ui/window/surface_views.blood` for where the shell puts them |
 
 An app that works with files, programs or the network has two ends, and a folder for each:
 
@@ -311,8 +311,10 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | `abi`, and `test_disks` in tests |
 | `pkg/file_clipboard` | Files on the clipboard: what an app can ask of it | nothing |
 | `pkg/file_clipboard/live` | The clipboard of this Mac | `file_clipboard` |
+| `pkg/video` | Plays a video with the player of macOS and gives each frame to the window, where `kit.video` draws it | `ui`, `kit` |
 | `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |
-| `pkg/web_view` | Pages of the web in WebKit for the tabs of an app: what the app keeps of one, and the loop of the window that brings it to WebKit | `kit`, `ui` |
+| `pkg/web_view` | Pages of the web for the tabs of an app: what the app keeps of one, and what its address field makes of words | `kit`, `ui` |
+| `pkg/web_view/live` | Those pages in WebKit, for the loop of a window that is on screen | `web_view`, `ui` |
 | `pkg/updates` | New versions of an app: which releases there are, and what is said about them | nothing |
 | `pkg/updates/live` | Finds, downloads and checks a new version on GitHub, and puts it in the place of the app | `updates`, `worker`, `private_files` |
 | `pkg/updates/notice` | What an app says about them: the command, the button and the answers | `updates`, `ui` |
@@ -343,7 +345,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |
-| `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `tab_bar`, `bars`, `panels`, `pages`, `viewer`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
+| `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `tab_bar`, `bars`, `panels`, `pages`, `viewer`, `video`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
 
 In `apps/blocks/plugins/file-explorer/client/layouts` and `pkg/kit` a folder is a namespace too, such as `file_explorer.client.layouts.grid` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
 
