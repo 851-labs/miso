@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- Fixed: when something new came into a window that had been still, such as an answer or a changed file, what should have glided to its new place jumped there at once.
 - Fixed: when several terminals opened at once for the very first time, some of them ended at once as “stopped unexpectedly”.
 - Fixed: when you quit or closed a terminal that had been quiet for a second or more, it could ask whether to end “bash” or another shell, although nothing ran in it.
 - Fixed: the first terminals after a start stayed empty for up to seven seconds, and who quit meanwhile was asked about programs that didn’t run. Now the shell is there at once.
