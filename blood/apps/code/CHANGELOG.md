@@ -12,6 +12,7 @@
 - The symbol of a button fades into the next one when it changes, as from the two pages of “Copy” to the check, or between “Read aloud” and “Stop reading”.
 - The command palette fades out when it closes, and its panel grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter and when the models of a harness arrive.
+- The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
 
 ## 0.6.0 · 2026-12-31
 
