@@ -10,6 +10,7 @@
 - Name things with the word a developer would search for: `AgentProcess`, not `Held`; `ServerState`, not `Hall`. No metaphors, a noun for a type, a verb with its object for a function, a unit in a constant (`EXIT_TIMEOUT_MS`), and one word for one idea in all apps.
 - Write tools for the repository in Blood, never in Python.
 - Other agents work here at the same time. Commit only your own files.
+- Whoever starts a subagent in a worktree removes that worktree once its work is on main: `git worktree remove PATH`, without `--force`. Leave the worktrees of others alone.
 
 ## Writing Blood
 
