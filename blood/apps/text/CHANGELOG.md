@@ -13,6 +13,7 @@
 - Fixed: Miso Text could quit unexpectedly when Git answered which files changed.
 - The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
 - Fixed: when you clicked a file in the sidebar while it still scrolled to the row for a new name, the file below it was selected and nothing opened.
+- Fixed: a double-click, or Option with an arrow or Delete, took words of Arabic, Hebrew, Hindi and other languages together with the punctuation between them, and signs such as ™ and № with the word beside them. Now they end where the word does, as in other Mac apps.
 
 ## 0.4.0 · 2026-12-31
 
