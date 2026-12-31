@@ -61,9 +61,15 @@ them are gone. Homebrew deletes the old version, and a program whose file is gon
 also cost the whole app its access to folders.
 
 What counts afterwards is the version that the program says, not how the installer ended. The update failed if there is
-none, if it is older than before, or if a newer one is still offered. If the program can't be started or ends with an
-error, the harness is broken: its turns stay in `waiting_turns`, their chats say why (`Event.WaitingFor`), and none of its
-programs is made ready. They go on as soon as a check reads a version. One that only takes too long doesn't count as
+none, if it is older than before, or if a newer one is still offered.
+
+A harness can say its version and still not work. So before its turns go on, a new version is started once as for a turn,
+and asked for its models. The update failed if it ends before its first answer, and the reason is in its last words. One
+that only takes long, or that wants the person to sign in, counts as good. Nothing is sent to a model for this, so an
+error that only shows in the middle of a turn isn't found.
+
+If the program can't be started, ends with an error or ends before its first answer, the harness is broken: its turns stay in `waiting_turns`, their chats say why (`Event.WaitingFor`), and none of its
+programs is made ready. They go on as soon as a check reads a version and the program answers. One that only takes too long doesn't count as
 broken. A new server doesn't know of a broken harness, and its turns fail then with what the program says.
 
 Somebody can also update a harness in a terminal while its agents work. Those go on, and the next turn that needs a
