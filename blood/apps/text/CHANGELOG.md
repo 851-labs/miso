@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The row to replace in the find bar opens and closes smoothly, with its arrow turning along.
+- “Match Case” and “Match Whole Word” fade in and out when you turn them on or off, in the find bar and in the search of the sidebar.
 
 ## 0.4.0 · 2026-12-31
 

@@ -9,6 +9,7 @@
 - The models on the page of a harness begin at the edge of their panel, without an empty space before them.
 - The plus for a new tab is a round button of glass, like the other buttons in the title bar.
 - The symbol of a button fades into the next one when it changes, as from the two pages of “Copy” to the check, or between “Read aloud” and “Stop reading”.
+- “Match Case” and “Match Whole Word” in the find bar of a file fade in and out when you turn them on or off.
 
 ## 0.6.0 · 2026-12-31
 
