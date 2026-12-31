@@ -145,6 +145,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - System colors come from `Look`: labels, selection, and a 3 point focus ring directly around the control (`FOCUS_OUTSET`). `ui.Theme` has our colors.
 - There are raised rows with a shadow, and dotted surfaces.
 - A shadow is drawn as far as it can be seen (`shadow_reach`), and has no line where a round corner begins. The noise against banding is half a step of the encoded color.
+- What clips a line of text leaves half a point under it and goes to whole pixels, because descents are rounded and lines rest on whole pixels. Upstream cuts at the box of the line, which takes the bottom off a “g”.
 - Wrapped text gets a point more of height (`UI_FRAME_SLACK`), because Core Text drops a last line that misses its box by a rounding error.
 - A symbol with a size of its own is drawn at that size, without upstream's margin of 8 %. The atlas of icons starts at 1024 pixels (`ICON_ATLAS_INIT_SIZE`).
 - A box can move its drawn sides on a spring (`Style.resize`), enter later than others (`enter_after`), and drop at once what leaves it (`swap_children`). One that fills the width is at its new place at once when that width changes, as beside a divider.
