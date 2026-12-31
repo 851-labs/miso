@@ -225,7 +225,7 @@ Small additions in upstream's files, which apps or our own files use:
 - The trackpad's pinch is an event (`EV_PINCH`), and an assistive app can select text (`EV_SELECT`).
 - **Event numbers from 1024 on are ours:** `EV_LOOK`, `EV_SELECT`, `EV_DROP`, `EV_PINCH` and `EV_GLASS`. Upstream's desktop hosts count up from 1 and its phones from 256, where it has an `EV_SELECT` and an `EV_PINCH` of its own. A new event of ours takes the next free number here, in `ui_host_abi.h` and in the Blood, and `window_host_tests.blood` checks that both agree.
 - A color in vibrant ink (`Color.vibrant`) keeps that mark in `a`, which is then 2 or more. **Merged code that reads `c.a` as the opacity is wrong here:** it has to call `Color.alpha`, and `Color.is_vibrant` tells the two apart.
-- A stroke can empty itself or fade like the spoke of a spinner (`Drift.Drain`, `Drift.Fade`).
+- A stroke can empty itself or fade like the spoke of a spinner (`Drift.Drain`, `Drift.Fade`). A turn of `Drift.Spin` takes whole microseconds, so that it is where it was after any number of them.
 - A text command that a person put on a key of their own arrives as `KeyIn.Command`, while an editor has the caret. `on_input` also gets the phases of a wheel, pastes, drops and selections.
 - An app can copy and cut text itself (`Cmds.copy_text`, `Cmds.cut_text`), and ask what time the frame has (`Cmds.now`).
 - A menu can have a row of symbols (`Menu.row`) and the icon of a file or an app (`Menu.icon_of`), and its labels keep emoji that are joined from several.
