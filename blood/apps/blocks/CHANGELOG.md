@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- Fixed: when you quit or closed a terminal that had been quiet for a second or more, it could ask whether to end “bash” or another shell, although nothing ran in it.
 - Fixed: the first terminals after a start stayed empty for up to seven seconds, and who quit meanwhile was asked about programs that didn’t run. Now the shell is there at once.
 - Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
 - Folders in the list of the File Explorer, and its groups, slide open and closed with the files below them.
