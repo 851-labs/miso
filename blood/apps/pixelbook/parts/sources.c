@@ -87,8 +87,6 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/content/logs.blood"
 , 0,
-#embed "../sections/kit/window/pages.blood"
-, 0,
 #embed "../sections/kit/overlays/palette.blood"
 , 0,
 #embed "../sections/kit/window/panes.blood"
