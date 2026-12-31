@@ -1,0 +1,283 @@
+/// OpenCode 2, as `opencode serve` speaks: events of its own come as lines of JSON, and it is asked with HTTP calls.
+/// `opencode run` would be simpler, but it says a text only once it is all there.
+namespace miso_code.server.harness.opencode
+
+/// It ends when its input is closed, so none is left behind.
+pub fn launch() -> miso_code.server.harness.io.LaunchOptions {
+    miso_code.server.harness.io.LaunchOptions { args: args() }
+}
+pub fn args() -> Vec<str> { ["serve", "--stdio", "--port", "0"] }
+/// How OpenCode deletes a session of its own, without a server.
+pub fn delete_session_args(id: str) -> Vec<str> { ["session", "delete", "--standalone", id.clone()] }
+
+/// The way of everything that is new in a line of events.
+pub const EVENTS_PATH: str = "/api/event"
+priv const SESSIONS_PATH: str = "/api/session"
+priv const MAX_TITLE_BYTES: u64 = 60
+
+pub struct Adapter {
+    priv folder: str
+    priv model: str
+    priv effort: str
+    priv session: str
+    /// The session to leave after this message of the person, until there is one of its own.
+    priv fork_source: str
+    priv session_position: str
+    /// Its last page had the message as the last one, so the next one begins with what comes after it.
+    priv is_fork_point_next: bool = false
+    priv text: str
+    /// The body of the call that says it, as JSON.
+    priv prompt: str
+    priv has_begun: bool = false
+    /// The session's name for the message, once it has it, and whether the agent has read it. What ends before that is
+    /// something that the agent had begun by itself.
+    priv message_id: str = ""
+    priv is_message_read: bool = false
+    /// The sessions of its subagents, and of theirs.
+    priv subagent_sessions: Vec<str> = []
+    /// What the session and its subagents have running in the background.
+    priv background_tasks: Vec<miso_code.shared.conversation.BackgroundTask> = []
+    /// The name of the last one.
+    priv compaction_id: str = ""
+    /// The tools that were announced, by the name of the call.
+    priv announced_tools: Vec<(str, str)> = []
+    priv running_calls: Vec<(str, miso_code.shared.conversation.ToolCall)> = []
+}
+pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter {
+    Adapter {
+        folder: request.folder.clone(), model: request.model.clone(), effort: request.effort.clone()
+        session: if request.should_fork_session { "" } else { request.session.clone() }
+        fork_source: if request.should_fork_session { request.session.clone() } else { "" }
+        session_position: request.session_position.clone()
+        text: request.prompt_text(), prompt: prompt_body(request, ""), has_begun: request.is_own_turn
+    }
+}
+pub fn Adapter.watch_background(
+    mut t: Adapter, session: str, tasks: Vec<miso_code.shared.conversation.BackgroundTask>
+) {
+    if t.fork_source.is_empty() { t.session = session.clone() }
+    t.background_tasks = tasks.clone()
+}
+/// Nobody has to be told: the chat shows that it is gone.
+pub fn stop_task_request(task: str) -> miso_code.server.harness.io.HttpRequest {
+    miso_code.server.harness.io.HttpRequest {
+        method: "POST", path: "/api/experimental/job/${percent_encoded(task, "-._~")}/cancel?quiet=true"
+        is_optional: true
+    }
+}
+pub fn Adapter.begin(mut t: Adapter) -> miso_code.server.harness.io.HarnessOutput {
+    let w = miso_code.server.harness.io.HarnessOutput {}
+    t.open_session(mut w)
+    w
+}
+/// The end of what gives it a message on the way.
+priv const STEER_FIELD: str = "\"delivery\":\"steer\""
+/// `name` is its name for the message, or empty. With the same one it takes a message only once.
+priv fn prompt_body(request: miso_code.server.harness.io.TurnRequest, name: str) -> str {
+    let files: Vec<str> = []
+    for f in request.files {
+        if f.media_type.is_empty() { continue }
+        let uri = "file://${percent_encoded(f.path, "-._~/:@!$$&'()*+,;=")}"
+        files.push("{\"uri\":${std.json.encode(uri)},\"name\":${std.json.encode(text_rules.file_name(f.path))}}")
+    }
+    let more = if files.is_empty() { "" } else { ",\"files\":[${std.text.join(files, ",")}]" }
+    let named = if name.is_empty() { "" } else { ",\"id\":\"$name\",$STEER_FIELD" }
+    "{\"text\":${std.json.encode(request.prompt_text())}$more$named}"
+}
+pub fn Adapter.has_begun(t: Adapter) -> bool { t.has_begun }
+pub fn Adapter.steer(
+    t: Adapter, request: miso_code.server.harness.io.TurnRequest, name: str
+    mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/prompt", prompt_body(request, name))
+}
+/// Its name for a message on the way. `id_seed` is 32 hexadecimal digits at least.
+pub fn message_name(id_seed: str) -> str { "msg_miso${id_seed[0..22]}" }
+/// The message that this line says it reads now, by its name, or empty.
+pub fn accepted_message_name(n: std.json.DocNode) -> str {
+    let is_delivered = miso_code.server.harness.io.text_at(n, "type") == "session.inbox.delivered"
+    if is_delivered { miso_code.server.harness.io.text_at(n, "data/inboxID") } else { "" }
+}
+
+pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.server.harness.io.HarnessOutput {
+    let w = miso_code.server.harness.io.HarnessOutput {}
+    let what = miso_code.server.harness.io.text_at(n, "type")
+    if what == "server.connected" {
+        t.open_session(mut w)
+        return w
+    }
+    let .Some(data) = n.get("data") else { return w }
+    let session = miso_code.server.harness.io.text_at(data, "sessionID")
+    match what {
+        "session.created" => if t.is_known_session(miso_code.server.harness.io.text_at(data, "parentID")) {
+            t.subagent_sessions.push(session)
+        }
+        "experimental.job.updated" => t.read_job(data, mut w)
+        // Everything is allowed, but a rule of the person's own may still ask. Nobody is there to answer, so every
+        // turn does it, for all chats.
+        "permission.asked" => w.http_requests.push(miso_code.server.harness.io.HttpRequest {
+            method: "POST"
+            path: "$SESSIONS_PATH/$session/permission/${miso_code.server.harness.io.text_at(data, "id")}/reply"
+            body: "{\"decision\":\"once\"}", is_optional: true
+        })
+        "form.created" => {
+            let (form_session, form) = (
+                miso_code.server.harness.io.text_at(data, "form/sessionID"),
+                miso_code.server.harness.io.text_at(data, "form/id")
+            )
+            w.http_requests.push(miso_code.server.harness.io.HttpRequest {
+                method: "DELETE", path: "$SESSIONS_PATH/$form_session/form/$form", is_optional: true
+            })
+        }
+        // `SubagentReader` hears what its subagents do.
+        _ => if session == t.session && t.has_begun {
+            t.read_session_event(what, miso_code.server.harness.io.text_at(n, "id"), data, mut w)
+        }
+    }
+    w
+}
+priv fn Adapter.is_known_session(t: Adapter, session: str) -> bool {
+    !session.is_empty() && (session == t.session || t.subagent_sessions.contains(session))
+}
+/// Something runs in the background now, or doesn't any more. A command that the agent waits for only says its end.
+priv fn Adapter.read_job(mut t: Adapter, data: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput) {
+    let id = miso_code.server.harness.io.text_at(data, "info/id")
+    if id.is_empty() || !t.is_known_session(miso_code.server.harness.io.text_at(data, "info/sessionID")) { return }
+    let is_running = miso_code.server.harness.io.text_at(data, "info/status") == "running"
+    let known = t.background_tasks.find_index({ b => b.id == id })
+    if is_running == (known is .Some(_)) { return }
+    if known is .Some(i) { let _ = t.background_tasks.try_remove(i) } else {
+        t.background_tasks.push(miso_code.shared.conversation.BackgroundTask {
+            id, title: miso_code.server.harness.io.text_at(data, "info/title")
+            started_at: (miso_code.server.harness.io.number_at(data, "info/time/started") ?? 0) / 1_000
+            kind: match miso_code.server.harness.io.text_at(data, "info/kind") {
+                "shell" => .Command, "subagent" => .Agent, _ => .Other
+            }
+        })
+    }
+    w.background_tasks = .Some(t.background_tasks.clone())
+}
+/// Something that it was asked for was refused.
+pub fn Adapter.read_http_error(_t: Adapter, body: str) -> miso_code.server.harness.io.HarnessOutput {
+    let w = miso_code.server.harness.io.HarnessOutput {}
+    let why = if (try std.json.Doc.parse(body)) is .Ok(doc) {
+        miso_code.server.harness.io.or_else(
+            miso_code.server.harness.io.text_at(doc.root(), "message"),
+            miso_code.server.harness.io.text_at(doc.root(), "data/message")
+        )
+    } else { "" }
+    w.add_event(.Failed(miso_code.server.harness.io.or_else(why, "OpenCode refused the turn.")))
+    w
+}
+
+priv fn Adapter.open_session(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    if t.has_begun { return }
+    if !t.fork_source.is_empty() { return t.request_messages("", mut w) }
+    let model = t.model_param()
+    if t.session.is_empty() {
+        // With a title, no model is asked for one.
+        let line = t.text.trim()
+        let title = text_rules.first_chars(line[0..line.find("\n") ?? line.len()], MAX_TITLE_BYTES)
+        let rules = "[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]"
+        let place = "\"location\":{\"directory\":${std.json.encode(t.folder)}}"
+        let more = if model.is_empty() { "" } else { ",$model" }
+        w.add_http_request(
+            "POST", SESSIONS_PATH, "{\"title\":${std.json.encode(title)},$place,\"permissions\":$rules$more}"
+        )
+        return
+    }
+    if !model.is_empty() { w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/model", "{$model}") }
+    t.send_prompt(mut w)
+}
+/// The text for an address, with `kept` and what is a letter or a digit as it is. `std.enc.push_percent` asks the
+/// allocator, and no verdict of a test that reaches that is cached.
+priv fn percent_encoded(text: str, kept: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if std.text.is_ascii_alnum(byte) || std.bytes.find_byte(kept, 0, kept.len(), byte) < kept.len() {
+            out.push(text[i..i + 1])
+        } else {
+            out.push("%")
+            out.push_hex_u64_upper(byte.to_u64(), 2)
+        }
+    }
+    out
+}
+test "an address has no space, and no letter that could end it" {
+    assert percent_encoded("/a b/ü?#%.png", "/.") == "/a%20b/%C3%BC%3F%23%25.png"
+    assert percent_encoded("a/b=", "") == "a%2Fb%3D"
+}
+
+/// It forks before a message, and what is known is the last one of the turn. So it is asked for all that the person
+/// wrote, a page at a time, to find the one after that.
+priv fn Adapter.request_messages(t: Adapter, cursor: str, mut w: miso_code.server.harness.io.HarnessOutput) {
+    let how = if cursor.is_empty() { "type=user&order=asc&limit=$MESSAGES_PER_PAGE" } else {
+        "type=user&limit=$MESSAGES_PER_PAGE&cursor=${percent_encoded(cursor, "-._~")}"
+    }
+    w.add_http_request("GET", "$SESSIONS_PATH/${t.fork_source}/message?$how", "")
+}
+priv const MESSAGES_PER_PAGE: u64 = 100
+pub fn Adapter.read_http_response(
+    mut t: Adapter, request: miso_code.server.harness.io.HttpRequest, n: std.json.DocNode
+) -> miso_code.server.harness.io.HarnessOutput {
+    let w = miso_code.server.harness.io.HarnessOutput {}
+    if request.path.ends_with("/prompt") {
+        // One that was given on the way is the last one only once it is read, see
+        // `miso_code.server.harness.Adapter.check_steer_messages`.
+        if !request.body.ends_with("$STEER_FIELD}") {
+            t.message_id = miso_code.server.harness.io.text_at(n, "data/id")
+            w.session_position = t.message_id.clone()
+        }
+    } else if request.path == SESSIONS_PATH {
+        t.session = miso_code.server.harness.io.text_at(n, "data/id")
+        if t.session.is_empty() { return Adapter.failed("OpenCode didn’t begin a conversation.") }
+        w.session = t.session.clone()
+        t.send_prompt(mut w)
+    } else if request.path.ends_with("/fork") {
+        t.session = miso_code.server.harness.io.text_at(n, "data/id")
+        t.fork_source = ""
+        w.session = t.session.clone()
+        t.open_session(mut w)
+    } else if request.method == "GET" && !t.fork_source.is_empty() { t.read_messages(n, mut w) }
+    w
+}
+priv fn Adapter.read_messages(mut t: Adapter, n: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput) {
+    let .Some(data) = n.get("data") else { return }
+    let all = data.elems()
+    while all.next(data) is .Some(m) {
+        let id = miso_code.server.harness.io.text_at(m, "id")
+        if t.is_fork_point_next {
+            return w.add_http_request(
+                "POST", "$SESSIONS_PATH/${t.fork_source}/fork", "{\"before\":${std.json.encode(id)}}"
+            )
+        }
+        t.is_fork_point_next = id == t.session_position
+    }
+    let cursor = miso_code.server.harness.io.text_at(n, "cursor/next")
+    if !cursor.is_empty() && data.len() > 0 { return t.request_messages(cursor, mut w) }
+    // Nothing came after it, so the new one has everything.
+    if t.is_fork_point_next { return w.add_http_request("POST", "$SESSIONS_PATH/${t.fork_source}/fork", "{}") }
+    w.add_event(.Failed("OpenCode doesn’t have that part of the chat any more."))
+}
+priv fn Adapter.failed(why: str) -> miso_code.server.harness.io.HarnessOutput {
+    miso_code.server.harness.io.HarnessOutput { events: [.Failed(why.clone())] }
+}
+/// It writes down what it has so far.
+pub fn Adapter.interrupt(t: Adapter) -> miso_code.server.harness.io.HarnessOutput {
+    let w = miso_code.server.harness.io.HarnessOutput {}
+    if !t.session.is_empty() { w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/interrupt", "") }
+    w
+}
+priv fn Adapter.send_prompt(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    t.has_begun = true
+    w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/prompt", t.prompt)
+}
+/// A model has the name of its provider before its own. Its efforts are variants of it, so they need its name.
+priv fn Adapter.model_param(t: Adapter) -> str {
+    let names = t.model.split_once("/") ?? return ""
+    let (provider, id) = (std.json.encode(names.before), std.json.encode(names.after))
+    // Without a word for it the model goes back to its own choice.
+    let more = if t.effort.is_empty() { "" } else { ",\"variant\":${std.json.encode(t.effort)}" }
+    "\"model\":{\"providerID\":$provider,\"id\":$id$more}"
+}

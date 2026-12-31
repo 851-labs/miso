@@ -1,0 +1,160 @@
+/// What the subagents of Claude Code do. Each has a conversation of its own, whose lines name the call that began it as
+/// their `parent_tool_use_id`.
+namespace miso_code.server.harness.claude
+
+priv struct Subagent {
+    /// The call that began it.
+    id: str
+    title: str = ""
+    /// Claude Code's name for its work in the background. That stays the same when it gets more work.
+    task_id: str = ""
+    /// The turn of Claude Code waits for it. Then its last message comes only with the end of the call.
+    is_awaited: bool = false
+    /// That message as a notification has it.
+    report: str = ""
+    /// The last text that it wrote.
+    last_text: str = ""
+    adapter: Adapter
+}
+/// What the subagents of one chat did, which `miso_code.server.harness.SubagentReader` keeps for Claude Code.
+pub struct SubagentReader { priv subagents: Vec<Subagent> = [] }
+pub fn SubagentReader.new() -> SubagentReader { SubagentReader {} }
+
+priv fn SubagentReader.index_of(r: SubagentReader, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    r.subagents.find_index({ s => s.id == id })
+}
+/// Gives its place. One that is known stays as it is.
+priv fn SubagentReader.add(mut r: SubagentReader, id: str, title: str, folder: str) -> u64 {
+    if r.index_of(id) is .Some(i) { return i }
+    let adapter = Adapter.new(miso_code.server.harness.io.TurnRequest {
+        harness: .Claude, folder: folder.clone(), session: id.clone(), text: "", is_own_turn: true
+    })
+    r.subagents.push(Subagent { id: id.clone(), title: title.clone(), adapter: move adapter })
+    r.subagents.len() - 1
+}
+/// These are at work since before this reader heard anything.
+pub fn SubagentReader.watch(mut r: SubagentReader, folder: str, running: Vec<(str, str)>) {
+    for (id, title) in running { let _ = r.add(id, title, folder) }
+}
+/// The subagent whose work in the background this is, or empty.
+pub fn SubagentReader.subagent_of_task(r: SubagentReader, task_id: str) -> str {
+    for s in r.subagents { if s.id == task_id || s.task_id == task_id { return s.id.clone() } }
+    ""
+}
+priv fn SubagentReader.add_events(
+    mut r: SubagentReader, i: u64, did: miso_code.server.harness.io.HarnessOutput
+    mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    for event in did.events { if event is .Text { text, .. } { r.subagents[i].last_text = text.clone() } }
+    w.add_subagent_events(r.subagents[i].id, did)
+}
+
+pub fn SubagentReader.read_line(
+    mut r: SubagentReader, n: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let kind = miso_code.server.harness.io.text_at(n, "type")
+    if kind == "system" { return r.read_task(n, mut w) }
+    if kind != "assistant" && kind != "user" { return }
+    let parent = miso_code.server.harness.io.text_at(n, "parent_tool_use_id")
+    if !parent.is_empty() {
+        let i = r.add(parent, "", "")
+        let did = r.subagents[i].adapter.read_subagent_line(n)
+        r.add_events(i, did, mut w)
+    }
+    // It may start others itself.
+    let .Some(message) = n.get("message") else { return }
+    let .Some(content) = message.get("content") else { return }
+    let all = content.elems()
+    while all.next(content) is .Some(block) {
+        let block_type = miso_code.server.harness.io.text_at(block, "type")
+        if block_type == "tool_use" && is_subagent_tool(miso_code.server.harness.io.text_at(block, "name")) {
+            let (id, title) = (
+                miso_code.server.harness.io.text_at(block, "id"),
+                miso_code.server.harness.io.text_at(block, "input/description")
+            )
+            let _ = r.add(id, title, "")
+            let prompt = miso_code.server.harness.io.text_at(block, "input/prompt")
+            w.subagent_events.push(.Began { subagent: id, title, prompt })
+        }
+        if block_type != "tool_result" { continue }
+        let i = r.index_of(miso_code.server.harness.io.text_at(block, "tool_use_id")) ?? continue
+        // One in the background only says here that it began.
+        if n.get("tool_use_result") is .Some(result) {
+            if miso_code.server.harness.io.bool_at(result, "isAsync") {
+                r.subagents[i].is_awaited = false
+                continue
+            }
+            let report = subagent_report(result)
+            if !report.is_empty() { r.subagents[i].report = report }
+        }
+        r.add_report(i, mut w)
+        // More work goes to it in the background.
+        r.subagents[i].is_awaited = false
+        r.subagents[i].report = ""
+        let has_failed = miso_code.server.harness.io.bool_at(block, "is_error")
+        r.add_end(i, if has_failed { "failed" } else { "completed" }, mut w)
+    }
+}
+priv fn SubagentReader.read_task(
+    mut r: SubagentReader, n: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let (task, call) = (
+        miso_code.server.harness.io.text_at(n, "task_id"), miso_code.server.harness.io.text_at(n, "tool_use_id")
+    )
+    match miso_code.server.harness.io.text_at(n, "subtype") {
+        "task_started" => {
+            if miso_code.server.harness.io.text_at(n, "task_type") != "local_agent" { return }
+            if r.subagents.find_index({ s => s.task_id == task }) is .Some(i) {
+                let (subagent, title) = (r.subagents[i].id.clone(), r.subagents[i].title.clone())
+                let prompt = miso_code.server.harness.io.text_at(n, "prompt")
+                return w.subagent_events.push(.Began { subagent, title, prompt })
+            }
+            if r.index_of(call) is .Some(i) {
+                r.subagents[i].task_id = task
+                let is_backgrounded = miso_code.server.harness.io.bool_at(n, "is_backgrounded")
+                r.subagents[i].is_awaited = n.get("is_backgrounded") is .Some(_) && !is_backgrounded
+            }
+        }
+        "task_notification" => {
+            let i = r.subagents.find_index({ s => !task.is_empty() && s.task_id == task }) ?? r.index_of(call) ?? return
+            let status = miso_code.server.harness.io.text_at(n, "status")
+            if r.subagents[i].is_awaited && status == "completed" {
+                // The end of the call comes next.
+                r.subagents[i].report = miso_code.server.harness.io.text_at(n, "summary")
+                return
+            }
+            r.add_end(i, status, mut w)
+        }
+        _ => {}
+    }
+}
+/// All texts in the result of the call that began a subagent.
+priv fn subagent_report(result: std.json.DocNode) -> str {
+    let .Some(content) = result.get("content") else { return "" }
+    let texts: Vec<str> = []
+    let all = content.elems()
+    while all.next(content) is .Some(block) {
+        if miso_code.server.harness.io.text_at(block, "type") == "text" {
+            texts.push(miso_code.server.harness.io.text_at(block, "text"))
+        }
+    }
+    std.text.join(texts, "\n\n")
+}
+/// Its last message, unless it was heard already.
+priv fn SubagentReader.add_report(mut r: SubagentReader, i: u64, mut w: miso_code.server.harness.io.HarnessOutput) {
+    let s = r.subagents[i]
+    if s.report.is_empty() || s.report == s.last_text { return }
+    let event = miso_code.shared.conversation.Event.Text { id: "${s.id}-report", text: s.report.clone() }
+    w.subagent_events.push(.Did { subagent: s.id.clone(), event })
+    r.subagents[i].last_text = s.report.clone()
+}
+priv fn SubagentReader.add_end(
+    r: SubagentReader, i: u64, status: str, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let event: miso_code.shared.conversation.Event = match status {
+        "completed" => .Finished, "stopped" => .Failed("The subagent was stopped.")
+        _ => .Failed("The subagent ended with an error.")
+    }
+    w.subagent_events.push(.Did { subagent: r.subagents[i].id.clone(), event })
+}
