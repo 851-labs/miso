@@ -52,10 +52,13 @@ The links and folders of a program say who installed it, and only that one updat
 Checks and the question for models run with `MISE_OFFLINE=1`, or mise could install something that nobody asked for.
 Updates and turns run without it.
 
-An update begins once no turn and no work in the background of that harness is left. From then on new turns of the
-harness wait, and its programs that only wait are ended. The installer starts when all of them are gone. Homebrew
-deletes the old version, and a program whose file is gone can't start its helpers any more; it can also cost the whole
-app its access to folders.
+An update begins once no turn and no work in the background of that harness is left. Until then the settings name the
+chat that it waits for, or how many, and say whether that is only work in the background. Each window works that out from
+its list of chats, so the server sends nothing more for it, and `awaited_work` has to follow `is_harness_in_use`.
+
+From then on new turns of the harness wait, and its programs that only wait are ended. The installer starts when all of
+them are gone. Homebrew deletes the old version, and a program whose file is gone can't start its helpers any more; it can
+also cost the whole app its access to folders.
 
 What counts afterwards is the version that the program says, not how the installer ended. The update failed if there is
 none, if it is older than before, or if a newer one is still offered. If the program can't be started or ends with an
