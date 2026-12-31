@@ -1,0 +1,172 @@
+/// Real git in folders of the test, without the settings of the person.
+namespace safe_git.live
+
+priv const LIMIT_NS: u64 = 20_000_000_000
+priv struct TestFolder { top: str, git: GitProgram }
+priv fn TestFolder.new(folder: str) -> TestFolder needs { std.sys.Fs } fails { std.sys.IoError } {
+    let top = std.sys.Fs.resolve(folder)?
+    for name in ["home", "mine", "temp", "ran"] { std.sys.Fs.make_dir_all("$top/$name")? }
+    TestFolder {
+        git: GitProgram {
+            paths: GIT_PATHS.to_vec(), env: ["HOME=$top/home", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C"]
+        }
+        top
+    }
+}
+/// The same with a program of the test as git.
+priv fn TestFolder.with_script(
+    t: TestFolder, script: str
+) -> TestFolder needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${t.top}/script"
+    private_files.replace(path, "#!/bin/sh\n$script\n", 0o700)?
+    TestFolder { top: t.top.clone(), git: GitProgram { paths: [path], env: t.git.env.clone() } }
+}
+priv fn TestFolder.git(
+    t: TestFolder, args: [str]
+) needs { std.sys.Fs, std.sys.Process } fails { GitError } {
+    let all: Vec<str> = ["-c", "user.name=A", "-c", "user.email=a@example.com"]
+    all.append_cloned(args.to_vec())
+    let _ = t.git.change("${t.top}/mine", all, timeout_ns: LIMIT_NS)?
+}
+/// What ran since the last time.
+priv fn TestFolder.take_ran(t: TestFolder) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list("${t.top}/ran")?]
+    for name in names { std.sys.Fs.remove("${t.top}/ran/$name")? }
+    names.sort()
+    std.text.join(names, " ")
+}
+
+@tag("live") test "a read runs nothing that the repository names, and a change runs hooks and filters" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = TestFolder.new(dir.path())?
+        let (mine, ran) = ("${t.top}/mine", "${t.top}/ran")
+        t.git(["init", "-q", "-b", "main"])?
+        std.sys.Fs.write_atomic("$mine/.gitattributes", "*.txt filter=own\n")?
+        std.sys.Fs.write_atomic("$mine/a.txt", "one\n")?
+        t.git(["add", "."])?
+        t.git(["commit", "-qm", "one"])?
+        t.git(["config", "filter.own.clean", "touch '$ran/filter'; cat"])?
+        t.git(["config", "core.fsmonitor", "touch '$ran/fsmonitor'; false"])?
+        private_files.replace("$mine/.git/hooks/post-index-change", "#!/bin/sh\ntouch '$ran/hook'\n", 0o700)?
+        let _ = t.take_ran()?
+        // As long as before, so that git has to look into it.
+        std.sys.Fs.write_atomic("$mine/a.txt", "two\n")?
+        let filters = safe_git.filters(t.git.read_settings(mine, LIMIT_NS)?)
+        assert filters.len() == 1
+        let said = t.git.read_text(mine, ["status", "--porcelain"], timeout_ns: LIMIT_NS, filters: filters.clone())?
+        assert said == " M a.txt\n" && t.take_ran()? == ""
+        t.git(["add", "a.txt"])?
+        assert t.take_ran()? == "filter fsmonitor hook"
+        assert (try t.git.read(mine, ["cat-file", "blob", "none"], timeout_ns: LIMIT_NS)) is .Err(.Failed(_))
+        let .Err(.Failed(said)) = try t.git.change(mine, ["switch", "none"], timeout_ns: LIMIT_NS) else {
+            assert false
+            return
+        }
+        assert said == "fatal: invalid reference: none\n"
+    }
+}
+@tag("live") test "a read gets no missing commit from a remote, which would run what the repository names" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = TestFolder.new(dir.path())?
+        let mine = "${t.top}/mine"
+        t.git(["init", "-q", "-b", "main"])?
+        t.git(["commit", "-q", "--allow-empty", "-m", "one"])?
+        for pair in [
+            ("core.repositoryFormatVersion", "1"), ("extensions.partialClone", "origin"), ("remote.origin.promisor", "true")
+            ("remote.origin.url", "ssh://none.invalid/x"), ("core.sshCommand", "touch '${t.top}/ran/ssh'; false")
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"), ("branch.main.remote", "origin")
+            ("branch.main.merge", "refs/heads/main")
+        ] { t.git(["config", pair.0.clone(), pair.1.clone()])? }
+        std.sys.Fs.make_dir_all("$mine/.git/refs/remotes/origin")?
+        std.sys.Fs.write_atomic("$mine/.git/refs/remotes/origin/main", "${"1".repeat(40)}\n")?
+        let args = ["for-each-ref", "--format=%(upstream:track)", "refs/heads/main"]
+        let _ = try t.git.read(mine, args, timeout_ns: LIMIT_NS)
+        assert t.take_ran()? == ""
+        // It would without that.
+        let _ = try t.git.change(mine, args, timeout_ns: LIMIT_NS)
+        assert t.take_ran()? == "ssh"
+    }
+}
+@tag("live") test "a read ends when it says too much or takes too long, and has no terminal to ask in" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = TestFolder.new(dir.path())?
+        let from_ns = std.sys.Clock.now()
+        let endless = t.with_script("while :; do echo 0123456789; done")?
+        assert (try endless.git.read(t.top, [], timeout_ns: LIMIT_NS, max_bytes: 1000)) is .Err(.TooLarge)
+        let slow = t.with_script("sleep 30")?
+        assert (try slow.git.read(t.top, [], timeout_ns: 200_000_000)) is .Err(.TimedOut)
+        assert (try slow.git.change(t.top, [], timeout_ns: 200_000_000)) is .Err(.TimedOut)
+        let end = DetachedEnd.StopAfter { timeout_ns: 200_000_000 }
+        assert (try slow.git.change_detached(t.top, [], "${t.top}/temp", end)) is .Err(.TimedOut)
+        assert std.sys.Clock.now() - from_ns < LIMIT_NS
+        let asks = t.with_script("if (: < /dev/tty) 2>/dev/null; then echo yes; fi; cat; echo \"$$GIT_TERMINAL_PROMPT\"")?
+        assert asks.git.read_text(t.top, [], timeout_ns: LIMIT_NS)? == "\n"
+        assert asks.git.change(t.top, [], timeout_ns: LIMIT_NS)?.ends_with("0\n")
+    }
+}
+@tag("live") test "a detached change says why it failed, and leaves no file behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = TestFolder.new(dir.path())?
+        let bad = t.with_script("echo \"fatal: no\" >&2; exit 1")?
+        for end in [DetachedEnd.KeepRunning, DetachedEnd.StopAfter { timeout_ns: LIMIT_NS }] {
+            assert (try bad.git.change_detached(t.top, [], "${t.top}/temp", end)) == .Err(.Failed("fatal: no\n"))
+        }
+        let good = t.with_script("exit 0")?
+        good.git.change_detached(t.top, [], "${t.top}/temp", .KeepRunning)?
+        assert std.sys.Fs.list("${t.top}/temp")?.is_empty()
+        assert (try good.git.change_detached(t.top, [], "${t.top}/none/in", .KeepRunning)) is .Err(.CannotStart(_))
+    }
+}
+
+priv fn wait_for_file(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500 {
+        if std.sys.Fs.exists(path) ?? false { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+/// Starts it, cancels it once it runs, and gives its error.
+priv fn cancel_script(t: TestFolder, step: u64) -> Option<GitError> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks
+} {
+    let found = std.sync.Mutex.new<Option<GitError>>(.None)
+    scope {
+        let running = fork {
+            let error: Option<GitError> = match step {
+                0 => (try t.git.read(t.top, [], timeout_ns: LIMIT_NS)).err()
+                1 => (try t.git.change_detached(t.top, [], "${t.top}/temp", .StopAfter { timeout_ns: LIMIT_NS })).err()
+                2 => (try t.git.change_detached(t.top, [], "${t.top}/temp", .KeepRunning)).err()
+                _ => (try t.git.change(t.top, [], timeout_ns: LIMIT_NS)).err()
+            }
+            found.with { mut f => f = error.clone() }
+        }
+        let _ = wait_for_file("${t.top}/ran/begun")
+        std.tasks.Task.cancel(move running)
+    }
+    std.sync.Mutex.into_inner(move found)
+}
+@tag("live") test "when the task is cancelled, a read and a fetch end, and what writes files goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("miso-git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = TestFolder.new(dir.path())?
+        let ran = "${t.top}/ran"
+        let script = t.with_script("echo $$$$ > '$ran/id'; mv '$ran/id' '$ran/begun'; sleep 1; echo more >&2; touch '$ran/ended'")?
+        for step in 0..4u64 {
+            let error = cancel_script(script, step)
+            assert error == if step == 3 { .None } else { .Some(.Cancelled) }
+            let id = std.num.parse_u64(std.text.trim(std.sys.Fs.read_text("$ran/begun")?))?
+            if step < 2 { assert (try std.sys.Process.kill(id, 0)) is .Err(_) } else { assert wait_for_file("$ran/ended") }
+            assert script.take_ran()? == if step < 2 { "begun" } else { "begun ended" }
+            assert std.sys.Fs.list("${t.top}/temp")?.is_empty()
+        }
+    }
+}

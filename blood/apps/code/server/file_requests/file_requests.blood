@@ -9,6 +9,7 @@ priv const IMAGE_EXTENSIONS: [str; 13] = [
 pub fn run_file_requests(
     server: std.sync.Mutex<miso_code.server.state.ServerState>
     indexes: std.sync.Mutex<miso_code.server.file_index.FileIndexes>
+    git: safe_git.live.GitProgram
     data: str
     home: str
 ) needs {
@@ -27,11 +28,11 @@ pub fn run_file_requests(
             }
         }
         let response = match request {
-            .IndexFiles(folder) => miso_code.server.file_index.build_index(indexes, folder) { =>
+            .IndexFiles(folder) => miso_code.server.file_index.build_index(indexes, git, folder) { =>
                 server.with { r => r.is_connected(q.client_slot, q.client_id) }
             }
             .Search(search) => indexes.with { mut n => n.search(search) }
-            .List(_) | .Read(_) | .Watch(_) => answer_file_request(request)
+            .List(_) | .Read(_) | .Watch(_) => answer_file_request(request, git)
         }
         server.with { mut r => r.send_file_response(q, response.clone()) }
         miso_code.server.state.Signals.notify_client(q.client_slot)
@@ -41,24 +42,27 @@ pub fn run_file_requests(
         }
     }
 }
-fn answer_file_request(request: miso_code.shared.files.FileRequest) -> miso_code.shared.files.FileResponse
-    needs { std.sys.Fs, std.sys.Process, miso_code.server.images.ImageCalls } {
+fn answer_file_request(
+    request: miso_code.shared.files.FileRequest, git: safe_git.live.GitProgram
+) -> miso_code.shared.files.FileResponse
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, miso_code.server.images.ImageCalls } {
     let done = try { match request {
-        .List(folder) => list_folder(folder)?, .Read(path) => read_file(path)?
+        .List(folder) => list_folder(folder, git)?, .Read(path) => read_file(path)?
         .IndexFiles(_) | .Search(_) | .Watch(_) => fail miso_code.shared.files.FileError.Other
     } }
     match done { .Ok(response) => response, .Err(error) => .Failed { path: request.path(), error } }
 }
 priv fn list_folder(
-    folder: str
-) -> miso_code.shared.files.FileResponse needs { std.sys.Fs
-std.sys.Process } fails { miso_code.shared.files.FileError } {
+    folder: str, git: safe_git.live.GitProgram
+) -> miso_code.shared.files.FileResponse needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_code.shared.files.FileError
+} {
     let entries = read_folder(folder)?
     // Before git is asked, so that what changes meanwhile makes another version.
     let version = version_of_folder(resolved_path(folder), entries)
     let left_out = Set.new<str>()
     let names = [e.name.clone() for e in entries]
-    for name in file_names.live.git_ignored(folder, file_names.live.GIT_PATHS, names) { left_out.insert(name.clone()) }
+    for name in file_names.live.git_ignored(folder, git, names) { left_out.insert(name.clone()) }
     for e in mut entries { e.is_ignored = left_out.contains(e.name) }
     .Listed { folder: folder.clone(), entries, version }
 }
@@ -144,6 +148,7 @@ fn file_error(kind: std.sys.IoKind) -> miso_code.shared.files.FileError {
         let dir = std.r#test.TempDir.with_prefix("miso-code")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
+        let git = safe_git.live.GitProgram.new([])
         std.sys.Fs.create_dir_mode("$root/src", 0o700)?
         std.sys.Fs.create_dir_mode("$root/.git", 0o700)?
         std.sys.Fs.write_atomic("$root/a.txt", "Hello")?
@@ -151,21 +156,21 @@ fn file_error(kind: std.sys.IoKind) -> miso_code.shared.files.FileError {
         std.sys.Fs.write_atomic("$root/c.png", "no image")?
         std.sys.Fs.write_atomic("$root/d.MOV", "no film either")?
         std.sys.Fs.symlink("$root/src", "$root/link")?
-        let .Listed { entries, .. } = answer_file_request(.List(root.clone())) else { assert false; return }
+        let .Listed { entries, .. } = answer_file_request(.List(root.clone()), git) else { assert false; return }
         assert ["${e.name} ${e.is_folder}" for e in entries] == [
             "link true", "src true", "a.txt false", "b.bin false", "c.png false", "d.MOV false"
         ]
         // Without a repository git leaves nothing out.
         assert !entries.any({ e => e.is_ignored })
-        assert answer_file_request(.Read("$root/a.txt")) is .Text { text, .. } && text == "Hello"
+        assert answer_file_request(.Read("$root/a.txt"), git) is .Text { text, .. } && text == "Hello"
         // The window finds out whether it plays.
-        assert answer_file_request(.Read("$root/d.MOV")) is .Video { path, .. } && path == "$root/d.MOV"
+        assert answer_file_request(.Read("$root/d.MOV"), git) is .Video { path, .. } && path == "$root/d.MOV"
         let whys: Vec<miso_code.shared.files.FileError> = []
         for name in ["b.bin", "c.png", "src", "gone"] {
-            if answer_file_request(.Read("$root/$name")) is .Failed { error: why, .. } { whys.push(why) }
+            if answer_file_request(.Read("$root/$name"), git) is .Failed { error: why, .. } { whys.push(why) }
         }
         assert whys == [.Binary, .Binary, .WrongKind, .Missing]
-        assert answer_file_request(.List("$root/a.txt")) is .Failed { error: .WrongKind, .. }
+        assert answer_file_request(.List("$root/a.txt"), git) is .Failed { error: .WrongKind, .. }
     }
 }
 @tag("live") test "a folder says what git leaves out, also inside a folder that it leaves out" {
@@ -173,17 +178,18 @@ fn file_error(kind: std.sys.IoKind) -> miso_code.shared.files.FileError {
         let dir = std.r#test.TempDir.with_prefix("miso-code")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
+        let git = safe_git.live.GitProgram.new([])
         std.sys.Fs.make_dir_all("$root/left")?
         for path in ["a.txt", "b.log", "left/c.txt"] { std.sys.Fs.write_atomic("$root/$path", "Hello")? }
         std.sys.Fs.write_atomic("$root/.gitignore", "left/\n*.log\n")?
-        let programs = [p.clone() for p in file_names.live.GIT_PATHS if std.sys.Fs.exists(p)?]
-        let c = std.sys.command(programs[0])
+        let program = safe_git.live.find_git(safe_git.live.GIT_PATHS) ?? ""
+        let c = std.sys.command(program)
         c.args = ["init", "-q"]
         c.cwd = root.clone()
         assert std.sys.Process.run(c)?.status is .Code { code: 0 }
         let left_out: Vec<str> = []
         for folder in [root, "$root/left"] {
-            let .Listed { entries, .. } = answer_file_request(.List(folder.clone())) else { assert false; return }
+            let .Listed { entries, .. } = answer_file_request(.List(folder.clone()), git) else { assert false; return }
             for e in entries { if e.is_ignored { left_out.push(e.name.clone()) } }
         }
         assert left_out == ["left", "b.log", "c.txt"]
