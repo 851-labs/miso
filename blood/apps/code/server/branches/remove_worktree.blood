@@ -25,18 +25,29 @@ pub fn deleted_worktrees(data: str) -> Vec<str> needs { std.sys.Fs } {
     ]
 }
 
+/// Nobody waits for the end of a worktree, and a slow git may know of commits to keep.
+priv const REMOVAL_READ_TIMEOUT_NS: u64 = 60_000_000_000
+
 /// Deletes the worktree in which `folder` is. Every other folder stays as it is. Nobody may work there any more.
 pub fn remove_worktree(data: str, folder: str, env: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    remove_worktree_with(safe_git.live.GitProgram.new(env), data, folder, REMOVAL_READ_TIMEOUT_NS)
+}
+fn remove_worktree_with(
+    git: safe_git.live.GitProgram, data: str, folder: str, read_timeout_ns: u64
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let deleted = "${worktrees_folder(data)}/$DELETED_PREFIX"
     if folder.starts_with(deleted) && !folder[deleted.len()..].contains("/") { return remove_files(folder) }
     let root = worktree_root(data, folder) ?? return
     // The project may be gone, and then there are only files.
-    let found = find_project(root, env)
+    // If git has no answer, there may be commits to keep, so all of it stays.
+    let .Ok(found) = move (try find_project(git, root, read_timeout_ns)) else { return }
     let branch = ""
     if found is .Some((worktree, project)) {
-        if !worktree.keep_loose_commits(project) { return }
+        if (try worktree.keep_loose_commits(project)) is .Err(_) { return }
         branch = worktree.unused_branch(text_rules.file_name(root)) ?? ""
     }
+    // Then git may have had no answer, and there may be commits to keep.
+    if std.tasks.scope_cancelled() { return }
     let away = "$deleted${std.sys.Clock.wall().ns}"
     // Nothing is lost if it can't move: all of it stays.
     if (try std.sys.Fs.rename(root, away)) is .Err(_) { return }
@@ -57,35 +68,45 @@ priv fn remove_files(folder: str) needs { std.sys.Fs } {
 
 /// Git in the worktree, and in the repository that it belongs to.
 priv fn find_project(
-    root: str, env: [str]
-) -> Option<(ProjectGit, ProjectGit)> needs { std.sys.Fs, std.sys.Process } {
-    let worktree = ProjectGit.open(root, env)?
+    git: safe_git.live.GitProgram, root: str, read_timeout_ns: u64
+) -> Option<(ProjectGit, ProjectGit)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    safe_git.live.GitError
+} {
+    let worktree = ProjectGit.open_with(git, root, read_timeout_ns) catch {
+        safe_git.live.GitError.Failed(_) => return .None, error => fail error
+    }
     // A folder that can't be found has no commits to keep.
     let real = std.sys.Fs.resolve(root) ?? return .None
     // Without its own `.git` this would be about a repository around it.
-    if worktree.read_line(["rev-parse", "--path-format=absolute", "--show-toplevel"])? != real { return .None }
-    let git_folder = worktree.read_line(["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let top = worktree.read_answer(["rev-parse", "--path-format=absolute", "--show-toplevel"])? ?? return .None
+    if top != real { return .None }
+    let git_folder = worktree.read_answer(["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+        ?? return .None
     let project = worktree.at(git_folder)
     .Some((move worktree, move project))
 }
 /// How many commits of `ref` are on no branch but `branch`, and have no tag. Nothing if git doesn't say.
 priv fn ProjectGit.count_own_commits(g: ProjectGit, ref: str, branch: str = "") -> Option<str> needs {
-    std.sys.Process
+    std.sys.Fs, std.sys.Process, std.sys.Clock
 } {
     let args: Vec<str> = ["rev-list", "--count", ref.clone(), "--not"]
     if !branch.is_empty() { args.push("--exclude=$branch") }
     args.append_cloned(["--branches", "--remotes", "--tags"])
     g.read_line(args)
 }
-/// Commits that the agent made without a branch get one. False if they would be lost.
-priv fn ProjectGit.keep_loose_commits(g: ProjectGit, project: ProjectGit) -> bool needs { std.sys.Process } {
-    if g.current_branch() is .Some(_) { return true }
-    let commit = g.read_line(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) ?? return true
-    if g.count_own_commits(commit) == .Some("0") { return true }
-    (try project.change(["branch", "--", "miso-${commit[..12]}", commit])) is .Ok(_)
+/// Commits that the agent made without a branch get one. If this fails, they would be lost.
+priv fn ProjectGit.keep_loose_commits(
+    g: ProjectGit, project: ProjectGit
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { safe_git.live.GitError } {
+    if g.current_branch() is .Some(_) { return }
+    let commit = g.read_answer(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])? ?? return
+    if g.count_own_commits(commit) == .Some("0") { return }
+    let _ = project.change(["branch", "--", "miso-${commit[..12]}", commit])?
 }
 /// The branch that was made for this worktree, if nothing is on it that isn't elsewhere too.
-priv fn ProjectGit.unused_branch(g: ProjectGit, name: str) -> Option<str> needs { std.sys.Process } {
+priv fn ProjectGit.unused_branch(g: ProjectGit, name: str) -> Option<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
     let branch = g.current_branch()?
     if branch != "miso/$name" && branch != "miso-$name" { return .None }
     if g.count_own_commits("$LOCAL_PREFIX$branch", branch) == .Some("0") { .Some(branch) } else { .None }

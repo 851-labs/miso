@@ -174,9 +174,12 @@ priv fn chord_label(c: ui.KeyChord) -> str {
     for key in NAMED_KEYS {
         if ui.KeyChord.from_key_in(key, mods) == .Some(c) { return Chord { key, mods }.label() }
     }
+    let f = c.key_code.wrapping_sub(ui.tokens.KEY_F1)
+    if f < FUNCTION_KEYS { return Chord { key: .F { n: (f + 1).to_u8() }, mods }.label() }
     Chord { key: .Char { ch: c.key_code }, mods }.label()
 }
 priv fn has_mod(c: ui.KeyChord, mod: u8) -> bool { c.mods & mod.to_u16() != 0 }
+priv const FUNCTION_KEYS: u32 = 35
 priv const NAMED_KEYS: [ui.KeyIn; 15] = [
     .Enter, .Tab, .Escape, .Space, .Backspace, .Delete, .Up, .Down, .Left, .Right, .Home, .End, .PageUp, .PageDown
     .Insert
@@ -425,7 +428,8 @@ priv fn is_heading_to_submenu(a: (f32, f32), b: (f32, f32), r: ui.Rect) -> bool 
 
 // How it looks
 
-// AppKit's own numbers, from `NSMenu.size` of many menus: every part of a row has whole points.
+// AppKit's own numbers on macOS 27: the widths from `NSMenu.size` of many menus, the places and colors from the pixels
+// and the views of an open one (`pkg/ui/mac_tests/menu_look.m`). Every part of a row has whole points.
 priv const MENU_SEPARATOR_HEIGHT: f32 = 11.0
 priv const CUSTOM_MENU_RADIUS: f32 = 12.0
 /// The room between the glass and the rows with their highlight.
@@ -434,11 +438,27 @@ priv const CUSTOM_MENU_INSET: f32 = 5.0
 priv const CUSTOM_MENU_PADDING: f32 = SPACE_L
 /// The column of the check marks, where a row of the panel has one.
 priv const MENU_CHECK_WIDTH: f32 = 14.0
+/// The middle of the ink of a check mark.
+priv const MENU_CHECK_X: f32 = 18.25
+priv const MENU_CHECK_Y: f32 = 12.5
+/// The images of the icons begin this far before the column that titles without an icon start at.
+priv const MENU_ICON_OUTDENT: f32 = 1.0
 /// Between the widest icon of the panel and the titles.
 priv const ICON_GAP: f32 = LABEL_GAP
 /// Between the longest title and the widest shortcut or the arrow of a submenu.
 priv const SHORTCUT_GAP: f32 = 23.0
 priv const SUBMENU_ARROW_WIDTH: f32 = 8.0
+/// From the middle of the arrow's ink to the panel's edge, and from the end of the shortcuts.
+priv const SUBMENU_ARROW_TRAILING: f32 = 23.25
+priv const SHORTCUT_TRAILING: f32 = 17.0
+/// Check marks and the arrows of submenus are bolder than the icons.
+priv const MENU_MARK_SYMBOL: u8 = ui.SYMBOL_BOLD | ui.SYMBOL_SMALL
+/// The text of a header is lower than the middle of its row.
+priv const MENU_HEADER_OFFSET: f32 = 1.5
+/// How much stronger the lines of a menu are than `NSColor.separatorColor`, on light and on dark glass.
+priv const MENU_SEPARATOR_STRENGTH: (f32, f32) = (1.05, 1.17)
+/// How much stronger the shadow of a menu is than that of an `NSGlassEffectView`, light and dark.
+priv const MENU_SHADOW_STRENGTH: (f32, f32) = (1.8, 1.4)
 
 /// The rows are lower than those of a menu with a search field.
 @budget(max_heap_allocs: 0)
@@ -461,8 +481,8 @@ priv fn icon_width(node: ui.MenuNode) -> f32 {
         _ => ""
     }
     if name.is_empty() { return 0.0 }
-    if name.starts_with(ui.MENU_PAINTED) { return menu_symbol_width(name[ui.MENU_PAINTED.len()..]) }
-    menu_symbol_width(name)
+    if name.starts_with(ui.MENU_PAINTED) { return menu_symbol(name[ui.MENU_PAINTED.len()..]).w }
+    menu_symbol(name).w
 }
 priv fn menu_checked(node: ui.MenuNode) -> bool { node is .Item { checked, .. } && checked }
 priv fn menu_spoken(node: ui.MenuNode) -> str {
@@ -474,12 +494,17 @@ priv fn menu_spoken(node: ui.MenuNode) -> str {
     label
 }
 
-/// One panel: its rows, where it is, and where its titles start. `icons` is as wide as its widest icon.
-priv struct MenuPanel { rows: Vec<u64>, at: ui.Rect, check: bool, icons: f32 }
+/// One panel: its rows, where it is, and where its titles start. `icons` is as wide as its widest icon, and `keys` as
+/// the widest last key of its shortcuts.
+priv struct MenuPanel { rows: Vec<u64>, at: ui.Rect, check: bool, icons: f32, keys: f32 }
 @budget(max_heap_allocs: 0)
 priv fn MenuPanel.icon_x(m: MenuPanel) -> f32 { CUSTOM_MENU_PADDING + (if m.check { MENU_CHECK_WIDTH } else { 0.0 }) }
 @budget(max_heap_allocs: 0)
 priv fn MenuPanel.title_x(m: MenuPanel) -> f32 { m.icon_x() + (if m.icons > 0.0 { m.icons + ICON_GAP } else { 0.0 }) }
+/// Where the title of a row starts: without an icon, in the column of the icons.
+priv fn MenuPanel.row_title_x(m: MenuPanel, node: ui.MenuNode) -> f32 {
+    if icon_width(node) > 0.0 { m.title_x() } else { m.icon_x() }
+}
 
 /// The titles share a column, and so do the shortcuts with the arrows of submenus: each is as wide as its widest.
 priv fn menu_panel<Msg>(
@@ -489,18 +514,22 @@ priv fn menu_panel<Msg>(
     let icons: f32 = 0.0
     let titles: f32 = 0.0
     let ends: f32 = 0.0
+    let last_keys: f32 = 0.0
     let h = CUSTOM_MENU_INSET * 2.0
     for i in rows {
         let label = menu_label(nodes[i])
         let font = if nodes[i] is .Header { .. } { header_font(p) } else { p.font(.Body) }
-        let keys = menu_shortcut_width(mut v, menu_shortcut_of(nodes[i]), p)
+        let shortcut = menu_shortcut_of(nodes[i])
+        let keys = menu_shortcut_width(mut v, shortcut, p)
+        last_keys = std.num.max(last_keys, menu_key_width(mut v, shortcut, p))
         let end = if nodes[i] is .SubmenuStart { .. } { SUBMENU_ARROW_WIDTH } else { keys }
         titles = std.num.max(titles, std.f32.ceil(v.measure_text(label, font)))
         ends = std.num.max(ends, end)
         icons = std.num.max(icons, icon_width(nodes[i]))
         h += node_height(nodes[i], p.metrics)
     }
-    let out = MenuPanel { at: ui.Rect.zero(), check: rows.any { i => menu_checked(nodes[i]) }, icons, rows: move rows }
+    let check = rows.any { i => menu_checked(nodes[i]) }
+    let out = MenuPanel { at: ui.Rect.zero(), check, icons, keys: last_keys, rows: move rows }
     let w = out.title_x() + titles + (if ends > 0.0 { SHORTCUT_GAP + ends } else { 0.0 }) + CUSTOM_MENU_PADDING
     out.at = ui.Rect.new(0.0, 0.0, std.num.min(std.num.max(w, o.min_w), o.max_w), h)
     move out
@@ -508,7 +537,6 @@ priv fn menu_panel<Msg>(
 priv fn header_font(p: Palette) -> ui.Font { p.font_with_face(.Subheadline, ui.FACE_SEMIBOLD) }
 
 /// Where the panel goes whose row lies over the node at `r`. It ends at the edges of `area` and scrolls then.
-@budget(max_heap_allocs: 0)
 priv fn MenuPanel.over(
     m: MenuPanel, place: MenuAnchor, r: ui.Rect, nodes: [ui.MenuNode], area: ui.Rect, sizes: Metrics
 ) -> Option<ui.Rect> {
@@ -522,7 +550,7 @@ priv fn MenuPanel.over(
     let want = r.y + (r.h - node_height(nodes[node], sizes)) / 2.0 - above
     let least = std.num.min(std.num.min(m.at.h, MIN_MENU_HEIGHT), area.h)
     let y = std.num.max(std.num.min(want, area.bottom() - least), area.y)
-    let x = std.num.max(std.num.min(r.x + lead - m.title_x(), area.right() - m.at.w), area.x)
+    let x = std.num.max(std.num.min(r.x + lead - m.row_title_x(nodes[node]), area.right() - m.at.w), area.x)
     .Some(ui.Rect.new(x, y, m.at.w, std.num.min(m.at.h, area.bottom() - y)))
 }
 /// A panel at the end of the window is no lower than this, unless it holds less.
@@ -568,7 +596,7 @@ priv fn MenuState.panels<Msg>(
         }
         let size = ui.Size { w: next.at.w, h: next.at.h }
         // It lies a little over its panel, with the first row beside the one that opened it.
-        let beside = row.rect.inset_xy(SPACE_XS, 0.0).offset(0.0, -CUSTOM_MENU_INSET)
+        let beside = row.rect.inset_xy(CUSTOM_MENU_INSET, 0.0).offset(0.0, -CUSTOM_MENU_INSET)
         let to = Placement { side: .After, gap: 0.0, ..o.placement }
         let .Some(r) = to.frame(beside, window, false, { _ => size }) else { return out }
         next.at = r
@@ -687,7 +715,9 @@ priv fn draw_panel<Msg: std.Clone>(
 ) {
     let box = v.style(ui.Style { overlay: true, radius: p.clamped_radius(CUSTOM_MENU_RADIUS), squircle: true })
     let g = open_place(mut v, "panel ${at.level}", m.at, box)
-    v.glass("glass", ui.GlassLook { lift: 0.5, ..p.glass(p.clamped_radius(CUSTOM_MENU_RADIUS)) }, .Fill, .Fill)
+    let glass = p.glass(p.clamped_radius(CUSTOM_MENU_RADIUS))
+    let shadow = glass.shadow * (if p.dark { MENU_SHADOW_STRENGTH.1 } else { MENU_SHADOW_STRENGTH.0 })
+    v.glass("glass", ui.GlassLook { lift: 0.5, shadow, ..glass }, .Fill, .Fill)
     let pad = ui.Insets { left: 0.0, top: CUSTOM_MENU_INSET, right: 0.0, bottom: CUSTOM_MENU_INSET }
     kit.scroll.area(
         mut v, "list", p, ui.Box { w: .Fixed(m.at.w), h: .Fixed(m.at.h) }, kit.scroll.ScrollAreaStyle { pad }
@@ -700,8 +730,12 @@ priv fn draw_panel<Msg: std.Clone>(
                 let open = s.open_path.len() > at.level && s.open_path[at.level] == i
                 let lit = open || s.open_path.len() == at.level && s.highlighted == .Some(i)
                 if is_selectable(nodes[i]) { place += 1 }
+                // The image of an icon is in the middle of its column, on whole points.
+                let icon_w = icon_width(nodes[i])
+                let icon_x = m.icon_x() - MENU_ICON_OUTDENT + std.f32.ceil((m.icons - icon_w) / 2.0) + icon_w / 2.0
                 let row = MenuRowView {
-                    node: i, lit, open, w: m.at.w, x: m.title_x(), icon_x: m.icon_x() + m.icons / 2.0, place, count
+                    node: i, lit, open, w: m.at.w, x: m.row_title_x(nodes[i]), column_x: m.icon_x(), icon_x
+                    keys: m.keys, place, count
                 }
                 custom_menu_row(mut v, nodes[i], row, at, p, send)
             }
@@ -710,10 +744,11 @@ priv fn draw_panel<Msg: std.Clone>(
     close_place(mut v, move g)
 }
 
-/// A row as it is now. `x` is where titles start and `icon_x` the middle of the icons. `place` is its number among the
-/// `count` that can be chosen.
+/// A row as it is now. `x` is where its title starts, `column_x` where headers and lines do, and `icon_x` the middle of
+/// its icon's image. The last keys have a column `keys` wide. `place` is its number among the `count` that can be
+/// chosen.
 @derive(Copy) priv struct MenuRowView {
-    node: u64, lit: bool, open: bool, w: f32, x: f32, icon_x: f32, place: u64, count: u64
+    node: u64, lit: bool, open: bool, w: f32, x: f32, column_x: f32, icon_x: f32, keys: f32, place: u64, count: u64
 }
 
 priv fn custom_menu_row<Msg: std.Clone>(
@@ -725,13 +760,14 @@ priv fn custom_menu_row<Msg: std.Clone>(
     let box = ui.Box { w: .Fixed(r.w), h: .Fixed(h), style: v.style(ui.Style { swap_children: true }) }
     v.stack("${r.node}", box) { mut v =>
         if node is .Line {
-            let at = ui.Rect.new(CUSTOM_MENU_PADDING, 5.0, r.w - CUSTOM_MENU_PADDING * 2.0, 1.0)
-            decoration(mut v, "line", at, ui.Style { bg: .Some(p.separator) }) { mut _v => }
+            let at = ui.Rect.new(r.column_x, 5.0, r.w - r.column_x - CUSTOM_MENU_PADDING, 1.0)
+            decoration(mut v, "line", at, ui.Style { bg: .Some(menu_separator_color(p)) }) { mut _v => }
             return
         }
         if r.lit {
             let at = ui.Rect.new(CUSTOM_MENU_INSET, 0.0, r.w - CUSTOM_MENU_INSET * 2.0, h)
-            let fill = ui.Style { bg: .Some(p.accent), radius: std.num.min(highlight_radius(p), h / 2.0) }
+            let radius = std.num.min(highlight_radius(p), h / 2.0)
+            let fill = ui.Style { bg: .Some(p.accent), radius, squircle: true }
             decoration(mut v, "fill", at, fill) { mut _v => }
         }
         custom_menu_row_content(mut v, node, r, h, p)
@@ -759,6 +795,12 @@ priv fn custom_menu_row<Msg: std.Clone>(
     v.keep_focus()
 }
 
+@budget(max_heap_allocs: 0)
+priv fn menu_separator_color(p: Palette) -> ui.Color {
+    let strength = if p.dark { MENU_SEPARATOR_STRENGTH.1 } else { MENU_SEPARATOR_STRENGTH.0 }
+    p.separator.with_alpha(p.separator.alpha() * strength)
+}
+
 /// The corners of the highlight share a center with those of the panel.
 @budget(max_heap_allocs: 0)
 priv fn highlight_radius(p: Palette) -> f32 {
@@ -769,30 +811,36 @@ priv fn highlight_radius(p: Palette) -> f32 {
 }
 
 priv fn custom_menu_row_content<Msg>(mut v: ui.View<Msg>, node: ui.MenuNode, r: MenuRowView, h: f32, p: Palette) {
-    let glass = p.on_glass()
+    // AppKit lays the plain label colors over the glass of a menu, without the vibrancy of other glass.
+    let label = if p.has_increased_contrast { p.foreground } else { p.label }
     if node is .Header { .. } {
-        let line = ui.Rect.new(CUSTOM_MENU_PADDING, 0.0, r.w - CUSTOM_MENU_PADDING * 2.0, h)
-        draw_menu_text(mut v, "title", menu_label(node), line, header_font(p), glass.secondary)
+        let line = ui.Rect.new(r.column_x, MENU_HEADER_OFFSET, r.w - r.column_x - CUSTOM_MENU_PADDING, h)
+        draw_menu_text(mut v, "title", menu_label(node), line, header_font(p), p.tertiary)
         return
     }
     let on = is_selectable(node)
     let red = node is .Item { destructive, .. } && destructive
-    let ink = if !on { glass.tertiary } else if r.lit { p.on_accent } else if red { p.red } else { glass.label }
-    let quiet = if r.lit { p.on_accent } else if on { glass.secondary } else { glass.tertiary }
+    let ink = if !on { p.tertiary } else if r.lit { p.on_accent } else if red { p.red } else { label }
     let font = p.font(.Body)
     let end = r.w - CUSTOM_MENU_PADDING
     let more = node is .SubmenuStart { .. }
     let keys = menu_shortcut_of(node)
-    if !keys.is_empty() {
-        end -= menu_shortcut_width(mut v, keys, p) + SHORTCUT_GAP
-    }
+    if !keys.is_empty() { end -= menu_shortcut_width(mut v, keys, p) + SHORTCUT_GAP }
     let room = std.num.max(end - r.x - (if more { SUBMENU_ARROW_WIDTH + SHORTCUT_GAP } else { 0.0 }), 0.0)
     let title = truncate(mut v, menu_label(node), font, room, .Tail)
     draw_menu_text(mut v, "title", title, ui.Rect.new(r.x, 0.0, room + 2.0, h), font, ink)
-    if !keys.is_empty() { draw_menu_shortcut(mut v, keys, r.w - CUSTOM_MENU_PADDING, h, quiet, p) }
-    if more { draw_menu_symbol(mut v, "more", Symbol.ChevronForward.name(), end - SUBMENU_ARROW_WIDTH / 2.0, h, quiet) }
+    if !keys.is_empty() {
+        let color = if r.lit { p.on_accent } else { p.tertiary }
+        draw_menu_shortcut(mut v, keys, r.w - SHORTCUT_TRAILING, r.keys, h, color, p)
+    }
+    if more {
+        let name = Symbol.ChevronForward.name()
+        let (x, y) = (r.w - SUBMENU_ARROW_TRAILING, h / 2.0 + 0.25)
+        menu_image(mut v, "more", name, x, y, MENU_MARK_SYMBOL, .Color { color: ink })
+    }
     if menu_checked(node) {
-        draw_menu_symbol(mut v, "check", Symbol.Checkmark.name(), CUSTOM_MENU_PADDING + 6.5, h, ink)
+        let y = MENU_CHECK_Y + (h - 24.0) / 2.0
+        menu_image(mut v, "check", Symbol.Checkmark.name(), MENU_CHECK_X, y, MENU_MARK_SYMBOL, .Color { color: ink })
     }
     let icon = icon_of(node)
     if !icon.name.is_empty() {
@@ -801,37 +849,43 @@ priv fn custom_menu_row_content<Msg>(mut v: ui.View<Msg>, node: ui.MenuNode, r: 
             icon.tint = .None
             icon.under = .None
         }
-        menu_icon(mut v, icon, r.icon_x, h, if red && on { ink } else { quiet })
+        menu_icon(mut v, icon, r.icon_x, h / 2.0, ink)
     }
 }
 
-/// The icon before a title, in its own colors or in `color`.
-priv fn menu_icon<Msg>(mut v: ui.View<Msg>, icon: ui.MenuIcon, x: f32, h: f32, color: ui.Color) {
+/// The icon before a title, in its own colors or in `color`. The middle of its image is at `x` and `y`.
+priv fn menu_icon<Msg>(mut v: ui.View<Msg>, icon: ui.MenuIcon, x: f32, y: f32, color: ui.Color) {
     if (try icon.name.strip_prefix(ui.MENU_PAINTED)) is .Ok(name) {
-        menu_image(mut v, "symbol", name, x, h, .Native { alpha: 1.0 })
+        // One in its own colors isn't a line that a weight makes bolder.
+        menu_image(mut v, "symbol", name, x, y, ui.SYMBOL_REGULAR, .Native { alpha: 1.0 })
         return
     }
     let own = if icon.tint is .Some(t) { ui.Color.srgb(t.r, t.g, t.b, 1.0) } else { color }
     if icon.under is .Some(t) {
-        draw_menu_symbol(mut v, "back", "${icon.name}.back", x, h, ui.Color.srgb(t.r, t.g, t.b, 1.0))
-        draw_menu_symbol(mut v, "symbol", "${icon.name}.front", x, h, own)
-    } else { draw_menu_symbol(mut v, "symbol", icon.name, x, h, own) }
+        let back = ui.Color.srgb(t.r, t.g, t.b, 1.0)
+        draw_menu_symbol(mut v, "back", "${icon.name}.back", x, y, MENU_SYMBOL, back)
+        draw_menu_symbol(mut v, "symbol", "${icon.name}.front", x, y, MENU_SYMBOL, own)
+    } else { draw_menu_symbol(mut v, "symbol", icon.name, x, y, MENU_SYMBOL, own) }
 }
 
-/// A symbol centered at `x`.
-fn draw_menu_symbol<Msg>(mut v: ui.View<Msg>, key: str, name: str, x: f32, h: f32, color: ui.Color) {
-    menu_image(mut v, key, name, x, h, .Color { color })
+/// A symbol whose image has its middle at `x` and `y`, as AppKit places it.
+fn draw_menu_symbol<Msg>(
+    mut v: ui.View<Msg>, key: str, name: str, x: f32, y: f32, weight: u8, color: ui.Color
+) {
+    let one = menu_symbol(name)
+    menu_image(mut v, key, name, x + one.x, y + one.y, weight, .Color { color })
 }
 /// One line of text over the middle of `r`.
 fn draw_menu_text<Msg>(mut v: ui.View<Msg>, key: str, words: str, r: ui.Rect, font: ui.Font, color: ui.Color) {
     let h = std.f32.floor(font.size_pt * 16.0 / 13.0)
     place_decorative_text(mut v, key, words, ui.Rect.new(r.x, r.y + (r.h - h) / 2.0, r.w, h), font, color)
 }
-priv fn menu_image<Msg>(mut v: ui.View<Msg>, key: str, name: str, x: f32, h: f32, tint: ui.IconTint) {
-    let at = ui.Rect.new(x - 10.0, (h - 20.0) / 2.0, 20.0, 20.0)
-    // One in its own colors isn't a line that a weight makes bolder.
-    let weight = if tint is .Native { .. } { ui.SYMBOL_REGULAR } else { MENU_SYMBOL }
+/// An image with its ink in the middle of a box around `x` and `y`. The box begins and ends on whole pixels of a sharp
+/// display, so that the ink does too.
+priv fn menu_image<Msg>(mut v: ui.View<Msg>, key: str, name: str, x: f32, y: f32, weight: u8, tint: ui.IconTint) {
+    let (left, top) = (std.f32.floor((x - 10.0) * 2.0) / 2.0, std.f32.floor((y - 10.0) * 2.0) / 2.0)
+    let at = ui.Rect.new(left, top, (x - left) * 2.0, (y - top) * 2.0)
     decoration(mut v, key, at, ui.Style {}) { mut v =>
-        v.system_symbol("image", name, 20.0, BODY_FONT_SIZE, weight, tint)
+        v.icon("image", name, ui.Size { w: at.w, h: at.h }, ui.IconSpec { weight, pt_size: BODY_FONT_SIZE, tint })
     }
 }

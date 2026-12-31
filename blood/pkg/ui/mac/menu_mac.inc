@@ -371,8 +371,11 @@ static void show_menu_image(NSMenuItem *item, uint32_t kind) {
 static void paint_menu_item(NSMenuItem *item, UiMenuPick *pick, bool lit) {
     const bool red = pick.destructive && pick.enabled && !lit;
     pick.lit = lit;
-    item.attributedTitle = red ? [[NSAttributedString alloc] initWithString:item.title attributes:@{
-        NSForegroundColorAttributeName : NSColor.systemRedColor, NSFontAttributeName : [NSFont menuFontOfSize:0] }] : nil;
+    // An open menu shows nothing at all for a row that had an attributed title and has none anymore, so a red one gets
+    // another in the color of the selection.
+    NSColor *ink = !pick.destructive || !pick.enabled ? nil : lit ? NSColor.selectedMenuItemTextColor : NSColor.systemRedColor;
+    item.attributedTitle = ink ? [[NSAttributedString alloc] initWithString:item.title attributes:@{
+        NSForegroundColorAttributeName : ink, NSFontAttributeName : [NSFont menuFontOfSize:0] }] : nil;
     if (lit && !pick.plain) pick.plain = menu_symbol(pick.symbol, nil, nil);
     if (!lit && !pick.own) pick.own = menu_symbol(pick.symbol, pick.tint ?: (red ? NSColor.systemRedColor : nil), pick.under);
     item.image = lit ? pick.plain : pick.own;

@@ -47,7 +47,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The branches of a project, and the worktrees that new chats work in | `apps/code/server/branches` runs git, asked by `apps/code/server/file_requests/git_requests.blood`. `checkout.blood` in `apps/code/shared/conversation/chats` has the words for it, and `apps/code/client/new_chat` the bar where one chooses |
 | What goes with a deleted chat | `apps/code/server/state/cleanups.blood` waits until its agent is gone and no other chat needs it. `apps/code/server/branches/remove_worktree.blood` deletes the worktree, and `apps/code/server/agent_sessions` what the harness keeps of the conversation |
 | Forks of a chat, going back in it, and turns that run again | `apps/code/server/chats/forks.blood`, and `forks.blood` in `apps/code/shared/conversation` says where one can |
-| What a harness is told and what its words mean, and how it is run | `apps/code/server/harness/claude`, `apps/code/server/harness/codex` and `apps/code/server/harness/opencode`, a package for each, with what they share in `apps/code/server/harness/io`. `apps/code/server/harness` chooses between them and is what the rest uses. A turn is in `apps/code/server/turns`: `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness_discovery`, newer versions of it in `apps/code/server/harness_updates`, and what all of them know together is in `apps/code/server/state` |
+| What a harness is told and what its words mean, and how it is run | `apps/code/server/harness/claude`, `apps/code/server/harness/codex` and `apps/code/server/harness/opencode`, a package for each, with what they share in `apps/code/server/harness/io`. `apps/code/server/harness` chooses between them and is what the rest uses. A turn is in `apps/code/server/turns`: `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness/discovery`, newer versions of it in `apps/code/server/harness/updater`, and what all of them know together is in `apps/code/server/state` |
 | A control, a color, a font size | `pkg/kit` |
 | Markdown and blocks of code as they are drawn, selected and copied | `pkg/markdown`, and `pkg/text` for what reads them |
 | A chart, a sparkline, or the strip of bars in the frame HUD | `pkg/charts` |
@@ -290,7 +290,7 @@ A package uses only those below it, and a folder in a package only those after i
 |---|---|---|
 | `pkg/dev_tools` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `charts`, `kit`, `ui` |
 | `pkg/charts` | Lines, areas and bars on an axis, sparklines, and a history of thin bars | `kit`, `ui` |
-| `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
+| `pkg/brand_icons` | An icon for each company and tool that Miso works with, from their logos | `kit`, `ui` |
 | `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
 | `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
 | `pkg/file_icons` | The sets of icons that a person can choose for files and folders | `pierre_icons`, `material_icons`, `kit` |
@@ -332,7 +332,8 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/remote/wire_tests` | For tests: what two processes say to each other, as bytes and back | nothing |
 | `pkg/sandbox` | Which folders an app may use while someone tries it out: throwaway ones, and never a real home | `text_rules` |
 | `pkg/file_names` | The files of a folder by name, and which ones a part of a name means | `text_rules` |
-| `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `text_rules` |
+| `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `text_rules`, `safe_git.live` |
+| `pkg/safe_git/live` | Runs git: to read a repository, or to change it as the person would, with a time limit | `safe_git`, `private_files` |
 | `pkg/safe_git` | How git reads a repository without running what that names | nothing |
 | `pkg/text_rules` | Small text rules that several models share | nothing |
 | `pkg/app_support` | The folder with the data folders of our apps, which is another one for `./b dev` | nothing |

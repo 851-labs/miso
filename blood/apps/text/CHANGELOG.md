@@ -3,6 +3,8 @@
 ## Unreleased
 
 - In “Keyboard Shortcuts”, the rows below make way smoothly for a shortcut that you add, which shows once there is room for it, and one that you remove closes up. While you search, the panel around the rows follows what is found.
+- The menus of the path over a file look exactly like the Mac’s own: names, icons, check marks, arrows, lines and shortcuts are in the same places, in the same grays, and the shadow is as strong.
+- The glass of buttons, bars and panels has a brighter edge of light, as the glass of macOS does, and large glass takes in the colors around it as far as its size says.
 - When you scroll the tabs over the sidebar, the fade and the arrow at an end come and go with the scrolling, and not in one step.
 - Fixed: when something new came into a window that had been still, such as an answer or a changed file, what should have glided to its new place jumped there at once.
 - Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
@@ -20,6 +22,7 @@
 - The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
 - Fixed: when you clicked a file in the sidebar while it still scrolled to the row for a new name, the file below it was selected and nothing opened.
 - Fixed: a double-click, or Option with an arrow or Delete, took words of Arabic, Hebrew, Hindi and other languages together with the punctuation between them, and signs such as ™ and № with the word beside them. Now they end where the word does, as in other Mac apps.
+- Fixed: showing the branch of a project could contact its remote when commits were missing, with an SSH command that the repository itself names. Now only a pull does that.
 
 ## 0.4.0 · 2026-12-31
 

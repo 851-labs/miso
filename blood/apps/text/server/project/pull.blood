@@ -6,10 +6,11 @@ pub shareable service BranchPuller {
     /// `temp_folder` is one of the app's own. The event is `Pulled` or `PullFailed`.
     fn pull(root: str, temp_folder: str) -> miso_text.shared.project.Event
 }
-/// `env` is from `git_environment`.
-pub layer GitBranchPuller(env: Vec<str>): BranchPuller needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub layer GitBranchPuller(git: safe_git.live.GitProgram): BranchPuller needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
     fn pull(root: str, temp_folder: str) -> miso_text.shared.project.Event {
-        pull_branch(root, file_names.live.GIT_PATHS, temp_folder, env)
+        pull_branch(root, git, temp_folder)
     }
 }
 
@@ -18,33 +19,36 @@ pub layer GitBranchPuller(env: Vec<str>): BranchPuller needs { std.sys.Fs, std.s
 /// as `git pull` does in a terminal. Only a person may ask for it.
 ///
 /// When the app quits, a fetch ends. What is written into the project then goes on to its end.
-fn pull_branch(root: str, programs: [str], temp_folder: str, env: Vec<str>) -> miso_text.shared.project.Event needs {
+fn pull_branch(root: str, git: safe_git.live.GitProgram, temp_folder: str) -> miso_text.shared.project.Event needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock
 } {
-    match move (try pull_commits(root, programs, temp_folder, env)) {
+    match move (try pull_commits(root, git, temp_folder)) {
         .Ok(commits) => .Pulled { commits }
         .Err(reason) => .PullFailed(move reason)
     }
 }
 /// Gives how many commits came.
-priv fn pull_commits(root: str, programs: [str], temp_folder: str, env: Vec<str>) -> u64 needs {
+priv fn pull_commits(root: str, git: safe_git.live.GitProgram, temp_folder: str) -> u64 needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock
 } fails { miso_text.shared.project.PullError } {
-    let before = branch_of(root, programs) ?? fail miso_text.shared.project.PullError.NoUpstream
+    let before = branch_of(root, git) ?? fail miso_text.shared.project.PullError.NoUpstream
     if before.upstream is .None { fail miso_text.shared.project.PullError.NoUpstream }
     let format = "--format=%(upstream:remotename)%09%(upstream)"
-    let line = file_names.live.run_git(root, programs, ["for-each-ref", format, "refs/heads/${before.name}"]) ?? ""
+    let line = git.read_text(
+        root, ["for-each-ref", format, "refs/heads/${before.name}"], timeout_ns: BRANCH_TIMEOUT_NS
+    ) ?? ""
     let parts = std.text.trim(line).split("\t")
     if parts.len() != 2 || parts[1].is_empty() { fail miso_text.shared.project.PullError.NoUpstream }
     // A "." is this repository itself.
     if parts[0] != "." {
-        let said = run_git_change(
-            root, programs, ["fetch", "--quiet", "--no-recurse-submodules", "--", parts[0].clone()], temp_folder, env
-            .Fetch
-        )?
-        if said is .Some(error) { fail fetch_error(error) }
+        let args = ["fetch", "--quiet", "--no-recurse-submodules", "--", parts[0].clone()]
+        match try git.change_detached(root, args, temp_folder, .StopAfter { timeout_ns: FETCH_TIMEOUT_NS }) {
+            .Ok(_) => ()
+            .Err(.Failed(said)) => fail fetch_error(said)
+            .Err(error) => fail pull_error(error)
+        }
     }
-    let now = branch_of(root, programs) ?? fail miso_text.shared.project.PullError.NoUpstream
+    let now = branch_of(root, git) ?? fail miso_text.shared.project.PullError.NoUpstream
     let upstream = now.upstream ?? fail miso_text.shared.project.PullError.NoUpstream
     // The person went to another branch meanwhile, which they didn't ask this for.
     if now.name != before.name { fail miso_text.shared.project.PullError.Git("Another branch is checked out by now.") }
@@ -52,91 +56,25 @@ priv fn pull_commits(root: str, programs: [str], temp_folder: str, env: Vec<str>
     if upstream.ahead > 0 {
         fail miso_text.shared.project.PullError.Diverged { ahead: upstream.ahead, behind: upstream.behind }
     }
-    let said = run_git_change(
-        root, programs, ["merge", "--quiet", "--ff-only", "--no-autostash", parts[1].clone()], temp_folder, env, .Merge
-    )?
-    if said is .Some(error) { fail merge_error(error) }
+    let args = ["merge", "--quiet", "--ff-only", "--no-autostash", parts[1].clone()]
+    match try git.change_detached(root, args, temp_folder, .KeepRunning) {
+        .Ok(_) => ()
+        .Err(.Failed(said)) => fail merge_error(said)
+        .Err(error) => fail pull_error(error)
+    }
     upstream.behind
 }
 
-@derive(Copy, Eq) priv enum GitStep {
-    /// Ends with the app, and after `FETCH_TIMEOUT_NS`.
-    Fetch
-    /// Writes files, so nothing ends it.
-    Merge
-}
 priv const FETCH_TIMEOUT_NS: u64 = 120_000_000_000
-/// How often it checks whether the app quits.
-priv const CANCEL_CHECK_NS: u64 = 40_000_000
-/// So much of what git says is read.
-priv const MAX_ERROR_BYTES: u64 = 65_536
 
-/// Runs git, and gives what it said if it failed. It has a session of its own, so it can't ask anything in the terminal
-/// that the app was started from, and its errors go to a file, so that it can go on without the app.
-priv fn run_git_change(
-    root: str, programs: [str], args: [str], temp_folder: str, env: Vec<str>, step: GitStep
-) -> Option<str> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock
-} fails { miso_text.shared.project.PullError } {
-    // One that can't be looked at can't be run either.
-    let i = programs.find_index({ p => std.sys.Fs.exists(p) ?? false })
-        ?? fail miso_text.shared.project.PullError.Git("Git isn’t on this Mac.")
-    let errors = "$temp_folder/pull-${std.sys.Clock.wall().ns}"
-    let made = try private_files.replace(errors, "", 0o600)
-    if made is .Err(e) { fail miso_text.shared.project.PullError.Git("$e") }
-    // Also when git goes on alone: it has the file open.
-    defer { let _ = try std.sys.Fs.remove(errors) }
-    let command = std.sys.command(programs[i])
-    command.args = args.to_vec()
-    command.cwd = root.clone()
-    command.env = .Some(env.clone())
-    let how = std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .File { path: errors.clone(), append: true }, own_group: true
-        reset_sigpipe: true, detached: true
-    }
-    let child = match move (try std.sys.spawn_io(command, how)) {
-        .Ok(child) => move child
-        .Err(e) => fail miso_text.shared.project.PullError.Git("$e")
-    }
-    let deadline_ns = std.sys.Clock.now() + FETCH_TIMEOUT_NS
-    let exit: Option<std.sys.Exit> = loop {
-        let waited = try child.wait_within(CANCEL_CHECK_NS)
-        if waited is .Ok(.Some(exit)) { break .Some(exit) }
-        if waited is .Err(_) || std.tasks.scope_cancelled() { break .None }
-        if step is .Fetch && std.sys.Clock.now() > deadline_ns { break .None }
-    }
-    let .Some(exit) = exit else {
-        if step is .Fetch { std.sys.IoChild.abort(move child) } else { release_child(move child) }
-        fail miso_text.shared.project.PullError.Unreachable
-    }
-    release_child(move child)
-    if exit is .Code { code: 0 } { return .None }
-    let said: Option<Option<str>> = try private_files.read(errors, MAX_ERROR_BYTES)
-    .Some(if said is .Some(.Some(text)) { text } else { "" })
-}
-/// Lets a program go on by itself.
-priv fn release_child(move child: std.sys.IoChild) needs { std.sys.Process } {
-    if move std.sys.IoChild.detach(move child) is .Err(e) {
-        // Only Windows has this.
-        let std.sys.IoDetachError { child, .. } = move e
-        std.sys.IoChild.abort(move child)
+/// Why git said nothing.
+priv fn pull_error(error: safe_git.live.GitError) -> miso_text.shared.project.PullError {
+    match error {
+        .NotFound => .Git("Git isn’t on this Mac.")
+        .CannotStart(reason) | .Failed(reason) => .Git(reason.clone())
+        .TimedOut | .Cancelled | .TooLarge => .Unreachable
     }
 }
-/// The environment for `git pull`: that of the app, so that git finds the person's sign-ins. An app from the Finder has
-/// a short `PATH`, without the folders where hooks and filters such as `git-lfs` usually are.
-pub fn git_environment() -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = []
-    for entry in std.sys.Env.vars_bytes() {
-        let name = std.text.from_utf8_lossy(entry.key.view_of())
-        // One of git's could name another repository.
-        if name == "PATH" || name == "LC_ALL" || name.starts_with("GIT_") { continue }
-        out.push("$name=${std.text.from_utf8_lossy(entry.value.view_of())}")
-    }
-    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-    out.append_cloned(["PATH=$path:/opt/homebrew/bin:/usr/local/bin", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0"])
-    out
-}
-
 fn fetch_error(said: str) -> miso_text.shared.project.PullError {
     match safe_git.remote_error(said) {
         .SignInNeeded => .SignInNeeded, .Unreachable => .Unreachable, .Other(line) => .Git(line)
