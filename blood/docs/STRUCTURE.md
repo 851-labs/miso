@@ -332,7 +332,8 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/remote/wire_tests` | For tests: what two processes say to each other, as bytes and back | nothing |
 | `pkg/sandbox` | Which folders an app may use while someone tries it out: throwaway ones, and never a real home | `text_rules` |
 | `pkg/file_names` | The files of a folder by name, and which ones a part of a name means | `text_rules` |
-| `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `text_rules` |
+| `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `text_rules`, `safe_git.live` |
+| `pkg/safe_git/live` | Runs git: to read a repository, or to change it as the person would, with a time limit | `safe_git`, `private_files` |
 | `pkg/safe_git` | How git reads a repository without running what that names | nothing |
 | `pkg/text_rules` | Small text rules that several models share | nothing |
 | `pkg/app_support` | The folder with the data folders of our apps, which is another one for `./b dev` | nothing |
