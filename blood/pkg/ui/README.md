@@ -224,6 +224,19 @@ Set `animate: true` or `transition: .Curve(spring)` with a `motion.Spring` on a 
 To name `motion.*` types or tokens directly (such as `motion.Spring` or `motion.SETTLE`), add
 `Dep { name: "motion", source: .Blood }` to your `package.blood`.
 
+Only what comes or goes by itself fades. A node fades out with `fade_exit` only if its parent of the last frame is
+still there. When its parent went too, the topmost node that left decides for everything in it: with `fade_exit` it
+fades and takes all of its content along, and without it all of that goes in the same frame. So nothing of a page that
+another one replaced stays behind, whatever its fields set. A box with `fade_exit` around a page fades the page out on
+purpose. An overlay (`Style.overlay`) leaves as a layer of its own, so a menu or a dialog whose owner goes in the same
+frame still fades. What is in a box that hands its `View.shared` tag to a box of the new page rides along with it. A
+ghost that is still fading goes at once when the box that it was in goes at once, and a node that came back while
+its ghost faded goes on from where the ghost was. A scope is no node: what a `View.scope` draws in a box that stays
+leaves by itself, so give a page a box of its own.
+
+In the same way `fade_enter` fades a node in only under a parent that was there before. In a new box it shows at once
+with the box, unless it has `enter_after`, which makes it wait and then fade in also there.
+
 ## Test without a window
 
 The same `draw` and `on` run in a test with no window. `ui.FakeShell` stands in for the GPU and `ui.OutlineText` for fonts.
