@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The settings of each harness and the page “Chats” have a section “Defaults” with “Model”, “Effort” and “Speed”, or “Harness” and “Folder”, instead of a “Default” before each title. Every setting has a symbol before its title. Your settings stay as they were.
 - The settings have new tiles for “Appearance”, a circle that is half filled on violet, and for “Chats”, two speech bubbles on a softer green, in the look of “Files”, “Updates” and “Keyboard Shortcuts”.
 - The tabs of the inspector in the title bar and the plus beside them are as tall as the buttons there, and line up with them at the top and the bottom, in every theme.
 - The light under the pointer on the inspector’s buttons grows with them as they close into one round button, and shrinks again as they open, instead of filling the circle at the very end.
