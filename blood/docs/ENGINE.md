@@ -1,11 +1,11 @@
 # The engine and Blood upstream
 
-`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` one that is unchanged but for the `@tag("live")` of its tests, without its `export_tests`. **They hold everything up to v0.0.27**, the version of the compiler in `workspace.blood`. Upgrade both together.
+`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` one that is unchanged but for the `@tag("live")` of its tests, without its `export_tests`. **They hold everything up to v0.0.28**, the version of the compiler in `workspace.blood`. Upgrade both together.
 
 ## Merge a newer release
 
 1. Clone Blood somewhere outside this repository, with the tags of both releases.
-2. `sh scripts/tool.sh merge_upstream CLONE v0.0.27 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
+2. `sh scripts/tool.sh merge_upstream CLONE v0.0.28 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
 3. Resolve the conflicts. "What we do differently" below says which side wins. For a file that is `gone upstream`, `git log --diff-filter=D -- FILE` in the clone says where its contents went.
 4. Look at each `new upstream` file: take it with its test, or add it to the list of what we left out.
 5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
@@ -20,9 +20,10 @@ A file that only we have shows as `only ours`. Upstream can't conflict with it, 
 
 Where we differ on purpose, the test checks what we do and says why. When one fails after a merge, first ask whether upstream found a bug of ours.
 
-What we left out of v0.0.27:
+What we left out of v0.0.28:
 
 - `overscroll_*`: we have no stretch (see below).
+- How upstream eases a mouse wheel (`motion.WheelEase`, `WheelCurve` with the distances of Chromium, `Ephemera.wheel_kind`, `scroll_wheel_notch`) with `wheel_ease_tests`. Ours moves as far as `NSScrollView` does, 10 points a line, and glides there in 110 ms (`Roll` in `motion/roll.blood`, `on_notch` in `routing/scroll_input.blood`), because the owner wants the wheel of the Mac. `Input.Wheel` has no `notch` and `page` therefore, and the host doesn’t send `UI_WHEEL_NOTCH` and `UI_WHEEL_PAGE`: a step is what isn’t `precise`, and a Mac sends no pages.
 - What only Android needs: marks with further descriptions (radio buttons, images, ranges), the insets, scroll position and swipe of a field, stretched layers, `scale_xy`, group opacity and the cards it is drawn in (`CardSlot`), the tint of a focused control, languages in text runs, bands of content that is kept free, hints about the frame rate, and text that snaps to where it would be without its scale.
 - Glyphs that go straight into an atlas in shared memory, and atlases that start at 256 KiB: `uploads_mac.inc` has our way.
 - Alerts of macOS as an event with a number (`Window.show_alert`, `EV_ALERT`), and what the shell does while one is open: `menu_host.blood` has ours.
@@ -145,10 +146,12 @@ What macOS does decides. We keep our side of a conflict in these places.
 - System colors come from `Look`: labels, selection, and a 3 point focus ring directly around the control (`FOCUS_OUTSET`). `ui.Theme` has our colors.
 - There are raised rows with a shadow, and dotted surfaces.
 - A shadow is drawn as far as it can be seen (`shadow_reach`), and has no line where a round corner begins. The noise against banding is half a step of the encoded color.
+- What clips a line of text leaves half a point under it and goes to whole pixels, because descents are rounded and lines rest on whole pixels. Upstream cuts at the box of the line, which takes the bottom off a “g”.
 - Wrapped text gets a point more of height (`UI_FRAME_SLACK`), because Core Text drops a last line that misses its box by a rounding error.
 - A symbol with a size of its own is drawn at that size, without upstream's margin of 8 %. The atlas of icons starts at 1024 pixels (`ICON_ATLAS_INIT_SIZE`).
 - A box can move its drawn sides on a spring (`Style.resize`), enter later than others (`enter_after`), and drop at once what leaves it (`swap_children`). One that fills the width is at its new place at once when that width changes, as beside a divider.
 - A moving canvas that is scrolled away, hidden or faded out doesn't keep the window awake, and a window that only waits for a timer rests until it is due (`RunDriver.rest_ms`).
+- The clock of a scene catches up before a message or a draw that no event carries (`Scene.catch_up`, `Scene.woken_ns`), as it does for an event. Upstream leaves it at the last frame, so after a rest what a worker's message starts, a spring, an animation or a timeout, is over at once.
 - After a frame, events wait for the next refresh of the display, so that a trackpad doesn't queue up frames that nobody can see (`link_lingers`).
 - A spring ends a hundredth of a point before its target (`eps_of`), but content that comes back from past an end a quarter (`BOUNCE_DONE`). Upstream ends it a quarter of a point before, as Android does, which is a jump of half a pixel here.
 - A frosted box (`Style.frost`) says in `Style.veil` how it blurs what is under it, and `fs_edge` does it step by step as AppKit's layers do on macOS 27.2. A scroll edge (`Veil.Bar`) is a narrow blur that gets narrower towards the end of the bar, with some of a wide one. Each box sees only what is inside it, as in AppKit, so each has a place of its own on a sheet with nothing around it (`FilmSheet` in `mac/glass_mac.inc`), and is blurred again only when something under it changes. The texels of a bar's sheet are 1 point: with wider ones, or with few samples far apart, words under a bar turn into a grid that jumps while they scroll.
@@ -170,6 +173,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - Declaring a field of one line measures it with the host, through the cache that `View.text_flow` uses. Upstream leaves that to the app, with `TextField.layout`, and otherwise gives every letter the same width.
 - `View.key_first` hears a key before what has the keyboard, and `View.any_key` every key, for sequences such as Ctrl-B then %. While there is an `any_key`, keys skip the menu bar and input methods (`IME_HOLDS_KEYS`).
 - An editor whose letters are commands says so with `View.text_commands` (`IME_COMMANDS`). Keys then skip input methods but not the menu bar, Option types the letter of the layout, and an accent doesn’t wait for a letter.
+- What is a word, for a double-click and for Option with an arrow, follows TextKit 1 (`EditClass` in `text/edit_core.blood`). Upstream has only words, spaces and symbols. Here the scripts of Japanese and Korean are apart, a sign such as `×` or `™` is a word by itself, and a double-click takes one symbol and not a row of them. Of upstream we have that punctuation of every script ends a word, and the signs that stand before digits.
 - `View.text_input` is our editor (`field/area.blood`). With the focus in one, the clipboard is read at once. An app can read it too, when a person asks for that (`Cmds.read_clipboard`).
 - The menu bar comes from the app (`mac/menu_mac.inc`). Context menus carry symbols, headers, destructive items and standard commands (wire version 2). A submenu can be filled when it opens (`Menu.later`, `Cmds.fill_menu`): AppKit tracks a menu on a stack of its own, so the app goes on and its answer changes the open menu. `Cmds.menu_over` opens one with an item on the words of its control. macOS 27 hides the images of menu items, except those with a color of their own, which we ask it to show. Undo and Redo are on only when they would do something, and Hide and Quit name the app. While the window has a sheet, one of macOS or one it draws (`has_sheet`), its items are off, except those marked `Menu.app_wide`, and so are Close and Full Screen.
 - While a pane has the keyboard, the menu bar is Miso Blocks’ menu, one with the name of its app, the app's other menus and the rest of Miso Blocks’ (`mac/pane_menus_mac.inc`). Menus with the same title become one. Of two items with the same shortcut Miso Blocks’ keeps it, and Close Window of the app closes its pane.
@@ -225,7 +229,7 @@ Small additions in upstream's files, which apps or our own files use:
 - The trackpad's pinch is an event (`EV_PINCH`), and an assistive app can select text (`EV_SELECT`).
 - **Event numbers from 1024 on are ours:** `EV_LOOK`, `EV_SELECT`, `EV_DROP`, `EV_PINCH` and `EV_GLASS`. Upstream's desktop hosts count up from 1 and its phones from 256, where it has an `EV_SELECT` and an `EV_PINCH` of its own. A new event of ours takes the next free number here, in `ui_host_abi.h` and in the Blood, and `window_host_tests.blood` checks that both agree.
 - A color in vibrant ink (`Color.vibrant`) keeps that mark in `a`, which is then 2 or more. **Merged code that reads `c.a` as the opacity is wrong here:** it has to call `Color.alpha`, and `Color.is_vibrant` tells the two apart.
-- A stroke can empty itself or fade like the spoke of a spinner (`Drift.Drain`, `Drift.Fade`).
+- A stroke can empty itself or fade like the spoke of a spinner (`Drift.Drain`, `Drift.Fade`). A turn of `Drift.Spin` takes whole microseconds, so that it is where it was after any number of them.
 - A text command that a person put on a key of their own arrives as `KeyIn.Command`, while an editor has the caret. `on_input` also gets the phases of a wheel, pastes, drops and selections.
 - An app can copy and cut text itself (`Cmds.copy_text`, `Cmds.cut_text`), and ask what time the frame has (`Cmds.now`).
 - A menu can have a row of symbols (`Menu.row`) and the icon of a file or an app (`Menu.icon_of`), and its labels keep emoji that are joined from several.

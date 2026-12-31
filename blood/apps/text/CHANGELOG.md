@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: when something new came into a window that had been still, such as an answer or a changed file, what should have glided to its new place jumped there at once.
+- Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
 - The row to replace in the find bar opens and closes smoothly, with its arrow turning along.
 - Fixed: where the tabs in the title bar went on past an end, a darker rectangle lay over them and stuck out of the round ends. Now the tabs themselves fade out there.
 - “Match Case” and “Match Whole Word” fade in and out when you turn them on or off, in the find bar and in the search of the sidebar.
@@ -12,6 +14,8 @@
 - Fixed: Miso Text could quit unexpectedly when Git answered which files changed.
 - The menus of the path over a file close faster, and so do the panels with a change or with several definitions.
 - The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
+- Fixed: when you clicked a file in the sidebar while it still scrolled to the row for a new name, the file below it was selected and nothing opened.
+- Fixed: a double-click, or Option with an arrow or Delete, took words of Arabic, Hebrew, Hindi and other languages together with the punctuation between them, and signs such as ™ and № with the word beside them. Now they end where the word does, as in other Mac apps.
 
 ## 0.4.0 · 2026-12-31
 

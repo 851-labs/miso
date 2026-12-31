@@ -97,7 +97,11 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/pierre_icon_grid.blood"
 , 0,
-#embed "../sections/kit/display/charts.blood"
+#embed "../sections/charts/charts.blood"
+, 0,
+#embed "../sections/charts/sparklines.blood"
+, 0,
+#embed "../sections/charts/history_charts.blood"
 , 0,
 #embed "../sections/kit/overlays/popovers.blood"
 , 0,
