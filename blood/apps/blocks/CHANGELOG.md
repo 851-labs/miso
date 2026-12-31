@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- In the gallery of the File Explorer, the name and the details beside the large picture fade into those of the next one when you choose another. What is the same for both stays still, and held arrow keys change them at once.
 - Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
 - Folders in the list of the File Explorer, and its groups, slide open and closed with the files below them.
 - Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
