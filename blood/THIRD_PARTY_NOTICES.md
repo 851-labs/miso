@@ -2,7 +2,7 @@
 
 ## ZeroKit
 
-The optics of glass (`pkg/ui/mac/shaders.metal.inc`, `glass_mac.inc`) are a port of the Liquid Glass of ZeroKit, https://github.com/OskarGroth/ZeroKit, at commit 0e538781e8ed2a2f09bf313a86cdb1373fa6563b. The blur of scroll edges uses the same 13 samples.
+The optics of glass (`pkg/ui/mac/shaders.metal.inc`, `glass_mac.inc`) are a port of the Liquid Glass of ZeroKit, https://github.com/OskarGroth/ZeroKit, at commit 0e538781e8ed2a2f09bf313a86cdb1373fa6563b. The strength of the light along its rim is from a later one, faa8892b811c690c20c0cc1ff4aa0308984c0ede. The blur of scroll edges uses the same 13 samples.
 
 MIT License
 
