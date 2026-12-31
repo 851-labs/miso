@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The settings have Back and Forward beside the name of the page, as in the Finder, also with Command-[ and Command-]. Back comes to the page as it was scrolled, and during a search it skips the pages without a match. Pages that the arrow keys only pass on the way aren't remembered, and closing the window forgets where it was.
 - The page “Appearance” of the settings has a new tile: a circle that is half filled, on violet, in the look of the tiles of the other pages.
 - The tabs of your files in the title bar are in Liquid Glass: one capsule after Back and Forward, as tall as the buttons there, with the file you see in glass and its icon and name in the middle. Its close button is before the name, as on the Mac. One file has all of the capsule, without files there is none, and many files scroll, with the one you see always in sight.
 - Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
