@@ -10,6 +10,13 @@
 #define PICTURE_SIDE 4096u
 #define PICTURE_SOURCES 32u
 static const char picture_tag[] = "picture ";
+// What a request says about itself.
+#define PICTURE_HOLD 1u
+#define PICTURE_FADES 2u
+// A place that was empty for less than this is filled at once. Otherwise the picture fades in, on a spring without a
+// bounce that takes this long (`FADE` in pkg/kit/motion.blood), and is drawn again so often meanwhile.
+static const uint64_t PICTURE_MOMENT_NS = 50000000uLL, PICTURE_STEP_NS = 8333333uLL;
+static const float PICTURE_FADE_S = 0.2f;
 
 static struct { const char *name; const char *source; size_t length; } picture_shaders[PICTURE_SOURCES];
 static uint32_t picture_shader_count;
@@ -42,7 +49,9 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
     uint64_t frame;
     int shader, source;
     float want[4], drawn[4];
-    bool hold, painted;
+    bool hold, fades, painted;
+    /// Since when its place shows empty, up to which frame, and since when it fades in. 0 is not.
+    uint64_t empty_ns, empty_frame, fade_ns;
     /// The frame in which its shader drew last, and whether that was the first time.
     uint32_t drawn_in;
     bool first;
@@ -111,6 +120,15 @@ static void picture_arrived(UiMetal *m) {
     void *ctx = m->icon_ready_ctx;
     pthread_mutex_unlock(&m->icon_mu);
     if (cb) cb(ctx);
+}
+
+/// The same from another thread than the renderer's, or `after_ns` later, unless the window is gone by then.
+static void picture_tell(UiMetal *m, UiPictures *all, uint64_t after_ns) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)after_ns), all->arrivals, ^{
+        bool closed;
+        @synchronized(all) { closed = all->closed; }
+        if (!closed && !atomic_load(&m->icon_shutdown)) picture_arrived(m);
+    });
 }
 
 /// A window without a screen draws each frame once, so all pictures have to be there. Not in a bench.
@@ -283,10 +301,10 @@ static void picture_want(UiMetal *m, const uint8_t *bytes, uint32_t len) {
     if (len >= sizeof(text)) return;
     memcpy(text, bytes, len);
     text[len] = 0;
-    unsigned id = 0, w = 0, h = 0, hold = 0, until = 0, same = 0;
+    unsigned id = 0, w = 0, h = 0, how = 0, until = 0, same = 0;
     float n[4] = { 0 };
     int at = 0;
-    if (sscanf(text + sizeof(picture_tag) - 1, "%u %u %u %u %f %f %f %f %u %u %n", &id, &w, &h, &hold, &n[0], &n[1], &n[2], &n[3], &until, &same, &at) < 10 || at == 0) return;
+    if (sscanf(text + sizeof(picture_tag) - 1, "%u %u %u %u %f %f %f %f %u %u %n", &id, &w, &h, &how, &n[0], &n[1], &n[2], &n[3], &until, &same, &at) < 10 || at == 0) return;
     if (w == 0 || h == 0 || w > PICTURE_SIDE || h > PICTURE_SIDE) return;
     NSString *name = [NSString stringWithUTF8String:text + sizeof(picture_tag) - 1 + at];
     if (name.length == 0) return;
@@ -315,7 +333,8 @@ static void picture_want(UiMetal *m, const uint8_t *bytes, uint32_t len) {
         else if (!all->pipelines[@(shader)]) picture_later(m, ^{ if (!m->pictures->pipelines[@(shader)]) picture_compile(m, shader); });
     }
     p->frame = all->frame;
-    p->hold = hold != 0;
+    p->hold = (how & PICTURE_HOLD) != 0;
+    p->fades = (how & PICTURE_FADES) != 0;
     memcpy(p->want, n, sizeof(n));
     if (p->source >= 0 && (!p->asked || p->scale != m->scale)) picture_ask(m, p, name);
 }
@@ -401,6 +420,44 @@ static id<MTLTexture> picture_texture(UiMetal *m, uint32_t id, uint32_t *texels)
         *texels = TEXELS_PREMULTIPLIED | (shown->p3 ? TEXELS_P3 : 0u);
         return shown->texture;
     }
+}
+
+/// How much of a picture shows `ns` after it came.
+static float picture_opacity(uint64_t ns) {
+    float turns = 2.0f * (float)M_PI * (float)((double)ns / 1e9) / PICTURE_FADE_S;
+    float shown = 1.0f - (1.0f + turns) * expf(-turns);
+    return shown > 0.995f ? 1.0f : shown;
+}
+
+/// Lets the pictures in `images` that came late fade in, and asks for a frame as long as one does.
+static void pictures_fade(UiMetal *m, ImageInst *images, uint32_t count) {
+    if (!m->pictures) return;
+    uint64_t now = now_ns(m);
+    bool again = false;
+    for (uint32_t i = 0; i < count; i++) {
+        if ((images[i].image & (UI_IMAGE_EXTERNAL | UI_IMAGE_PICTURE)) != UI_IMAGE_PICTURE) continue;
+        uint32_t id = images[i].image & ~UI_IMAGE_PICTURE, texels = 0u;
+        bool is_there = picture_texture(m, id, &texels) != nil;
+        @synchronized(m->pictures) {
+            UiPicture *p = m->pictures->all[@(id)];
+            if (!p || !p->fades) continue;
+            if (!is_there) {
+                if (p->empty_ns == 0 || p->empty_frame + 1 < m->pictures->frame) p->empty_ns = now;
+                p->empty_frame = m->pictures->frame;
+                continue;
+            }
+            // One that came while its place was out of sight is there at once.
+            bool was_empty = p->empty_ns != 0 && p->empty_frame + 1 >= m->pictures->frame;
+            if (was_empty && now - p->empty_ns >= PICTURE_MOMENT_NS) p->fade_ns = now;
+            p->empty_ns = 0;
+            if (p->fade_ns == 0) continue;
+            float shown = picture_opacity(now - p->fade_ns);
+            images[i].tint *= (_Float16)shown;
+            if (shown >= 1.0f) p->fade_ns = 0;
+            else again = true;
+        }
+    }
+    if (again) picture_tell(m, m->pictures, PICTURE_STEP_NS);
 }
 
 static void pictures_close(UiMetal *m) {
