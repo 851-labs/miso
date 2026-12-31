@@ -20,6 +20,8 @@
 - A command in a conversation says what it was for, in the words of the agent: “Built and opened the app” instead of its first words. Without such words a short command shows as before, but without the folder it changes to, and a long one is “Ran a command”. Open the line to read the whole command above its output. What the agent only does for itself, such as updates of its plan, no longer counts in the summary of a group.
 - Find in a file (Command-F) looks and works as in Miso Text: a rounded bar of glass floats over the end of the first lines, and the text no longer moves down for it. A match that you go to never stays behind the bar if the text can scroll.
 - “Record Shortcut” in the keys of the settings is a little larger and easier to read.
+- Fixed: going from “Keyboard Shortcuts” to another page of the settings left the keys of its fields, such as “⌘N” and “Record Shortcut”, fading over the new page. A page that another one replaces is gone at once, all of it.
+- Fixed: when a page changed by a key while the pointer rested on the title bar, the bar stayed solid after the pointer went down onto the page, until it reached a button.
 
 ## 0.5.0 · 2026-12-30
 
