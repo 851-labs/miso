@@ -6,60 +6,33 @@
 #include "shell_mac.m"
 #include "harness.h"
 
-// An app that promised a file. It writes a part of it `parts` times, 0.4 s apart, and answers then, or never.
+// An app that promised a file, and never writes it.
 @interface Promise : NSFilePromiseReceiver
-@property int parts;
-@property bool answers;
 @end
 @implementation Promise
 - (NSArray<NSString *> *)fileNames { return @[ @"film.mov" ]; }
 - (void)receivePromisedFilesAtDestination:(NSURL *)folder options:(NSDictionary *)options operationQueue:(NSOperationQueue *)queue
                                    reader:(void (^)(NSURL *, NSError *))reader {
-    (void)options;
-    NSURL *file = [folder URLByAppendingPathComponent:@"film.mov"];
-    int parts = self.parts;
-    bool answers = self.answers;
-    [queue addOperationWithBlock:^{
-        NSMutableData *all = [NSMutableData data];
-        for (int i = 0; i < parts; i++) {
-            [all appendBytes:"part" length:4u];
-            [all writeToURL:file atomically:NO];
-            usleep(400000);
-        }
-        if (answers) reader(file, nil);
-    }];
+    (void)folder; (void)options; (void)queue; (void)reader;
 }
 @end
 
-// Asks for one, waits for its end, and returns how long that took.
-static double arrival_of(int parts, bool answers, uint32_t *number) {
-    Promise *promise = [Promise new];
-    promise.parts = parts;
-    promise.answers = answers;
+// The drop ends without it, and without its folder.
+static void check_arrivals(void) {
     NSDate *began = [NSDate date];
-    CHECK(await_files(0u, @[ promise ]));
-    *number = g_arrival_last;
-    while (files_to_come() && began.timeIntervalSinceNow > -30.0) {
+    CHECK(await_promises(0u, @[ [Promise new] ]));
+    UiArrival *arrival = g_arrivals[@(g_arrival_last)];
+    CHECK([NSFileManager.defaultManager fileExistsAtPath:arrival.folder.path]);
+    while (!arrival.over && began.timeIntervalSinceNow > -30.0) {
         [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
     }
-    CHECK(!files_to_come());
-    return -began.timeIntervalSinceNow;
-}
-
-static void check_arrivals(void) {
-    uint32_t number = 0u;
-    // Nothing came: the drop ends, with no file and without its folder.
-    double took = arrival_of(0, false, &number);
-    UiArrival *arrival = g_arrivals[@(number)];
-    CHECK(took >= 0.9 && arrived_parcels(number).length == 0u, "%f", took);
-    CHECK(![NSFileManager.defaultManager fileExistsAtPath:arrival.folder.path]);
-    // One that takes longer than the limit but goes on is waited for.
-    took = arrival_of(6, true, &number);
-    arrival = g_arrivals[@(number)];
-    CHECK(took >= 2.3 && arrival.parcels.count == 1u, "%f", took);
-    NSURL *file = [arrival.folder URLByAppendingPathComponent:@"film.mov"];
-    CHECK([NSData dataWithContentsOfURL:file].length == 24u);
-    [NSFileManager.defaultManager removeItemAtURL:arrival.folder error:NULL];
+    double took = -began.timeIntervalSinceNow;
+    CHECK(arrival.over && took >= 0.9, "%f", took);
+    ParcelHead head;
+    CHECK(arrival.parcels.count == 1u);
+    [arrival.parcels[0] getBytes:&head length:sizeof head];
+    CHECK(head.state == UI_PARCEL_UNREADABLE);
+    CHECK(!g_arrival_root && ![NSFileManager.defaultManager fileExistsAtPath:arrival.folder.path]);
 }
 
 static void check_parcels(void) {

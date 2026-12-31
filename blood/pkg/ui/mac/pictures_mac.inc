@@ -1,11 +1,10 @@
 // Named pictures: painted off the main thread or by a shader, kept while something shows them, and drawn as
 // images. `View.picture` asks for each one in every frame; see `ui_pictures.h` for who paints.
-// `picture_sources_mac.inc` has those that somebody else makes.
 
 #include "ui_pictures.h"
 
 #define PICTURE_BYTES (96u * 1024u * 1024u)
-// Names take memory too, when many of them share their pixels.
+// Small ones take memory too.
 #define PICTURE_COUNT 4096u
 #define PICTURE_SIDE 4096u
 #define PICTURE_SOURCES 32u
@@ -30,7 +29,7 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
 }
 
 @class UiPictures;
-/// What images sample. Pictures that came out equal share one.
+/// What images sample.
 @interface UiPixels : NSObject {
 @public
     id<MTLTexture> texture;
@@ -59,7 +58,7 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
 @public
     uint32_t width, height;
     uint64_t frame;
-    int shader, source;
+    int shader;
     float want[4], drawn[4];
     bool hold, fades, painted;
     /// Since when its place shows empty, up to which frame, and since when it fades in. 0 is not.
@@ -74,10 +73,8 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
     UiPictureLine *line;
     uint32_t until;
     NSString *name;
-    /// Somebody was asked to paint it, and gave the last pixels it gets. A source can give an icon first.
-    bool asked, done;
-    /// For a source.
-    float scale;
+    /// Somebody was asked to paint it.
+    bool asked;
 }
 @end
 @implementation UiPicture
@@ -89,10 +86,6 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
     NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pipelines;
     /// By the number that the pictures of one thing share. The pictures keep them.
     NSMapTable<NSNumber *, UiPictureLine *> *lines;
-    /// By what they show.
-    NSMapTable<NSNumber *, UiPixels *> *shared;
-    /// What this frame still waits for, where pictures must be there.
-    NSMutableArray *waited;
     dispatch_queue_t queue, arrivals;
     uint64_t frame;
     _Atomic uint64_t bytes;
@@ -108,8 +101,6 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
         all = [NSMutableDictionary dictionary];
         pipelines = [NSMutableDictionary dictionary];
         lines = [NSMapTable strongToWeakObjectsMapTable];
-        waited = [NSMutableArray array];
-        shared = [NSMapTable strongToWeakObjectsMapTable];
         arrivals = dispatch_queue_create("blood.ui.pictures.arrivals", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         queue = dispatch_queue_create("blood.ui.pictures", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     }
@@ -133,23 +124,23 @@ static void picture_offer(UiPicture *p) {
     UiPicture *best = line ? line->best : nil;
     if (!line || !p->pixels || best == p) return;
     bool same = best && [best->name isEqualToString:p->name];
-    // After a change the last picture stays until the new one is done, and what was asked for before the change is old.
-    if (best && !same && (!p->done || (line->newest && ![line->newest->name isEqualToString:p->name]))) return;
-    if (best && best->pixels && same && (best->done != p->done ? best->done : best->pixels->bytes > p->pixels->bytes)) return;
+    // What was asked for before the last change is old.
+    if (best && !same && line->newest && ![line->newest->name isEqualToString:p->name]) return;
+    if (best && best->pixels && same && best->pixels->bytes > p->pixels->bytes) return;
     line->best = p;
 }
 
 /// What shows for `p` now, or nil. Under the lock.
 static UiPixels *picture_shown(UiPictures *all, UiPicture *p) {
-    if (p->pixels && p->done) return p->pixels;
+    if (p->pixels) return p->pixels;
     UiPicture *best = p->line ? p->line->best : nil, *other = p->until ? all->all[@(p->until)] : nil;
     // A small one stretched far looks worse than the picture that stands for many.
-    if (best && best != p && best->pixels && (best->done || !p->pixels) && (!p->until || best->width * 2u >= p->width)) {
+    if (best && best != p && best->pixels && (!p->until || best->width * 2u >= p->width)) {
         // It stays as long as something shows it.
         best->frame = MAX(best->frame, p->frame);
         return best->pixels;
     }
-    return p->pixels ?: (other ? other->pixels : nil);
+    return other ? other->pixels : nil;
 }
 
 /// Asks for a frame, now that there is something new to show.
@@ -205,19 +196,7 @@ bool ui_picture_draw(CGContextRef c, CGImageSourceRef source, uint32_t w, uint32
     return true;
 }
 
-/// A bitmap with the image in the file at `path`, or NULL. Nothing of it is run or followed.
-static CGContextRef picture_file(const char *path, uint32_t w, uint32_t h) {
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
-    CGImageSourceRef file = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
-    if (url) CFRelease(url);
-    CGImageRef image = file ? picture_decode(file, w, h) : NULL;
-    if (file) CFRelease(file);
-    CGContextRef c = image ? ui_picture_context_for(image, w, h) : NULL;
-    if (c) picture_fill(c, image, w, h);
-    CGImageRelease(image);
-    return c;
-}
-
+/// An empty bitmap with the origin at the top left, in Display P3 or sRGB.
 static CGContextRef picture_context(uint32_t w, uint32_t h, bool p3) {
     CGColorSpaceRef space = CGColorSpaceCreateWithName(p3 ? kCGColorSpaceDisplayP3 : kCGColorSpaceSRGB);
     CGContextRef c = CGBitmapContextCreate(NULL, w, h, 8, (size_t)w * 4u, space, (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | (CGBitmapInfo)kCGBitmapByteOrder32Little);
@@ -228,11 +207,18 @@ static CGContextRef picture_context(uint32_t w, uint32_t h, bool p3) {
     return c;
 }
 
-CGContextRef ui_picture_context(uint32_t w, uint32_t h) { return picture_context(w, h, false); }
-
-CGContextRef ui_picture_context_for(CGImageRef image, uint32_t w, uint32_t h) {
-    CGColorSpaceRef space = CGImageGetColorSpace(image);
-    return picture_context(w, h, space && CGColorSpaceIsWideGamutRGB(space));
+/// A bitmap with the image in the file at `path`, or NULL. Nothing of it is run or followed.
+static CGContextRef picture_file(const char *path, uint32_t w, uint32_t h) {
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+    CGImageSourceRef file = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
+    if (url) CFRelease(url);
+    CGImageRef image = file ? picture_decode(file, w, h) : NULL;
+    if (file) CFRelease(file);
+    CGColorSpaceRef space = image ? CGImageGetColorSpace(image) : NULL;
+    CGContextRef c = image ? picture_context(w, h, space && CGColorSpaceIsWideGamutRGB(space)) : NULL;
+    if (c) picture_fill(c, image, w, h);
+    CGImageRelease(image);
+    return c;
 }
 
 static bool picture_is_p3(CGContextRef c) { return CGColorSpaceIsWideGamutRGB(CGBitmapContextGetColorSpace(c)); }
@@ -247,7 +233,7 @@ static CGContextRef picture_bitmap(const char *text, uint32_t w, uint32_t h) {
         if (strncmp(text, all[i].prefix, strlen(all[i].prefix)) == 0) paint = all[i].paint;
     }
     if (!paint) return NULL;
-    CGContextRef c = ui_picture_context(w, h);
+    CGContextRef c = picture_context(w, h, false);
     if (!c) return NULL;
     if (paint(c, text, w, h)) return c;
     CGContextRelease(c);
@@ -280,7 +266,6 @@ static void picture_paint(UiMetal *m, UiPicture *p) {
     id<MTLTexture> texture = c ? picture_upload(m->device, c) : nil;
     @synchronized(m->pictures) {
         if (texture) p->pixels = picture_pixels(m->pictures, texture, picture_is_p3(c));
-        p->done = true;
         picture_offer(p);
     }
     CGContextRelease(c);
@@ -299,25 +284,6 @@ static void picture_compile(UiMetal *m, int shader) {
     else @synchronized(m->pictures) { m->pictures->pipelines[@(shader)] = state; }
 }
 
-struct CGImage *ui_metal_picture_image(UiMetal *m, uint32_t number) {
-    if (!m || !m->pictures) return NULL;
-    id<MTLTexture> from = nil;
-    bool p3 = false;
-    @synchronized(m->pictures) {
-        UiPicture *p = m->pictures->all[@(number)];
-        from = p && p->pixels ? p->pixels->texture : nil;
-        p3 = from && p->pixels->p3;
-    }
-    // The pixels of a shader stay on the GPU.
-    if (from.storageMode == MTLStorageModePrivate) return NULL;
-    CGContextRef c = from ? picture_context((uint32_t)from.width, (uint32_t)from.height, p3) : NULL;
-    if (!c) return NULL;
-    [from getBytes:CGBitmapContextGetData(c) bytesPerRow:CGBitmapContextGetBytesPerRow(c) fromRegion:MTLRegionMake2D(0, 0, from.width, from.height) mipmapLevel:0];
-    CGImageRef image = CGBitmapContextCreateImage(c);
-    CGContextRelease(c);
-    return image;
-}
-
 /// Drops what the last frame didn't show, the oldest first, once all of it takes too much memory. It goes on to a bit
 /// less than the limit, so that a long scroll doesn't sort them for every new one.
 static void pictures_trim(UiPictures *all) {
@@ -332,8 +298,6 @@ static void pictures_trim(UiPictures *all) {
         @autoreleasepool { [all->all removeObjectForKey:id]; }
     }
 }
-
-#include "picture_sources_mac.inc"
 
 static bool picture_request(const uint8_t *text, uint32_t len) {
     return len > sizeof(picture_tag) && memcmp(text, picture_tag, sizeof(picture_tag) - 1) == 0;
@@ -362,7 +326,6 @@ static void picture_want(UiMetal *m, const uint8_t *bytes, uint32_t len) {
         p->frame = all->frame;
         p->until = until;
         p->name = name;
-        p->source = picture_source_of(name.UTF8String);
         if (same != 0) {
             p->line = [all->lines objectForKey:@(same)];
             if (!p->line) {
@@ -388,9 +351,7 @@ static void picture_want(UiMetal *m, const uint8_t *bytes, uint32_t len) {
     p->hold = (how & PICTURE_HOLD) != 0;
     p->fades = (how & PICTURE_FADES) != 0;
     memcpy(p->want, n, sizeof(n));
-    if (p->source >= 0) {
-        if (!p->asked || p->scale != m->scale) picture_ask(m, p, name);
-    } else if (p->shader < 0 && !p->asked) {
+    if (p->shader < 0 && !p->asked) {
         p->asked = true;
         picture_later(m, ^{ picture_paint(m, p); });
     }
@@ -409,7 +370,6 @@ static void pictures_collect(UiMetal *m, const IconRun *icons, uint32_t count, c
             picture_want(m, text + run->byte_off, run->byte_len);
         }
     }
-    if (m->pictures) pictures_wait(m->pictures);
 }
 
 /// Lets the shaders draw what changed, ahead of the passes that sample it.
@@ -444,7 +404,7 @@ static void pictures_encode(UiMetal *m, id<MTLCommandBuffer> cb) {
             [enc endEncoding];
             memcpy(p->drawn, p->want, sizeof(p->want));
             p->first = !p->painted;
-            p->painted = p->done = true;
+            p->painted = true;
             p->drawn_in = m->frame_ix;
             picture_offer(p);
             m->pictures_drew = true;

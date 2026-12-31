@@ -63,7 +63,6 @@ static void shell_set_covered(MacShell *s, bool covered) {
     s->covered = covered;
     s->cover_ticked = 0u;
     shell_sync_caret(s);
-    panes_sync_covered(s);
     if (covered) {
         // The display link may have stopped with the display, before a frame could ask for the slow ticks.
         if (s->link_running && !s->link_lingers) covered_tick_later(s);

@@ -112,39 +112,6 @@ _Static_assert(offsetof(TextSpot, at) == 0, "TextSpot.at: offset");
 _Static_assert(offsetof(TextSpot, x) == 4, "TextSpot.x: offset");
 _Static_assert(offsetof(TextSpot, y) == 8, "TextSpot.y: offset");
 
-typedef struct PaneKey {
-    uint32_t mods;
-    uint32_t key;
-} PaneKey;
-_Static_assert(sizeof(PaneKey) == 8, "PaneKey: size");
-_Static_assert(_Alignof(PaneKey) == 4, "PaneKey: align");
-_Static_assert(offsetof(PaneKey, mods) == 0, "PaneKey.mods: offset");
-_Static_assert(offsetof(PaneKey, key) == 4, "PaneKey.key: offset");
-
-typedef struct PaneArea {
-    float x;
-    float y;
-    float w;
-    float h;
-} PaneArea;
-_Static_assert(sizeof(PaneArea) == 16, "PaneArea: size");
-_Static_assert(_Alignof(PaneArea) == 4, "PaneArea: align");
-_Static_assert(offsetof(PaneArea, x) == 0, "PaneArea.x: offset");
-_Static_assert(offsetof(PaneArea, y) == 4, "PaneArea.y: offset");
-_Static_assert(offsetof(PaneArea, w) == 8, "PaneArea.w: offset");
-_Static_assert(offsetof(PaneArea, h) == 12, "PaneArea.h: offset");
-
-typedef struct PanelNews {
-    uint64_t ticket;
-    uint64_t what;
-    uint64_t number;
-} PanelNews;
-_Static_assert(sizeof(PanelNews) == 24, "PanelNews: size");
-_Static_assert(_Alignof(PanelNews) == 8, "PanelNews: align");
-_Static_assert(offsetof(PanelNews, ticket) == 0, "PanelNews.ticket: offset");
-_Static_assert(offsetof(PanelNews, what) == 8, "PanelNews.what: offset");
-_Static_assert(offsetof(PanelNews, number) == 16, "PanelNews.number: offset");
-
 typedef struct FrameReceipt {
     uint64_t seq;
     uint64_t submit_ns;
@@ -161,23 +128,6 @@ _Static_assert(offsetof(FrameReceipt, shown_ns) == 16, "FrameReceipt.shown_ns: o
 _Static_assert(offsetof(FrameReceipt, wait_ns) == 24, "FrameReceipt.wait_ns: offset");
 _Static_assert(offsetof(FrameReceipt, gpu_ns) == 32, "FrameReceipt.gpu_ns: offset");
 _Static_assert(offsetof(FrameReceipt, draws) == 40, "FrameReceipt.draws: offset");
-
-typedef struct LentFile {
-    float x;
-    float y;
-    float w;
-    float h;
-    uint32_t picture;
-    uint32_t path_bytes;
-} LentFile;
-_Static_assert(sizeof(LentFile) == 24, "LentFile: size");
-_Static_assert(_Alignof(LentFile) == 4, "LentFile: align");
-_Static_assert(offsetof(LentFile, x) == 0, "LentFile.x: offset");
-_Static_assert(offsetof(LentFile, y) == 4, "LentFile.y: offset");
-_Static_assert(offsetof(LentFile, w) == 8, "LentFile.w: offset");
-_Static_assert(offsetof(LentFile, h) == 12, "LentFile.h: offset");
-_Static_assert(offsetof(LentFile, picture) == 16, "LentFile.picture: offset");
-_Static_assert(offsetof(LentFile, path_bytes) == 20, "LentFile.path_bytes: offset");
 
 typedef struct ParcelHead {
     uint32_t kind;
@@ -247,7 +197,6 @@ extern uint64_t blood_ui_move_window(uint64_t host);
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 extern uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_ptr, uint64_t ev_len);
 extern uint64_t blood_ui_drain(uint64_t host, HostEvent *ev_ptr, uint64_t ev_len);
-extern uint64_t blood_ui_set_own_keys(uint64_t host, const uint32_t *keys_ptr, uint64_t keys_len);
 extern uint64_t blood_ui_poll_live(uint64_t host, uint64_t wait_ms, HostEvent *ev_ptr, uint64_t ev_len, UiLiveEventFn on_live, uint64_t ctx);
 extern void blood_ui_wait(uint64_t wait_ms);
 extern uint64_t blood_ui_present_frame(uint64_t host, const QuadInst *quads_ptr, uint64_t quads_len, const TriInst *tris_ptr, uint64_t tris_len, const IconRun *icons_ptr, uint64_t icons_len, const TextRun *runs_ptr, uint64_t runs_len, const uint8_t *text_bytes_ptr, uint64_t text_bytes_len, const StrokeInst *strokes_ptr, uint64_t strokes_len, const ImageInst *images_ptr, uint64_t images_len, const ClipRect *clips_ptr, uint64_t clips_len, uint64_t flags);
@@ -270,8 +219,6 @@ extern uint64_t blood_ui_parcels(uint64_t host, uint64_t from, uint8_t *out_ptr,
 extern uint64_t blood_ui_look_at(const uint8_t *paths_ptr, uint64_t paths_len, uint8_t *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_answer_drop(uint64_t host, uint64_t takes);
 extern uint64_t blood_ui_send_parcel(uint64_t host, float x, float y, float w, float h, float radius, const uint8_t *parcel_ptr, uint64_t parcel_len);
-extern uint64_t blood_ui_lend_files(uint64_t host, uint64_t movable, const uint8_t *files_ptr, uint64_t files_len);
-extern uint64_t blood_ui_lent(uint64_t host);
 extern uint64_t blood_ui_save_parcel(uint64_t id, const uint8_t *path_ptr, uint64_t path_len);
 extern uint64_t blood_ui_release_parcel(uint64_t id);
 extern uint64_t blood_ui_refuse_quit(void);

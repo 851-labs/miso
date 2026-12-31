@@ -39,18 +39,6 @@ int main(void) {
         ui_shell_test_layout(layout_named(@"Russian"));
         press(@"?", kVK_ANSI_C, OPT);
         CHECK(g_count == 1u && g_got[0].a == 0x441, "%d", g_got[0].a);
-
-        // A window's own keys come before the menu bar on these layouts too.
-        NSMenu *bar = [[NSMenu alloc] init];
-        NSMenuItem *top = [bar addItemWithTitle:@"File" action:nil keyEquivalent:@""];
-        top.submenu = [[NSMenu alloc] initWithTitle:@"File"];
-        [top.submenu addItemWithTitle:@"One" action:@selector(hash) keyEquivalent:@"1"];
-        NSApp.mainMenu = bar;
-        uint32_t own = 'c' | CMD << 24;
-        CHECK(blood_ui_set_own_keys(g_host, &own, 1u) == 1u);
-        [top.submenu addItemWithTitle:@"C" action:@selector(hash) keyEquivalent:@"c"].target = NSApp;
-        press(@"c", kVK_ANSI_C, CMD);
-        CHECK(g_count == 1u && g_got[0].a == 'c');
         blood_ui_close(g_host);
         puts("ok");
     }

@@ -2,18 +2,23 @@
 #include "metal_mac.m"
 #include "harness.h"
 
-static UiPictureJob g_asked[8];
-static int g_jobs;
-static void ask(UiPictureJob job, const char *name, uint32_t w, uint32_t h, float scale) {
-    (void)name; (void)w; (void)h; (void)scale;
-    CHECK(g_jobs < 8);
-    g_asked[g_jobs++] = job;
+// Each picture of `late:` is painted once `answer` lets it.
+static dispatch_semaphore_t g_begun, g_go;
+static bool late(CGContextRef c, const char *name, uint32_t w, uint32_t h) {
+    (void)c; (void)name; (void)w; (void)h;
+    dispatch_semaphore_signal(g_begun);
+    dispatch_semaphore_wait(g_go, DISPATCH_TIME_FOREVER);
+    return true;
+}
+static void answer(UiMetal *m) {
+    dispatch_semaphore_signal(g_go);
+    dispatch_sync(m->pictures->queue, ^{});
 }
 
 // One frame that asks for one picture. The name takes up what is left of `len` bytes.
 static void frame(UiMetal *m, uint32_t id, uint32_t w, uint32_t h, uint32_t len) {
     char *text = malloc(len + 1u);
-    int head = snprintf(text, len + 1u, "%s%u %u %u 0 0 0 0 0 0 0 late:", picture_tag, id, w, h);
+    int head = snprintf(text, len + 1u, "%s%u %u %u 0 0 0 0 0 0 0 none:", picture_tag, id, w, h);
     CHECK(head > 0 && (uint32_t)head < len);
     memset(text + head, 'x', len - (uint32_t)head);
     IconRun run = { .byte_len = len, .kind = UI_ICON_PREWARM };
@@ -23,18 +28,12 @@ static void frame(UiMetal *m, uint32_t id, uint32_t w, uint32_t h, uint32_t len)
 }
 static bool has(UiMetal *m, uint32_t id) { return m->pictures->all[@(id)] != nil; }
 
-static void answer(UiPictureJob job) {
-    CGContextRef c = ui_picture_context(8, 8);
-    ui_picture_give(job, c);
-    CGContextRelease(c);
-    ui_picture_end(job);
-}
-
 // A frame `ms` after the start that shows the picture `id`, or only another one. How much of it shows, or -1 without pixels.
 static float shown_at(UiMetal *m, uint32_t id, uint64_t ms, bool fades, bool in_sight) {
     char text[100];
     uint32_t asks = in_sight ? id : 99u, texels = 0u;
-    uint32_t len = (uint32_t)snprintf(text, sizeof text, "%s%u 8 8 %u 0 0 0 0 0 0 late:fade", picture_tag, asks, fades ? PICTURE_FADES : 0u);
+    uint32_t len = (uint32_t)snprintf(text, sizeof text, "%s%u 8 8 %u 0 0 0 0 0 0 %s:fade", picture_tag, asks, fades ? PICTURE_FADES : 0u,
+                                      in_sight ? "late" : "none");
     IconRun run = { .byte_len = len, .kind = UI_ICON_PREWARM };
     m->frame_ix++;
     ui_metal_test_set_now_ns(m, (1000u + ms) * NSEC_PER_MSEC);
@@ -49,10 +48,8 @@ static void told(void *ctx) { (void)ctx; g_told++; }
 
 static void check_fades(UiMetal *m) {
     // Late: it fades in, never back, asks for frames meanwhile and then no more.
-    g_jobs = 0;
     CHECK(shown_at(m, 50u, 0u, true, true) < 0.0f && shown_at(m, 50u, 60u, true, true) < 0.0f);
-    answer(g_asked[0]);
-    dispatch_sync(m->pictures->arrivals, ^{});
+    answer(m);
     ui_metal_set_icon_ready_cb(m, told, NULL);
     float last = shown_at(m, 50u, 100u, true, true);
     CHECK(last == 0.0f);
@@ -74,18 +71,17 @@ static void check_fades(UiMetal *m) {
     for (uint32_t i = 0u; i < sizeof rows / sizeof *rows; i++) {
         uint32_t id = 51u + i;
         uint64_t from = 1000u * (i + 1u);
-        g_jobs = 0;
+        while (dispatch_semaphore_wait(g_begun, DISPATCH_TIME_NOW) == 0) {}
         CHECK(shown_at(m, id, from, rows[i].fades, true) < 0.0f);
-        UiPictureJob job = g_asked[0];
+        dispatch_semaphore_wait(g_begun, DISPATCH_TIME_FOREVER);
         if (rows[i].leaves) for (uint64_t k = 1u; k < 4u; k++) (void)shown_at(m, id, from + k, true, false);
-        answer(job);
+        answer(m);
         CHECK(shown_at(m, id, from + rows[i].came_ms, rows[i].fades, true) == 1.0f, "row %u", i);
     }
 }
 
 // Each side of what `solid:` paints is of one color, and it says how often it painted.
 static _Atomic int g_painted;
-static dispatch_semaphore_t g_go;
 static bool solid(CGContextRef c, const char *name, uint32_t w, uint32_t h) {
     if (strstr(name, "slow")) dispatch_semaphore_wait(g_go, DISPATCH_TIME_FOREVER);
     g_painted++;
@@ -108,7 +104,6 @@ static uint32_t width_shown(UiMetal *m, uint32_t number, uint32_t side, uint32_t
     return (uint32_t)shown.width;
 }
 static void check_sizes(UiMetal *m) {
-    g_go = dispatch_semaphore_create(0);
     // The one before shows until the new size is there, and what nobody wants any more is never painted.
     (void)width_shown(m, 60u, 100u, 7u, "solid:slow");
     dispatch_semaphore_signal(g_go);
@@ -126,35 +121,22 @@ static void check_sizes(UiMetal *m) {
     dispatch_sync(m->pictures->queue, ^{});
     CHECK(width_shown(m, 65u, 105u, 7u, "solid:slow") == 105u);
 
-    // An icon that a source gives first doesn't take the place of the thumbnail in another size.
-    g_jobs = 0;
-    CHECK(width_shown(m, 90u, 200u, 8u, "late:a") == 0u);
-    answer(g_asked[0]);
-    CHECK(width_shown(m, 90u, 200u, 8u, "late:a") == 8u);
-    (void)width_shown(m, 91u, 300u, 8u, "late:a");
-    CGContextRef c = ui_picture_context(4, 4);
-    ui_picture_give(g_asked[1], c);
-    CHECK(width_shown(m, 91u, 300u, 8u, "late:a") == 8u);
-    ui_picture_give(g_asked[1], c);
-    ui_picture_end(g_asked[1]);
-    CGContextRelease(c);
-    CHECK(width_shown(m, 91u, 300u, 8u, "late:a") == 4u);
     // The thing changed: the new one takes over, also for sizes that come after it.
-    (void)width_shown(m, 92u, 200u, 8u, "late:b");
-    c = ui_picture_context(6, 6);
-    ui_picture_give(g_asked[2], c);
-    ui_picture_end(g_asked[2]);
-    CGContextRelease(c);
-    CHECK(width_shown(m, 93u, 250u, 8u, "late:b") == 6u);
-    answer(g_asked[3]);
+    CHECK(width_shown(m, 90u, 200u, 7u, "solid:other") == 119u);
+    dispatch_sync(m->pictures->queue, ^{});
+    CHECK(width_shown(m, 90u, 200u, 7u, "solid:other") == 200u);
+    CHECK(width_shown(m, 91u, 250u, 7u, "solid:other") == 200u);
+    dispatch_sync(m->pictures->queue, ^{});
 }
 
-UI_PICTURE_SOURCE(late_source, "late:", ask);
+UI_PICTURE_PAINTER(late_painter, "late:", late);
 UI_PICTURE_PAINTER(solid_painter, "solid:", solid);
 
 int main(void) {
     @autoreleasepool {
         atomic_store(&g_ui_pictures_late, true);
+        g_begun = dispatch_semaphore_create(0);
+        g_go = dispatch_semaphore_create(0);
         UiMetal *m = ui_metal_create(NULL, 8, 8, 1, true);
         CHECK(m);
 
@@ -172,18 +154,6 @@ int main(void) {
             CHECK(has(m, 10u + i) == rows[i].fits, "row %u", i);
         }
 
-        // The window went to another display. The answer for the old one comes late and doesn't count.
-        int before = g_jobs;
-        frame(m, 20u, 8u, 8u, 100u);
-        m->scale = 2.0f;
-        frame(m, 20u, 8u, 8u, 100u);
-        CHECK(g_jobs == before + 2);
-        answer(g_asked[before]);
-        uint32_t texels = 0u;
-        CHECK(!picture_texture(m, 20u, &texels));
-        answer(g_asked[before + 1]);
-        CHECK(picture_texture(m, 20u, &texels));
-
         check_fades(m);
         check_sizes(m);
 
@@ -192,7 +162,7 @@ int main(void) {
         frame(m, 31u, 8u, 8u, 100u);
         atomic_fetch_add(&m->pictures->bytes, 2u * PICTURE_BYTES);
         frame(m, 32u, 8u, 8u, 100u);
-        CHECK(!has(m, 20u) && !has(m, 30u) && has(m, 31u) && has(m, 32u));
+        CHECK(!has(m, 10u) && !has(m, 30u) && has(m, 31u) && has(m, 32u));
 
         // Nobody paints for a renderer that is gone.
         __block bool painted = false;
