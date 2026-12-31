@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- The glass of buttons, bars and panels has a brighter edge of light, as the glass of macOS does, and large glass takes in the colors around it as far as its size says.
 - Panes glide to their new places when you zoom one or show all again, move a divider with a key or make all panes the same size. Do it again on the way and they turn around from where they are.
 - When the command log of Git hides, its lines stay in it until its room is gone. Before, an empty box got smaller.
 - The arrow over a sorted list in the File Explorer turns when you reverse the order, and fades from one column to the next.
