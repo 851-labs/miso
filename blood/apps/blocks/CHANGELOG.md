@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- The sidebar of the File Explorer turns around smoothly when you open or close it again on the way, and glides back to its width when you double-click its edge.
 - Folders in the list of the File Explorer, and its groups, slide open and closed with the files below them.
 - Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
 - The name and the icon of a selected row are as bright as in a menu. What Git ignores stays fainter.
