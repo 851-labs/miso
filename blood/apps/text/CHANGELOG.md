@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The menus of the path over a file look exactly like the Mac’s own: names, icons, check marks, arrows, lines and shortcuts are in the same places, in the same grays, and the shadow is as strong.
 - When you scroll the tabs over the sidebar, the fade and the arrow at an end come and go with the scrolling, and not in one step.
 - Fixed: when something new came into a window that had been still, such as an answer or a changed file, what should have glided to its new place jumped there at once.
 - Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
