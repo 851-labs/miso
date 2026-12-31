@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- Panes glide to their new places when you zoom one or show all again, move a divider with a key or make all panes the same size. Do it again on the way and they turn around from where they are.
 - Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
 - Folders in the list of the File Explorer, and its groups, slide open and closed with the files below them.
 - Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
