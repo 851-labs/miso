@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- When the command log of Git hides, its lines stay in it until its room is gone. Before, an empty box got smaller.
 - The arrow over a sorted list in the File Explorer turns when you reverse the order, and fades from one column to the next.
 - The panel for tags in the File Explorer grows and shrinks smoothly with what you type, and it closes faster, as the other panels and menus that Miso draws do.
 - Fixed: when something new came into a window that had been still, such as an answer or a changed file, what should have glided to its new place jumped there at once.
