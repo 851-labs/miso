@@ -7,6 +7,7 @@
 - The panel that finds files and commands fades out when it closes, and grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter.
 - Fixed: Miso Text could quit unexpectedly when Git answered which files changed.
+- The menus of the path over a file close faster, and so do the panels with a change or with several definitions.
 
 ## 0.4.0 · 2026-12-31
 
