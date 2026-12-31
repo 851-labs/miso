@@ -2,63 +2,35 @@
 /// the chat. It also goes on between the turns of the chat, so whoever has the program keeps this and not the turn.
 namespace miso_code.server.harness
 
-/// Something about one subagent, by the harness's name for it.
-@derive(Eq) pub enum SubagentEvent {
-    /// It got work. `prompt` is empty where the harness doesn't say it.
-    Began { subagent: str, title: str, prompt: str }
-    Did { subagent: str, event: miso_code.shared.conversation.Event }
-}
-priv struct Subagent {
-    /// Claude Code names it by the call that began it, Codex by its thread, and OpenCode by its session.
-    id: str
-    title: str = ""
-    /// Claude Code's name for its work in the background. That stays the same when it gets more work.
-    task_id: str = ""
-    /// The turn of Claude Code waits for it. Then its last message comes only with the end of the call.
-    is_awaited: bool = false
-    /// That message as a notification has it.
-    report: str = ""
-    /// The last text that it wrote.
-    last_text: str = ""
-    adapter: Adapter
-}
+/// Only the part of the chat's harness is in use.
 pub struct SubagentReader {
-    priv subagents: Vec<Subagent> = []
+    priv claude: claude.SubagentReader = claude.SubagentReader.new()
+    priv codex: codex.SubagentReader = codex.SubagentReader.new()
+    priv opencode: opencode.SubagentReader = opencode.SubagentReader.new()
     /// What the chat has in the background, as it was said last.
     priv tasks: Vec<miso_code.shared.conversation.BackgroundTask> = []
 }
 pub fn SubagentReader.new() -> SubagentReader { SubagentReader {} }
 
-priv fn SubagentReader.index_of(r: SubagentReader, id: str) -> Option<u64> {
-    if id.is_empty() { return .None }
-    r.subagents.find_index({ s => s.id == id })
-}
-/// Gives its place. One that is known stays as it is.
-priv fn SubagentReader.add(
-    mut r: SubagentReader, harness: miso_code.shared.conversation.Harness, id: str, title: str, folder: str
-) -> u64 {
-    if r.index_of(id) is .Some(i) { return i }
-    let adapter = Adapter.new(TurnRequest {
-        harness, folder: folder.clone(), session: id.clone(), text: "", is_own_turn: true
-    })
-    adapter.codex.follow_thread(id)
-    r.subagents.push(Subagent { id: id.clone(), title: title.clone(), adapter: move adapter })
-    r.subagents.len() - 1
-}
 /// These are at work since before this reader heard anything.
 pub fn SubagentReader.watch(
     mut r: SubagentReader, harness: miso_code.shared.conversation.Harness, folder: str, running: Vec<(str, str)>
-) { for (id, title) in running { let _ = r.add(harness, id, title, folder) } }
+) {
+    match harness {
+        .Claude => r.claude.watch(folder, running), .Codex => r.codex.watch(folder, running)
+        .OpenCode => r.opencode.watch(folder, running)
+    }
+}
 
 /// `session` is the one of the chat, as one program may have several.
 fn SubagentReader.read_line(
     mut r: SubagentReader, harness: miso_code.shared.conversation.Harness, session: str, folder: str
     n: std.json.DocNode
-    mut w: HarnessOutput
+    mut w: io.HarnessOutput
 ) {
     match harness {
-        .Claude => r.read_claude(n, mut w), .Codex => r.read_codex(session, n, mut w)
-        .OpenCode => r.read_opencode(session, folder, n, mut w)
+        .Claude => r.claude.read_line(n, mut w), .Codex => r.codex.read_line(session, n, mut w)
+        .OpenCode => r.opencode.read_line(session, folder, n, mut w)
     }
     let is_named = w.background_tasks is .None && !r.tasks.is_empty()
         && r.tasks.any({ t => t.subagent != r.subagent_of_task(t) })
@@ -73,147 +45,10 @@ fn SubagentReader.read_line(
 }
 priv fn SubagentReader.subagent_of_task(r: SubagentReader, task: miso_code.shared.conversation.BackgroundTask) -> str {
     if !(task.kind is .Agent) { return "" }
-    // Codex adds the turn, see `CodexBackground`.
+    // Codex adds the turn, see `codex.Background`.
     let id = task.id[0..task.id.find("/") ?? task.id.len()]
-    for s in r.subagents { if s.id == id || s.task_id == id { return s.id.clone() } }
-    ""
+    let found = r.claude.subagent_of_task(id)
+    if found.is_empty() { found = r.codex.subagent_of_task(id) }
+    if found.is_empty() { found = r.opencode.subagent_of_task(id) }
+    found
 }
-priv fn SubagentReader.add_events(mut r: SubagentReader, i: u64, did: HarnessOutput, mut w: HarnessOutput) {
-    for event in did.events {
-        if event is .Text { text, .. } { r.subagents[i].last_text = text.clone() }
-        w.subagent_events.push(.Did { subagent: r.subagents[i].id.clone(), event: event.clone() })
-    }
-}
-
-priv fn SubagentReader.read_claude(mut r: SubagentReader, n: std.json.DocNode, mut w: HarnessOutput) {
-    let kind = text_at(n, "type")
-    if kind == "system" { return r.read_claude_task(n, mut w) }
-    if kind != "assistant" && kind != "user" { return }
-    let parent = text_at(n, "parent_tool_use_id")
-    if !parent.is_empty() {
-        let i = r.add(.Claude, parent, "", "")
-        let did = r.subagents[i].adapter.claude.read_subagent_line(n)
-        r.add_events(i, did, mut w)
-    }
-    // It may start others itself.
-    let .Some(message) = n.get("message") else { return }
-    let .Some(content) = message.get("content") else { return }
-    let all = content.elems()
-    while all.next(content) is .Some(block) {
-        if text_at(block, "type") == "tool_use" && is_claude_subagent_tool(text_at(block, "name")) {
-            let (id, title) = (text_at(block, "id"), text_at(block, "input/description"))
-            let _ = r.add(.Claude, id, title, "")
-            w.subagent_events.push(.Began { subagent: id, title, prompt: text_at(block, "input/prompt") })
-        }
-        if text_at(block, "type") != "tool_result" { continue }
-        let i = r.index_of(text_at(block, "tool_use_id")) ?? continue
-        // One in the background only says here that it began.
-        if n.get("tool_use_result") is .Some(result) {
-            if bool_at(result, "isAsync") {
-                r.subagents[i].is_awaited = false
-                continue
-            }
-            let report = claude_report(result)
-            if !report.is_empty() { r.subagents[i].report = report }
-        }
-        r.add_report(i, mut w)
-        // More work goes to it in the background.
-        r.subagents[i].is_awaited = false
-        r.subagents[i].report = ""
-        r.add_end(i, if bool_at(block, "is_error") { "failed" } else { "completed" }, mut w)
-    }
-}
-priv fn SubagentReader.read_claude_task(mut r: SubagentReader, n: std.json.DocNode, mut w: HarnessOutput) {
-    let (task, call) = (text_at(n, "task_id"), text_at(n, "tool_use_id"))
-    match text_at(n, "subtype") {
-        "task_started" => {
-            if text_at(n, "task_type") != "local_agent" { return }
-            if r.subagents.find_index({ s => s.task_id == task }) is .Some(i) {
-                let (subagent, title) = (r.subagents[i].id.clone(), r.subagents[i].title.clone())
-                return w.subagent_events.push(.Began { subagent, title, prompt: text_at(n, "prompt") })
-            }
-            if r.index_of(call) is .Some(i) {
-                r.subagents[i].task_id = task
-                r.subagents[i].is_awaited = n.get("is_backgrounded") is .Some(_) && !bool_at(n, "is_backgrounded")
-            }
-        }
-        "task_notification" => {
-            let i = r.subagents.find_index({ s => !task.is_empty() && s.task_id == task }) ?? r.index_of(call) ?? return
-            let status = text_at(n, "status")
-            if r.subagents[i].is_awaited && status == "completed" {
-                // The end of the call comes next.
-                r.subagents[i].report = text_at(n, "summary")
-                return
-            }
-            r.add_end(i, status, mut w)
-        }
-        _ => {}
-    }
-}
-/// All texts in the result of the call that began a subagent.
-priv fn claude_report(result: std.json.DocNode) -> str {
-    let .Some(content) = result.get("content") else { return "" }
-    let texts: Vec<str> = []
-    let all = content.elems()
-    while all.next(content) is .Some(block) { if text_at(block, "type") == "text" { texts.push(text_at(block, "text")) } }
-    std.text.join(texts, "\n\n")
-}
-/// Its last message, unless it was heard already.
-priv fn SubagentReader.add_report(mut r: SubagentReader, i: u64, mut w: HarnessOutput) {
-    let s = r.subagents[i]
-    if s.report.is_empty() || s.report == s.last_text { return }
-    let event = miso_code.shared.conversation.Event.Text { id: "${s.id}-report", text: s.report.clone() }
-    w.subagent_events.push(.Did { subagent: s.id.clone(), event })
-    r.subagents[i].last_text = s.report.clone()
-}
-priv fn SubagentReader.add_end(r: SubagentReader, i: u64, status: str, mut w: HarnessOutput) {
-    let event: miso_code.shared.conversation.Event = match status {
-        "completed" => .Finished, "stopped" => .Failed("The subagent was stopped.")
-        _ => .Failed("The subagent ended with an error.")
-    }
-    w.subagent_events.push(.Did { subagent: r.subagents[i].id.clone(), event })
-}
-
-priv fn SubagentReader.read_codex(mut r: SubagentReader, session: str, n: std.json.DocNode, mut w: HarnessOutput) {
-    let .Some(params) = n.get("params") else { return }
-    let (method, thread) = (text_at(n, "method"), text_at(params, "threadId"))
-    let known = r.index_of(thread)
-    if thread.is_empty() || thread != session && known is .None { return }
-    if known is .Some(i) {
-        if method == "turn/started" {
-            w.subagent_events.push(.Began { subagent: thread.clone(), title: r.subagents[i].title.clone(), prompt: "" })
-        }
-        let did = r.subagents[i].adapter.codex.read_line(n)
-        r.add_events(i, did, mut w)
-    }
-    if method == "item/started" && params.get("item") is .Some(item) && text_at(item, "type") == "subAgentActivity"
-        && text_at(item, "kind") == "started" {
-        let (subagent, title) = (text_at(item, "agentThreadId"), codex_subagent_name(item))
-        let _ = r.add(.Codex, subagent, title, "")
-        w.subagent_events.push(.Began { subagent, title, prompt: "" })
-    }
-}
-
-priv fn SubagentReader.read_opencode(
-    mut r: SubagentReader, session: str, folder: str, n: std.json.DocNode, mut w: HarnessOutput
-) {
-    let .Some(data) = n.get("data") else { return }
-    let (what, id) = (text_at(n, "type"), text_at(data, "sessionID"))
-    if what == "session.created" {
-        let parent = text_at(data, "parentID")
-        if parent.is_empty() || parent != session && r.index_of(parent) is .None { return }
-        let _ = r.add(.OpenCode, id, text_at(data, "title"), folder)
-        return
-    }
-    let i = r.index_of(id) ?? return
-    if what == "session.inbox.enqueued" && text_at(data, "item/type") == "user" {
-        let text = text_at(data, "item/payload/text")
-        let prompt = text.strip_prefix(OPENCODE_SUBAGENT_INTRO) ?? text
-        w.subagent_events.push(.Began { subagent: id, title: r.subagents[i].title.clone(), prompt })
-        return
-    }
-    let did = r.subagents[i].adapter.opencode.read_line(n)
-    r.add_events(i, did, mut w)
-}
-/// OpenCode puts this before what the agent asks for.
-priv const OPENCODE_SUBAGENT_INTRO: str = "You are a subagent spawned by another session.\n"
