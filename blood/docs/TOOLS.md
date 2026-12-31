@@ -38,13 +38,31 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 
 `./b test pkg/disk` runs only the tests in that folder, by their namespace. `./b test pkg/disk --callers` adds those of the code that calls it, such as Git and the File Explorer, for minutes: Blood does that by itself for code with tests in the same file. With `-k`, `--exact` or the name of a function, `./b test` leaves everything as Blood has it.
 
-A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Each worktree and each group of `./b test` keeps its own verdicts, so the first run in a new one runs all. They are in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for a worktree where only some ran, and 14 GB after all of them. All worktrees together take at most 60 GB of the disk, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Any command of `./b` deletes the stores of worktrees that are gone.
+A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Blood keeps the verdicts for the path of a checkout, so a new worktree has none. That is why tests run in test folders, see below. What does run in a worktree, such as live tests and builds of apps, is in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for each worktree, and at most 60 GB for all, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Any command of `./b` there deletes the stores of worktrees that are gone.
 
 A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` and the file of the test, that takes the same few steps again: see “Random steps” in [STRUCTURE.md](STRUCTURE.md).
 
 `./b sanitize` runs the tests of each folder with C in it under each sanitizer, one after the other. Of the engine it runs the test files that build small Mac programs, and checks those programs. Run it with the folder or the test file after a change to its C, and as a whole before a release. A failure leaves its whole output in `build`. Tests on virtual time can’t run this way, and it says how many.
 
 `./b style` checks the rules at the start of `tools/style/main.blood`: long lines, open names, who uses whom, whether what these documents name exists, and more. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. It keeps what the compiler said in `build/compiler-answers` until some code changes, so a second run takes a second or two. `./b test tools/style` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example in `tools/style/bad_tests.blood`, and something close to it that is fine in `tools/style/good_tests.blood`. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
+
+## Test folders
+
+In a checkout with several worktrees, `./b check`, `./b style` and ordinary tests don’t run in the worktree but in a few checkouts that all of them share, the test folders in `~/Library/Caches/miso-tests`. They stay where they are, so what one worktree has compiled and tested is there for the next, also for a new one. The check before a push uses them too. The program is `tools/test_folders`.
+
+A run takes a snapshot of the worktree as it is, also with what isn’t committed but without what git ignores, and changes nothing in the worktree. Then it takes a free folder, the one that this worktree had last if it can, and gives it the files of the snapshot and no others. Output, paths and exit code are as if it ran in the worktree. The first line, on stderr, says where it runs. Control-C ends it there too.
+
+A machine takes one run for every 5 cores and 12 GB of memory. The tests of everything, of `apps`, `pkg` or `tools` as a whole, with `--callers`, or of more than four apps and packages wait until they have it alone. When all folders are busy, a run waits: warm that is shorter than to begin with nothing in the worktree. The stores of the test folders take at most 80 GB.
+
+These stay in the worktree: live tests, also those of `--all`, `--tag`, `--update`, `./b style --shrink`, `MISO_REPLAY`, every option of Blood that `tools/test_folders/run_plan.blood` doesn’t name, and all other commands. `MISO_IN_PLACE=1 ./b test pkg/disk` keeps any run there.
+
+**On another Mac.** With this setting the test folders of another Mac are used, in `~/miso-tests` there. `ssh` has to reach it without a question, and it needs git, a network and nothing of Miso: it gets the snapshot and the program, and installs Blood by itself. The setting is only in your checkout, for all its worktrees.
+
+```sh
+git config --local miso.testHost NAME
+```
+
+When it doesn’t answer within a few seconds, breaks off, or has no free folder for half a minute, a line says so and the run is here. When tests of everything run there it doesn’t wait that long. A run that needs the machine alone waits longer. Whatever stays in the worktree also stays on this Mac.
 
 ## Bringing work to main
 
@@ -165,7 +183,7 @@ Each bar is the time since the last frame, up to 120 of them. The lines are one 
 
 The table is the time from frame to frame, our CPU work and the GPU's. A frame is late when it comes more than a refresh after the last one while something moves or while events stream in, as in a scroll or a drag. After a pause, it's late when it answers its event later than a refresh. A pause of the hand isn't a gap.
 
-When the HUD is off, the hooks in the engine are one branch each.
+When the HUD is off, the hooks in the engine are one branch each. `./b pixelbook hud` shows the panel with made-up frames, and has a switch for the real one.
 
 ## Replays
 

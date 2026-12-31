@@ -4,6 +4,7 @@
 - Miso is in early development. Skip compatibility shims and database migrations, but never touch real user data.
 - Bring finished work to main with `./b ship "Title"`: it checks your commits, opens a pull request and merges it. Don't rebase or test again because main moved on. Never push to main itself, never force-push, never skip the hook. When a check fails because of an earlier commit, correct that in your own pull request.
 - An ordinary test uses only made-up layers. One that uses real files, processes, sockets, windows or clocks gets `@tag("live")`, and `./b style` refuses it without. `./b test` leaves live tests out; `--live` runs them, and `--all` both. After a change to a live part, run its live tests by hand.
+- `./b check`, `./b style` and ordinary tests take a snapshot of your worktree and run it in a test folder that all worktrees share: see “Test folders” in `blood/docs/TOOLS.md`. So a new worktree is fast at once, and needs no cache or runner of its own.
 - Before a release of an app and before `./b app APP --install`, run the tests of that app, `./b test apps/APP` and then the same with `--live`. Run all tests, `./b test` or `./b test --all`, only when the person asks.
 - To show a change in an app of `blood`, start your version with `./b APP`. One of a plugin shows in `./b blocks`. See `blood/docs/TOOLS.md`.
 - Add a line to `CHANGELOG.md` of each app where people notice a change. Use the name and the look that they see.

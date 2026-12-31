@@ -130,11 +130,13 @@ struct ClipRect {
     float4 rect;
     float4 radii;
     float4 bend;
+    float4 fade;
 };
-static_assert(sizeof(ClipRect) == 48, "ClipRect: size");
+static_assert(sizeof(ClipRect) == 64, "ClipRect: size");
 static_assert(alignof(ClipRect) == 16, "ClipRect: align");
 static_assert(__builtin_offsetof(ClipRect, rect) == 0, "ClipRect.rect: offset");
 static_assert(__builtin_offsetof(ClipRect, radii) == 16, "ClipRect.radii: offset");
 static_assert(__builtin_offsetof(ClipRect, bend) == 32, "ClipRect.bend: offset");
+static_assert(__builtin_offsetof(ClipRect, fade) == 48, "ClipRect.fade: offset");
 
 #endif

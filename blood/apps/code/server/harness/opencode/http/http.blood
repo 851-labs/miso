@@ -1,0 +1,227 @@
+/// The server of a harness that is asked over HTTP. It is a program of ours on this Mac, so this knows no more of HTTP
+/// than that one needs.
+namespace miso_code.server.harness.opencode.http
+
+pub struct OpenCodeServer {
+    pub port: u16
+    pub password: str
+}
+priv const READ_BYTES: u64 = 65_536
+/// How long an answer may take.
+priv const RESPONSE_TIMEOUT_MS: u64 = 30_000
+priv const STATUS_TIMEOUT: u64 = 504
+priv const MAX_RESPONSE_BYTES: u64 = 67_108_864
+
+/// A password that only this program and the one that it starts know. Other programs could use the server without it.
+pub fn new_password() -> Option<str> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(24) ?? return .None
+    .Some(std.enc.hex_str(bytes))
+}
+
+/// What tells the program which password its server asks for.
+pub fn password_env(password: str) -> str { "OPENCODE_SERVER_PASSWORD=$password" }
+
+pub struct HttpResponse { pub status: u64, pub body: str }
+
+priv fn OpenCodeServer.request_text(
+    s: OpenCodeServer, request: miso_code.server.harness.io.HttpRequest, keeps_alive: bool
+) -> str {
+    let who = std.enc.base64_str(std.bytes.of_str("opencode:${s.password}"), .Standard)
+    let more = if request.body.is_empty() { "" } else { "Content-Type: application/json\r\n" }
+    let how = if keeps_alive { "keep-alive" } else { "close" }
+    let head = "${request.method} ${request.path} HTTP/1.1\r\nHost: 127.0.0.1:${s.port}\r\nAuthorization: Basic $who\r\n"
+    "${head}Connection: $how\r\n${more}Content-Length: ${request.body.len()}\r\n\r\n${request.body}"
+}
+/// Asks, and leaves the answer to be read.
+pub fn OpenCodeServer.start_request(
+    s: OpenCodeServer, request: miso_code.server.harness.io.HttpRequest, keeps_alive: bool
+) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port), .None)?
+    if (try std.sys.Net.send(fd, std.bytes.of_str(s.request_text(request, keeps_alive)))) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+/// Asks and waits for the whole answer.
+pub fn OpenCodeServer.send(s: OpenCodeServer, request: miso_code.server.harness.io.HttpRequest) -> HttpResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let stream = EventStream.new(s.start_request(request, false)?)?
+    defer EventStream.close(move stream)
+    let deadline_ms = worker.now_ms() + RESPONSE_TIMEOUT_MS
+    let body = std.bytes.Bytes.new()
+    while stream.read(mut body, RESPONSE_TIMEOUT_MS * 1_000_000)? {
+        if worker.now_ms() > deadline_ms || body.len() > MAX_RESPONSE_BYTES {
+            return HttpResponse { status: STATUS_TIMEOUT, body: "" }
+        }
+    }
+    HttpResponse { status: stream.decoder.status, body: std.text.from_utf8_lossy(body.view_of()) }
+}
+
+/// Hears everything that is new, from now on.
+pub fn OpenCodeServer.open_events(
+    s: OpenCodeServer
+) -> EventStream needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let request = miso_code.server.harness.io.HttpRequest {
+        method: "GET", path: miso_code.server.harness.opencode.EVENTS_PATH
+    }
+    EventStream.new(s.start_request(request, true)?)?
+}
+/// What a server said of the things that it was asked for. It ends with the first that isn't done.
+pub struct RequestResults {
+    pub outputs: Vec<miso_code.server.harness.io.HarnessOutput> = [], pub outcome: RequestOutcome = .Done
+}
+/// Refused with these words, or without an answer, so that nobody knows.
+pub enum RequestOutcome { Done, Refused(str), NoResponse }
+/// Asks for one after the other, and for what the answers lead to.
+pub fn OpenCodeServer.send_all(
+    s: OpenCodeServer, requests: [miso_code.server.harness.io.HttpRequest]
+    mut adapter: miso_code.server.harness.Adapter
+) -> RequestResults needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = RequestResults {}
+    let left = requests.to_vec()
+    while left.try_remove(0) is .Some(request) {
+        let .Ok(response) = try s.send(request) else {
+            if request.is_optional { continue }
+            out.outcome = .NoResponse
+            break
+        }
+        if response.status >= 400 {
+            if request.is_optional { continue }
+            out.outcome = if response.status == STATUS_TIMEOUT { .NoResponse } else { .Refused(response.body) }
+            break
+        }
+        let w = adapter.read_http_response(request, response.body)
+        // What it leads to comes before the rest.
+        let next = w.http_requests.clone()
+        next.append_move(left)
+        left = move next
+        out.outputs.push(move w)
+    }
+    out
+}
+pub fn unreachable_error(name: str) -> miso_code.server.harness.io.HarnessOutput {
+    miso_code.server.harness.io.HarnessOutput { events: [.Failed("$name doesn’t answer.")] }
+}
+
+/// An answer that is still coming.
+pub struct EventStream {
+    priv fd: std.os.Fd, priv poll: std.sys.Poller, priv unparsed: std.bytes.Bytes, priv decoder: ChunkedDecoder
+}
+pub fn EventStream.new(
+    move fd: std.os.Fd
+) -> EventStream needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = match move try std.sys.Poll.open() {
+        .Ok(poll) => move poll
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let how = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, how)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    EventStream { fd, poll, unparsed: std.bytes.Bytes.new(), decoder: ChunkedDecoder {} }
+}
+pub fn EventStream.close(move e: EventStream) needs { std.sys.Net, std.sys.Poll } {
+    let e = move e
+    // Both are of this program alone, and end with it.
+    let _ = try std.sys.Poll.close(mut e.poll)
+    std.sys.Net.close_quiet(move e.fd)
+}
+/// Adds what has come to `out`, and waits up to `wait_ns` if there is nothing yet. False at the end.
+pub fn EventStream.read(mut e: EventStream, mut out: std.bytes.Bytes, wait_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut e.poll, mut ready, .Some(wait_ns))?
+    if ready.is_empty() { return true }
+    if std.sys.Net.recv_upto(e.fd, mut e.unparsed, READ_BYTES)? == 0 { return false }
+    e.decoder.decode(mut e.unparsed, mut out)
+    !e.decoder.is_complete
+}
+
+/// Takes the pieces of an answer apart.
+pub struct ChunkedDecoder {
+    /// Zero until the head is there.
+    priv status: u64 = 0
+    priv is_complete: bool = false
+    priv is_chunked: bool = false
+    /// How much of the current piece is still to come, or of the whole.
+    priv remaining_bytes: Option<u64> = .None
+}
+pub fn ChunkedDecoder.decode(mut p: ChunkedDecoder, mut raw: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    if p.status == 0 {
+        let end = std.bytes.find(raw, 0, raw.len(), std.bytes.of_str("\r\n\r\n"))
+        if end >= raw.len() { return }
+        p.parse_headers(std.text.lower(std.text.from_utf8_lossy(raw.view_range(0, end))))
+        raw.consume(end + 4)
+    }
+    while !p.is_complete && raw.len() > 0 {
+        if p.remaining_bytes is .Some(left) && left > 0 {
+            let n = std.num.min(left, raw.len())
+            out.push_bytes(raw.view_range(0, n))
+            raw.consume(n)
+            p.remaining_bytes = .Some(left - n)
+            if left == n && !p.is_chunked { p.is_complete = true }
+            continue
+        }
+        if !p.is_chunked {
+            // It goes on until the other side closes.
+            out.push_bytes(raw.view_of())
+            raw.consume(raw.len())
+            return
+        }
+        let end = std.bytes.find_byte(raw, 0, raw.len(), '\n')
+        if end >= raw.len() { return }
+        let line = std.text.from_utf8_lossy(raw.view_range(0, end)).trim()
+        raw.consume(end + 1)
+        // Each piece ends with an empty line.
+        if line.is_empty() { continue }
+        let size = std.num.parse_u64_radix(line, 16) ?? 0
+        p.remaining_bytes = .Some(size)
+        if size == 0 { p.is_complete = true }
+    }
+}
+priv fn ChunkedDecoder.parse_headers(mut p: ChunkedDecoder, head: str) {
+    for line in std.text.lines(head) {
+        if p.status == 0 {
+            let words = std.text.split_whitespace(line)
+            p.status = if words.len() > 1 { std.num.parse_u64_radix(words[1], 10) ?? 500 } else { 500 }
+            continue
+        }
+        if line.starts_with("transfer-encoding:") && line.contains("chunked") { p.is_chunked = true }
+        if (try line.strip_prefix("content-length:")) is .Ok(length) {
+            let size = std.num.parse_u64_radix(length.trim(), 10) ?? 0
+            p.remaining_bytes = .Some(size)
+            if size == 0 { p.is_complete = true }
+        }
+    }
+    if p.status == 204 { p.is_complete = true }
+}
+/// The JSON in the lines of a stream of events. The others only say that it is still there.
+pub fn event_json(line: str) -> Option<str> {
+    .Some(std.text.trim(line.strip_prefix("data:") ?? return .None))
+}
+
+priv fn decode_all(pieces: [str]) -> (u64, str, bool) {
+    let (p, raw, out) = (ChunkedDecoder {}, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for piece in pieces {
+        raw.push_str(piece)
+        p.decode(mut raw, mut out)
+    }
+    (p.status, std.text.from_utf8_lossy(out.view_of()), p.is_complete)
+}
+test "an answer comes out whole, whatever pieces it came in" {
+    let cut = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nda\r\n:\r\nA\r\n0123456789\r\n0\r\n\r\n"
+    assert decode_all([cut.clone()]) == (200, "da\r\n:0123456789", true)
+    let one_by_one = [cut[i..i + 1].clone() for i in 0..cut.len()]
+    assert decode_all(one_by_one) == (200, "da\r\n:0123456789", true)
+    assert decode_all(["HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nno", "pe"]) == (404, "nope", true)
+    assert decode_all(["HTTP/1.1 204 No Content\r\n\r\n"]) == (204, "", true)
+    assert decode_all(["HTTP/1.1 200 OK\r\n\r\nand", " on"]) == (200, "and on", false)
+}
+test "only lines with data are events" {
+    assert event_json("data: {}") == .Some("{}") && event_json(": heartbeat") is .None && event_json("") is .None
+}
