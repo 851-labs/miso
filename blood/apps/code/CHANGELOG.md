@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The sidebar and the inspector turn around smoothly when you open or close them again on the way, also while the inspector grows to the whole window: they go on from where they are, as fast as they were. The line at their edge moves out of the window with them, where it stood a little before the side and then was gone.
+- A terminal beside the conversation keeps its lines while the inspector grows to the whole window or shrinks again, and gets its new size once.
 - Numbers that change in their place don’t push the words beside them anymore, because all digits are equally wide: the seconds of a running step, “Ran 5 commands”, the changed lines in “Changes”, the matches in the find bar and the zoom of a picture.
 - Fixed: images in a conversation and the picture of a video that hasn’t played yet turned empty or black again and again while you dragged the edge of the window, the sidebar or the inspector. Now they stay there, and get sharp once the size rests.
 - The menus of buttons, such as the plus of the message box and “More actions”, open a little further down and to the left, exactly where macOS opens them, and over the button when there is no room under it.
