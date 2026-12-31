@@ -295,7 +295,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/block` | What a tool that fills a pane says to the app around it: its name, commands, toolbar and requests | `kit`, `ui` |
 | `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `text`, `ui`, and `random_tests` in tests |
 | `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `text`, `ui`, and `random_tests` in tests |
-| `pkg/kit` | Our tokens and controls | `abi`, `terminal`, `text`, `ui`, and `appkit` and `random_tests` in tests |
+| `pkg/kit` | Our tokens and controls | `abi`, `terminal`, `text`, `text_rules`, `ui`, and `appkit` and `random_tests` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
 | `pkg/settings/page_icons` | A small tile in colors of its own for each page of the settings of an app | `kit` |
 | `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
