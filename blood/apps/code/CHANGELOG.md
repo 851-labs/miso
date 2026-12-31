@@ -25,6 +25,7 @@
 - Fixed: going from “Keyboard Shortcuts” to another page of the settings left the keys of its fields, such as “⌘N” and “Record Shortcut”, fading over the new page. A page that another one replaces is gone at once, all of it.
 - Fixed: when a page changed by a key while the pointer rested on the title bar, the bar stayed solid after the pointer went down onto the page, until it reached a button.
 - In the settings, “Font Size” shows its unit right after the number, “12 pt”, and the unit moves along as you type or step. It is not part of the text: a click on it puts the caret after the number, and a copy has the number alone.
+- Fixed: the scroll bar of a chat ended above the message box. It now runs from under the toolbar to the bottom of the window, and its thumb reaches the end when you are at the end of the chat.
 
 ## 0.5.0 · 2026-12-30
 
