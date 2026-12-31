@@ -61,11 +61,12 @@ static NSMenuItem *add(NSMenu *m, NSString *title, NSString *symbol, bool icons)
     }
     return i;
 }
-// As the shell of the engine has it (`paint_menu_item`): AppKit has no destructive items, and red is hard to read on blue.
+// As the shell of the engine has it (`paint_menu_item`): AppKit has no red items, and red is hard to read on blue.
 static void paint_red(NSMenuItem *item, bool lit) {
     bool icon = item.image != nil;
-    item.attributedTitle = lit ? nil : [[NSAttributedString alloc] initWithString:item.title attributes:@{
-        NSForegroundColorAttributeName: NSColor.systemRedColor, NSFontAttributeName: [NSFont menuFontOfSize:0] }];
+    item.attributedTitle = [[NSAttributedString alloc] initWithString:item.title attributes:@{
+        NSForegroundColorAttributeName: lit ? NSColor.selectedMenuItemTextColor : NSColor.systemRedColor,
+        NSFontAttributeName: [NSFont menuFontOfSize:0] }];
     if (!icon) return;
     NSImage *image = [NSImage imageWithSystemSymbolName:@"trash" accessibilityDescription:nil];
     item.image = lit ? image : [image imageWithSymbolConfiguration:
@@ -79,6 +80,8 @@ static NSMenu *shortcuts(void) {
     const struct { const char *name; unichar key; NSUInteger mods; } all[] = {
         { "Return", '\r', C }, { "D", 'd', C | S }, { "Left", NSLeftArrowFunctionKey, C | O }, { "1", '1', C },
         { "I", 'i', C | T }, { "Backspace", NSBackspaceCharacter, C }, { "M", 'm', C }, { "Comma", ',', C },
+        { "Delete", NSDeleteFunctionKey, C }, { "Up", NSUpArrowFunctionKey, C }, { "Space", ' ', O }, { "F5", NSF5FunctionKey, 0 },
+        { "F12", NSF12FunctionKey, S },
     };
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
         NSMenuItem *k = add(m, @(all[i].name), nil, false);
