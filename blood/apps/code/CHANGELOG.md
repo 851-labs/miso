@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: after you went from a chat in one folder to a chat in another, Miso Code could keep a core of your Mac fully busy without a pause, and an agent could take longer to begin. Now it rests when there is nothing to do.
 - Fixed: when something new came into a window that had been still, such as an answer or a changed file, what should have glided to its new place jumped there at once.
 - Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
 - Films, pictures and other files that Claude Code sends you are in the conversation, with what it says about them underneath. A film shows its first frame with a play button and plays right there, no wider than the text; “Whole Window” makes it fill the window. A picture opens over the window like any other, and any other file opens in a tab. A film that isn’t there anymore says “Can’t Play”.
