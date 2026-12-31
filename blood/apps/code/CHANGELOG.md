@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: the edges of the sidebar and the inspector couldn’t be dragged where they cross the title bar. Now you can take them at any height.
 - The settings have a new tile for “Chats”: one plain round speech bubble, which stays clear when it is small.
 - The models on the page of a harness begin at the edge of their panel, without an empty space before them.
 - The plus for a new tab is a round button of glass, like the other buttons in the title bar.
