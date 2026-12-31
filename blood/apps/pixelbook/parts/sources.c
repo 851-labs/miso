@@ -59,7 +59,9 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/controls/forms.blood"
 , 0,
-#embed "../sections/galleries.blood"
+#embed "../sections/columns.blood"
+, 0,
+#embed "../sections/gallery.blood"
 , 0,
 #embed "../sections/kit/window/glass.blood"
 , 0,
@@ -87,8 +89,6 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/content/logs.blood"
 , 0,
-#embed "../sections/kit/window/pages.blood"
-, 0,
 #embed "../sections/kit/overlays/palette.blood"
 , 0,
 #embed "../sections/kit/window/panes.blood"
@@ -106,8 +106,6 @@ static const unsigned char all[] = {
 #embed "../sections/kit/controls/segmented.blood"
 , 0,
 #embed "../sections/kit/window/panels.blood"
-, 0,
-#embed "../sections/kit/controls/skeletons.blood"
 , 0,
 #embed "../sections/kit/controls/sliders.blood"
 , 0,
