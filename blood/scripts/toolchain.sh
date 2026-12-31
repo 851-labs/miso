@@ -2,7 +2,7 @@
 # Prints the path of the compiler that workspace.blood names, and first installs it into blood/.toolchain,
 # away from ~/.blood, if it isn't there. The checksum is that version's.
 set -eu
-sha256=cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a
+sha256=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
 root=$(cd "$(dirname "$0")/.." && pwd)
 version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' "$root/workspace.blood")
 if [ -z "$version" ]; then echo "workspace.blood names no toolchain" >&2; exit 1; fi
