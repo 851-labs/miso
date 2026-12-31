@@ -20,3 +20,4 @@ It has no release yet.
 - The terminal, Git and the File Explorer are inside, as plugins. They come and are updated with Miso Blocks and have no windows of their own, and nothing is installed from files any more. A pane that had Miso Code or Miso Text offers the plugins.
 - The rows of a terminal go on under its tabs and are blurred there.
 - The cross that closes a tab and the plus for a new one are bolder.
+- Fixed: tabs that go on past an end of their row fade into whatever is behind them, instead of under a strip of one color.

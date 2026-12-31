@@ -10,6 +10,7 @@
 - The models on the page of a harness begin at the edge of their panel, without an empty space before them.
 - The plus for a new tab is a round button of glass, like the other buttons in the title bar.
 - The symbol of a button fades into the next one when it changes, as from the two pages of “Copy” to the check, or between “Read aloud” and “Stop reading”.
+- Fixed: where the tabs in the title bar went on past an end, a darker rectangle lay over them and stuck out of the round ends. Now the tabs themselves fade out there.
 
 ## 0.6.0 · 2026-12-31
 
