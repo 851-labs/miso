@@ -165,7 +165,7 @@ Each bar is the time since the last frame, up to 120 of them. The lines are one 
 
 The table is the time from frame to frame, our CPU work and the GPU's. A frame is late when it comes more than a refresh after the last one while something moves or while events stream in, as in a scroll or a drag. After a pause, it's late when it answers its event later than a refresh. A pause of the hand isn't a gap.
 
-When the HUD is off, the hooks in the engine are one branch each.
+When the HUD is off, the hooks in the engine are one branch each. `./b pixelbook hud` shows the panel with made-up frames, and has a switch for the real one.
 
 ## Replays
 
