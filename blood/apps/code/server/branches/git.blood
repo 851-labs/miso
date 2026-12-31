@@ -8,12 +8,10 @@ namespace miso_code.server.branches
 
 struct ProjectGit {
     folder: str
-    priv git_path: str
-    /// The environment of the person's terminal, without what is said to git in it.
-    priv env: Vec<str>
+    priv git: safe_git.live.GitProgram
     priv ssh_command: str
     priv settings: Vec<safe_git.Setting>
-    priv read_overrides: Vec<safe_git.ConfigOverride>
+    priv filters: Vec<safe_git.Filter>
 }
 /// Somebody looks at the window meanwhile.
 priv const READ_TIMEOUT_NS: u64 = 4_000_000_000
@@ -28,24 +26,14 @@ priv const CHANGE_CONFIG: [(str, str); 9] = [
     ("core.filesRefLockTimeout", "3000"), ("http.lowSpeedLimit", "1")
 ]
 
-/// Nothing if there is no git, or its settings can't be read.
-fn ProjectGit.open(folder: str, env: [str]) -> Option<ProjectGit> needs { std.sys.Fs, std.sys.Process } {
-    let i = file_names.live.GIT_PATHS.find_index({ p => std.sys.Fs.exists(p) ?? false }) ?? return .None
-    let g = ProjectGit {
-        folder: folder.clone(), git_path: file_names.live.GIT_PATHS[i], env: [], ssh_command: "ssh"
-        settings: [], read_overrides: safe_git.reading_config([])?
-    }
-    for one in env {
-        // One of git's could name another repository.
-        if (try one.strip_prefix("GIT_SSH_COMMAND=")) is .Ok(command) { g.ssh_command = command }
-        if !one.starts_with("GIT_") && !one.starts_with("LC_ALL=") { g.env.push(one.clone()) }
-    }
-    g.env.push("LC_ALL=C")
-    let said = g.read(["config", "--list", "--includes", "--show-scope", "-z"])?
-    g.settings = safe_git.parse_settings(std.bytes.of_str(said))?
-    g.read_overrides = safe_git.reading_config(safe_git.filters(g.settings))?
-    if g.ssh_command == "ssh" && g.setting("core.sshcommand") is .Some(own) { g.ssh_command = own }
-    .Some(move g)
+/// Nothing if there is no git, or its settings can't be read. `env` is that of the person's terminal.
+fn ProjectGit.open(folder: str, env: [str]) -> Option<ProjectGit> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let git = safe_git.live.GitProgram.new(env)
+    let settings = git.read_settings(folder, READ_TIMEOUT_NS) ?? return .None
+    let ssh_command = "ssh"
+    for one in env { if (try one.strip_prefix("GIT_SSH_COMMAND=")) is .Ok(command) { ssh_command = command } }
+    if ssh_command == "ssh" && safe_git.value_of(settings, "core.sshcommand") is .Some(own) { ssh_command = own }
+    .Some(ProjectGit { folder: folder.clone(), git, ssh_command, filters: safe_git.filters(settings), settings })
 }
 fn ProjectGit.setting(g: ProjectGit, key: str) -> Option<str> { safe_git.value_of(g.settings, key) }
 /// The names of the remotes that have an address.
@@ -59,60 +47,48 @@ fn ProjectGit.remotes(g: ProjectGit) -> Vec<str> {
     out
 }
 
-priv fn ProjectGit.run(
-    g: ProjectGit, args: [str], extra_env: [str], overrides: Vec<safe_git.ConfigOverride>, timeout_ns: u64
-) -> Option<std.sys.Output> needs { std.sys.Process } {
-    let cmd = std.sys.command(g.git_path)
-    cmd.args = args.to_vec()
-    cmd.cwd = g.folder.clone()
-    let env = g.env.clone()
-    env.append_cloned(extra_env.to_vec())
-    safe_git.push_overrides(mut env, overrides)
-    cmd.env = .Some(move env)
-    cmd.timeout_ns = timeout_ns
-    // A git that can't be started has no answer.
-    (try std.sys.Process.run_status(cmd)).ok()
-}
 /// What git says, without a change to anything. Nothing if it fails or takes too long.
-fn ProjectGit.read(g: ProjectGit, args: [str]) -> Option<str> needs { std.sys.Process } {
-    let out = g.run(args, safe_git.READ_ONLY_ENV, g.read_overrides, READ_TIMEOUT_NS)?
-    if out.status is .Code { code: 0 } { .Some(out.stdout) } else { .None }
+fn ProjectGit.read(g: ProjectGit, args: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    (try g.git.read_text(g.folder, args, timeout_ns: READ_TIMEOUT_NS, filters: g.filters.clone())).ok()
 }
 /// The same without the line break at its end.
-fn ProjectGit.read_line(g: ProjectGit, args: [str]) -> Option<str> needs { std.sys.Process } {
+fn ProjectGit.read_line(g: ProjectGit, args: [str]) -> Option<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
     .Some(std.text.trim(g.read(args)?))
 }
 /// Whether something isn't committed. It is assumed if finding out takes too long.
-fn ProjectGit.has_local_changes(g: ProjectGit) -> bool needs { std.sys.Process } {
+fn ProjectGit.has_local_changes(g: ProjectGit) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let args = ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=dirty"]
-    let out = g.run(args, safe_git.READ_ONLY_ENV, g.read_overrides, READ_TIMEOUT_NS) ?? return true
-    out.timed_out || !out.stdout.is_empty()
+    match try g.git.read(g.folder, args, timeout_ns: READ_TIMEOUT_NS, filters: g.filters.clone()) {
+        .Ok(said) => !said.is_empty(), .Err(error) => !(error is .Failed(_))
+    }
 }
 
-@derive(Eq) enum GitChangeError { TimedOut, Failed(str) }
 struct GitChangeOptions { extra_env: Vec<str> = [], timeout_ns: u64 = CHECKOUT_TIMEOUT_NS }
 /// Runs git to change something, and gives what it said. An error is all of what it said about that.
 fn ProjectGit.change(
     g: ProjectGit, args: [str], move o: GitChangeOptions = GitChangeOptions {}
-) -> str needs { std.sys.Process } fails { GitChangeError } {
+) -> str needs { std.sys.Fs, std.sys.Process } fails { safe_git.live.GitError } {
     let env = g.change_env()
     env.append_move(o.extra_env)
     let overrides = [safe_git.ConfigOverride { key: c.0.clone(), value: c.1.clone() } for c in CHANGE_CONFIG]
     overrides.push(safe_git.ConfigOverride { key: "http.lowSpeedTime", value: "60" })
-    let out = g.run(args, env, overrides, o.timeout_ns) ?? fail GitChangeError.Failed("Git can’t be started.")
-    if out.timed_out { fail GitChangeError.TimedOut }
-    if !(out.status is .Code { code: 0 }) { fail GitChangeError.Failed(out.stderr) }
-    out.stdout
+    g.git.change(g.folder, args, timeout_ns: o.timeout_ns, env: move env, overrides: move overrides)?
 }
 priv fn ProjectGit.change_env(g: ProjectGit) -> Vec<str> {
     // Another program than `ssh` doesn't know these options.
     let is_ssh = text_rules.file_name(g.ssh_command.split(" ")[0]) == "ssh"
     [
-        "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=false", "SSH_ASKPASS_REQUIRE=never", "GCM_INTERACTIVE=never"
+        "GIT_EDITOR=false", "SSH_ASKPASS_REQUIRE=never", "GCM_INTERACTIVE=never"
         "GIT_ALLOW_PROTOCOL=https:ssh:http:git:file"
         "GIT_SSH_COMMAND=${g.ssh_command}${if is_ssh { " $SSH_OPTIONS" } else { "" }}"
     ]
 }
-fn GitChangeError.error_line(e: GitChangeError) -> str {
-    match e { .TimedOut => "It took too long.", .Failed(said) => safe_git.error_line(said) }
+fn error_line(e: safe_git.live.GitError) -> str {
+    if e is .TimedOut { "It took too long." } else { safe_git.error_line(error_text(e)) }
+}
+/// All that git said. A change has no other errors.
+fn error_text(e: safe_git.live.GitError) -> str {
+    if e is .Failed(said) { said.clone() } else { "Git can’t be started." }
 }
