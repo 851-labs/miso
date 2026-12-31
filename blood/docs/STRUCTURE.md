@@ -26,6 +26,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The files of a project, for Miso Text | `apps/text/shared/project`, and `apps/text/server` for the program that reads and saves them. Its windows are `apps/text/client` |
 | The icons of files, the tiles beside the pages of the settings, the marks of the harnesses and our own symbols | `tools/icons`, which draws them for the packages in `pkg` that have them |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
+| How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
 | The terminal of Miso Text | `apps/text/client/terminal_panel` |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files |
 | Going to where a name comes from in Miso Text, and back | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/symbols` reads the code and knows the answers |
@@ -46,8 +47,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The branches of a project, and the worktrees that new chats work in | `apps/code/server/branches` runs git, asked by `apps/code/server/file_requests/git_requests.blood`. `checkout.blood` in `apps/code/shared/conversation/chats` has the words for it, and `apps/code/client/new_chat` the bar where one chooses |
 | What goes with a deleted chat | `apps/code/server/state/cleanups.blood` waits until its agent is gone and no other chat needs it. `apps/code/server/branches/remove_worktree.blood` deletes the worktree, and `apps/code/server/agent_sessions` what the harness keeps of the conversation |
 | Forks of a chat, going back in it, and turns that run again | `apps/code/server/chats/forks.blood`, and `forks.blood` in `apps/code/shared/conversation` says where one can |
-| What a harness is told and what its words mean, and how it is run | `apps/code/server/harness/claude`, `apps/code/server/harness/codex` and `apps/code/server/harness/opencode`, a package for each, with what they share in `apps/code/server/harness/io`. `apps/code/server/harness` chooses between them and is what the rest uses. A turn is in `apps/code/server/turns`: `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness_discovery`, newer versions of it in `apps/code/server/harness_updates`, and what all of them know together is in `apps/code/server/state` |
+| What a harness is told and what its words mean, and how it is run | `apps/code/server/harness/claude`, `apps/code/server/harness/codex` and `apps/code/server/harness/opencode`, a package for each, with what they share in `apps/code/server/harness/io`. `apps/code/server/harness` chooses between them and is what the rest uses. A turn is in `apps/code/server/turns`: `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness/discovery`, newer versions of it in `apps/code/server/harness/updater`, and what all of them know together is in `apps/code/server/state` |
 | A control, a color, a font size | `pkg/kit` |
+| Markdown and blocks of code as they are drawn, selected and copied | `pkg/markdown`, and `pkg/text` for what reads them |
 | A chart, a sparkline, or the strip of bars in the frame HUD | `pkg/charts` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
 | The view of changes in files, and patches | `pkg/diff` |
@@ -288,7 +290,7 @@ A package uses only those below it, and a folder in a package only those after i
 |---|---|---|
 | `pkg/dev_tools` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `charts`, `kit`, `ui` |
 | `pkg/charts` | Lines, areas and bars on an axis, sparklines, and a history of thin bars | `kit`, `ui` |
-| `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
+| `pkg/brand_icons` | An icon for each company and tool that Miso works with, from their logos | `kit`, `ui` |
 | `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
 | `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
 | `pkg/file_icons` | The sets of icons that a person can choose for files and folders | `pierre_icons`, `material_icons`, `kit` |
@@ -297,13 +299,15 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/block` | What a tool that fills a pane says to the app around it: its name, commands, toolbar and requests | `kit`, `ui` |
 | `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `text`, `ui`, and `random_tests` in tests |
 | `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `text`, `ui`, and `random_tests` in tests |
-| `pkg/kit` | Our tokens and controls | `abi`, `terminal`, `text`, `text_rules`, `ui`, and `appkit` and `random_tests` in tests |
+| `pkg/terminal/view` | Draws the screen of a terminal, and turns keys, the mouse and the clipboard into what its program reads | `terminal`, `kit`, `ui`, and `random_tests` in tests |
+| `pkg/markdown` | Markdown, plain words and code as they are drawn, selected and copied | `kit`, `text`, `text_rules`, `ui`, and `random_tests` in tests |
+| `pkg/kit` | Our tokens and controls | `abi`, `text`, `ui`, and `appkit` and `random_tests` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
 | `pkg/settings/page_icons` | A small tile in colors of its own for each page of the settings of an app | `kit` |
 | `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
 | `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `private_files`, `core`, `disk`, `settings` |
 | `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.wire_tests` in tests |
-| `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `shell.sessions`, `terminal`, `kit`, `ui`, `text_rules` |
+| `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `shell.sessions`, `terminal`, `terminal.view`, `kit`, `ui`, `text_rules` |
 | `pkg/shell/live` | Those programs on this Mac, and what they say over a connection | `shell`, `worker`, `remote` |
 | `pkg/shell/sessions` | Shells that a server keeps for windows that come and go: their requests, the messages of the server, and what is on each screen | `core`, `shell`, `terminal`, `remote.wire_tests` in tests |
 | `pkg/shell/client` | The client of an app for them | `core`, `shell`, `shell.sessions`, `worker`, `remote`, `terminal` in tests |
@@ -347,7 +351,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |
-| `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `tab_bar`, `bars`, `panels`, `viewer`, `video`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
+| `pkg/kit` | `testing`, `dock`, `panes`, `navigation`, `tab_bar`, `bars`, `viewer`, `video`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
 
 In `apps/blocks/plugins/file-explorer/client/layouts` and `pkg/kit` a folder is a namespace too, such as `file_explorer.client.layouts.grid` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
 
