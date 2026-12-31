@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The settings have a new tile for “Chats”: one round speech bubble with two lines in it, which stays clear when it is small.
 - The models on the page of a harness begin at the edge of their panel, without an empty space before them.
 - The plus for a new tab is a round button of glass, like the other buttons in the title bar.
 
