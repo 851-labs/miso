@@ -19,6 +19,7 @@
 - The title bar turns solid while the pointer is on it, as in other Mac apps, also before anything scrolled under it. It stays so while you go over its buttons and tabs. The conversation and the inspector each have their own part.
 - A command in a conversation says what it was for, in the words of the agent: “Built and opened the app” instead of its first words. Without such words a short command shows as before, but without the folder it changes to, and a long one is “Ran a command”. Open the line to read the whole command above its output. What the agent only does for itself, such as updates of its plan, no longer counts in the summary of a group.
 - Find in a file (Command-F) looks and works as in Miso Text: a rounded bar of glass floats over the end of the first lines, and the text no longer moves down for it. A match that you go to never stays behind the bar if the text can scroll.
+- “Record Shortcut” in the keys of the settings is a little larger and easier to read.
 
 ## 0.5.0 · 2026-12-30
 
