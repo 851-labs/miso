@@ -35,7 +35,7 @@ nobody knows whether the agent has it, the turn fails and the person decides.
 
 ## Updates
 
-`miso_code.server.harness_updates` looks every 4 hours, and when a person asks, whether a harness has a newer version. It
+`miso_code.server.harness.updater` looks every 4 hours, and when a person asks, whether a harness has a newer version. It
 never installs one by itself. Where the program is says how it was installed: Homebrew updates its own packages, and
 any other harness updates itself with its own command.
 

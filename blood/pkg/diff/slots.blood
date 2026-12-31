@@ -1,4 +1,5 @@
-/// Room under a line for something of the owner's, such as comments. Its height comes from what is drawn in it.
+/// Room under a line for something of the owner's, such as comments. Its height comes from what is drawn in it. It
+/// opens and closes by a glide, as files do, and follows what is in it as a panel follows what is typed.
 namespace diff
 
 /// A place under a line, over the whole width. `line` is an index of the file's `lines`, and `id` is the owner's.
@@ -8,6 +9,13 @@ namespace diff
 priv const DEFAULT_SLOT_HEIGHT: f32 = 80.0
 /// The scroller on the right stays free.
 priv const SCROLLBAR_WIDTH: f32 = 14.0
+
+/// What was drawn in a slot. In another width its height is another too.
+@derive(Copy, Eq) struct SlotSize { w: f32, h: f32 }
+/// Why the height of a slot changes: it comes or goes, or what is in it got another height.
+@derive(Copy, Eq) enum SlotMotionKind { Opens, Closes, Follows }
+/// A slot whose height changes, of which `shown` points are to be seen.
+struct SlotMotion { id: str, kind: SlotMotionKind, shown: f32, height: ui.motion.Track }
 
 /// The slot that is drawn wherever it is, since what isn't drawn loses the keyboard. Until something in it has the
 /// keyboard, `has_keyboard` is false and it is one that `show_slot` opened for it.
@@ -33,13 +41,98 @@ fn State.set_slot_focus(mut s: State, id: str, has: bool) {
 
 /// Shows these slots and no others. The lines in sight stay where they are, and a line that was folded away shows
 /// with those around it. Other files take the slots away, since their lines are others.
+///
+/// One in sight opens and closes by a glide. So go on drawing what was in one that goes for as long as `has_slot`
+/// says so. Nothing in it can be pressed any more.
 pub fn State.set_slots(mut s: State, move slots: Vec<Slot>, now: u64) {
-    let tall = std.BTreeMap.new<str, f32>()
-    for q in slots { if s.slot_heights.get_cloned(q.id) is .Some(h) { tall.insert(q.id.clone(), h) } }
-    s.slot_heights = move tall
-    s.slots = [q.clone() for q in slots if q.file < s.files.len() && q.line < s.files[q.file].file.lines.len()]
+    let down = s.scroll_y.offset(now)
+    let next = [q.clone() for q in slots if q.file < s.files.len() && q.line < s.files[q.file].file.lines.len()]
+    for i in 0..next.len() {
+        let id = next[i].id
+        if s.slots.any({ q => q.id == id }) {
+            if s.is_slot_closing(id) { s.animate_slot(id, .Opens, 0.0, now) }
+        } else if s.frame.is_animated { s.animate_slot(id, .Opens, 0.0, now) }
+    }
+    for i in 0..s.slots.len() {
+        let id = s.slots[i].id.clone()
+        if next.any({ q => q.id == id }) || !s.frame.is_animated || !s.is_slot_in_sight(id, down) { continue }
+        s.animate_slot(id, .Closes, s.slot_size(id).h, now)
+        // It keeps its place among those of its line.
+        let before = if i == 0 { Option<u64>.None } else { next.find_index({ q => q.id == s.slots[i - 1].id }) }
+        let at = if before is .Some(k) { k + 1 } else { 0 }
+        next.insert(at, s.slots[i].clone()) catch { std.NotFound { .. } => continue }
+    }
+    s.slots = move next
+    s.forget_slots()
     for i in 0..s.slots.len() { s.uncover(s.slots[i].file, s.slots[i].line) }
+    s.rebuild_rows_at(down)
+    // One out of sight is there at once.
+    let moving = s.slot_motions.len()
+    s.slot_motions = [m.clone() for m in s.slot_motions if m.kind is .Closes || s.is_slot_in_sight(m.id, down)]
+    if s.slot_motions.len() != moving { s.update_slot_heights(now) }
+}
+/// Whether a slot is there, also one on its way out.
+pub fn State.has_slot(s: State, id: str) -> bool { s.slots.any({ q => q.id == id }) }
+priv fn State.is_slot_closing(s: State, id: str) -> bool {
+    s.slot_motions.any({ m => m.kind is .Closes && m.id == id })
+}
+priv fn State.is_slot_in_sight(s: State, id: str, down: f32) -> bool {
+    s.row_of_slot(id) is .Some(row) && s.heights.top(row) < down + s.frame.h && s.heights.top(row + 1) > down
+}
+/// Forgets what was about slots that are gone.
+priv fn State.forget_slots(mut s: State) {
+    let sizes = std.BTreeMap.new<str, SlotSize>()
+    for q in s.slots { if s.slot_sizes.get_cloned(q.id) is .Some(size) { sizes.insert(q.id.clone(), size) } }
+    s.slot_sizes = move sizes
+    s.slot_motions = [m.clone() for m in s.slot_motions if s.has_slot(m.id)]
+}
+
+/// Moves a slot on to the height it gets, from where it is and as fast as it was, or from `from` if it rests.
+priv fn State.animate_slot(mut s: State, id: str, kind: SlotMotionKind, from: f32, now: u64) {
+    let i = s.slot_motions.find_index({ m => m.id == id }) ?? s.slot_motions.len()
+    if i == s.slot_motions.len() {
+        let height = ui.motion.Track.rest(from)
+        s.slot_motions.push(SlotMotion { id: id.clone(), kind, shown: from, height: move height })
+    }
+    let to = if kind is .Closes { 0.0 } else { s.slot_size(id).h }
+    // One that still opens goes on so when it hears how tall it gets.
+    if !(kind is .Follows) { s.slot_motions[i].kind = kind }
+    if s.slot_motions[i].kind is .Follows {
+        kit.follow_typed(mut s.slot_motions[i].height, to, now)
+    } else { s.slot_motions[i].height.retarget(to, s.frame.opening, now) }
+    s.slot_motions[i].shown = std.num.max(s.slot_motions[i].height.sample(now).x, 0.0)
+}
+/// Moves them on to `now`.
+fn State.step_slot_motions(mut s: State, now: u64) {
+    if s.slot_motions.is_empty() { return }
+    let closed = false
+    for m in mut s.slot_motions {
+        m.shown = std.num.max(m.height.sample(now).x, 0.0)
+        let to = m.height.target()
+        if m.height.is_active(now) && (m.shown - to).abs() > SETTLED { continue }
+        m.height.snap(to)
+        m.shown = to
+        if m.kind is .Closes { closed = true }
+    }
+    if !closed {
+        s.slot_motions = [m.clone() for m in s.slot_motions if m.height.is_active(now)]
+        return s.update_slot_heights(now)
+    }
+    let gone = [m.id.clone() for m in s.slot_motions if m.kind is .Closes && !m.height.is_active(now)]
+    s.slots.retain { q => !gone.contains(q.id) }
+    s.forget_slots()
+    s.slot_motions = [m.clone() for m in s.slot_motions if m.height.is_active(now)]
+    // The pointer is still where it was.
+    let hover = s.hover
     s.rebuild_rows_at(s.scroll_y.offset(now))
+    s.hover = hover
+}
+/// Puts them all where they are going.
+fn State.end_slot_motions(mut s: State) {
+    let gone = [m.id.clone() for m in s.slot_motions if m.kind is .Closes]
+    s.slot_motions = []
+    s.slots.retain { q => !gone.contains(q.id) }
+    s.forget_slots()
 }
 /// Takes a line and some around it out of its fold.
 priv fn State.uncover(mut s: State, file: u64, line: u64) {
@@ -59,23 +152,50 @@ priv fn State.uncover(mut s: State, file: u64, line: u64) {
     s.files[file].folds = move folds
 }
 
-fn State.slot_height(s: State, slot: u64) -> f32 { s.slot_heights.get_cloned(s.slots[slot].id) ?? DEFAULT_SLOT_HEIGHT }
-/// A slot was laid out, and is `h` tall.
-fn State.set_slot_height(mut s: State, id: str, h: f32, now: u64) {
-    if !s.slots.any({ q => q.id == id }) { return }
-    s.slot_heights.insert(id.clone(), h)
+priv fn State.slot_size(s: State, id: str) -> SlotSize {
+    s.slot_sizes.get_cloned(id) ?? SlotSize { w: 0.0, h: DEFAULT_SLOT_HEIGHT }
+}
+/// How tall a slot is now.
+fn State.slot_height(s: State, slot: u64) -> f32 {
+    let id = s.slots[slot].id
+    for m in s.slot_motions { if m.id == id { return m.shown } }
+    s.slot_size(id).h
+}
+/// How tall it is once it is open.
+fn State.full_slot_height(s: State, slot: u64) -> f32 { s.slot_size(s.slots[slot].id).h }
+/// How far the rows go for scrolling. What still opens counts as open, so that all of it can be brought into sight.
+fn State.scroll_height(s: State) -> f32 {
+    let h = s.heights.total()
+    for m in s.slot_motions { h += std.num.max(m.height.target() - m.shown, 0.0) }
+    h
+}
+/// What is in a slot was laid out.
+fn State.set_slot_size(mut s: State, id: str, size: SlotSize, now: u64) {
+    if !s.has_slot(id) || s.is_slot_closing(id) { return }
+    let was = s.slot_sizes.get_cloned(id)
+    s.slot_sizes.insert(id.clone(), size)
+    // What only has another width, or shows for the first time, is as tall as it is at once.
+    if s.slot_motions.any({ m => m.id == id }) {
+        s.animate_slot(id, .Follows, size.h, now)
+    } else if was is .Some(last) && last.w == size.w && s.frame.is_animated {
+        s.animate_slot(id, .Follows, last.h, now)
+    }
+    s.update_slot_heights(now)
+    // One that was just opened shows all of itself.
+    if s.focused_slot is .Some(k) && k.id == id && !k.has_keyboard && s.row_of_slot(id) is .Some(row) {
+        s.show_row(row, now)
+    }
+}
+/// Gives the slots the room they have now. The lines in sight stay where they are.
+priv fn State.update_slot_heights(mut s: State, now: u64) {
     let anchor = s.anchor(s.scroll_y.offset(now))
     let was = s.heights.top(anchor)
     for i in 0..s.rows.len() {
         if s.rows[i].kind is .Slot(k) { s.full_heights[i] = s.slot_height(k.to_u64()) }
     }
     s.update_heights()
-    s.scroll_y.content_len = s.heights.total()
+    s.scroll_y.content_len = s.scroll_height()
     s.scroll_y.shift_by(s.heights.top(anchor) - was)
-    // One that was just opened shows all of itself.
-    if s.focused_slot is .Some(k) && k.id == id && !k.has_keyboard && s.row_of_slot(id) is .Some(row) {
-        s.show_row(row, now)
-    }
 }
 
 /// What a slot is drawn in.
@@ -133,13 +253,26 @@ pub fn State.close_slot<M>(
     }
     v.skip_tab()
     v.keep_focus()
+    let is_closing = s.is_slot_closing(s.slots[i].id)
+    if is_closing {
+        // Nothing in it hears the pointer any more.
+        let cover = v.open_stack("cover", ui.Box { w: .Fill, h: .Fill })
+        v.end(move cover)
+        v.on_input { move e =>
+            if s.wheel(e) is .Some(m) { .Send(send(move m)) } else if e.kind is .Wheel { .. } { .Pass } else { .Take }
+        }
+        v.skip_tab()
+        v.keep_focus()
+    }
     v.end(move box)
+    if is_closing { v.decorative() }
     let has = v.focus_within(own)
     let had = s.focused_slot is .Some(k) && k.id == s.slots[i].id && k.has_keyboard
+    if is_closing && has { v.tell(send(.ReleaseSlotFocus)) }
     if has != had { v.tell(send(.SlotFocusChanged { id: s.slots[i].id.clone(), has })) }
     let .Some(place) = v.place_of(id) else { return }
-    let h = place.rect.h
-    if h > 0.0 && (s.slot_heights.get_cloned(s.slots[i].id) ?? 0.0) != h {
-        v.tell(send(.SlotResized { id: s.slots[i].id.clone(), h }))
+    let size = SlotSize { w: place.rect.w, h: place.rect.h }
+    if size.h > 0.0 && !is_closing && s.slot_sizes.get_cloned(s.slots[i].id) != .Some(size) {
+        v.tell(send(.SlotResized { id: s.slots[i].id.clone(), size }))
     }
 }
