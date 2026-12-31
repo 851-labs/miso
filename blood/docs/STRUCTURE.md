@@ -70,6 +70,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | A plugin in a pane, which is another process | `apps/blocks/client/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
 | A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
+| A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, and `pkg/ui/window/surface_views.blood` for where the shell puts them |
 
 An app that works with files, programs or the network has two ends, and a folder for each:
 
@@ -311,6 +312,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/file_clipboard` | Files on the clipboard: what an app can ask of it | nothing |
 | `pkg/file_clipboard/live` | The clipboard of this Mac | `file_clipboard` |
 | `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |
+| `pkg/web_view` | Pages of the web in WebKit for the tabs of an app: what the app keeps of one, and the loop of the window that brings it to WebKit | `kit`, `ui` |
 | `pkg/updates` | New versions of an app: which releases there are, and what is said about them | nothing |
 | `pkg/updates/live` | Finds, downloads and checks a new version on GitHub, and puts it in the place of the app | `updates`, `worker`, `private_files` |
 | `pkg/updates/notice` | What an app says about them: the command, the button and the answers | `updates`, `ui` |
