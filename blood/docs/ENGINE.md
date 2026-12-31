@@ -233,6 +233,8 @@ Small additions in upstream's files, which apps or our own files use:
 - A binding can hear a key before what has the keyboard (`View.key_first`, `View.any_key`), or keep every key in the window (`View.hold_keys`). `KeyTurn` says which.
 - A window can be one without minimizing and tabs, as for Settings (`WINDOW_AUXILIARY`).
 - Of the boxes with the same `Style.exit_group`, one that left goes at once while another is here, so that a menu doesn't fade over the next one.
+- Only what left by itself fades out (`departure` in `slab/motion.blood`). When a node's parent went too, the topmost node that left decides for all that was in it: with `fade_exit` everything fades along with it, without it everything goes in the same frame. An overlay leaves as a layer of its own, and what is in a box that hands on its shared tag rides along as before. A ghost goes at once when the node it was in does (`Shown.ghost_owner`). Upstream fades every node with `fade_exit`, also those of a page that another one replaced, which left the words of its fields over the new page. `fade_enter` already worked so: a node fades in only under a parent that was there.
+- What is under a pointer that rests is looked up again in every frame that lays content out, not only after a scroll or a slide, so that `View.hover_within` is right in the frame after a page changed under it. `Scene.exiting_count` says how many nodes still fade out, for tests.
 - `View.drop_memos` forgets every row that `col_rev` and `row_rev` kept.
 - Scrolling past the end gives way as `NSScrollView` does for a trackpad (`RUBBER` is 0.075), not as UIKit does for a finger.
 
