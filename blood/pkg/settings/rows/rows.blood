@@ -9,7 +9,14 @@ namespace settings.rows
 pub enum Msg {
     /// For the setting with this id.
     Switch(str, bool), Number(str, kit.NumberMsg), OpenMenu(str), Choose(str, str)
+    /// For what has the second id in the `SwitchList` with the first.
+    SwitchOption(str, str, bool)
+    /// For the tooltips of the rows.
+    Tooltip(kit.TooltipMsg)
 }
+/// Why the last that is on in a `SwitchList` can't be switched off.
+pub const LAST_ON_REASON: str = "At least one stays on."
+priv const SPINNER_SIZE: f32 = 16.0
 
 pub struct Rows {
     /// The numbers with the text that is being typed.
@@ -17,6 +24,10 @@ pub struct Rows {
     priv symbols: Vec<(str, kit.Symbol)> = []
     /// What there is now for the settings that are open, by their ids.
     priv extra_options: Vec<(str, Vec<settings.ChoiceOption>)> = []
+    /// What a `SwitchList` says while it has nothing, by its id, and whether something goes on meanwhile.
+    priv empty_notes: Vec<(str, str, bool)> = []
+    /// The window draws them over everything, with `kit.tooltip_layer`.
+    pub tooltips: kit.TooltipState = kit.TooltipState.new()
 }
 pub fn Rows.new() -> Rows { Rows {} }
 /// With symbols before the titles of some settings, by their ids.
@@ -26,10 +37,28 @@ pub fn Rows.set_options(mut r: Rows, id: str, move options: Vec<settings.ChoiceO
     r.extra_options.retain { o => o.0 != id }
     r.extra_options.push((id.clone(), move options))
 }
+/// What a `SwitchList` says while the app offers nothing for it, such as that it is loading. Without a text it has no
+/// section then.
+pub fn Rows.set_empty_note(mut r: Rows, id: str, text: str, is_busy: bool) {
+    r.empty_notes.retain { n => n.0 != id }
+    if !text.is_empty() { r.empty_notes.push((id.clone(), text.clone(), is_busy)) }
+}
+/// Those of the app take the place of the setting's own with the same id, such as its default with another title.
 priv fn Rows.options(r: Rows, e: settings.Setting) -> Vec<settings.ChoiceOption> {
-    let all = e.options()
-    for o in r.extra_options { if o.0 == e.id { all.append_cloned(o.1) } }
+    let extra: Vec<settings.ChoiceOption> = []
+    for o in r.extra_options { if o.0 == e.id { extra.append_cloned(o.1) } }
+    let all: Vec<settings.ChoiceOption> = []
+    for own in e.options() { all.push(extra.find({ o => o.id == own.id }) ?? own.clone()) }
+    for o in extra { if !all.any({ a => a.id == o.id }) { all.push(o.clone()) } }
     all
+}
+/// Whether the search finds the setting, or of a `SwitchList` something in it.
+pub fn Rows.matches(r: Rows, e: settings.Setting, query: str) -> bool {
+    e.matches(query) || e.kind is .SwitchList && r.options(e).any({ o => option_matches(o, query) })
+}
+priv fn option_matches(o: settings.ChoiceOption, query: str) -> bool {
+    let all = std.text.lower("${o.title} ${o.id} ${o.section}")
+    std.text.split_whitespace(std.text.lower(query)).all({ word => all.contains(word) })
 }
 priv fn Rows.display_text(r: Rows, e: settings.Setting, value: settings.Value) -> str {
     for p in r.options(e) { if value == .Text(p.id.clone()) { return p.title.clone() } }
@@ -58,6 +87,8 @@ pub fn Rows.on(
         .Switch(id, on) => return .Some(settings.Change { key: move id, new_value: .Some(.Switch(on)) })
         .Choose(id, word) => return .Some(settings.Change { key: move id, new_value: .Some(.Text(move word)) })
         .Number(id, m) => return r.on_number(all, id, move m, mut cmds)
+        .SwitchOption(id, option, on) => return r.on_switch_option(all, id, option, on)
+        .Tooltip(m) => r.tooltips.on(m, mut cmds) { move m => .Tooltip(move m) }
         .OpenMenu(id) => if all.entry(id) is .Some(e) && e.kind is .Choice { .. } | .OpenChoice { .. } {
             let now = all.value_in(.User, id)
             let m = ui.Menu.new<Msg>()
@@ -69,6 +100,21 @@ pub fn Rows.on(
         }
     }
     .None
+}
+/// The ids of those that are off, also of those that aren't offered now. The last one that is on stays on.
+priv fn Rows.on_switch_option(
+    r: Rows, all: settings.Settings, id: str, option: str, on: bool
+) -> Option<settings.Change> {
+    let e = all.entry(id)?
+    let .TextList(off) = all.value_in(.User, id) else { return .None }
+    let off = off.clone()
+    if on {
+        off.retain { o => o != option }
+    } else {
+        if !r.options(e).any({ o => o.id != option && !off.contains(o.id) }) || off.contains(option) { return .None }
+        off.push(option.clone())
+    }
+    .Some(settings.Change { key: id.clone(), new_value: .Some(.TextList(move off)) })
 }
 priv fn Rows.on_number(
     mut r: Rows, all: settings.Settings, id: str, move m: kit.NumberMsg, mut cmds: ui.Cmds<Msg>
@@ -96,16 +142,78 @@ pub fn Rows.draw_group(
     kit.form_group(mut v, "group", group, "", w, p) { mut v => r.draw_entries(all, indexes, w, p, mut v) }
 }
 /// The settings `indexes` of a page: each section on a panel of its own under its title, in the order of its first
-/// setting, and those without one under `title` unless that is empty.
+/// setting, and those without one under `title` unless that is empty. A `SwitchList` has panels of its own, with only
+/// what `query` finds unless that finds the setting itself.
 pub fn Rows.draw_sections(
-    r: Rows, all: settings.Settings, title: str, indexes: Vec<u64>, w: f32, p: kit.Palette, mut v: ui.View<Msg>
+    r: Rows, all: settings.Settings, title: str, indexes: Vec<u64>, query: str, w: f32
+    p: kit.Palette, mut v: ui.View<Msg>
 ) {
     for s in settings.sections(all.entries(), indexes) {
-        if s.0.is_empty() {
-            r.draw_group(all, title, s.1, w, p, mut v)
-            continue
+        let plain = [i for i in s.1 if !(all.entries()[i].kind is .SwitchList)]
+        if s.0.is_empty() && !plain.is_empty() {
+            r.draw_group(all, title, plain, w, p, mut v)
+        } else if !plain.is_empty() {
+            kit.form_group(mut v, "section ${s.0}", s.0, "", w, p) { mut v =>
+                r.draw_entries(all, plain, w, p, mut v)
+            }
         }
-        kit.form_group(mut v, "section ${s.0}", s.0, "", w, p) { mut v => r.draw_entries(all, s.1, w, p, mut v) }
+        for i in s.1 {
+            let e: view settings.Setting = all.entries()[i]
+            if e.kind is .SwitchList { r.draw_switch_list(all, e, s.0, query, w, p, mut v) }
+        }
+    }
+}
+/// Under `section`, or its own title without one, and the section of each option after a colon, as in “Models:
+/// Anthropic”.
+priv fn Rows.draw_switch_list(
+    r: Rows, all: settings.Settings, e: settings.Setting, in_section: str, query: str, w: f32
+    p: kit.Palette, mut v: ui.View<Msg>
+) {
+    let section = if in_section.is_empty() { e.title.clone() } else { in_section.clone() }
+    let id = e.id
+    let options = r.options(e)
+    // Rows without symbols line up with those that have them.
+    let is_indented = !r.symbols.is_empty()
+    if options.is_empty() {
+        let i = r.empty_notes.find_index({ n => n.0 == id }) ?? return
+        let (text, is_busy) = (r.empty_notes[i].1.clone(), r.empty_notes[i].2)
+        kit.form_group(mut v, "list $id", section, "", w, p) { mut v =>
+            let line = kit.FormRow { title: text.clone(), is_first: true, is_indented, w }
+            kit.form_row(mut v, "note", line, p) { mut v =>
+                if is_busy { kit.spinner(mut v, "busy", text, SPINNER_SIZE, p) }
+            }
+        }
+        return
+    }
+    let shown = if query.is_empty() || e.matches(query) { options.clone() } else {
+        [o.clone() for o in options if option_matches(o, query)]
+    }
+    let off = if all.value_in(.User, id) is .TextList(words) { words.clone() } else { [] }
+    let on_count = options.count({ o => !off.contains(o.id) })
+    let enabled = all.file(.User) is .Some(f) && f.syntax_error is .None
+    let parts: Vec<str> = []
+    for o in shown { if !parts.contains(o.section) { parts.push(o.section.clone()) } }
+    for part in parts {
+        let with_part = "$section: $part"
+        kit.form_group(mut v, "list $id $part", if part.is_empty() { section } else { with_part }, "", w, p) { mut v =>
+            let first = true
+            for o in shown {
+                if o.section != part { continue }
+                let is_on = !off.contains(o.id)
+                let is_last = is_on && on_count == 1
+                let line = kit.FormRow {
+                    title: o.title.clone(), detail: o.detail.clone(), is_first: first, is_indented, w
+                }
+                kit.form_row(mut v, o.id, line, p) { mut v =>
+                    let look = kit.Switch { size: .Mini, state: kit.ControlState { is_enabled: enabled && !is_last } }
+                    kit.switch(mut v, "control", o.title, is_on, look, p) { on =>
+                        .SwitchOption(id.clone(), o.id.clone(), on)
+                    }
+                    if is_last { kit.tooltip(mut v, "control", r.tooltips, LAST_ON_REASON) { move m => .Tooltip(move m) } }
+                }
+                first = false
+            }
+        }
     }
 }
 priv fn Rows.draw_entries(
@@ -159,6 +267,8 @@ priv fn Rows.draw_control(
             }
             kit.pop_up_button(mut v, "control", name, r.display_text(e, value), look, p, .OpenMenu(id.clone()))
         }
+        // It has rows of its own, see `draw_switch_list`.
+        .SwitchList => {}
     }
 }
 
