@@ -1,6 +1,7 @@
 // A made-up film: a sun goes over three ridges. Our own code draws it, so nothing has to be bundled.
 #import <AVFoundation/AVFoundation.h>
 #include <math.h>
+#include <stdlib.h>
 #include "sample_film.h"
 
 enum { FILM_WIDTH = 640, FILM_HEIGHT = 360, FILM_FPS = 24, FILM_SECONDS = 12 };
@@ -76,14 +77,22 @@ static bool write_film(NSURL *to) {
     return writer.status == AVAssetWriterStatusCompleted;
 }
 
+/// The film of this program, which goes when it ends.
+static NSURL *film = nil;
+static void remove_film(void) { if (film) [NSFileManager.defaultManager removeItemAtURL:film error:nil]; }
+
 NSURL *sample_film_url(void) {
-    static NSURL *film = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         // A name of its own, so that two apps never write the same file.
         NSString *name = [NSString stringWithFormat:@"sample-film-%@.mp4", NSUUID.UUID.UUIDString];
         NSURL *to = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
-        if (write_film(to)) film = to;
+        if (write_film(to)) {
+            film = to;
+            atexit(remove_film);
+        } else {
+            [NSFileManager.defaultManager removeItemAtURL:to error:nil];
+        }
     });
     return film;
 }

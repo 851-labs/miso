@@ -1,5 +1,6 @@
 // The picture that stands for a video until it plays: `View.picture` with "video:" and the path of the file.
 #import <AVFoundation/AVFoundation.h>
+#include <math.h>
 #include <string.h>
 #include "../ui/mac/ui_pictures.h"
 #include "sample_film.h"
@@ -54,10 +55,16 @@ static bool paint_poster(CGContextRef c, const char *name, uint32_t w, uint32_t 
         CGImageRef later = frame_at(from, 1);
         if (later) { CGImageRelease(image); image = later; }
     }
+    // It keeps its shape in a box of another one, on black.
+    CGContextSetRGBFillColor(c, 0, 0, 0, 1);
+    CGContextFillRect(c, CGRectMake(0, 0, w, h));
+    double iw = CGImageGetWidth(image), ih = CGImageGetHeight(image);
+    double scale = fmin(w / iw, h / ih);
+    CGRect at = CGRectMake(round((w - iw * scale) / 2), round((h - ih * scale) / 2), round(iw * scale), round(ih * scale));
     CGContextTranslateCTM(c, 0, h);
     CGContextScaleCTM(c, 1, -1);
     CGContextSetInterpolationQuality(c, kCGInterpolationHigh);
-    CGContextDrawImage(c, CGRectMake(0, 0, w, h), image);
+    CGContextDrawImage(c, at, image);
     CGImageRelease(image);
     return true;
 }
