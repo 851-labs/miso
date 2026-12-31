@@ -1,10 +1,9 @@
-// The sample images "ridge-N" and "window-N": small vector studies that look the same every time. They are drawn
+// The sample images "ridge-N": small vector studies that look the same every time. They are drawn
 // at any size, so nothing has to be bundled. `SampleImages.swift` draws the same ones.
 #import <AppKit/AppKit.h>
 #include "../../ui/mac/ui_pictures.h"
 
 static const int lake_widths[] = { 560, 890, 420, 610, 270, 540, 680, 430 };
-static const int window_widths[] = { 580, 580, 650, 490, 570, 520, 640 };
 static const CGFloat study_height = 420;
 /// Sky, horizon, sun, three ridges and the shore.
 static const unsigned lake_palettes[5][7] = {
@@ -75,43 +74,17 @@ static void draw_lake(NSRect f, int index) {
     [NSGraphicsContext restoreGraphicsState];
 }
 
-static void draw_words(NSString *words, CGFloat x, CGFloat y, CGFloat size, NSColor *color, NSFontWeight weight) {
-    [words drawAtPoint:NSMakePoint(x, y) withAttributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:size weight:weight], NSForegroundColorAttributeName: color }];
-}
-
-static void draw_window(NSRect f, int index) {
-    bool dark = index % 3 == 1;
-    NSColor *ink = dark ? NSColor.whiteColor : rgb(0x17232C);
-    [(dark ? rgb(0x25272C) : NSColor.whiteColor) setFill];
-    NSRectFill(f);
-    [[ink colorWithAlphaComponent:0.22] setFill];
-    for (int i = 0; i < 3; i++) [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(24 + i * 20, 23, 12, 12)] fill];
-    draw_words(@"Fieldbook", NSMidX(f) - 41, 17, 20, ink, NSFontWeightSemibold);
-    NSRect banner = NSMakeRect(24, 57, f.size.width - 48, 192);
-    [NSGraphicsContext saveGraphicsState];
-    [[NSBezierPath bezierPathWithRoundedRect:banner xRadius:14 yRadius:14] addClip];
-    draw_lake(banner, index / 2);
-    [NSGraphicsContext restoreGraphicsState];
-    draw_words(@[ @"Alder Loop", @"Orchard Path", @"North Pier", @"East Bank" ][index / 2 % 4], 24, 268, 30, ink, NSFontWeightSemibold);
-    draw_words(index % 2 == 0 ? @"3.2 km    ·    50 min" : @"2.6 km    ·    40 min", 24, 313, 22, [ink colorWithAlphaComponent:0.72], NSFontWeightRegular);
-    [rgb(dark ? 0x4CAEEE : 0x207BA2) setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(24, 359, 170, 40) xRadius:20 yRadius:20] fill];
-    draw_words(@"View route", 55, 366, 20, NSColor.whiteColor, NSFontWeightMedium);
-}
-
 static bool paint_study(CGContextRef c, const char *name, uint32_t w, uint32_t h) {
-    bool window = strncmp(name, "window-", 7) == 0;
-    int index = atoi(name + (window ? 7 : 6));
+    int index = atoi(name + 6);
     if (index < 0) return false;
-    CGFloat width = window ? window_widths[index % 7] : lake_widths[index % 8];
+    CGFloat width = lake_widths[index % 8];
     [NSGraphicsContext saveGraphicsState];
     NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:c flipped:YES];
     CGContextScaleCTM(c, w / width, h / study_height);
     NSRect frame = NSMakeRect(0, 0, width, study_height);
-    if (window) draw_window(frame, index); else draw_lake(frame, index);
+    draw_lake(frame, index);
     [NSGraphicsContext restoreGraphicsState];
     return true;
 }
 
 UI_PICTURE_PAINTER(ridge_painter, "ridge-", paint_study);
-UI_PICTURE_PAINTER(window_painter, "window-", paint_study);
