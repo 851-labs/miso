@@ -1,5 +1,9 @@
 # Changelog of Miso Code
 
+## Unreleased
+
+- The plus for a new tab is a round button of glass, like the other buttons in the title bar.
+
 ## 0.6.0 · 2026-12-31
 
 - A new tab can be a “Browser”: a page of the web in the inspector, with Back, Forward, Reload and the address above it, and a button for your default browser. Type an address such as localhost:3000 or example.com, or words to search for. Command-L goes to the address, Command-R loads the page again, and Command-[ and Command-] go back and forward. A click on a link to localhost in a conversation opens it there; other links go to your browser as before, and their menu has “Open in Browser Tab”. A page that can’t load says why, with “Try Again”. Pages keep their place while another tab or chat shows, and come back with the chat’s other tabs.
