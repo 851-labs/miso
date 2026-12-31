@@ -1,0 +1,85 @@
+/// Changing a repository, as the person would in a terminal: their hooks, filters and sign-ins work, but git can't ask
+/// for anything there. Only a person may ask for it.
+namespace safe_git.live
+
+pub struct ChangeOptions {
+    pub timeout_ns: u64
+    pub env: Vec<str> = []
+    /// Settings for this run only.
+    pub overrides: Vec<safe_git.ConfigOverride> = []
+}
+/// Gives what git said. It is waited for also when the task is cancelled, as whoever asked cleans up after it.
+pub fn GitProgram.change(
+    git: GitProgram, folder: str, args: [str], move o: ChangeOptions
+) -> str needs { std.sys.Fs, std.sys.Process } fails { GitError } {
+    let env = git.change_env()
+    env.append_cloned(o.env)
+    safe_git.push_overrides(mut env, o.overrides)
+    let command = git.command(folder, args, move env)?
+    command.timeout_ns = o.timeout_ns
+    let out = match try std.sys.Process.run_status(command) {
+        .Ok(out) => out
+        .Err(e) => fail if e.kind is .TimedOut { GitError.TimedOut } else { GitError.CannotStart("$e") }
+    }
+    if out.timed_out { fail GitError.TimedOut }
+    if !(out.status is .Code { code: 0 }) { fail GitError.Failed(out.stderr) }
+    out.stdout
+}
+priv fn GitProgram.change_env(git: GitProgram) -> Vec<str> {
+    let env = git.env.clone()
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env
+}
+
+/// What becomes of git when the task is cancelled, which is when the app quits.
+@derive(Copy, Eq) pub enum DetachedEnd {
+    /// It ends then, and after so long.
+    StopAfter { timeout_ns: u64 }
+    /// It writes files of the person, so nothing ends it, and it goes on without the app.
+    KeepRunning
+}
+/// So much of what git says is read.
+priv const MAX_ERROR_BYTES: u64 = 65_536
+/// A change that the app doesn't have to wait for. Git has a session of its own, and says what is wrong in a file in
+/// `temp_folder`, so that it can go on without the app. That is a private folder of the app.
+pub fn GitProgram.change_detached(
+    git: GitProgram, folder: str, args: [str], temp_folder: str, end: DetachedEnd
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { GitError } {
+    let command = git.command(folder, args, git.change_env())?
+    let errors = "$temp_folder/git-${std.sys.Clock.wall().ns}"
+    if (try private_files.replace(errors, "", 0o600)) is .Err(e) { fail GitError.CannotStart("$e") }
+    // Also when git goes on alone: it has the file open.
+    defer { let _ = try std.sys.Fs.remove(errors) }
+    let how = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .File { path: errors.clone(), append: true }, own_group: true
+        reset_sigpipe: true, detached: true
+    }
+    let child = match move (try std.sys.spawn_io(command, how)) {
+        .Ok(child) => move child
+        .Err(e) => fail GitError.CannotStart("$e")
+    }
+    let from_ns = std.sys.Clock.now()
+    let exit: Result<std.sys.Exit, GitError> = loop {
+        match try child.wait_within(CANCEL_CHECK_NS) {
+            .Ok(.Some(exit)) => break .Ok(exit)
+            .Ok(.None) => ()
+            .Err(e) => break .Err(.Failed("$e"))
+        }
+        if std.tasks.scope_cancelled() { break .Err(.Cancelled) }
+        if end is .StopAfter { timeout_ns } && std.sys.Clock.now() - from_ns > timeout_ns { break .Err(.TimedOut) }
+    }
+    if exit is .Err(_) && end is .StopAfter { .. } { std.sys.IoChild.abort(move child) } else {
+        release_child(move child)
+    }
+    if exit? is .Code { code: 0 } { return }
+    let said: Option<Option<str>> = try private_files.read(errors, MAX_ERROR_BYTES)
+    fail GitError.Failed(if said is .Some(.Some(text)) { text } else { "" })
+}
+/// Lets a program go on by itself.
+priv fn release_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    if move std.sys.IoChild.detach(move child) is .Err(e) {
+        // Only Windows has this.
+        let std.sys.IoDetachError { child, .. } = move e
+        std.sys.IoChild.abort(move child)
+    }
+}
