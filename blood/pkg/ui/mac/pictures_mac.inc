@@ -42,6 +42,18 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
 }
 @end
 
+@class UiPicture;
+/// All pictures of one thing: at other sizes, and before it changed.
+@interface UiPictureLine : NSObject {
+@public
+    __weak UiPicture *newest;
+    /// The one with pixels that shows in place of one without: the largest, but none from before the last change.
+    __weak UiPicture *best;
+}
+@end
+@implementation UiPictureLine
+@end
+
 /// One picture at one size. Workers and the render thread share its fields under the lock of `UiPictures`.
 @interface UiPicture : NSObject {
 @public
@@ -58,12 +70,14 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
     UiPixels *pixels;
     /// What a shader draws into.
     id<MTLTexture> target;
-    /// What shows until then: the picture that had its place before, or else the one with this number.
-    UiPixels *before;
-    uint32_t until, same;
+    /// What shows until then: another one of the same thing, or else the picture with this number.
+    UiPictureLine *line;
+    uint32_t until;
+    NSString *name;
+    /// Somebody was asked to paint it, and gave the last pixels it gets. A source can give an icon first.
+    bool asked, done;
     /// For a source.
     float scale;
-    bool asked;
 }
 @end
 @implementation UiPicture
@@ -73,8 +87,8 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
 @public
     NSMutableDictionary<NSNumber *, UiPicture *> *all;
     NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pipelines;
-    /// The last picture of each place.
-    NSMutableDictionary<NSNumber *, NSNumber *> *last;
+    /// By the number that the pictures of one thing share. The pictures keep them.
+    NSMapTable<NSNumber *, UiPictureLine *> *lines;
     /// By what they show.
     NSMapTable<NSNumber *, UiPixels *> *shared;
     /// What this frame still waits for, where pictures must be there.
@@ -93,7 +107,7 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
     if ((self = [super init])) {
         all = [NSMutableDictionary dictionary];
         pipelines = [NSMutableDictionary dictionary];
-        last = [NSMutableDictionary dictionary];
+        lines = [NSMapTable strongToWeakObjectsMapTable];
         waited = [NSMutableArray array];
         shared = [NSMapTable strongToWeakObjectsMapTable];
         arrivals = dispatch_queue_create("blood.ui.pictures.arrivals", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
@@ -111,6 +125,31 @@ static UiPixels *picture_pixels(UiPictures *all, id<MTLTexture> texture, bool p3
     p->all = all;
     atomic_fetch_add(&all->bytes, p->bytes);
     return p;
+}
+
+/// Lets `p` stand in for others of its line, now that it has pixels. Under the lock.
+static void picture_offer(UiPicture *p) {
+    UiPictureLine *line = p->line;
+    UiPicture *best = line ? line->best : nil;
+    if (!line || !p->pixels || best == p) return;
+    bool same = best && [best->name isEqualToString:p->name];
+    // After a change the last picture stays until the new one is done, and what was asked for before the change is old.
+    if (best && !same && (!p->done || (line->newest && ![line->newest->name isEqualToString:p->name]))) return;
+    if (best && best->pixels && same && (best->done != p->done ? best->done : best->pixels->bytes > p->pixels->bytes)) return;
+    line->best = p;
+}
+
+/// What shows for `p` now, or nil. Under the lock.
+static UiPixels *picture_shown(UiPictures *all, UiPicture *p) {
+    if (p->pixels && p->done) return p->pixels;
+    UiPicture *best = p->line ? p->line->best : nil, *other = p->until ? all->all[@(p->until)] : nil;
+    // A small one stretched far looks worse than the picture that stands for many.
+    if (best && best != p && best->pixels && (best->done || !p->pixels) && (!p->until || best->width * 2u >= p->width)) {
+        // It stays as long as something shows it.
+        best->frame = MAX(best->frame, p->frame);
+        return best->pixels;
+    }
+    return p->pixels ?: (other ? other->pixels : nil);
 }
 
 /// Asks for a frame, now that there is something new to show.
@@ -232,12 +271,18 @@ static id<MTLTexture> picture_upload(id<MTLDevice> device, CGContextRef c) {
     return texture;
 }
 
-static void picture_paint(UiMetal *m, UiPicture *p, NSString *name) {
-    uint32_t w = p->width, h = p->height;
-    CGContextRef c = picture_bitmap(name.UTF8String, w, h);
-    if (!c) return;
-    id<MTLTexture> texture = picture_upload(m->device, c);
-    @synchronized(m->pictures) { p->pixels = texture ? picture_pixels(m->pictures, texture, picture_is_p3(c)) : nil; }
+static void picture_paint(UiMetal *m, UiPicture *p) {
+    @synchronized(m->pictures) {
+        // Another size took its place meanwhile, or it is out of sight. A frame that shows it asks again.
+        if (p->frame + 1 < m->pictures->frame) { p->asked = false; return; }
+    }
+    CGContextRef c = picture_bitmap(p->name.UTF8String, p->width, p->height);
+    id<MTLTexture> texture = c ? picture_upload(m->device, c) : nil;
+    @synchronized(m->pictures) {
+        if (texture) p->pixels = picture_pixels(m->pictures, texture, picture_is_p3(c));
+        p->done = true;
+        picture_offer(p);
+    }
     CGContextRelease(c);
 }
 
@@ -284,7 +329,6 @@ static void pictures_trim(UiPictures *all) {
         UiPicture *p = all->all[id];
         if (p->frame + 1 >= all->frame) return;
         if (atomic_load(&all->bytes) <= PICTURE_BYTES / 8u * 7u && all->all.count <= PICTURE_COUNT / 8u * 7u) return;
-        if ([all->last[@(p->same)] isEqual:id]) [all->last removeObjectForKey:@(p->same)];
         @autoreleasepool { [all->all removeObjectForKey:id]; }
     }
 }
@@ -317,26 +361,39 @@ static void picture_want(UiMetal *m, const uint8_t *bytes, uint32_t len) {
         p->shader = -1;
         p->frame = all->frame;
         p->until = until;
-        p->same = same;
+        p->name = name;
         p->source = picture_source_of(name.UTF8String);
         if (same != 0) {
-            UiPicture *old = all->last[@(same)] ? all->all[all->last[@(same)]] : nil;
-            if (old) p->before = old->pixels ?: old->before;
-            all->last[@(same)] = @(id);
+            p->line = [all->lines objectForKey:@(same)];
+            if (!p->line) {
+                p->line = [UiPictureLine new];
+                [all->lines setObject:p->line forKey:@(same)];
+            }
+            // It goes on with the fade of the one whose place it takes, and with how long that was empty.
+            UiPicture *old = p->line->newest;
+            if (old && old->frame + 1 >= all->frame) {
+                p->empty_ns = old->empty_ns;
+                p->empty_frame = old->empty_frame;
+                p->fade_ns = old->fade_ns;
+            }
+            p->line->newest = p;
         }
         for (uint32_t i = 0; i < picture_shader_count; i++) if (strcmp(picture_shaders[i].name, name.UTF8String) == 0) p->shader = (int)i;
         all->all[@(id)] = p;
         pictures_trim(all);
         int shader = p->shader;
-        if (p->source >= 0) {}  // Asked below.
-        else if (shader < 0) picture_later(m, ^{ picture_paint(m, p, name); });
-        else if (!all->pipelines[@(shader)]) picture_later(m, ^{ if (!m->pictures->pipelines[@(shader)]) picture_compile(m, shader); });
+        if (shader >= 0 && !all->pipelines[@(shader)]) picture_later(m, ^{ if (!m->pictures->pipelines[@(shader)]) picture_compile(m, shader); });
     }
     p->frame = all->frame;
     p->hold = (how & PICTURE_HOLD) != 0;
     p->fades = (how & PICTURE_FADES) != 0;
     memcpy(p->want, n, sizeof(n));
-    if (p->source >= 0 && (!p->asked || p->scale != m->scale)) picture_ask(m, p, name);
+    if (p->source >= 0) {
+        if (!p->asked || p->scale != m->scale) picture_ask(m, p, name);
+    } else if (p->shader < 0 && !p->asked) {
+        p->asked = true;
+        picture_later(m, ^{ picture_paint(m, p); });
+    }
 }
 
 /// Takes every request in a frame.
@@ -387,8 +444,9 @@ static void pictures_encode(UiMetal *m, id<MTLCommandBuffer> cb) {
             [enc endEncoding];
             memcpy(p->drawn, p->want, sizeof(p->want));
             p->first = !p->painted;
-            p->painted = true;
+            p->painted = p->done = true;
             p->drawn_in = m->frame_ix;
+            picture_offer(p);
             m->pictures_drew = true;
         }
     }
@@ -414,8 +472,7 @@ static id<MTLTexture> picture_texture(UiMetal *m, uint32_t id, uint32_t *texels)
         UiPicture *p = m->pictures->all[@(id)];
         // Until a shader's first pass its target holds nothing.
         if (!p || (p->shader >= 0 && !p->painted)) return nil;
-        UiPicture *other = p->until ? m->pictures->all[@(p->until)] : nil;
-        UiPixels *shown = p->pixels ?: p->before ?: (other ? other->pixels : nil);
+        UiPixels *shown = picture_shown(m->pictures, p);
         if (!shown) return nil;
         *texels = TEXELS_PREMULTIPLIED | (shown->p3 ? TEXELS_P3 : 0u);
         return shown->texture;

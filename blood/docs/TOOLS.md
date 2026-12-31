@@ -15,11 +15,11 @@
 ./b pictures [name ...]       # compare sections and Miso Text with the approved pictures
 ./b review [section ...]      # capture sections of Pixelbook in every look, into build/review/sheet.png
 ./b dev code                 # Miso Code of this worktree beside the installed one, and again after every saved change. Also text, blocks
-./b blocks                   # Miso Blocks, with a terminal, git and your files in its panes
+./b blocks                   # Miso Blocks, a small window that says hello
 ./b code                     # Miso Code, with Claude Code, Codex and OpenCode. --samples for made-up chats
 ./b drive start text FOLDER   # run an app without a window and drive it from the command line, see below
 ./b hot [flags]              # open Pixelbook and load every saved change into it
-./b speed [blocks|code|text]  # how fast and how large the apps are, against the baseline, about a minute each
+./b speed [code|text]        # how fast and how large the apps are, against the baseline, about a minute each
 sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b headers                  # write the headers that C and Metal share with Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
@@ -76,24 +76,16 @@ Main can move on while you work. Don’t rebase and don’t test again for that:
 
 A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.sh NAME` builds it when its code is newer than its program, and runs it. `tools/common` has what they share.
 
-## Plugins of Miso Blocks
-
-Miso Blocks is a window whose tabs and panes have plugins: `./b blocks`. They are in `apps/blocks/plugins`: a terminal, git and the File Explorer. Each is a program of its own, which Miso Blocks starts for a pane, so one that crashes or hangs takes nothing else with it. They come inside Miso Blocks.app and have its version. `apps/blocks/client/plugins.blood` lists them, `scripts/bundle.sh` puts them into the app, and `b` builds them with it.
-
-A plugin has no window without a pane. Out of sight it runs without Miso Blocks: `./b drive start git`, `--headless`, and `--shot` or `--script`.
-
-To show a change in a plugin or in Miso Blocks, start your version with `./b blocks --data /tmp/trial`, which keeps its tabs away from those of the person. What runs in the panes is real: their own shells, repositories and files. An app has a window of its own: `./b code`, `./b text`, `./b pixelbook`.
-
 ## An app that follows the code
 
 `./b dev code`, `./b dev text FOLDER` and `./b dev blocks` build the app of this worktree, start it, and after every saved change build it again and restart it with all its servers. Its terminals and agents end with that, and nobody is asked. Only Miso Text still asks about text that isn’t saved, and then the restart waits. When a build fails, the last version goes on and the error is in the terminal. Control-C ends the app and what it started, and so does quitting it.
 
 Each worktree has a copy of its own: “Miso Code (NAME)” in the Dock and the menu bar, with a band on the icon in a color of the worktree. Copies run side by side with each other and with the installed app, and don’t see each other’s chats, settings, tabs and shells. Files, repositories, and what the agents keep in the home are the real ones. A copy looks for no new version of itself.
 
-After a restart the window is where it was, with the open chat and its files, the project with its files, or the panes of Miso Blocks. It stays behind the app that you are in. Miso Text also brings back its open folders, carets and scroll positions, as it does after every quit. What ran in a terminal doesn’t come back.
+After a restart the window is where it was, with the open chat and its files, or the project with its files. It stays behind the app that you are in. Miso Text also brings back its open folders, carets and scroll positions, as it does after every quit. What ran in a terminal doesn’t come back.
 
 - The data is in `~/.miso-dev`, in a folder for each worktree. `./b dev --list` names them, also those of worktrees that are gone. Nothing deletes them.
-- `tools/dev` has the code. `scripts/bundle.sh APP --dev NAME` makes the bundle, `pkg/dev_tools/session.blood` keeps what was open, and `pkg/app_support` moves the data of the plugins of Miso Blocks.
+- `tools/dev` has the code. `scripts/bundle.sh APP --dev NAME` makes the bundle, `pkg/dev_tools/session.blood` keeps what was open.
 - All copies of an app have the bundle id of the app with `.dev`, and the signature of `./b app`. Started from a terminal, a copy may open the folders that this terminal may.
 - For a test by itself, `./b dev code --headless` shows no window. Such an app keeps nothing of what was open.
 
@@ -106,11 +98,9 @@ After a restart the window is where it was, with the open chat and its files, th
 ./b app --install           # and into Applications
 ```
 
-Miso Code.app is `apps/code`, with its server beside it. The version of each app is in `apps/APP/VERSION`. Neither is ready to be given to others: that takes a Developer ID and Apple’s notarization, which nothing here does yet. One that is open keeps running as it was until it is opened again. What they keep is outside of them and stays, in `Library/Application Support`: the layout of Miso Blocks in `Miso Blocks`, and the chats in `Miso Code`.
+Miso Code.app is `apps/code`, with its server beside it. The version of each app is in `apps/APP/VERSION`. Neither is ready to be given to others: that takes a Developer ID and Apple’s notarization, which nothing here does yet. One that is open keeps running as it was until it is opened again. What they keep is outside of them and stays, in `Library/Application Support`, such as the chats in `Miso Code`. Miso Blocks keeps nothing.
 
 macOS remembers which folders an app may open by who signed it. The apps are signed with the certificate of our Apple developer team, `C4M7D4G7LG`, if this Mac has it, and macOS knows them by the team. On any other Mac `./b signing` makes a self-signed certificate, “Miso Local Development”, in the login keychain, so every later build counts as the same app there. It adds no trust, and only `codesign` may use the key. Run again, it changes nothing. Without the certificate `./b app` still builds, with a warning, and `./b app --install` refuses. Don’t delete it: a new one is a new app to macOS, which then asks for everything once more.
-
-Miso Blocks starts its plugins, so macOS holds it responsible for what they open. One that is started from a terminal counts as the terminal.
 
 ## Flags
 
@@ -199,19 +189,19 @@ Everything is in milliseconds. `with_a_gap` in `frames` says how many frames had
 
 ## Speed and size
 
-`./b speed` builds Miso Blocks, Miso Code and Miso Text, plays `apps/APP/speed/script.txt` in each without a window, and compares the numbers with `apps/APP/speed/baseline.json`. It ends with 1 and a line for everything that got clearly slower or larger. It only sees data that it makes: a project with a large file, the made-up chats with a very long one (`--long`), and for the panes of Miso Blocks a `/bin/sh` in an empty home.
+`./b speed` builds Miso Code and Miso Text, plays `apps/APP/speed/script.txt` in each without a window, and compares the numbers with `apps/APP/speed/baseline.json`. It ends with 1 and a line for everything that got clearly slower or larger. It only sees data that it makes: a project with a large file, and the made-up chats with a very long one (`--long`).
 
 | Number | What it is |
 | --- | --- |
 | `first_frame_ms` | from the start of the program to its first frame |
 | `frame_p50_ms`, `frame_p95_ms` | CPU time of a frame over the whole script |
-| `open_ms`, `open_cpu_ms` | opening the large file, the long chat or a terminal: until nothing moves, and the CPU time of its frames |
-| `type_`, `scroll_`, `stream_`, `switch_`, `drag_` | the same for the frames of these parts of the script |
+| `open_ms`, `open_cpu_ms` | opening the large file or the long chat: until nothing moves, and the CPU time of its frames |
+| `type_`, `scroll_`, `stream_` | the same for the frames of these parts of the script |
 | `open_minstr`, `scroll_frame_minstr` | millions of instructions that the app ran for a part, or for each frame of it. They hardly change on a busy Mac |
-| `memory_mb`, `memory_open_mb` | the app with its servers and plugins, at rest after its start, and with that open |
+| `memory_mb`, `memory_open_mb` | the app with its servers, at rest after its start, and with that open |
 | `size_mb` | the programs that `scripts/bundle.sh` packs, before they are signed |
 
-It refuses to measure while other programs keep the Mac busy. `--busy` goes on anyway, and then compares only instructions, memory and size. While it measures, it keeps three cores busy itself, because the cores of an idle Mac run slowly. It only compares numbers from Macs with the same chip. `tools/speed/metrics.blood` has the limits and how they were found. The frame times of Miso Blocks vary too much for a limit and are only shown.
+It refuses to measure while other programs keep the Mac busy. `--busy` goes on anyway, and then compares only instructions, memory and size. While it measures, it keeps three cores busy itself, because the cores of an idle Mac run slowly. It only compares numbers from Macs with the same chip. `tools/speed/metrics.blood` has the limits and how they were found.
 
 `./b speed --save-baseline` makes what it measures the new baseline. Do that when a change is worth what it costs, or when a script changed, and say why in the commit. `--record` adds a line to `apps/APP/speed/history.tsv` of each app, which each release does. It is no part of `./b check`, and nothing runs it by itself.
 

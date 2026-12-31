@@ -3,6 +3,11 @@
 ## Unreleased
 
 - The sidebar turns around smoothly when you open or close it again on the way.
+- The number of matches in the find bar keeps its place while you go from one to the next, because all digits are equally wide.
+- In context menus, a shortcut of several presses, such as ⌘K ⌘S, is gray at the right edge like all others, and no longer right behind the name.
+- Fixed: an image could turn empty for a moment when you zoomed in or made the window much larger. Now it stays there until it is sharper.
+- The menu of the first folder in the path over a file opens exactly where macOS opens the menu of a button, and over it when there is no room below.
+- VoiceOver says “Expand” and “Collapse” for the arrows of folders in the sidebar.
 - In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
 - When you remove a project from the recent ones in an empty window, it fades while the others close the gap, and what is around the list glides along. The note about a folder that couldn’t be opened makes room for itself smoothly too.
 - In “Keyboard Shortcuts”, the rows below make way smoothly for a shortcut that you add, which shows once there is room for it, and one that you remove closes up. While you search, the panel around the rows follows what is found.

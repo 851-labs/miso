@@ -4,6 +4,11 @@
 
 - The sidebar and the inspector turn around smoothly when you open or close them again on the way, also while the inspector grows to the whole window: they go on from where they are, as fast as they were.
 - A terminal beside the conversation keeps its lines while the inspector grows to the whole window or shrinks again, and gets its new size once.
+- Numbers that change in their place don’t push the words beside them anymore, because all digits are equally wide: the seconds of a running step, “Ran 5 commands”, the changed lines in “Changes”, the matches in the find bar and the zoom of a picture.
+- Fixed: images in a conversation and the picture of a video that hasn’t played yet turned empty or black again and again while you dragged the edge of the window, the sidebar or the inspector. Now they stay there, and get sharp once the size rests.
+- The menus of buttons, such as the plus of the message box and “More actions”, open a little further down and to the left, exactly where macOS opens them, and over the button when there is no room under it.
+- The play button on a video is the round Liquid Glass button of the title bar, only larger: with the light along its rim, it lights up under the pointer, turns light or dark with the video, grows a little with a click and springs back before it fades.
+- VoiceOver says “Expand” and “Collapse” for the arrows of folders, and “selected” for the choice that a list has now, such as the model or the branch.
 - In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
 - In “Keyboard Shortcuts”, the rows below make way smoothly for a shortcut that you add, which shows once there is room for it, and one that you remove closes up. While you search, the panel around the rows follows what is found.
 - In a narrow window a wide table in a conversation moves sideways before its columns get only a few letters wide, and its rows are no higher than their text.
@@ -36,6 +41,7 @@
 - Menus with a search, such as those for the model and the folder, grow and shrink smoothly with what you type. They, the other panels and the menus that Miso draws close faster.
 - The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
 - A small picture in a conversation, over the message box or in the row under a large one fades in when it takes a moment to load, instead of popping up. One that is loaded already is there at once.
+- A file or a picture that you add to a message fades in at its place, and one that you take out fades away while the others glide together. The message box grows for the first and shrinks after the last, straight up and down.
 - Fixed: a double-click, or Option with an arrow or Delete, took words of Arabic, Hebrew, Hindi and other languages together with the punctuation between them, and signs such as ™ and № with the word beside them. Now they end where the word does, as in other Mac apps.
 - Fixed: when the remote of a project doesn’t answer in time, a new chat in a worktree says that it can’t be reached, instead of that Git can’t be started.
 - In the settings, the plus and the round button that clears a shortcut are there the moment the pointer or the keyboard comes to the row, and gone the moment it leaves.

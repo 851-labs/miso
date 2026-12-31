@@ -11,9 +11,7 @@ web_pages=""
 # `inside` are its programs in build/. The first is the app, and it looks for the others beside itself.
 case "$app" in
 blocks)
-    name="Miso Blocks" id=com.dylanplayer.miso.blocks 
-    # Its plugins, with what they start themselves.
-    inside="miso_blocks miso_terminal shell.server git git.server file_explorer file_explorer.server"
+    name="Miso Blocks" id=com.dylanplayer.miso.blocks inside="miso_blocks"
     ;;
 code)
     name="Miso Code" id=com.dylanplayer.miso.code inside="miso_code miso_code.server shell.server"

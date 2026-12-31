@@ -10,6 +10,11 @@ priv const BAR_PADDING: f32 = kit.SPACE_XS
 priv const BUTTON_SIDE: f32 = 32.0
 priv const BUTTON_SYMBOL: f32 = 15.0
 priv const PLAY_SIDE: f32 = 56.0
+/// The play button goes once it sprang back from its press, down to this part of its growth.
+priv const SPRUNG_BACK: f32 = 0.05
+priv const PLAY_FADE: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.1, bounce: 0.0 }, exit: motion.Spring { duration: 0.1, bounce: 0.0 }
+}
 /// The bar to scrub: the room to grab it, and its track at rest and under the hand.
 priv const SCRUB_HEIGHT: f32 = 24.0
 priv const TRACK_HEIGHT: f32 = 4.0
@@ -62,6 +67,7 @@ pub fn player_view<Msg: std.Clone>(
     let size = look.size
     let phase = player.phase_of(video.path)
     let is_open = player.is_open(video.path)
+    let window = p
     let p = video_palette(p)
     let picture = kit.hit_id(me)
     let is_awake = !player.is_resting && (v.hover_within(me) || v.focused_id() == picture)
@@ -73,6 +79,21 @@ pub fn player_view<Msg: std.Clone>(
     let own = if is_open && player.film_size.w > 0.0 { player.film_size } else { video.own_size() }
     let film = fit_inside(own, size)
     let style = v.style(ui.Style { radius, clip_children: true, bg: .Some(kit.black(1.0)), focus_for: picture })
+    let shows_play_mark = !is_open && !(phase is .Failed)
+    let mark = play_mark_rect(size)
+    let is_pointed = player.pointed_view == me
+    // A press anywhere on the video is a press of the button. A short one is over before anybody sees it, so the button
+    // stays until it sprang back, as in a toolbar, and fades while the video opens. It answers to nothing then.
+    let touch = kit.interaction(mut v, picture, kit.ControlState {}, p)
+    let feel = kit.Interaction {
+        is_hovered: touch.is_hovered && is_pointed, is_pressed: touch.is_pressed && shows_play_mark, ..touch
+    }
+    let swell = v.spring("mark swell $key", if feel.is_pressed { 1.0f32 } else { 0.0 }, p.scaled_motion(kit.PRESS))
+    let mark_target: f32 = if shows_play_mark || swell > SPRUNG_BACK && !p.reduce_motion { 1.0 } else { 0.0 }
+    // The one over the whole window opens by itself.
+    let mark_opacity = if p.reduce_motion || look.is_enlarged { mark_target } else {
+        ui.clamp01(v.spring("mark $key", mark_target, p.scaled_motion(PLAY_FADE)))
+    }
     v.stack(key, ui.Box { style, ..box }) { mut v =>
         let poster = if video.poster.is_empty() { "video:${video.path}" } else { video.poster.clone() }
         kit.place(mut v, "film", film) { mut v =>
@@ -94,8 +115,9 @@ pub fn player_view<Msg: std.Clone>(
                     v.on_key(k, ui.Mods {}, send(.Skip(by)))
                 }
             }
-            if !is_open { draw_play_mark(mut v, size, p) }
-            else if phase is .Loading && !player.has_frame() { draw_loading(mut v, size, p) }
+            if mark_opacity > 0.01 {
+                draw_play_mark(mut v, mark, mark_opacity, feel, window)
+            } else if phase is .Loading && !player.has_frame() { draw_loading(mut v, size, p) }
         }
         if bar > 0.01 {
             let fade = v.style(ui.Style { opacity: bar })
@@ -111,10 +133,15 @@ pub fn player_view<Msg: std.Clone>(
     }
     v.describe_name(video.name)
     // A move of the pointer brings the controls back. It listens before it opens too, so that the click that opens it
-    // keeps the keyboard.
+    // keeps the keyboard. The whole video is one control, so its play button hears of the pointer here too.
     let (moved_ns, is_resting) = (player.moved_ns, player.is_resting)
     v.on_input_masked(ui.InputMask.of(.Move), { (move e: ui.InputEvent) -> ui.Reply<Msg> =>
         let is_new = is_resting || e.time_ns >= moved_ns + MOVE_NOTE_NS
+        if shows_play_mark {
+            let is_on = is_on_play_mark(mark, e.x, e.y, p)
+            if is_on == is_pointed { return .Pass }
+            return .Send(send(.PointAtPlayMark(if is_on { me } else { ui.Id.none() })))
+        }
         if is_open && is_new { .Send(send(.PointerMoved(e.time_ns))) } else { .Pass }
     })
 }
@@ -128,14 +155,25 @@ priv fn video_glass(p: kit.Palette, radius: f32) -> ui.GlassLook {
     ui.GlassLook { night: .Some(1.0), ..p.glass(radius) }
 }
 
-/// A round glass button in the middle, which the whole video belongs to.
-priv fn draw_play_mark<Msg>(mut v: ui.View<Msg>, size: ui.Size, p: kit.Palette) {
+/// The place of the play button in a video of `size`.
+@budget(max_heap_allocs: 0)
+priv fn play_mark_rect(size: ui.Size) -> ui.Rect {
     let side = std.num.min(PLAY_SIDE, size.h * 0.6)
-    let at = ui.Rect.new((size.w - side) / 2.0, (size.h - side) / 2.0, side, side)
-    kit.decoration(mut v, "play mark", at, ui.Style {}) { mut v =>
-        v.glass("glass", video_glass(p, side / 2.0), .Fixed(side), .Fixed(side))
-        // A triangle looks centered a little to the right.
-        kit.draw_symbol(mut v, "symbol", .PlayFill, side / 2.0 + side * 0.03, side * 0.36, ui.SYMBOL_REGULAR, p.label)
+    ui.Rect.new((size.w - side) / 2.0, (size.h - side) / 2.0, side, side)
+}
+/// Whether a point of the video is on the play button at `mark`, whose corners don't count.
+@budget(max_heap_allocs: 0)
+priv fn is_on_play_mark(mark: ui.Rect, x: f32, y: f32, p: kit.Palette) -> bool {
+    let radius = p.capsule_radius(mark.h)
+    let straight = mark.h / 2.0 - radius
+    let dx = std.num.max((x - mark.x - mark.w / 2.0).abs() - straight, 0.0)
+    let dy = std.num.max((y - mark.y - mark.h / 2.0).abs() - straight, 0.0)
+    dx * dx + dy * dy <= radius * radius
+}
+/// A round button of a toolbar in the middle, which the whole video belongs to. It takes no clicks of its own.
+priv fn draw_play_mark<Msg>(mut v: ui.View<Msg>, at: ui.Rect, opacity: f32, f: kit.Interaction, p: kit.Palette) {
+    kit.decoration(mut v, "play mark", at, ui.Style { opacity }) { mut v =>
+        kit.draw_round_glass(mut v, "", .PlayFill, kit.GlassIconButton.toolbar(at.w, p), f, p, .None)
     }
 }
 priv fn draw_loading<Msg>(mut v: ui.View<Msg>, size: ui.Size, p: kit.Palette) {
