@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
 - The glass of buttons, bars and panels has a brighter edge of light, as the glass of macOS does, and large glass takes in the colors around it as far as its size says.
 - Panes glide to their new places when you zoom one or show all again, move a divider with a key or make all panes the same size. Do it again on the way and they turn around from where they are.
 - When the command log of Git hides, its lines stay in it until its room is gone. Before, an empty box got smaller.

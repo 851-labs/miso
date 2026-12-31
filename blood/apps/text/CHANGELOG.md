@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
 - The glass of buttons, bars and panels has a brighter edge of light, as the glass of macOS does, and large glass takes in the colors around it as far as its size says.
 - When you scroll the tabs over the sidebar, the fade and the arrow at an end come and go with the scrolling, and not in one step.
 - Fixed: when something new came into a window that had been still, such as an answer or a changed file, what should have glided to its new place jumped there at once.
