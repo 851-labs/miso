@@ -1,0 +1,216 @@
+/// What is installed on this Mac, and with what it runs: the environment of the person's own terminal, where they set
+/// up the harnesses.
+namespace miso_code.server.harness.discovery
+
+pub struct UserEnvironment {
+    /// The person's folder.
+    pub folder: str
+    pub shell: str = "/bin/zsh"
+    /// What the login shell itself gets, like "USER=sam". It adds the rest.
+    pub env: Vec<str> = []
+}
+/// What stands before the environment, after whatever the shell greets with.
+priv const ENV_MARKER: str = "miso-code-env"
+/// A shell that asks something never ends.
+priv const SHELL_TIMEOUT_NS: u64 = 10_000_000_000
+priv const MODELS_TIMEOUT_MS: u64 = 15_000
+priv const QUIET_BEFORE_DONE_NS: u64 = 700_000_000
+
+/// The environment of a terminal, as "NAME=value". When the shell doesn't tell, it is what a new one begins with.
+pub fn UserEnvironment.shell_env(h: UserEnvironment) -> Vec<str> needs { std.sys.Process } {
+    let start = h.env.clone()
+    start.append_cloned(["HOME=${h.folder}", "SHELL=${h.shell}", "TERM=dumb", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"])
+    let cmd = std.sys.command(h.shell)
+    cmd.args = ["-ilc", "printf '%s\\0' $ENV_MARKER; /usr/bin/env -0"]
+    cmd.cwd = h.folder.clone()
+    cmd.env = .Some(start.clone())
+    cmd.timeout_ns = SHELL_TIMEOUT_NS
+    let out = (try std.sys.Process.run_status(cmd)).ok() ?? return start
+    let all = parse_env(out.stdout)
+    if all.is_empty() { start } else { all }
+}
+priv fn parse_env(output: str) -> Vec<str> {
+    let at = output.find("$ENV_MARKER\0") ?? return []
+    let rest = output[at + ENV_MARKER.len() + 1..].clone()
+    [one.clone() for one in rest.split("\0") if one.contains("=")]
+}
+
+/// Where a harness is, in the folders where programs are and in those where their installers put them.
+pub fn UserEnvironment.find_program(h: UserEnvironment, env: [str], name: str) -> Option<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    for e in env {
+        let all = e.strip_prefix("PATH=") ?? continue
+        folders.append_cloned(all.split(":"))
+    }
+    folders.append_cloned([
+        "${h.folder}/.local/bin", "${h.folder}/.opencode/bin", "${h.folder}/.bun/bin", "/opt/homebrew/bin"
+        "/usr/local/bin"
+    ])
+    for f in folders {
+        if !f.starts_with("/") { continue }
+        let path = "$f/$name"
+        // By what a link leads to. A folder of this name is no program.
+        let s = std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? continue) ?? continue
+        if s.kind is .File && s.mode & 0o111 != 0 { return .Some(path) }
+    }
+    .None
+}
+/// What is there, without asking the programs anything.
+pub fn UserEnvironment.find_harnesses(
+    h: UserEnvironment, env: [str]
+) -> Vec<miso_code.shared.conversation.InstalledHarness> needs { std.sys.Fs } {
+    [
+        miso_code.shared.conversation.InstalledHarness { harness: .Claude, program: h.find_program(env, "claude") }
+        miso_code.shared.conversation.InstalledHarness { harness: .Codex, program: h.find_program(env, "codex") }
+        miso_code.shared.conversation.InstalledHarness { harness: .OpenCode, program: h.find_program(env, "opencode") }
+    ]
+}
+/// Asks a program over its input, and gives the first `count` of its lines that answer. Fewer if it takes too long.
+priv fn UserEnvironment.query_program(
+    h: UserEnvironment, program: str, args: Vec<str>, env: [str], request: str, count: u64, is_response: (str) -> bool
+) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = h.folder.clone()
+    cmd.env = .Some([e.clone() for e in env])
+    let how = std.sys.SpawnOptions { stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = (try std.sys.spawn_io(cmd, how)).ok() ?? return []
+    let child = move child
+    // One that doesn't listen doesn't answer either.
+    let _ = try child.write_all(request)
+    let output = std.bytes.Bytes.new()
+    let deadline_ms = worker.now_ms() + MODELS_TIMEOUT_MS
+    let out: Vec<str> = []
+    while worker.now_ms() < deadline_ms && out.len() < count {
+        match try child.read_stdout_within(mut output, 200_000_000) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if e.kind != .TimedOut { break }
+        }
+        for (line, _) in miso_code.server.harness.io.take_lines(mut output) {
+            if is_response(line) { out.push(line.clone()) }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    out
+}
+/// Asks Codex for its models. Without an answer there are none to choose from, and it still works with its own choice.
+pub fn UserEnvironment.codex_models(
+    h: UserEnvironment, program: str, env: [str]
+) -> miso_code.server.harness.io.ModelList needs { std.sys.Process, std.sys.Clock } {
+    let request = miso_code.server.harness.codex.models_request()
+    let count = miso_code.server.harness.codex.MODELS_RESPONSES
+    let args = miso_code.server.harness.codex.models_args()
+    let lines = h.query_program(
+        program, args, env, request, count, { l => miso_code.server.harness.codex.is_models_response(l) }
+    )
+    miso_code.server.harness.codex.models(lines)
+}
+/// Asks Claude Code for its models. Without an answer there are its names that always work.
+pub fn UserEnvironment.claude_models(
+    h: UserEnvironment, program: str, env: [str]
+) -> miso_code.server.harness.io.ModelList needs { std.sys.Process, std.sys.Clock } {
+    let (args, request) = (
+        miso_code.server.harness.claude.models_args(), miso_code.server.harness.claude.models_request()
+    )
+    let lines = h.query_program(
+        program, args, env, request, 1, { l => miso_code.server.harness.claude.models(l) is .Some(_) }
+    )
+    for l in lines {
+        if miso_code.server.harness.claude.models(l) is .Some(all) && !all.models.is_empty() { return all }
+    }
+    miso_code.server.harness.io.ModelList { models: miso_code.server.harness.claude.fallback_models() }
+}
+/// Asks OpenCode for the models that the person can use with it. That needs its server, for a moment.
+pub fn UserEnvironment.opencode_models(
+    h: UserEnvironment, program: str, env: [str]
+) -> Vec<miso_code.shared.conversation.Model>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let password = miso_code.server.harness.opencode.http.new_password() ?? return []
+    let all = [e.clone() for e in env]
+    all.push(miso_code.server.harness.opencode.http.password_env(password))
+    let cmd = std.sys.command(program)
+    cmd.args = miso_code.server.harness.opencode.args()
+    cmd.cwd = h.folder.clone()
+    cmd.env = .Some(move all)
+    let how = std.sys.SpawnOptions { stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = (try std.sys.spawn_io(cmd, how)).ok() ?? return []
+    let child = move child
+    let output = std.bytes.Bytes.new()
+    let deadline_ms = worker.now_ms() + MODELS_TIMEOUT_MS
+    let opencode_server: Option<miso_code.server.harness.opencode.http.OpenCodeServer> = .None
+    while worker.now_ms() < deadline_ms && opencode_server is .None {
+        match try child.read_stdout_within(mut output, 200_000_000) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if e.kind != .TimedOut { break }
+        }
+        for (line, _) in miso_code.server.harness.io.take_lines(mut output) {
+            if miso_code.server.harness.parse_server_port(line) is .Some(port) {
+                opencode_server = .Some(
+                    miso_code.server.harness.opencode.http.OpenCodeServer { port, password: password.clone() }
+                )
+            }
+        }
+    }
+    let models: Vec<miso_code.shared.conversation.Model> = []
+    // At first it knows none, and then more than the person can use, so two answers have to be the same. Without them
+    // it works with its own choice.
+    let last = ""
+    while worker.now_ms() < deadline_ms && opencode_server is .Some(there) && models.is_empty() {
+        let response = (try there.send(miso_code.server.harness.opencode.models_request())).ok() ?? break
+        if response.body == last { models = miso_code.server.harness.opencode.models(response.body) }
+        last = response.body
+        // Nothing is said here, so this only waits.
+        let _ = try child.read_stdout_within(mut output, QUIET_BEFORE_DONE_NS)
+    }
+    std.sys.IoChild.abort(move child)
+    models
+}
+/// Finds out what is there and tells the windows, first without the models that a program has to be asked for. Gives
+/// the environment of the person's terminal.
+pub fn discover_harnesses(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, h: UserEnvironment
+) -> Vec<str> needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random
+    miso_code.server.state.Signals
+} {
+    let env = h.shell_env()
+    let harnesses = h.find_harnesses(env)
+    miso_code.server.state.set_harnesses(server, harnesses, env)
+    for i in 0..harnesses.len() {
+        if harnesses[i].program is .None { continue }
+        h.ask_for_models(mut harnesses[i], env)
+        miso_code.server.state.set_harnesses(server, harnesses, env)
+    }
+    env
+}
+/// Asks a harness again, after an update of it.
+pub fn refresh_models(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, h: UserEnvironment, env: [str]
+    harness: miso_code.shared.conversation.Harness
+) needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random
+    miso_code.server.state.Signals
+} {
+    let found = h.find_harnesses(env).find({ f => f.harness == harness }) ?? return
+    h.ask_for_models(mut found, env)
+    miso_code.server.state.replace_harness(server, found)
+}
+priv fn UserEnvironment.ask_for_models(
+    h: UserEnvironment, mut found: miso_code.shared.conversation.InstalledHarness, env: [str]
+) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let program = found.program ?? return
+    let all = match found.harness {
+        .Claude => h.claude_models(program, env), .Codex => h.codex_models(program, env)
+        .OpenCode => miso_code.server.harness.io.ModelList { models: h.opencode_models(program, env) }
+    }
+    found.models = all.models
+    found.default_model = all.default_model
+    found.default_speed = all.default_speed
+    found.has_model_list = true
+}
+
+test "the environment is what comes after the marker" {
+    let output = "Welcome back!\nA=no\nmiso-code-env\0PATH=/a:/b\0TEXT=two\nlines\0\0"
+    assert parse_env(output) == ["PATH=/a:/b", "TEXT=two\nlines"]
+    assert parse_env("command not found").is_empty()
+}

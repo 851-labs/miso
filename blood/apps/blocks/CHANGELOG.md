@@ -4,6 +4,11 @@ It has no release yet.
 
 ## Unreleased
 
+- In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
+- When a pane gets narrower, the columns of the File Explorer scroll along: the last one, or the preview, stays wholly in sight, as in the Finder.
+- Fixed: in a narrow pane of the File Explorer, the choice between “This Mac” and the folder to search in went on under “Save”. Now it stays in its room, and a long name ends in “…”.
+- The glass of buttons, bars and panels has a brighter edge of light, as the glass of macOS does, and large glass takes in the colors around it as far as its size says.
+- Panes glide to their new places when you zoom one or show all again, move a divider with a key or make all panes the same size. Do it again on the way and they turn around from where they are.
 - When the command log of Git hides, its lines stay in it until its room is gone. Before, an empty box got smaller.
 - The arrow over a sorted list in the File Explorer turns when you reverse the order, and fades from one column to the next.
 - The panel for tags in the File Explorer grows and shrinks smoothly with what you type, and it closes faster, as the other panels and menus that Miso draws do.
@@ -30,4 +35,5 @@ It has no release yet.
 - The rows of a terminal go on under its tabs and are blurred there.
 - The cross that closes a tab and the plus for a new one are bolder.
 - Fixed: tabs that go on past an end of their row fade into whatever is behind them, instead of under a strip of one color.
+- In the File Explorer, what is wrong with a name fades in and out while you type it.
 - Fixed: a double-click, or Option with an arrow or Delete, took words of Arabic, Hebrew, Hindi and other languages together with the punctuation between them, and signs such as ™ and № with the word beside them. Now they end where the word does, as in other Mac apps.

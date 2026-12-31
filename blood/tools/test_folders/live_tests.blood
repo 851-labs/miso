@@ -1,0 +1,155 @@
+/// The whole way with real git, real processes and real locks, in a throwaway repository whose `b` only says what it
+/// finds.
+namespace tools.test_folders
+
+priv const FAKE_B: str = """
+#!/bin/sh
+cd "$$(dirname "$$0")"
+echo "$$MISO_IN_PLACE $$* in $$PWD"
+ls
+cat lamp.txt
+case "$$*" in *wait*) echo "waits as $$$$"; sleep 60 ;; esac
+[ ! -e bug.txt ] || exit 3
+"""
+
+struct Trial { folder: str, checkout: str }
+priv fn Trial.new(temporary: str) -> Trial
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let folder = std.sys.Fs.resolve(temporary)?
+    let t = Trial { checkout: "$folder/lamp", folder }
+    std.sys.Fs.make_dir_all("${t.checkout}/blood/scripts")?
+    std.sys.Fs.make_dir_all("${t.folder}/tests")?
+    t.write("b", FAKE_B)?
+    t.write("scripts/toolchain.sh", "")?
+    t.write("lamp.txt", "on\n")?
+    t.write("old.txt", "")?
+    t.write(".gitignore", "secret.txt\n")?
+    let steps: Vec<Vec<str>> = [
+        ["init", "-q"], ["add", "-A"], ["-c", "user.name=a", "-c", "user.email=a", "commit", "-qm", "Start"]
+    ]
+    for words in steps { assert run_git(t.checkout, words).is_success }
+    t
+}
+priv fn Trial.write(t: Trial, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("${t.checkout}/blood/$name", text)?
+}
+priv fn Trial.status(t: Trial) -> str needs { std.sys.Env, std.sys.Process } {
+    run_git(t.checkout, ["status", "--porcelain"]).stdout
+}
+/// This program as `scripts/tool.sh` builds it, in the checkout of the trial.
+priv fn Trial.command(t: Trial, line: str, tests_folder: str = "tests") -> std.sys.Command
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let c = std.sys.command(std.sys.Fs.resolve("build/tools/test_folders")?)
+    c.args = "run $line".split(" ")
+    let env = ["$key=$value" for (key, value) in std.sys.Env.vars() if !key.starts_with("MISO_")]
+    env.append_cloned(["MISO_ROOT=${t.checkout}/blood", "MISO_TESTS_FOLDER=${t.folder}/$tests_folder"])
+    c.env = .Some(env)
+    c
+}
+priv fn Trial.run(t: Trial, line: str) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.run_status(t.command(line)?)?
+}
+priv fn build_program() needs { std.sys.Process } {
+    let built = tools.common.run("/bin/sh", ["scripts/tool.sh", "test_folders", "built"])
+    assert built.is_success
+}
+priv fn is_running(pid: str) -> bool needs { std.sys.Process } {
+    tools.common.run("/bin/kill", ["-0", pid.clone()]).is_success
+}
+
+@tag("live") test "a run sees the worktree as it is now, and nothing of the last one" {
+    provide { std.sys.Host } {
+        build_program()
+        let temporary = std.r#test.TempDir.with_prefix("miso-test-folders")?
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        let t = Trial.new(temporary.path())?
+        let first = t.run("test pkg/lamp")?
+        assert first.status is .Code(0)
+        // As if it ran there, and with the note away from what the tests say.
+        assert first.stdout == "1 test pkg/lamp in ${t.checkout}/blood\nb\nlamp.txt\nold.txt\nscripts\non\n"
+        assert first.stderr == "test: runs on this Mac, in test folder 1\n"
+        let folder = "${t.folder}/tests/folders/1/blood"
+        let unchanged_at = std.sys.Fs.stat("$folder/b")?.modified
+
+        t.write("lamp.txt", "off\n")?
+        t.write("bug.txt", "")?
+        t.write("secret.txt", "")?
+        std.sys.Fs.remove("${t.checkout}/blood/old.txt")?
+        let status = t.status()
+        let second = t.run("test pkg/lamp")?
+        assert second.status is .Code(3)
+        assert second.stdout == "1 test pkg/lamp in ${t.checkout}/blood\nb\nbug.txt\nlamp.txt\nscripts\noff\n"
+        // The worktree notices nothing, and what is the same keeps its time.
+        assert t.status() == status && run_git(t.checkout, ["stash", "list"]).stdout == ""
+        assert std.sys.Fs.stat("$folder/b")?.modified == unchanged_at
+
+        // What a test leaves behind, and what it changes, is gone the next time.
+        std.sys.write_text("$folder/left.txt", "")?
+        std.sys.write_text("$folder/lamp.txt", "broken\n")?
+        std.sys.Fs.remove("${t.checkout}/blood/bug.txt")?
+        let third = t.run("test pkg/lamp")?
+        assert third.status is .Code(0) && third.stdout.ends_with("\nb\nlamp.txt\nscripts\noff\n")
+    }
+}
+
+@tag("live") test "a stopped run leaves no process and no lock behind" {
+    provide { std.sys.Host } {
+        build_program()
+        let temporary = std.r#test.TempDir.with_prefix("miso-test-folders")?
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        let t = Trial.new(temporary.path())?
+        // As Control-C does it, and as somebody who gives it no time.
+        for signal in ["-INT", "-KILL"] {
+            let child = std.sys.spawn_io(t.command("test pkg/wait")?, std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move child)
+            let said = std.bytes.Bytes.new()
+            while !std.text.from_utf8_lossy(said.view_of()).contains("waits as ") {
+                assert child.read_stdout_within(mut said, 20_000_000_000)? > 0
+            }
+            let pid = std.text.from_utf8_lossy(said.view_of()).split("waits as ")[1].trim().clone()
+            assert is_running(pid)
+            assert tools.common.run("/bin/kill", [signal.clone(), "${child.pid()}"]).is_success
+            // Whoever has a folder keeps its lock to the end.
+            let lock = "${t.folder}/tests/folders/.1.lock"
+            assert tools.common.run("/usr/bin/lockf", ["-k", "-t", "10", lock, "/usr/bin/true"]).is_success
+            assert !is_running(pid)
+            // The next one gets the folder.
+            assert t.run("test pkg/lamp")?.stderr.ends_with("test: runs on this Mac, in test folder 1\n")
+        }
+    }
+}
+
+@tag("live") test "the tests also run when a machine isn't there, and without a place for test folders" {
+    provide { std.sys.Host } {
+        build_program()
+        let temporary = std.r#test.TempDir.with_prefix("miso-test-folders")?
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        let t = Trial.new(temporary.path())?
+        assert run_git(t.checkout, ["config", "miso.testHost", "nobody.invalid"]).is_success
+        let here = t.run("check")?
+        assert here.status is .Code(0)
+        assert here.stderr.contains("test: nobody.invalid can’t take it, so this runs here: ")
+        assert here.stderr.ends_with("test: runs on this Mac, in test folder 1\n")
+        // A file is where the folder should be.
+        std.sys.write_text("${t.folder}/file", "")?
+        let in_worktree = std.sys.Process.run_status(t.command("check", "file")?)?
+        assert in_worktree.status is .Code(0) && in_worktree.stdout.starts_with("1 check in ${t.checkout}/blood\n")
+        assert in_worktree.stderr.contains("so this runs in the worktree")
+    }
+}
+
+@tag("live") test "runs of the same files at the same time all get a folder" {
+    provide { std.sys.Host } {
+        build_program()
+        let temporary = std.r#test.TempDir.with_prefix("miso-test-folders")?
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        let t = Trial.new(temporary.path())?
+        let all: Vec<std.sys.Command> = []
+        for _ in 0..6 { all.push(t.command("test pkg/lamp")?) }
+        for said in std.sys.run_batch(all, 6)? {
+            assert said.status is .Code(0) && said.stderr.contains("test: runs on this Mac, in test folder ")
+        }
+        assert run_git("${t.folder}/tests/repo.git", ["for-each-ref", "refs/snapshots"]).stdout == ""
+    }
+}

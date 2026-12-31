@@ -8,6 +8,8 @@ export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-60}"
 # An app that works with the files of the person finds their home here.
 export MISO_PERSON_HOME="${MISO_PERSON_HOME:-$HOME}"
 export HOME="$(cd "$root/.toolchain" && pwd -P)/home" BLOOD_TOOLCHAIN=local
+# The test folders never go away, and while one gets other files it looks as if it had.
+if [ -n "${MISO_IN_PLACE:-}" ]; then return 0; fi
 # Blood never removes the store of a deleted worktree, which can be 14 GB. What builds leave in a folder that git has
 # taken away is no workspace.
 for origin in "$BLOOD_CACHE_DIR"/v1/ws/*/origin; do

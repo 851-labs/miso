@@ -1,0 +1,81 @@
+/// A test folder for the time of one run. Locks say who has what, and they end with the process that has them, so none
+/// is ever left behind.
+namespace tools.test_folders
+
+priv const LOCK_POLL_MS: i64 = 100
+/// Who may give up does so after this when a large run has the machine, or when others wait already, as that can take
+/// minutes.
+priv const MAX_QUEUE_WAIT_MS: u64 = 5_000
+/// Whoever waits longer than this is told so.
+priv const WAIT_NOTICE_MS: u64 = 1_000
+
+/// Why a run gets no folder.
+struct LeaseError { reason: LeaseFailure }
+enum LeaseFailure { Stopped, Busy, Broken(str) }
+
+linear struct FolderLease { number: u64, path: str, machine: std.sys.Fs.Lock, folder: std.sys.Fs.Lock }
+
+fn FolderLease.release(move l: FolderLease) needs { std.sys.Fs } {
+    let FolderLease { machine, folder, .. } = move l
+    std.sys.Fs.Lock.release(move folder)
+    std.sys.Fs.Lock.release(move machine)
+}
+/// What a run asks for: `folder` is that of the machine, and `user` the worktree. One that `is_large` shares the
+/// machine with no other. With a `max_wait_ms` it gives up after that.
+struct LeaseRequest { folder: str, count: u64, user: str, is_large: bool, max_wait_ms: Option<u64> }
+
+/// Waits for a folder. All wait in one queue, so that a large run gets its turn although small ones keep coming.
+fn LeaseRequest.take(r: LeaseRequest, mut caller: Caller) -> FolderLease
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { LeaseError } {
+    let max_queue_wait_ms: Option<u64> = if r.max_wait_ms is .Some(_) { .Some(MAX_QUEUE_WAIT_MS) } else { .None }
+    let wait = Wait { began_ms: now_ms(), max_wait_ms: max_queue_wait_ms }
+    let queue = wait.lock_first(["${r.folder}/queue"], .Exclusive, mut caller)?.1
+    defer std.sys.Fs.Lock.release(move queue)
+    let kind: std.sys.Fs.Lock.Kind = if r.is_large { .Exclusive } else { .Shared }
+    let machine = wait.lock_first(["${r.folder}/machine"], kind, mut caller)?.1
+    errdefer std.sys.Fs.Lock.release(move machine)
+    wait.max_wait_ms = r.max_wait_ms
+    let order = folder_order(r.count, r.read_uses(), r.user)
+    let (at, folder) = wait.lock_first([r.path(number) for number in order], .Exclusive, mut caller)?
+    // Without it the next one may get a colder folder.
+    let _ = try std.sys.write_text(r.use_file(order[at]), "${r.user}\n")
+    FolderLease { number: order[at], path: r.path(order[at]), machine, folder }
+}
+fn LeaseRequest.path(r: LeaseRequest, number: u64) -> str { "${r.folder}/folders/$number" }
+priv fn LeaseRequest.use_file(r: LeaseRequest, number: u64) -> str { "${r.folder}/folders/$number.used" }
+priv fn LeaseRequest.read_uses(r: LeaseRequest) -> Vec<FolderUse> needs { std.sys.Fs } {
+    let out: Vec<FolderUse> = []
+    for number in 1..=r.count {
+        // One that nobody had yet has no such file.
+        let user = (tools.common.read_text(r.use_file(number)) ?? continue).trim().clone()
+        // Then it went away just now.
+        let stat = std.sys.Fs.stat(r.use_file(number)) ?? continue
+        out.push(FolderUse { number, user, used_at_ns: stat.modified.ns })
+    }
+    out
+}
+
+struct Wait { began_ms: u64, max_wait_ms: Option<u64>, has_told: bool = false }
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+/// The first of these that is free, with its place in the list.
+priv fn Wait.lock_first(mut w: Wait, paths: Vec<str>, kind: std.sys.Fs.Lock.Kind, mut caller: Caller)
+    -> (u64, std.sys.Fs.Lock)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { LeaseError } {
+    loop {
+        for at in 0..paths.len() {
+            match move (try std.sys.Fs.try_lock_path(paths[at], kind)) {
+                .Ok(.Some(lock)) => return (at, move lock)
+                .Ok(.None) => {}
+                .Err(e) => fail LeaseError { reason: .Broken("$e") }
+            }
+        }
+        if caller.is_gone() { fail LeaseError { reason: .Stopped } }
+        let waited_ms = now_ms() - w.began_ms
+        if w.max_wait_ms is .Some(max) && waited_ms > max { fail LeaseError { reason: .Busy } }
+        if !w.has_told && waited_ms > WAIT_NOTICE_MS {
+            print_note("waits for a free test folder")
+            w.has_told = true
+        }
+        std.sys.Clock.sleep(std.time.millis(LOCK_POLL_MS))
+    }
+}
