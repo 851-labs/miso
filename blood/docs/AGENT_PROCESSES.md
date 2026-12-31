@@ -36,13 +36,32 @@ nobody knows whether the agent has it, the turn fails and the person decides.
 ## Updates
 
 `miso_code.server.harness.updater` looks every 4 hours, and when a person asks, whether a harness has a newer version. It
-never installs one by itself. Where the program is says how it was installed: Homebrew updates its own packages, and
-any other harness updates itself with its own command.
+never installs one by itself. A check that failed takes nothing back: what was known, asked for or went wrong before stays.
+The next one comes after 1, 4, 16 and 64 minutes, and then every 4 hours again.
+
+The links and folders of a program say who installed it, and only that one updates it:
+
+- Homebrew updates its own packages, and npm, pnpm and bun theirs. A harness with an installer of its own, or one whose
+  package manager isn't found, updates itself with its own command.
+- What mise, Volta, asdf or another package of Homebrew keeps, only the person updates. “Updates” in the settings names
+  the owner and the command. A program inside an app comes with that app.
+- `DISABLE_UPDATES` turns the updates of Claude Code off, in the environment, in its settings or in those of a company.
+- OpenCode 1 has another database and another server than version 2, so another major version is never offered. The
+  settings say what to run.
+
+Checks and the question for models run with `MISE_OFFLINE=1`, or mise could install something that nobody asked for.
+Updates and turns run without it.
 
 An update begins once no turn and no work in the background of that harness is left. From then on new turns of the
 harness wait, and its programs that only wait are ended. The installer starts when all of them are gone. Homebrew
 deletes the old version, and a program whose file is gone can't start its helpers any more; it can also cost the whole
 app its access to folders.
+
+What counts afterwards is the version that the program says, not how the installer ended. The update failed if there is
+none, if it is older than before, or if a newer one is still offered. If the program can't be started or ends with an
+error, the harness is broken: its turns stay in `waiting_turns`, their chats say why (`Event.WaitingFor`), and none of its
+programs is made ready. They go on as soon as a check reads a version. One that only takes too long doesn't count as
+broken. A new server doesn't know of a broken harness, and its turns fail then with what the program says.
 
 Somebody can also update a harness in a terminal while its agents work. Those go on, and the next turn that needs a
 program gets one of the new version. The next section says what that means for Codex.
