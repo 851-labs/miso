@@ -75,6 +75,12 @@ broken. A new server doesn't know of a broken harness, and its turns fail then w
 Somebody can also update a harness in a terminal while its agents work. Those go on, and the next turn that needs a
 program gets one of the new version. “Several chats in one program” says what that means for Codex.
 
+`program_files.blood` notices that too, also when no turn begins. Every 5 seconds the updater compares the file behind the
+program's link with the one whose version it read last, by its path, number, size and date. Once another file stays the
+same for two looks, all versions are read again and that harness is asked for its models. This happens once for each
+change, whatever comes of it, and never marks a harness as broken. A link that stays the same for all versions, as mise
+and Volta make them, says nothing of a change: that waits for the next check.
+
 ## Access to folders
 
 macOS asks before a program reads Documents, Desktop or Downloads, and keeps the answer for the app that is responsible
