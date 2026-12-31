@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: images in a conversation and the picture of a video that hasn’t played yet turned empty or black again and again while you dragged the edge of the window, the sidebar or the inspector. Now they stay there, and get sharp once the size rests.
 - VoiceOver says “Expand” and “Collapse” for the arrows of folders, and “selected” for the choice that a list has now, such as the model or the branch.
 - In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
 - In “Keyboard Shortcuts”, the rows below make way smoothly for a shortcut that you add, which shows once there is room for it, and one that you remove closes up. While you search, the panel around the rows follows what is found.
