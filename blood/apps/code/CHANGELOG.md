@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The light under the pointer on the inspector’s buttons grows with them as they close into one round button, and shrinks again as they open, instead of filling the circle at the very end.
 - Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
 - Terminals and files open in tabs in the inspector on the right, beside the conversation, which always stays in sight. Their tabs are in the title bar, in Liquid Glass, with a plus for a new one. Drag one to another place in the row. The page “Info” is gone.
 - The plus drops down a search: type a part of a name to open any file of the chat’s folder, or choose a terminal, “File” with the list of files, the changes or a new chat (Command-T). Without any tabs the inspector shows that search itself.
