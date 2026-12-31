@@ -39,9 +39,13 @@ nobody knows whether the agent has it, the turn fails and the person decides.
 never installs one by itself. Where the program is says how it was installed: Homebrew updates its own packages, and
 any other harness updates itself with its own command.
 
-An update begins once no turn and no work in the background of that harness is left. Homebrew deletes the old version,
-and an agent may start its own program again, for a subagent or an edit. New turns of the harness wait until the update
-is over. A program that only waits may stay: its file is another one then, so the next turn starts a new one.
+An update begins once no turn and no work in the background of that harness is left. From then on new turns of the
+harness wait, and its programs that only wait are ended. The installer starts when all of them are gone. Homebrew
+deletes the old version, and a program whose file is gone can't start its helpers any more; it can also cost the whole
+app its access to folders.
+
+Somebody can also update a harness in a terminal while its agents work. Those go on, and the next turn that needs a
+program gets one of the new version. The next section says what that means for Codex.
 
 ## How long it stays
 
@@ -66,12 +70,25 @@ A newer server goes on with a turn in the same way, from the same place. That is
 program of its own, and it has to stay so.
 
 The first turn that needs the program starts it, and others that come at the same time wait for that. The last chat to
-leave stays with it, and ends it when its time is over. A newer server gives it no new turns: it hears the turns that run
-in it to their end, and starts a program of its own for the next one.
+leave stays with it, and ends it when its time is over.
 
-Codex locks a thread that it has open. So a chat that Miso Code had a turn in can't get a message in the ChatGPT app
-until our Codex has ended, which is 5 minutes after the last turn of any chat. `thread/unsubscribe` doesn't free it
-sooner.
+There can be an old program beside the current one: its file was replaced, ChatGPT Extras were changed, or an earlier
+server started it. It ends as soon as no chat has a turn or work in the background there. New chats don't get it.
+
+Codex locks a thread that it has open until it ends, and `thread/unsubscribe` doesn't free it sooner. Another Codex can
+fork such a thread, but not go on with it. So Miso Code knows which threads each program has, and also writes them down
+in its folder as files called `session ID`, for the next server. A turn for such a thread does one of these:
+
+1. It goes on in the old program, if others still use that and its file is the same as now.
+2. If nobody uses the old one, that is ended at once. The turn waits until it is gone, and then gets the current one.
+3. If others still use it but its file was replaced, or it is broken, the turn waits for them. The chat says "Waiting for
+   other chats to finish in the earlier Codex", and Stop ends the waiting.
+
+A server that begins ends the programs without work that the last one left. A turn with a thread waits for that too.
+
+For the same reason a chat that Miso Code had a turn in can't get a message in the ChatGPT app until our Codex has
+ended, which is 5 minutes after the last turn of any chat. The other way round, the turn fails and says that the chat is
+open in another app.
 
 The file only grows. A program whose `out` is larger than 256 MB takes no new turns.
 

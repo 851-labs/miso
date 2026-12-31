@@ -1,0 +1,318 @@
+/// Codex lets only one program at a time have a thread open, and keeps it open until it ends. So no turn may go to
+/// another Codex of ours before that. `SHARED` locks its threads like the real one.
+namespace miso_code.server.turns
+
+
+/// Puts another file there, as an update does.
+priv fn write_codex(root: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_files.replace("$root/codex", "${SHARED.trim_start()}\n# $version\n", 0o700)?
+}
+/// Runs one server after the other in `root`, as if each had crashed, and does `act` with each. That gets the number of
+/// the server, and this gives everything that it saw.
+priv fn with_codex_servers(
+    root: str, count: u64, act: (u64, std.sync.Mutex<miso_code.server.state.ServerState>) -> Vec<str>
+) -> Vec<str> needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Signals, miso_code.server.changes.FileCalls
+    miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
+    miso_code.server.agent_process.ServerControl, miso_code.server.agent_process.TestLaunches
+} {
+    let seen: Vec<str> = []
+    scope {
+        let supervisor_1 = fork { while miso_code.server.agent_process.supervise_next() {} }
+        defer std.tasks.Task.cancel(move supervisor_1)
+        let supervisor_2 = fork { while miso_code.server.agent_process.supervise_next() {} }
+        defer std.tasks.Task.cancel(move supervisor_2)
+        let supervisor_3 = fork { while miso_code.server.agent_process.supervise_next() {} }
+        defer std.tasks.Task.cancel(move supervisor_3)
+        defer end_programs(root)
+        for n in 0..count { seen.append_move(serve_codex(root, { server => act(n, server) })) }
+    }
+    seen
+}
+priv fn serve_codex(
+    root: str, act: (std.sync.Mutex<miso_code.server.state.ServerState>) -> Vec<str>
+) -> Vec<str> needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Signals, miso_code.server.changes.FileCalls
+    miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
+} {
+    let harnesses: Vec<miso_code.shared.conversation.InstalledHarness> = [
+        miso_code.shared.conversation.InstalledHarness { harness: .Codex, program: .Some("$root/codex") }
+    ]
+    let loaded = miso_code.server.state.ServerState.new(miso_code.server.storage.load_chats(root))
+    clean_up_at_start(mut loaded, root)
+    let server = std.sync.Mutex.new(move loaded)
+    defer miso_code.server.state.close(move server)
+    let writer = std.sync.Mutex.new(ChatWriter.new(root))
+    defer close_writer(move writer)
+    let seen: Vec<str> = []
+    scope {
+        let running_1 = fork { run_turns(server, writer, "/nobody") }
+        defer std.tasks.Task.cancel(move running_1)
+        let running_2 = fork { run_turns(server, writer, "/nobody") }
+        defer std.tasks.Task.cancel(move running_2)
+        let running_3 = fork { run_turns(server, writer, "/nobody") }
+        defer std.tasks.Task.cancel(move running_3)
+        let running_4 = fork { run_turns(server, writer, "/nobody") }
+        defer std.tasks.Task.cancel(move running_4)
+        let running_5 = fork { run_turns(server, writer, "/nobody") }
+        defer std.tasks.Task.cancel(move running_5)
+        miso_code.server.state.dispatch(server)
+        miso_code.server.state.set_harnesses(server, harnesses, ["PATH=/usr/bin:/bin"])
+        miso_code.server.state.add_client(server, 0)
+        seen = act(server)
+        let _ = save_changed_chats(server, writer)
+    }
+    seen
+}
+/// "answered" if the chat that began with `first` has `count` entries, and the last one is from its own thread.
+/// Otherwise that entry.
+priv fn end_of(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, first: str, count: u64
+) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let kept = wait_for_chat(server, first, count) ?? return "no such chat"
+    let all = story(kept)
+    if all.len() == count && all[count - 1] == "Answer of ${kept.session}." { return "answered" }
+    "${all.len()}: ${all[all.len() - 1]}"
+}
+priv fn counts(root: str) -> str needs { std.sys.Fs } {
+    "${line_count("$root/starts")} started, ${line_count("$root/ends")} ended"
+}
+priv fn start_codex_chat(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, root: str, text: str
+) needs { std.sys.Clock, miso_code.server.state.Signals } {
+    miso_code.server.state.handle_request(server, 0, asked(1, new_codex_chat(root, text)))
+}
+priv fn chat_named(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, first: str
+) -> miso_code.shared.conversation.Chat {
+    let all = server.with { r => r.chats() }
+    all[all.find_index({ c => c.title == first }) ?? 0].clone()
+}
+priv fn send_to(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, first: str, text: str
+) needs { std.sys.Clock, miso_code.server.state.Signals } {
+    miso_code.server.state.handle_request(server, 0, more(chat_named(server, first), text))
+}
+priv fn stop(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, first: str
+) needs { std.sys.Clock, miso_code.server.state.Signals } {
+    miso_code.server.state.handle_request(server, 0, asked(3, .Stop(chat_named(server, first).id.clone())))
+}
+/// What the chat waits for, once that is `text`. Otherwise what it is after a while.
+priv fn wait_for_text(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, first: str, text: str
+) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline_ms = worker.now_ms() + 10_000
+    loop {
+        let now = waiting_text(server, first)
+        if now == text || worker.now_ms() > deadline_ms { return now }
+        pause()
+    }
+}
+priv fn waiting_text(server: std.sync.Mutex<miso_code.server.state.ServerState>, first: str) -> str {
+    let chat = chat_named(server, first)
+    let kept = server.with({ r => r.stored_chat(chat.id) }) ?? return ""
+    let last = ""
+    for e in kept.entries { if e.turn is .Some(t) { last = t.waiting_for.clone() } }
+    last
+}
+/// Waits until so many turns have begun in the programs.
+priv fn wait_for_turns(root: str, count: u64) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let deadline_ms = worker.now_ms() + 10_000
+    while line_count("$root/turns") < count && worker.now_ms() < deadline_ms { pause() }
+}
+
+priv fn expect(seen: Vec<str>, wanted: Vec<str>) needs { std.r#test.Asserts } {
+    if seen != wanted { std.r#test.fail_msg("saw ${std.text.join(seen, " | ")}") }
+}
+
+@tag("live") test "after an update of Codex, a chat goes on in a new one once the old one is gone" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        write_codex(root, "1")?
+        let seen = with_codex_servers(root, 1) { _, server =>
+            start_codex_chat(server, root, "Hi")
+            let out: Vec<str> = [end_of(server, "Hi", 2)]
+            write_codex(root, "2") ?? ()
+            send_to(server, "Hi", "More")
+            out.append_cloned([end_of(server, "Hi", 4), counts(root)])
+            out
+        }
+        expect(seen, ["answered", "answered", "2 started, 1 ended"])
+    }
+}
+@tag("live") test "a chat waits for turns of others in a Codex that was replaced, says so, and can be stopped" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        write_codex(root, "1")?
+        let text = "Waiting for other chats to finish in the earlier Codex"
+        let seen = with_codex_servers(root, 1) { _, server =>
+            start_codex_chat(server, root, "Hi")
+            let out: Vec<str> = [end_of(server, "Hi", 2)]
+            start_codex_chat(server, root, "Long")
+            wait_for_turns(root, 2)
+            write_codex(root, "2") ?? ()
+            send_to(server, "Hi", "More")
+            out.push(wait_for_text(server, "Hi", text))
+            stop(server, "Hi")
+            out.push(end_of(server, "Hi", 4))
+            // A chat that the old one doesn't have needs nothing of it.
+            start_codex_chat(server, root, "New")
+            out.append_cloned([end_of(server, "New", 2), counts(root)])
+            send_to(server, "Hi", "Again")
+            out.append_cloned([wait_for_text(server, "Hi", text), counts(root)])
+            // The long turn was never cut off. It ends when the person says so.
+            stop(server, "Long")
+            out.append_cloned([end_of(server, "Hi", 6), waiting_text(server, "Hi"), counts(root)])
+            out
+        }
+        expect(seen, [
+            "answered", text.clone(), "4: (Stopped)", "answered", "2 started, 0 ended", text, "2 started, 0 ended"
+            "answered", "", "2 started, 1 ended"
+        ])
+    }
+}
+@tag("live") test "with other extras, a chat goes on in the old Codex while others use that, and in the new one after" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        write_codex(root, "1")?
+        let seen = with_codex_servers(root, 1) { _, server =>
+            start_codex_chat(server, root, "Hi")
+            let out: Vec<str> = [end_of(server, "Hi", 2)]
+            start_codex_chat(server, root, "Long")
+            wait_for_turns(root, 2)
+            miso_code.server.state.handle_request(server, 0, asked(5, .SetCodexExtras(true)))
+            send_to(server, "Hi", "More")
+            out.append_cloned([end_of(server, "Hi", 4), counts(root)])
+            stop(server, "Long")
+            out.push(end_of(server, "Long", 2))
+            send_to(server, "Hi", "Again")
+            out.append_cloned([end_of(server, "Hi", 6), counts(root)])
+            out
+        }
+        expect(seen, [
+            "answered", "answered", "1 started, 0 ended", "2: (Stopped)", "answered", "2 started, 1 ended"
+        ])
+    }
+}
+@tag("live") test "the next server knows which chats an old Codex has, whether that has work or only waits" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        write_codex(root, "1")?
+        let seen = with_codex_servers(root, 3) { n, server =>
+            if n == 0 {
+                start_codex_chat(server, root, "Hi")
+                let first = end_of(server, "Hi", 2)
+                start_codex_chat(server, root, "Long")
+                wait_for_turns(root, 2)
+                return [first]
+            }
+            if n == 1 {
+                // The long turn goes on, and so does the chat that only waited in there.
+                send_to(server, "Hi", "More")
+                let out: Vec<str> = [end_of(server, "Hi", 4), counts(root)]
+                stop(server, "Long")
+                out.push(end_of(server, "Long", 2))
+                send_to(server, "Hi", "Again")
+                out.append_cloned([end_of(server, "Hi", 6), counts(root)])
+                return out
+            }
+            // The last one only waited when this server began, so it is killed.
+            send_to(server, "Hi", "Last")
+            [end_of(server, "Hi", 8), counts(root)]
+        }
+        expect(seen, [
+            "answered", "answered", "1 started, 0 ended", "2: (Stopped)", "answered", "2 started, 1 ended", "answered"
+            "3 started, 1 ended"
+        ])
+    }
+}
+@tag("live") test "when nobody knew that an old Codex of ours has the chat, no other app is blamed" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        write_codex(root, "1")?
+        let seen = with_codex_servers(root, 2) { n, server =>
+            if n == 0 {
+                start_codex_chat(server, root, "Hi")
+                let first = end_of(server, "Hi", 2)
+                start_codex_chat(server, root, "Long")
+                wait_for_turns(root, 2)
+                forget_sessions(root)
+                return [first]
+            }
+            send_to(server, "Hi", "More")
+            let _ = try wait_for_chat(server, "Hi", 3)
+            miso_code.server.state.handle_request(server, 0, asked(7, .Subscribe([chat_named(server, "Hi").id.clone()])))
+            let why = "no failure"
+            for h in miso_code.server.state.take_messages(server, 0).1 {
+                if h is .Conversation { update: .Full { phase: .Failed(reason), .. }, .. } { why = reason.clone() }
+            }
+            [why]
+        }
+        expect(seen, ["answered", OPEN_IN_EARLIER_TEXT.clone()])
+    }
+}
+priv fn forget_sessions(root: str) needs { std.sys.Fs } {
+    for folder in (std.sys.Fs.list(turns_folder(root)) ?? []) {
+        for file in (std.sys.Fs.list("${turns_folder(root)}/${folder.name}") ?? []) {
+            if !file.name.starts_with(SESSION_PREFIX) { continue }
+            std.sys.Fs.remove("${turns_folder(root)}/${folder.name}/${file.name}") ?? ()
+        }
+    }
+}
+@tag("live") test "before an update of Codex begins, the one that waits is gone" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        write_codex(root, "1")?
+        let seen = with_codex_servers(root, 1) { _, server =>
+            start_codex_chat(server, root, "Hi")
+            let out: Vec<str> = [end_of(server, "Hi", 2)]
+            let _ = miso_code.server.state.begin_harness_check(server)
+            miso_code.server.state.finish_harness_check(server, [miso_code.shared.conversation.HarnessVersion {
+                harness: .Codex, installed: "1.0.0", newer: "2.0.0"
+            }])
+            miso_code.server.state.handle_request(server, 0, asked(6, .UpdateHarnesses(.Update(.Codex))))
+            let has_begun = false
+            let deadline_ms = worker.now_ms() + 10_000
+            while !has_begun && worker.now_ms() < deadline_ms {
+                has_begun = miso_code.server.state.next_harness_job(server) is .Some(.Update { .. })
+                pause()
+            }
+            out.append_cloned(["$has_begun", counts(root)])
+            out
+        }
+        expect(seen, ["answered", "true", "1 started, 1 ended"])
+    }
+}
