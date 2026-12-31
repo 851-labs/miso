@@ -4,6 +4,8 @@ It has no release yet.
 
 ## Unreleased
 
+- Fixed: in the File Explorer, the menu of a file sometimes opened far from the pointer, when it had to wait for the apps that can open the file.
+- The menus of buttons in the File Explorer open exactly where macOS opens them, and over the button when there is no room under it.
 - In the File Explorer, VoiceOver says “Expand” and “Collapse” for the arrows of folders and groups, and “selected” for the tags that a file has.
 - In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
 - When a pane gets narrower, the columns of the File Explorer scroll along: the last one, or the preview, stays wholly in sight, as in the Finder.

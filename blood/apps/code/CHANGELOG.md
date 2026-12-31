@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The menus of buttons, such as the plus of the message box and “More actions”, open a little further down and to the left, exactly where macOS opens them, and over the button when there is no room under it.
 - The play button on a video is the round Liquid Glass button of the title bar, only larger: with the light along its rim, it lights up under the pointer, turns light or dark with the video, grows a little with a click and springs back before it fades.
 - VoiceOver says “Expand” and “Collapse” for the arrows of folders, and “selected” for the choice that a list has now, such as the model or the branch.
 - In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.

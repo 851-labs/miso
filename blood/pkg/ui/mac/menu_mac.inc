@@ -682,6 +682,20 @@ static const CGFloat kPopUpTitleInset = 18.5;
 // Where titles start in a menu without a check mark, and how far from the image before them. From NSMenu.size.
 static const CGFloat kTitleInset = 16.5, kImageGap = 6.0;
 
+// AppKit takes the place of a menu for that of its first row, which begins this far under the top of the menu.
+static const CGFloat kMenuInset = 5;
+
+// Where the first row of a pull-down menu goes whose top belongs at `under`. AppKit would push a menu without room under
+// its button up over it. An NSPopUpButton puts it on top of the button, which begins `back` over `under`.
+static CGFloat pull_down_y(NSView *view, NSPoint under, CGFloat back, CGFloat height) {
+    NSPoint at = [view.window convertPointToScreen:[view convertPoint:under toView:nil]];
+    NSScreen *screen = view.window.screen;
+    for (NSScreen *s in NSScreen.screens) if (NSPointInRect(at, s.frame)) { screen = s; break; }
+    NSRect room = screen.visibleFrame;
+    bool fits = at.y - height >= NSMinY(room), fits_over = at.y + back + height <= NSMaxY(room);
+    return (!fits && fits_over ? under.y - back - height : under.y) + kMenuInset;
+}
+
 static void open_popup(uint64_t host, uint32_t token, uint32_t style, NSRect at, NSData *wire) {
     NSView *view = nil;
     CGFloat scale = 1;
@@ -697,6 +711,7 @@ static void open_popup(uint64_t host, uint32_t token, uint32_t style, NSRect at,
         g_popup.menu = menu;
         for (void (^fill)(void) in g_fills) fill();
         [g_fills removeAllObjects];
+        if (style == 1) point.y = pull_down_y(view, point, at.size.height * scale, menu.size.height);
         if (style == 2) {
             for (NSMenuItem *item in menu.itemArray) if (item.state == NSControlStateValueOn) { over = item; break; }
             if (!over) over = menu.itemArray.firstObject;
