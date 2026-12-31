@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: after an update of Codex, a change of “ChatGPT Extras” or a new version of Miso Code, the next message in a Codex chat could fail for some minutes and say that the chat is open in another app. Now it goes on. If other chats still work in the replaced Codex, the chat says “Waiting for other chats to finish in the earlier Codex”, and you can stop that.
+- Before Miso Code updates Claude Code, Codex or OpenCode, it ends their programs that only wait, so none is left without its files.
 - The sidebar and the inspector turn around smoothly when you open or close them again on the way, also while the inspector grows to the whole window: they go on from where they are, as fast as they were. The line at their edge moves out of the window with them, where it stood a little before the side and then was gone.
 - A terminal beside the conversation keeps its lines while the inspector grows to the whole window or shrinks again, and gets its new size once.
 - Numbers that change in their place don’t push the words beside them anymore, because all digits are equally wide: the seconds of a running step, “Ran 5 commands”, the changed lines in “Changes”, the matches in the find bar and the zoom of a picture.
