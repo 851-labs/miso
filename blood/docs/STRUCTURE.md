@@ -48,6 +48,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Forks of a chat, going back in it, and turns that run again | `apps/code/server/chats/forks.blood`, and `forks.blood` in `apps/code/shared/conversation` says where one can |
 | What a harness is told and what its words mean, and how it is run | `apps/code/server/harness/claude`, `apps/code/server/harness/codex` and `apps/code/server/harness/opencode`, a package for each, with what they share in `apps/code/server/harness/io`. `apps/code/server/harness` chooses between them and is what the rest uses. A turn is in `apps/code/server/turns`: `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness_discovery`, newer versions of it in `apps/code/server/harness_updates`, and what all of them know together is in `apps/code/server/state` |
 | A control, a color, a font size | `pkg/kit` |
+| A chart, a sparkline, or the strip of bars in the frame HUD | `pkg/charts` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
 | The view of changes in files, and patches | `pkg/diff` |
 | Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, `pkg/kit/gutter.blood` and `pkg/kit/code_color.blood` |
@@ -285,7 +286,8 @@ A package uses only those below it, and a folder in a package only those after i
 
 | Package | What it is | Uses |
 |---|---|---|
-| `pkg/dev_tools` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `kit`, `ui` |
+| `pkg/dev_tools` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `charts`, `kit`, `ui` |
+| `pkg/charts` | Lines, areas and bars on an axis, sparklines, and a history of thin bars | `kit`, `ui` |
 | `pkg/brand` | The marks of companies and tools | `kit`, `ui` |
 | `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
 | `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
@@ -345,7 +347,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |
-| `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `tab_bar`, `bars`, `panels`, `viewer`, `video`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `charts`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
+| `pkg/kit` | `testing`, `dock`, `panes`, `markdown`, `terminal`, `navigation`, `tab_bar`, `bars`, `panels`, `viewer`, `video`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
 
 In `apps/blocks/plugins/file-explorer/client/layouts` and `pkg/kit` a folder is a namespace too, such as `file_explorer.client.layouts.grid` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
 
