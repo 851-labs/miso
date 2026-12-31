@@ -116,6 +116,7 @@ priv const BAR_SHARE: f32 = 0.72
 priv const CUT_RADIUS: f32 = 2.5
 
 /// The left edge of the first of `n` bars around `x` in a place `slot` wide, and how wide each is and how far apart.
+/// All are whole points, so that a bar has sharp sides on every display. Hairs have no room for that.
 @budget(max_heap_allocs: 0)
 fn bar_places(x: f32, slot: f32, n: u64) -> (f32, f32, f32) {
     let many = std.num.max(n, 1).to_f32()
@@ -123,51 +124,101 @@ fn bar_places(x: f32, slot: f32, n: u64) -> (f32, f32, f32) {
     // Where bars are only hairs, gaps would eat them.
     let gap = if room / many >= BAR_GAP * 3.0 { BAR_GAP } else { 0.0 }
     let w = std.num.min((room - gap * (many - 1.0)) / many, MAX_BAR_WIDTH)
-    (x - (w * many + gap * (many - 1.0)) / 2.0, w, gap)
+    if w < 1.0 { return (x - w * many / 2.0, w, gap) }
+    let w = std.f32.floor(w)
+    (std.f32.round(x - (w * many + gap * (many - 1.0)) / 2.0), w, gap)
 }
 
-/// On whole pixels of a Retina display. Between them, the two pieces of a bar would show a step where they meet.
-@budget(max_heap_allocs: 0)
-priv fn snap_to_pixel(x: f32) -> f32 { std.f32.round(x * 2.0) / 2.0 }
+/// Where the bars of every place are, `n` beside each other.
+struct BarColumns { lefts: Vec<f32>, w: f32, gap: f32 }
 
-/// Where a bar is: from `base` to `end`, on whole pixels.
-@derive(Copy) priv struct Bar { x: f32, w: f32, base: f32, end: f32 }
-
-/// The bar of `series`, round at its end and flat where it stands. `marked` cuts its pattern out of it.
-priv fn bar<Msg>(mut v: ui.View<Msg>, b: Bar, round: bool, series: u64, marked: bool, p: kit.Palette) {
-    let ink = series_color(series, p)
-    let x = snap_to_pixel(b.x)
-    let w = std.num.max(snap_to_pixel(b.w), 0.5)
-    let (base, end) = (b.base, b.end)
-    // What is there but tiny still shows.
-    let h = std.num.max((end - base).abs(), 1.0)
-    let y = if end <= base { base - h } else { base }
-    let whole = ui.Rect.new(x, y, w, h)
-    kit.fill_rounded(mut v, whole, if round { p.metrics.radii.small } else { 0.0 }, ink)
-    if round {
-        kit.fill_rounded(mut v, ui.Rect.new(x, if end <= base { y + h / 2.0 } else { y }, w, h / 2.0), 0.0, ink)
+/// The columns on their way from whole points to whole points, as the plot makes room for longer ticks. Call it in the
+/// box of the marks.
+priv fn bar_columns<Msg>(mut v: ui.View<Msg>, f: PlotArea, n: u64, p: kit.Palette) -> BarColumns {
+    let token = p.motion().token()
+    let is_gliding = f.category_count <= MAX_GLIDING_PLACES
+    let right = f.rect.right()
+    let slot = (right - f.rest_x) / std.num.max(f.category_count, 1).to_f32()
+    let (_, wide, gap) = bar_places(0.0, slot, n)
+    let lefts: Vec<f32> = []
+    for i in 0..f.category_count {
+        let (left, _, _) = bar_places(f.rest_x + (i.to_f32() + 0.5) * slot, slot, n)
+        lefts.push(if is_gliding { v.spring("left $i of $n", left, token, right) } else { left })
     }
-    if !marked { return }
-    for r in pattern_cutouts(whole, series, end > base) {
-        kit.fill_rounded(mut v, r, if round { p.clamped_radius(CUT_RADIUS) } else { 0.0 }, p.content_background)
+    let w = if is_gliding { v.spring("width of $n", wide, token, right) } else { wide }
+    BarColumns { lefts: move lefts, w, gap }
+}
+
+/// Where a bar is: from `base` to `end`. A round one is flat where it stands.
+@derive(Copy) priv struct Bar { x: f32, w: f32, base: f32, end: f32, round: bool, series: u64 }
+@budget(max_heap_allocs: 0)
+priv fn Bar.rect(b: Bar) -> ui.Rect {
+    // What is there but tiny still shows.
+    let h = std.num.max((b.end - b.base).abs(), 1.0)
+    let y = if b.end <= b.base { b.base - h } else { b.base }
+    if b.w < 1.0 { ui.Rect.new(std.f32.round(b.x), y, 1.0, h) } else { ui.Rect.new(b.x, y, b.w, h) }
+}
+/// The room around the sides and the round end of a bar for their soft edges.
+priv const SOFT_EDGE: f32 = 1.0
+/// Narrower bars have no room for round corners.
+priv const MIN_ROUND_BAR_WIDTH: f32 = 2.0
+@budget(max_heap_allocs: 0)
+priv fn Bar.has_corners(b: Bar) -> bool { b.round && b.w >= MIN_ROUND_BAR_WIDTH }
+
+/// Each bar is one shape, so both halves of a side are on the same pixels. `marked` cuts its pattern out of it.
+priv fn draw_bars<Msg>(mut v: ui.View<Msg>, bars: Vec<Bar>, marked: bool, p: kit.Palette) {
+    // What is painted on the box itself comes before the boxes in it.
+    for b in bars {
+        if b.has_corners() { continue }
+        let whole = b.rect()
+        kit.fill_rounded(mut v, whole, 0.0, series_color(b.series, p))
+        if marked { cut_pattern(mut v, whole, b, p) }
+    }
+    for i in 0..bars.len() {
+        let b = bars[i]
+        if !b.has_corners() { continue }
+        let whole = b.rect()
+        let r = std.num.min(p.metrics.radii.small, std.num.min(whole.w, whole.h) / 2.0)
+        // The shape is round at both ends. It goes on past the flat one, where its box cuts it off, as sharply as the
+        // square parts of a stacked bar end.
+        let is_up = b.end <= b.base
+        let hidden = r * 2.0
+        let room = ui.Rect.new(
+            whole.x - SOFT_EDGE, whole.y - if is_up { SOFT_EDGE } else { 0.0 }, whole.w + SOFT_EDGE * 2.0
+            whole.h + SOFT_EDGE
+        )
+        let at = whole.offset(-room.x, -room.y)
+        let shape = at.offset(0.0, if is_up { 0.0 } else { -hidden }).with_h(at.h + hidden)
+        kit.place_styled(mut v, "bar $i", room, ui.Style { clip_children: true, blocks_input: false }) { mut v =>
+            kit.fill_rounded(mut v, shape, r, series_color(b.series, p))
+            if marked { cut_pattern(mut v, at, b, p) }
+        }
+    }
+}
+priv fn cut_pattern<Msg>(mut v: ui.View<Msg>, at: ui.Rect, b: Bar, p: kit.Palette) {
+    for r in pattern_cutouts(at, b.series, b.end > b.base) {
+        kit.fill_rounded(mut v, r, if b.round { p.clamped_radius(CUT_RADIUS) } else { 0.0 }, p.content_background)
     }
 }
 
 fn grouped_bars<Msg>(mut v: ui.View<Msg>, m: Marks, f: PlotArea, marked: bool, p: kit.Palette) {
+    let c = bar_columns(mut v, f, m.series.len(), p)
+    let bars: Vec<Bar> = []
     for i in 0..f.category_count {
-        let (left, w, gap) = bar_places(f.x(i), f.category_width(), m.series.len())
         for k in 0..m.series.len() {
             let one = m.series[k][i]
             if one.base == one.end { continue }
-            let x = left + k.to_f32() * (w + gap)
-            bar(mut v, Bar { x, w, base: f.share_y(one.base), end: f.share_y(one.end) }, true, k, marked, p)
+            let x = c.lefts[i] + k.to_f32() * (c.w + c.gap)
+            bars.push(Bar { x, w: c.w, base: f.share_y(one.base), end: f.share_y(one.end), round: true, series: k })
         }
     }
+    draw_bars(mut v, bars, marked, p)
 }
 
 fn stacked_bars<Msg>(mut v: ui.View<Msg>, m: Marks, f: PlotArea, marked: bool, p: kit.Palette) {
+    let c = bar_columns(mut v, f, 1, p)
+    let bars: Vec<Bar> = []
     for i in 0..f.category_count {
-        let (left, w, _) = bar_places(f.x(i), f.category_width(), 1)
         let (low, high) = (m.base, m.base)
         for one in m.series {
             low = std.num.min(low, one[i].end)
@@ -180,8 +231,11 @@ fn stacked_bars<Msg>(mut v: ui.View<Msg>, m: Marks, f: PlotArea, marked: bool, p
             // The gap comes off the side that lies on the part before.
             let room = std.num.max((b - a).abs() - 1.0, 0.0)
             let cut = if one.base == m.base { 0.0 } else { std.num.min(BAR_GAP, room) }
-            let whole = Bar { x: left, w, base: if b <= a { a - cut } else { a + cut }, end: b }
-            bar(mut v, whole, one.end == low || one.end == high, k, marked, p)
+            bars.push(Bar {
+                x: c.lefts[i], w: c.w, base: if b <= a { a - cut } else { a + cut }, end: b
+                round: one.end == low || one.end == high, series: k
+            })
         }
     }
+    draw_bars(mut v, bars, marked, p)
 }
