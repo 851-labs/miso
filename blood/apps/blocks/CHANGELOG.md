@@ -4,6 +4,13 @@ It has no release yet.
 
 ## Unreleased
 
+- When the command log of Git hides, its lines stay in it until its room is gone. Before, an empty box got smaller.
+- The arrow over a sorted list in the File Explorer turns when you reverse the order, and fades from one column to the next.
+- The panel for tags in the File Explorer grows and shrinks smoothly with what you type, and it closes faster, as the other panels and menus that Miso draws do.
+- Fixed: when something new came into a window that had been still, such as an answer or a changed file, what should have glided to its new place jumped there at once.
+- Fixed: when several terminals opened at once for the very first time, some of them ended at once as “stopped unexpectedly”.
+- Fixed: when you quit or closed a terminal that had been quiet for a second or more, it could ask whether to end “bash” or another shell, although nothing ran in it.
+- Fixed: the first terminals after a start stayed empty for up to seven seconds, and who quit meanwhile was asked about programs that didn’t run. Now the shell is there at once.
 - Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
 - Folders in the list of the File Explorer, and its groups, slide open and closed with the files below them.
 - Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
@@ -24,3 +31,4 @@ It has no release yet.
 - The cross that closes a tab and the plus for a new one are bolder.
 - Fixed: tabs that go on past an end of their row fade into whatever is behind them, instead of under a strip of one color.
 - In the File Explorer, what is wrong with a name fades in and out while you type it.
+- Fixed: a double-click, or Option with an arrow or Delete, took words of Arabic, Hebrew, Hindi and other languages together with the punctuation between them, and signs such as ™ and № with the word beside them. Now they end where the word does, as in other Mac apps.
