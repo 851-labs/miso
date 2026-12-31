@@ -111,8 +111,6 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/controls/segmented.blood"
 , 0,
-#embed "../sections/kit/window/panels.blood"
-, 0,
 #embed "../sections/kit/controls/sliders.blood"
 , 0,
 #embed "../sections/kit/controls/progress.blood"
