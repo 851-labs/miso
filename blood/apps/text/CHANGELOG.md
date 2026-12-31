@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- In “Keyboard Shortcuts”, the rows below make way smoothly for a shortcut that you add, which shows once there is room for it, and one that you remove closes up. While you search, the panel around the rows follows what is found.
 - When you scroll the tabs over the sidebar, the fade and the arrow at an end come and go with the scrolling, and not in one step.
 - Fixed: when something new came into a window that had been still, such as an answer or a changed file, what should have glided to its new place jumped there at once.
 - Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
