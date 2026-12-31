@@ -50,6 +50,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What a harness is told and what its words mean, and how it is run | `apps/code/server/harness/claude`, `apps/code/server/harness/codex` and `apps/code/server/harness/opencode`, a package for each, with what they share in `apps/code/server/harness/io`. `apps/code/server/harness` chooses between them and is what the rest uses. A turn is in `apps/code/server/turns`: `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness/discovery`, newer versions of it in `apps/code/server/harness/updater`, and what all of them know together is in `apps/code/server/state` |
 | A control, a color, a font size | `pkg/kit` |
 | Markdown and blocks of code as they are drawn, selected and copied | `pkg/markdown`, and `pkg/text` for what reads them |
+| How a video is shown and controlled, and what plays it | `pkg/video`, and `pkg/video/live` with the player of macOS |
 | A chart, a sparkline, or the strip of bars in the frame HUD | `pkg/charts` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
 | The view of changes in files, and patches | `pkg/diff` |
@@ -300,6 +301,8 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `text`, `ui`, and `random_tests` in tests |
 | `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `text`, `ui`, and `random_tests` in tests |
 | `pkg/terminal/view` | Draws the screen of a terminal, and turns keys, the mouse and the clipboard into what its program reads | `terminal`, `kit`, `ui`, and `random_tests` in tests |
+| `pkg/video/live` | Plays the video that is open in a window with the player of macOS, for its loop, and paints the first picture of any video | `video`, `ui` |
+| `pkg/video` | A player for videos: what a window knows of the one that is open, and how it is drawn | `kit`, `ui` |
 | `pkg/markdown` | Markdown, plain words and code as they are drawn, selected and copied | `kit`, `text`, `text_rules`, `ui`, and `random_tests` in tests |
 | `pkg/kit` | Our tokens and controls | `abi`, `text`, `ui`, and `appkit` and `random_tests` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
@@ -317,7 +320,6 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | `abi`, and `test_disks` in tests |
 | `pkg/file_clipboard` | Files on the clipboard: what an app can ask of it | nothing |
 | `pkg/file_clipboard/live` | The clipboard of this Mac | `file_clipboard` |
-| `pkg/video` | Plays a video with the player of macOS and gives each frame to the window, where `kit.video` draws it | `ui`, `kit` |
 | `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |
 | `pkg/web_view` | Pages of the web for the tabs of an app: what the app keeps of one, and what its address field makes of words | `kit`, `ui` |
 | `pkg/web_view/live` | Those pages in WebKit, for the loop of a window that is on screen | `web_view`, `ui` |
@@ -352,7 +354,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |
-| `pkg/kit` | `testing`, `dock`, `panes`, `navigation`, `tab_bar`, `bars`, `viewer`, `video`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
+| `pkg/kit` | `testing`, `dock`, `panes`, `navigation`, `tab_bar`, `bars`, `viewer`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
 
 In `apps/blocks/plugins/file-explorer/client/layouts` and `pkg/kit` a folder is a namespace too, such as `file_explorer.client.layouts.grid` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
 

@@ -135,7 +135,7 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/media/viewer.blood"
 , 0,
-#embed "../sections/kit/media/videos.blood"
+#embed "../sections/videos.blood"
 , 0,
 };
 
