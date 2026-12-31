@@ -1,0 +1,96 @@
+/// The two sorts of machines where tests run: this Mac and one that `ssh` reaches.
+namespace tools.test_folders
+
+/// Below the home of the person there. `MISO_TESTS_FOLDER` is another one on this Mac, for the tests of this.
+priv const LOCAL_FOLDER: str = "Library/Caches/miso-tests"
+priv const REMOTE_FOLDER: str = "miso-tests"
+/// One that doesn't answer by then isn't there.
+priv const CONNECT_TIMEOUT_S: str = "2"
+/// For the first command on it, with all that `ssh` does before.
+priv const PREPARE_TIMEOUT_NS: u64 = 5_000_000_000
+
+struct Machine {
+    /// As `ssh` knows it, and nothing for this Mac.
+    host: str
+    /// The folder that has all of it. On another machine it is as from the home there.
+    folder: str
+}
+fn Machine.local() -> Machine needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    Machine { host: "", folder: std.sys.Env.var("MISO_TESTS_FOLDER") ?? "$home/$LOCAL_FOLDER" }
+}
+fn Machine.remote(host: str) -> Machine { Machine { host: host.clone(), folder: REMOTE_FOLDER.clone() } }
+fn Machine.is_local(m: Machine) -> bool { m.host.is_empty() }
+fn Machine.name(m: Machine) -> str { if m.is_local() { "this Mac" } else { m.host.clone() } }
+
+/// One word for a shell, whatever is in it.
+fn quote(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
+priv fn ssh_options() -> Vec<str> {
+    // A question would wait for ever, as nobody sees it. A connection that breaks is noticed within half a minute.
+    [
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=$CONNECT_TIMEOUT_S", "-o", "ServerAliveInterval=5"
+        "-o", "ServerAliveCountMax=5"
+    ]
+}
+/// A program with its words, as it is started on that machine from this one.
+fn Machine.command(m: Machine, words: Vec<str>) -> Vec<str> {
+    if m.is_local() { return words.clone() }
+    let out: Vec<str> = ["/usr/bin/ssh", "-T"]
+    out.append_move(move ssh_options())
+    out.push(m.host.clone())
+    out.push(std.text.join([quote(w) for w in words], " "))
+    out
+}
+priv fn Machine.run_script(m: Machine, script: str, timeout_ns: u64 = 0) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let words = m.command(["/bin/sh", "-c", script.clone()])
+    let c = std.sys.command(words[0])
+    c.args = words.slice(1, words.len())
+    c.timeout_ns = timeout_ns
+    std.sys.Process.run_status(c)?
+}
+/// Why a machine can't run anything now.
+struct MachineError { reason: str }
+
+/// Makes the folders that it doesn't have yet, and brings this program there when it has none of the same code. The
+/// first two at once would make the repository on top of each other.
+fn Machine.prepare(m: Machine, program: str) needs { std.sys.Process } fails { MachineError } {
+    let name = std.path.file_name(program) ?? program
+    let script = """
+    set -eu
+    mkdir -p ${quote(m.folder)}/bin ${quote(m.folder)}/folders
+    cd ${quote(m.folder)}
+    if [ ! -f repo.git/is-ready ]; then
+        lockf -k .repo.lock sh -c "git init -q --bare repo.git && touch repo.git/is-ready"
+    fi
+    find bin -type f -mtime +30 -delete
+    if [ -x bin/${quote(name)} ]; then touch bin/${quote(name)}; echo ready; fi
+    """
+    let said = m.run_script(script, PREPARE_TIMEOUT_NS) catch { e => fail MachineError { reason: "$e" } }
+    if said.timed_out { fail MachineError { reason: "it doesn’t answer" } }
+    if !(said.status is .Code(0)) { fail MachineError { reason: last_line(said.stderr) } }
+    if said.stdout.trim() == "ready" { return }
+    // Two at once each bring their own, and the last one stays.
+    let part = "bin/$name.${std.sys.Process.pid()}"
+    let receive = "cd ${quote(m.folder)} && cat >$part && chmod 755 $part && mv $part bin/${quote(name)}"
+    let words = m.command(["/bin/sh", "-c", receive])
+    let given: Vec<str> = ["-c", "\"$$@\" <\"$$0\"", program.clone()]
+    given.append_move(move words)
+    let sent = tools.common.run("/bin/sh", given)
+    if !sent.is_success { fail MachineError { reason: last_line(sent.stderr) } }
+}
+/// Brings a commit of the worktree at `root` there, with all of its history that isn't there yet. This is the plumbing
+/// below `git push`, which runs no hooks: a hook of ours is what may have started this.
+fn Machine.send_snapshot(m: Machine, commit: str, ref_name: str, root: str)
+    needs { std.sys.Env, std.sys.Process } fails { MachineError } {
+    let to = if m.is_local() { "${m.folder}/repo.git" } else { "${m.host}:${m.folder}/repo.git" }
+    let ssh = "/usr/bin/ssh ${std.text.join(ssh_options(), " ")}"
+    let words: Vec<str> = ["send-pack", "--quiet", "--force", to]
+    words.push("$commit:$ref_name")
+    let sent = run_git(root, words, ["GIT_SSH_COMMAND=$ssh"])
+    if !sent.is_success { fail MachineError { reason: last_line(sent.stderr) } }
+}
+fn last_line(text: str) -> str {
+    let lines = text.trim().lines()
+    if lines.is_empty() { "it says nothing" } else { lines[lines.len() - 1].trim().clone() }
+}

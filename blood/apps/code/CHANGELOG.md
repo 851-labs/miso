@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- The play button on a video is of the same Liquid Glass as the buttons in the title bar: it lights up under the pointer, turns light over a bright video, grows a little with a click and springs back before it fades. Its edge is the same all around, so it looks like a circle.
+- The play button on a video is the round Liquid Glass button of the title bar, only larger: with the light along its rim, it lights up under the pointer, turns light or dark with the video, grows a little with a click and springs back before it fades.
+- In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
 - In “Keyboard Shortcuts”, the rows below make way smoothly for a shortcut that you add, which shows once there is room for it, and one that you remove closes up. While you search, the panel around the rows follows what is found.
 - In a narrow window a wide table in a conversation moves sideways before its columns get only a few letters wide, and its rows are no higher than their text.
 - Fixed: when git was slow while you deleted a chat with a worktree, commits that the agent had made there without a branch could be lost. Now the worktree stays if git gives no answer.

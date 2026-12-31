@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
+- When you remove a project from the recent ones in an empty window, it fades while the others close the gap, and what is around the list glides along. The note about a folder that couldn’t be opened makes room for itself smoothly too.
 - In “Keyboard Shortcuts”, the rows below make way smoothly for a shortcut that you add, which shows once there is room for it, and one that you remove closes up. While you search, the panel around the rows follows what is found.
 - The menus of the path over a file look exactly like the Mac’s own: names, icons, check marks, arrows, lines and shortcuts are in the same places, in the same grays, and the shadow is as strong.
 - The glass of buttons, bars and panels has a brighter edge of light, as the glass of macOS does, and large glass takes in the colors around it as far as its size says.
