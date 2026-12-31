@@ -128,7 +128,7 @@ _Static_assert((size_t)GLYPH_MAX_PX * (size_t)GLYPH_MAX_PX * 4u <= LARGE_GLYPH_B
 // those below 0 and above 1, which are the colors outside sRGB. It takes twice the memory, so other frames do without.
 #define UI_WIDE_FORMAT   MTLPixelFormatRGBA16Float
 // What image_fs has to know about the texels of an image, and `ext_texels` of an external one.
-enum { TEXELS_PREMULTIPLIED = 1u, TEXELS_P3 = 2u, TEXELS_TARGET = 4u };
+enum { TEXELS_PREMULTIPLIED = 1u, TEXELS_P3 = 2u };
 #define QUAD_FROST       16u
 // The caret of the text that has the keyboard. shadow[2] is its beat: another one starts the blink anew.
 #define QUAD_CARET       128u
@@ -502,8 +502,6 @@ struct UiMetal {
     uint64_t                   glass_host;
     uint32_t                   glass_idle_frames;
     CAMetalLayer              *layer;
-    // Set in place of a layer when a window of another process shows the frames.
-    struct UiShare            *share;
     // What the window shows where nothing is drawn. Glass sees it too.
     MTLClearColor              clear;
     UiCaret                    caret;
@@ -2140,15 +2138,14 @@ void ui_metal_release_image(UiMetal *m, uint32_t image) {
     m->image_active[slot] = 0u;
 }
 
-// A texture over the IOSurface `surf`, or nil when it is not one plane of 8-bit BGRA or RGBA, or of a wide frame. The
-// texture retains the surface, so the slot keeps it alive for as long as it is bound.
+// A texture over the IOSurface `surf`, or nil when it is not one plane of 8-bit BGRA or RGBA. The texture
+// retains the surface, so the slot keeps it alive for as long as it is bound.
 static id<MTLTexture> surface_texture(UiMetal *m, IOSurfaceRef surf, bool linear) {
     if (!surf || IOSurfaceGetPlaneCount(surf) > 1) return nil;
     OSType fourcc = IOSurfaceGetPixelFormat(surf);
     MTLPixelFormat fmt;
     if (fourcc == kCVPixelFormatType_32BGRA) fmt = linear ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatBGRA8Unorm_sRGB;
     else if (fourcc == kCVPixelFormatType_32RGBA) fmt = linear ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA8Unorm_sRGB;
-    else if (fourcc == kCVPixelFormatType_64RGBAHalf) fmt = UI_WIDE_FORMAT;
     else return nil;
     size_t w = IOSurfaceGetWidth(surf);
     size_t h = IOSurfaceGetHeight(surf);
@@ -2198,8 +2195,7 @@ bool ui_metal_set_external(UiMetal *m, uint32_t slot, uint32_t kind, void *objec
     if (!tex) return false;
     invalidate_last_frame_for_image(m, UI_IMAGE_EXTERNAL | slot);
     m->externals[slot - 1] = tex;
-    bool wide = kind != ExternalSource_MetalTexture && tex.pixelFormat == UI_WIDE_FORMAT;
-    m->ext_texels[slot - 1] = wide ? TEXELS_TARGET : (flags & UI_EXT_PREMULTIPLIED) != 0 ? TEXELS_PREMULTIPLIED : 0u;
+    m->ext_texels[slot - 1] = (flags & UI_EXT_PREMULTIPLIED) != 0 ? TEXELS_PREMULTIPLIED : 0u;
     return true;
 }
 
@@ -5685,13 +5681,10 @@ void ui_metal_set_clear(UiMetal *m, double r, double g, double b) {
     atomic_store(&m->offscreen_fresh, false);
 }
 
-static void share_rest(UiMetal *m, uint32_t spare);
-
 uint32_t ui_metal_frame(const UiMetal *m) { return m ? m->frame_ix : 0u; }
 
 void ui_metal_rest(UiMetal *m) {
     if (!m) return;
-    if (m->share) share_rest(m, m->caret.timer ? 1u : 0u);
     // A blinking caret redraws the frame, glass and all. A command buffer keeps what it still reads.
     if (m->caret.timer) return;
     glass_release(m);
@@ -6117,7 +6110,7 @@ static bool frame_is_wide(UiMetal *m, const UiLastFrame *f, bool post_pass_on) {
     for (uint32_t i = 0u; i < count; i++) {
         if (i > 0u && insts[i].image == insts[i - 1u].image) continue;
         uint32_t texels = 0u;
-        if (image_texture(m, insts[i].image, &texels) && (texels & (TEXELS_P3 | TEXELS_TARGET)) != 0u) return true;
+        if (image_texture(m, insts[i].image, &texels) && (texels & TEXELS_P3) != 0u) return true;
     }
     return false;
 }
@@ -6716,9 +6709,6 @@ void ui_metal_test_reset_icon_atlas_idle(UiMetal *m) {
 }
 #endif
 
-static bool replay_frame(UiMetal *m);
-static bool frame_is_wide(UiMetal *m, const UiLastFrame *f, bool post_pass_on);
-#include "share_mac.inc"
 #include "caret_mac.inc"
 
 // The host only borrows the input slices. Every submitted instance belongs
@@ -7238,7 +7228,6 @@ uint64_t ui_metal_render_frame(
         lf.wide = frame_is_wide(m, &lf, post_pass_on);
         id<CAMetalDrawable> drawable = nil;
         id<MTLTexture> target_tex = nil;
-        uint32_t shared_ix = 0u;
         if (use_offscreen) {
 #ifdef UI_METAL_TEST
             m->last_frame.wide = lf.wide;
@@ -7248,12 +7237,6 @@ uint64_t ui_metal_render_frame(
                 return drop_frame(m);
             }
             target_tex = m->offscreen_tex;
-        } else if (m->share) {
-            target_tex = share_next(m, lf.wide, &shared_ix);
-            if (!target_tex) {
-                if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
-                return drop_frame(m);
-            }
         } else {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
             layer_widen(m->layer, lf.wide);
@@ -7381,10 +7364,7 @@ uint64_t ui_metal_render_frame(
         if (!use_offscreen) {
             release_windowed_offscreen(m, false);
             ui_probe_frame(cb, drawable);
-            if (m->share) {
-                share_present(m, cb, shared_ix);
-                [cb commit];
-            } else if (sync_transaction) {
+            if (sync_transaction) {
                 [cb commit];
                 uint64_t t_sc0 = tracing ? now_ns(m) : 0uLL;
                 [cb waitUntilScheduled];
@@ -7759,7 +7739,6 @@ void ui_metal_destroy(UiMetal *m) {
     for (uint32_t i = 0; i < UI_MAX_MATERIALS; i++) m->materials.state[i] = nil;
     m->materials.any = false;
     glass_release(m);
-    share_destroy(m);
     for (uint32_t i = 0; i < UI_MAX_EXTERNAL; i++) m->externals[i] = nil;
     m->layer = nil;
     m->offscreen_tex = nil;

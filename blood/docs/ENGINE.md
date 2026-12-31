@@ -47,7 +47,6 @@ Blood, in `pkg/ui`:
 | --- | --- |
 | `anchor.blood` | keeps a panel beside a control while that moves, and tells it of a press elsewhere |
 | `drop.blood` | files and pictures that are dropped on a node, pasted, or dragged out |
-| `file_drop.blood` | files that a browser of files takes by their paths, and lends |
 | `glass.blood` | glass and materials, declared as views |
 | `look.blood` | how the Mac looks now: appearance, accent, accessibility options, system colors |
 | `menu_host.blood` | the menu bar, context menus, alerts, file panels and the photo picker as data |
@@ -87,20 +86,11 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `a11y_parts_mac.h`, `a11y_actions_mac.inc`, `a11y_table_mac.inc`, `a11y_text_mac.inc` | what `a11y_mac.m` tells VoiceOver beyond upstream: actions and rotors, tables, and the text of fields |
 | `access_probe_mac.m` | a program that prints what VoiceOver is told, for `mac_access_tests.blood` |
 | `caret_mac.inc` | blinks the caret of a window at rest |
-| `host_numbers_mac.h` | the numbers of drags, menus and panels that the shell and `mac_tests` share |
-| `pane_wire_mac.h` | the messages between a window and an app that draws into a pane of it |
-| `share_mac.inc` | frames in memory that the GPU reads from two processes |
-| `guest_mac.inc` | the app's end: its first window is the pane |
-| `panes_mac.inc` | the window's end: events, pictures, menus and focus of its panes |
-| `pane_menus_mac.inc` | the menu bar for the pane with the keyboard: Miso Blocks’ menus around those of its app |
-| `pane_drops_mac.inc`, `pane_blob_mac.h` | drags over panes and out of them, and more bytes for an app in a pane than a message holds |
-| `panels_mac.inc` | the share sheet and Quick Look for files, also for the apps in panes |
+| `host_numbers_mac.h` | the numbers of drags and menus that the shell and `mac_tests` share |
 | `photos_mac.inc` | the photo picker, which macOS runs beside the app, and the copies of what was chosen |
-| `pane_access_mac.inc` | what VoiceOver knows of the apps in panes: the window has a copy of their trees |
 | `cursor_mac.inc` | the one place that sets the cursor of the Mac |
 | `cover_mac.inc` | leaves out the frames of a window that nobody can see |
 | `drag_mac.inc` | the clipboard and drags, for `drop.blood` |
-| `file_drags_mac.inc` | drags of files by their paths, for `file_drop.blood` |
 | `glass_mac.inc` | splits a frame where glass needs what is under it, and keeps the blurs |
 | `keys_mac.inc` | what a key press means: a shortcut, text, or a command of the person's own key bindings |
 | `look_mac.inc` | reads the system for `look.blood` |
@@ -108,7 +98,6 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `offers_mac.inc`, `offers_mac.h` | tables that packages bring along, such as symbols and painters, found without code that runs at the start |
 | `outlines_mac.inc`, `ui_outlines.h` | symbols that a package brings along as outlines, in one or more layers that can have colors or a lighter tone of their own; `pkg/brand_icons`, `pkg/pierre_icons` and `pkg/material_icons` do |
 | `pictures_mac.inc`, `ui_pictures.h` | paints and keeps the pictures of `picture.blood`; programs offer painters |
-| `picture_sources_mac.inc` | the pictures that a program makes in its own time, such as thumbnails |
 | `place_mac.inc` | puts a window where the last one of its kind was |
 | `probe_mac.h`, `probe_mac.m` | the frame records behind `window/probe.blood` |
 | `probe_shell_mac.inc` | what a capture needs to know about a window |
@@ -141,7 +130,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - What scrolls sideways fades out at its ends by getting transparent (`ClipCorners.fade`, `ClipRect.fade`), so any ground shows through. `side_fade` in `routing/scrollers.blood` takes the widths from the boxes that `kit.scroll` declares.
 - Targets hold encoded sRGB and blend it as it is, as Core Animation does. Upstream blends linear light and corrects its text for that; we don't need its correction.
 - A picture is never empty or fades in again because its box changes its size. While the box changes, `View.picture` keeps the size that was painted, and asks for a new one once the box rests or outgrows the picture (`PaintedSize`). Until that is there, the renderer stretches the largest other picture of the same thing (`UiPictureLine`). What no frame shows any more is not painted. `kit.testing.PicturesMock` does the same in tests.
-- Images, icons and thumbnails keep the colors of Display P3. Their texels stay 8 bits a color and are marked as P3 (`TEXELS_P3`, `AtlasEntry.p3`), and the shaders turn them into sRGB with values below 0 and above 1. Only a frame that shows one goes to a target of 16-bit floats (`UiLastFrame.wide`), which takes twice the memory; the layer and the surfaces of panes change with it. Captures are always sRGB. A painter gets a P3 bitmap from `ui_picture_context_for`, and an outline's mesh is always P3. The colors of styles are still sRGB, and so are the light and blur of glass. Upstream shows everything in sRGB.
+- Images, icons and thumbnails keep the colors of Display P3. Their texels stay 8 bits a color and are marked as P3 (`TEXELS_P3`, `AtlasEntry.p3`), and the shaders turn them into sRGB with values below 0 and above 1. Only a frame that shows one goes to a target of 16-bit floats (`UiLastFrame.wide`), which takes twice the memory; the layer changes with it. Captures are always sRGB. An outline's mesh is always P3. The colors of styles are still sRGB, and so are the light and blur of glass. Upstream shows everything in sRGB.
 - Text has CoreGraphics' weight for its color, so light text is heavier, and each weight has its own glyphs in the atlas. Ascent and descent are whole points.
 - Text moves as a shift from where it rests. Icons are up to 256 pixels.
 - System colors come from `Look`: labels, selection, and a 3 point focus ring directly around the control (`FOCUS_OUTSET`). `ui.Theme` has our colors.
@@ -167,7 +156,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - After five seconds, a window at rest keeps only the picture it shows: not its other drawables, nor its blurs. A blinking caret needs them, so a window with one keeps them.
 
 **Input**
-- `Look.window_buttons` tells an app whether the window's three buttons lie over its content: not in full screen, and not in a pane of another window.
+- `Look.window_buttons` tells an app whether the window's three buttons lie over its content: not in full screen.
 - A press on the title bar moves the window only where nothing takes the mouse (`press_is_free`, then `WindowHost.move_window`). A control that is off takes it too. `View.moves_window` is for what covers content that scrolled under the bar.
 - A press on an empty part of the window leaves the keyboard, and its ring, where they are. So does one on a control with `keep_focus`, also when its `on_input` takes the press.
 - The click that brings a window forward presses nothing, except a scroller or the edge of a pane (`routing/first_press.blood`). With Command held it leaves the window behind, on glass too.
@@ -178,14 +167,13 @@ What macOS does decides. We keep our side of a conflict in these places.
 - What is a word, for a double-click and for Option with an arrow, follows TextKit 1 (`EditClass` in `text/edit_core.blood`). Upstream has only words, spaces and symbols. Here the scripts of Japanese and Korean are apart, a sign such as `×` or `™` is a word by itself, and a double-click takes one symbol and not a row of them. Of upstream we have that punctuation of every script ends a word, and the signs that stand before digits.
 - `View.text_input` is our editor (`field/area.blood`). With the focus in one, the clipboard is read at once. An app can read it too, when a person asks for that (`Cmds.read_clipboard`).
 - The menu bar comes from the app (`mac/menu_mac.inc`). Context menus carry symbols, headers, destructive items and standard commands (wire version 2). A submenu can be filled when it opens (`Menu.later`, `Cmds.fill_menu`): AppKit tracks a menu on a stack of its own, so the app goes on and its answer changes the open menu. `Cmds.menu_over` opens one with an item on the words of its control. A menu opens at the control whose press or click sent the message (`Scene.popup_place`), also when the app asks for it a little later, and one that pulls down is where an `NSPopUpButton` has it: `mac_tests/menu_place.m` compares them. An `NSMenuItem` has one key: in a menu that opens at a place and has a longer shortcut, all shortcuts are part of the titles, behind a tab that ends in one column (`align_shortcuts`). macOS 27 hides the images of menu items, except those with a color of their own, which we ask it to show. Undo and Redo are on only when they would do something, and Hide and Quit name the app. While the window has a sheet, one of macOS or one it draws (`has_sheet`), its items are off, except those marked `Menu.app_wide`, and so are Close and Full Screen.
-- While a pane has the keyboard, the menu bar is Miso Blocks’ menu, one with the name of its app, the app's other menus and the rest of Miso Blocks’ (`mac/pane_menus_mac.inc`). Menus with the same title become one. Of two items with the same shortcut Miso Blocks’ keeps it, and Close Window of the app closes its pane.
-- Files and pictures come from the clipboard and from drags (`drop.blood`, `mac/drag_mac.inc`). Every text field takes dropped text and links, and selected text can be dragged to move or copy it. Over a pane its app takes the drag, and one that begins there is the window's, which macOS asks for (`mac/pane_drops_mac.inc`).
+- Files and pictures come from the clipboard and from drags (`drop.blood`, `mac/drag_mac.inc`). Every text field takes dropped text and links, and selected text can be dragged to move or copy it.
 - A field with a selection shows no caret, as on a Mac. A right click in a field of one line opens its menu, and selects the word under it first (`menu_in_field`).
 - `Cmds.focus` waits up to half a second for a control that can't be seen yet (`FocusWait`), and selects the text of a field of one line. The last fields keep their selection for `Cmds.focus_back`.
 - A pointer that stays within 4 points still clicks a control that slid away from under it (`CLICK_SLOP`).
 - After `Cmds.revoke` a held press goes on without its control, and what lies under the pointer hears the button come up.
 - Tab scrolls to the control it reaches, and Control-Tab leaves an editor that types tabs. A control pressed by a key looks pressed for a moment (`TAP_NS`).
-- A window can answer shortcuts itself that the menu bar has too (`Window.set_own_keys`). Each is one number, the key with its modifiers from bit 24 on, and not a record: the host compares it whole, and an app in a pane sends the same number to its window. Another form needs a new `PANE_VERSION`. Command-Option with Left or Right passes a field by. The Menu key of a PC keyboard arrives as Shift-F10.
+- Command-Option with Left or Right passes a field by. The Menu key of a PC keyboard arrives as Shift-F10.
 - A move of the mouse says when no button is down (`UI_MOVE_FREE`), because a menu or a drag can keep the release. The pointer hides while a person types, until it moves.
 - A full queue of events keeps menu choices and drops too (`ui_inbox.h`).
 - The cursor belongs to what lies under the pointer (`routing/cursor.blood`). A node has one by its role, with `View.cursor`, or in places with `View.cursor_in`; what can be pressed has the arrow. Each frame asks the nodes on screen, also when nothing is drawn, and a press keeps its cursor until the button is up. Upstream's `View.cursor` field is gone. On the Mac only `mac/cursor_mac.inc` sets the cursor, again after each event of the mouse if something else changed it, and there are no cursor rects. It leaves the edges of the window, menus, sheets and drags to AppKit. Dividers have macOS 15's cursors for columns and rows, with one arrow where they only go one way.
@@ -198,14 +186,13 @@ What macOS does decides. We keep our side of a conflict in these places.
 - A box without a name isn't in the tree; what is in it counts as its parent's. There are more roles (their numbers are below), text ranges, help, heading levels and "open the shortcut menu". `inspect/access_lint.blood` finds controls without a name.
 - A list with numbered rows is a table with rows, cells and one column, as `NSTableView` has it.
 - Each control offers only the actions and states it has. The words of a control aren't said again by the text inside it. Search and secret fields have roles of their own, and only what opens says whether it is open.
-- An app in a pane sends its tree to the window, which shows it to VoiceOver inside a group with the app's name. An action there goes back as an event and gives the pane the keyboard. Only the pane with the keyboard has a focus and makes announcements (`mac/pane_access_mac.inc`).
 - Bit 16 of a node's flags is `COLLAPSED` here, and `HAS_MENU` and `MENU_BUTTON` take the bits that upstream has free (`sem.blood`). Upstream's `SELECTABLE`, which has bit 16, is gone, because the role says it. Merged code that sets the number instead of the name would call a row collapsed.
 - **The numbers of the roles differ from 12 on** (`UI_A11Y_ROLE_*` in `ui_host_abi.h`). 12 is a check box here and a radio button upstream; 13 is a radio button here and an image upstream; an image is 22 here. Merged code has to use the names, and a new role of upstream's needs a free number.
 - VoiceOver's increment and decrement move a slider, and widen the pane on either side of a divider.
 
 **Host functions**
 - We have more of them, and `ui_host_abi_gen.h` declares those of `ui.WindowHost`. The ones for captures and tests are declared where they are used, in `window/probe.blood` and `drop.blood`. After a change to one, or to a struct that C or Metal shares, `./b headers` writes that file, `mac/ui_types.h` and `mac/ui_types.metal.inc` from the Blood. Tests in `window_host_tests.blood` and `gpu_abi_tests.blood` fail when one is old.
-- The messages about drags are structs in front of their texts: `LentFile` (`file_drop.blood`), `ParcelHead`, `CarriedHead` and `DraggedLine` (`drop.blood`), which C reads with `wire_struct`. They go to apps in panes as they are, so another layout needs a new `PANE_VERSION`. A test in `drop_host_tests.blood` has their bytes.
+- The messages about drags are structs in front of their texts: `ParcelHead`, `CarriedHead` and `DraggedLine` (`drop.blood`), which C reads with `wire_struct`. A test in `drop_host_tests.blood` has their bytes.
 
 **Windows**
 - AppKit remembers where windows were (`mac/place_mac.inc`), for the copies of `./b dev` by the worktree in their Info.plist.

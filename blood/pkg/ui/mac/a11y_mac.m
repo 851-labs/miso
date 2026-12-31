@@ -14,7 +14,7 @@
 #include "ui_abi.h"
 
 #define A11Y_MAX_PARENT_DEPTH 128u
-// No app nests this deep. What walks the children calls itself, and the tree may come from another process.
+// No app nests this deep. What walks the children calls itself.
 #define A11Y_MAX_DEPTH 512u
 
 @class UiA11yStore;
@@ -130,9 +130,6 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, assign) UiA11yActionCb actionCb;
 @property (nonatomic, assign) void *actionCtx;
 @property (nonatomic, assign) float uiScale;
-@property (nonatomic, assign) NSPoint origin;    // Of the tree in the view.
-@property (nonatomic, weak) id container;        // What holds the roots, when it isn't the view.
-@property (nonatomic, assign) BOOL away;         // The keyboard is with another tree of the same window.
 @property (nonatomic, assign) uint64_t focusId;
 @property (nonatomic, assign) uint64_t updateSeq;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, UiA11yElement *> *byId;
@@ -351,7 +348,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 
 - (BOOL)isAccessibilityFocused {
     UiA11yStore *st = self.store;
-    return st != nil && !st.away && st.focusId == self.nodeId && self.nodeId != 0uLL;
+    return st != nil && st.focusId == self.nodeId && self.nodeId != 0uLL;
 }
 
 - (NSInteger)accessibilityNumberOfCharacters {
@@ -405,7 +402,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     if (self.isRow && self.roleRaw == UI_A11Y_ROLE_HEADING) return [self part:UI_A11Y_PART_CELL];
     UiA11yElement *parent = self.exposedParent;
     if (parent) return parent.isItemRow ? [parent part:UI_A11Y_PART_CELL] : parent;
-    return self.store.container ?: self.store.hostView;
+    return self.store.hostView;
 }
 
 - (UiA11yElement *)exposedParent {
@@ -518,7 +515,7 @@ static NSAccessibilityNotificationName opened_notification(UiA11yElement *el) {
     double rw = (isfinite(el.relW) && el.relW > 0.0f) ? (double)el.relW : 0.0;
     double rh = (isfinite(el.relH) && el.relH > 0.0f) ? (double)el.relH : 0.0;
     double sc = (isfinite(self.uiScale) && self.uiScale > 0.0f) ? (double)self.uiScale : 1.0;
-    return NSMakeRect(self.origin.x + ax * sc, self.origin.y + ay * sc, rw * sc, rh * sc);
+    return NSMakeRect(ax * sc, ay * sc, rw * sc, rh * sc);
 }
 
 - (NSRect)screenFrameForElement:(UiA11yElement *)el {
@@ -864,8 +861,8 @@ bool ui_mac_a11y_update(
                 if (sel.isRow) changed = NSAccessibilitySelectedRowsChangedNotification;
                 NSAccessibilityPostNotification(sel.accessibilityParent, changed);
             }
-            if (did_focus_change && !st.away) {
-                id target = next_focus_el ?: st.container ?: view;
+            if (did_focus_change) {
+                id target = next_focus_el ?: view;
                 NSAccessibilityPostNotification(target, NSAccessibilityFocusedUIElementChangedNotification);
             }
         }
@@ -910,26 +907,16 @@ void *ui_mac_a11y_root_children(UiMacA11y *a) {
     return (void *)CFAutorelease(CFBridgingRetain(out));
 }
 
-void ui_mac_a11y_place(UiMacA11y *a, void *container, float x, float y) {
-    UiA11yStore *st = store_of(a);
-    st.container = (__bridge id)container;
-    st.origin = NSMakePoint((CGFloat)x, (CGFloat)y);
-}
-
-uint64_t ui_mac_a11y_count(UiMacA11y *a) { return store_of(a).byId.count; }
-
-void ui_mac_a11y_set_away(UiMacA11y *a, bool away) { store_of(a).away = away; }
-
 void *ui_mac_a11y_focused_element(UiMacA11y *a) {
     UiA11yStore *st = store_of(a);
-    if (!st || st.away || st.focusId == 0uLL) return NULL;
+    if (!st || st.focusId == 0uLL) return NULL;
     UiA11yElement *el = st.byId[@(st.focusId)];
     return el ? (__bridge void *)el : NULL;
 }
 
 void *ui_mac_a11y_focused_text(UiMacA11y *a) {
     UiA11yStore *st = store_of(a);
-    UiA11yElement *el = st.focusId != 0uLL && !st.away ? st.byId[@(st.focusId)] : nil;
+    UiA11yElement *el = st.focusId != 0uLL ? st.byId[@(st.focusId)] : nil;
     return el.roleRaw == UI_A11Y_ROLE_TEXT_AREA ? (__bridge void *)el.valueText : NULL;
 }
 

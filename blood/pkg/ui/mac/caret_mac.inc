@@ -27,20 +27,13 @@ static bool replay_frame(UiMetal *m) {
         pthread_mutex_lock(&m->post_pass_mu);
         bool post_pass_on = m->post_pass_fn != NULL;
         pthread_mutex_unlock(&m->post_pass_mu);
-        // The app in a pane may have begun to show wide color, or be done with it.
+        // A picture in wide color may have come since.
         m->last_frame.wide = frame_is_wide(m, f, post_pass_on);
         dispatch_semaphore_t sem = m->inflight;
-        id<CAMetalDrawable> drawable = nil;
-        id<MTLTexture> target = nil;
-        uint32_t shared = 0u;
-        if (m->share) {
-            target = share_next(m, f->wide, &shared);
-        } else {
-            m->layer.presentsWithTransaction = NO;
-            layer_widen(m->layer, f->wide);
-            drawable = [m->layer nextDrawable];
-            target = drawable.texture;
-        }
+        m->layer.presentsWithTransaction = NO;
+        layer_widen(m->layer, f->wide);
+        id<CAMetalDrawable> drawable = [m->layer nextDrawable];
+        id<MTLTexture> target = drawable.texture;
         id<MTLCommandBuffer> cb = target ? [m->queue commandBuffer] : nil;
         if (!cb) {
             dispatch_semaphore_signal(sem);
@@ -65,8 +58,7 @@ static bool replay_frame(UiMetal *m) {
             dispatch_group_leave(slot_done);
             dispatch_semaphore_signal(sem);
         }];
-        if (m->share) share_present(m, cb, shared);
-        else [cb presentDrawable:drawable];
+        [cb presentDrawable:drawable];
         [cb commit];
     }
     return true;
@@ -75,7 +67,7 @@ static bool replay_frame(UiMetal *m) {
 // Draws the last frame again with this much of its caret. Leaves it be when the GPU or the display is behind.
 static bool caret_draw(UiMetal *m, float lit) {
     const UiLastFrame *f = &m->last_frame;
-    if (!f->valid || f->caret_ix == UINT32_MAX || m->headless || (!m->layer && !m->share) || !slot_is_gpu_idle(m, f->ri)) return false;
+    if (!f->valid || f->caret_ix == UINT32_MAX || m->headless || !m->layer || !slot_is_gpu_idle(m, f->ri)) return false;
     if (dispatch_semaphore_wait(m->inflight, DISPATCH_TIME_NOW) != 0) return false;
     QuadInst *quads = m->slots[f->ri].quads.items;
     quads[f->caret_ix] = f->caret_quad;

@@ -985,8 +985,7 @@ vertex ImageVOut image_vs(
 
 // The texture holds sRGB texels the sampler reads back linear, straight alpha unless bit 0 of
 // `texels` says an external texture's are premultiplied already: premultiply, then tint. Bit 1 says that they are
-// Display P3, which has the curve of sRGB. Bit 2 is for the frames of an app in a pane that shows wide color: they are
-// what a target holds, and go on as they are.
+// Display P3, which has the curve of sRGB.
 fragment float4 image_fs(
     ImageVOut in                   [[stage_in]],
     device const ImageInst *images [[buffer(0)]],
@@ -1010,15 +1009,8 @@ fragment float4 image_fs(
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float4 c = tex.sample(s, in.uv);
     float4 pm = (texels & 1u) != 0u ? c : float4(c.rgb * c.a, c.a);
-    float4 out_col;
-    if ((texels & 4u) != 0u) {
-        // Another process made them, and one that is no number would stay in everything that blends with it.
-        out_col = select(clamp(c, float4(-1.0f, -1.0f, -1.0f, 0.0f), float4(2.0f, 2.0f, 2.0f, 1.0f)), float4(0.0f), isnan(c))
-                  * float(m.tint.a);
-    } else {
-        pm *= float4(m.tint);
-        out_col = (texels & 2u) != 0u ? p3_to_target(pm) : to_target(pm);
-    }
+    pm *= float4(m.tint);
+    float4 out_col = (texels & 2u) != 0u ? p3_to_target(pm) : to_target(pm);
     out_col *= clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();
     return out_col;

@@ -155,7 +155,7 @@ uint64_t blood_ui_look(uint64_t host, float *out, uint64_t count) {
         NSWindow *win = s->headless ? nil : s->window;
         if (s->headless) look_pin_accent();
         NSAppearance *look = win ? win.effectiveAppearance
-            : [NSAppearance appearanceNamed:s->in_pane ? guest_appearance() : s->theme_light ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
+            : [NSAppearance appearanceNamed:s->theme_light ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
         NSAppearanceName name = [look bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]];
         bool dark = [name isEqualToString:NSAppearanceNameDarkAqua];
         [look performAsCurrentDrawingAppearance:^{
@@ -181,12 +181,7 @@ uint64_t blood_ui_look(uint64_t host, float *out, uint64_t count) {
         }
         // A window opened for captures stays behind and never has the keyboard. It shows as if it did.
         bool front = !win || (getenv("MISO_BACKGROUND") != NULL);
-        if (s->in_pane) {
-            front = false;
-            flags |= guest_look_flags();
-            guest_look_asked(host);
-        }
-        else if (look_forced("inactive")) front = false;
+        if (look_forced("inactive")) front = false;
         else {
             if (win.isKeyWindow) flags |= LOOK_KEY;
             if (win.isKeyWindow || (win.isMainWindow && NSApp.isActive)) flags |= LOOK_ACTIVE;
@@ -216,7 +211,6 @@ uint64_t blood_ui_set_appearance(uint64_t host, uint64_t mode) {
         NSAppearance *own = mode == 0uLL ? nil : [NSAppearance appearanceNamed:mode == 1uLL ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
         NSWindow *win = s->headless ? nil : s->window;
         if (!win) {
-            if (s->in_pane) guest_wants_look(mode);
             if (mode != 0uLL) s->theme_light = mode == 1uLL;
             (void)inbox_push(s, (HostEvent){ .kind = UI_EV_LOOK, .t_ns = shell_now_ns(s) });
             return 1;
