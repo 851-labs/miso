@@ -5,6 +5,7 @@ It has no release yet.
 ## Unreleased
 
 - The panel for tags in the File Explorer grows and shrinks smoothly with what you type, and it closes faster, as the other panels and menus that Miso draws do.
+- Folders in the list of the File Explorer, and its groups, slide open and closed with the files below them.
 - Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
 - The name and the icon of a selected row are as bright as in a menu. What Git ignores stays fainter.
 - Files fold and open by a glide in Git changes, and so do unchanged lines.
@@ -21,3 +22,4 @@ It has no release yet.
 - The terminal, Git and the File Explorer are inside, as plugins. They come and are updated with Miso Blocks and have no windows of their own, and nothing is installed from files any more. A pane that had Miso Code or Miso Text offers the plugins.
 - The rows of a terminal go on under its tabs and are blurred there.
 - The cross that closes a tab and the plus for a new one are bolder.
+- Fixed: tabs that go on past an end of their row fade into whatever is behind them, instead of under a strip of one color.
