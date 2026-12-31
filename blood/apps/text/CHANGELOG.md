@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The page “Appearance” of the settings has a new tile: a circle that is half filled, on violet, in the look of the tiles of the other pages.
+- The tabs of your files in the title bar are in Liquid Glass: one capsule after Back and Forward, as tall as the buttons there, with the file you see in glass and its icon and name in the middle. Its close button is before the name, as on the Mac. One file has all of the capsule, without files there is none, and many files scroll, with the one you see always in sight.
+- Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
 - The name and the icon of a selected row are as bright as in a menu. What Git ignores stays fainter.
 - Fixed: when you double-clicked the title bar or chose Zoom, the window grew with an empty edge. Now what is in it grows along, as in other Mac apps.
 - Fixed: with the sidebar closed, the text didn’t follow the edge of the window while you resized it, and a wider window stayed empty beside it.
@@ -10,6 +13,11 @@
 - “Check for Updates” is a button on the page “Updates” of the settings too, beside the version. The answer shows there, and once a new version is ready, the button restarts Miso Text.
 - Fixed: the results of the search in the sidebar flickered whenever you turned “Match Case” or “Match Whole Word” on or off, or typed on. The old results stay now until the new ones are there, and change once. The chosen match, the scroll position and closed files stay as they are. A slow search shows what it has found after a moment, as before.
 - The cross that closes a tab is bolder.
+- The bars over a file turn solid while the pointer is on them, as in other Mac apps, also before the text scrolled under them. They stay so while you go over the tabs and the path.
+- Fixed: the previous match could end up behind the find bar. In a narrow window the bar leaves out the number of matches, so that there is room to type.
+- “Record Shortcut” in the keys of the settings is a little larger and easier to read.
+- Fixed: going from “Keyboard Shortcuts” to another page of the settings left the keys of its fields, such as “⌘N” and “Record Shortcut”, fading over the new page. A page that another one replaces is gone at once, all of it.
+- In the settings, “Font Size” and “Auto Save Delay” show their unit right after the number, “12 pt” and “1 s”, and the unit moves along as you type or step. It is not part of the text: a click on it puts the caret after the number, and a copy has the number alone.
 
 ## 0.3.0 · 2026-12-29
 

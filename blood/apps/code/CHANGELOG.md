@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The settings of each harness and the page “Chats” have a section “Defaults” with “Model”, “Effort” and “Speed”, or “Harness” and “Folder”, instead of a “Default” before each title. Every setting has a symbol before its title. Your settings stay as they were.
+- The settings have new tiles for “Appearance”, a circle that is half filled on violet, and for “Chats”, two speech bubbles on a softer green, in the look of “Files”, “Updates” and “Keyboard Shortcuts”.
+- The tabs of the inspector in the title bar and the plus beside them are as tall as the buttons there, and line up with them at the top and the bottom, in every theme.
+- The light under the pointer on the inspector’s buttons grows with them as they close into one round button, and shrinks again as they open, instead of filling the circle at the very end.
+- Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
 - Terminals and files open in tabs in the inspector on the right, beside the conversation, which always stays in sight. Their tabs are in the title bar, in Liquid Glass, with a plus for a new one. Drag one to another place in the row. The page “Info” is gone.
 - The plus drops down a search: type a part of a name to open any file of the chat’s folder, or choose a terminal, “File” with the list of files, the changes or a new chat (Command-T). Without any tabs the inspector shows that search itself.
 - “Changes” is a tab there: the lines of every file that the chat changed, one file under the other, for all turns or for one. Each file folds and opens from its header, and the lines can show side by side (Shift-Command-D). The changes of a turn open there too, no longer in a sheet over the window. Files fold and open by a glide.
@@ -17,6 +22,14 @@
 - “Check for Updates” is a button on the page “Updates” of the settings too, beside the version. The answer shows there, and once a new version is ready, the button restarts Miso Code.
 - The cross that closes a tab and the plus for a new one are bolder.
 - Code with long lines, wide tables and rows of images in a conversation stretch when you scroll them past an end, and spring back, as in other Mac apps. A gesture that began up or down no longer moves them sideways.
+- The title bar turns solid while the pointer is on it, as in other Mac apps, also before anything scrolled under it. It stays so while you go over its buttons and tabs. The conversation and the inspector each have their own part.
+- A command in a conversation says what it was for, in the words of the agent: “Built and opened the app” instead of its first words. Without such words a short command shows as before, but without the folder it changes to, and a long one is “Ran a command”. Open the line to read the whole command above its output. What the agent only does for itself, such as updates of its plan, no longer counts in the summary of a group.
+- Find in a file (Command-F) looks and works as in Miso Text: a rounded bar of glass floats over the end of the first lines, and the text no longer moves down for it. A match that you go to never stays behind the bar if the text can scroll.
+- “Record Shortcut” in the keys of the settings is a little larger and easier to read.
+- Fixed: going from “Keyboard Shortcuts” to another page of the settings left the keys of its fields, such as “⌘N” and “Record Shortcut”, fading over the new page. A page that another one replaces is gone at once, all of it.
+- Fixed: when a page changed by a key while the pointer rested on the title bar, the bar stayed solid after the pointer went down onto the page, until it reached a button.
+- In the settings, “Font Size” shows its unit right after the number, “12 pt”, and the unit moves along as you type or step. It is not part of the text: a click on it puts the caret after the number, and a copy has the number alone.
+- Fixed: the scroll bar of a chat ended above the message box. It now runs from under the toolbar to the bottom of the window, and its thumb reaches the end when you are at the end of the chat.
 
 ## 0.5.0 · 2026-12-30
 

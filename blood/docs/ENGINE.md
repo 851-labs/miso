@@ -126,6 +126,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - Scrollers are ours (`routing/scrollers.blood`).
 - A line of a mouse wheel is 10 points, as in `NSScrollView`. Upstream moves 40.
 - A wheel or pinch passes over controls that are gone but still on the screen (`Scene.pick_wheel`). It asks one `on_input` after the other outwards, also while content moves by itself: upstream then leaves out those beside the view that moves.
+- Content that gets shorter while it is scrolled to its end stops at the new end (`Roll.shortened`). Upstream jumps there.
 - `Style.stays_in_sight` keeps one thing in a scroll view visible when the view gets smaller (`routing/scroll_hold.blood`).
 - A scroll view with a scroller along its bottom also moves sideways (`ScrollAt.x`).
 - With a sheet open, keys scroll only what is in it. `Routing.prepare_at` therefore stages `top_modal` without shortcuts too.
@@ -215,7 +216,7 @@ Small additions in upstream's files, which apps or our own files use:
 - Text has italic faces (`FACE_ITALIC`, `FACE_BOLD_ITALIC`), and `Window.font` takes a face with its weight (`WindowFace`). Symbols have nine weights and AppKit's three scales (`SYMBOL_*`).
 - A place in a line knows both edges of its letter (`GlyphStop.lo` and `hi`), for text of two directions.
 - Double-clicks and Option with an arrow go by the words of the Mac: kana, Kanji and Hangul apart, and `main.rs` as one (`EditClass`).
-- A spring can be held by a hand (`View.spring_held`), have two tokens at once (`View.spring_lanes`), say its speed (`View.spring_speed`), and go along with the room it is laid out in (`room` of `View.spring`).
+- A spring can be held by a hand (`View.spring_held`), have two tokens at once (`View.spring_lanes`), say its speed (`View.spring_speed`) and all of its state (`View.spring_state`), set out from somewhere when it is new or its room changes (`start` of `View.spring_held`), and go along with the room it is laid out in (`room` of `View.spring`).
 - `Cmds.focus_back`, `Cmds.focus_caret` and `Cmds.scroll` move the focus and scroll views. What `Cmds.scope` runs may change the caller's variables, so its result isn't said to come `from { body }`. A drag says how far it strayed and what it began with (`DragEvent.strayed`, `View.drag_from`).
 - The trackpad's pinch is an event (`EV_PINCH`), and an assistive app can select text (`EV_SELECT`).
 - **Event numbers from 1024 on are ours:** `EV_LOOK`, `EV_SELECT`, `EV_DROP`, `EV_PINCH` and `EV_GLASS`. Upstream's desktop hosts count up from 1 and its phones from 256, where it has an `EV_SELECT` and an `EV_PINCH` of its own. A new event of ours takes the next free number here, in `ui_host_abi.h` and in the Blood, and `window_host_tests.blood` checks that both agree.
@@ -232,6 +233,8 @@ Small additions in upstream's files, which apps or our own files use:
 - A binding can hear a key before what has the keyboard (`View.key_first`, `View.any_key`), or keep every key in the window (`View.hold_keys`). `KeyTurn` says which.
 - A window can be one without minimizing and tabs, as for Settings (`WINDOW_AUXILIARY`).
 - Of the boxes with the same `Style.exit_group`, one that left goes at once while another is here, so that a menu doesn't fade over the next one.
+- Only what left by itself fades out (`departure` in `slab/motion.blood`). When a node's parent went too, the topmost node that left decides for all that was in it: with `fade_exit` everything fades along with it, without it everything goes in the same frame. An overlay leaves as a layer of its own, and what is in a box that hands on its shared tag rides along as before. A ghost goes at once when the node it was in does (`Shown.ghost_owner`). Upstream fades every node with `fade_exit`, also those of a page that another one replaced, which left the words of its fields over the new page. `fade_enter` already worked so: a node fades in only under a parent that was there.
+- What is under a pointer that rests is looked up again in every frame that lays content out, not only after a scroll or a slide, so that `View.hover_within` is right in the frame after a page changed under it. `Scene.exiting_count` says how many nodes still fade out, for tests.
 - `View.drop_memos` forgets every row that `col_rev` and `row_rev` kept.
 - Scrolling past the end gives way as `NSScrollView` does for a trackpad (`RUBBER` is 0.075), not as UIKit does for a finger.
 
