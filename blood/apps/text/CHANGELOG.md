@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The row to replace in the find bar opens and closes smoothly, with its arrow turning along.
+- The panel that finds files and commands fades out when it closes, and grows and shrinks smoothly with what the search finds.
 
 ## 0.4.0 · 2026-12-31
 
