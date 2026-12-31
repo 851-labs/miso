@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fixed: when git was slow while you deleted a chat with a worktree, commits that the agent had made there without a branch could be lost. Now the worktree stays if git gives no answer.
+- Under the message box of a new chat, thin lines part the folder, the branch and “Worktree”, with more space around each. The lines beside the one under the pointer or with an open menu go away, as between the tabs of Safari, and “Worktree” lights up as well and can be pressed anywhere.
 - The message box is lower: at rest it has room for one line and grows with what you write. Its text begins right over the plus, all its controls are equally high, and its corners follow the round button.
 - The menus of the path over a file look exactly like the Mac’s own: names, icons, check marks, arrows, lines and shortcuts are in the same places, in the same grays, and the shadow is as strong.
 - The message box has one picker for who works and with which model, right after the plus: the logo of the harness in one quiet color and the name of the model. Its menu lists the models of Claude Code, Codex and OpenCode, each under its name, and a model of another harness switches to that one with its own effort and speed. The search finds them all. A chat that has begun offers the models of its harness. When you haven’t chosen a model, the picker says which one the harness takes, or for example “OpenCode Default”. Beside it is one quiet picker for effort and speed, such as “High · Fast”. In a narrow window that gets shorter first, and then the name of the model.
