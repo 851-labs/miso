@@ -135,6 +135,8 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/content/viewer.blood"
 , 0,
+#embed "../sections/kit/content/videos.blood"
+, 0,
 };
 
 /// Copies all of them to `out` if they fit, and says how long they are.
