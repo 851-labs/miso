@@ -137,6 +137,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 **Drawing**
 - Round corners bend like those of macOS, as `corner_edge` in the shaders measures them, and do so unless `Style.squircle` is off. Upstream has quarter circles, and squarer corners that end at the radius where asked. Pills and circles are plain in both.
 - What a squircle clips is cut along the inside of its border (`ClipCorners.bend`, `ClipRect.bend`). The functions that clip therefore take `ClipCorners` where upstream's take four radii. Upstream cuts a round arc, which leaves the ground bare in the corners, and has a lint rule against it (`SquircleClip`) that we took out.
+- What scrolls sideways fades out at its ends by getting transparent (`ClipCorners.fade`, `ClipRect.fade`), so any ground shows through. `side_fade` in `routing/scrollers.blood` takes the widths from the boxes that `kit.scroll` declares.
 - Targets hold encoded sRGB and blend it as it is, as Core Animation does. Upstream blends linear light and corrects its text for that; we don't need its correction.
 - Images, icons and thumbnails keep the colors of Display P3. Their texels stay 8 bits a color and are marked as P3 (`TEXELS_P3`, `AtlasEntry.p3`), and the shaders turn them into sRGB with values below 0 and above 1. Only a frame that shows one goes to a target of 16-bit floats (`UiLastFrame.wide`), which takes twice the memory; the layer and the surfaces of panes change with it. Captures are always sRGB. A painter gets a P3 bitmap from `ui_picture_context_for`, and an outline's mesh is always P3. The colors of styles are still sRGB, and so are the light and blur of glass. Upstream shows everything in sRGB.
 - Text has CoreGraphics' weight for its color, so light text is heavier, and each weight has its own glyphs in the atlas. Ascent and descent are whole points.
@@ -144,6 +145,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - System colors come from `Look`: labels, selection, and a 3 point focus ring directly around the control (`FOCUS_OUTSET`). `ui.Theme` has our colors.
 - There are raised rows with a shadow, and dotted surfaces.
 - A shadow is drawn as far as it can be seen (`shadow_reach`), and has no line where a round corner begins. The noise against banding is half a step of the encoded color.
+- What clips a line of text leaves half a point under it and goes to whole pixels, because descents are rounded and lines rest on whole pixels. Upstream cuts at the box of the line, which takes the bottom off a “g”.
 - Wrapped text gets a point more of height (`UI_FRAME_SLACK`), because Core Text drops a last line that misses its box by a rounding error.
 - A symbol with a size of its own is drawn at that size, without upstream's margin of 8 %. The atlas of icons starts at 1024 pixels (`ICON_ATLAS_INIT_SIZE`).
 - A box can move its drawn sides on a spring (`Style.resize`), enter later than others (`enter_after`), and drop at once what leaves it (`swap_children`). One that fills the width is at its new place at once when that width changes, as beside a divider.
@@ -224,7 +226,7 @@ Small additions in upstream's files, which apps or our own files use:
 - The trackpad's pinch is an event (`EV_PINCH`), and an assistive app can select text (`EV_SELECT`).
 - **Event numbers from 1024 on are ours:** `EV_LOOK`, `EV_SELECT`, `EV_DROP`, `EV_PINCH` and `EV_GLASS`. Upstream's desktop hosts count up from 1 and its phones from 256, where it has an `EV_SELECT` and an `EV_PINCH` of its own. A new event of ours takes the next free number here, in `ui_host_abi.h` and in the Blood, and `window_host_tests.blood` checks that both agree.
 - A color in vibrant ink (`Color.vibrant`) keeps that mark in `a`, which is then 2 or more. **Merged code that reads `c.a` as the opacity is wrong here:** it has to call `Color.alpha`, and `Color.is_vibrant` tells the two apart.
-- A stroke can empty itself or fade like the spoke of a spinner (`Drift.Drain`, `Drift.Fade`).
+- A stroke can empty itself or fade like the spoke of a spinner (`Drift.Drain`, `Drift.Fade`). A turn of `Drift.Spin` takes whole microseconds, so that it is where it was after any number of them.
 - A text command that a person put on a key of their own arrives as `KeyIn.Command`, while an editor has the caret. `on_input` also gets the phases of a wheel, pastes, drops and selections.
 - An app can copy and cut text itself (`Cmds.copy_text`, `Cmds.cut_text`), and ask what time the frame has (`Cmds.now`).
 - A menu can have a row of symbols (`Menu.row`) and the icon of a file or an app (`Menu.icon_of`), and its labels keep emoji that are joined from several.
