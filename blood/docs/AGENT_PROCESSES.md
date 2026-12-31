@@ -47,7 +47,9 @@ The links and folders of a program say who installed it, and only that one updat
   the owner and the command. A program inside an app comes with that app.
 - `DISABLE_UPDATES` turns the updates of Claude Code off, in the environment, in its settings or in those of a company.
 - OpenCode 1 has another database and another server than version 2, so another major version is never offered. The
-  settings say what to run.
+  settings say what to run. A turn with version 1 fails with the same words before a program starts, and none is made
+  ready. As the person may have updated it since the last check, the turn asks the program for its version first, and
+  runs if that is another one or isn't known.
 
 Checks and the question for models run with `MISE_OFFLINE=1`, or mise could install something that nobody asked for.
 Updates and turns run without it.
