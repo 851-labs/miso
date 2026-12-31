@@ -12,6 +12,7 @@
 - The panel that finds files and commands fades out when it closes, and grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter.
 - Fixed: Miso Text could quit unexpectedly when Git answered which files changed.
+- The menus of the path over a file close faster, and so do the panels with a change or with several definitions.
 - The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
 - Fixed: when you clicked a file in the sidebar while it still scrolled to the row for a new name, the file below it was selected and nothing opened.
 - Fixed: a double-click, or Option with an arrow or Delete, took words of Arabic, Hebrew, Hindi and other languages together with the punctuation between them, and signs such as ™ and № with the word beside them. Now they end where the word does, as in other Mac apps.

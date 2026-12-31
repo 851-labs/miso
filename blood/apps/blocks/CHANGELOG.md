@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- The panel for tags in the File Explorer grows and shrinks smoothly with what you type, and it closes faster, as the other panels and menus that Miso draws do.
 - Fixed: when something new came into a window that had been still, such as an answer or a changed file, what should have glided to its new place jumped there at once.
 - Fixed: when several terminals opened at once for the very first time, some of them ended at once as “stopped unexpectedly”.
 - Fixed: when you quit or closed a terminal that had been quiet for a second or more, it could ask whether to end “bash” or another shell, although nothing ran in it.
