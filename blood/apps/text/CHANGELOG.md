@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The row to replace in the find bar opens and closes smoothly, with its arrow turning along.
+- The red edge around a name that a file can’t have fades in and out while you rename it.
 
 ## 0.4.0 · 2026-12-31
 
