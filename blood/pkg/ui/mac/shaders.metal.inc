@@ -130,6 +130,13 @@ static inline float clip_corner(float2 v, float r, float bend) {
     return corner_edge(q, own, bend - whole) + border;
 }
 
+// How much of what a clip holds shows where it fades out to the left and the right.
+static inline float side_fade(float4 fade, float x) {
+    float left = fade.y > 0.0f ? saturate((x - fade.x) / fade.y) : 1.0f;
+    float right = fade.w > 0.0f ? saturate((fade.z - x) / fade.w) : 1.0f;
+    return left * right;
+}
+
 // Exact 4-corner CSG intersection clip coverage in [0, 1].
 // All-zero rect is unclipped (1.0); max(radii) <= 0.01 keeps the exact AABB fast path (0 or 1).
 // Inherited radii are never shrunk to the sub-rect, avoiding bleed on short lines/nested clips
@@ -147,7 +154,8 @@ static inline float clip_coverage(ClipRect cr, float2 pt, float aa) {
     float br = (cr.radii.z > 0.01f && cr.radii.z < 1e9f) ? cr.radii.z : 0.0f;
     float bl = (cr.radii.w > 0.01f && cr.radii.w < 1e9f) ? cr.radii.w : 0.0f;
     float max_r = max(max(tl, tr), max(br, bl));
-    if (max_r <= 0.01f) return (pt.x < x1 && pt.y < y1) ? 1.0f : 0.0f;
+    float shows = side_fade(cr.fade, pt.x);
+    if (max_r <= 0.01f) return (pt.x < x1 && pt.y < y1) ? shows : 0.0f;
     float2 qbox = float2(max(x0 - pt.x, pt.x - x1), max(y0 - pt.y, pt.y - y1));
     float d = length(max(qbox, float2(0.0f))) + min(max(qbox.x, qbox.y), 0.0f);
     float4 e = cr.bend;
@@ -155,7 +163,7 @@ static inline float clip_coverage(ClipRect cr, float2 pt, float aa) {
     if (tr > 0.0f) d = max(d, clip_corner(float2(x1 - pt.x, pt.y - y0), tr, e.y));
     if (br > 0.0f) d = max(d, clip_corner(float2(x1, y1) - pt, br, e.z));
     if (bl > 0.0f) d = max(d, clip_corner(float2(pt.x - x0, y1 - pt.y), bl, e.w));
-    return clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
+    return clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f) * shows;
 }
 
 struct GlyphVOut {
