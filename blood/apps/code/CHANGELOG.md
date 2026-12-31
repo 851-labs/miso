@@ -18,6 +18,7 @@
 - The round buttons “Match Case” and “Match Whole Word” in the find bar of a file are larger, the same size as the arrows beside the field, and easier to hit.
 - The command palette fades out when it closes, and its panel grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter and when the models of a harness arrive.
+- In “Files”, the spinner of a folder that takes long to read fades in and out.
 - The box in the settings that says what is wrong with a file keeps its round corners and its edge while it opens and closes.
 - Menus with a search, such as those for the model and the folder, grow and shrink smoothly with what you type. They, the other panels and the menus that Miso draws close faster.
 - The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
