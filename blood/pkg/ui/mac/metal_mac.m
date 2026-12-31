@@ -4013,7 +4013,11 @@ static bool shape_runs_to_glyphs(
         // Untrimmed pitched runs can shift outside tr->rect (including zero-cap_height fonts
         // with UI_RUN_TRIM_CAP), so defer vertical culling until cur_font metrics are loaded.
         bool defer_vclip = untrimmed && pitch > 0.0f;
-        float box_y = tr->rect[1] + shift_y, box_h = tr->rect[3];
+        // A line is up to half a point less high than its letters, because its descent is rounded, and rests up to
+        // half a pixel lower than its box. What clips it leaves room for both, or it cuts the bottom of a "g".
+        float top_px = floorf(tr->rect[1] * m->scale);
+        float end_px = ceilf((tr->rect[1] + tr->rect[3] + 0.5f) * m->scale + 0.5f);
+        float box_y = top_px / m->scale + shift_y, box_h = (end_px - top_px) / m->scale;
         float cx = tr->rect[0] + shift_x, cy = box_y, cw = reach_w, ch = box_h;
         if (has_clip) {
             float x0 = fmaxf(cx, rclip[0]);

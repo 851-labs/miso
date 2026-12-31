@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
 - Films, pictures and other files that Claude Code sends you are in the conversation, with what it says about them underneath. A film shows its first frame with a play button and plays right there, no wider than the text; “Whole Window” makes it fill the window. A picture opens over the window like any other, and any other file opens in a tab. A film that isn’t there anymore says “Can’t Play”.
 - A link in a conversation to a video on your Mac, an .mp4, .mov or .m4v file, from the folder of the chat or with its whole path, plays the video over the whole window, as a click on a picture shows the picture. Escape closes it. Its menu has “Show in Finder” and “Copy Path”. A video that you open in a tab, from “Files” or the search, plays there instead of saying that it isn’t text. One that is gone or can’t be played says “Can’t Play”, with “Try Again”.
 - “Send With” and “Wrap Code” in the settings have no icons before them anymore.
@@ -16,6 +17,7 @@
 - The round buttons “Match Case” and “Match Whole Word” in the find bar of a file are larger, the same size as the arrows beside the field, and easier to hit.
 - The command palette fades out when it closes, and its panel grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter and when the models of a harness arrive.
+- The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
 
 ## 0.6.0 · 2026-12-31
 
