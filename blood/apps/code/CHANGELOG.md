@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The play button on a video lights up under the pointer and grows a little while you press the video, as the buttons in the title bar do.
 - Films, pictures and other files that Claude Code sends you are in the conversation, with what it says about them underneath. A film shows its first frame with a play button and plays right there, no wider than the text; “Whole Window” makes it fill the window. A picture opens over the window like any other, and any other file opens in a tab. A film that isn’t there anymore says “Can’t Play”.
 - A link in a conversation to a video on your Mac, an .mp4, .mov or .m4v file, from the folder of the chat or with its whole path, plays the video over the whole window, as a click on a picture shows the picture. Escape closes it. Its menu has “Show in Finder” and “Copy Path”. A video that you open in a tab, from “Files” or the search, plays there instead of saying that it isn’t text. One that is gone or can’t be played says “Can’t Play”, with “Try Again”.
 - “Send With” and “Wrap Code” in the settings have no icons before them anymore.
