@@ -67,7 +67,7 @@ programs is made ready. They go on as soon as a check reads a version. One that 
 broken. A new server doesn't know of a broken harness, and its turns fail then with what the program says.
 
 Somebody can also update a harness in a terminal while its agents work. Those go on, and the next turn that needs a
-program gets one of the new version. The next section says what that means for Codex.
+program gets one of the new version. “Several chats in one program” says what that means for Codex.
 
 ## Access to folders
 
