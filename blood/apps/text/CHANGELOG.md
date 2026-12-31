@@ -1,6 +1,6 @@
 # Changelog of Miso Text
 
-## Unreleased
+## 0.4.0 · 2026-12-31
 
 - The settings have Back and Forward beside the name of the page, as in the Finder, also with Command-[ and Command-]. Back comes to the page as it was scrolled, and during a search it skips the pages without a match. Pages that the arrow keys only pass on the way aren't remembered, and closing the window forgets where it was.
 - The page “Appearance” of the settings has a new tile: a circle that is half filled, on violet, in the look of the tiles of the other pages.
