@@ -61,13 +61,7 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/dev_tools/frame_hud.blood"
 , 0,
-#embed "../sections/columns.blood"
-, 0,
-#embed "../sections/gallery.blood"
-, 0,
 #embed "../sections/kit/foundations/glass.blood"
-, 0,
-#embed "../sections/icon_grids.blood"
 , 0,
 #embed "../sections/kit/media/images.blood"
 , 0,
@@ -116,8 +110,6 @@ static const unsigned char all[] = {
 #embed "../sections/kit/window/tab_bars.blood"
 , 0,
 #embed "../sections/kit/foundations/symbols.blood"
-, 0,
-#embed "../sections/tables.blood"
 , 0,
 #embed "../sections/kit/controls/times.blood"
 , 0,
