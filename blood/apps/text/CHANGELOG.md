@@ -6,6 +6,7 @@
 - The red edge around a name that a file can’t have fades in and out while you rename it.
 - The panel that finds files and commands fades out when it closes, and grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter.
+- The box in the settings that says what is wrong with a file keeps its round corners and its edge while it opens and closes.
 - Fixed: Miso Text could quit unexpectedly when Git answered which files changed.
 
 ## 0.4.0 · 2026-12-31
