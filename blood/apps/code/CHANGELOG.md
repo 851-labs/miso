@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The menus of buttons, such as the plus of the message box and “More actions”, open a little further down and to the left, exactly where macOS opens them, and over the button when there is no room under it.
 - VoiceOver says “Expand” and “Collapse” for the arrows of folders, and “selected” for the choice that a list has now, such as the model or the branch.
 - In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
 - In “Keyboard Shortcuts”, the rows below make way smoothly for a shortcut that you add, which shows once there is room for it, and one that you remove closes up. While you search, the panel around the rows follows what is found.
