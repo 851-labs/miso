@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- Miso Blocks is now one small window that says “Hello, world”. The tabs and panes, the terminal, Git and the File Explorer are gone. What they kept on your Mac stays there, unused.
 - In Git, the numbers at the end of a pane’s title don’t jitter while you go through its rows, because all digits are equally wide.
 - In the table of the File Explorer, the digits of sizes stand exactly under each other.
 - In context menus, a shortcut of several presses, such as ⌘K ⌘S, is gray at the right edge like all others, and no longer right behind the name.

@@ -10,7 +10,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 | `apps/text` | Miso Text |
 | `apps/blocks/plugins/file-explorer` | The File Explorer, a plugin of Miso Blocks |
 | `apps/blocks/plugins/git` | Git, a plugin of Miso Blocks |
-| `apps/blocks` | Miso Blocks, a window whose tabs and panes have a terminal, git and your files |
+| `apps/blocks` | Miso Blocks, a small window that says hello |
 | `apps/blocks/plugins/terminal` | The terminal, a plugin of Miso Blocks |
 | `apps/pixelbook` | The gallery of the kit. It also shows `apps/blocks/plugins/file-explorer/client/layouts` |
 | `pkg` | What two or more apps use |
@@ -69,9 +69,6 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What is typed for a chat and not sent, from one start to the next | `apps/code/client/drafts/save_state.blood` says when, and `apps/code/client/saved_drafts/live` has the file |
 | The messages that wait over the composer | `apps/code/client/queue`, and `apps/code/client/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/composer` |
-| Which plugins Miso Blocks has | `apps/blocks/client/plugins.blood` |
-| How the panes of Miso Blocks share its window | `apps/blocks/client/layout` |
-| A plugin in a pane, which is another process | `apps/blocks/client/panes`, and `pkg/ui/mac/panes_mac.inc` with `guest_mac.inc` for the app's end |
 | A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
 | A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, `pkg/web_view/live`, and `pkg/ui/window/surface_views.blood` for where the shell puts them |

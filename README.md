@@ -4,7 +4,7 @@ Miso is a set of Mac apps for working with coding agents and code, written in [B
 
 - **Miso Code** is a window for Claude Code, Codex and OpenCode. The agents go on when it closes.
 - **Miso Text** is a text editor for projects.
-- **Miso Blocks** has terminals, files, Git and more side by side.
+- **Miso Blocks** is a small window that says hello.
 
 Miso is in early development, so what it stores can change between versions.
 
