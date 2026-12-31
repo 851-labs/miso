@@ -17,7 +17,7 @@ typedef struct { double most, sum, n; } Off;
 
 // How far around glass counts too, in points: its shadow lies there.
 #define AROUND 12.0f
-#define GLASS_MEAN 0.9
+#define GLASS_MEAN 0.7
 #define GLASS_MOST 125.0
 
 static bool g_active;
@@ -218,6 +218,8 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (![NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){ 27, 0, 0 }]) { puts("ok"); return 0; }
         setenv("MISO_BACKGROUND", "1", 1);
+        // How tinted a person wants the glass of the Mac to be changes AppKit's side only. This is what a new Mac has.
+        [NSUserDefaults.standardUserDefaults setVolatileDomain:@{ @"NSGlassTintAmount": @0.5 } forName:NSArgumentDomain];
         [NSApplication sharedApplication];
         NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
         id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();

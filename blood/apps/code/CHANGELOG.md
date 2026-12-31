@@ -3,11 +3,18 @@
 ## Unreleased
 
 - The play button on a video is of the same Liquid Glass as the buttons in the title bar: it lights up under the pointer, turns light over a bright video, grows a little with a click and springs back before it fades. Its edge is the same all around, so it looks like a circle.
+- The message box is lower: at rest it has room for one line and grows with what you write. Its text begins right over the plus, all its controls are equally high, and its corners follow the round button.
+- The menus of the path over a file look exactly like the Mac’s own: names, icons, check marks, arrows, lines and shortcuts are in the same places, in the same grays, and the shadow is as strong.
+- The message box has one picker for who works and with which model, right after the plus: the logo of the harness in one quiet color and the name of the model. Its menu lists the models of Claude Code, Codex and OpenCode, each under its name, and a model of another harness switches to that one with its own effort and speed. The search finds them all. A chat that has begun offers the models of its harness. When you haven’t chosen a model, the picker says which one the harness takes, or for example “OpenCode Default”. Beside it is one quiet picker for effort and speed, such as “High · Fast”. In a narrow window that gets shorter first, and then the name of the model.
+- Fixed: after you went from a chat in one folder to a chat in another, Miso Code could keep a core of your Mac fully busy without a pause, and an agent could take longer to begin. Now it rests when there is nothing to do.
+- The glass of buttons, bars and panels has a brighter edge of light, as the glass of macOS does, and large glass takes in the colors around it as far as its size says.
+- Fixed: when something new came into a window that had been still, such as an answer or a changed file, what should have glided to its new place jumped there at once.
 - Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
 - Films, pictures and other files that Claude Code sends you are in the conversation, with what it says about them underneath. A film shows its first frame with a play button and plays right there, no wider than the text; “Whole Window” makes it fill the window. A picture opens over the window like any other, and any other file opens in a tab. A film that isn’t there anymore says “Can’t Play”.
 - A link in a conversation to a video on your Mac, an .mp4, .mov or .m4v file, from the folder of the chat or with its whole path, plays the video over the whole window, as a click on a picture shows the picture. Escape closes it. Its menu has “Show in Finder” and “Copy Path”. A video that you open in a tab, from “Files” or the search, plays there instead of saying that it isn’t text. One that is gone or can’t be played says “Can’t Play”, with “Try Again”.
 - “Send With” and “Wrap Code” in the settings have no icons before them anymore.
 - Fixed: the edges of the sidebar and the inspector couldn’t be dragged where they cross the title bar. Now you can take them at any height.
+- In “Changes”, files and folded lines open and close as fast as everything else in the theme: faster in Grid, more slowly in Clay.
 - The settings have a new tile for “Chats”: one plain round speech bubble, which stays clear when it is small.
 - The models on the page of a harness begin at the edge of their panel, without an empty space before them.
 - The plus for a new tab is a round button of glass, like the other buttons in the title bar.
@@ -18,7 +25,12 @@
 - The round buttons “Match Case” and “Match Whole Word” in the find bar of a file are larger, the same size as the arrows beside the field, and easier to hit.
 - The command palette fades out when it closes, and its panel grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter and when the models of a harness arrive.
+- In “Files”, the spinner of a folder that takes long to read fades in and out.
+- The box in the settings that says what is wrong with a file keeps its round corners and its edge while it opens and closes.
+- Menus with a search, such as those for the model and the folder, grow and shrink smoothly with what you type. They, the other panels and the menus that Miso draws close faster.
 - The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
+- A small picture in a conversation, over the message box or in the row under a large one fades in when it takes a moment to load, instead of popping up. One that is loaded already is there at once.
+- Fixed: a double-click, or Option with an arrow or Delete, took words of Arabic, Hebrew, Hindi and other languages together with the punctuation between them, and signs such as ™ and № with the word beside them. Now they end where the word does, as in other Mac apps.
 
 ## 0.6.0 · 2026-12-31
 

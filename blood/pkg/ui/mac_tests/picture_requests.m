@@ -30,6 +30,59 @@ static void answer(UiPictureJob job) {
     ui_picture_end(job);
 }
 
+// A frame `ms` after the start that shows the picture `id`, or only another one. How much of it shows, or -1 without pixels.
+static float shown_at(UiMetal *m, uint32_t id, uint64_t ms, bool fades, bool in_sight) {
+    char text[100];
+    uint32_t asks = in_sight ? id : 99u, texels = 0u;
+    uint32_t len = (uint32_t)snprintf(text, sizeof text, "%s%u 8 8 %u 0 0 0 0 0 0 late:fade", picture_tag, asks, fades ? PICTURE_FADES : 0u);
+    IconRun run = { .byte_len = len, .kind = UI_ICON_PREWARM };
+    m->frame_ix++;
+    ui_metal_test_set_now_ns(m, (1000u + ms) * NSEC_PER_MSEC);
+    pictures_collect(m, &run, 1u, (const uint8_t *)text, len);
+    if (!in_sight) return -1.0f;
+    ImageInst image = { .image = UI_IMAGE_PICTURE | id, .tint = { 1, 1, 1, 1 } };
+    pictures_fade(m, &image, 1u);
+    return picture_texture(m, id, &texels) ? (float)image.tint[3] : -1.0f;
+}
+static _Atomic int g_told;
+static void told(void *ctx) { (void)ctx; g_told++; }
+
+static void check_fades(UiMetal *m) {
+    // Late: it fades in, never back, asks for frames meanwhile and then no more.
+    g_jobs = 0;
+    CHECK(shown_at(m, 50u, 0u, true, true) < 0.0f && shown_at(m, 50u, 60u, true, true) < 0.0f);
+    answer(g_asked[0]);
+    dispatch_sync(m->pictures->arrivals, ^{});
+    ui_metal_set_icon_ready_cb(m, told, NULL);
+    float last = shown_at(m, 50u, 100u, true, true);
+    CHECK(last == 0.0f);
+    for (uint64_t ms = 108u; ms < 300u; ms += 8u) {
+        float now = shown_at(m, 50u, ms, true, true);
+        CHECK(now >= last && now - last < 0.2f, "%f after %f", (double)now, (double)last);
+        last = now;
+    }
+    usleep(100000);
+    CHECK(g_told > 0);
+    CHECK(shown_at(m, 50u, 500u, true, true) == 1.0f);
+    int before = g_told;
+    CHECK(shown_at(m, 50u, 600u, true, true) == 1.0f);
+    usleep(100000);
+    CHECK(g_told == before);
+    ui_metal_set_icon_ready_cb(m, NULL, NULL);
+    // Within a moment, for one that doesn't want to, and out of sight: there at once.
+    struct { uint64_t came_ms; bool fades, leaves; } rows[] = { { 30u, true, false }, { 200u, false, false }, { 200u, true, true } };
+    for (uint32_t i = 0u; i < sizeof rows / sizeof *rows; i++) {
+        uint32_t id = 51u + i;
+        uint64_t from = 1000u * (i + 1u);
+        g_jobs = 0;
+        CHECK(shown_at(m, id, from, rows[i].fades, true) < 0.0f);
+        UiPictureJob job = g_asked[0];
+        if (rows[i].leaves) for (uint64_t k = 1u; k < 4u; k++) (void)shown_at(m, id, from + k, true, false);
+        answer(job);
+        CHECK(shown_at(m, id, from + rows[i].came_ms, rows[i].fades, true) == 1.0f, "row %u", i);
+    }
+}
+
 UI_PICTURE_SOURCE(late_source, "late:", ask);
 
 int main(void) {
@@ -63,6 +116,8 @@ int main(void) {
         CHECK(!picture_texture(m, 20u, &texels));
         answer(g_asked[before + 1]);
         CHECK(picture_texture(m, 20u, &texels));
+
+        check_fades(m);
 
         // Too much memory: what the last frame showed stays, and what is older goes.
         frame(m, 30u, 8u, 8u, 100u);
