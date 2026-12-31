@@ -13,6 +13,7 @@
 - Fixed: Miso Text could quit unexpectedly when Git answered which files changed.
 - The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
 - Fixed: when you clicked a file in the sidebar while it still scrolled to the row for a new name, the file below it was selected and nothing opened.
+- In the settings, a field for a shortcut fades between the keys and “Type Shortcut” when you record a new one, and its red edge, its button to clear it and the plus beside it fade in and out.
 
 ## 0.4.0 · 2026-12-31
 
