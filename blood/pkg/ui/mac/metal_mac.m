@@ -3825,7 +3825,9 @@ static inline bool clip_rect_eq(const ClipRect *a, const ClipRect *b) {
            a->radii[0] == b->radii[0] && a->radii[1] == b->radii[1] &&
            a->radii[2] == b->radii[2] && a->radii[3] == b->radii[3] &&
            a->bend[0] == b->bend[0] && a->bend[1] == b->bend[1] &&
-           a->bend[2] == b->bend[2] && a->bend[3] == b->bend[3];
+           a->bend[2] == b->bend[2] && a->bend[3] == b->bend[3] &&
+           a->fade[0] == b->fade[0] && a->fade[1] == b->fade[1] &&
+           a->fade[2] == b->fade[2] && a->fade[3] == b->fade[3];
 }
 
 static inline uint32_t clip_rect_hash(const ClipRect *c) {
@@ -3892,7 +3894,8 @@ static uint32_t resolve_run_clip(
     ClipRect *out_clips,
     uint32_t *out_clip_count
 ) {
-    if (feather_bits == 0u && glyphs_inside_clip(gs, gn, m->scale, &want)) {
+    bool fades = want.fade[1] > 0.0f || want.fade[3] > 0.0f;
+    if (feather_bits == 0u && !fades && glyphs_inside_clip(gs, gn, m->scale, &want)) {
         return UI_GLYPH_CLIP_NONE;
     }
     // If the parent clip is rectangular and every glyph fits inside the run's own box, intersecting
