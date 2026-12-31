@@ -10,6 +10,7 @@
 - The models on the page of a harness begin at the edge of their panel, without an empty space before them.
 - The plus for a new tab is a round button of glass, like the other buttons in the title bar.
 - The symbol of a button fades into the next one when it changes, as from the two pages of “Copy” to the check, or between “Read aloud” and “Stop reading”.
+- “Wrap lines” over code fades the lines into the wrapped ones while the panel opens, instead of swapping them at once, and back again with “Scroll long lines”.
 - “Match Case” and “Match Whole Word” in the find bar of a file fade in and out when you turn them on or off.
 - The command palette fades out when it closes, and its panel grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter and when the models of a harness arrive.
