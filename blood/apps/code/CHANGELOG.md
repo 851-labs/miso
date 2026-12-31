@@ -1,6 +1,6 @@
 # Changelog of Miso Code
 
-## Unreleased
+## 0.6.0 · 2026-12-30
 
 - The settings have Back and Forward beside the name of the page, as in the Finder, also with Command-[ and Command-]. Back comes to the page as it was scrolled, and during a search it skips the pages without a match. Pages that the arrow keys only pass on the way aren't remembered, and closing the window forgets where it was.
 - The settings of each harness show its version under “Program”, and have a section “Models” with a switch for each model it offers. One that is off is no longer in the model picker of a new chat or in “Model” under “Defaults”. The last one that is on stays on. When the model that a harness takes by itself is off, “Default” stands for the first one that is on and says which, as “Default (Quick)”. A chat that has such a model keeps it. OpenCode has a section for each provider, as “Models: Anthropic”, and the search finds a model by its name.
