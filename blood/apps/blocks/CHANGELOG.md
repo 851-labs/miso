@@ -4,6 +4,8 @@ It has no release yet.
 
 ## Unreleased
 
+- In Git, the numbers at the end of a pane’s title don’t jitter while you go through its rows, because all digits are equally wide.
+- In the table of the File Explorer, the digits of sizes stand exactly under each other.
 - In context menus, a shortcut of several presses, such as ⌘K ⌘S, is gray at the right edge like all others, and no longer right behind the name.
 - Fixed: while the previews and icons of the File Explorer changed their size, as when you make a pane wider, each new size began with the plain icon of the kind of file. Now the last picture stays, and gets sharp once the size rests.
 - Fixed: in the File Explorer, the menu of a file sometimes opened far from the pointer, when it had to wait for the apps that can open the file.

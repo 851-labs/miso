@@ -223,6 +223,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 
 Small additions in upstream's files, which apps or our own files use:
 
+- `Font.tabular_digits` works on the Mac too, in measuring and in drawing (`FACE_TABULAR` in `mac/metal_mac.m`). Upstream has it only on Android.
 - Text has italic faces (`FACE_ITALIC`, `FACE_BOLD_ITALIC`), and `Window.font` takes a face with its weight (`WindowFace`). Symbols have nine weights and AppKit's three scales (`SYMBOL_*`).
 - A place in a line knows both edges of its letter (`GlyphStop.lo` and `hi`), for text of two directions.
 - Double-clicks and Option with an arrow go by the words of the Mac: kana, Kanji and Hangul apart, and `main.rs` as one (`EditClass`).
