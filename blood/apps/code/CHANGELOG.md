@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
 - Terminals and files open in tabs in the inspector on the right, beside the conversation, which always stays in sight. Their tabs are in the title bar, in Liquid Glass, with a plus for a new one. Drag one to another place in the row. The page “Info” is gone.
 - The plus drops down a search: type a part of a name to open any file of the chat’s folder, or choose a terminal, “File” with the list of files, the changes or a new chat (Command-T). Without any tabs the inspector shows that search itself.
 - “Changes” is a tab there: the lines of every file that the chat changed, one file under the other, for all turns or for one. Each file folds and opens from its header, and the lines can show side by side (Shift-Command-D). The changes of a turn open there too, no longer in a sheet over the window. Files fold and open by a glide.
