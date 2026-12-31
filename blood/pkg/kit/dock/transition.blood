@@ -46,28 +46,15 @@ fn half(x: f32) -> f32 { (x * 2.0).round() / 2.0 }
 
 @derive(Copy) struct PaneOffset { pane: PaneId, edges: EdgeOffsets }
 
-/// A pane that is closed and still shows, as large as the panes that take its room leave it. `rest` is where it ends:
-/// between their edges, where it has no width or height left.
-@derive(Copy) struct ClosingPane {
-    pane: PaneId
-    /// As it was laid out last.
-    size: ui.Size
-    rest: ui.Rect
-    edges: EdgeOffsets
-    axis: Axis
-    /// The panes on the other side of the dividers beside it, in its row or column.
-    before: Option<PaneId> = .None
-    after: Option<PaneId> = .None
-}
-
 /// The drifts of the last change, as they were when it came.
-struct PaneTransition {
-    all: Vec<PaneOffset> = []
-    /// They stay until the owner has heard that they are gone.
-    closing: Vec<ClosingPane> = []
-    ring: EdgeOffsets = ZERO_OFFSETS
-    start: u64 = 0
+pub struct PaneTransition {
+    priv all: Vec<PaneOffset> = []
+    priv ring: EdgeOffsets = ZERO_OFFSETS
+    priv start: u64 = 0
+    priv spring: motion.Spring = kit.LAYOUT
 }
+/// Nothing moves yet. For panes in a layout of the owner, as quick as those at the sides of a window.
+pub fn PaneTransition.quick() -> PaneTransition { PaneTransition { spring: kit.PANE_RESIZE } }
 
 /// A drift is over when it is less than half a pixel.
 priv const SETTLED_DISTANCE: f32 = 0.25
@@ -78,16 +65,27 @@ priv const FIRST_FRAME_NS: u64 = 8_333_333
 priv const MAX_TRANSITION_NS: u64 = 700_000_000
 
 fn PaneTransition.is_animating(d: PaneTransition, now: u64) -> bool {
-    (!d.all.is_empty() || !d.closing.is_empty() || !d.ring.is_zero()) && now < d.start + MAX_TRANSITION_NS
+    (!d.all.is_empty() || !d.ring.is_zero()) && now < d.start + MAX_TRANSITION_NS
 }
-/// Puts everything where it belongs at once.
-fn PaneTransition.finish(mut d: PaneTransition) { d = PaneTransition { closing: std.mem.take(mut d.closing) } }
 @budget(max_heap_allocs: 0)
 priv fn PaneTransition.at(d: PaneTransition, e: EdgeOffsets, now: u64) -> EdgeOffsets {
     if now >= d.start + MAX_TRANSITION_NS { return ZERO_OFFSETS }
     let t = now.saturating_sub(d.start).to_f32() / 1.0e9
-    let spring = kit.Motion {}.token().enter
-    e.each { p => motion.sample(spring, p.x, p.v, 0.0, t) }
+    e.each { p => motion.sample(d.spring, p.x, p.v, 0.0, t) }
+}
+/// Whether every pane shows in its place, give or take a quarter of a point.
+@budget(max_heap_allocs: 0)
+pub fn PaneTransition.is_settled(d: PaneTransition, now: u64) -> bool {
+    for one in d.all {
+        let e = d.at(one.edges, now)
+        for p in [e.left, e.top, e.right, e.bottom] { if p.x.abs() >= SETTLED_DISTANCE { return false } }
+    }
+    true
+}
+/// Where a pane shows whose place is `at`.
+@budget(max_heap_allocs: 0)
+pub fn PaneTransition.shown_rect(d: PaneTransition, id: PaneId, at: ui.Rect, now: u64) -> ui.Rect {
+    d.pane_offsets(id, now).rect(at)
 }
 @budget(max_heap_allocs: 0)
 fn PaneTransition.pane_offsets(d: PaneTransition, id: PaneId, now: u64) -> EdgeOffsets {
@@ -98,31 +96,19 @@ fn PaneTransition.pane_offsets(d: PaneTransition, id: PaneId, now: u64) -> EdgeO
 fn PaneTransition.ring_offsets(d: PaneTransition, now: u64) -> EdgeOffsets { d.at(d.ring, now) }
 
 /// The panes and the one with the keyboard, before a change or after it.
-struct PaneSnapshot {
-    panes: Vec<PaneFrame>
-    dividers: Vec<DividerFrame>
-    focus: PaneId
-    /// Where the zoomed pane is among the others. In `panes` it covers them.
-    zoomed: Option<PaneFrame> = .None
-}
+pub struct PaneSnapshot { pub panes: Vec<PaneFrame>, pub focus: PaneId }
 @budget(max_heap_allocs: 0)
-priv fn PaneSnapshot.pane_rect(s: PaneSnapshot, id: PaneId) -> Option<ui.Rect> {
+pub fn PaneSnapshot.pane_rect(s: PaneSnapshot, id: PaneId) -> Option<ui.Rect> {
     for one in s.panes { if one.pane == id { return .Some(one.rect) } }
     .None
 }
 
-/// Where a pane is among the others, also while it is zoomed.
-@budget(max_heap_allocs: 0)
-priv fn PaneSnapshot.unzoomed_rect(s: PaneSnapshot, one: PaneFrame) -> ui.Rect {
-    if s.zoomed is .Some(z) && z.pane == one.pane { z.rect } else { one.rect }
-}
-
 /// The drifts for a change at `now`: every pane starts from where it shows. A new one grows out of the edge between it
 /// and the pane it was split from.
-fn PaneTransition.retarget(
+pub fn PaneTransition.retarget(
     d: PaneTransition, was: PaneSnapshot, to: PaneSnapshot, area: DockArea, now: u64
 ) -> PaneTransition {
-    let out = PaneTransition { start: now.saturating_sub(FIRST_FRAME_NS) }
+    let out = PaneTransition { start: now.saturating_sub(FIRST_FRAME_NS), spring: d.spring }
     for one in to.panes {
         let edges = match was.pane_rect(one.pane) {
             .Some(old) => d.pane_offsets(one.pane, now).positions_at(old).relative_to(one.rect)
@@ -130,89 +116,12 @@ fn PaneTransition.retarget(
         }
         if !edges.is_zero() { out.all.push(PaneOffset { pane: one.pane, edges }) }
     }
-    for one in was.panes {
-        if to.pane_rect(one.pane) is .Some(_) { continue }
-        let c = closing_pane(one, was, to)
-        c.rest = c.rest_between(to, out.closing, area.gap)
-        c.edges = d.pane_offsets(one.pane, now).positions_at(one.rect).relative_to(c.rest)
-        out.closing.push(c)
-    }
-    // Those that were closing already go on, between the same panes.
-    for old in d.closing {
-        let c = old
-        c.rest = old.rest_between(to, out.closing, area.gap)
-        c.edges = d.at(old.edges, now).positions_at(old.rest).relative_to(c.rest)
-        out.closing.push(c)
-    }
     if was.pane_rect(was.focus) is .Some(old) && to.pane_rect(to.focus) is .Some(new) {
         // The ring is around the pane, wherever that shows, and has its own way there on top.
         let shown = if d.ring.is_zero() { d.pane_offsets(was.focus, now) } else { d.ring_offsets(now) }
         out.ring = shown.positions_at(old).relative_to(new)
     }
     move out
-}
-
-/// `one`, which is gone in `to`, with what stays beside it.
-priv fn closing_pane(one: PaneFrame, was: PaneSnapshot, to: PaneSnapshot) -> ClosingPane {
-    let r = was.unzoomed_rect(one)
-    let c = ClosingPane {
-        pane: one.pane, size: ui.Size { w: one.rect.w, h: one.rect.h }, rest: r, edges: ZERO_OFFSETS, axis: .Row
-    }
-    for g in was.dividers {
-        let .Some(is_after) = divider_beside(g, r) else { continue }
-        c.axis = g.axis
-        let step = if is_after { SETTLED_DISTANCE } else { -SETTLED_DISTANCE }
-        let beyond = if g.axis is .Row { g.rect.offset(step, 0.0) } else { g.rect.offset(0.0, step) }
-        for other in was.panes {
-            if to.pane_rect(other.pane) is .None || !kit.rects_overlap(was.unzoomed_rect(other), beyond) { continue }
-            if is_after { c.after = .Some(other.pane) } else { c.before = .Some(other.pane) }
-        }
-    }
-    c
-}
-/// Whether the divider comes after the pane at `r` in the same row or column, or before it. One of a split around that
-/// is longer than the pane.
-@budget(max_heap_allocs: 0)
-priv fn divider_beside(g: DividerFrame, r: ui.Rect) -> Option<bool> {
-    let d = g.rect
-    let (is_as_long, is_before, is_after) = if g.axis is .Row {
-        (is_near(d.y, r.y) && is_near(d.h, r.h), is_near(d.right(), r.x), is_near(d.x, r.right()))
-    } else { (is_near(d.x, r.x) && is_near(d.w, r.w), is_near(d.bottom(), r.y), is_near(d.y, r.bottom())) }
-    if is_as_long && (is_before || is_after) { .Some(is_after) } else { .None }
-}
-@budget(max_heap_allocs: 0)
-priv fn is_near(a: f32, b: f32) -> bool { (a - b).abs() < SETTLED_DISTANCE }
-/// Where it ends up between its neighbors in `to`. One of those can be closing too.
-priv fn ClosingPane.rest_between(c: ClosingPane, to: PaneSnapshot, closing: [ClosingPane], gap: f32) -> ui.Rect {
-    let r = c.rest
-    let is_row = c.axis is .Row
-    let (from, end) = if is_row { (r.x, r.right()) } else { (r.y, r.bottom()) }
-    if rest_of(c.before, to, closing) is .Some(b) { from = gap + if is_row { b.right() } else { b.bottom() } }
-    if rest_of(c.after, to, closing) is .Some(a) { end = (if is_row { a.x } else { a.y }) - gap }
-    if is_row { ui.Rect.new(from, r.y, end - from, r.h) } else { ui.Rect.new(r.x, from, r.w, end - from) }
-}
-priv fn rest_of(id: Option<PaneId>, to: PaneSnapshot, closing: [ClosingPane]) -> Option<ui.Rect> {
-    let id = id?
-    for one in closing { if one.pane == id { return .Some(one.rest) } }
-    to.pane_rect(id)
-}
-/// Whether a pane that opened in its place already has the divider before it.
-@budget(max_heap_allocs: 0)
-fn ClosingPane.shares_divider(c: ClosingPane, dividers: [DividerFrame]) -> bool {
-    c.after is .None && dividers.any({ g => g.axis == c.axis && divider_beside(g, c.rest) == .Some(false) })
-}
-/// The gap beside a closing pane at `r` that no divider of the layout is in: the one after it, or before the last.
-@budget(max_heap_allocs: 0)
-fn ClosingPane.divider_rect(c: ClosingPane, r: ui.Rect, gap: f32) -> ui.Rect {
-    if c.axis is .Row {
-        ui.Rect.new(if c.after is .Some(_) { r.right() } else { r.x - gap }, r.y, gap, r.h)
-    } else {
-        ui.Rect.new(r.x, if c.after is .Some(_) { r.bottom() } else { r.y - gap }, r.w, gap)
-    }
-}
-@budget(max_heap_allocs: 0)
-fn PaneTransition.closing_rect(d: PaneTransition, c: ClosingPane, now: u64) -> ui.Rect {
-    d.at(c.edges, now).rect(c.rest)
 }
 
 priv fn PaneTransition.new_pane_offsets(
