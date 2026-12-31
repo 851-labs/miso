@@ -1,11 +1,11 @@
 # The engine and Blood upstream
 
-`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` one that is unchanged but for the `@tag("live")` of its tests, without its `export_tests`. **They hold everything up to v0.0.27**, the version of the compiler in `workspace.blood`. Upgrade both together.
+`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` one that is unchanged but for the `@tag("live")` of its tests, without its `export_tests`. **They hold everything up to v0.0.28**, the version of the compiler in `workspace.blood`. Upgrade both together.
 
 ## Merge a newer release
 
 1. Clone Blood somewhere outside this repository, with the tags of both releases.
-2. `sh scripts/tool.sh merge_upstream CLONE v0.0.27 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
+2. `sh scripts/tool.sh merge_upstream CLONE v0.0.28 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
 3. Resolve the conflicts. "What we do differently" below says which side wins. For a file that is `gone upstream`, `git log --diff-filter=D -- FILE` in the clone says where its contents went.
 4. Look at each `new upstream` file: take it with its test, or add it to the list of what we left out.
 5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
@@ -20,9 +20,10 @@ A file that only we have shows as `only ours`. Upstream can't conflict with it, 
 
 Where we differ on purpose, the test checks what we do and says why. When one fails after a merge, first ask whether upstream found a bug of ours.
 
-What we left out of v0.0.27:
+What we left out of v0.0.28:
 
 - `overscroll_*`: we have no stretch (see below).
+- How upstream eases a mouse wheel (`motion.WheelEase`, `WheelCurve` with the distances of Chromium, `Ephemera.wheel_kind`, `scroll_wheel_notch`) with `wheel_ease_tests`. Ours moves as far as `NSScrollView` does, 10 points a line, and glides there in 110 ms (`Roll` in `motion/roll.blood`, `on_notch` in `routing/scroll_input.blood`), because the owner wants the wheel of the Mac. `Input.Wheel` has no `notch` and `page` therefore, and the host doesn’t send `UI_WHEEL_NOTCH` and `UI_WHEEL_PAGE`: a step is what isn’t `precise`, and a Mac sends no pages.
 - What only Android needs: marks with further descriptions (radio buttons, images, ranges), the insets, scroll position and swipe of a field, stretched layers, `scale_xy`, group opacity and the cards it is drawn in (`CardSlot`), the tint of a focused control, languages in text runs, bands of content that is kept free, hints about the frame rate, and text that snaps to where it would be without its scale.
 - Glyphs that go straight into an atlas in shared memory, and atlases that start at 256 KiB: `uploads_mac.inc` has our way.
 - Alerts of macOS as an event with a number (`Window.show_alert`, `EV_ALERT`), and what the shell does while one is open: `menu_host.blood` has ours.
@@ -171,6 +172,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - Declaring a field of one line measures it with the host, through the cache that `View.text_flow` uses. Upstream leaves that to the app, with `TextField.layout`, and otherwise gives every letter the same width.
 - `View.key_first` hears a key before what has the keyboard, and `View.any_key` every key, for sequences such as Ctrl-B then %. While there is an `any_key`, keys skip the menu bar and input methods (`IME_HOLDS_KEYS`).
 - An editor whose letters are commands says so with `View.text_commands` (`IME_COMMANDS`). Keys then skip input methods but not the menu bar, Option types the letter of the layout, and an accent doesn’t wait for a letter.
+- What is a word, for a double-click and for Option with an arrow, follows TextKit 1 (`EditClass` in `text/edit_core.blood`). Upstream has only words, spaces and symbols. Here the scripts of Japanese and Korean are apart, a sign such as `×` or `™` is a word by itself, and a double-click takes one symbol and not a row of them. Of upstream we have that punctuation of every script ends a word, and the signs that stand before digits.
 - `View.text_input` is our editor (`field/area.blood`). With the focus in one, the clipboard is read at once. An app can read it too, when a person asks for that (`Cmds.read_clipboard`).
 - The menu bar comes from the app (`mac/menu_mac.inc`). Context menus carry symbols, headers, destructive items and standard commands (wire version 2). A submenu can be filled when it opens (`Menu.later`, `Cmds.fill_menu`): AppKit tracks a menu on a stack of its own, so the app goes on and its answer changes the open menu. `Cmds.menu_over` opens one with an item on the words of its control. macOS 27 hides the images of menu items, except those with a color of their own, which we ask it to show. Undo and Redo are on only when they would do something, and Hide and Quit name the app. While the window has a sheet, one of macOS or one it draws (`has_sheet`), its items are off, except those marked `Menu.app_wide`, and so are Close and Full Screen.
 - While a pane has the keyboard, the menu bar is Miso Blocks’ menu, one with the name of its app, the app's other menus and the rest of Miso Blocks’ (`mac/pane_menus_mac.inc`). Menus with the same title become one. Of two items with the same shortcut Miso Blocks’ keeps it, and Close Window of the app closes its pane.

@@ -23,3 +23,4 @@ It has no release yet.
 - The rows of a terminal go on under its tabs and are blurred there.
 - The cross that closes a tab and the plus for a new one are bolder.
 - Fixed: tabs that go on past an end of their row fade into whatever is behind them, instead of under a strip of one color.
+- Fixed: a double-click, or Option with an arrow or Delete, took words of Arabic, Hebrew, Hindi and other languages together with the punctuation between them, and signs such as ™ and № with the word beside them. Now they end where the word does, as in other Mac apps.
