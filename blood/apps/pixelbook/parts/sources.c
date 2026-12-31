@@ -25,7 +25,7 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/controls/toggles.blood"
 , 0,
-#embed "../sections/kit/content/code.blood"
+#embed "../sections/markdown/code.blood"
 , 0,
 #embed "../sections/kit/foundations/colors.blood"
 , 0,
@@ -75,7 +75,7 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/content/lists.blood"
 , 0,
-#embed "../sections/kit/content/markdown.blood"
+#embed "../sections/markdown/markdown_text.blood"
 , 0,
 #embed "../sections/material_icon_grid.blood"
 , 0,
