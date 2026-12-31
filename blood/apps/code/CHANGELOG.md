@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The light under the pointer on the inspector’s buttons grows with them as they close into one round button, and shrinks again as they open, instead of filling the circle at the very end.
+- Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
 - Terminals and files open in tabs in the inspector on the right, beside the conversation, which always stays in sight. Their tabs are in the title bar, in Liquid Glass, with a plus for a new one. Drag one to another place in the row. The page “Info” is gone.
 - The plus drops down a search: type a part of a name to open any file of the chat’s folder, or choose a terminal, “File” with the list of files, the changes or a new chat (Command-T). Without any tabs the inspector shows that search itself.
 - “Changes” is a tab there: the lines of every file that the chat changed, one file under the other, for all turns or for one. Each file folds and opens from its header, and the lines can show side by side (Shift-Command-D). The changes of a turn open there too, no longer in a sheet over the window. Files fold and open by a glide.
@@ -20,6 +22,9 @@
 - A command in a conversation says what it was for, in the words of the agent: “Built and opened the app” instead of its first words. Without such words a short command shows as before, but without the folder it changes to, and a long one is “Ran a command”. Open the line to read the whole command above its output. What the agent only does for itself, such as updates of its plan, no longer counts in the summary of a group.
 - Find in a file (Command-F) looks and works as in Miso Text: a rounded bar of glass floats over the end of the first lines, and the text no longer moves down for it. A match that you go to never stays behind the bar if the text can scroll.
 - “Record Shortcut” in the keys of the settings is a little larger and easier to read.
+- Fixed: going from “Keyboard Shortcuts” to another page of the settings left the keys of its fields, such as “⌘N” and “Record Shortcut”, fading over the new page. A page that another one replaces is gone at once, all of it.
+- Fixed: when a page changed by a key while the pointer rested on the title bar, the bar stayed solid after the pointer went down onto the page, until it reached a button.
+- In the settings, “Font Size” shows its unit right after the number, “12 pt”, and the unit moves along as you type or step. It is not part of the text: a click on it puts the caret after the number, and a copy has the number alone.
 
 ## 0.5.0 · 2026-12-30
 

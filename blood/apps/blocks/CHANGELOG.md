@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
 - The name and the icon of a selected row are as bright as in a menu. What Git ignores stays fainter.
 - Files fold and open by a glide in Git changes, and so do unchanged lines.
 - Fixed: when you double-clicked the title bar or chose Zoom, the window grew with an empty edge. Now what is in it grows along, as in other Mac apps.
