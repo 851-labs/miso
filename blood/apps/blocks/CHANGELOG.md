@@ -4,6 +4,8 @@ It has no release yet.
 
 ## Unreleased
 
+- In Git, the numbers at the end of a pane’s title don’t jitter while you go through its rows, because all digits are equally wide.
+- In the table of the File Explorer, the digits of sizes stand exactly under each other.
 - In the File Explorer, VoiceOver says “Expand” and “Collapse” for the arrows of folders and groups, and “selected” for the tags that a file has.
 - In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
 - When a pane gets narrower, the columns of the File Explorer scroll along: the last one, or the preview, stays wholly in sight, as in the Finder.

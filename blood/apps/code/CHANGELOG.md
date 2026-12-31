@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Numbers that change in their place don’t push the words beside them anymore, because all digits are equally wide: the seconds of a running step, “Ran 5 commands”, the changed lines in “Changes”, the matches in the find bar and the zoom of a picture.
 - The play button on a video is the round Liquid Glass button of the title bar, only larger: with the light along its rim, it lights up under the pointer, turns light or dark with the video, grows a little with a click and springs back before it fades.
 - VoiceOver says “Expand” and “Collapse” for the arrows of folders, and “selected” for the choice that a list has now, such as the model or the branch.
 - In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
