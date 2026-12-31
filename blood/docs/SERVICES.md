@@ -2,22 +2,21 @@
 
 A screen asks for things in the words of the app: open this folder, copy these files, start an agent. A **service** lists what can be asked and what can come back. A **layer** does it. The compiler knows which services a function uses, because its `needs` row names them, and refuses a call that nobody provided a layer for.
 
-
-A package’s name is its path, so `git.shared.repository.Queries` is in `apps/blocks/plugins/git/shared/repository`, its samples are in `samples` there, and its live layer is in `apps/blocks/plugins/git/client/connection`, which asks `apps/blocks/plugins/git/server/repository`.
+A package’s name is its path, so `miso_text.shared.project.ProjectReader` is in `apps/text/shared/project`, its samples are in `samples` there, and its live layer is in `apps/text/client/connection`, which asks `apps/text/server/project`.
 
 ## The shape
 
 The loop of a part stays as [STRUCTURE.md](STRUCTURE.md) has it: `State`, `Msg`, `on`, `draw`, `Out`. There are no controllers. In the terms of MVVM, `State` with `on` is the view model, `draw` is the view, and the service is what the view model talks to.
 
 1. `on` calls the service. The call returns a `core.RequestId` at once, and never waits.
-2. The owner of the part calls the service's `take_messages()` when something may have come, and gives each answer to the part's `on_server_message`. A service whose answers are a `Response` or an `Event` has `take_responses()` or `take_events()`.
-3. `on_server_message` drops an answer whose `RequestId` the state no longer waits for.
+2. The owner of the part calls the service's `take_messages()` when something may have come, and gives each answer to the part that asked, such as to its `on_response`. A service whose answers are a `Response` or an `Event` has `take_responses()` or `take_events()`.
+3. That part drops an answer whose `RequestId` the state no longer waits for.
 4. An owner that lets a part go calls its `close`, which ends what must not run on, and keeps calling `take_messages()`. Answers that nobody takes stay where they are.
 5. `Out` is only for what the owner alone can do, such as closing the form.
 
 `draw` has no `needs`, so it can't call a service. That is checked, not agreed.
 
-To see one whole path, read `apps/blocks/plugins/git/shared/repository/service.blood` (the contract) and `apps/blocks/plugins/git/client/connection`.
+To see one whole path, read `apps/text/shared/project/service.blood` (the contract) and `apps/text/client/connection`.
 
 ## Three layers
 
@@ -29,13 +28,11 @@ To see one whole path, read `apps/blocks/plugins/git/shared/repository/service.b
 
 Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `SampleWorld.advance_to` in `apps/code/samples` tells it the time, and `take_messages` gives what is due.
 
-A layer can also own its data: it takes it by value, `pub layer SavedNotes(move start: Notes): NoteStore`, and its first line puts it in a lock of its own, `let notes: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `miso_text.shared.project`, `settings`, `file_explorer.shared.browser` and `file_explorer.client.view_options` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, which no window has in its `needs` row: `PendingWork`, `SettingsFlush`, `ConnectionStatus` and `Shutdown`.
+A layer can also own its data: it takes it by value, `pub layer SavedNotes(move start: Notes): NoteStore`, and its first line puts it in a lock of its own, `let notes: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `miso_text.shared.project` and `settings` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, which no window has in its `needs` row: `PendingWork` and `SettingsFlush`.
 
-Services that share a connection or a world have one layer together, such as `git.client.connection.ServerServices` and `git.shared.repository.samples.MockServices`. So the place that provides it has one line. Each function still names only the services that it uses. No two services in such a layer can have a function of the same name.
+Services that share a connection or a world have one layer together, such as `miso_text.client.connection.Project` and `miso_text.shared.project.samples.ProjectMock`. So the place that provides it has one line. Each function still names only the services that it uses. No two services in such a layer can have a function of the same name.
 
-Where a function needs everything that can be asked, a bundle names it: `git.shared.repository.RequestServices`. One that needs less names the services, since its `needs` row says what it can do.
-
-Live and Mock run the same contract, such as `apps/blocks/plugins/file-explorer/shared/browser/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
+Live and Mock run the same contract, such as `apps/text/shared/project/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
 
 ## What waits between threads
 
@@ -54,15 +51,13 @@ A lock is never held while a file is read, a program runs or a server answers. C
 These are the exception, because taking turns with the files or a server is what they are for:
 
 - `miso_text.server.project` and `settings.files` hold the lock of their `SharedState` while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
-- `file_explorer.server.browser` holds `recovery` while it writes down what is unfinished, as each version of that file has to have all of it.
-
 - `miso_text.server.project` has `watch_lock`, for the two tasks that tell the watcher what the app shows. Without it the older list could come last.
 
 No window waits for any of them. Only the workers' own tasks do.
 
 ## The services
 
-A `needs` row says what a function can do, so what reads, what changes and what deletes for good are services of their own in `file_explorer.shared.browser` and `miso_text.shared.project`. The five layers of the browser over one world share their request ids, and two worlds can run beside each other. The project has one layer that gives all five of its services.
+A `needs` row says what a function can do, so what reads, what changes and what deletes are services of their own in `miso_text.shared.project`. One layer gives all five.
 
 A service of a list gives the whole state once, and then typed changes. `miso_code.shared.conversation.ChatService` does it for each conversation that a window follows.
 
@@ -75,52 +70,32 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `miso_text.shared.project.Recents` | the projects opened last, and take one off the list | the list |
 | `miso_text.shared.project.Inbox` | everything that the four above answer, and what other programs change, once a turn | |
 | `miso_text.shared.definitions.Definitions` | read a project's code, what a name in it means, where it is used | the locations, and whether it can only be those |
-| `file_explorer.shared.browser.Listings` | look at any folder, the Trash or a search, find out about a file, the sidebar. It only reads | items in pieces and in order, changes to them, sizes, details, the sidebar |
-| `file_explorer.shared.browser.Jobs` | copy, move, rename, trash, put back, tag, and take a job back | how far a job is, its questions and its end |
-| `file_explorer.shared.browser.PermanentDeletion` | empty the Trash, delete for good what an alert named | the same, without questions |
-| `file_explorer.shared.browser.Opener` | open files, eject a disk, choose the favorites | opened, ejected, or why not |
-| `file_explorer.shared.browser.Inbox` | everything that the four above answer, once a turn | |
-| `git.shared.repository.Queries` | open a repository, its files, branches, commits, stashes and patches. It only reads | one answer each, and `RepositoryChanged` when something changes |
-| `git.shared.repository.Staging`, `Committing`, `RefEditing`, `Stashing` | stage changes, commit them, create and check out branches and tags, stash. None of it loses work | `Done`, or `Failed` with the reason |
-| `git.shared.repository.MergingAndRebasing` | merge a branch, edit the history, bisect, resolve a file in conflict, and continue what git stopped at | `Done`, which can mean stopped at a conflict, or `Failed` |
-| `git.shared.repository.Discarding` | discard the changes, the stash, the branch or the tag that an alert named, and restore it | `Done`, with what restores it |
-| `git.shared.repository.Syncing` | fetch, pull and push, push a tag, delete a branch at the remote | `Done`, which can mean stopped at a conflict, or `Failed` |
-| `git.shared.repository.WorktreesAndSubmodules` | add and remove worktrees, update a submodule, open a file in the editor | `Done`, or `Failed` with the reason |
-| `git.shared.repository.RepositoryPermissions` | allow or forbid changes of a repository, and whether it fetches by itself | `Opened`, with the new permissions |
-| `git.shared.repository.Inbox` | the answers and events of all services of Git, once a turn, and each command that git ran | |
-| `file_explorer.client.view_options.ViewOptionsStore` | how a place is shown, save other options for it, the defaults | the saved options were read, or can't be saved |
-| `file_explorer.client.system.QuickLook` | show files, other files, close | an arrow pressed there, the file it went to, its end |
 | `file_clipboard.Clipboard` | copy files, find out whether there are some to paste, and which | |
-| `file_explorer.client.system.Drags` | lift files off a window | how each drag ended |
-| `file_explorer.client.system.Sharing` | offer the ways to share files | whether one was chosen |
-| `file_explorer.client.thumbnails.Thumbnails` | where pictures of files come from | the source, which every picture names when it is drawn |
 | `miso_code.shared.conversation.ChatService` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 
 ## A worker in another process
 
-An app with a `server` folder is two programs. The one with the windows starts the other, which has the workers and is the only one that touches the files, the repository or the shells. `pkg/remote` carries the requests and events between them over a connection, so no service and no screen knows about it. Made-up samples need no server, and the tests of a worker have it in their own process.
+An app with a `server` folder is two programs. The one with the windows starts the other, which has the workers and is the only one that touches the files or the shells. `pkg/remote` carries the requests and events between them over a connection, so no service and no screen knows about it. Made-up samples need no server, and the tests of a worker have it in their own process.
 
 | App | Its server | Processes |
 |---|---|---|
-| File Explorer | `apps/blocks/plugins/file-explorer/server` | One for all windows, which the rest of this chapter calls the backend. It goes on until its last job has ended. And a small one for each app that leads there |
 | Miso Text | `apps/text/server` | Four of the same program: `files`, `definitions`, `search` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
-| Git | `apps/blocks/plugins/git/server` | One, which alone runs git |
-| The terminal | `pkg/shell/server` | One for all windows, which has the shells and goes on when they close, and a small one for each window that leads there |
+| The terminals of Miso Code | `pkg/shell/server` | One for all windows, which has the shells and goes on when they close, and a small one for each window that leads there |
 | Miso Code | `apps/code/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
 
 What is lost with each, and what comes back, is in a `remote.ReconnectState` in `client/connection`, and in `pkg/shell/remote` and `pkg/shell/client` for shells. For all of them:
 
 - Nothing that changes something is asked twice. If the server ends in the middle of it, the answer is `OutcomeUnknown`, and the app says that it may be done or not. What only reads fails with `ServerLost`, or is asked again where nobody would notice.
 - The server starts again by itself, a few times at most, and then when something is asked. It is told what the first one knew, such as the open project.
-- A save that was asked for before the app quits is done before the server ends. The shells of Miso Text end with either program, those of the terminal and Miso Code only with their server.
+- A save that was asked for before the app quits is done before the server ends. The shells of Miso Text end with either program, those of Miso Code only with their server.
 - The tests beside each `PROTOCOL_VERSION` (`protocol_tests.blood` for Miso Text, `request_tests.blood` for the other apps) and beside the `PROTOCOL_VERSION` of shells (`requests_tests.blood`) fail until the number is raised with a change, with `remote.wire_tests`.
 - `./b crash-trials` ends the servers and the apps while they work.
 
-In the terminal:
+In the terminals of Miso Code:
 
-- `pkg/shell/server` runs shells and knows nothing of what they are for, so it rarely changes. Each window has a group, and every shell is in one. A new window moves the shells of groups that no window watches into its own (`RequestBody.Adopt`), and gets the screen of each with its history (`ServerMessage.Screen`).
+- `pkg/shell/server` runs shells and knows nothing of what they are for, so it rarely changes. Each window has a group, and every shell is in one. A window can move the shells of groups that no window watches into its own (`RequestBody.Adopt`), and gets the screen of each with its history (`ServerMessage.Screen`).
 - Its lock and socket are in `~/Library/Application Support/Miso Shells`, which only the person can open. It ends ten seconds after the last shell and the last window. `shell.server --end` ends it with all that it runs, whichever version it is.
-- Quit and closing the window leave the shells. Closing a tab ends its shell, and so does Quit and End Shells. In a pane of Miso Blocks they end with the pane, since it can’t tell yet whether the person closes it or quits.
+- Quit and closing the window leave the shells. Closing a tab ends its shell, and so does deleting the chat.
 
 In Miso Code:
 
@@ -140,32 +115,6 @@ In Miso Code:
 - When the server is lost, its turns fail with Retry. The chats are written twice a second at most, a file for each.
 - `./b code --data FOLDER` has chats and a server of its own, with real agents.
 
-In the File Explorer:
-
-- Both ends greet with a protocol number, the app and its version, and work only if all of it is the same. The other apps leave the version out. `PROTOCOL_VERSION` in `apps/blocks/plugins/file-explorer/shared/browser/request.blood` goes up with every change of a request or an answer, and `request_tests.blood` fails until it does. The types derive `bind.Pack`, so a new variant is written without more work.
-- The backend believes nothing about folders. It checks `--own`, `--home`, `--data` and `--disk` with `pkg/sandbox` itself. With `--own` they are the files of the person, and it deletes nothing: the jobs refuse it, and so does the C in `server/browser/mac`, which looks for itself.
-- When the backend is lost, a job that ran ends with the error `OutcomeUnknown` and is never begun again by itself. Requests fail with `ServerLost`. The open listings and the sidebar are asked for again, with the same request ids. What Undo could take back is forgotten.
-- `file_explorer.server --attach` is what the app starts, and `--serve` goes on without it, as in Miso Code. The place of its lock and its socket is a small folder `s-…` in the data folder, another one for each build and each set of folders. If the path is too long for a socket, it is in the temporary folder. Two backends on the same files leave each other's work alone.
-- A job belongs to the window that began it, in `apps/blocks/plugins/file-explorer/server/browser/clients/server_state.blood`. When that goes, closed or killed, the job goes on, and the last window that came hears `JobReassigned` and everything after it: progress, questions, the end, with its Undo. Without a window that is the next one, and a question waits for it. The app calls `flush` on its `ClientEnd` before it quits, so a job that began just then, or was stopped, is known.
-- What went wrong without a window is in `Untold-….json` in the data folder until one has heard it, also after the backend has ended. One that was killed left the names of its jobs there, and the next window hears `OutcomeUnknown` for them. A job that ended well without a window says nothing after the backend has ended, and can't be undone then.
-- The backend ends ten seconds after the last window and the last job. While the disk is too full to write that file, it stays.
-- After an update a new window finds the place of the new program, and has a new backend at once. The old one sees that its program is another one, ends its jobs for the windows that it has, and then itself. Nobody can come to it any more, so without a window it answers its questions with Skip, and that is reported like other errors.
-
-**What still takes both for the same Mac.** A backend on another one needs an answer for each of these:
-
-| What | Where it runs | What it needs |
-|---|---|---|
-| Quick Look | `client/panels` in the app | Reads the file by its path |
-| Pictures of files, thumbnails and icons | `client/thumbnails` in the app | Read the file and its app by their paths |
-| Drags to other apps, and the clipboard | `client/drags` in the app, and `pkg/file_clipboard/live` | Give out paths |
-| Drops and pasted files from other apps | The app, which asks for a copy | The backend takes their paths for its own |
-| The share sheet | `client/panels` in the app | Gives out paths |
-| Opening files and the apps for them | `apps/blocks/plugins/file-explorer/server/browser/mac/user.blood`, in the backend | Would open them on the other Mac, with its apps |
-| Ejecting, the disks and the home in the sidebar, Recents, tags | The backend | Are those of the Mac with the files. That is right, but the sidebar doesn't say so |
-| How each folder is shown, and the settings | `client/view_options/live` and `pkg/settings/files` in the app, in `--data` | The app and the backend use one folder for what they keep. They need one each |
-| The clock and the calendar for the headings of dates | Both | Rows are sorted under headings where the files are, by the time zone there |
-| Starting the backend | `remote.Program` in the app | Starts a program of this Mac. `remote.Connection.handshake` takes any descriptor, but nothing encrypts it or asks who is there, and only a closed connection counts as lost, not a silent one |
-
 ## What the language doesn't allow
 
 - A bundle takes no arguments. So it can group layers that need nothing, and services in a `needs` row, but not layers that are given a connection. Those are one layer for several services.
@@ -175,7 +124,7 @@ In the File Explorer:
 
 ## The real Trash
 
-`disk.MacTrash` moves files to the Trash of whoever runs the program, and `--home` doesn't change that. **A window of Miso Text uses it**: Delete there moves real files to the real Trash. The File Explorer doesn't use it: on the person's own files it has no Trash, and refuses whatever needs one.
+`disk.MacTrash` moves files to the Trash of whoever runs the program. **A window of Miso Text uses it**: Delete there moves real files to the real Trash.
 
 It has no test, and nobody may try it, not even with files on a disk image: if macOS refuses the image's own Trash, the files could land in the person's. Tests and apps without a window use `disk.FolderTrash`, a folder of their own.
 

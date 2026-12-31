@@ -5,11 +5,11 @@
 ```sh
 ./b check                    # type-check everything, with the tests and as an app is built
 ./b test pkg/disk            # the tests of a package, a folder or a file; without a path all of them. --live, --all: see below
-./b crash-trials             # end the servers of the apps, and file jobs of the File Explorer, in the middle, and look for losses
+./b crash-trials             # end the servers and the apps in the middle of their work, and look for losses
 ./b lint                     # what the compiler advises
-./b map apps/blocks/plugins/git --deps  # what is in a package, and who uses whom
-./b show git.State --callers # one name: its code, and who calls it
-./b build git.main           # build an app and don't start it
+./b map apps/text --deps     # what is in a package, and who uses whom
+./b show miso_text.client.State --callers # one name: its code, and who calls it
+./b build miso_text.main     # build an app and don't start it
 ./b pixelbook [section] [flags]  # build and open Pixelbook
 ./b pixelbook changes --bench  # replay an interaction and print a report as JSON
 ./b pictures [name ...]       # compare sections and Miso Text with the approved pictures
@@ -23,12 +23,12 @@
 sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b headers                  # write the headers that C and Metal share with Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
-./b tree git                 # what each package of an app is, or of all apps without a name
+./b tree text                # what each package of an app is, or of all apps without a name
 ./b ship "Title"             # check your commits, and bring them to main as one pull request
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
 
-`./b test pkg/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/blocks/plugins/file-explorer/server/browser`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.MacWatchCalls(.Polling)`, which looks by itself.
+`./b test pkg/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.MacWatchCalls(.Polling)`, which looks by itself.
 
 `./b test` leaves out the tests with `@tag("live")`, which use real files, processes, windows or clocks, see “Live tests” in [STRUCTURE.md](STRUCTURE.md). `./b test pkg/disk --live` runs only those, and `--all` both. The check before a push runs live tests only for the folders in `scripts/live-before-push.txt`, whose code deletes, moves or overwrites a person’s files. All of them run before a stable release, and those of the app before a snapshot. So run the ones of what you changed by hand.
 
@@ -36,7 +36,7 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 
 `./b test pkg/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
 
-`./b test pkg/disk` runs only the tests in that folder, by their namespace. `./b test pkg/disk --callers` adds those of the code that calls it, such as Git and the File Explorer, for minutes: Blood does that by itself for code with tests in the same file. With `-k`, `--exact` or the name of a function, `./b test` leaves everything as Blood has it.
+`./b test pkg/disk` runs only the tests in that folder, by their namespace. `./b test pkg/disk --callers` adds those of the code that calls it, such as Miso Text, for minutes: Blood does that by itself for code with tests in the same file. With `-k`, `--exact` or the name of a function, `./b test` leaves everything as Blood has it.
 
 A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Blood keeps the verdicts for the path of a checkout, so a new worktree has none. That is why tests run in test folders, see below. What does run in a worktree, such as live tests and builds of apps, is in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for each worktree, and at most 60 GB for all, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Any command of `./b` there deletes the stores of worktrees that are gone.
 
@@ -139,7 +139,7 @@ For agents, and for everybody who wants to try an app without giving up the scre
 ./b drive stop
 ```
 
-`start` takes `code`, `text`, `file-explorer`, `git`, or `pixelbook`, the app's own flags and `--name NAME`. The other commands mean the only app of this checkout, or the one after `--name`. `list` shows all, and `logs` prints what an app wrote to the terminal, also after its end. `stop --all` ends those that `start` started from this checkout. An app that nobody asks for anything ends after 30 minutes. Miso Text keeps its recent projects in a folder of its own that goes with `stop`, unless `--data` names one. The File Explorer has made-up files here, unless you give it real ones with `--home FOLDER --data FOLDER`, or with `--own --home FOLDER` to try a home as if it were your own: `./b drive box FOLDER` makes them, and the app refuses every folder that isn’t from there, is outside the temporary folders, or has to do with a real home. Git shows a real repository with `--repo FOLDER`, which has to be in such a home: git uses the `.gitconfig` there.
+`start` takes `code`, `text`, `blocks` or `pixelbook`, the app's own flags and `--name NAME`. The other commands mean the only app of this checkout, or the one after `--name`. `list` shows all, and `logs` prints what an app wrote to the terminal, also after its end. `stop --all` ends those that `start` started from this checkout. An app that nobody asks for anything ends after 30 minutes. Miso Text keeps its recent projects in a folder of its own that goes with `stop`, unless `--data` names one.
 
 The tree has a line for each control. Groups that say nothing are left out, and long texts are cut without `--full`.
 

@@ -8,11 +8,8 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 |---|---|
 | `apps/code` | Miso Code, a window for Claude Code, Codex and OpenCode |
 | `apps/text` | Miso Text |
-| `apps/blocks/plugins/file-explorer` | The File Explorer, a plugin of Miso Blocks |
-| `apps/blocks/plugins/git` | Git, a plugin of Miso Blocks |
 | `apps/blocks` | Miso Blocks, a small window that says hello |
-| `apps/blocks/plugins/terminal` | The terminal, a plugin of Miso Blocks |
-| `apps/pixelbook` | The gallery of the kit. It also shows `apps/blocks/plugins/file-explorer/client/layouts` |
+| `apps/pixelbook` | The gallery of the kit |
 | `pkg` | What two or more apps use |
 | `tools` | The programs that work on this repository, which `scripts/tool.sh` builds and runs |
 
@@ -24,21 +21,15 @@ A package in the folder of an app is for that app alone. When a second one needs
 |---|---|
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/rows` for the rows of their window, and `pkg/settings/window` for a whole window with pages, a search and the keys |
 | The files of a project, for Miso Text | `apps/text/shared/project`, and `apps/text/server` for the program that reads and saves them. Its windows are `apps/text/client` |
-| The icons of files, the tiles beside the pages of the settings, the marks of the harnesses and our own symbols | `tools/icons`, which draws them for the packages in `pkg` that have them |
-| Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/tab` for the tab that one is in |
+| The icons of files, the tiles beside the pages of the settings, and the marks of the harnesses | `tools/icons`, which draws them for the packages in `pkg` that have them |
+| Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, `pkg/shell/tab` for the tab that one is in, and `pkg/shell/server` for the program that keeps them without a window |
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
 | The terminal of Miso Text | `apps/text/client/terminal_panel` |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files |
 | Going to where a name comes from in Miso Text, and back | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/symbols` reads the code and knows the answers |
 | Finding words in all files of a project in Miso Text | `apps/text/client/search`, which asks with `apps/text/shared/search`. `apps/text/server/search` goes through the files, and `pkg/text/find_lines.blood` finds the lines. The pages of the sidebar are in `apps/text/client/sidebar.blood` |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/breadcrumbs` the path over them |
-| The windows of the terminal | `apps/blocks/plugins/terminal/client`. `pkg/shell/server` is the program that has its shells |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
-| The files of the whole Mac, for the File Explorer | `apps/blocks/plugins/file-explorer/shared/browser`, and `apps/blocks/plugins/file-explorer/client/system` for Quick Look, sharing and drags out. `apps/blocks/plugins/file-explorer/client/panels` and `apps/blocks/plugins/file-explorer/client/drags` do what needs the window. `apps/blocks/plugins/file-explorer/client/view_options` remembers how each folder is shown |
-| The list, the icon grid, the columns and the gallery of the File Explorer | `apps/blocks/plugins/file-explorer/client/layouts` draws them for any names. `apps/blocks/plugins/file-explorer/client/browser` fills them with files |
-| The program that touches the files for the File Explorer | `apps/blocks/plugins/file-explorer/server`. It has no window, and `apps/blocks/plugins/file-explorer/shared/browser/request.blood` is what both ends agree on |
-| The program that `./b crash-trials` ends in the middle of file jobs, to look for losses | `apps/blocks/plugins/file-explorer/server/crash-tester`. It has no window |
-| Branches, commits and changes of a git repository | `apps/blocks/plugins/git/shared/repository`, and `apps/blocks/plugins/git/server` for the program that runs git |
 | The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/shared/conversation` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/file_requests` |
@@ -60,9 +51,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | A worker in another process | `pkg/remote`: the connection to it, the handshake, and what happens when it is lost |
 | Random tests, and how a failure gets short | `pkg/random_tests`, and “Random steps” below |
 | What every app does when it is asked to quit | `pkg/quitting` |
-| The guard before an app that is tried out gets to real files | `pkg/sandbox` |
 | Files that only this user can read | `pkg/private_files` |
-| Where the data folders of our apps are | `pkg/app_support` |
 | What the screens of Miso Code draw alike | `apps/code/client/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/tabs` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/transcript`. It knows no conversation: `apps/code/client/conversation` makes its rows |
@@ -82,11 +71,11 @@ An app that works with files, programs or the network has two ends, and a folder
 | `apps/NAME/server` | What reads and changes files and runs programs. It has no window |
 | `apps/NAME/shared` | What both know: the questions and answers between them, the types in these, the services, and samples of them. Keep it small |
 
-The client and the server never use each other, only `shared`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it over a connection, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the servers of Miso Text and the terminal both have them. Inside each folder are packages, as the next part says. `./b style` checks the sides.
+The client and the server never use each other, only `shared`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it over a connection, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the server of Miso Text and `pkg/shell/server` both have them. Inside each folder are packages, as the next part says. `./b style` checks the sides.
 
 In `pkg`, `./b style` checks that a model uses only models, and that screens never use a live package. The compiler refuses packages that go in a circle.
 
-**The name of a package is its path** without `apps`, `apps/blocks/plugins` or `pkg`, with a dot for each `/` and `_` for `-`: `apps/blocks/plugins/file-explorer/server/browser` is `file_explorer.server.browser`, and `pkg/settings/files` is `settings.files`. So a name says where to look. `./b style` checks that too.
+**The name of a package is its path** without `apps` or `pkg`, with a dot for each `/` and `_` for `-`: `apps/pixelbook` is `pixelbook`, and `pkg/settings/files` is `settings.files`. So a name says where to look. `./b style` checks that too.
 
 ## Packages in an app
 
@@ -100,11 +89,11 @@ A folder is a package that does one thing. Its name says what, the first line of
 | Part | What a person sees and would name, such as `apps/code/client/sidebar` | words, tools, models, parts |
 | Subject | One job of a server | words, tools, models, subjects |
 | Adapter | The layer behind a service: a connection, the disk, the clipboard | words, tools, models |
-| Composition | Puts the others together: a window, a block that a tab or a pane shows, or a `main` | all, and only a composition uses a composition |
+| Composition | Puts the others together: a window, or a `main` | all, and only a composition uses a composition |
 
 Packages in `pkg` are for all of them, and tests may use anything.
 
-1. **What must be kept is a package.** Only that seals `priv` fields, makes `deps` say what is used, and refuses circles. A folder inside a package only sorts files. It is for packages with more than 10 files, and for folders that callers name as a namespace, such as `file_explorer.client.layouts.grid`. The first line of its main file says what is in it.
+1. **What must be kept is a package.** Only that seals `priv` fields, makes `deps` say what is used, and refuses circles. A folder inside a package only sorts files. It is for packages with more than 10 files, and for folders that callers name as a namespace, such as `kit.list`. The first line of its main file says what is in it.
 2. **A part never names a composition.** It is given what it needs, asks services through `needs`, and says with `Out` what others should do. To change another part it has that one in `deps` and takes it as a `mut` argument.
 3. **What is known has one owner.** The model has the answers, and nothing that a person chose. What is chosen belongs to the part with the list. Arguments are single fields of the composition, as in `s.changes.on(s.server_data, move m, mut c)`, never a method of the whole composition, which Blood refuses, and never copies. Or they are one struct such as `SidebarInput` in `apps/code/client/sidebar/state.blood`, made in the call, with a `view` of whatever is long.
 4. **A composition has the same files everywhere:** `state`, `update` with an arm for each message and what each `Out` means, `window` or `draw`, `commands`, `menus`, `settings`, `layout` for where things are, and flows. A flow goes through several parts and has a file with its name, such as `send`. More than three flows go to `flows/`. What only a flow remembers is one struct in its file, and one field of the `State`.
@@ -137,7 +126,7 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 
 | Word | What it is | For example |
 |---|---|---|
-| `Request` | What an app asks a worker or a server, with its `RequestId` | `git.shared.repository.Request` |
+| `Request` | What an app asks a worker or a server, with its `RequestId` | `miso_text.shared.project.Request` |
 | `RequestBody` | What it asks for, with the arguments, as an enum | `shell.sessions.RequestBody` |
 | `RequestId`, `request_id` | The number that ties an answer to its request | `core.RequestId` |
 | `ServerMessage` | All that a server sends: answers, and what it says by itself | `miso_code.shared.conversation.ServerMessage` |
@@ -145,7 +134,7 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 | `Event` | One thing that happened, often inside a message | `shell.Event` |
 | `ClientEnd`, `WorkerEnd` | The two ends of the queue to a worker | `pkg/worker/channel.blood` |
 | `open_channel` | Makes both ends for one worker | `settings.files.open_channel` |
-| `run_worker` | The task that does the jobs of the queue | `git.server.repository.run_worker` |
+| `run_worker` | The task that does the jobs of the queue | `settings.files.run_worker` |
 | `run_proxy_worker` | The same task when another process does the jobs | `remote.run_proxy_worker` |
 | `Client` | A window that is connected to a server, in that server | `Client` in `apps/code/server/state/state.blood` |
 | `ServerState` | All that a server knows, behind a lock | `miso_code.server.state.ServerState` |
@@ -153,20 +142,19 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 | `ReconnectState` | What an app remembers for the case that its server is lost | `remote.ReconnectState` |
 | `State`, `Msg`, `Out` | What a part remembers, what can happen to it, and what its owner has to do | `miso_code.client.sidebar.State` |
 | `on`, `draw` | Changes the state for a message, and builds the frame from it | `apps/code/client/sidebar` |
-| `on_…` | Handles what its name says, such as `on_server_message` or `on_response` | `file_explorer.client.browser.State.on_server_message` |
+| `on_…` | Handles what its name says, such as `on_response` | `miso_text.client.document.State.on_response` |
 | `Command` | What a person can do in a window, from a menu, a key or the palette. `for_kit` gives its title and keys | `Command` in `apps/text/client/commands.blood` |
 | `Inbox` | The service with what came in and nobody took yet | `miso_text.shared.project.Inbox` |
-| `take_…` | Hands over what waits, which is then gone from there | `take_messages` of `git.shared.repository.Inbox` |
+| `take_…` | Hands over what waits, which is then gone from there | `take_messages` of `miso_text.shared.project.Inbox` |
 | `flush` | Waits until everything so far is done or saved, but not after a deadline | `worker.ClientEnd.flush` |
 | `Options` | What the owner of a control or a view chooses for it | `editor.Options` |
 | `Snapshot` | How something was at one moment | `miso_code.server.changes.Snapshot` |
-| `Sandbox` | The folders that a program may use, and nothing outside of them | `file_explorer.server.browser.Sandbox` |
 | `…Error` | Why something failed. As a text it is `reason` | `disk.MoveError` |
 | `is_…`, `has_…`, `can_…` | A `bool` | `Setting.can_run_code` in `pkg/settings/catalog.blood` |
 | `…_id`, `…_index` | What names a thing, and its place in a list | `client_id`, `item_index` |
 | `MAX_…`, `MIN_…` | A limit | `worker.MAX_QUEUED_JOBS` |
 | `…_MS`, `…_NS`, `…_BYTES`, `…_WIDTH` | The unit or the direction of a number, also in small letters, as in `deadline_ms` | `core.QUIT_TIMEOUT_MS` |
-| `Fake…`, `Mock…` | Stands in for the real thing: `Fake…` in tests, `Mock…` as a layer in `samples` | `disk.FakeDisk`, `git.shared.repository.samples.MockServices` |
+| `Fake…`, `…Mock` | Stands in for the real thing: `Fake…` in tests, `…Mock` as a layer in `samples` | `disk.FakeDisk`, `miso_text.shared.project.samples.ProjectMock` |
 
 ## Add something
 
@@ -178,17 +166,17 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 
 ### An app
 
-A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b NAME`, `./b drive start NAME` and `./b help` find it by themselves. `apps/blocks/plugins/git` is the one to look at.
+A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b NAME`, `./b drive start NAME` and `./b help` find it by themselves. `apps/blocks` is the smallest one, and `apps/text` has a server.
 
-1. `apps/NAME/package.blood`: the name, `entry`, `caps`, and what it uses, with `ui`, `kit` and `dev_tools` among it. Its first line is what `./b help` says of the app. Keep the empty `ffi` of `apps/blocks/plugins/git/package.blood`, which `./b drive` needs.
-2. `apps/NAME/client`: `State` with a `dev_tools.tools.DevTools`, `Msg`, `windows`, `draw_window` and `on`. In `apps/blocks/plugins/git/client` they are in `state.blood`, `window.blood` and `update.blood`. `apps/NAME/main.blood` has `main`, which joins the ends. Take over the half of it that shows samples, and of `apply_args` in `args.blood` what reads the options. `pkg/dev_tools/start.blood` has what every `main` begins with.
+1. `apps/NAME/package.blood`: the name, `entry`, `caps`, and what it uses, with `ui`, `kit` and `dev_tools` among it. Its first line is what `./b help` says of the app. Keep the empty `ffi` of `apps/blocks/package.blood`, which `./b drive` needs.
+2. `apps/NAME/client`: `State` with a `dev_tools.tools.DevTools`, `Msg`, `windows`, `draw_window` and `on`. In `apps/text/client` they are in `state.blood`, `window.blood` and `update.blood`. `apps/NAME/main.blood` has `main`, which joins the ends. `pkg/dev_tools/start.blood` has what every `main` begins with.
 3. Its first feature: what it knows and asks for in `apps/NAME/shared/FEATURE`, what it draws in `apps/NAME/client/FEATURE`, and what does the work in `apps/NAME/server/FEATURE`. `apps/NAME/client/connection` joins the last two. `workspace.blood` gets `"apps/NAME/*"`, and `"apps/NAME/client/*"` and the like for the folders in them.
 4. On this page: a row in the first table.
 5. `./b check` and `./b style` say what is still missing.
 
 ### A setting
 
-In the File Explorer: an entry in `entries()` in `apps/blocks/plugins/file-explorer/client/settings.blood`, and the line that reads it. In Miso Code: the same in `apps/code/client/settings.blood`. In Miso Text: an entry in `entries()` in `apps/text/client/settings.blood`, and the line that reads it with `s.settings.is_on`, `number` or `choice`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `can_run_code: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In Miso Code: an entry in `entries()` in `apps/code/client/settings.blood`, and the line that reads it. In Miso Text: the same in `apps/text/client/settings.blood`, and the line reads it with `s.settings.is_on`, `number` or `choice`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `can_run_code: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 ### A service
 
@@ -196,7 +184,7 @@ In the feature's folder:
 
 1. `service.blood`: what can be asked, and what comes back.
 2. `samples`: the mock, and one contract that every working layer has to keep.
-3. `live`: the layer, if it has work of its own, with a `worker.ClientEnd` for its jobs and a worker that does them. `apps/blocks/plugins/file-explorer/client/view_options/live` is the shortest one.
+3. `live`: the layer, if it has work of its own, with a `worker.ClientEnd` for its jobs and a worker that does them. `apps/code/client/saved_drafts/live` is the shortest one.
 
 ### A transcript row
 
@@ -292,9 +280,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
 | `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
 | `pkg/file_icons` | The sets of icons that a person can choose for files and folders | `pierre_icons`, `material_icons`, `kit` |
-| `pkg/interface_icons` | A few symbols of our own, for what no SF Symbol shows | `kit` and `ui` in tests |
 | `pkg/quitting` | Quitting an app that still has something to do: it waits a little, then asks | `core`, `ui` |
-| `pkg/block` | What a tool that fills a pane says to the app around it: its name, commands, toolbar and requests | `kit`, `ui` |
 | `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `text`, `ui`, and `random_tests` in tests |
 | `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `text`, `ui`, and `random_tests` in tests |
 | `pkg/terminal/view` | Draws the screen of a terminal, and turns keys, the mouse and the clipboard into what its program reads | `terminal`, `kit`, `ui`, and `random_tests` in tests |
@@ -311,7 +297,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell/live` | Those programs on this Mac, and what they say over a connection | `shell`, `worker`, `remote` |
 | `pkg/shell/sessions` | Shells that a server keeps for windows that come and go: their requests, the messages of the server, and what is on each screen | `core`, `shell`, `terminal`, `remote.wire_tests` in tests |
 | `pkg/shell/client` | The client of an app for them | `core`, `shell`, `shell.sessions`, `worker`, `remote`, `terminal` in tests |
-| `pkg/shell/server` | The program that runs them, for all apps | `app_support`, `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
+| `pkg/shell/server` | The program that runs them, for all apps | `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
 | `pkg/shell/remote` | The client of an app for that connection | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
 | `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | `abi`, and `test_disks` in tests |
@@ -329,13 +315,11 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/random_tests` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
 | `pkg/test_disks` | For tests: small empty disks of any file system | nothing |
 | `pkg/remote/wire_tests` | For tests: what two processes say to each other, as bytes and back | nothing |
-| `pkg/sandbox` | Which folders an app may use while someone tries it out: throwaway ones, and never a real home | `text_rules` |
 | `pkg/file_names` | The files of a folder by name, and which ones a part of a name means | `text_rules` |
 | `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `text_rules`, `safe_git.live` |
 | `pkg/safe_git/live` | Runs git: to read a repository, or to change it as the person would, with a time limit | `safe_git`, `private_files` |
 | `pkg/safe_git` | How git reads a repository without running what that names | nothing |
 | `pkg/text_rules` | Small text rules that several models share | nothing |
-| `pkg/app_support` | The folder with the data folders of our apps, which is another one for `./b dev` | nothing |
 | `pkg/private_files` | Files of an app that only this user can read or change | nothing |
 | `pkg/core` | The number that ties an answer to its request, and how long an app that quits waits | nothing |
 | `pkg/text` | Markdown and source highlighting, without drawing | nothing |
@@ -353,7 +337,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/editor` | `vim`, files |
 | `pkg/kit` | `testing`, `dock`, `panes`, `navigation`, `tab_bar`, `bars`, `viewer`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
 
-In `apps/blocks/plugins/file-explorer/client/layouts` and `pkg/kit` a folder is a namespace too, such as `file_explorer.client.layouts.grid` or `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
+In `pkg/kit` a folder is a namespace too, such as `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
 
 Blood has packages for four things that we do ourselves:
 

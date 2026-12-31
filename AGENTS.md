@@ -6,7 +6,7 @@
 - An ordinary test uses only made-up layers. One that uses real files, processes, sockets, windows or clocks gets `@tag("live")`, and `./b style` refuses it without. `./b test` leaves live tests out; `--live` runs them, and `--all` both. After a change to a live part, run its live tests by hand.
 - `./b check`, `./b style` and ordinary tests take a snapshot of your worktree and run it in a test folder that all worktrees share: see “Test folders” in `blood/docs/TOOLS.md`. So a new worktree is fast at once, and needs no cache or runner of its own.
 - Before a release of an app and before `./b app APP --install`, run the tests of that app, `./b test apps/APP` and then the same with `--live`. Run all tests, `./b test` or `./b test --all`, only when the person asks.
-- To show a change in an app of `blood`, start your version with `./b APP`. One of a plugin shows in `./b blocks`. See `blood/docs/TOOLS.md`.
+- To show a change in an app of `blood`, start your version with `./b APP`. See `blood/docs/TOOLS.md`.
 - Add a line to `CHANGELOG.md` of each app where people notice a change. Use the name and the look that they see.
 - Name things with the word a developer would search for: `AgentProcess`, not `Held`; `ServerState`, not `Hall`. No metaphors, a noun for a type, a verb with its object for a function, a unit in a constant (`EXIT_TIMEOUT_MS`), and one word for one idea in all apps.
 - Write tools for the repository in Blood, never in Python.
