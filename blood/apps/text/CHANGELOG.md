@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- When you scroll the tabs over the sidebar, the fade and the arrow at an end come and go with the scrolling, and not in one step.
 - Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
 - The row to replace in the find bar opens and closes smoothly, with its arrow turning along.
 - Fixed: where the tabs in the title bar went on past an end, a darker rectangle lay over them and stuck out of the round ends. Now the tabs themselves fade out there.
