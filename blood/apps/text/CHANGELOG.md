@@ -12,6 +12,7 @@
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter.
 - Fixed: Miso Text could quit unexpectedly when Git answered which files changed.
 - The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
+- Fixed: when you clicked a file in the sidebar while it still scrolled to the row for a new name, the file below it was selected and nothing opened.
 
 ## 0.4.0 · 2026-12-31
 
