@@ -89,8 +89,6 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/display/animated_text.blood"
 , 0,
-#embed "../sections/kit/content/logs.blood"
-, 0,
 #embed "../sections/kit/overlays/palette.blood"
 , 0,
 #embed "../sections/kit/window/panes.blood"
@@ -110,8 +108,6 @@ static const unsigned char all[] = {
 #embed "../sections/kit/window/scrolling.blood"
 , 0,
 #embed "../sections/kit/controls/segmented.blood"
-, 0,
-#embed "../sections/kit/window/panels.blood"
 , 0,
 #embed "../sections/kit/controls/sliders.blood"
 , 0,
