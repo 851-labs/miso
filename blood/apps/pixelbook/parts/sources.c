@@ -59,6 +59,8 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/controls/forms.blood"
 , 0,
+#embed "../sections/dev_tools/frame_hud.blood"
+, 0,
 #embed "../sections/galleries.blood"
 , 0,
 #embed "../sections/kit/window/glass.blood"
