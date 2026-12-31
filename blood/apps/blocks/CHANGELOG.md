@@ -21,3 +21,4 @@ It has no release yet.
 - The rows of a terminal go on under its tabs and are blurred there.
 - The cross that closes a tab and the plus for a new one are bolder.
 - Fixed: tabs that go on past an end of their row fade into whatever is behind them, instead of under a strip of one color.
+- In the File Explorer, what is wrong with a name fades in and out while you type it.
