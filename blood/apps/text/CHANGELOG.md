@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The number of matches in the find bar keeps its place while you go from one to the next, because all digits are equally wide.
 - In context menus, a shortcut of several presses, such as ⌘K ⌘S, is gray at the right edge like all others, and no longer right behind the name.
 - Fixed: an image could turn empty for a moment when you zoomed in or made the window much larger. Now it stays there until it is sharper.
 - The menu of the first folder in the path over a file opens exactly where macOS opens the menu of a button, and over it when there is no room below.

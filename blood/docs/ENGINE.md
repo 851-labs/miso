@@ -223,6 +223,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 
 Small additions in upstream's files, which apps or our own files use:
 
+- `Font.tabular_digits` works on the Mac too, in measuring and in drawing (`FACE_TABULAR` in `mac/metal_mac.m`). Upstream has it only on Android.
 - Text has italic faces (`FACE_ITALIC`, `FACE_BOLD_ITALIC`), and `Window.font` takes a face with its weight (`WindowFace`). Symbols have nine weights and AppKit's three scales (`SYMBOL_*`).
 - A place in a line knows both edges of its letter (`GlyphStop.lo` and `hi`), for text of two directions.
 - Double-clicks and Option with an arrow go by the words of the Mac: kana, Kanji and Hangul apart, and `main.rs` as one (`EditClass`).
@@ -245,6 +246,7 @@ Small additions in upstream's files, which apps or our own files use:
 - Of the boxes with the same `Style.exit_group`, one that left goes at once while another is here, so that a menu doesn't fade over the next one.
 - Only what left by itself fades out (`departure` in `slab/motion.blood`). When a node's parent went too, the topmost node that left decides for all that was in it: with `fade_exit` everything fades along with it, without it everything goes in the same frame. An overlay leaves as a layer of its own, and what is in a box that hands on its shared tag rides along as before. A ghost goes at once when the node it was in does (`Shown.ghost_owner`). Upstream fades every node with `fade_exit`, also those of a page that another one replaced, which left the words of its fields over the new page. `fade_enter` already worked so: a node fades in only under a parent that was there. A node that comes back while it fades goes on from the opacity of the last frame and never gets darker first, and `View.place_of` still has the `rect` of one that fades, with nothing of it `seen`.
 - What is under a pointer that rests is looked up again in every frame that lays content out, not only after a scroll or a slide, so that `View.hover_within` is right in the frame after a page changed under it. `Scene.exiting_count` says how many nodes still fade out, for tests.
+- `Style.raised` draws a box over the rest of its layer, as one in the air is, without its shadow: what fades out is drawn after everything that is there, and would lie on neighbors that move into its place.
 - `View.drop_memos` forgets every row that `col_rev` and `row_rev` kept.
 - Scrolling past the end gives way as `NSScrollView` does for a trackpad (`RUBBER` is 0.075), not as UIKit does for a finger.
 
