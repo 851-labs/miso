@@ -7,21 +7,22 @@ enum GitQuery { FileNames, Branch, HeadText(str), ChangedFiles, IgnoredPaths { f
 fn run_git_requests(
     git_requests: std.sync.Channel<GitRequest>
     project: std.sync.Mutex<worker.SharedState<OpenProject, miso_text.shared.project.ServerMessage>>
-) needs { std.sys.Fs, std.sys.Process, worker.Wake, miso_text.server.changes.GitReader } {
+    git: safe_git.live.GitProgram
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, worker.Wake, miso_text.server.changes.GitReader } {
     while (try git_requests.recv()) is .Ok(q) {
         let event: miso_text.shared.project.Event = match q.query {
-            .Branch => .Branch(branch_of(q.root, file_names.live.GIT_PATHS))
+            .Branch => .Branch(branch_of(q.root, git))
             .HeadText(path) => .HeadText {
                 path: path.clone(), text: miso_text.server.changes.GitReader.head_text(q.root, path)
             }
             .ChangedFiles => miso_text.server.changes.GitReader.changed_files(q.root)
             .IgnoredPaths { folder, paths } => {
-                let left = file_names.live.git_ignored(q.root, file_names.live.GIT_PATHS, paths)
+                let left = file_names.live.git_ignored(q.root, git, paths)
                 .IgnoredPaths { folder: folder.clone(), paths: left }
             }
             .FileNames => {
                 let (files, has_more) = file_names.live.list_files(
-                    q.root, file_names.live.GIT_PATHS, miso_text.shared.project.MAX_FILE_NAMES
+                    q.root, git, miso_text.shared.project.MAX_FILE_NAMES
                 ) { =>
                     // Nobody wants those of a project that was closed, and the next one waits.
                     !std.tasks.scope_cancelled() && project.with({ p => p.state.open_root == .Some(q.root.clone()) })
@@ -35,19 +36,22 @@ fn run_git_requests(
     }
 }
 
+/// A person is waiting.
+const BRANCH_TIMEOUT_NS: u64 = 3_000_000_000
 /// It only reads names of branches and counts commits. `git status` would also look at files, and that can run programs
 /// that the repository names.
-fn branch_of(root: str, programs: [str]) -> Option<miso_text.shared.project.Branch> needs {
-    std.sys.Fs, std.sys.Process
+fn branch_of(root: str, git: safe_git.live.GitProgram) -> Option<miso_text.shared.project.Branch> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
 } {
-    let .Some(head) = file_names.live.run_git(root, programs, ["symbolic-ref", "--quiet", "--short", "HEAD"]) else {
+    let .Ok(head) = try git.read_text(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], timeout_ns: BRANCH_TIMEOUT_NS) else {
         // No branch is checked out, or it is no repository.
-        let commit = file_names.live.run_git(root, programs, ["rev-parse", "--short", "HEAD"])?
+        let commit = git.read_text(root, ["rev-parse", "--short", "HEAD"], timeout_ns: BRANCH_TIMEOUT_NS)
+            ?? return .None
         return .Some(miso_text.shared.project.Branch { name: std.text.trim(commit) })
     }
     let name = std.text.trim(head)
     let format = "--format=%(upstream:short)%09%(upstream:track,nobracket)"
-    let line = file_names.live.run_git(root, programs, ["for-each-ref", format, "refs/heads/$name"]) ?? ""
+    let line = git.read_text(root, ["for-each-ref", format, "refs/heads/$name"], timeout_ns: BRANCH_TIMEOUT_NS) ?? ""
     .Some(miso_text.shared.project.Branch { name, upstream: track_of(line) })
 }
 /// Reads "origin/main<tab>ahead 1, behind 2". One that is gone from the remote has nothing to count.

@@ -1,0 +1,143 @@
+/// How a harness was installed, which says where its newest version is listed and what brings it here.
+namespace miso_code.server.harness.updater
+
+@derive(Eq, Show) pub enum Installer {
+    /// `brew` is its program, and `package` a cask or a formula.
+    Homebrew { brew: str, package: str, is_cask: bool }
+    /// npm, or another program that puts the packages of npm on the disk.
+    Npm
+    /// What the makers of the harness have for this.
+    Own
+}
+
+/// `program` is the file that a link leads to.
+pub fn Installer.of(program: str) -> Installer {
+    for (folder, is_cask) in [("/Cellar/", false), ("/Caskroom/", true)] {
+        let at = program.find(folder) ?? continue
+        let rest = program[at + folder.len()..].clone()
+        let end = rest.find("/") ?? continue
+        // Intel Macs have both folders in "Homebrew", which has the program too.
+        return .Homebrew { brew: "${program[..at]}/bin/brew", package: rest[..end].clone(), is_cask }
+    }
+    if program.contains("/node_modules/") { .Npm } else { .Own }
+}
+
+/// A program and its arguments.
+@derive(Eq, Show) pub struct ToolCall { pub program: str, pub args: Vec<str> }
+
+/// Installs the newest version. `program` is the harness. Each of them knows by itself how it was installed, but not
+/// every version of them knows it of Homebrew.
+pub fn Installer.update_call(i: Installer, harness: miso_code.shared.conversation.Harness, program: str) -> ToolCall {
+    match i {
+        .Homebrew { brew, package, is_cask } => ToolCall {
+            program: brew.clone(), args: ["upgrade", package_kind(is_cask), package.clone()]
+        }
+        .Npm | .Own => ToolCall {
+            program: program.clone(), args: [if harness is .OpenCode { "upgrade" } else { "update" }]
+        }
+    }
+}
+priv fn package_kind(is_cask: bool) -> str { if is_cask { "--cask" } else { "--formula" } }
+
+/// Asks for the newest version. `claude_channel` is what the settings of Claude Code say, see `claude_channel`.
+pub fn Installer.check_call(
+    i: Installer, harness: miso_code.shared.conversation.Harness, claude_channel: str
+) -> ToolCall {
+    if i is .Homebrew { brew, package, is_cask } {
+        let args: Vec<str> = ["outdated", "--json=v2", package_kind(is_cask)]
+        // Without this it leaves out those that could also update themselves.
+        if is_cask { args.push("--greedy") }
+        args.push(package.clone())
+        return ToolCall { program: brew.clone(), args }
+    }
+    let url = match harness {
+        .Claude => "https://registry.npmjs.org/@anthropic-ai/claude-code/$claude_channel"
+        .Codex => "https://registry.npmjs.org/@openai/codex/latest"
+        // npm has only OpenCode 1 as its latest.
+        .OpenCode => if i is .Npm { "https://registry.npmjs.org/opencode-ai/latest" } else {
+            "https://api.github.com/repos/anomalyco/opencode/releases/latest"
+        }
+    }
+    // The person's own file for `curl` could send it anywhere, so it isn't read.
+    ToolCall { program: "/usr/bin/curl", args: [
+        "-q", "--proto", "=https", "--proto-redir", "=https", "--fail", "--silent", "--location", "--max-redirs", "5"
+        "--connect-timeout", "10", "--max-time", "20", "--max-filesize", "1000000", "--", url
+    ] }
+}
+/// The version in the answer. Homebrew names only what is not the newest, so for that the installed one is `installed`.
+pub fn Installer.newest_version(i: Installer, answer: str, installed: updates.Version) -> Option<updates.Version> {
+    let doc = std.json.Doc.parse(answer) ?? return .None
+    let root = doc.root()
+    if i is .Homebrew { is_cask, .. } {
+        let list = root.get(if is_cask { "casks" } else { "formulae" })?
+        let one = list.at(0) ?? return .Some(installed)
+        // The person wants to stay with this one.
+        if one.get("pinned") is .Some(p) && p.as_bool() == .Some(true) { return .Some(installed) }
+        return find_version(one.get("current_version")?.as_str()?)
+    }
+    let text = root.get("version") ?? root.get("tag_name") ?? return .None
+    find_version(text.as_str()?)
+}
+
+/// The first version in a text like "codex-cli 0.180.0", "v2.7.0" or Homebrew's "2.7.0_1".
+pub fn find_version(text: str) -> Option<updates.Version> {
+    for word in std.text.split_whitespace(text) {
+        let word = word.strip_prefix("v") ?? word.clone()
+        for mark in ["_", ","] { if (try word.find(mark)) is .Ok(at) { word = word[..at].clone() } }
+        if updates.Version.parse(word) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+/// "latest", or "stable" for a person who chose that. `settings` is the text of Claude Code's file.
+pub fn claude_channel(settings: str) -> str {
+    let doc = std.json.Doc.parse(settings) ?? return "latest"
+    let channel = doc.root().get("autoUpdatesChannel") ?? return "latest"
+    if channel.as_str() == .Some("stable") { "stable" } else { "latest" }
+}
+
+test "where the program is says how it was installed" {
+    let brew = "/opt/homebrew/bin/brew"
+    assert Installer.of("/opt/homebrew/Cellar/opencode-v2/2.6.7/bin/opencode") == .Homebrew {
+        brew: brew.clone(), package: "opencode-v2", is_cask: false
+    }
+    assert Installer.of("/opt/homebrew/Caskroom/claude-code@latest/2.1.358/claude") == .Homebrew {
+        brew, package: "claude-code@latest", is_cask: true
+    }
+    assert Installer.of("/usr/local/lib/node_modules/@openai/codex/bin/codex.js") == .Npm
+    assert Installer.of("/Users/sam/.local/share/claude/versions/2.1.358") == .Own
+}
+test "Homebrew updates what it installed, and others update themselves" {
+    let cask = Installer.of("/opt/homebrew/Caskroom/codex/0.180.0/bin/codex")
+    assert cask.update_call(.Codex, "/p").args == ["upgrade", "--cask", "codex"]
+    assert cask.check_call(.Codex, "latest").args == ["outdated", "--json=v2", "--cask", "--greedy", "codex"]
+    assert Installer.Own.update_call(.Claude, "/p") == ToolCall { program: "/p", args: ["update"] }
+    assert Installer.Npm.update_call(.OpenCode, "/p") == ToolCall { program: "/p", args: ["upgrade"] }
+    assert Installer.Own.check_call(.Claude, "stable").args.contains("https://registry.npmjs.org/@anthropic-ai/claude-code/stable")
+}
+priv fn newest(i: Installer, answer: str) -> str {
+    let installed = updates.Version { major: 2, minor: 6, patch: 7 }
+    if i.newest_version(answer, installed) is .Some(v) { v.text() } else { "" }
+}
+test "the newest version comes from each kind of answer" {
+    let formula = Installer.of("/opt/homebrew/Cellar/opencode-v2/2.6.7/bin/opencode")
+    let cask = Installer.of("/opt/homebrew/Caskroom/codex/2.6.7/bin/codex")
+    let one = r#"{"name":"x","installed_versions":["2.6.7"],"current_version":"2.7.0","pinned":false}"#
+    assert newest(formula, "{\"formulae\":[$one],\"casks\":[]}") == "2.7.0"
+    assert newest(cask, "{\"formulae\":[],\"casks\":[$one]}") == "2.7.0"
+    assert newest(formula, r#"{"formulae":[],"casks":[]}"#) == "2.6.7"
+    assert newest(formula, "{\"formulae\":[${one.replace("false", "true")}]}") == "2.6.7"
+    assert newest(.Npm, r#"{"name":"x","version":"2.8.0"}"#) == "2.8.0"
+    assert newest(.Own, r#"{"tag_name":"v2.9.1"}"#) == "2.9.1"
+    assert newest(.Own, "<html>").is_empty() && newest(formula, "Error: no such keg").is_empty()
+}
+test "a version is found in what a program says of itself" {
+    for (text, version) in [
+        ("2.1.358 (Claude Code)", "2.1.358"), ("codex-cli 0.180.0", "0.180.0"), ("opencode v2.6.7", "2.6.7")
+        ("2.7.0_1", "2.7.0"), ("0.180.0,abc", "0.180.0")
+    ] { assert find_version(text) is .Some(v) && v.text() == version }
+    assert find_version("command not found") is .None && find_version("0.181.0-alpha.1") is .None
+}
+test "the channel of Claude Code is the person's choice" {
+    assert claude_channel(r#"{"autoUpdatesChannel":"stable"}"#) == "stable"
+    assert claude_channel(r#"{"model":"opus"}"#) == "latest" && claude_channel("") == "latest"
+}

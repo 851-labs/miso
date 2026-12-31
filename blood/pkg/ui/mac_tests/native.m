@@ -17,8 +17,11 @@ typedef struct { double most, sum, n; } Off;
 
 // How far around glass counts too, in points: its shadow lies there.
 #define AROUND 12.0f
-#define GLASS_MEAN 0.9
+#define GLASS_MEAN 0.7
 #define GLASS_MOST 125.0
+// In a window that isn't active, AppKit's glass blurs only what lies inside its edge, so small glass differs more.
+#define FLAT_MEAN 2.0
+#define FLAT_MOST 170.0
 
 static bool g_active;
 @interface QuietWindow : NSWindow
@@ -218,6 +221,8 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (![NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){ 27, 0, 0 }]) { puts("ok"); return 0; }
         setenv("MISO_BACKGROUND", "1", 1);
+        // How tinted a person wants the glass of the Mac to be changes AppKit's side only. This is what a new Mac has.
+        [NSUserDefaults.standardUserDefaults setVolatileDomain:@{ @"NSGlassTintAmount": @0.5 } forName:NSArgumentDomain];
         [NSApplication sharedApplication];
         NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
         id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
@@ -265,7 +270,8 @@ int main(int argc, char **argv) {
                 printf("%-22s %-5s %-8s largest %3.0f  mean %.2f\n", cases[i].name, cases[i].dark ? "dark" : "light",
                        cases[i].active ? "active" : "inactive", most, mean);
                 // Out of 255. AppKit's own noise is up to 2. Along the rim of glass, a line of one pixel can differ a lot.
-                if (mean > (glass ? GLASS_MEAN : 1.0) || most > (glass ? GLASS_MOST : 14.0)) {
+                bool flat = !cases[i].active;
+                if (mean > (glass ? flat ? FLAT_MEAN : GLASS_MEAN : 1.0) || most > (glass ? flat ? FLAT_MOST : GLASS_MOST : 14.0)) {
                     fprintf(stderr, "%s, %s, %s: %g at most and %g on average\n", cases[i].name, cases[i].dark ? "dark" : "light",
                             cases[i].active ? "active" : "inactive", most, mean);
                     good = false;

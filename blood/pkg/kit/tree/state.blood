@@ -42,6 +42,8 @@ pub struct State {
     priv name: str
     priv options: Options
     priv edit: Option<NameField> = .None
+    /// Something new whose name was accepted or given up, as long as its row waits or moves.
+    priv new_item: Option<NewItem> = .None
     /// What folders took along that are just closing.
     priv closing_rows: Vec<ClosingRow> = []
     /// The closed folder under what is dragged, and the number of its timer.
@@ -92,7 +94,8 @@ pub enum Out {
     Load(str)
     /// The tree shows the new name already. If it can't be, `set_children` the folder with what there is.
     Renamed { id: str, name: str }
-    /// Something new goes into this folder. `set_children` it when it is there.
+    /// Something new goes into this folder. Its row waits until `add` or `set_children` brings it. If it can't be made,
+    /// answer with `State.cancel_accepted_item`.
     Created { parent: Option<str>, name: str, is_folder: bool }
     /// What is selected should go.
     Remove
@@ -126,7 +129,7 @@ priv fn row_info(n: NodeStore, edit: Option<NameField>, row: u64) -> kit.list.Ro
     let busy = match edit { .Some(e) => e.kind == .Rename(node), .None => false }
     kit.list.Row { key: n.entries[node].node.id.hash(), is_editing: busy }
 }
-priv fn State.id_of(s: State, node: u64) -> Option<str> {
+fn State.id_of(s: State, node: u64) -> Option<str> {
     if node == ROOT || node == NEW_NODE { .None } else { .Some(s.nodes.entries[node].node.id.clone()) }
 }
 priv fn State.node_for(s: State, id: Option<str>) -> Option<u64> {
@@ -141,16 +144,18 @@ pub fn State.set_children(mut s: State, parent: Option<str>, move nodes: Vec<Nod
     let .Some(i) = s.node_for(parent) else { return }
     let waited = i != ROOT && s.nodes.entries[i].children.is_empty() && s.nodes.entries[i].is_open
     s.nodes.set_children(i, move nodes)
+    s.find_new_item(i, true)
     s.settle_edit()
     let turned: Vec<u64> = if waited { [i] } else { [] }
     s.relayout(.None, turned: move turned, now: now)
 }
-/// Puts one more node into a folder.
-pub fn State.add(mut s: State, parent: Option<str>, move node: Node) {
+/// Puts one more node into a folder. With the time, one that got its name in the tree glides to its place.
+pub fn State.add(mut s: State, parent: Option<str>, move node: Node, now: u64 = 0) {
     let .Some(i) = s.node_for(parent) else { return }
     s.nodes.insert(i, move node)
+    s.find_new_item(i, false)
     s.settle_edit()
-    s.relayout(.None)
+    s.relayout(.None, now: now)
 }
 /// Takes nodes away, with all that is in them.
 pub fn State.remove(mut s: State, ids: [str]) {
@@ -228,17 +233,22 @@ pub fn State.collapse_all(mut s: State, now: u64 = 0) {
 /// Selects a node and shows it, also in folders that are closed. Says whether it is here.
 pub fn State.select(mut s: State, id: str, now: u64) -> bool {
     let .Some(i) = s.nodes.find(id) else { return false }
-    // The folder that shows takes those in it along.
-    let closed: Vec<u64> = []
-    let up = s.nodes.entries[i].parent
-    while up != ROOT {
-        if !s.nodes.entries[up].is_open { closed = [s.nodes.end_of_chain(up)] }
-        up = s.nodes.entries[up].parent
-    }
+    let closed = s.closed_around(s.nodes.entries[i].parent)
     s.nodes.reveal(i)
     s.relayout(.None, turned: move closed, now: now)
     if s.nodes.row_of(i) is .Some(row) { s.select_row(row, now) }
     true
+}
+
+/// The outermost closed folder from this one up, which takes those in it along when it opens.
+priv fn State.closed_around(s: State, folder: u64) -> Vec<u64> {
+    let closed: Vec<u64> = []
+    let up = folder
+    while up != ROOT {
+        if !s.nodes.entries[up].is_open { closed = [s.nodes.end_of_chain(up)] }
+        up = s.nodes.entries[up].parent
+    }
+    closed
 }
 
 /// The ids of what is selected, from the top. For a command on files use `dragged_ids`, which names none twice.
@@ -285,7 +295,8 @@ pub fn State.is_editing_name(s: State) -> bool { s.edit is .Some(_) }
 /// Edits the name of a node in its row.
 pub fn State.begin_rename(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
     let .Some(i) = s.nodes.find(id) else { return }
-    s.nodes.new_item_folder = .None
+    s.leave_new_item()
+    s.edit = .None
     if !s.select(id, cmds.now()) { return }
     let name: view str = s.nodes.entries[i].node.name
     let field = ui.TextField {}
@@ -297,11 +308,13 @@ pub fn State.begin_rename(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
 /// Shows a row in this folder that asks for the name of something new. `.None` is the top level.
 pub fn State.begin_create(mut s: State, parent: Option<str>, folder: bool, mut cmds: ui.Cmds<Msg>) {
     let .Some(i) = s.node_for(parent) else { return }
+    s.leave_new_item()
     s.nodes.new_item_folder = .Some(i)
+    let closed = s.closed_around(i)
     s.nodes.entries[i].is_open = true
     s.nodes.reveal(i)
     s.edit = .Some(NameField { kind: .Create { is_folder: folder }, field: ui.TextField {} })
-    s.relayout(.None)
+    s.relayout(.None, turned: move closed, now: cmds.now())
     if s.nodes.row_of(NEW_NODE) is .Some(row) { s.reveal(row, cmds.now()) }
     if s.nodes.entries[i].load_state is .NotLoaded && i != ROOT { cmds.send(.Load(s.nodes.ref(i))) }
     cmds.focus(s.rows.focus_id())
@@ -347,17 +360,17 @@ priv fn State.settle_edit(mut s: State) {
     if s.nodes.new_item_folder is .Some(i) && !s.nodes.entries[i].is_live {
         s.nodes.new_item_folder = .None
         s.edit = .None
+        s.new_item = .None
     }
     s.validate_name()
 }
-priv fn State.end_edit(mut s: State, keep: bool) -> Option<Out> {
+priv fn State.end_edit(mut s: State, keep: bool, now: u64) -> Option<Out> {
     s.validate_name()
-    let fine = s.shown_error().is_empty()
-    let .Some(e) = std.mem.replace(mut s.edit, .None) else { return .None }
+    let .Some(e) = s.edit else { return .None }
     let folder = s.nodes.new_item_folder ?? ROOT
-    s.nodes.new_item_folder = .None
     let name = e.field.value.trim()
-    let good = keep && fine && !name.is_empty()
+    let good = keep && e.error.is_empty() && !name.is_empty()
+    s.leave_new_item(good)
     let out: Option<Out> = match e.kind {
         .Create { is_folder: made } => if good {
             .Some(.Created { parent: s.id_of(folder), name: move name, is_folder: made })
@@ -368,7 +381,8 @@ priv fn State.end_edit(mut s: State, keep: bool) -> Option<Out> {
             .Some(.Renamed { id: s.nodes.entries[i].node.id.clone(), name: move name })
         } else { .None }
     }
-    s.relayout(.None)
+    s.edit = .None
+    s.relayout(.None, now: now)
     move out
 }
 
@@ -408,7 +422,15 @@ pub fn State.on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out
                     .Took => return .None
                     .Name(m) => return s.on(.Name(move m), mut cmds)
                     .Ends => {
-                        let first = s.end_edit(true)
+                        // The rows are other ones once the name has ended.
+                        let pressed = pressed_row(act).map({ move row => s.nodes.rows[row].node })
+                        if pressed == .Some(NEW_NODE) { return s.end_edit(true, cmds.now()) }
+                        let node = pressed.map({ move i => s.nodes.ref(i) })
+                        let first = s.end_edit(true, cmds.now())
+                        if node is .Some(r) {
+                            let i = s.nodes.at(r) ?? return move first
+                            act = on_row(act, s.nodes.row_of(i) ?? return move first)
+                        }
                         let then = s.on(.Rows(move act), mut cmds)
                         return if first is .Some(_) { move first } else { move then }
                     }
@@ -449,11 +471,11 @@ pub fn State.on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out
         .Name(.Enter) => {
             if !s.shown_error().is_empty() { return .None }
             cmds.focus(s.rows.focus_id())
-            return s.end_edit(true)
+            return s.end_edit(true, cmds.now())
         }
         .Name(.Escape) => {
             cmds.focus(s.rows.focus_id())
-            return s.end_edit(false)
+            return s.end_edit(false, cmds.now())
         }
         .NameFieldReady => if s.edit is .Some(e) {
             let key = match e.kind { .Rename(i) => s.nodes.entries[i].node.id.hash(), .Create { .. } => NEW_NODE }
@@ -462,7 +484,7 @@ pub fn State.on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out
         .NameFieldFocused => if s.edit is .Some(e) {
             s.edit = .Some(NameField { kind: e.kind, field: e.field.clone(), had_focus: true, error: e.error.clone() })
         }
-        .NameFieldBlurred => return s.end_edit(true)
+        .NameFieldBlurred => return s.end_edit(true, cmds.now())
         .HoverFolder(node) => {
             s.drop_target = node
             s.timer_generation += 1
@@ -518,6 +540,17 @@ priv enum EarlyInput {
     /// It ends the editing first.
     Ends
     Beside
+}
+/// The row that a press or a menu is about.
+priv fn pressed_row(act: kit.list.RowsMsg) -> Option<u64> {
+    if act is .Press { row, .. } { return .Some(row) }
+    if act is .AccessibilityPress(row) { return .Some(row) }
+    if act is .Menu { row, .. } { row } else { .None }
+}
+/// The same press or menu, with another number for its row.
+priv fn on_row(act: kit.list.RowsMsg, row: u64) -> kit.list.RowsMsg {
+    if act is .Press { clicks, mods, x, y, inside, .. } { return .Press { row, clicks, mods, x, y, inside } }
+    if act is .Menu { source, .. } { .Menu { row: .Some(row), source } } else { .AccessibilityPress(row) }
 }
 priv fn State.on_early_input(mut s: State, act: kit.list.RowsMsg) -> EarlyInput {
     match act {
