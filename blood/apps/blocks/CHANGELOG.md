@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- The glass of buttons, bars and panels has a brighter edge of light, as the glass of macOS does, and large glass takes in the colors around it as far as its size says.
 - When the command log of Git hides, its lines stay in it until its room is gone. Before, an empty box got smaller.
 - The arrow over a sorted list in the File Explorer turns when you reverse the order, and fades from one column to the next.
 - The panel for tags in the File Explorer grows and shrinks smoothly with what you type, and it closes faster, as the other panels and menus that Miso draws do.
