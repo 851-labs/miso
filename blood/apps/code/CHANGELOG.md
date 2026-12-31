@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The message box is lower: at rest it has room for one line and grows with what you write. Its text begins right over the plus, all its controls are equally high, and its corners follow the round button.
+- The menus of the path over a file look exactly like the Mac’s own: names, icons, check marks, arrows, lines and shortcuts are in the same places, in the same grays, and the shadow is as strong.
 - The message box has one picker for who works and with which model, right after the plus: the logo of the harness in one quiet color and the name of the model. Its menu lists the models of Claude Code, Codex and OpenCode, each under its name, and a model of another harness switches to that one with its own effort and speed. The search finds them all. A chat that has begun offers the models of its harness. When you haven’t chosen a model, the picker says which one the harness takes, or for example “OpenCode Default”. Beside it is one quiet picker for effort and speed, such as “High · Fast”. In a narrow window that gets shorter first, and then the name of the model.
 - Fixed: after you went from a chat in one folder to a chat in another, Miso Code could keep a core of your Mac fully busy without a pause, and an agent could take longer to begin. Now it rests when there is nothing to do.
 - The glass of buttons, bars and panels has a brighter edge of light, as the glass of macOS does, and large glass takes in the colors around it as far as its size says.
