@@ -15,6 +15,7 @@
 - Fixed: the previous match could end up behind the find bar. In a narrow window the bar leaves out the number of matches, so that there is room to type.
 - “Record Shortcut” in the keys of the settings is a little larger and easier to read.
 - Fixed: going from “Keyboard Shortcuts” to another page of the settings left the keys of its fields, such as “⌘N” and “Record Shortcut”, fading over the new page. A page that another one replaces is gone at once, all of it.
+- In the settings, “Font Size” and “Auto Save Delay” show their unit right after the number, “12 pt” and “1 s”, and the unit moves along as you type or step. It is not part of the text: a click on it puts the caret after the number, and a copy has the number alone.
 
 ## 0.3.0 · 2026-12-29
 
