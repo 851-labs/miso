@@ -464,6 +464,7 @@ static inline ClipRect ui_clip_intersect_aabb(ClipRect parent, float x, float y,
     out.rect = (blood_f32x4){ -1.0f, -1.0f, 0.0f, 0.0f };
     out.radii = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 0.0f };
     out.bend = out.radii;
+    out.fade = out.radii;
     if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !(w > 0.0f && h > 0.0f)) {
         return out;
     }
@@ -489,6 +490,7 @@ static inline ClipRect ui_clip_intersect_aabb(ClipRect parent, float x, float y,
     }
     out.rect = (blood_f32x4){ ix0, iy0, iw, ih };
     if (no_parent || !(iw < 1e9f && ih < 1e9f)) return out;
+    out.fade = parent.fade;
     float r0 = (parent.radii[0] > 0.01f && parent.radii[0] < 1e9f) ? parent.radii[0] : 0.0f;
     float r1 = (parent.radii[1] > 0.01f && parent.radii[1] < 1e9f) ? parent.radii[1] : 0.0f;
     float r2 = (parent.radii[2] > 0.01f && parent.radii[2] < 1e9f) ? parent.radii[2] : 0.0f;
@@ -521,7 +523,7 @@ static inline ClipRect ui_make_run_clip(
     bool has_ref, ClipRect ref_clip, float x, float y, float w, float h
 ) {
     if (has_ref) return ui_clip_intersect_aabb(ref_clip, x, y, w, h);
-    ClipRect out;
+    ClipRect out = { 0 };
     out.rect = (blood_f32x4){ x, y, w, h };
     out.radii = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 0.0f };
     return out;
