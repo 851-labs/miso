@@ -18,6 +18,7 @@
 - The command palette fades out when it closes, and its panel grows and shrinks smoothly with what the search finds.
 - In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter and when the models of a harness arrive.
 - The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
+- A small picture in a conversation, over the message box or in the row under a large one fades in when it takes a moment to load, instead of popping up. One that is loaded already is there at once.
 
 ## 0.6.0 · 2026-12-31
 

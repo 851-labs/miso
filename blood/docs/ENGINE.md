@@ -51,7 +51,7 @@ Blood, in `pkg/ui`:
 | `look.blood` | how the Mac looks now: appearance, accent, accessibility options, system colors |
 | `menu_host.blood` | the menu bar, context menus, alerts, file panels and the photo picker as data |
 | `menu_kept.blood` | the menus, alerts, file panels and photo pickers of a window without a screen, for a tool to answer |
-| `picture.blood` | pictures by name, which the renderer paints and keeps |
+| `picture.blood` | pictures by name, which the renderer paints, keeps and lets fade in when they come late |
 | `touch.blood` | which control is pressed, held and for how long, dragged or focused, for `draw` |
 | `walk.blood` | a row of buttons that is one stop for Tab, with the arrow keys inside it |
 | `window/surface_cover.blood` | whether the window draws something over a native surface (`SurfacePlacement.covered`) |

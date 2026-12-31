@@ -88,11 +88,7 @@ void ui_picture_give(UiPictureJob job, CGContextRef bitmap) {
         j->picture->before = nil;
     }
     if (j->done) return;
-    dispatch_async(j->all->arrivals, ^{
-        bool closed;
-        @synchronized(j->all) { closed = j->all->closed; }
-        if (!closed && !atomic_load(&j->m->icon_shutdown)) picture_arrived(j->m);
-    });
+    picture_tell(j->m, j->all, 0);
 }
 
 void ui_picture_end(UiPictureJob job) {
