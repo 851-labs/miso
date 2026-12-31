@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The tabs of your files in the title bar are in Liquid Glass: one capsule after Back and Forward, as tall as the buttons there, with the file you see in glass and its icon and name in the middle. Its close button is before the name, as on the Mac. One file has all of the capsule, without files there is none, and many files scroll, with the one you see always in sight.
 - Tabs glide when they come and go: a new one grows in its place and the others make room, and one that closes narrows while its neighbors close the gap. Whatever you do in the middle, also while you drag a tab or resize the window, they go on from where they are and never overlap.
 - The name and the icon of a selected row are as bright as in a menu. What Git ignores stays fainter.
 - Fixed: when you double-clicked the title bar or chose Zoom, the window grew with an empty edge. Now what is in it grows along, as in other Mac apps.
