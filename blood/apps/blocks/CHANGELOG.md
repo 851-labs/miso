@@ -4,6 +4,7 @@ It has no release yet.
 
 ## Unreleased
 
+- In context menus, a shortcut of several presses, such as ⌘K ⌘S, is gray at the right edge like all others, and no longer right behind the name.
 - Fixed: in the File Explorer, the menu of a file sometimes opened far from the pointer, when it had to wait for the apps that can open the file.
 - The menus of buttons in the File Explorer open exactly where macOS opens them, and over the button when there is no room under it.
 - In the File Explorer, VoiceOver says “Expand” and “Collapse” for the arrows of folders and groups, and “selected” for the tags that a file has.

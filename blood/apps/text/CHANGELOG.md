@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- In context menus, a shortcut of several presses, such as ⌘K ⌘S, is gray at the right edge like all others, and no longer right behind the name.
 - The menu of the first folder in the path over a file opens exactly where macOS opens the menu of a button, and over it when there is no room below.
 - VoiceOver says “Expand” and “Collapse” for the arrows of folders in the sidebar.
 - In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
