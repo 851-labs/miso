@@ -1,0 +1,142 @@
+/// What the session of a turn says it does: its texts, its calls and their results, and how it ends.
+namespace miso_code.server.harness.opencode
+
+/// `event` is its own name, which no other has.
+fn Adapter.read_session_event(
+    mut t: Adapter, what: str, event: str, data: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    match what {
+        "session.text.delta" => {
+            w.add_event(.Delta { id: text_id(data), more: miso_code.server.harness.io.text_at(data, "delta") })
+        }
+        "session.text.ended" => {
+            w.add_event(.Text { id: text_id(data), text: miso_code.server.harness.io.text_at(data, "text") })
+        }
+        "session.tool.input.started" => t.announced_tools.push((
+            miso_code.server.harness.io.text_at(data, "id"), miso_code.server.harness.io.text_at(data, "name")
+        ))
+        "session.tool.called" => {
+            let id = miso_code.server.harness.io.text_at(data, "id")
+            let i = t.announced_tools.find_index({ c => c.0 == id }) ?? return
+            let (_, name) = t.announced_tools.try_remove(i) ?? return
+            let .Some(input) = data.get("input") else { return }
+            let kind = tool_kind(name, input, t.folder)
+            let description = if name == "shell" {
+                miso_code.server.harness.io.text_at(input, "description").trim().clone()
+            } else { "" }
+            let call = miso_code.shared.conversation.ToolCall { kind, state: .Running, description }
+            w.add_tool_call(id, call)
+            t.running_calls.push((id, move call))
+        }
+        "session.tool.progress" => {
+            let subagent = miso_code.server.harness.io.text_at(data, "metadata/sessionID")
+            let id = miso_code.server.harness.io.text_at(data, "id")
+            let i = t.running_calls.find_index({ c => c.0 == id }) ?? return
+            if subagent.is_empty() || t.running_calls[i].1.subagent == subagent { return }
+            t.running_calls[i].1.subagent = subagent
+            w.add_tool_call(t.running_calls[i].0, t.running_calls[i].1)
+        }
+        "session.tool.success" | "session.tool.failed" => t.read_tool_result(what == "session.tool.failed", data, mut w)
+        "session.compaction.started" => {
+            t.compaction_id = event.clone()
+            w.add_event(.Compaction { id: event.clone(), now: .Running })
+        }
+        "session.compaction.ended" => w.add_event(.Compaction { id: t.compaction_id.clone(), now: .Completed })
+        "session.compaction.failed" => w.add_event(.Compaction { id: t.compaction_id.clone(), now: .Dismissed })
+        "session.retry.scheduled" => {
+            let reason = miso_code.server.harness.io.text_at(data, "error/message")
+            w.add_event(.Status("${miso_code.server.harness.io.or_else(reason, "That didn’t work.")} Trying again."))
+        }
+        "session.execution.started" => w.begins_turn = true
+        "session.inbox.delivered" => {
+            if miso_code.server.harness.io.text_at(data, "inboxID") == t.message_id { t.is_message_read = true }
+        }
+        "session.execution.succeeded" => if t.message_id.is_empty() || t.is_message_read { w.add_event(.Finished) }
+        "session.execution.interrupted" => w.add_event(.Failed("OpenCode was interrupted."))
+        "session.execution.failed" => {
+            let reason = miso_code.server.harness.io.text_at(data, "error/message")
+            w.add_event(.Failed(miso_code.server.harness.io.or_else(reason, "OpenCode ended with an error.")))
+        }
+        _ => {}
+    }
+}
+priv fn text_id(data: std.json.DocNode) -> str {
+    let message = miso_code.server.harness.io.text_at(data, "assistantMessageID")
+    "$message:${miso_code.server.harness.io.number_at(data, "ordinal") ?? 0}"
+}
+
+/// What a tool of OpenCode does, in our words.
+priv fn tool_kind(name: str, input: std.json.DocNode, folder: str) -> miso_code.shared.conversation.ToolKind {
+    let path = absolute_path(miso_code.server.harness.io.text_at(input, "path"), folder)
+    match name {
+        "read" => if miso_code.shared.conversation.is_image_path(path) {
+            miso_code.server.harness.io.image_kind(path, 0, 0)
+        } else { .Read(path) }
+        "edit" | "write" | "patch" => .Edit(path)
+        "shell" => .Command(miso_code.server.harness.io.text_at(input, "command"))
+        "glob" | "grep" => .SearchFiles(miso_code.server.harness.io.text_at(input, "pattern"))
+        "websearch" => .SearchWeb(miso_code.server.harness.io.text_at(input, "query"))
+        "webfetch" => .Other("Read ${miso_code.server.harness.io.text_at(input, "url")}")
+        "subagent" | "task" => .Subagent(miso_code.server.harness.io.text_at(input, "description"))
+        "todowrite" => .Other(miso_code.shared.conversation.PLAN_UPDATE_TITLE)
+        "execute" => .Other("Ran a script of its own")
+        _ => .Other("Used $name")
+    }
+}
+priv fn absolute_path(path: str, folder: str) -> str {
+    if path.is_empty() || path.starts_with("/") { path.clone() } else { "$folder/$path" }
+}
+
+priv fn Adapter.read_tool_result(
+    mut t: Adapter, has_failed: bool, data: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let id = miso_code.server.harness.io.text_at(data, "id")
+    let i = t.running_calls.find_index({ c => c.0 == id }) ?? return
+    let (_, call) = t.running_calls.try_remove(i) ?? return
+    let call = move call
+    // A command that ran has succeeded for OpenCode, whatever came of it.
+    let exit = miso_code.server.harness.io.number_at(data, "metadata/exit") ?? 0
+    call.state = if has_failed || exit != 0 { .Failed } else { .Completed }
+    if call.state is .Completed && call.kind is .Edit(_) && add_file_edits(data, id, t.folder, mut w) { return }
+    let is_plain = call.kind.line_kind() is .Read | .Images | .Edit
+    if !is_plain || call.state is .Failed {
+        let output = tool_output(data)
+        let error_text = miso_code.server.harness.io.text_at(data, "error/message")
+        call.detail = miso_code.server.harness.io.shortened(
+            if has_failed { miso_code.server.harness.io.or_else(error_text, output) } else { output }
+        )
+    }
+    w.add_tool_call(id, call)
+}
+/// Each file that a call changed. False if it names none.
+priv fn add_file_edits(
+    data: std.json.DocNode, id: str, folder: str, mut w: miso_code.server.harness.io.HarnessOutput
+) -> bool {
+    let .Some(metadata) = data.get("metadata") else { return false }
+    let .Some(files) = metadata.get("files") else { return false }
+    let i: u64 = 0
+    let all = files.elems()
+    while all.next(files) is .Some(file) {
+        let edit = miso_code.shared.conversation.EditResult {
+            is_new_file: miso_code.server.harness.io.text_at(file, "status") == "added"
+            added_lines: miso_code.server.harness.io.number_at(file, "additions")
+            removed_lines: miso_code.server.harness.io.number_at(file, "deletions")
+        }
+        let sub_id = miso_code.server.harness.io.sub_call_id(id, i)
+        let path = absolute_path(miso_code.server.harness.io.text_at(file, "file"), folder)
+        let kind: miso_code.shared.conversation.ToolKind = .Edit(path)
+        w.add_tool_call(sub_id, miso_code.shared.conversation.ToolCall { kind, state: .Completed, edit })
+        i += 1
+    }
+    i > 0
+}
+priv fn tool_output(data: std.json.DocNode) -> str {
+    let .Some(content) = data.get("content") else { return "" }
+    let out = ""
+    let all = content.elems()
+    while all.next(content) is .Some(part) {
+        if !out.is_empty() { out.push("\n") }
+        out.push(miso_code.server.harness.io.text_at(part, "text"))
+    }
+    out
+}
