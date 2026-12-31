@@ -11,7 +11,7 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/window/bars.blood"
 , 0,
-#embed "../sections/brand_logos.blood"
+#embed "../sections/brand_icon_grid.blood"
 , 0,
 #embed "../sections/kit/controls/buttons.blood"
 , 0,
@@ -33,7 +33,7 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/kit/overlays/commands.blood"
 , 0,
-#embed "../sections/kit/content/terminal_view.blood"
+#embed "../sections/terminal_view.blood"
 , 0,
 #embed "../sections/kit/controls/dates.blood"
 , 0,
