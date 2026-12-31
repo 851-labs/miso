@@ -1,0 +1,72 @@
+/// WebKit itself, without a window: pages from a string, from a server on this Mac, and from one that isn't there.
+namespace web_view
+
+/// How long a page may take to load here, and how long WebKit runs before the next look.
+priv const LOAD_TIMEOUT_MS: u64 = 10_000
+priv const ROUND_MS: u64 = 25
+
+/// Runs WebKit until `done` says yes, or the time is up. Gives the last news of `page`.
+priv fn wait_for(page: u64, done: (PageNews) -> bool) -> PageNews needs { Native, std.sys.Clock } {
+    let news = read_news(1, page)
+    let until = std.sys.Clock.now() + LOAD_TIMEOUT_MS * 1_000_000
+    while std.sys.Clock.now() < until {
+        if done(news) { return news }
+        Native.run_loop(ROUND_MS)
+        news = read_news(1, page)
+    }
+    news
+}
+/// Answers one request of the page with `html`.
+priv fn serve(listener: std.os.Fd, html: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let said = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut said, 65_536) ?? 0
+        if n == 0 || std.text.from_utf8_lossy(said.view_of()).contains("\r\n\r\n") { break }
+    }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${html.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str("$head$html"))?
+}
+
+@tag("live") test "a page from a string shows its title, and a closed one is gone" {
+    provide { Native, std.sys.Host } {
+        let page = Native.create()
+        assert page != 0
+        Native.load_html(page, std.bytes.of_str("<title>Fieldbook</title><p>Hi"), std.bytes.of_str("http://localhost/"))
+        let news = wait_for(page) { n => n.title == "Fieldbook" && !n.is_loading }
+        assert news.title == "Fieldbook" && news.failure is .None && !news.can_go_back
+        Native.close(page)
+    }
+}
+/// Loads a page from a server on this Mac, which is gone after it answered. Gives its port.
+priv fn load_from_server(page: u64) -> u64
+    needs { Native, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { let _ = try serve(listener, "<title>Local server</title>Up") }
+        defer std.tasks.Task.cancel(move server)
+        let url = address_to_url("localhost:$port") ?? ""
+        assert url == "http://localhost:$port"
+        Native.load(page, std.bytes.of_str(url))
+        let news = wait_for(page) { n => n.title == "Local server" && !n.is_loading }
+        assert news.title == "Local server" && news.url.starts_with(url) && news.failure is .None
+    }
+    port.to_u64()
+}
+@tag("live") test "a page from a server on this Mac loads over http, and one where nothing listens fails" {
+    provide { Native, std.sys.Host, std.tasks.PoolTasks } {
+        let page = Native.create()
+        defer Native.close(page)
+        let port = load_from_server(page)?
+        Native.load(page, std.bytes.of_str("http://127.0.0.1:$port/"))
+        let failed = wait_for(page) { n => n.failure is .Some(_) }
+        assert failed.failure is .Some(f) && f.code != 0
+        // Other schemes don't load at all.
+        Native.load(page, std.bytes.of_str("file:///etc/hosts"))
+        Native.run_loop(200)
+        assert !read_news(1, page).url.starts_with("file:")
+    }
+}
