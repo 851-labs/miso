@@ -7,12 +7,25 @@ namespace miso_code.client.composer
 const TILE_HEIGHT: f32 = 44.0
 priv const TILE_GAP: f32 = kit.SPACE_S
 /// Between the files and the text.
-priv const TILES_BOTTOM_GAP: f32 = 10.0
+const TILES_BOTTOM_GAP: f32 = 10.0
 priv const TILE_RADIUS: f32 = 9.0
 priv const MIN_IMAGE_WIDTH: f32 = 30.0
 priv const FILE_TILE_WIDTH: f32 = 150.0
 /// The cross in the corner of a tile.
 priv const REMOVE_BUTTON_SIZE: f32 = 16.0
+/// How a tile comes and goes.
+priv const TILE_FADE: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.1, bounce: 0.0 }, exit: motion.Spring { duration: 0.1, bounce: 0.0 }
+}
+/// How the room for the tiles opens and closes, and how they move sideways in it.
+priv const TILE_GLIDE: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.2, bounce: 0.0 }, exit: motion.Spring { duration: 0.2, bounce: 0.0 }
+}
+/// The room closes once the last tile is as faint as this, so that the edge of the panel doesn't cut one.
+priv const FAINT_OPACITY: f32 = 0.15
+/// How long a new tile waits for the room to open, and for the others to be out of its place.
+priv const OPENING_DELAY_S: f32 = 0.08
+priv const GLIDE_DELAY_S: f32 = 0.12
 
 @derive(Copy) pub enum FileAction {
     /// `next` has the keyboard afterwards, if it is some.
@@ -26,6 +39,17 @@ priv const REMOVE_BUTTON_SIZE: f32 = 16.0
 @budget(max_heap_allocs: 0)
 fn attachments_height(options: ComposerOptions) -> f32 {
     if options.attachments.is_empty() { 0.0 } else { TILE_HEIGHT + TILES_BOTTOM_GAP }
+}
+/// The room of the files now, on its way to `attachments_height`.
+pub fn moving_attachments_height<M>(mut v: ui.View<M>, options: ComposerOptions, p: kit.Palette) -> f32 {
+    let end = attachments_height(options)
+    let draft = options.draft_number
+    let opacity = v.spring("files opacity $draft", if end > 0.0 { 1.0 } else { 0.0 }, p.scaled_motion(TILE_FADE))
+    let open = TILE_HEIGHT + TILES_BOTTOM_GAP
+    glide(mut v, "files $draft", if opacity > FAINT_OPACITY { open } else { end }, 0.0, p)
+}
+priv fn glide<M>(mut v: ui.View<M>, name: str, to: f32, room: f32, p: kit.Palette) -> f32 {
+    if p.reduce_motion { to } else { v.spring(name, to, p.scaled_motion(TILE_GLIDE), room) }
 }
 
 /// What a drop on the composer says. It takes any files and folders, and leaves text to the editor.
@@ -53,59 +77,96 @@ fn on_attachment(options: ComposerOptions, source: str, action: FileAction, mut 
     .Nothing
 }
 
-/// Draws the row `width` points wide in the open container. `text_id` has the keyboard once no file is left.
-fn draw_attachments(mut v: ui.View<Msg>, options: ComposerOptions, width: f32, text_id: ui.Id, p: kit.Palette) {
+/// Draws the row `width` points wide in the open container. `text_id` has the keyboard once no file is left. A tile
+/// fades in and out where it is, at its full size, and the others move sideways to their places. Those of a draft that
+/// shows for the first time, with `is_new_draft`, are there at once.
+fn draw_attachments(
+    mut v: ui.View<Msg>, options: ComposerOptions, width: f32, text_id: ui.Id, is_opening: bool, is_new_draft: bool
+    p: kit.Palette
+) {
     let n = options.attachments.len()
-    if n == 0 { return }
-    let max_tile_width = (width - TILE_GAP * (n - 1).to_f32()) / n.to_f32()
-    v.row("files", ui.Box { gap: TILE_GAP }) { mut v =>
+    let max_tile_width = (width - TILE_GAP * (n.saturating_sub(1)).to_f32()) / std.num.max(n, 1).to_f32()
+    let keys = [tile_key(options.attachments, i) for i in 0..n]
+    let full_widths = [
+        if f.kind is .Image { image_width(f) } else { FILE_TILE_WIDTH } for f in options.attachments
+    ]
+    let fade = ui.Style { transition: .Curve(p.metrics.spring(TILE_FADE.enter)), ..p.motion().fade(ui.Style {}) }
+    v.stack("files", ui.Box { w: .Fixed(width), h: .Fixed(TILE_HEIGHT) }) { mut v =>
         let row = v.scope_id()
-        for i in 0..n { draw_tile(mut v, options, i, row, max_tile_width, text_id, p) }
+        let x: f32 = 0.0
+        let has_moving_tile = false
+        for i in 0..n {
+            let final_width = std.num.min(max_tile_width, full_widths[i])
+            let left = glide(mut v, "left ${keys[i]}", x, width, p)
+            let w = glide(mut v, "width ${keys[i]}", final_width, width, p)
+            let enter_after: f32 = if is_new_draft { 0.0 } else if has_moving_tile { GLIDE_DELAY_S }
+                else if is_opening { OPENING_DELAY_S } else { 0.001 }
+            // One that moves is over one that fades out in its way.
+            let is_moving = left != x || w != final_width
+            has_moving_tile = has_moving_tile || is_moving
+            let place = v.style(ui.Style { enter_after, raised: is_moving, ..fade })
+            let pad = ui.Insets { left }
+            v.row(keys[i], ui.Box { w: .Fixed(left + w), h: .Fixed(TILE_HEIGHT), pad, style: place }) { mut v =>
+                draw_tile(mut v, options, i, row, keys, TileWidth { now: w, final: final_width }, text_id, p)
+            }
+            x += final_width + TILE_GAP
+        }
     }
 }
+@derive(Copy) priv struct TileWidth { now: f32, final: f32 }
 
-priv fn tile_id(row: ui.Id, i: u64) -> ui.Id { row.child("file $i") }
+/// A tile is known by its file, so it stays itself when others come and go. The same file can be there twice.
+priv fn tile_key(files: [ui.Parcel], i: u64) -> str {
+    let source: view str = files[i].source
+    let before: u64 = 0
+    for f in files[..i] { if f.source == source { before += 1 } }
+    "file $before $source"
+}
+/// The tile in the row of files `row`.
+priv fn tile_id(row: ui.Id, key: str) -> ui.Id { row.child(key).child("tile") }
+/// The tile that has the keyboard after tile `i` is gone, and with it all of the same file.
+priv fn next_tile(files: [ui.Parcel], i: u64) -> Option<u64> {
+    let source: view str = files[i].source
+    for k in i + 1..files.len() { if files[k].source != source { return .Some(k) } }
+    for k in 1..i + 1 { if files[i - k].source != source { return .Some(i - k) } }
+    .None
+}
 
 priv fn draw_tile(
-    mut v: ui.View<Msg>, options: ComposerOptions, i: u64, row: ui.Id, max_width: f32, text_id: ui.Id, p: kit.Palette
+    mut v: ui.View<Msg>, options: ComposerOptions, i: u64, row: ui.Id, keys: [str], width: TileWidth
+    text_id: ui.Id, p: kit.Palette
 ) {
     let file: view ui.Parcel = options.attachments[i]
     let last = options.attachments.len() - 1
-    let me = tile_id(row, i)
-    let is_image = file.kind is .Image
-    let w = std.num.min(max_width, if is_image { image_width(file) } else { FILE_TILE_WIDTH })
-    let style = v.style(ui.Style {
-        radius: p.clamped_radius(TILE_RADIUS), clip_children: true, bg: .Some(
-            p.quaternary
-        ), fade_enter: true, focus_for: me
-    })
-    v.stack("file $i", ui.Box { w: .Fixed(w), h: .Fixed(TILE_HEIGHT), style }) { mut v =>
-        if is_image { draw_image(mut v, file, w) } else { draw_file_name(mut v, file, options.icons, w, p) }
-        let edge = v.style(
-            ui.Style { radius: p.clamped_radius(TILE_RADIUS), border: .Some(p.separator), border_w: 1.0 }
-        )
-        v.rect("edge", ui.Box { w: .Fill, h: .Fill, style: edge })
-        if !options.is_read_only { draw_remove_button(mut v, file, w, p) }
+    let me = tile_id(row, keys[i])
+    let radius = p.clamped_radius(TILE_RADIUS)
+    let style = v.style(ui.Style { radius, clip_children: true, bg: .Some(p.quaternary), focus_for: me })
+    v.stack("tile", ui.Box { w: .Fixed(width.now), h: .Fixed(TILE_HEIGHT), style }) { mut v =>
+        if file.kind is .Image { draw_image(mut v, file, width.now) } else {
+            draw_file_name(mut v, file, options.icons, width, p)
+        }
+        let edge = ui.Style { radius, border: .Some(p.separator), border_w: 1.0 }
+        v.rect("edge", ui.Box { w: .Fill, h: .Fill, style: v.style(edge) })
+        if !options.is_read_only { draw_remove_button(mut v, file) }
     }
     v.describe_role(.Button)
     v.describe_name("${file.name}, attachment ${i + 1} of ${last + 1}")
     v.describe(0, if options.is_read_only { "" } else { "Press Delete to remove it" })
     v.on_click(.AttachmentAction { source: file.source.clone(), action: .Focus { to: me } })
-    let next = if last == 0 { text_id } else { tile_id(row, std.num.min(i, last - 1)) }
+    let next = match next_tile(options.attachments, i) { .Some(k) => tile_id(row, keys[k]), .None => text_id }
     for key in [ui.KeyIn.Backspace, ui.KeyIn.Delete] {
         v.on_key(key, ui.Mods {}, .AttachmentAction { source: file.source.clone(), action: .Remove { next } })
     }
-    for (key, to) in [(ui.KeyIn.Left, i.saturating_sub(1)), (ui.KeyIn.Right, std.num.min(i + 1, last))] {
-        v.on_key(
-            key, ui.Mods {}, .AttachmentAction { source: file.source.clone(), action: .Focus { to: tile_id(row, to) } }
-        )
+    for (key, k) in [(ui.KeyIn.Left, i.saturating_sub(1)), (ui.KeyIn.Right, std.num.min(i + 1, last))] {
+        let to = tile_id(row, keys[k])
+        v.on_key(key, ui.Mods {}, .AttachmentAction { source: file.source.clone(), action: .Focus { to } })
     }
     kit.images.on_copy_key(mut v, .AttachmentAction { source: file.source.clone(), action: .Copy })
     v.on_drag({ (e: ui.DragEvent) -> Option<Msg> =>
         match kit.images.gesture_of(e) {
             .Some(.Press) => .Some(.AttachmentAction { source: file.source.clone(), action: .Focus { to: me } })
             .Some(.Drag) => .Some(.AttachmentAction {
-                source: file.source.clone(), action: .StartDrag { tile_id: me, radius: p.clamped_radius(TILE_RADIUS) }
+                source: file.source.clone(), action: .StartDrag { tile_id: me, radius }
             })
             .None => .None
         }
@@ -135,15 +196,19 @@ priv fn draw_image(mut v: ui.View<Msg>, file: ui.Parcel, w: f32) {
 }
 
 priv fn draw_file_name(
-    mut v: ui.View<Msg>, file: ui.Parcel, icons: file_icons.IconSet, w: f32, p: kit.Palette
+    mut v: ui.View<Msg>, file: ui.Parcel, icons: file_icons.IconSet, width: TileWidth, p: kit.Palette
 ) {
     let font = p.font(.Subheadline)
     let text_x: f32 = 32.0
-    let room = w - text_x - REMOVE_BUTTON_SIZE - 6.0
-    // What is painted on a container comes before its children.
-    let name = kit.truncate(mut v, file.name, font, room, .Middle)
-    let at = ui.Rect.new(text_x, 0.0, room, p.line_height(.Body))
-    let _ = v.paint_text(name, ui.PaintText { at, color: p.label, font, pin_y: .Center })
+    let taken = text_x + REMOVE_BUTTON_SIZE + 6.0
+    let name = kit.truncate(mut v, file.name, font, width.final - taken, .Middle)
+    let line_h = p.line_height(.Subheadline)
+    // The box ends before the cross, also while the tile gets wider.
+    let at = ui.Rect.new(text_x, (TILE_HEIGHT - line_h) / 2.0, width.now - taken, line_h)
+    kit.place_styled(mut v, "name", at, ui.Style { clip_children: true }) { mut v =>
+        v.text_box("t", name, .Fill, .Hug, v.style(ui.Style { font, color: .Some(p.label) }))
+    }
+    v.decorative()
     kit.place(mut v, "mark", ui.Rect.new(6.0, 10.0, 24.0, 24.0)) { mut v =>
         let kind: kit.tree.Kind = if file.kind is .Folder { .Folder } else { .File }
         let ink = markdown.TextColor.Secondary.color(p)
@@ -153,20 +218,22 @@ priv fn draw_file_name(
 }
 
 /// For the pointer and VoiceOver. The keyboard has Backspace on the tile itself.
-priv fn draw_remove_button(mut v: ui.View<Msg>, file: ui.Parcel, w: f32, p: kit.Palette) {
-    let inset: f32 = 3.0
-    let at = ui.Rect.new(w - REMOVE_BUTTON_SIZE - inset, inset, REMOVE_BUTTON_SIZE, REMOVE_BUTTON_SIZE)
-    let background = kit.black(0.55)
-    let style = ui.Style { corners: .Circle, bg: .Some(background), hover_bg: .Some(kit.black(0.8)) }
-    kit.place_styled(mut v, "remove", at, style) { mut v =>
-        v.on_click(.AttachmentAction { source: file.source.clone(), action: .Remove { next: ui.Id.none() } })
-        v.describe_role(.Button)
-        v.describe_name("Remove ${file.name}")
-        v.skip_tab()
-        v.keep_focus()
-        v.system_symbol(
-            "s", kit.Symbol.Xmark.name(), REMOVE_BUTTON_SIZE, 8.0, ui.SYMBOL_BOLD, .Color { color: kit.white(1.0) }
-        )
+priv fn draw_remove_button(mut v: ui.View<Msg>, file: ui.Parcel) {
+    let style = v.style(ui.Style {
+        corners: .Circle, bg: .Some(kit.black(0.55)), hover_bg: .Some(kit.black(0.8))
+    })
+    let side: ui.Sizing = .Fixed(REMOVE_BUTTON_SIZE)
+    v.row("corner", ui.Box { w: .Fill, justify: .End, pad: ui.Insets.all(3.0) }) { mut v =>
+        v.stack("remove", ui.Box { w: side, h: side, style }) { mut v =>
+            v.on_click(.AttachmentAction { source: file.source.clone(), action: .Remove { next: ui.Id.none() } })
+            v.describe_role(.Button)
+            v.describe_name("Remove ${file.name}")
+            v.skip_tab()
+            v.keep_focus()
+            v.system_symbol(
+                "s", kit.Symbol.Xmark.name(), REMOVE_BUTTON_SIZE, 8.0, ui.SYMBOL_BOLD, .Color { color: kit.white(1.0) }
+            )
+        }
     }
 }
 
