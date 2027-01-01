@@ -1,0 +1,1 @@
+- In Files, a folder that is still opening follows a rename, even when the server is busy.
