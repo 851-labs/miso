@@ -1,0 +1,185 @@
+/// Turns of the real Antigravity, as in `real_harness_tests.blood`.
+namespace miso_code.server.turns
+
+/// A server of Miso Code that has only the Antigravity in `root`. Gives what `act` saw.
+priv fn serve_antigravity(
+    root: str, env: [str], sign_in_method: str
+    act: (std.sync.Mutex<miso_code.server.state.ServerState>) -> Vec<str>
+) -> Vec<str> needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Signals, miso_code.server.changes.FileCalls
+    miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
+} {
+    let server = std.sync.Mutex.new(
+        miso_code.server.state.ServerState.new(miso_code.server.storage.load_chats(root))
+    )
+    defer miso_code.server.state.close(move server)
+    let writer = std.sync.Mutex.new(ChatWriter.new(root))
+    defer close_writer(move writer)
+    let seen: Vec<str> = []
+    scope {
+        let running_1 = fork { run_turns(server, writer, "/nobody") }
+        defer std.tasks.Task.cancel(move running_1)
+        let running_2 = fork { run_turns(server, writer, "/nobody") }
+        defer std.tasks.Task.cancel(move running_2)
+        miso_code.server.state.set_harnesses(server, [miso_code.shared.conversation.InstalledHarness {
+            harness: .Antigravity, program: .Some("$root/agy"), sign_in_method: sign_in_method.clone()
+        }], env.to_vec())
+        miso_code.server.state.add_client(server, 0)
+        seen = act(server)
+        let _ = save_changed_chats(server, writer)
+        end_programs(root)
+    }
+    seen
+}
+/// The whole chat once the turn that runs is over, or as far as it came.
+priv fn told_story(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, ending: str
+) -> Vec<str> needs { std.sys.Clock, std.tasks.Tasks } {
+    let _ = wait_until({ => (try kept_of(server)) is .Ok(k)
+        && !(k.chat.status is .Working) && story(k).any({ line => line.ends_with(ending) }) })
+    if (try kept_of(server)) is .Ok(k) { story(k) } else { [] }
+}
+priv fn ask(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, n: u64, text: str, is_steer: bool
+) needs { std.sys.Clock, miso_code.server.state.Signals } {
+    let kept = (try kept_of(server)).ok() ?? return
+    miso_code.server.state.handle_request(server, 0, asked(n, .Send {
+        chat: kept.chat.id.clone(), message: miso_code.shared.conversation.Message { text: text.clone() }, is_steer
+    }))
+}
+priv fn start(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, root: str, text: str
+) needs { std.sys.Clock, miso_code.server.state.Signals } {
+    miso_code.server.state.handle_request(server, 0, asked(1, .Start(miso_code.shared.conversation.NewChat {
+        harness: .Antigravity, folder: "$root/work", text: text.clone()
+    })))
+}
+priv const COMMAND_TURN: str = r#"Go. MODEL: [{"call":"run_command","input":{"CommandLine":"echo hi > made.txt; touch waits; while [ ! -e finish ]; do sleep 0.05; done; echo bye","WaitMsBeforeAsync":9000,"toolSummary":"Make a file"}},{"text":"It is made."}]"#
+priv const SERVER_TURN: str = r#"Serve. MODEL: [{"call":"run_command","input":{"CommandLine":"sleep 300","IsDaemon":true,"WaitMsBeforeAsync":200,"toolSummary":"Serve it"}},{"text":"It runs."}]"#
+priv const AGAIN_TURN: str = r#"Again. MODEL: [{"text":"I am back."}]"#
+priv const OTHER_TURN: str = r#"Instead. MODEL: [{"text":"Another way."}]"#
+priv const LONG_TURN: str = r#"Long. MODEL: [{"wait_ms":20000,"text":"Too late"}]"#
+
+@tag("live") test "the real Antigravity answers, hears a message on the way, stops, goes on in a new program and is deleted" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let program = find_real_program("agy") ?? return
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let env = cage_program(root, "agy", program)?
+        private_files.ensure_private_folder("$root/work")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        env.append_cloned([
+            "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:${std.sys.Net.local_port(listener)?}", "GEMINI_API_KEY=made-up"
+        ])
+        let log = std.sync.Mutex.new(tools.model_server.ServerLog.new())
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        let (first, second, other_way): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+        let session = ""
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 { all.push_linear(fork { tools.model_server.serve_requests(listener, log) }) }
+            defer { for t in move all { std.tasks.Task.cancel(move t) } }
+            let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisors)
+            first = serve_antigravity(root, env, "gemini-api-key") { server =>
+                start(server, root, COMMAND_TURN)
+                let _ = wait_until({ => (try std.sys.Fs.stat("$root/work/waits")) is .Ok(_) })
+                ask(server, 2, "And this", true)
+                let _ = wait_until({ => (try kept_of(server)) is .Ok(k) && waits(k) == ["And this?"] })
+                std.sys.write_text("$root/work/finish", "") ?? ()
+                let out = told_story(server, "It is made.")
+                ask(server, 3, SERVER_TURN, false)
+                let _ = told_story(server, "It runs.")
+                if (try kept_of(server)) is .Ok(k) {
+                    for task in k.chat.background_tasks { out.push("background: ${task.title}") }
+                }
+                ask(server, 4, LONG_TURN, false)
+                let _ = wait_until({ => log.with { l => l.bodies.any({ b => b.contains("Too late") }) } })
+                let begun_ms = worker.now_ms()
+                if (try kept_of(server)) is .Ok(k) {
+                    miso_code.server.state.handle_request(server, 0, asked(5, .Stop(k.chat.id.clone())))
+                }
+                let _ = wait_until({ => (try kept_of(server)) is .Ok(k) && k.chat.status is .Idle })
+                let _ = wait_until({ => (try kept_of(server)) is .Ok(k) && k.chat.background_tasks.is_empty() })
+                if worker.now_ms() < begun_ms + 2_000 { out.push("stopped at once, and the server too") }
+                if wait_until({ => miso_code.server.state.open_agent_count(server) == 1 }) { out.push("still there") }
+                out
+            }
+            second = serve_antigravity(root, env, "gemini-api-key") { server =>
+                ask(server, 6, AGAIN_TURN, false)
+                let out = told_story(server, "I am back.")
+                // Back to the second message, in a session that forks after the first answer.
+                if (try kept_of(server)) is .Ok(k) {
+                    let turns = [e.id.clone() for e in k.entries if e.turn is .Some(_)]
+                    miso_code.server.state.handle_request(server, 0, asked(7, .Rewind {
+                        chat: k.chat.id.clone(), turn: turns[1].clone()
+                    }))
+                }
+                let _ = wait_until({ => (try kept_of(server)) is .Ok(k) && story(k).len() < 5 })
+                ask(server, 8, OTHER_TURN, false)
+                other_way = told_story(server, "Another way.")
+                if (try kept_of(server)) is .Ok(k) { session = k.session.clone() }
+                out
+            }
+        }
+        assert std.sys.Fs.read_text("$root/work/made.txt")? == "hi\n"
+        assert first == [
+            "> $COMMAND_TURN", "Made a file", ">> And this", "It is made.", "background: sleep 300"
+            "stopped at once, and the server too", "still there"
+        ]
+        assert second[second.len() - 2..] == ["> $AGAIN_TURN", "I am back."]
+        assert other_way == [
+            "> $COMMAND_TURN", "Made a file", ">> And this", "It is made.", "> $OTHER_TURN", "Another way."
+        ]
+        // The model has all that was said before, and nothing of what the person went back from.
+        let back = log.with { l => l.bodies.find({ b => b.contains("I am back.") }) } ?? ""
+        assert back.contains("It is made.") && back.contains("It runs.")
+        let other = log.with { l => l.bodies.find({ b => b.contains("Another way.") }) } ?? ""
+        assert other.contains("It is made.") && !other.contains("It runs.")
+        let file = "$root/home/.gemini/antigravity-cli/conversations/$session.db"
+        assert std.sys.Fs.stat(file)?.kind is .File
+        let gone = miso_code.server.harness.AgentSession { harness: .Antigravity, id: session }
+        miso_code.server.agent_sessions.delete_sessions(
+            root, [(gone, "$root/agy")], env, "$root/home"
+        ) { _ => "" }
+        assert (try std.sys.Fs.stat(file)) is .Err(_)
+    }
+}
+@tag("live") test "without a sign-in the real Antigravity isn't asked to use a key that is only there" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let program = find_real_program("agy") ?? return
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let env = cage_program(root, "agy", program)?
+        env.push("GEMINI_API_KEY=made-up")
+        private_files.ensure_private_folder("$root/work")?
+        scope {
+            let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisors)
+            let seen = serve_antigravity(root, env, "") { server =>
+                start(server, root, "Hi")
+                let _ = wait_until({ => (try kept_of(server)) is .Ok(k) && k.chat.status is .Failed })
+                let chat = ((try kept_of(server)).ok() ?? return []).chat.id.clone()
+                miso_code.server.state.handle_request(server, 0, asked(9, .Subscribe([chat])))
+                let out: Vec<str> = []
+                for h in miso_code.server.state.take_messages(server, 0).1 {
+                    if h is .Conversation { update: .Full { phase: .Failed(reason), .. }, .. } { out.push(reason.clone()) }
+                }
+                out
+            }
+            assert seen == [
+                "Antigravity isn’t signed in. Run “agy login” in a terminal, then send your message again."
+            ]
+        }
+    }
+}

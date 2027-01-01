@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Google’s Antigravity is a harness now, beside Claude Code, Codex and OpenCode. Install its command line program `agy` and sign in there with `agy login`, and it is in the model picker with all its models and efforts. Chats can be stopped, rewound, forked and continued, take messages while Antigravity works, and show its dev servers. Stopping Antigravity ends those too, and the stop button says so. “Updates” in the settings covers it as well. An API key is only used if you set Antigravity up for one yourself.
 - Fixed: a chat with Codex that you deleted here often stayed in Codex itself, with all that was said in it. Now it goes there too, also while other chats use Codex, and the earlier versions of a chat that you had rewound go with it.
 - Fixed: several things with Claude Code. A message that one of your hooks blocks no longer leaves the chat working forever, and the chat says what the hook said. After Stop, a message that Claude hadn't read simply waits again. An update of Miso Code no longer changes the effort that you set up for Claude Code yourself, and a slow start no longer drops the effort or speed that you chose.
 - Skills of Claude Code that run as a subagent now show like one, with everything that they do.
