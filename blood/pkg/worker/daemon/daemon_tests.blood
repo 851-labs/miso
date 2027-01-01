@@ -24,7 +24,9 @@ priv fn is_accepted(daemon: Daemon, protocol: u64) -> bool needs {
 /// There are only the lock, the socket and the number of the process in it by then.
 priv fn remove_folder(folder: str) needs { std.sys.Fs } {
     // The folder last, once it is empty.
-    for path in ["$folder/.server.lock.lock", "$folder/server.sock", "$folder/server.pid", folder.clone()] {
+    for path in [
+        "$folder/.server.lock.lock", "$folder/.server.pid.lock", "$folder/server.sock", "$folder/server.pid", folder.clone()
+    ] {
         let _ = try std.sys.Fs.remove(path)
     }
 }
@@ -116,5 +118,60 @@ priv const MAX_START_DELAY_MS: i64 = 3_000
             for one in move all { std.tasks.Task.cancel(move one) }
         }
         assert has_started
+    }
+}
+
+test "a server PID must fit a single process on this system" {
+    assert parse_process_id("42\n") == .Some(42)
+    for invalid in ["", "0", "-1", "1", "2147483648", "4294967295", "4294967298", "abc"] {
+        assert parse_process_id(invalid) is .None
+    }
+}
+
+@tag("live") test "an old PID cannot keep a stopped server alive or receive a stop during startup" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-daemon")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let daemon = Daemon { program: "a.server", app: "A", folder: dir.path().clone(), args: [], hello: hello(2) }
+        // This number really is alive. Record the requested signals without sending any.
+        fs.private.replace(daemon.pid_path(), "${std.sys.Process.pid()}", 0o600)?
+        let sent = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move sent)
+        assert !daemon.is_running()
+        assert daemon.request_stop({ pid => { let _ = sent.try_send(pid) } })?
+        let publication = std.sys.Fs.lock_path(daemon.pid_path())?
+        defer std.sys.Fs.Lock.release(move publication)
+        let owner = std.sys.Fs.lock_path("${daemon.folder}/server.lock")?
+        defer std.sys.Fs.Lock.release(move owner)
+        assert daemon.is_running()
+        assert !daemon.request_stop({ pid => { let _ = sent.try_send(pid) } })?
+        assert sent.try_recv() is .Err(_)
+    }
+}
+
+@tag("live") test "a failed PID publication releases both locks so the next server can start" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-daemon")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let daemon = Daemon { program: "a.server", app: "A", folder: dir.path().clone(), args: [], hello: hello(2) }
+        std.sys.Fs.create_dir_mode(daemon.pid_path(), 0o700)?
+        match move (try daemon.lock()) {
+            .Err(_) => {}
+            .Ok(.None) => assert false
+            .Ok(.Some(lock)) => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+            }
+        }
+        assert !daemon.is_running()
+        std.sys.Fs.remove(daemon.pid_path())?
+        fs.private.replace(daemon.pid_path(), "17", 0o600)?
+        let .Some(owner) = move daemon.lock()? else { assert false; return }
+        defer std.sys.Fs.Lock.release(move owner)
+        assert daemon.is_running()
+        let sent = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move sent)
+        assert !daemon.request_stop({ pid => { let _ = sent.try_send(pid) } })?
+        assert sent.try_recv() is .Ok(pid) && pid == std.sys.Process.pid().to_u64()
     }
 }

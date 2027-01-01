@@ -1,0 +1,1 @@
+- Fixed a hang when looking up project files if Git finished printing their names but never exited.

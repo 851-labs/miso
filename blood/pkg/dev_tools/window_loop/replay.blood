@@ -1,0 +1,250 @@
+/// A script delivers input to the main window and the window beside it.
+namespace dev_tools.tools
+
+/// A second window as a script sees it: its host, whether it moves, what macOS would show over it, and where the
+/// control is that the next step wants in it, or why there is none.
+pub struct SideWindow {
+    priv host: u64
+    priv is_moving: bool
+    priv native: Option<ui.Native>
+    priv target: Option<Result<ui.Rect, str>>
+}
+
+/// Takes part in the turn of a window beside the main one. The first of them is the one that scripts know.
+pub fn DevTools.run_side_window<Msg>(mut k: DevTools, sh: ui.Window, mut w: ui.Scene<Msg>) needs { ui.WindowHost } {
+    let host = sh.host_handle()
+    if k.headless.is_on {
+        w.keep_natives()
+        k.headless.request_side_frame(host, w)
+        if k.pending_reply is .Some(.Tree(form)) { k.describe("beside", w, form) }
+    }
+    if k.side_window is .Some(_) { return }
+    if move std.mem.replace(mut k.side_answer, .None) is .Some((choice, paths)) {
+        w.answer_native(host, choice, move paths)
+    }
+    let at: Option<Result<ui.Rect, str>> = .None
+    if k.is_running && k.next_step < k.steps.len() && k.steps[
+        k.next_step
+    ].is_side_window && k.steps[k.next_step].action is .PressLabel {
+        label, ..
+    } {
+        at = .Some(k.locate(w, label))
+    }
+    k.side_window = .Some(SideWindow { host, is_moving: w.wants_frame_now(), native: w.native(), target: move at })
+}
+
+/// Where `press` finds what somebody calls `label`.
+priv fn DevTools.locate<Msg>(mut k: DevTools, w: ui.Scene<Msg>, label: str) -> Result<ui.Rect, str> {
+    let all = w.outline()
+    let f = match move dev_tools.tree.find_control(all, k.numbers, label) {
+        .Ok(f) => move f
+        .Err(why) => return .Err(move why)
+    }
+    let same = if label.starts_with("#") { [] } else { dev_tools.tree.same_name_ids(all, f) }
+    let those = if same.is_empty() { "" } else {
+        "; the others are ${std.text.join(["#${k.numbers.of(id)}" for id in same], " ")}"
+    }
+    let who = if same.is_empty() { "\"${f.name}\"" } else { "#${k.numbers.of(f.id)}, the first \"${f.name}\"" }
+    // A script says where it presses, whatever is there.
+    if k.pending_reply is .None { return .Ok(f.place) }
+    if f.has(ui.DISABLED) { return .Err("$who is disabled$those") }
+    if dev_tools.tree.is_out_of_sight(all, f, w.vp().w, w.vp().h) {
+        return .Err("$who is out of sight, so scroll to it first, as with move and wheel$those")
+    }
+    if !same.is_empty() { k.notes.push("pressed $who$those") }
+    .Ok(f.place)
+}
+
+/// Checks the steps and runs them from the next turn on. Gives what is wrong with them, if anything is.
+pub fn DevTools.start_script(mut k: DevTools) -> Option<str> {
+    let n = k.steps.len()
+    if n == 0 { return .Some("the script has no steps") }
+    if !k.bench.is_empty() {
+        if k.steps[n - 1].at_ms > MAX_BENCH_MS {
+            return .Some("a bench may take ${MAX_BENCH_MS / 1000} seconds at most")
+        }
+    } else if k.steps[n - 1].action != dev_tools.script.Action.Quit {
+        k.steps.push(dev_tools.script.Step { at_ms: k.steps[n - 1].at_ms + 500, action: .Quit })
+    }
+    k.is_running = true
+    .None
+}
+
+/// Whether a menu or a dialog that macOS would show is in the way of a step. Then it is told, or left out when it is
+/// only the end of the press that opened it.
+priv fn DevTools.is_blocked(mut k: DevTools, act: dev_tools.script.Action, native: Option<ui.Native>) -> bool
+    needs { std.sys.Stdio } {
+    let begins = match act {
+        .Event { kind, .. } => !(kind == ui.engine.EV_MOVE || kind == ui.engine.EV_UP)
+        .PressLabel { down, .. } => down
+        .PickMenuItem { .. } | .ChooseFile {
+            ..
+        } | .Settle | .Screenshot { .. } | .Mark { .. } | .ResizeWindow { .. } | .Quit => return false
+    }
+    if native is .None { return false }
+    if begins { k.report_error("a menu or a dialog is open: see the tree, and answer it with pick or choose") }
+    true
+}
+/// Whether what is open takes this answer.
+priv fn DevTools.can_answer(mut k: DevTools, native: Option<ui.Native>, choice: u32, path: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let why = match native {
+        .None => "no menu or dialog is open"
+        .Some(n) => if path.is_empty() {
+            if dev_tools.tree.can_pick(n, choice) { return true }
+            "there is no $choice to pick, see the tree"
+        } else if n is .Files { save, .. } {
+            if !path.starts_with("/") { "a file dialog needs the whole path" }
+            else if !save && !(std.sys.Fs.exists(path) ?? {
+                k.report_error("nobody can look at $path")
+                return false
+            }) {
+                "there is no $path"
+            }
+            else { return true }
+        } else if n is .Photos { .. } {
+            if !path.starts_with("/") { "the photo picker needs the whole path of an image" } else { return true }
+        } else { "what is open is no file dialog" }
+    }
+    k.report_error(why)
+    false
+}
+
+priv fn post(host: u64, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } {
+    let _ = ui.WindowHost.post_event(host, kind.to_u64(), mods.to_u64(), a.to_i64(), b.to_i64())
+}
+
+/// Sends every event that is due. Gives how many milliseconds the next one is away.
+fn run_due_steps<Msg>(mut k: DevTools, mut sh: ui.Window, mut w: ui.Scene<Msg>) -> u64
+    needs { ui.WindowHost, ui.ProbeHost, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let posted = false
+    while k.next_step < k.steps.len() {
+        let now = ui.ProbeHost.clock()
+        let due = k.start_ns + k.steps[k.next_step].at_ms * NS_PER_MS
+        if now < due { return if posted { 0 } else { (due - now) / NS_PER_MS } }
+        let side = k.steps[k.next_step].is_side_window
+        // A window that an earlier step opened comes with the next turn.
+        if side && posted { return 0 }
+        if side && k.side_window is .None {
+            k.report_error("there is no window beside the main one")
+            k.next_step += 1
+            continue
+        }
+        let host = if side && k.side_window is .Some(o) { o.host } else { sh.host_handle() }
+        let act = k.steps[k.next_step].action
+        let native: Option<ui.Native> = if side && k.side_window is .Some(o) { o.native.clone() } else { w.native() }
+        // What an earlier step opened, and what is open, come with the next turn.
+        if k.headless.is_on && posted && act is .PickMenuItem { .. } | .ChooseFile { .. } { return 0 }
+        if k.is_blocked(act, native) {
+            k.next_step += 1
+            continue
+        }
+        match act {
+            .Event { kind, mods, a, b } => {
+                if kind == ui.engine.EV_TEXT && !side && k.headless.is_on && w.focused().is_none() {
+                    k.report_error("nothing has the keyboard, so nobody hears the text")
+                }
+                post(host, kind, mods, a, b)
+                posted = true
+            }
+            .PressLabel { label, down } => {
+                if down {
+                    // What earlier events change must be on screen before a name is looked up.
+                    if posted { return 0 }
+                    let place: Result<ui.Rect, str> = if !side {
+                        k.locate(w, label)
+                    } else if k.side_window is .Some(o) && o.target is .Some(at) {
+                        at.clone()
+                    } else {
+                        // The other window has yet to look for it.
+                        return 0
+                    }
+                    k.pointer = .None
+                    match move place {
+                        .Ok(r) => k.pointer = .Some((r.x + r.w / 2.0, r.y + r.h / 2.0))
+                        .Err(why) => k.report_error(why)
+                    }
+                }
+                if k.pointer is .Some(at) {
+                    let (x, y) = ((at.0 * 16.0).to_i32(), (at.1 * 16.0).to_i32())
+                    if down { post(host, ui.engine.EV_MOVE, 0, x, y) }
+                    post(host, if down { ui.engine.EV_DOWN } else { ui.engine.EV_UP }, 0, x, y)
+                    posted = true
+                }
+            }
+            .PickMenuItem { item } if k.headless.is_on => {
+                if k.can_answer(native, item, "") {
+                    if side { k.side_answer = .Some((item, [])) } else { w.answer_native(host, item, []) }
+                    posted = true
+                }
+            }
+            .ChooseFile { path } => {
+                if !k.headless.is_on {
+                    k.report_error("only an app without a window takes choose")
+                } else if k.can_answer(native, 0, path) {
+                    if side {
+                        k.side_answer = .Some((1, [path.clone()]))
+                    } else { w.answer_native(host, 1, [path.clone()]) }
+                    posted = true
+                }
+            }
+            .PickMenuItem { item } => {
+                let _ = ui.WindowHost.pick_menu_item(host, item.to_u64())
+                posted = true
+            }
+            .Settle => {
+                if posted { return 0 }
+                if !can_finish_wait(mut k, now) { return 20 }
+                let n = k.parts.len()
+                if n > 0 && !k.is_settled { k.parts[n - 1].is_settled = false }
+                k.start_ns += now - k.settle_start_ns
+                k.settle_start_ns = 0
+            }
+            .Screenshot { name } => {
+                if posted { return 0 }
+                let file = name.clone()
+                if k.pictures.is_on {
+                    k.pictures.check_picture(sh, w.rect_of(k.picture_part), file, w.slab.v.look.dark)
+                } else if k.headless.is_on {
+                    capture_headless(mut k, host, file, w.slab.v.look.dark)
+                } else { capture_window(mut k, host, file) }
+            }
+            .Mark { name } => {
+                if posted { return 0 }
+                let ran = ui.ProbeHost.instructions()
+                k.parts.push(dev_tools.report.Part {
+                    name: name.clone(), from: ui.ProbeHost.count(), began: now, rested: now
+                    ran_before: ran, ran
+                })
+            }
+            .ResizeWindow { w, h } => {
+                ui.WindowHost.set_logical_size(host, w, h)
+                // A window has a least size, and AppKit keeps it on its screen.
+                let is = ui.ProbeHost.content_size(host)
+                let (is_w, is_h) = if k.headless.is_on { (w, h) } else {
+                    ((is >> 32).to_u32(), (is & 0xFFFF_FFFF).to_u32())
+                }
+                if (is_w, is_h) != (w, h) {
+                    print_error("replay: the window can't be $w by $h here, so it is $is_w by $is_h")
+                }
+                post(host, ui.engine.EV_RESIZE, 0, is_w.to_i32() * 16, is_h.to_i32() * 16)
+                posted = true
+            }
+            .Quit => {
+                let _ = sh.post_event(ui.engine.EV_QUIT, ui.QUIT_APP, 0, 0)
+                posted = true
+            }
+        }
+        k.next_step += 1
+    }
+    if posted { 0 } else { SLEEP_MS }
+}
+
+fn DevTools.start_steps(mut k: DevTools, move steps: Vec<dev_tools.script.Step>, now_ns: u64) {
+    k.steps = move steps
+    k.next_step = 0
+    k.start_ns = now_ns
+    k.settle_start_ns = 0
+    k.last_change_ns = 0
+    k.is_running = true
+}

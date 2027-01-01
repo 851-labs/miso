@@ -1,0 +1,158 @@
+/// `./b pictures`: what a gallery draws, compared with the pictures that were approved. The window has no screen
+/// and its clock moves by the same step in every turn, so the same code gives the same pixels.
+namespace dev_tools.pictures
+
+/// What is new or changed goes here.
+priv const OUTPUT_FOLDER: str = "build/pictures"
+
+/// The clock moves this far between two turns. More than a spinner waits for its next step
+/// (`ui.engine.FADE_STEP_NS`), so that every turn draws it, and a picture never shows the step before.
+priv const FRAME_NS: u64 = 50 * dev_tools.tools.NS_PER_MS
+/// Every picture starts at a multiple of this, so that what never rests looks the same whatever came before it:
+/// spinners and the like turn a whole number of times in it, at 0.7, 0.8, 0.9, 1.1, 1.2, 1.4 or 1.6 s and many more.
+priv const PICTURE_INTERVAL_NS: u64 = 27_720_000 * dev_tools.tools.NS_PER_MS
+/// How long after that it is taken. Pages have come to rest by then, and what never does is always as far.
+priv const CAPTURE_DELAY_NS: u64 = 2000 * dev_tools.tools.NS_PER_MS
+
+/// The pictures of one app. `app` is its folder in apps/.
+pub struct PictureCheck {
+    /// Pictures are what this run is for.
+    pub is_on: bool = false
+    priv app: str = ""
+    pub should_approve: bool = false
+    /// All of them are wanted, so one without a page is out of date.
+    priv covers_all: bool = false
+    priv clock_ns: u64 = PICTURE_INTERVAL_NS
+    priv unchanged_count: u64 = 0
+    priv new_names: Vec<str> = []
+    priv changed_count: u64 = 0
+    /// Approved ones without a page.
+    priv removed_count: u64 = 0
+    /// Pages that drew nothing, which nobody can approve, and pictures that can't be read, saved or removed.
+    priv failure_count: u64 = 0
+}
+
+/// Which pages a run goes through.
+@derive(Copy, Eq) pub enum Pages { Every, Named }
+
+/// Approved pictures are part of the repository, each in the folder of its app.
+priv fn PictureCheck.approved_folder(a: PictureCheck) -> str { "apps/${a.app}/pictures" }
+
+fn PictureCheck.none() -> PictureCheck { PictureCheck {} }
+pub fn PictureCheck.new(app: str, pages: Pages, approve: bool) -> PictureCheck {
+    PictureCheck { is_on: true, app: app.clone(), covers_all: pages is .Every, should_approve: approve }
+}
+
+/// Stops the clock where the first picture starts. Before the window opens.
+pub fn PictureCheck.begin(a: PictureCheck) needs { ui.ProbeHost } { ui.ProbeHost.stop_clock(a.clock_ns) }
+
+/// The refresh of the screen that isn't there.
+fn PictureCheck.advance_clock(mut a: PictureCheck, sh: ui.Window) needs { ui.WindowHost, ui.ProbeHost } {
+    a.clock_ns += FRAME_NS
+    a.refresh(sh)
+}
+priv fn PictureCheck.refresh(a: PictureCheck, sh: ui.Window) needs { ui.WindowHost, ui.ProbeHost } {
+    ui.ProbeHost.stop_clock(a.clock_ns)
+    let _ = ui.WindowHost.post_event(sh.host_handle(), ui.engine.EV_TICK.to_u64(), 0, 0, 0)
+}
+
+priv fn PictureCheck.save(mut a: PictureCheck, path: str, p: dev_tools.png.Image) needs { std.sys.Fs, std.sys.Stdio } {
+    let made = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write(path, dev_tools.png.encode(p))?
+    }
+    if made is .Err(_) { a.report_failure(path, "written") }
+}
+priv fn PictureCheck.discard(mut a: PictureCheck, path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let gone = try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
+    if gone is .Err(_) { a.report_failure(path, "removed") }
+}
+/// Without this the run would pass, and nobody would look.
+priv fn PictureCheck.report_failure(mut a: PictureCheck, path: str, what: str) needs { std.sys.Stdio } {
+    a.failure_count += 1
+    dev_tools.tools.print("FAILED   $path can't be $what\n")
+}
+
+fn PictureCheck.is_capture_due(a: PictureCheck) -> bool { a.clock_ns % PICTURE_INTERVAL_NS >= CAPTURE_DELAY_NS }
+
+/// Compares the part of the window that `part` covers with the approved picture called `name`.
+fn PictureCheck.check_picture(mut a: PictureCheck, sh: ui.Window, part: Option<ui.Rect>, name: str, dark: bool)
+    needs { ui.WindowHost, ui.ProbeHost, std.sys.Fs, std.sys.Stdio } {
+    let new = if part is .Some(_) { read_window(sh.host_handle(), part, dark) } else { dev_tools.png.Image {} }
+    trim_bottom(mut new)
+    if new.pixels.is_empty() {
+        a.failure_count += 1
+        dev_tools.tools.print("FAILED   ${a.app}/$name: nothing was drawn\n")
+    } else { a.compare(name, new) }
+    // The next one starts like the first.
+    a.clock_ns = (a.clock_ns / PICTURE_INTERVAL_NS + 1) * PICTURE_INTERVAL_NS
+    a.refresh(sh)
+}
+
+fn PictureCheck.compare(mut a: PictureCheck, name: str, new: dev_tools.png.Image) needs { std.sys.Fs, std.sys.Stdio } {
+    let id = "${a.app}/$name"
+    let approved = "${a.approved_folder()}/$name.png"
+    let out = "$OUTPUT_FOLDER/$id.png"
+    let both = "$OUTPUT_FOLDER/$id.diff.png"
+    a.discard(out)
+    a.discard(both)
+    let is_there = std.sys.Fs.exists(approved) ?? {
+        a.report_failure(approved, "read")
+        return
+    }
+    if !is_there {
+        a.new_names.push(name.clone())
+        a.save(if a.should_approve { approved } else { out }, new)
+        return
+    }
+    let old = try { dev_tools.png.decode(std.sys.Fs.read(approved)?)? } catch {
+        dev_tools.png.DecodeError { reason: why } => {
+            dev_tools.tools.print("$approved: $why\n"); dev_tools.png.Image {}
+        }
+        std.sys.IoError { .. } => { dev_tools.tools.print("$approved: can't be read\n"); dev_tools.png.Image {} }
+    }
+    let .Some(what) = difference(old, new) else { a.unchanged_count += 1; return }
+    a.changed_count += 1
+    if a.should_approve {
+        a.save(approved, new)
+        dev_tools.tools.print("approved $id: $what\n")
+        return
+    }
+    a.save(out, new)
+    a.save(both, side_by_side(old, new))
+    dev_tools.tools.print("CHANGED  $id: $what, see $both\n")
+}
+
+/// Prints what is left to say, `known` being the pages that there are. Gives the exit code of the app.
+pub fn PictureCheck.finish(mut a: PictureCheck, known: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !a.new_names.is_empty() {
+        let names = std.text.join(a.new_names, " ")
+        let what = if a.should_approve { "approved, new" } else { "not approved yet, see $OUTPUT_FOLDER/${a.app}" }
+        dev_tools.tools.print("${a.app}: ${a.new_names.len()} $what: $names\n")
+    }
+    if a.covers_all {
+        for name in a.approved() {
+            let page = name[0..std.text.rfind(name, "-") catch { std.NotFound {} => name.len }]
+            if known.contains(page) { continue }
+            if a.should_approve { a.discard("${a.approved_folder()}/$name.png") } else { a.removed_count += 1 }
+            dev_tools.tools.print("${if a.should_approve { "removed " } else { "GONE    " }} ${a.app}/$name\n")
+        }
+    }
+    dev_tools.tools.print(
+        "${a.app}: ${a.unchanged_count} the same, ${a.changed_count} changed, ${a.new_names.len()} new\n"
+    )
+    let bad = a.failure_count + a.removed_count + if a.should_approve { 0 } else { a.changed_count }
+    if bad == 0 { 0 } else { 1 }
+}
+/// The names of the approved pictures.
+priv fn PictureCheck.approved(mut a: PictureCheck) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let folder = a.approved_folder()
+    let found = try { if std.sys.Fs.exists(folder)? { std.sys.Fs.list(folder)? } else { [] } }
+    match found {
+        .Ok(all) => [e.name[0..e.name.len - 4].clone() for e in all if e.name.ends_with(".png")]
+        .Err(_) => {
+            a.report_failure(folder, "read")
+            []
+        }
+    }
+}

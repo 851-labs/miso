@@ -50,13 +50,14 @@ The [window loop](STRUCTURE.md) still uses `State`, `Msg`, `on`, `draw` and `Out
 
 1. For an asynchronous write, return a `core.RequestId` immediately. The caller remembers the ID. Even refusal needs an answer with that ID.
 2. Give one owner responsibility for taking messages and routing each to the interested parts. A worker may wake the loop later. An in-memory implementation can have a reply ready in the same turn. `Settings.select_project` records the selection without calling a service. `Settings.take_updates` starts the latest watch before draining replies. Both delivery paths go through `take_settings_message` in [Code](../apps/code/client/settings/settings.blood) and [Text](../apps/text/client/settings/files.blood).
-3. Check the destination and the request ID before applying a reply. [`File.on_update`](../pkg/settings/file.blood) keeps confirmed disk text for rollback while the newest save owns the error. A change observed on disk can arrive without a request ID.
+3. Keep one [`core.RequestIds`](../pkg/core/core.blood) per connection or simulated world. Use `next()` when sending a numbered request. Zero is reserved for control messages. Check the destination and the request ID before applying a reply. [`File.on_update`](../pkg/settings/file.blood) keeps confirmed disk text for rollback while the newest save owns the error. A change observed on disk can arrive without a request ID.
 4. When a part closes, stop its watches and cancel work that belongs only to it. Keep draining the shared queue so other parts still receive their replies.
 
 ## Test the promises
 
 - Test decisions directly with values. Include boundaries such as a deadline, a second edit before the first answer, and a project switch.
 - Run the same contract against implementations that promise the same behavior. Compare typed results, request IDs and state after failure. For example, replacing settings with stale expected text must produce `ChangedOnDisk` and leave the newer file intact. See the [settings contract](../pkg/settings/contract_tests.blood) and [project contract](../apps/text/protocol/project/samples/contract_tests.blood).
+- Reuse the production request type when a test delays replies. The [delayed project](../apps/text/client/tests/delayed_project_tests.blood) holds the actual requests and lets a test choose when to deliver the next one.
 - Keep implementation details in separate tests. A scripted shell can test how a window handles an exit. A test of process termination needs a real process and `@tag("live")`. The tag follows the resources a test uses, regardless of its folder. Run `./b test pkg/settings` for ordinary tests and `./b test pkg/settings --live` for the disk tests.
 
 ## Own the lifetime
@@ -100,7 +101,7 @@ For a list, publish the whole state once and then typed changes. `miso_code.prot
 | `miso_text.protocol.source_control.RepositoryReader` | what differs between the last commit, the index and the disk, the commits, the files of one, and both versions of a file. It only reads, and runs nothing that the repository names | the branch and the changed files, commits, two contents, or why not. `RepositoryInbox` has them |
 | `miso_text.protocol.source_control.RepositoryWriter` | stage, unstage, discard into the Trash, commit, push, make a repository. Nothing ends or replaces a write, and they go in their order | done, or why not |
 | `shell.Shell` | start a program in a terminal, type into it, close it, for shells that end with their app | what it writes, and its end |
-| `shell.sessions.Sessions` | the same for shells that go on without a window, by groups | the messages of their server, with the screen of each |
+| `shell.sessions.Sessions` | send commands to shells that can outlive the window and subscribe to groups | `shell.sessions.SessionEvents` lets the window loop drain all groups and route their screens and events |
 | `fs.clipboard.Clipboard` | copy files or inspect the clipboard | whether files are available, their paths and a change count |
 | `miso_code.protocol.chats.ChatService` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 

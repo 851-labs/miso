@@ -34,9 +34,13 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
 
+Pass a filename or a folder to `./b tree`. A source file shows the package that owns it. For example, `./b tree apps/code/client/settings/window.blood --deps` shows the dependencies of the client. A folder also lists any nested packages.
+
 Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows the declared services, the workspace layers that implement them and the `provide` sites for each layer. Each result includes a path and line number. To find functions that need a service, use its name instead, as in `./b tree text --effects SettingsWriter`.
 
-The folder limits the functions shown. Layers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
+To see the services a layer provides and the ones it needs itself, run `./b tree pkg/settings --effects NativeSettingsFiles`. You can also ask about a bundle with `./b tree text --effects WindowServices`.
+
+The path limits the functions shown. Layers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
 `./b test pkg/fs/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `fs.disk.MacWatchCalls(.Polling)`, which looks by itself.
 
@@ -91,7 +95,7 @@ Main takes only pull requests. `./b ship` makes one of the commits of your workt
 
 Before each push, `.githooks/pre-push` runs the checks locally. Any command of `./b` tells Git where the hook is. The hook runs `./b style --text`, `./b check`, then `./b style` alongside the selected tests. They share a test folder and stop at the first failure.
 
-The hook picks ordinary tests beside changed files and in the adjacent `tests` folder. Under `pkg` it also looks in each enclosing folder up to and including the first one with a `package.blood`. To preview that selection, try `sh scripts/tool.sh test_all --select pkg/kit/controls/fields/find_bar.blood`.
+The hook picks ordinary tests beside each changed file and in the adjacent `tests` folder. In `apps` and `tools`, if neither has ordinary tests, it tries each parent until it finds some. Under `pkg` it includes all those parents. Both searches stop at the first `package.blood` after including its folder. To preview that selection, try `sh scripts/tool.sh test_all --select pkg/kit/controls/fields/find_bar.blood`.
 
 When more than 40 Blood files change, run the affected ordinary tests yourself before shipping. The hook skips that step for large changes. The live tests in `scripts/live-before-push.txt` still run when those folders change.
 
@@ -197,7 +201,7 @@ Menus, alerts and file dialogs of macOS don't open. The tree shows what they wou
 
 What it can't show or do: the title bar, the menu bar and its shortcuts that macOS handles itself, input methods, dragging files in, and VoiceOver. The clipboard is the app's own and starts empty. Pictures don't have what macOS draws. Links and Reveal in Finder do nothing, and Pixelbook's Benchmarks page needs a window. What Miso Text deletes goes to `trash` in its `--data` folder and not to the person's Trash. Undo brings it back while the app runs. After that the folder is gone, unless `--data` named it.
 
-The app listens on a socket in `miso-drive` in the person's folder for temporary files, which nobody else can open. `pkg/dev_tools/drive.blood` has the requests. A bench without a window doesn’t wait for pictures, unless its script has a `shot`: like in a window, they come some frames later. Everything else without a window waits, so captures are complete. In the report of `--headless --bench` a timer makes the gaps, and nothing was shown. Compare its CPU times only with those of other headless runs.
+The app listens on a socket in `miso-drive` in the person's folder for temporary files, which nobody else can open. `pkg/dev_tools/drive/requests.blood` has the requests. A bench without a window doesn’t wait for pictures, unless its script has a `shot`: like in a window, they come some frames later. Everything else without a window waits, so captures are complete. In the report of `--headless --bench` a timer makes the gaps, and nothing was shown. Compare its CPU times only with those of other headless runs.
 
 ## Pictures
 
@@ -215,7 +219,7 @@ When the HUD is off, the hooks in the engine are one branch each. `./b pixelbook
 
 ## Replays
 
-One line is a time in seconds and an action. The start of `pkg/dev_tools/script.blood` lists them. `press Send` clicks what VoiceOver calls "Send", so a replay survives a new layout. `side press Accounts` does it in the window beside the main one, and `side shot NAME` captures that window. `shot NAME` stops the app's clock while it captures, which gives sharp pictures from the middle of an animation. It captures twice and keeps the second picture, because macOS brings a covered window up to date only when somebody looks at it. `scripts/shot.sh` does the same.
+One line is a time in seconds and an action. The start of `pkg/dev_tools/drive/script.blood` lists them. `press Send` clicks what VoiceOver calls "Send", so a replay survives a new layout. `side press Accounts` does it in the window beside the main one, and `side shot NAME` captures that window. `shot NAME` stops the app's clock while it captures, which gives sharp pictures from the middle of an animation. It captures twice and keeps the second picture, because macOS brings a covered window up to date only when somebody looks at it. `scripts/shot.sh` does the same.
 
 `--bench` plays the script of its section in the `bench` folder of the app. Pixelbook scrolls through its whole page when no section is named. The script stops after 14 s, also when it still waits for a page to settle. The report then says `cut_short`. With the rest around it, a bench window is gone after about 20 s.
 

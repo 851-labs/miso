@@ -1,0 +1,220 @@
+/// Model requests over standard input and the OpenCode HTTP server.
+namespace miso_code.server.harness.discovery
+
+priv const MODELS_TIMEOUT_MS: u64 = 15_000
+/// How long a program that gave its models may take to end by itself. It is a moment.
+priv const QUERY_EXIT_TIMEOUT_MS: u64 = 5_000
+/// Nobody asked for this start, so mise must not download anything for it.
+priv const MISE_OFFLINE: str = "MISE_OFFLINE=1"
+priv const READ_TIMEOUT_NS: u64 = 200_000_000
+priv const QUIET_BEFORE_DONE_NS: u64 = 700_000_000
+
+/// What a program said until it was stopped, or ended by itself.
+priv struct ProgramOutput {
+    /// The first line in JSON is its answer: only what a person should read is in other words.
+    has_answered: bool = false
+    has_ended: bool = false
+    /// All that isn't JSON.
+    words: str = ""
+}
+priv fn ProgramOutput.start(o: ProgramOutput) -> HarnessStart {
+    if o.has_answered { return .Answered }
+    if o.has_ended && !asks_for_sign_in(o.words) { .Failed(o.words.clone()) } else { .Unknown }
+}
+priv fn asks_for_sign_in(words: str) -> bool {
+    let low = std.text.ascii_lower_str(words)
+    let signs: Vec<str> = [
+        "log in", "login", "logged in", "sign in", "signed in", "api key", "credential", "unauthorized", "authenticat"
+    ]
+    signs.any({ sign => low.contains(sign) })
+}
+priv fn ProgramOutput.read_line(mut o: ProgramOutput, line: str) {
+    if line.starts_with("{") && (try std.json.Doc.parse(line)) is .Ok(_) { o.has_answered = true } else {
+        o.words.push(line)
+        o.words.push("\n")
+    }
+}
+/// A query owns its child and unread bytes until the caller closes it.
+priv linear struct ModelQuery {
+    child: std.sys.IoChild
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    output: ProgramOutput = ProgramOutput {}
+    deadline_ms: u64
+}
+priv struct QueryOptions { password: str = "" }
+priv fn UserEnvironment.start_query(
+    h: UserEnvironment, program: str, args: Vec<str>, env: [str], opts: QueryOptions = QueryOptions {}
+) -> Result<ModelQuery, std.sys.IoError> needs { std.sys.Process, std.sys.Clock } {
+    let all = [e.clone() for e in env]
+    all.push(MISE_OFFLINE.clone())
+    if !opts.password.is_empty() { miso_code.server.harness.opencode.http.set_password(mut all, opts.password) }
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = h.folder.clone()
+    cmd.env = .Some(move all)
+    let how = std.sys.SpawnOptions { stderr: .Capture, detached: true, ..std.sys.SpawnOptions.piped() }
+    match move (try std.sys.spawn_io(cmd, how)) {
+        .Ok(child) => .Ok(ModelQuery { child: move child, deadline_ms: worker.now_ms() + MODELS_TIMEOUT_MS })
+        .Err(e) => .Err(e)
+    }
+}
+priv fn ModelQuery.read(mut q: ModelQuery) -> Vec<(str, u64)> needs { std.sys.Clock } {
+    match try q.child.read_stdout_within(mut q.pending, READ_TIMEOUT_NS) {
+        .Ok(n) => q.output.has_ended = n == 0
+        .Err(e) => if e.kind != .TimedOut { q.output.has_ended = true }
+    }
+    let lines = miso_code.server.harness.io.take_lines(mut q.pending)
+    for (line, _) in lines { q.output.read_line(line) }
+    if q.output.has_ended {
+        let errors = std.bytes.Bytes.new()
+        // A descendant can keep stderr open and writing after the program exits.
+        while worker.now_ms() < q.deadline_ms && (try q.child.read_stderr_within(mut errors, READ_TIMEOUT_NS)) is .Ok(n)
+            && n > 0 {}
+        q.output.words.push(std.text.from_utf8_lossy(errors.view_of()))
+    }
+    move lines
+}
+priv fn ModelQuery.close(move q: ModelQuery) -> HarnessStart needs { std.sys.Process } {
+    let ModelQuery { child, output, .. } = move q
+    std.sys.IoChild.abort(move child)
+    output.start()
+}
+/// Closing stdin gives a program time to finish renewing the person's sign-in.
+priv fn ModelQuery.finish_input(move q: ModelQuery) -> HarnessStart needs { std.sys.Process, std.sys.Clock } {
+    let q = move q
+    q.child.close_stdin()
+    let exit_deadline_ms = worker.now_ms() + QUERY_EXIT_TIMEOUT_MS
+    // Output after the answer cannot change the result of the query.
+    while !q.output.has_ended && worker.now_ms() < exit_deadline_ms {
+        match try q.child.read_stdout_within(mut q.pending, READ_TIMEOUT_NS) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if e.kind != .TimedOut { break }
+        }
+        q.pending.clear()
+    }
+    ModelQuery.close(move q)
+}
+
+/// Asks a program over its input, and gives the first `count` of its lines that answer. Fewer if it takes too long.
+priv fn UserEnvironment.query_program(
+    h: UserEnvironment, program: str, args: Vec<str>, env: [str], request: str, count: u64, is_response: (str) -> bool
+) -> (Vec<str>, HarnessStart) needs { std.sys.Process, std.sys.Clock } {
+    let q = match move h.start_query(program, args, env) {
+        .Ok(query) => move query, .Err(e) => return ([], .Failed("$e"))
+    }
+    let q = move q
+    // One that doesn't listen doesn't answer either.
+    let _ = try q.child.write_all(request)
+    let out: Vec<str> = []
+    while !q.output.has_ended && worker.now_ms() < q.deadline_ms && out.len() < count {
+        for (line, _) in q.read() { if is_response(line) { out.push(line.clone()) } }
+    }
+    (out, ModelQuery.finish_input(move q))
+}
+/// Asks Codex for its models. Without an answer there are none to choose from, and it still works with its own choice.
+fn UserEnvironment.codex_models(
+    h: UserEnvironment, program: str, env: [str]
+) -> (miso_code.server.harness.io.ModelList, HarnessStart) needs { std.sys.Process, std.sys.Clock } {
+    let request = miso_code.server.harness.codex.models_request()
+    let count = miso_code.server.harness.codex.MODELS_RESPONSES
+    let args = miso_code.server.harness.codex.models_args()
+    let (lines, start) = h.query_program(
+        program, args, env, request, count, { l => miso_code.server.harness.codex.is_models_response(l) }
+    )
+    (miso_code.server.harness.codex.models(lines), start)
+}
+/// Asks Claude Code for its models. Without an answer there are its names that always work.
+fn UserEnvironment.claude_models(
+    h: UserEnvironment, program: str, env: [str]
+) -> (miso_code.server.harness.io.ModelList, HarnessStart) needs { std.sys.Process, std.sys.Clock } {
+    let (args, request) = (
+        miso_code.server.harness.claude.models_args(), miso_code.server.harness.claude.models_request()
+    )
+    let (lines, start) = h.query_program(
+        program, args, env, request, 1, { l => miso_code.server.harness.claude.models(l) is .Some(_) }
+    )
+    for l in lines {
+        if miso_code.server.harness.claude.models(l) is .Some(all) && !all.models.is_empty() { return (all, start) }
+    }
+    (miso_code.server.harness.io.ModelList { models: miso_code.server.harness.claude.fallback_models() }, start)
+}
+/// Asks Antigravity for its models. Without a sign-in it has none.
+fn UserEnvironment.antigravity_models(
+    h: UserEnvironment, program: str, env: [str]
+) -> (miso_code.server.harness.io.ModelList, HarnessStart) needs { std.sys.Process, std.sys.Clock } {
+    let all = [e.clone() for e in env]
+    all.push(miso_code.server.harness.acp.NO_ANTIGRAVITY_UPDATE.clone())
+    let (lines, start) = h.query_program(
+        program, miso_code.server.harness.acp.antigravity_models_args(), all, "", 1
+        { l => miso_code.server.harness.acp.is_antigravity_models_response(l) }
+    )
+    if lines.is_empty() { return (miso_code.server.harness.io.ModelList {}, start) }
+    (miso_code.server.harness.acp.read_antigravity_models(lines[0]), start)
+}
+/// Asks Grok for its models. Without a sign-in it has none.
+fn UserEnvironment.grok_models(
+    h: UserEnvironment, program: str, env: [str]
+) -> (miso_code.server.harness.io.ModelList, HarnessStart) needs { std.sys.Process, std.sys.Clock } {
+    let all = [e.clone() for e in env]
+    all.push(miso_code.server.harness.acp.NO_GROK_UPDATE.clone())
+    let (lines, start) = h.query_program(
+        program, miso_code.server.harness.acp.grok_models_args(), all
+        miso_code.server.harness.acp.grok_models_request(), 1
+        { l => miso_code.server.harness.acp.is_grok_models_response(l) }
+    )
+    if lines.is_empty() { return (miso_code.server.harness.io.ModelList {}, start) }
+    (miso_code.server.harness.acp.read_grok_models(lines[0]), start)
+}
+/// Asks OpenCode for the models that the person can use with it. That needs its server, for a moment.
+fn UserEnvironment.opencode_models(
+    h: UserEnvironment, program: str, env: [str]
+) -> (Vec<miso_code.protocol.chats.Model>, HarnessStart)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let password = miso_code.server.harness.opencode.http.new_password() ?? return ([], .Unknown)
+    let args = miso_code.server.harness.opencode.args()
+    let q = match move h.start_query(program, args, env, password: password.clone()) {
+        .Ok(query) => move query, .Err(e) => return ([], .Failed("$e"))
+    }
+    let q = move q
+    let opencode_server: Option<miso_code.server.harness.opencode.http.OpenCodeServer> = .None
+    while worker.now_ms() < q.deadline_ms && opencode_server is .None && !q.output.has_ended {
+        for (line, _) in q.read() {
+            if miso_code.server.harness.opencode.http.parse_server_port(line) is .Some(port) {
+                opencode_server = .Some(
+                    miso_code.server.harness.opencode.http.OpenCodeServer { port, password: password.clone() }
+                )
+            }
+        }
+    }
+    let models: Vec<miso_code.protocol.chats.Model> = []
+    // At first it knows none, and then more than the person can use, so two answers have to be the same. Without them
+    // it works with its own choice.
+    let last = ""
+    while worker.now_ms() < q.deadline_ms && opencode_server is .Some(there) && models.is_empty() {
+        let response = (try there.send(miso_code.server.harness.opencode.models_request())).ok() ?? break
+        if response.body == last { models = miso_code.server.harness.opencode.models(response.body) }
+        last = response.body
+        // Nothing is said here, so this only waits.
+        let _ = try q.child.read_stdout_within(mut q.pending, QUIET_BEFORE_DONE_NS)
+    }
+    (models, ModelQuery.close(move q))
+}
+
+priv fn start_of(lines: [str], has_ended: bool) -> HarnessStart {
+    let o = ProgramOutput { has_ended }
+    for line in lines { o.read_line(line) }
+    o.start()
+}
+test "a harness doesn't start if it ends without an answer" {
+    assert start_of(["thread 'main' panicked"], true) == .Failed("thread 'main' panicked\n")
+    assert start_of([], true) == .Failed("")
+    // It said something that isn't an answer, and may still be at it.
+    assert start_of(["Migrating the database"], false) == .Unknown && start_of([], false) == .Unknown
+    assert start_of(["Hello", "{\"id\":\"hello\",\"result\":{}}"], true) == .Answered
+}
+test "a harness without a sign-in isn't one that doesn't start" {
+    for words in ["Invalid API key · Please run /login", "Error: Not logged in", "401 Unauthorized"] {
+        assert start_of([words.clone()], true) == .Unknown
+    }
+    assert start_of(["{\"id\":4,\"error\":{\"message\":\"Not logged in\"}}"], false) == .Answered
+}

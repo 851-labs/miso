@@ -1,0 +1,101 @@
+/// Process one request at a time and reply after its last step has taken effect.
+namespace dev_tools.tools
+
+/// An app that was told to stop may finish what it does for this long.
+priv const MAX_STOP_NS: u64 = 3000 * NS_PER_MS
+
+/// Prepares an app without a window, before that window opens. It copies and pastes on a clipboard of its own, and
+/// listens in a folder of `temp_folder` if it has a name. Gives what is wrong, if anything is.
+pub fn DevTools.open_headless(k: DevTools, temporary: str) -> Option<str>
+    needs { ui.PrivateBoard, ui.ProbeHost, dev_tools.drive.Socket } {
+    if !k.headless.is_on { return .None }
+    if k.can_skip_waiting() { ui.ProbeHost.late_pictures(1) }
+    // A kind that nothing pastes, so the clipboard is empty.
+    let _ = ui.PrivateBoard.put(b"com.dylanplayer.miso.nothing", [], 0)
+    if k.drive_name.is_empty() { .None } else { dev_tools.drive.listen(k.drive_name, temporary) }
+}
+/// Gives back what `open_headless` took, if it took anything.
+pub fn close_headless() needs { ui.PrivateBoard, dev_tools.drive.Socket } {
+    let _ = ui.PrivateBoard.put([], [], 0)
+    dev_tools.drive.Socket.close()
+}
+
+/// Adds the tree of one window to the answer.
+fn DevTools.describe<Msg>(mut k: DevTools, name: str, w: ui.Scene<Msg>, form: dev_tools.drive.TreeForm) {
+    let all = w.outline()
+    let waits = if w.native() is .Some(n) { dev_tools.tree.dialog_text(n) } else { "" }
+    let (wide, high) = (w.vp().w.to_u64(), w.vp().h.to_u64())
+    let moving = w.wants_frame_now() || k.is_waiting
+    k.trees.push(if form is .Json {
+        let head = "\"window\": \"$name\", \"size\": [$wide, $high], \"moving\": $moving"
+        let elements = dev_tools.tree.json(all, mut k.numbers)
+        "{$head, \"waiting\": ${std.json.encode<str>(waits)}, \"elements\": $elements}"
+    } else {
+        "window $name ${wide}x$high${if moving {
+            ", still moving"
+        } else { "" }}\n$waits${dev_tools.tree.text(all, mut k.numbers, form is .Full)}"
+    })
+}
+
+@derive(Copy) enum PendingReply { Tree(dev_tools.drive.TreeForm), Wait, Run }
+
+/// A tree is ready after the other windows have had their turn. Other requests must finish their replay.
+fn DevTools.has_reply(k: DevTools) -> bool {
+    k.pending_reply is .Some(.Tree(_)) || k.pending_reply is .Some(_) && k.is_picture_done()
+}
+
+priv fn DevTools.send_reply(mut k: DevTools, job: PendingReply) needs { dev_tools.drive.Socket } {
+    if job is .Tree(form) {
+        if form is .Json { dev_tools.drive.send_text("", ", \"windows\": [${std.text.join(k.trees, ", ")}]") }
+        else { dev_tools.drive.send_text(std.text.join(k.trees, "\n")) }
+        return
+    }
+    k.is_running = false
+    if !k.errors.is_empty() { dev_tools.drive.send_error(std.text.join(k.errors, "; ")) }
+    else if job is .Wait && !k.is_settled {
+        dev_tools.drive.send_error("still busy after ${MAX_WAIT_NS / NS_PER_MS / 1000} s")
+    }
+    else {
+        if !k.is_settled { k.notes.push("still moving after ${MAX_SETTLE_NS / NS_PER_MS / 1000} s") }
+        dev_tools.drive.send_text(std.text.join(k.notes, "\n"))
+    }
+}
+
+/// Answers the request that is done, and starts on the next one.
+fn DevTools.answer_requests<Msg>(mut k: DevTools, mut sh: ui.Window, w: ui.Scene<Msg>)
+    needs { ui.WindowHost, ui.ProbeHost, dev_tools.drive.Socket, std.sys.Process, std.sys.Stdio } {
+    let now = ui.ProbeHost.clock()
+    if k.stop_requested_ns != 0 {
+        if now - k.stop_requested_ns < MAX_STOP_NS { return }
+        print_error("drive: the app wanted an answer before it stops, so it ended without one")
+        dev_tools.drive.Socket.close()
+        std.sys.Process.exit(0)
+    }
+    if k.pending_reply is .Some(job) {
+        if !k.has_reply() { return }
+        k.send_reply(job)
+        k.pending_reply = .None
+    }
+    let .Some(asked) = dev_tools.drive.next_request() else { return }
+    let (reply, steps): (PendingReply, Vec<dev_tools.script.Step>) = match move asked {
+        .Err(why) => { dev_tools.drive.send_error(why.message()); return }
+        .Ok(.Tree(form)) => {
+            k.trees.clear()
+            k.describe("main", w, form)
+            k.pending_reply = .Some(.Tree(form))
+            return
+        }
+        .Ok(.Stop) => {
+            dev_tools.drive.send_text("")
+            k.stop_requested_ns = now
+            let _ = sh.post_event(ui.engine.EV_QUIT, ui.QUIT_APP, 0, 0)
+            return
+        }
+        .Ok(.Wait) => (.Wait, [dev_tools.script.Step { at_ms: 0, action: .Settle }])
+        .Ok(.Run(steps)) => (.Run, move steps)
+    }
+    k.errors.clear()
+    k.notes.clear()
+    k.start_steps(move steps, now)
+    k.pending_reply = .Some(reply)
+}

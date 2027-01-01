@@ -20,15 +20,15 @@ pub fn run_worker(
     scope {
         let watching = fork { watch_changes(watch, state, git, responses) }
         let searching = fork { run_searches(watch, state, git, search_signal, responses) }
-        while jobs.next() is .Some(request) {
+        while move jobs.next() is .Some(request) {
             // The search before this one ends with the file that it is at.
-            state.with { mut s => s.set_request(request) }
+            state.with { mut s => s.set_request(move request) }
             let _ = search_signal.try_send(())
         }
         watch.stop()
         state.with { mut s =>
             s.set_request(miso_text.protocol.search.Request { request_id: .new(0), body: .Stop })
-            s.is_pending = false
+            s.pending = .None
         }
         std.sync.Channel.close(search_signal)
         std.tasks.Task.join_ok(move watching)
@@ -42,7 +42,7 @@ pub fn run_worker(
         miso_text.protocol.search.Request, miso_text.protocol.search.Response
     >(move jobs)
 }
-priv fn post(
+fn post(
     responses: std.sync.Mutex<worker.SharedState<(), miso_text.protocol.search.Response>>
     request_id: core.RequestId, move event: miso_text.protocol.search.Event
 ) needs { worker.Wake } {
@@ -73,7 +73,7 @@ priv fn watch_changes(
     }
 }
 /// The files of the project, for as long as nothing changes in it.
-priv struct FileList { root: str = "", paths: Vec<str> = [], is_whole: bool = false, change_count: u64 = 0 }
+struct FileList { root: str = "", paths: Vec<str> = [], is_whole: bool = false, change_count: u64 = 0 }
 
 priv fn run_searches(
     watch: fs.disk.Watch, state: std.sync.Mutex<ServerState>, git: git.GitProgram
@@ -83,7 +83,7 @@ priv fn run_searches(
     let list = FileList {}
     while (try search_signal.recv()) is .Ok(_) {
         let request = state.with({ mut s => s.take_request() }) ?? continue
-        let .Search(search) = request.body else {
+        let .Search(search) = move request.body else {
             watch.close()
             state.with { mut s => s.set_root("", "") }
             list = FileList {}
@@ -91,7 +91,7 @@ priv fn run_searches(
         }
         // Nothing is found in a folder that is gone.
         let real = std.sys.Fs.resolve(search.root) ?? ""
-        if real != state.with({ s => s.root.clone() }) {
+        if !state.with({ mut s => s.reuse_watch(real, search.root) }) {
             watch.close()
             state.with { mut s => s.set_root(real, search.root) }
             list = FileList {}
@@ -112,86 +112,11 @@ priv fn run_searches(
             state.with { mut s => s.set_folders(paths) }
             list = FileList { root: real.clone(), paths: move paths, is_whole: !more, change_count }
         }
-        search_files(state, request.request_id, search, list, responses)
+        search_files(state, request.request_id, move search, list, responses)
         // It looks at each folder, so it comes after the matches.
         if is_new_list {
             let folders = state.with { s => s.folders.to_vec_cloned() }
             watch.watch_paths([if f.is_empty() { real.clone() } else { "$real/$f" } for f in folders])
         }
-    }
-}
-/// A task takes so many files at once.
-priv const BLOCK_FILES: u64 = 32
-/// More don't make it faster, since the disk is what they wait for.
-priv const MAX_TASKS: u64 = 8
-
-priv fn search_files(
-    state: std.sync.Mutex<ServerState>, request_id: core.RequestId
-    search: miso_text.protocol.search.SearchRequest, files: FileList
-    responses: std.sync.Mutex<worker.SharedState<(), miso_text.protocol.search.Response>>
-) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
-    let paths = [p.clone() for p in files.paths if search.includes(p)]
-    let unsaved = std.BTreeMap.new<str, str>()
-    for u in search.unsaved_texts { unsaved.insert(u.path.clone(), u.text.clone()) }
-    let query = search.query()
-    let next_block = std.sync.Atomic.new<u64>(0)
-    let collector = std.sync.Mutex.new(Collector.new(miso_text.protocol.search.MAX_MATCHES))
-    std.tasks.par_for([n for n in 0..std.num.clamp(std.tasks.Tasks.width(), 1, MAX_TASKS)]) { _ =>
-        loop {
-            let block = next_block.fetch_add(1, .Relaxed)
-            let from = block * BLOCK_FILES
-            if from >= paths.len() || collector.with({ c => c.is_full }) { break }
-            let found: Vec<miso_text.protocol.search.FileMatches> = []
-            // One more than there can be, to know whether there are more. No block needs more than that.
-            let room = miso_text.protocol.search.MAX_MATCHES + 1
-            let is_whole = true
-            for path in paths[from..std.num.min(from + BLOCK_FILES, paths.len())] {
-                if !state.with({ s => s.latest.request_id == request_id }) { return }
-                if room == 0 { break }
-                let words = unsaved.get_cloned(path) ?? match read_text("${files.root}/$path") {
-                    .Text(words) => words
-                    .NoText => continue
-                    .Unreadable => {
-                        is_whole = false
-                        continue
-                    }
-                }
-                let matches = text.find_lines(words, query, room)
-                if matches.is_empty() { continue }
-                room -= matches.len()
-                found.push(miso_text.protocol.search.FileMatches { path: path.clone(), matches: move matches })
-            }
-            let now = worker.now_ms()
-            collector.with { mut c =>
-                if !is_whole { c.has_unreadable_files = true }
-                let batch = c.add(block, move found, now)
-                if !batch.is_empty() { post(responses, request_id, .Matches(move batch)) }
-            }
-        }
-    }
-    let last = std.sync.Mutex.into_inner(move collector)
-    if !state.with({ s => s.latest.request_id == request_id }) { return }
-    let omission: miso_text.protocol.search.Omission = if last.is_full { .MoreMatches }
-        else if last.has_unreadable_files || !files.is_whole { .MoreFiles } else { .Nothing }
-    if !last.batch.is_empty() { post(responses, request_id, .Matches(std.mem.take(mut last.batch))) }
-    post(responses, request_id, .Finished(omission))
-}
-priv enum ReadResult {
-    Text(str)
-    /// It is gone, too large, or has other bytes than text.
-    NoText
-    Unreadable
-}
-priv fn read_text(path: str) -> ReadResult needs { std.sys.Fs } {
-    try {
-        // A file that went since the list was made has no text.
-        if std.sys.Fs.stat(path)?.len > miso_text.protocol.search.MAX_FILE_BYTES { return .NoText }
-        let words = std.sys.Fs.read_text(path)?
-        if std.bytes.find_byte(words, 0, words.len(), 0) < words.len() { .NoText } else { .Text(move words) }
-    } catch {
-        // The search says that it left a file out only when it is there and can't be read.
-        std.sys.IoError { kind, .. } => if kind is .NotFound | .NotDir { .NoText } else { .Unreadable }
-        // What isn't UTF-8 is no text.
-        std.Malformed { .. } => .NoText
     }
 }
