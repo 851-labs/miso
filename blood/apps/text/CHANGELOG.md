@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- See what changed in a file: “Open Changes” in the Go menu, in the menu of a changed file or its tab, and in the panel that finds commands shows the lines in a tab of its own, in one column or side by side. It compares the file with what is staged or, if all of it is staged, that with the last commit, and follows the file while it changes, without losing your place.
+- See what changed in a file: “Open Changes” in the Go menu, in the menu of a changed file or its tab, and in the panel that finds commands shows the lines in a tab of its own, in one column or side by side. It compares the file with what is staged or, if all of it is staged, that with the last commit, and follows the file while it changes, without losing your place. A double-click or a click with Command on a line opens the file there.
 - Fixed: an image that is damaged after its first bytes stayed an empty page. Now it says “Damaged Image”.
 
 ## 0.5.0 · 2026-12-31
