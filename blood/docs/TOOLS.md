@@ -47,6 +47,17 @@ A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` an
 
 `./b style` checks the rules at the start of `tools/style/main.blood`: long lines, open names, who uses whom, whether what these documents name exists, and more. `--text` leaves out the few that need the compiler, and takes a second. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. It keeps what the compiler said in `build/compiler-answers` until some code changes, so a second run takes a second or two. `./b test tools/style` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example in `tools/style/bad_tests.blood`, and something close to it that is fine in `tools/style/good_tests.blood`. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
 
+## While you work on a part
+
+```sh
+./b check                                          # after each change
+./b test apps/text/features/search                 # all of a feature: its client, its server and what they share
+./b test apps/code/client/queue                    # a part of an app that is no feature
+./b test apps/text/client/tests/search_tests.blood  # how it goes on in the whole window, once before you ship
+```
+
+The folder of a feature is the one command for it, and its README names the files of its window tests. Those are apart because they cost more: before the first one runs, Blood builds the code of the whole window again, some seconds also for a single test, and nearly all of them run each time. So ask for a decision in a test without a window, beside the code, and keep one in the window for how it is wired. When such a test is slow, `--slowest 10` names it. It is mostly waiting: `TestWindow.skip_ms` lets time go by in large steps where no test looks at the motion.
+
 ## Test folders
 
 In a checkout with several worktrees, `./b check`, `./b style`, `./b check-push` and ordinary tests don’t run in the worktree but in a few checkouts that all of them share, the test folders in `~/Library/Caches/miso-tests`. They stay where they are, so what one worktree has compiled and tested is there for the next, also for a new one. The check before a push uses them too. The program is `tools/test_folders`.
