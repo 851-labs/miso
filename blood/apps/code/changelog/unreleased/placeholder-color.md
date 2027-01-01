@@ -1,0 +1,1 @@
+- The hint in an empty message box, such as “Ask anything…”, has the color that macOS gives to placeholders.
