@@ -53,7 +53,7 @@ until said=$(gh pr merge "$url" --squash --match-head-commit "$tip" 2>&1); do
     if has_conflict_with origin/main; then
         fail "main changed the same lines. Run git merge origin/main, correct them and commit. Then: git push origin HEAD:refs/heads/$branch && gh pr merge $url --squash"
     fi
-    # GitHub knows nothing of merge=union in .gitattributes, so a line in the same changelog is a conflict to it.
+    # GitHub knows nothing of merge=union in .gitattributes, so a page beside another new one in `pages.blood` is a conflict to it.
     case "$said" in *"not mergeable"* | *conflict*)
         if ! git merge-base --is-ancestor origin/main HEAD; then
             git merge -q --no-edit origin/main
