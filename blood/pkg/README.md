@@ -18,7 +18,7 @@ Start with the change you want to make. For a list of packages with their own de
 | Change | Start here |
 | --- | --- |
 | Draw a control or choose its color | [Kit](kit/README.md) links controls to their tests and examples. For a glyph use [icons](icons/), for a plot use [charts](charts/). |
-| Add a preference | Each app owns its catalog. The [settings](settings/) model stores choices, [appearance](settings/appearance/) defines the shared ones, [files](settings/files/) handles persistence and [rows](settings/rows/) and [window](settings/window/) draw the controls. |
+| Add a preference | Each app owns its catalog. The [settings](settings/) model stores choices, [appearance](settings/appearance/) defines the shared ones, [files](settings/files/) handles persistence and the [window](settings/window/) draws the pages, [rows](settings/window/rows.blood) and [icons](settings/window/page_icons.blood). |
 | Embed a web page or play a video | [web_view](web_view/) and [video](video/) describe what a window shows. Their `live` children connect to macOS from the window loop. |
 | Tell the user about a new release | [updates](updates/) defines the service. Its [notice](updates/notice/) draws the prompt. |
 | Inspect a running app | [dev_tools](dev_tools/) provides the frame display, pictures and scripted input. Repository commands live in [tools](../tools/). |
