@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: what an ACP agent did could be missing from the chat when a step of an earlier turn had gone on after that turn, or when Miso Code’s server ended just as a turn did.
 - Fixed: when an ACP agent said that a step changes several files and then left one out, that file stayed in the chat as if it had been changed. Now it goes.
 - Fixed: when an ACP agent, Antigravity or Grok couldn’t change a file, the step only said “Failed”. Now it opens to the reason.
 - Fixed: when a chat was deleted in another window just as its agent was about to get a message, the message came back to you and the agent could get it all the same. A message that you took out of the queue, or a second click on an answer, could come back too. Now what comes back was never sent, and only that comes back.
