@@ -1,0 +1,106 @@
+/// Every test has a folder of its own in the temporary directory, and touches nothing else.
+namespace miso_code.client.chat.messages.saved_drafts.live
+
+priv fn draft(chat: str, text: str) -> miso_code.client.chat.messages.saved_drafts.Draft {
+    miso_code.client.chat.messages.saved_drafts.Draft { chat: chat.clone(), text: text.clone() }
+}
+/// One run of the app with a file in `folder`, which keeps these. Says how often that didn't work.
+priv fn count_failed_saves(folder: str, all: Vec<miso_code.client.chat.messages.saved_drafts.Draft>) -> u64 needs {
+    std.sys.Fs, std.sys.Clock, std.tasks.Tasks, worker.Wake
+} {
+    let (client_end, worker_channel) = open_channel()
+    let failed: u64 = 0
+    scope {
+        let work = fork { run_worker(worker_channel, folder) }
+        defer std.tasks.Task.cancel(move work)
+        for d in all { save_draft(client_end, d) }
+        assert flush(client_end, worker.now_ms() + 10_000)
+        failed = client_end.take_events().len()
+    }
+    client_end.close(move worker_channel)
+    failed
+}
+
+@tag("live") test "drafts are there at the next start, in a file that only this user can read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = "${std.sys.Fs.resolve(dir.path())?}/new"
+        assert read_drafts(folder).is_empty()
+        assert count_failed_saves(folder, [draft("", "New"), draft("a", "One"), draft("a", "Two")]) == 0
+        assert read_drafts(folder) == [draft("", "New"), draft("a", "Two")]
+        assert std.sys.Fs.stat("$folder/$FILE_NAME")?.mode & 0x1ff == 0x180
+        // What was sent, or emptied, leaves no trace.
+        assert count_failed_saves(folder, [draft("a", ""), draft("", "")]) == 0
+        assert read_drafts(folder).is_empty() && std.sys.Fs.read_text("$folder/$FILE_NAME")? == "{\"drafts\":[]}"
+        assert std.sys.Fs.list(folder)?.len() == 1
+    }
+}
+@tag("live") test "a file that is damaged, cut off or open to others counts as none, and the next draft takes its place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        let whole = miso_code.client.chat.messages.saved_drafts.encode_drafts([draft("a", "Old")])
+        for bytes in [std.bytes.of_str(whole[0..whole.len() - 3]), std.bytes.of_str(""), [0xff, 0x00]] {
+            fs.private.write(folder, FILE_NAME, "")?
+            std.sys.Fs.write("$folder/$FILE_NAME", bytes)?
+            assert read_drafts(folder).is_empty() && count_failed_saves(folder, [draft("b", "New")]) == 0
+            assert read_drafts(folder) == [draft("b", "New")]
+        }
+        std.sys.Fs.remove("$folder/$FILE_NAME")?
+        fs.private.replace("$folder/$FILE_NAME", whole, 0x1a4)?
+        assert read_drafts(folder).is_empty() && count_failed_saves(folder, [draft("b", "New")]) == 0
+        assert read_drafts(folder) == [draft("b", "New")]
+    }
+}
+@tag("live") test "two apps on one folder leave each other's drafts alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        let last_read: Vec<miso_code.client.chat.messages.saved_drafts.Draft> = []
+        write_drafts(folder, mut last_read, [draft("a", "One")])?
+        assert count_failed_saves(folder, [draft("b", "Two")]) == 0
+        write_drafts(folder, mut last_read, [draft("a", "Three")])?
+        assert read_drafts(folder) == [draft("a", "Three"), draft("b", "Two")]
+    }
+}
+@tag("live") test "files come back while they are on the disk, and what is left of those that are gone goes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.write("$folder/a.txt", [])?
+        let there = miso_code.client.chat.messages.saved_drafts.DraftAttachment { path: "$folder/a.txt", name: "a.txt", kind: "file" }
+        let gone = miso_code.client.chat.messages.saved_drafts.DraftAttachment { path: "$folder/b.txt", name: "b.txt", kind: "file" }
+        let both = miso_code.client.chat.messages.saved_drafts.Draft {
+            chat: "a", text: "Look", files: [there.clone(), gone.clone()]
+        }
+        assert count_failed_saves(
+            folder, [both.clone(), miso_code.client.chat.messages.saved_drafts.Draft { chat: "b", files: [gone] }]
+        ) == 0
+        let left = miso_code.client.chat.messages.saved_drafts.Draft { files: [there], ..both }
+        assert read_drafts(folder) == [left.clone()]
+        assert count_failed_saves(folder, []) == 0 && read_file(folder) == .Some([left])
+    }
+}
+@tag("live") test "a draft that can't be written says why, and not what is in it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // A file is where the folder should be.
+        let folder = "${dir.path()}/file"
+        std.sys.Fs.write(folder, [])?
+        let (client_end, worker_channel) = open_channel()
+        let why = scope {
+            let work = fork { run_worker(worker_channel, folder) }
+            defer std.tasks.Task.cancel(move work)
+            save_draft(client_end, draft("a", "Secret"))
+            assert flush(client_end, worker.now_ms() + 10_000)
+            [n.reason.clone() for n in client_end.take_events()]
+        }
+        client_end.close(move worker_channel)
+        assert why.len() == 1 && !why[0].contains("Secret")
+    }
+}

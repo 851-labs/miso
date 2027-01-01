@@ -57,9 +57,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The files of a chat, as a tree and as tabs | `apps/code/client/inspector/tabs` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/chat/transcript`. It knows no conversation: `apps/code/client/chat/conversation` makes its rows |
 | The window as it was left, from one start to the next | `apps/code/client/window/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/inspector/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window/window_file` the file |
-| What is typed for a chat and not sent, from one start to the next | `apps/code/client/chat/drafts/save_state.blood` says when, and `apps/code/client/chat/saved_drafts/live` has the file |
-| The messages that wait over the composer | `apps/code/client/chat/queue`, and `apps/code/client/chat/send.blood` for what happens with them |
-| How the composer looks, and its text, files and pickers | `apps/code/client/chat/composer` |
+| What is typed for a chat and not sent, from one start to the next | `apps/code/client/chat/messages/drafts/save_state.blood` says when, and `apps/code/client/chat/messages/saved_drafts/live` has the file |
+| The messages that wait over the composer | `apps/code/client/chat/messages/queue`, and `apps/code/client/chat/send.blood` for what happens with them |
+| How the composer looks, and its text, files and pickers | `apps/code/client/chat/messages/composer` |
 | A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order. What a chat of Miso Code can show is in `apps/pixelbook/sections/conversation`, with its examples in `apps/code/samples/examples` |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
 | A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, `pkg/web_view/live`, and `pkg/ui/window/surface_views.blood` for where the shell puts them |
@@ -246,7 +246,7 @@ In the folder of whoever asks, such as `apps/text/shared/project` or the `shared
 
 1. `service.blood`: what can be asked, and what comes back.
 2. `samples`: the mock, and one contract that every working layer has to keep.
-3. `live`: the layer, if it has work of its own, with a `worker.ClientEnd` for its jobs and a worker that does them. `apps/code/client/chat/saved_drafts/live` is the shortest one. If another process does the work, the layer is in a `client/connection` instead.
+3. `live`: the layer, if it has work of its own, with a `worker.ClientEnd` for its jobs and a worker that does them. `apps/code/client/chat/messages/saved_drafts/live` is the shortest one. If another process does the work, the layer is in a `client/connection` instead.
 
 ### A transcript row
 
