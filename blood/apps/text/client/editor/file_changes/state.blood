@@ -8,9 +8,11 @@ pub enum Msg {
     /// The pause after the last request is over.
     Request
 }
-@derive(Copy, Eq) pub enum Out {
+@derive(Eq) pub enum Out {
     /// The person wants to see the file itself, at this line from 0 or where it was.
     OpenFile { line: Option<u64> }
+    /// The person wants to stage, unstage or discard these lines.
+    ChangeLines(miso_text.protocol.source_control.LineChange)
 }
 /// How far it is with both versions. What shows stays until others are here.
 @derive(Copy, Eq) priv enum RequestState {
@@ -19,6 +21,8 @@ pub enum Msg {
     Requested { request_id: core.RequestId, is_stale: bool }
     Known
 }
+/// Whether lines are staged or unstaged from here, and what shows is still from before that.
+@derive(Copy, Eq) priv enum LineWrite { None, Running, Done }
 /// What came last, or why nothing did.
 @derive(Eq) enum Answer {
     Waiting
@@ -59,6 +63,7 @@ pub struct State {
     /// Another tab has the file with edits that the disk doesn't have.
     priv has_unsaved_edits: bool = false
     priv is_in_conflict: bool = false
+    priv line_write: LineWrite = .None
 }
 pub fn State.new(path: str, side: miso_text.protocol.source_control.Side) -> State {
     State { path: path.clone(), side: side.clone() }
@@ -82,9 +87,11 @@ pub fn State.mark_stale(mut s: State) {
 pub fn State.request_if_stale(
     mut s: State, root: str, mut cmds: ui.Cmds<Msg>
 ) needs { miso_text.protocol.source_control.RepositoryReader } {
-    if s.request != .Stale || s.has_timer { return }
+    // The person waits for what their own change did.
+    let is_urgent = s.line_write is .Done
+    if s.request != .Stale || s.has_timer && !is_urgent { return }
     let now = cmds.now()
-    if now < s.next_ns {
+    if now < s.next_ns && !is_urgent {
         s.has_timer = true
         cmds.after(std.time.nanos(s.next_ns - now), .Request)
         return
@@ -95,12 +102,20 @@ pub fn State.request_if_stale(
         request_id: miso_text.protocol.source_control.RepositoryReader.read_versions(root, file), is_stale: false
     }
 }
+/// Something was written, or wasn't. What is asked from now on is from after that.
+pub fn State.end_line_write(mut s: State) {
+    if !(s.line_write is .Running) { return }
+    s.line_write = .Done
+    s.mark_stale()
+}
+fn State.can_change_lines(s: State) -> bool { s.line_write is .None }
 pub fn State.waits_for(s: State, request_id: core.RequestId) -> bool {
     s.request is .Requested { request_id: own, .. } && own == request_id
 }
 pub fn State.on_response(mut s: State, event: miso_text.protocol.source_control.Event) {
     let is_stale = s.request is .Requested { is_stale: true, .. }
     s.request = if is_stale { .Stale } else { .Known }
+    if !is_stale && s.line_write is .Done { s.line_write = .None }
     match event {
         .Versions { file, versions } => s.show(.Compared(Comparison {
             versions: versions.clone(), old_path: file.old_path.clone()
@@ -120,7 +135,9 @@ pub fn State.rename(mut s: State, path: str) {
 /// What the window knows about the file.
 pub fn State.set_file_state(mut s: State, has_unsaved_edits: bool, is_in_conflict: bool) {
     s.has_unsaved_edits = has_unsaved_edits
+    if s.is_in_conflict == is_in_conflict { return }
     s.is_in_conflict = is_in_conflict
+    s.update_line_actions()
 }
 
 priv fn State.show(mut s: State, move answer: Answer) {
@@ -137,12 +154,13 @@ priv fn State.show(mut s: State, move answer: Answer) {
         let lines = move lines
         lines.update_file(move file)
         lines.options.opens_lines = s.has_file()
+        lines.options.actions = s.line_actions()
         s.lines = .Some(move lines)
         return
     }
     let lines = diff.State.new([file], diff.Options {
         name: "Changes in ${fs.paths.file_name(s.path)}", layout: s.layout, wrap: s.wrap, headers: .Hidden
-        tab_width: s.tab_width, opens_lines: s.has_file()
+        tab_width: s.tab_width, opens_lines: s.has_file(), actions: s.line_actions()
     })
     s.find.search(mut lines)
     s.lines = .Some(move lines)
@@ -235,6 +253,11 @@ pub fn State.on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out
             let out = cmds.scope({ (move m: diff.Msg) -> Msg => .Diff(move m) }) { mut c => lines.on(move m, mut c) }
             s.lines = .Some(move lines)
             if out is .OpenLine { number, .. } { return .Some(.OpenFile { line: .Some(number - 1) }) }
+            if out is .RunAction { id, on } && s.line_change(id, on) is .Some(change) {
+                // A discard asks first, and may not happen.
+                if !(change.operation is .Discard) { s.line_write = .Running }
+                return .Some(.ChangeLines(change))
+            }
         }
         .SetLayout(layout) => s.set_layout(layout)
         .NextChange => s.go_to_change(false, cmds.now())

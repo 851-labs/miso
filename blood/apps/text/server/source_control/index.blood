@@ -1,4 +1,4 @@
-/// Staging and unstaging.
+/// Staging and unstaging, of whole files and of lines.
 namespace miso_text.server.source_control
 
 /// Git reads the paths from its input, with a zero after each.
@@ -102,6 +102,143 @@ fn GitWriter.changed_files(
     parse_status(said, at, std.u64.MAX) ?? fail miso_text.protocol.source_control.WriteError.Repository(.Unreadable)
 }
 
+/// A file in the index, by its mode and the id of what it has.
+struct IndexEntry { mode: str, id: str }
+fn GitWriter.index_entry(
+    w: GitWriter, at: RepositoryPlace, path: str
+) -> Option<IndexEntry> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    let said = w.git.read_text(
+        at.top, ["ls-files", "--stage", "-z", "--", path.clone()], timeout_ns: SHORT_TIMEOUT_NS, max_bytes: MAX_LINE_BYTES
+    ) catch { e => fail write_error(e) }
+    // "MODE ID STAGE\tPATH". A folder at `path` has others.
+    for line in said.split("\0") {
+        let parts = line.split_once("\t") ?? continue
+        let words = parts.before.split(" ")
+        if parts.after != path || words.len() != 3 { continue }
+        if words[2] != "0" { fail miso_text.protocol.source_control.WriteError.HasConflicts }
+        return .Some(IndexEntry { mode: words[0].clone(), id: words[1].clone() })
+    }
+    .None
+}
+/// Does something with some lines of a file, if it is still what the person saw.
+fn GitWriter.change_lines(
+    w: GitWriter, root: str, at: RepositoryPlace, change: miso_text.protocol.source_control.LineChange
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    let path = checked_path(at, change.file.path)?
+    // Before the versions are compared: whoever changes the index after this is noticed by its id.
+    let entry = w.index_entry(at, path)?
+    let now = provide { miso_text.server.images.NoImages } {
+        read_versions(root, change.file, w.git, miso_text.server.images.ImageCopies { folder: w.temp_folder.clone() })
+    }
+    if !(now is .Versions { versions, .. } && versions == change.versions) {
+        fail miso_text.protocol.source_control.WriteError.FileChanged(change.file.path.clone())
+    }
+    let mode = if entry is .Some(e) { e.mode.clone() } else { w.mode_of_new(at, change) }
+    if change.operation is .Discard { w.discard_lines(at, path, mode, change)? } else {
+        w.write_index(at, path, entry, mode, change)?
+    }
+}
+/// The mode of a file that the index doesn't have yet.
+priv fn GitWriter.mode_of_new(
+    w: GitWriter, at: RepositoryPlace, change: miso_text.protocol.source_control.LineChange
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if change.operation is .Unstage { return if change.versions.before.is_executable { "100755" } else { "100644" } }
+    let settings = w.git.read_settings(at.top, SHORT_TIMEOUT_NS) ?? []
+    let counts = safe_git.value_of(settings, "core.filemode") != .Some("false")
+    if counts && change.versions.after.is_executable { "100755" } else { "100644" }
+}
+fn GitWriter.write_index(
+    w: GitWriter, at: RepositoryPlace, path: str, entry: Option<IndexEntry>, mode: str
+    change: miso_text.protocol.source_control.LineChange
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    let old_id: Option<str> = if entry is .Some(e) { .Some(e.id.clone()) } else { .None }
+    // What is staged shows as it is in the index, and the disk as it is there.
+    let way: ObjectWay = if change.operation is .Unstage { .AsIs } else if old_id is .Some(id)
+        && change.versions.before.content is .Text(text) {
+        w.way_of(at, path, text, id)? ?? fail miso_text.protocol.source_control.WriteError.OnlyWholeFile(
+            change.file.path.clone()
+        )
+    } else { .Filtered }
+    let new_id: Option<str> = match change.result {
+        .Some(text) => .Some(w.object_of(at, path, text, way) catch { e => fail write_error(e) }), .None => .None
+    }
+    if old_id == new_id { return }
+    w.run_with_lock_retries(
+        at.top, ["apply", "--cached", "--whitespace=nowarn", "-"]
+        input: std.bytes.of_str(index_patch(path, mode, old_id, new_id))
+    ) catch {
+        safe_git.live.GitError.Failed(said) => fail if is_other_in_index(said) {
+            miso_text.protocol.source_control.WriteError.FileChanged(change.file.path.clone())
+        } else { write_error(.Failed(said)) }
+        e => fail write_error(e)
+    }
+}
+/// How a text becomes an object: with the line breaks and so on that `git add` would give it, or as it is.
+@derive(Copy, Eq) priv enum ObjectWay { Filtered, AsIs }
+/// The way in which the version of the index stays what it is. In another one the lines that nobody picked would change
+/// too: git has files with the line breaks of Windows that it would store without them today.
+priv fn GitWriter.way_of(
+    w: GitWriter, at: RepositoryPlace, path: str, text: str, id: str
+) -> Option<ObjectWay> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    for way in [ObjectWay.Filtered, .AsIs] {
+        if (w.object_of(at, path, text, way) catch { e => fail write_error(e) }) == id { return .Some(way) }
+    }
+    .None
+}
+/// Stores a text in the repository, and gives its id.
+priv fn GitWriter.object_of(
+    w: GitWriter, at: RepositoryPlace, path: str, text: str, way: ObjectWay
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { safe_git.live.GitError } {
+    let file = "${w.temp_folder}/object-${std.sys.Clock.wall().ns}"
+    if (try fs.private.replace(file, text, 0o600)) is .Err(e) { fail safe_git.live.GitError.CannotStart("$e") }
+    // It is a copy, in a folder of the app.
+    defer { let _ = try std.sys.Fs.remove(file) }
+    let how = if way is .Filtered { "--path=$path" } else { "--no-filters" }
+    std.text.trim(w.git.change(at.top, ["hash-object", "-w", how, "--", file.clone()], timeout_ns: SHORT_TIMEOUT_NS)?)
+}
+/// A patch that gives `path` another object. Git takes it only while the index has the old one, and looks at that under
+/// its lock, so it can't undo what another git did a moment ago.
+priv fn index_patch(path: str, mode: str, old_id: Option<str>, new_id: Option<str>) -> str {
+    let none = "0".repeat((old_id ?? new_id ?? "").len())
+    let out = "diff --git ${quoted("a/$path")} ${quoted("b/$path")}\n"
+    if old_id is .None { out.push("new file mode $mode\n") }
+    if new_id is .None { out.push("deleted file mode $mode\n") }
+    let same_mode = if old_id is .Some(_) && new_id is .Some(_) { " $mode" } else { "" }
+    out.push("index ${old_id ?? none}..${new_id ?? none}$same_mode\nBinary files a and b differ\n")
+    move out
+}
+/// A path in quotes, with the bytes that could mean something else there as octal numbers.
+priv fn quoted(path: str) -> str {
+    let out = "\""
+    let bytes: [u8] = path
+    for c in bytes {
+        if c > 0x20 && c < 0x7f && c != '"' && c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        out.push("\\${(c >> 6) & 7}${(c >> 3) & 7}${c & 7}")
+    }
+    out.push("\"")
+    move out
+}
+priv fn is_other_in_index(said: str) -> bool {
+    said.contains("does not match the current contents") || said.contains("already exists in index")
+        || said.contains("does not exist in index")
+}
+
+test "a patch of the index names both objects, and a path can have any character" {
+    assert index_patch("a b", "100644", .Some("12"), .Some("34")) ==
+        "diff --git \"a/a\\040b\" \"b/a\\040b\"\nindex 12..34 100644\nBinary files a and b differ\n"
+    assert index_patch("n", "100755", .None, .Some("34")).contains("\nnew file mode 100755\nindex 00..34\n")
+    assert index_patch("n", "100755", .Some("12"), .None).contains("\ndeleted file mode 100755\nindex 12..00\n")
+    assert quoted("\"\\\n") == "\"\\042\\134\\012\""
+}
 test "a path that is gone is named as the window has it" {
     let at = RepositoryPlace { top: "/r", prefix: "sub/" }
     assert missing_path("fatal: pathspec 'sub/it's' did not match any files\n", at) == .Some(.FileGone("it's"))
