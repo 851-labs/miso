@@ -1,0 +1,205 @@
+/// Staging, unstaging and discarding some lines in real repositories, with a home and a Trash of their own.
+namespace miso_text.server.source_control
+
+/// What a person sees of a file, and what comes of it when they pick lines so that it gets this text.
+priv fn TestRepository.look(
+    r: TestRepository, operation: miso_text.protocol.source_control.LineOperation, path: str, result: Option<str>
+) -> miso_text.protocol.source_control.LineChange needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let change = miso_text.protocol.source_control.samples.line_change(path, operation, .None, .None, result)
+    let said = provide { miso_text.server.images.NoImages } { read_versions(r.root, change.file, r.git, r.copies()) }
+    if said is .Versions { file, versions } {
+        change.file = file.clone()
+        change.versions = versions.clone()
+    }
+    change
+}
+priv fn TestRepository.change_lines(
+    r: TestRepository, change: miso_text.protocol.source_control.LineChange
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash } {
+    r.ask(.ChangeLines { root: r.root.clone(), change: change.clone() })
+}
+/// Looks and picks at once.
+priv fn TestRepository.pick(
+    r: TestRepository, operation: miso_text.protocol.source_control.LineOperation, path: str, result: Option<str>
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash } {
+    r.change_lines(r.look(operation, path, result))
+}
+/// What the index has, with line breaks that can be read.
+priv fn TestRepository.staged(r: TestRepository, path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    (r.git.change(r.root, ["cat-file", "blob", ":$path"], timeout_ns: LIMIT_NS) ?? "missing").replace("\r", "\\r")
+}
+priv const CHANGED: str = "WriteError.FileChanged { 0: a }"
+
+@tag("live") test "picked lines go to the index and back, and the rest stays, also line breaks" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        for (path, words) in [("a", "1\n2\n3"), ("crlf", "1\r\n2\r\n"), ("é \"q\"\n", "1\n2\n"), ("gone", "1\n2\n")] {
+            r.write(path, words)?
+        }
+        r.commit_all()?
+        r.write("a", "one\n2\n3\n4\n")?
+        assert r.pick(.Stage, "a", .Some("one\n2\n3")) == "done" && r.staged("a") == "one\n2\n3"
+        assert r.read("a") == "one\n2\n3\n4\n" && r.status() == "main, MM a"
+        assert r.pick(.Stage, "a", .Some("one\n2\n3\n4\n")) == "done" && r.status() == "main, M. a"
+        assert r.pick(.Unstage, "a", .Some("1\n2\n3\n4\n")) == "done" && r.staged("a") == "1\n2\n3\n4\n"
+        r.write("crlf", "one\r\n2\r\n3\n")?
+        assert r.pick(.Stage, "crlf", .Some("one\r\n2\r\n")) == "done" && r.staged("crlf") == "one\\r\n2\\r\n"
+        r.write("é \"q\"\n", "1\n")?
+        assert r.pick(.Stage, "é \"q\"\n", .Some("1\n")) == "done" && r.staged("é \"q\"\n") == "1\n"
+
+        // A file that comes with some of its lines, and one that goes in parts.
+        r.write("new", "1\n2\n")?
+        let _ = std.sys.Process.run(chmod("+x", "${r.root}/new"))?
+        assert r.pick(.Stage, "new", .Some("1\n")) == "done" && r.staged("new") == "1\n"
+        assert r.said(["ls-files", "--stage", "new"])?.starts_with("100755")
+        assert r.pick(.Unstage, "new", .None) == "done" && r.staged("new") == "missing" && r.read("new") == "1\n2\n"
+        std.sys.Fs.remove("${r.root}/gone")?
+        assert r.pick(.Stage, "gone", .Some("2\n")) == "done" && r.staged("gone") == "2\n"
+        assert r.pick(.Stage, "gone", .None) == "done" && r.staged("gone") == "missing"
+        assert r.pick(.Unstage, "gone", .Some("1\n")) == "done" && r.staged("gone") == "1\n"
+
+        // `git add --intent-to-add`, and a folder below the top.
+        r.write("sub/later", "1\n2\n")?
+        r.git(["add", "-N", "sub/later"])?
+        assert r.pick(.Stage, "sub/later", .Some("1\n")) == "done" && r.staged("sub/later") == "1\n"
+        let inside = r.look(.Stage, "sub/later", .Some("1\n2\n"))
+        inside.file.path = "later"
+        assert r.ask(.ChangeLines { root: "${r.root}/sub", change: inside }) == "done" && r.staged("sub/later") == "1\n2\n"
+        assert std.sys.Fs.list("${r.top}/temp")?.is_empty()
+    }
+}
+@tag("live") test "lines of a renamed file are unstaged, and its name stays staged" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        let lines = "1\n2\n3\n4\n5\n6\n7\n8\n"
+        r.write("old", lines)?
+        r.commit_all()?
+        r.git(["mv", "old", "b"])?
+        r.write("b", "${lines}9\n10\n")?
+        r.git(["add", "b"])?
+        let change = r.look(.Unstage, "b", .Some("${lines}9\n"))
+        assert change.file.old_path == .Some("old")
+        assert r.change_lines(change) == "done" && r.staged("b") == "${lines}9\n"
+        std.r#test.assert_eq_str("status", r.status(), "main, RM b from old")
+    }
+}
+@tag("live") test "the index keeps the line breaks that the settings ask for, and lines that nobody picked" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.write("raw", "1\r\n2\r\n")?
+        r.write("a", "1\n2\n")?
+        r.commit_all()?
+        r.git(["config", "core.autocrlf", "true"])?
+        r.write("a", "one\r\n2\r\n3\r\n")?
+        assert r.pick(.Stage, "a", .Some("one\r\n2\r\n")) == "done" && r.staged("a") == "one\n2\n"
+        // It was committed with the line breaks of Windows, and git wouldn't store it like that today.
+        r.write("raw", "one\r\n2\r\n3\r\n")?
+        assert r.pick(.Stage, "raw", .Some("one\r\n2\r\n")) == "done" && r.staged("raw") == "one\\r\n2\\r\n"
+        r.git(["config", "core.autocrlf", "false"])?
+        r.write(".gitattributes", "id ident\nlfs filter=up\n*.mix text eol=crlf\n")?
+        r.write("id", "$$Id$$\n1\n")?
+        r.git(["add", "id"])?
+        r.git(["commit", "-qm", "id"])?
+        r.write("id", "$$Id$$\n1\n2\n")?
+        let seen = r.look(.Stage, "id", .None)
+        let .Text(before) = seen.versions.before.content else { assert false; return }
+        seen.result = .Some("${before}2\n")
+        assert r.change_lines(seen) == "done" && r.staged("id") == "$$Id$$\n1\n2\n"
+        // A program changes it on its way, so nobody can say which lines the index has.
+        r.git(["config", "filter.up.clean", "tr a-z A-Z"])?
+        r.write("lfs", "a\n")?
+        assert r.change_lines(miso_text.protocol.source_control.samples.line_change(
+            "lfs", .Stage, .None, .Some("a\n"), .Some("a\n")
+        )) == "WriteError.FileChanged { 0: lfs }"
+        assert r.staged("lfs") == "missing"
+    }
+}
+@tag("live") test "nothing is written once the file or the index isn't what the person saw" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        provide { fs.disk.FolderTrash("${r.top}/trash") } {
+            r.write("a", "1\n2\n")?
+            r.commit_all()?
+            r.write("a", "one\ntwo\n")?
+            let (stage, discard) = (r.look(.Stage, "a", .Some("one\n2\n")), r.look(.Discard, "a", .Some("one\n2\n")))
+            r.write("a", "one\ntwo\nthree\n")?
+            assert r.change_lines(stage) == CHANGED && r.change_lines(discard) == CHANGED && r.status() == "main, .M a"
+            r.write("a", "one\ntwo\n")?
+            r.git(["add", "a"])?
+            assert r.change_lines(stage) == CHANGED && r.change_lines(discard) == CHANGED && r.staged("a") == "one\ntwo\n"
+            let unstage = r.look(.Unstage, "a", .Some("1\ntwo\n"))
+            r.git(["reset", "-q"])?
+            assert r.change_lines(unstage) == CHANGED && r.staged("a") == "1\n2\n" && r.read("a") == "one\ntwo\n"
+            assert trashed("${r.top}/trash").is_empty() && std.sys.Fs.list(r.root)?.len() == 2
+
+            // Another git is faster than ours: the index has something else by the time of the patch.
+            let at = RepositoryPlace { top: r.root.clone(), prefix: "" }
+            let .Some(old) = r.writer().index_entry(at, "a")? else { assert false; return }
+            r.git(["add", "a"])?
+            let late = try r.writer().write_index(at, "a", .Some(old), "100644", stage)
+            assert late is .Err(.FileChanged(_)) && r.staged("a") == "one\ntwo\n"
+            // A lock that stays.
+            r.git(["reset", "-q"])?
+            r.write(".git/index.lock", "")?
+            assert r.change_lines(stage) == "WriteError.Locked" && r.staged("a") == "1\n2\n"
+            std.sys.Fs.remove("${r.root}/.git/index.lock")?
+            assert r.change_lines(stage) == "done" && r.staged("a") == "one\n2\n"
+        }
+    }
+}
+@tag("live") test "lines are discarded on the disk, and the file as it was is in the Trash" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.write("a", "1\r\n2")?
+        r.write("sub/gone", "1\n2\n")?
+        r.commit_all()?
+        provide { fs.disk.FolderTrash("${r.top}/trash") } {
+            r.write("a", "one\r\n2\r\n3\r\n")?
+            let _ = std.sys.Process.run(chmod("+x", "${r.root}/a"))?
+            assert r.pick(.Discard, "a", .Some("one\r\n2")) == "done" && r.read("a") == "one\r\n2"
+            assert trashed("${r.top}/trash") == ["0 a=one\r\n2\r\n3\r\n"] && r.staged("a") == "1\\r\n2"
+            assert std.sys.Fs.stat("${r.root}/a")?.mode & 0x40 != 0
+            assert r.pick(.Discard, "a", .Some("1\r\n2")) == "done" && r.read("a") == "1\r\n2"
+
+            // A deleted file comes back with some lines, or as it was.
+            std.sys.Fs.remove_tree("${r.root}/sub")?
+            assert r.pick(.Discard, "sub/gone", .Some("2\n")) == "done" && r.read("sub/gone") == "2\n"
+            std.sys.Fs.remove_tree("${r.root}/sub")?
+            assert r.pick(.Discard, "sub/gone", .Some("1\n2\n")) == "done" && r.status() == "main, .M a"
+            r.write("new", "1\n2\n")?
+            assert r.pick(.Discard, "new", .Some("2\n")) == "done" && r.read("new") == "2\n"
+            assert r.pick(.Discard, "new", .None) == "done" && r.read("new") == "missing"
+            assert trashed("${r.top}/trash").len() == 4 && std.sys.Fs.list(r.root)?.len() == 3
+
+            // The folder is a link by now, and what it leads to isn't in the repository.
+            std.sys.Fs.remove_tree("${r.root}/sub")?
+            std.sys.Fs.make_dir_all("${r.top}/away")?
+            let deleted = r.look(.Discard, "sub/gone", .Some("2\n"))
+            std.sys.Fs.symlink("../away", "${r.root}/sub")?
+            assert r.change_lines(deleted).contains("NotDiscarded") && std.sys.Fs.list("${r.top}/away")?.is_empty()
+        }
+        provide { fs.disk.FolderTrash("") } {
+            r.write("a", "mine\n")?
+            assert r.pick(.Discard, "a", .Some("")) == "WriteError.NotDiscarded { paths: [a], reason: DiscardError.NoTrash }"
+            assert r.read("a") == "mine\n" && std.sys.Fs.list(r.root)?.len() == 3
+        }
+        // Somebody writes the file after it was compared: it comes back from the Trash.
+        provide { fs.disk.FolderTrash("${r.top}/trash2") } {
+            let at = RepositoryPlace { top: r.root.clone(), prefix: "" }
+            r.write("part", "less\n")?
+            let late = try put_in_place(at, "a", "${r.root}/part", .Text("other\n"))
+            assert late is .Err(.PathTaken) && r.read("a") == "mine\n" && trashed("${r.top}/trash2").is_empty()
+        }
+        assert std.sys.Fs.list("${r.top}/temp")?.is_empty()
+    }
+}
