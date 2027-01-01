@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Chats with Codex show what it thinks about: while it thinks, the line under the chat says that in the place of “Thinking”, such as “Checking the layout”. Afterwards it is a quiet line among the steps and folds away with them, and it opens if Codex said more. Codex often says nothing, and then nothing shows.
 - Links to files in an answer can be clicked now, where they were plain words: the file opens in the inspector, at its line if the link names one, such as `Sidebar.swift:12`. A folder or an app is selected in the Finder, and nothing is ever started. A file that is gone says so in its tab. Control-click a link for “Show in Finder” and “Copy Path”.
 - Fixed: pictures that a tool gave back to Claude Code or Codex, such as a screenshot of a page, were missing in the chat. Now they show below the step, and stay with the chat.
 - When Codex asks you something while it works, the chat shows the question with its answers as buttons. Click one, or write your own in the message box, and Codex gets it at once. Your message then shows the question above your answer, and the question shows which answer you chose. Codex goes on meanwhile, so you can also leave it. Before, a question was only text with a list, and Codex didn’t know which one you answered.
