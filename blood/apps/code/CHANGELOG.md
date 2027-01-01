@@ -6,6 +6,8 @@
 - Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
 - A line that sums up several steps names those that run or failed, such as “2 commands failed” instead of “2 calls failed”. What an agent only does for itself has words too, such as “Updated the to-do list, looked for tools” instead of “2 tool calls”, and a step that still runs isn’t in the past any more: “Use the calendar · Running”.
 - OpenAI, OpenRouter and GitHub Copilot have their own capitals in the steps with their integrations, and a name such as “OpenaiDeveloperDocs” is in words: “OpenAI Developer Docs”. The integrations of Claude’s own app show as “the Claude app” and not as “CCD Turn”.
+- Fixed: an update of a harness that waits says what for also when that is a chat that you stopped and whose agent still has to end, or one that is being made ready for your message. Before, it only said “once its chats are done”.
+- Fixed: a subagent that works in the background, over the composer, had no ring when Tab went to it. Now you see where the keyboard is.
 - Fixed: with the keyboard on a video over the whole window, nothing showed that the video itself had it. Now it has a focus ring, which goes and comes back with the controls.
 - Fixed: while an agent wrote a heading, VoiceOver could come to one without words. Now it finds the heading once it has some.
 - Fixed: “Close” and “Close Others” in the menu of a tab with a terminal or a page did nothing if another chat came to the front while the menu was open. Now they close the tabs of the chat that you opened the menu in.

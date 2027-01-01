@@ -24,9 +24,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The icons of files, the tiles beside the pages of the settings, and the marks of the harnesses | `tools/icons`, which draws them for the packages in `pkg` that have them |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/server` for the program that keeps them without a window |
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
-| What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files |
+| What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files. The branch and pulling are `apps/text/features/git` |
 | Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
-| What a feature does and how it is built | The `README.md` in its folder. In `apps/text/features`: Search, Definitions, Terminal, and Breadcrumbs, the path over a file. In `apps/code/features`: Browser, Terminal and Harness Updates |
+| What a feature does and how it is built | The `README.md` in its folder. In `apps/text/features`: Search, Definitions, Terminal, Git with the branch and pulling, and Breadcrumbs, the path over a file. In `apps/code/features`: Browser, Terminal and Harness Updates |
 | Which features an app has, and what one can give the window or ask of it | “Features” below. What they ask is done in `apps/text/client/flows/feature_requests.blood` and in `apps/code/client/flows/inspector/feature_requests.blood` |
 | The pages of the sidebar of Miso Text | `apps/text/client/sidebar.blood` |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open |
@@ -50,9 +50,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the number that ties an answer to its request |
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/dev_tools/start.blood` |
 | A worker in another process | `pkg/remote`: the connection to it, the handshake, and what happens when it is lost |
-| Random tests, and how a failure gets short | `pkg/random_tests`, and “Random steps” below |
+| Random tests, and how a failure gets short | `pkg/testing/random`, and “Random steps” below |
 | What Miso Text does when it is asked to quit while it saves | `apps/text/client/quitting`, asked by `apps/text/client/ending.blood` |
-| Files that only this user can read | `pkg/private_files` |
+| Files that only this user can read | `pkg/fs/private` |
 | What the screens of Miso Code draw alike | `apps/code/client/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/tabs` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/transcript`. It knows no conversation: `apps/code/client/conversation` makes its rows |
@@ -109,7 +109,7 @@ Packages in `pkg` are for all of them. Tests may use any package of their own ap
 
 **When not to cut.** A cut is right if one sentence says what the package is, its `on` takes at most three things from the composition or one struct, and the composition gets shorter by more than the glue is long. Otherwise it stays a file or a flow, and that is no fault. This beats the numbers.
 
-`./b style` checks the kinds, who uses whom, that words are only words and an `on` takes little, the room, the files of compositions, that no composition writes into the state of a part, and near names. `tools/style/shape` has these rules.
+`./b style` checks the kinds, who uses whom, that words are only words and an `on` takes little, the room, the files of compositions, that no composition writes into the state of a part, that `apps/APP/client/features.blood` leaves out nothing of a feature, and near names. `tools/style/shape` has these rules.
 
 ## Features
 
@@ -183,12 +183,12 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 | `flush` | Waits until everything so far is done or saved, but not after a deadline | `worker.ClientEnd.flush` |
 | `Options` | What the owner of a control or a view chooses for it | `editor.Options` |
 | `Snapshot` | How something was at one moment | `miso_code.server.changes.Snapshot` |
-| `…Error` | Why something failed. As a text it is `reason` | `disk.MoveError` |
+| `…Error` | Why something failed. As a text it is `reason` | `fs.disk.MoveError` |
 | `is_…`, `has_…`, `can_…` | A `bool` | `Setting.can_run_code` in `pkg/settings/catalog.blood` |
 | `…_id`, `…_index` | What names a thing, and its place in a list | `client_id`, `item_index` |
 | `MAX_…`, `MIN_…` | A limit | `worker.MAX_QUEUED_JOBS` |
 | `…_MS`, `…_NS`, `…_BYTES`, `…_WIDTH` | The unit or the direction of a number, also in small letters, as in `deadline_ms` | `core.QUIT_TIMEOUT_MS` |
-| `Fake…`, `…Mock` | Stands in for the real thing: `Fake…` in tests, `…Mock` as a layer in `samples` | `disk.FakeDisk`, `miso_text.shared.project.samples.ProjectMock` |
+| `Fake…`, `…Mock` | Stands in for the real thing: `Fake…` in tests, `…Mock` as a layer in `samples` | `fs.disk.FakeDisk`, `miso_text.shared.project.samples.ProjectMock` |
 
 ## Add something
 
@@ -216,10 +216,10 @@ A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b
 1. **`shared`:** the service in `service.blood`, and what goes through the stream in `protocol.blood`. `samples` gets the mock, and a contract with a test that the mock keeps it. `protocol_tests.blood` fails at first and says which hash belongs in it.
 2. **`client`:** `State`, `Msg`, `on` and `draw` as in any part. `commands.blood` has the `Command`s with a `contribution()` for each, and what else it lists, such as a `pane()`. A feature also changes its state in `run`, for a command, and in `update`, where it sends its requests after each message. Test what it decides in `update_tests.blood`, without a window, on the mock. `./b test apps/APP/features/NAME` runs these tests and those of step 1.
 3. **`server` and `client/connection`:** the worker, and the layer that asks it. A live test runs the contract through both: `./b test apps/APP/features/NAME --live`.
-4. **The window:** the package in `apps/APP/client/package.blood`, and in `features.blood` a field in `Features` and a case in `FeatureMsg`, `FeatureCommand` and whichever else of its enums fits. `./b check` then names each `match` that misses it. It **doesn’t** notice what is missing in a list or a row of calls. Without these the feature compiles and does nothing, so look for them yourself. In Miso Text they are `feature_commands`, `Features.update` and `take_feature_message`, and for whatever else it gives the window, such as a panel or something to keep for the next start, the functions for that.
+4. **The window:** the package in `apps/APP/client/package.blood`, and in `features.blood` a field in `Features` and a case in `FeatureMsg`, `FeatureCommand` and whichever else of its enums fits. `./b check` then names each `match` that misses it. It doesn’t notice what is missing in a list or a row of calls, without which the feature compiles and does nothing. In Miso Text they are `feature_commands`, `Features.update` and `take_feature_message`. `./b style` names the commands that are missing there, and each function of the feature that asks a server or has to do with `contributions`. Look yourself for whatever else it gives the window, such as something to keep for the next start.
 5. **The server and the mock:** the service in `FeatureServices`, which `Features.update` and `take_feature_message` need. `./b check` then names each place that has to provide it: `apps/text/main.blood`, once for the samples and once for the real app, and the tests that open a whole window. The mock’s world is in `apps/text/samples.blood`. The real one needs its channel, its task and its program in `main.blood`, where the programs go by their place in a list, a `Role` in `apps/text/server/main.blood`, and the packages in the `package.blood` beside both.
 6. **In the whole window:** `apps/APP/client/tests/NAME_tests.blood`, for the keyboard, the menus and what the window does for it. Then try it with `./b APP --samples`, and with its real server on a folder that you made for this, as “Without a window” in [TOOLS.md](TOOLS.md) shows. If it has a look of its own, add a `Picture` in `apps/text/pictures.blood`.
-7. **The words:** its `README.md`, in the order of the one of Search, its name under “Find it” on this page, its service and its process in [SERVICES.md](SERVICES.md), and a line in the changelog of the app.
+7. **The words:** its `README.md`, in the order of the one of Search and with its commands in a block of `sh`, so that `./b style` checks them, its name under “Find it” on this page, its service and its process in [SERVICES.md](SERVICES.md), and a line in the changelog of the app.
 8. `./b check`, `./b style`, and the tests of steps 2, 3 and 6.
 
 ### A feature of Miso Code
@@ -231,6 +231,7 @@ The steps are the same. Here most of what a feature gives the window is a tab be
 - **Closing goes through the feature.** When a person closes its tabs, `close_tabs` gets all of them at once and may ask first. What may go comes back as `CloseTab`. A tab that went in another way is forgotten in `keep_tabs`, after every message. What comes later for it finds nothing.
 - **A feature hears which tab was selected or left** as a `TabEvent`, in the order in which it happened.
 - **`TabContent` is what the next start gets** of a tab: a word for its kind, and a value. Saved windows have the word, so it never changes. A tab of a kind that no feature knows is left out.
+- **A feature can have rows on a page of the settings, or a page of its own there,** with a form if it needs one. It gives them as a `SettingsContribution`. `SettingsFeatures` in `features.blood` lists these features, once for all chats, and the ids of their buttons and fields come back to its `run_action` and `edit_field`. `apps/code/features/agents` has a page, and `apps/code/features/harness_updates` has rows on “Updates”.
 
 `apps/code/client/tests/feature_tabs_tests.blood` has these rules as tests without a window.
 
@@ -256,7 +257,7 @@ In the folder of whoever asks, such as `apps/text/shared/project` or the `shared
 
 1. Declare it in `WindowHost` in `pkg/ui/host/abi.blood`, with its C name, and write it in `pkg/ui/mac/shell_mac.m` or an `.inc` beside it.
 2. Run `./b headers`, and add the C name to `all_blood_ui_syms` in `pkg/ui/window_host_tests.blood`, in the order of `WindowHost`.
-3. What only one package needs is no host function: that package has a `.m` file and an `extern service` of its own. Each function in it has an `@autoreleasepool` around its body, because Blood's threads never empty one. `disk.leaves_pool_empty` tests that.
+3. What only one package needs is no host function: that package has a `.m` file and an `extern service` of its own. Each function in it has an `@autoreleasepool` around its body, because Blood's threads never empty one. `fs.disk.leaves_pool_empty` tests that.
 4. Several values together are a struct with `@repr(C, nopad) @derive(abi.C, Copy, Eq)`. The package's `records_c_header` lists its structs, `scripts/headers.sh` writes them to `records_gen.h`, and a live test compares the two.
 
 ### A symbol
@@ -306,7 +307,7 @@ Keep a live test for what is only true of the real thing: locks, a crash in the 
 
 ### Random steps
 
-`pkg/random_tests` runs a test many times with random steps, from a fixed seed. When one goes wrong, it takes out steps and makes numbers smaller for as long as the same thing still goes wrong, and the test fails with what is left:
+`pkg/testing/random` runs a test many times with random steps, from a fixed seed. When one goes wrong, it takes out steps and makes numbers smaller for as long as the same thing still goes wrong, and the test fails with what is left:
 
 ```
 editor: mark
@@ -322,9 +323,9 @@ First the name of the test and what is wrong, then where it began and each step.
 
 To write such a test:
 
-- `random_tests.check_trials` gives each trial a tape, and its body answers with what is wrong, or `""`. Say it with a return, because an `assert` or a stop in the middle ends everything before a shorter way is found. A test that stops that way names no steps.
+- `testing.random.check_trials` gives each trial a tape, and its body answers with what is wrong, or `""`. Say it with a return, because an `assert` or a stop in the middle ends everything before a shorter way is found. A test that stops that way names no steps.
 - What comes before a colon is the name of the failure, as in `rows: line 3`. A shorter trial counts only if it fails by the same name, so what differs from time to time goes after the colon.
-- Take the steps with `random_tests.run_steps`, and lists with `t.vec`: then one of them can be left out without a change to the others. A step draws all its numbers from the tape, and does nothing when it can’t be taken now.
+- Take the steps with `testing.random.run_steps`, and lists with `t.vec`: then one of them can be left out without a change to the others. A step draws all its numbers from the tape, and does nothing when it can’t be taken now.
 - Say each step with `t.show`.
 - `max_shrink_runs` limits how often a failure runs again. Set it lower where one trial takes long.
 
@@ -338,22 +339,22 @@ A row names all that a package uses. A folder in a package uses only those after
 |---|---|---|
 | `pkg/dev_tools` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `charts`, `kit`, `ui` |
 | `pkg/charts` | Lines, areas and bars on an axis, sparklines, and a history of thin bars | `kit`, `ui` |
-| `pkg/brand_icons` | An icon for each company and tool that Miso works with, from their logos | `kit`, `ui` |
-| `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
-| `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
-| `pkg/file_icons` | The sets of icons that a person can choose for files and folders | `pierre_icons`, `material_icons`, `kit` |
-| `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `kit.cells`, `text`, `ui`, and `random_tests` in tests |
-| `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `kit.cells`, `text`, `ui`, and `random_tests` in tests |
-| `pkg/terminal/view` | Draws the screen of a terminal, and turns keys, the mouse and the clipboard into what its program reads | `terminal`, `kit`, `ui`, and `random_tests` in tests |
+| `pkg/icons/brands` | An icon for each company and tool that Miso works with, from their logos | `kit`, `ui` |
+| `pkg/icons/pierre` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
+| `pkg/icons/material` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
+| `pkg/icons/files` | The sets of icons that a person can choose for files and folders | `icons.pierre`, `icons.material`, `kit` |
+| `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `kit.cells`, `text`, `ui`, and `testing.random` in tests |
+| `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `kit.cells`, `text`, `ui`, and `testing.random` in tests |
+| `pkg/terminal/view` | Draws the screen of a terminal, and turns keys, the mouse and the clipboard into what its program reads | `terminal`, `kit`, `ui`, and `testing.random` in tests |
 | `pkg/video/live` | Plays the video that is open in a window with the player of macOS, for its loop, and paints the first picture of any video | `video`, `ui` |
 | `pkg/video` | A player for videos: what a window knows of the one that is open, and how it is drawn | `kit`, `ui` |
-| `pkg/markdown` | Markdown, plain words and code as they are drawn, selected and copied | `kit`, `text`, `text_rules`, `ui`, and `random_tests` in tests |
+| `pkg/markdown` | Markdown, plain words and code as they are drawn, selected and copied | `kit`, `text`, `text_rules`, `ui`, and `testing.random` in tests |
 | `pkg/kit/cells` | Lines of source code as they are drawn: where each letter is, where a long line wraps, and the colors | `kit`, `text`, `ui` |
-| `pkg/kit` | Our tokens and controls | `abi`, `ui`, and `appkit` and `random_tests` in tests |
+| `pkg/kit` | Our tokens and controls | `abi`, `ui`, and `testing.appkit` and `testing.random` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
 | `pkg/settings/page_icons` | A small tile in colors of its own for each page of the settings of an app | `kit` |
 | `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
-| `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `private_files`, `core`, `disk`, `settings` |
+| `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `fs.private`, `core`, `fs.disk`, `settings` |
 | `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.wire_tests` in tests |
 | `pkg/shell/live` | Those programs on this Mac, and what they say over a connection | `shell`, `worker`, `remote` |
 | `pkg/shell/sessions` | Shells that a server keeps for windows that come and go: their requests, the messages of the server, and what is on each screen | `core`, `shell`, `terminal`, `remote.wire_tests` in tests |
@@ -361,37 +362,37 @@ A row names all that a package uses. A folder in a package uses only those after
 | `pkg/shell/server` | The program that runs them, for all apps | `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
 | `pkg/shell/remote` | The client of an app for that connection | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
-| `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | `abi`, and `test_disks` in tests |
-| `pkg/file_clipboard` | Files on the clipboard: what an app can ask of it | nothing |
-| `pkg/file_clipboard/live` | The clipboard of this Mac | `file_clipboard` |
+| `pkg/fs/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | `abi`, and `testing.disks` in tests |
+| `pkg/fs/clipboard` | Files on the clipboard: what an app can ask of it | nothing |
+| `pkg/fs/clipboard/live` | The clipboard of this Mac | `fs.clipboard` |
 | `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |
 | `pkg/web_view` | Pages of the web for the tabs of an app: what the app keeps of one, and what its address field makes of words | `kit`, `ui` |
 | `pkg/web_view/live` | Those pages in WebKit, for the loop of a window that is on screen | `web_view`, `ui` |
 | `pkg/updates` | New versions of an app: which releases there are, and what is said about them | nothing |
-| `pkg/updates/live` | Finds, downloads and checks a new version on GitHub, and puts it in the place of the app | `updates`, `worker`, `private_files` |
+| `pkg/updates/live` | Finds, downloads and checks a new version on GitHub, and puts it in the place of the app | `updates`, `worker`, `fs.private` |
 | `pkg/updates/notice` | What an app says about them: the command, the button and the answers | `updates`, `ui` |
 | `pkg/worker` | A queue to a worker in the background, and what comes back from it | nothing |
 | `pkg/remote` | A `worker.ClientEnd` whose worker is in another process, over a connection | `worker` |
-| `pkg/remote/daemon` | A server that goes on without the app that started it, and how an app connects to it | `remote`, `worker`, `private_files` |
-| `pkg/random_tests` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
-| `pkg/test_disks` | For tests: small empty disks of any file system | nothing |
+| `pkg/remote/daemon` | A server that goes on without the app that started it, and how an app connects to it | `remote`, `worker`, `fs.private` |
+| `pkg/testing/random` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
+| `pkg/testing/disks` | For tests: small empty disks of any file system | nothing |
 | `pkg/remote/wire_tests` | For tests: what two processes say to each other, as bytes and back | nothing |
-| `pkg/file_names` | The files of a folder by name, and which ones a part of a name means | `text_rules` |
-| `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `text_rules`, `safe_git.live` |
-| `pkg/safe_git/live` | Runs git: to read a repository, or to change it as the person would, with a time limit | `safe_git`, `private_files` |
+| `pkg/fs/names` | The files of a folder by name, and which ones a part of a name means | `text_rules` |
+| `pkg/fs/names/live` | The files that git knows in a folder on this Mac, or all of them | `text_rules`, `safe_git.live` |
+| `pkg/safe_git/live` | Runs git: to read a repository, or to change it as the person would, with a time limit | `safe_git`, `fs.private` |
 | `pkg/safe_git` | How git reads a repository without running what that names | nothing |
 | `pkg/text_rules` | Small text rules that several models share | nothing |
-| `pkg/private_files` | Files of an app that only this user can read or change | nothing |
+| `pkg/fs/private` | Files of an app that only this user can read or change | nothing |
 | `pkg/core` | The number that ties an answer to its request, and how long an app that quits waits | nothing |
 | `pkg/text` | Markdown and source highlighting, without drawing | nothing |
 | `pkg/terminal` | What command-line programs write, and the screen of a terminal, without drawing | nothing |
-| `pkg/appkit` | AppKit's own colors and fonts, to hold the tokens against | nothing |
+| `pkg/testing/appkit` | AppKit's own colors and fonts, to hold the tokens against | nothing |
 | `pkg/ui` | The engine: layout, text, input, motion, accessibility, the Metal renderer and the macOS host | `abi` |
 
 | Package | Folders |
 |---|---|
 | `apps/pixelbook` | files, `window`, `page`, `sections`, `parts` |
-| `pkg/file_clipboard` | `samples`, files |
+| `pkg/fs/clipboard` | `samples`, files |
 | `pkg/settings` | `samples`, files |
 | `pkg/shell` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
@@ -403,6 +404,6 @@ In `pkg/kit` a folder is a namespace too, such as `kit.list`. Only what is in `c
 Blood has packages for four things that we do ourselves:
 
 - **Pictures.** Its `image` writes PNG files without a palette, which keeps the approved pictures small, and brings every other format along. `pkg/dev_tools` needs one format.
-- **Watching folders.** Its `watch` refuses a folder that isn't there yet, and tells of single files. `disk.Watch` waits for the folder, tells which folders to read again, and can be stopped from another thread.
+- **Watching folders.** Its `watch` refuses a folder that isn't there yet, and tells of single files. `fs.disk.Watch` waits for the folder, tells which folders to read again, and can be stopped from another thread.
 - **Comparing texts.** Its `diff` is as fast, and also tells more than 1500 changes apart, where ours calls everything between them new. But for its interface to C it asks for `allow_ffi` and ten callbacks, which the kit would have to grant.
-- **Searching in lists.** Its `fuzzy` takes letters in the order they were typed. `pkg/kit/overlays/matching.blood` takes words in any order, finds them in hints and keywords, ignores accents, and drops matches that are too scattered. `pkg/file_names` knows paths: the name of a file counts more than its folders.
+- **Searching in lists.** Its `fuzzy` takes letters in the order they were typed. `pkg/kit/overlays/matching.blood` takes words in any order, finds them in hints and keywords, ignores accents, and drops matches that are too scattered. `pkg/fs/names` knows paths: the name of a file counts more than its folders.

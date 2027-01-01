@@ -17,7 +17,7 @@ It has no server of its own: `pkg/web_view` knows what a page is, and `pkg/web_v
 
 ## Work on it
 
-```
+```sh
 ./b code --samples                              # the app with made-up chats. Press ⌘T, then choose Browser
 ./b test apps/code/features/browser             # without a window
 ./b test apps/code/client/tests/browser_tests.blood apps/code/client/tests/feature_tabs_tests.blood   # in the whole window, and its tabs among the others

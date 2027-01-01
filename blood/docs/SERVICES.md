@@ -73,7 +73,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `miso_text.features.search.shared.ProjectSearch` | find words in all files of a project, stop | the matches, file by file, what was left out, and that files have changed since |
 | `shell.Shell` | start a program in a terminal, type into it, close it, for shells that end with their app | what it writes, and its end |
 | `shell.sessions.Sessions` | the same for shells that go on without a window, by groups | the messages of their server, with the screen of each |
-| `file_clipboard.Clipboard` | copy files, find out whether there are some to paste, and which | |
+| `fs.clipboard.Clipboard` | copy files, find out whether there are some to paste, and which | |
 | `miso_code.shared.conversation.ChatService` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 
 ## A worker in another process
@@ -127,9 +127,9 @@ In Miso Code:
 
 ## The real Trash
 
-`disk.MacTrash` moves files to the Trash of whoever runs the program. **A window of Miso Text uses it**: Delete there moves real files to the real Trash.
+`fs.disk.MacTrash` moves files to the Trash of whoever runs the program. **A window of Miso Text uses it**: Delete there moves real files to the real Trash.
 
-It has no test, and nobody may try it, not even with files on a disk image: if macOS refuses the image's own Trash, the files could land in the person's. Tests and apps without a window use `disk.FolderTrash`, a folder of their own.
+It has no test, and nobody may try it, not even with files on a disk image: if macOS refuses the image's own Trash, the files could land in the person's. Tests and apps without a window use `fs.disk.FolderTrash`, a folder of their own.
 
 A test would need one of these, and which one is for the owner to decide:
 

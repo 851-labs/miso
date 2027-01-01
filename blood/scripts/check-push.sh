@@ -7,6 +7,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 # Above this many files a change is about the whole repository, and its tests are most of them.
 MAX_TESTED_FILES=40
+# As MAX_SMALL_AREAS in tools/test_folders/run_plan.blood.
+MAX_SHARED_AREAS=4
 if [ -n "$(git status --porcelain)" ]; then
     echo "check-push: commit first. The checks look at the files, not at the commit." >&2
     exit 1
@@ -21,21 +23,15 @@ if [ "${CHECK_PUSH_REVERTS:-yes}" = yes ]; then
         exit 1
     fi
 fi
-if ! said=$(./b check 2>&1); then echo "$said" >&2; exit 1; fi
-# The style takes longest, so the ordinary tests run beside it. Live ones can take minutes and wait for its answer.
-style_output=$(mktemp)
-trap 'rm -f "$style_output"' EXIT
-./b style >"$style_output" 2>&1 &
-style_process=$!
-check_style() { if ! wait "$style_process"; then cat "$style_output" >&2; exit 1; fi; }
-if [ "${CHECK_PUSH_TESTS:-yes}" = no ]; then check_style; echo "ok: types and style"; exit 0; fi
+run() { if ! said=$("$@" 2>&1); then echo "$said" >&2; exit 1; fi; }
+if [ "${CHECK_PUSH_TESTS:-yes}" = no ]; then run ./b check-push; echo "ok: types and style"; exit 0; fi
 live=$(
     grep -v '^#' scripts/live-before-push.txt | while read -r folder; do
         if [ -n "$(git diff --name-only "$base" HEAD -- "$folder")" ]; then echo "$folder"; fi
     done
 )
 changed=$(git diff --name-only --relative "$base" HEAD -- 'apps/*.blood' 'pkg/*.blood' 'tools/*.blood')
-if [ -z "$changed$live" ]; then check_style; echo "ok: types and style"; exit 0; fi
+if [ -z "$changed$live" ]; then run ./b check-push; echo "ok: types and style"; exit 0; fi
 count=$(echo "$changed" | grep -c . || true)
 if [ "$count" -gt "$MAX_TESTED_FILES" ]; then
     echo "$count files changed, so ordinary tests don't run here: run those of the packages that matter" >&2
@@ -49,16 +45,21 @@ tests=$(
         done
     done | sort -u
 )
-if [ -z "$tests$live" ]; then check_style; echo "ok: types and style. No tests ran"; exit 0; fi
+if [ -z "$tests$live" ]; then run ./b check-push; echo "ok: types and style. No tests ran"; exit 0; fi
 passed() { echo "$said" | grep -o 'passed=[0-9]*' | tail -1 | cut -d= -f2; }
 ordinary=0 real=0
-if [ -n "$tests" ]; then
-    if ! said=$(./b test $tests 2>&1); then echo "$said" >&2; check_style; exit 1; fi
+# The tests of many packages need a machine alone, and the types and the style don't.
+if [ "$(echo "$tests" | cut -d/ -f1,2 | sort -u | wc -l)" -gt "$MAX_SHARED_AREAS" ]; then
+    run ./b check-push
+    run ./b test $tests
     ordinary=$(passed)
+else
+    run ./b check-push $tests
+    if [ -n "$tests" ]; then ordinary=$(passed); fi
 fi
-check_style
+# These can take minutes, so they wait for all that is said sooner.
 if [ -n "$live" ]; then
-    if ! said=$(./b test $live --live 2>&1); then echo "$said" >&2; exit 1; fi
+    run ./b test $live --live
     real=$(passed)
 fi
 echo "ok: types, style, $ordinary tests and $real live ones"
