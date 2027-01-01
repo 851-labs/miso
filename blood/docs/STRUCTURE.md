@@ -30,6 +30,8 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
 | Finding words in all files of a project in Miso Text | `apps/text/features/search`, a feature with all of its parts: `client` has the page and its commands, `client/connection` its end of the channel, `shared` the service, and `server` goes through the files. `pkg/text/find_lines.blood` finds the lines |
 | Which features Miso Text has, and what one can give the window or ask of it | `apps/text/client/features.blood` has the list, `apps/text/client/contributions` the words, and `apps/text/client/flows/feature_requests.blood` does what they ask. The pages of the sidebar are in `apps/text/client/sidebar.blood` |
+| Which features Miso Code has, and what one can give the window or ask of it | `apps/code/client/features.blood` has the list, `apps/code/client/contributions` the words, and `apps/code/client/flows/inspector/feature_requests.blood` does what they ask |
+| The pages of the web in tabs of Miso Code | `apps/code/client/browser`. `apps/code/live.blood` brings them to WebKit in the loop of the window |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/breadcrumbs` the path over them |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
 | The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
@@ -47,17 +49,17 @@ A package in the folder of an app is for that app alone. When a second one needs
 | A chart, a sparkline, or the strip of bars in the frame HUD | `pkg/charts` |
 | The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
 | The view of changes in files, and patches | `pkg/diff` |
-| Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, `pkg/kit/gutter.blood` and `pkg/kit/code_color.blood` |
+| Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, which also has the colors of code, and `pkg/kit/gutter.blood` |
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the number that ties an answer to its request |
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/dev_tools/start.blood` |
 | A worker in another process | `pkg/remote`: the connection to it, the handshake, and what happens when it is lost |
 | Random tests, and how a failure gets short | `pkg/random_tests`, and “Random steps” below |
-| What every app does when it is asked to quit | `pkg/quitting` |
+| What Miso Text does when it is asked to quit while it saves | `apps/text/client/quitting`, asked by `apps/text/client/ending.blood` |
 | Files that only this user can read | `pkg/private_files` |
 | What the screens of Miso Code draw alike | `apps/code/client/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/tabs` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/transcript`. It knows no conversation: `apps/code/client/conversation` makes its rows |
-| The window as it was left, from one start to the next | `apps/code/client/flows/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/tabs/browser.blood` has the tabs, and `apps/code/client/window_file` the file |
+| The window as it was left, from one start to the next | `apps/code/client/flows/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window_file` the file |
 | What is typed for a chat and not sent, from one start to the next | `apps/code/client/drafts/save_state.blood` says when, and `apps/code/client/saved_drafts/live` has the file |
 | The messages that wait over the composer | `apps/code/client/queue`, and `apps/code/client/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/composer` |
@@ -189,6 +191,17 @@ A feature has one folder, `apps/text/features/NAME`, with `client`, `shared` and
 
 `./b style` refuses a feature that uses another one, or more of its app than `shared` and the packages of the kind Tool, such as `client/contributions`, and any package but a composition that uses a feature.
 
+### A feature of Miso Code
+
+As in Miso Text, with its own `apps/code/client/contributions` and `apps/code/client/features.blood`. What differs comes from the tabs beside the conversation:
+
+- **A feature has tabs, and no page in a sidebar.** It offers a `TabChoice` for the palette that opens a tab, makes what is in the tab in `open_tab`, and gives it an id. The window has all the rest: the order of the tabs, which one is selected, closing them, and which of their parts is to have the keyboard.
+- **Each chat has its own `Features`,** beside its tabs, and they go together. So a message for a feature says for which chat it is, and comes to the right one when another chat shows by then. `HostRequest` works for that chat too, and the window itself moves only if the chat is the one that shows.
+- **A closed tab is forgotten** in `keep_tabs`, after every message and whoever closed it. What comes later for it finds nothing.
+- **`TabContent` is what the next start gets** of a tab: a word for its kind, and a value. Saved windows have the word, so it never changes. A tab of a kind that no feature knows is left out.
+
+`apps/code/client/tests/feature_tabs_tests.blood` has these rules as tests without a window.
+
 ### A setting
 
 In Miso Code: an entry in `entries()` in `apps/code/client/settings.blood`, and the line that reads it. In Miso Text: the same in `apps/text/client/settings.blood`, and the line reads it with `s.settings.is_on`, `number` or `choice`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `can_run_code: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
@@ -255,7 +268,7 @@ Keep a live test for what is only true of the real thing: locks, a crash in the 
 - `ui.Scene.new` and `ui.Scene.open`. A test takes `ui.Scene.headless`, as `kit.testing.TestWindow` does.
 - `dbg`. Compare texts in the `assert`: it prints both.
 - `clear` of a `str`, which goes through an atomic cell. Write `text = ""`. `clear` of a `Vec` is fine.
-- `sort_by_key`, `std.path.join`, `std.enc.push_percent`, `std.text.reserve` and `std.text.with_capacity`, which ask the allocator. `sort_by` does the same as the first. The others matter only where many tests reach them and nothing else is in the way.
+- `sort_by_key`, `std.path.join`, `std.enc.push_percent` and its `push_percent_decode_lossy`, `std.text.reserve` and `std.text.with_capacity`, which ask the allocator. `sort_by` does the same as the first. The others matter only where many tests reach them and nothing else is in the way. One such call in `text_rules.path_of_link` kept all tests from it that draw Markdown, 159 of them.
 
 `./b test PATH --json` says for each test its `tier`, and whether it was `cached`. `Pure` and `TargetPure` can be.
 
@@ -297,14 +310,14 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
 | `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
 | `pkg/file_icons` | The sets of icons that a person can choose for files and folders | `pierre_icons`, `material_icons`, `kit` |
-| `pkg/quitting` | Quitting an app that still has something to do: it waits a little, then asks | `core`, `ui` |
-| `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `text`, `ui`, and `random_tests` in tests |
-| `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `text`, `ui`, and `random_tests` in tests |
+| `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `kit.cells`, `text`, `ui`, and `random_tests` in tests |
+| `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `kit.cells`, `text`, `ui`, and `random_tests` in tests |
 | `pkg/terminal/view` | Draws the screen of a terminal, and turns keys, the mouse and the clipboard into what its program reads | `terminal`, `kit`, `ui`, and `random_tests` in tests |
 | `pkg/video/live` | Plays the video that is open in a window with the player of macOS, for its loop, and paints the first picture of any video | `video`, `ui` |
 | `pkg/video` | A player for videos: what a window knows of the one that is open, and how it is drawn | `kit`, `ui` |
 | `pkg/markdown` | Markdown, plain words and code as they are drawn, selected and copied | `kit`, `text`, `text_rules`, `ui`, and `random_tests` in tests |
-| `pkg/kit` | Our tokens and controls | `abi`, `text`, `ui`, and `appkit` and `random_tests` in tests |
+| `pkg/kit/cells` | Lines of source code as they are drawn: where each letter is, where a long line wraps, and the colors | `kit`, `text`, `ui` |
+| `pkg/kit` | Our tokens and controls | `abi`, `ui`, and `appkit` and `random_tests` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
 | `pkg/settings/page_icons` | A small tile in colors of its own for each page of the settings of an app | `kit` |
 | `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
@@ -352,7 +365,7 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/shell` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |
-| `pkg/kit` | `testing`, `dock`, `panes`, `navigation`, `tab_bar`, `bars`, `viewer`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `display`, `controls`, `symbols`, `scroll`, `reorder`, `cells`, files |
+| `pkg/kit` | `testing`, `dock`, `panes`, `navigation`, `tab_bar`, `bars`, `viewer`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `display`, `controls`, `symbols`, `scroll`, `reorder`, files |
 
 In `pkg/kit` a folder is a namespace too, such as `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
 

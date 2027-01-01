@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Claude Code and OpenCode can ask you something and wait for it: the chat shows the question with what each answer means, and the answers as buttons, or as checkboxes where you can pick several. Write in the message box to answer in your own words. Several questions come one after the other. While a chat waits for you, the line under it says so, and the sidebar has a sign beside its name. Before, Claude Code had no way to ask in Miso Code, and OpenCode was told that nobody can answer.
+- Claude Code can make a plan first when you ask it to. The chat shows the plan with “Go Ahead”; write what you want changed instead, and it works on the plan. Nothing is changed until you agree.
+- When your own Claude Code settings say that a command needs your permission, the chat asks you, with “Allow” and “Don’t Allow”. Before, such a command was always refused. One that deletes files with `rm` still is.
 - Fixed: when you answered a question of Codex or sent it a message while it was writing, the half sentence that it broke off stayed in the chat above your message. Codex drops it and writes anew, so now it goes here too. What was there when you stop a turn still stays.
 - Pages that ChatGPT’s own web tool opened in a chat with Codex have their address, as a link: “Read example.com/docs”. Before, they all were “Read a web page”. Several pages that it opens at once are a step each.
 - A small ring beside the send button shows how full the context of the model is. Point at it for the numbers, such as “84K of 200K tokens”. Click it for “Compact”: the agent then sums up the chat and goes on with the summary. You can also write `/compact` yourself, with any of Claude Code, Codex, OpenCode, Antigravity and Grok. The ring shows once the harness has said how full it is, and with other ACP agents it has no “Compact”.

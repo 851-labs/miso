@@ -1,0 +1,123 @@
+/// What Claude Code 2.1.358 asks, with what we don't read left out.
+namespace miso_code.server.harness.claude
+
+priv fn ask_line(id: str, tool: str, input: str, more: str = "") -> str {
+    let call = "\"tool_name\":\"$tool\",\"display_name\":\"$tool\",\"input\":$input,\"tool_use_id\":\"t-$id\"$more"
+    "{\"type\":\"control_request\",\"request_id\":\"$id\",\"request\":{\"subtype\":\"can_use_tool\",$call}}"
+}
+priv const TWO_QUESTIONS: str = r#"{"questions":[{"question":"Which database?","header":"Database","options":[{"label":"SQLite","description":"One file"},{"label":"Postgres","description":"A server"}],"multiSelect":false},{"question":"Which extras?","header":"Extras","options":[{"label":"Tests"},{"label":"Docs"}],"multiSelect":true}]}"#
+priv fn claude_turn() -> miso_code.server.harness.Adapter {
+    miso_code.server.harness.Adapter.new(
+        miso_code.server.harness.io.TurnRequest { message_uuid: "turn", ..request(.Claude) }
+    )
+}
+/// The person answers this question, or just writes if `id` is empty.
+priv fn say(mut t: miso_code.server.harness.Adapter, id: str, text: str) -> miso_code.server.harness.io.HarnessOutput {
+    let question: Option<miso_code.shared.conversation.AnsweredQuestion> = if id.is_empty() { .None } else {
+        .Some(miso_code.shared.conversation.AnsweredQuestion { id: id.clone(), title: "Q" })
+    }
+    let message = miso_code.server.harness.io.TurnRequest { text: text.clone(), question, ..request(.Claude) }
+    t.steer(7, message, "0123456789abcdef0123456789abcdef")
+}
+priv fn mode_line(mode: str) -> str {
+    "{\"type\":\"system\",\"subtype\":\"status\",\"permissionMode\":\"$mode\",\"session_id\":\"s1\"}"
+}
+
+test "the person gets one question after the other, and Claude Code all answers at once" {
+    let t = claude_turn()
+    let call = r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t-r1","name":"AskUserQuestion","input":{}}]}}"#
+    assert t.told([call, ask_line("r1", "AskUserQuestion", TWO_QUESTIONS)])
+        == ["turn r1 0 asks Which database? SQLite/Postgres as turn r1 0"]
+    let next = say(mut t, "turn r1 0", "SQLite")
+    assert next.reply.is_empty() && next.answered_question == "turn r1 0" && next.events.len() == 2
+    assert next.events[0] == miso_code.shared.conversation.Event.SteerAccepted(7)
+    assert next.events[1] is .Question { question, .. } && question.allows_several && question.blocks_turn
+    let done = say(mut t, "turn r1 1", "Tests, Docs")
+    assert done.events == [miso_code.shared.conversation.Event.SteerAccepted(7)]
+    assert done.reply.contains(r#""request_id":"r1","response":{"behavior":"allow","updatedInput":{"questions":["#)
+    assert done.reply.contains(r#""answers":{"Which database?":"SQLite","Which extras?":"Tests, Docs"}}"#)
+    assert done.reply.ends_with("\n") && !std.json.Doc.parse(done.reply)?.root().encode().is_empty()
+}
+test "what each answer means stands under the question" {
+    let t = claude_turn()
+    let w = t.read_line(ask_line("r1", "AskUserQuestion", TWO_QUESTIONS))
+    assert w.events[0] is .Question { question, .. }
+        && question.details == "- **SQLite:** One file\n- **Postgres:** A server"
+}
+test "other words than an answer leave the question, and go to Claude Code as a message" {
+    let t = claude_turn()
+    let _ = t.read_line(ask_line("r1", "AskUserQuestion", TWO_QUESTIONS))
+    let w = say(mut t, "", "Stop that")
+    let lines = std.text.lines(w.reply)
+    assert lines.len() == 2 && lines[0].contains("\"behavior\":\"deny\"") && lines[1].contains("Stop that")
+    assert w.answered_question.is_empty() && !w.events.any({ e => e is .SteerAccepted(_) })
+    // An answer that comes too late says what it is about.
+    let late = say(mut t, "turn r1 0", "SQLite")
+    assert late.answered_question.is_empty() && late.reply.contains("You asked: Q\\n\\nMy answer: SQLite")
+}
+test "a question that Claude Code takes back is over, and the next one comes" {
+    let t = claude_turn()
+    let first = r#"{"questions":[{"question":"One?","options":[{"label":"A"}]}]}"#
+    let second = r#"{"questions":[{"question":"Two?","options":[{"label":"B"}]}]}"#
+    assert t.told([
+        ask_line("r1", "AskUserQuestion", first), ask_line("r2", "AskUserQuestion", second)
+        r#"{"type":"control_cancel_request","request_id":"r1"}"#
+    ]) == ["turn r1 0 asks One? A as turn r1 0", "turn r2 0 asks Two? B as turn r2 0"]
+}
+test "a new server knows what was answered before it" {
+    let t = claude_turn()
+    t.set_earlier_answers([("turn r1 0", "SQLite")])
+    assert t.told([ask_line("r1", "AskUserQuestion", TWO_QUESTIONS)])
+        == ["turn r1 1 asks Which extras? Tests/Docs as turn r1 1"]
+    assert say(mut t, "turn r1 1", "Docs").reply.contains(r#""Which database?":"SQLite","Which extras?":"Docs""#)
+    let all = claude_turn()
+    all.set_earlier_answers([("turn r1 0", "SQLite"), ("turn r1 1", "Docs")])
+    assert all.told([ask_line("r1", "AskUserQuestion", TWO_QUESTIONS)]).is_empty()
+}
+test "a plan waits until the person agrees" {
+    let t = claude_turn()
+    let plan = r##"{"plan":"# Plan\n\n1. Write it"}"##
+    let _ = t.read_line(mode_line("plan"))
+    let w = t.read_line(ask_line("r1", "ExitPlanMode", plan))
+    assert w.events.len() == 1 && w.events[0] is .Question { question, .. } && question.options == ["Go Ahead"]
+        && question.title == "Go ahead with this plan?" && question.details == "# Plan\n\n1. Write it"
+    assert say(mut t, "turn r1 0", "Go Ahead").reply.contains("\"behavior\":\"allow\",\"updatedInput\":{\"plan\":")
+    let _ = t.read_line(ask_line("r2", "ExitPlanMode", plan))
+    let no = say(mut t, "turn r2 0", "Write two")
+    assert no.reply.contains("\"behavior\":\"deny\"") && no.reply.contains("Write two")
+}
+test "only a plan holds up changes, and nothing else in plan mode asks" {
+    let t = claude_turn()
+    let _ = t.read_line(mode_line("plan"))
+    let write = t.read_line(ask_line("a", "Write", "{\"file_path\":\"/w/a\"}", ",\"decision_reason_type\":\"mode\""))
+    assert write.events.is_empty() && write.reply.contains("deny") && write.reply.contains("ExitPlanMode")
+    assert t.read_line(ask_line("b", "Bash", "{\"command\":\"make\"}")).reply.contains("\"behavior\":\"allow\"")
+    assert t.read_line(ask_line("c", "Bash", "{\"command\":\"rm a\"}")).reply.contains("\"behavior\":\"deny\"")
+}
+test "a rule of the person asks them, and a delete is refused as before" {
+    let t = claude_turn()
+    let rule = ",\"decision_reason_type\":\"rule\""
+    assert t.told([ask_line("a", "Bash", "{\"command\":\"git push\"}", rule)])
+        == ["turn a 0 asks Allow this command? Allow/Don’t Allow as turn a 0"]
+    assert say(mut t, "turn a 0", "Allow").reply.contains("\"updatedInput\":{\"command\":\"git push\"}")
+    let _ = t.read_line(ask_line("b", "WebFetch", "{}", rule))
+    assert say(mut t, "turn b 0", "Don’t Allow").reply.contains("\"behavior\":\"deny\"")
+    let delete = t.read_line(ask_line("c", "Bash", "{\"command\":\"cd a && rm -r b\"}", rule))
+    assert delete.events.is_empty() && delete.reply.contains("you haven't granted it yet")
+    let critical = ",\"decision_reason\":\"Dangerous rm\",\"decision_reason_type\":\"safetyCheck\""
+    let home = t.read_line(ask_line("d", "Bash", "{\"command\":\"rm -rf ~\"}", critical))
+    assert home.events.is_empty() && home.reply.contains("deny") && home.reply.contains("Dangerous rm")
+}
+test "nobody is asked between turns, and what we don't know gets an answer" {
+    let t = claude_turn()
+    t.set_unattended()
+    for line in [
+        ask_line("a", "AskUserQuestion", TWO_QUESTIONS), ask_line("b", "ExitPlanMode", "{\"plan\":\"p\"}")
+        ask_line("c", "WebFetch", "{}", ",\"decision_reason_type\":\"rule\"")
+    ] {
+        let w = t.read_line(line)
+        assert w.events.is_empty() && w.reply.contains("\"behavior\":\"deny\"")
+    }
+    let other = t.read_line(r#"{"type":"control_request","request_id":"h","request":{"subtype":"hook_callback"}}"#)
+    assert other.reply.contains("\"subtype\":\"error\",\"request_id\":\"h\"")
+}

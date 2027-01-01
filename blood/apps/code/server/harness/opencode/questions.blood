@@ -1,0 +1,146 @@
+/// What OpenCode asks the person. It calls that a form, whose fields are the questions, and waits until somebody has
+/// answered it or closed it.
+namespace miso_code.server.harness.opencode
+
+// The answers of a field that is true or not.
+priv const YES: str = "Yes"
+priv const NO: str = "No"
+/// The longest answer that goes into an address.
+priv const MAX_ANSWER_IN_PATH_CHARS: u64 = 1_000
+/// Says to an agent, or to an MCP server, what a chat is the wrong place for.
+priv const UNSUITABLE_TEXT: str =
+    "The person can't be asked for this here. Say in your answer what is needed and where they can enter it."
+
+/// `event` is the whole line with the form. One of another chat is left to that.
+fn Adapter.read_form(
+    mut t: Adapter, event: std.json.DocNode, data: std.json.DocNode
+    mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let .Some(form) = data.get("form") else { return }
+    let session = miso_code.server.harness.io.text_at(form, "sessionID")
+    let id = miso_code.server.harness.io.text_at(form, "id")
+    if session == "global" {
+        // What an MCP server asks belongs to no session, and is only found in its folder. Every turn closes it.
+        let folder = miso_code.server.harness.io.text_at(event, "location/directory")
+        let place = if folder.is_empty() { "" } else { "&location%5Bdirectory%5D=${percent_encoded(folder, "-._~/")}" }
+        return w.http_requests.push(close_form_request(session, id, UNSUITABLE_TEXT, place))
+    }
+    if !t.is_known_session(session) { return }
+    let request = miso_code.server.harness.io.QuestionRequest { id: id.clone(), kind: session.clone(), questions: [] }
+    let is_suitable = add_fields(form, mut request)
+    let why = if !is_suitable || request.questions.is_empty() { UNSUITABLE_TEXT }
+        else if t.questions.is_unattended() { miso_code.server.harness.io.UNATTENDED_TEXT }
+        else { "" }
+    if !why.is_empty() { return w.http_requests.push(close_form_request(session, id, why, "")) }
+    // All of it was answered before this server was there, but it still waits.
+    if t.questions.add(move request, mut w) is .Some(done) { answer_form(done, mut w) }
+}
+/// False if it has a field that a chat can't answer, or shouldn't.
+priv fn add_fields(form: std.json.DocNode, mut request: miso_code.server.harness.io.QuestionRequest) -> bool {
+    let .Some(fields) = form.get("fields") else { return false }
+    // Otherwise a plugin asks, and not the agent.
+    let is_from_agent = miso_code.server.harness.io.text_at(form, "metadata/kind") == "question"
+    let all = fields.elems()
+    while all.next(fields) is .Some(field) {
+        let one = form_question(field) ?? return false
+        if !is_from_agent && one.options.is_empty() && miso_code.server.harness.io.is_secret("${one.key} ${one.title}") {
+            return false
+        }
+        let is_optional = !is_from_agent && !miso_code.server.harness.io.bool_at(field, "required")
+        if is_optional { one.options.push(miso_code.server.harness.io.SKIP_TEXT.clone()) }
+        request.questions.push(move one)
+    }
+    true
+}
+priv fn form_question(field: std.json.DocNode) -> Option<miso_code.server.harness.io.RequestedAnswer> {
+    let key = miso_code.server.harness.io.text_at(field, "key")
+    // The title of the agent's own is only a word or two, and the description is the question.
+    let (name, about) = (
+        miso_code.server.harness.io.text_at(field, "title"), miso_code.server.harness.io.text_at(field, "description")
+    )
+    let (options, values): (Vec<str>, Vec<str>) = ([], [])
+    let descriptions: Vec<str> = []
+    if field.get("options") is .Some(offered) {
+        let each = offered.elems()
+        while each.next(offered) is .Some(option) {
+            options.push(miso_code.server.harness.io.text_at(option, "label"))
+            values.push(miso_code.server.harness.io.text_at(option, "value"))
+            descriptions.push(miso_code.server.harness.io.text_at(option, "description"))
+        }
+    }
+    let kind: miso_code.server.harness.io.AnswerKind = match miso_code.server.harness.io.text_at(field, "type") {
+        "string" => if options.is_empty() { .Words } else { .Choice }
+        "multiselect" => .Choices, "number" | "integer" => .Number
+        "boolean" => {
+            options = [YES.clone(), NO.clone()]
+            .YesNo
+        }
+        // Something to do in a browser.
+        _ => return .None
+    }
+    .Some(miso_code.server.harness.io.RequestedAnswer {
+        title: miso_code.server.harness.io.or_else(about, miso_code.server.harness.io.or_else(name, key)), key, kind
+        details: miso_code.server.harness.io.option_details(options, descriptions), options, values
+        conditions: conditions_of(field)
+    })
+}
+priv fn conditions_of(field: std.json.DocNode) -> Vec<miso_code.server.harness.io.AnswerCondition> {
+    let .Some(all_of) = field.get("when") else { return [] }
+    let out: Vec<miso_code.server.harness.io.AnswerCondition> = []
+    let all = all_of.elems()
+    while all.next(all_of) is .Some(one) {
+        out.push(miso_code.server.harness.io.AnswerCondition {
+            key: miso_code.server.harness.io.text_at(one, "key")
+            value: if one.get("value") is .Some(value) { value.encode() } else { "" }
+            is_negated: miso_code.server.harness.io.text_at(one, "op") == "neq"
+        })
+    }
+    out
+}
+
+/// The person answers one of its questions. False if it doesn’t wait for that.
+pub fn Adapter.answer_question(
+    mut t: Adapter, id: str, text: str, mut w: miso_code.server.harness.io.HarnessOutput
+) -> bool {
+    match t.questions.answer(id, text, mut w) {
+        .Unknown => false, .AsksNext => true
+        .Done(request) => {
+            answer_form(request, mut w)
+            true
+        }
+    }
+}
+/// A form can refuse words that are none of its options, or a number that is too large. Then it is closed with what the
+/// person said. One that took the answer is closed already, and that changes nothing.
+priv fn answer_form(
+    request: miso_code.server.harness.io.QuestionRequest, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    w.http_requests.push(miso_code.server.harness.io.HttpRequest {
+        method: "POST", path: "${form_path(request.kind, request.id)}/reply"
+        body: "{\"answer\":${request.form_content()}}", is_optional: true
+    })
+    let said = ["“${q.title}” ${q.answer ?? ""}" for q in request.questions if q.answer is .Some(_)]
+    let words = text_rules.first_chars(std.text.join(said, "; "), MAX_ANSWER_IN_PATH_CHARS)
+    w.http_requests.push(close_form_request(
+        request.kind, request.id, "The person answered in their own words: $words", ""
+    ))
+}
+priv fn form_path(session: str, form: str) -> str { "${SESSIONS_PATH.clone()}/$session/form/$form" }
+/// Without words OpenCode takes it for a person who doesn't want to go on, and ends the turn.
+priv fn close_form_request(
+    session: str, form: str, words: str, place: str
+) -> miso_code.server.harness.io.HttpRequest {
+    miso_code.server.harness.io.HttpRequest {
+        method: "DELETE"
+        path: "${form_path(session, form)}?message=${percent_encoded(words, "-._~")}$place"
+        is_optional: true
+    }
+}
+/// The person says something else, and so all that it waits for is over.
+pub fn Adapter.leave_questions(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    for request in t.questions.take_all() {
+        w.http_requests.push(close_form_request(
+            request.kind, request.id, miso_code.server.harness.io.LEFT_QUESTION_TEXT, ""
+        ))
+    }
+}

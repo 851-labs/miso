@@ -1,0 +1,187 @@
+/// The tabs of a chat as the next start gets them: what is kept of each, and how they come back.
+namespace miso_code.client.tabs
+
+/// A tab by what it shows.
+@derive(Eq) pub enum SavedTab {
+    Own(OwnTab)
+    /// What a feature said of its tab. It may be of one that isn't in the app any more.
+    Feature(miso_code.client.contributions.TabContent)
+}
+@derive(Eq, std.Json) pub enum OwnTab {
+    File { path: str, is_preview: bool }, Files, Changes, Subagent(SubagentTab)
+    /// By the number of its shell, which goes on without the window.
+    Terminal(u64)
+}
+/// In the file both are alike: `{"KIND": {"0": VALUE}}` for a feature, as `std.Json` writes `KIND(VALUE)`.
+impl std.Json for SavedTab {
+    fn to_json(x: SavedTab, mut out: [u8], mut at: u64) {
+        match x {
+            .Own(tab) => std.Json.to_json(tab, mut out, mut at)
+            .Feature(content) => {
+                let text = "{${std.json.encode(content.kind)}:{\"0\":${content.value.encode()}}}"
+                // It is made of JSON right here, so nothing is lost.
+                let whole = std.json.decode<std.json.Value>(text) ?? std.json.Value.Null
+                std.Json.to_json(whole, mut out, mut at)
+            }
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SavedTab fails { std.json.Bad } {
+        SavedTab.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SavedTab fails { std.json.Bad } {
+        let value = std.json.Value.from_json_at(bytes, mut at, depth)?
+        if (try std.json.decode<OwnTab>(value.encode())) is .Ok(tab) { return .Own(tab) }
+        .Feature(feature_content(value))
+    }
+    fn absent() -> SavedTab fails { std.json.Bad } { .Feature(feature_content(std.json.Value.absent()?)) }
+}
+/// A tab that nobody knows gets no content, and goes.
+priv fn feature_content(value: std.json.Value) -> miso_code.client.contributions.TabContent {
+    if value is .Object { keys, values } && keys.len() == 1 && values[0].get_view("0") is .Some(content) {
+        return miso_code.client.contributions.TabContent { kind: keys[0].clone(), value: content.to_owned() }
+    }
+    miso_code.client.contributions.TabContent { kind: "", value: .Null }
+}
+@derive(Eq, std.Json) pub struct SavedTabs {
+    pub tabs: Vec<SavedTab> = []
+    /// Which of them is selected.
+    pub selected: Option<u64> = .None
+    /// Whether the tree is beside files, whether it is in front where only one of them fits, and how wide it is.
+    pub has_tree: bool = false
+    pub is_tree_in_front: bool = false
+    pub tree_width: Option<f32> = .None
+}
+/// The files among them.
+pub fn SavedTabs.file_paths(s: SavedTabs) -> Vec<str> {
+    let out: Vec<str> = []
+    for tab in s.tabs { if tab is .Own(.File { path, .. }) { out.push(path.clone()) } }
+    out
+}
+/// What features said of their tabs, in the order of the tabs.
+pub fn SavedTabs.feature_contents(s: SavedTabs) -> Vec<miso_code.client.contributions.TabContent> {
+    let out: Vec<miso_code.client.contributions.TabContent> = []
+    for tab in s.tabs { if tab is .Feature(content) { out.push(content.clone()) } }
+    out
+}
+/// Leaves these files out. In the place of the selected one comes the tab after it, or else the last.
+pub fn SavedTabs.remove_files(mut s: SavedTabs, gone: Vec<str>) {
+    let (kept, selected) = (Vec.new<SavedTab>(), s.selected ?? 0)
+    let index: u64 = 0
+    for i in 0..s.tabs.len() {
+        if i == selected { index = kept.len() }
+        if s.tabs[i] is .Own(.File { path, .. }) && gone.contains(path) { continue }
+        kept.push(s.tabs[i].clone())
+    }
+    s.selected = if kept.is_empty() { .None } else { .Some(std.num.min(index, kept.len() - 1)) }
+    s.tabs = move kept
+}
+
+/// The tabs of the chat as they are now. `feature_content` says what features have in theirs.
+pub fn State.saved_tabs(
+    s: State, feature_content: (str) -> Option<miso_code.client.contributions.TabContent>
+) -> SavedTabs {
+    let out = SavedTabs {
+        has_tree: s.tree_pane.is_wanted, is_tree_in_front: s.tree_pane.is_in_front, tree_width: s.tree_pane.width
+    }
+    for id in s.tab_ids {
+        let tab: SavedTab = if s.own_tab(id) is .Some(tab) { .Own(tab) } else {
+            .Feature(feature_content(id) ?? continue)
+        }
+        if id == s.selected_tab { out.selected = .Some(out.tabs.len()) }
+        out.tabs.push(move tab)
+    }
+    out
+}
+/// Nothing for the tab of a feature, and for a terminal without a shell.
+priv fn State.own_tab(s: State, id: str) -> Option<OwnTab> {
+    if id == FILES_TAB { return .Some(.Files) }
+    if id == CHANGES_TAB { return .Some(.Changes) }
+    if s.file_index(id) is .Some(i) { return .Some(.File { path: id.clone(), is_preview: s.files[i].is_preview }) }
+    if s.terminal_index_by_tab_id(id) is .Some(i) {
+        return if s.terminals.tabs[i].status is .Running(shell_id) { .Some(.Terminal(shell_id.raw())) } else { .None }
+    }
+    .Some(.Subagent(s.subagent_of_tab(id)?))
+}
+/// Opens the tabs of the last start, in a chat that has none yet. No shell starts, and nothing takes the keyboard.
+/// `feature_tab_ids` has an id for each of the `feature_contents`, or nothing for what no feature knows. Such a tab is
+/// left out, and if it was selected, the one after it is, or else the last.
+pub fn State.restore(mut s: State, saved: SavedTabs, feature_tab_ids: Vec<Option<str>>)
+    needs { miso_code.shared.files.FileService } {
+    s.tree_pane.is_wanted = saved.has_tree
+    s.tree_pane.is_in_front = saved.is_tree_in_front
+    s.tree_pane.width = saved.tree_width
+    let (selected, feature_count) = (0u64, 0u64)
+    for i in 0..saved.tabs.len() {
+        if saved.selected == .Some(i) { selected = s.tab_ids.len() }
+        match saved.tabs[i] {
+            .Own(tab) => s.restore_own_tab(tab)
+            .Feature(_) => {
+                if feature_tab_ids[feature_count] is .Some(id) { s.tab_ids.push(id.clone()) }
+                feature_count += 1
+            }
+        }
+    }
+    if s.tab_ids.is_empty() { return }
+    s.select_tab(s.tab_ids[std.num.min(selected, s.tab_ids.len() - 1)].clone())
+    if s.has_tree() && s.file_index(s.selected_tab) is .Some(_) { s.tree.reveal(s.selected_tab.clone(), 0) }
+}
+priv fn State.restore_own_tab(mut s: State, tab: OwnTab) {
+    let id = match tab {
+        .File { path, is_preview } => {
+            if s.file_index(path) is .Some(_) { return }
+            s.files.push(File.new(path, is_preview))
+            s.recent_files.push(path.clone())
+            path.clone()
+        }
+        .Files => FILES_TAB.clone()
+        .Changes => CHANGES_TAB.clone()
+        .Subagent(subagent) => s.add_subagent(subagent)
+        .Terminal(number) => {
+            // What is on its screen comes with the shells of the chat, and so does whether it still runs.
+            let i = s.add_terminal(s.tab_ids.len())
+            let _ = s.terminals.tabs[i].on_started(shell.Id.new(number))
+            s.terminals.has_unconfirmed_shells = true
+            return
+        }
+    }
+    if !s.tab_ids.contains(id) { s.tab_ids.push(move id) }
+}
+/// Closes a tab of the last start whose content turned out to be gone.
+pub fn State.close_restored_tab(mut s: State, id: str) -> Out needs { miso_code.shared.files.FileService } {
+    s.after_restored_tab_closed(s.remove_tab(id))
+}
+/// What the owner has to do after something of the last start turned out to be gone and its tab was closed. Whoever
+/// types meanwhile keeps the keyboard.
+fn State.after_restored_tab_closed(mut s: State, out: Out) -> Out {
+    s.focus_target = .None
+    if out is .NoTabs { .NoRestoredTabs } else { out.clone() }
+}
+
+priv fn file(path: str) -> SavedTab { .Own(.File { path: path.clone(), is_preview: false }) }
+test "the tab after a file that is gone is selected, or else the last one" {
+    let all = SavedTabs { tabs: [file("/a"), .Own(.Changes), file("/b"), file("/c")], selected: .Some(2) }
+    let one = all.clone()
+    one.remove_files(["/a"])
+    assert one.tabs == [.Own(.Changes), file("/b"), file("/c")] && one.selected == .Some(1)
+    one.remove_files(["/b"])
+    assert one.tabs == [.Own(.Changes), file("/c")] && one.selected == .Some(1)
+    one.remove_files(["/c"])
+    assert one.tabs == [.Own(.Changes)] && one.selected == .Some(0)
+    all.remove_files(all.file_paths())
+    assert all == one
+    let last = SavedTabs { tabs: [file("/a")], selected: .Some(0) }
+    last.remove_files(["/a"])
+    assert last == SavedTabs {}
+}
+test "a tab is kept as it always was, and one that nobody knows doesn't cost the others" {
+    let kept = "{\"tabs\":[{\"WebPage\":{\"0\":\"http://localhost:3000\"}},\"Changes\",{\"Terminal\":{\"0\":3}}]}"
+    let all = std.json.decode<SavedTabs>(kept)?
+    assert all.tabs == [
+        .Feature(.of_text("WebPage", "http://localhost:3000")), .Own(.Changes), .Own(.Terminal(3))
+    ]
+    assert std.json.encode(all.tabs) == std.json.encode(std.json.decode<std.json.Value>(kept)?.get("tabs")?)
+    let strange = std.json.decode<SavedTabs>("{\"tabs\":[\"Map\",{\"Map\":{\"0\":[1,2]}},{\"File\":{}},7,\"Files\"]}")?
+    assert strange.tabs.len() == 5 && strange.tabs[4] == .Own(.Files)
+    let kinds: Vec<str> = [one.kind.clone() for one in strange.feature_contents()]
+    assert kinds == ["", "Map", "", ""]
+}
