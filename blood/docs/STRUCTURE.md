@@ -26,7 +26,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files |
 | Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
-| What a feature does and how it is built | The `README.md` in its folder. In `apps/text/features`: Search, Definitions, Terminal, and Breadcrumbs, the path over a file. In `apps/code/features`: Browser and Terminal |
+| What a feature does and how it is built | The `README.md` in its folder. In `apps/text/features`: Search, Definitions, Terminal, and Breadcrumbs, the path over a file. In `apps/code/features`: Browser, Terminal and Harness Updates |
 | Which features an app has, and what one can give the window or ask of it | “Features” below. What they ask is done in `apps/text/client/flows/feature_requests.blood` and in `apps/code/client/flows/inspector/feature_requests.blood` |
 | The pages of the sidebar of Miso Text | `apps/text/client/sidebar.blood` |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open |
