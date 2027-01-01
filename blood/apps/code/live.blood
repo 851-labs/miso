@@ -16,6 +16,7 @@ struct BackgroundTasks {
     shells: ChannelPair<shell.sessions.Request, shell.sessions.ServerMessage>
     settings: ChannelPair<settings.files.Request, settings.Update>
     drafts: ChannelPair<client.saved_drafts.live.Request, client.saved_drafts.live.SaveError>
+    window: ChannelPair<client.window_file.Request, client.window_file.SaveError>
     updates: ChannelPair<updates.Request, updates.Response>
     chat_client: std.sync.Mutex<client.connection.ChatClient>
     shell_client: std.sync.Mutex<shell.client.Client>
@@ -52,7 +53,7 @@ fn BackgroundTasks.open(mut s: client.State, data: str) -> BackgroundTasks needs
         remote.close_unused(move chat_connection)
         fail ServerStartError { reason: why }
     }
-    restore_window_state(mut s, data)
+    restore_settings_and_drafts(mut s, data)
     let folder = s.prefs.data_folder.clone()
     let chat = ChannelPair.of(client.connection.open_channel())
     let shells = ChannelPair.of(shell.client.open_channel())
@@ -69,6 +70,7 @@ fn BackgroundTasks.open(mut s: client.State, data: str) -> BackgroundTasks needs
         folder: move folder
         settings: ChannelPair.of(settings.files.open_channel())
         drafts: ChannelPair.of(client.saved_drafts.live.open_channel())
+        window: ChannelPair.of(client.window_file.open_channel())
         updates: ChannelPair.of(updates.live.open_channel())
         chat_client: std.sync.Mutex.new(client.connection.ChatClient.new(chat.client_end)), chat: move chat
         shell_client: std.sync.Mutex.new(shell.client.Client.new(shells.client_end)), shells: move shells
@@ -91,6 +93,8 @@ fn BackgroundTasks.run_while(j: BackgroundTasks, body: () -> ()) needs {
         defer std.tasks.Task.cancel(move setting)
         let drafting = fork { client.saved_drafts.live.run_worker(j.drafts.worker_end, j.folder) }
         defer std.tasks.Task.cancel(move drafting)
+        let window_saving = fork { client.window_file.run_worker(j.window.worker_end, j.folder) }
+        defer std.tasks.Task.cancel(move window_saving)
         let updating = fork { updates.live.run_worker(j.updates.worker_end, j.installation) }
         defer std.tasks.Task.cancel(move updating)
         body()
@@ -112,6 +116,7 @@ fn BackgroundTasks.run_window_round(
     if id is .Main { j.web_pages.with { mut pages => run_web_pages(mut pages, mut s, mut sh, mut w) } }
     let did = run_shared_round(id, mut s, mut sh, mut w, t, film)
     save_drafts(s.drafts.take_changed_drafts(), j.drafts.client_end)
+    save_window(s.take_changed_window(), j.window.client_end)
     did
 }
 /// Brings the pages of the web in tabs to WebKit, and tells the window what it says of them. A window that isn't on
@@ -131,13 +136,17 @@ priv fn run_web_pages(
     )
 }
 /// The settings and what was typed but not sent, as the last window left them. They are beside the chats, in a folder
-/// that the server has made.
-priv fn restore_window_state(mut s: client.State, data: str) needs { std.sys.Env, std.sys.Fs } {
+/// that the server has made. `BackgroundTasks.restore_window` does the rest.
+priv fn restore_settings_and_drafts(mut s: client.State, data: str) needs { std.sys.Env, std.sys.Fs } {
     s.home = dev_tools.start.real_home() ?? ""
     s.prefs.data_folder = if data.is_empty() { default_data_folder() } else { data.clone() }
     for message in settings.files.read_user_files(s.prefs.data_folder) { s.on_settings_update(message, 0) }
     s.drafts.restore(client.saved_drafts.live.read_drafts(s.prefs.data_folder))
 }
+/// What was open when the last window went, before this one is there.
+fn BackgroundTasks.restore_window(j: BackgroundTasks, mut s: client.State) needs {
+        shared.conversation.ChatService, shared.files.FileService, std.sys.Fs
+    } { s.restore_window(read_saved_window(j.folder)) }
 /// Puts a new version in the place of this one, if there is one. Nothing is started from the app after this.
 fn BackgroundTasks.install_update(
     j: BackgroundTasks, s: client.State
@@ -165,6 +174,11 @@ fn BackgroundTasks.flush(j: BackgroundTasks, mut s: client.State) needs {
         std.sys.Stdio.eprintln("miso_code: what was typed last may not be kept")
     }
     save_drafts([], j.drafts.client_end)
+    save_window(s.take_changed_window(true), j.window.client_end)
+    if !client.window_file.flush(j.window.client_end, worker.now_ms() + core.QUIT_TIMEOUT_MS) {
+        std.sys.Stdio.eprintln("miso_code: the next start may not show this window")
+    }
+    save_window(.None, j.window.client_end)
     if !settings.files.SettingsFlush.flush(worker.now_ms() + core.QUIT_TIMEOUT_MS) {
         std.sys.Stdio.eprintln("miso_code: the last changes of the settings may not be saved")
     }
@@ -172,13 +186,14 @@ fn BackgroundTasks.flush(j: BackgroundTasks, mut s: client.State) needs {
 /// Lets go of all of it. Nothing of it runs any more.
 fn BackgroundTasks.close(move j: BackgroundTasks) needs { remote.ProcessStarter, std.sys.Net } {
     let BackgroundTasks {
-        chat_connection, shell_connection, chat, shells, settings, drafts, updates, chat_client
+        chat_connection, shell_connection, chat, shells, settings, drafts, window, updates, chat_client
         shell_client, web_pages, ..
     } = move j
     ChannelPair.close(move chat)
     ChannelPair.close(move shells)
     ChannelPair.close(move settings)
     ChannelPair.close(move drafts)
+    ChannelPair.close(move window)
     ChannelPair.close(move updates)
     let _ = std.sync.Mutex.into_inner(move chat_client)
     let _ = std.sync.Mutex.into_inner(move shell_client)
@@ -240,4 +255,50 @@ priv fn connect_to_server(
 /// Where the server of the person keeps the chats. It is the one who says so: see `miso_code.server.main`.
 priv fn default_data_folder() -> str needs { std.sys.Env } {
     "${dev_tools.start.real_home() ?? "/var/empty"}/Library/Application Support/Miso Code"
+}
+
+/// The window of the last start. Nothing at the first, and when the file is damaged or of another version. Files and
+/// folders that are gone are left out. It waits for the disk, so it is for the start.
+priv fn read_saved_window(folder: str) -> Option<client.SavedWindow> needs { std.sys.Fs } {
+    let saved = client.SavedWindow.decode(client.window_file.read(folder)?)?
+    // One that can’t be asked about may be there.
+    saved.remove_paths([path.clone() for path in saved.paths() if !(std.sys.Fs.exists(path) ?? true)])
+    .Some(saved)
+}
+/// Hands it to the task with the file, and says what went wrong there.
+priv fn save_window(
+    window: Option<client.SavedWindow>
+    client_end: worker.ClientEnd<client.window_file.Request, client.window_file.SaveError>
+) needs { std.sys.Stdio } {
+    if window is .Some(window) { client.window_file.save(client_end, window.encode()) }
+    for not in client_end.take_events() {
+        std.sys.Stdio.eprintln("miso_code: the next start won’t show this window: ${not.reason}")
+    }
+}
+
+test "the window comes back from its file without what is gone" {
+    provide { std.sys.MemFs } {
+        assert read_saved_window("/data") is .None
+        for folder in ["/data", "/lamp"] { std.sys.Fs.make_dir_all(folder)? }
+        let window = client.SavedWindow { version: client.SAVED_WINDOW_VERSION, new_chat_folder: "/lamp" }
+        std.sys.write_text("/data/Window.json", window.encode())?
+        assert read_saved_window("/data") == .Some(window.clone())
+        let other = window.clone()
+        other.new_chat_folder = "/gone"
+        std.sys.write_text("/data/Window.json", other.encode())?
+        window.new_chat_folder = ""
+        assert read_saved_window("/data") == .Some(window.clone())
+    }
+}
+test "a window that is damaged, cut off or of another version is none" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let window = client.SavedWindow { version: client.SAVED_WINDOW_VERSION }
+        let whole = window.encode()
+        window.version += 1
+        for text in [whole[0..whole.len() - 1].clone(), "", "{}", "[]", "\u{0}", window.encode()] {
+            std.sys.write_text("/data/Window.json", text)?
+            assert read_saved_window("/data") is .None
+        }
+    }
 }

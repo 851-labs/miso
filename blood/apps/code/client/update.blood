@@ -7,6 +7,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         miso_code.shared.conversation.ChatService, miso_code.shared.files.FileService, shell.sessions.Sessions
         settings.SettingsFiles
     } {
+    let is_check = msg is .CheckWindow
     s.handle(move msg, mut cmds)
     for heard in settings.SettingsFiles.take_updates() { s.on_settings_update(heard, cmds.now()) }
     if s.prefs.settings_window.is_open { s.refresh_settings_window(cmds.now()) } else { s.focused_window = .Main }
@@ -27,6 +28,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     s.update_turn_status(mut cmds)
     s.prepare_folder()
     s.refresh_menu_bar(mut cmds)
+    if !is_check { s.start_window_check(mut cmds) }
     move cmds
 }
 
@@ -47,31 +49,6 @@ priv fn update_page_status(
     if page.start_status_timer(c, now) is .Some(delay) { cmds.after(std.time.nanos(delay), .StatusTimer) }
 }
 
-/// The server reads the folder of the chat once it shows, and looks again when a message begins, so that the agent
-/// doesn't wait for that.
-priv fn State.prepare_folder(mut s: State) needs { miso_code.shared.conversation.ChatService } {
-    if !s.server_data.is_connected() { return }
-    let (folder, writes) = (s.folder(), composer.has_message(s.drafts.editor().shown()))
-    let is_new = folder != s.sent.prepare.folder || writes && !s.sent.prepare.has_message
-    let sent = SentPrepare {
-        folder: folder.clone(), has_message: writes, chat: s.open_chat.clone(), harness: s.harness()
-    }
-    let is_agent_new = writes && sent != s.sent.prepare
-    s.sent.prepare = move sent
-    if folder.is_empty() { return }
-    if is_new { miso_code.shared.conversation.ChatService.prepare_folder(folder) }
-    if is_agent_new { s.prepare_agent(folder) }
-}
-/// Once a message begins, the program of the agent can start.
-priv fn State.prepare_agent(s: State, folder: str) needs { miso_code.shared.conversation.ChatService } {
-    if s.open_chat is .Some(id) { return miso_code.shared.conversation.ChatService.prepare_agent(.OfChat(id.clone())) }
-    let harness = s.harness() ?? return
-    // Where it will work isn't there yet otherwise.
-    if !(s.new_chat.checkout(folder) is .AsIs) { return }
-    miso_code.shared.conversation.ChatService.prepare_agent(.OfNewChat(miso_code.shared.conversation.NewChat {
-        harness, folder: folder.clone(), model: s.model(), effort: s.effort(), speed: s.speed(), text: ""
-    }))
-}
 /// Asks for the branches of the project while a new chat shows.
 priv fn State.list_branches(mut s: State) needs { miso_code.shared.conversation.ChatService } {
     if s.open_chat is .Some(_) { return s.new_chat.refresh_branches() }
@@ -88,10 +65,11 @@ priv fn State.handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.conversation.allow_images(s.allowed_images)
             s.subagent.page.allow_images(s.allowed_images)
             s.next_focus = .Some(.Composer)
+            if s.panes.is_expanded() && s.open_tabs_index() is .Some(i) { s.focus_tab(i) }
             s.new_chat.change_greeting(s.server_data.time(), now)
             s.prefs.settings.watch_project(.None)
         }
-        .RestoreSession(session) => s.restore_session(session, now)
+        .CheckWindow => s.check_window(mut cmds)
         .ServerUpdates(news) => {
             for h in move news { s.on_server_update(move h, mut cmds) }
             if s.needs_time_update() {
@@ -194,6 +172,7 @@ fn State.select(mut s: State, move id: Option<miso_code.shared.conversation.Chat
     if s.open_tabs_index() is .Some(i) { s.chat_tabs[i].files.suspend() }
     if s.next_focus == .Some(.Inspector) { s.next_focus = .None }
     let was_new = s.open_chat is .None
+    s.window_saving.has_untouched_draft = false
     s.drafts.switch_to(if id is .Some(to) { to.text.clone() } else { "" })
     s.open_chat = move id
     s.notice = ""
@@ -276,7 +255,9 @@ priv fn State.on_server_update(
     match move h {
         .Branches(known) => s.new_chat.set_branches(move known)
         .Chats(chats) => {
+            let has_restored = s.server_data.has_restored_chat()
             s.server_data.set_chats(move chats)
+            if has_restored { s.leave_missing_chat(now) }
             cmds.scope({ (move m: drafts.Msg) -> Msg => .Drafts(move m) }) { mut c =>
                 s.drafts.remove_deleted(s.server_data.chats().view_of(), mut c)
             }
@@ -333,8 +314,11 @@ priv fn State.on_server_update(
                 s.server_data.remove_conversation(chat)
                 s.chat_tabs.retain { d => d.chat != chat }
                 // What was typed for it goes as soon as the list is without it.
-                if s.open_chat == .Some(chat.clone()) { s.select(.None, now) }
-                else if s.subagent.id == .Some(chat) { s.close_deleted_subagent(mut cmds) }
+                if s.open_chat == .Some(chat.clone()) {
+                    s.select(.None, now)
+                    // That one was gone before this start, so nothing moves.
+                    if s.server_data.has_restored_chat() { s.composer_moved_at = .None }
+                } else if s.subagent.id == .Some(chat) { s.close_deleted_subagent(mut cmds) }
                 return
             }
             let .Some(before) = s.server_data.conversation(chat) else { return }

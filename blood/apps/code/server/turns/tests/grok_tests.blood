@@ -1,0 +1,238 @@
+/// Turns of the real Grok, version 1 or 2, as in `real_harness_tests.blood`.
+namespace miso_code.server.turns
+
+priv const CONFIG: str = """
+[cli]
+auto_update = false
+[models]
+default = "lab-a"
+[model.lab-a]
+model = "lab-a"
+base_url = "http://127.0.0.1:PORT/v1"
+name = "Lab A"
+api_backend = "chat_completions"
+api_key = "made-up"
+context_window = 200000
+max_retries = 1
+"""
+/// The background service of version 2 has its socket there, wherever `TMPDIR` is.
+priv const SOCKET_RULES: str = """
+(allow file-write* (regex #"^/private/var/folders/.*/T/grok-[0-9]+"))
+(allow network-outbound (regex #"^/private/var/folders/.*/T/grok-[0-9]+"))
+"""
+/// A home where Grok knows the made-up model, and the environment for it.
+priv fn prepare_grok(
+    root: str, program: str, port: u16
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let env = cage_program(root, "grok", program)?
+    std.sys.write_text("$root/sandbox", "${std.sys.Fs.read_text("$root/sandbox")?}$SOCKET_RULES")?
+    private_files.ensure_private_folder("$root/work")?
+    private_files.ensure_private_folder("$root/home/.grok")?
+    std.sys.write_text("$root/home/.grok/config.toml", CONFIG.replace("PORT", "$port"))?
+    env.append_cloned(["GROK_HOME=$root/home/.grok", "GROK_DISABLE_AUTOUPDATER=1"])
+    env
+}
+priv fn grok(root: str) -> miso_code.shared.conversation.InstalledHarness {
+    miso_code.shared.conversation.InstalledHarness { harness: .Grok, program: .Some("$root/grok") }
+}
+/// What the program says to `args`.
+priv fn grok_answer(root: str, env: [str], args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("$root/grok")
+    cmd.args = args.clone()
+    cmd.cwd = "$root/home"
+    cmd.env = .Some(env.to_vec())
+    cmd.timeout_ns = 10_000_000_000
+    let out = (try std.sys.Process.run_status(cmd)).ok() ?? return ""
+    "${std.text.from_utf8_lossy(out.stdout)}${std.text.from_utf8_lossy(out.stderr)}"
+}
+/// The model of version 2 knows the tools by other names.
+priv struct GrokTools { is_first: bool }
+priv fn GrokTools.command(g: GrokTools, command: str, purpose: str, in_background: bool) -> str {
+    let name = if g.is_first { "run_terminal_command" } else { "Shell" }
+    let wait = if in_background { ",\"block_until_ms\":0" } else { ",\"block_until_ms\":9000" }
+    "{\"call\":\"$name\",\"input\":{\"command\":\"$command\",\"description\":\"$purpose\"$wait}}"
+}
+priv fn GrokTools.subagent(g: GrokTools, title: str, prompt: str) -> str {
+    let name = if g.is_first { "spawn_subagent" } else { "Task" }
+    let wait = if g.is_first { "background" } else { "run_in_background" }
+    "{\"call\":\"$name\",\"input\":{\"description\":\"$title\",\"prompt\":\"$prompt\",\"$wait\":false}}"
+}
+priv fn script(words: str, steps: Vec<str>) -> str { "$words MODEL: [${std.text.join(steps, ",")}]" }
+priv const SESSION_TIMEOUT_TRIES: u64 = 2
+
+@tag("live") test "the real Grok answers, hears a message on the way, stops, goes on in a new program and is deleted" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let program = find_real_program("grok") ?? return
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let env = prepare_grok(root, program, std.sys.Net.local_port(listener)?)?
+        let known = GrokTools { is_first: grok_answer(root, env, ["--version"]).starts_with("grok 1.") }
+        let log = std.sync.Mutex.new(tools.model_server.ServerLog.new())
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        let wait = "echo hi > made.txt; touch waits; while [ ! -e finish ]; do sleep 0.05; done; echo bye"
+        let command_turn = script("Go.", [known.command(wait, "Make a file", false), "{\"text\":\"It is made.\"}"])
+        let server_turn = script("Serve.", [known.command("sleep 300", "Serve it", true), "{\"text\":\"It runs.\"}"])
+        let long_turn = script("Long.", ["{\"wait_ms\":20000,\"text\":\"Too late\"}"])
+        let again_turn = script("Again.", ["{\"text\":\"I am back.\"}"])
+        let other_turn = script("Instead.", ["{\"text\":\"Another way.\"}"])
+        let (first, second, other_way): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+        let session = ""
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 { all.push_linear(fork { tools.model_server.serve_requests(listener, log) }) }
+            defer { for t in move all { std.tasks.Task.cancel(move t) } }
+            let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisors)
+            first = serve_agent(root, env, grok(root)) { server =>
+                start(server, .Grok, root, command_turn)
+                // Version 2 unpacks itself for its first session.
+                for _ in 0..SESSION_TIMEOUT_TRIES {
+                    let _ = wait_until({ => (try std.sys.Fs.stat("$root/work/waits")) is .Ok(_) })
+                }
+                ask(server, 2, "And this", true)
+                let _ = wait_until({ => (try kept_of(server)) is .Ok(k) && waits(k) == ["And this?"] })
+                std.sys.write_text("$root/work/finish", "") ?? ()
+                let out = told_story(server, "It is made.")
+                ask(server, 3, server_turn, false)
+                let _ = told_story(server, "It runs.")
+                if (try kept_of(server)) is .Ok(k) {
+                    for task in k.chat.background_tasks { out.push("background: ${task.title}") }
+                }
+                ask(server, 4, long_turn, false)
+                let _ = wait_until({ => log.with { l => l.bodies.any({ b => b.contains("Too late") }) } })
+                let begun_ms = worker.now_ms()
+                if (try kept_of(server)) is .Ok(k) {
+                    miso_code.server.state.handle_request(server, 0, asked(5, .Stop(k.chat.id.clone())))
+                }
+                let _ = wait_until({ => (try kept_of(server)) is .Ok(k) && k.chat.status is .Idle })
+                if worker.now_ms() < begun_ms + 2_000 { out.push("stopped at once") }
+                if (try kept_of(server)) is .Ok(k) {
+                    for task in k.chat.background_tasks {
+                        out.push("still runs: ${task.title}")
+                        miso_code.server.state.handle_request(server, 0, asked(6, .StopBackgroundTask {
+                            chat: k.chat.id.clone(), task: task.id.clone()
+                        }))
+                    }
+                }
+                if wait_until({ => (try kept_of(server)) is .Ok(k) && k.chat.background_tasks.is_empty() }) {
+                    out.push("ended")
+                }
+                let _ = wait_until({ => (try kept_of(server)) is .Ok(k) && !(k.chat.status is .Working) })
+                out
+            }
+            second = serve_agent(root, env, grok(root)) { server =>
+                ask(server, 7, again_turn, false)
+                let out = told_story(server, "I am back.")
+                // Back to the second message, in a session that forks after the first answer.
+                if (try kept_of(server)) is .Ok(k) {
+                    let turns = [e.id.clone() for e in k.entries if e.turn is .Some(_)]
+                    miso_code.server.state.handle_request(server, 0, asked(8, .Rewind {
+                        chat: k.chat.id.clone(), turn: turns[1].clone()
+                    }))
+                }
+                let _ = wait_until({ => (try kept_of(server)) is .Ok(k) && story(k).len() < 5 })
+                ask(server, 9, other_turn, false)
+                other_way = told_story(server, "Another way.")
+                if !other_way.any({ l => l == "Another way." }) { other_way.append_move(failure_texts(server)) }
+                if (try kept_of(server)) is .Ok(k) { session = k.session.clone() }
+                out
+            }
+        }
+        assert std.sys.Fs.read_text("$root/work/made.txt")? == "hi\n"
+        assert first == [
+            "> $command_turn", "Made a file", ">> And this", "It is made.", "background: sleep 300"
+            "stopped at once", "still runs: sleep 300", "ended"
+        ]
+        assert second[second.len() - 2..] == ["> $again_turn", "I am back."]
+        assert other_way == [
+            "> $command_turn", "Made a file", ">> And this", "It is made.", "> $other_turn", "Another way."
+        ]
+        // The model has all that was said before, and nothing of what the person went back from.
+        let back = log.with { l => l.bodies.find({ b => b.contains("I am back.") }) } ?? ""
+        assert back.contains("It is made.") && back.contains("It runs.")
+        let other = log.with { l => l.bodies.find({ b => b.contains("Another way.") }) } ?? ""
+        assert other.contains("It is made.") && !other.contains("It runs.")
+        let gone = miso_code.server.harness.AgentSession { harness: .Grok, id: session.clone() }
+        miso_code.server.agent_sessions.delete_sessions(
+            root, [(gone, "$root/grok")], env, "$root/home"
+        ) { _ => "" }
+        assert grok_answer(root, env, ["sessions", "delete", session]).contains("not found")
+    }
+}
+@tag("live") test "the real Grok has a subagent, and answers by itself when a command in the background is over" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let program = find_real_program("grok") ?? return
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let env = prepare_grok(root, program, std.sys.Net.local_port(listener)?)?
+        let known = GrokTools { is_first: grok_answer(root, env, ["--version"]).starts_with("grok 1.") }
+        let log = std.sync.Mutex.new(tools.model_server.ServerLog.new())
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        let wait = "while [ ! -e finish ]; do sleep 0.05; done"
+        let turn = script("Look.", [
+            known.subagent("Look around", "Say what you see."), known.command(wait, "Wait for it", true)
+            "{\"text\":\"Both began.\"}"
+        ])
+        let seen: Vec<str> = []
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 { all.push_linear(fork { tools.model_server.serve_requests(listener, log) }) }
+            defer { for t in move all { std.tasks.Task.cancel(move t) } }
+            let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisors)
+            seen = serve_agent(root, env, grok(root)) { server =>
+                start(server, .Grok, root, turn)
+                for _ in 0..SESSION_TIMEOUT_TRIES { let _ = told_story(server, "Both began.") }
+                let count = log.with { l => l.bodies.len() }
+                std.sys.write_text("$root/work/finish", "") ?? ()
+                // It has a turn that nobody asked for.
+                let _ = wait_until({ => log.with { l => l.bodies.len() } > count })
+                let out = told_story(server, "Nothing more to say.")
+                if (try kept_of(server)) is .Ok(k) {
+                    for s in k.subagents { out.push("subagent: ${s.title}") }
+                }
+                out.append_move(failure_texts(server))
+                out
+            }
+        }
+        assert seen == [
+            "> $turn", "Asked a subagent: Look around", "Waited for it", "Both began.", "(“$wait” finished)"
+            "Nothing more to say.", "subagent: Look around"
+        ]
+    }
+}
+@tag("live") test "without a sign-in the real Grok says so" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let program = find_real_program("grok") ?? return
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let env = prepare_grok(root, program, 9)?
+        std.sys.write_text("$root/home/.grok/config.toml", "[cli]\nauto_update = false\n")?
+        scope {
+            let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisors)
+            let seen = serve_agent(root, env, grok(root)) { server =>
+                start(server, .Grok, root, "Hi")
+                let _ = wait_until({ => (try kept_of(server)) is .Ok(k) && k.chat.status is .Failed })
+                failure_texts(server)
+            }
+            assert seen == ["Grok isn’t signed in. Run “grok login” in a terminal, then send your message again."]
+        }
+    }
+}

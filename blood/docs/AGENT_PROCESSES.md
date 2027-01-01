@@ -1,6 +1,6 @@
 # The agents of Miso Code, and how long they stay
 
-This is the plan for the programs that Miso Code's server runs: Claude Code, Codex, OpenCode and Antigravity. Each part says
+This is the plan for the programs that Miso Code's server runs: Claude Code, Codex, OpenCode, Antigravity and Grok. Each part says
 whether it is built. The code is in `apps/code/server`.
 
 ## Why
@@ -25,6 +25,7 @@ Four chats that shared a program took 237 MB instead of 794 with Codex, and 532 
 | Codex | one `codex app-server` for all chats | It has many threads |
 | OpenCode | one `opencode serve` for all chats | It has many sessions |
 | Antigravity | one `agy acp` for each chat | It only takes back everything that it started, of all its sessions |
+| Grok | one `grok agent stdio` for each chat | One session can only be open in one program |
 
 Antigravity is an agent of the Agent Client Protocol, which `harness/acp` speaks. It starts in a tenth of a second, so no
 program is made ready for it before the person writes. Each turn sets the model and the effort again if they are
@@ -34,6 +35,12 @@ step. What comes later is another turn.
 
 Antigravity ends all that it has running when it is told to stop, also dev servers of earlier turns. So the stop button
 says “Stop and End Background Work” while there is some, and each of its background tasks has “Stop All”.
+
+Grok speaks the same protocol, with methods of its own (`_x.ai/…`) in `apps/code/server/harness/acp/grok.blood`. Versions 1 and 2 are two
+programs: version 2 has a background service, tells what became of each message, and begins a turn for one that came too
+late, where version 1 drops it. A turn that Grok begins by itself ends with `turn_completed`. After each turn Grok is
+asked for the number of its last prompt (`_x.ai/rewind/points`), as a fork goes by that. Version 1 counts the turns that
+it began by itself too, without listing them. Miso Code never updates one version to the other.
 
 A program is only used again if it would be started in the same way now: the same file (its device, inode, size and time
 of change), arguments and environment. For Claude Code the folder and the session have to be the same as well; it takes

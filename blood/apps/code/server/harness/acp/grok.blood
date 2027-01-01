@@ -1,0 +1,326 @@
+/// What only Grok says and is asked, beside the protocol: turns that it begins by itself, work in the background,
+/// messages on the way and places in a session.
+///
+/// A turn with a prompt ends with the answer to that. One that Grok began has no prompt, and ends with `turn_completed`
+/// under a name that isn’t the one of the turn. After either, Grok is asked where its session is, as a fork goes by
+/// the number of a prompt.
+namespace miso_code.server.harness.acp
+
+/// Grok knows its place in a few milliseconds.
+priv const POSITION_TIMEOUT_MS: u64 = 500
+/// A message that Grok didn’t read in this turn begins another one at once, or never.
+priv const NEXT_TURN_TIMEOUT_MS: u64 = 4_000
+const RECONNECTING_TEXT: str = "Reconnecting to the model"
+
+/// A subagent that works.
+priv struct RunningSubagent { id: str, title: str, call_id: str = "" }
+/// What is only known of a turn with Grok.
+struct GrokTurn {
+    /// The end of the turn, while something is asked or waited for.
+    priv delayed_end: Option<miso_code.shared.conversation.Event> = .None
+    priv awaits_position: bool = false
+    /// Grok begins another turn for the messages that came too late for this one.
+    priv awaits_next_turn: bool = false
+    /// It said that it will.
+    priv will_begin_next_turn: bool = false
+    /// The turn is over, and its answer is on the way.
+    priv has_ended_prompt: bool = false
+    /// So many turns that it began by itself are part of this one. Grok leaves them out of its list of prompts.
+    priv own_turn_count: u64 = 0
+    /// It tries again after its connection broke off.
+    priv is_reconnecting: bool = false
+    /// The text that broke off. The next one takes its place, as it has all of it again.
+    draft_id: str = ""
+    /// The answer of the model that a text belongs to. Some of a broken one comes late.
+    priv stream: str = "", priv broken_stream: str = ""
+    priv subagents: Vec<RunningSubagent> = []
+}
+fn GrokTurn.is_ending(g: GrokTurn) -> bool { g.delayed_end is .Some(_) }
+/// Version 1 says less, and counts its prompts in another way.
+priv fn Adapter.is_grok_1(t: Adapter) -> bool { t.connection.version.starts_with("1.") }
+
+// What it is asked.
+
+fn Adapter.grok_fork_request(t: Adapter) -> str {
+    let folder = t.request.folder
+    let from = "${field("sourceSessionId", t.request.session)},${field("sourceCwd", folder)},${field("newCwd", folder)}"
+    // Without a place the copy has all of it.
+    let prompt: Option<u64> = try std.text.parse_u64(t.request.session_position)
+    let place = if prompt is .Some(n) { ",\"targetPromptIndex\":$n" } else { "" }
+    request_line(t.first_id + FORK_REQUEST, "_x.ai/session/fork", "$from$place")
+}
+/// Gives it a message for the turn that runs. Its name there is the number of the request.
+fn Adapter.interjection_line(t: Adapter, request: miso_code.server.harness.io.TurnRequest, number: u64) -> str {
+    let id = t.first_id + number
+    let params = "${field("sessionId", t.session)},${field("text", request.prompt_text())},${field("interjectionId", "$id")}"
+    request_line(id, "_x.ai/interject", params)
+}
+/// Ends the turn, with the subagents that it waits for. Version 1 would end those in the background too.
+fn Adapter.grok_cancel_input(t: Adapter) -> str {
+    let has_background_agent = t.tasks.any({ k => k.kind is .Agent })
+    if !has_background_agent { return cancel_input(t.session) }
+    let how = "\"_meta\":{\"cancelTrigger\":\"ctrl_c\",\"cancelSubagents\":false}"
+    notification_line("session/cancel", "${field("sessionId", t.session)},$how")
+}
+/// The background task of a subagent is called by this after its name.
+priv const AGENT_TASK_SUFFIX: str = "/agent"
+/// Ends one piece of work in the background.
+pub fn grok_stop_task_input(session: str, task: str) -> str {
+    let of = field("sessionId", session)
+    if (try task.strip_suffix(AGENT_TASK_SUFFIX)) is .Ok(id) {
+        return request_line(STOP_TASK_REQUEST, "_x.ai/subagent/cancel", "$of,${field("subagentId", id)}")
+    }
+    request_line(STOP_TASK_REQUEST, "_x.ai/task/kill", "$of,${field("taskId", task)}")
+}
+
+// What it says.
+
+/// A line of the chat’s own session that isn’t one of the protocol.
+fn Adapter.read_grok_line(
+    mut t: Adapter, method: str, params: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    match method {
+        "_x.ai/queue/changed" => {
+            let running = miso_code.server.harness.io.text_at(params, "runningPromptId")
+            if running.is_empty() || t.is_opening { return }
+            t.has_begun = true
+            if running == t.request.message_uuid { return }
+            let text = miso_code.server.harness.io.text_at(params, "runningText")
+            t.end_task_of_turn(running, text, mut w)
+            t.begin_grok_turn(mut w)
+        }
+        "_x.ai/session/interjection" => if t.is_grok_1() { t.received_steers += 1 }
+        "_x.ai/session/steer_settled" => t.read_steer_settled(params)
+        "_x.ai/session_notification" | "_x.ai/task_backgrounded" | "_x.ai/task_completed" => {
+            if params.get("update") is .Some(update) { t.read_grok_update(update, mut w) }
+        }
+        _ => {}
+    }
+}
+priv fn Adapter.read_grok_update(
+    mut t: Adapter, update: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    match miso_code.server.harness.io.text_at(update, "sessionUpdate") {
+        "turn_completed" => t.read_turn_completed(update, mut w)
+        "response_completed" => {
+            // The model is asked again with all that came meanwhile.
+            t.accept_steers(t.asked_steers)
+            t.asked_steers = t.received_steers
+            t.end_text()
+        }
+        "retry_state" => if miso_code.server.harness.io.text_at(update, "type") == "retrying" { t.begin_retry(mut w) }
+        "task_backgrounded" => {
+            let id = miso_code.server.harness.io.text_at(update, "task_id")
+            if id.is_empty() || t.tasks.any({ k => k.id == id }) { return }
+            t.tasks.push(miso_code.shared.conversation.BackgroundTask {
+                id, kind: .Command, title: miso_code.server.harness.io.text_at(update, "command")
+            })
+            w.background_tasks = .Some(t.tasks.clone())
+        }
+        "task_completed" => {
+            let has_failed = miso_code.server.harness.io.number_at(update, "task_snapshot/exit_code") != .Some(0)
+            let id = miso_code.server.harness.io.text_at(update, "task_snapshot/task_id")
+            t.end_grok_task(id, if has_failed { "failed" } else { "finished" }, mut w)
+        }
+        "subagent_spawned" => t.add_subagent(update, mut w)
+        "subagent_finished" => {
+            let id = miso_code.server.harness.io.text_at(update, "subagent_id")
+            t.grok.subagents.retain({ s => s.id != id })
+            let result = match miso_code.server.harness.io.text_at(update, "status") {
+                "failed" => "failed", "cancelled" => "was stopped", _ => "finished"
+            }
+            t.end_grok_task("$id$AGENT_TASK_SUFFIX", result, mut w)
+        }
+        _ => {}
+    }
+}
+priv fn Adapter.end_grok_task(
+    mut t: Adapter, id: str, result: str, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let i = t.tasks.find_index({ k => k.id == id }) ?? return
+    let task = t.tasks.try_remove(i) ?? return
+    w.background_tasks = .Some(t.tasks.clone())
+    w.background_result = "“${text_rules.first_chars(task.title, MAX_RESULT_TITLE_CHARS)}” $result"
+}
+
+/// "task-completed-ID" or "subagent-completed-ID".
+priv const OWN_TURN_MARK: str = "-completed-"
+/// Version 1 begins the turn about a piece of work before it says that this is over.
+priv fn Adapter.end_task_of_turn(
+    mut t: Adapter, turn: str, text: str, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let start = turn.find(OWN_TURN_MARK) ?? return
+    let id = turn[start + OWN_TURN_MARK.len()..].clone()
+    let has_ended_well = text.contains("(exit code: 0)") || text.contains("completed successfully")
+    let result = if has_ended_well { "finished" } else { "failed" }
+    t.end_grok_task(id, result, mut w)
+    t.end_grok_task("$id$AGENT_TASK_SUFFIX", result, mut w)
+}
+
+// Turns and their ends.
+
+/// Grok works at something that isn’t the prompt of this turn.
+priv fn Adapter.begin_grok_turn(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    w.begins_turn = true
+    if !t.grok.awaits_next_turn { return }
+    // It is about the messages that came too late, and so it is a part of this turn.
+    t.grok.awaits_next_turn = false
+    t.grok.awaits_position = false
+    t.grok.will_begin_next_turn = false
+    t.grok.delayed_end = .None
+    t.accept_steers(t.steers.len())
+    t.end_text()
+    if t.is_cancelled { w.reply = cancel_input(t.session) }
+}
+priv fn Adapter.read_turn_completed(
+    mut t: Adapter, update: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let name = miso_code.server.harness.io.text_at(update, "prompt_id")
+    if name == t.request.message_uuid {
+        t.grok.has_ended_prompt = true
+        return
+    }
+    // The prompt of this turn waited for this one, or nobody has heard of this one.
+    if t.open_prompts > 0 || !t.has_begun || t.grok.is_ending() { return }
+    t.grok.own_turn_count += 1
+    if miso_code.server.harness.io.text_at(update, "stop_reason") != "error" { return t.end_prompt(.Finished, mut w) }
+    let why = miso_code.server.harness.io.text_at(update, "agent_result")
+    if update.get("error") is .Some(error) {
+        why = if is_unauthorized(error) { t.signed_out_text() } else { grok_error_text(error) }
+    }
+    t.end_prompt(if t.is_cancelled { .Finished } else { .Failed(why) }, mut w)
+}
+/// Before the turn is over it is clear what becomes of the messages on the way, and where the session is.
+fn Adapter.end_grok_prompt(
+    mut t: Adapter, move end: miso_code.shared.conversation.Event
+    mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    if t.session.is_empty() || t.is_opening { return t.end_turn(move end, mut w) }
+    // One that was stopped drops them, if it doesn’t say otherwise. So does one that failed.
+    if t.is_cancelled && !t.grok.will_begin_next_turn || end.is_failure() { t.decline_steers() }
+    t.grok.awaits_next_turn = !t.steers.is_empty()
+    t.grok.awaits_position = true
+    t.grok.delayed_end = .Some(move end)
+    w.reply = request_line(t.first_id + POSITION_REQUEST, "_x.ai/rewind/points", field("sessionId", t.session))
+}
+priv fn Adapter.decline_steers(mut t: Adapter) {
+    for s in t.steers { t.declined_steers.push(s.id) }
+    t.steers.clear()
+}
+priv fn Adapter.end_if_ready(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    if t.grok.awaits_position || t.grok.awaits_next_turn { return }
+    if std.mem.replace(mut t.grok.delayed_end, .None) is .Some(end) { t.end_turn(move end, mut w) }
+}
+/// Where the session is: the number of its last prompt. Version 1 also counts the turns that it began by itself.
+fn Adapter.read_grok_position(
+    mut t: Adapter, result: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    if result.get("rewind_points") is .Some(list) {
+        let (all, last) = (list.elems(), std.text.parse_u64(t.request.session_position) ?? 0)
+        if !t.request.is_own_turn { last = 0 }
+        while all.next(list) is .Some(one) {
+            last = std.num.max(last, miso_code.server.harness.io.number_at(one, "prompt_index") ?? 0)
+        }
+        if t.is_grok_1() { last += t.grok.own_turn_count }
+        t.position = "$last"
+    }
+    t.grok.awaits_position = false
+    t.end_if_ready(mut w)
+}
+fn Adapter.grok_quiet_timeout_ms(t: Adapter) -> u64 {
+    if t.grok.awaits_next_turn { return if t.is_cancelled { STOPPED_QUIET_MS } else { NEXT_TURN_TIMEOUT_MS } }
+    if t.grok.awaits_position { return POSITION_TIMEOUT_MS }
+    if t.grok.has_ended_prompt && t.open_prompts > 0 { MISSING_ANSWER_MS } else { 0 }
+}
+fn Adapter.end_grok_after_quiet(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    t.decline_steers()
+    t.open_prompts = 0
+    t.end_turn(std.mem.replace(mut t.grok.delayed_end, .None) ?? .Finished, mut w)
+}
+/// Whether the error is about something that doesn’t end the turn.
+fn Adapter.read_grok_error(
+    mut t: Adapter, id: u64, error: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) -> bool {
+    if id < t.first_id || id >= t.first_id + REQUESTS_PER_TURN { return false }
+    let number = id - t.first_id
+    if number == POSITION_REQUEST {
+        // Without the place nobody can fork here, and that is all.
+        t.grok.awaits_position = false
+        t.end_if_ready(mut w)
+        return true
+    }
+    if number < FIRST_STEER_REQUEST { return false }
+    if t.steers.find_index({ s => s.request == number }) is .Some(i) {
+        if t.steers.try_remove(i) is .Some(s) { t.declined_steers.push(s.id) }
+    }
+    true
+}
+
+// Messages on the way.
+
+/// Version 2 says what became of each.
+priv fn Adapter.read_steer_settled(mut t: Adapter, params: std.json.DocNode) {
+    let name = miso_code.server.harness.io.text_at(params, "interjectionId")
+    let i = t.steers.find_index({ s => "${t.first_id + s.request}" == name }) ?? return
+    if miso_code.server.harness.io.text_at(params, "state") != "delivered" {
+        t.grok.will_begin_next_turn = true
+        return
+    }
+    if t.steers.try_remove(i) is .Some(s) { t.accepted_steers.push(s.id) }
+    t.end_text()
+}
+
+// A connection that broke off.
+
+priv fn Adapter.begin_retry(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    if !t.text_id.is_empty() && !t.is_text_blank { t.grok.draft_id = t.text_id.clone() }
+    t.grok.broken_stream = t.grok.stream.clone()
+    t.grok.is_reconnecting = true
+    w.add_event(.WaitingFor(RECONNECTING_TEXT.clone()))
+}
+/// It has an answer again.
+fn Adapter.end_retry(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    if !t.grok.is_reconnecting { return }
+    t.grok.is_reconnecting = false
+    w.add_event(.WaitingFor(""))
+}
+/// Whether this is the rest of a text that broke off. What else it says belongs to the answer that it has now.
+fn Adapter.is_late_text(mut t: Adapter, params: std.json.DocNode) -> bool {
+    if miso_code.server.harness.io.text_at(params, "update/sessionUpdate") != "agent_message_chunk" { return false }
+    let stream = if params.get("_meta") is .Some(meta) && meta.get("streamStartMs") is .Some(n) { n.encode() } else { "" }
+    if !stream.is_empty() && stream == t.grok.broken_stream { return true }
+    t.grok.stream = stream
+    false
+}
+
+// Subagents, as far as the chat itself is concerned.
+
+priv fn Adapter.add_subagent(
+    mut t: Adapter, update: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let id = miso_code.server.harness.io.text_at(update, "subagent_id")
+    let title = miso_code.server.harness.io.text_at(update, "description")
+    if id.is_empty() || t.grok.subagents.any({ s => s.id == id }) { return }
+    let one = RunningSubagent { id: id.clone(), title: title.clone() }
+    // It doesn’t say which call this is about.
+    let call = t.calls.find_index({ c => c.is_subagent() && c.subagent_id.is_empty() && c.purpose == title })
+    if call is .Some(i) {
+        t.calls[i].subagent_id = id
+        one.call_id = t.calls[i].id.clone()
+        for (part, call) in t.calls[i].tool_calls() { w.add_tool_call(t.item_id(part), call) }
+    }
+    t.grok.subagents.push(move one)
+    if t.note_background_subagents(false) { w.background_tasks = .Some(t.tasks.clone()) }
+}
+/// One that goes on after its call is work in the background, and so is one that goes on after the turn. Gives whether
+/// there are more of them now.
+fn Adapter.note_background_subagents(mut t: Adapter, is_turn_over: bool) -> bool {
+    let count = t.tasks.len()
+    for s in t.grok.subagents {
+        let id = "${s.id}$AGENT_TASK_SUFFIX"
+        let has_call_ended = t.calls.any({ c => c.id == s.call_id && c.is_done() })
+        if !is_turn_over && !has_call_ended || t.tasks.any({ k => k.id == id }) { continue }
+        t.tasks.push(miso_code.shared.conversation.BackgroundTask { id, kind: .Agent, title: s.title.clone() })
+    }
+    t.tasks.len() > count
+}
