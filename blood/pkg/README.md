@@ -9,7 +9,8 @@ Start with the change you want to make. For a list of packages with their own de
 | Read Markdown or highlight source code | [text](text/) parses the source. [markdown](markdown/view.blood) handles [layout](markdown/layout/), [drawing](markdown/drawing/), [selection](markdown/selection/) and [links](markdown/links/). |
 | Edit a document | Start at [editor.State](editor/state.blood). Follow a command from [input](editor/input.blood) to [editing](editor/editing/) or [search](editor/search/). For a drawn row, see [layout](editor/layout/) and [view](editor/view.blood). [kit.cells](kit/cells/) measures the source lines the editor and diff share. |
 | Mark a changed line | [diff.compare](diff/compare/) finds changes. [editor](editor/changes.blood) puts marks beside lines. [diff](diff/) shows a patch and lets the reader pick lines. |
-| Interpret a link or media type | [text_rules](text_rules/) handles links and media. [fs.paths](fs/paths/) works on the spelling of paths without opening files. |
+| Format a label, count or date | [text.format](text/format/) formats values without loading the Markdown or syntax parsers. |
+| Interpret a local file link or media type | [fs.paths](fs/paths/) resolves the spelling of a path or local link without opening files. [fs.names](fs/names/) handles ordering, ignored names and media extensions. |
 | Find, copy or watch files | [fs.names](fs/names/) ranks names. [fs.disk](fs/disk/) does the work on disk. [fs.clipboard](fs/clipboard/) describes a clipboard operation. [fs.private](fs/private/) protects the app’s own files. |
 | Read a repository | [git](git/) owns the rules for invoking Git. The app decides what to do with the result. |
 
