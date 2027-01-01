@@ -1,0 +1,284 @@
+/// Takes the directives out of an answer of Codex while it comes in, and shows what `Directive.markdown` has for them.
+/// Nothing of a directive shows before it is whole. Code stays as it is.
+namespace miso_code.server.harness.codex.directives
+
+/// Reads one answer, in parts or as a whole. What may still become a directive waits in `held`.
+pub struct DirectiveReader {
+    /// The message that it reads.
+    priv message_id: str = ""
+    priv held: str = ""
+    /// The last byte before `held`.
+    priv last_byte: u8 = '\n'
+    priv is_line_start: bool = true
+    priv is_after_blank_line: bool = true
+    /// The blank line before a directive that went is enough, so those after it go too.
+    priv skips_blank_lines: bool = false
+    priv fence: Option<Fence> = .None
+    /// So many backticks began a span of code that hasn't ended.
+    priv span_ticks: u64 = 0
+    /// The line is code because it is indented.
+    priv is_indented_code: bool = false
+    /// How far in the text of the last list item begins.
+    priv list_indent: u64 = 0
+    /// Directives with lines of text in them, up to a line of colons.
+    priv open_containers: u64 = 0
+}
+/// What began a block of code, and so many of it at least end it.
+@derive(Copy) priv struct Fence { byte: u8, length: u64 }
+/// What stands before the text of a line: blanks, the marks of quotes and those of list items.
+@derive(Copy) priv struct LinePrefix { end: u64, is_list_item: bool }
+
+pub fn DirectiveReader.new() -> DirectiveReader { DirectiveReader {} }
+/// The message that it reads, by its name.
+pub fn DirectiveReader.message(r: DirectiveReader) -> str { r.message_id.clone() }
+/// More of a message, and what of it can be shown by now.
+pub fn DirectiveReader.read_more(mut r: DirectiveReader, message_id: str, more: str) -> str {
+    if r.message_id != message_id { r = DirectiveReader { message_id: message_id.clone() } }
+    r.held.push(more)
+    r.read_held(false)
+}
+/// The message ends here, maybe in the middle of a directive.
+pub fn DirectiveReader.read_rest(mut r: DirectiveReader) -> str { r.read_held(true) }
+/// A whole message.
+pub fn without_directives(text: str) -> str {
+    let r = DirectiveReader { held: text.clone() }
+    let shown = r.read_held(true)
+    if shown == text { shown } else { shown.trim_end().clone() }
+}
+
+priv fn DirectiveReader.read_held(mut r: DirectiveReader, is_over: bool) -> str {
+    let (text, out) = (std.mem.take(mut r.held), "")
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() {
+        let next = if r.is_line_start { r.read_line_start(text, at, is_over, mut out) } else {
+            r.read_inside_line(text, at, is_over, mut out)
+        }
+        at = next ?? break
+        r.last_byte = b[at - 1]
+    }
+    r.held = text[at..].clone()
+    move out
+}
+
+/// The beginning of a line, where blocks of code and lists begin. Gives where to go on, or nothing if more has to come.
+priv fn DirectiveReader.read_line_start(
+    mut r: DirectiveReader, text: str, start: u64, is_over: bool, mut out: str
+) -> Option<u64> {
+    let b: [u8] = text
+    let first = blank_end(b, start)
+    if first == b.len() && !is_over { return .None }
+    if r.fence is .Some(fence) { return r.read_fenced_line(text, start, fence, is_over, mut out) }
+    if is_line_over(b, first) {
+        r.is_after_blank_line = true
+        r.span_ticks = 0
+        let end = line_end(b, first)
+        if !r.skips_blank_lines { out.push(text[start..end]) }
+        return .Some(end)
+    }
+    let can_be_indented = r.is_after_blank_line || r.is_indented_code
+    r.is_indented_code = can_be_indented && columns_of(b[start..first]) >= r.list_indent + CODE_INDENT
+    if r.is_indented_code {
+        r.begin_line_text()
+        out.push(text[start..first])
+        return .Some(first)
+    }
+    let prefix = line_prefix(b, first)
+    if prefix.end == b.len() && !is_over { return .None }
+    let content = prefix.end
+    if content < b.len() && (b[content] is '`' | '~') {
+        let end = run_end(b, content)
+        let last = line_end(b, end)
+        if !is_over && (end == b.len() || end - content >= MIN_FENCE && b[last - 1] != '\n') { return .None }
+        // In a line with more backticks they are a span.
+        if end - content >= MIN_FENCE && (b[content] == '~' || !text[end..last].contains("`")) {
+            r.begin_line_text()
+            r.is_line_start = true
+            r.span_ticks = 0
+            r.fence = .Some(Fence { byte: b[content], length: end - content })
+            out.push(text[start..last])
+            return .Some(last)
+        }
+    }
+    if prefix.is_list_item {
+        r.list_indent = columns_of(b[start..content])
+        r.span_ticks = 0
+    } else if r.is_after_blank_line && columns_of(b[start..first]) < r.list_indent { r.list_indent = 0 }
+    if r.span_ticks == 0 {
+        match parse_directive(text, content, .LineStart, is_over) {
+            .Unfinished => return .None
+            .Found(directive, end) => {
+                return r.show_directive_line(text, start, prefix, directive, end, is_over, mut out)
+            }
+            .Nothing => {}
+        }
+    }
+    r.begin_line_text()
+    out.push(text[start..content])
+    if content == start { r.read_inside_line(text, start, is_over, mut out) } else { .Some(content) }
+}
+priv fn DirectiveReader.begin_line_text(mut r: DirectiveReader) {
+    r.is_line_start = false
+    r.is_after_blank_line = false
+    r.skips_blank_lines = false
+}
+/// A line in a block of code, which may end it.
+priv fn DirectiveReader.read_fenced_line(
+    mut r: DirectiveReader, text: str, start: u64, fence: Fence, is_over: bool, mut out: str
+) -> Option<u64> {
+    let b: [u8] = text
+    let content = start
+    while content < b.len() && (b[content] is ' ' | '\t' | '\r' | '>') { content += 1 }
+    let end = if content < b.len() && b[content] == fence.byte { run_end(b, content) } else { content }
+    let rest = blank_end(b, end)
+    if rest == b.len() && !is_over { return .None }
+    let last = line_end(b, rest)
+    if end - content >= fence.length && is_line_over(b, rest) { r.fence = .None }
+    r.is_line_start = b[last - 1] == '\n'
+    out.push(text[start..last])
+    .Some(last)
+}
+/// A line that begins with a directive, which ends at `end`.
+priv fn DirectiveReader.show_directive_line(
+    mut r: DirectiveReader, text: str, start: u64, prefix: LinePrefix, directive: Directive, end: u64, is_over: bool
+    mut out: str
+) -> Option<u64> {
+    let b: [u8] = text
+    let rest = blank_end(b, end)
+    if rest == b.len() && !is_over { return .None }
+    if directive.ends_container() {
+        if r.open_containers == 0 {
+            r.begin_line_text()
+            out.push(text[start..end])
+            return .Some(end)
+        }
+        r.open_containers -= 1
+    } else if directive.colons >= CONTAINER_COLONS { r.open_containers += 1 }
+    let (words, is_alone) = (directive.markdown(), is_line_over(b, rest))
+    if is_alone && words.is_empty() {
+        r.skips_blank_lines = r.is_after_blank_line
+        return .Some(line_end(b, rest))
+    }
+    // It is a block of its own, and a line right beside it would join it.
+    if is_alone && directive.colons > 1 && blank_end(b, start) == prefix.end {
+        if !r.is_after_blank_line { out.push("\n") }
+        out.push(words)
+        if rest < b.len() { out.push("\n\n") }
+        r.is_after_blank_line = true
+        r.skips_blank_lines = true
+        return .Some(line_end(b, rest))
+    }
+    r.begin_line_text()
+    out.push(text[start..prefix.end])
+    out.push(words)
+    if !is_alone || rest == b.len() { return .Some(end) }
+    // Two sources on lines of their own would be one line of words.
+    out.push("  \n")
+    r.is_line_start = true
+    .Some(line_end(b, rest))
+}
+
+/// Goes on in a line, up to its end or something that matters. Gives where to go on, or nothing if more has to come.
+priv fn DirectiveReader.read_inside_line(
+    mut r: DirectiveReader, text: str, start: u64, is_over: bool, mut out: str
+) -> Option<u64> {
+    let b: [u8] = text
+    let at = start
+    let is_code = r.is_indented_code || r.fence.is_some()
+    while at < b.len() && b[at] != '\n' && (is_code || !(b[at] is '`' | '\\' | ':' | REFERENCE_BYTE)) { at += 1 }
+    out.push(text[start..at])
+    if at > start { return .Some(at) }
+    match b[at] {
+        '\n' => {
+            r.is_line_start = true
+            out.push("\n")
+            return .Some(at + 1)
+        }
+        '`' => {
+            let end = run_end(b, at)
+            if end == b.len() && !is_over { return .None }
+            if r.span_ticks == 0 { r.span_ticks = end - at } else if r.span_ticks == end - at { r.span_ticks = 0 }
+            out.push(text[at..end])
+            return .Some(end)
+        }
+        '\\' => {
+            // In code it means nothing.
+            if r.span_ticks == 0 && at + 1 == b.len() && !is_over { return .None }
+            let is_escape = r.span_ticks == 0 && at + 1 < b.len() && is_punctuation(b[at + 1])
+            let end = if is_escape { at + 2 } else { at + 1 }
+            out.push(text[at..end])
+            return .Some(end)
+        }
+        _ => {}
+    }
+    let before = if at > 0 { b[at - 1] } else { r.last_byte }
+    let place: DirectivePlace = if is_word_byte(before) || before == ':' { .AfterWord } else { .InLine }
+    let parsed = parse_directive(text, at, place, is_over)
+    let end = if b[at] == ':' { run_end(b, at) } else { at + REFERENCE_START.len() }
+    if parsed is .Nothing {
+        out.push(text[at..end])
+        return .Some(end)
+    }
+    if r.span_ticks > 0 {
+        match span_end(b, at, r.span_ticks) {
+            .Ends => {
+                out.push(text[at..end])
+                return .Some(end)
+            }
+            .Open if !is_over => return .None
+            .Open | .NeverEnds => r.span_ticks = 0
+        }
+    }
+    let .Found(directive, next) = parsed else { return .None }
+    let words = directive.markdown()
+    if words.is_empty() && before == ' ' {
+        // The blank before it is enough.
+        next = blank_end(b, next)
+        if next == b.len() && !is_over { return .None }
+    }
+    out.push(words)
+    .Some(next)
+}
+
+/// How far in code begins without a fence, and how many characters a fence has at least.
+priv const CODE_INDENT: u64 = 4
+priv const MIN_FENCE: u64 = 3
+/// How wide blanks and marks are, in columns.
+priv fn columns_of(b: [u8]) -> u64 { 
+    let columns: u64 = 0
+    for byte in b { columns += if byte == '\t' { 4 - columns % 4 } else { 1 } }
+    columns
+}
+priv fn line_prefix(b: [u8], start: u64) -> LinePrefix {
+    let p = LinePrefix { end: start, is_list_item: false }
+    while p.end < b.len() {
+        let next = p.end
+        if b[next] == '>' { p.end = blank_end(b, next + 1) } else {
+            while next < b.len() && next < p.end + 9 && std.text.is_ascii_digit(b[next]) { next += 1 }
+            if next == b.len() { return LinePrefix { end: next, ..p } }
+            let is_mark = if next > p.end { b[next] is '.' | ')' } else { b[next] is '-' | '*' | '+' }
+            if !is_mark { break }
+            // It may be the first of the two in "**".
+            if next + 1 == b.len() { return LinePrefix { end: next + 1, ..p } }
+            if !(b[next + 1] is ' ' | '\t') { break }
+            p = LinePrefix { end: blank_end(b, next + 1), is_list_item: true }
+        }
+    }
+    p
+}
+/// What becomes of a span of code that is open at `from`: it can end in its paragraph only.
+priv enum SpanEnd { Ends, Open, NeverEnds }
+priv fn span_end(b: [u8], from: u64, ticks: u64) -> SpanEnd {
+    let at = from
+    while at < b.len() {
+        if b[at] == '`' {
+            let end = run_end(b, at)
+            if end - at == ticks { return .Ends }
+            at = end
+        } else if b[at] == '\n' {
+            at = blank_end(b, at + 1)
+            if at < b.len() && b[at] == '\n' { return .NeverEnds }
+        } else { at += 1 }
+    }
+    .Open
+}
