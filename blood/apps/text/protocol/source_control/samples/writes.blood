@@ -1,0 +1,107 @@
+/// What the made-up repository does when something in it is changed.
+namespace miso_text.protocol.source_control.samples
+
+fn RepositoryWorld.write(
+    mut w: RepositoryWorld, body: miso_text.protocol.source_control.RequestBody
+) -> miso_text.protocol.source_control.Event {
+    match try w.change(body) { .Ok(_) => .WriteDone, .Err(reason) => .WriteFailed(reason) }
+}
+priv fn RepositoryWorld.change(
+    mut w: RepositoryWorld, body: miso_text.protocol.source_control.RequestBody
+) fails { miso_text.protocol.source_control.WriteError } {
+    if std.mem.replace(mut w.write_error, .None) is .Some(reason) { fail reason }
+    if body is .Initialize { .. } {
+        if w.answer is .Some(.NoRepository) { w.answer = .None }
+        return
+    }
+    if w.answer is .Some(.NoRepository) { fail miso_text.protocol.source_control.WriteError.NoRepository }
+    match body {
+        .Stage { files, .. } => w.stage(files)?
+        .Unstage { files, .. } => w.unstage(files)
+        .Discard { paths, .. } => w.discard(paths)?
+        .Commit { commit, .. } => w.commit(commit)?
+        .Push { target, .. } => w.push(target)?
+        .Initialize { .. } | .ReadStatus { .. } | .ReadVersions { .. } | .ReadLastMessage { .. } | .Stop => ()
+    }
+}
+priv fn RepositoryWorld.stage(
+    mut w: RepositoryWorld, files: miso_text.protocol.source_control.FileSet
+) fails { miso_text.protocol.source_control.WriteError } {
+    let paths = match files {
+        .Paths(paths) => paths.clone(), .All => [f.path.clone() for f in w.status().files if f.unstaged is .Some(_)]
+    }
+    for path in paths {
+        if !w.disk.contains(path) && !w.index.contains(path) {
+            fail miso_text.protocol.source_control.WriteError.FileGone(path.clone())
+        }
+    }
+    for path in paths {
+        w.conflicts.retain { c => c.0 != path }
+        match w.disk.get_cloned(path) {
+            .Some(text) => w.index.insert(path.clone(), text), .None => { let _ = w.index.remove(path) }
+        }
+    }
+}
+priv fn RepositoryWorld.unstage(mut w: RepositoryWorld, files: miso_text.protocol.source_control.FileSet) {
+    let paths: Vec<str> = []
+    match files {
+        .Paths(all) => paths = all.clone()
+        .All => for f in w.status().files {
+            if f.staged is .Some(_) { paths.append_cloned(f.paths(.Staged)) }
+        }
+    }
+    let head = w.head.clone() ?? std.BTreeMap.new<str, str>()
+    for path in paths {
+        w.conflicts.retain { c => c.0 != path }
+        match head.get_cloned(path) {
+            .Some(text) => w.index.insert(path.clone(), text), .None => { let _ = w.index.remove(path) }
+        }
+    }
+}
+priv fn RepositoryWorld.discard(
+    mut w: RepositoryWorld, paths: Vec<str>
+) fails { miso_text.protocol.source_control.WriteError } {
+    if paths.any({ p => w.conflict_of(p) is .Some(_) }) {
+        fail miso_text.protocol.source_control.WriteError.HasConflicts
+    }
+    for f in w.status().files {
+        if f.unstaged is .None || !paths.contains(f.path) { continue }
+        if w.disk.remove(f.path) is .Some(text) { w.trashed.push((f.path.clone(), text)) }
+        if w.index.get_cloned(f.path) is .Some(text) { w.disk.insert(f.path.clone(), text) }
+    }
+}
+priv fn RepositoryWorld.commit(
+    mut w: RepositoryWorld, commit: miso_text.protocol.source_control.NewCommit
+) fails { miso_text.protocol.source_control.WriteError } {
+    if std.text.trim(commit.message).is_empty() { fail miso_text.protocol.source_control.WriteError.EmptyMessage }
+    if !w.conflicts.is_empty() { fail miso_text.protocol.source_control.WriteError.HasConflicts }
+    if commit.is_amend && w.head is .None { fail miso_text.protocol.source_control.WriteError.NoCommit }
+    let files = w.status().files
+    if !files.any({ f => f.staged is .Some(_) }) {
+        let known = [f.path.clone() for f in files if f.unstaged is .Some(c) && !(c is .Untracked)]
+        if commit.takes_all_if_none_staged && !known.is_empty() { w.stage(.Paths(known))? } else if !commit.is_amend {
+            fail miso_text.protocol.source_control.WriteError.NothingToCommit
+        }
+    }
+    w.head = .Some(w.index.clone())
+    if commit.is_amend { let _ = try w.messages.pop() } else if w.upstream is .Some(u) {
+        w.upstream = .Some(miso_text.protocol.project.UpstreamBranch { ahead: u.ahead + 1, ..u.clone() })
+    }
+    w.messages.push(std.text.trim_end(commit.message))
+}
+priv fn RepositoryWorld.push(
+    mut w: RepositoryWorld, target: miso_text.protocol.source_control.PushTarget
+) fails { miso_text.protocol.source_control.WriteError } {
+    let branch = w.branch.clone() ?? fail miso_text.protocol.source_control.WriteError.NoBranch
+    if w.head is .None { fail miso_text.protocol.source_control.WriteError.NoCommit }
+    if w.remotes.is_empty() { fail miso_text.protocol.source_control.WriteError.NoRemote }
+    let name = match target {
+        .Publish => "${w.remotes[0]}/$branch"
+        .Upstream => {
+            let u = w.upstream.clone() ?? fail miso_text.protocol.source_control.WriteError.NoUpstream
+            if u.behind > 0 { fail miso_text.protocol.source_control.WriteError.RemoteHasCommits }
+            u.name
+        }
+    }
+    w.upstream = .Some(miso_text.protocol.project.UpstreamBranch { name })
+}

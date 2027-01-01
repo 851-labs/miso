@@ -1,0 +1,97 @@
+/// Pushing a branch, and publishing one that the remote doesn't have.
+namespace miso_text.server.source_control
+
+/// A large push over a slow line takes long, and one without an answer never ends by itself.
+priv const PUSH_TIMEOUT_NS: u64 = 1_800_000_000_000
+
+fn GitWriter.push(
+    w: GitWriter, at: RepositoryPlace, target: miso_text.protocol.source_control.PushTarget
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    let branch = w.read_line(at, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+        ?? fail miso_text.protocol.source_control.WriteError.NoBranch
+    if w.read_line(at, ["rev-parse", "--verify", "--quiet", "HEAD"]) is .None {
+        fail miso_text.protocol.source_control.WriteError.NoCommit
+    }
+    let args: Vec<str> = ["push", "--quiet"]
+    if target is .Publish {
+        let remote = w.remote_to_publish(at, branch)?
+        let name = "refs/heads/$branch"
+        args.append_move(["--set-upstream", "--", remote, "$name:$name"])
+    }
+    w.git.change_detached(at.top, args, w.temp_folder, .StopAfter { timeout_ns: PUSH_TIMEOUT_NS }) catch {
+        safe_git.live.GitError.Failed(said) => fail push_error(said)
+        safe_git.live.GitError.TimedOut => fail miso_text.protocol.source_control.WriteError.Unreachable
+        e => fail write_error(e)
+    }
+}
+/// Nothing if git has no answer, or an empty one.
+priv fn GitWriter.read_line(
+    w: GitWriter, at: RepositoryPlace, args: [str]
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let said = w.git.read_text(at.top, args, timeout_ns: SHORT_TIMEOUT_NS, max_bytes: MAX_LINE_BYTES) ?? return .None
+    let line = std.text.trim(said)
+    if line.is_empty() { .None } else { .Some(line) }
+}
+/// The one that the settings name, or else "origin", or else the only one.
+priv fn GitWriter.remote_to_publish(
+    w: GitWriter, at: RepositoryPlace, branch: str
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    let settings = w.git.read_settings(at.top, SHORT_TIMEOUT_NS) catch { e => fail write_error(e) }
+    for key in ["branch.$branch.pushremote", "remote.pushdefault", "branch.$branch.remote"] {
+        // A "." is this repository itself.
+        if safe_git.value_of(settings, key) is .Some(name) && name != "." && !name.is_empty() { return name }
+    }
+    let all = (w.read_line(at, ["remote"]) ?? "").split("\n")
+    if all.contains("origin") { return "origin" }
+    if all.len() > 1 { fail miso_text.protocol.source_control.WriteError.ManyRemotes }
+    if all[0].is_empty() { fail miso_text.protocol.source_control.WriteError.NoRemote }
+    all[0].clone()
+}
+priv fn push_error(said: str) -> miso_text.protocol.source_control.WriteError {
+    if is_locked(said) { return .Locked }
+    if said.contains("has no upstream branch") { return .NoUpstream }
+    if said.contains("upstream branch of your current branch does not match") { return .UpstreamNameDiffers }
+    if said.contains("No configured push destination") { return .NoRemote }
+    if said.contains("! [remote rejected]") { return .RefusedByServer(server_words(said)) }
+    if said.contains("! [rejected]") { return .RemoteHasCommits }
+    match safe_git.remote_error(said) {
+        .SignInNeeded => .SignInNeeded
+        .Unreachable => .Unreachable
+        .Other(line) => {
+            let lines = [l.clone() for l in said.split("\n") if !l.starts_with("error: failed to push some refs")]
+            if has_fatal_line(said) || lines.len() == said.split("\n").len() { return .Git(line) }
+            .HookRefused(safe_git.readable_output(std.text.join(lines, "\n")))
+        }
+    }
+}
+/// What the server said, or the reason that git gives for it.
+priv fn server_words(said: str) -> str {
+    let words: Vec<str> = []
+    let reason = ""
+    for line in said.split("\n") {
+        if (try line.strip_prefix("remote: ")) is .Ok(rest) { words.push(rest) }
+        if line.contains("! [remote rejected]") {
+            let parts = line.split("(")
+            reason = parts[parts.len() - 1].replace(")", "")
+        }
+    }
+    let text = safe_git.readable_output(std.text.join(words, "\n"))
+    if text.is_empty() { reason } else { text }
+}
+
+test "each reason why a push fails is told from the others" {
+    let end = "error: failed to push some refs to 'https://a:b@x.org/r'\n"
+    let cases: Vec<(str, miso_text.protocol.source_control.WriteError)> = [
+        ("fatal: The current branch a has no upstream branch.\n", .NoUpstream)
+        ("fatal: The upstream branch of your current branch does not match\nthe name", .UpstreamNameDiffers)
+        ("fatal: No configured push destination.\n", .NoRemote)
+        ("To x\n ! [rejected]        main -> main (fetch first)\n$end", .RemoteHasCommits)
+        ("remote: Protected   \nremote: \nTo x\n ! [remote rejected] main -> main (hook declined)\n$end", .RefusedByServer("Protected"))
+        ("To x\n ! [remote rejected] main -> main (hook declined)\n$end", .RefusedByServer("hook declined"))
+        ("tests fail\n$end", .HookRefused("tests fail"))
+        ("fatal: could not read Username for 'https://x.org': terminal prompts disabled\n", .SignInNeeded)
+        ("fatal: unable to access 'https://a:b@x.org/r/': Could not resolve host: x.org\n", .Unreachable)
+        ("fatal: repository 'https://a:b@x.org/r/' not found\n", .Git("repository 'https://x.org/r/' not found"))
+    ]
+    for (said, reason) in cases { assert push_error(said) == reason }
+}

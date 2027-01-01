@@ -1,0 +1,110 @@
+/// Changing the repository for a person who asked for it: their hooks, filters and sign-ins run as in a terminal.
+namespace miso_text.server.source_control
+
+/// What a write runs git with.
+struct GitWriter {
+    git: safe_git.live.GitProgram
+    /// A private folder of the app, for what git says.
+    temp_folder: str
+}
+
+fn GitWriter.write(
+    w: GitWriter, body: miso_text.protocol.source_control.RequestBody
+) -> miso_text.protocol.source_control.Event needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash
+} {
+    let done: Result<(), miso_text.protocol.source_control.WriteError> = match body {
+        .Stage { root, files } => try { w.stage(w.place(root)?, files)? }
+        .Unstage { root, files } => try { w.unstage(w.place(root)?, files)? }
+        .Discard { root, paths } => try { w.discard(w.place(root)?, paths)? }
+        .Commit { root, commit } => try { w.commit(w.place(root)?, commit)? }
+        .Initialize { root } => try { w.initialize(root)? }
+        .Push { root, target } => try { w.push(w.place(root)?, target)? }
+        // They aren't for here.
+        .ReadStatus { .. } | .ReadVersions { .. } | .ReadLastMessage { .. } | .Stop => .Ok(())
+    }
+    match done { .Ok(_) => .WriteDone, .Err(reason) => .WriteFailed(reason) }
+}
+priv fn GitWriter.place(w: GitWriter, root: str) -> RepositoryPlace needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { miso_text.protocol.source_control.WriteError } {
+    match move RepositoryPlace.find(root, w.git) {
+        .Ok(at) => move at
+        .Err(.NoRepository) => fail miso_text.protocol.source_control.WriteError.NoRepository
+        .Err(.NoGit) => fail miso_text.protocol.source_control.WriteError.NoGit
+        .Err(.Failed(reason)) => fail miso_text.protocol.source_control.WriteError.Repository(reason)
+        .Err(_) => fail miso_text.protocol.source_control.WriteError.Repository(.Unreadable)
+    }
+}
+/// A path from the window, as git has it.
+fn checked_path(at: RepositoryPlace, path: str) -> str fails { miso_text.protocol.source_control.WriteError } {
+    at.repository_path(path) ?? fail miso_text.protocol.source_control.WriteError.FileGone(path.clone())
+}
+
+/// For commands that take paths. Hooks of a commit must not see it, as they have patterns of their own.
+const LITERAL_PATHS_ENV: str = "GIT_LITERAL_PATHSPECS=1"
+/// How often it tries again while another git has the lock of the index, which is mostly over at once.
+priv const MAX_LOCK_TRIES: u64 = 8
+priv const LOCK_RETRY_MS: i64 = 150
+
+/// Runs git for something that only changes files and the index, so it can begin again after a lock.
+fn GitWriter.change_files(
+    w: GitWriter, top: str, args: [str], paths: Vec<str>
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { safe_git.live.GitError } {
+    for turn in 1..=MAX_LOCK_TRIES {
+        let done = try w.git.change_detached(
+            top, args, w.temp_folder, .KeepRunning, env: [LITERAL_PATHS_ENV], input: path_list(paths)
+        )
+        if turn < MAX_LOCK_TRIES && done is .Err(.Failed(said)) && is_locked(said) {
+            std.sys.Clock.sleep(std.time.millis(LOCK_RETRY_MS))
+            continue
+        }
+        done?
+        return
+    }
+}
+/// Paths for the input of git. None of them can have a zero.
+priv fn path_list(paths: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for path in paths {
+        out.append_move(std.bytes.of_str(path))
+        out.push(0)
+    }
+    move out
+}
+/// Whether git did nothing because of the lock of another one.
+fn is_locked(said: str) -> bool {
+    said.contains(".lock': File exists") || said.contains("could not lock config file")
+        || said.contains("Another git process seems to be running")
+}
+/// What is left to say about any command.
+fn write_error(e: safe_git.live.GitError) -> miso_text.protocol.source_control.WriteError {
+    match e {
+        .NotFound => .NoGit
+        .CannotStart(reason) => .Repository(.CannotStart(reason.clone()))
+        .TimedOut => .Repository(.TimedOut)
+        .TooLarge => .Repository(.TooLarge)
+        .Cancelled => .OutcomeUnknown
+        .Failed(said) => if is_locked(said) { .Locked } else { .Git(safe_git.error_line(said)) }
+    }
+}
+
+/// Makes a repository of a folder that is in none.
+priv fn GitWriter.initialize(
+    w: GitWriter, root: str
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    if (try w.place(root)) is .Err(reason) {
+        if reason != .NoRepository { fail reason }
+    } else { return }
+    let args: Vec<str> = ["init", "--quiet"]
+    let settings = w.git.read_settings(root, SHORT_TIMEOUT_NS) ?? []
+    if safe_git.value_of(settings, "init.defaultbranch") is .None { args.push("--initial-branch=main") }
+    w.git.change_detached(root, args, w.temp_folder, .KeepRunning) catch { e => fail write_error(e) }
+}
+
+test "a lock is told from other errors, and paths stay as they are" {
+    assert is_locked("fatal: Unable to create '/p/.git/index.lock': File exists.\n\nAnother git process seems")
+    assert is_locked("error: could not lock config file .git/config: File exists") && !is_locked("fatal: no")
+    assert write_error(.Failed("fatal: no\nmore")) == .Git("no") && write_error(.NotFound) == .NoGit
+    assert path_list(["-a", "b\nc"]) == std.bytes.of_str("-a\0b\nc\0")
+}

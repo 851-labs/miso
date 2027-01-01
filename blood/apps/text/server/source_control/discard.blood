@@ -1,0 +1,124 @@
+/// Giving files back what the index has. Nothing is ever overwritten or deleted: what is on the disk goes to the Trash,
+/// and then git writes only where nothing is.
+namespace miso_text.server.source_control
+
+/// A file that went to the Trash, by its path from the top.
+priv struct TrashedFile { path: str, full: str, trash_path: Option<str>, identity: fs.disk.ExpectedFile }
+
+fn GitWriter.discard(w: GitWriter, at: RepositoryPlace, paths: Vec<str>) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash
+} fails { miso_text.protocol.source_control.WriteError } {
+    let wanted = std.BTreeSet.new<str>()
+    for path in paths { wanted.insert(path.clone()) }
+    // What is so now counts. A file that has no changes by now has nothing to discard.
+    let files = [f.clone() for f in w.changed_files(at, true)?.files if wanted.contains(f.path)]
+    if files.any({ f => f.conflict is .Some(_) }) {
+        fail miso_text.protocol.source_control.WriteError.HasConflicts
+    }
+    let kept = KeptFiles {}
+    let trashed: Vec<TrashedFile> = []
+    // What git writes again, and what it forgets, since the index has nothing of it.
+    let (restored, forgotten): (Vec<str>, Vec<str>) = ([], [])
+    for f in files {
+        let change = f.unstaged.clone() ?? continue
+        let path = checked_path(at, f.path)?
+        if f.kind is .Repository && !(change is .Untracked) {
+            kept.add(f.path, .IsRepository)
+            continue
+        }
+        if !(change is .Deleted) {
+            match move try trash_file(at, path, f.kind is .Repository) {
+                .Ok(.Some(one)) => trashed.push(move one)
+                .Ok(.None) => ()
+                .Err(reason) => {
+                    kept.add(f.path, move reason)
+                    continue
+                }
+            }
+        }
+        match change {
+            .Untracked => ()
+            .Added => forgotten.push(path)
+            .Renamed(old) => {
+                forgotten.push(path)
+                restored.push(checked_path(at, old)?)
+            }
+            .Modified | .Deleted | .TypeChanged => restored.push(path)
+        }
+    }
+    if !restored.is_empty() { w.restore(at, restored, trashed, mut kept) }
+    if !forgotten.is_empty() { w.reset_index(at, forgotten) catch { e => fail write_error(e) } }
+    if !kept.paths.is_empty() {
+        fail miso_text.protocol.source_control.WriteError.NotDiscarded {
+            paths: kept.paths.clone(), reason: kept.reason.clone()
+        }
+    }
+}
+/// Those that stay as they are, and why the first one does.
+priv struct KeptFiles {
+    paths: Vec<str> = []
+    reason: miso_text.protocol.source_control.DiscardError = .PathTaken
+}
+priv fn KeptFiles.add(mut k: KeptFiles, path: str, move reason: miso_text.protocol.source_control.DiscardError) {
+    if k.paths.is_empty() { k.reason = move reason }
+    k.paths.push(path.clone())
+}
+
+/// Nothing if nothing is there. `path` is from the top.
+priv fn trash_file(at: RepositoryPlace, path: str, is_folder: bool) -> Option<TrashedFile> needs {
+    std.sys.Fs, fs.disk.FileCalls, fs.disk.Trash
+} fails { miso_text.protocol.source_control.DiscardError } {
+    let full = "${at.top}/$path"
+    // What is behind a link to a folder isn't in the repository.
+    let folder = fs.paths.parent_folder(full)
+    if (std.sys.Fs.resolve(folder) ?? "") != folder { return .None }
+    let found = match try std.sys.Fs.stat(full) {
+        .Ok(found) => found
+        .Err(e) => {
+            if e.kind is .NotFound | .NotDir { return .None }
+            fail miso_text.protocol.source_control.DiscardError.Other("$e")
+        }
+    }
+    if (found.kind is .Dir) != is_folder { fail miso_text.protocol.source_control.DiscardError.PathTaken }
+    let moved = try {
+        let identity = fs.disk.file_at(full)?
+        (fs.disk.Trash.move_to_trash(full, identity)?, identity)
+    }
+    match move moved {
+        .Ok((trash_path, identity)) => .Some(TrashedFile { path: path.clone(), full, trash_path, identity })
+        .Err(.NoTrash) => fail miso_text.protocol.source_control.DiscardError.NoTrash
+        .Err(.FileReplaced) => fail miso_text.protocol.source_control.DiscardError.PathTaken
+        .Err(reason) => fail miso_text.protocol.source_control.DiscardError.Other("$reason")
+    }
+}
+
+/// Has git write the version of the index. A file that it can't write comes back from the Trash.
+priv fn GitWriter.restore(
+    w: GitWriter, at: RepositoryPlace, paths: Vec<str>, trashed: Vec<TrashedFile>, mut kept: KeptFiles
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls } {
+    for path in paths {
+        // The files in a folder of this name went to the Trash, and git keeps no folders. Only an empty one goes.
+        if (try std.sys.Fs.stat("${at.top}/$path")) is .Ok(found) && found.kind is .Dir {
+            let _ = try std.sys.Fs.remove("${at.top}/$path")
+        }
+    }
+    // Without `--force` it never writes over a file. It takes no lock, so nothing can hold it up now.
+    let done = try w.change_files(at.top, ["checkout-index", "-z", "--stdin"], paths)
+    // So that the next status needn't compare them. It changes nothing else, and can wait for the next time.
+    let _ = try w.git.change_detached(at.top, ["update-index", "-q", "--refresh"], w.temp_folder, .KeepRunning)
+    let .Err(e) = done else { return }
+    let said = match e { .Failed(said) => said.clone(), _ => "" }
+    for path in paths {
+        if (try std.sys.Fs.stat("${at.top}/$path")) is .Ok(_) {
+            if said.contains("$path already exists, no checkout") { kept.add(at.project_path(path), .PathTaken) }
+            continue
+        }
+        for t in trashed {
+            if t.path == path && t.trash_path is .Some(place) {
+                // If that fails too it stays in the Trash, where the person finds it.
+                let _ = try fs.disk.rename_expected(t.identity, place, t.full)
+            }
+        }
+        kept.add(at.project_path(path), .Other(safe_git.error_line(said)))
+    }
+}

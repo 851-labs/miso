@@ -1,0 +1,416 @@
+/// Changing real repositories in folders of the test, with a home and a Trash of their own.
+namespace miso_text.server.source_control
+
+priv fn TestRepository.writer(r: TestRepository) -> GitWriter {
+    GitWriter { git: r.git.clone(), temp_folder: "${r.top}/temp" }
+}
+/// What comes of a write in `folder` of the repository, in short.
+priv fn TestRepository.ask(
+    r: TestRepository, move body: miso_text.protocol.source_control.RequestBody
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash } {
+    match r.writer().write(body) { .WriteDone => "done", .WriteFailed(reason) => "$reason", _ => "another answer" }
+}
+priv fn TestRepository.commit(r: TestRepository, text: str) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash
+} {
+    let commit = miso_text.protocol.source_control.NewCommit { message: text.clone() }
+    r.ask(.Commit { root: r.root.clone(), commit })
+}
+priv fn TestRepository.amend(r: TestRepository, text: str) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash
+} {
+    let commit = miso_text.protocol.source_control.NewCommit { message: text.clone(), is_amend: true }
+    r.ask(.Commit { root: r.root.clone(), commit })
+}
+priv fn TestRepository.commit_known(r: TestRepository, text: str) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash
+} {
+    let commit = miso_text.protocol.source_control.NewCommit { message: text.clone(), takes_all_if_none_staged: true }
+    r.ask(.Commit { root: r.root.clone(), commit })
+}
+priv fn TestRepository.stage(r: TestRepository, paths: Vec<str>) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash
+} { r.ask(.Stage { root: r.root.clone(), files: .Paths(paths.clone()) }) }
+priv fn TestRepository.discard(r: TestRepository, paths: Vec<str>) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash
+} { r.ask(.Discard { root: r.root.clone(), paths: paths.clone() }) }
+priv fn TestRepository.push(
+    r: TestRepository, target: miso_text.protocol.source_control.PushTarget
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash } {
+    r.ask(.Push { root: r.root.clone(), target })
+}
+priv fn TestRepository.read(r: TestRepository, path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("${r.root}/$path") ?? "missing"
+}
+/// What git says, without the line break at its end.
+priv fn TestRepository.said(r: TestRepository, args: [str]) -> str needs { std.sys.Fs, std.sys.Process } fails {
+    safe_git.live.GitError
+} { std.text.trim(r.git.change(r.root, args, timeout_ns: LIMIT_NS)?) }
+/// The settings that a person has who can commit.
+priv fn TestRepository.set_identity(r: TestRepository) needs { std.sys.Fs, std.sys.Process } fails {
+    safe_git.live.GitError
+} {
+    r.git(["config", "--global", "user.name", "A"])?
+    r.git(["config", "--global", "user.email", "a@example.com"])?
+}
+priv fn TestRepository.add_hook(r: TestRepository, name: str, script: str) needs { std.sys.Fs, std.sys.Process } fails {
+    std.sys.IoError, std.sys.Nonzero
+} {
+    let path = "${r.root}/.git/hooks/$name"
+    std.sys.Fs.make_dir_all("${r.root}/.git/hooks")?
+    std.sys.Fs.write(path, std.bytes.of_str("#!/bin/sh\n$script\n"))?
+    let _ = std.sys.Process.run(chmod("+x", path))?
+}
+/// The names and texts in the Trash of the test.
+priv fn trashed(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = ["${e.name}=${std.sys.Fs.read_text("$folder/${e.name}") ?? "?"}" for e in std.sys.Fs.list(folder) ?? []]
+    out.sort()
+    out
+}
+
+@tag("live") test "git changes what the mock changes, through the channel of the window" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, fs.disk.Native, fs.disk.MacFileCalls } {
+        for c in miso_text.protocol.source_control.samples.write_cases() {
+            let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let r = TestRepository.new(dir.path())?
+            r.set_identity()?
+            r.write_all(c.start.head)?
+            r.commit_all()?
+            r.write_all(c.start.index)?
+            r.git(["add", "-A"])?
+            r.write_all(c.start.disk)?
+            let (client_end, worker_end) = miso_text.client.connection.source_control.open_channel()
+            let held = std.sync.Mutex.new(miso_text.client.connection.source_control.RepositoryClient.new(client_end))
+            let said = provide { fs.disk.FolderTrash("${r.top}/trash") } {
+                scope {
+                    let serving = fork { run_worker(worker_end, r.git, "${r.top}/temp") }
+                    defer std.tasks.Task.cancel(move serving)
+                    provide { miso_text.client.connection.source_control.Repository(held) } {
+                        let seen: Vec<miso_text.protocol.source_control.Response> = []
+                        miso_text.protocol.source_control.samples.run_write_steps(
+                            r.root, c.steps, { request_id => wait_for_kept(request_id, mut seen) }
+                        )
+                    }
+                }
+            }
+            client_end.close(move worker_end)
+            let _ = std.sync.Mutex.into_inner(move held)
+            std.r#test.assert_eq_str("after", said, c.expected)
+        }
+    }
+}
+/// The same as `wait_for`, for several requests at once.
+priv fn wait_for_kept(
+    request_id: core.RequestId, mut seen: Vec<miso_text.protocol.source_control.Response>
+) -> miso_text.protocol.source_control.Event needs {
+    miso_text.protocol.source_control.RepositoryInbox, worker.WakeSignal
+} {
+    loop {
+        seen.append_move(miso_text.protocol.source_control.RepositoryInbox.take_responses())
+        for r in seen { if r.request_id == request_id { return r.event.clone() } }
+        worker.WakeSignal.wait()
+    }
+}
+
+@tag("live") test "what is discarded is in the Trash, and nothing else goes or is written over" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        for name in ["a", "b", "gone", "link", "sub/in", "sub/deep/x", "was-file"] { r.write(name, "$name\n")? }
+        r.commit_all()?
+        provide { fs.disk.FolderTrash("${r.top}/trash") } {
+            r.write("a", "staged\n")?
+            r.git(["add", "a"])?
+            r.write("a", "mine\n")?
+            r.write("new", "new\n")?
+            r.write("-n\nx", "odd\n")?
+            for name in ["gone", "link"] { std.sys.Fs.remove("${r.root}/$name")? }
+            std.sys.Fs.symlink("a", "${r.root}/link")?
+            assert r.discard(["a", "new", "-n\nx", "gone", "link"]) == "done"
+            assert r.status() == "main, M. a" && r.read("a") == "staged\n" && r.read("gone") == "gone\n"
+            assert r.read("link") == "link\n" && r.read("new") == "missing"
+            let first = trashed("${r.top}/trash")
+            assert first == ["0 -n\nx=odd\n", "0 a=mine\n", "0 link=mine\n", "0 new=new\n"]
+                || first == ["0 -n\nx=odd\n", "0 a=mine\n", "0 link=?", "0 new=new\n"]
+
+            // From a folder in the repository, a path counts from there.
+            r.write("sub/in", "2\n")?
+            let inside = r.ask(.Discard { root: "${r.root}/sub", paths: ["in"] })
+            assert inside == "done" && r.read("sub/in") == "sub/in\n"
+
+            // What a link leads to isn't in the repository.
+            std.sys.Fs.make_dir_all("${r.top}/away")?
+            std.sys.Fs.write("${r.top}/away/in", std.bytes.of_str("secret"))?
+            std.sys.Fs.write("${r.top}/away/other", std.bytes.of_str("secret"))?
+            std.sys.Fs.remove_tree("${r.root}/sub")?
+            std.sys.Fs.symlink("../away", "${r.root}/sub")?
+            assert r.discard(["sub/in", "sub/other"]).contains("sub/in")
+            assert std.sys.Fs.read_text("${r.top}/away/in")? == "secret"
+            assert std.sys.Fs.read_text("${r.top}/away/other")? == "secret"
+            std.sys.Fs.remove("${r.root}/sub")?
+            assert r.discard(["sub/in", "sub/deep/x"]) == "done" && r.read("sub/deep/x") == "sub/deep/x\n"
+
+            // A folder with new files in the place of a file.
+            std.sys.Fs.remove("${r.root}/was-file")?
+            r.write("was-file/x", "x\n")?
+            assert r.discard(["was-file"]) == "WriteError.NotDiscarded([was-file], DiscardError.PathTaken)"
+            assert r.read("was-file/x") == "x\n"
+            assert r.discard(["was-file", "was-file/x"]) == "done" && r.read("was-file") == "was-file\n"
+
+            // `git add --intent-to-add`.
+            r.write("later", "l\n")?
+            r.git(["add", "-N", "later"])?
+            assert r.discard(["later"]) == "done" && r.status() == "main, M. a"
+            r.git(["init", "-q", "own"])?
+            r.write("own/x", "1\n")?
+            assert r.discard(["own"]) == "done" && r.status() == "main, M. a"
+        }
+        // Without a Trash nothing is discarded, and what can't come back from the index stays.
+        provide { fs.disk.FolderTrash("") } {
+            r.write("b", "mine\n")?
+            r.write("new", "new\n")?
+            assert r.discard(["b", "new"]) == "WriteError.NotDiscarded([b, new], DiscardError.NoTrash)"
+            assert r.read("b") == "mine\n" && r.read("new") == "new\n"
+        }
+        // Git can't write the file, as its object is gone.
+        provide { fs.disk.FolderTrash("${r.top}/trash2") } {
+            let id = r.said(["rev-parse", ":b"])?
+            std.sys.Fs.remove("${r.root}/.git/objects/${id[0..2]}/${id[2..]}")?
+            assert r.discard(["b"]).contains("NotDiscarded([b]") && r.read("b") == "mine\n"
+            assert trashed("${r.top}/trash2").is_empty()
+        }
+        assert std.sys.Fs.list("${r.top}/temp")?.is_empty()
+    }
+}
+@tag("live") test "a conflict is left alone by everything that is about all files, and ends with a commit" {
+    provide {
+        std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere")
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.set_identity()?
+        for name in ["a", "b", "c"] { r.write(name, "1\n")? }
+        r.commit_all()?
+        r.git(["checkout", "-qb", "other"])?
+        r.write("a", "2\n")?
+        r.write("c", "2\n")?
+        r.git(["commit", "-qam", "second"])?
+        r.git(["checkout", "-q", "main"])?
+        r.write("a", "3\n")?
+        r.git(["commit", "-qam", "third"])?
+        r.git(["merge", "-q", "other"]) ?? ()
+        r.write("b", "4\n")?
+        let conflict = "Conflict.BothModified a"
+        assert r.status() == "main, $conflict, .M b, M. c"
+        assert r.ask(.Stage { root: r.root.clone(), files: .All }) == "done" && r.status() == "main, $conflict, M. b, M. c"
+        assert r.ask(.Unstage { root: r.root.clone(), files: .All }) == "done"
+        assert r.status() == "main, $conflict, .M b, .M c"
+        for said in [r.commit("m"), r.commit_known("m"), r.discard(["b", "a"])] {
+            assert said == "WriteError.HasConflicts"
+        }
+        assert r.read("b") == "4\n"
+        r.write("a", "3\n")?
+        assert r.stage(["a"]) == "done" && r.status() == "main, .M b, .M c"
+        assert r.amend("m").starts_with("WriteError.Git(fatal: You are in the middle of a merge")
+        // Nothing differs from the branch here, and it is a merge all the same.
+        assert r.commit("merged") == "done" && r.said(["log", "-1", "--format=%s %p"])?.split(" ").len() == 3
+    }
+}
+@tag("live") test "a commit that git or a hook refuses says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        assert r.amend("m") == "WriteError.NoCommit" && r.commit("m") == "WriteError.NothingToCommit"
+        assert read_last_message(r.root, r.git) is .LastMessage(.None)
+        r.write("a", "1\n")?
+        assert r.commit_known("m") == "WriteError.NothingToCommit"
+        assert r.stage(["a"]) == "done" && r.ask(.Unstage { root: r.root.clone(), files: .All }) == "done"
+        assert r.status() == "main, .? a" && r.stage(["a"]) == "done"
+        assert r.commit("m") == "WriteError.NoIdentity"
+        r.set_identity()?
+        // A hook has no terminal, sees no settings for paths of ours, and has to do with the files that it finds.
+        r.add_hook("pre-commit", "if (: < /dev/tty) 2>/dev/null; then echo terminal; fi; printf '\\033[31mno\\033[0m \"%s\"\\n' \"$$GIT_LITERAL_PATHSPECS\"; echo more >&2; exit 1")?
+        assert r.commit("m") == "WriteError.HookRefused(no \"\"\nmore)" && r.status() == "main, A. a"
+        r.add_hook("pre-commit", "exit 1")?
+        assert r.commit("m") == "WriteError.HookRefused()"
+        r.add_hook("pre-commit", "echo fine")?
+        r.add_hook("commit-msg", "grep -q '#1' \"$$1\" || { echo 'No issue'; exit 1; }")?
+        assert r.commit("m") == "WriteError.HookRefused(No issue)"
+        r.git(["config", "commit.gpgSign", "true"])?
+        r.git(["config", "gpg.program", "${r.top}/gpg"])?
+        std.sys.Fs.write("${r.top}/gpg", std.bytes.of_str(
+            "#!/bin/sh\nif (: < /dev/tty) 2>/dev/null || [ -n \"$$GPG_TTY\" ]; then echo terminal >&2; fi\necho 'gpg: no password' >&2; exit 2\n"
+        ))?
+        let _ = std.sys.Process.run(chmod("+x", "${r.top}/gpg"))?
+        let with_terminal = TestRepository { root: r.root.clone(), top: r.top.clone(), git: r.git.clone() }
+        with_terminal.git.env.push("GPG_TTY=/dev/ttys000")
+        let unsigned = with_terminal.commit("#1")
+        assert unsigned.starts_with("WriteError.SigningFailed(") && unsigned.contains("gpg: no password")
+        assert !unsigned.contains("terminal")
+        r.git(["config", "commit.gpgSign", "false"])?
+        // Another git has the lock for a moment, and then for good.
+        let lock = "${r.root}/.git/index.lock"
+        std.sys.Fs.write(lock, [])?
+        assert r.commit("#1") == "WriteError.Locked"
+        r.write("b", "1\n")?
+        let said = scope {
+            let other = fork {
+                std.sys.Clock.sleep(std.time.millis(250))
+                let _ = try std.sys.Fs.remove(lock)
+            }
+            let said = r.stage(["b"])
+            std.tasks.Task.join_ok(move other)
+            said
+        }
+        assert said == "done"
+        std.sys.Fs.write(lock, [])?
+        assert r.stage(["b"]) == "WriteError.Locked"
+        std.sys.Fs.remove(lock)?
+        let text = "#1 \"ä\" $$HOME\n\n# A line\n- more"
+        assert r.commit("$text\n\n\n") == "done" && read_last_message(r.root, r.git) == .LastMessage(.Some(text))
+        assert r.status() == "main"
+        let long = "#1 ${"word ".repeat(100_000)}end"
+        assert r.amend(long) == "done" && read_last_message(r.root, r.git) == .LastMessage(.Some(long))
+        assert std.sys.Fs.list("${r.top}/temp")?.is_empty()
+    }
+}
+@tag("live") test "a folder becomes a repository once" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        let other = TestRepository { root: "${r.top}/other", top: r.top.clone(), git: r.git.clone() }
+        std.sys.Fs.make_dir_all("${other.root}/sub")?
+        assert other.stage(["a"]) == "WriteError.NoRepository"
+        assert other.ask(.Initialize { root: other.root.clone() }) == "done" && other.status() == "main"
+        // A folder in one doesn't get another.
+        assert other.ask(.Initialize { root: "${other.root}/sub" }) == "done"
+        assert !std.sys.Fs.exists("${other.root}/sub/.git")?
+        r.git(["config", "--global", "init.defaultBranch", "trunk"])?
+        std.sys.Fs.make_dir_all("${r.top}/third")?
+        let third = TestRepository { root: "${r.top}/third", top: r.top.clone(), git: r.git.clone() }
+        assert third.ask(.Initialize { root: third.root.clone() }) == "done" && third.status() == "trunk"
+        std.sys.Fs.write("${third.root}/.git/HEAD", std.bytes.of_str("nonsense"))?
+        assert third.ask(.Initialize { root: third.root.clone() }) == "WriteError.Repository(RepositoryError.Unreadable)"
+        let none = TestRepository { git: safe_git.live.GitProgram { paths: [], env: [] }, ..r }
+        assert none.stage(["a"]) == "WriteError.NoGit"
+    }
+}
+@tag("live") test "a branch is published and pushed, and each refusal says why" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.set_identity()?
+        assert r.push(.Publish) == "WriteError.NoCommit"
+        r.write("a", "1\n")?
+        r.commit_all()?
+        assert r.push(.Upstream) == "WriteError.NoRemote" && r.push(.Publish) == "WriteError.NoRemote"
+        r.git(["init", "-q", "--bare", "-b", "main", "../theirs"])?
+        for name in ["one", "two"] { r.git(["remote", "add", name.clone(), "../theirs"])? }
+        assert r.push(.Publish) == "WriteError.ManyRemotes"
+        for name in ["one", "two"] { r.git(["remote", "remove", name.clone()])? }
+        r.git(["remote", "add", "upstream", "../theirs"])?
+        assert r.push(.Publish) == "done" && r.said(["rev-parse", "--abbrev-ref", "@{upstream}"])? == "upstream/main"
+        r.git(["remote", "rename", "upstream", "origin"])?
+        r.git(["checkout", "-qb", "side"])?
+        assert r.push(.Upstream) == "WriteError.NoUpstream" && r.push(.Publish) == "done"
+        r.git(["checkout", "-qb", "third", "--track", "origin/main"])?
+        assert r.push(.Upstream) == "WriteError.UpstreamNameDiffers"
+        r.git(["checkout", "-q", "main"])?
+        r.write("a", "2\n")?
+        assert r.commit_known("second") == "done" && r.push(.Upstream) == "done"
+        assert r.said(["--git-dir=../theirs", "log", "-1", "--format=%s", "main"])? == "second"
+
+        // Somebody else was there first.
+        r.git(["clone", "-q", "../theirs", "../other"])?
+        let other = TestRepository { root: "${r.top}/other", top: r.top.clone(), git: r.git.clone() }
+        other.write("b", "1\n")?
+        other.commit_all()?
+        assert other.push(.Upstream) == "done"
+        r.write("a", "3\n")?
+        assert r.commit_known("third") == "done" && r.push(.Upstream) == "WriteError.RemoteHasCommits"
+        r.git(["fetch", "-q"])?
+        assert r.push(.Upstream) == "WriteError.RemoteHasCommits"
+        r.git(["reset", "-q", "--hard", "origin/main"])?
+        r.write("a", "4\n")?
+        assert r.commit_known("fourth") == "done"
+        r.add_hook("pre-push", "echo 'tests fail'; exit 1")?
+        assert r.push(.Upstream) == "WriteError.HookRefused(tests fail)"
+        std.sys.Fs.remove("${r.root}/.git/hooks/pre-push")?
+        let theirs = TestRepository { root: "${r.top}/theirs", top: r.top.clone(), git: r.git.clone() }
+        std.sys.Fs.make_dir_all("${theirs.root}/hooks")?
+        std.sys.Fs.write("${theirs.root}/hooks/pre-receive", std.bytes.of_str("#!/bin/sh\necho 'Protected branch'; exit 1\n"))?
+        let _ = std.sys.Process.run(chmod("+x", "${theirs.root}/hooks/pre-receive"))?
+        assert r.push(.Upstream) == "WriteError.RefusedByServer(Protected branch)"
+        r.git(["remote", "set-url", "origin", "../gone"])?
+        assert r.push(.Upstream).starts_with("WriteError.Git('../gone' does not appear")
+        r.git(["checkout", "-q", "--detach"])?
+        assert r.push(.Upstream) == "WriteError.NoBranch"
+    }
+}
+@tag("live") test "writes go in their order past a slow read, a push holds up nobody, and all end when the window goes" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, fs.disk.Native, fs.disk.MacFileCalls
+        fs.disk.FolderTrash("/nowhere")
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.set_identity()?
+        r.git(["init", "-q", "--bare", "-b", "main", "../theirs"])?
+        r.git(["remote", "add", "origin", "../theirs"])?
+        r.write("a", "1\n")?
+        r.add_hook("pre-push", "while [ ! -e '${r.top}/go' ]; do sleep 0.05; done")?
+        r.add_hook("pre-commit", "sleep 0.3")?
+        let (client_end, worker_end) = worker.open_ends<
+            miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response
+        >()
+        let client_end = move client_end
+        let root = r.root.clone()
+        let commit = miso_text.protocol.source_control.NewCommit { message: "one" }
+        let bodies: Vec<miso_text.protocol.source_control.RequestBody> = [
+            .Stage { root: root.clone(), files: .All }, .Commit { root: root.clone(), commit }, .Push { root: root.clone(), target: .Publish }
+            .ReadStatus { root: root.clone() }, .Stop
+        ]
+        scope {
+            let serving = fork { run_worker(worker_end, r.git, "${r.top}/temp") }
+            for i in 0..bodies.len() {
+                let request = miso_text.protocol.source_control.Request {
+                    request_id: .new(i + 1), body: bodies[i].clone()
+                }
+                client_end.send(move request, { late => miso_text.protocol.source_control.Response {
+                    request_id: late.request_id, event: .WriteFailed(.Busy)
+                } })
+            }
+            r.write("b", "1\n")?
+            // The push waits for the file, and this doesn't wait for the push.
+            let last = miso_text.protocol.source_control.Request { request_id: .new(9), body: .Stage { root, files: .All } }
+            client_end.send(move last, { late => miso_text.protocol.source_control.Response {
+                request_id: late.request_id, event: .WriteFailed(.Busy)
+            } })
+            let seen: Vec<miso_text.protocol.source_control.Response> = []
+            while !seen.any({ s => s.request_id == .new(9) }) {
+                seen.append_move(client_end.take_events_if({ _ => true }))
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            let writes = [s.request_id for s in seen if s.event is .WriteDone]
+            assert writes == [.new(1), .new(2), .new(9)]
+            // The window goes, and the push still comes to its end.
+            worker.ClientEndState.release<
+                miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response
+            >(move client_end)
+            std.sys.Fs.write("${r.top}/go", [])?
+            std.tasks.Task.join_ok(move serving)
+        }
+        worker.close_worker_end<
+            miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response
+        >(move worker_end)
+        assert r.said(["--git-dir=../theirs", "log", "-1", "--format=%s", "main"])? == "one"
+        assert r.status() == "main, A. b"
+    }
+}
