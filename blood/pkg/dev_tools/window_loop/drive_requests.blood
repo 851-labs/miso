@@ -37,6 +37,30 @@ fn DevTools.describe<Msg>(mut k: DevTools, name: str, w: ui.Scene<Msg>, form: de
     })
 }
 
+@derive(Copy) enum PendingReply { Tree(dev_tools.drive.TreeForm), Wait, Run }
+
+/// A tree is ready after the other windows have had their turn. Other requests must finish their replay.
+fn DevTools.has_reply(k: DevTools) -> bool {
+    k.pending_reply is .Some(.Tree(_)) || k.pending_reply is .Some(_) && k.is_picture_done()
+}
+
+priv fn DevTools.send_reply(mut k: DevTools, job: PendingReply) needs { dev_tools.drive.Socket } {
+    if job is .Tree(form) {
+        if form is .Json { dev_tools.drive.send_text("", ", \"windows\": [${std.text.join(k.trees, ", ")}]") }
+        else { dev_tools.drive.send_text(std.text.join(k.trees, "\n")) }
+        return
+    }
+    k.is_running = false
+    if !k.errors.is_empty() { dev_tools.drive.send_error(std.text.join(k.errors, "; ")) }
+    else if job is .Wait && !k.is_settled {
+        dev_tools.drive.send_error("still busy after ${MAX_WAIT_NS / NS_PER_MS / 1000} s")
+    }
+    else {
+        if !k.is_settled { k.notes.push("still moving after ${MAX_SETTLE_NS / NS_PER_MS / 1000} s") }
+        dev_tools.drive.send_text(std.text.join(k.notes, "\n"))
+    }
+}
+
 /// Answers the request that is done, and starts on the next one.
 fn DevTools.answer_requests<Msg>(mut k: DevTools, mut sh: ui.Window, w: ui.Scene<Msg>)
     needs { ui.WindowHost, ui.ProbeHost, dev_tools.drive.Socket, std.sys.Process, std.sys.Stdio } {
@@ -47,69 +71,31 @@ fn DevTools.answer_requests<Msg>(mut k: DevTools, mut sh: ui.Window, w: ui.Scene
         dev_tools.drive.Socket.close()
         std.sys.Process.exit(0)
     }
-    if k.drive_request is .Some(job) {
-        if job is .Tree(form) {
-            if form is .Json { dev_tools.drive.send_text("", ", \"windows\": [${std.text.join(k.trees, ", ")}]") }
-            else { dev_tools.drive.send_text(std.text.join(k.trees, "\n")) }
-        } else {
-            if !k.is_picture_done() { return }
-            k.is_running = false
-            if !k.errors.is_empty() { dev_tools.drive.send_error(std.text.join(k.errors, "; ")) }
-            else if job is .Wait && !k.is_settled {
-                dev_tools.drive.send_error("still busy after ${MAX_WAIT_NS / NS_PER_MS / 1000} s")
-            }
-            else {
-                if !k.is_settled { k.notes.push("still moving after ${MAX_SETTLE_NS / NS_PER_MS / 1000} s") }
-                dev_tools.drive.send_text(std.text.join(k.notes, "\n"))
-            }
-        }
-        k.drive_request = .None
+    if k.pending_reply is .Some(job) {
+        if !k.has_reply() { return }
+        k.send_reply(job)
+        k.pending_reply = .None
     }
     let .Some(asked) = dev_tools.drive.next_request() else { return }
-    let asked = match move asked {
-        .Ok(asked) => move asked
+    let (reply, steps): (PendingReply, Vec<dev_tools.script.Step>) = match move asked {
         .Err(why) => { dev_tools.drive.send_error(why); return }
-    }
-    let steps: Vec<dev_tools.script.Step> = []
-    match asked {
-        .Wait => {}
-        .Tree(form) => {
+        .Ok(.Tree(form)) => {
             k.trees.clear()
             k.describe("main", w, form)
-            k.drive_request = .Some(move asked)
+            k.pending_reply = .Some(.Tree(form))
             return
         }
-        .Run(line) => {
-            let .Some(all) = dev_tools.script.parse_line(line) else {
-                dev_tools.drive.send_error("\"$line\" makes no sense, see pkg/dev_tools/drive/script.blood")
-                return
-            }
-            steps = move all
+        .Ok(.Stop) => {
+            dev_tools.drive.send_text("")
+            k.stop_requested_ns = now
+            let _ = sh.post_event(ui.engine.EV_QUIT, ui.QUIT_APP, 0, 0)
+            return
         }
-        .Screenshot(path) => {
-            steps.push(dev_tools.script.Step { at_ms: 0, action: .Settle })
-            steps.push(dev_tools.script.Step { at_ms: 0, action: .Screenshot { name: path.clone() } })
-        }
-        .Stop => {}
+        .Ok(.Wait) => (.Wait, [dev_tools.script.Step { at_ms: 0, action: .Settle }])
+        .Ok(.Run(steps)) => (.Run, move steps)
     }
-    if asked is .Stop || steps.any({ s => s.action is .Quit }) {
-        dev_tools.drive.send_text("")
-        k.stop_requested_ns = now
-        let _ = sh.post_event(ui.engine.EV_QUIT, ui.QUIT_APP, 0, 0)
-        return
-    }
-    // What the last step does is done once everything rests again.
-    if !(asked is .Screenshot(_)) {
-        let end = if steps.is_empty() { 0 } else { steps[steps.len() - 1].at_ms }
-        steps.push(dev_tools.script.Step { at_ms: end, action: .Settle })
-    }
-    k.steps = move steps
-    k.next_step = 0
-    k.start_ns = now
-    k.settle_start_ns = 0
-    k.last_change_ns = 0
     k.errors.clear()
     k.notes.clear()
-    k.is_running = true
-    k.drive_request = .Some(move asked)
+    k.start_steps(move steps, now)
+    k.pending_reply = .Some(reply)
 }
