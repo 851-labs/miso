@@ -32,6 +32,7 @@ pub struct State {
     priv drag: kit.reorder.DragSession = kit.reorder.DragSession.new()
     priv tooltips: kit.TooltipState = kit.TooltipState.new()
     priv dropped_order: Option<DroppedOrder> = .None
+    priv drop_count: u64 = 0
 }
 pub fn State.new() -> State { State {} }
 
@@ -52,17 +53,11 @@ pub enum Msg {
     Run(miso_code.shared.conversation.QueueAction)
     /// Drops a line at an index, counted without it.
     Drop(u64)
+    /// The server had its time to answer the drop with this number.
+    DropExpired(u64)
     Drag(kit.reorder.DragMsg), Tooltip(kit.TooltipMsg), Focus(ui.Id), Menu(u64)
     /// The line goes, and `next` has the keyboard afterwards.
     RunAndFocus { act: miso_code.shared.conversation.QueueAction, next: ui.Id }
-}
-
-/// Where a line goes with "Move Up" and Option with an arrow key, if it may.
-priv fn place_above(q: miso_code.shared.conversation.Queue, i: u64) -> Option<u64> {
-    if i > 0 && q.can_move(q.messages[i].id, i - 1) { .Some(i - 1) } else { .None }
-}
-priv fn place_below(q: miso_code.shared.conversation.Queue, i: u64) -> Option<u64> {
-    if i + 1 < q.messages.len() && q.can_move(q.messages[i].id, i + 1) { .Some(i + 1) } else { .None }
 }
 
 pub fn State.on(
@@ -81,31 +76,19 @@ pub fn State.on(
         }
         .Drop(to) => if s.drag.take_dropped() is .Some(h) {
             let id = message_ids(q).find({ id => "$id" == h.id }) ?? return .None
-            return s.drop_message(chat, q, id, to)
+            let request = s.drop_message(chat, q, id, to)
+            if request is .Some(_) {
+                cmds.after(std.time.millis(DROP_ANSWER_TIMEOUT_MS), .DropExpired(s.drop_count))
+            }
+            return move request
         }
+        .DropExpired(number) => s.expire_dropped_order(number)
         .Drag(m) => s.drag.on(move m, mut cmds)
         .Tooltip(m) => s.tooltips.on(move m, mut cmds) { move m => .Tooltip(move m) }
         .Focus(to) => cmds.focus(to)
         .Menu(id) => if q.messages.find_index({ w => w.id == id }) is .Some(i) { cmds.context_menu(menu(q, i)) }
     }
     .None
-}
-priv fn menu(q: miso_code.shared.conversation.Queue, i: u64) -> ui.Menu<Msg> {
-    let w: view miso_code.shared.conversation.QueuedMessage = q.messages[i]
-    let m = ui.Menu.new<Msg>()
-    m.item("Send Now", .Run(.SendNow(w.id)))
-    m.enabled(!w.is_for_current_turn())
-    m.item("Edit", .Run(.Edit(w.id)))
-    m.enabled(w.can_edit())
-    m.line()
-    for (title, to) in [("Move Up", place_above(q, i)), ("Move Down", place_below(q, i))] {
-        m.item(title, .Run(.Move { id: w.id, to: to ?? i }))
-        m.enabled(to is .Some(_))
-    }
-    m.line()
-    m.item("Remove", .Run(.Remove(w.id)))
-    m.enabled(w.can_edit())
-    move m
 }
 
 /// How tall the panel is for a queue, and 0 without anything in it.
@@ -253,8 +236,10 @@ priv fn Rows.draw(r: Rows, mut v: ui.View<Msg>) {
         if q.movable_range(q.messages[order[from]].id) is .Some(range) {
             let nearest = kit.reorder.drop_index(slots, dragged_from, top, top + ROW_HEIGHT)
             drop_index = std.num.clamp(nearest, range.first, range.last)
+            dragged_y = .Some(
+                std.num.clamp<f32>(top, range.first.to_f32() * ROW_HEIGHT, range.last.to_f32() * ROW_HEIGHT)
+            )
         }
-        dragged_y = .Some(std.num.clamp<f32>(top, 0.0, (order.len() - 1).to_f32() * ROW_HEIGHT))
         // Also outside of the panel: it goes back between the lines, at the nearest place.
         s.drag.on_drop(mut v, .Drop(drop_index))
     }
@@ -355,6 +340,11 @@ priv fn Rows.add_input(r: Rows, i: u64, me: ui.Id, mut v: ui.View<Msg>) {
     for (key, to) in [(ui.KeyIn.Up, i.saturating_sub(1)), (ui.KeyIn.Down, std.num.min(i + 1, n - 1))] {
         v.on_key(key, ui.Mods {}, .Focus(row_id(list, q.messages[to].id)))
     }
+    for (key, place) in [(ui.KeyIn.Up, place_above(q, i)), (ui.KeyIn.Down, place_below(q, i))] {
+        // Where it can't move the key does nothing, and doesn't scroll either.
+        let msg: Msg = if place is .Some(to) { .Run(.Move { id, to }) } else { .Focus(me) }
+        v.on_key(key, ui.Mods { opt: true }, msg)
+    }
     if !queued.can_edit() { return }
     v.on_key(.Enter, ui.Mods {}, .Run(.Edit(id)))
     let next = if n == 1 { r.focus_when_empty } else {
@@ -365,10 +355,7 @@ priv fn Rows.add_input(r: Rows, i: u64, me: ui.Id, mut v: ui.View<Msg>) {
     }
     if queued.delivery is .Requested { return }
     v.on_key(.Enter, ui.Mods { cmd: true }, .RunAndFocus { act: .SendNow(id), next: r.focus_when_empty })
-    for (key, place) in [(ui.KeyIn.Up, place_above(q, i)), (ui.KeyIn.Down, place_below(q, i))] {
-        if place is .Some(to) { v.on_key(key, ui.Mods { opt: true }, .Run(.Move { id, to })) }
-    }
-    if q.movable_range(id) is .Some(range) && range.first < range.last {
+    if place_above(q, i) is .Some(_) || place_below(q, i) is .Some(_) {
         kit.reorder.draggable(mut v, me, r.s.drag, "$id", .Click(.Focus(me))) { move m => .Drag(move m) }
     }
 }
