@@ -36,12 +36,12 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | The icons of files, the tiles beside the pages of the settings, and the marks of the harnesses | `tools/icons`, which draws them for the packages in `pkg` that have them |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/server` for the program that keeps them without a window |
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
-| What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/sidebar/explorer/changed_files.blood` marks the files. The branch and pulling are `apps/text/features/source_control` |
-| Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
-| The features | In `apps/text/features`: Search, Definitions, Terminal, Git with the branch and pulling, and Breadcrumbs, the path over a file. In Miso Code: Browser and Terminal in `apps/code/client/inspector` |
+| What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/editor/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/editor/change_popover` shows the old lines, and `apps/text/client/sidebar/explorer/changed_files.blood` marks the files. The branch and pulling are `apps/text/client/sidebar/source_control` |
+| Back and Forward in Miso Text | `apps/text/client/editor/navigation_history` has the positions, and `apps/text/client/editor/navigation.blood` goes there |
+| The features | In Miso Text: Search and Source Control in `apps/text/client/sidebar`, Definitions and Breadcrumbs, the path over a file, in `apps/text/client/editor`, and the terminal in `apps/text/client/terminal_panel`. In Miso Code: Browser and Terminal in `apps/code/client/inspector` |
 | Which features an app has, and what one can give the window or ask of it | “Features” below. What they ask is done in `apps/text/client/window/feature_requests.blood` and in `apps/code/client/inspector/feature_requests.blood` |
 | The pages of the sidebar of Miso Text | `apps/text/client/sidebar/sidebar.blood` |
-| An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open |
+| An open file of Miso Text: its text, its image, saving it | `apps/text/client/editor/document`. `apps/text/client/editor/tabs` has all that are open |
 | What is in a folder of a project in Miso Text, as rows | `apps/text/client/sidebar/folder_listing`, for the explorer and for the menus of the path |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
 | The settings of Miso Code: what each of them does, every page and their window | `apps/code/client/settings` |
@@ -63,8 +63,8 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/dev_tools/start.blood` |
 | A worker in another process | `pkg/remote`: the connection to it, the handshake, and what happens when it is lost |
 | Random tests, and how a failure gets short | `pkg/testing/random`, and “Random steps” below |
-| What Miso Text does when it is asked to quit while it saves | `apps/text/client/quitting`, asked by `apps/text/client/ending.blood` |
 | File names, parent folders and containment without reading the disk | `pkg/fs/paths`. When access depends on where a link points, resolve the real path on disk first. |
+| What Miso Text does when it is asked to quit while it saves | `apps/text/client/window/quitting`, asked by `apps/text/client/window/ending.blood` |
 | Files that only this user can read | `pkg/fs/private` |
 | What the screens of Miso Code draw alike | `apps/code/client/window/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/inspector/tabs` |
@@ -85,7 +85,6 @@ An app that works with files, programs or the network has two ends, and a folder
 | `apps/NAME/client` | What a person sees and touches, and what only the Mac in front of them has: the clipboard, drags, Quick Look. `client/connection` asks the server |
 | `apps/NAME/server` | What reads and changes files and runs programs. It has no window |
 | `apps/text/shared`, `apps/code/protocol` | What both know: the questions and answers between them, the types in these, the services, and samples of them. Keep it small |
-| `apps/text/features` | What the app could go without. Each feature has a folder with its own `client`, `server` and `shared`, see “Features” |
 
 The client and the server never use each other, only `shared` or `protocol`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it over a connection, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the server of Miso Text and `pkg/shell/server` both have them. Inside each folder are packages, as the next part says. `./b style` checks the sides.
 
@@ -178,7 +177,7 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 | `RequestBody` | What it asks for, with the arguments, as an enum | `shell.sessions.RequestBody` |
 | `RequestId`, `request_id` | The number that ties an answer to its request | `core.RequestId` |
 | `ServerMessage` | All that a server sends: answers, and what it says by itself | `miso_code.protocol.chats.ServerMessage` |
-| `Response` | What comes back when each request has an answer, and nothing else comes | `miso_text.features.definitions.shared.Response` |
+| `Response` | What comes back when each request has an answer, and nothing else comes | `miso_text.protocol.definitions.Response` |
 | `Event` | One thing that happened, often inside a message | `shell.Event` |
 | `ClientEnd`, `WorkerEnd` | The two ends of the queue to a worker | `pkg/worker/channel.blood` |
 | `open_channel` | Makes both ends for one worker | `settings.files.open_channel` |
@@ -190,8 +189,8 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 | `ReconnectState` | What an app remembers for the case that its server is lost | `remote.ReconnectState` |
 | `State`, `Msg`, `Out` | What a part remembers, what can happen to it, and what its owner has to do | `miso_code.client.sidebar.State` |
 | `on`, `draw` | Changes the state for a message, and builds the frame from it | `apps/code/client/sidebar` |
-| `on_…` | Handles what its name says, such as `on_response` | `miso_text.client.document.State.on_response` |
-| `Command` | What a person can do in a window, from a menu, a key or the palette. `for_kit` gives its title and keys | `Command` in `apps/text/client/commands.blood` |
+| `on_…` | Handles what its name says, such as `on_response` | `miso_text.client.editor.document.State.on_response` |
+| `Command` | What a person can do in a window, from a menu, a key or the palette. `for_kit` gives its title and keys | `Command` in `apps/text/client/window/commands.blood` |
 | `Inbox` | The service with what came in and nobody took yet | `miso_text.shared.project.Inbox` |
 | `take_…` | Hands over what waits, which is then gone from there | `take_messages` of `miso_text.shared.project.Inbox` |
 | `flush` | Waits until everything so far is done or saved, but not after a deadline | `worker.ClientEnd.flush` |
