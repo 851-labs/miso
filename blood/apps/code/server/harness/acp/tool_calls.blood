@@ -1,0 +1,140 @@
+/// The calls of an agent's tools. An update says only what is new, so each call is kept until its turn is over.
+namespace miso_code.server.harness.acp
+
+@derive(Eq) struct FileEdit { path: str, result: miso_code.shared.conversation.EditResult }
+/// What is known of a call so far.
+@derive(Eq) struct OpenCall {
+    id: str
+    /// Only some agents say it.
+    tool_name: str = ""
+    kind: str = "", title: str = "", status: str = ""
+    path: str = "", command: str = "", query: str = "", purpose: str = ""
+    /// The tool of an MCP server, or the work of a subagent.
+    server_name: str = "", subagent: str = ""
+    output: str = ""
+    has_failed: bool = false
+    edits: Vec<FileEdit> = []
+    /// It goes on after the turn.
+    is_daemon: bool = false
+}
+fn OpenCall.is_done(c: OpenCall) -> bool { c.status == "completed" || c.status == "failed" }
+
+/// The first of these that the arguments have.
+priv fn argument(n: std.json.DocNode, names: [str]) -> str {
+    for name in names {
+        let text = miso_code.server.harness.io.text_at(n, name)
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+fn OpenCall.update(mut c: OpenCall, n: std.json.DocNode) {
+    c.tool_name = miso_code.server.harness.io.or_else(miso_code.server.harness.io.text_at(n, "name"), c.tool_name)
+    c.kind = miso_code.server.harness.io.or_else(miso_code.server.harness.io.text_at(n, "kind"), c.kind)
+    c.title = miso_code.server.harness.io.or_else(miso_code.server.harness.io.text_at(n, "title"), c.title)
+    c.status = miso_code.server.harness.io.or_else(miso_code.server.harness.io.text_at(n, "status"), c.status)
+    if n.get("rawInput") is .Some(input) { c.read_arguments(input) }
+    if n.get("locations") is .Some(list) {
+        let all = list.elems()
+        if all.next(list) is .Some(first) {
+            c.path = miso_code.server.harness.io.or_else(miso_code.server.harness.io.text_at(first, "path"), c.path)
+        }
+    }
+    if n.get("content") is .Some(content) { c.read_content(content) }
+    if n.get("rawOutput") is .Some(output) {
+        if output.as_str() is .Some(text) && c.output.is_empty() { c.output = text }
+        // A command that failed is a call that worked, to some.
+        if output.get("exit_code") is .Some(code) && !code.is_null() { c.has_failed = code.encode() != "0" }
+    }
+}
+priv fn OpenCall.read_arguments(mut c: OpenCall, input: std.json.DocNode) {
+    c.command = miso_code.server.harness.io.or_else(argument(input, ["command", "CommandLine", "cmd"]), c.command)
+    c.path = miso_code.server.harness.io.or_else(
+        argument(input, ["path", "Path", "file_path", "filePath", "abs_path"]), c.path
+    )
+    c.query = miso_code.server.harness.io.or_else(argument(input, ["pattern", "query", "Query"]), c.query)
+    c.purpose = miso_code.server.harness.io.or_else(argument(input, ["description", "toolSummary"]), c.purpose)
+    c.server_name = miso_code.server.harness.io.or_else(argument(input, ["ServerName"]), c.server_name)
+    c.subagent = miso_code.server.harness.io.or_else(argument(input, ["Role"]), c.subagent)
+    if miso_code.server.harness.io.bool_at(input, "IsDaemon") { c.is_daemon = true }
+}
+priv fn OpenCall.read_content(mut c: OpenCall, content: std.json.DocNode) {
+    let (edits, texts): (Vec<FileEdit>, Vec<str>) = ([], [])
+    let all = content.elems()
+    while all.next(content) is .Some(part) {
+        match miso_code.server.harness.io.text_at(part, "type") {
+            "diff" => edits.push(FileEdit {
+                path: miso_code.server.harness.io.text_at(part, "path"), result: compare_texts(
+                    if miso_code.server.harness.io.has_value(part, "oldText") {
+                        .Some(miso_code.server.harness.io.text_at(part, "oldText"))
+                    } else { .None }
+                    miso_code.server.harness.io.text_at(part, "newText")
+                )
+            })
+            "content" => {
+                let text = miso_code.server.harness.io.text_at(part, "content/text")
+                if !text.is_empty() { texts.push(text) }
+            }
+            _ => {}
+        }
+    }
+    if !edits.is_empty() { c.edits = edits }
+    if !texts.is_empty() { c.output = std.text.join(texts, "\n") }
+}
+/// How many lines are new, and how many are gone. Both texts can be whole files, so a line that only moved doesn't
+/// count. Without `old` there was no file.
+fn compare_texts(old: Option<str>, new: str) -> miso_code.shared.conversation.EditResult {
+    let (before, after) = (std.text.lines(old ?? ""), std.text.lines(new))
+    let counts = std.BTreeMap.new<str, u64>()
+    for line in before { counts.insert(line.clone(), (counts.get(line) ?? 0) + 1) }
+    let (added, kept): (u64, u64) = (0, 0)
+    for line in after {
+        let left = counts.get(line) ?? 0
+        if left == 0 { added += 1 } else {
+            kept += 1
+            counts.insert(line.clone(), left - 1)
+        }
+    }
+    miso_code.shared.conversation.EditResult {
+        is_new_file: old is .None, added_lines: .Some(added), removed_lines: .Some(before.len() - kept)
+    }
+}
+
+/// What the person sees of it: nothing, or a line for each file that it edits.
+fn OpenCall.tool_calls(c: OpenCall) -> Vec<(str, miso_code.shared.conversation.ToolCall)> {
+    let state: miso_code.shared.conversation.ToolState = match c.status {
+        "completed" => if c.has_failed { .Failed } else { .Completed }, "failed" => .Failed, _ => .Running
+    }
+    let kind = c.tool_kind() ?? return []
+    if kind is .Edit(_) && !c.edits.is_empty() {
+        return [(
+            miso_code.server.harness.io.sub_call_id(c.id, i)
+            miso_code.shared.conversation.ToolCall { kind: .Edit(c.edits[i].path.clone()), state, edit: c.edits[i].result }
+        ) for i in 0..c.edits.len()]
+    }
+    let has_detail = kind is .Command(_) || state is .Failed
+    let detail = if has_detail { miso_code.server.harness.io.shortened(command_output(c.output)) } else { "" }
+    let description = if kind is .Command(_) { c.purpose.trim().clone() } else { "" }
+    [(c.id.clone(), miso_code.shared.conversation.ToolCall { kind, state, detail, description })]
+}
+/// Nothing for what the person sees in another way.
+fn OpenCall.tool_kind(c: OpenCall) -> Option<miso_code.shared.conversation.ToolKind> {
+    if antigravity_tool_kind(c) is .Some(known) { return known }
+    .Some(match c.kind {
+        "read" => if miso_code.shared.conversation.is_image_path(c.path) {
+            miso_code.server.harness.io.image_kind(c.path, 0, 0)
+        } else { .Read(c.path.clone()) }
+        "edit" | "delete" | "move" => .Edit(c.path.clone())
+        "search" => .SearchFiles(c.query.clone())
+        // Some put the command between backticks.
+        "execute" => .Command(miso_code.server.harness.io.or_else(c.command, std.text.join(c.title.split("`"), "")))
+        _ => .Other(miso_code.server.harness.io.or_else(c.title, c.tool_name))
+    })
+}
+/// What goes on in the background, for the list of that.
+fn OpenCall.background_task(c: OpenCall) -> miso_code.shared.conversation.BackgroundTask {
+    let title = if !c.command.is_empty() { c.command.clone() }
+        else { miso_code.server.harness.io.or_else(c.purpose, c.title) }
+    miso_code.shared.conversation.BackgroundTask {
+        id: c.id.clone(), kind: if c.command.is_empty() { .Other } else { .Command }, title
+    }
+}
