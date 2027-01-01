@@ -12,9 +12,10 @@ priv fn route(mut r: ServerState, move body: miso_code.protocol.chats.RequestBod
 }
 test "a request wakes only the tasks that have something to do for it" {
     let r = with_client()
-    assert route(mut r, .Flush(5)) == .None && r.clients[0].flush_id == 5
+    assert route(mut r, .Flush(5)) == .Client && r.clients[0].flush_id == 5
     assert route(mut r, .SetCodexExtras(true)) == .None && r.has_codex_extras
-    assert route(mut r, .UpdateHarnesses(.Check)) == .None && r.is_harness_check_wanted
+    assert route(mut r, .UpdateHarnesses(.Check)) == .Dispatch && r.is_harness_check_wanted
+    assert route(mut r, .PrepareAgent(.OfChat(.new("a")))) == .Dispatch && r.agents_to_prepare.len() == 1
     assert route(mut r, .PrepareFolder("/f")) == .Preparation && r.folders_to_prepare == ["/f"]
     assert route(mut r, .ListBranches("/f")) == .GitRequests && r.git_requests.len() == 1
     assert route(mut r, .Files(.Watch(miso_code.protocol.files.WatchedPaths {}))) == .WatchList
@@ -22,7 +23,7 @@ test "a request wakes only the tasks that have something to do for it" {
     assert r.file_requests.len() == 1 && r.file_requests[0].client_id == 9 && r.file_requests[0].request_id == .new(7)
     // The chats do this one.
     let _ = r.all_chats.take_messages(4)
-    assert route(mut r, .Subscribe([.new("gone")])) == .None
+    assert route(mut r, .Subscribe([.new("gone")])) == .Dispatch
     assert r.all_chats.take_messages(4).any({ m => m is .Conversation { update: .Deleted, .. } })
 }
 test "a window that is gone asks for nothing any more" {
@@ -34,7 +35,7 @@ test "with too many requests about files the next one is refused at once" {
     let r = with_client()
     for _ in 0..MAX_FILE_REQUESTS { assert route(mut r, .Files(.Read("/f/a"))) == .FileRequests }
     let _ = r.all_chats.take_messages(4)
-    assert route(mut r, .Files(.Read("/f/b"))) == .None && r.file_requests.len() == MAX_FILE_REQUESTS
+    assert route(mut r, .Files(.Read("/f/b"))) == .Client && r.file_requests.len() == MAX_FILE_REQUESTS
     let answers = r.all_chats.take_messages(4)
     assert answers.any({ m =>
         m is .FileResponse { request_id, response: .Failed { path, error: .Busy } }
@@ -45,10 +46,59 @@ test "a window hears that a newer version is looked for before it hears of the t
     let r = with_client()
     let _ = r.take_messages(4)
     // The conversation waits for the window already when the check begins.
-    assert route(mut r, .Subscribe([.new("gone")])) == .None
-    assert route(mut r, .UpdateHarnesses(.Check)) == .None
+    assert route(mut r, .Subscribe([.new("gone")])) == .Dispatch
+    assert route(mut r, .UpdateHarnesses(.Check)) == .Dispatch
     let all = r.take_messages(4)
     let updates = all.find_index({ m => m is .HarnessUpdates(now) && now.is_checking })
     let conversation = all.find_index({ m => m is .Conversation { .. } })
     assert updates is .Some(i) && conversation is .Some(k) && i < k
+}
+
+test "change requests share the file queue and a busy reply wakes only the sender" {
+    let r = with_client()
+    let selection = miso_code.protocol.chats.ChangeSelection { chat: .new("c"), turn: "t", paths: ["file"] }
+    assert route(mut r, .Changes(.ShowPatch(selection.clone()))) == .FileRequests
+    assert r.file_requests[0].body is .Changes(.ShowPatch(asked)) && asked == selection
+    for _ in 1..MAX_FILE_REQUESTS { assert route(mut r, .Files(.Read("/f/a"))) == .FileRequests }
+    assert route(mut r, .Changes(.ShowPatch(selection))) == .Client
+    assert r.file_requests.len() == MAX_FILE_REQUESTS
+    assert r.take_messages(4).any({ m =>
+        m is .ChangeResponse { request_id, response: .Failed(reason) }
+            && request_id == .new(7) && reason == TOO_BUSY_TEXT
+    })
+}
+
+test "an agent test wakes the worker or its caller, a change reaches every window" {
+    let r = with_client()
+    let agent = miso_code.protocol.chats.AcpAgent { id: .{ number: 0 }, title: "Test", program: "test" }
+    assert route(mut r, .ChangeAcpAgents(.Test(agent.clone()))) == .Client
+    assert r.git_requests.is_empty()
+    assert r.take_messages(4).any({ m => m is .AcpAgentTested { state: .Failed(_), .. } })
+    r.is_discovery_done = true
+    assert route(mut r, .ChangeAcpAgents(.Test(agent.clone()))) == .GitRequests
+    assert r.git_requests[0].body is .TestAgent { request_id, .. } && request_id == .new(7)
+    assert route(mut r, .ChangeAcpAgents(.Save(agent.clone()))) == .GitThenDispatch
+    assert r.git_requests[1].body is .FindAddedAgents
+    while r.add_git_request(4, .FindAddedAgents) {}
+    assert route(mut r, .ListBranches("/project")) == .None
+    assert route(mut r, .ChangeAcpAgents(.Test(agent))) == .Client
+    assert r.take_messages(4).any({ m => m is .AcpAgentTested { state: .Failed(text), .. } && text == TOO_BUSY_TEXT })
+}
+
+test "a disk reply belongs to the connection that asked, even when its slot is reused" {
+    let r = with_client()
+    assert route(mut r, .Files(.Read("/file"))) == .FileRequests
+    let selection = miso_code.protocol.chats.ChangeSelection { chat: .new("c"), turn: "t" }
+    assert route(mut r, .Changes(.ShowPatch(selection))) == .FileRequests
+    let file = r.next_file_request() ?? fail std.NotFound {}
+    let change = r.next_file_request() ?? fail std.NotFound {}
+    r.clients[0].client_id += 1
+    let _ = r.take_messages(4)
+    r.send_file_response(file, .Video { path: "/file", version: 2 })
+    r.send_change_response(change, .Patch("old"))
+    assert r.take_messages(4).is_empty()
+    assert route(mut r, .Files(.Read("/file"))) == .FileRequests
+    let current = r.next_file_request() ?? fail std.NotFound {}
+    r.send_file_response(current, .Video { path: "/file", version: 3 })
+    assert r.take_messages(4).any({ m => m is .FileResponse { response: .Video { version: 3, .. }, .. } })
 }
