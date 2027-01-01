@@ -1,0 +1,184 @@
+/// The branches of a repository without a disk.
+namespace miso_text.protocol.source_control
+
+/// A branch that isn't checked out here.
+pub struct MemoryBranch {
+    pub name: BranchName
+    /// The files of its last commit.
+    pub files: std.BTreeMap<str, str>
+    pub commits: Vec<MemoryCommit> = []
+    pub time_s: i64 = 0
+    pub upstream: Option<miso_text.protocol.project.UpstreamBranch> = .None
+    pub worktree: Option<str> = .None
+}
+/// Adds one with another commit after the last one here, which makes its files these.
+pub fn RepositoryState.add_branch(
+    mut w: RepositoryState, title: str, message: str, files: [(str, str)], time_s: i64 = 0
+) {
+    let remote = if w.remotes.is_empty() { "" } else { w.remotes[0].clone() }
+    let name = match try title.strip_prefix("$remote/") {
+        .Ok(short) => BranchName { name: short, remote: .Some(remote) }
+        .Err(_) => BranchName { name: title.clone() }
+    }
+    let old = w.head.clone() ?? std.BTreeMap.new<str, str>()
+    let parents: Vec<str> = if w.commits.is_empty() { [] } else { [w.commits[0].commit.id.clone()] }
+    let latest = memory_commit(w.commits.len() + 100 * (w.branches.len() + 1), message, parents, old, file_tree(files))
+    latest.commit.time_s = time_s
+    let commits: Vec<MemoryCommit> = [move latest]
+    commits.append_cloned(w.commits)
+    w.branches.push(MemoryBranch { name, files: file_tree(files), commits, time_s })
+}
+fn RepositoryState.branch_list(w: RepositoryState) -> BranchList {
+    let out = BranchList { current: w.branch.clone() }
+    let all = w.branches.clone()
+    if w.branch is .Some(name) && !w.commits.is_empty() {
+        let name = BranchName { name: name.clone() }
+        let time_s = w.commits[0].commit.time_s
+        let files = w.head.clone() ?? std.BTreeMap.new<str, str>()
+        all.push(MemoryBranch { name, files, commits: w.commits.clone(), time_s, upstream: w.upstream.clone() })
+    }
+    for b in all {
+        out.branches.push(Branch {
+            name: b.name.clone(), time_s: b.time_s, worktree: b.worktree.clone()
+            commit: if b.commits.is_empty() { "" } else { b.commits[0].commit.id.clone() }
+            subject: if b.commits.is_empty() { "" } else { b.commits[0].commit.subject.clone() }
+            upstream: if b.upstream is .Some(u) { .Some(u.name.clone()) } else { .None }
+        })
+    }
+    out.branches.sort_by({ a, b =>
+        if a.time_s != b.time_s { b.time_s.cmp(a.time_s) } else if a.name.remote.is_some() != b.name.remote.is_some() {
+            a.name.remote.is_some().cmp(b.name.remote.is_some())
+        } else { a.name.title().cmp(b.name.title()) }
+    })
+    out
+}
+priv fn RepositoryState.find_branch(
+    w: RepositoryState, name: BranchName
+) -> u64 fails { WriteError } {
+    w.branches.find_index({ b => b.name == name })
+        ?? fail WriteError.Branch(.Gone(name.title()))
+}
+fn RepositoryState.change_branch(
+    mut w: RepositoryState, change: BranchChange
+) fails { WriteError } {
+    match change {
+        .Switch(name) => {
+            let local = BranchName { name: name.name.clone() }
+            if name.remote is .None && w.branch == .Some(name.name.clone()) { return }
+            let at = w.find_branch(name)?
+            if name.remote is .None {
+                if w.branches[at].worktree is .Some(folder) {
+                    fail WriteError.Branch(.InOtherWorktree(folder.clone()))
+                }
+                let target = w.branches[at].clone()
+                w.check_out(target.files)?
+                w.leave_branch()
+                w.branches.retain { b => b.name != local }
+                return w.enter_branch(target)
+            }
+            if w.is_taken(local.name) {
+                fail WriteError.Branch(.NameTaken(local.name.clone()))
+            }
+            let upstream = miso_text.protocol.project.UpstreamBranch { name: name.title() }
+            let target = MemoryBranch { name: local, upstream: .Some(upstream), ..w.branches[at].clone() }
+            w.check_out(target.files)?
+            w.leave_branch()
+            w.enter_branch(target)
+        }
+        .Create { name, start } => {
+            w.require_free_name(name)?
+            if start is .Some(from) && !(from.remote is .None && w.branch == .Some(from.name.clone())) {
+                let target = w.branches[w.find_branch(from)?].clone()
+                target.name = BranchName { name: name.clone() }
+                target.upstream = .None
+                target.worktree = .None
+                w.check_out(target.files)?
+                w.leave_branch()
+                return w.enter_branch(target)
+            }
+            w.leave_branch()
+            w.branch = .Some(name.clone())
+            w.upstream = .None
+        }
+        .Rename { old, new } => {
+            w.require_free_name(new)?
+            if w.branch == .Some(old.clone()) {
+                w.branch = .Some(new.clone())
+                return
+            }
+            let at = w.find_branch(BranchName { name: old.clone() })?
+            w.branches[at].name.name = new.clone()
+        }
+        .Delete { name, confirmed_commit } => w.delete_branch(name, confirmed_commit)?
+    }
+}
+priv fn RepositoryState.delete_branch(
+    mut w: RepositoryState, name: str, confirmed_commit: Option<str>
+) fails { WriteError } {
+    if w.branch == .Some(name.clone()) { fail WriteError.Branch(.IsCurrent) }
+    let at = w.find_branch(BranchName { name: name.clone() })?
+    let kept = std.BTreeSet.new<str>()
+    for c in w.commits { kept.insert(c.commit.id.clone()) }
+    for i in 0..w.branches.len() {
+        if i == at { continue }
+        for c in w.branches[i].commits { kept.insert(c.commit.id.clone()) }
+    }
+    let lost = [c.commit.clone() for c in w.branches[at].commits if !kept.contains(c.commit.id)]
+    if !lost.is_empty() && confirmed_commit != .Some(lost[0].id.clone()) {
+        let named = std.num.min(lost.len(), MAX_LOST_SUBJECTS)
+        fail WriteError.Branch(.NotMerged {
+            commit: lost[0].id.clone(), count: lost.len(), subjects: [c.subject.clone() for c in lost[..named]]
+        })
+    }
+    let _ = w.branches.remove(at) ?? fail WriteError.Branch(.Gone(name.clone()))
+}
+priv fn RepositoryState.is_taken(w: RepositoryState, name: str) -> bool {
+    w.branch == .Some(name.clone()) || w.branches.any({ b => b.name.remote is .None && b.name.name == name })
+}
+priv fn RepositoryState.require_free_name(w: RepositoryState, name: str) fails {
+    WriteError
+} {
+    if name.is_empty() || name.starts_with("-") || name.contains(" ") || name.contains("..") {
+        fail WriteError.Branch(.InvalidName(name.clone()))
+    }
+    if w.is_taken(name) { fail WriteError.Branch(.NameTaken(name.clone())) }
+}
+/// Gives the index and the disk these files of a commit, and keeps what was changed there.
+priv fn RepositoryState.check_out(
+    mut w: RepositoryState, files: std.BTreeMap<str, str>
+) fails { WriteError } {
+    let old = w.head.clone() ?? std.BTreeMap.new<str, str>()
+    let paths = std.BTreeSet.new<str>()
+    for path in old.keys_cloned() { paths.insert(path.clone()) }
+    for path in files.keys_cloned() { paths.insert(path.clone()) }
+    let changed = [p.clone() for p in paths.to_vec_cloned() if old.get_cloned(p) != files.get_cloned(p)]
+    let lost = [
+        p.clone() for p in changed
+            if w.index.get_cloned(p) != old.get_cloned(p) || w.disk.get_cloned(p) != old.get_cloned(p)
+    ]
+    if !lost.is_empty() { fail WriteError.Branch(.WouldOverwrite(lost)) }
+    for path in changed {
+        if files.get_cloned(path) is .Some(text) {
+            w.index.insert(path.clone(), text.clone())
+            w.disk.insert(path.clone(), text)
+        } else {
+            let _ = w.index.remove(path)
+            let _ = w.disk.remove(path)
+        }
+    }
+}
+priv fn RepositoryState.leave_branch(mut w: RepositoryState) {
+    let name = w.branch.clone() ?? return
+    let files = w.head.clone() ?? return
+    let time_s = if w.commits.is_empty() { 0 } else { w.commits[0].commit.time_s }
+    w.branches.push(MemoryBranch {
+        name: BranchName { name }, files, commits: w.commits.clone(), time_s
+        upstream: w.upstream.clone()
+    })
+}
+priv fn RepositoryState.enter_branch(mut w: RepositoryState, b: MemoryBranch) {
+    w.branch = .Some(b.name.name.clone())
+    w.head = .Some(b.files.clone())
+    w.commits = b.commits.clone()
+    w.upstream = b.upstream.clone()
+}
