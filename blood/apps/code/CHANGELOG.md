@@ -7,6 +7,7 @@
 - Fixed: a damaged image stayed an empty gray box in older chats, in your own messages and when its file broke later. Now it says “Damaged Image” everywhere, and one whose file is gone shows the symbol of a missing image. When the file is back, the image shows once you open the chat again.
 - Fixed: when you quit Miso Code while its server didn’t answer, a message that you had just sent could be lost. Now it is in the message box of its chat at the next start.
 - Fixed: when the server was lost while you took a waiting message out to edit it, the message came back but the keyboard stayed in the list, where Delete removes messages. Now the keyboard is in the message box. When you take out several messages, the last one comes first again.
+- Fixed: when the connection to the server broke right after you had dragged a waiting message, the arrow keys could go to another message than the one that shows there, and Delete removed the wrong one.
 
 ## 0.7.0 · 2026-12-31
 
