@@ -8,7 +8,15 @@ Start with the name on the control. Its drawing, input handling and component te
 | Drag a thumb or limit the distance between two thumbs | [Sliders](controls/sliders/) | [Sliders](../../apps/pixelbook/sections/kit/controls/sliders.blood) |
 | Change keyboard or pointer behavior across segments and tabs | [Segments](controls/segments/) | [Segmented controls](../../apps/pixelbook/sections/kit/controls/segmented.blood) |
 | Edit a field or clear a search | [Fields](controls/fields/) | [Text fields](../../apps/pixelbook/sections/kit/text_input/fields.blood) |
-| Position a menu or display shortcuts | [Menus](overlays/menus/) | [Menus](../../apps/pixelbook/sections/kit/menus_and_overlays/menus.blood) |
+| Pick a date or change the calendar | [Date picker](pickers/date_picker.blood), [Mac calendar](pickers/mac_calendar.blood) | [Dates](../../apps/pixelbook/sections/kit/controls/dates.blood) |
+| Select a range of rows | [List selection](list/selection.blood) | [Lists](../../apps/pixelbook/sections/kit/lists_and_boxes/lists.blood) |
+| Expand a folder or add a child | [Tree state](tree/state.blood), [new items](tree/new_item.blood) | [Trees](../../apps/pixelbook/sections/kit/lists_and_boxes/trees.blood) |
+| Resize a pane or fit tabs in a window | [Dividers](panes/divider.blood), [tab layout](tab_bar/layout.blood) | [Panes](../../apps/pixelbook/sections/kit/window/panes.blood), [tab bars](../../apps/pixelbook/sections/kit/window/tab_bars.blood) |
+| Zoom or pan an image | [Zoom](viewer/zoom.blood) | [Viewer](../../apps/pixelbook/sections/kit/media/viewer.blood) |
+| Bind a command to a sequence of keys | [Keymap](commands/keymap.blood), [key sequences](commands/key_sequences.blood) | [Commands](../../apps/pixelbook/sections/kit/menus_and_overlays/commands.blood) |
+| Position a menu or display shortcuts | [Menu layout](overlays/menus/menu_layout.blood), [shortcut labels](overlays/menus/menu_shortcut.blood) | [Menus](../../apps/pixelbook/sections/kit/menus_and_overlays/menus.blood) |
+
+For custom menus, start at [MenuState.on](overlays/menus/custom_menu.blood) for selection and keyboard navigation. The [view](overlays/menus/custom_menu_view.blood) turns input into messages and draws each panel. Its rows use the same measured title and shortcut for drawing and accessibility.
 
 [Control tests](controls/controls_tests.blood) exercise focus, VoiceOver and movement across controls. For a new control, start with one of its neighbors. Use the same rectangle for input and drawing. Take colors, type, spacing and motion from the kit. Keep per-frame layout free of heap allocations. Add a Pixelbook example that shows its states.
 
@@ -16,10 +24,11 @@ Start with the name on the control. Its drawing, input handling and component te
 
 Use `kit` for the controls. Use [kit.cells](cells/) for source text geometry and highlighting. Keeping those in a child package lets a window use controls without pulling in the source parser. The upstream engine lives in [ui](../ui/). See [Design](../../docs/DESIGN.md) for the rendering rules and [Structure](../../docs/STRUCTURE.md) for dependencies between folders.
 
-From the Blood workspace, run the local tests and the interaction tests together. Run the gallery to see the controls in a window.
+Run these commands from the Blood workspace. The menu suite includes a live comparison against a native Mac menu. Pixelbook opens the gallery in a window.
 
 ```sh
 ./b test pkg/kit/controls/sliders pkg/kit/controls/controls_tests.blood
+./b test pkg/kit/overlays/menus --all
 ./b tree pkg/kit --users
 ./b pixelbook
 ```
