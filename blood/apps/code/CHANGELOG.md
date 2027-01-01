@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when you moved a message that waits for the agent, with the pointer, the keyboard or its menu, it could jump over one that was already on its way to the agent, and that one then showed at another place. Now a message only moves among those that wait beside it, and “Send Now” puts it after what is on its way.
 - Claude Code and OpenCode can ask you something and wait for it: the chat shows the question with what each answer means, and the answers as buttons, or as checkboxes where you can pick several. Write in the message box to answer in your own words. Several questions come one after the other. While a chat waits for you, the line under it says so, and the sidebar has a sign beside its name. Before, Claude Code had no way to ask in Miso Code, and OpenCode was told that nobody can answer.
 - Claude Code can make a plan first when you ask it to. The chat shows the plan with “Go Ahead”; write what you want changed instead, and it works on the plan. Nothing is changed until you agree.
 - When your own Claude Code settings say that a command needs your permission, the chat asks you, with “Allow” and “Don’t Allow”. Before, such a command was always refused. One that deletes files with `rm` still is.
