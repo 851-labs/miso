@@ -30,7 +30,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Finding words in all files of a project in Miso Text | `apps/text/features/search`, a feature with all of its parts: `client` has the page and its commands, `client/connection` its end of the channel, `shared` the service, and `server` goes through the files. `pkg/text/find_lines.blood` finds the lines |
 | Which features Miso Text has, and what one can give the window or ask of it | `apps/text/client/features.blood` has the list, `apps/text/client/contributions` the words, and `apps/text/client/flows/feature_requests.blood` does what they ask. The pages of the sidebar are in `apps/text/client/sidebar.blood` |
 | Which features Miso Code has, and what one can give the window or ask of it | `apps/code/client/features.blood` has the list, `apps/code/client/contributions` the words, and `apps/code/client/flows/inspector/feature_requests.blood` does what they ask |
-| The pages of the web in tabs of Miso Code | `apps/code/client/browser`. `apps/code/live.blood` brings them to WebKit in the loop of the window |
+| The pages of the web in tabs of Miso Code | `apps/code/features/browser`, a feature. `apps/code/live.blood` brings them to WebKit in the loop of the window |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/breadcrumbs` the path over them |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
 | The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
