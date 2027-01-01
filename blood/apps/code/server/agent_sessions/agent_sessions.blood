@@ -2,8 +2,8 @@
 /// goes too. Nothing else that a harness keeps is touched, such as what the person did with it in a terminal.
 namespace miso_code.server.agent_sessions
 
-priv const DELETE_TIMEOUT_NS: u64 = 60_000_000_000
-/// After so many tries it is likely gone already, or the harness is.
+priv const DELETE_TIMEOUT_MS: u64 = 60_000
+/// After so many tries that failed it is likely gone already, or the harness is.
 priv const MAX_TRIES: u64 = 5
 /// Where Claude Code has something with the name of a session, beside its projects.
 priv const CLAUDE_FOLDERS: [str; 4] = ["file-history", "session-env", "tasks", "todos"]
@@ -11,23 +11,58 @@ priv const CLAUDE_FOLDERS: [str; 4] = ["file-history", "session-env", "tasks", "
 /// Where it is written down which sessions are still to be deleted, a file for each.
 priv fn pending_folder(data: str) -> str { "$data/deleted-sessions" }
 
-/// Deletes it for good. What fails is tried again when the next server begins. `program` is the harness, and `env` the
-/// environment of the person's terminal.
-pub fn delete_session(
-    data: str, session: miso_code.server.harness.AgentSession, program: str, env: [str], home: str
-) needs { std.sys.Fs, std.sys.Process } {
+/// Deletes them for good, each with the program of its harness. What fails is tried again when the next server begins.
+/// `env` is the environment of the person's terminal. `running_folder` gives the folder of the program that has a
+/// session open, or nothing.
+pub fn delete_sessions(
+    data: str, sessions: [(miso_code.server.harness.AgentSession, str)], env: [str], home: str
+    running_folder: (str) -> str
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let codex = ""
+    for (session, program) in sessions {
+        let is_deleted = delete_session(data, session, program, env, home, running_folder(session.id))
+        if is_deleted && session.harness is .Codex { codex = program.clone() }
+    }
+    // A session of Codex can only go after its forks. So those that waited for one of these go now.
+    let has_freed = !codex.is_empty()
+    for _ in 0..pending_sessions(data).len() {
+        if !has_freed { break }
+        has_freed = false
+        for session in pending_sessions(data) {
+            if !(session.harness is .Codex) || failed_tries(data, session) > 0 { continue }
+            if delete_session(data, session, codex, env, home, running_folder(session.id)) { has_freed = true }
+        }
+    }
+}
+priv fn note_path(data: str, session: miso_code.server.harness.AgentSession) -> str {
+    "${pending_folder(data)}/${session.harness.id()}.${session.id}"
+}
+/// Without a note it is none.
+priv fn failed_tries(data: str, session: miso_code.server.harness.AgentSession) -> u64 needs { std.sys.Fs } {
+    std.text.parse_u64(std.sys.Fs.read_text(note_path(data, session)) ?? "0") ?? 0
+}
+/// Whether it is gone.
+priv fn delete_session(
+    data: str, session: miso_code.server.harness.AgentSession, program: str, env: [str], home: str, running: str
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     // It becomes part of a path, and a word on a command line.
-    if !is_session_id(session.id) { return }
-    let note = "${pending_folder(data)}/${session.harness.id()}.${session.id}"
-    // Without a note this is the first try.
-    let tries = std.text.parse_u64(std.sys.Fs.read_text(note) ?? "0") ?? 0
+    if !is_session_id(session.id) { return false }
+    let note = note_path(data, session)
+    let tries = failed_tries(data, session)
     // Nothing is lost without the note: it is only not tried again.
     let _ = try private_files.ensure_private_folder(pending_folder(data))
     // Nothing is lost here either.
     let _ = try private_files.replace(note, "${tries + 1}", 0o600)
     let is_deleted = match session.harness {
         .Claude => delete_claude_session(claude_folder(env, home), session.id)
-        .Codex => run_program(program, miso_code.server.harness.codex.delete_session_args(session.id), env, home)
+        .Codex => match delete_codex_session(session.id, running, program, env, home) {
+            .Deleted => true, .Failed => false
+            .InUse => {
+                // That is no failure, and the note stays until it can go. If this can't be written it counts as one.
+                let _ = try private_files.replace(note, "0", 0o600)
+                return false
+            }
+        }
         .OpenCode => {
             run_program(program, miso_code.server.harness.opencode.delete_session_args(session.id), env, home)
         }
@@ -36,6 +71,7 @@ pub fn delete_session(
         // A note that stays only leads to another try.
         let _ = try std.sys.Fs.remove(note)
     }
+    is_deleted
 }
 /// What an earlier server couldn't delete.
 pub fn pending_sessions(data: str) -> Vec<miso_code.server.harness.AgentSession> needs { std.sys.Fs } {
@@ -61,7 +97,7 @@ priv fn run_program(program: str, args: Vec<str>, env: [str], home: str) -> bool
     // The folder of the chat may be gone.
     cmd.cwd = home.clone()
     cmd.env = .Some(env.to_vec())
-    cmd.timeout_ns = DELETE_TIMEOUT_NS
+    cmd.timeout_ns = DELETE_TIMEOUT_MS * 1_000_000
     let out = (try std.sys.Process.run_status(cmd)).ok() ?? return false
     out.status is .Code { code: 0 }
 }
