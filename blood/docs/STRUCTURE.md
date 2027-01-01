@@ -254,7 +254,7 @@ Keep a live test for what is only true of the real thing: locks, a crash in the 
 - `ui.Scene.new` and `ui.Scene.open`. A test takes `ui.Scene.headless`, as `kit.testing.TestWindow` does.
 - `dbg`. Compare texts in the `assert`: it prints both.
 - `clear` of a `str`, which goes through an atomic cell. Write `text = ""`. `clear` of a `Vec` is fine.
-- `sort_by_key`, `std.path.join`, `std.enc.push_percent`, `std.text.reserve` and `std.text.with_capacity`, which ask the allocator. `sort_by` does the same as the first. The others matter only where many tests reach them and nothing else is in the way.
+- `sort_by_key`, `std.path.join`, `std.enc.push_percent` and its `push_percent_decode_lossy`, `std.text.reserve` and `std.text.with_capacity`, which ask the allocator. `sort_by` does the same as the first. The others matter only where many tests reach them and nothing else is in the way. One such call in `text_rules.path_of_link` kept all tests from it that draw Markdown, 159 of them.
 
 `./b test PATH --json` says for each test its `tier`, and whether it was `cached`. `Pure` and `TargetPure` can be.
 
