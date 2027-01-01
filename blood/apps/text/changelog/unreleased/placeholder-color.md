@@ -1,0 +1,1 @@
+- What an empty field says, such as “Search”, is as light as in Messages.

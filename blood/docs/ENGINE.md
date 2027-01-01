@@ -1,14 +1,14 @@
 # The engine and Blood upstream
 
-`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` one that is unchanged but for the `@tag("live")` of its tests, without its `export_tests`. **They hold everything up to v0.0.28**, the version of the compiler in `workspace.blood`. Upgrade both together.
+`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` one that is unchanged but for the `@tag("live")` of its tests, without its `export_tests`. **They hold everything up to v0.0.30**, the version of the compiler in `workspace.blood`. Upgrade both together.
 
 ## Merge a newer release
 
 1. Clone Blood somewhere outside this repository, with the tags of both releases.
-2. `sh scripts/tool.sh merge_upstream CLONE v0.0.28 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
+2. `sh scripts/tool.sh merge_upstream CLONE v0.0.30 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
 3. Resolve the conflicts. "What we do differently" below says which side wins. For a file that is `gone upstream`, `git log --diff-filter=D -- FILE` in the clone says where its contents went.
 4. Look at each `new upstream` file: take it with its test, or add it to the list of what we left out.
-5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
+5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Refresh `package.lock` with `./b pkg update`. Preview `./b rewrite --from OLD --to NEW` and read the manual notes before applying changes. Check FFI manifests with `./b rewrite --pass ffi-links`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
 6. Run `./b check`, `./b style`, `./b test pkg/ui pkg/abi --all`, then the other packages. Compare the Pixelbook's pictures and `--bench` with those from before.
 7. Change the version in this file.
 
@@ -20,11 +20,11 @@ A file that only we have shows as `only ours`. Upstream can't conflict with it, 
 
 Where we differ on purpose, the test checks what we do and says why. When one fails after a merge, first ask whether upstream found a bug of ours.
 
-What we left out of v0.0.28:
+What we left out of v0.0.30:
 
 - `overscroll_*`: we have no stretch (see below).
 - How upstream eases a mouse wheel (`motion.WheelEase`, `WheelCurve` with the distances of Chromium, `Ephemera.wheel_kind`, `scroll_wheel_notch`) with `wheel_ease_tests`. Ours moves as far as `NSScrollView` does, 10 points a line, and glides there in 110 ms (`Roll` in `motion/roll.blood`, `on_notch` in `routing/scroll_input.blood`), because the owner wants the wheel of the Mac. `Input.Wheel` has no `notch` and `page` therefore, and the host doesn’t send `UI_WHEEL_NOTCH` and `UI_WHEEL_PAGE`: a step is what isn’t `precise`, and a Mac sends no pages.
-- What only Android needs: marks with further descriptions (radio buttons, images, ranges), the insets, scroll position and swipe of a field, stretched layers, `scale_xy`, group opacity and the cards it is drawn in (`CardSlot`), the tint of a focused control, languages in text runs, bands of content that is kept free, hints about the frame rate, and text that snaps to where it would be without its scale.
+- What only Android needs: marks with further descriptions (radio buttons, images, ranges), the swipe of a field, stretched layers, `scale_xy`, group opacity and the cards it is drawn in (`CardSlot`), the tint of a focused control, languages in text runs, bands of content that is kept free, hints about the frame rate, and text that snaps to where it would be without its scale.
 - Glyphs that go straight into an atlas in shared memory, and atlases that start at 256 KiB: `uploads_mac.inc` has our way.
 - Alerts of macOS as an event with a number (`Window.show_alert`, `EV_ALERT`), and what the shell does while one is open: `menu_host.blood` has ours.
 - What measures the letters of fields that nobody measured, and keeps that (`FieldStopCache`): declaring a field measures it here.
@@ -110,6 +110,10 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 
 ## What we do differently
 
+- `View.editor` uses Blood's shared document, pane selection and multiline layout. Multiline fields keep the pane selection on focus. Single-line fields still select their contents on focus and measure the glyphs when declared. Keep the Mac click and drag tests in `field/line_tests.blood`.
+- Keep our cursor routing in `routing/cursor.blood` and the Mac host. The host now accepts a window button inset and reports title bar clearance in window coordinates. Keep our own menus, alerts and caret alongside these calls.
+- Rounded clips retain their corner shapes and side fades when an overlay escapes a scroll viewport. Glass surfaces and pills use a companion shadow. Liquid glass draws its own shadow.
+
 What macOS does decides. We keep our side of a conflict in these places.
 
 **Scrolling**
@@ -137,6 +141,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - Text has CoreGraphics' weight for its color, so light text is heavier, and each weight has its own glyphs in the atlas. Ascent and descent are whole points.
 - Text moves as a shift from where it rests. Icons are up to 256 pixels.
 - System colors come from `Look`: labels, selection, and a 3 point focus ring directly around the control (`FOCUS_OUTSET`). `ui.Theme` has our colors.
+- The hint of an empty field can have a color of its own (`Style.hint_color`). Upstream gives it `Style.color`, and then also the text that an input method is composing in that field.
 - There are raised rows with a shadow, and dotted surfaces.
 - A shadow is drawn as far as it can be seen (`shadow_reach`), and has no line where a round corner begins. The noise against banding is half a step of the encoded color.
 - What clips a line of text leaves half a point under it and goes to whole pixels, because descents are rounded and lines rest on whole pixels. Upstream cuts at the box of the line, which takes the bottom off a “g”.
@@ -170,6 +175,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - What is a word, for a double-click and for Option with an arrow, follows TextKit 1 (`EditClass` in `text/edit_core.blood`). Upstream has only words, spaces and symbols. Here the scripts of Japanese and Korean are apart, a sign such as `×` or `™` is a word by itself, and a double-click takes one symbol and not a row of them. Of upstream we have that punctuation of every script ends a word, and the signs that stand before digits.
 - `View.text_input` is our editor (`field/area.blood`). With the focus in one, the clipboard is read at once. An app can read it too, when a person asks for that (`Cmds.read_clipboard`).
 - The menu bar comes from the app (`mac/menu_mac.inc`). Context menus carry symbols, headers, destructive items and standard commands (wire version 2). A submenu can be filled when it opens (`Menu.later`, `Cmds.fill_menu`): AppKit tracks a menu on a stack of its own, so the app goes on and its answer changes the open menu. `Cmds.menu_over` opens one with an item on the words of its control. A menu opens at the control whose press or click sent the message (`Scene.popup_place`), also when the app asks for it a little later, and one that pulls down is where an `NSPopUpButton` has it: `mac_tests/menu_place.m` compares them. An `NSMenuItem` has one key: in a menu that opens at a place and has a longer shortcut, all shortcuts are part of the titles, behind a tab that ends in one column (`align_shortcuts`). macOS 27 hides the images of menu items, except those with a color of their own, which we ask it to show. Undo and Redo are on only when they would do something, and Hide and Quit name the app. While the window has a sheet, one of macOS or one it draws (`has_sheet`), its items are off, except those marked `Menu.app_wide`, and so are Close and Full Screen. In an alert Return presses the first button that isn't destructive, also a cancel button, which keeps Escape (`set_default_button`).
+- A shortcut of the menu bar that is held runs its item without lighting the menu (`item_for_repeat` in `mac/keys_mac.inc`). AppKit waits 50 ms each time it lights one, and a held key comes again every 30 ms, so the pump never came to an end and no frame was drawn until the release. The pump also gives the app its turn after 16 ms, and leaves out a repeat that AppKit was slow with when a newer one waits. `mac_tests/held_shortcut.m` holds a key.
 - Files and pictures come from the clipboard and from drags (`drop.blood`, `mac/drag_mac.inc`). Every text field takes dropped text and links, and selected text can be dragged to move or copy it.
 - A field with a selection shows no caret, as on a Mac. A right click in a field of one line opens its menu, and selects the word under it first (`menu_in_field`).
 - `Cmds.focus` waits up to half a second for a control that can't be seen yet (`FocusWait`), and selects the text of a field of one line. The last fields keep their selection for `Cmds.focus_back`.

@@ -255,6 +255,8 @@ extern uint64_t blood_ui_rearm_fd(uint64_t watch);
 extern uint64_t blood_ui_unwatch_fd(uint64_t watch);
 extern uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features_ptr, uint64_t features_len);
 extern uint64_t blood_ui_place_surfaces(uint64_t host, const uint32_t *slots_ptr, uint64_t slots_len, const float *geometry_ptr, uint64_t geometry_len);
+extern uint64_t blood_ui_set_traffic_light_inset(uint64_t host, uint64_t mode, float start, float top);
+extern uint64_t blood_ui_titlebar_insets(uint64_t host, float *out_ptr, uint64_t out_len);
 
 #ifdef __cplusplus
 }
