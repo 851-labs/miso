@@ -86,7 +86,7 @@ Main can move on while you work. Don’t rebase and don’t test again for that:
 
 ## Tools of the repository
 
-A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.sh NAME` builds it when its code is newer than its program, and runs it. `tools/common` has what they share.
+A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.sh NAME` builds it when this Mac has no program of the same code yet, and runs it. All checkouts with the same cache share the programs, so a test folder that gets the files of another worktree builds none again. `tools/common` has what they share.
 
 ### A made-up model
 
