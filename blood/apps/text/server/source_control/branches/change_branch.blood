@@ -1,0 +1,230 @@
+/// Switching, creating, renaming and deleting branches. Git is never told to insist: what would be lost stays.
+namespace miso_text.server.source_control
+
+fn GitWriter.change_branch(
+    w: GitWriter, at: RepositoryPlace, change: miso_text.protocol.source_control.BranchChange
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    match change {
+        .Switch(branch) => w.switch_branch(at, branch)?
+        .Create { name, start } => w.create_branch(at, name, start)?
+        .Rename { old, new } => w.rename_branch(at, old, new)?
+        .Delete { name, confirmed_commit } => w.delete_branch(at, name, confirmed_commit)?
+    }
+}
+priv fn GitWriter.switch_branch(
+    w: GitWriter, at: RepositoryPlace, branch: miso_text.protocol.source_control.BranchName
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    let full = full_name(branch)
+    w.require_branch(at, branch)?
+    if branch.remote is .Some(_) && w.commit_at(at, "$LOCAL_PREFIX${branch.name}")? is .None {
+        return w.check_out(at, ["--track", "--create", branch.name.clone(), full], branch.name)?
+    }
+    if branch.remote is .Some(_) {
+        let followed = w.read_line(at, ["for-each-ref", "--format=%(upstream)", "$LOCAL_PREFIX${branch.name}"])
+        if followed != .Some(full) {
+            fail miso_text.protocol.source_control.WriteError.Branch(.NameTaken(branch.name.clone()))
+        }
+    }
+    if w.current_branch(at) == .Some(branch.name.clone()) { return }
+    w.check_out(at, [branch.name.clone()], branch.name)?
+}
+priv fn GitWriter.create_branch(
+    w: GitWriter, at: RepositoryPlace, name: str, start: Option<miso_text.protocol.source_control.BranchName>
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    w.require_valid_name(at, name)?
+    // Before the first commit git has the name of the branch, but not the branch.
+    if w.current_branch(at) == .Some(name.clone()) {
+        fail miso_text.protocol.source_control.WriteError.Branch(.NameTaken(name.clone()))
+    }
+    let args: Vec<str> = ["--no-track", "--create", name.clone()]
+    if start is .Some(from) {
+        w.require_branch(at, from)?
+        args.push(full_name(from))
+    } else if w.commit_at(at, "HEAD")? is .None { args = ["--create", name.clone()] }
+    w.check_out(at, args, name)?
+}
+/// `git switch` with these arguments, after which `name` is the current branch.
+priv fn GitWriter.check_out(
+    w: GitWriter, at: RepositoryPlace, args: [str], name: str
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    let old = w.current_branch(at)
+    // A branch that begins here has those commits then.
+    let begins_here = args.len() > 1 && args[args.len() - 1] == name
+    if old is .None && !begins_here {
+        let count = w.count_commits(at, "HEAD", ["--branches", "--remotes", "--tags"])?
+        if count > 0 { fail miso_text.protocol.source_control.WriteError.Branch(.CommitsWithoutBranch(count)) }
+    }
+    // Ignored files aren't in git, so they wouldn't come back either.
+    let all: Vec<str> = ["switch", "--quiet", "--no-guess", "--no-overwrite-ignore"]
+    all.append_cloned(args.to_vec())
+    w.run_with_lock_retries(at.top, all) catch {
+        safe_git.live.GitError.Failed(said) => {
+            let is_done = old != .Some(name.clone()) && w.current_branch(at) == .Some(name.clone())
+            if is_done && !has_fatal_line(said) {
+                fail miso_text.protocol.source_control.WriteError.Branch(.HookFailed(safe_git.readable_output(said)))
+            }
+            fail branch_error(said, at, name)
+        }
+        e => fail write_error(e)
+    }
+}
+priv fn GitWriter.rename_branch(
+    w: GitWriter, at: RepositoryPlace, old: str, new: str
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    w.require_valid_name(at, new)?
+    if old == new { return }
+    // One without a commit is only a name.
+    if w.current_branch(at) != .Some(old.clone()) {
+        w.require_branch(at, miso_text.protocol.source_control.BranchName { name: old.clone() })?
+    }
+    w.git.change_detached(at.top, ["branch", "--move", "--", old.clone(), new.clone()], w.temp_folder, .KeepRunning) catch {
+        safe_git.live.GitError.Failed(said) => fail branch_error(said, at, new)
+        e => fail write_error(e)
+    }
+}
+priv fn GitWriter.delete_branch(
+    w: GitWriter, at: RepositoryPlace, name: str, confirmed_commit: Option<str>
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    if w.current_branch(at) == .Some(name.clone()) {
+        fail miso_text.protocol.source_control.WriteError.Branch(.IsCurrent)
+    }
+    let full = "$LOCAL_PREFIX$name"
+    let commit = w.commit_at(at, full)?
+        ?? fail miso_text.protocol.source_control.WriteError.Branch(.Gone(name.clone()))
+    if confirmed_commit != .Some(commit.clone()) {
+        let others: Vec<str> = ["--exclude=$name", "--branches", "--remotes", "--tags"]
+        if w.commit_at(at, "HEAD")? is .Some(_) { others.push("HEAD") }
+        let count = w.count_commits(at, full, others)?
+        if count > 0 {
+            let limit = "--max-count=${miso_text.protocol.source_control.MAX_LOST_SUBJECTS}"
+            let args: Vec<str> = ["log", "-z", "--no-color", "--encoding=UTF-8", "--format=%s", limit, full, "--not"]
+            args.append_move(others)
+            args.push("--")
+            let said = w.read_text(at, args)?
+            let subjects = (said.strip_suffix("\0") ?? said).split("\0")
+            fail miso_text.protocol.source_control.WriteError.Branch(.NotMerged { commit, count, subjects })
+        }
+    }
+    // Git's own question is only whether the current branch has it all.
+    let args: Vec<str> = ["branch", "--quiet", "--delete", "--force", "--", name.clone()]
+    w.git.change_detached(at.top, args, w.temp_folder, .KeepRunning) catch {
+        safe_git.live.GitError.Failed(said) => fail branch_error(said, at, name)
+        e => fail write_error(e)
+    }
+}
+
+/// Nothing if no branch is checked out.
+priv fn GitWriter.current_branch(
+    w: GitWriter, at: RepositoryPlace
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let full = w.read_line(at, ["symbolic-ref", "--quiet", "HEAD"])?
+    (try full.strip_prefix(LOCAL_PREFIX)).ok()
+}
+priv fn GitWriter.read_text(
+    w: GitWriter, at: RepositoryPlace, args: [str]
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    w.git.read_text(at.top, args, timeout_ns: STATUS_TIMEOUT_NS, max_bytes: MAX_LINE_BYTES * 16) catch {
+        safe_git.live.GitError.Failed(_) => fail miso_text.protocol.source_control.WriteError.Repository(.Unreadable)
+        e => fail write_error(e)
+    }
+}
+/// The id of the commit that a full name stands for. Nothing if there is none.
+priv fn GitWriter.commit_at(
+    w: GitWriter, at: RepositoryPlace, full: str
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    let args: Vec<str> = ["rev-parse", "--verify", "--quiet", "--end-of-options", "$full^{commit}"]
+    match move try w.git.read_text(at.top, args, timeout_ns: SHORT_TIMEOUT_NS, max_bytes: MAX_LINE_BYTES) {
+        .Ok(said) => .Some(std.text.trim(said))
+        .Err(.Failed(_)) => .None
+        .Err(e) => fail write_error(e)
+    }
+}
+/// How many commits `name` has that none of `others` has.
+priv fn GitWriter.count_commits(
+    w: GitWriter, at: RepositoryPlace, name: str, others: Vec<str>
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    let args: Vec<str> = ["rev-list", "--count", name.clone(), "--not"]
+    args.append_cloned(others)
+    args.push("--")
+    std.num.parse_u64(std.text.trim(w.read_text(at, args)?))
+        ?? fail miso_text.protocol.source_control.WriteError.Repository(.Unreadable)
+}
+priv fn GitWriter.require_branch(
+    w: GitWriter, at: RepositoryPlace, branch: miso_text.protocol.source_control.BranchName
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    if w.commit_at(at, full_name(branch))? is .None {
+        fail miso_text.protocol.source_control.WriteError.Branch(.Gone(branch.title()))
+    }
+}
+priv fn GitWriter.require_valid_name(
+    w: GitWriter, at: RepositoryPlace, name: str
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    let is_strange = name.is_empty() || name.starts_with("-") || name.contains("\0") || name == "HEAD"
+    let args: Vec<str> = ["check-ref-format", "$LOCAL_PREFIX$name"]
+    let options = safe_git.live.ReadOptions { timeout_ns: SHORT_TIMEOUT_NS }
+    if is_strange || (try w.git.read(at.top, args, options)) is .Err(.Failed(_)) {
+        fail miso_text.protocol.source_control.WriteError.Branch(.InvalidName(name.clone()))
+    }
+}
+
+/// What git said when it refused to do something with the branch `name`.
+priv fn branch_error(said: str, at: RepositoryPlace, name: str) -> miso_text.protocol.source_control.WriteError {
+    if is_locked(said) { return .Locked }
+    let files = files_in_error(said, at)
+    if !files.is_empty() { return .Branch(.WouldOverwrite(files)) }
+    let operations: [(str, miso_text.protocol.source_control.RepositoryOperation); 7] = [
+        ("while merging", .Merge), ("while rebasing", .Rebase), ("is being rebased", .Rebase)
+        ("while cherry-picking", .CherryPick), ("while reverting", .Revert), ("while bisecting", .Bisect)
+        ("in the middle of an am session", .Patches)
+    ]
+    for (words, operation) in operations { if said.contains(words) { return .Branch(.OperationRunning(operation)) } }
+    if said.contains("resolve your current index first") { return .HasConflicts }
+    for words in ["worktree at '", "checked out at '"] {
+        let start = said.find(words) ?? continue
+        let rest = said[start + words.len()..]
+        return .Branch(.InOtherWorktree(rest[..rest.find("'\n") ?? rest.len()].clone()))
+    }
+    if said.contains("' exists; cannot create '") {
+        let parts = said.split("'")
+        for part in parts {
+            let existing = part.strip_prefix(LOCAL_PREFIX) ?? continue
+            if existing != name { return .Branch(.NameBlocked { existing, name: name.clone() }) }
+        }
+    }
+    if said.contains("already exists") { return .Branch(.NameTaken(name.clone())) }
+    if said.contains("is not a valid branch name") { return .Branch(.InvalidName(name.clone())) }
+    if said.contains("invalid reference") { return .Branch(.Gone(name.clone())) }
+    .Git(safe_git.error_line(said))
+}
+/// The files that git lists under an error, each in a line with a tab before it.
+priv fn files_in_error(said: str, at: RepositoryPlace) -> Vec<str> {
+    let (out, is_list): (Vec<str>, bool) = ([], false)
+    for line in said.split("\n") {
+        if is_list && (try line.strip_prefix("\t")) is .Ok(path) {
+            out.push(at.project_path(path))
+            continue
+        }
+        is_list = line.starts_with("error: ") && line.ends_with(":")
+    }
+    out
+}
+
+test "each reason why git leaves a branch alone is told from the others" {
+    let at = RepositoryPlace { top: "/r", prefix: "sub/" }
+    let overwrite = "error: Your local changes to the following files would be overwritten by checkout:\n\tsub/a b\nPlease commit your changes or stash them before you switch branches.\nerror: The following untracked working tree files would be overwritten by checkout:\n\tc\nPlease move or remove them before you switch branches.\nAborting\n"
+    let cases: Vec<(str, miso_text.protocol.source_control.WriteError)> = [
+        (overwrite, .Branch(.WouldOverwrite(["a b", "../c"])))
+        ("fatal: Unable to create '/p/.git/index.lock': File exists.", .Locked)
+        ("fatal: cannot switch branch while rebasing\nConsider", .Branch(.OperationRunning(.Rebase)))
+        ("fatal: cannot switch branch while merging\nConsider", .Branch(.OperationRunning(.Merge)))
+        ("fatal: 'x' is already used by worktree at '/it's'\n", .Branch(.InOtherWorktree("/it's")))
+        ("fatal: 'x' is already checked out at '/w'\n", .Branch(.InOtherWorktree("/w")))
+        ("error: Cannot delete branch 'x' checked out at '/w'\n", .Branch(.InOtherWorktree("/w")))
+        ("fatal: cannot lock ref 'refs/heads/x/y': 'refs/heads/x' exists; cannot create 'refs/heads/x/y'\n", .Branch(.NameBlocked { existing: "x", name: "x/y" }))
+        ("fatal: a branch named 'x/y' already exists\n", .Branch(.NameTaken("x/y")))
+        ("fatal: invalid reference: x/y\n", .Branch(.Gone("x/y"))), ("fatal: no\n", .Git("no"))
+    ]
+    for (said, reason) in cases { assert branch_error(said, at, "x/y") == reason }
+}

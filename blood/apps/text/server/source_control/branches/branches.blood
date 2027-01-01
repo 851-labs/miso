@@ -1,0 +1,111 @@
+/// The branches that git knows, without a question to a remote.
+namespace miso_text.server.source_control
+
+priv const MAX_BRANCH_LIST_BYTES: u64 = 32 * 1024 * 1024
+/// Git reads a commit for each branch.
+priv const BRANCHES_TIMEOUT_NS: u64 = 30_000_000_000
+const LOCAL_PREFIX: str = "refs/heads/"
+const REMOTE_PREFIX: str = "refs/remotes/"
+
+fn read_branches(
+    root: str, git: safe_git.live.GitProgram
+) -> miso_text.protocol.source_control.Event needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let at = match move RepositoryPlace.find(root, git) { .Ok(at) => move at, .Err(event) => return move event }
+    let reader = BranchReader { top: at.top.clone(), git: git.clone() }
+    match move try reader.branches() { .Ok(list) => .Branches(move list), .Err(e) => failure_of(e) }
+}
+
+priv struct BranchReader { top: str, git: safe_git.live.GitProgram }
+priv fn BranchReader.read(
+    r: BranchReader, args: [str]
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { safe_git.live.GitError } {
+    r.git.read_text(r.top, args, timeout_ns: BRANCHES_TIMEOUT_NS, max_bytes: MAX_BRANCH_LIST_BYTES)?
+}
+priv fn BranchReader.branches(r: BranchReader) -> miso_text.protocol.source_control.BranchList needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { safe_git.live.GitError } {
+    let current: Option<str> = match move try r.read(["symbolic-ref", "--quiet", "HEAD"]) {
+        .Ok(said) => (try std.text.trim(said).strip_prefix(LOCAL_PREFIX)).ok()
+        .Err(.Failed(_)) => .None
+        .Err(e) => fail e
+    }
+    let remotes = std.text.trim(r.read(["remote"])?).split("\n")
+    let said = r.read([
+        "for-each-ref", "--sort=refname", "--sort=-committerdate", BRANCH_FORMAT, "refs/heads", "refs/remotes"
+    ])?
+    parse_branches(said, current, remotes)
+}
+priv const BRANCH_FORMAT: str =
+    "--format=%(refname)%00%(symref)%00%(objectname)%00%(committerdate:unix)%00%(contents:subject)%00%(upstream)%00%(worktreepath)%00"
+priv const BRANCH_FIELDS: u64 = 7
+
+/// What git says in `BRANCH_FORMAT`. `current` is the branch that is checked out here.
+priv fn parse_branches(
+    said: str, current: Option<str>, remotes: Vec<str>
+) -> miso_text.protocol.source_control.BranchList {
+    // A folder can have a line break in its name, so only the zeros count.
+    let fields = said.split("\0")
+    let names = std.BTreeSet.new<str>()
+    let count = fields.len() / BRANCH_FIELDS
+    for i in 0..count { names.insert(std.text.trim(fields[i * BRANCH_FIELDS])) }
+    let out = miso_text.protocol.source_control.BranchList { current: current.clone() }
+    for i in 0..count {
+        let f = fields[i * BRANCH_FIELDS..(i + 1) * BRANCH_FIELDS]
+        // Another name for a branch, such as "origin/HEAD".
+        if !f[1].is_empty() { continue }
+        let name = branch_name(std.text.trim(f[0]), remotes) ?? continue
+        if out.branches.len() == miso_text.protocol.source_control.MAX_BRANCHES {
+            out.has_more = true
+            break
+        }
+        let is_current = name.remote is .None && current == .Some(name.name.clone())
+        out.branches.push(miso_text.protocol.source_control.Branch {
+            name, commit: f[2].clone(), time_s: seconds_of(f[3]), subject: f[4].clone()
+            upstream: if f[5].is_empty() { .None } else {
+                .Some(f[5].strip_prefix(REMOTE_PREFIX) ?? (f[5].strip_prefix(LOCAL_PREFIX) ?? f[5].clone()))
+            }
+            is_upstream_gone: !f[5].is_empty() && !names.contains(f[5])
+            worktree: if is_current || f[6].is_empty() { .None } else { .Some(f[6].clone()) }
+        })
+    }
+    out
+}
+/// Nothing for what is no branch of any remote.
+priv fn branch_name(full: str, remotes: Vec<str>) -> Option<miso_text.protocol.source_control.BranchName> {
+    if (try full.strip_prefix(LOCAL_PREFIX)) is .Ok(name) {
+        return .Some(miso_text.protocol.source_control.BranchName { name })
+    }
+    let rest = full.strip_prefix(REMOTE_PREFIX) ?? return .None
+    // A remote can have a slash in its name, and then "a" and "a/b" can both be one.
+    let remote = ""
+    for r in remotes { if r.len() > remote.len() && rest.starts_with("$r/") { remote = r.clone() } }
+    // One that isn't there any more, whose branches are still.
+    if remote.is_empty() { remote = rest.split("/")[0].clone() }
+    let name = rest.strip_prefix("$remote/") ?? return .None
+    .Some(miso_text.protocol.source_control.BranchName { name, remote: .Some(remote) })
+}
+/// The name that no tag can be taken for.
+fn full_name(b: miso_text.protocol.source_control.BranchName) -> str {
+    if b.remote is .Some(remote) { "$REMOTE_PREFIX$remote/${b.name}" } else { "$LOCAL_PREFIX${b.name}" }
+}
+
+/// What git says of one branch.
+priv fn branch_line(name: str, symref: str, upstream: str, folder: str) -> str {
+    std.text.join([name.clone(), symref.clone(), "12ab", "99", "s", upstream.clone(), folder.clone(), "\n"], "\0")
+}
+test "branches of remotes with a slash in their name, and one that is followed and gone" {
+    let said = std.text.join([
+        branch_line("refs/heads/a/b", "", "refs/remotes/up/stream/x", "/w\nx")
+        branch_line("refs/heads/main", "", "refs/heads/a/b", "/p"), branch_line("refs/remotes/up/stream/y", "", "", "")
+        branch_line("refs/remotes/up/HEAD", "refs/remotes/up/z", "", "")
+        branch_line("refs/remotes/old/z/1", "", "", "")
+    ], "")
+    let list = parse_branches(said, .Some("main"), ["up", "up/stream"])
+    assert [b.name.title() for b in list.branches] == ["a/b", "main", "up/stream/y", "old/z/1"]
+    assert list.branches[2].name.remote == .Some("up/stream") && list.branches[3].name.name == "z/1"
+    assert list.branches[0].is_upstream_gone && list.branches[0].upstream == .Some("up/stream/x")
+    assert list.branches[0].worktree == .Some("/w\nx") && list.branches[1].worktree is .None
+    assert !list.branches[1].is_upstream_gone && list.branches[1].upstream == .Some("a/b")
+    assert list.branches[0].time_s == 99 && !list.has_more
+    assert parse_branches("", .None, [""]).branches.is_empty()
+}
