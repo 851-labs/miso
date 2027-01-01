@@ -253,7 +253,7 @@ A section that crashes or never opens doesn't stop the others. The sheet and the
 
 ## Hot reload
 
-A change takes about 2.5 s to show on a busy M-series Mac. The window, the page and its state stay. When `State` changes shape, only the page and theme stay. Changes to C code, to the fields of `Handover` in `pkg/dev_tools/hot.blood` or to packages' settings need a restart. A change that doesn't compile prints the error and leaves the window as it was.
+A change takes about 2.5 s to show on a busy M-series Mac. Pixelbook keeps the window, the selected section and the choices in `WindowSession`. Each build recreates the catalog, drawing functions and measurements. If `WindowSession` changes shape, the window reopens the same section with the same appearance. Changes to C code, to the fields of `Handover` in `pkg/dev_tools/hot.blood` or to packages' settings need a restart. A change that doesn't compile prints the error and leaves the window as it was.
 
 ## Build times
 

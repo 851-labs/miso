@@ -1,0 +1,1 @@
+- If you undo an edit while Miso Text is saving, you can save the undo right away. Closing the file or switching folders asks about the undo until it’s saved.
