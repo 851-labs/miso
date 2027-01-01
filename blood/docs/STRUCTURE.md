@@ -50,7 +50,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the number that ties an answer to its request |
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/dev_tools/start.blood` |
 | A worker in another process | `pkg/remote`: the connection to it, the handshake, and what happens when it is lost |
-| Random tests, and how a failure gets short | `pkg/random_tests`, and “Random steps” below |
+| Random tests, and how a failure gets short | `pkg/testing/random`, and “Random steps” below |
 | What Miso Text does when it is asked to quit while it saves | `apps/text/client/quitting`, asked by `apps/text/client/ending.blood` |
 | Files that only this user can read | `pkg/private_files` |
 | What the screens of Miso Code draw alike | `apps/code/client/chrome` |
@@ -306,7 +306,7 @@ Keep a live test for what is only true of the real thing: locks, a crash in the 
 
 ### Random steps
 
-`pkg/random_tests` runs a test many times with random steps, from a fixed seed. When one goes wrong, it takes out steps and makes numbers smaller for as long as the same thing still goes wrong, and the test fails with what is left:
+`pkg/testing/random` runs a test many times with random steps, from a fixed seed. When one goes wrong, it takes out steps and makes numbers smaller for as long as the same thing still goes wrong, and the test fails with what is left:
 
 ```
 editor: mark
@@ -322,9 +322,9 @@ First the name of the test and what is wrong, then where it began and each step.
 
 To write such a test:
 
-- `random_tests.check_trials` gives each trial a tape, and its body answers with what is wrong, or `""`. Say it with a return, because an `assert` or a stop in the middle ends everything before a shorter way is found. A test that stops that way names no steps.
+- `testing.random.check_trials` gives each trial a tape, and its body answers with what is wrong, or `""`. Say it with a return, because an `assert` or a stop in the middle ends everything before a shorter way is found. A test that stops that way names no steps.
 - What comes before a colon is the name of the failure, as in `rows: line 3`. A shorter trial counts only if it fails by the same name, so what differs from time to time goes after the colon.
-- Take the steps with `random_tests.run_steps`, and lists with `t.vec`: then one of them can be left out without a change to the others. A step draws all its numbers from the tape, and does nothing when it can’t be taken now.
+- Take the steps with `testing.random.run_steps`, and lists with `t.vec`: then one of them can be left out without a change to the others. A step draws all its numbers from the tape, and does nothing when it can’t be taken now.
 - Say each step with `t.show`.
 - `max_shrink_runs` limits how often a failure runs again. Set it lower where one trial takes long.
 
@@ -342,14 +342,14 @@ A row names all that a package uses. A folder in a package uses only those after
 | `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
 | `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
 | `pkg/file_icons` | The sets of icons that a person can choose for files and folders | `pierre_icons`, `material_icons`, `kit` |
-| `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `kit.cells`, `text`, `ui`, and `random_tests` in tests |
-| `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `kit.cells`, `text`, `ui`, and `random_tests` in tests |
-| `pkg/terminal/view` | Draws the screen of a terminal, and turns keys, the mouse and the clipboard into what its program reads | `terminal`, `kit`, `ui`, and `random_tests` in tests |
+| `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `kit.cells`, `text`, `ui`, and `testing.random` in tests |
+| `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `kit.cells`, `text`, `ui`, and `testing.random` in tests |
+| `pkg/terminal/view` | Draws the screen of a terminal, and turns keys, the mouse and the clipboard into what its program reads | `terminal`, `kit`, `ui`, and `testing.random` in tests |
 | `pkg/video/live` | Plays the video that is open in a window with the player of macOS, for its loop, and paints the first picture of any video | `video`, `ui` |
 | `pkg/video` | A player for videos: what a window knows of the one that is open, and how it is drawn | `kit`, `ui` |
-| `pkg/markdown` | Markdown, plain words and code as they are drawn, selected and copied | `kit`, `text`, `text_rules`, `ui`, and `random_tests` in tests |
+| `pkg/markdown` | Markdown, plain words and code as they are drawn, selected and copied | `kit`, `text`, `text_rules`, `ui`, and `testing.random` in tests |
 | `pkg/kit/cells` | Lines of source code as they are drawn: where each letter is, where a long line wraps, and the colors | `kit`, `text`, `ui` |
-| `pkg/kit` | Our tokens and controls | `abi`, `ui`, and `appkit` and `random_tests` in tests |
+| `pkg/kit` | Our tokens and controls | `abi`, `ui`, and `testing.appkit` and `testing.random` in tests |
 | `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
 | `pkg/settings/page_icons` | A small tile in colors of its own for each page of the settings of an app | `kit` |
 | `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
@@ -361,7 +361,7 @@ A row names all that a package uses. A folder in a package uses only those after
 | `pkg/shell/server` | The program that runs them, for all apps | `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
 | `pkg/shell/remote` | The client of an app for that connection | `shell`, `worker`, `remote` |
 | `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
-| `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | `abi`, and `test_disks` in tests |
+| `pkg/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | `abi`, and `testing.disks` in tests |
 | `pkg/file_clipboard` | Files on the clipboard: what an app can ask of it | nothing |
 | `pkg/file_clipboard/live` | The clipboard of this Mac | `file_clipboard` |
 | `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |
@@ -373,8 +373,8 @@ A row names all that a package uses. A folder in a package uses only those after
 | `pkg/worker` | A queue to a worker in the background, and what comes back from it | nothing |
 | `pkg/remote` | A `worker.ClientEnd` whose worker is in another process, over a connection | `worker` |
 | `pkg/remote/daemon` | A server that goes on without the app that started it, and how an app connects to it | `remote`, `worker`, `private_files` |
-| `pkg/random_tests` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
-| `pkg/test_disks` | For tests: small empty disks of any file system | nothing |
+| `pkg/testing/random` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
+| `pkg/testing/disks` | For tests: small empty disks of any file system | nothing |
 | `pkg/remote/wire_tests` | For tests: what two processes say to each other, as bytes and back | nothing |
 | `pkg/file_names` | The files of a folder by name, and which ones a part of a name means | `text_rules` |
 | `pkg/file_names/live` | The files that git knows in a folder on this Mac, or all of them | `text_rules`, `safe_git.live` |
@@ -385,7 +385,7 @@ A row names all that a package uses. A folder in a package uses only those after
 | `pkg/core` | The number that ties an answer to its request, and how long an app that quits waits | nothing |
 | `pkg/text` | Markdown and source highlighting, without drawing | nothing |
 | `pkg/terminal` | What command-line programs write, and the screen of a terminal, without drawing | nothing |
-| `pkg/appkit` | AppKit's own colors and fonts, to hold the tokens against | nothing |
+| `pkg/testing/appkit` | AppKit's own colors and fonts, to hold the tokens against | nothing |
 | `pkg/ui` | The engine: layout, text, input, motion, accessibility, the Metal renderer and the macOS host | `abi` |
 
 | Package | Folders |
