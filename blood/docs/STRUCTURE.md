@@ -238,7 +238,7 @@ The steps are the same, but the feature is one package, `apps/code/client/inspec
 
 ### A setting
 
-In Miso Code: an entry in `entries()` in `apps/code/client/settings/settings.blood`, and the line that reads it. In Miso Text: the same in `apps/text/client/settings.blood`, and the line reads it with `s.settings.is_on`, `number` or `choice`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `can_run_code: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In Miso Code: an entry in `entries()` in `apps/code/client/settings/settings.blood`, and the line that reads it. In Miso Text: the same in `apps/text/client/settings/settings.blood`, and the line reads it with `s.settings.is_on`, `number` or `choice`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `can_run_code: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 ### A service
 
