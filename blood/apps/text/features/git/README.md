@@ -6,7 +6,7 @@ The branch of the project in the status bar, with how many commits it is behind 
 |---|---|
 | `client` | `state.blood` has what it remembers, `update.blood` asks for the branch and for a pull and decides what a response does, and `commands.blood` has what the menus and the status bar get |
 
-It has no server of its own: the one of the project runs git, in `apps/text/server/project/git_requests.blood` and `pull.blood`, and it is asked with `ProjectReader` and `ProjectWriter`.
+It has no server of its own: the one of the project runs git, in `apps/text/server/project/git_requests.blood` and `apps/text/server/project/pull.blood`, and it is asked with `ProjectReader` and `ProjectWriter`.
 
 ## Where it meets the app
 
