@@ -1,0 +1,115 @@
+/// The images of the project that a text shows. The project service says how large each is, and the window reads it.
+namespace miso_text.client.editor.file_preview
+
+/// A file that isn't there, or is no image, has no size and shows as its name.
+struct ProjectImage {
+    /// In the project.
+    path: str
+    request: ImageRequest = .Needed
+    size: Option<(u32, u32)> = .None
+    fingerprint: Option<miso_text.protocol.project.Fingerprint> = .None
+    /// Counts how often it changed on disk.
+    version: u64 = 0
+}
+/// `Deferred` is for a service that was too busy.
+@derive(Copy, Eq) enum ImageRequest { Needed, Running(core.RequestId), Deferred, Done }
+/// Whoever writes the text can't make the app read more files than this.
+priv const MAX_IMAGES: u64 = 100
+/// The project service has other things to do as well.
+priv const MAX_RUNNING_REQUESTS: u64 = 4
+
+/// Where the window finds an image of the project. The engine keeps what it painted under a name, so a new version
+/// needs another one: the same path with more dots.
+pub fn image_source(root: str, path: str, version: u64) -> str {
+    let dots = "./".repeat(version % 16)
+    "file:$root/$dots$path"
+}
+/// The path in the project of an image that a text in the file at `path` calls `source`.
+priv fn image_path(root: str, path: str, source: str) -> Option<str> {
+    project_path(root, fs.paths.path_of_link(source, full_folder(root, path), "")?)
+}
+/// The folder that links in the file at `path` start from.
+fn full_folder(root: str, path: str) -> str {
+    let folder = fs.paths.parent_folder(path)
+    if folder.is_empty() { root.clone() } else { "$root/$folder" }
+}
+/// Forgets those that the text no longer has.
+fn State.set_images(mut s: State, root: str, path: str) {
+    let images: Vec<ProjectImage> = []
+    for source in s.image_sources {
+        let file = image_path(root, path, source) ?? continue
+        if images.any({ one => one.path == file }) || images.len() == MAX_IMAGES { continue }
+        images.push(s.image_at(file) ?? ProjectImage { path: move file })
+    }
+    s.images = move images
+}
+priv fn State.image_at(s: State, path: str) -> Option<ProjectImage> {
+    .Some(s.images.find({ one => one.path == path })?.clone())
+}
+/// Asks for those that nobody knows.
+fn State.request_images(mut s: State) needs { miso_text.protocol.project.ProjectReader } {
+    let running = 0u64
+    for image in s.images { if image.request is .Running(_) { running += 1 } }
+    for image in mut s.images {
+        if running >= MAX_RUNNING_REQUESTS { return }
+        if image.request != .Needed { continue }
+        image.request = .Running(miso_text.protocol.project.ProjectReader.read(image.path))
+        running += 1
+    }
+}
+/// Whether some are still to come, so that the text waits for all of them rather than move with each.
+fn State.waits_for_images(s: State) -> bool {
+    s.images.any({ image => image.request is .Needed | .Running(_) })
+}
+/// Those that are known, by what the text calls them.
+fn State.shown_images(s: State, root: str, path: str) -> Map<str, kit.images.Image> {
+    let out = Map.new<str, kit.images.Image>()
+    for source in s.image_sources {
+        let file = image_path(root, path, source) ?? continue
+        let image = s.image_at(file) ?? continue
+        let (width, height) = image.size ?? continue
+        out.insert(source.clone(), kit.images.Image {
+            source: image_source(root, file, image.version), name: fs.paths.file_name(file)
+            width: width.to_u64(), height: height.to_u64()
+        })
+    }
+    out
+}
+/// Takes the response to a request for an image. Returns whether it was one.
+pub fn State.on_image_response(
+    mut s: State, request_id: core.RequestId, event: miso_text.protocol.project.Event
+) -> bool {
+    let i = s.images.find_index({ image => image.request == .Running(request_id) }) ?? return false
+    let image = s.images[i].clone()
+    image.request = .Done
+    let (old_size, old_version) = (image.size, image.version)
+    if event is .ImageRead { width, height, fingerprint, .. } {
+        if image.fingerprint is .Some(old) && old != fingerprint { image.version += 1 }
+        image.fingerprint = .Some(fingerprint)
+        image.size = .Some((width, height))
+    } else if event is .Failed { reason: .Busy | .ServerLost, .. } { image.request = .Deferred }
+    else { image.size = .None }
+    if image.size != old_size || image.version != old_version { s.has_new_images = true }
+    s.images[i] = move image
+    true
+}
+/// The project service has room for more requests.
+pub fn State.retry_images(mut s: State) {
+    for image in mut s.images { if image.request is .Deferred { image.request = .Needed } }
+}
+/// The files at the paths that `are` these may be others now.
+pub fn State.mark_images_stale(mut s: State, are: str -> bool) {
+    for image in mut s.images { if are(image.path) { image.request = .Needed } }
+}
+/// The files that the project service watches for it.
+pub fn State.image_paths(s: State) -> Vec<str> { [image.path.clone() for image in s.images] }
+/// A click on an image opens its file.
+fn State.image_link(s: State, source: str) -> Option<Link> {
+    let root = s.shown?.root
+    for image in s.images {
+        if image_source(root, image.path, image.version) == source {
+            return .Some(.ProjectFile { path: image.path.clone() })
+        }
+    }
+    .None
+}

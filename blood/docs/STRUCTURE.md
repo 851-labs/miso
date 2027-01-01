@@ -46,7 +46,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | The features | In Miso Text: Search and Source Control in `apps/text/client/sidebar`, Definitions and Breadcrumbs, the path over a file, in `apps/text/client/editor`, and the terminal in `apps/text/client/terminal_panel`. In Miso Code: Browser and Terminal in `apps/code/client/inspector` |
 | Which features an app has, and what one can give the window or ask of it | “Features” below. What they ask is done in `apps/text/client/window/feature_requests.blood` and in `apps/code/client/inspector/feature_requests.blood` |
 | The pages of the sidebar of Miso Text | `apps/text/client/sidebar/sidebar.blood` |
-| An open file of Miso Text: its text, its image, saving it | `apps/text/client/editor/document`. `apps/text/client/editor/tabs` has all that are open |
+| An open file of Miso Text: its text, its image, saving it | `apps/text/client/editor/document`. Its preview is `apps/text/client/editor/file_preview`, drawn with `pkg/markdown`. `apps/text/client/editor/tabs` has all that are open |
 | What is in a folder of a project in Miso Text, as rows | `apps/text/client/sidebar/folder_listing`, for the explorer and for the menus of the path |
 | Made-up data for galleries and tests | `samples` where a feature needs scenarios. `apps/code/samples` plays the server for a window in Miso Code. |
 | The settings of Miso Code: what each of them does, every page and their window | `apps/code/client/settings` |
