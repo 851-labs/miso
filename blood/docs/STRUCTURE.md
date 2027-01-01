@@ -31,7 +31,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 
 | You look for | It is in |
 |---|---|
-| What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/rows` for the rows of their window, and `pkg/settings/window` for a whole window with pages, a search and the keys |
+| What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/appearance` for the shared choices of appearance, theme and icons, `pkg/settings/rows` for the rows of their window, and `pkg/settings/window` for a whole window with pages, a search and the keys |
 | The files of a project, for Miso Text | `apps/text/shared/project`, and `apps/text/server` for the program that reads and saves them. Its windows are `apps/text/client` |
 | The icons of files, the tiles beside the pages of the settings, and the marks of the harnesses | `tools/icons`, which draws them for the packages in `pkg` that have them |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/server` for the program that keeps them without a window |
