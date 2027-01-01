@@ -118,7 +118,8 @@ What macOS does decides. We keep our side of a conflict in these places.
 - A scroll view that has only a scroller along its bottom doesn't give up or down (`only_goes_sideways`).
 - Scrollers are ours (`routing/scrollers.blood`). They end before a round corner of the window. For those that a list draws itself, `Place.edges` says which edges of the window it reaches.
 - A line of a mouse wheel is 10 points, as in `NSScrollView`. Upstream moves 40.
-- A wheel or pinch passes over controls that are gone but still on the screen (`Scene.pick_wheel`). It asks one `on_input` after the other outwards, also while content moves by itself: upstream then leaves out those beside the view that moves.
+- A wheel or pinch passes over controls that are gone but still on the screen (`Scene.pick_wheel`). It asks one `on_input` after the other from the front to the back, also while content moves by itself. Upstream asks only those around the one that let it pass, so the thing behind the edge of a pane never heard of it.
+- A scroll view has the wheel in all of its visible rectangle, also over a divider, a gap or a padding where nothing is drawn. An `on_input` behind it isn’t asked as long as the view can scroll that way (`is_behind_scroll_view` in `routing/scroll_input.blood`, tried in `routing/scroll_behind_tests.blood`). One around it still is. Upstream asks both, so what lies under a bar took the wheel between its tabs.
 - Content that gets shorter while it is scrolled to its end stops at the new end (`Roll.shortened`). Upstream jumps there.
 - `Style.stays_in_sight` keeps one thing in a scroll view visible when the view gets smaller (`routing/scroll_hold.blood`).
 - A scroll view with a scroller along its bottom also moves sideways (`ScrollAt.x`).
