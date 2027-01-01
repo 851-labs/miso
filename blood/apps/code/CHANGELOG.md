@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: two images in one paragraph of an answer showed only as their names. Now both show.
+- Fixed: a damaged image stayed gray as if it were still loading, or was a file with its name. Now it says “Damaged Image”. An image of unknown size has room from the start and shows whole in it, so nothing below it moves.
+- Fixed: a video whose file is gone said that it may be damaged. Now it says that the file isn’t there any more.
 - Fixed: when you took a waiting message out just as the agent got it and went to another chat, that chat said “This message doesn’t wait any more.” Now only the chat of the message says so.
 - Fixed: the line under a chat said “Thinking” while a command still ran, if a later step had ended before it, and also while the agent compacted the context. Now it names what runs and for how long, and under “Compacting context” there is none.
 - Fixed: in the to-do list of a turn that is over, the step that the agent was at last looked as if it were still at it. Now it is a step that is still to do.
