@@ -2,7 +2,7 @@
 
 A screen asks for things in the words of the app: open this folder, copy these files, start an agent. A **service** lists what can be asked and what can come back. A **layer** does it. The compiler knows which services a function uses, because its `needs` row names them, and refuses a call that nobody provided a layer for.
 
-A package’s name is its path, so `miso_text.shared.project.ProjectReader` is in `apps/text/shared/project`, its samples are in `samples` there, and its live layer is in `apps/text/client/connection`, which asks `apps/text/server/project`.
+A package’s name is its path, so `miso_text.protocol.project.ProjectReader` is in `apps/text/protocol/project`, its samples are in `samples` there, and its live layer is in `apps/text/client/connection`, which asks `apps/text/server/project`.
 
 ## The shape
 
@@ -16,7 +16,7 @@ The loop of a part stays as [STRUCTURE.md](STRUCTURE.md) has it: `State`, `Msg`,
 
 `draw` has no `needs`, so it can't call a service. That is checked, not agreed.
 
-To see one whole path, read `apps/text/shared/project/service.blood` (the contract) and `apps/text/client/connection`.
+To see one whole path, read `apps/text/protocol/project/service.blood` (the contract) and `apps/text/client/connection`.
 
 ## Three layers
 
@@ -28,11 +28,11 @@ To see one whole path, read `apps/text/shared/project/service.blood` (the contra
 
 Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `SampleWorld.advance_to` in `apps/code/samples` tells it the time, and `take_messages` gives what is due.
 
-A layer can also own its data: it takes it by value, `pub layer SavedNotes(move start: Notes): NoteStore`, and its first line puts it in a lock of its own, `let notes: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `miso_text.shared.project` and `settings` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, which no window has in its `needs` row: `PendingWork` and `SettingsFlush`.
+A layer can also own its data: it takes it by value, `pub layer SavedNotes(move start: Notes): NoteStore`, and its first line puts it in a lock of its own, `let notes: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `miso_text.protocol.project` and `settings` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, which no window has in its `needs` row: `PendingWork` and `SettingsFlush`.
 
-Services that share a connection or a world have one layer together, such as `miso_text.client.connection.Project` and `miso_text.shared.project.samples.ProjectMock`. So the place that provides it has one line. Each function still names only the services that it uses. No two services in such a layer can have a function of the same name.
+Services that share a connection or a world have one layer together, such as `miso_text.client.connection.Project` and `miso_text.protocol.project.samples.ProjectMock`. So the place that provides it has one line. Each function still names only the services that it uses. No two services in such a layer can have a function of the same name.
 
-Live and Mock run the same contract, such as `apps/text/shared/project/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
+Live and Mock run the same contract, such as `apps/text/protocol/project/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
 
 ## What waits between threads
 
@@ -57,18 +57,18 @@ No window waits for any of them. Only the workers' own tasks do.
 
 ## The services
 
-A `needs` row says what a function can do, so what reads, what changes and what deletes are services of their own in `miso_text.shared.project`. One layer gives all five.
+A `needs` row says what a function can do, so what reads, what changes and what deletes are services of their own in `miso_text.protocol.project`. One layer gives all five.
 
 A service of a list gives the whole state once, and then typed changes. `miso_code.protocol.chats.ChatService` does it for each conversation that a window follows.
 
 | Service | Asks | Gets back |
 |---|---|---|
 | `settings.SettingsFiles` | follow the files with settings and keys, change entries of one, replace its text | the text of a file, also when another program wrote it, or why a change failed |
-| `miso_text.shared.project.ProjectReader` | open a project folder, list and read in it, the names of its files. It only reads | entries, texts, names, or why not |
-| `miso_text.shared.project.ProjectWriter` | save, rename and make in it, put something back from the Trash | saved, moved, made, restored, or why not |
-| `miso_text.shared.project.Trash` | delete in it, into the Trash | trashed, or why not |
-| `miso_text.shared.project.Recents` | the projects opened last, and take one off the list | the list |
-| `miso_text.shared.project.Inbox` | everything that the four above answer, and what other programs change, once a turn | |
+| `miso_text.protocol.project.ProjectReader` | open a project folder, list and read in it, the names of its files. It only reads | entries, texts, names, or why not |
+| `miso_text.protocol.project.ProjectWriter` | save, rename and make in it, put something back from the Trash | saved, moved, made, restored, or why not |
+| `miso_text.protocol.project.Trash` | delete in it, into the Trash | trashed, or why not |
+| `miso_text.protocol.project.Recents` | the projects opened last, and take one off the list | the list |
+| `miso_text.protocol.project.Inbox` | everything that the four above answer, and what other programs change, once a turn | |
 | `miso_text.protocol.definitions.Definitions` | read a project's code, what a name in it means, where it is used | the locations, and whether it can only be those |
 | `miso_text.protocol.search.ProjectSearch` | find words in all files of a project, stop | the matches, file by file, what was left out, and that files have changed since |
 | `shell.Shell` | start a program in a terminal, type into it, close it, for shells that end with their app | what it writes, and its end |
