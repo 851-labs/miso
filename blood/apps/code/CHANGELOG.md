@@ -1,5 +1,9 @@
 # Changelog of Miso Code
 
+## Unreleased
+
+- Fixed: a damaged image stayed an empty gray box in older chats, in your own messages and when its file broke later. Now it says “Damaged Image” everywhere, and one whose file is gone shows the symbol of a missing image. When the file is back, the image shows once you open the chat again.
+
 ## 0.7.0 · 2026-12-31
 
 - Google’s Antigravity and xAI’s Grok are harnesses now, beside Claude Code, Codex and OpenCode. Install the command line program, `agy` or `grok`, and sign in there with `agy login` or `grok login`: then it is in the model picker with its models and efforts. Chats can be stopped, rewound, forked and continued, and take messages while the agent works. Like the others, they work without asking whether they may run something.

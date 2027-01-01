@@ -1,6 +1,8 @@
 // Named pictures: painted off the main thread or by a shader, kept while something shows them, and drawn as
 // images. `View.picture` asks for each one in every frame; see `ui_pictures.h` for who paints.
 
+#include <errno.h>
+#include <sys/stat.h>
 #include "ui_pictures.h"
 
 #define PICTURE_BYTES (96u * 1024u * 1024u)
@@ -76,6 +78,8 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
     NSString *name;
     /// Somebody was asked to paint it.
     bool asked;
+    /// The number of `line`, and the last frame that wanted this picture.
+    uint32_t same, wanted_in;
 }
 @end
 @implementation UiPicture
@@ -87,6 +91,8 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
     NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pipelines;
     /// By the number that the pictures of one thing share. The pictures keep them.
     NSMapTable<NSNumber *, UiPictureLine *> *lines;
+    /// The lines whose picture could not be drawn when that was last tried.
+    NSMutableSet<NSNumber *> *failed;
     dispatch_queue_t queue, arrivals;
     uint64_t frame;
     _Atomic uint64_t bytes;
@@ -102,6 +108,7 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
         all = [NSMutableDictionary dictionary];
         pipelines = [NSMutableDictionary dictionary];
         lines = [NSMapTable strongToWeakObjectsMapTable];
+        failed = [NSMutableSet set];
         arrivals = dispatch_queue_create("blood.ui.pictures.arrivals", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         queue = dispatch_queue_create("blood.ui.pictures", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     }
@@ -233,15 +240,28 @@ static CGContextRef picture_file(const char *path, uint32_t w, uint32_t h, bool 
 
 static bool picture_is_p3(CGContextRef c) { return CGColorSpaceIsWideGamutRGB(CGBitmapContextGetColorSpace(c)); }
 
-/// A bitmap with the picture `text` in it, or NULL if nothing paints it.
-static CGContextRef picture_bitmap(const char *text, uint32_t w, uint32_t h, bool fits) {
-    if (strncmp(text, "file:", 5) == 0) return picture_file(text + 5, w, h, fits);
-    UiPicturePainter paint = NULL;
+static bool picture_is_file(const char *text) { return strncmp(text, "file:", 5) == 0; }
+
+static UiPicturePainter picture_painter(const char *text) {
     size_t painters = 0;
     const UiPainterOffer *all = ui_offers("ui_painters", sizeof *all, &painters);
-    for (size_t i = 0; i < painters && !paint; i++) {
-        if (strncmp(text, all[i].prefix, strlen(all[i].prefix)) == 0) paint = all[i].paint;
+    for (size_t i = 0; i < painters; i++) {
+        if (strncmp(text, all[i].prefix, strlen(all[i].prefix)) == 0) return all[i].paint;
     }
+    return NULL;
+}
+
+/// Why there is no bitmap of `text`, or 0 if nobody paints such pictures.
+static uint32_t picture_failure(const char *text) {
+    if (!picture_is_file(text)) return picture_painter(text) ? UI_PICTURE_UNREADABLE : 0u;
+    struct stat there;
+    return stat(text + 5, &there) != 0 && (errno == ENOENT || errno == ENOTDIR) ? UI_PICTURE_MISSING : UI_PICTURE_UNREADABLE;
+}
+
+/// A bitmap with the picture `text` in it, or NULL if nothing paints it.
+static CGContextRef picture_bitmap(const char *text, uint32_t w, uint32_t h, bool fits) {
+    if (picture_is_file(text)) return picture_file(text + 5, w, h, fits);
+    UiPicturePainter paint = picture_painter(text);
     if (!paint) return NULL;
     CGContextRef c = picture_context(w, h, false);
     if (!c) return NULL;
@@ -274,11 +294,20 @@ static void picture_paint(UiMetal *m, UiPicture *p) {
     }
     CGContextRef c = picture_bitmap(p->name.UTF8String, p->width, p->height, p->fits);
     id<MTLTexture> texture = c ? picture_upload(m->device, c) : nil;
+    uint32_t failure = c || p->same == 0u ? 0u : picture_failure(p->name.UTF8String);
+    bool is_news = failure != 0u;
     @synchronized(m->pictures) {
         if (texture) p->pixels = picture_pixels(m->pictures, texture, picture_is_p3(c));
         picture_offer(p);
+        NSNumber *line = @(p->same);
+        if (failure) [m->pictures->failed addObject:line];
+        else if (texture && [m->pictures->failed containsObject:line]) {
+            [m->pictures->failed removeObject:line];
+            is_news = true;
+        }
     }
     CGContextRelease(c);
+    if (is_news && m->picture_told) m->picture_told(m->picture_host, p->same, failure);
 }
 
 static void picture_compile(UiMetal *m, int shader) {
@@ -337,6 +366,7 @@ static void picture_want(UiMetal *m, const uint8_t *bytes, uint32_t len) {
         p->until = until;
         p->fits = (how & PICTURE_FITS) != 0;
         p->name = name;
+        p->same = same;
         if (same != 0) {
             p->line = [all->lines objectForKey:@(same)];
             if (!p->line) {
@@ -357,7 +387,11 @@ static void picture_want(UiMetal *m, const uint8_t *bytes, uint32_t len) {
         pictures_trim(all);
         int shader = p->shader;
         if (shader >= 0 && !all->pipelines[@(shader)]) picture_later(m, ^{ if (!m->pictures->pipelines[@(shader)]) picture_compile(m, shader); });
+    } else if (m->frame_ix - p->wanted_in > 1u && picture_is_file(name.UTF8String) && [all->failed containsObject:@(same)]) {
+        // The file may be there again, now that the picture comes back into sight.
+        p->asked = false;
     }
+    p->wanted_in = m->frame_ix;
     p->frame = all->frame;
     p->hold = (how & PICTURE_HOLD) != 0;
     p->fades = (how & PICTURE_FADES) != 0;
