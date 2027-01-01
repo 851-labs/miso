@@ -1,0 +1,67 @@
+/// A harness sends one HTTP request on each connection, sometimes in many pieces.
+namespace tools.model_server
+
+priv const READ_BYTES: u64 = 65_536
+priv const MAX_REQUEST_BYTES: u64 = 67_108_864
+priv const SEPARATOR: str = "\r\n\r\n"
+
+struct HttpRequest { method: str, path: str, body: str }
+priv struct RequestHead { method: str, path: str, start: u64, end: u64 }
+
+/// Keep the offsets in bytes. A message can contain multibyte text.
+priv fn parse_head(said: std.bytes.Bytes, end: u64) -> Option<RequestHead> {
+    let start = end + SEPARATOR.len()
+    if start > MAX_REQUEST_BYTES { return .None }
+    let head = std.text.from_utf8_lossy(said.view_range(0, end))
+    let words = std.text.split_whitespace(head[0..head.find("\r\n") ?? head.len()])
+    if words.len() < 2 { return .None }
+    let size: u64 = 0
+    for line in std.text.lines(std.text.lower(head)) {
+        let length = line.strip_prefix("content-length:") ?? continue
+        size = std.num.parse_u64_radix(length.trim(), 10) ?? return .None
+        if size > MAX_REQUEST_BYTES - start { return .None }
+    }
+    .Some(RequestHead { method: words[0].clone(), path: words[1].clone(), start, end: start + size })
+}
+
+priv fn RequestHead.request(h: RequestHead, said: std.bytes.Bytes) -> Option<HttpRequest> {
+    if said.len() < h.end { return .None }
+    let body = std.text.from_utf8_lossy(said.view_range(h.start, h.end))
+    .Some(HttpRequest { method: h.method.clone(), path: h.path.clone(), body })
+}
+
+fn read_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net } {
+    let said = std.bytes.Bytes.new()
+    let separator = std.bytes.of_str(SEPARATOR)
+    let head: Option<RequestHead> = .None
+    loop {
+        // The last three bytes can start a separator that ends in the next piece.
+        let from = said.len().saturating_sub(SEPARATOR.len() - 1)
+        let n = std.sys.Net.recv_upto(fd, mut said, READ_BYTES) ?? return .None
+        if n == 0 || said.len() > MAX_REQUEST_BYTES { return .None }
+        if head is .None {
+            let end = std.bytes.find(said, from, said.len(), separator)
+            if end >= said.len() { continue }
+            head = parse_head(said, end)
+            if head is .None { return .None }
+        }
+        if head is .Some(h) && said.len() >= h.end { return h.request(said) }
+    }
+}
+
+test "a request is whole once its body is there" {
+    let said = std.bytes.Bytes.new()
+    said.push_str("POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 4")
+    let head = parse_head(said, said.len()) ?? { assert false; return }
+    said.push_str("\r\n\r\nAé")
+    assert head.request(said) is .None
+    said.push_str("B")
+    assert head.request(said) is .Some(request) && request.path == "/v1/messages" && request.body == "AéB"
+}
+test "a malformed or excessive length is refused before waiting for the body" {
+    for length in ["missing", "18446744073709551615", "$MAX_REQUEST_BYTES"] {
+        let said = std.bytes.Bytes.new()
+        said.push_str("POST / HTTP/1.1\r\ncontent-length: $length")
+        assert parse_head(said, said.len()) is .None
+    }
+}
