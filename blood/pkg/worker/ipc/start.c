@@ -27,7 +27,7 @@ static bool prepare(int fd) {
 
 // `words` are the program and what it gets, with a 0 after each. Gives the process, and in `end` our end of a socket
 // that is the other program's input and output. Its errors go where ours do. Otherwise it is a number of errno.h below 0.
-int32_t remote_start(const uint8_t *words, uint64_t len, int32_t *end, uint64_t ends) {
+int32_t worker_ipc_start(const uint8_t *words, uint64_t len, int32_t *end, uint64_t ends) {
     if (len == 0 || words[len - 1] != 0 || ends < 1) return -EINVAL;
     uint64_t count = 0;
     for (uint64_t i = 0; i < len; i++) count += words[i] == 0;
@@ -68,7 +68,7 @@ int32_t remote_start(const uint8_t *words, uint64_t len, int32_t *end, uint64_t 
 }
 
 // Waits so many milliseconds at most for the end of a program that was started here.
-bool remote_wait_for_exit(int32_t pid, uint64_t timeout_ms) {
+bool worker_ipc_wait_for_exit(int32_t pid, uint64_t timeout_ms) {
     for (uint64_t ms = 0;; ms += 5) {
         pid_t it = waitpid(pid, NULL, WNOHANG);
         if (it == pid || (it < 0 && errno != EINTR)) return true;
@@ -79,7 +79,7 @@ bool remote_wait_for_exit(int32_t pid, uint64_t timeout_ms) {
 
 // The socket that this program was started with, or -1. What the program prints goes to its errors from now on, so
 // that nothing gets in between.
-int32_t remote_inherited_fd(void) {
+int32_t worker_ipc_inherited_fd(void) {
     int kind = 0;
     socklen_t len = sizeof kind;
     if (getsockopt(STDIN_FILENO, SOL_SOCKET, SO_TYPE, &kind, &len) != 0 || kind != SOCK_STREAM) return -1;
