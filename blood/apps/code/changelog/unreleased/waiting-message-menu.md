@@ -1,0 +1,1 @@
+- Choosing Remove, Edit, Send Now, or Move from a waiting message’s menu after switching chats no longer changes a message in the new chat.

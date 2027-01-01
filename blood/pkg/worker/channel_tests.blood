@@ -34,26 +34,26 @@ priv fn both_ends() -> (ClientEndState<Job, Event>, WorkerEnd<Job, Event>) fails
 test "a full queue refuses at once, and what must arrive waits in its order" {
     let (near, far) = both_ends()?
     for i in 0..MAX_QUEUED_JOBS { near.asks(i) }
-    assert near.take_events_if({ _ => true }).is_empty()
+    assert near.take_batch().1.is_empty()
     near.says(1, 1)
     near.says(2, 2)
     near.says(1, 3)
     near.asks(MAX_QUEUED_JOBS)
-    assert [e.words() for e in near.take_events_if({ _ => true })] == ["refused $MAX_QUEUED_JOBS"]
+    assert [e.words() for e in near.take_batch().1] == ["refused $MAX_QUEUED_JOBS"]
     // With one place free the older word goes first, and nothing overtakes the other.
     assert far.next() is .Some(.Ask(0))
     near.asks(MAX_QUEUED_JOBS + 1)
-    assert [e.words() for e in near.take_events_if({ _ => true })] == ["refused ${MAX_QUEUED_JOBS + 1}"]
+    assert [e.words() for e in near.take_batch().1] == ["refused ${MAX_QUEUED_JOBS + 1}"]
     for i in 1..MAX_QUEUED_JOBS { assert far.next() is .Some(.Ask(n)) && n == i }
-    // The app's next look at the answers sends the rest.
-    assert near.take_events_if({ _ => true }).is_empty()
+    // Looking for answers does not disturb what is still waiting.
+    assert near.take_batch().1.is_empty()
     near.asks(7)
     let rest: Vec<str> = []
     while far.try_next() is .Some(job) { rest.push(job.words()) }
     assert rest == ["say 2 2", "say 1 3", "ask 7"]
     WorkerEnd.release<Job, Event>(move far)
     near.asks(8)
-    assert [e.words() for e in near.take_events_if({ _ => true })] == ["refused 8"]
+    assert [e.words() for e in near.take_batch().1] == ["refused 8"]
     ClientEndState.release<Job, Event>(move near)
 }
 
@@ -73,7 +73,7 @@ test "news that the app hasn’t heard join the newer ones, and answers stay" {
                 if i == 2 { l.post(.Done(2)) }
             }
         }
-        assert [e.words() for e in near.take_events_if({ _ => true })] == ["done 1", "done 2", "news 1234"]
+        assert [e.words() for e in near.take_batch().1] == ["done 1", "done 2", "news 1234"]
         release_state<u64, Event>(move shared)
         JobReceiver.release<Job, Event>(move jobs)
         ClientEndState.release<Job, Event>(move near)
@@ -92,7 +92,7 @@ test "a timed out flush restores the unread count even before the worker answers
             // The late answer cannot satisfy the next flush.
             jobs.mark_flushed(round)
         }
-        assert [e.words() for e in near.take_events_if({ _ => true })] == ["done 1"]
+        assert [e.words() for e in near.take_batch().1] == ["done 1"]
         release_state<u64, Event>(move shared)
         JobReceiver.release<Job, Event>(move jobs)
         ClientEndState.release<Job, Event>(move near)
@@ -130,7 +130,7 @@ priv fn serve(worker_end: std.sync.Channel<WorkerEnd<Job, Event>>, gate: std.syn
         }
         let answers = [0u64 for _ in 0..all]
         let (news, refused): (u64, u64) = (0, 0)
-        for e in near.take_events_if({ _ => true }) {
+        for e in near.take_batch().1 {
             match e {
                 .Done(i) => answers[i] += 1
                 .Refused(i) => {
@@ -143,5 +143,36 @@ priv fn serve(worker_end: std.sync.Channel<WorkerEnd<Job, Event>>, gate: std.syn
         assert news == 1 && refused >= 5 && answers.all({ n => n == 1 })
         ClientEndState.release<Job, Event>(move near)
         close_worker_end<Job, Event>(move worker_end)
+    }
+}
+
+test "a silent worker reaches overflow without waiting for the app to wake" {
+    let (near, far) = both_ends()?
+    for i in 0..MAX_QUEUED_JOBS { near.asks(i) }
+    near.says(1, 1)
+    near.says(2, 2)
+    near.says(1, 3)
+    for i in 0..MAX_QUEUED_JOBS { assert far.try_next() is .Some(.Ask(n)) && n == i }
+    assert far.try_next() is .Some(.Say { kind: 2, n: 2 })
+    assert far.next_within(0) is .Job(.Say { kind: 1, n: 3 })
+    assert far.try_next() is .None
+    WorkerEnd.release<Job, Event>(move far)
+    ClientEndState.release<Job, Event>(move near)
+}
+
+test "a batch takes the events and the flush that covers them in one turn" {
+    provide { Wake.Silent } {
+        let (near, far) = both_ends()?
+        far.post(.Done(1))
+        far.post(.News(2))
+        far.post(.Done(3))
+        far.mark_flushed(7)
+        assert [e.words() for e in near.take_events_if({ e => e is .News(_) })] == ["news 2"]
+        let (flush_id, events) = near.take_batch()
+        assert flush_id == 7 && [e.words() for e in events] == ["done 1", "done 3"]
+        let (last, rest) = near.take_batch()
+        assert last == 7 && rest.is_empty()
+        WorkerEnd.release<Job, Event>(move far)
+        ClientEndState.release<Job, Event>(move near)
     }
 }
