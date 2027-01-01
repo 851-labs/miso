@@ -26,13 +26,13 @@ A package in the folder of an app is for that app alone. When a second one needs
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files. The branch and pulling are `apps/text/features/git` |
 | Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
-| What a feature does and how it is built | The `README.md` in its folder. In `apps/text/features`: Search, Definitions, Terminal, Git with the branch and pulling, and Breadcrumbs, the path over a file. In Miso Code: Browser and Terminal in `apps/code/client/inspector` |
+| The features | In `apps/text/features`: Search, Definitions, Terminal, Git with the branch and pulling, and Breadcrumbs, the path over a file. In Miso Code: Browser and Terminal in `apps/code/client/inspector` |
 | Which features an app has, and what one can give the window or ask of it | “Features” below. What they ask is done in `apps/text/client/flows/feature_requests.blood` and in `apps/code/client/inspector/feature_requests.blood` |
 | The pages of the sidebar of Miso Text | `apps/text/client/sidebar.blood` |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open |
 | What is in a folder of a project in Miso Text, as rows | `apps/text/client/folder_listing`, for the explorer and for the menus of the path |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
-| The settings of Miso Code: what each of them does, every page and their window | `apps/code/client/settings`, which has a `README.md` |
+| The settings of Miso Code: what each of them does, every page and their window | `apps/code/client/settings` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/protocol/chats` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/protocol/files`, answered in `apps/code/server/file_requests` |
 | What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/turns/changes.blood` asks it around each turn, and `apps/code/server/file_requests/change_requests.blood` when a window does |
@@ -114,7 +114,7 @@ Packages in `pkg` are for all of them. Tests may use any package of their own ap
 
 ## Features
 
-A feature is something that a person would name and that the app could go without: take it out, and all the rest still works. Only Miso Text and Miso Code have features. In Miso Text each has one folder, `apps/text/features/NAME`. In Miso Code they are the kinds of tabs in the inspector, Terminal and Browser, and so in `apps/code/client/inspector/NAME` beside its other parts. Each has a `README.md`, which says what it does, where it meets the app and how to work on it.
+A feature is something that a person would name and that the app could go without: take it out, and all the rest still works. Only Miso Text and Miso Code have features. In Miso Text each has one folder, `apps/text/features/NAME`. In Miso Code they are the kinds of tabs in the inspector, Terminal and Browser, and so in `apps/code/client/inspector/NAME` beside its other parts. The first lines of its `package.blood` say what it does.
 
 **It stays in the window,** as a part in `apps/APP/client`, if one of these is true:
 
@@ -220,7 +220,7 @@ A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b
 4. **The window:** the package in `apps/APP/client/package.blood`, and in `features.blood` a field in `Features` and a case in `FeatureMsg`, `FeatureCommand` and whichever else of its enums fits. `./b check` then names each `match` that misses it. It doesn’t notice what is missing in a list or a row of calls, without which the feature compiles and does nothing. In Miso Text they are `feature_commands`, `Features.update` and `take_feature_message`. `./b style` names the commands that are missing there, and each function of the feature that asks a server or has to do with `contributions`. Look yourself for whatever else it gives the window, such as something to keep for the next start.
 5. **The server and the mock:** the service in `FeatureServices`, which `Features.update` and `take_feature_message` need. `./b check` then names each place that has to provide it: `apps/text/main.blood`, once for the samples and once for the real app, and the tests that open a whole window. The mock’s world is in `apps/text/samples.blood`. The real one needs its channel, its task and its program in `main.blood`, where the programs go by their place in a list, a `Role` in `apps/text/server/main.blood`, and the packages in the `package.blood` beside both.
 6. **In the whole window:** `apps/APP/client/tests/NAME_tests.blood`, for the keyboard, the menus and what the window does for it. Then try it with `./b APP --samples`, and with its real server on a folder that you made for this, as “Without a window” in [TOOLS.md](TOOLS.md) shows. If it has a look of its own, add a `Picture` in `apps/text/pictures.blood`.
-7. **The words:** its `README.md`, in the order of the one of Search and with its commands in a block of `sh`, so that `./b style` checks them, its name under “Find it” on this page, its service and its process in [SERVICES.md](SERVICES.md), and a line in the changelog of the app.
+7. **The words:** its name under “Find it” on this page, its service and its process in [SERVICES.md](SERVICES.md), and a line in the changelog of the app.
 8. `./b check`, `./b style`, and the tests of steps 2, 3 and 6.
 
 ### A feature of Miso Code
