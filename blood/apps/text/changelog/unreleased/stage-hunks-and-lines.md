@@ -1,0 +1,1 @@
+- In the changes of a file, “Stage Hunk”, “Unstage Hunk” and “Discard Hunk” show on the change under the pointer. With lines selected they are about those, as “Stage Selected Lines” and so on, also in the context menu. A discard asks first, and the old file goes to the Trash. If the file changes while the menu is open, nothing happens.

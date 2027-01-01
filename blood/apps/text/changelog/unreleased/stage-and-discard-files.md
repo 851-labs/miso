@@ -1,0 +1,1 @@
+- Stage, unstage and discard changes in “Source Control”: with the buttons that show on a row under the pointer, those of “Changes” and “Staged Changes” for all files in them, the menu of a row, or the Space bar. It works for several selected files too. Discard asks first, and what was on the disk goes to the Trash. The panel that finds commands has them for the open file.

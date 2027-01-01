@@ -1,0 +1,1 @@
+- New: “Show File History” in the menu of a file or its tab lists the commits that changed it, also from before it was renamed. A click on one shows what it did to the file, and the arrow or Escape leads back.

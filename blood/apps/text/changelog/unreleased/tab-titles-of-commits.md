@@ -1,0 +1,1 @@
+- The tab with the changes of a file in a commit or stash keeps the name of the file readable when it gets narrow. The commit goes first.

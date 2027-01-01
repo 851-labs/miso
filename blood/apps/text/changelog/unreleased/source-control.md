@@ -1,0 +1,1 @@
+- New: “Source Control” in the sidebar shows what differs from the last commit: merge conflicts, staged changes and changes, each file with its letter. A click shows what changed in the file, and a double-click keeps that tab. Control-Shift-G goes there.
