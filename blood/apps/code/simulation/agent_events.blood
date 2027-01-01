@@ -1,0 +1,75 @@
+/// Run the scripted agent steps as the caller advances time.
+namespace miso_code.simulation
+
+/// How long an agent takes to notice what it is told while it works.
+priv const STEER_DELAY_MS: u64 = 600
+
+priv struct ScheduledEvent {
+    due_ms: u64
+    chat: miso_code.protocol.chats.ChatId
+    turn: str = ""
+    event: miso_code.protocol.chats.Event
+}
+
+/// Advance to elapsed time in milliseconds. Older timestamps cannot rewind the simulation.
+pub fn Server.advance_to(mut w: Server, ms: u64) {
+    w.now_ms = std.num.max(w.now_ms, ms)
+    w.finish_checkouts()
+    w.process_chat_commands()
+    while !w.scheduled.is_empty() && w.scheduled[0].due_ms <= w.now_ms {
+        let ScheduledEvent { chat, turn, event, due_ms: at } = (try w.scheduled.remove(0)).ok() ?? return
+        if event is .Finished { w.chats.set_session_point(chat, turn, turn) }
+        w.chats.apply_event(chat, move event, SAMPLE_NOW_SECONDS + at / 1000)
+        w.process_chat_commands()
+    }
+}
+/// The agents begin with the commands that the chats have for them.
+fn Server.process_chat_commands(mut w: Server) {
+    for command in w.chats.take_commands() {
+        match command {
+            .Start { chat, turn, message, .. } => {
+                let at = w.now_ms
+                let steps = if message.text == PROMPT_FOR_UPDATES { sample_turn_with_updates() }
+                    else if message.text == PROMPT_FOR_QUESTION { sample_turn_with_question() }
+                    else if message.text == PROMPT_FOR_WAITING_QUESTION { sample_turn_with_waiting_question() }
+                    else if miso_code.protocol.chats.is_compact_command(message.text) { sample_compaction() }
+                    else { sample_turn() }
+                for step in steps {
+                    at += step.after
+                    w.scheduled.push(
+                        ScheduledEvent { due_ms: at, chat: chat.clone(), turn: turn.clone(), event: step.event.clone() }
+                    )
+                }
+                w.scheduled.sort_by { a, b => a.due_ms.cmp(b.due_ms) }
+            }
+            .CheckOut { request_id, chat, .. } => w.git.add_checkout(w.now_ms, request_id, chat)
+            // No server was there before.
+            .Resume { .. } => {}
+            .Stop(chat) | .Delete { chat, .. } => w.scheduled.retain { d => d.chat != chat }
+            .Follow { .. } => {}
+            .StopBackgroundTask { chat, task } => if w.chats.chats().find_index({ c => c.id == chat }) is .Some(i) {
+                w.chats.set_background_tasks(
+                    chat, [t.clone() for t in w.chats.chats()[i].background_tasks if t.id != task]
+                )
+            }
+        }
+    }
+    for chat in w.chats.chats() {
+        for message in w.chats.take_steer_messages(chat.id) {
+            // Before the next thing that it does, and after what it was told earlier.
+            let i = w.scheduled.find_index({ d => d.chat == chat.id && !(d.event is .SteerAccepted(_)) }) ?? break
+            let due = w.scheduled[i].due_ms
+            let at = std.num.min(w.now_ms + STEER_DELAY_MS, due.saturating_sub(1))
+            // What it waited for is there.
+            if message.message.question is .Some(_) {
+                w.advance_chat_events(chat.id, due.saturating_sub(at + STEER_DELAY_MS))
+            }
+            w.scheduled.push(ScheduledEvent { due_ms: at, chat: chat.id.clone(), event: .SteerAccepted(message.id) })
+        }
+        w.scheduled.sort_by { a, b => a.due_ms.cmp(b.due_ms) }
+    }
+}
+/// What is to come in this chat comes that much earlier.
+priv fn Server.advance_chat_events(mut w: Server, chat: miso_code.protocol.chats.ChatId, by_ms: u64) {
+    for i in 0..w.scheduled.len() { if w.scheduled[i].chat == chat { w.scheduled[i].due_ms -= by_ms } }
+}

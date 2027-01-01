@@ -1,0 +1,1 @@
+- Holding the shortcut for Next Chat or Previous Chat goes through the chats smoothly and round without an end, where the window used to stand still half faded, and the sidebar scrolls along

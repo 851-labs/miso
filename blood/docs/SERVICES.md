@@ -27,7 +27,7 @@ Split a service when one caller should be able to do something another caller ca
 
 The [in-memory layer](../pkg/settings/memory.blood) implements the writer and feed. It has no background work to flush. A test lends the layer a `Mutex<SettingsWorld>` so it can inspect the saved text or simulate an external edit. Each example starts with its own world. When nobody needs the state back, move it into the layer and let the layer own the mutex, as `NativeSettingsFiles` does with its `SettingsClient`.
 
-Read the [settings contract test](../pkg/settings/contract_tests.blood) alongside its [disk counterpart](../pkg/settings/files/live_tests.blood). Both call `assert_files_contract`. The last argument tells the test how to wait for a reply. In memory the answer is already there.
+Read the [settings contract test](../pkg/settings/contract_tests.blood) alongside its [disk counterpart](../pkg/settings/files/live_tests.blood). Both call [`assert_files_contract`](../pkg/settings/contract.blood). The last argument tells the test how to wait for a reply. In memory the answer is already there.
 
 ## Place the implementation
 
@@ -40,9 +40,17 @@ Start with a file beside the contract. Add a package when a caller can then avoi
 | A caller that supplies the answers itself | [`shell.ScriptedShell`](../pkg/shell/scripted_shell.blood) records requests and lets the caller push events |
 | A platform or process dependency | [`shell/processes`](../pkg/shell/processes/) starts local programs, [`web_view/webkit`](../pkg/web_view/webkit/) hosts web views |
 | A connection to another program | [`apps/text/client/connection`](../apps/text/client/connection/) talks to [`apps/text/server`](../apps/text/server/) |
-| Examples that need a believable world | [`apps/code/samples`](../apps/code/samples/) lets a gallery advance time and play out a chat |
+| Examples that need a believable world | [`apps/code/simulation`](../apps/code/simulation/) lets a gallery advance time and play out a chat |
 
-Name implementations for what they do. Add a second one when a caller needs it. A fake used by one test belongs in the same file as that test. Keep gallery scenarios in `samples`. Install native layers where an app or worker starts and substitutes where a test or sample starts. Keep the choice out of the feature.
+Name implementations for what they do. Add a second one when a caller needs it. A fake used by one test belongs in the same file as that test. Keep scripted scenarios in the app’s `simulation` package. Install native layers where an app or worker starts and substitutes where a test or sample starts. Keep the choice out of the feature.
+
+## Simulate an app
+
+Use `InMemory` for a service that remembers changes, `Scripted` when the caller supplies the replies, and `Simulated` when a clock or several services drive a scenario together. Keep static input data in fixtures beside the tests that need it.
+
+In Code, [startup](../apps/code/startup/demo.blood) owns one [simulation.Server](../apps/code/simulation/server.blood). [SimulatedChats](../apps/code/simulation/chat_service.blood), [SimulatedFiles](../apps/code/simulation/files.blood), [SimulatedAgentSettings](../apps/code/simulation/agent_settings.blood) and [SimulatedShells](../apps/code/simulation/shells.blood) borrow the same state. A test provides only the layers it uses. The file service sends replies through the chat inbox, just as it does over a connection.
+
+Use `@sealed` when callers need to inspect a value but construction must establish an invariant. For example, even an empty simulated server registers a client. Leave a service open when another package supplies its implementation.
 
 ## Deliver replies once
 
@@ -58,7 +66,7 @@ A menu choice can arrive late too. Capture the owner when building the menu. In 
 ## Test the promises
 
 - Test decisions directly with values. Include boundaries such as a deadline, a second edit before the first answer, and a project switch.
-- Run the same contract against implementations that promise the same behavior. Compare typed results, request IDs and state after failure. For example, replacing settings with stale expected text must produce `ChangedOnDisk` and leave the newer file intact. See the [settings contract](../pkg/settings/contract_tests.blood) and [project contract](../apps/text/protocol/project/samples/contract_tests.blood).
+- Run the same contract against implementations that promise the same behavior. Compare typed results, request IDs and state after failure. For example, replacing settings with stale expected text must produce `ChangedOnDisk` and leave the newer file intact. See the [settings contract](../pkg/settings/contract.blood) and [project contract](../apps/text/protocol/project/samples/contract.blood).
 - Reuse the production request type when a test delays replies. The [delayed project](../apps/text/client/tests/delayed_project_tests.blood) holds the actual requests and lets a test choose when to deliver the next one.
 - Keep implementation details in separate tests. A scripted shell can test how a window handles an exit. A test of process termination needs a real process and `@tag("live")`. The tag follows the resources a test uses, regardless of its folder. Run `./b test pkg/settings` for ordinary tests and `./b test pkg/settings --live` for the disk tests.
 
