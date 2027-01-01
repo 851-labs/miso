@@ -1,0 +1,87 @@
+/// Ending a program that a person doesn't want to wait for, with all that it started.
+namespace safe_git.live
+
+priv const SIGTERM: i32 = 15
+priv const SIGKILL: i32 = 9
+/// Git takes back its locks within a moment. A hook may need some time for its own files.
+priv const STOP_TIMEOUT_NS: u64 = 2_000_000_000
+
+/// Asks it to end, so that git removes its lock files. What is left of it after that is killed. Some programs have a
+/// process group of their own, so the group of git isn't all.
+fn stop_process(move child: std.sys.IoChild) needs { std.sys.Process, std.sys.Clock } {
+    let pid = child.pid().to_u64()
+    let started = descendants(process_parents(), pid)
+    // Git first, before it takes the end of a hook for its answer.
+    if pid > 1 { send_signal(pid, SIGTERM) }
+    for p in started { send_signal(p, SIGTERM) }
+    let from_ns = std.sys.Clock.now()
+    let has_ended = pid <= 1
+    while std.sys.Clock.now() - from_ns < STOP_TIMEOUT_NS {
+        // An error says that nobody can wait for it any more.
+        if !has_ended { has_ended = !((try child.wait_within(CANCEL_CHECK_NS)) is .Ok(.None)) }
+        if has_ended && !started.any({ p => is_running(p) }) { break }
+        if has_ended { std.sys.Clock.sleep(std.time.nanos(CANCEL_CHECK_NS)) }
+    }
+    let left = started.filter { p => is_running(p) }
+    if !left.is_empty() || !has_ended {
+        // They may have started more since.
+        let all = process_parents()
+        let parents = left.clone()
+        if !has_ended { parents.push(pid) }
+        for p in parents {
+            for late in descendants(all, p) { if !left.contains(late) { left.push(late) } }
+        }
+    }
+    for p in left { send_signal(p, SIGKILL) }
+    // This kills the rest of the group.
+    std.sys.IoChild.abort(move child)
+    // A killed one is there for another moment, and still has its files.
+    let killed_ns = std.sys.Clock.now()
+    while left.any({ p => is_running(p) }) && std.sys.Clock.now() - killed_ns < STOP_TIMEOUT_NS {
+        std.sys.Clock.sleep(std.time.nanos(CANCEL_CHECK_NS))
+    }
+}
+priv fn send_signal(pid: u64, signal: i32) needs { std.sys.Process } {
+    // It may have ended by itself.
+    let _ = try std.sys.Process.kill(pid, signal)
+}
+priv fn is_running(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)) is .Ok(_) }
+
+/// Each process with the one that started it.
+priv fn process_parents() -> Vec<(u64, u64)> needs { std.sys.Process } {
+    let command = std.sys.command("/bin/ps")
+    command.args = ["-ax", "-o", "pid=,ppid="]
+    command.timeout_ns = STOP_TIMEOUT_NS
+    // Without a list the group of git is ended all the same.
+    let said = match try std.sys.Process.run_status(command) { .Ok(out) => out.stdout, .Err(_) => "" }
+    parse_parents(said)
+}
+priv fn parse_parents(said: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for line in said.split("\n") {
+        let words = [word.clone() for word in line.split(" ") if !word.is_empty()]
+        if words.len() != 2 { continue }
+        let pid = std.num.parse_u64(words[0]) ?? continue
+        let parent = std.num.parse_u64(words[1]) ?? continue
+        out.push((pid, parent))
+    }
+    out
+}
+/// All that `pid` started, and what those did.
+priv fn descendants(all: Vec<(u64, u64)>, pid: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if pid <= 1 { return out }
+    let i: u64 = 0
+    let parent = pid
+    loop {
+        for (one, its_parent) in all { if its_parent == parent && one > 1 && !out.contains(one) { out.push(one) } }
+        if i >= out.len() { return out }
+        parent = out[i]
+        i += 1
+    }
+}
+
+test "what a process started is found, and nothing else" {
+    let all = parse_parents("    1     0\n  10     1\n 11  10\n 12 11\n 13 1\nno\n 14 10\n")
+    assert descendants(all, 10) == [11, 14, 12] && descendants(all, 12).is_empty() && descendants(all, 1).is_empty()
+}

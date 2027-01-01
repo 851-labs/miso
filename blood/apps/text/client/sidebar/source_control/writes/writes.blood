@@ -2,12 +2,26 @@
 /// failed.
 namespace miso_text.client.sidebar.source_control
 
-struct RunningWrite { request_id: core.RequestId, body: miso_text.protocol.source_control.RequestBody }
+struct RunningWrite {
+    request_id: core.RequestId
+    body: miso_text.protocol.source_control.RequestBody
+    /// It takes long enough to offer a button for it.
+    can_stop: bool = false
+    is_stopping: bool = false
+}
 
 fn ChangesPage.queue_write(mut page: ChangesPage, move body: miso_text.protocol.source_control.RequestBody) {
     page.queued_writes.push(move body)
 }
-fn ChangesPage.send_writes(mut page: ChangesPage) needs { miso_text.protocol.source_control.RepositoryWriter } {
+/// Most commits are there sooner, and a button that only flashes would distract.
+priv const STOP_DELAY_MS: i64 = 500
+
+fn ChangesPage.send_writes(
+    mut page: ChangesPage, mut cmds: ui.Cmds<Msg>
+) needs { miso_text.protocol.source_control.RepositoryWriter } {
+    for id in std.mem.replace(mut page.writes_to_stop, []) {
+        miso_text.protocol.source_control.RepositoryWriter.stop_write(id)
+    }
     for body in std.mem.replace(mut page.queued_writes, []) {
         let request_id = match body {
             .Stage { root, files } => miso_text.protocol.source_control.RepositoryWriter.stage(root, files)
@@ -31,10 +45,28 @@ fn ChangesPage.send_writes(mut page: ChangesPage) needs { miso_text.protocol.sou
                 miso_text.protocol.source_control.RepositoryWriter.fetch(root, is_automatic)
             }
             .ReadStatus { .. } | .ReadVersions { .. } | .ReadLastMessage { .. } | .ReadCommits { .. }
-            | .ReadCommitFiles { .. } | .ReadBranches { .. } | .ReadStashes { .. } | .Stop => continue
+            | .ReadCommitFiles { .. } | .ReadBranches { .. } | .ReadStashes { .. }
+            | .StopWrite { .. } | .Stop => continue
         }
+        if body is .Commit { .. } | .Push { .. } { cmds.after(std.time.millis(STOP_DELAY_MS), .OfferStop(request_id)) }
         page.running_writes.push(RunningWrite { request_id, body: body.clone() })
     }
+}
+fn ChangesPage.offer_stop(mut page: ChangesPage, request_id: core.RequestId) {
+    for w in mut page.running_writes { if w.request_id == request_id { w.can_stop = true } }
+}
+/// The commit or push that the page has a button for, to end it.
+fn ChangesPage.stoppable_write(page: ChangesPage) -> Option<u64> {
+    page.running_writes.find_index({ w => w.can_stop && w.body.root() == page.root })
+}
+/// Ends the commit or push. What was to follow the commit doesn't happen either.
+fn ChangesPage.stop_write(mut page: ChangesPage) {
+    let i = page.stoppable_write() ?? return
+    if page.running_writes[i].is_stopping { return }
+    page.running_writes[i].is_stopping = true
+    page.writes_to_stop.push(page.running_writes[i].request_id)
+    let root = page.root.clone()
+    page.pushes_after_commit.retain { request => request.root() != root }
 }
 /// Takes the response to a write, also of a project that was left meanwhile. `.None` if it is for somebody else.
 fn State.on_write_response(
@@ -50,7 +82,7 @@ fn State.on_write_response(
     s.page.is_stale = true
     s.page.is_changed_here = true
     let out: Vec<miso_text.client.window.contributions.HostRequest> = [.RefreshRepository]
-    if !s.on_branch_write(write.body, heard.event) && heard.event is .WriteFailed(reason) {
+    if !s.on_branch_write(write.body, heard.event) && heard.event is .WriteFailed(reason) && reason != .Stopped {
         let (root, text) = (write.body.root(), write_error_text(reason))
         out.push(.ReportFailure {
             title: failure_title(write.body, reason)
@@ -81,7 +113,7 @@ priv fn failure_title(
         .Fetch { .. } => "Couldn’t fetch"
         .ChangeStash { change, .. } => stash_failure_title(change, reason)
         .ReadStatus { .. } | .ReadVersions { .. } | .ReadLastMessage { .. } | .ReadCommits { .. }
-        | .ReadCommitFiles { .. } | .ReadBranches { .. } | .ReadStashes { .. } | .Stop => "Git couldn’t do this"
+        | .ReadCommitFiles { .. } | .ReadBranches { .. } | .ReadStashes { .. } | .StopWrite { .. } | .Stop => "Git couldn’t do this"
     }
 }
 priv fn set_name(files: miso_text.protocol.source_control.FileSet) -> str {
@@ -97,6 +129,7 @@ fn write_error_text(reason: miso_text.protocol.source_control.WriteError) -> str
         .Repository(reason) => error_text(reason)
         .Busy => "There is too much to do already. Try again in a moment."
         .OutcomeUnknown => "The part of Miso Text that runs git ended meanwhile, so it may be done or not."
+        .Stopped => "It was stopped."
         .Locked => "Another git is at work in this repository. Try again in a moment. If it stays like this, a git that crashed has left the file “index.lock” in the folder “.git”."
         .FileGone(path) => "“$path” was moved or deleted."
         .FileChanged(path) => "“$path” or what is staged of it changed meanwhile. Nothing was done. Look at the changes again."

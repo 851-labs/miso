@@ -1,0 +1,120 @@
+/// Stopping a commit or a push whose hook takes long, in real repositories.
+namespace miso_text.server.source_control
+
+/// What comes of it if the person stops it once its hook has made the file `begun`.
+priv fn TestRepository.ask_and_stop(
+    r: TestRepository, body: miso_text.protocol.source_control.RequestBody
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash } {
+    let said = match r.writer().write(body, { => std.sys.Fs.exists("${r.top}/begun") ?? false }) {
+        .WriteDone => "done", .WriteFailed(reason) => "$reason", _ => "another answer"
+    }
+    // The next one begins anew. A test without the file fails on its own.
+    let _ = try std.sys.Fs.remove("${r.top}/begun")
+    said
+}
+/// The processes that hooks of the test wrote down, as far as they still run.
+priv fn TestRepository.running_hooks(r: TestRepository) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    for line in (std.sys.Fs.read_text("${r.top}/ids") ?? "").split("\n") {
+        let pid = std.num.parse_u64(std.text.trim(line)) ?? continue
+        if (try std.sys.Process.kill(pid, 0)) is .Ok(_) { out.push(line.clone()) }
+    }
+    out
+}
+/// A hook that never ends by itself, doesn't want to end, and has a program in a process group of its own.
+priv fn endless_hook(r: TestRepository) -> str {
+    "trap '' TERM; echo $$$$ >> '${r.top}/ids'\nperl -e 'setpgrp; open F, q(>>), shift; print F qq($$$$\\n); close F; sleep 1000' '${r.top}/ids' &\nsleep 0.3; touch '${r.top}/begun'; while true; do sleep 0.1; done"
+}
+
+@tag("live") test "a commit that is stopped ends with its hooks, and leaves no lock and nothing staged" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.set_identity()?
+        r.write("a", "1\n")?
+        r.commit_all()?
+        r.write("a", "2\n")?
+        r.add_hook("pre-commit", endless_hook(r))?
+        provide { fs.disk.FolderTrash("${r.top}/trash") } {
+            let commit = miso_text.protocol.source_control.NewCommit { message: "two", takes_all_if_none_staged: true }
+            let body = miso_text.protocol.source_control.RequestBody.Commit { root: r.root.clone(), commit }
+            assert r.ask_and_stop(body) == "WriteError.Stopped"
+            assert std.sys.Fs.read_text("${r.top}/ids")?.split("\n").len() == 3 && r.running_hooks().is_empty()
+            assert !std.sys.Fs.exists("${r.root}/.git/index.lock")? && std.sys.Fs.list("${r.top}/temp")?.is_empty()
+            assert r.status() == "main, .M a"
+            // A program of a hook that has the lock itself.
+            r.add_hook("pre-commit", "GIT_EDITOR='touch ${r.top}/begun; sleep 1000; :' git commit -a --no-verify")?
+            assert r.ask_and_stop(body) == "WriteError.Stopped"
+            assert !std.sys.Fs.exists("${r.root}/.git/index.lock")? && r.status() == "main, .M a"
+
+            // What is staged stays so, and the next one is made.
+            assert r.stage(["a"]) == "done"
+            assert r.ask_and_stop(body) == "WriteError.Stopped" && r.status() == "main, M. a"
+            std.sys.Fs.remove("${r.root}/.git/hooks/pre-commit")?
+            // Here the commit is made already.
+            r.add_hook("post-commit", endless_hook(r))?
+            assert r.ask_and_stop(body) == "done" && r.status() == "main"
+            assert r.said(["log", "-1", "--format=%s"])? == "two" && r.running_hooks().is_empty()
+        }
+    }
+}
+@tag("live") test "a push that is stopped ends with its hook, and another one works" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.git(["init", "-q", "--bare", "../theirs"])?
+        r.git(["remote", "add", "origin", "../theirs"])?
+        r.write("a", "1\n")?
+        r.commit_all()?
+        r.add_hook("pre-push", endless_hook(r))?
+        provide { fs.disk.FolderTrash("${r.top}/trash") } {
+            let body = miso_text.protocol.source_control.RequestBody.Push {
+                root: r.root.clone(), branch: "main", target: .Publish
+            }
+            assert r.ask_and_stop(body) == "WriteError.Stopped"
+            assert r.running_hooks() == []
+            std.sys.Fs.remove("${r.root}/.git/hooks/pre-push")?
+            assert r.push(.Publish) == "done"
+        }
+    }
+}
+@tag("live") test "what was asked for after a stopped commit is done, and one that waits can be stopped too" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, fs.disk.Native, fs.disk.MacFileCalls
+        miso_text.server.images.ImageCalls, miso_text.server.images.NativeImageReader
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.set_identity()?
+        r.write("a", "1\n")?
+        r.git(["add", "a"])?
+        r.write("b", "1\n")?
+        r.add_hook("pre-commit", endless_hook(r))?
+        let (client_end, worker_end) = miso_text.client.connection.source_control.open_channel()
+        let held = std.sync.Mutex.new(miso_text.client.connection.source_control.RepositoryClient.new(client_end))
+        let said = provide { fs.disk.FolderTrash("${r.top}/trash") } {
+            scope {
+                let serving = fork { run_worker(worker_end, r.git, "${r.top}/temp", r.copies()) }
+                defer std.tasks.Task.cancel(move serving)
+                provide { miso_text.client.connection.source_control.Repository(held) } {
+                    let commit = miso_text.protocol.source_control.NewCommit { message: "one" }
+                    let first = miso_text.protocol.source_control.RepositoryWriter.commit(r.root, commit)
+                    let second = miso_text.protocol.source_control.RepositoryWriter.commit(r.root, commit)
+                    let third = miso_text.protocol.source_control.RepositoryWriter.stage(r.root, .All)
+                    miso_text.protocol.source_control.RepositoryWriter.stop_write(second)
+                    wait_for_file("${r.top}/begun")
+                    miso_text.protocol.source_control.RepositoryWriter.stop_write(first)
+                    let seen: Vec<miso_text.protocol.source_control.Response> = []
+                    [wait_for_kept(id, mut seen) for id in [first, second, third]]
+                }
+            }
+        }
+        client_end.close(move worker_end)
+        let _ = std.sync.Mutex.into_inner(move held)
+        assert said == [.WriteFailed(.Stopped), .WriteFailed(.Stopped), .WriteDone]
+        assert r.status() == "main, A. a, A. b"
+    }
+}
