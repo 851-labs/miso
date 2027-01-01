@@ -1,0 +1,121 @@
+/// How full the context of each real harness is, and how it sums up a chat, as in `real_harness_tests.blood`.
+namespace miso_code.server.turns
+
+/// What the model says to the first message, and then to whoever wants a summary: in the form that OpenCode asks for,
+/// and as long as Grok 1 wants it.
+priv const SUMMARY_TURN: str = r#"Hi. MODEL: [{"text":"Hello you."},{"text":"The summary:\n\n## Objective\n\nThe person said hi, and the agent said hello. Nothing else was asked for, no file was read or changed, and no command ran.\n\n## Requirements\n\n- Answer in a friendly way, in as few words as will do, and wait for what the person wants next.\n\n## Work State\n\n### Completed\n\n- The agent greeted the person.\n\n## Next Move\n\n1. Wait for the next message of the person and answer that.\n\n## Important Context\n\n- The person writes in English and keeps it short. They have not said yet what they work at, so nothing is known about the project, its files or its tests, and the agent has made no promise that it would have to keep."}]"#
+priv const CODEX_CONFIG: str = """
+model = "lab-a"
+model_provider = "lab"
+[model_providers.lab]
+name = "Lab"
+base_url = "http://127.0.0.1:PORT/v1"
+env_key = "LAB_KEY"
+wire_api = "responses"
+supports_websockets = false
+"""
+priv const OPENCODE_CONFIG: str = r#"{"update":"disable","model":"lab/a","providers":{"lab":{"name":"Lab","package":"aisdk:@ai-sdk/openai-compatible","settings":{"apiKey":"made-up","baseURL":"http://127.0.0.1:PORT/v1"},"models":{"a":{"name":"A","capabilities":{"tools":true,"input":["text"],"output":["text"]},"cost":{"input":0,"output":0},"limit":{"context":100000,"output":10000}}}}}}"#
+
+/// A home where the program knows the made-up model, and the environment for it. Nothing if the program isn’t here.
+priv fn prepare_home(
+    root: str, harness: miso_code.shared.conversation.Harness, name: str, port: u16
+) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let program = find_real_program(name) ?? return .None
+    private_files.ensure_private_folder("$root/work")?
+    if harness is .Grok { return .Some(prepare_grok(root, program, port)?) }
+    let env = cage_program(root, name, program)?
+    let address = "http://127.0.0.1:$port"
+    match harness {
+        .Claude => env.append_cloned([
+            "ANTHROPIC_BASE_URL=$address", "ANTHROPIC_API_KEY=made-up", "CLAUDE_CODE_TMPDIR=$root/tmp"
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1"
+        ])
+        .Codex => {
+            private_files.ensure_private_folder("$root/home/.codex")?
+            std.sys.write_text("$root/home/.codex/config.toml", CODEX_CONFIG.replace("PORT", "$port"))?
+            env.push("LAB_KEY=made-up")
+        }
+        .OpenCode => {
+            private_files.ensure_private_folder("$root/home/.config/opencode")?
+            std.sys.write_text("$root/home/.config/opencode/opencode.json", OPENCODE_CONFIG.replace("PORT", "$port"))?
+            env.append_cloned(["OPENCODE_DISABLE_AUTOUPDATE=true", "OPENCODE_DISABLE_MODELS_FETCH=true"])
+        }
+        _ => env.append_cloned(["GOOGLE_GEMINI_BASE_URL=$address", "GEMINI_API_KEY=made-up"])
+    }
+    .Some(env)
+}
+priv fn context_text(server: std.sync.Mutex<miso_code.server.state.ServerState>) -> str {
+    let kept = (try kept_of(server)).ok() ?? return "no chat"
+    let i = kept.entries.len()
+    while i > 0 {
+        i -= 1
+        if kept.entries[i].context_use is .Some(use) { return "${use.used_tokens} of ${use.limit_tokens}" }
+    }
+    "unknown"
+}
+/// What the chat has after a message and after `/compact`, and how full the context is after each.
+priv fn compacted_story(
+    harness: miso_code.shared.conversation.Harness, name: str
+) -> Option<Vec<str>> needs {
+    std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random
+    std.tasks.Tasks, miso_code.server.state.Signals, miso_code.server.changes.FileCalls
+    miso_code.server.images.ImageCalls, miso_code.server.agent_process.ServerControl
+    miso_code.server.agent_process.TestLaunches, miso_code.server.agent_process.SupervisorLauncher
+} fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("miso-code")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = std.sys.Fs.resolve(dir.path())?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let env = prepare_home(root, harness, name, std.sys.Net.local_port(listener)?)? ?? return .None
+    let log = std.sync.Mutex.new(tools.model_server.ServerLog.new())
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    let out: Vec<str> = []
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..4 { all.push_linear(fork { tools.model_server.serve_requests(listener, log) }) }
+        defer { for t in move all { std.tasks.Task.cancel(move t) } }
+        let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+        defer std.tasks.Task.cancel(move supervisors)
+        // OpenCode says with its models how much they can read, and Grok does.
+        let model = miso_code.shared.conversation.Model { id: "", name: "", context_tokens: 100_000 }
+        let installed = miso_code.shared.conversation.InstalledHarness {
+            harness, program: .Some("$root/$name"), default_model: model
+            sign_in_method: if harness is .Antigravity { "gemini-api-key" } else { "" }
+        }
+        out = serve_agent(root, env, [installed]) { server =>
+            start(server, harness, root, SUMMARY_TURN)
+            for _ in 0..SESSION_TIMEOUT_TRIES { let _ = told_story(server, "Hello you.") }
+            let before = context_text(server)
+            ask(server, 2, miso_code.shared.conversation.COMPACT_COMMAND, false)
+            let seen = told_story(server, "Context compacted")
+            seen.append_cloned(failure_texts(server))
+            seen.push(before)
+            seen.push(context_text(server))
+            seen
+        }
+    }
+    .Some(out)
+}
+
+@tag("live") test "every real harness says how full its context is, and sums the chat up when it is asked to" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        for (harness, name) in [
+            (miso_code.shared.conversation.Harness.Claude, "claude"), (.Codex, "codex"), (.OpenCode, "opencode")
+            (.Antigravity, "agy"), (.Grok, "grok")
+        ] {
+            let seen = compacted_story(harness, name)? ?? continue
+            let summary = std.text.join(seen, " | ")
+            if seen.len() != 6 || seen[..4] != ["> $SUMMARY_TURN", "Hello you.", "> /compact", "Context compacted"] {
+                std.r#test.fail_msg("$name: $summary")
+            }
+            // The made-up model always says that it read and wrote 120 tokens.
+            if !seen[4].starts_with("120 of ") || seen[4].ends_with(" of 0") || seen[5] == seen[4] {
+                std.r#test.fail_msg("$name: $summary")
+            }
+        }
+    }
+}
