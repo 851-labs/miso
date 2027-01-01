@@ -8,6 +8,13 @@ priv struct ServerState {
     status: Option<miso_text.protocol.source_control.Request> = .None
     versions: Vec<miso_text.protocol.source_control.Request> = []
 }
+priv fn ServerState.add(mut s: ServerState, request: miso_text.protocol.source_control.Request) {
+    s.versions.retain { old => !request.body.replaces(old.body) }
+    // A stop takes the place of a status too, which ends the one that is being read.
+    if request.body is .ReadVersions { .. } { s.versions.push(request.clone()) } else {
+        s.status = .Some(request.clone())
+    }
+}
 /// Handles requests until the channel is closed.
 pub fn run_worker(
     worker_end: std.sync.Channel<
@@ -21,37 +28,21 @@ pub fn run_worker(
         miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response, ()
     >(move end, ())
     let waiting = std.sync.Mutex.new(ServerState {})
-    // It only says that there is something in the state.
-    let versions_signal = std.sync.Channel.new<()>(1)
+    // They only say that there is something in the state.
+    let (status_signal, versions_signal) = (std.sync.Channel.new<()>(1), std.sync.Channel.new<()>(1))
     scope {
+        let reading_status = fork { run_status_reads(waiting, git, status_signal, responses) }
         let reading_versions = fork { run_version_reads(waiting, git, versions_signal, responses) }
-        // At most one. It is cancelled for a newer one, which also ends its git.
-        let reading_status = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         while jobs.next() is .Some(request) {
-            match request.body {
-                .ReadVersions { .. } => {
-                    waiting.with { mut s =>
-                        s.versions.retain { old => !request.body.replaces(old.body) }
-                        s.versions.push(request.clone())
-                    }
-                    let _ = versions_signal.try_send(())
-                }
-                .ReadStatus { .. } | .Stop => {
-                    while move (try reading_status.pop_linear()).ok() is .Some(task) { std.tasks.Task.cancel(move task) }
-                    waiting.with { mut s =>
-                        s.versions.retain { old => !request.body.replaces(old.body) }
-                        s.status = .Some(request.clone())
-                    }
-                    if request.body is .ReadStatus { .. } {
-                        reading_status.push_linear(fork { run_status_read(waiting, git, responses) })
-                    }
-                }
+            waiting.with { mut s => s.add(request) }
+            let _ = if request.body is .ReadVersions { .. } { versions_signal.try_send(()) } else {
+                status_signal.try_send(())
             }
         }
-        for task in move reading_status { std.tasks.Task.cancel(move task) }
-        std.sync.Channel.close(versions_signal)
+        std.tasks.Task.cancel(move reading_status)
         std.tasks.Task.cancel(move reading_versions)
     }
+    std.sync.Channel.release(move status_signal)
     std.sync.Channel.release(move versions_signal)
     let _ = std.sync.Mutex.into_inner(move waiting)
     worker.release_state<(), miso_text.protocol.source_control.Response>(move responses)
@@ -69,12 +60,26 @@ priv fn post(
         l.post(miso_text.protocol.source_control.Response { request_id, event: move event })
     }
 }
-priv fn run_status_read(
-    waiting: std.sync.Mutex<ServerState>, git: safe_git.live.GitProgram
+/// How long it can take until the next status begins after one that is done.
+priv const FINISH_CHECK_NS: u64 = 20_000_000
+priv fn run_status_reads(
+    waiting: std.sync.Mutex<ServerState>, git: safe_git.live.GitProgram, signal: std.sync.Channel<()>
     responses: std.sync.Mutex<worker.SharedState<(), miso_text.protocol.source_control.Response>>
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, worker.Wake } {
-    let request = waiting.with({ mut s => std.mem.replace(mut s.status, .None) }) ?? return
-    if request.body is .ReadStatus { root } { post(responses, request.request_id, read_status(root, git)) }
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    while (try signal.recv()) is .Ok(_) {
+        while waiting.with({ mut s => std.mem.replace(mut s.status, .None) }) is .Some(request) {
+            let .ReadStatus { root } = request.body else { continue }
+            // A scope of its own, as cancelling ends all tasks of one.
+            scope {
+                let reading = fork { post(responses, request.request_id, read_status(root, git)) }
+                while !reading.is_finished() {
+                    if std.tasks.scope_cancelled() || waiting.with({ s => s.status is .Some(_) }) { break }
+                    let _ = signal.recv_timeout(FINISH_CHECK_NS)
+                }
+                std.tasks.Task.cancel(move reading)
+            }
+        }
+    }
 }
 priv fn run_version_reads(
     waiting: std.sync.Mutex<ServerState>, git: safe_git.live.GitProgram, signal: std.sync.Channel<()>
