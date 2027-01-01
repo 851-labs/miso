@@ -2,6 +2,7 @@
 namespace miso_code.client.chat.messages.saved_drafts.disk
 
 priv const FILE_NAME: str = "Drafts.json"
+priv const LOCK_POLL_MS: i64 = 10
 
 pub enum Request { Save(miso_code.client.chat.messages.saved_drafts.Draft), Flush(u64) }
 /// Drafts couldn't be written, and this is why. It never says what is in them.
@@ -25,15 +26,15 @@ pub fn flush(client_end: worker.ClientEnd<Request, SaveError>, deadline_ms: u64)
 
 /// The drafts of the last time, without files that are gone. It waits for the disk, so it is for the start.
 pub fn read_drafts(folder: str) -> Vec<miso_code.client.chat.messages.saved_drafts.Draft> needs { std.sys.Fs } {
-    without_missing_files(read_file(folder) ?? [])
+    without_missing_files(initial_drafts(folder))
 }
 
 /// Does jobs in their order until the channel is closed.
 pub fn run_worker(
     worker_channel: std.sync.Channel<worker.WorkerEnd<Request, SaveError>>, folder: str
-) needs { std.sys.Fs, worker.Wake } {
+) needs { std.sys.Fs, std.sys.Clock, worker.Wake } {
     let worker_end = worker_channel.recv() ?? return
-    let saved = read_file(folder) ?? []
+    let saved = initial_drafts(folder)
     let existing = without_missing_files(saved)
     let writes = miso_code.client.chat.messages.saved_drafts.DraftWrites.new(move saved, existing)
     if writes.has_changes() {
@@ -48,24 +49,52 @@ pub fn run_worker(
                     worker_end.post(SaveError { reason: "$reason" })
                 }
             }
-            .Flush(flush_id) => worker_end.mark_flushed(flush_id)
+            .Flush(flush_id) => {
+                // Retry a failed save before quitting. The first failure already reached the window.
+                if writes.has_changes() { write_drafts(folder, mut writes) ?? () }
+                worker_end.mark_flushed(flush_id)
+            }
         }
     }
     worker.WorkerEnd.release<Request, SaveError>(move worker_end)
 }
 priv fn write_drafts(
     folder: str, mut writes: miso_code.client.chat.messages.saved_drafts.DraftWrites
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let all = writes.prepare_write(read_file(folder)) ?? return
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    fs.private.ensure_private_folder(folder)?
+    // try_lock_path locks a separate file that stays in place as we replace Drafts.json.
+    let path = std.path.join(folder, FILE_NAME)
+    let lock = loop {
+        if std.tasks.scope_cancelled() { return }
+        if move std.sys.Fs.try_lock_path(path)? is .Some(lock) { break move lock }
+        std.sys.Clock.sleep(std.time.millis(LOCK_POLL_MS))
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let all = writes.prepare_write(read_file(folder)?) ?? return
     fs.private.write(folder, FILE_NAME, miso_code.client.chat.messages.saved_drafts.encode_drafts(all))?
     writes.on_saved(move all)
 }
-/// Nothing when there is a file that can't be used. The next draft takes its place.
-priv fn read_file(folder: str) -> Option<Vec<miso_code.client.chat.messages.saved_drafts.Draft>> needs { std.sys.Fs } {
-    let text = fs.private.read(
-        std.path.join(folder, FILE_NAME), miso_code.client.chat.messages.saved_drafts.MAX_FILE_BYTES
-        // Whoever asks goes on with what it knows, and the app without drafts.
-    ) ?? return .None
+priv fn initial_drafts(folder: str) -> Vec<miso_code.client.chat.messages.saved_drafts.Draft> needs { std.sys.Fs } {
+    // Opening the window can continue without drafts. Saving always reads the file again under the lock.
+    (read_file(folder) ?? .None) ?? []
+}
+/// A missing file is empty. A damaged or public one can be replaced. A read failure must stop the write.
+priv fn read_file(
+    folder: str
+) -> Option<Vec<miso_code.client.chat.messages.saved_drafts.Draft>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(folder, FILE_NAME)
+    let text = try {
+        fs.private.read(path, miso_code.client.chat.messages.saved_drafts.MAX_FILE_BYTES)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied {
+                let file = std.sys.Fs.stat(path)?
+                if file.kind is .File && file.mode & 0x3f != 0 { return .None }
+            }
+            fail std.sys.io(kind, path)
+        }
+    }
     miso_code.client.chat.messages.saved_drafts.decode_drafts(text ?? return .Some([]))
 }
 priv fn without_missing_files(

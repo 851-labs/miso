@@ -23,13 +23,13 @@ struct FileOperations {
     clipboard: FileClipboard = FileClipboard {}
     /// The operation on a file or folder that runs, and what waits for its end.
     running: Option<RunningOperation> = .None
-    deferred: Vec<Msg> = []
+    deferred: DeferredFileWork = DeferredFileWork {}
     /// The operations that can be undone, the last one last.
     undo_stack: Vec<UndoStep> = []
 }
-/// It runs. `folders` and `files` are what changed on disk meanwhile.
+/// The request whose reply releases the deferred work.
 struct RunningOperation {
-    request_id: core.RequestId, operation: FileOperation, folders: Vec<str> = [], files: Vec<str> = []
+    request_id: core.RequestId, operation: FileOperation
 }
 /// What can be undone. The request id of its operation tells it from others, as more can be done while an Undo waits.
 /// Those with one `group` are undone together. 0 is none.
@@ -59,65 +59,8 @@ fn State.will_close_tab(s: State, path: str) -> bool {
     s.leave_prompt.pending is .Some(l) && l.target is .Trash {
         path: top, ..
     } && miso_text.protocol.project.is_in(path, top)
-        && s.project.operations.deferred.any({ m => m is .SaveAnswer(.Discard, _) })
+        && s.project.operations.deferred.messages.any({ m => m is .SaveAnswer(.Discard, _) })
 }
-/// Whether it has to wait while an operation runs.
-fn Msg.must_wait(m: Msg) -> bool {
-    match m {
-        .Run(command) => command.must_wait()
-        .InProject(m) => m.must_wait()
-        .SaveAnswer(_, _) | .OpenFolder(_) | .Update(_) => true
-        .Start | .Size(_) | .Settings(_) | .SettingsWindow(_) | .WindowFocused(_) | .AutoSave(_) | .FocusChanged(_)
-        | .Project(_) | .Repository(_) | .Key(_) | .FocusPending | .ShowOpening(_) | .ShowCopying(_) | .Welcome(_)
-        | .FolderPickerClosed | .SidebarDivider(_) | .SidebarTabs(_) | .Tooltip(_) | .RunFeature { .. } | .Feature(_)
-        | .QuickOpen(_) | .Copy(_) | .SetAppearance(_)
-        | .ToggleHud | .Quit(_)
-        | .UpdateMessages(_) | .Change(_) => false
-    }
-}
-priv fn ProjectMsg.must_wait(m: ProjectMsg) -> bool {
-    match m {
-        .Rename { .. } => true
-        .ForPath(_, what) => match what {
-            .Run(command) => command.must_wait()
-            .File(m) => m.must_wait()
-            .Create(_) | .Trash { .. } | .Close | .CloseOthers => true
-            .Show | .Reveal | .Expand(_) | .Pin => false
-        }
-        .Explorer(_) | .Tabs(_) => false
-    }
-}
-priv fn Command.must_wait(command: Command) -> bool {
-    match command {
-        .Save | .CloseTab | .CloseFolder | .CloseWindow | .Quit | .Delete | .UndoFileOperation | .ReopenTab
-        | .CutFile | .CopyFile | .PasteFiles | .DuplicateFile | .Update => true
-        .OpenFolder | .SearchFilesAndCommands | .GoToFile | .Commands | .Find | .Replace | .FindNext | .FindPrevious
-        | .NextChange | .PreviousChange | .ShowChange | .RevertChange | .OpenChanges
-        | .Back | .Forward | .Sidebar | .Explorer | .NextTab | .PreviousTab | .NewFile
-        | .NewFolder | .Rename | .CopyPath | .CopyRelativePath | .CopyName | .Reveal | .OpenInDefaultApp
-        | .CollapseAll | .StopCopying | .Settings | .Shortcuts
-        | .SettingsFile | .ShortcutsFile => false
-    }
-}
-/// Where a path is after `from` became `to`.
-priv fn path_after_rename(path: str, from: str, to: str) -> str {
-    miso_text.protocol.project.path_after_rename(path, from, to) ?? path.clone()
-}
-/// The same about where the file is now.
-priv fn Msg.with_renamed_path(move m: Msg, from: str, to: str) -> Msg {
-    if m is .InProject(p) { .InProject(ProjectMsg.with_renamed_path(p.clone(), from, to)) } else { move m }
-}
-priv fn ProjectMsg.with_renamed_path(move m: ProjectMsg, from: str, to: str) -> ProjectMsg {
-    match move m {
-        .ForPath(path, what) => .ForPath(path_after_rename(path, from, to), move what)
-        .Rename { from: one, to: other } => .Rename {
-            from: path_after_rename(one, from, to), to: path_after_rename(other, from, to)
-        }
-        // None of these has a path in the project, and none waits.
-        .Explorer(m) => .Explorer(move m), .Tabs(m) => .Tabs(move m)
-    }
-}
-
 /// The parts of the window that have their own keys.
 fn State.key_contexts(s: State) -> Vec<str> {
     if s.project.explorer.is_focused() { [EXPLORER_CONTEXT] } else { [] }
@@ -239,7 +182,7 @@ fn State.create(
 fn State.trash(mut s: State, path: str, undo_of: Option<core.RequestId>) needs { miso_text.protocol.project.Trash } {
     if s.project.operations.running is .Some(_) {
         // It waited for a save, and something else began meanwhile.
-        s.project.operations.deferred.push(Msg.for_path(path, .Trash { undo_of }))
+        s.project.operations.deferred.messages.push(Msg.for_path(path, .Trash { undo_of }))
         return
     }
     let request_id = miso_text.protocol.project.Trash.trash(s.project.root, path)
@@ -290,7 +233,7 @@ fn State.finish_operation(
 } {
     let .Some(d) = std.mem.replace(mut s.project.operations.running, .None) else { return }
     s.mark_changes_stale()
-    let after = std.mem.replace(mut s.project.operations.deferred, [])
+    let after = s.project.operations.take_deferred(event)
     let undo_of = d.operation.undo_of()
     let back = undo_of is .Some(_)
     let group = 0
@@ -300,7 +243,6 @@ fn State.finish_operation(
     let has_failed = event is .Failed { .. }
     // It worked, or it can't work any more.
     if undo_of is .Some(step) { s.project.operations.undo_stack.retain({ e => e.request_id != step }) }
-    let (old, new) = if event is .Moved { from, to } { (from.clone(), to.clone()) } else { ("", "") }
     match move event {
         .Moved { from, to } => {
             s.rename_paths(from, to)
@@ -339,10 +281,9 @@ fn State.finish_operation(
         | .Pulled { .. } | .PullFailed(_) | .IgnoredPaths { .. } | .Recents(_)
         | .Changed { .. } | .RevealFailed { .. } | .ProjectReopened => {}
     }
-    s.project.explorer.refresh_folders([path_after_rename(folder, old, new) for folder in d.folders])
-    let files = [path_after_rename(path, old, new) for path in d.files]
-    s.project.tabs.reload({ path => files.contains(path) })
-    for m in move after { s.handle(Msg.with_renamed_path(move m, old, new), mut cmds) }
+    s.project.explorer.refresh_folders(after.folders)
+    if !after.files.is_empty() { s.project.tabs.reload({ path => after.files.contains(path) }) }
+    for m in move after.messages { s.handle(move m, mut cmds) }
     let steps: view Vec<UndoStep> = s.project.operations.undo_stack
     if group != 0 && !has_failed && s.project.operations.running is .None
         && !steps.is_empty() && steps[steps.len() - 1].group == group { s.undo_file_operation(mut cmds) }

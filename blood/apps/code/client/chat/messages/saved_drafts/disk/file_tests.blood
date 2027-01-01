@@ -33,7 +33,7 @@ priv fn count_failed_saves(folder: str, all: Vec<miso_code.client.chat.messages.
         // What was sent, or emptied, leaves no trace.
         assert count_failed_saves(folder, [draft("a", ""), draft("", "")]) == 0
         assert read_drafts(folder).is_empty() && std.sys.Fs.read_text("$folder/$FILE_NAME")? == "{\"drafts\":[]}"
-        assert std.sys.Fs.list(folder)?.len() == 1
+        assert std.sys.Fs.list(folder)?.len() == 2 && std.sys.Fs.exists("$folder/.$FILE_NAME.lock")?
     }
 }
 @tag("live") test "a file that is damaged, cut off or open to others counts as none, and the next draft takes its place" {
@@ -84,7 +84,7 @@ priv fn count_failed_saves(folder: str, all: Vec<miso_code.client.chat.messages.
         ) == 0
         let left = miso_code.client.chat.messages.saved_drafts.Draft { files: [there], ..both }
         assert read_drafts(folder) == [left.clone()]
-        assert count_failed_saves(folder, []) == 0 && read_file(folder) == .Some([left])
+        assert count_failed_saves(folder, []) == 0 && read_file(folder)? == .Some([left])
     }
 }
 @tag("live") test "a draft that can't be written says why, and not what is in it" {
@@ -104,5 +104,73 @@ priv fn count_failed_saves(folder: str, all: Vec<miso_code.client.chat.messages.
         }
         client_end.close(move worker_channel)
         assert why.len() == 1 && !why[0].contains("Secret")
+    }
+}
+
+@tag("live") test "a waiting save reads the other window's changes only after that window has finished" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        let lock = std.sys.Fs.lock_path("$folder/$FILE_NAME")?
+        let (client_end, worker_channel) = open_channel()
+        scope {
+            let work = fork { run_worker(worker_channel, folder) }
+            defer std.tasks.Task.cancel(move work)
+            save_draft(client_end, draft("b", "Two"))
+            let finished_early = flush(client_end, worker.now_ms() + 100)
+            let other = miso_code.client.chat.messages.saved_drafts.encode_drafts([draft("a", "One")])
+            let result = try fs.private.write(folder, FILE_NAME, other)
+            std.sys.Fs.Lock.release(move lock)
+            assert result is .Ok(_)
+            assert !finished_early && flush(client_end, worker.now_ms() + 10_000)
+            assert client_end.take_events().is_empty()
+        }
+        client_end.close(move worker_channel)
+        assert read_drafts(folder) == [draft("a", "One"), draft("b", "Two")]
+    }
+}
+
+@tag("live") test "cancelling a worker waiting for the file does not require the other window to release it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        let lock = std.sys.Fs.lock_path("$folder/$FILE_NAME")?
+        defer std.sys.Fs.Lock.release(move lock)
+        let (client_end, worker_channel) = open_channel()
+        scope {
+            let work = fork { run_worker(worker_channel, folder) }
+            defer std.tasks.Task.cancel(move work)
+            save_draft(client_end, draft("a", "One"))
+            assert !flush(client_end, worker.now_ms() + 100)
+        }
+        client_end.close(move worker_channel)
+        assert !std.sys.Fs.exists("$folder/$FILE_NAME")?
+    }
+}
+
+@tag("live") test "a read failure keeps the edit for a final flush and releases the lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake } {
+        let dir = std.r#test.TempDir.with_prefix("miso-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        // A directory where the file should be causes a read error.
+        std.sys.Fs.create_dir_mode("$folder/$FILE_NAME", 0o700)?
+        assert (try read_file(folder)) is .Err(_)
+        let (client_end, worker_channel) = open_channel()
+        scope {
+            let work = fork { run_worker(worker_channel, folder) }
+            defer std.tasks.Task.cancel(move work)
+            save_draft(client_end, draft("b", "Two"))
+            assert flush(client_end, worker.now_ms() + 10_000)
+            assert client_end.take_events().len() == 1
+            assert (try std.sys.Fs.remove("$folder/$FILE_NAME")) is .Ok(_)
+            let other = miso_code.client.chat.messages.saved_drafts.encode_drafts([draft("a", "One")])
+            assert (try fs.private.write(folder, FILE_NAME, other)) is .Ok(_)
+            assert flush(client_end, worker.now_ms() + 10_000) && client_end.take_events().is_empty()
+        }
+        client_end.close(move worker_channel)
+        assert read_drafts(folder) == [draft("a", "One"), draft("b", "Two")]
     }
 }
