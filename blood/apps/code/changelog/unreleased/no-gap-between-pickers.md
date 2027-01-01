@@ -1,0 +1,1 @@
+- No gap is left between the plus and the two pickers of the message box, so the pointer always is on one of them.
