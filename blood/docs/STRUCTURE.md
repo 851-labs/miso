@@ -301,6 +301,8 @@ Add it to `Symbol` and `Symbol.info` in `pkg/kit/symbols/symbol.blood`. `swift s
 
 ## Tests
 
+Blood loads `*_tests.blood` only for the packages under test. To share a contract, put the reusable assertions in an ordinary file beside the interface or in its samples package. Keep the tests that call them in `*_tests.blood`. Give larger fixtures such as [`kit.testing`](../pkg/kit/testing/package.blood) their own package and import them through `test_deps`. Run each consumer on its own to catch missing dependencies.
+
 Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end of the file they test instead. They are in the namespace of the code they test. In `kit` itself, whose folders share one namespace, a test file has its own, named after the file: `kit.forms_tests`. They run a real `ui.Scene` and find things by key or by accessible name. `kit.testing.TestWindow` opens a page in a window that nobody sees, and clicks, types and waits in it. Whatever scrolls has a test with its `points_without_wheel`, which tries the wheel all over an area and names the points where nothing moves.
 
 ### Live tests
@@ -315,7 +317,7 @@ Test decisions with values and use in-memory or scripted layers for interactions
 
 ### Tests that run again only after a change
 
-`./b test` keeps the verdict of a test that passed, and runs it again once anything that it can reach has changed: Blood, C, a header, or how it is built. It does that only for a test that can't come out differently, and judges by all the code that the test could get to, also by a line that never runs. These keep a test from it, with Blood 0.0.28:
+`./b test` keeps the verdict of a test that passed, and runs it again once anything that it can reach has changed: Blood, C, a header, or how it is built. It does that only for a test that can't come out differently, and judges by all the code that the test could get to, also by a line that never runs. These keep a test from it, with Blood 0.0.30:
 
 - What it is about: files, processes, time, C, allocations. Such a test has to run each time.
 - `Mutex`, `Atomic` and `Cell`, and so every mock layer that keeps something. Most tests of the windows of Miso Code and Miso Text have one. Only Blood can change that. In Miso Code nothing else is in the way.

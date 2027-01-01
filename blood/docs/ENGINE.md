@@ -1,14 +1,14 @@
 # The engine and Blood upstream
 
-`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` one that is unchanged but for the `@tag("live")` of its tests, without its `export_tests`. **They hold everything up to v0.0.28**, the version of the compiler in `workspace.blood`. Upgrade both together.
+`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` one that is unchanged but for the `@tag("live")` of its tests, without its `export_tests`. **They hold everything up to v0.0.30**, the version of the compiler in `workspace.blood`. Upgrade both together.
 
 ## Merge a newer release
 
 1. Clone Blood somewhere outside this repository, with the tags of both releases.
-2. `sh scripts/tool.sh merge_upstream CLONE v0.0.28 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
+2. `sh scripts/tool.sh merge_upstream CLONE v0.0.30 vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`.
 3. Resolve the conflicts. "What we do differently" below says which side wins. For a file that is `gone upstream`, `git log --diff-filter=D -- FILE` in the clone says where its contents went.
 4. Look at each `new upstream` file: take it with its test, or add it to the list of what we left out.
-5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
+5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Refresh `package.lock` with `./b pkg update`. Preview `./b rewrite --from OLD --to NEW` and read the manual notes before applying changes. Check FFI manifests with `./b rewrite --pass ffi-links`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
 6. Run `./b check`, `./b style`, `./b test pkg/ui pkg/abi --all`, then the other packages. Compare the Pixelbook's pictures and `--bench` with those from before.
 7. Change the version in this file.
 
@@ -20,11 +20,11 @@ A file that only we have shows as `only ours`. Upstream can't conflict with it, 
 
 Where we differ on purpose, the test checks what we do and says why. When one fails after a merge, first ask whether upstream found a bug of ours.
 
-What we left out of v0.0.28:
+What we left out of v0.0.30:
 
 - `overscroll_*`: we have no stretch (see below).
 - How upstream eases a mouse wheel (`motion.WheelEase`, `WheelCurve` with the distances of Chromium, `Ephemera.wheel_kind`, `scroll_wheel_notch`) with `wheel_ease_tests`. Ours moves as far as `NSScrollView` does, 10 points a line, and glides there in 110 ms (`Roll` in `motion/roll.blood`, `on_notch` in `routing/scroll_input.blood`), because the owner wants the wheel of the Mac. `Input.Wheel` has no `notch` and `page` therefore, and the host doesn’t send `UI_WHEEL_NOTCH` and `UI_WHEEL_PAGE`: a step is what isn’t `precise`, and a Mac sends no pages.
-- What only Android needs: marks with further descriptions (radio buttons, images, ranges), the insets, scroll position and swipe of a field, stretched layers, `scale_xy`, group opacity and the cards it is drawn in (`CardSlot`), the tint of a focused control, languages in text runs, bands of content that is kept free, hints about the frame rate, and text that snaps to where it would be without its scale.
+- What only Android needs: marks with further descriptions (radio buttons, images, ranges), the swipe of a field, stretched layers, `scale_xy`, group opacity and the cards it is drawn in (`CardSlot`), the tint of a focused control, languages in text runs, bands of content that is kept free, hints about the frame rate, and text that snaps to where it would be without its scale.
 - Glyphs that go straight into an atlas in shared memory, and atlases that start at 256 KiB: `uploads_mac.inc` has our way.
 - Alerts of macOS as an event with a number (`Window.show_alert`, `EV_ALERT`), and what the shell does while one is open: `menu_host.blood` has ours.
 - What measures the letters of fields that nobody measured, and keeps that (`FieldStopCache`): declaring a field measures it here.
@@ -109,6 +109,10 @@ C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_m
 | `uploads_mac.inc` | draws new glyphs and icons into the atlases, which takes less memory than copying |
 
 ## What we do differently
+
+- `View.editor` uses Blood's shared document, pane selection and multiline layout. Multiline fields keep the pane selection on focus. Single-line fields still select their contents on focus and measure the glyphs when declared. Keep the Mac click and drag tests in `field/line_tests.blood`.
+- Keep our cursor routing in `routing/cursor.blood` and the Mac host. The host now accepts a window button inset and reports title bar clearance in window coordinates. Keep our own menus, alerts and caret alongside these calls.
+- Rounded clips retain their corner shapes and side fades when an overlay escapes a scroll viewport. Glass surfaces and pills use a companion shadow. Liquid glass draws its own shadow.
 
 What macOS does decides. We keep our side of a conflict in these places.
 
