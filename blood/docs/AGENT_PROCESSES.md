@@ -1,7 +1,7 @@
 # The agents of Miso Code, and how long they stay
 
-This is the plan for the programs that Miso Code's server runs: Claude Code, Codex and OpenCode. Each part says whether
-it is built. The code is in `apps/code/server`.
+This is the plan for the programs that Miso Code's server runs: Claude Code, Codex, OpenCode and Antigravity. Each part says
+whether it is built. The code is in `apps/code/server`.
 
 ## Why
 
@@ -24,6 +24,16 @@ Four chats that shared a program took 237 MB instead of 794 with Codex, and 532 
 | Claude Code | one for each chat | It has one conversation |
 | Codex | one `codex app-server` for all chats | It has many threads |
 | OpenCode | one `opencode serve` for all chats | It has many sessions |
+| Antigravity | one `agy acp` for each chat | It only takes back everything that it started, of all its sessions |
+
+Antigravity is an agent of the Agent Client Protocol, which `harness/acp` speaks. It starts in a tenth of a second, so no
+program is made ready for it before the person writes. Each turn sets the model and the effort again if they are
+others, as a session that goes on in a new program forgets them. A turn that Antigravity begins by itself, such as after
+a dev server crashed, has no end in the protocol: it counts as over after 4 seconds without a word and without a running
+step. What comes later is another turn.
+
+Antigravity ends all that it has running when it is told to stop, also dev servers of earlier turns. So the stop button
+says “Stop and End Background Work” while there is some, and each of its background tasks has “Stop All”.
 
 A program is only used again if it would be started in the same way now: the same file (its device, inode, size and time
 of change), arguments and environment. For Claude Code the folder and the session have to be the same as well; it takes
@@ -162,11 +172,20 @@ itself. Its password is only in memory, and it says each event once. So a turn o
 Code's server, and neither does its work in the background. While there is any of that, the server doesn't make room for
 a newer one.
 
+Its events can break off while it works, for example when somebody listens too slowly. Then `event_stream.blood` connects
+again every 250 ms, and reads what came in between from the messages of the session. Only when the program has ended, or
+says nothing for 30 seconds, the turn fails.
+
 ## Stop
 
 Stop ends the turn, and not the program: Claude Code gets `interrupt`, Codex `turn/interrupt`, OpenCode its own. One that
 doesn't answer in time is killed if no other chat is in it. If there is another, the turn is left, and the program takes
 no new ones. Work in the background goes on, and has its own button.
+
+OpenCode isn't killed once it has confirmed the stop. Its tools can take 5 seconds to end, and a session that is cut off
+before that goes on by itself when the person starts OpenCode. So after 1.5 seconds only our turn is over. The chat can
+have its next message, and OpenCode reads that when the tools have ended. It is the same when its input closes: OpenCode
+ends at once and the session goes on later, so that only happens when nothing runs.
 
 ## Work in the background
 

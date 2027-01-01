@@ -1,0 +1,79 @@
+/// Hears what the server of a program says. OpenCode has one, and the others only their output.
+namespace miso_code.server.turns
+
+/// How often a server whose events broke off is asked for them again, and for how long.
+priv const RECONNECT_INTERVAL_MS: u64 = 250
+priv const RECONNECT_TIMEOUT_MS: u64 = 30_000
+
+/// Whether the events of its server are heard.
+@derive(Copy, Eq) enum EventStreamState {
+    Connected
+    /// `since_ms` is when they broke off.
+    Lost { since_ms: u64, next_try_ms: u64 }
+    /// They are heard again, and what came in between has to be asked for.
+    Reconnected { since_ms: u64 }
+}
+
+fn OpenAgent.close_event_stream(mut agent: OpenAgent) needs { std.sys.Net, std.sys.Poll } {
+    agent.stream_state = .Connected
+    if agent.event_streams.is_empty() { return }
+    let streams = std.mem.replace(
+        mut agent.event_streams, Vec.new_linear<miso_code.server.harness.opencode.http.EventStream>()
+    )
+    for stream in move streams { miso_code.server.harness.opencode.http.EventStream.close(move stream) }
+    agent.opencode_server = .None
+}
+/// Listens to its server from now on, if that answers.
+fn OpenAgent.open_event_stream(
+    mut agent: OpenAgent, port: u16
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { miso_code.server.harness.opencode.http.EventsError } {
+    let found = miso_code.server.harness.opencode.http.OpenCodeServer { port, password: agent.password.clone() }
+    agent.opencode_server = .Some(found.clone())
+    agent.output.clear()
+    agent.event_streams.push_linear(found.open_events(mut agent.output)?)
+    // The first events can come with the answer.
+    agent.has_lines_again = agent.output.len() > 0
+}
+fn OpenAgent.lose_events(mut agent: OpenAgent) needs { std.sys.Clock } {
+    let now = worker.now_ms()
+    agent.stream_state = .Lost { since_ms: now, next_try_ms: now }
+}
+/// The server can break the events off and still work, so only its end or a long silence is the end of it.
+fn OpenAgent.reconnect(
+    mut agent: OpenAgent, since_ms: u64, next_try_ms: u64
+) -> miso_code.server.agent_process.ReadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let now = worker.now_ms()
+    if agent.process.has_exited() || now - since_ms > RECONNECT_TIMEOUT_MS { return .Ended }
+    if now < next_try_ms { return .Empty }
+    agent.stream_state = .Lost { since_ms, next_try_ms: now + RECONNECT_INTERVAL_MS }
+    let .Some(there) = agent.opencode_server else { return .Ended }
+    // What is left of the old ones is half a line.
+    let output = std.bytes.Bytes.new()
+    match move try there.open_events(mut output) {
+        .Ok(stream) => {
+            let old = std.mem.replace(mut agent.event_streams[0], move stream)
+            miso_code.server.harness.opencode.http.EventStream.close(move old)
+            agent.output = move output
+            agent.stream_state = .Reconnected { since_ms }
+        }
+        .Err(_) => {}
+    }
+    .Empty
+}
+/// Puts what nobody heard before the events that came since then.
+fn OpenAgent.read_missed_events(
+    mut agent: OpenAgent, adapter: miso_code.server.harness.Adapter
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let .Some(there) = agent.opencode_server else { return }
+    let .Reconnected { since_ms } = agent.stream_state else { return }
+    let .Ok(lines) = try there.read_missed_lines(adapter.missed_turn(agent.subagents)) else {
+        agent.stream_state = .Lost { since_ms, next_try_ms: worker.now_ms() + RECONNECT_INTERVAL_MS }
+        return
+    }
+    let output = std.bytes.Bytes.new()
+    for line in lines { output.push_str("data: $line\n") }
+    output.push_bytes(agent.output.view_of())
+    agent.output = move output
+    agent.has_lines_again = true
+    agent.stream_state = .Connected
+}

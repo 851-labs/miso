@@ -1,0 +1,86 @@
+/// A script that the agent writes and OpenCode runs ("execute", or Code Mode). It calls the same tools as the agent.
+/// The metadata of its own call says which, and what it changed. People see those calls like all others.
+namespace miso_code.server.harness.opencode
+
+const SCRIPT_TITLE: str = "Ran a script of its own"
+
+/// What the script did so far. The first of its calls takes the place of the script. False if there is none yet.
+fn Adapter.read_script_calls(
+    mut t: Adapter, id: str, data: std.json.DocNode, is_over: bool, mut w: miso_code.server.harness.io.HarnessOutput
+) -> bool {
+    let .Some(metadata) = data.get("metadata") else { return false }
+    let .Some(calls) = metadata.get("toolCalls") else { return false }
+    let files = changed_files(data, t.folder)
+    let i: u64 = 0
+    let all = calls.elems()
+    while all.next(calls) is .Some(one) {
+        let call = script_call(one, t.folder)
+        if call.kind is .Edit(path) && !(call.state is .Failed) {
+            if files.find_index({ f => f.0 == path }) is .Some(n) {
+                let (_, edit) = files.try_remove(n) ?? return false
+                call.edit = edit
+            }
+        }
+        // Nobody hears of it any more, but it may go on in the background.
+        if is_over && call.state is .Running { call.state = .Unknown }
+        t.add_script_call(miso_code.server.harness.io.sub_call_id(id, i), call, mut w)
+        i += 1
+    }
+    if !is_over { return i > 0 }
+    // A patch has many files and no path, and a script can also write files without a tool.
+    for n in 0..files.len() {
+        let kind: miso_code.shared.conversation.ToolKind = .Edit(files[n].0.clone())
+        let edit = files[n].1
+        t.add_script_call("$id:file$n", miso_code.shared.conversation.ToolCall { kind, edit }, mut w)
+    }
+    i > 0
+}
+/// The same once it is over, with what it says itself. False if it has called nothing.
+fn Adapter.read_script_result(
+    mut t: Adapter, id: str, has_failed: bool, data: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) -> bool {
+    if !t.read_script_calls(id, data, true, mut w) { return false }
+    let has_error = if data.get("metadata") is .Some(m) { miso_code.server.harness.io.bool_at(m, "error") } else { false }
+    let is_failure = has_failed || has_error
+    let own = [c.clone() for c in t.script_calls if is_script_call(c.0, id)]
+    t.forget_script_calls(id)
+    if !is_failure && own.all({ c => is_plain_call(c.1) }) { return true }
+    let error_text = miso_code.server.harness.io.text_at(data, "error/message")
+    let detail = miso_code.server.harness.io.shortened(
+        miso_code.server.harness.io.or_else(error_text, tool_output(data))
+    )
+    if detail.is_empty() { return true }
+    // What a script with one call says is what that call said.
+    if own.len() == 1 && !is_failure {
+        w.add_tool_call(id, miso_code.shared.conversation.ToolCall { detail, ..own[0].1.clone() })
+        return true
+    }
+    let state: miso_code.shared.conversation.ToolState = if is_failure { .Failed } else { .Completed }
+    w.add_tool_call("$id:script", miso_code.shared.conversation.ToolCall { kind: .Other(SCRIPT_TITLE), state, detail })
+    true
+}
+/// Says it only if it is new.
+priv fn Adapter.add_script_call(
+    mut t: Adapter, id: str, call: miso_code.shared.conversation.ToolCall
+    mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    if t.script_calls.any({ c => c.0 == id && c.1 == call }) { return }
+    t.script_calls.retain { c => c.0 != id }
+    t.script_calls.push((id.clone(), call.clone()))
+    w.add_tool_call(id, call)
+}
+priv fn is_script_call(id: str, script: str) -> bool { id == script || id.starts_with("$script:") }
+fn Adapter.forget_script_calls(mut t: Adapter, script: str) {
+    t.script_calls.retain { c => !is_script_call(c.0, script) }
+}
+priv fn script_call(one: std.json.DocNode, folder: str) -> miso_code.shared.conversation.ToolCall {
+    let name = miso_code.server.harness.io.text_at(one, "tool")
+    let call = if one.get("input") is .Some(input) { started_call(name, input, folder) } else {
+        miso_code.shared.conversation.ToolCall { kind: .Other("Used $name") }
+    }
+    call.state = match miso_code.server.harness.io.text_at(one, "status") {
+        "running" => .Running, "error" => .Failed, "interrupted" => .Interrupted, _ => .Completed
+    }
+    call.subagent = miso_code.server.harness.io.text_at(one, "metadata/sessionID")
+    call
+}
