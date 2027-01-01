@@ -82,11 +82,11 @@ Main takes only pull requests. `./b ship` makes one of the commits of your workt
 
 GitHub runs no checks. The hook `.githooks/pre-push` runs them here before every push: `./b check-push` with the tests in the folders of the changed files. That is `./b style --text`, `./b check`, and then `./b style` beside the tests, all in one test folder, because there the later ones find what the first has compiled. What fails first ends it. A change of more than 40 files runs no tests, so run those of its packages first. Any command of `./b` tells git where the hook is.
 
-Main can move on while you work. Don’t rebase and don’t test again for that: only a change of the same lines stops a merge, and then `./b ship` says what to do. Lines that two add to the same changelog are no conflict. What git can’t see, such as a call of a function that somebody renamed, shows when `./b ship` checks main after the merge. Whoever sees that main is broken corrects it at once.
+Main can move on while you work. Don’t rebase and don’t test again for that: `./b ship` first merges main into your worktree, so that it checks what main will be. Only a change of the same lines stops it, and then it says at once what to do. Lines that two add to the same changelog are no conflict. When main moves on during the checks, `./b ship` checks the types of main again after the merge, because git can’t see everything, such as a call of a function that somebody renamed. Whoever sees that main is broken corrects it at once.
 
 ## Tools of the repository
 
-A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.sh NAME` builds it when its code is newer than its program, and runs it. `tools/common` has what they share.
+A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.sh NAME` builds it when this Mac has no program of the same code yet, and runs it. All checkouts with the same cache share the programs, so a test folder that gets the files of another worktree builds none again. `tools/common` has what they share.
 
 ### A made-up model
 
