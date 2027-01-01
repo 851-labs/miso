@@ -21,12 +21,7 @@ pub fn delete_sessions(
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let codex = ""
     for (session, program) in sessions {
-        if session.harness is .Acp(id) {
-            let agent = agents.find({ a => a.id == id })
-            delete_acp_session(data, session, program, agent, env, home)
-            continue
-        }
-        let is_deleted = delete_session(data, session, program, env, home, running_folder(session))
+        let is_deleted = delete_session(data, session, program, env, home, agents, running_folder)
         if is_deleted && session.harness is .Codex { codex = program.clone() }
     }
     // A session of Codex can only go after its forks. So those that waited for one of these go now.
@@ -36,32 +31,8 @@ pub fn delete_sessions(
         has_freed = false
         for session in pending_sessions(data) {
             if !(session.harness is .Codex) || failed_tries(data, session) > 0 { continue }
-            if delete_session(data, session, codex, env, home, running_folder(session)) { has_freed = true }
+            if delete_session(data, session, codex, env, home, agents, running_folder) { has_freed = true }
         }
-    }
-}
-/// The agent is asked for it in its protocol, so its name for a session can be any text. Without an agent, as it was
-/// removed, nobody can be asked.
-priv fn delete_acp_session(
-    data: str, session: miso_code.server.harness.io.AgentSession, program: str
-    agent: Option<miso_code.protocol.chats.AcpAgent>, env: [str], home: str
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if session.id.is_empty() { return }
-    let note = if is_session_id(session.id) { note_path(data, session) } else { "" }
-    let tries = if note.is_empty() { MAX_TRIES } else { failed_tries(data, session) }
-    if !note.is_empty() {
-        // Without the note it is only not tried again.
-        let _ = try fs.private.ensure_private_folder(pending_folder(data))
-        let _ = try fs.private.replace(note, "${tries + 1}", 0o600)
-    }
-    let is_deleted = agent is .Some(a) && !program.is_empty() && miso_code.server.harness.acp.queries.delete_session(
-        miso_code.server.harness.acp.queries.AgentProgram {
-            path: program.clone(), args: a.args.clone(), env: a.add_to_env(env), folder: home.clone()
-        }, session.id
-    )
-    if !note.is_empty() && (is_deleted || tries + 1 >= MAX_TRIES) {
-        // A note that stays only leads to another try.
-        let _ = try std.sys.Fs.remove(note)
     }
 }
 priv fn note_path(data: str, session: miso_code.server.harness.io.AgentSession) -> str {
@@ -73,19 +44,23 @@ priv fn failed_tries(data: str, session: miso_code.server.harness.io.AgentSessio
 }
 /// Whether it is gone.
 priv fn delete_session(
-    data: str, session: miso_code.server.harness.io.AgentSession, program: str, env: [str], home: str, running: str
+    data: str, session: miso_code.server.harness.io.AgentSession, program: str, env: [str], home: str
+    agents: Vec<miso_code.protocol.chats.AcpAgent>
+    running_folder: (miso_code.server.harness.io.AgentSession) -> str
 ) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    // It becomes part of a path, and a word on a command line.
-    if !is_session_id(session.id) { return false }
-    let note = note_path(data, session)
-    let tries = failed_tries(data, session)
-    // Nothing is lost without the note: it is only not tried again.
-    let _ = try fs.private.ensure_private_folder(pending_folder(data))
-    // Nothing is lost here either.
-    let _ = try fs.private.replace(note, "${tries + 1}", 0o600)
+    // Only ACP accepts arbitrary session names over JSON. A path or command argument needs a safe ID.
+    let can_record = is_session_id(session.id)
+    if session.id.is_empty() || !can_record && !(session.harness is .Acp(_)) { return false }
+    let note = if can_record { note_path(data, session) } else { "" }
+    let attempt = if can_record { failed_tries(data, session) + 1 } else { 1 }
+    if can_record {
+        // Without the note the session can still be deleted, but retrying after a restart is impossible.
+        let _ = try fs.private.ensure_private_folder(pending_folder(data))
+        let _ = try fs.private.replace(note, "$attempt", 0o600)
+    }
     let is_deleted = match session.harness {
         .Claude => delete_claude_session(claude_folder(env, home), session.id)
-        .Codex => match delete_codex_session(session.id, running, program, env, home) {
+        .Codex => match delete_codex_session(session.id, running_folder(session), program, env, home) {
             .Deleted => true, .Failed => false
             .InUse => {
                 // That is no failure, and the note stays until it can go. If this can't be written it counts as one.
@@ -99,10 +74,17 @@ priv fn delete_session(
         .Antigravity => {
             run_program(program, miso_code.server.harness.acp.antigravity_delete_args(session.id), env, home)
         }
-        .Acp(_) => false
+        .Acp(id) => {
+            let agent = agents.find({ a => a.id == id })
+            agent is .Some(a) && !program.is_empty() && miso_code.server.harness.acp.queries.delete_session(
+                miso_code.server.harness.acp.queries.AgentProgram {
+                    path: program.clone(), args: a.args.clone(), env: a.add_to_env(env), folder: home.clone()
+                }, session.id
+            )
+        }
         .Grok => run_program(program, miso_code.server.harness.acp.grok_delete_args(session.id), env, home)
     }
-    if is_deleted || tries + 1 >= MAX_TRIES {
+    if can_record && (is_deleted || attempt >= MAX_TRIES) {
         // A note that stays only leads to another try.
         let _ = try std.sys.Fs.remove(note)
     }
