@@ -11,7 +11,7 @@ Start with the change you want to make. For a list of packages with their own de
 | Mark a changed line | [diff.compare](diff/compare/) finds changes. [editor](editor/changes.blood) puts marks beside lines. [diff](diff/) shows a patch and lets the reader pick lines. |
 | Interpret a link or media type | [text_rules](text_rules/) handles links and media. [fs.paths](fs/paths/) works on the spelling of paths without opening files. |
 | Find, copy or watch files | [fs.names](fs/names/) ranks names. [fs.disk](fs/disk/) does the work on disk. [fs.clipboard](fs/clipboard/) describes a clipboard operation. [fs.private](fs/private/) protects the app’s own files. |
-| Read a repository | [safe_git](safe_git/) owns the rules for invoking Git. The app decides what to do with the result. |
+| Read a repository | [git](git/) owns the rules for invoking Git. The app decides what to do with the result. |
 
 ## Windows and controls
 
