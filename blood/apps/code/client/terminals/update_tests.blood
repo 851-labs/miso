@@ -1,0 +1,112 @@
+/// What terminals do with what the person, their shells and other windows do, without a window or a server.
+namespace miso_code.client.terminals
+
+priv fn two_terminals() -> State {
+    let s = State.new("a", "/w", "/h")
+    for id in [7u64, 8] { let _ = s.open_tab(std.json.Value.from_u64(id), .New) }
+    s
+}
+priv fn hear(mut s: State, move update: shell.sessions.ServerMessage, visible_tab: str = "")
+    -> Vec<miso_code.client.contributions.HostRequest> {
+    let cmds = ui.Cmds.new<Msg>()
+    s.on_shell_update(move update, visible_tab, mut cmds)
+}
+priv fn send(mut s: State, move m: Msg) -> Vec<miso_code.client.contributions.HostRequest> {
+    let cmds = ui.Cmds.new<Msg>()
+    s.on(move m, mut cmds)
+}
+priv fn close(mut s: State, ids: Vec<str>) -> Vec<miso_code.client.contributions.HostRequest> {
+    let cmds = ui.Cmds.new<Msg>()
+    s.close_tabs(ids, mut cmds)
+}
+priv fn runs(id: u64, program: str) -> shell.sessions.ServerMessage {
+    .ShellEvent { group: group_of_chat("a"), id: .new(id), event: .Foreground(shell.Foreground {
+        program: program.clone(), is_busy: !program.is_empty()
+    }) }
+}
+priv fn requests(mut s: State) -> Vec<ShellRequest> { std.mem.take(mut s.requests) }
+
+test "shells of other windows come as tabs at the end, and those that ended there go" {
+    let s = two_terminals()
+    let ids: Vec<shell.Id> = [.new(8), .new(9)]
+    assert hear(mut s, .GroupShells { group: group_of_chat("a"), ids }) == [
+        .AddTab(running_terminal(.new(9))), .CloseTab("term:1")
+    ]
+    // Shell 7 may be another one by now, so nobody closes it.
+    assert requests(mut s).is_empty() && !s.has_tab("term:1") && s.has_tab("term:2")
+}
+test "a shell of the last start that is gone closes its tab without the person, and only the first time" {
+    let s = State.new("a", "/w", "/h")
+    assert s.open_tab(std.json.Value.from_u64(7), .Restored) == .Some("term:1")
+    assert hear(mut s, .GroupShells { group: group_of_chat("a"), ids: [] }) == [.CloseRestoredTab("term:1")]
+    let _ = s.open_tab(std.json.Value.from_u64(8), .New)
+    assert hear(mut s, .GroupShells { group: group_of_chat("a"), ids: [] }) == [.CloseTab("term:2")]
+}
+test "a saved window never says what to run" {
+    let s = State.new("a", "/w", "/h")
+    assert s.open_tab(.Str { value: "echo" }, .Restored) is .None && s.open_tab(.Null, .New) is .None
+    assert s.open_tab(.Str { value: "echo" }, .New) == .Some("term:1")
+    // Without a shell there is nothing to come back to.
+    assert s.tab_content("term:1") is .None
+    assert two_terminals().tab_content("term:2") == .Some(running_terminal(.new(8)))
+}
+test "a shell that comes after its tab was closed is ended, and one that never comes leaves no tab" {
+    let s = State.new("a", "/w", "/h")
+    for id in [1u64, 2] {
+        let _ = s.open_tab(.Str { value: "" }, .New)
+        s.open_requests.push((.new(id), id))
+    }
+    assert close(mut s, ["term:1"]) == [.CloseTab("term:1")] && requests(mut s).is_empty()
+    assert hear(mut s, .Opened { group: group_of_chat("a"), request_id: .new(1), id: .new(7) }).is_empty()
+    assert requests(mut s) == [.Close(.new(7))]
+    assert hear(mut s, .Refused { group: group_of_chat("a"), request_id: .new(2), reason: "no such folder" }) == [
+        .CloseFailedTab("term:2")
+    ]
+}
+test "closing several asks all shells first, and the person once" {
+    let s = two_terminals()
+    assert close(mut s, ["term:1", "term:2", "/a/file"]).is_empty()
+    assert requests(mut s) == [.CheckProcess(.new(7)), .CheckProcess(.new(8))]
+    assert hear(mut s, runs(7, "")).is_empty() && hear(mut s, runs(8, "make")).is_empty() && s.tabs.len() == 2
+    assert send(mut s, .KeepOpen).is_empty() && requests(mut s).is_empty()
+    // Without a program nobody is asked.
+    let _ = close(mut s, ["term:1"])
+    let _ = requests(mut s)
+    assert hear(mut s, runs(7, "")) == [.CloseTab("term:1")] && requests(mut s) == [.Close(.new(7))]
+    assert send(mut s, .CloseAnyway([2])) == [.CloseTab("term:2")] && requests(mut s) == [.Close(.new(8))]
+}
+test "a tab that was closed by somebody else ends its shell" {
+    let s = two_terminals()
+    s.keep_tabs(["term:2"])
+    assert requests(mut s) == [.Close(.new(7))] && s.has_tab("term:2")
+    s.keep_tabs(["term:2"])
+    assert requests(mut s).is_empty()
+}
+test "a bell shows on a tab out of sight, until it is selected" {
+    let s = two_terminals()
+    let bell = shell.sessions.ServerMessage.ShellEvent {
+        group: group_of_chat("a"), id: .new(7), event: .Output(std.bytes.of_str("\x07"))
+    }
+    let _ = hear(mut s, bell.clone(), "term:1")
+    assert !s.tabs[0].has_alert
+    let _ = hear(mut s, bell, "term:2")
+    assert s.tabs[0].has_alert
+    s.on_tab_event(.Selected("term:2"))
+    assert s.tabs[0].has_alert
+    s.on_tab_event(.Selected("term:1"))
+    assert !s.tabs[0].has_alert
+}
+test "a program that asked for it hears once that its terminal was left" {
+    let s = two_terminals()
+    let _ = s.tabs[0].screen.feed(std.bytes.of_str("\x1b[?1004h").view_of(), 0)
+    let _ = send(mut s, .Screen(1, .Focus(true)))
+    let _ = requests(mut s)
+    for (id, count) in [("term:2", 0u64), ("term:1", 1u64), ("term:1", 0u64)] {
+        s.on_tab_event(.Left(id.clone()))
+        assert requests(mut s).len() == count
+    }
+}
+test "the folder of a chat's shells is its own" {
+    assert chat_of_group(group_of_chat("1")) == .Some("1") && chat_of_group("chat/1") is .None
+    assert chat_of_group("other/1/") is .None && group_of_chat("1") != group_of_chat("12")
+}

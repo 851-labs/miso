@@ -37,7 +37,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/shared/conversation` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/file_requests` |
-| The terminals of Miso Code | `apps/code/client/tabs/terminals.blood` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/sessions` has what both ends say and their screens |
+| The terminals of Miso Code | `apps/code/client/terminals` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/sessions` has what both ends say and their screens |
 | What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/turns/changes.blood` asks it around each turn, and `apps/code/server/file_requests/change_requests.blood` when a window does |
 | The branches of a project, and the worktrees that new chats work in | `apps/code/server/branches` runs git, asked by `apps/code/server/file_requests/git_requests.blood`. `checkout.blood` in `apps/code/shared/conversation/chats` has the words for it, and `apps/code/client/new_chat` the bar where one chooses |
 | What goes with a deleted chat | `apps/code/server/state/cleanups.blood` waits until its agent is gone and no other chat needs it. `apps/code/server/branches/remove_worktree.blood` deletes the worktree, and `apps/code/server/agent_sessions` what the harness keeps of the conversation |
@@ -197,7 +197,8 @@ As in Miso Text, with its own `apps/code/client/contributions` and `apps/code/cl
 
 - **A feature has tabs, and no page in a sidebar.** It offers a `TabChoice` for the palette that opens a tab, makes what is in the tab in `open_tab`, and gives it an id. The window has all the rest: the order of the tabs, which one is selected, closing them, and which of their parts is to have the keyboard.
 - **Each chat has its own `Features`,** beside its tabs, and they go together. So a message for a feature says for which chat it is, and comes to the right one when another chat shows by then. `HostRequest` works for that chat too, and the window itself moves only if the chat is the one that shows.
-- **A closed tab is forgotten** in `keep_tabs`, after every message and whoever closed it. What comes later for it finds nothing.
+- **Closing goes through the feature.** When a person closes its tabs, `close_tabs` gets all of them at once and may ask first. What may go comes back as `CloseTab`. A tab that went in another way is forgotten in `keep_tabs`, after every message. What comes later for it finds nothing.
+- **A feature hears which tab was selected or left** as a `TabEvent`, in the order in which it happened.
 - **`TabContent` is what the next start gets** of a tab: a word for its kind, and a value. Saved windows have the word, so it never changes. A tab of a kind that no feature knows is left out.
 
 `apps/code/client/tests/feature_tabs_tests.blood` has these rules as tests without a window.
