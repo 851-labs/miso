@@ -148,6 +148,11 @@ A supervisor writes all that a program says to the file `out`, and gives it what
 router is needed: every turn reads `out` for itself, from where the file ended when the turn began, and leaves out what
 is about other threads. What it asks has numbers that no other turn of this program uses.
 
+The supervisor holds the `keeper` lock from before it opens `in` until the program ends. After a startup timeout or
+during recovery, the server can cancel a launch only while it holds this same lock and finds neither `out` nor `end`.
+It renames `in` to `cancelled` under the lock. Even if another chat recreates `in` for appending, a late supervisor sees
+`cancelled` and leaves. A program that already wrote output keeps its files so each chat can finish reading.
+
 A newer server goes on with a turn in the same way, from the same place. That is how it works today for a turn with a
 program of its own, and it has to stay so.
 
