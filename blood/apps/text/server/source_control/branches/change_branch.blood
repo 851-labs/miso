@@ -17,6 +17,7 @@ priv fn GitWriter.switch_branch(
     let full = full_name(branch)
     w.require_branch(at, branch)?
     if branch.remote is .Some(_) && w.commit_at(at, "$LOCAL_PREFIX${branch.name}")? is .None {
+        w.require_own_file(at, branch.name)?
         return w.check_out(at, ["--track", "--create", branch.name.clone(), full], branch.name)?
     }
     if branch.remote is .Some(_) {
@@ -36,6 +37,7 @@ priv fn GitWriter.create_branch(
     if w.current_branch(at) == .Some(name.clone()) {
         fail miso_text.protocol.source_control.WriteError.Branch(.NameTaken(name.clone()))
     }
+    w.require_own_file(at, name)?
     let args: Vec<str> = ["--no-track", "--create", name.clone()]
     if start is .Some(from) {
         w.require_branch(at, from)?
@@ -55,7 +57,8 @@ priv fn GitWriter.check_out(
         if count > 0 { fail miso_text.protocol.source_control.WriteError.Branch(.CommitsWithoutBranch(count)) }
     }
     // Ignored files aren't in git, so they wouldn't come back either.
-    let all: Vec<str> = ["switch", "--quiet", "--no-guess", "--no-overwrite-ignore"]
+    // With `submodule.recurse` git would write over edits in a submodule without a word.
+    let all: Vec<str> = ["switch", "--quiet", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules"]
     all.append_cloned(args.to_vec())
     w.run_with_lock_retries(at.top, all) catch {
         safe_git.live.GitError.Failed(said) => {
@@ -77,6 +80,7 @@ priv fn GitWriter.rename_branch(
     if w.current_branch(at) != .Some(old.clone()) {
         w.require_branch(at, miso_text.protocol.source_control.BranchName { name: old.clone() })?
     }
+    w.require_own_file(at, new, old)?
     w.git.change_detached(at.top, ["branch", "--move", "--", old.clone(), new.clone()], w.temp_folder, .KeepRunning) catch {
         safe_git.live.GitError.Failed(said) => fail branch_error(said, at, new)
         e => fail write_error(e)
@@ -89,6 +93,12 @@ priv fn GitWriter.delete_branch(
         fail miso_text.protocol.source_control.WriteError.Branch(.IsCurrent)
     }
     let full = "$LOCAL_PREFIX$name"
+    let others = w.local_branches(at)?
+    // A branch that is checked out isn't in that list by this name if it has the file of another one.
+    others.append_move(w.checked_out_branches(at)?)
+    if w.branch_in_same_file(at, name, others)? is .Some(other) {
+        fail miso_text.protocol.source_control.WriteError.Branch(.SharesFile { name: name.clone(), other })
+    }
     let commit = w.commit_at(at, full)?
         ?? fail miso_text.protocol.source_control.WriteError.Branch(.Gone(name.clone()))
     if confirmed_commit != .Some(commit.clone()) {
@@ -111,6 +121,47 @@ priv fn GitWriter.delete_branch(
         safe_git.live.GitError.Failed(said) => fail branch_error(said, at, name)
         e => fail write_error(e)
     }
+}
+
+/// Fails if the disk would take another branch for the one with this name. `renamed` is the one that gets the name.
+priv fn GitWriter.require_own_file(
+    w: GitWriter, at: RepositoryPlace, name: str, renamed: str = ""
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    let others = [other.clone() for other in w.local_branches(at)? if other != renamed]
+    if w.branch_in_same_file(at, name, others)? is .Some(other) {
+        fail miso_text.protocol.source_control.WriteError.Branch(.NameTaken(other))
+    }
+}
+/// The one of `others` that differs from `name` only in case, where the disk takes both for the same. Git keeps each
+/// branch in a file, and so it would write or delete both.
+priv fn GitWriter.branch_in_same_file(
+    w: GitWriter, at: RepositoryPlace, name: str, others: Vec<str>
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    let small = std.text.lower(name)
+    let other = others.find({ one => one != name && std.text.lower(one) == small }) ?? return .None
+    let settings = w.git.read_settings(at.top, SHORT_TIMEOUT_NS) catch { e => fail write_error(e) }
+    if safe_git.value_of(settings, "core.ignorecase") == .Some("true") { .Some(other) } else { .None }
+}
+priv fn GitWriter.local_branches(
+    w: GitWriter, at: RepositoryPlace
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} { local_names(w.list_paths(at, ["for-each-ref", "--format=%(refname)%00", "refs/heads"])?) }
+/// Those of all worktrees, by the names that they were checked out with.
+priv fn GitWriter.checked_out_branches(
+    w: GitWriter, at: RepositoryPlace
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    let fields = w.list_paths(at, ["worktree", "list", "--porcelain", "-z"])?
+    local_names([(field.strip_prefix("branch ") ?? "").clone() for field in fields])
+}
+priv fn local_names(refs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in refs { if (try std.text.trim(one).strip_prefix(LOCAL_PREFIX)) is .Ok(name) { out.push(name) } }
+    out
 }
 
 /// Nothing if no branch is checked out.

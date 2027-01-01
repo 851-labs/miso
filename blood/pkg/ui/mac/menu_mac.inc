@@ -931,6 +931,25 @@ NSMenu *ui_shell_test_popup(uint64_t host, uint32_t token, NSData *wire) {
 void ui_shell_test_answer(uint64_t host, uint32_t token, NSData *paths) { keep_answer(host, token, paths); }
 #endif
 
+// Return presses the first button that destroys nothing. AppKit has none when the first one does. A button has one key, so
+// Escape gets a button of its own, which nobody sees, for a cancel button that has Return.
+static void set_default_button(NSAlert *alert) {
+    for (NSButton *button in alert.buttons) {
+        if (button.hasDestructiveAction) continue;
+        bool cancels = [button.keyEquivalent isEqualToString:@"\033"];
+        button.keyEquivalent = @"\r";
+        if (!cancels) return;
+        NSButton *escape = [NSButton buttonWithTitle:@"" target:button action:@selector(performClick:)];
+        escape.frame = NSZeroRect;
+        escape.bordered = NO;
+        escape.refusesFirstResponder = YES;
+        escape.accessibilityElement = NO;
+        escape.keyEquivalent = @"\033";
+        [alert.window.contentView addSubview:escape];
+        return;
+    }
+}
+
 // `alone` leaves the cancel buttons out and gets the number of the button that answers without anybody, or 0. The tag
 // of a button is its number. NULL when the bytes are wrong.
 static NSAlert *read_alert(NSData *wire, uint32_t *alone) {
@@ -951,6 +970,7 @@ static NSAlert *read_alert(NSData *wire, uint32_t *alone) {
         if ((role & 3u) == 1u) button.keyEquivalent = @"\033";
         button.hasDestructiveAction = (role & 3u) == 2u;
     }
+    set_default_button(alert);
     return w.bad ? nil : alert;
 }
 
