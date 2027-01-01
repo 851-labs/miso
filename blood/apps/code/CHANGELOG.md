@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- When a turn fails, the chat shows all of the reason and of what you can do about it, where a long one was cut off after a line. So do the chats of subagents, and long notes among the steps of a turn. Only what goes on for more than eight lines ends there; point at it to read the rest.
+- “Retry” is there once under a turn that failed, and not where it would only fail again. While a harness waits for its update, “Cancel” isn’t the blue button any more, and a subagent that was stopped has no warning sign.
 - Fixed: a subagent that works in the background, over the composer, had no ring when Tab went to it. Now you see where the keyboard is.
 - Fixed: with the keyboard on a video over the whole window, nothing showed that the video itself had it. Now it has a focus ring, which goes and comes back with the controls.
 - Fixed: while an agent wrote a heading, VoiceOver could come to one without words. Now it finds the heading once it has some.
