@@ -1,0 +1,1 @@
+- With Material Icons selected, files such as `Main.BLOOD` and `Main.Blood` now show the Blood icon.
