@@ -365,6 +365,7 @@ A folder in a package uses only those after it in this table. `files` are those 
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |
 | `pkg/markdown` | files |
+| `pkg/terminal` | files |
 | `pkg/kit` | `testing`, `dock`, `panes`, `navigation`, `tab_bar`, `bars`, `viewer`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `display`, `controls`, `symbols`, `scroll`, `reorder`, files |
 
 In `pkg/kit` a folder is a namespace too, such as `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.

@@ -14,7 +14,26 @@ fn read_saved_drafts(folder: str) -> Vec<client.sidebar.source_control.CommitDra
         try std.json.decode<Vec<client.sidebar.source_control.CommitDraft>>(kept)
     decoded ?? []
 }
-fn write_saved_drafts(
+
+/// Only the window submits work and only one worker writes. Every snapshot covers all projects, so
+/// while a write is in progress the next snapshot can replace anything still waiting, even with [].
+struct DraftWriter {
+    priv pending: std.sync.Channel<Vec<client.sidebar.source_control.CommitDraft>> =
+        std.sync.Channel.new<Vec<client.sidebar.source_control.CommitDraft>>(1)
+}
+fn DraftWriter.submit(w: DraftWriter, move drafts: Vec<client.sidebar.source_control.CommitDraft>) {
+    // Either the worker already took the last snapshot or we remove it here. There is always room now.
+    let _ = w.pending.try_recv()
+    let _ = w.pending.try_send(move drafts)
+}
+fn DraftWriter.run(w: DraftWriter, folder: str) needs { std.sys.Fs, std.sys.Stdio } {
+    while (try w.pending.recv()) is .Ok(drafts) { write_saved_drafts(folder, drafts) }
+}
+/// Finish the last snapshot before the app can quit or reopen after an update.
+fn DraftWriter.close(w: DraftWriter) { std.sync.Channel.close(w.pending) }
+fn DraftWriter.release(move w: DraftWriter) { std.sync.Channel.release(move w.pending) }
+
+priv fn write_saved_drafts(
     folder: str, drafts: Vec<client.sidebar.source_control.CommitDraft>
 ) needs { std.sys.Fs, std.sys.Stdio } {
     if (try fs.private.replace(std.path.join(folder, DRAFTS_FILE), std.json.encode(drafts), 0x180)) is .Err(e) {
@@ -33,5 +52,42 @@ test "the message of a commit comes back from its file" {
         assert read_saved_drafts("/data") == [draft.clone()]
         try std.sys.write_text("/data/commit-drafts.json", "{")
         assert read_saved_drafts("/data").is_empty()
+    }
+}
+
+test "only the latest complete set of drafts waits for the writer" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/data")?
+        let writer = DraftWriter {}
+        defer DraftWriter.release(move writer)
+        let lamp = client.sidebar.source_control.CommitDraft { root: "/lamp", message: "Lamp" }
+        let switch = client.sidebar.source_control.CommitDraft { root: "/switch", message: "Switch" }
+        writer.submit([lamp.clone()])
+        writer.submit([lamp.clone(), switch.clone()])
+        writer.close()
+        assert writer.pending.len() == 1
+        writer.run("/data")
+        assert read_saved_drafts("/data") == [lamp.clone(), switch.clone()]
+    }
+}
+
+@tag("live") test "a commit just before quit clears even a draft still being saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("miso-text-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.path()
+        let writer = DraftWriter {}
+        defer DraftWriter.release(move writer)
+        let draft = client.sidebar.source_control.CommitDraft { root: "/lamp", message: "Lamp" }
+        write_saved_drafts(folder, [draft.clone()])
+        assert read_saved_drafts(folder) == [draft.clone()]
+        scope {
+            let writing = fork { writer.run(folder) }
+            for _ in 0..100 { writer.submit([draft.clone()]) }
+            writer.submit([])
+            writer.close()
+            std.tasks.Task.join_ok(move writing)
+        }
+        assert fs.private.read(std.path.join(folder, DRAFTS_FILE), MAX_DRAFTS_BYTES)? == .Some("[]")
     }
 }

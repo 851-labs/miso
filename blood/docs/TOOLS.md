@@ -34,9 +34,13 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
 
+Pass a filename or a folder to `./b tree`. A source file shows the package that owns it. For example, `./b tree apps/code/client/settings/window.blood --deps` shows the dependencies of the client. A folder also lists any nested packages.
+
 Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows the declared services, the workspace layers that implement them and the `provide` sites for each layer. Each result includes a path and line number. To find functions that need a service, use its name instead, as in `./b tree text --effects SettingsWriter`.
 
-The folder limits the functions shown. Layers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
+To see the services a layer provides and the ones it needs itself, run `./b tree pkg/settings --effects NativeSettingsFiles`. You can also ask about a bundle with `./b tree text --effects WindowServices`.
+
+The path limits the functions shown. Layers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
 `./b test pkg/fs/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `fs.disk.MacWatchCalls(.Polling)`, which looks by itself.
 
@@ -91,7 +95,7 @@ Main takes only pull requests. `./b ship` makes one of the commits of your workt
 
 Before each push, `.githooks/pre-push` runs the checks locally. Any command of `./b` tells Git where the hook is. The hook runs `./b style --text`, `./b check`, then `./b style` alongside the selected tests. They share a test folder and stop at the first failure.
 
-The hook picks ordinary tests beside changed files and in the adjacent `tests` folder. Under `pkg` it also looks in each enclosing folder up to and including the first one with a `package.blood`. To preview that selection, try `sh scripts/tool.sh test_all --select pkg/kit/controls/fields/find_bar.blood`.
+The hook picks ordinary tests beside each changed file and in the adjacent `tests` folder. In `apps` and `tools`, if neither has ordinary tests, it tries each parent until it finds some. Under `pkg` it includes all those parents. Both searches stop at the first `package.blood` after including its folder. To preview that selection, try `sh scripts/tool.sh test_all --select pkg/kit/controls/fields/find_bar.blood`.
 
 When more than 40 Blood files change, run the affected ordinary tests yourself before shipping. The hook skips that step for large changes. The live tests in `scripts/live-before-push.txt` still run when those folders change.
 
