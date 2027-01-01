@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: “Stop” in a chat with Claude Code also ended its agents that worked in the background. Now they go on, as the commands there do, and each has its own button to stop it.
+- Fixed: Claude Code ended a command in the background, such as a dev server, after half an hour. Now it may run for a week, and if you set `BASH_DEFAULT_BACKGROUND_TIMEOUT_MS` or `BASH_MAX_TIMEOUT_MS` yourself, yours counts.
+- What a subagent of Claude Code writes between its steps shows in its conversation, also while Claude Code waits for it. Before, only its steps and its last message did.
 - Fixed: in a chat with Codex, a command that an earlier turn had left running, such as a dev server, showed up as a step of the current turn when it ended.
 - Fixed: when a turn of Codex that you had stopped ended late, it could also end your next message, and the answer to that was missing.
 - Fixed: when OpenCode wanted to ask you something, its turn just ended, and you never saw the question. Now the chat has a line such as “Asked “Which database?””, which opens to the answers that OpenCode offers, and OpenCode asks in its answer, so that you can reply with your next message.

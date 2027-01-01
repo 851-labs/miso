@@ -227,6 +227,8 @@ An ordinary test uses only made-up layers, such as `std.sys.MemFs`, `std.sys.Clo
 
 Keep a live test for what is only true of the real thing: locks, a crash in the middle of a save, what macOS says of changes, our C. Try everything else on made-up layers. A live test of the mock’s contract checks that both do the same.
 
+`apps/code/server/turns/tests/real_harness_tests.blood` runs the real harnesses of this Mac against a made-up model, see “A made-up model” in [TOOLS.md](TOOLS.md). Each runs in a sandbox with an empty home: it reaches only this Mac, and neither your home nor your keychain. A harness that isn’t here is left out. `MISO_TEST_HARNESSES` names folders with more of them.
+
 `./b style` asks the compiler which tests provide something live, also through a layer made of others, and refuses one without the tag and one that has it for nothing. A mock that keeps its data in a `Mutex` isn’t live, although Blood keeps no result of its tests. `tools/style/live_tags.blood` lists what counts.
 
 ### Tests that run again only after a change

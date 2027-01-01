@@ -1,0 +1,134 @@
+/// Turns of the real harnesses of this Mac, against a made-up model. Each has an empty home and a made-up key. It can
+/// reach only this Mac, and neither the home of the person nor their keychain. One that isn’t here is left out.
+namespace miso_code.server.turns
+
+/// What the program may do. `HOME` is the person’s, `ROOT` the folder of the test, `PROGRAMS` where the program is.
+priv const SANDBOX: str = """
+(version 1)
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*") (remote unix-socket (subpath "ROOT")))
+(deny file-read* (subpath "HOME"))
+(allow file-read-metadata (literal "HOME"))
+(allow file-read* (subpath "PROGRAMS"))
+(deny file-write*)
+(allow file-write* (subpath "ROOT") (subpath "/dev"))
+(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))
+(deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/usr/bin/security"))
+"""
+/// The home of the person. Tests have another one.
+fn person_home() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("MISO_PERSON_HOME") ?? std.sys.Env.var("HOME") ?? "/nobody"
+    std.sys.Fs.resolve(home) ?? home
+}
+/// Where the real program is. One in the home of the person may be a wrapper of theirs, so that is left out.
+/// `MISO_TEST_HARNESSES` names more folders, for programs that are only there for tests.
+fn find_real_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = person_home()
+    let folders = (std.sys.Env.var("MISO_TEST_HARNESSES") ?? "").split(":")
+    for folder in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if !text_rules.is_inside(folder, home) { folders.push(folder.clone()) }
+    }
+    for folder in folders {
+        if folder.is_empty() || (try std.sys.Fs.stat("$folder/$name")) is .Err(_) { continue }
+        if (try std.sys.Fs.resolve("$folder/$name")) is .Ok(path) { return .Some(path) }
+    }
+    .None
+}
+/// Puts the sandbox in the place of the program `name`. Gives the environment for it.
+fn cage_program(
+    root: str, name: str, program: str
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let rules = SANDBOX.replace("HOME", person_home()).replace("ROOT", root).replace(
+        "PROGRAMS", text_rules.parent_folder(program)
+    )
+    std.sys.write_text("$root/sandbox", rules)?
+    private_files.ensure_private_folder("$root/home")?
+    private_files.ensure_private_folder("$root/tmp")?
+    let script = "#!/bin/sh\nexec /usr/bin/sandbox-exec -f \"$root/sandbox\" \"$program\" \"$$@\"\n"
+    private_files.replace("$root/$name", script, 0o700)?
+    ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=$root/home", "TMPDIR=$root/tmp", "LANG=en_US.UTF-8", "USER=nobody"]
+}
+/// Until something is so, for some seconds at most.
+fn wait_until(is_done: () -> bool) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline_ms = worker.now_ms() + 8_000
+    while worker.now_ms() < deadline_ms {
+        if is_done() { return true }
+        pause()
+    }
+    false
+}
+
+/// Why the only chat failed, for whoever reads that a test did.
+fn print_failure(server: std.sync.Mutex<miso_code.server.state.ServerState>) needs {
+    std.sys.Clock, std.sys.Stdio, miso_code.server.state.Signals
+} fails { std.NotFound } {
+    let chat = kept_of(server)?.chat.id.clone()
+    miso_code.server.state.handle_request(server, 0, asked(90, .Subscribe([chat])))
+    for h in miso_code.server.state.take_messages(server, 0).1 {
+        if h is .Conversation { update: .Full { phase: .Failed(reason), .. }, .. } { std.sys.Stdio.eprintln(reason) }
+    }
+}
+
+/// An agent in the background, which waits for the file `finish`, and then a long answer.
+priv const STOPPED_TURN: str = r#"Go. MODEL: [{"call":"Agent","input":{"description":"Look","subagent_type":"general-purpose","run_in_background":true,"prompt":"MODEL: [{\"call\":\"Bash\",\"input\":{\"command\":\"while [ ! -e finish ]; do perl -e 'select undef, undef, undef, 0.05'; done\",\"description\":\"Wait\"}},{\"text\":\"Looked.\"}]"}},{"wait_ms":20000,"text":"A long answer"},{"text":"It has looked."}]"#
+
+@tag("live") test "what the real Claude Code does in the background goes on after Stop, and for longer than an hour" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher
+    } {
+        let program = find_real_program("claude") ?? return
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let env = cage_program(root, "claude", program)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        env.append_cloned([
+            "ANTHROPIC_BASE_URL=http://127.0.0.1:${std.sys.Net.local_port(listener)?}", "ANTHROPIC_API_KEY=made-up"
+            "CLAUDE_CODE_TMPDIR=$root/tmp", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1"
+        ])
+        let log = std.sync.Mutex.new(tools.model_server.ServerLog.new())
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+        defer miso_code.server.state.close(move server)
+        let writer = std.sync.Mutex.new(ChatWriter.new(root))
+        defer close_writer(move writer)
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 { all.push_linear(fork { tools.model_server.serve_requests(listener, log) }) }
+            defer { for t in move all { std.tasks.Task.cancel(move t) } }
+            let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisors)
+            defer end_programs(root)
+            let running = fork { run_turns(server, writer, "/nobody") }
+            defer std.tasks.Task.cancel(move running)
+            let installed = miso_code.shared.conversation.InstalledHarness {
+                harness: .Claude, program: .Some("$root/claude")
+            }
+            miso_code.server.state.set_harnesses(server, [installed], env)
+            miso_code.server.state.add_client(server, 0)
+            let new_chat = miso_code.shared.conversation.NewChat {
+                harness: .Claude, folder: root.clone(), text: STOPPED_TURN.clone()
+            }
+            miso_code.server.state.handle_request(server, 0, asked(1, .Start(new_chat)))
+            // The model has the answer of the tool by then, and writes.
+            let has_begun = wait_until({ => log.with { l =>
+                l.bodies.any({ b => b.contains("Async agent launched") })
+            } })
+            if !has_begun { print_failure(server)? }
+            assert has_begun
+            let chat = kept_of(server)?.chat.clone()
+            assert chat.background_tasks.len() == 1 && chat.background_tasks[0].started_at > 0
+            miso_code.server.state.handle_request(server, 0, asked(3, .Stop(chat.id.clone())))
+            let stopped = hear(server, { c => c.status is .Idle })?
+            assert stopped.background_tasks.len() == 1
+            std.sys.write_text("$root/finish", "")?
+            assert wait_until({ => (try kept_of(server)) is .Ok(k) && story(k).contains("It has looked.") })
+            assert kept_of(server)?.chat.background_tasks.is_empty()
+            // What it may do for how long is in what the model reads about its tool.
+            assert log.with { l => l.bodies.any({ b => b.contains("default 604800000") }) }
+        }
+    }
+}
