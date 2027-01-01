@@ -8,6 +8,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 MAX_MERGE_TRIES=6
+MAX_FETCH_TRIES=5
 title=""
 merges=yes
 for word in "$@"; do
@@ -19,8 +20,17 @@ for word in "$@"; do
     esac
 done
 fail() { echo "ship: $*" >&2; exit 1; }
+# A fetch fails when another worktree moves origin/main at the same moment, and the next one works.
+fetch_main() {
+    fetch_tries=1
+    until fetch_error=$(git fetch -q origin main 2>&1); do
+        if [ "$fetch_tries" = "$MAX_FETCH_TRIES" ]; then echo "ship: main isn't fetched: $fetch_error" >&2; return 1; fi
+        fetch_tries=$((fetch_tries + 1))
+        sleep 1
+    done
+}
 if [ -n "$(git status --porcelain)" ]; then fail "commit first"; fi
-git fetch -q origin main
+fetch_main
 count=$(git rev-list --no-merges --count origin/main..HEAD)
 if [ "$count" = 0 ]; then fail "nothing here that main doesn't have"; fi
 if [ -z "$title" ]; then
@@ -34,6 +44,10 @@ has_conflict_with() { ! git merge-base --is-ancestor "$1" HEAD && ! git merge-tr
 main=$(git rev-parse origin/main)
 if has_conflict_with "$main"; then
     fail "main changed the same lines. Run git merge origin/main, correct them and commit. Then ship again"
+fi
+# Commits that were shipped before are others on main, where they became one, so only the files tell.
+if [ "$(git merge-tree --write-tree HEAD "$main")" = "$(git rev-parse "$main^{tree}")" ]; then
+    fail "main has all of this already, so a pull request would be empty. To go on from main: git reset --keep origin/main"
 fi
 git merge -q --no-edit -m "Merge main" "$main"
 # Main has its commits already when this is one that was shipped before.
@@ -49,7 +63,7 @@ tries=0
 until said=$(gh pr merge "$url" --squash --match-head-commit "$tip" 2>&1); do
     tries=$((tries + 1))
     if [ "$tries" = "$MAX_MERGE_TRIES" ]; then fail "$url isn't merged: $said"; fi
-    git fetch -q origin main
+    fetch_main
     if has_conflict_with origin/main; then
         fail "main changed the same lines. Run git merge origin/main, correct them and commit. Then: git push origin HEAD:refs/heads/$branch && gh pr merge $url --squash"
     fi
@@ -66,7 +80,7 @@ until said=$(gh pr merge "$url" --squash --match-head-commit "$tip" 2>&1); do
     sleep 2
 done
 git push -q origin --delete "$branch" 2>/dev/null || true
-git fetch -q origin main
+fetch_main || fail "$url is merged, so don't ship it again. Only this worktree isn't on the new main"
 if [ -n "$(git status --porcelain)" ] || [ "$(git rev-parse HEAD)" != "$tip" ]; then
     echo "merged. This worktree has changed meanwhile and stays as it is"
     exit 0
