@@ -1,0 +1,107 @@
+/// Which files differ from the last commit, and how the rows show it.
+namespace miso_text.client.sidebar.explorer
+
+/// What git says, and the request for it. One runs at a time.
+struct ChangedFiles {
+    /// By path. A new folder stands for all that is in it.
+    status_by_path: std.BTreeMap<str, kit.tree.FileStatus> = std.BTreeMap.new<str, kit.tree.FileStatus>()
+    /// Every folder with one of them somewhere in it.
+    folders: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    request: Option<core.RequestId> = .None
+    /// The answer may be another one than the last.
+    is_stale: bool = true
+    /// A message will ask for the next one.
+    has_timer: bool = false
+    /// When the running request began, and when the next one may. The time is 0 before the first frame of the window.
+    asked_ns: u64 = 0
+    next_ns: u64 = 0
+}
+/// Programs often write many files after each other.
+priv const MIN_PAUSE_MS: u64 = 500
+/// In a repository where git needs long, it runs for a fifth of the time at most.
+priv const PAUSE_PER_RUN: u64 = 4
+
+/// Files may differ from the last commit in another way now.
+pub fn State.mark_changes_stale(mut e: State) { e.changed_files.is_stale = true }
+/// Asks which files changed, if nobody knows it, and not too often.
+pub fn State.request_changes(mut e: State, mut cmds: ui.Cmds<Msg>) needs { miso_text.shared.project.ProjectReader } {
+    e.changed_files.request_if_stale(mut cmds)
+}
+priv fn ChangedFiles.request_if_stale(mut c: ChangedFiles, mut cmds: ui.Cmds<Msg>) needs {
+    miso_text.shared.project.ProjectReader
+} {
+    if !c.is_stale || c.request is .Some(_) || c.has_timer { return }
+    let now = cmds.now()
+    if now < c.next_ns {
+        c.has_timer = true
+        cmds.after(std.time.nanos(c.next_ns - now), .RequestChanges)
+        return
+    }
+    c.is_stale = false
+    c.asked_ns = now
+    c.request = .Some(miso_text.shared.project.ProjectReader.changed_files())
+}
+fn State.on_changes_response(mut e: State, event: miso_text.shared.project.Event, now: u64) {
+    if e.changed_files.take_response(event, now) { e.show_statuses() }
+}
+/// Returns whether other files changed than before.
+priv fn ChangedFiles.take_response(mut c: ChangedFiles, event: miso_text.shared.project.Event, now: u64) -> bool {
+    c.request = .None
+    // The time of a frame may be a little behind the one of the request.
+    let run_ns = if c.asked_ns == 0 { 0 } else { now.saturating_sub(c.asked_ns) }
+    c.next_ns = now + std.num.max(MIN_PAUSE_MS * 1_000_000, run_ns * PAUSE_PER_RUN)
+    // After a failure the rows stay as they are.
+    let .ChangedFiles { files, .. } = event else {
+        if event is .Failed { reason: .Busy, .. } { c.is_stale = true }
+        return false
+    }
+    let status_by_path = std.BTreeMap.new<str, kit.tree.FileStatus>()
+    let folders = std.BTreeSet.new<str>()
+    for f in files {
+        let _ = status_by_path.insert(f.path.clone(), match f.change {
+            .Added => .Added, .Modified => .Modified, .Renamed => .Renamed, .Deleted => .Deleted
+            .Conflict => .Conflict
+        })
+        let folder = text_rules.parent_folder(f.path)
+        // Those around one that is known are known too.
+        while !folder.is_empty() && folders.insert(folder.clone()) { folder = text_rules.parent_folder(folder) }
+    }
+    if status_by_path == c.status_by_path { return false }
+    c.status_by_path = move status_by_path
+    c.folders = move folders
+    true
+}
+/// Gives every row that is there its status.
+priv fn State.show_statuses(mut e: State) {
+    for id in e.tree.ids() {
+        e.tree.set_status(id, e.status_of(id))
+        e.tree.set_has_changes(id, e.changed_files.folders.contains(id))
+    }
+}
+/// The status of a row, as far as known.
+fn State.status_of(e: State, path: str) -> kit.tree.FileStatus {
+    if e.ignored.contains(path) || e.outside_links.contains(path) { return .Ignored }
+    if e.changed_files.status_by_path.get_cloned(path) is .Some(status) { return status }
+    let folder = text_rules.parent_folder(path)
+    while !folder.is_empty() {
+        if e.changed_files.status_by_path.get_cloned(folder) is .Some(.Added) { return .Added }
+        folder = text_rules.parent_folder(folder)
+    }
+    .None
+}
+
+test "after a request from before the first frame, the next one waits only the shortest pause" {
+    let two_days_ns: u64 = 172_800_000_000_000
+    let c = ChangedFiles { request: .Some(core.RequestId.new(1)) }
+    let _ = c.take_response(.ChangedFiles { files: [], has_more: false }, two_days_ns)
+    assert c.next_ns == two_days_ns + MIN_PAUSE_MS * 1_000_000
+    // Later ones wait as long as git needed, four times.
+    c.asked_ns = two_days_ns
+    let _ = c.take_response(.ChangedFiles { files: [], has_more: false }, two_days_ns + 1_000_000_000)
+    assert c.next_ns == two_days_ns + 5_000_000_000
+}
+test "a response in a frame from before its request waits only the shortest pause" {
+    let c = ChangedFiles { request: .Some(core.RequestId.new(1)), asked_ns: 2_000_000_000 }
+    let _ = c.take_response(.ChangedFiles { files: [], has_more: false }, 1_000_000_000)
+    assert c.next_ns == 1_000_000_000 + MIN_PAUSE_MS * 1_000_000
+}

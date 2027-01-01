@@ -36,13 +36,13 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | The icons of files, the tiles beside the pages of the settings, and the marks of the harnesses | `tools/icons`, which draws them for the packages in `pkg` that have them |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/server` for the program that keeps them without a window |
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
-| What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files. The branch and pulling are `apps/text/features/source_control` |
+| What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/sidebar/explorer/changed_files.blood` marks the files. The branch and pulling are `apps/text/features/source_control` |
 | Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
 | The features | In `apps/text/features`: Search, Definitions, Terminal, Git with the branch and pulling, and Breadcrumbs, the path over a file. In Miso Code: Browser and Terminal in `apps/code/client/inspector` |
-| Which features an app has, and what one can give the window or ask of it | “Features” below. What they ask is done in `apps/text/client/flows/feature_requests.blood` and in `apps/code/client/inspector/feature_requests.blood` |
-| The pages of the sidebar of Miso Text | `apps/text/client/sidebar.blood` |
+| Which features an app has, and what one can give the window or ask of it | “Features” below. What they ask is done in `apps/text/client/window/feature_requests.blood` and in `apps/code/client/inspector/feature_requests.blood` |
+| The pages of the sidebar of Miso Text | `apps/text/client/sidebar/sidebar.blood` |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open |
-| What is in a folder of a project in Miso Text, as rows | `apps/text/client/folder_listing`, for the explorer and for the menus of the path |
+| What is in a folder of a project in Miso Text, as rows | `apps/text/client/sidebar/folder_listing`, for the explorer and for the menus of the path |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
 | The settings of Miso Code: what each of them does, every page and their window | `apps/code/client/settings` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/protocol/chats` the words for one |
@@ -224,7 +224,7 @@ A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b
 
 ### A feature
 
-`apps/text/features/search` has all the parts, and `apps/text/features/terminal` only a `client`. Steps 1, 3 and 5 are for a feature with a server of its own. Until step 4 the app doesn’t know the feature, and its tests run all the same. `workspace.blood` finds the new packages by itself.
+Search of Miso Text has all the parts: `apps/text/client/sidebar/search`, `apps/text/client/connection/search`, `apps/text/protocol/search` and `apps/text/server/search`. Terminal has only the first. Steps 1, 3 and 5 are for a feature with a server of its own. Until step 4 the app doesn’t know the feature, and its tests run all the same. `workspace.blood` finds the new packages by itself.
 
 1. **`shared`:** the service in `service.blood`, and what goes through the stream in `protocol.blood`. `samples` gets the mock, and a contract with a test that the mock keeps it. `protocol_tests.blood` fails at first and says which hash belongs in it.
 2. **`client`:** `State`, `Msg`, `on` and `draw` as in any part. `commands.blood` has the `Command`s with a `contribution()` for each, and what else it lists, such as a `pane()`. A feature also changes its state in `run`, for a command, and in `update`, where it sends its requests after each message. Test what it decides in `update_tests.blood`, without a window, on the mock. `./b test apps/APP/features/NAME` runs these tests and those of step 1.

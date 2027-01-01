@@ -1,0 +1,105 @@
+/// What the tasks share: the newest request, and which folders of the project matter. A task that has it locked reads
+/// nothing from the disk, since the others wait for it.
+namespace miso_text.server.search
+
+struct ServerState {
+    /// The newest request. What a task does for another one is of no use.
+    latest: miso_text.protocol.search.Request
+    /// No task has begun with it.
+    is_pending: bool = false
+    /// The newest search knows already that something changed.
+    has_told_change: bool = false
+    /// The real path of the project whose changes are noticed, or nothing.
+    root: str = ""
+    /// The same folder in the words of the request that it was resolved for.
+    requested_root: str = ""
+    /// Counts the changes in the project.
+    change_count: u64 = 0
+    /// The folders that have files, by their paths in the project.
+    folders: std.BTreeSet<str>
+    /// Folders that git leaves out, such as those of a build. Changes in them mean nothing.
+    ignored_folders: std.BTreeSet<str>
+}
+fn ServerState.new() -> ServerState {
+    ServerState {
+        latest: miso_text.protocol.search.Request { request_id: .new(0), body: .Stop }
+        folders: std.BTreeSet.new<str>(), ignored_folders: std.BTreeSet.new<str>()
+    }
+}
+fn ServerState.set_request(mut s: ServerState, request: miso_text.protocol.search.Request) {
+    s.latest = request.clone()
+    s.is_pending = true
+    s.has_told_change = false
+}
+fn ServerState.take_request(mut s: ServerState) -> Option<miso_text.protocol.search.Request> {
+    if !s.is_pending { return .None }
+    s.is_pending = false
+    .Some(s.latest.clone())
+}
+/// Whether the newest request is about this folder too, so that a list of its files is of use.
+fn ServerState.is_about(s: ServerState, root: str) -> bool { s.latest.body is .Search(r) && r.root == root }
+/// Another project, or none. `requested` is how the request calls it.
+fn ServerState.set_root(mut s: ServerState, root: str, requested: str) {
+    s.root = root.clone()
+    s.requested_root = requested.clone()
+    s.folders = std.BTreeSet.new<str>()
+    s.ignored_folders = std.BTreeSet.new<str>()
+}
+/// The folders of these files. Which folders git leaves out can be different by now.
+fn ServerState.set_folders(mut s: ServerState, paths: [str]) {
+    s.folders = std.BTreeSet.new<str>()
+    s.ignored_folders = std.BTreeSet.new<str>()
+    s.folders.insert("")
+    for path in paths {
+        let folder = text_rules.parent_folder(path)
+        while !folder.is_empty() && s.folders.insert(folder.clone()) { folder = text_rules.parent_folder(folder) }
+    }
+}
+/// Which of these changed folders have to do with the project. `Unknown` are those that only git can tell about.
+@derive(Eq) enum Relevance { Relevant, Unknown(Vec<str>), Irrelevant }
+fn ServerState.relevance(s: ServerState, change: fs.disk.Change) -> Relevance {
+    if s.root.is_empty() { return .Irrelevant }
+    let .Folders(all) = change else { return .Relevant }
+    let unknown: Vec<str> = []
+    let start = "${s.root}/"
+    for folder in all {
+        let path = if folder == s.root { "" } else { folder.strip_prefix(start) ?? continue }
+        if path == ".git" || path.starts_with(".git/") || s.ignored_folders.contains(path) { continue }
+        if s.folders.contains(path) { return .Relevant }
+        unknown.push(path)
+    }
+    if unknown.is_empty() { .Irrelevant } else { .Unknown(unknown) }
+}
+/// Notes a change in the project at `root`. Gives the search that has to hear of it. Meanwhile there can be another
+/// project, or a request for one, and its search has nothing to do with this change.
+fn ServerState.add_change(mut s: ServerState, root: str) -> Option<core.RequestId> {
+    if s.root != root { return .None }
+    s.change_count += 1
+    if s.has_told_change || !s.is_about(s.requested_root) { return .None }
+    s.has_told_change = true
+    .Some(s.latest.request_id)
+}
+
+priv fn search_in(root: str, id: u64) -> miso_text.protocol.search.Request {
+    miso_text.protocol.search.Request {
+        request_id: .new(id)
+        body: .Search(miso_text.protocol.search.SearchRequest { root: root.clone(), text: "a" })
+    }
+}
+test "a change is for the newest search of its project, once, and never for one of another project" {
+    let s = ServerState.new()
+    s.set_request(search_in("/link", 1))
+    s.set_root("/a", "/link")
+    assert s.add_change("/a") == .Some(.new(1)) && s.add_change("/a") is .None
+    s.set_request(search_in("/link", 2))
+    assert s.add_change("/a") == .Some(.new(2))
+    // Another project was asked for, and nobody has begun with it.
+    s.set_request(search_in("/b", 3))
+    assert s.add_change("/a") is .None
+    // Git took its time with a folder of the first project.
+    s.set_root("/b", "/b")
+    assert s.add_change("/a") is .None
+    assert s.add_change("/b") == .Some(.new(3))
+    s.set_request(miso_text.protocol.search.Request { request_id: .new(4), body: .Stop })
+    assert s.add_change("/b") is .None
+}

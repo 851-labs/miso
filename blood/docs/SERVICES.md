@@ -70,7 +70,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `miso_text.shared.project.Recents` | the projects opened last, and take one off the list | the list |
 | `miso_text.shared.project.Inbox` | everything that the four above answer, and what other programs change, once a turn | |
 | `miso_text.features.definitions.shared.Definitions` | read a project's code, what a name in it means, where it is used | the locations, and whether it can only be those |
-| `miso_text.features.search.shared.ProjectSearch` | find words in all files of a project, stop | the matches, file by file, what was left out, and that files have changed since |
+| `miso_text.protocol.search.ProjectSearch` | find words in all files of a project, stop | the matches, file by file, what was left out, and that files have changed since |
 | `shell.Shell` | start a program in a terminal, type into it, close it, for shells that end with their app | what it writes, and its end |
 | `shell.sessions.Sessions` | the same for shells that go on without a window, by groups | the messages of their server, with the screen of each |
 | `fs.clipboard.Clipboard` | copy files, find out whether there are some to paste, and which | |
