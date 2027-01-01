@@ -339,10 +339,10 @@ A row names all that a package uses. A folder in a package uses only those after
 |---|---|---|
 | `pkg/dev_tools` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `charts`, `kit`, `ui` |
 | `pkg/charts` | Lines, areas and bars on an axis, sparklines, and a history of thin bars | `kit`, `ui` |
-| `pkg/brand_icons` | An icon for each company and tool that Miso works with, from their logos | `kit`, `ui` |
-| `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
-| `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
-| `pkg/file_icons` | The sets of icons that a person can choose for files and folders | `pierre_icons`, `material_icons`, `kit` |
+| `pkg/icons/brands` | An icon for each company and tool that Miso works with, from their logos | `kit`, `ui` |
+| `pkg/icons/pierre` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
+| `pkg/icons/material` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
+| `pkg/icons/files` | The sets of icons that a person can choose for files and folders | `icons.pierre`, `icons.material`, `kit` |
 | `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `kit.cells`, `text`, `ui`, and `testing.random` in tests |
 | `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `kit.cells`, `text`, `ui`, and `testing.random` in tests |
 | `pkg/terminal/view` | Draws the screen of a terminal, and turns keys, the mouse and the clipboard into what its program reads | `terminal`, `kit`, `ui`, and `testing.random` in tests |
