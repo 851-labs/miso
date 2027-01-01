@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Very long chats with Codex go on a little faster, as Codex no longer sends the whole conversation again for each of your messages.
 - Fixed: in a chat with Codex, “Default” for the effort kept the last one that you had chosen, such as High. Now the next message goes back to what you set up in Codex, or to what the model takes by itself.
 - Fixed: if you have set `OPENCODE_PASSWORD` in your shell, OpenCode had no models in Miso Code and every message to it failed.
 - Fixed: in a chat with Codex, a command that an earlier turn had left running, such as a dev server, showed up as a step of the current turn when it ended.
