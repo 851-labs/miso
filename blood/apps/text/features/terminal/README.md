@@ -6,7 +6,7 @@ One shell in the folder of the project, in a panel under the files. It goes on w
 |---|---|
 | `client` | `state.blood` has what it remembers, `update.blood` decides what the shell and the person do and sends the requests to the shell, `view.blood` draws the panel, and `commands.blood` has what the menus get |
 
-It has no server of its own. `pkg/shell` runs programs, and `pkg/terminal` reads and draws what they write.
+It has no server of its own: `pkg/shell` runs programs, and `pkg/terminal` reads and draws what they write.
 
 ## Where it meets the app
 
@@ -21,6 +21,7 @@ It has no server of its own. `pkg/shell` runs programs, and `pkg/terminal` reads
 ./b text --samples                      # the app with a made-up shell
 ./b test apps/text/features/terminal    # without a window
 ./b test apps/text/client/tests/terminal_tests.blood   # in the whole window
+./b test pkg/shell --live               # real shells
 ```
 
 What it does with an event of the shell goes into `client/update_tests.blood`, which needs no window.
