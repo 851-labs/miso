@@ -14,13 +14,6 @@ priv const PICTURE_INTERVAL_NS: u64 = 27_720_000 * dev_tools.tools.NS_PER_MS
 /// How long after that it is taken. Pages have come to rest by then, and what never does is always as far.
 priv const CAPTURE_DELAY_NS: u64 = 2000 * dev_tools.tools.NS_PER_MS
 
-/// GPUs round differently: steps of a channel that nobody sees, and a few pixels that may be further off.
-priv const MAX_CHANNEL_DIFFERENCE: u32 = 2
-priv const MAX_DIFFERENT_PIXELS: u64 = 8
-priv const MAX_OUTLIER_DIFFERENCE: u32 = 24
-/// Around the part of the window that a picture shows.
-priv const MARGIN: f32 = 12.0
-
 /// The pictures of one app. `app` is its folder in apps/.
 pub struct PictureCheck {
     /// Pictures are what this run is for.
@@ -61,118 +54,6 @@ fn PictureCheck.advance_clock(mut a: PictureCheck, sh: ui.Window) needs { ui.Win
 priv fn PictureCheck.refresh(a: PictureCheck, sh: ui.Window) needs { ui.WindowHost, ui.ProbeHost } {
     ui.ProbeHost.stop_clock(a.clock_ns)
     let _ = ui.WindowHost.post_event(sh.host_handle(), ui.engine.EV_TICK.to_u64(), 0, 0, 0)
-}
-
-/// What macOS draws behind the window's content (textBackgroundColor), in light and in dark.
-priv const WINDOW_BACKGROUND: (u32, u32) = (0xFF_FFFF, 0x1E_1E1E)
-
-/// A premultiplied pixel of the window over what is behind it.
-fn blend_over(c: u32, behind: u32) -> u32 {
-    let through = 255 - (c >> 24)
-    if through == 0 { return c & 0xFF_FFFF }
-    let out: u32 = 0
-    for shift in [0u32, 8, 16] {
-        let sum = (c >> shift & 255) + ((behind >> shift & 255) * through + 127) / 255
-        out |= std.num.min<u32>(sum, 255) << shift
-    }
-    out
-}
-
-/// The last frame of the window with this host as a person would see it, or the pixels of it around `part`.
-/// Empty if there is none.
-fn read_window(host: u64, part: Option<ui.Rect>, dark: bool) -> dev_tools.png.Image needs { ui.WindowHost } {
-    let behind = if dark { WINDOW_BACKGROUND.1 } else { WINDOW_BACKGROUND.0 }
-    let none: buf<u8> = std.buf.new<u8>()
-    let size = ui.PixelSize.unpack(ui.WindowHost.read_pixels(host, mut std.buf.slice_u8_mut(mut none, 0, 0)))
-    if size.byte_len() == 0 { return dev_tools.png.Image {} }
-    let bytes = std.buf.filled<u8>(size.byte_len(), 0)
-    let got = {
-        let into: [u8] = std.buf.slice_u8_mut(mut bytes, 0, size.byte_len())
-        ui.WindowHost.read_pixels(host, mut into)
-    }
-    if got == 0 { return dev_tools.png.Image {} }
-    let (wide, high) = (size.w.to_f32(), size.h.to_f32())
-    let part = part ?? ui.Rect.new(0.0, 0.0, wide, high)
-    let x0 = std.f32.max(0.0, (part.x - MARGIN).floor()).to_u64()
-    let y0 = std.f32.max(0.0, (part.y - MARGIN).floor()).to_u64()
-    let x1 = std.f32.min(wide, (part.right() + MARGIN).ceil()).to_u64()
-    let y1 = std.f32.min(high, (part.bottom() + MARGIN).ceil()).to_u64()
-    if x1 <= x0 || y1 <= y0 { return dev_tools.png.Image {} }
-    let p = dev_tools.png.Image { w: x1 - x0, h: y1 - y0, pixels: Vec.with_capacity((x1 - x0) * (y1 - y0)) }
-    let from: [u8] = std.buf.slice_u8(bytes, 0, size.byte_len())
-    for y in y0..y1 {
-        for x in x0..x1 {
-            p.pixels.push(blend_over(std.bytes.load_u32_le(from, (y * size.w.to_u64() + x) * 4), behind))
-        }
-    }
-    p
-}
-
-/// Takes off the rows at the end that are all of one color, but for a margin.
-fn trim_bottom(mut p: dev_tools.png.Image) {
-    if p.pixels.is_empty() { return }
-    let empty = p.pixels[p.pixels.len() - 1]
-    let end = p.pixels.len()
-    while end > 0 && p.pixels[end - 1] == empty { end -= 1 }
-    p.h = std.num.min(p.h, (end + p.w - 1) / p.w + MARGIN.to_u64())
-    p.pixels.truncate(p.w * p.h)
-}
-
-/// How far apart two colors are, in the channel where they differ most.
-priv fn color_distance(a: u32, b: u32) -> u32 {
-    if a == b { return 0 }
-    let most: u32 = 0
-    for shift in [0u32, 8, 16] {
-        let (x, y) = (a >> shift & 255, b >> shift & 255)
-        most = std.num.max(most, if x > y { x - y } else { y - x })
-    }
-    most
-}
-
-/// What is different, in words, or nothing when only rounding is.
-fn difference(old: dev_tools.png.Image, new: dev_tools.png.Image) -> Option<str> {
-    if old.w != new.w || old.h != new.h { return .Some("was ${old.w} × ${old.h}, is ${new.w} × ${new.h}") }
-    let off: u64 = 0
-    let worst: u32 = 0
-    for i in 0..new.pixels.len() {
-        let by = color_distance(old.pixels[i], new.pixels[i])
-        if by > MAX_CHANNEL_DIFFERENCE { off += 1 }
-        worst = std.num.max(worst, by)
-    }
-    if off <= MAX_DIFFERENT_PIXELS && worst <= MAX_OUTLIER_DIFFERENCE { return .None }
-    .Some("$off pixels differ, by up to $worst of 255")
-}
-
-priv fn pixel(p: dev_tools.png.Image, x: u64, y: u64) -> Option<u32> {
-    if x < p.w && y < p.h { .Some(p.pixels[y * p.w + x]) } else { .None }
-}
-/// The approved picture, the new one, and the new one faded with what changed in red.
-fn side_by_side(old: dev_tools.png.Image, new: dev_tools.png.Image) -> dev_tools.png.Image {
-    let gap: u64 = 16
-    let w = std.num.max(old.w, new.w)
-    let h = std.num.max(old.h, new.h)
-    let out = dev_tools.png.Image { w: w * 3 + gap * 2, h, pixels: Vec.with_capacity((w * 3 + gap * 2) * h) }
-    let around: u32 = 0x80_8080
-    for y in 0..h {
-        for x in 0..w { out.pixels.push(pixel(old, x, y) ?? around) }
-        for _ in 0..gap { out.pixels.push(around) }
-        for x in 0..w { out.pixels.push(pixel(new, x, y) ?? around) }
-        for _ in 0..gap { out.pixels.push(around) }
-        for x in 0..w {
-            let (a, b) = (pixel(old, x, y), pixel(new, x, y))
-            out.pixels.push(match (a, b) {
-                (.None, .None) => around
-                (.Some(a), .Some(b)) => if color_distance(a, b) > MAX_CHANNEL_DIFFERENCE { 0xFF_0000 } else { faded(b) }
-                _ => 0xFF_0000
-            })
-        }
-    }
-    out
-}
-/// A light gray version, so that red stands out in both looks.
-priv fn faded(c: u32) -> u32 {
-    let gray = ((c >> 16 & 255) * 3 + (c >> 8 & 255) * 6 + (c & 255)) / 10
-    (170 + gray / 3) * 0x01_0101
 }
 
 priv fn PictureCheck.save(mut a: PictureCheck, path: str, p: dev_tools.png.Image) needs { std.sys.Fs, std.sys.Stdio } {

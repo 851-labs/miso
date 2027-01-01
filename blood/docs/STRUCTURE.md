@@ -362,6 +362,7 @@ A folder in a package uses only those after it in this table. `files` are those 
 |---|---|
 | `apps/pixelbook` | files, `window`, `page`, `sections`, `parts` |
 | `pkg/charts` | files |
+| `pkg/dev_tools` | files, `window_loop`, `drive`, `bench`, `capture` |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/diff` | files |
 | `pkg/editor` | `vim`, files |
