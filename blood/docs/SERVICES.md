@@ -96,8 +96,8 @@ For a list, publish the whole state once and then typed changes. `miso_code.prot
 | `miso_text.protocol.project.Trash` | delete in it, into the Trash | trashed, or why not |
 | `miso_text.protocol.project.Recents` | the projects opened last, and take one off the list | the list |
 | `miso_text.protocol.project.Inbox` | everything that the four above answer, and what other programs change, once a turn | |
-| `miso_text.protocol.definitions.Definitions` | read a project's code, what a name in it means, where it is used | the locations, and whether it can only be those |
-| `miso_text.protocol.search.ProjectSearch` | find words in all files of a project, stop | the matches, file by file, what was left out, and that files have changed since |
+| `miso_text.protocol.definitions.Definitions` | read a project's code, what a name in it means, where it is used | `DefinitionInbox` has locations and whether they are certain |
+| `miso_text.protocol.search.ProjectSearch` | find words in all files of a project, stop | `SearchInbox` has matches by file, omissions and changes since the search |
 | `miso_text.protocol.source_control.RepositoryReader` | what differs between the last commit, the index and the disk, the commits, the files of one, and both versions of a file. It only reads, and runs nothing that the repository names | the branch and the changed files, commits, two contents, or why not. `RepositoryInbox` has them |
 | `miso_text.protocol.source_control.RepositoryWriter` | stage, unstage, discard into the Trash, commit, push, make a repository. Nothing ends or replaces a write, and they go in their order | done, or why not |
 | `shell.Shell` | start a program in a terminal, type into it, close it, for shells that end with their app | what it writes, and its end |
