@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when a terminal rang and then came to the front in a chat that you didn’t look at, because the tab before it closed, the sign on its tab was gone before you saw it. Now it stays until the terminal shows.
 - When a turn fails, the chat shows all of the reason and of what you can do about it, where a long one was cut off after a line. So do the chats of subagents, and long notes among the steps of a turn. Only what goes on for more than eight lines ends there; point at it to read the rest.
 - “Retry” is there once under a turn that failed, and not where it would only fail again. While a harness waits for its update, “Cancel” isn’t the blue button any more, and a subagent that was stopped has no warning sign.
 - Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
