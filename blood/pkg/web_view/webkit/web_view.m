@@ -2,13 +2,10 @@
 // waits: WebKit answers later, and then the window wakes and reads what changed.
 //
 // A page gets no way to call into the app: it has no script message handlers. Camera, microphone and location are
-// refused, downloads go to the default browser, and only http, https and the empty page load.
-#import <AppKit/AppKit.h>
-#import <CoreVideo/CoreVideo.h>
-#import <WebKit/WebKit.h>
+// refused, downloads go to the default browser, and only http, https and the empty page load. The documents of
+// document.m have rules of their own.
+#import "web_view.h"
 #include <stdatomic.h>
-#include <stdbool.h>
-#include <stdint.h>
 
 // The bits of web_view_status, which page_views.blood reads.
 enum {
@@ -43,23 +40,6 @@ static bool is_loadable_url(NSURL *url) {
     return ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) && url.host.length > 0;
 }
 
-@interface MisoWebPage : NSObject <WKNavigationDelegate, WKUIDelegate> {
-@public
-    WKWebView *view;
-    uint64_t changes;
-    bool has_failed;
-    int64_t failure_code;
-    // Links that asked for a window of their own, the first first.
-    NSMutableArray<NSString *> *opened;
-    // The newest picture of the page, which the window takes, and whether one is being made.
-    CVPixelBufferRef snapshot;
-    // How large the page was in it, in points. The page may have another size by now.
-    NSSize snapshot_size;
-    bool is_snapshotting;
-    bool has_snapshot;
-}
-@end
-
 @implementation MisoWebPage
 - (void)changed {
     changes++;
@@ -92,6 +72,7 @@ static bool is_loadable_url(NSURL *url) {
 }
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
     (void)web; (void)navigation;
+    if (document) web_view_document_loaded(self);
     [self changed];
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)web {
@@ -104,6 +85,10 @@ static bool is_loadable_url(NSURL *url) {
     decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     (void)web;
     NSURL *url = action.request.URL;
+    if (document) {
+        decide(web_view_document_allows(self, action) ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+        return;
+    }
     if (action.shouldPerformDownload) {
         if (is_loadable_url(url)) [[NSWorkspace sharedWorkspace] openURL:url];
         decide(WKNavigationActionPolicyCancel);
@@ -119,6 +104,10 @@ static bool is_loadable_url(NSURL *url) {
 - (void)webView:(WKWebView *)web decidePolicyForNavigationResponse:(WKNavigationResponse *)response
     decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
     (void)web;
+    if (document) {
+        decide(response.canShowMIMEType ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
+        return;
+    }
     // What the page can't show is a download, which the default browser makes.
     if (response.isForMainFrame && !response.canShowMIMEType) {
         NSURL *url = response.response.URL;
@@ -133,6 +122,10 @@ static bool is_loadable_url(NSURL *url) {
     forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
     (void)web; (void)configuration; (void)features;
     NSURL *url = action.request.URL;
+    if (document) {
+        web_view_tell_document_link(self, url);
+        return nil;
+    }
     if (is_loadable_url(url) && ![url.absoluteString isEqualToString:@"about:blank"]) {
         [opened addObject:url.absoluteString];
         [self changed];
@@ -152,10 +145,21 @@ static bool is_loadable_url(NSURL *url) {
 }
 @end
 
-static MisoWebPage *page_at(uint64_t page) { return (__bridge MisoWebPage *)(void *)(uintptr_t)page; }
+MisoWebPage *web_view_page_at(uint64_t page) { return (__bridge MisoWebPage *)(void *)(uintptr_t)page; }
 
 static NSArray<NSString *> *observed_keys(void) {
     return @[ @"title", @"URL", @"estimatedProgress", @"loading", @"canGoBack", @"canGoForward" ];
+}
+
+MisoWebPage *web_view_new_page(WKWebView *view) {
+    MisoWebPage *p = [MisoWebPage new];
+    p->opened = [NSMutableArray array];
+    p->view = view;
+    view.navigationDelegate = p;
+    view.UIDelegate = p;
+    view.allowsMagnification = YES;
+    for (NSString *key in observed_keys()) [view addObserver:p forKeyPath:key options:0 context:NULL];
+    return p;
 }
 
 /// A page with the empty page in it, in no window yet. `web_view_close` lets go of it.
@@ -167,14 +171,9 @@ uint64_t web_view_create(void) {
         // Pages ask for what Safari gets.
         config.applicationNameForUserAgent = @"Version/26.0 Safari/605.1.15";
         config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
-        MisoWebPage *p = [MisoWebPage new];
-        p->opened = [NSMutableArray array];
-        p->view = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:config];
-        p->view.navigationDelegate = p;
-        p->view.UIDelegate = p;
-        p->view.allowsBackForwardNavigationGestures = YES;
-        p->view.allowsMagnification = YES;
-        for (NSString *key in observed_keys()) [p->view addObserver:p forKeyPath:key options:0 context:NULL];
+        WKWebView *view = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:config];
+        MisoWebPage *p = web_view_new_page(view);
+        view.allowsBackForwardNavigationGestures = YES;
         return (uint64_t)(uintptr_t)CFBridgingRetain(p);
     }
 }
@@ -200,11 +199,11 @@ void web_view_close(uint64_t page) {
 }
 
 /// Its `NSView *`, for `ui.MacViewHost.attach`.
-uint64_t web_view_view(uint64_t page) { return (uint64_t)(uintptr_t)(__bridge void *)page_at(page)->view; }
+uint64_t web_view_view(uint64_t page) { return (uint64_t)(uintptr_t)(__bridge void *)web_view_page_at(page)->view; }
 
 void web_view_load(uint64_t page, const uint8_t *url, uint64_t len) {
     @autoreleasepool {
-        MisoWebPage *p = page_at(page);
+        MisoWebPage *p = web_view_page_at(page);
         NSString *text = [[NSString alloc] initWithBytes:url length:len encoding:NSUTF8StringEncoding];
         NSURL *to = text ? [NSURL URLWithString:text] : nil;
         if (!to || !is_loadable_url(to)) return;
@@ -217,29 +216,30 @@ void web_view_load(uint64_t page, const uint8_t *url, uint64_t len) {
 /// Shows `html` as if it came from `base`, for tests.
 void web_view_load_html(uint64_t page, const uint8_t *html, uint64_t html_len, const uint8_t *base, uint64_t base_len) {
     @autoreleasepool {
-        MisoWebPage *p = page_at(page);
+        MisoWebPage *p = web_view_page_at(page);
         NSString *text = [[NSString alloc] initWithBytes:html length:html_len encoding:NSUTF8StringEncoding];
         NSString *from = [[NSString alloc] initWithBytes:base length:base_len encoding:NSUTF8StringEncoding];
         [p->view loadHTMLString:text ?: @"" baseURL:from.length > 0 ? [NSURL URLWithString:from] : nil];
     }
 }
 
-void web_view_back(uint64_t page) { [page_at(page)->view goBack]; }
-void web_view_forward(uint64_t page) { [page_at(page)->view goForward]; }
+void web_view_back(uint64_t page) { [web_view_page_at(page)->view goBack]; }
+void web_view_forward(uint64_t page) { [web_view_page_at(page)->view goForward]; }
 void web_view_reload(uint64_t page) {
-    MisoWebPage *p = page_at(page);
+    MisoWebPage *p = web_view_page_at(page);
     p->has_failed = false;
+    if (p->document) return web_view_reload_document(p);
     [p->view reload];
 }
-void web_view_stop(uint64_t page) { [page_at(page)->view stopLoading]; }
+void web_view_stop(uint64_t page) { [web_view_page_at(page)->view stopLoading]; }
 
 /// Counts what changed. Another number than the last time means that the rest is to be read again.
-uint64_t web_view_changes(uint64_t page) { return page_at(page)->changes; }
+uint64_t web_view_changes(uint64_t page) { return web_view_page_at(page)->changes; }
 
 /// The bits of STATUS_*, with the progress from 0 to 1, the code of the failure, and the width and the height of its
 /// newest picture in points in `out`.
 uint64_t web_view_status(uint64_t page, double *out, uint64_t room) {
-    MisoWebPage *p = page_at(page);
+    MisoWebPage *p = web_view_page_at(page);
     if (room >= 4) {
         out[0] = p->view.estimatedProgress;
         out[1] = (double)p->failure_code;
@@ -255,7 +255,7 @@ uint64_t web_view_status(uint64_t page, double *out, uint64_t room) {
 /// is the first link that asked for a window of its own, and the next call has the one after it.
 uint64_t web_view_text(uint64_t page, uint64_t which, uint8_t *out, uint64_t room) {
     @autoreleasepool {
-        MisoWebPage *p = page_at(page);
+        MisoWebPage *p = web_view_page_at(page);
         NSString *text = nil;
         if (which == TEXT_TITLE) text = p->view.title;
         else if (which == TEXT_URL) text = p->view.URL.absoluteString;
@@ -307,7 +307,7 @@ static CVPixelBufferRef pixel_buffer_of(CGImageRef image) {
 
 /// Makes a picture of what it shows, for while something lies over it. One at a time.
 void web_view_snapshot(uint64_t page) {
-    MisoWebPage *p = page_at(page);
+    MisoWebPage *p = web_view_page_at(page);
     if (p->is_snapshotting || p->view.window == nil || NSIsEmptyRect(p->view.bounds)) return;
     p->is_snapshotting = true;
     WKSnapshotConfiguration *config = [WKSnapshotConfiguration new];
@@ -341,7 +341,7 @@ void web_view_snapshot(uint64_t page) {
 
 /// The picture that came since the last call, a CVPixelBufferRef that the caller releases, or 0.
 uint64_t web_view_take_snapshot(uint64_t page) {
-    MisoWebPage *p = page_at(page);
+    MisoWebPage *p = web_view_page_at(page);
     CVPixelBufferRef buffer = p->snapshot;
     p->snapshot = NULL;
     return (uint64_t)(uintptr_t)buffer;

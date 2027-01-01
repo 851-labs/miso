@@ -9,7 +9,8 @@ root=$PWD
 work="$root/build/headers"
 mkdir -p "$work/headers"
 rsync -a --delete --delete-excluded --exclude '*_tests.blood' --exclude '*.png' pkg apps "$work/"
-find "$work/pkg" "$work/apps" -name package.blood -exec sed -i '' -e '/^ *c_sources:/d' -e 's/c_sources: \[[^]]*\],* *//' -e '/^ *test_deps: \[.*\]$/d' {} +
+find "$work/pkg" "$work/apps" -name package.blood -exec sed -i '' -e '/^ *c_sources:/d' -e 's/c_sources: \[[^]]*\],* *//' \
+    -e '/^ *test_deps: \[.*\]$/d' -e '/^ *test_deps: \[ *$/,/^ *\]/d' {} +
 sed 's|^    members: \[|    members: ["headers",|' workspace.blood >"$work/workspace.blood"
 cat >"$work/headers/package.blood" <<'END'
 Package {
@@ -21,7 +22,7 @@ Package {
         Dep { name: "fs.disk", allow_ffi: true, caps: [.Fs] }
         Dep { name: "miso_code.server.changes", allow_ffi: true, caps: [.Clock, .Fs, .Process] }
         Dep { name: "miso_code.server.images", allow_ffi: true, caps: [.Fs] }
-        Dep { name: "miso_text.server.images", allow_ffi: true }
+        Dep { name: "miso_text.server.images", allow_ffi: true, caps: [.Fs] }
     ]
 }
 END
@@ -34,7 +35,7 @@ fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("ui_types.metal.inc", ui.engine.abi_metal_header())?
     std.sys.write_text("kit.h", kit.records_c_header())?
     std.sys.write_text("changes.h", miso_code.server.changes.records_c_header())?
-    std.sys.write_text("disk.h", disk.records_c_header())?
+    std.sys.write_text("disk.h", fs.disk.records_c_header())?
     std.sys.write_text("images.h", miso_code.server.images.records_c_header())?
     std.sys.write_text("text_images.h", miso_text.server.images.records_c_header())?
 }

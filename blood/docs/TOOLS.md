@@ -14,6 +14,8 @@
 ./b lint                     # what the compiler advises
 ./b map apps/text --deps     # what is in a package, and who uses whom
 ./b show miso_text.client.State --callers # one name: its code, and who calls it
+./b pkg fetch                # fetch the packages in package.lock
+./b rewrite --pass ffi-links # preview changes to foreign library declarations
 ./b build miso_text.main     # build an app and don't start it
 ./b pixelbook [section] [flags]  # build and open Pixelbook
 ./b pixelbook changes --bench  # replay an interaction and print a report as JSON
