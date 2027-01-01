@@ -19,7 +19,7 @@ count=0
 while kill -0 $running 2>/dev/null; do
     if [ -n "$(find apps pkg -name '*.blood' -newer "$folder/built" | head -1)" ]; then
         touch "$folder/built"
-        if "$blood" build "$app.hot_reload" --dev --emit dylib --state-type "$app.State" -o "$folder/new.dylib"; then
+        if "$blood" build "$app.hot_reload" --dev --emit dylib --state-type "$app.WindowSession" -o "$folder/new.dylib"; then
             count=$((count + 1))
             mv "$folder/new.dylib" "$folder/$count.dylib"
         fi
