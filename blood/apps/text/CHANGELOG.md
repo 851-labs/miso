@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when you opened a result of Find in Project while Go to Definition was still looking for a name, the definition could open over the result, or that of another name. Now you stay at the result.
 - The tabs over the sidebar have names beside their symbols: “Files” and “Search”. When the sidebar is too narrow for both, they scroll, and fade out into what is behind them with an arrow where they go on. A sidebar at the left no longer gets narrower than it is at first, so that a whole name fits beside the buttons of the window.
 - Fixed: when many files were open, a gap stayed between their tabs in the title bar and the sidebar. Now the tabs reach as close to the sidebar, or to its button while it is closed, as to Back and Forward at the other end. Over and under them the title bar still moves the window.
 - Fixed: at the end of a file or of the files in the sidebar, the scroll bar went into the round corner of the window, which cut it off. Now it stops just before it, as in other Mac apps. In the sidebar of the settings its thumb goes all the way down at the end.
