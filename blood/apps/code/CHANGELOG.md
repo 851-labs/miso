@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Pages that ChatGPT’s own web tool opened in a chat with Codex have their address, as a link: “Read example.com/docs”. Before, they all were “Read a web page”. Several pages that it opens at once are a step each.
 - A small ring beside the send button shows how full the context of the model is. Point at it for the numbers, such as “84K of 200K tokens”. Click it for “Compact”: the agent then sums up the chat and goes on with the summary. You can also write `/compact` yourself, with any of Claude Code, Codex, OpenCode, Antigravity and Grok. The ring shows once the harness has said how full it is, and with other ACP agents it has no “Compact”.
 - When a chat is too long for the model, the chat offers “Compact”, which sums it up and then sends your message again.
 - Chats with Grok and Antigravity say when the agent sums up the chat, as the others did already.
