@@ -1,0 +1,1 @@
+- An agent can restart the chat server after a crash even if your Mac has reused the server’s process ID.
