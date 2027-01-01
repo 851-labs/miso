@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: two images in one paragraph of an answer showed only as their names. Now both show.
+- Fixed: a damaged image stayed gray as if it were still loading, or was a file with its name. Now it says “Damaged Image”. An image of unknown size has room from the start and shows whole in it, so nothing below it moves.
+- Fixed: a video whose file is gone said that it may be damaged. Now it says that the file isn’t there any more.
 - Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
 - Fixed: lists, numbers, quotes, lines and code in a thought, and in what an agent writes between its steps, showed as bare words. Now they look as in an answer, and code has its buttons.
 - Fixed: a table, code, an image or a file inside a list or a quote began at the left edge, lost its bullet or cut off the bar of the quote. Now all of them stand where the words around them do, files no longer touch each other, and long numbers such as “100.” no longer touch their words. A list with empty lines between its items has space between them.
