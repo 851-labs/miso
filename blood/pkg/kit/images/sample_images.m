@@ -1,6 +1,7 @@
-// The sample images "ridge-N": small vector studies that look the same every time. They are drawn
+// The sample images "ridge-N", and "cutout-N" without sky and water: small vector studies that look the same every time. They are drawn
 // at any size, so nothing has to be bundled. `SampleImages.swift` draws the same ones.
 #import <AppKit/AppKit.h>
+#include <string.h>
 #include "../../ui/mac/ui_pictures.h"
 
 static const int lake_widths[] = { 560, 890, 420, 610, 270, 540, 680, 430 };
@@ -50,20 +51,21 @@ static void draw_shore(NSRect f, CGFloat seed, NSColor *color) {
     }
 }
 
-static void draw_lake(NSRect f, int index) {
+/// With `has_air` also the sky and the water, which are see-through without it.
+static void draw_lake(NSRect f, int index, bool has_air) {
     NSColor *colors[7];
     for (int i = 0; i < 7; i++) colors[i] = rgb(lake_palettes[index % 5][i]);
     CGFloat h = f.size.height, seed = index * 1.84;
     [NSGraphicsContext saveGraphicsState];
     [[NSBezierPath bezierPathWithRect:f] addClip];
-    [[[NSGradient alloc] initWithStartingColor:colors[0] endingColor:colors[1]] drawInRect:f angle:90];
+    if (has_air) [[[NSGradient alloc] initWithStartingColor:colors[0] endingColor:colors[1]] drawInRect:f angle:90];
     NSPoint sun = in_frame(f, 0.55 + 0.22 * cos(seed), 0.23 + 0.08 * sin(seed * 2));
     CGFloat r = h * 0.094;
     [colors[2] setFill];
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(sun.x - r, sun.y - r, 2 * r, 2 * r)] fill];
     for (int layer = 0; layer < 3; layer++) draw_ridge(f, layer, seed, colors[3 + layer]);
     NSRect water = NSMakeRect(f.origin.x, in_frame(f, 0, 0.67).y, f.size.width, h * 0.33);
-    [[[NSGradient alloc] initWithStartingColor:colors[1] endingColor:colors[4]] drawInRect:water angle:90];
+    if (has_air) [[[NSGradient alloc] initWithStartingColor:colors[1] endingColor:colors[4]] drawInRect:water angle:90];
     [[colors[2] colorWithAlphaComponent:0.65] setFill];
     for (int k = 0; k < 19; k++) {
         CGFloat length = h * (0.04 + 0.11 * fabs(cos(seed + k * 3.64)));
@@ -74,17 +76,24 @@ static void draw_lake(NSRect f, int index) {
     [NSGraphicsContext restoreGraphicsState];
 }
 
-static bool paint_study(CGContextRef c, const char *name, uint32_t w, uint32_t h) {
-    int index = atoi(name + 6);
+static bool paint_lake(CGContextRef c, int index, bool has_air, uint32_t w, uint32_t h) {
     if (index < 0) return false;
     CGFloat width = lake_widths[index % 8];
     [NSGraphicsContext saveGraphicsState];
     NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:c flipped:YES];
     CGContextScaleCTM(c, w / width, h / study_height);
     NSRect frame = NSMakeRect(0, 0, width, study_height);
-    draw_lake(frame, index);
+    draw_lake(frame, index, has_air);
     [NSGraphicsContext restoreGraphicsState];
     return true;
 }
 
+static bool paint_study(CGContextRef c, const char *name, uint32_t w, uint32_t h) {
+    return paint_lake(c, atoi(name + strlen("ridge-")), true, w, h);
+}
+static bool paint_cutout(CGContextRef c, const char *name, uint32_t w, uint32_t h) {
+    return paint_lake(c, atoi(name + strlen("cutout-")), false, w, h);
+}
+
 UI_PICTURE_PAINTER(ridge_painter, "ridge-", paint_study);
+UI_PICTURE_PAINTER(cutout_painter, "cutout-", paint_cutout);
