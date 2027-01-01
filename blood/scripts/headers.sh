@@ -18,7 +18,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
     deps: [
         Dep { name: "ui", allow_ffi: true }, Dep { name: "kit", allow_ffi: true }
-        Dep { name: "disk", allow_ffi: true, caps: [.Fs] }
+        Dep { name: "fs.disk", allow_ffi: true, caps: [.Fs] }
         Dep { name: "miso_code.server.changes", allow_ffi: true, caps: [.Clock, .Fs, .Process] }
         Dep { name: "miso_code.server.images", allow_ffi: true, caps: [.Fs] }
         Dep { name: "miso_text.server.project", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Scheduler] }
@@ -53,7 +53,7 @@ put ui_types.h pkg/ui/mac/ui_types.h
 put ui_types.metal.inc pkg/ui/mac/ui_types.metal.inc
 put kit.h pkg/kit/pickers/records_gen.h
 put changes.h apps/code/server/changes/records_gen.h
-put disk.h pkg/disk/records_gen.h
+put disk.h pkg/fs/disk/records_gen.h
 put images.h apps/code/server/images/records_gen.h
 put project.h apps/text/server/project/records_gen.h
 echo "ok: headers"
