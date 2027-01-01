@@ -85,7 +85,7 @@ Two exceptions serialize operations on the worker side. No window waits on these
 
 ## The services
 
-For a list, publish the whole state once and then typed changes. `miso_code.protocol.chats.ChatService` does this for each conversation a window follows.
+For a list, publish the whole state once and then typed changes. In Code, `ChatService.subscribe` chooses conversations. The window reads their updates through `ChatInbox` on wakeup and again after dispatch so replies produced in the same turn reach the next frame. Both reads drain the same connection.
 
 | Service | Asks | Gets back |
 |---|---|---|
@@ -103,7 +103,8 @@ For a list, publish the whole state once and then typed changes. `miso_code.prot
 | `shell.Shell` | start a program in a terminal, type into it, close it, for shells that end with their app | what it writes, and its end |
 | `shell.sessions.Sessions` | send commands to shells that can outlive the window and subscribe to groups | `shell.sessions.SessionEvents` lets the window loop drain all groups and route their screens and events |
 | `fs.clipboard.Clipboard` | copy files or inspect the clipboard | whether files are available, their paths and a change count |
-| `miso_code.protocol.chats.ChatService` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
+| `miso_code.protocol.chats.ChatService` | send and edit messages, manage chats and follow conversations | `ChatInbox` delivers snapshots, changes and request outcomes |
+| `miso_code.protocol.chats.AgentSettings` | configure agent programs and check for updates | The same inbox delivers program status and test results |
 
 ## A worker in another process
 
