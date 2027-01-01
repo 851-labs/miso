@@ -36,7 +36,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/shared/conversation` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/file_requests` |
 | What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/turns/changes.blood` asks it around each turn, and `apps/code/server/file_requests/change_requests.blood` when a window does |
-| The branches of a project, and the worktrees that new chats work in | `apps/code/server/branches` runs git, asked by `apps/code/server/file_requests/git_requests.blood`. `checkout.blood` in `apps/code/shared/conversation/chats` has the words for it, and `apps/code/client/new_chat` the bar where one chooses |
+| The branches of a project, and the worktrees that new chats work in | `apps/code/server/branches` runs git, asked by `apps/code/server/file_requests/git_requests.blood`. `checkout.blood` in `apps/code/shared/conversation/chats` has the words for it, and `apps/code/client/chat/new_chat` the bar where one chooses |
 | What goes with a deleted chat | `apps/code/server/state/cleanups.blood` waits until its agent is gone and no other chat needs it. `apps/code/server/branches/remove_worktree.blood` deletes the worktree, and `apps/code/server/agent_sessions` what the harness keeps of the conversation |
 | Forks of a chat, going back in it, and turns that run again | `apps/code/server/chats/forks.blood`, and `forks.blood` in `apps/code/shared/conversation` says where one can |
 | What a harness is told and what its words mean, and how it is run | `apps/code/server/harness/claude`, `apps/code/server/harness/codex`, `apps/code/server/harness/opencode` and, for Antigravity, Grok and the Agent Client Protocol, `apps/code/server/harness/acp`, a package for each, with what they share in `apps/code/server/harness/io`. What Codex writes into its answers only for its own app is read in `apps/code/server/harness/codex/directives`. `apps/code/server/harness` chooses between them and is what the rest uses. A turn is in `apps/code/server/turns`: `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness/discovery`, newer versions of it in `apps/code/server/harness/updater`, and what all of them know together is in `apps/code/server/state` |
@@ -55,11 +55,11 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Files that only this user can read | `pkg/fs/private` |
 | What the screens of Miso Code draw alike | `apps/code/client/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/inspector/tabs` |
-| How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/transcript`. It knows no conversation: `apps/code/client/conversation` makes its rows |
+| How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/chat/transcript`. It knows no conversation: `apps/code/client/chat/conversation` makes its rows |
 | The window as it was left, from one start to the next | `apps/code/client/flows/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/inspector/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window_file` the file |
-| What is typed for a chat and not sent, from one start to the next | `apps/code/client/drafts/save_state.blood` says when, and `apps/code/client/saved_drafts/live` has the file |
-| The messages that wait over the composer | `apps/code/client/queue`, and `apps/code/client/send.blood` for what happens with them |
-| How the composer looks, and its text, files and pickers | `apps/code/client/composer` |
+| What is typed for a chat and not sent, from one start to the next | `apps/code/client/chat/drafts/save_state.blood` says when, and `apps/code/client/chat/saved_drafts/live` has the file |
+| The messages that wait over the composer | `apps/code/client/chat/queue`, and `apps/code/client/chat/send.blood` for what happens with them |
+| How the composer looks, and its text, files and pickers | `apps/code/client/chat/composer` |
 | A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order. What a chat of Miso Code can show is in `apps/pixelbook/sections/conversation`, with its examples in `apps/code/samples/examples` |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
 | A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, `pkg/web_view/live`, and `pkg/ui/window/surface_views.blood` for where the shell puts them |
@@ -245,13 +245,13 @@ In the folder of whoever asks, such as `apps/text/shared/project` or the `shared
 
 1. `service.blood`: what can be asked, and what comes back.
 2. `samples`: the mock, and one contract that every working layer has to keep.
-3. `live`: the layer, if it has work of its own, with a `worker.ClientEnd` for its jobs and a worker that does them. `apps/code/client/saved_drafts/live` is the shortest one. If another process does the work, the layer is in a `client/connection` instead.
+3. `live`: the layer, if it has work of its own, with a `worker.ClientEnd` for its jobs and a worker that does them. `apps/code/client/chat/saved_drafts/live` is the shortest one. If another process does the work, the layer is in a `client/connection` instead.
 
 ### A transcript row
 
-1. What an agent does is an `Event` in `apps/code/shared/conversation/events.blood`, and what is kept of it a `Block` in `conversation.blood` beside it. `apps/code/client/conversation/row_tree.blood` decides where the block goes in its turn.
-2. `row_of` in `apps/code/client/conversation/rows.blood` turns it into a `Row` of `apps/code/client/transcript`. Use one of the kinds there are, if one fits.
-3. A new look is a `RowKind` with a constructor in `apps/code/client/transcript/rows/rows.blood`. The compiler then asks for its text in `Row.parse_doc`, its height in `layout.blood` and its drawing in `view.blood`.
+1. What an agent does is an `Event` in `apps/code/shared/conversation/events.blood`, and what is kept of it a `Block` in `conversation.blood` beside it. `apps/code/client/chat/conversation/row_tree.blood` decides where the block goes in its turn.
+2. `row_of` in `apps/code/client/chat/conversation/rows.blood` turns it into a `Row` of `apps/code/client/chat/transcript`. Use one of the kinds there are, if one fits.
+3. A new look is a `RowKind` with a constructor in `apps/code/client/chat/transcript/rows/rows.blood`. The compiler then asks for its text in `Row.parse_doc`, its height in `layout.blood` and its drawing in `view.blood`.
 
 ### A host function
 

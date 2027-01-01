@@ -1,0 +1,363 @@
+namespace miso_code.client.chat.conversation
+
+priv fn call(id: str, move kind: miso_code.shared.conversation.ToolKind) -> miso_code.shared.conversation.Entry {
+    ended(id, move kind, .Completed)
+}
+priv fn ended(
+    id: str, move kind: miso_code.shared.conversation.ToolKind, state: miso_code.shared.conversation.ToolState
+) -> miso_code.shared.conversation.Entry {
+    miso_code.shared.conversation.Entry {
+        id: id.clone(), block: .Call(miso_code.shared.conversation.ToolCall { kind, state })
+    }
+}
+priv fn grouped(id: str, move kind: miso_code.shared.conversation.ToolKind) -> miso_code.shared.conversation.Entry {
+    miso_code.shared.conversation.Entry {
+        id: id.clone(), block: .Call(miso_code.shared.conversation.ToolCall { kind, group_id: id.clone() })
+    }
+}
+priv fn asked(
+    move outcome: miso_code.shared.conversation.Outcome, elapsed: Option<u64>
+) -> miso_code.shared.conversation.Entry {
+    miso_code.shared.conversation.Entry {
+        id: "prompt", block: .Prompt("Find an option")
+        turn: .Some(miso_code.shared.conversation.TurnRecord { outcome, elapsed_seconds: elapsed })
+    }
+}
+priv fn text(id: str, words: str) -> miso_code.shared.conversation.Entry {
+    miso_code.shared.conversation.Entry { id: id.clone(), block: .Reply(words.clone()) }
+}
+priv fn progress() -> miso_code.shared.conversation.Entry { text("progress", "I’ll check the options.") }
+priv fn answer() -> miso_code.shared.conversation.Entry { text("answer", "Here is **the answer**.") }
+priv fn chat(
+    move entries: Vec<miso_code.shared.conversation.Entry>, move phase: miso_code.shared.conversation.TurnPhase
+) -> miso_code.shared.conversation.Conversation {
+    miso_code.shared.conversation.Conversation { id: .new("chat"), entries, phase }
+}
+priv fn title(node: Node) -> str { if node.body is .WorkLine(line) { line.title.clone() } else { "" } }
+priv fn titles(nodes: Vec<Node>) -> str {
+    let all = [title(node) for node in nodes]
+    std.text.join([t.clone() for t in all if !t.is_empty()], " | ")
+}
+priv fn nodes(c: miso_code.shared.conversation.Conversation) -> Vec<Node> { RowTree.from_conversation(c).nodes }
+
+test "two levels of work never hide the answer" {
+    let entries: Vec<miso_code.shared.conversation.Entry> = [asked(.Completed, .Some(45)), progress()]
+    for i in 1..=9 { entries.push(call("query-$i", .SearchWeb("Query $i"))) }
+    entries.push(answer())
+    let all = nodes(chat(move entries, .Idle))
+    assert all.len() == 4 && all[3].body == NodeBody.Actions("Here is **the answer**.")
+    let work = all[1]
+    assert title(work) == "Worked for 45s" && !work.is_open_at_first
+    assert work.children.len() == 2 && work.children[0].id.entry == "progress"
+    let group = work.children[1]
+    assert title(group) == "Searched the web 9 times" && !group.is_open_at_first
+    assert [node.id.entry.clone() for node in group.children] == ["query-$i" for i in 1..=9]
+}
+test "while the agent works everything it does and says is in sight" {
+    let all = nodes(chat([asked(.Running, .None), progress(), call("a", .Command("ls")), answer()], .Working))
+    assert all.len() == 4 && titles(all) == "Ran ls" && all[3].id.entry == "answer"
+}
+test "the work folds as soon as the agent answers, if the harness says so" {
+    let begun: Vec<miso_code.shared.conversation.Entry> = [
+        asked(.Answering, .Some(8)), progress(), call("a", .Command("ls"))
+    ]
+    // Nothing takes its place yet.
+    assert titles(nodes(chat(begun.clone(), .Working))) == "Ran ls"
+    begun.push(answer())
+    let all = nodes(chat(move begun, .Working))
+    assert all.len() == 3 && titles(all) == "Worked for 8s" && all[2].id.entry == "answer"
+}
+test "what the person said while the agent worked stays in sight, between the work around it" {
+    let steer = miso_code.shared.conversation.Entry { id: "steer", block: .Steer("Only the free ones") }
+    let nodes = RowTree.from_conversation(chat([
+        asked(.Completed, .Some(5)), progress(), steer, call("a", .Read("/w/a")), answer()
+    ], .Idle)).nodes
+    assert titles(nodes) == "Work details | Worked for 5s" && nodes[1].children.len() == 1
+    assert nodes[2].body is .Message(.Steer(words)) && words == "Only the free ones" && nodes[3].children.len() == 1
+}
+test "files that the agent sent stay in sight between the work around them, and join no group" {
+    let sent = miso_code.shared.conversation.SentFiles { files: [.at("/w/demo.mov")], caption: "The demo" }
+    let nodes = RowTree.from_conversation(chat([
+        asked(.Completed, .Some(5)), call("a", .Read("/w/a")), call("sent", .SentFiles(sent)), call("b", .Read("/w/b"))
+        answer()
+    ], .Idle)).nodes
+    assert titles(nodes) == "Work details | Worked for 5s" && nodes[1].children.len() == 1
+    assert nodes[2].body is .Message(.Call(c)) && c.kind is .SentFiles(_) && nodes[3].children.len() == 1
+}
+test "files that didn't arrive are a step of the work, which opens to the reason" {
+    let sent = miso_code.shared.conversation.SentFiles { files: [.at("/w/demo.mov")] }
+    let failed = miso_code.shared.conversation.Entry { id: "sent", block: .Call(miso_code.shared.conversation.ToolCall {
+        kind: .SentFiles(sent), state: .Failed, detail: "No such file"
+    }) }
+    let all = nodes(chat([asked(.Running, .None), failed.clone()], .Working))
+    assert titles(all) == "Send 1 file · Failed" && all[1].children[0].body == NodeBody.Detail("No such file")
+    let group = nodes(chat([asked(.Running, .None), call("a", .Read("/w/a")), failed], .Working))
+    assert titles(group) == "Read 1 file, 1 call failed"
+}
+test "images say which of them failed, and why" {
+    let image = miso_code.shared.conversation.ViewedImage { id: "1", name: "Map", width: 20, height: 20 }
+    let failed = miso_code.shared.conversation.Entry { id: "f", block: .Call(miso_code.shared.conversation.ToolCall {
+        kind: .Images([image.clone()]), state: .Failed, detail: "No such file"
+    }) }
+    let alone = nodes(chat([asked(.Running, .None), failed.clone()], .Working))
+    assert titles(alone) == "View 1 image · Failed" && alone[1].children[0].body == NodeBody.Detail("No such file")
+    let both = nodes(chat([asked(.Running, .None), call("a", .Images([image.clone(), image])), failed], .Working))
+    assert titles(both) == "Viewed 2 images, 1 image failed"
+}
+test "calls of one kind that failed are named, and others only counted" {
+    let (run, read) = (ended("a", .Command("ls"), .Failed), ended("b", .Read("a"), .Failed))
+    let commands = group_of([run.clone(), run.clone()])
+    assert commands.title == "2 commands failed" && commands.kind is .Command
+    let mixed = group_of([run, read])
+    assert mixed.title == "2 calls failed" && mixed.kind is .Tool
+    let searches = group_of([ended("a", .SearchWeb("a"), .Running), ended("b", .SearchFiles("b"), .Running)])
+    assert searches.title == "2 searches running"
+}
+test "output has no codes for colors" {
+    let colored = miso_code.shared.conversation.Entry { id: "a", block: .Call(miso_code.shared.conversation.ToolCall {
+        kind: .Command("make"), detail: "\u{1b}[32mok\u{1b}[0m"
+    }) }
+    assert nodes(chat([asked(.Running, .None), colored], .Working))[1].children[0].body == NodeBody.Detail("ok")
+}
+test "images are open, and notices and groups part the calls" {
+    let photos = [
+        miso_code.shared.conversation.ViewedImage {
+            id: "$i", name: "Map $i", width: i * 20, height: 100
+        } for i in 1..=4
+    ]
+    let all = nodes(chat([
+        asked(.Running, .None)
+        call("test", .Command("swift test")), call("read", .Read("Map.swift")), call("build", .Command("swift build"))
+        call("one", .Images(photos.slice(0, 2))), call("two", .Images(photos.slice(2, 4)))
+        progress(), call("find", .SearchFiles("map")), call("retest", .Command("swift test"))
+        miso_code.shared.conversation.Entry { id: "compact", block: .Compaction(.Running) }
+        grouped("a", .Command("first")), grouped("b", .Command("second"))
+    ], .Working))
+    assert titles(all) == "Read 1 file, ran 2 commands | Viewed 4 images | Searched files, ran 1 command | Compacting context · This can take a few minutes | Ran first | Ran second"
+    assert all[2].is_open_at_first && all[2].children[0].body == NodeBody.Images(photos)
+}
+test "a notice that is gone parts nothing" {
+    let gone = miso_code.shared.conversation.Entry { id: "z", block: .Compaction(.Dismissed) }
+    let all = nodes(chat([asked(.Running, .None), call("a", .Read("a")), gone, call("b", .Read("b"))], .Working))
+    assert titles(all) == "Read 2 files"
+}
+test "stopped and failed turns keep their work" {
+    let stop = miso_code.shared.conversation.Entry { id: "stop", block: .Status("Stopped") }
+    let stopped = nodes(chat([asked(.Stopped { notice_entry_id: "stop" }, .Some(83383)), progress(), stop], .Idle))
+    assert titles(stopped) == "You stopped after 23h 9m 43s"
+    assert [node.id.entry.clone() for node in stopped] == ["prompt", "stop", "progress", "prompt"]
+    assert stopped[3].body == NodeBody.Actions("I’ll check the options.")
+    // An earlier turn says that it failed. The last one has a card for it.
+    let failed: Vec<miso_code.shared.conversation.Entry> = [asked(.Failed, .None), call("read", .Read("Example.swift"))]
+    assert titles(nodes(chat(failed.clone(), .Failed("No network")))) == "Read Example.swift"
+    let again = miso_code.shared.conversation.Entry { id: "again", ..asked(.Completed, .Some(2)) }
+    failed.push(again)
+    failed.push(call("read", .Read("Example.swift")))
+    failed.push(answer())
+    let all = nodes(chat(failed, .Idle))
+    assert titles(all) == "Read Example.swift | Turn failed | Worked for 2s"
+    let ids: Set<NodeId> = Set.new()
+    for node in all { assert ids.insert(node.id.clone()) }
+}
+test "a subagent that somebody stopped has no sign of a failure" {
+    for (reason, is_failure) in [(miso_code.shared.conversation.STOPPED_SUBAGENT_TEXT, false), ("No network", true)] {
+        let c = chat([asked(.Failed, .None), progress()], .Failed(reason.clone()))
+        c.id = .of_subagent(c.id, "s")
+        let all = nodes(c)
+        let .WorkLine(line) = all[all.len() - 1].body else { return std.r#test.fail_msg("no reason") }
+        assert line.title == reason && line.wraps && (line.kind is .Failure) == is_failure
+    }
+}
+test "a turn without an answer offers nothing to copy, and hides no work" {
+    let all = nodes(chat([asked(.Completed, .Some(3)), progress(), call("a", .Command("ls"))], .Idle))
+    // The chat can still go on from it elsewhere.
+    assert all.len() == 4 && titles(all) == "Ran ls" && all[3].body == NodeBody.Actions("")
+    assert all[3].actions == .Some(AvailableActions { can_retry: false, can_fork: false, can_rewind: true })
+}
+test "a growing reply changes only the last row" {
+    let plan = RowTree.from_conversation(chat([asked(.Running, .None), text("reply", "One")], .Working))
+    assert plan.update_tail(text("reply", "One two")) && plan.nodes[1].body == NodeBody.Message(.Reply("One two"))
+    assert !plan.update_tail(text("other", "New"))
+}
+priv fn described(id: str, command: str, description: str) -> miso_code.shared.conversation.Entry {
+    miso_code.shared.conversation.Entry { id: id.clone(), block: .Call(miso_code.shared.conversation.ToolCall {
+        kind: .Command(command.clone()), description: description.clone(), detail: "ok"
+    }) }
+}
+test "what the harness does for itself isn't summed up beside real work" {
+    let plan = call("plan", .Other(miso_code.shared.conversation.TODO_UPDATE_TITLE))
+    let own = call("own", .Integration("ccd_turn"))
+    let build = described("build", "make app", "Build and open the app")
+    let all = nodes(chat([asked(.Running, .None), plan.clone(), build.clone(), own.clone()], .Working))
+    assert titles(all) == "Built and opened the app"
+    assert titles(all[1].children) == "Updated the to-do list | Built and opened the app | Used the Claude app"
+    let two = nodes(chat([asked(.Running, .None), own.clone(), build, call("b", .Command("ls"))], .Working))
+    assert titles(two) == "Ran 2 commands"
+    // Alone it is still worth a line.
+    assert titles(nodes(chat([asked(.Running, .None), plan, own], .Working))) == "Updated the to-do list, used the Claude app"
+}
+test "a command that its line doesn't show stands above its output" {
+    let all = nodes(chat([
+        asked(.Running, .None), described("a", "make app", "Build the app"), progress(), described("b", "ls", "")
+        text("t", "Next"), described("c", "cd /w && ls", "")
+    ], .Working))
+    assert titles(all) == "Built the app | Ran ls | Ran ls"
+    assert all[1].children[0].body == NodeBody.Detail("$$ make app\n\nok")
+    assert all[3].children[0].body == NodeBody.Detail("ok")
+    assert all[5].children[0].body == NodeBody.Detail("$$ cd /w && ls\n\nok")
+}
+test "a group claims only what was done" {
+    let mixed = chat([
+        asked(.Running, .None), call("a", .List(.Some("src"))), call("b", .List(.Some("")))
+        ended("c", .Command("ls"), .Failed), ended("d", .Edit("a.rs"), .Declined), ended("e", .Read("b.rs"), .Running)
+    ], .Working)
+    assert titles(nodes(mixed)) == "Listed 2 folders, 1 read running, 1 command failed, 1 edit declined"
+    let nameless = chat([
+        asked(.Running, .None), call("a", .Read("")), call("b", .Read("")), call("c", .Read("x"))
+    ], .Working)
+    assert titles(nodes(nameless)) == "Read 3 files"
+}
+priv fn todo_list(states: [miso_code.shared.conversation.TodoState]) -> miso_code.shared.conversation.Entry {
+    let items: Vec<miso_code.shared.conversation.TodoItem> = []
+    for state in states {
+        items.push(miso_code.shared.conversation.TodoItem { text: "Step ${items.len() + 1}", state })
+    }
+    miso_code.shared.conversation.Entry { id: "todo", block: .TodoList(.{ items }) }
+}
+test "the to-do list stands under a turn that runs, and in its work once the turn or the list is done" {
+    let list = todo_list([.Completed, .InProgress, .Pending])
+    let entries: Vec<miso_code.shared.conversation.Entry> = [
+        asked(.Running, .None), call("a", .Command("ls")), list.clone(), call("b", .Command("make"))
+    ]
+    let running = RowTree.from_conversation(chat(entries.clone(), .Working))
+    assert titles(running.nodes) == "Ran 2 commands"
+    assert running.running_todo_list is .Some(node) && title(node) == "To-do list · 1 of 3 done" && node.is_open_at_first
+    assert running.running_todo_list is .Some(node) && titles(node.children) == "Step 1 | Step 2 | Step 3"
+
+    entries[2] = todo_list([.Completed, .Completed, .Skipped])
+    let listed = RowTree.from_conversation(chat(entries.clone(), .Working))
+    assert listed.running_todo_list is .None && titles(listed.nodes) == "To-do list · 2 of 3 done | Ran 2 commands"
+
+    let over = RowTree.from_conversation(chat([asked(.Completed, .Some(4)), list, answer()], .Idle))
+    assert over.running_todo_list is .None && titles(over.nodes) == "Worked for 4s"
+    assert titles(over.nodes[1].children) == "To-do list · 1 of 3 done"
+    // Nobody is at its second item any more.
+    let .WorkLine(line) = over.nodes[1].children[0].children[1].body else { return std.r#test.fail_msg("no item") }
+    assert line.kind == .Todo(.Pending)
+}
+test "a long to-do list is folded and says what the agent is at" {
+    let states: Vec<miso_code.shared.conversation.TodoState> = [.Completed, .InProgress]
+    for _ in 0..7 { states.push(.Pending) }
+    let tree = RowTree.from_conversation(chat([asked(.Running, .None), todo_list(states)], .Working))
+    assert tree.running_todo_list is .Some(node) && !node.is_open_at_first && title(node) == "1 of 9 done · Step 2"
+}
+
+priv fn thought(id: str, words: str) -> miso_code.shared.conversation.Entry {
+    miso_code.shared.conversation.Entry { id: id.clone(), block: .Thought(words.clone()) }
+}
+test "a thought is a line among the steps, which opens only if it says more than its heading" {
+    let all = nodes(chat([
+        asked(.Running, .None), thought("a", "**Looking around**"), call("read", .Read("a")), thought("b", "")
+        call("list", .Read("b")), thought("c", "**Measuring**\n\nIt takes `2 ms`."), thought("d", "Quick.")
+        call("test", .Command("swift test"))
+    ], .Working))
+    assert titles(all) == "Looking around | Read 2 files | Measuring | Thought | Ran swift test"
+    assert all[1].children.is_empty() && !all[3].is_open_at_first
+    assert all[3].children[0].body == NodeBody.Message(.Thought("It takes `2 ms`."))
+    assert all[4].children[0].body == NodeBody.Message(.Thought("Quick."))
+}
+test "what the model thinks now is no row yet" {
+    let all: Vec<miso_code.shared.conversation.Entry> = [
+        asked(.Running, .None), call("read", .Read("a")), thought("a", "**Looking**"), thought("b", "**Mea")
+    ]
+    assert titles(nodes(chat(all.clone(), .Working))) == "Read a"
+    all.push(thought("c", "**Measuring**"))
+    assert titles(nodes(chat(all, .Working))) == "Read a | Looking"
+}
+test "thoughts fold away with the work, and are no part of the answer" {
+    for late in [false, true] {
+        let entries: Vec<miso_code.shared.conversation.Entry> = [
+            asked(.Completed, .Some(2)), progress(), thought("a", "**Looking**"), answer()
+        ]
+        if late { entries.push(thought("b", "**Resting**")) }
+        let all = nodes(chat(entries, .Idle))
+        assert titles(all) == "Worked for 2s" && all[1].children.len() == 2
+        assert all[all.len() - 1].body == NodeBody.Actions("Here is **the answer**.")
+    }
+}
+
+test "a question stays in sight between the work, and says what was chosen" {
+    let question = miso_code.shared.conversation.Question { id: "q", title: "Blue or *green*?", options: ["Blue", "Green"] }
+    let entries: Vec<miso_code.shared.conversation.Entry> = [
+        asked(.Completed, .Some(45)), call("a", .Command("ls"))
+        miso_code.shared.conversation.Entry { id: "ask", block: .Question(question.clone()) }
+        call("b", .Command("make")), answer()
+    ]
+    let all = nodes(chat(entries.clone(), .Idle))
+    assert titles(all) == "Work details | Worked for 45s" && all[2].id.entry == "ask" && all[2].question is .Open
+    let row = question_row(question, all[2].question, [], true)
+    assert row.options.all({ o => o.is_enabled && !o.is_chosen })
+    assert question_row(question, all[2].question, [], false).options.all({ o => !o.is_enabled })
+    entries.push(miso_code.shared.conversation.Entry {
+        id: "next", block: .Prompt("Green"), question: .Some(question.reference())
+    })
+    let later = nodes(chat(move entries, .Idle))
+    let chosen = question_row(question, later[2].question, [], true).options
+    assert !chosen[0].is_chosen && chosen[1].is_chosen && chosen.all({ o => !o.is_enabled })
+    let reply = later.find_index({ n => n.id.entry == "next" }) ?? 0
+    assert later[reply].quote == "Blue or *green*?"
+}
+priv const CARE_PAGE: str = "https://www.tents.example/care"
+test "pages of the web count as pages, and their names are links" {
+    let entries = [
+        asked(.Running, .None), call("a", .SearchWeb("tents")), call("b", .ReadPage(CARE_PAGE.clone()))
+        call("c", .ReadPage(CARE_PAGE.clone())), call("d", .ReadPage(""))
+        call("e", .SearchPage { url: CARE_PAGE.clone(), query: "wax" })
+    ]
+    let all = nodes(chat(entries.to_vec(), .Working))
+    let group: view Node = all[1]
+    assert title(group) == "Searched the web, read 2 web pages, searched 1 web page"
+    assert titles(group.children) == "Searched the web for tents | Read tents.example/care | Read tents.example/care | Read a web page | Searched tents.example/care for wax"
+    let links = [
+        if n.body is .WorkLine(l) && l.page is .Some(page) { page.url.clone() } else { "" } for n in group.children
+    ]
+    assert links == ["", CARE_PAGE.clone(), CARE_PAGE.clone(), "", CARE_PAGE.clone()]
+}
+
+priv fn step(id: str, server: str, title: str) -> miso_code.shared.conversation.Entry {
+    miso_code.shared.conversation.Entry { id: id.clone(), block: .Call(miso_code.shared.conversation.ToolCall {
+        kind: .Integration(server.clone()), description: title.clone()
+    }) }
+}
+priv fn group_of(steps: [miso_code.shared.conversation.Entry]) -> WorkLine {
+    let entries: Vec<miso_code.shared.conversation.Entry> = [asked(.Running, .None)]
+    for s in steps { entries.push(s.clone()) }
+    let all = nodes(chat(entries, .Working))
+    if all.len() == 2 && all[1].body is .WorkLine(line) { line.clone() } else { WorkLine { title: "" } }
+}
+test "integrations alone say what the most telling one did and how many more there are" {
+    let open = step("a", "cua_repl", "Open the beta page")
+    let list = step("b", "linear", "List issues with Linear")
+    let failed = ended("f", .Integration("cua_repl"), .Failed)
+    let long = step("c", "cua_repl", "Checking each of the three pages for prices, colors and dates")
+    let check = step("e", "linear", "Check the plan")
+    // The words of the agent say more than the name of a tool, and that says more than nothing.
+    assert group_of([open.clone(), check, list.clone()]).title == "Checked the plan and 2 more"
+    assert group_of([list.clone(), step("n", "linear", "")]).title == "Listed issues with Linear and 1 more"
+    assert group_of([list.clone(), list.clone(), open.clone()]).title == "Opened the beta page and 2 more"
+    assert group_of([list.clone(), list.clone()]).title == "Listed issues with Linear 2 times"
+    assert group_of([open.clone(), failed.clone()]).title == "Opened the beta page, 1 call failed"
+    assert group_of([failed.clone(), failed]).title == "2 calls failed"
+    // The end of the line may be cut off, but not how many there are.
+    assert group_of([list.clone(), long]).title == "Checking each of the three pages for prices, colors and… and 1 more"
+    assert group_of([list, open]).integration == "cua_repl"
+}
+test "integrations beside other work are only counted" {
+    let open = step("a", "cua_repl", "Open the beta page")
+    let list = step("b", "linear", "List issues with Linear")
+    let run = call("c", .Command("ls"))
+    let mixed = group_of([run.clone(), open.clone(), list, open.clone(), call("d", .SearchWeb("tents"))])
+    assert mixed.title == "Used the computer 2 times, used Linear integration, searched the web, ran 1 command"
+    assert mixed.integration == "cua_repl"
+    assert group_of([open, ended("r", .Command("ls"), .Running)]).title == "Used the computer, 1 command running"
+}

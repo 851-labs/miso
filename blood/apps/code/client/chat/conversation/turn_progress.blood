@@ -1,0 +1,198 @@
+/// What the line under a running turn says, and when that changes by itself: after a pause in the text, and with each
+/// second that a tool call takes. The protocol has no times for either, so they count from when this window saw them.
+namespace miso_code.client.chat.conversation
+
+/// A reply without new text for this long is finished or stuck, and the line comes back.
+const REPLY_PAUSE_MS: u64 = 700
+/// A call that ends sooner changes no words, as they would only flash.
+const CALL_LABEL_DELAY_MS: u64 = 300
+/// From then on the line says how long a call has taken.
+const CALL_DURATION_DELAY_MS: u64 = 5000
+priv const NS_PER_MS: u64 = 1_000_000
+priv const NS_PER_S: u64 = 1_000_000_000
+
+/// An entry of a turn. A harness may use the name of an entry again in another turn.
+@derive(Eq) priv struct EntryKey { turn: str, entry: str }
+/// The last reply. All times are in nanoseconds.
+priv struct ReplyProgress {
+    key: EntryKey
+    length: u64
+    changed_at: u64
+    /// The line has shown under it. From then on it keeps its room, so that the text doesn't move with each pause.
+    has_paused: bool = false
+}
+/// `index` is its place among the entries, which only grow while the turn runs.
+priv struct RunningCall { key: EntryKey, index: u64, started_at: u64 }
+
+struct TurnProgress {
+    priv reply: Option<ReplyProgress> = .None
+    /// The calls that run in each chat, in their order, so that their time goes on while another chat shows.
+    priv calls: Map<miso_code.shared.conversation.ChatId, Vec<RunningCall>> = Map.new()
+}
+/// The line under the turn. One that is hidden only keeps its room.
+@derive(Eq) struct StatusLine { text: str, is_hidden: bool = false }
+
+/// Looks at the end of the conversation. Call it after each change, and when `next_change` is due.
+fn TurnProgress.observe(mut t: TurnProgress, c: miso_code.shared.conversation.Conversation, now: u64) {
+    let n = c.entries.len()
+    let start = c.turn_start()
+    if !(c.phase is .Working) || n == 0 || start is .None {
+        t.reply = .None
+        let _ = t.calls.remove(c.id)
+        return
+    }
+    let last = c.entries[n - 1]
+    let turn = c.entries[start ?? 0]
+    t.observe_calls(c, start ?? 0, now)
+    if last.block is .Reply(text) {
+        if t.reply is .Some(reply) && reply.key.entry == last.id && reply.key.turn == turn.id {
+            if text.len() != reply.length {
+                t.reply = .Some(ReplyProgress {
+                    key: reply.key.clone(), length: text.len(), changed_at: now, has_paused: reply.has_paused
+                })
+            } else if !reply.has_paused && t.is_paused(c, now) {
+                t.reply = .Some(ReplyProgress {
+                    key: reply.key.clone(), length: reply.length, changed_at: reply.changed_at, has_paused: true
+                })
+            }
+            return
+        }
+        let key = EntryKey { turn: turn.id.clone(), entry: last.id.clone() }
+        t.reply = .Some(ReplyProgress { key, length: text.len(), changed_at: now })
+        return
+    }
+    t.reply = .None
+}
+/// Several calls can run at once, and the last one may be the first to end.
+priv fn TurnProgress.observe_calls(
+    mut t: TurnProgress, c: miso_code.shared.conversation.Conversation, start: u64, now: u64
+) {
+    let old = t.calls.remove(c.id) ?? []
+    let calls: Vec<RunningCall> = []
+    for i in start..c.entries.len() {
+        if !(c.entries[i].block is .Call(miso_code.shared.conversation.ToolCall { state: .Running, .. })) { continue }
+        let key = EntryKey { turn: c.entries[start].id.clone(), entry: c.entries[i].id.clone() }
+        let started_at = if old.find_index({ call => call.key == key }) is .Some(k) { old[k].started_at } else { now }
+        calls.push(RunningCall { key, index: i, started_at })
+    }
+    if !calls.is_empty() { t.calls.insert(c.id.clone(), calls) }
+}
+/// Whether the last reply has stopped, as far as anyone can tell. The final answer never pauses.
+priv fn TurnProgress.is_paused(t: TurnProgress, c: miso_code.shared.conversation.Conversation, now: u64) -> bool {
+    t.reply is .Some(reply) && !is_answering(c) && now >= reply.changed_at + REPLY_PAUSE_MS * NS_PER_MS
+}
+priv fn is_answering(c: miso_code.shared.conversation.Conversation) -> bool {
+    c.turn_start() is .Some(i) && c.entries[i].turn is .Some(t) && t.outcome is .Answering
+}
+priv fn is_reading_folder(c: miso_code.shared.conversation.Conversation) -> bool {
+    c.turn_start() is .Some(i) && c.entries[i].turn is .Some(t) && t.is_reading_folder
+}
+priv fn waiting_for(c: miso_code.shared.conversation.Conversation) -> str {
+    if c.turn_start() is .Some(i) && c.entries[i].turn is .Some(t) { t.waiting_for.clone() } else { "" }
+}
+
+priv const WAITING_FOR_ANSWER: str = "Waiting for your answer"
+priv const READING_FOLDER: str = "Reading the folder, so that you can undo this turn"
+/// What the line says about `c`, as it was observed last. Words that arrive say enough.
+fn TurnProgress.status_line(
+    t: TurnProgress, c: miso_code.shared.conversation.Conversation, now: u64
+) -> Option<StatusLine> {
+    if !(c.phase is .Working) { return .None }
+    let waiting_for = waiting_for(c)
+    let text = if c.waits_for_answer() { WAITING_FOR_ANSWER.clone() }
+        else if is_reading_folder(c) { READING_FOLDER.clone() }
+        else if !waiting_for.is_empty() { waiting_for }
+        else { thought_title(c) ?? t.call_label(c, now) ?? "Thinking" }
+    // Its own line says what goes on. This one only keeps its room, so that nothing moves.
+    if text == "Thinking" && is_compacting(c) { return .Some(StatusLine { text, is_hidden: true }) }
+    if !is_streaming(c) || t.is_paused(c, now) { return .Some(StatusLine { text }) }
+    if t.reply is .Some(reply) && reply.has_paused { .Some(StatusLine { text, is_hidden: true }) } else { .None }
+}
+priv fn is_compacting(c: miso_code.shared.conversation.Conversation) -> bool {
+    c.entries[c.entries.len() - 1].block is .Compaction(.Running)
+}
+/// What the model thinks about, if its harness says so.
+priv fn thought_title(c: miso_code.shared.conversation.Conversation) -> Option<str> {
+    let .Thought(text) = c.entries[c.current_thought()?].block else { return .None }
+    let thought = miso_code.shared.conversation.thought_text(text)?
+    if thought.title.is_empty() { .None } else { .Some(thought.title) }
+}
+/// "Running a command · 12s", of the last call that has run for a moment.
+priv fn TurnProgress.call_label(
+    t: TurnProgress, c: miso_code.shared.conversation.Conversation, now: u64
+) -> Option<str> {
+    let calls = t.calls.get_cloned(c.id)?
+    let i = calls.len()
+    while i > 0 {
+        i -= 1
+        let elapsed = now.saturating_sub(calls[i].started_at)
+        if elapsed < CALL_LABEL_DELAY_MS * NS_PER_MS { continue }
+        let .Call(call) = c.entries[calls[i].index].block else { continue }
+        let label = call.kind.progress_label()
+        if elapsed < CALL_DURATION_DELAY_MS * NS_PER_MS { return .Some(label) }
+        return .Some("$label · ${miso_code.shared.conversation.duration(elapsed / NS_PER_S)}")
+    }
+    .None
+}
+/// When the line says something else although nothing happens, if it does.
+fn TurnProgress.next_change(
+    t: TurnProgress, c: miso_code.shared.conversation.Conversation, now: u64
+) -> Option<u64> {
+    if !(c.phase is .Working) { return .None }
+    if t.reply is .Some(reply) {
+        let due = reply.changed_at + REPLY_PAUSE_MS * NS_PER_MS
+        if is_answering(c) { return .None }
+        if due > now { return .Some(due) }
+    }
+    if is_reading_folder(c) || thought_title(c) is .Some(_) { return .None }
+    let next: Option<u64> = .None
+    for call in t.calls.get_cloned(c.id)? {
+        let due = call.next_change(now)
+        if next is .Some(earlier) && earlier <= due { continue }
+        next = .Some(due)
+    }
+    next
+}
+priv fn RunningCall.next_change(call: RunningCall, now: u64) -> u64 {
+    for delay_ms in [CALL_LABEL_DELAY_MS, CALL_DURATION_DELAY_MS] {
+        let due = call.started_at + delay_ms * NS_PER_MS
+        if now < due { return due }
+    }
+    call.started_at + (now.saturating_sub(call.started_at) / NS_PER_S + 1) * NS_PER_S
+}
+
+/// Longer ones come folded, with what the agent is at in their title.
+priv const MAX_OPEN_TODO_ITEMS: u64 = 8
+/// The list of a turn that runs, unless nothing is left to do.
+fn running_todo_list(entries: [miso_code.shared.conversation.Entry], turn: str) -> Option<Node> {
+    for e in entries {
+        if e.block is .TodoList(list) && !list.is_done() {
+            let node = todo_list_node(list, e.id, turn, false)
+            node.is_open_at_first = list.items.len() <= MAX_OPEN_TODO_ITEMS
+            let now = list.current_text()
+            if !node.is_open_at_first && !now.is_empty() {
+                node.body = .WorkLine(WorkLine { title: "${list.progress_text()} · $now", kind: .TodoList })
+            }
+            return .Some(move node)
+        }
+    }
+    .None
+}
+/// Once the turn is over nobody is at an item any more, so one in progress is still to do.
+fn todo_list_node(
+    list: miso_code.shared.conversation.TodoList, entry: str, turn: str, has_ended: bool
+) -> Node {
+    let children: Vec<Node> = []
+    for item in list.items {
+        let is_left = has_ended && item.state is .InProgress
+        let state: miso_code.shared.conversation.TodoState = if is_left { .Pending } else { item.state }
+        children.push(Node {
+            id: node_id(turn, "$entry-${children.len()}", .ToolCall)
+            body: .WorkLine(WorkLine { title: item.text.clone(), kind: .Todo(state) })
+        })
+    }
+    Node {
+        id: node_id(turn, entry, .Group), children
+        body: .WorkLine(WorkLine { title: "To-do list · ${list.progress_text()}", kind: .TodoList })
+    }
+}
