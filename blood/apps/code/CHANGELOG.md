@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A chat with OpenCode 1 says at once “Miso Code needs OpenCode 2” with what to run in a terminal, where it failed in some other way before. Once OpenCode 2 is there, your next message goes on.
+- When a model needs a newer Claude Code or Codex than you have, the chat says so instead of showing the raw error, for example “This model needs Claude Code 2.1.354 or newer”, and has an “Update” button. The card shows how the update goes, and once it is done you can send your message again with “Retry”. If there is no version that is new enough where you installed yours from, or Miso Code can’t update it, the card says why.
 - While an update of Claude Code, Codex or OpenCode waits, “Updates” in the settings names the chat that it waits for, or how many, and says when only work in the background is left, such as a dev server that you forgot.
 - Fixed: after an update of Codex, a change of “ChatGPT Extras” or a new version of Miso Code, the next message in a Codex chat could fail for some minutes and say that the chat is open in another app. Now it goes on. If other chats still work in the replaced Codex, the chat says “Waiting for other chats to finish in the earlier Codex”, and you can stop that.
 - Before Miso Code updates Claude Code, Codex or OpenCode, it ends their programs that only wait, so none is left without its files.

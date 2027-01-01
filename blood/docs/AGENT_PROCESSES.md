@@ -70,9 +70,10 @@ and asked for its models. The update failed if it ends before its first answer, 
 that only takes long, or that wants the person to sign in, counts as good. Nothing is sent to a model for this, so an
 error that only shows in the middle of a turn isn't found.
 
-If the program can't be started, ends with an error or ends before its first answer, the harness is broken: its turns stay in `waiting_turns`, their chats say why (`Event.WaitingFor`), and none of its
-programs is made ready. They go on as soon as a check reads a version and the program answers. One that only takes too long doesn't count as
-broken. A new server doesn't know of a broken harness, and its turns fail then with what the program says.
+If the program can't be started, ends with an error or ends before its first answer, the harness is broken: its turns
+stay in `waiting_turns`, their chats say why (`Event.WaitingFor`), and none of its programs is made ready. They go on as
+soon as a check reads a version and the program answers. One that only takes too long doesn't count as broken. A new
+server doesn't know of a broken harness, and its turns fail then with what the program says.
 
 Somebody can also update a harness in a terminal while its agents work. Those go on, and the next turn that needs a
 program gets one of the new version. “Several chats in one program” says what that means for Codex.
@@ -82,6 +83,11 @@ program's link with the one whose version it read last, by its path, number, siz
 same for two looks, all versions are read again and that harness is asked for its models. This happens once for each
 change, whatever comes of it, and never marks a harness as broken. A link that stays the same for all versions, as mise
 and Volta make them, says nothing of a change: that waits for the next check.
+
+A model can need a newer harness than the one that is there. Only the servers of Anthropic and OpenAI know that, and
+their refusal comes as the error of the turn. The `version_refusal.blood` of Claude Code and of Codex recognize its words
+and say where they are recorded. Any other error stays as it is. The chat then offers the same update as the settings,
+if a newer version is there, and never sends the message again by itself. Miso Code has no list of models and versions.
 
 ## Access to folders
 
