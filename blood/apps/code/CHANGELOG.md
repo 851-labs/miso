@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when the model failed in the middle of an answer, a chat with OpenCode had the broken half and then the whole answer once more. Now the new one takes its place. While OpenCode tries again, the line at the end of the chat says so with the reason, where each try, up to ten, left a line of its own in the chat.
 - Fixed: a message that couldn’t be sent, for example because it was too long or the server of Miso Code couldn’t be started, was gone. Now it is in the message box of its chat again, with its files, and a line there says why.
 - Fixed: when you deleted a chat while the file of another one couldn’t be read, images that only the other one still showed, such as a fork, were deleted too. Now they stay.
 - Fixed: when a subagent of OpenCode left a command running after its turn, the chat didn’t show it, and Miso Code could end OpenCode and the command with it. Now it stays above the message box until it is done, and the agent goes on with what came out.
