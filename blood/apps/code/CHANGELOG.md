@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: lists, numbers, quotes, lines and code in a thought, and in what an agent writes between its steps, showed as bare words. Now they look as in an answer, and code has its buttons.
+- Fixed: a table, code, an image or a file inside a list or a quote began at the left edge, lost its bullet or cut off the bar of the quote. Now all of them stand where the words around them do, files no longer touch each other, and long numbers such as “100.” no longer touch their words. A list with empty lines between its items has space between them.
+- In a diff in an answer, the line with “@@” is gray and no longer as red as what was removed. The symbol of “Wrap lines” is brighter in the dark look while it is on.
 - Fixed: a subagent that works in the background, over the composer, had no ring when Tab went to it. Now you see where the keyboard is.
 - Fixed: with the keyboard on a video over the whole window, nothing showed that the video itself had it. Now it has a focus ring, which goes and comes back with the controls.
 - Fixed: while an agent wrote a heading, VoiceOver could come to one without words. Now it finds the heading once it has some.
