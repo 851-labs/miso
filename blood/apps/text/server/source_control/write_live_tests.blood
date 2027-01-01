@@ -68,6 +68,25 @@ priv fn trashed(folder: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+/// As another git does with its lock, after some tries of ours.
+priv fn remove_soon(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(250))
+    // If it stays, the test fails.
+    let _ = try std.sys.Fs.remove(path)
+}
+priv fn wait_for_response(
+    request_id: core.RequestId
+    mut client_end: worker.ClientEndState<
+        miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response
+    >
+    mut seen: Vec<miso_text.protocol.source_control.Response>
+) needs { std.sys.Clock } {
+    while !seen.any({ s => s.request_id == request_id }) {
+        seen.append_move(client_end.take_events_if({ _ => true }))
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
 @tag("live") test "git changes what the mock changes, through the channel of the window" {
     provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, fs.disk.Native, fs.disk.MacFileCalls } {
         for c in miso_text.protocol.source_control.samples.write_cases() {
@@ -155,7 +174,7 @@ priv fn wait_for_kept(
             // A folder with new files in the place of a file.
             std.sys.Fs.remove("${r.root}/was-file")?
             r.write("was-file/x", "x\n")?
-            assert r.discard(["was-file"]) == "WriteError.NotDiscarded([was-file], DiscardError.PathTaken)"
+            assert r.discard(["was-file"]) == "WriteError.NotDiscarded { paths: [was-file], reason: DiscardError.PathTaken }"
             assert r.read("was-file/x") == "x\n"
             assert r.discard(["was-file", "was-file/x"]) == "done" && r.read("was-file") == "was-file\n"
 
@@ -171,14 +190,14 @@ priv fn wait_for_kept(
         provide { fs.disk.FolderTrash("") } {
             r.write("b", "mine\n")?
             r.write("new", "new\n")?
-            assert r.discard(["b", "new"]) == "WriteError.NotDiscarded([b, new], DiscardError.NoTrash)"
+            assert r.discard(["b", "new"]) == "WriteError.NotDiscarded { paths: [b, new], reason: DiscardError.NoTrash }"
             assert r.read("b") == "mine\n" && r.read("new") == "new\n"
         }
         // Git can't write the file, as its object is gone.
         provide { fs.disk.FolderTrash("${r.top}/trash2") } {
             let id = r.said(["rev-parse", ":b"])?
             std.sys.Fs.remove("${r.root}/.git/objects/${id[0..2]}/${id[2..]}")?
-            assert r.discard(["b"]).contains("NotDiscarded([b]") && r.read("b") == "mine\n"
+            assert r.discard(["b"]).contains("NotDiscarded { paths: [b],") && r.read("b") == "mine\n"
             assert trashed("${r.top}/trash2").is_empty()
         }
         assert std.sys.Fs.list("${r.top}/temp")?.is_empty()
@@ -214,7 +233,7 @@ priv fn wait_for_kept(
         assert r.read("b") == "4\n"
         r.write("a", "3\n")?
         assert r.stage(["a"]) == "done" && r.status() == "main, .M b, .M c"
-        assert r.amend("m").starts_with("WriteError.Git(fatal: You are in the middle of a merge")
+        assert r.amend("m").starts_with("WriteError.Git { 0: fatal: You are in the middle of a merge")
         // Nothing differs from the branch here, and it is a merge all the same.
         assert r.commit("merged") == "done" && r.said(["log", "-1", "--format=%s %p"])?.split(" ").len() == 3
     }
@@ -234,12 +253,12 @@ priv fn wait_for_kept(
         r.set_identity()?
         // A hook has no terminal, sees no settings for paths of ours, and has to do with the files that it finds.
         r.add_hook("pre-commit", "if (: < /dev/tty) 2>/dev/null; then echo terminal; fi; printf '\\033[31mno\\033[0m \"%s\"\\n' \"$$GIT_LITERAL_PATHSPECS\"; echo more >&2; exit 1")?
-        assert r.commit("m") == "WriteError.HookRefused(no \"\"\nmore)" && r.status() == "main, A. a"
+        assert r.commit("m") == "WriteError.HookRefused { 0: no \"\"\nmore }" && r.status() == "main, A. a"
         r.add_hook("pre-commit", "exit 1")?
-        assert r.commit("m") == "WriteError.HookRefused()"
+        assert r.commit("m") == "WriteError.HookRefused { 0:  }"
         r.add_hook("pre-commit", "echo fine")?
         r.add_hook("commit-msg", "grep -q '#1' \"$$1\" || { echo 'No issue'; exit 1; }")?
-        assert r.commit("m") == "WriteError.HookRefused(No issue)"
+        assert r.commit("m") == "WriteError.HookRefused { 0: fine\nNo issue }"
         r.git(["config", "commit.gpgSign", "true"])?
         r.git(["config", "gpg.program", "${r.top}/gpg"])?
         std.sys.Fs.write("${r.top}/gpg", std.bytes.of_str(
@@ -249,7 +268,7 @@ priv fn wait_for_kept(
         let with_terminal = TestRepository { root: r.root.clone(), top: r.top.clone(), git: r.git.clone() }
         with_terminal.git.env.push("GPG_TTY=/dev/ttys000")
         let unsigned = with_terminal.commit("#1")
-        assert unsigned.starts_with("WriteError.SigningFailed(") && unsigned.contains("gpg: no password")
+        assert unsigned.starts_with("WriteError.SigningFailed { 0: ") && unsigned.contains("gpg: no password")
         assert !unsigned.contains("terminal")
         r.git(["config", "commit.gpgSign", "false"])?
         // Another git has the lock for a moment, and then for good.
@@ -258,10 +277,7 @@ priv fn wait_for_kept(
         assert r.commit("#1") == "WriteError.Locked"
         r.write("b", "1\n")?
         let said = scope {
-            let other = fork {
-                std.sys.Clock.sleep(std.time.millis(250))
-                let _ = try std.sys.Fs.remove(lock)
-            }
+            let other = fork { remove_soon(lock) }
             let said = r.stage(["b"])
             std.tasks.Task.join_ok(move other)
             said
@@ -295,7 +311,7 @@ priv fn wait_for_kept(
         let third = TestRepository { root: "${r.top}/third", top: r.top.clone(), git: r.git.clone() }
         assert third.ask(.Initialize { root: third.root.clone() }) == "done" && third.status() == "trunk"
         std.sys.Fs.write("${third.root}/.git/HEAD", std.bytes.of_str("nonsense"))?
-        assert third.ask(.Initialize { root: third.root.clone() }) == "WriteError.Repository(RepositoryError.Unreadable)"
+        assert third.ask(.Initialize { root: third.root.clone() }) == "WriteError.Repository { 0: RepositoryError.Unreadable }"
         let none = TestRepository { git: safe_git.live.GitProgram { paths: [], env: [] }, ..r }
         assert none.stage(["a"]) == "WriteError.NoGit"
     }
@@ -340,15 +356,15 @@ priv fn wait_for_kept(
         r.write("a", "4\n")?
         assert r.commit_known("fourth") == "done"
         r.add_hook("pre-push", "echo 'tests fail'; exit 1")?
-        assert r.push(.Upstream) == "WriteError.HookRefused(tests fail)"
+        assert r.push(.Upstream) == "WriteError.HookRefused { 0: tests fail }"
         std.sys.Fs.remove("${r.root}/.git/hooks/pre-push")?
         let theirs = TestRepository { root: "${r.top}/theirs", top: r.top.clone(), git: r.git.clone() }
         std.sys.Fs.make_dir_all("${theirs.root}/hooks")?
         std.sys.Fs.write("${theirs.root}/hooks/pre-receive", std.bytes.of_str("#!/bin/sh\necho 'Protected branch'; exit 1\n"))?
         let _ = std.sys.Process.run(chmod("+x", "${theirs.root}/hooks/pre-receive"))?
-        assert r.push(.Upstream) == "WriteError.RefusedByServer(Protected branch)"
+        assert r.push(.Upstream) == "WriteError.RefusedByServer { 0: Protected branch }"
         r.git(["remote", "set-url", "origin", "../gone"])?
-        assert r.push(.Upstream).starts_with("WriteError.Git('../gone' does not appear")
+        assert r.push(.Upstream).starts_with("WriteError.Git { 0: '../gone' does not appear")
         r.git(["checkout", "-q", "--detach"])?
         assert r.push(.Upstream) == "WriteError.NoBranch"
     }
@@ -374,8 +390,8 @@ priv fn wait_for_kept(
         let root = r.root.clone()
         let commit = miso_text.protocol.source_control.NewCommit { message: "one" }
         let bodies: Vec<miso_text.protocol.source_control.RequestBody> = [
-            .Stage { root: root.clone(), files: .All }, .Commit { root: root.clone(), commit }, .Push { root: root.clone(), target: .Publish }
-            .ReadStatus { root: root.clone() }, .Stop
+            .Stage { root: root.clone(), files: .All }, .Commit { root: root.clone(), commit }
+            .Push { root: root.clone(), target: .Publish }, .ReadStatus { root: root.clone() }, .Stop
         ]
         scope {
             let serving = fork { run_worker(worker_end, r.git, "${r.top}/temp") }
@@ -387,24 +403,24 @@ priv fn wait_for_kept(
                     request_id: late.request_id, event: .WriteFailed(.Busy)
                 } })
             }
-            r.write("b", "1\n")?
+            let seen: Vec<miso_text.protocol.source_control.Response> = []
+            wait_for_response(.new(2), mut client_end, mut seen)
+            r.write("b", "1\n") ?? ()
             // The push waits for the file, and this doesn't wait for the push.
-            let last = miso_text.protocol.source_control.Request { request_id: .new(9), body: .Stage { root, files: .All } }
+            let last = miso_text.protocol.source_control.Request {
+                request_id: .new(9), body: .Stage { root, files: .All }
+            }
             client_end.send(move last, { late => miso_text.protocol.source_control.Response {
                 request_id: late.request_id, event: .WriteFailed(.Busy)
             } })
-            let seen: Vec<miso_text.protocol.source_control.Response> = []
-            while !seen.any({ s => s.request_id == .new(9) }) {
-                seen.append_move(client_end.take_events_if({ _ => true }))
-                std.sys.Clock.sleep(std.time.millis(10))
-            }
+            wait_for_response(.new(9), mut client_end, mut seen)
             let writes = [s.request_id for s in seen if s.event is .WriteDone]
             assert writes == [.new(1), .new(2), .new(9)]
             // The window goes, and the push still comes to its end.
             worker.ClientEndState.release<
                 miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response
             >(move client_end)
-            std.sys.Fs.write("${r.top}/go", [])?
+            std.sys.Fs.write("${r.top}/go", []) ?? ()
             std.tasks.Task.join_ok(move serving)
         }
         worker.close_worker_end<
