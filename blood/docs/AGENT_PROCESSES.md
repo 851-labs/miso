@@ -170,6 +170,11 @@ no new ones. Work in the background goes on, and has its own button.
 
 ## Work in the background
 
+Claude Code gets an `initialize` with `perTaskStopAffordance` before anything else, also when it starts while the person
+writes. Without it, `interrupt` ends its agents in the background too. A second one does no harm. By itself `claude -p`
+ends a command in the background after 30 minutes. `BASH_DEFAULT_BACKGROUND_TIMEOUT_MS` raises that to two hours at most,
+and further only together with `BASH_MAX_TIMEOUT_MS`, so it gets both with a week.
+
 Claude Code says what runs with `background_tasks_changed`. When some of it ends, it begins a turn by itself and says
 what came of it. In the chat that is a turn without a message of the person. It begins with a line such as "Background
 work finished". What the person sends meanwhile waits, as in any turn.
@@ -178,9 +183,12 @@ What runs shows in a panel over the message box, with the messages that wait. Th
 
 If the server is replaced while only such work goes on, the next one finds the program by a note in the chat.
 
-Two things are missing. If the person stops a turn before Claude Code has read a message that was meant for that turn,
-the program is killed, and its work with it. And a session that somebody goes on with in a terminal meanwhile isn't
-noticed.
+If the person stops a turn before Claude Code has read a message that was meant for it, `interrupt` also has
+`cancel_queued`. Claude Code then says which messages it never read, and those wait again. Without such a message
+`cancel_queued` is left out: it would also drop the notice that some work has ended. An older Claude Code doesn't know it
+and is killed, with its work.
+
+A session that somebody goes on with in a terminal meanwhile isn't noticed.
 
 Codex doesn't begin by itself. Its subagents can go on after the turn, each in a thread of its own; the button of one sends
 `turn/interrupt` to that thread. A command that hasn't ended when its turn does goes on, shows in the same panel, and the

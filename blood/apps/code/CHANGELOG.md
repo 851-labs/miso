@@ -3,13 +3,19 @@
 ## Unreleased
 
 - Fixed: a chat with Codex that you deleted here often stayed in Codex itself, with all that was said in it. Now it goes there too, also while other chats use Codex, and the earlier versions of a chat that you had rewound go with it.
+- Fixed: several things with Claude Code. A message that one of your hooks blocks no longer leaves the chat working forever, and the chat says what the hook said. After Stop, a message that Claude hadn't read simply waits again. An update of Miso Code no longer changes the effort that you set up for Claude Code yourself, and a slow start no longer drops the effort or speed that you chose.
+- Skills of Claude Code that run as a subagent now show like one, with everything that they do.
+- Fixed: when a subagent of Codex or OpenCode asked for permission while it worked in the background and no turn ran, it waited for an answer that never came. Now it gets it at once, as during a turn.
+- Fixed: a message that you sent to OpenCode right after you stopped it could end at once as interrupted.
+- Fixed: “Stop” in a chat with Claude Code also ended its agents that worked in the background. Now they go on, as the commands there do, and each has its own button to stop it.
+- Fixed: Claude Code ended a command in the background, such as a dev server, after half an hour. Now it may run for a week, and if you set `BASH_DEFAULT_BACKGROUND_TIMEOUT_MS` or `BASH_MAX_TIMEOUT_MS` yourself, yours counts.
+- What a subagent of Claude Code writes between its steps shows in its conversation, also while Claude Code waits for it. Before, only its steps and its last message did.
 - Very long chats with Codex go on a little faster, as Codex no longer sends the whole conversation again for each of your messages.
 - Fixed: in a chat with Codex, “Default” for the effort kept the last one that you had chosen, such as High. Now the next message goes back to what you set up in Codex, or to what the model takes by itself.
 - Fixed: if you have set `OPENCODE_PASSWORD` in your shell, OpenCode had no models in Miso Code and every message to it failed.
 - Fixed: in a chat with Codex, a command that an earlier turn had left running, such as a dev server, showed up as a step of the current turn when it ended.
 - Fixed: when a turn of Codex that you had stopped ended late, it could also end your next message, and the answer to that was missing.
 - Fixed: when OpenCode wanted to ask you something, its turn just ended, and you never saw the question. Now the chat has a line such as “Asked “Which database?””, which opens to the answers that OpenCode offers, and OpenCode asks in its answer, so that you can reply with your next message.
-- Close your terminals before you install this version. Those that still run from the version before don’t show anymore, and a new one says “The terminal couldn’t open” until they are gone. To end them all afterwards, run `"/Applications/Miso Code.app/Contents/MacOS/shell.server" --end` in another terminal.
 - When an agent ends without an answer, so that nothing at all came back for your message, the chat says so with the version of the harness, for example “Nothing came back from Codex 0.180.0”, and offers “Retry”. Before, it looked as if it had finished.
 - A chat with OpenCode 1 says at once “Miso Code needs OpenCode 2” with what to run in a terminal, where it failed in some other way before. Once OpenCode 2 is there, your next message goes on.
 - When a model needs a newer Claude Code or Codex than you have, the chat says so instead of showing the raw error, for example “This model needs Claude Code 2.1.354 or newer”, and has an “Update” button. The card shows how the update goes, and once it is done you can send your message again with “Retry”. If there is no version that is new enough where you installed yours from, or Miso Code can’t update it, the card says why.
