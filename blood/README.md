@@ -4,7 +4,7 @@ Mac apps that draw every pixel of their content with Metal. macOS draws only the
 
 ```sh
 cd blood
-./b code                            # Miso Code, with Claude Code, Codex and OpenCode
+./b code                            # Miso Code, with Claude Code, Codex, OpenCode, Antigravity and Grok
 ./b text [FOLDER]                   # Miso Text, on the files of a real folder
 ./b blocks                          # Miso Blocks, a small window that says hello
 ./b pixelbook                       # Pixelbook, every control of the kit, live, on one long page
@@ -18,7 +18,7 @@ It needs Apple silicon, macOS 15 or later and Xcode's command line tools. It has
 
 | App | What it is | What it works on today |
 |---|---|---|
-| Miso Code | Chats with Claude Code, Codex and OpenCode | Your real agents, which may do everything without asking. `--samples` for made-up chats |
+| Miso Code | Chats with Claude Code, Codex, OpenCode, Antigravity and Grok | Your real agents, which may do everything without asking. `--samples` for made-up chats |
 | Miso Text | An editor for the files of one folder | Real files. It saves for real |
 | Miso Blocks | A small window that says hello | Nothing |
 
