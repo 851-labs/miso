@@ -73,6 +73,8 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/markdown/markdown_text.blood"
 , 0,
+#embed "../sections/markdown/markdown_cases.blood"
+, 0,
 #embed "../sections/material_icon_grid.blood"
 , 0,
 #embed "../sections/kit/foundations/materials.blood"
