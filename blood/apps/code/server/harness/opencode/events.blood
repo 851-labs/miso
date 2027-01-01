@@ -26,13 +26,9 @@ fn Adapter.read_session_event(
             let i = t.announced_tools.find_index({ c => c.0 == id }) ?? return
             let (_, name) = t.announced_tools.try_remove(i) ?? return
             let .Some(input) = data.get("input") else { return }
-            let kind = tool_kind(name, input, t.folder)
-            let description = if name == "shell" {
-                miso_code.server.harness.io.text_at(input, "description").trim().clone()
-            } else { "" }
-            let detail = if name == "question" { question_text(input) } else { "" }
-            let call = miso_code.shared.conversation.ToolCall { kind, state: .Running, description, detail }
+            let call = started_call(name, input, t.folder)
             w.add_tool_call(id, call)
+            t.forget_script_calls(id)
             t.running_calls.retain { c => c.0 != id }
             t.running_calls.push((id, move call))
         }
@@ -40,6 +36,7 @@ fn Adapter.read_session_event(
             let subagent = miso_code.server.harness.io.text_at(data, "metadata/sessionID")
             let id = miso_code.server.harness.io.text_at(data, "id")
             let i = t.running_calls.find_index({ c => c.0 == id }) ?? return
+            let _ = t.read_script_calls(id, data, false, mut w)
             if subagent.is_empty() || t.running_calls[i].1.subagent == subagent { return }
             t.running_calls[i].1.subagent = subagent
             w.add_tool_call(t.running_calls[i].0, t.running_calls[i].1)
@@ -80,6 +77,14 @@ priv fn text_id(data: std.json.DocNode) -> str {
     "$message:${miso_code.server.harness.io.number_at(data, "ordinal") ?? 0}"
 }
 
+fn started_call(name: str, input: std.json.DocNode, folder: str) -> miso_code.shared.conversation.ToolCall {
+    let description = if name == "shell" {
+        miso_code.server.harness.io.text_at(input, "description").trim().clone()
+    } else { "" }
+    let detail = if name == "question" { question_text(input) } else { "" }
+    let kind = tool_kind(name, input, folder)
+    miso_code.shared.conversation.ToolCall { kind, state: .Running, description, detail }
+}
 /// What a tool of OpenCode does, in our words.
 priv fn tool_kind(name: str, input: std.json.DocNode, folder: str) -> miso_code.shared.conversation.ToolKind {
     let path = absolute_path(miso_code.server.harness.io.text_at(input, "path"), folder)
@@ -94,7 +99,7 @@ priv fn tool_kind(name: str, input: std.json.DocNode, folder: str) -> miso_code.
         "webfetch" => .Other("Read ${miso_code.server.harness.io.text_at(input, "url")}")
         "subagent" | "task" => .Subagent(miso_code.server.harness.io.text_at(input, "description"))
         "todowrite" => .Other(miso_code.shared.conversation.PLAN_UPDATE_TITLE)
-        "execute" => .Other("Ran a script of its own")
+        "execute" => .Other(SCRIPT_TITLE)
         "question" => .Other(question_title(input))
         _ => .Other("Used $name")
     }
@@ -140,12 +145,12 @@ priv fn Adapter.read_tool_result(
         call.state = .Completed
         return w.add_tool_call(id, call)
     }
+    if t.read_script_result(id, has_failed, data, mut w) { return }
     // A command that ran has succeeded for OpenCode, whatever came of it.
     let exit = miso_code.server.harness.io.number_at(data, "metadata/exit") ?? 0
     call.state = if has_failed || exit != 0 { .Failed } else { .Completed }
     if call.state is .Completed && call.kind is .Edit(_) && add_file_edits(data, id, t.folder, mut w) { return }
-    let is_plain = call.kind.line_kind() is .Read | .Images | .Edit
-    if !is_plain || call.state is .Failed {
+    if !is_plain_call(call) || call.state is .Failed {
         let output = tool_output(data)
         let error_text = miso_code.server.harness.io.text_at(data, "error/message")
         call.detail = miso_code.server.harness.io.shortened(
@@ -154,13 +159,28 @@ priv fn Adapter.read_tool_result(
     }
     w.add_tool_call(id, call)
 }
+/// Whether the output of a call is nothing to read.
+fn is_plain_call(call: miso_code.shared.conversation.ToolCall) -> bool {
+    call.kind.line_kind() is .Read | .Images | .Edit
+}
 /// Each file that a call changed. False if it names none.
 priv fn add_file_edits(
     data: std.json.DocNode, id: str, folder: str, mut w: miso_code.server.harness.io.HarnessOutput
 ) -> bool {
-    let .Some(metadata) = data.get("metadata") else { return false }
-    let .Some(files) = metadata.get("files") else { return false }
-    let i: u64 = 0
+    let files = changed_files(data, folder)
+    for i in 0..files.len() {
+        let kind: miso_code.shared.conversation.ToolKind = .Edit(files[i].0.clone())
+        let edit = files[i].1
+        let sub_id = miso_code.server.harness.io.sub_call_id(id, i)
+        w.add_tool_call(sub_id, miso_code.shared.conversation.ToolCall { kind, edit })
+    }
+    !files.is_empty()
+}
+/// The files in the metadata of a call, with what became of them.
+fn changed_files(data: std.json.DocNode, folder: str) -> Vec<(str, miso_code.shared.conversation.EditResult)> {
+    let .Some(metadata) = data.get("metadata") else { return [] }
+    let .Some(files) = metadata.get("files") else { return [] }
+    let out: Vec<(str, miso_code.shared.conversation.EditResult)> = []
     let all = files.elems()
     while all.next(files) is .Some(file) {
         let edit = miso_code.shared.conversation.EditResult {
@@ -168,15 +188,11 @@ priv fn add_file_edits(
             added_lines: miso_code.server.harness.io.number_at(file, "additions")
             removed_lines: miso_code.server.harness.io.number_at(file, "deletions")
         }
-        let sub_id = miso_code.server.harness.io.sub_call_id(id, i)
-        let path = absolute_path(miso_code.server.harness.io.text_at(file, "file"), folder)
-        let kind: miso_code.shared.conversation.ToolKind = .Edit(path)
-        w.add_tool_call(sub_id, miso_code.shared.conversation.ToolCall { kind, state: .Completed, edit })
-        i += 1
+        out.push((absolute_path(miso_code.server.harness.io.text_at(file, "file"), folder), edit))
     }
-    i > 0
+    out
 }
-priv fn tool_output(data: std.json.DocNode) -> str {
+fn tool_output(data: std.json.DocNode) -> str {
     let .Some(content) = data.get("content") else { return "" }
     let out = ""
     let all = content.elems()
