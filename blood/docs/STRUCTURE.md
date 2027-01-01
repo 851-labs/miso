@@ -162,7 +162,8 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 
 - **A control or a token** that two screens need: `pkg/kit`, with a section in Pixelbook.
 - **An app:** see below.
-- **A feature:** a package in `client`, `server` or `shared` of its app, of one of the kinds above. A folder with packages in it needs a line in `workspace.blood`. [SERVICES.md](SERVICES.md) has the pattern.
+- **A feature of Miso Text** that has a page, commands or a server of its own: see below.
+- **Another feature:** a package in `client`, `server` or `shared` of its app, of one of the kinds above. A folder with packages in it needs a line in `workspace.blood`. [SERVICES.md](SERVICES.md) has the pattern.
 - **A flag, a replay step or a number in the report:** `pkg/dev_tools`.
 - **What every app needs** of layout, text, input or rendering: `pkg/ui`. It follows upstream, so keep changes there small.
 
@@ -175,6 +176,17 @@ A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b
 3. Its first feature: what it knows and asks for in `apps/NAME/shared/FEATURE`, what it draws in `apps/NAME/client/FEATURE`, and what does the work in `apps/NAME/server/FEATURE`. `apps/NAME/client/connection` joins the last two. `workspace.blood` gets `"apps/NAME/*"`, and `"apps/NAME/client/*"` and the like for the folders in them.
 4. On this page: a row in the first table.
 5. `./b check` and `./b style` say what is still missing.
+
+### A feature of Miso Text
+
+A feature has one folder, `apps/text/features/NAME`, with `client`, `shared` and `server` in it like an app, and a `README.md`. `apps/text/features/search` is the example. The window knows none of them by name: a feature lists what it has as data, and asks for what only the window can do.
+
+1. `client`: `State`, `Msg`, `on` and `draw` as in any part, a `Command` with its `contribution()`, and a `pane()` if it has a page in the sidebar. The words for these are in `apps/text/client/contributions`.
+2. `shared` and `server`, if it asks a server for something: see “A service”.
+3. `apps/text/client/features.blood`: one field in `Features`, and one case in `FeatureMsg`, `FeatureCommand` and `FeaturePane`. The compiler then names each `match` that misses it. The lists in `feature_commands`, `Features.update` and `take_feature_messages` need a line too.
+4. `apps/text/main.blood` and `apps/text/server/main.blood`, if it has a server: its channel, its layer, its mock in `samples.blood`, and its role.
+
+`./b style` refuses a feature that uses another one, or more of its app than `shared` and the packages of the kind Tool, such as `client/contributions`, and any package but a composition that uses a feature.
 
 ### A setting
 
