@@ -1,8 +1,23 @@
 /// What the window does for its features. `features.blood` has the features.
 namespace miso_text.client
 
-/// Whether their commands can be done now. They are all about the project.
-fn State.can_run_features(s: State) -> bool { s.has_project() && !(s.front_window.id is .Settings) }
+/// The file of the project that is on screen with a text that can be edited now, or "".
+priv fn State.editable_path(s: State) -> str {
+    let .Some(f) = s.project.tabs.active_file() else { return "" }
+    if s.is_opening_folder() || !(f.body() is .Text) || f.is_settings_file() { "" } else { f.path().to_owned() }
+}
+/// Whether their commands can be done now, in the order of `feature_commands`. They are all about the project.
+fn State.available_features(s: State) -> Vec<bool> {
+    let (is_in_front, path) = (s.has_project() && !(s.front_window.id is .Settings), s.editable_path())
+    [is_in_front && command.is_available(path) for (command, _) in feature_commands()]
+}
+fn State.can_run_feature(s: State, command: FeatureCommand) -> bool {
+    s.has_project() && !(s.front_window.id is .Settings) && command.is_available(s.editable_path())
+}
+/// What a name in this file leads to when it is clicked with Command. Without it names are no links.
+fn command_for_names_in(f: document.State) -> Option<FeatureCommand> {
+    if f.body() is .Text && !f.is_settings_file() { command_for_names(f.path()) } else { .None }
+}
 fn feature_command_named(id: str) -> Option<FeatureCommand> {
     for (command, offer) in feature_commands() { if offer.command.id == id { return .Some(command) } }
     .None
@@ -11,7 +26,7 @@ fn feature_command_named(id: str) -> Option<FeatureCommand> {
 fn State.run_feature(
     mut s: State, command: FeatureCommand, path: Option<str>, mut cmds: ui.Cmds<Msg>
 ) needs { miso_text.shared.project.ProjectReader } {
-    if !s.can_run_features() { return }
+    if !s.can_run_feature(command) { return }
     let folder = s.project.explorer.folder_for(path ?? s.project.explorer.target()) ?? ""
     let selected = if s.project.tabs.active_file() is .Some(f) && f.body() is .Text { f.text().selected() } else { "" }
     if selected.contains("\n") { selected = "" }
@@ -35,23 +50,62 @@ priv fn is_unsaved(f: document.State) -> bool { f.is_changed() && !f.is_settings
 fn State.update_features(mut s: State, mut cmds: ui.Cmds<Msg>) needs {
     miso_text.shared.project.ProjectReader, FeatureServices
 } {
+    s.project.history.update_positions(mut s.project.tabs)
+    s.apply_pending_positions(cmds.now())
+    loop {
+        let request = s.take_host_request(mut cmds)
+        let .Some(r) = move request else { break }
+        s.do_for_feature(move r, mut cmds)
+        // They learn where the caret is now.
+        s.apply_pending_positions(cmds.now())
+    }
+    s.project.history.record_move(s.project.tabs)
+    s.project.history.pin_positions(mut s.project.tabs)
+}
+priv fn State.apply_pending_positions(mut s: State, now: u64) {
+    s.project.tabs.apply_pending_position({ f => command_for_names_in(f) is .Some(_) }, now)
+}
+/// What a feature asks of the window after this message.
+priv fn State.take_host_request(
+    mut s: State, mut cmds: ui.Cmds<Msg>
+) -> Option<contributions.HostRequest> needs { FeatureServices } {
     let now = contributions.WindowInfo {
         root: s.project.root.clone(), icons: s.icons(), edit_count: s.edit_count
         unsaved_paths: [f.path().to_owned() for f in s.project.tabs.files() if is_unsaved(f)]
+        caret: s.project.tabs.active_file().map({ move f => location_of(f.position()) })
+        can_use_editor: !s.quick_open.is_open() && s.front_window.id is .Main && !s.is_opening_folder()
     }
     let shown: Option<FeaturePane> = if s.sidebar.is_open && s.sidebar.tab is .Feature(pane) { .Some(pane) } else {
         .None
     }
     let open: view tabs.State = s.project.tabs
-    let all = cmds.scope({ (move m: FeatureMsg) -> Msg => .Feature(move m) }) { mut c =>
-        s.features.update(now, shown, mut c) { =>
-            [
-                contributions.UnsavedText { path: f.path().to_owned(), text: f.text().buffer.to_str() }
-                for f in open.files() if is_unsaved(f)
-            ]
-        }
+    cmds.scope({ (move m: FeatureMsg) -> Msg => .Feature(move m) }) { mut c =>
+        s.features.update(now, shown, mut c, { => caret_name(open) }, { => editor_texts(open) })
     }
-    for r in move all { s.do_for_feature(move r, mut cmds) }
+}
+priv fn location_of(at: document.CaretPosition) -> contributions.Location {
+    contributions.Location { path: at.path.clone(), line: at.line, col: at.col }
+}
+priv fn caret_name(open: tabs.State) -> Option<contributions.CaretName> {
+    let f = open.active_file()?
+    if !(f.body() is .Text) || f.is_settings_file() { return .None }
+    let (offset, col) = (f.text().caret_offset(), f.position().col)
+    let .Some((lo, hi)) = f.text().name_at(offset) else {
+        return .Some(contributions.CaretName { offset, start_col: col })
+    }
+    .Some(contributions.CaretName { offset, name: f.text().buffer.slice(lo, hi), start_col: col - (offset - lo) })
+}
+/// The texts that the disk doesn't have like that. Settings are in no project.
+priv fn editor_texts(open: tabs.State) -> Vec<contributions.EditorText> {
+    let all: Vec<contributions.EditorText> = []
+    for f in open.files() {
+        if !(f.body() is .Text) || f.is_settings_file() { continue }
+        if !f.is_changed() && !f.has_other_line_ends() { continue }
+        all.push(contributions.EditorText {
+            path: f.path().to_owned(), text: f.text().buffer.to_str(), is_unsaved: f.is_changed()
+        })
+    }
+    all
 }
 priv fn State.do_for_feature(
     mut s: State, move request: contributions.HostRequest, mut cmds: ui.Cmds<Msg>
@@ -68,6 +122,8 @@ priv fn State.do_for_feature(
             })
             if focuses_text { s.pending_focus = .Some(code_id(at.path)) }
         }
+        .JumpTo(at) => s.jump_to(document.CaretPosition { path: at.path, line: at.line, col: at.col }, mut cmds)
+        .Focus(id) => s.pending_focus = .Some(id)
         .FocusEditor => s.focus_editor()
     }
 }
