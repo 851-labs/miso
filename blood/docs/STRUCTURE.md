@@ -26,13 +26,13 @@ A package in the folder of an app is for that app alone. When a second one needs
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files. The branch and pulling are `apps/text/features/git` |
 | Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
-| What a feature does and how it is built | The `README.md` in its folder. In `apps/text/features`: Search, Definitions, Terminal, Git with the branch and pulling, and Breadcrumbs, the path over a file. In `apps/code/features`: Browser, Terminal and Harness Updates |
+| What a feature does and how it is built | The `README.md` in its folder. In `apps/text/features`: Search, Definitions, Terminal, Git with the branch and pulling, and Breadcrumbs, the path over a file. In `apps/code/features`: Browser and Terminal |
 | Which features an app has, and what one can give the window or ask of it | “Features” below. What they ask is done in `apps/text/client/flows/feature_requests.blood` and in `apps/code/client/flows/inspector/feature_requests.blood` |
 | The pages of the sidebar of Miso Text | `apps/text/client/sidebar.blood` |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open |
 | What is in a folder of a project in Miso Text, as rows | `apps/text/client/folder_listing`, for the explorer and for the menus of the path |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
-| The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
+| The settings of Miso Code: what each of them does, every page and their window | `apps/code/client/settings`, which has a `README.md` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/shared/conversation` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/file_requests` |
 | What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/turns/changes.blood` asks it around each turn, and `apps/code/server/file_requests/change_requests.blood` when a window does |
@@ -231,13 +231,13 @@ The steps are the same. Here most of what a feature gives the window is a tab be
 - **Closing goes through the feature.** When a person closes its tabs, `close_tabs` gets all of them at once and may ask first. What may go comes back as `CloseTab`. A tab that went in another way is forgotten in `keep_tabs`, after every message. What comes later for it finds nothing.
 - **A feature hears which tab was selected or left** as a `TabEvent`: first of those that were left, then of the one that is selected, once the person sees it.
 - **`TabContent` is what the next start gets** of a tab: a word for its kind, and a value. Saved windows have the word, so it never changes. A tab of a kind that no feature knows is left out.
-- **A feature can have rows on a page of the settings, or a page of its own there,** with a form if it needs one. It gives them as a `SettingsContribution`. `SettingsFeatures` in `features.blood` lists these features, once for all chats, and the ids of their buttons and fields come back to its `run_action` and `edit_field`. `apps/code/features/agents` has a page, and `apps/code/features/harness_updates` has rows on “Updates”.
+- **A page of the settings is no feature.** It is in `apps/code/client/settings`, in a package of its own if it has a form or state. `SettingsPages` in `pages.blood` there joins these packages, and each gives its rows as a `SettingsContribution`.
 
 `apps/code/client/tests/feature_tabs_tests.blood` has these rules as tests without a window.
 
 ### A setting
 
-In Miso Code: an entry in `entries()` in `apps/code/client/settings.blood`, and the line that reads it. In Miso Text: the same in `apps/text/client/settings.blood`, and the line reads it with `s.settings.is_on`, `number` or `choice`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `can_run_code: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
+In Miso Code: an entry in `entries()` in `apps/code/client/settings/settings.blood`, and the line that reads it. In Miso Text: the same in `apps/text/client/settings.blood`, and the line reads it with `s.settings.is_on`, `number` or `choice`. The row in the Settings window, the settings file and its checks come from the entry. Miso Text also searches it, and `code --settings` prints all of them. A setting that could make something run gets `can_run_code: true`, so that a project can't choose it. A new command gets its row on the page with the keyboard shortcuts by itself.
 
 ### A service
 
