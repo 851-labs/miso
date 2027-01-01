@@ -1,0 +1,146 @@
+/// Both versions of a file, as the last commit, the index and the disk have them.
+namespace miso_text.server.source_control
+
+/// An object of git with its mode, such as 100644.
+priv struct Blob { mode: str, id: str }
+
+fn read_versions(
+    root: str, file: miso_text.protocol.source_control.FileSide, git: safe_git.live.GitProgram
+) -> miso_text.protocol.source_control.Event needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let at = match move RepositoryPlace.find(root, git) { .Ok(at) => move at, .Err(event) => return move event }
+    let path = at.repository_path(file.path) ?? return .Failed(.Unreadable)
+    let old_path = match file.old_path {
+        .Some(old) => at.repository_path(old) ?? return .Failed(.Unreadable), .None => path
+    }
+    let reader = VersionReader { top: at.top, git: git.clone() }
+    let versions = match file.side {
+        .Staged => miso_text.protocol.source_control.FileVersions {
+            before: reader.committed(old_path), after: reader.indexed(path, false)
+        }
+        .Unstaged => match reader.filter_of(path) {
+            .Some(name) => {
+                let content = miso_text.protocol.source_control.FileContent.Filtered(name)
+                miso_text.protocol.source_control.FileVersions {
+                    before: miso_text.protocol.source_control.FileVersion { content: content.clone() }
+                    after: miso_text.protocol.source_control.FileVersion { content: move content }
+                }
+            }
+            .None => miso_text.protocol.source_control.FileVersions {
+                before: reader.indexed(old_path, true), after: reader.on_disk(path)
+            }
+        }
+    }
+    .Versions { file: file.clone(), versions: move versions }
+}
+
+/// Paths are from `top`, the folder of the repository.
+priv struct VersionReader { top: str, git: safe_git.live.GitProgram }
+
+priv fn VersionReader.read(r: VersionReader, args: [str], max_bytes: u64) -> Vec<u8> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { safe_git.live.GitError } { r.git.read(r.top, args, timeout_ns: SHORT_TIMEOUT_NS, max_bytes: max_bytes)? }
+
+/// The filter that changes this file on its way to the index. One that nobody has set up changes nothing.
+priv fn VersionReader.filter_of(
+    r: VersionReader, path: str
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Ok(said) = try r.read(["check-attr", "-z", "filter", "--", path.clone()], MAX_LINE_BYTES) else { return .None }
+    // The path, "filter" and the value.
+    let words = std.text.from_utf8_lossy(said).split("\0")
+    let name = words.get_cloned(2)?
+    if name == "unspecified" || name == "unset" || name == "set" { return .None }
+    let settings = r.git.read_settings(r.top, SHORT_TIMEOUT_NS) ?? return .Some(name)
+    if settings.any({ s => s.key.starts_with("filter.$name.") }) { .Some(name) } else { .None }
+}
+
+priv fn VersionReader.committed(
+    r: VersionReader, path: str
+) -> miso_text.protocol.source_control.FileVersion needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let said = match move try r.read(["ls-tree", "-z", "HEAD", "--", path.clone()], MAX_LINE_BYTES) {
+        .Ok(said) => move said
+        // Without a commit there is no file in it.
+        .Err(_) => return version(if (try r.read(["rev-parse", "--verify", "--quiet", "HEAD"], MAX_LINE_BYTES)) is .Err(.Failed(_)) {
+            .Missing
+        } else { .Unreadable })
+    }
+    // "MODE TYPE ID\tPATH".
+    let words = std.text.from_utf8_lossy(said).split("\t")[0].split(" ")
+    if words.len() < 3 || words[1] == "tree" { return version(.Missing) }
+    r.blob(Blob { mode: words[0].clone(), id: words[2].clone() }, path, false)
+}
+/// With `as_on_disk` it has the line breaks that git would write there.
+priv fn VersionReader.indexed(
+    r: VersionReader, path: str, as_on_disk: bool
+) -> miso_text.protocol.source_control.FileVersion needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Ok(said) = try r.read(["ls-files", "--stage", "-z", "--", path.clone()], MAX_LINE_BYTES) else { return version(.Unreadable) }
+    let found: Option<Blob> = .None
+    // "MODE ID STAGE\tPATH". In a conflict 2 is the branch here, and 3 the other one. A folder at `path` has others.
+    for line in std.text.from_utf8_lossy(said).split("\0") {
+        let parts = line.split_once("\t") ?? continue
+        let words = parts.before.split(" ")
+        if parts.after != path || words.len() != 3 || words[2] == "1" { continue }
+        found = .Some(Blob { mode: words[0].clone(), id: words[1].clone() })
+        if words[2] != "3" { break }
+    }
+    match found { .Some(b) => r.blob(b, path, as_on_disk), .None => version(.Missing) }
+}
+priv fn VersionReader.blob(
+    r: VersionReader, b: Blob, path: str, as_on_disk: bool
+) -> miso_text.protocol.source_control.FileVersion needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if b.mode == "160000" { return version(.Commit(b.id.clone())) }
+    // No filter runs here, since those files are refused before.
+    let args: Vec<str> = if as_on_disk && b.mode != "120000" {
+        ["cat-file", "--filters", "--path=$path", b.id.clone()]
+    } else { ["cat-file", "blob", b.id.clone()] }
+    let content: miso_text.protocol.source_control.FileContent = match move try r.read(
+        args, miso_text.protocol.source_control.MAX_VERSION_BYTES
+    ) {
+        .Ok(said) => if b.mode == "120000" { .Link(std.text.from_utf8_lossy(said)) } else { content_of(said) }
+        .Err(.TooLarge) => .TooLarge
+        .Err(_) => .Unreadable
+    }
+    miso_text.protocol.source_control.FileVersion { content, is_executable: b.mode == "100755" }
+}
+priv fn VersionReader.on_disk(
+    r: VersionReader, path: str
+) -> miso_text.protocol.source_control.FileVersion needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let full = "${r.top}/$path"
+    // Git doesn't follow a link to a folder on the way.
+    let folder = text_rules.parent_folder(full)
+    if (std.sys.Fs.resolve(folder) ?? "") != folder { return version(.Missing) }
+    let found = match try std.sys.Fs.stat(full) {
+        .Ok(found) => found
+        .Err(e) => return version(if e.kind is .NotFound | .NotDir { .Missing } else { .Unreadable })
+    }
+    match found.kind {
+        .Symlink => version(match move try std.sys.Fs.read_link(full) {
+            .Ok(target) => .Link(move target), .Err(_) => .Unreadable
+        })
+        .Dir => {
+            // Another repository. Any other folder means that the file is gone.
+            if !(std.sys.Fs.exists("$full/.git") ?? false) { return version(.Missing) }
+            let head = r.git.read_text(full, ["rev-parse", "HEAD"], timeout_ns: SHORT_TIMEOUT_NS, max_bytes: MAX_LINE_BYTES)
+                ?? return version(.Unreadable)
+            version(.Commit(std.text.trim(head)))
+        }
+        .Other => version(.Unreadable)
+        .File => {
+            let content: miso_text.protocol.source_control.FileContent = if found.len
+                > miso_text.protocol.source_control.MAX_VERSION_BYTES { .TooLarge } else {
+                match move try std.sys.Fs.read_regular_bounded_nofollow(
+                    full, miso_text.protocol.source_control.MAX_VERSION_BYTES
+                ) { .Ok(bytes) => content_of(bytes), .Err(_) => .Unreadable }
+            }
+            miso_text.protocol.source_control.FileVersion { content, is_executable: found.mode & 0x40 != 0 }
+        }
+    }
+}
+priv fn version(
+    move content: miso_text.protocol.source_control.FileContent
+) -> miso_text.protocol.source_control.FileVersion {
+    miso_text.protocol.source_control.FileVersion { content: move content }
+}
+priv fn content_of(bytes: [u8]) -> miso_text.protocol.source_control.FileContent {
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() { return .Binary }
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(text) { .Text(text) } else { .Binary }
+}
