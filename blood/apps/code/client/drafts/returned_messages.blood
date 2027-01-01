@@ -1,0 +1,155 @@
+/// Messages that were sent and came back to the draft of their chat. They may be nowhere else any more, so they stay in
+/// their order, and go to the new chat when their chat is deleted.
+namespace miso_code.client.drafts
+
+/// What came back to a draft begins it, before what was typed since.
+struct ReturnedText {
+    draft_id: str
+    text: str
+    /// The person emptied the draft since.
+    is_erased: bool = false
+}
+priv const PARAGRAPH_BREAK: str = "\n\n"
+
+/// A message that was sent goes back to where it was typed: after those that came back before, and before what is typed
+/// there now. Answers whether that shows.
+pub fn State.return_message(mut s: State, draft_id: str, message: miso_code.shared.conversation.Message) -> bool {
+    s.return_to_draft(draft_id, message.text, [file_from_attachment(f) for f in message.files])
+}
+fn State.return_to_draft(mut s: State, draft_id: str, text: str, move files: Vec<DraftFile>) -> bool {
+    let before = if s.take_returned(draft_id) is .Some(r) { r.text } else { "" }
+    let (returned, typed) = split_returned(s.text_of(draft_id), before)
+    let all = join_texts(returned, text)
+    s.returned_texts.push(ReturnedText { draft_id: draft_id.clone(), text: all.clone() })
+    s.set_draft(draft_id, join_texts(all, typed), move files)
+}
+/// What came back, if the draft still begins with that as a paragraph of its own, and the rest.
+priv fn split_returned(text: str, returned: str) -> (str, str) {
+    if returned.is_empty() { return ("", text.clone()) }
+    if text == returned { return (returned.clone(), "") }
+    let rest = text.strip_prefix("$returned$PARAGRAPH_BREAK") ?? return ("", text.clone())
+    (returned.clone(), rest.clone())
+}
+fn State.take_returned(mut s: State, draft_id: str) -> Option<ReturnedText> {
+    let i = s.returned_texts.find_index({ r => r.draft_id == draft_id })?
+    s.returned_texts.try_remove(i)
+}
+/// Whoever empties the draft is done with what came back, unless they undo that.
+fn State.update_returned(mut s: State) {
+    let i = s.returned_texts.find_index({ r => r.draft_id == s.draft_id }) ?? return
+    if s.is_empty() { s.returned_texts[i].is_erased = true } else if s.returned_texts[i].is_erased {
+        let text = s.returned_texts[i].text.clone()
+        s.returned_texts[i].is_erased = text.is_empty() || !s.composer.editor.text.contains(text)
+    }
+}
+
+/// The new chat that was asked for gets what is in its draft now. What comes back until it begins isn't of that.
+pub fn State.on_start_requested(mut s: State) { let _ = s.take_returned("") }
+/// This chat began with `message` from the draft of a new chat. If that shows, it goes on as the draft of that chat,
+/// with what was typed since. What came back meanwhile waits for the next new chat.
+pub fn State.on_chat_started(
+    mut s: State, chat_id: str, message: miso_code.shared.conversation.Message, mut cmds: ui.Cmds<Msg>
+) {
+    let was_shown = s.draft_id.is_empty()
+    let (sent, rest): (Vec<DraftFile>, Vec<DraftFile>) = ([], [])
+    for file in move s.take_files("") {
+        if message.files.any({ f => f.path == file.path }) { sent.push(file) } else { rest.push(file) }
+    }
+    let returned = s.take_returned("")
+    let before = if returned is .Some(r) { r.text.clone() } else { "" }
+    let (kept, others) = split_returned(s.text_of(""), before)
+    let typed = (others.strip_prefix(message.text) ?? others).trim()
+    s.on_sent("", mut cmds)
+    release_files(move sent, mut cmds)
+    if was_shown { s.draft_id = chat_id.clone() }
+    let text = join_texts(kept, typed)
+    if text.trim().is_empty() && rest.is_empty() { return }
+    let to = if returned is .Some(_) || !was_shown { "" } else { chat_id.clone() }
+    let _ = s.set_draft(to, text, move rest)
+    if returned is .Some(r) { s.returned_texts.push(r) }
+}
+
+priv fn typed(draft_id: str, text: str) -> State {
+    let s = State.new()
+    s.switch_to(draft_id)
+    s.set_text(text)
+    s
+}
+priv fn message_of(text: str, path: str = "") -> miso_code.shared.conversation.Message {
+    let files: Vec<miso_code.shared.conversation.Attachment> = if path.is_empty() { [] } else {
+        [miso_code.shared.conversation.Attachment { path: path.clone(), name: path.clone() }]
+    }
+    miso_code.shared.conversation.Message { text: text.clone(), files }
+}
+/// What is in a draft, as its text and the paths of its files.
+priv fn contents(mut s: State, draft_id: str) -> str {
+    s.switch_to(draft_id)
+    let m = s.message()
+    let parts = [f.path.clone() for f in m.files]
+    parts.insert(0, m.text.clone()) ?? {}
+    std.text.join(parts, "|")
+}
+test "messages come back in their order, before what is typed" {
+    for shown in ["a", "b"] {
+        let s = typed("a", "typed")
+        s.switch_to(shown)
+        for m in [message_of("one", "/1"), message_of("two", "/2"), message_of("", "/3"), message_of("four")] {
+            assert s.return_message("a", m) == (shown == "a")
+        }
+        assert contents(mut s, "a") == "one\n\ntwo\n\nfour\n\ntyped|/1|/2|/3"
+    }
+    // Nothing goes into the middle of what the person made of it.
+    let s = typed("a", "")
+    let _ = s.return_message("a", message_of("one"))
+    s.set_text("one more")
+    let _ = s.return_message("a", message_of("two"))
+    assert contents(mut s, "a") == "two\n\none more"
+}
+test "a new chat takes along only what was sent and typed for it" {
+    let cmds = ui.Cmds.new<Msg>()
+    for shown in ["", "a"] {
+        // Nothing came back: whoever still writes goes on in the chat.
+        let s = typed("", "Begin")
+        s.on_start_requested()
+        s.set_text("Begin and more")
+        s.switch_to(shown)
+        s.on_chat_started("new", message_of("Begin"), mut cmds)
+        assert contents(mut s, if shown.is_empty() { "new" } else { "" }) == "and more"
+        let s = typed("", "")
+        // This is a part of the new chat.
+        let _ = s.return_message("", message_of("Old", "/0"))
+        let sent = s.message()
+        s.on_start_requested()
+        s.switch_to(shown)
+        let _ = s.return_message("", message_of("Mine", "/1"))
+        s.on_chat_started("new", sent, mut cmds)
+        assert contents(mut s, "new") == "" && contents(mut s, "") == "Mine|/1"
+        // The next one comes after it.
+        let _ = s.return_message("", message_of("Next"))
+        assert contents(mut s, "") == "Mine\n\nNext|/1"
+    }
+}
+test "what the person made of a new chat meanwhile isn’t thrown away" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = typed("", "Begin")
+    s.on_start_requested()
+    s.set_text("Please begin")
+    s.on_chat_started("new", message_of("Begin"), mut cmds)
+    assert contents(mut s, "new") == "Please begin"
+}
+test "a draft goes to the new chat with its deleted one only while it has what came back" {
+    // Nothing erased, all of it, and all of it until an undo.
+    let cases: Vec<(Vec<str>, bool)> = [(["Mine, and more"], true), (["", "Other"], false), (["", "Mine"], true)]
+    for (texts, is_kept) in cases {
+        let cmds = ui.Cmds.new<Msg>()
+        let s = typed("a", "")
+        let _ = s.return_message("a", message_of("Mine"))
+        for text in texts {
+            s.set_text(text)
+            s.mark_changed(mut cmds)
+        }
+        s.switch_to("")
+        assert s.remove_deleted([], mut cmds) == is_kept
+        assert contents(mut s, "") == if is_kept { texts[texts.len() - 1].clone() } else { "" }
+    }
+}
