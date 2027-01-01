@@ -1,0 +1,104 @@
+/// The repository of a project over a channel. Its server starts with the first request.
+namespace miso_text.client.connection.source_control
+
+pub fn open_channel() -> (
+    worker.ClientEnd<miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response>
+    std.sync.Channel<
+        worker.WorkerEnd<miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response>
+    >
+) { worker.open<miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response>() }
+
+pub struct RepositoryClient {
+    priv client_end: worker.ClientEnd<
+        miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response
+    >
+    priv last_request_id: u64 = 0
+}
+pub fn RepositoryClient.new(
+    client_end: worker.ClientEnd<miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response>
+) -> RepositoryClient { RepositoryClient { client_end: client_end.clone() } }
+/// For what only reads. When the server has too much to do, only the newest of each kind waits.
+priv fn RepositoryClient.send_read(
+    mut a: RepositoryClient, move body: miso_text.protocol.source_control.RequestBody
+) -> core.RequestId {
+    a.last_request_id += 1
+    let request_id = core.RequestId.new(a.last_request_id)
+    let request = miso_text.protocol.source_control.Request { request_id, body: body.clone() }
+    a.client_end.send_latest(move request, { old => body.replaces(old.body) })
+    request_id
+}
+pub layer Repository(client: view Mutex<RepositoryClient>):
+    miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryInbox
+{
+    fn read_status(root: str) -> core.RequestId {
+        client.with { mut a => a.send_read(.ReadStatus { root: root.clone() }) }
+    }
+    fn read_versions(root: str, file: miso_text.protocol.source_control.FileSide) -> core.RequestId {
+        client.with { mut a => a.send_read(.ReadVersions { root: root.clone(), file: file.clone() }) }
+    }
+    fn stop() { client.with { mut a => let _ = a.send_read(.Stop) } }
+    fn take_responses() -> Vec<miso_text.protocol.source_control.Response> {
+        client.with { mut a => a.client_end.take_events() }
+    }
+}
+
+/// The handshake with the process that runs git.
+pub fn handshake() -> remote.Hello {
+    remote.Hello {
+        protocol: miso_text.protocol.source_control.PROTOCOL_VERSION
+        app: miso_text.protocol.source_control.PROTOCOL_NAME, version: ""
+    }
+}
+/// The requests without a response. They fail when the server is lost: the window asks again when it needs to know.
+priv struct RepositoryReconnectState { asked: Vec<miso_text.protocol.source_control.Request> = [] }
+priv fn lost(request: miso_text.protocol.source_control.Request) -> miso_text.protocol.source_control.Response {
+    miso_text.protocol.source_control.Response { request_id: request.request_id, event: .Failed(.ServerLost) }
+}
+impl remote.ReconnectState<
+    miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response
+> for RepositoryReconnectState {
+    fn on_sent(mut b: Self, job: miso_text.protocol.source_control.Request) {
+        b.asked.retain { old => !job.body.replaces(old.body) }
+        if !(job.body is .Stop) { b.asked.push(job.clone()) }
+    }
+    fn on_event(mut b: Self, event: miso_text.protocol.source_control.Response) {
+        b.asked.retain { a => a.request_id != event.request_id }
+    }
+    fn reject_unsent(
+        mut b: Self, job: miso_text.protocol.source_control.Request, reason: remote.RequestError
+    ) -> Vec<miso_text.protocol.source_control.Response> { if job.body is .Stop { [] } else { [lost(job)] } }
+    fn fail_all(mut b: Self, reason: remote.RequestError) -> Vec<miso_text.protocol.source_control.Response> {
+        [lost(a) for a in std.mem.replace(mut b.asked, [])]
+    }
+    fn jobs_after_reconnect(b: Self) -> Vec<miso_text.protocol.source_control.Request> { [] }
+}
+/// Passes on what comes through the channel until it is closed. `program` is started with the first request, so `first`
+/// can stay empty.
+pub fn run_proxy(
+    worker_end: std.sync.Channel<
+        worker.WorkerEnd<miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response>
+    >
+    program: remote.Program, first: std.sync.Channel<remote.Connection>
+) needs { remote.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    remote.run_proxy_worker(worker_end, program, handshake(), first, RepositoryReconnectState {})
+}
+
+test "a lost server fails what still waits, and nothing that was replaced or answered" {
+    let request = { (id: u64, body: miso_text.protocol.source_control.RequestBody) ->
+        miso_text.protocol.source_control.Request =>
+        miso_text.protocol.source_control.Request { request_id: .new(id), body: body.clone() }
+    }
+    let b = RepositoryReconnectState {}
+    let file = miso_text.protocol.source_control.FileSide { path: "a", side: .Staged }
+    b.on_sent(request(1, .ReadStatus { root: "/p" }))
+    b.on_sent(request(2, .ReadVersions { root: "/p", file: file.clone() }))
+    b.on_sent(request(3, .ReadStatus { root: "/p" }))
+    assert [r.request_id for r in b.fail_all(.Disconnected)] == [.new(2), .new(3)]
+    assert b.fail_all(.Disconnected).is_empty()
+    b.on_sent(request(4, .ReadStatus { root: "/p" }))
+    b.on_event(miso_text.protocol.source_control.Response { request_id: .new(4), event: .NoRepository })
+    assert b.fail_all(.Disconnected).is_empty()
+    b.on_sent(request(5, .ReadVersions { root: "/p", file }))
+    b.on_sent(request(6, .Stop))
+    assert b.fail_all(.Disconnected).is_empty() && b.reject_unsent(request(7, .Stop), .Disconnected).is_empty()
+}
