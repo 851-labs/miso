@@ -1,6 +1,6 @@
 // The icons of companies and tools, as symbols that the engine draws. licenses.txt says where the artwork comes from.
 // Made by tools/icons from artwork/Harness.xcassets. Don't edit it.
-#include "../ui/mac/ui_outlines.h"
+#include "../../ui/mac/ui_outlines.h"
 
 static const UiOutline shapes[] = {
     { "HarnessACP", { 0, -83.23, 122, 96 }, 10.6, false, "MCCLCCLCLCCLCCLCLLCLCCLLCCCLCCLCCLCCLCLCCLCCCLLCCCCLCCLCCLCCLLCCZ",

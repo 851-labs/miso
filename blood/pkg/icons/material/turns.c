@@ -1,6 +1,6 @@
 // The folders of shapes.c on their way from closed to open. Made by tools/icons from shapes.c.
 // Don't edit it. THIRD_PARTY_NOTICES.md has the license.
-#include "../ui/mac/ui_outlines.h"
+#include "../../ui/mac/ui_outlines.h"
 
 // The body that all but two share: closed, and how far each point goes.
 #define BODY 30,10,4,10,4,10,4,10,4,10,4,24,4,10,30,10,30,8.895,29.105,8,28,8,15.124,8,14.656,8,14.203,7.836,13.844,7.536,12.556,6.464,12.197,6.164,11.744,6,11.276,6,4,6,2.895,6,2,6.895,2,8,2,24,2,25.105,2.895,26,4,26,28,26,29.105,26,30,25.105,30,24,30,10,30,10,30,10,30,10,30,10,30,10,30,10
