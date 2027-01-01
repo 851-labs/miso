@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Chats with Codex show what it thinks about: while it thinks, the line under the chat says that in the place of “Thinking”, such as “Checking the layout”. Afterwards it is a quiet line among the steps and folds away with them, and it opens if Codex said more. Codex often says nothing, and then nothing shows.
 - A step with an integration says what it did, such as “Listed issues with Linear”, where it only said “Used Linear integration”. Open it to see what the tool was given and what came back. Where an agent has a title of its own for the work, such as “Opened the beta page”, the step has that. This goes for Claude Code, Codex and Grok, and what ChatGPT’s own web tool searches for shows, too.
 - Fixed: when an integration failed in a chat with Codex, the step didn’t say why. Now the reason is there when you open it.
 - A chat with Codex says which web pages it opened (“Read example.com/docs”) and where it looked for something (“Searched example.com/docs for price”). Before, all of that was “Searched the web”, often without saying for what. When it searches for several things at once, the step says so and opens to all of them. The address in such a step is a link, also in chats with Claude Code and OpenCode.
