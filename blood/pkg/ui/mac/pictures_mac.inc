@@ -12,6 +12,7 @@ static const char picture_tag[] = "picture ";
 // What a request says about itself.
 #define PICTURE_HOLD 1u
 #define PICTURE_FADES 2u
+#define PICTURE_FITS 4u
 // A place that was empty for less than this is filled at once. Otherwise the picture fades in, on a spring without a
 // bounce that takes this long (`FADE` in pkg/kit/motion.blood), and is drawn again so often meanwhile.
 static const uint64_t PICTURE_MOMENT_NS = 50000000uLL, PICTURE_STEP_NS = 8333333uLL;
@@ -60,7 +61,7 @@ void ui_picture_shader(const char *name, const char *source, size_t length) {
     uint64_t frame;
     int shader;
     float want[4], drawn[4];
-    bool hold, fades, painted;
+    bool hold, fades, fits, painted;
     /// Since when its place shows empty, up to which frame, and since when it fades in. 0 is not.
     uint64_t empty_ns, empty_frame, fade_ns;
     /// The frame in which its shader drew last, and whether that was the first time.
@@ -207,8 +208,16 @@ static CGContextRef picture_context(uint32_t w, uint32_t h, bool p3) {
     return c;
 }
 
+/// Draws the image whole in the middle of `w` by `h` and no larger than it is, which is two of our pixels for each of its own.
+static void picture_fit(CGContextRef c, CGImageRef image, uint32_t w, uint32_t h) {
+    CGFloat iw = CGImageGetWidth(image), ih = CGImageGetHeight(image), scale = MIN(2.0, MIN(w / iw, h / ih));
+    uint32_t fw = (uint32_t)MAX(1.0, round(iw * scale)), fh = (uint32_t)MAX(1.0, round(ih * scale));
+    CGContextTranslateCTM(c, (w - MIN(w, fw)) / 2u, (h - MIN(h, fh)) / 2u);
+    picture_fill(c, image, fw, fh);
+}
+
 /// A bitmap with the image in the file at `path`, or NULL. Nothing of it is run or followed.
-static CGContextRef picture_file(const char *path, uint32_t w, uint32_t h) {
+static CGContextRef picture_file(const char *path, uint32_t w, uint32_t h, bool fits) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
     CGImageSourceRef file = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
     if (url) CFRelease(url);
@@ -216,7 +225,8 @@ static CGContextRef picture_file(const char *path, uint32_t w, uint32_t h) {
     if (file) CFRelease(file);
     CGColorSpaceRef space = image ? CGImageGetColorSpace(image) : NULL;
     CGContextRef c = image ? picture_context(w, h, space && CGColorSpaceIsWideGamutRGB(space)) : NULL;
-    if (c) picture_fill(c, image, w, h);
+    if (c && fits) picture_fit(c, image, w, h);
+    else if (c) picture_fill(c, image, w, h);
     CGImageRelease(image);
     return c;
 }
@@ -224,8 +234,8 @@ static CGContextRef picture_file(const char *path, uint32_t w, uint32_t h) {
 static bool picture_is_p3(CGContextRef c) { return CGColorSpaceIsWideGamutRGB(CGBitmapContextGetColorSpace(c)); }
 
 /// A bitmap with the picture `text` in it, or NULL if nothing paints it.
-static CGContextRef picture_bitmap(const char *text, uint32_t w, uint32_t h) {
-    if (strncmp(text, "file:", 5) == 0) return picture_file(text + 5, w, h);
+static CGContextRef picture_bitmap(const char *text, uint32_t w, uint32_t h, bool fits) {
+    if (strncmp(text, "file:", 5) == 0) return picture_file(text + 5, w, h, fits);
     UiPicturePainter paint = NULL;
     size_t painters = 0;
     const UiPainterOffer *all = ui_offers("ui_painters", sizeof *all, &painters);
@@ -241,7 +251,7 @@ static CGContextRef picture_bitmap(const char *text, uint32_t w, uint32_t h) {
 }
 
 CGImageRef ui_picture_image(const char *name, uint32_t w, uint32_t h) {
-    CGContextRef c = w > 0 && h > 0 ? picture_bitmap(name, w, h) : NULL;
+    CGContextRef c = w > 0 && h > 0 ? picture_bitmap(name, w, h, false) : NULL;
     if (!c) return NULL;
     CGImageRef image = CGBitmapContextCreateImage(c);
     CGContextRelease(c);
@@ -262,7 +272,7 @@ static void picture_paint(UiMetal *m, UiPicture *p) {
         // Another size took its place meanwhile, or it is out of sight. A frame that shows it asks again.
         if (p->frame + 1 < m->pictures->frame) { p->asked = false; return; }
     }
-    CGContextRef c = picture_bitmap(p->name.UTF8String, p->width, p->height);
+    CGContextRef c = picture_bitmap(p->name.UTF8String, p->width, p->height, p->fits);
     id<MTLTexture> texture = c ? picture_upload(m->device, c) : nil;
     @synchronized(m->pictures) {
         if (texture) p->pixels = picture_pixels(m->pictures, texture, picture_is_p3(c));
@@ -325,6 +335,7 @@ static void picture_want(UiMetal *m, const uint8_t *bytes, uint32_t len) {
         p->shader = -1;
         p->frame = all->frame;
         p->until = until;
+        p->fits = (how & PICTURE_FITS) != 0;
         p->name = name;
         if (same != 0) {
             p->line = [all->lines objectForKey:@(same)];

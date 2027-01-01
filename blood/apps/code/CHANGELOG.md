@@ -6,6 +6,9 @@
 - Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
 - A line that sums up several steps names those that run or failed, such as “2 commands failed” instead of “2 calls failed”. What an agent only does for itself has words too, such as “Updated the to-do list, looked for tools” instead of “2 tool calls”, and a step that still runs isn’t in the past any more: “Use the calendar · Running”.
 - OpenAI, OpenRouter and GitHub Copilot have their own capitals in the steps with their integrations, and a name such as “OpenaiDeveloperDocs” is in words: “OpenAI Developer Docs”. The integrations of Claude’s own app show as “the Claude app” and not as “CCD Turn”.
+- Fixed: two images in one paragraph of an answer showed only as their names. Now both show.
+- Fixed: a damaged image stayed gray as if it were still loading, or was a file with its name. Now it says “Damaged Image”. An image of unknown size has room from the start and shows whole in it, so nothing below it moves.
+- Fixed: a video whose file is gone said that it may be damaged. Now it says that the file isn’t there any more.
 - Fixed: when you took a waiting message out just as the agent got it and went to another chat, that chat said “This message doesn’t wait any more.” Now only the chat of the message says so.
 - Fixed: the line under a chat said “Thinking” while a command still ran, if a later step had ended before it, and also while the agent compacted the context. Now it names what runs and for how long, and under “Compacting context” there is none.
 - Fixed: in the to-do list of a turn that is over, the step that the agent was at last looked as if it were still at it. Now it is a step that is still to do.
