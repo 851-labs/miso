@@ -1,0 +1,115 @@
+/// What an agent says while it works: texts, calls of tools and what they cost.
+namespace miso_code.server.harness.acp
+
+fn Adapter.read_update(
+    mut t: Adapter, update: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let what = miso_code.server.harness.io.text_at(update, "sessionUpdate")
+    // Old sessions are told once more while they open.
+    if t.is_opening && what != "tool_call_update" { return }
+    match what {
+        "agent_message_chunk" => t.read_text(update, mut w)
+        "agent_thought_chunk" => {
+            t.has_begun = true
+            w.begins_turn = true
+            t.end_text()
+        }
+        "tool_call" => t.read_call(update, true, mut w)
+        "tool_call_update" => t.read_call(update, false, mut w)
+        "usage_update" => {
+            t.has_begun = true
+            // An answer of the model is complete, and its next one knows what has come meanwhile.
+            t.accept_steers(t.asked_steers)
+            t.asked_steers = t.received_steers
+            t.empty_answers += 1
+            if t.empty_answers <= MAX_EMPTY_ANSWERS || t.is_cancelled { return }
+            t.is_cancelled = true
+            w.reply = cancel_input(t.session)
+            t.open_prompts = 0
+            t.failure = ""
+            t.end_turn(.Failed("The model gave only empty answers."), mut w)
+        }
+        _ => {}
+    }
+}
+/// The next text is another one, if the agent doesn’t name them.
+priv fn Adapter.end_text(mut t: Adapter) { if t.text_id.starts_with(UNNAMED_TEXT) { t.text_id = "" } }
+priv const UNNAMED_TEXT: str = "text:"
+
+priv fn Adapter.read_text(
+    mut t: Adapter, update: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let text = miso_code.server.harness.io.text_at(update, "content/text")
+    if text.is_empty() { return }
+    t.has_begun = true
+    t.empty_answers = 0
+    w.begins_turn = true
+    let name = miso_code.server.harness.io.text_at(update, "messageId")
+    if name.is_empty() && t.text_id.is_empty() {
+        t.text_count += 1
+        name = "$UNNAMED_TEXT${t.text_count}"
+    }
+    if !name.is_empty() && name != t.text_id {
+        // Another name is another answer of the model.
+        t.accept_steers(t.received_steers)
+        t.text_id = name.clone()
+        t.is_text_blank = true
+        if !name.starts_with(UNNAMED_TEXT) { t.position = name }
+    }
+    t.show_failure(mut w)
+    let p = t.profile
+    if !p.failure_start.is_empty() && text.starts_with(p.failure_start) && text.ends_with(p.failure_end) {
+        t.failure = text[p.failure_start.len()..].trim().clone()
+        return
+    }
+    t.add_text(text, mut w)
+}
+/// What looked like the reason of a failure was a part of the answer, as something comes after it.
+priv fn Adapter.show_failure(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    if t.failure.is_empty() { return }
+    let text = std.mem.take(mut t.failure)
+    t.add_text("\n⚠ $text\n", mut w)
+}
+priv fn Adapter.add_text(mut t: Adapter, text: str, mut w: miso_code.server.harness.io.HarnessOutput) {
+    // A text begins with empty lines if another one was before it.
+    let more = if t.is_text_blank { text.trim_start().clone() } else { text.clone() }
+    if more.is_empty() { return }
+    t.is_text_blank = false
+    w.add_event(.Delta { id: t.item_id(t.text_id), more })
+}
+/// The names of an agent can come again in its next session.
+priv fn Adapter.item_id(t: Adapter, name: str) -> str { "${t.request.message_uuid}/$name" }
+
+priv fn Adapter.read_call(
+    mut t: Adapter, update: std.json.DocNode, is_new: bool, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let id = miso_code.server.harness.io.text_at(update, "toolCallId")
+    if id.is_empty() { return }
+    if t.tasks.find_index({ k => k.id == id }) is .Some(i) { return t.read_task(i, update, mut w) }
+    let i = t.calls.find_index({ c => c.id == id }) ?? t.calls.len()
+    if i == t.calls.len() {
+        // The late word of an earlier turn is no work.
+        if t.is_opening || !is_new && t.request.is_own_turn { return }
+        t.calls.push(OpenCall { id })
+        t.end_text()
+    }
+    t.has_begun = true
+    t.empty_answers = 0
+    w.begins_turn = true
+    t.show_failure(mut w)
+    t.calls[i].update(update)
+    for (part, call) in t.calls[i].tool_calls() { w.add_tool_call(t.item_id(part), call) }
+}
+/// Something that an earlier turn left running.
+priv fn Adapter.read_task(
+    mut t: Adapter, i: u64, update: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let c = OpenCall { id: "" }
+    c.update(update)
+    if !c.is_done() { return }
+    let task = t.tasks.try_remove(i) ?? return
+    w.background_tasks = .Some(t.tasks.clone())
+    let title = text_rules.first_chars(task.title, MAX_RESULT_TITLE_CHARS)
+    w.background_result = if c.has_failed || c.status == "failed" { "“$title” failed" } else { "“$title” finished" }
+}
+priv const MAX_RESULT_TITLE_CHARS: u64 = 80

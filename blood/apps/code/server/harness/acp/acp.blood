@@ -1,0 +1,330 @@
+/// An agent in the middle of a turn. The program has one session, which is the one of the chat.
+///
+/// The turn is over with the answer to its prompt. Until the session is open and has its model, each answer leads to
+/// the next question. A server that hears all of it again asks the same again, and the program gets nothing twice.
+namespace miso_code.server.harness.acp
+
+/// An agent that begins by itself doesn’t say when it is done. It is after so much silence.
+priv const OWN_TURN_QUIET_MS: u64 = 4_000
+/// The answer to a prompt comes a few milliseconds after the reason why it failed, or never.
+priv const MISSING_ANSWER_MS: u64 = 2_000
+/// What comes of a turn that was stopped comes at once.
+priv const STOPPED_QUIET_MS: u64 = 300
+/// So many answers of the model without a word or a call in them, one after the other, are no work.
+priv const MAX_EMPTY_ANSWERS: u64 = 40
+
+/// A message on the way: the number that it has here, and the one of its prompt.
+priv struct Steer { id: u64, request: u64 }
+pub struct Adapter {
+    priv profile: AcpProfile
+    priv request: miso_code.server.harness.io.TurnRequest
+    /// The number of its first request.
+    priv first_id: u64
+    priv connection: miso_code.server.harness.io.AcpConnection = miso_code.server.harness.io.AcpConnection {}
+    /// Empty until it is open, or known to be.
+    priv session: str
+    /// The session isn’t ready yet, and what comes now is about earlier turns.
+    priv is_opening: bool = false
+    /// The model and the effort were asked for.
+    priv has_set_model: bool = false, priv has_set_effort: bool = false
+    priv options: SessionOptions = SessionOptions {}
+    /// Prompts without an answer. Only the last answer is the end.
+    priv open_prompts: u64
+    /// It did something for this turn.
+    priv has_begun: bool = false
+    priv is_cancelled: bool = false
+    /// The messages on the way that it hasn’t read.
+    priv steers: Vec<Steer> = []
+    /// So many of them it has received, and so many were there before its model was asked last.
+    priv received_steers: u64 = 0, priv asked_steers: u64 = 0
+    priv accepted_steers: Vec<u64> = []
+    /// The text that goes on, which a tool ends if the agent gives no names to texts.
+    priv text_id: str = "", priv text_count: u64 = 0, priv is_text_blank: bool = true
+    /// The name of the last text, by the agent.
+    priv position: str = ""
+    /// A text that says why the turn failed, if nothing comes after it.
+    priv failure: str = ""
+    priv empty_answers: u64 = 0
+    priv calls: Vec<OpenCall> = []
+    /// What goes on after the turn.
+    priv tasks: Vec<miso_code.shared.conversation.BackgroundTask> = []
+}
+pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter {
+    Adapter {
+        profile: profile(request.harness), request: request.clone(), first_id: first_request_id(request.message_uuid)
+        session: if request.should_fork_session { "" } else { request.session.clone() }
+        open_prompts: if request.is_own_turn { 0 } else { 1 }
+    }
+}
+/// What the program said of itself before this turn.
+pub fn Adapter.set_connection(mut t: Adapter, connection: miso_code.server.harness.io.AcpConnection) {
+    t.connection = connection.clone()
+}
+pub fn Adapter.watch_background(
+    mut t: Adapter, session: str, tasks: Vec<miso_code.shared.conversation.BackgroundTask>
+) {
+    if t.request.is_own_turn { t.session = session.clone() }
+    t.tasks = tasks.clone()
+}
+priv fn Adapter.title(t: Adapter) -> str { t.request.harness.title() }
+
+// What it is asked, in this order.
+
+/// What a program that has the session already gets for a turn.
+pub fn next_turn_input(
+    request: miso_code.server.harness.io.TurnRequest, previous: Option<miso_code.server.harness.io.TurnRequest>
+    connection: miso_code.server.harness.io.AcpConnection
+) -> str {
+    let t = Adapter.new(request)
+    t.connection = connection.clone()
+    t.options = SessionOptions {
+        model_id: connection.model_option.clone(), effort_id: connection.effort_option.clone()
+        model: if previous is .Some(p) { t.wanted_model_of(p) } else { "" }
+        effort: if previous is .Some(p) { t.wanted_effort_of(p) } else { "" }
+    }
+    t.next_request()
+}
+/// Ends all that the agent started, also servers of earlier turns.
+pub fn cancel_input(session: str) -> str { notification_line("session/cancel", field("sessionId", session)) }
+/// The sign-in, if the person chose one for this, or the session.
+priv fn Adapter.first_request(mut t: Adapter) -> str {
+    let method = t.request.sign_in_method
+    if method.is_empty() { return t.session_request() }
+    t.is_opening = true
+    request_line(AUTHENTICATE_REQUEST, "authenticate", field("methodId", method))
+}
+priv fn Adapter.session_request(mut t: Adapter) -> str {
+    t.is_opening = true
+    let (old, place) = (t.request.session.clone(), "${field("cwd", t.request.folder)},\"mcpServers\":[]")
+    let id = t.first_id + OPEN_REQUEST
+    if old.is_empty() { return request_line(id, "session/new", place) }
+    let known = "${field("sessionId", old)},$place"
+    if !t.request.should_fork_session {
+        return request_line(id, if t.connection.can_resume { "session/resume" } else { "session/load" }, known)
+    }
+    let at = t.request.session_position.clone()
+    let meta = if at.is_empty() || !t.profile.can_fork_at_message { "" } else {
+        ",\"_meta\":{\"jetbrains\":{\"air\":{\"fork\":{${field("messageId", at)}}}}}"
+    }
+    request_line(id, "session/fork", "$known$meta")
+}
+priv fn Adapter.wanted_model_of(t: Adapter, request: miso_code.server.harness.io.TurnRequest) -> str {
+    miso_code.server.harness.io.or_else(request.model, t.connection.default_model)
+}
+priv fn Adapter.wanted_effort_of(t: Adapter, request: miso_code.server.harness.io.TurnRequest) -> str {
+    miso_code.server.harness.io.or_else(request.effort, t.connection.default_effort)
+}
+/// The model if it is another one, then the effort, which depends on that, and then the message.
+priv fn Adapter.next_request(mut t: Adapter) -> str {
+    let (session, o) = (field("sessionId", t.session), t.options.clone())
+    let model = t.wanted_model_of(t.request)
+    if !t.has_set_model {
+        t.has_set_model = true
+        let is_needed = model != o.model || t.is_opening && t.profile.must_set_model
+        if is_needed && !model.is_empty() && !o.model_id.is_empty() {
+            t.is_opening = true
+            let params = "$session,${field("configId", o.model_id)},${field("value", model)}"
+            return request_line(t.first_id + MODEL_REQUEST, "session/set_config_option", params)
+        }
+    }
+    let effort = t.wanted_effort_of(t.request)
+    if !t.has_set_effort {
+        t.has_set_effort = true
+        // Another model can have other efforts. The one that nobody chose needn’t be there.
+        let is_offered = !t.request.effort.is_empty() || o.efforts.is_empty() || o.efforts.contains(effort)
+        if effort != o.effort && !effort.is_empty() && !o.effort_id.is_empty() && is_offered {
+            t.is_opening = true
+            let params = "$session,${field("configId", o.effort_id)},${field("value", effort)}"
+            return request_line(t.first_id + EFFORT_REQUEST, "session/set_config_option", params)
+        }
+    }
+    t.is_opening = false
+    t.prompt_line(t.first_id + PROMPT_REQUEST, t.request)
+}
+priv fn Adapter.prompt_line(t: Adapter, id: u64, request: miso_code.server.harness.io.TurnRequest) -> str {
+    let parts: Vec<str> = ["{\"type\":\"text\",${field("text", request.prompt_text())}}"]
+    for f in request.files {
+        if f.base64.is_empty() || !t.connection.can_see_images { continue }
+        parts.push("{\"type\":\"image\",${field("mimeType", f.media_type)},\"data\":\"${f.base64}\"}")
+    }
+    request_line(id, "session/prompt", "${field("sessionId", t.session)},\"prompt\":[${std.text.join(parts, ",")}]")
+}
+
+// What it says.
+
+pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.server.harness.io.HarnessOutput {
+    let w = miso_code.server.harness.io.HarnessOutput {}
+    let method = miso_code.server.harness.io.text_at(n, "method")
+    if method.is_empty() {
+        t.read_response(n, mut w)
+        return w
+    }
+    let .Some(params) = n.get("params") else { return w }
+    if n.get("id") is .Some(id) {
+        if !id.is_null() { t.answer_request(id.encode(), method, params, mut w) }
+        return w
+    }
+    let session = miso_code.server.harness.io.text_at(params, "sessionId")
+    if method == "session/update" && session == t.session && params.get("update") is .Some(update) {
+        t.read_update(update, mut w)
+    }
+    w
+}
+priv fn Adapter.read_response(
+    mut t: Adapter, n: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let id = miso_code.server.harness.io.number_at(n, "id") ?? return
+    if n.get("error") is .Some(error) && !error.is_null() { return t.read_error(id, error, mut w) }
+    let .Some(result) = n.get("result") else { return }
+    if id == INITIALIZE_REQUEST {
+        t.connection = read_connection(result)
+        w.connection = .Some(t.connection.clone())
+        w.reply = t.first_request()
+        return
+    }
+    if id == AUTHENTICATE_REQUEST {
+        w.reply = t.session_request()
+        return
+    }
+    if id < t.first_id || id >= t.first_id + REQUESTS_PER_TURN { return }
+    let number = id - t.first_id
+    if number == PROMPT_REQUEST || number >= FIRST_STEER_REQUEST { return t.read_prompt_answer(result, mut w) }
+    // It was stopped before it had the message.
+    if t.is_cancelled { return t.end_turn(.Finished, mut w) }
+    if read_options(result) is .Some(options) { t.options = options }
+    if number == OPEN_REQUEST {
+        t.session = miso_code.server.harness.io.or_else(
+            miso_code.server.harness.io.text_at(result, "sessionId"), t.request.session
+        )
+        w.session = t.session.clone()
+        t.connection.model_option = t.options.model_id.clone()
+        t.connection.default_model = t.options.model.clone()
+        t.connection.effort_option = t.options.effort_id.clone()
+        t.connection.default_effort = t.options.effort.clone()
+        w.connection = .Some(t.connection.clone())
+    } else { t.has_set_model = true }
+    if number == EFFORT_REQUEST { t.has_set_effort = true }
+    w.reply = t.next_request()
+}
+/// What it can do, as it says when it starts.
+priv fn read_connection(result: std.json.DocNode) -> miso_code.server.harness.io.AcpConnection {
+    let out = miso_code.server.harness.io.AcpConnection {}
+    let .Some(can) = result.get("agentCapabilities") else { return out }
+    out.can_load = miso_code.server.harness.io.bool_at(can, "loadSession")
+    if can.get("promptCapabilities") is .Some(prompt) {
+        out.can_see_images = miso_code.server.harness.io.bool_at(prompt, "image")
+    }
+    if can.get("sessionCapabilities") is .Some(session) {
+        out.can_resume = miso_code.server.harness.io.has_value(session, "resume")
+        out.can_fork = miso_code.server.harness.io.has_value(session, "fork")
+    }
+    out
+}
+priv fn Adapter.read_error(
+    mut t: Adapter, id: u64, error: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let is_own = id == INITIALIZE_REQUEST || id == AUTHENTICATE_REQUEST
+        || id >= t.first_id && id < t.first_id + REQUESTS_PER_TURN
+    if !is_own || t.request.is_own_turn && t.open_prompts == 0 { return }
+    let (number, why) = (if id < OPEN_REQUEST { id } else { id - t.first_id }, error_text(error))
+    if error_code(error) == AUTH_REQUIRED_CODE || number == AUTHENTICATE_REQUEST { why = t.signed_out_text() }
+    else if number == OPEN_REQUEST && !t.request.session.is_empty() {
+        why = "${t.title()} can’t go on with this chat: $why"
+    }
+    if number == PROMPT_REQUEST || number >= FIRST_STEER_REQUEST {
+        // A later prompt goes on, and this one was refused or is over. It isn’t in the conversation then.
+        t.steers.retain({ s => s.request != number })
+        t.open_prompts = t.open_prompts.saturating_sub(1)
+        if t.open_prompts > 0 { return }
+    }
+    t.failure = ""
+    t.end_turn(if t.is_cancelled { .Finished } else { .Failed(why) }, mut w)
+}
+priv fn Adapter.signed_out_text(t: Adapter) -> str {
+    let hint = t.profile.login_command
+    if hint.is_empty() { return "${t.title()} isn’t signed in." }
+    "${t.title()} isn’t signed in. Run “$hint” in a terminal, then send your message again."
+}
+priv fn Adapter.read_prompt_answer(
+    mut t: Adapter, result: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    t.open_prompts = t.open_prompts.saturating_sub(1)
+    if t.open_prompts > 0 {
+        // The next prompt took its place, and this only says that it came.
+        t.received_steers += 1
+        return
+    }
+    if !t.is_cancelled {
+        match miso_code.server.harness.io.text_at(result, "stopReason") {
+            "max_tokens" => w.add_event(.Status("The answer was cut off, as it reached the longest that the model gives"))
+            "max_turn_requests" => w.add_event(.Status("${t.title()} stopped at its limit of steps for one message"))
+            "refusal" => w.add_event(.Status("The model refused to go on"))
+            _ => {}
+        }
+    }
+    t.end_turn(.Finished, mut w)
+}
+/// What nobody ended goes on in the background, or is only known as far as this.
+fn Adapter.end_turn(
+    mut t: Adapter, move end: miso_code.shared.conversation.Event
+    mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let reason = failure_reason(std.mem.take(mut t.failure))
+    t.accept_steers(t.steers.len())
+    let task_count = t.tasks.len()
+    for c in t.calls { if c.is_daemon && !c.is_done() { t.tasks.push(c.background_task()) } }
+    if t.tasks.len() > task_count { w.background_tasks = .Some(t.tasks.clone()) }
+    w.session_position = t.position.clone()
+    w.add_event(if reason.is_empty() || t.is_cancelled { move end } else { .Failed(reason) })
+}
+
+// The silence after what it says.
+
+/// The turn is over after so much silence, or not by that if this is 0.
+pub fn Adapter.quiet_timeout_ms(t: Adapter) -> u64 {
+    if t.open_prompts > 0 { return if t.failure.is_empty() { 0 } else { MISSING_ANSWER_MS } }
+    if t.is_cancelled { return STOPPED_QUIET_MS }
+    if t.calls.any({ c => !c.is_done() && !c.is_daemon }) { 0 } else { OWN_TURN_QUIET_MS }
+}
+/// That time is over.
+pub fn Adapter.end_after_quiet(mut t: Adapter) -> miso_code.server.harness.io.HarnessOutput {
+    let w = miso_code.server.harness.io.HarnessOutput {}
+    // It would wait for its model for ever, and take no other message.
+    if t.open_prompts > 0 { w.reply = cancel_input(t.session) }
+    t.open_prompts = 0
+    t.end_turn(.Finished, mut w)
+    w
+}
+
+// The person, while it works.
+
+pub fn Adapter.has_begun(t: Adapter) -> bool {
+    t.profile.can_steer && t.has_begun && !t.is_opening && !t.is_cancelled && t.failure.is_empty()
+}
+pub fn Adapter.steer(
+    mut t: Adapter, request: miso_code.server.harness.io.TurnRequest, id: u64
+) -> str {
+    t.mark_sent(id)
+    t.prompt_line(t.first_id + steer_request(id), request)
+}
+/// An earlier `Adapter` gave it this message.
+pub fn Adapter.mark_sent(mut t: Adapter, id: u64) {
+    t.open_prompts += 1
+    t.steers.push(Steer { id, request: steer_request(id) })
+    // The turn that it began by itself has no prompt, so there is none that this one takes the place of.
+    if t.open_prompts == 1 { t.received_steers += 1 }
+}
+/// The messages that it read since this was asked last.
+pub fn Adapter.take_accepted_messages(mut t: Adapter) -> Vec<u64> { std.mem.take(mut t.accepted_steers) }
+/// It has read the first ones of those that it didn’t have.
+fn Adapter.accept_steers(mut t: Adapter, count: u64) {
+    for _ in 0..count { t.accepted_steers.push((t.steers.try_remove(0) ?? break).id) }
+    t.received_steers = t.received_steers.saturating_sub(count)
+    t.asked_steers = t.asked_steers.saturating_sub(count)
+}
+/// Nothing if there is no session yet.
+pub fn Adapter.interrupt(mut t: Adapter) -> miso_code.server.harness.io.HarnessOutput {
+    if t.session.is_empty() || t.is_opening { return miso_code.server.harness.io.HarnessOutput {} }
+    t.is_cancelled = true
+    miso_code.server.harness.io.HarnessOutput { reply: cancel_input(t.session) }
+}

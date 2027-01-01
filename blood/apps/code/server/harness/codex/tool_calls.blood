@@ -1,0 +1,115 @@
+/// What an item of a turn of Codex is in the chat: a message, a step or a notice.
+namespace miso_code.server.harness.codex
+
+priv fn tool_state(item: std.json.DocNode, is_done: bool) -> miso_code.shared.conversation.ToolState {
+    match miso_code.server.harness.io.text_at(item, "status") {
+        "inProgress" => .Running, "failed" => .Failed, "declined" => .Declined
+        "interrupted" => .Interrupted
+        _ => if is_done { .Completed } else { .Running }
+    }
+}
+fn Adapter.add_item(
+    mut t: Adapter, item: std.json.DocNode, is_done: bool, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let (id, state) = (miso_code.server.harness.io.text_at(item, "id"), tool_state(item, is_done))
+    let item_type = miso_code.server.harness.io.text_at(item, "type")
+    if item_type != "agentMessage" && item_type != "reasoning" { t.retries.keep_draft() }
+    let subagent = started_subagent(item)
+    let kind: miso_code.shared.conversation.ToolKind = match item_type {
+        "agentMessage" | "plan" => {
+            if is_done { t.retries.add_text(id, miso_code.server.harness.io.text_at(item, "text"), mut w) }
+            else if miso_code.server.harness.io.text_at(item, "phase") == "final_answer" { w.add_event(.Answering) }
+            return
+        }
+        "contextCompaction" => return w.add_event(.Compaction { id, now: if is_done { .Completed } else { .Running } })
+        "commandExecution" => return add_command(item, id, state, mut w)
+        "fileChange" => return add_file_changes(item, id, state, mut w)
+        "mcpToolCall" => .Integration(miso_code.server.harness.io.text_at(item, "server"))
+        "dynamicToolCall" => .Other("Used ${miso_code.server.harness.io.text_at(item, "tool")}")
+        "webSearch" => .SearchWeb(miso_code.server.harness.io.text_at(item, "query"))
+        "imageView" => miso_code.server.harness.io.image_kind(miso_code.server.harness.io.text_at(item, "path"), 0, 0)
+        "imageGeneration" => {
+            let path = miso_code.server.harness.io.text_at(item, "savedPath")
+            if path.is_empty() { .Other("Made an image") } else { miso_code.server.harness.io.image_kind(path, 0, 0) }
+        }
+        "subAgentActivity" => if miso_code.server.harness.io.text_at(item, "kind") == "completed" { return } else {
+            .Subagent(subagent.title.clone())
+        }
+        "collabAgentToolCall" => match miso_code.server.harness.io.text_at(item, "tool") {
+            "spawnAgent" => .Subagent(subagent.title.clone()), "wait" => .Other("Waited for its subagents")
+            _ => .Other("Spoke with a subagent")
+        }
+        _ => return
+    }
+    let detail = if state is .Failed { miso_code.server.harness.io.text_at(item, "error/message") } else { "" }
+    w.add_tool_call(id, miso_code.shared.conversation.ToolCall { kind, state, detail, subagent: subagent.thread })
+}
+
+/// Codex reads and searches with commands, and says itself what each is for. Only what it can't tell is a command here.
+priv fn add_command(
+    item: std.json.DocNode, id: str, state: miso_code.shared.conversation.ToolState
+    mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let kinds: Vec<miso_code.shared.conversation.ToolKind> = []
+    let plain = ""
+    if item.get("commandActions") is .Some(actions) {
+        let all = actions.elems()
+        while all.next(actions) is .Some(a) {
+            match miso_code.server.harness.io.text_at(a, "type") {
+                "read" => kinds.push(.Read(miso_code.server.harness.io.text_at(a, "path")))
+                "listFiles" => kinds.push(.List(.Some(miso_code.server.harness.io.text_at(a, "path"))))
+                "search" => kinds.push(.SearchFiles(miso_code.server.harness.io.text_at(a, "query")))
+                _ => plain = miso_code.server.harness.io.text_at(a, "command")
+            }
+        }
+        if actions.len() != 1 { plain = "" }
+        if kinds.len() != actions.len() { kinds.clear() }
+    }
+    let output = miso_code.server.harness.io.shortened(miso_code.server.harness.io.text_at(item, "aggregatedOutput"))
+    if kinds.is_empty() {
+        let command = if plain.is_empty() {
+            strip_shell(miso_code.server.harness.io.text_at(item, "command"))
+        } else { plain }
+        return w.add_tool_call(
+            id, miso_code.shared.conversation.ToolCall { kind: .Command(command), state, detail: output }
+        )
+    }
+    for i in 0..kinds.len() {
+        let detail = if kinds[i] is .Read(_) && !(state is .Failed) { "" } else { output.clone() }
+        let sub_id = miso_code.server.harness.io.sub_call_id(id, i)
+        w.add_tool_call(sub_id, miso_code.shared.conversation.ToolCall { kind: kinds[i].clone(), state, detail })
+    }
+}
+/// "/bin/zsh -lc 'make'" is "make" to a person.
+priv fn strip_shell(command: str) -> str {
+    let at = command.find(" -lc ") ?? return command.clone()
+    let inner = command[at + 5..].trim()
+    let quote = if inner.starts_with("'") { "'" } else if inner.starts_with("\"") { "\"" } else { return inner }
+    if inner.len() < 2 || !inner.ends_with(quote) { return inner }
+    inner[1..inner.len() - 1].clone()
+}
+
+priv fn add_file_changes(
+    item: std.json.DocNode, id: str, state: miso_code.shared.conversation.ToolState
+    mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let .Some(changes) = item.get("changes") else { return }
+    let i: u64 = 0
+    let all = changes.elems()
+    while all.next(changes) is .Some(change) {
+        let edit = miso_code.shared.conversation.EditResult {
+            is_new_file: miso_code.server.harness.io.text_at(change, "kind/type") == "add", added_lines: .Some(0)
+            removed_lines: .Some(0)
+        }
+        let is_patch = miso_code.server.harness.io.text_at(change, "kind/type") == "update"
+        for line in std.text.lines(miso_code.server.harness.io.text_at(change, "diff")) {
+            // A new file comes as it is, and one that is gone as it was.
+            let counted: view str = if is_patch { line } else if edit.is_new_file { "+" } else { "-" }
+            miso_code.server.harness.io.count_lines(mut edit, counted)
+        }
+        let sub_id = miso_code.server.harness.io.sub_call_id(id, i)
+        let kind: miso_code.shared.conversation.ToolKind = .Edit(miso_code.server.harness.io.text_at(change, "path"))
+        w.add_tool_call(sub_id, miso_code.shared.conversation.ToolCall { kind, state, edit })
+        i += 1
+    }
+}
