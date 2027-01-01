@@ -1,0 +1,62 @@
+/// The stashes that git keeps, without a change to the repository.
+namespace miso_text.server.source_control
+
+priv const STASHES_TIMEOUT_NS: u64 = 10_000_000_000
+priv const MAX_STASH_LIST_BYTES: u64 = 4 * 1024 * 1024
+/// The commit, its parents, when it was made, and what git wrote down about it.
+priv const STASH_FORMAT: str = "--format=%H%x00%P%x00%ct%x00%gs"
+priv const STASH_FIELDS: u64 = 4
+
+fn read_stashes(
+    root: str, git: safe_git.live.GitProgram
+) -> miso_text.protocol.source_control.Event needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let at = match move RepositoryPlace.find(root, git) { .Ok(at) => move at, .Err(event) => return move event }
+    let limit = "--max-count=${miso_text.protocol.source_control.MAX_STASHES + 1}"
+    // It says nothing when there are none.
+    let args: Vec<str> = ["stash", "list", "-z", "--encoding=UTF-8", STASH_FORMAT.clone(), limit]
+    match move try git.read_text(
+        at.top, args, timeout_ns: STASHES_TIMEOUT_NS, max_bytes: MAX_STASH_LIST_BYTES
+    ) { .Ok(said) => .Stashes(parse_stashes(said)), .Err(e) => failure_of(e) }
+}
+/// What git says in `STASH_FORMAT`.
+priv fn parse_stashes(said: str) -> miso_text.protocol.source_control.StashList {
+    let fields = said.split("\0")
+    let out = miso_text.protocol.source_control.StashList {}
+    for i in 0..fields.len() / STASH_FIELDS {
+        if out.stashes.len() == miso_text.protocol.source_control.MAX_STASHES {
+            out.has_more = true
+            break
+        }
+        let f = fields[i * STASH_FIELDS..(i + 1) * STASH_FIELDS]
+        let parents = f[1].split(" ")
+        // Anybody can put any commit there.
+        if parents.len() < 2 { continue }
+        let (branch, message) = stash_words(f[3])
+        out.stashes.push(miso_text.protocol.source_control.Stash {
+            commit: f[0].clone(), untracked_commit: if parents.len() > 2 { .Some(parents[2].clone()) } else { .None }
+            message, branch, time_s: seconds_of(f[2])
+        })
+    }
+    out
+}
+/// The branch and the message from "On main: Lamp", or only the branch from "WIP on main: 1a2b3c4 First".
+priv fn stash_words(said: str) -> (str, str) {
+    for (start, has_message) in [("On ", true), ("WIP on ", false)] {
+        let rest = said.strip_prefix(start) ?? continue
+        let parts = rest.split_once(": ") ?? continue
+        // No branch was checked out.
+        let branch = if parts.before == "(no branch)" { "" } else { parts.before.clone() }
+        return (branch, if has_message { parts.after.clone() } else { "" })
+    }
+    ("", said.clone())
+}
+
+test "a stash is read with its branch, its message and the files that git didn't know" {
+    let words = "1a|b i|7|WIP on main: 1a2b First: x|2b|b i u|8|On a/b: Lamp: on|3c|b i|9|On (no branch): z|4d|b i|9|own|5e|b|9|x|"
+    let list = parse_stashes(words.replace("|", "\0"))
+    let said = [
+        "${s.commit} ${s.untracked_commit ?? "-"} ${s.branch}/${s.message} ${s.time_s}" for s in list.stashes
+    ]
+    assert said == ["1a - main/ 7", "2b u a/b/Lamp: on 8", "3c - /z 9", "4d - /own 9"]
+    assert parse_stashes("").stashes.is_empty() && !list.has_more
+}

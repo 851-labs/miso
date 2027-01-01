@@ -1,0 +1,212 @@
+/// The stashes under the commits: what the page knows of them, their rows, and the menu of each.
+namespace miso_text.client.sidebar.source_control
+
+const STASHES_ID: str = "stashes"
+
+struct StashSection {
+    /// The newest first.
+    stashes: Vec<miso_text.protocol.source_control.Stash> = []
+    has_more: bool = false
+    /// What is in the commits of those that were opened.
+    files: std.BTreeMap<str, Vec<miso_text.protocol.source_control.CommitFile>> =
+        std.BTreeMap.new<str, Vec<miso_text.protocol.source_control.CommitFile>>()
+    /// The person closed the section.
+    is_closed: bool = false
+    /// There may be others now.
+    is_stale: bool = true
+    request_id: Option<core.RequestId> = .None
+    /// Stashes that were opened, and nobody asked yet what is in them.
+    files_to_request: Vec<str> = []
+    file_requests: Vec<StashFilesRequest> = []
+}
+struct StashFilesRequest {
+    id: core.RequestId
+    stash: str
+    /// One of the two that a stash can have.
+    commit: str
+}
+/// What a row under the stashes is about.
+@derive(Eq) enum StashRow {
+    Stash(str)
+    File { commit: str, path: str }
+    /// The files of this one couldn't be read.
+    Retry(str)
+}
+priv fn stash_row_id(stash: str) -> str { "stash:$stash" }
+fn stash_row_of(id: str) -> Option<StashRow> {
+    if (try id.strip_prefix("stash retry:")) is .Ok(stash) { return .Some(.Retry(stash)) }
+    let rest = id.strip_prefix("stash:") ?? return .None
+    let parts = rest.split_once(":") ?? return .Some(.Stash(rest))
+    let file = parts.after.split_once(":") ?? return .None
+    .Some(.File { commit: file.before.clone(), path: file.after.clone() })
+}
+
+fn StashSection.find(s: StashSection, commit: str) -> Option<miso_text.protocol.source_control.Stash> {
+    s.stashes.find({ one => one.commit == commit })
+}
+fn StashSection.file(
+    s: StashSection, commit: str, path: str
+) -> Option<miso_text.protocol.source_control.CommitFile> { s.files.get_cloned(commit)?.find({ f => f.path == path }) }
+/// Forgets the stashes, when there is no repository.
+fn StashSection.clear(mut s: StashSection) { s = StashSection { is_closed: s.is_closed } }
+
+/// Sends what is needed. `can_refresh` says whether the list may be read again now.
+fn StashSection.send_requests(
+    mut s: StashSection, root: str, can_refresh: bool
+) needs { miso_text.protocol.source_control.RepositoryReader } {
+    for stash in std.mem.take(mut s.files_to_request) {
+        for commit in s.commits_of(stash) {
+            let id = miso_text.protocol.source_control.RepositoryReader.read_commit_files(root, commit)
+            s.file_requests.push(StashFilesRequest { id, stash: stash.clone(), commit: commit.clone() })
+        }
+    }
+    if s.is_stale && can_refresh {
+        s.is_stale = false
+        s.request_id = .Some(miso_text.protocol.source_control.RepositoryReader.read_stashes(root))
+    }
+}
+priv fn StashSection.commits_of(s: StashSection, stash: str) -> Vec<str> {
+    let one = s.find(stash) ?? return []
+    let out: Vec<str> = [one.commit.clone()]
+    if one.untracked_commit is .Some(id) { out.push(id.clone()) }
+    out
+}
+/// Takes the list. Returns whether it is another one now, or `.None` if the response is for somebody else.
+fn StashSection.on_list(
+    mut s: StashSection, heard: miso_text.protocol.source_control.Response
+) -> Option<bool> {
+    if s.request_id != .Some(heard.request_id) { return .None }
+    s.request_id = .None
+    // After a failure it shows what it knew.
+    let .Stashes(list) = heard.event else { return .Some(false) }
+    if s.stashes == list.stashes && s.has_more == list.has_more { return .Some(false) }
+    s.stashes = list.stashes.clone()
+    s.has_more = list.has_more
+    let here: Set<str> = Set.new()
+    for one in list.stashes { for commit in s.commits_of(one.commit) { let _ = here.insert(commit.clone()) } }
+    for id in s.files.keys_cloned() { if !here.contains(id) { let _ = s.files.remove(id) } }
+    .Some(true)
+}
+/// Takes what is in a commit of a stash. Returns the stash with its rows once all of it is there, and otherwise ""
+/// with none.
+fn StashSection.on_files(
+    mut s: StashSection, heard: miso_text.protocol.source_control.Response, set: icons.files.IconSet
+) -> Option<(str, Vec<kit.tree.Node>)> {
+    let i = s.file_requests.find_index({ r => r.id == heard.request_id })?
+    let request = (try s.file_requests.remove(i)).ok()?
+    let .CommitFiles { files, .. } = heard.event else {
+        let reason = if heard.event is .Failed(e) { error_text(e) } else { write_error_text(.NoRepository) }
+        // What else comes of it changes nothing.
+        s.file_requests.retain { r => r.stash != request.stash }
+        return .Some((request.stash.clone(), [retry_row("stash retry:${request.stash}", reason)]))
+    }
+    s.files.insert(request.commit.clone(), files.clone())
+    if s.file_requests.any({ r => r.stash == request.stash }) { return .Some(("", [])) }
+    .Some((request.stash.clone(), s.file_rows(request.stash, set)))
+}
+/// The files of a stash that was opened, also those that git didn't know.
+fn StashSection.file_rows(s: StashSection, stash: str, set: icons.files.IconSet) -> Vec<kit.tree.Node> {
+    let out: Vec<kit.tree.Node> = []
+    for commit in s.commits_of(stash) {
+        for f in s.files.get_cloned(commit) ?? [] {
+            // The others are in the commit of the stash itself.
+            let change = if commit == stash { f.change.clone() } else {
+                miso_text.protocol.source_control.Change.Untracked
+            }
+            out.push(changed_file_row("${stash_row_id(stash)}:$commit:${f.path}", f.path, change, f.kind, set))
+        }
+    }
+    if out.is_empty() { out.push(note_row("stash note:$stash", "No Changes")) }
+    out
+}
+/// Gives the files of all opened stashes their rows again.
+fn StashSection.show_files(s: StashSection, mut tree: kit.tree.State, set: icons.files.IconSet, now: u64) {
+    for one in s.stashes {
+        if s.files.contains(one.commit) {
+            tree.set_children(.Some(stash_row_id(one.commit)), s.file_rows(one.commit, set), now)
+        }
+    }
+}
+/// The section, or nothing where there are no stashes.
+fn StashSection.section(s: StashSection, time: PresentTime) -> Option<kit.tree.FolderContents> {
+    if s.stashes.is_empty() { return .None }
+    let rows = [
+        kit.tree.Node {
+            has_symbol: false, detail: if one.message.is_empty() { "" } else { one.branch.clone() }
+            trailing: text_rules.short_age(one.time_s, time.now_s), trailing_label: time.age(one.time_s)
+            ..kit.tree.Node.folder(stash_row_id(one.commit), stash_title(one))
+        } for one in s.stashes
+    ]
+    if s.has_more { rows.push(note_row("more stashes", "Only the newest ${s.stashes.len()}")) }
+    .Some(kit.tree.FolderContents {
+        folder: kit.tree.Node {
+            has_symbol: false, count: s.stashes.len(), ..kit.tree.Node.folder(STASHES_ID, "Stashes")
+        }
+        children: move rows
+    })
+}
+/// What the person wrote, or where the changes are from.
+fn stash_title(one: miso_text.protocol.source_control.Stash) -> str {
+    if !one.message.is_empty() { one.message.clone() } else if one.branch.is_empty() { "Changes" } else {
+        "Changes on ${one.branch}"
+    }
+}
+
+/// Asks for the stashes and what is in them. The list comes after the status, so never more often.
+fn ChangesPage.request_stashes(mut page: ChangesPage) needs { miso_text.protocol.source_control.RepositoryReader } {
+    if page.repository is .Found {
+        page.stashes.send_requests(page.root, page.request_id is .None && !page.is_stale)
+    }
+}
+/// Takes a response about the stashes. Returns false if it is for somebody else.
+fn ChangesPage.on_stash_response(
+    mut page: ChangesPage, heard: miso_text.protocol.source_control.Response, now: u64
+) -> bool {
+    if page.stashes.on_list(heard) is .Some(is_changed) {
+        if is_changed { page.show_files(now) }
+        return true
+    }
+    let (stash, rows) = page.stashes.on_files(heard, page.icons) ?? return false
+    if stash.is_empty() { return true }
+    let id = stash_row_id(stash)
+    if page.file_history.is_shown() { page.file_history.page_tree.set_children(.Some(id), rows, now) } else {
+        page.tree.set_children(.Some(id), rows, now)
+    }
+    true
+}
+/// What a row stands for that opens changes: the commit and the file in it.
+fn ChangesPage.stash_file(
+    page: ChangesPage, row: str
+) -> Option<(str, miso_text.protocol.source_control.CommitFile)> {
+    let .File { commit, path } = stash_row_of(row)? else { return .None }
+    .Some((commit.clone(), page.stashes.file(commit, path)?))
+}
+/// The menu of a stash, and of a file in one.
+fn ChangesPage.show_stash_menu(page: ChangesPage, row: str, mut cmds: ui.Cmds<Msg>) {
+    let about = stash_row_of(row) ?? return
+    let m = ui.Menu.new<Msg>()
+    match about {
+        .Stash(commit) => {
+            let can_change = !page.is_changing_stash()
+            m.item("Apply", .ChangeStash(.Apply { commit: commit.clone() }))
+            m.enabled(can_change)
+            m.item("Pop", .ChangeStash(.Pop { commit: commit.clone() }))
+            m.enabled(can_change)
+            m.line()
+            m.item("Delete Stash…", .DeleteStash(commit))
+            m.enabled(can_change)
+        }
+        .File { commit, path } => {
+            let can_use = page.stashes.file(commit, path) is .Some(f) && !f.has_invalid_name
+            m.item("Open Changes", .OpenChanges(row.clone()))
+            m.enabled(can_use)
+            m.line()
+            m.item("Copy Path", .CopyText(full_path(page.root, path)))
+            m.enabled(can_use)
+            m.item("Copy Relative Path", .CopyText(path.clone()))
+            m.enabled(can_use)
+        }
+        .Retry(_) => return
+    }
+    cmds.context_menu(move m)
+}

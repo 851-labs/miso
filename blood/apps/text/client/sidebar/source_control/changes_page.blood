@@ -27,6 +27,12 @@ pub enum Msg {
     Push
     Fetch
     Branches(kit.CommandPaletteMsg)
+    OpenStashPrompt
+    StashPrompt(kit.CommandPaletteMsg)
+    ChangeStash(miso_text.protocol.source_control.StashChange)
+    /// Asks first.
+    DeleteStash(str)
+    DeleteStashConfirmed { root: str, commit: str }
     DeleteBranchConfirmed { root: str, name: str, commit: str }
     ToggleAmend(ui.Id)
     AmendConfirmed { root: str, field: ui.Id }
@@ -62,6 +68,7 @@ struct ChangesPage {
     /// Sections that the person closed. They come back closed.
     closed: Vec<Section> = []
     history: CommitHistory = CommitHistory {}
+    stashes: StashSection = StashSection {}
     file_history: FileHistory = FileHistory {}
     time: PresentTime = PresentTime {}
     /// The minute in which the ages on the page were right.
@@ -119,6 +126,7 @@ pub fn State.update(
 ) needs { miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryWriter } {
     if s.page.root != now.root { s.show_draft(now.root) }
     s.branch_picker.update(now, mut cmds)
+    s.stash_prompt.update(now, mut cmds)
     if std.mem.replace(mut s.unmerged_branch, .None) is .Some(b) { cmds.alert(delete_alert(b)) }
     s.fetch_if_due(now, cmds.now())
     s.page.update(now, is_visible, mut cmds)
@@ -134,12 +142,18 @@ priv fn ChangesPage.update(
         page.icons = now.icons
         page.show_files(cmds.now())
         show_commit_files(page.history, mut page.tree, page.icons, cmds.now())
+        if page.file_history.is_shown() {
+            page.stashes.show_files(mut page.file_history.page_tree, page.icons, cmds.now())
+        } else { page.stashes.show_files(mut page.tree, page.icons, cmds.now()) }
         show_commit_files(page.file_history.page_history, mut page.file_history.page_tree, page.icons, cmds.now())
     }
     if page.shown_minute != page.time.minute() { page.show_files(cmds.now()) }
     if !is_visible || page.root.is_empty() { return }
     page.request_if_stale(mut cmds)
-    if page.file_history.is_shown() { page.request_file_history(mut cmds) } else { page.request_commits() }
+    if page.file_history.is_shown() { page.request_file_history(mut cmds) } else {
+        page.request_commits()
+        page.request_stashes()
+    }
 }
 /// Gives the files of all opened commits their rows again.
 priv fn show_commit_files(h: CommitHistory, mut tree: kit.tree.State, set: icons.files.IconSet, now: u64) {
@@ -155,7 +169,9 @@ priv fn ChangesPage.request_commits(
     let is_first = page.history.commits.is_empty()
     let is_open = page.tree.is_open(COMMITS_ID)
     let can_refresh = is_first || is_open && page.request_id is .None && !page.is_stale
-    page.history.send_requests(page.root, can_refresh, is_open && page.tree.is_near_end())
+    // The stashes are after the commits, and would move away from a person who scrolls down to them.
+    let loads_at_end = is_open && page.stashes.stashes.is_empty()
+    page.history.send_requests(page.root, can_refresh, loads_at_end && page.tree.is_near_end())
 }
 priv fn ChangesPage.request_if_stale(
     mut page: ChangesPage, mut cmds: ui.Cmds<Msg>
@@ -189,6 +205,7 @@ pub fn State.on_repository_response(
 priv fn ChangesPage.on_response(
     mut page: ChangesPage, heard: miso_text.protocol.source_control.Response, now: u64
 ) {
+    if page.on_stash_response(heard, now) { return }
     if page.history.on_commits(heard) is .Some(is_changed) {
         if is_changed { page.show_files(now) }
         return
@@ -220,7 +237,8 @@ priv fn ChangesPage.on_response(
         .NoRepository => page.clear(.NoRepository)
         .NoGit => page.clear(.NoGit)
         .Failed(reason) => page.error = error_text(reason)
-        .Versions { .. } | .Commits(_) | .CommitFiles { .. } | .LastMessage(_) | .Branches(_) | .WriteDone
+        .Versions { .. } | .Commits(_) | .CommitFiles { .. } | .LastMessage(_) | .Branches(_) | .Stashes(_)
+        | .WriteDone
         | .WriteFailed(_) => {}
     }
 }
@@ -232,6 +250,7 @@ priv fn ChangesPage.clear(mut page: ChangesPage, move repository: Repository) {
     page.hide_file_history(0)
     page.last_commit = ""
     page.history.clear()
+    page.stashes.clear()
     page.tree.clear()
 }
 fn error_text(reason: miso_text.protocol.source_control.RepositoryError) -> str {
@@ -257,13 +276,19 @@ fn ChangesPage.show_files(mut page: ChangesPage, now: u64) {
         if is_closed { page.closed.push(section) }
     }
     if page.tree.is_folder(COMMITS_ID) { page.history.is_closed = !page.tree.is_open(COMMITS_ID) }
+    if page.tree.is_folder(STASHES_ID) { page.stashes.is_closed = !page.tree.is_open(STASHES_ID) }
     page.shown_minute = page.time.minute()
     let all = if page.files.is_empty() { [] } else { section_contents(page.files, page.icons) }
     // Until the status is there, the page says something in place of the rows.
-    if page.repository is .Found && move page.history.section(page.time) is .Some(commits) { all.push(move commits) }
+    let has_stashes = !page.stashes.stashes.is_empty()
+    if page.repository is .Found && move page.history.section(page.time, has_stashes) is .Some(commits) {
+        all.push(move commits)
+    }
+    if page.repository is .Found && move page.stashes.section(page.time) is .Some(stashes) { all.push(move stashes) }
     if all.is_empty() { return page.tree.clear() }
     page.tree.replace_folders(move all, now, true)
     if page.history.is_closed { page.tree.set_open(COMMITS_ID, false) }
+    if page.stashes.is_closed { page.tree.set_open(STASHES_ID, false) }
     for section in page.closed { page.tree.set_open(section.id(), false) }
 }
 /// The rows that are selected, by their ids. For tests of the window.
