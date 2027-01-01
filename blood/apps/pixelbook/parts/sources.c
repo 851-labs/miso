@@ -9,7 +9,7 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/queue_examples.blood"
 , 0,
-#embed "../sections/conversation/composer_examples.blood"
+#embed "../sections/composer/composer_examples.blood"
 , 0,
 #embed "../sections/kit/status_and_labels/avatars.blood"
 , 0,
