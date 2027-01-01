@@ -1,0 +1,94 @@
+/// Staging and unstaging.
+namespace miso_text.server.source_control
+
+/// Git reads the paths from its input, with a zero after each.
+priv const PATHS_FROM_INPUT: [str; 2] = ["--pathspec-from-file=-", "--pathspec-file-nul"]
+
+fn GitWriter.stage(
+    w: GitWriter, at: RepositoryPlace, files: miso_text.protocol.source_control.FileSet
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    let paths = match files {
+        .Paths(paths) => [checked_path(at, p)? for p in paths]
+        .All => if w.has_conflicts(at)? { w.paths_without_conflicts(at, .Unstaged)? } else {
+            w.change_files(at.top, ["add", "--all"], []) catch { e => fail write_error(e) }
+            return
+        }
+    }
+    if paths.is_empty() { return }
+    let args: Vec<str> = ["add", "--all"]
+    args.append_cloned(PATHS_FROM_INPUT.to_vec())
+    w.change_files(at.top, args, paths) catch {
+        safe_git.live.GitError.Failed(said) => fail missing_path(said, at) ?? write_error(.Failed(said))
+        e => fail write_error(e)
+    }
+}
+fn GitWriter.unstage(
+    w: GitWriter, at: RepositoryPlace, files: miso_text.protocol.source_control.FileSet
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    let paths: Vec<str> = match files {
+        .Paths(paths) => [checked_path(at, p)? for p in paths]
+        // Without a path it would also end a merge.
+        .All => if w.has_conflicts(at)? { w.paths_without_conflicts(at, .Staged)? } else { ["."] }
+    }
+    if paths.is_empty() { return }
+    w.reset_index(at, paths) catch { e => fail write_error(e) }
+}
+/// Gives these paths the version of the last commit in the index.
+fn GitWriter.reset_index(
+    w: GitWriter, at: RepositoryPlace, paths: Vec<str>
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { safe_git.live.GitError } {
+    let args: Vec<str> = ["reset", "--quiet"]
+    args.append_cloned(PATHS_FROM_INPUT.to_vec())
+    w.change_files(at.top, args, paths)?
+}
+/// "pathspec 'a' did not match any files": the file went away after the window had looked.
+priv fn missing_path(said: str, at: RepositoryPlace) -> Option<miso_text.protocol.source_control.WriteError> {
+    let start = said.find("pathspec '") ?? return .None
+    let rest = said[start + 10..]
+    let end = rest.find("' did not match any file") ?? return .None
+    .Some(.FileGone(at.project_path(rest[..end].clone())))
+}
+priv fn GitWriter.has_conflicts(
+    w: GitWriter, at: RepositoryPlace
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    let said = w.git.read(
+        at.top, ["ls-files", "--unmerged", "-z"], timeout_ns: STATUS_TIMEOUT_NS
+        max_bytes: miso_text.protocol.source_control.MAX_STATUS_BYTES
+    ) catch { e => fail write_error(e) }
+    !said.is_empty()
+}
+/// From the top of the repository.
+priv fn GitWriter.paths_without_conflicts(
+    w: GitWriter, at: RepositoryPlace, side: miso_text.protocol.source_control.Side
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    let out: Vec<str> = []
+    for f in w.changed_files(at, true)?.files {
+        let change: Option<miso_text.protocol.source_control.Change> = match side {
+            .Staged => f.staged.clone(), .Unstaged => f.unstaged.clone(), .Commit(_) => .None
+        }
+        // Git prints such a name in another way than it has it.
+        if change is .None || f.has_invalid_name { continue }
+        for path in f.paths(side) { out.push(checked_path(at, path)?) }
+    }
+    out
+}
+/// The status as it is now, with all files.
+fn GitWriter.changed_files(
+    w: GitWriter, at: RepositoryPlace, has_untracked: bool
+) -> miso_text.protocol.source_control.Status needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    let said = status_bytes(at, w.git, has_untracked) catch {
+        safe_git.live.GitError.Failed(_) => fail miso_text.protocol.source_control.WriteError.Repository(.Unreadable)
+        e => fail write_error(e)
+    }
+    parse_status(said, at, std.u64.MAX) ?? fail miso_text.protocol.source_control.WriteError.Repository(.Unreadable)
+}
+
+test "a path that is gone is named as the window has it" {
+    let at = RepositoryPlace { top: "/r", prefix: "sub/" }
+    assert missing_path("fatal: pathspec 'sub/it's' did not match any files\n", at) == .Some(.FileGone("it's"))
+    assert missing_path("fatal: no", at) is .None
+}
