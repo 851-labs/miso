@@ -8,6 +8,8 @@ struct OutgoingMessage {
     typed_position: Option<transcript.TypedPosition>
 }
 struct SendState {
+    /// What was sent and isn’t saved yet, and what is being taken back.
+    pending: pending_messages.PendingMessages = pending_messages.PendingMessages.new()
     /// The new chat that was asked for.
     new_chat_message: Option<OutgoingMessage> = .None
     /// What goes on until it begins, if that takes a while.
@@ -109,7 +111,7 @@ fn State.compact(mut s: State) needs { miso_code.shared.conversation.ChatService
     if s.is_working() { return }
     s.notice = ""
     let message = miso_code.shared.conversation.Message { text: miso_code.shared.conversation.COMPACT_COMMAND }
-    miso_code.shared.conversation.ChatService.send(chat, message)
+    s.send_message(chat, message)
 }
 fn State.send(mut s: State, mut cmds: ui.Cmds<Msg>) needs { miso_code.shared.conversation.ChatService } {
     let message = s.drafts.message()
@@ -120,9 +122,7 @@ fn State.send(mut s: State, mut cmds: ui.Cmds<Msg>) needs { miso_code.shared.con
         let is_queued = s.is_working()
         message.question = s.question_answered_by(message.text)
         // The agent waits for an answer, so that goes to the turn that runs.
-        if is_queued && message.question is .Some(_) {
-            miso_code.shared.conversation.ChatService.steer(id, message)
-        } else { miso_code.shared.conversation.ChatService.send(id, message) }
+        s.send_message(id, message, is_queued && message.question is .Some(_))
         // One that waits has no row to move to.
         if !is_queued {
             s.sending.animated_message = .Some(OutgoingMessage { request_id: .new(0), message, typed_position })
@@ -152,9 +152,17 @@ fn State.answer_question(
     let id = s.open_chat ?? return
     let message = miso_code.shared.conversation.Message { text: text.clone(), question: .Some(question.clone()) }
     s.notice = ""
-    if s.is_working() { miso_code.shared.conversation.ChatService.steer(id, message) } else {
-        miso_code.shared.conversation.ChatService.send(id, message)
+    s.send_message(id, message, s.is_working())
+}
+/// Sends it to a chat and keeps it until the server has it for good.
+fn State.send_message(
+    mut s: State, chat: miso_code.shared.conversation.ChatId, message: miso_code.shared.conversation.Message
+    is_steer: bool = false
+) needs { miso_code.shared.conversation.ChatService } {
+    let request_id = if is_steer { miso_code.shared.conversation.ChatService.steer(chat, message) } else {
+        miso_code.shared.conversation.ChatService.send(chat, message)
     }
+    s.sending.pending.add_sent(request_id, chat, message)
 }
 fn State.choose_folder(s: State, mut cmds: ui.Cmds<Msg>) {
     let message = "Choose the folder that the agent works in. It can change everything there."
@@ -195,10 +203,12 @@ fn State.on_queue(mut s: State, move m: queue.Msg, mut cmds: ui.Cmds<Msg>)
     let .Some(id) = s.open_chat else { return }
     match action {
         .Some(.Queue(action)) => {
+            // A second click asks for nothing new.
+            if action is .Edit(edited) && s.sending.pending.is_edit_requested(id, edited) { return }
             let request_id = miso_code.shared.conversation.ChatService.edit_queue(id, action)
             if action is .Edit(edited) && s.conversation() is .Some(c) && c.queue.index_of(edited) is .Some(i) {
                 let message = c.queue.messages[i].message.clone()
-                s.queue.add_edit_request(queue.EditRequest { request_id, chat: id.clone(), message })
+                s.sending.pending.on_edit_requested(request_id, id, edited, message)
             }
             if action is .Move { .. } { s.queue.on_move_sent(request_id, id) }
         }
@@ -231,7 +241,7 @@ fn State.steer(mut s: State, mut cmds: ui.Cmds<Msg>) needs { miso_code.shared.co
         return
     }
     message.question = s.question_answered_by(message.text)
-    miso_code.shared.conversation.ChatService.steer(id, message)
+    s.send_message(id, message, true)
     s.notice = ""
     s.clear_composer(mut cmds)
 }
@@ -243,15 +253,21 @@ priv fn State.clear_composer(mut s: State, mut cmds: ui.Cmds<Msg>) {
 fn State.return_to_composer(
     mut s: State, chat: miso_code.shared.conversation.ChatId, message: miso_code.shared.conversation.Message
 ) { if s.drafts.prepend_message(chat.text, message) { s.next_focus = .Some(.Composer) } }
-/// The server is gone, and may have taken these out before. So they are in the message box, whatever it did.
-fn State.return_edited_messages(mut s: State) {
-    for e in move s.queue.take_edit_requests() { s.return_to_composer(e.chat, e.message) }
-}
 fn State.on_refused(mut s: State, request_id: core.RequestId, move reason: str) {
     // The person can be in another chat by now.
     if s.queue.on_move_answered(request_id) is .Some(chat) && s.open_chat != .Some(chat) { return }
-    // The agent has it, or it is in the message box already. Both show.
-    if s.queue.end_edit_request(request_id) { return }
+    match s.sending.pending.on_refused(request_id) {
+        .None => {}
+        .Send(m) => {
+            let _ = s.return_message(m.chat, m.message, "Your message wasn’t sent. $reason")
+            return
+        }
+        .Edit { chat, lost } => {
+            if lost is .Some(m) { let _ = s.return_message(m.chat, m.message, LOST_TEXT) }
+            else if s.open_chat == .Some(chat) && s.notice.is_empty() { s.notice = reason }
+            return
+        }
+    }
     if s.sending.fork_request_id == .Some(request_id) {
         s.sending.fork_request_id = .None
         s.notice = reason
@@ -265,19 +281,26 @@ fn State.on_refused(mut s: State, request_id: core.RequestId, move reason: str) 
         s.notice = reason
     }
 }
+priv const LOST_TEXT: str =
+    "Miso Code lost its server. Your message may have arrived: look at the chat before you send it again."
+const CHAT_DELETED_TEXT: str = "The chat was deleted, so your message is in New Chat now."
 /// No chat has a message for sure, so it is where it was typed again, and `notice` says why. The keyboard stays where
-/// it is meanwhile.
-fn State.on_send_refused(
+/// it is meanwhile. Answers whether the message shows.
+fn State.return_message(
     mut s: State, chat: miso_code.shared.conversation.ChatId, message: miso_code.shared.conversation.Message
     notice: str
-) {
+) -> bool {
     let is_deleted = !s.server_data.chats().any({ c => c.id == chat })
-    let draft_id = if is_deleted { "" } else { chat.text.clone() }
-    let is_shown = s.drafts.return_message(draft_id, message)
-    if is_shown {
-        s.sending.animated_message = .None
-        s.notice = notice.clone()
-    } else if is_deleted { s.notice = "$notice It is in New Chat now." }
+    let is_shown = s.drafts.return_message(if is_deleted { "" } else { chat.text.clone() }, message)
+    if is_shown { s.sending.animated_message = .None }
+    if notice.is_empty() {
+        if is_deleted { s.notice = CHAT_DELETED_TEXT }
+    } else if is_shown { s.notice = notice.clone() } else if is_deleted { s.notice = "$notice It is in New Chat now." }
+    is_shown
+}
+/// Nobody answers these requests any more.
+fn State.on_requests_lost(mut s: State, request_ids: [core.RequestId]) {
+    for m in s.sending.pending.on_lost(request_ids) { let _ = s.return_message(m.chat, m.message, LOST_TEXT) }
 }
 /// What the person wrote last.
 fn last_prompt(c: miso_code.shared.conversation.Conversation) -> Option<str> {
