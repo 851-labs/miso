@@ -118,6 +118,10 @@ The access can be missing in these cases:
 Deleting a chat, or going back to an earlier message, ends its work in the background and its program. In a shared
 program only the work of that chat ends.
 
+What a harness keeps of a deleted chat goes too. Only the Codex that has a thread open can delete it, so ours is asked
+over its input with `thread/delete`, and if none has it, one is started for that. Codex also refuses while a fork still
+needs the thread. Then it stays noted in `deleted-sessions`, and goes after the fork or when the next server begins.
+
 When the last window closes, the server stays as long as there is work in the background. Programs that only wait end
 with it.
 
