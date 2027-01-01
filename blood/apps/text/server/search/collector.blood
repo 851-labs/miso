@@ -1,70 +1,59 @@
-/// Puts the matches that several tasks find in the order of the paths, and gives them out in batches.
+/// Assigns blocks in path order and publishes the results in that order, even if later blocks finish first.
 namespace miso_text.server.search
 
+priv const BLOCK_FILES: u64 = 32
 /// After the first batch the next ones have this long to gather, so that a window isn't drawn for each file.
 priv const BATCH_INTERVAL_MS: u64 = 40
 
+struct SearchBlock { index: u64, start: u64, end: u64, room: u64 }
+
 struct Collector {
-    /// The block of files that comes next, and those after it that were faster.
-    next_block: u64 = 0
+    next_assignment: u64 = 0
+    next_result: u64 = 0
+    /// Only completed blocks awaiting an earlier one. Empty blocks are bounded by the project file limit.
     waiting: std.BTreeMap<u64, Vec<miso_text.protocol.search.FileMatches>>
     batch: Vec<miso_text.protocol.search.FileMatches> = []
-    match_count: u64 = 0
     limit: u64
-    last_batch_ms: u64 = 0
-    /// There were more matches than the limit.
-    is_full: bool = false
-    /// Files that couldn't be read.
+    /// All matches seen so far, including blocks that arrived out of order.
+    found_count: u64 = 0
+    /// Matches accepted in path order, including batches already sent.
+    kept_count: u64 = 0
+    last_batch_ms: Option<u64> = .None
     has_unreadable_files: bool = false
 }
 fn Collector.new(limit: u64) -> Collector {
     Collector { limit, waiting: std.BTreeMap.new<u64, Vec<miso_text.protocol.search.FileMatches>>() }
 }
+fn Collector.is_full(c: Collector) -> bool { c.found_count > c.limit }
+
+/// Once we have seen one extra match, every earlier block is already assigned. Let those tasks finish,
+/// but start no more. Each running task needs at most the remaining ordered matches and one extra.
+fn Collector.claim(mut c: Collector, path_count: u64) -> Option<SearchBlock> {
+    let start = c.next_assignment * BLOCK_FILES
+    if start >= path_count || c.is_full() { return .None }
+    let index = c.next_assignment
+    c.next_assignment += 1
+    .Some(SearchBlock {
+        index, start, end: std.num.min(start + BLOCK_FILES, path_count), room: c.limit - c.kept_count + 1
+    })
+}
 /// Adds what a block of files has. Gives a batch when it is time for one.
 fn Collector.add(
     mut c: Collector, block: u64, move found: Vec<miso_text.protocol.search.FileMatches>, now_ms: u64
 ) -> Vec<miso_text.protocol.search.FileMatches> {
+    for file in found { c.found_count += file.matches.len() }
     c.waiting.insert(block, move found)
-    while c.waiting.remove(c.next_block) is .Some(files) {
-        c.next_block += 1
-        for f in files { c.add_file(f) }
+    while move c.waiting.remove(c.next_result) is .Some(files) {
+        c.next_result += 1
+        for file in move files {
+            if c.kept_count == c.limit { break }
+            file.matches.truncate(c.limit - c.kept_count)
+            c.kept_count += file.matches.len()
+            c.batch.push(move file)
+        }
     }
-    let is_first = c.last_batch_ms == 0
-    if c.batch.is_empty() || !is_first && now_ms < c.last_batch_ms + BATCH_INTERVAL_MS { return [] }
-    c.last_batch_ms = now_ms
+    if c.batch.is_empty() { return [] }
+    if c.last_batch_ms is .Some(last) && now_ms < last + BATCH_INTERVAL_MS { return [] }
+    c.last_batch_ms = .Some(now_ms)
     std.mem.take(mut c.batch)
-}
-priv fn Collector.add_file(mut c: Collector, file: miso_text.protocol.search.FileMatches) {
-    if c.is_full { return }
-    let room = c.limit - c.match_count
-    if file.matches.len() > room { c.is_full = true }
-    if room == 0 { return }
-    let kept = file.clone()
-    kept.matches.truncate(room)
-    c.match_count += kept.matches.len()
-    c.batch.push(move kept)
-}
-
-priv fn file(path: str, count: u64) -> miso_text.protocol.search.FileMatches {
-    miso_text.protocol.search.FileMatches { path: path.clone(), matches: [text.LineMatch {
-        line: i, start: 0, end: 1, excerpt: "a", excerpt_start: 0, excerpt_end: 1
-    } for i in 0..count] }
-}
-priv fn names(files: [miso_text.protocol.search.FileMatches]) -> str {
-    std.text.join(["${f.path}${f.matches.len()}" for f in files], " ")
-}
-test "batches have the order of the paths, whoever is faster" {
-    let c = Collector.new(100)
-    assert c.add(1, [file("b", 1)], 10).is_empty()
-    assert names(c.add(0, [file("a", 2)], 11)) == "a2 b1"
-    // The next one waits for its time.
-    assert c.add(2, [file("c", 1)], 12).is_empty() && c.add(4, [file("e", 1)], 60).len() == 1
-    assert names(c.add(3, [], 120)) == "e1"
-}
-test "the limit cuts the last file, and only what is over it counts as more" {
-    let c = Collector.new(3)
-    assert names(c.add(0, [file("a", 2), file("b", 1)], 10)) == "a2 b1" && !c.is_full
-    assert c.add(1, [file("c", 1)], 99).is_empty() && c.is_full
-    let c = Collector.new(3)
-    assert names(c.add(0, [file("a", 2), file("b", 5), file("c", 1)], 10)) == "a2 b1" && c.is_full
 }

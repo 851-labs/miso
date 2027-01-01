@@ -11,23 +11,22 @@ pub fn Buffer.find(b: Buffer, q: Query, from: u64, limit: u64) -> Vec<Match> { b
 /// Only those that start before `to`.
 pub fn Buffer.find_in(b: Buffer, q: Query, from: u64, to: u64, limit: u64) -> Vec<Match> {
     let out: Vec<Match> = []
-    let needle: Vec<std.text.Char> = [c for c in folded(q.text, q.is_case_sensitive).chars()]
-    if needle.is_empty() || limit == 0 { return move out }
+    let finder = Finder.new(q)
+    if finder.needle.is_empty() || limit == 0 { return move out }
     // A letter in the other case can have more bytes than this one. The one after a match counts too.
-    let reach = needle.len() * 4 + 4
+    let reach = finder.needle.len() * 4 + 4
     let (i, base) = b.piece_at(from)
-    let search = Search { q: q.clone(), needle: move needle, to }
     let progress = SearchProgress {
-        offset: from, before: if from > 0 { b.scalar_before(from) } else { 0 }, out: move out, limit
+        offset: from, before: if from > 0 { b.scalar_before(from) } else { std.text.Char(0) }, to, remaining: limit
     }
-    while i < b.pieces.len() && base < to && !progress.done {
+    while i < b.pieces.len() && base < to && progress.remaining > 0 {
         let piece: view str = b.pieces[i].text
         i += 1
         // A match that starts further on may need the pieces after this one.
         let safe = if i < b.pieces.len() { piece.len().saturating_sub(reach) } else { piece.len() }
         let solid = piece.floor_char_boundary(safe)
-        search.search_window(piece, base, solid, mut progress)
-        if solid < piece.len() && !progress.done {
+        finder.search_window(piece, base, solid, mut progress) { m => out.push(m) }
+        if solid < piece.len() && progress.remaining > 0 {
             let seam = piece[solid..]
             let size = seam.len()
             let k = i
@@ -36,53 +35,57 @@ pub fn Buffer.find_in(b: Buffer, q: Query, from: u64, to: u64, limit: u64) -> Ve
                 seam.push(more[0..more.floor_char_boundary(std.num.min(reach, more.len()))])
                 k += 1
             }
-            search.search_window(seam, base + solid, size, mut progress)
+            finder.search_window(seam, base + solid, size, mut progress) { m => out.push(m) }
         }
         base += piece.len()
     }
-    let SearchProgress { out: found, .. } = move progress
-    move found
+    move out
 }
-/// Looks for the same in many texts, such as the lines of a file.
-pub struct Finder { priv search: Search }
+
+/// A query compiled once to search a buffer or many texts, such as the lines of a diff.
+pub struct Finder {
+    priv needle: Vec<std.text.Char>
+    priv is_case_sensitive: bool
+    priv is_whole_word: bool
+}
 pub fn Finder.new(q: Query) -> Finder {
-    let needle: Vec<std.text.Char> = [c for c in folded(q.text, q.is_case_sensitive).chars()]
-    Finder { search: Search { q: q.clone(), needle: move needle } }
+    Finder {
+        needle: [c for c in folded(q.text, q.is_case_sensitive).chars()]
+        is_case_sensitive: q.is_case_sensitive, is_whole_word: q.is_whole_word
+    }
 }
-/// The first `limit` matches in `value`. They don't overlap.
-pub fn Finder.find(f: Finder, value: str, limit: u64) -> Vec<Match> {
-    if f.search.needle.is_empty() || limit == 0 { return [] }
-    let progress = SearchProgress { offset: 0, before: std.text.Char(0), out: [], limit }
-    f.search.search_window(value, 0, value.len(), mut progress)
-    let SearchProgress { out: found, .. } = move progress
-    move found
+/// Visits the first `limit` non-overlapping matches in `value`, in byte order.
+pub fn Finder.each_match(f: Finder, value: str, limit: u64, visit: (Match) -> ()) {
+    if f.needle.is_empty() || limit == 0 { return }
+    let progress = SearchProgress { offset: 0, before: std.text.Char(0), to: value.len(), remaining: limit }
+    f.search_window(value, 0, value.len(), mut progress, visit)
 }
-/// What `Buffer.find_in` looks for.
-struct Search { q: Query, needle: Vec<std.text.Char>, to: u64 = std.u64.MAX }
-/// How far it came: the next match starts at `offset` or later, after `before`.
-struct SearchProgress { offset: u64, before: std.text.Char, out: Vec<Match>, limit: u64, done: bool = false }
+/// The next match starts at `offset` or later, after `before` and strictly before `to`.
+priv struct SearchProgress { offset: u64, before: std.text.Char, to: u64, remaining: u64 }
 /// Finds the matches that start in the first `size` bytes of `window`, which is at byte `base` of the buffer.
-priv fn Search.search_window(s: Search, window: str, base: u64, size: u64, mut l: SearchProgress) {
+priv fn Finder.search_window(
+    s: Finder, window: str, base: u64, size: u64, mut l: SearchProgress, visit: (Match) -> ()
+) {
     let bytes: [u8] = window
     let offset = l.offset.saturating_sub(base)
-    let finder = CandidateFinder.new(s.needle, s.q.is_case_sensitive)
+    let finder = CandidateFinder.new(s.needle, s.is_case_sensitive)
     while offset < size {
         let start = finder.next(bytes, offset, size)
         if start > offset { l.before = last_scalar(window, start) }
         offset = start
         if offset >= size { break }
-        if base + offset >= s.to {
-            l.done = true
+        if base + offset >= l.to {
+            l.remaining = 0
             break
         }
-        if match_at(window, offset, s.needle, s.q.is_case_sensitive) is .Some(end) {
-            if !s.q.is_whole_word || !(is_word_char(l.before) && is_word_char(s.needle[0])) && ends_word(window, end) {
-                l.out.push(Match { lo: base + offset, hi: base + end })
+        if match_at(window, offset, s.needle, s.is_case_sensitive) is .Some(end) {
+            if !s.is_whole_word || !(is_word_char(l.before) && is_word_char(s.needle[0])) && ends_word(window, end) {
+                visit(Match { lo: base + offset, hi: base + end })
                 l.before = last_scalar(window, end)
                 offset = end
-                if l.out.len() < l.limit { continue }
-                l.done = true
-                break
+                l.remaining -= 1
+                if l.remaining == 0 { break }
+                continue
             }
         }
         let d = std.text.decode_char(window, offset)

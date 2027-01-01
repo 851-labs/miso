@@ -91,34 +91,53 @@ priv fn filled(f: File, old: str) -> (File, Vec<u64>) {
     (move out, move places)
 }
 
-/// Gives git patches of all changes of `f` and of some, for and against. `all` has every line of the file, and
-/// `places` says where those of `f` are in it. `bare` is for a patch without lines around its changes.
-priv fn check(folder: str, mut d: Dice, f: File, all: File, places: [u64], bare: bool)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
-{
-    let (file, patch) = (std.path.join(folder, NAME), std.path.join(folder, "patch"))
+/// All cases in a batch use the same git flags. Each gets a separate file so one git invocation
+/// applies them all and a second one undoes them.
+priv struct PatchCase { name: str, missing: bool, before: str, after: str, patch: str, way: PatchDirection }
+priv struct PatchBatch { cases: Vec<PatchCase> = [], bare: bool = false }
+
+/// Picks every change and a random subset. `places` maps lines of a partial patch to the complete file.
+priv fn PatchBatch.add(mut batch: PatchBatch, mut d: Dice, f: File, all: File, places: [u64]) {
     let changed = [i for i in 0..f.lines.len() if !(f.lines[i].change is .Same)]
+    let named = f.clone()
     for every in [true, false] {
         let picked = [i for i in changed if every || d.pick(2) == 0]
         if picked.is_empty() { continue }
         let there = [places[i] for i in picked]
         for way in [PatchDirection.Apply, PatchDirection.Reverse] {
-            let before = left(all, [], way)
-            let missing = if way == .Apply { f.status is .Added } else { f.status is .Removed }
-            if !missing { std.sys.write_text(file, before)? }
-            std.sys.write_text(patch, f.patch(picked, way))?
-            let done: Vec<str> = if way == .Apply { ["apply", "patch"] } else { ["apply", "--reverse", "patch"] }
-            // The other way it undoes itself.
-            let back: Vec<str> = if way == .Apply { ["apply", "--reverse", "patch"] } else { ["apply", "patch"] }
-            if bare {
-                done.push("--unidiff-zero")
-                back.push("--unidiff-zero")
+            named.path = "$NAME ${batch.cases.len()}"
+            batch.cases.push(PatchCase {
+                name: named.path.clone(), way, patch: named.patch(picked, way)
+                missing: if way == .Apply { f.status is .Added } else { f.status is .Removed }
+                before: left(all, [], way), after: left(all, there, way)
+            })
+        }
+    }
+}
+
+priv fn PatchBatch.check(batch: PatchBatch, folder: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    for way in [PatchDirection.Apply, PatchDirection.Reverse] {
+        let patch = ""
+        for c in batch.cases {
+            if c.way != way { continue }
+            if !c.missing { std.sys.write_text(std.path.join(folder, c.name), c.before)? }
+            patch.push(c.patch)
+        }
+        assert !patch.is_empty()
+        std.sys.write_text(std.path.join(folder, "patch"), patch)?
+        for undo in [false, true] {
+            let args: Vec<str> = ["apply", "patch"]
+            if (way == .Reverse) != undo { args.push("--reverse") }
+            if batch.bare { args.push("--unidiff-zero") }
+            assert git(folder, args, 0)? is .Some(_)
+            for c in batch.cases {
+                if c.way != way { continue }
+                let file = std.path.join(folder, c.name)
+                assert read(file)? == if undo { c.before } else { c.after }
+                if undo && std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
             }
-            assert git(folder, done, 0)? is .Some(_)
-            assert read(file)? == left(all, there, way)
-            assert git(folder, back, 0)? is .Some(_)
-            assert read(file)? == before
-            if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
         }
     }
 }
@@ -134,6 +153,8 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std
         defer std.r#test.TempDir.close_quiet(move td)
         let folder = std.path.parent(td.join("x")?)?
         let d = Dice { at: 7 }
+        let regular = PatchBatch {}
+        let no_context = PatchBatch { bare: true }
         for turn in 0..60 {
             let old = d.text(40, if turn % 3 == 0 { "\r\n" } else { "\n" })
             let new = if turn % 8 == 0 { "" } else { d.change(old) }
@@ -148,19 +169,24 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std
                     let said = git(folder, ["diff", "--no-index", around, "one", "two"], 1)? ?? ""
                     let read = read_patch(said)
                     if read.is_empty() { continue }
-                    read[0].path = NAME
                     let (all, places) = filled(read[0], old)
-                    check(folder, mut d, read[0], all, places, bare)?
+                    if bare {
+                        no_context.add(mut d, read[0], all, places)
+                    } else {
+                        regular.add(mut d, read[0], all, places)
+                    }
                 }
             }
-            check(folder, mut d, f, f, [i for i in 0..f.lines.len()], false)?
+            regular.add(mut d, f, f, [i for i in 0..f.lines.len()])
         }
         // Other lines come after the last one, which had no end.
         let grown = File.of_texts(NAME, "a\r\nb", "A\r\nb\r\nc\r\n")
-        for _ in 0..12 { check(folder, mut d, grown, grown, [i for i in 0..grown.lines.len()], false)? }
+        for _ in 0..12 { regular.add(mut d, grown, grown, [i for i in 0..grown.lines.len()]) }
         // One that ends with half of a line break.
         let half = File.of_texts(NAME, "a\nb\r", "a\nc\r")
-        check(folder, mut d, half, half, [0, 1, 2], false)?
+        regular.add(mut d, half, half, [0, 1, 2])
+        regular.check(folder)?
+        no_context.check(folder)?
         // One line of a renamed file, which comes along.
         std.sys.write_text(td.join("\"was\"")?, "a\nb\n")?
         let moved = File.of_texts("\"is\"", "a\nb\n", "A\nB\n")

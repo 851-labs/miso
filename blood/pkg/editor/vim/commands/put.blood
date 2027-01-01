@@ -1,0 +1,114 @@
+/// Put register contents at the carets or over a Visual selection.
+namespace editor.vim
+
+fn State.put_register(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, after: bool, past: bool, mut step: KeyResult
+) {
+    let .Some(r) = m.get(s.pending.register) else { return step.has_failed = true }
+    let n = s.cursors.len()
+    if ctx.is_read_only || is_too_much(r.size() * n, s.pending.n()) { return step.has_failed = true }
+    let how = PasteOptions { count: s.pending.n(), after, caret_after: past, tab_width: ctx.tab_width }
+    s.combine([put(b, s.cursors[i].offset, r.part(i, n), r.kind, how) for i in 0..n], mut step)
+    s.finish_command(mut m, true)
+}
+
+/// Puts a register in place of the selection. `keeps` leaves the register as it is, and otherwise it has what was
+/// selected then.
+fn State.put_over(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, keeps: bool, mut step: KeyResult
+) {
+    let name = s.pending.register
+    let r = m.get(name) ?? Register { parts: [""], kind: .Characters }
+    let mode = s.mode
+    let n = s.cursors.len()
+    let count = s.pending.n()
+    // Each line of a block can get all of it.
+    let times = if mode == .VisualBlock { s.selection_size(b, ctx).lines } else { n }
+    if ctx.is_read_only || is_too_much(r.size() * times, count) { return step.has_failed = true }
+    let parts: Vec<CaretEdits> = []
+    let olds: Vec<str> = []
+    let shape: RegisterKind = .Characters
+    for i in 0..n {
+        let areas = s.areas(b, ctx, s.cursors[i])
+        olds.push(taken(b, areas))
+        shape = if areas[0].is_linewise {
+            .Lines
+        } else if mode == .VisualBlock {
+            .Block(widest(b, ctx, areas))
+        } else {
+            .Characters
+        }
+        let row = b.line_of(s.cursors[i].offset) - areas[0].first(b)
+        let how = PasteOptions { count, after: !keeps, caret_after: false, tab_width: ctx.tab_width }
+        parts.push(swap(b, areas, r.part(i, n), r.kind, mode, how, row))
+    }
+    let any = olds.any({ x => !x.is_empty() })
+    if !keeps && any && b.len() > 0 { m.store_deleted(0, Register { parts: move olds, kind: shape }, false) }
+    s.repeat_selection = .Some(s.selection_size(b, ctx))
+    s.leave_visual(b)
+    s.combine(move parts, mut step)
+    s.finish_command(mut m, true)
+}
+/// Deletes `areas` and puts `words` there. Lines go after line `row` of a block.
+/// It is tried on a copy of the lines around, and is one edit then.
+priv fn swap(
+    b: text.Buffer, areas: Vec<OperatorRange>, words: str, shape: RegisterKind, mode: Mode, how: PasteOptions, row: u64
+) -> CaretEdits {
+    if words.is_empty() && mode != .VisualLine { return delete(b, areas) }
+    if mode == .VisualBlock && shape == .Characters && !words.contains("\n") {
+        // What fits on a line goes on each of them.
+        let all = [words.clone() for _ in areas]
+        let part = swap(b, areas, std.text.join(all, "\n"), .Block(0), mode, how, row)
+        // The caret goes to the last letter that came, as after a put without a block.
+        return CaretEdits {
+            caret: areas[0].lo + words.len() * how.count - (words.len() - before(words, words.len())), ..part
+        }
+    }
+    let first = areas[0].first(b)
+    let end = b.line_of(areas[areas.len() - 1].hi)
+    let rows = if shape is .Block(_) { std.bytes.count_byte(words, '\n') } else { 0 }
+    let to = std.num.min(std.num.max(end, first + rows) + 1, b.line_count() - 1)
+    let above = first.saturating_sub(1)
+    let base = b.line_start(above)
+    let old = b.slice(base, b.line_end(to))
+    let t = text.Buffer.of(old)
+    let local = [OperatorRange { lo: a.lo - base, hi: a.hi - base, is_linewise: a.is_linewise } for a in areas]
+    let cut = delete(t, local)
+    let was_last = areas[0].is_linewise && areas[0].last(b) + 1 == b.line_count() && first > 0
+    edit_all(mut t, cut.edits)
+    let all_gone = t.len() == 0 && old.len() == b.len()
+    let at = cut.caret
+    let part = if mode == .VisualLine {
+        let lines = if words.ends_with("\n") && shape == .Lines { words.clone() } else { "$words\n" }
+        put(t, at, lines, .Lines, PasteOptions { after: was_last, ..how })
+    } else if shape == .Lines && mode == .Visual {
+        let all = std.text.repeat(words, how.count)
+        CaretEdits { caret: at + 1, placement: .FirstNonblank, edits: [text.Edit { lo: at, hi: at, with: "\n$all" }] }
+    } else if shape == .Lines {
+        // Where a line lost its end, the lines come after it.
+        let line = b.line_of(areas[0].hi)
+        let at_end = areas[0].lo > b.line_start(line) && areas[0].hi > areas[0].lo && areas[0].hi == b.line_end(line)
+        let line = t.line_start(t.line_of(at) + (if how.after { row } else { 0 }))
+        put(t, line, words, shape, PasteOptions { after: how.after || at_end, ..how })
+    } else { put(t, at, words, shape, PasteOptions { after: false, ..how }) }
+    edit_all(mut t, part.edits)
+    let all = t.to_str()
+    // Every line went, and the empty one that stayed for them goes too.
+    let new: str = if all_gone { all.strip_suffix("\n") ?? all.clone() } else { all.clone() }
+    // Only what is different.
+    let least = std.num.min(old.len(), new.len())
+    let lo = old.floor_char_boundary(std.bytes.common_prefix_len(old, new))
+    let tail: u64 = 0
+    while tail < least - lo && old.byte(old.len() - tail - 1) == new.byte(new.len() - tail - 1) { tail += 1 }
+    while !old.is_char_boundary(old.len() - tail) { tail -= 1 }
+    let with = new[lo..new.len() - tail].clone()
+    let edits: Vec<text.Edit> = [text.Edit { lo: base + lo, hi: base + old.len() - tail, with }]
+    CaretEdits { edits: move edits, caret: base + part.caret, placement: part.placement }
+}
+priv fn edit_all(mut b: text.Buffer, edits: Vec<text.Edit>) {
+    let i = edits.len()
+    while i > 0 {
+        i -= 1
+        let _ = b.edit(edits[i].lo, edits[i].hi, edits[i].with)
+    }
+}
