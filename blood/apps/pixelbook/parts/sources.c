@@ -5,6 +5,8 @@
 
 // One after the other, each with a 0 after it.
 static const unsigned char all[] = {
+#embed "../sections/conversation/transcript_examples.blood"
+, 0,
 #embed "../sections/kit/status_and_labels/avatars.blood"
 , 0,
 #embed "../sections/kit/status_and_labels/badges.blood"
