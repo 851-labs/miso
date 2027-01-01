@@ -13,6 +13,13 @@ pub struct RepositoryWorld {
     pub upstream: Option<miso_text.protocol.project.UpstreamBranch> = .None
     /// Files on the disk that git ignores, and all in them.
     pub ignores: Vec<str> = []
+    /// The newest first. `add_commit` makes one.
+    pub commits: Vec<SampleCommit> = []
+    pub remotes: Vec<str> = ["origin"]
+    /// Paths and texts that went to the Trash.
+    pub trashed: Vec<(str, str)> = []
+    /// Why the next change fails.
+    pub write_error: Option<miso_text.protocol.source_control.WriteError> = .None
     /// What `read_status` answers instead of the status, such as `NoRepository`.
     pub answer: Option<miso_text.protocol.source_control.Event> = .None
     /// Responses wait until this is off again, as in a large repository.
@@ -26,7 +33,9 @@ pub struct RepositoryWorld {
 }
 /// A repository where these files are committed, and nothing has changed.
 pub fn RepositoryWorld.new(files: [(str, str)]) -> RepositoryWorld {
-    RepositoryWorld { head: .Some(tree(files)), index: tree(files), disk: tree(files) }
+    RepositoryWorld { head: .Some(tree(files)), index: tree(files), disk: tree(files), commits: [
+        sample_commit(0, "first", [], std.BTreeMap.new<str, str>(), tree(files))
+    ] }
 }
 /// A folder that is in no repository.
 pub fn RepositoryWorld.none() -> RepositoryWorld {
@@ -80,11 +89,14 @@ pub fn RepositoryWorld.status(w: RepositoryWorld) -> miso_text.protocol.source_c
         upstream: w.upstream.clone(), files, has_more
     }
 }
-priv fn RepositoryWorld.conflict_of(
+fn RepositoryWorld.conflict_of(
     w: RepositoryWorld, path: str
 ) -> Option<miso_text.protocol.source_control.Conflict> {
     let i = w.conflicts.find_index({ c => c.0 == path })?
     .Some(w.conflicts[i].1)
+}
+priv fn RepositoryWorld.last_message(w: RepositoryWorld) -> Option<str> {
+    if w.commits.is_empty() { .None } else { .Some(w.commits[0].commit.message.clone()) }
 }
 priv fn RepositoryWorld.is_ignored(w: RepositoryWorld, path: str) -> bool {
     w.ignores.any({ i => path == i || path.starts_with("$i/") })
@@ -98,6 +110,7 @@ priv fn RepositoryWorld.versions_event(
         let is_same = f.path == file.path && file.side is .Staged && file.old_path is .None
         if is_same && f.staged is .Some(.Renamed(old)) { file.old_path = .Some(old.clone()) }
     }
+    if file.side is .Commit(id) && file.old_path is .None { file.old_path = w.old_path_in_commit(id, file.path) }
     let versions = w.versions(file)
     .Versions { file: move file, versions }
 }
@@ -110,6 +123,7 @@ pub fn RepositoryWorld.versions(
             (w.head.clone() ?? std.BTreeMap.new<str, str>()).get_cloned(old), w.index.get_cloned(file.path)
         )
         .Unstaged => (w.index.get_cloned(old), w.disk.get_cloned(file.path))
+        .Commit(id) => w.texts_in_commit(id, file.path)
     }
     miso_text.protocol.source_control.FileVersions { before: version_of(before), after: version_of(after) }
 }
@@ -127,6 +141,12 @@ priv fn RepositoryWorld.request(
     let event: Option<miso_text.protocol.source_control.Event> = match body {
         .ReadStatus { .. } => .Some(w.answer.clone() ?? .Status(w.status()))
         .ReadVersions { file, .. } => .Some(w.answer.clone() ?? w.versions_event(file))
+        .ReadCommits { range, .. } => .Some(w.answer.clone() ?? w.commits_event(range))
+        .ReadCommitFiles { commit, .. } => .Some(w.answer.clone() ?? w.commit_files_event(commit))
+        .ReadLastMessage { .. } => .Some(w.answer.clone() ?? .LastMessage(w.last_message()))
+        .Stage { .. } | .Unstage { .. } | .Discard { .. } | .Commit { .. } | .Initialize { .. } | .Push { .. } => {
+            .Some(w.write(body))
+        }
         .Stop => .None
     }
     if event is .Some(event) {
@@ -139,13 +159,41 @@ priv fn RepositoryWorld.request(
 }
 
 pub layer RepositoryMock(held: view Mutex<RepositoryWorld>):
-    miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryInbox
+    miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryWriter,
+    miso_text.protocol.source_control.RepositoryInbox
 {
     fn read_status(root: str) -> core.RequestId {
         held.with { mut w => w.request(.ReadStatus { root: root.clone() }) }
     }
     fn read_versions(root: str, file: miso_text.protocol.source_control.FileSide) -> core.RequestId {
         held.with { mut w => w.request(.ReadVersions { root: root.clone(), file: file.clone() }) }
+    }
+    fn read_commits(root: str, range: miso_text.protocol.source_control.CommitRange) -> core.RequestId {
+        held.with { mut w => w.request(.ReadCommits { root: root.clone(), range: range.clone() }) }
+    }
+    fn read_commit_files(root: str, commit: str) -> core.RequestId {
+        held.with { mut w => w.request(.ReadCommitFiles { root: root.clone(), commit: commit.clone() }) }
+    }
+    fn read_last_message(root: str) -> core.RequestId {
+        held.with { mut w => w.request(.ReadLastMessage { root: root.clone() }) }
+    }
+    fn stage(root: str, files: miso_text.protocol.source_control.FileSet) -> core.RequestId {
+        held.with { mut w => w.request(.Stage { root: root.clone(), files: files.clone() }) }
+    }
+    fn unstage(root: str, files: miso_text.protocol.source_control.FileSet) -> core.RequestId {
+        held.with { mut w => w.request(.Unstage { root: root.clone(), files: files.clone() }) }
+    }
+    fn discard(root: str, paths: Vec<str>) -> core.RequestId {
+        held.with { mut w => w.request(.Discard { root: root.clone(), paths: paths.clone() }) }
+    }
+    fn commit(root: str, commit: miso_text.protocol.source_control.NewCommit) -> core.RequestId {
+        held.with { mut w => w.request(.Commit { root: root.clone(), commit: commit.clone() }) }
+    }
+    fn initialize(root: str) -> core.RequestId {
+        held.with { mut w => w.request(.Initialize { root: root.clone() }) }
+    }
+    fn push(root: str, target: miso_text.protocol.source_control.PushTarget) -> core.RequestId {
+        held.with { mut w => w.request(.Push { root: root.clone(), target }) }
     }
     fn stop() { held.with { mut w => let _ = w.request(.Stop) } }
     fn take_responses() -> Vec<miso_text.protocol.source_control.Response> {

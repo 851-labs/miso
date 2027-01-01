@@ -1,0 +1,65 @@
+/// Making a commit.
+namespace miso_text.server.source_control
+
+fn GitWriter.commit(
+    w: GitWriter, at: RepositoryPlace, commit: miso_text.protocol.source_control.NewCommit
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    if std.text.trim(commit.message).is_empty() { fail miso_text.protocol.source_control.WriteError.EmptyMessage }
+    let now = w.changed_files(at, false)?
+    // With `--all` git would take files in conflict for done.
+    if now.files.any({ f => f.conflict is .Some(_) }) {
+        fail miso_text.protocol.source_control.WriteError.HasConflicts
+    }
+    if commit.is_amend && now.commit is .None { fail miso_text.protocol.source_control.WriteError.NoCommit }
+    let has_staged = now.files.any({ f => f.staged is .Some(_) })
+    let takes_all = !has_staged && commit.takes_all_if_none_staged && !now.files.is_empty()
+    if !has_staged && !takes_all && !commit.is_amend && !w.is_merging(at) {
+        fail miso_text.protocol.source_control.WriteError.NothingToCommit
+    }
+    // A line that begins with "#" is a part of the message here.
+    let args: Vec<str> = ["commit", "--quiet", "--cleanup=whitespace", "--file=-"]
+    if commit.is_amend { args.push("--amend") }
+    if takes_all { args.push("--all") }
+    // Otherwise git makes up a name and an address from those of the Mac.
+    let overrides: Vec<safe_git.ConfigOverride> = [safe_git.ConfigOverride { key: "user.useConfigOnly", value: "true" }]
+    w.git.change_detached(
+        at.top, args, w.temp_folder, .KeepRunning, overrides: overrides, input: std.bytes.of_str(commit.message)
+    ) catch {
+        safe_git.live.GitError.Failed(said) => fail commit_error(said)
+        e => fail write_error(e)
+    }
+}
+/// A merge can have nothing of its own to commit, and is one all the same.
+priv fn GitWriter.is_merging(
+    w: GitWriter, at: RepositoryPlace
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    (try w.git.read(
+        at.top, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], timeout_ns: SHORT_TIMEOUT_NS, max_bytes: MAX_LINE_BYTES
+    )) is .Ok(_)
+}
+priv fn commit_error(said: str) -> miso_text.protocol.source_control.WriteError {
+    if is_locked(said) { return .Locked }
+    for words in ["Please tell me who you are", "auto-detection is disabled", "empty ident name"] {
+        if said.contains(words) { return .NoIdentity }
+    }
+    // A hook can take back what was staged.
+    for words in ["nothing to commit", "nothing added to commit", "no changes added to commit"] {
+        if said.contains(words) { return .NothingToCommit }
+    }
+    let text = safe_git.readable_output(said)
+    if said.contains("failed to write commit object") { return .SigningFailed(text) }
+    // Whatever git refuses by itself ends with such a line. Of a hook it says nothing.
+    if has_fatal_line(said) || said.contains("would make\nit empty") { .Git(text) } else { .HookRefused(text) }
+}
+fn has_fatal_line(said: str) -> bool { said.split("\n").any({ line => line.starts_with("fatal: ") }) }
+
+test "each reason why there is no commit is told from the others" {
+    let cases: Vec<(str, miso_text.protocol.source_control.WriteError)> = [
+        ("fatal: Unable to create '/p/.git/index.lock': File exists.", .Locked)
+        ("Author identity unknown\n\n*** Please tell me who you are.\n\nfatal: no email was given", .NoIdentity)
+        ("error: gpg failed\nfatal: failed to write commit object\n", .SigningFailed("error: gpg failed\nfatal: failed to write commit object"))
+        ("\x1b[31mlint\x1b[0m: 2 errors\n", .HookRefused("lint: 2 errors")), ("", .HookRefused(""))
+        ("fatal: You are in the middle of a merge -- cannot amend.\n", .Git("fatal: You are in the middle of a merge -- cannot amend."))
+    ]
+    for (said, reason) in cases { assert commit_error(said) == reason }
+}
