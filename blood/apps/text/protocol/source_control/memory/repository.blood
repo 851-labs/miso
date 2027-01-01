@@ -1,0 +1,236 @@
+/// A repository without a disk. The caller keeps the state between calls.
+namespace miso_text.protocol.source_control
+
+/// Its files as the last commit, the index and the disk have them. What differs between them is its status.
+pub struct RepositoryState {
+    /// The files of the last commit, by their paths. Nothing in a repository without one.
+    pub head: Option<std.BTreeMap<str, str>> = .None
+    pub index: std.BTreeMap<str, str>
+    pub disk: std.BTreeMap<str, str>
+    /// Files in conflict.
+    pub conflicts: Vec<(str, Conflict)> = []
+    pub branch: Option<str> = .Some("main")
+    /// The id of the last commit.
+    pub last_commit: str = "1a2b3c4d"
+    pub upstream: Option<miso_text.protocol.project.UpstreamBranch> = .None
+    /// Where the branch is pushed, if that is a fork.
+    pub push_branch: Option<miso_text.protocol.project.PushBranch> = .None
+    /// A merge waits for its commit.
+    pub is_merging: bool = false
+    /// Files on the disk that git ignores, and all in them.
+    pub ignores: Vec<str> = []
+    /// What a file with this text shows as, such as an image.
+    pub contents: std.BTreeMap<str, FileContent> =
+        std.BTreeMap.new<str, FileContent>()
+    /// The newest first. `add_commit` makes one.
+    pub commits: Vec<MemoryCommit> = []
+    pub remotes: Vec<str> = ["origin"]
+    /// Those that aren't checked out here.
+    pub branches: Vec<MemoryBranch> = []
+    /// The newest first.
+    pub stashes: Vec<MemoryStash> = []
+    /// Paths and texts that went to the Trash.
+    pub trashed: Vec<(str, str)> = []
+    /// Why the next change fails.
+    pub write_error: Option<WriteError> = .None
+    /// What `read_status` answers instead of the status, such as `NoRepository`.
+    pub answer: Option<Event> = .None
+    /// Responses wait until this is off again, as in a large repository.
+    pub is_busy: bool = false
+    /// All that was asked for.
+    pub requests: Vec<RequestBody> = []
+    priv request_ids: core.RequestIds = core.RequestIds.new()
+    priv responses: Vec<(
+        RequestBody, Response
+    )> = []
+}
+/// A repository where these files are committed, and nothing has changed.
+pub fn RepositoryState.new(files: [(str, str)]) -> RepositoryState {
+    RepositoryState { head: .Some(file_tree(files)), index: file_tree(files), disk: file_tree(files), commits: [
+        memory_commit(0, "first", [], std.BTreeMap.new<str, str>(), file_tree(files))
+    ] }
+}
+/// A folder that is in no repository.
+pub fn RepositoryState.none() -> RepositoryState {
+    RepositoryState { answer: .Some(.NoRepository), ..RepositoryState.new([]) }
+}
+pub fn file_tree(files: [(str, str)]) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    for (path, text) in files { out.insert(path.clone(), text.clone()) }
+    move out
+}
+/// All files on the disk at once, as another program writes them.
+pub fn RepositoryState.set_disk(mut w: RepositoryState, files: [(str, str)]) { w.disk = file_tree(files) }
+
+pub fn RepositoryState.status(w: RepositoryState) -> Status {
+    let nothing = std.BTreeMap.new<str, str>()
+    let head = w.head.clone() ?? nothing
+    let paths = std.BTreeSet.new<str>()
+    for path in head.keys_cloned() { paths.insert(path.clone()) }
+    for path in w.index.keys_cloned() { paths.insert(path.clone()) }
+    let files: Vec<ChangedFile> = []
+    // Git takes a file with the same text for one that was renamed.
+    let all = paths.to_vec_cloned()
+    let gone = [p.clone() for p in all if head.contains(p) && !w.index.contains(p)]
+    for path in all {
+        if w.conflict_of(path) is .Some(conflict) {
+            files.push(ChangedFile { path: path.clone(), conflict: .Some(conflict) })
+            continue
+        }
+        let (old, indexed, now) = (head.get_cloned(path), w.index.get_cloned(path), w.disk.get_cloned(path))
+        let staged: Option<Change> = if old is .None && indexed is .Some(text) {
+            let at = gone.find_index({ g => head.get_cloned(g) == .Some(text.clone()) })
+            if at is .Some(i) { .Some(.Renamed(gone.remove(i) ?? "")) } else { .Some(.Added) }
+        } else if old is .Some(_) && indexed is .None { .Some(.Deleted) } else if old != indexed { .Some(.Modified) }
+            else { .None }
+        let unstaged: Option<Change> = if indexed is .None || indexed == now { .None }
+            else if now is .None { .Some(.Deleted) } else { .Some(.Modified) }
+        if staged is .None && unstaged is .None { continue }
+        files.push(ChangedFile { path: path.clone(), staged, unstaged })
+    }
+    let renamed: Vec<str> = []
+    for f in files { if f.staged is .Some(.Renamed(old)) { renamed.push(old.clone()) } }
+    files.retain { f => !(f.staged is .Some(.Deleted) && renamed.contains(f.path)) }
+    for path in w.disk.keys_cloned() {
+        if w.index.contains(path) || w.is_ignored(path) || w.conflict_of(path) is .Some(_) { continue }
+        files.push(ChangedFile { path: path.clone(), unstaged: .Some(.Untracked) })
+    }
+    let has_more = files.len() > MAX_CHANGED_FILES
+    files.truncate(MAX_CHANGED_FILES)
+    Status {
+        branch: w.branch.clone(), commit: if w.head is .Some(_) { .Some(w.last_commit.clone()) } else { .None }
+        upstream: w.upstream.clone(), files, has_more, is_merging: w.is_merging
+    }
+}
+fn RepositoryState.conflict_of(
+    w: RepositoryState, path: str
+) -> Option<Conflict> {
+    let i = w.conflicts.find_index({ c => c.0 == path })?
+    .Some(w.conflicts[i].1)
+}
+priv fn RepositoryState.last_message(w: RepositoryState) -> Option<str> {
+    if w.commits.is_empty() { .None } else { .Some(w.commits[0].commit.message.clone()) }
+}
+fn RepositoryState.is_ignored(w: RepositoryState, path: str) -> bool {
+    w.ignores.any({ i => path == i || path.starts_with("$i/") })
+}
+/// A staged file that was renamed has its old path in there.
+priv fn RepositoryState.versions_event(
+    w: RepositoryState, file: FileSide
+) -> Event {
+    let file = file.clone()
+    for f in w.status().files {
+        let is_same = f.path == file.path && file.side is .Staged && file.old_path is .None
+        if is_same && f.staged is .Some(.Renamed(old)) { file.old_path = .Some(old.clone()) }
+    }
+    if file.side is .Commit(id) && file.old_path is .None { file.old_path = w.old_path_in_commit(id, file.path) }
+    let versions = w.versions(file)
+    .Versions { file: move file, versions }
+}
+pub fn RepositoryState.versions(
+    w: RepositoryState, file: FileSide
+) -> FileVersions {
+    let old = file.old_path ?? file.path
+    let (before, after) = match file.side {
+        .Staged => (
+            (w.head.clone() ?? std.BTreeMap.new<str, str>()).get_cloned(old), w.index.get_cloned(file.path)
+        )
+        .Unstaged => (w.index.get_cloned(old), w.disk.get_cloned(file.path))
+        .Commit(id) => w.texts_in_commit(id, file.path)
+    }
+    FileVersions { before: w.version_of(before), after: w.version_of(after) }
+}
+priv fn RepositoryState.version_of(
+    w: RepositoryState, text: Option<str>
+) -> FileVersion {
+    FileVersion {
+        content: if text is .Some(words) { w.contents.get_cloned(words) ?? .Text(words.clone()) } else { .Missing }
+    }
+}
+priv fn RepositoryState.request(
+    mut w: RepositoryState, move body: RequestBody
+) -> core.RequestId {
+    let request_id = w.request_ids.next()
+    w.responses.retain { r => !body.replaces(r.0) }
+    let event: Option<Event> = match body {
+        .ReadStatus { .. } => .Some(w.answer.clone() ?? .Status(w.status()))
+        .ReadVersions { file, .. } => .Some(w.answer.clone() ?? w.versions_event(file))
+        .ReadCommits { range, .. } => .Some(w.answer.clone() ?? w.commits_event(range))
+        .ReadCommitFiles { commit, .. } => .Some(w.answer.clone() ?? w.commit_files_event(commit))
+        .ReadLastMessage { .. } => .Some(w.answer.clone() ?? .LastMessage(w.last_message()))
+        .ReadBranches { .. } => .Some(w.answer.clone() ?? .Branches(w.branch_list()))
+        .ReadStashes { .. } => .Some(w.answer.clone() ?? .Stashes(w.stash_list()))
+        .Stage { .. } | .Unstage { .. } | .Discard { .. } | .ChangeLines { .. } | .Commit { .. } | .Initialize { .. }
+        | .Push { .. } | .ChangeBranch { .. } | .Fetch { .. } | .ChangeStash { .. } => .Some(w.write(body))
+        // Here a write is over at once.
+        .StopWrite { .. } | .Stop => .None
+    }
+    if event is .Some(event) {
+        w.responses.push((
+            body.clone(), Response { request_id, event: event.clone() }
+        ))
+    }
+    w.requests.push(move body)
+    request_id
+}
+
+pub layer InMemoryRepository(state: view Mutex<RepositoryState>): RepositoryReader, RepositoryWriter, RepositoryInbox {
+    fn read_status(root: str) -> core.RequestId {
+        state.with { mut w => w.request(.ReadStatus { root: root.clone() }) }
+    }
+    fn read_versions(root: str, file: FileSide) -> core.RequestId {
+        state.with { mut w => w.request(.ReadVersions { root: root.clone(), file: file.clone() }) }
+    }
+    fn read_commits(root: str, range: CommitRange) -> core.RequestId {
+        state.with { mut w => w.request(.ReadCommits { root: root.clone(), range: range.clone() }) }
+    }
+    fn read_commit_files(root: str, commit: str) -> core.RequestId {
+        state.with { mut w => w.request(.ReadCommitFiles { root: root.clone(), commit: commit.clone() }) }
+    }
+    fn read_last_message(root: str) -> core.RequestId {
+        state.with { mut w => w.request(.ReadLastMessage { root: root.clone() }) }
+    }
+    fn read_branches(root: str) -> core.RequestId {
+        state.with { mut w => w.request(.ReadBranches { root: root.clone() }) }
+    }
+    fn read_stashes(root: str) -> core.RequestId {
+        state.with { mut w => w.request(.ReadStashes { root: root.clone() }) }
+    }
+    fn stage(root: str, files: FileSet) -> core.RequestId {
+        state.with { mut w => w.request(.Stage { root: root.clone(), files: files.clone() }) }
+    }
+    fn unstage(root: str, files: FileSet) -> core.RequestId {
+        state.with { mut w => w.request(.Unstage { root: root.clone(), files: files.clone() }) }
+    }
+    fn discard(root: str, paths: Vec<str>) -> core.RequestId {
+        state.with { mut w => w.request(.Discard { root: root.clone(), paths: paths.clone() }) }
+    }
+    fn change_lines(root: str, change: LineChange) -> core.RequestId {
+        state.with { mut w => w.request(.ChangeLines { root: root.clone(), change: change.clone() }) }
+    }
+    fn commit(root: str, commit: NewCommit) -> core.RequestId {
+        state.with { mut w => w.request(.Commit { root: root.clone(), commit: commit.clone() }) }
+    }
+    fn initialize(root: str) -> core.RequestId {
+        state.with { mut w => w.request(.Initialize { root: root.clone() }) }
+    }
+    fn push(root: str, branch: str, target: PushTarget) -> core.RequestId {
+        state.with { mut w => w.request(.Push { root: root.clone(), branch: branch.clone(), target: target.clone() }) }
+    }
+    fn change_branch(root: str, change: BranchChange) -> core.RequestId {
+        state.with { mut w => w.request(.ChangeBranch { root: root.clone(), change: change.clone() }) }
+    }
+    fn fetch(root: str, is_automatic: bool) -> core.RequestId {
+        state.with { mut w => w.request(.Fetch { root: root.clone(), is_automatic }) }
+    }
+    fn change_stash(root: str, change: StashChange) -> core.RequestId {
+        state.with { mut w => w.request(.ChangeStash { root: root.clone(), change: change.clone() }) }
+    }
+    fn stop_write(write_id: core.RequestId) { state.with { mut w => let _ = w.request(.StopWrite { write_id }) } }
+    fn stop() { state.with { mut w => let _ = w.request(.Stop) } }
+    fn take_responses() -> Vec<Response> {
+        state.with { mut w =>
+            if w.is_busy { [] } else { [r.1.clone() for r in std.mem.replace(mut w.responses, [])] }
+        }
+    }
+}
