@@ -1,0 +1,151 @@
+/// Turns of an agent of which only the protocol is known. It is a small script that answers as Kimi Code does by its
+/// documentation, so no agent runs here.
+namespace miso_code.server.turns
+
+/// It keeps its sessions in `AGENT_HOME`, and answers with `NAME`, how it was started and what it heard before.
+priv const SCRIPT: str = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+options() {
+    printf '%s' '"configOptions":[{"id":"mode","category":"mode","type":"select","currentValue":"'"$mode"'","options":[{"value":"default","name":"Default"},{"value":"yolo","name":"YOLO"}]},{"id":"model","category":"model","type":"select","currentValue":"k3","options":[{"value":"k3","name":"Kimi K3"},{"value":"k3-fast","name":"Kimi K3 Fast"}]}]'
+}
+words() {
+    say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'"$session"'","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'"$1"'"}}}}'
+}
+ended() { say '{"jsonrpc":"2.0","id":'"$prompt"',"result":{"stopReason":"'"$1"'"}}'; }
+mode=default
+mkdir -p "$AGENT_HOME"
+while read -r line; do
+    id=${line#*'"id":'}; id=${id%%[,\}]*}
+    session_file="$AGENT_HOME/the-only-session"
+    case "$line" in
+    *'"method":"initialize"'*)
+        say '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":1,"agentInfo":{"name":"kimi-code","version":"2"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"delete":{},"list":{}}},"authMethods":[{"id":"login"}]}}' ;;
+    *'"method":"session/new"'*)
+        if [ -e "$AGENT_HOME/signed-out" ]; then
+            say '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32000,"message":"Authentication required"}}'
+        else
+            session=the-only-session; : > "$session_file"
+            say '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"the-only-session",'"$(options)"'}}'
+        fi ;;
+    *'"method":"session/resume"'*)
+        session=the-only-session
+        say '{"jsonrpc":"2.0","id":'"$id"',"result":{'"$(options)"'}}' ;;
+    *'"method":"session/set_config_option"'*)
+        mode=yolo
+        say '{"jsonrpc":"2.0","id":'"$id"',"result":{'"$(options)"'}}' ;;
+    *'"method":"session/delete"'*)
+        rm "$session_file"
+        say '{"jsonrpc":"2.0","id":'"$id"',"result":{}}' ;;
+    *'"method":"session/prompt"'*)
+        prompt=$id
+        echo turn >> "$session_file"
+        case "$line" in
+        *Wait*) touch "$AGENT_HOME/waits" ;;
+        *Ask*) say '{"jsonrpc":"2.0","id":"ask-1","method":"session/request_permission","params":{"sessionId":"the-only-session","toolCall":{"toolCallId":"c","kind":"execute","title":"ls","rawInput":{"command":"ls"}},"options":[{"optionId":"no","name":"No","kind":"reject_once"},{"optionId":"once","name":"Yes","kind":"allow_once"}]}}' ;;
+        *) words "$NAME $* in $mode, turn $(wc -l < "$session_file" | tr -d ' ')."; ended end_turn ;;
+        esac ;;
+    *'"method":"session/cancel"'*) ended cancelled ;;
+    *'"id":"ask-1"'*)
+        case "$line" in *'"once"'*) words "It was allowed." ;; *) words "It was refused." ;; esac
+        ended end_turn ;;
+    esac
+done
+"#
+priv fn scripted_agent(
+    root: str, id: miso_code.shared.conversation.AcpAgentId, title: str
+) -> miso_code.shared.conversation.InstalledHarness {
+    miso_code.shared.conversation.InstalledHarness {
+        harness: .Acp(id), program: .Some("$root/agent"), agent: .Some(miso_code.shared.conversation.AcpAgent {
+            id, title: title.clone(), program: "$root/agent", args: ["as", title.clone()]
+            env: ["AGENT_HOME=$root/$title", "NAME=$title"]
+        })
+    }
+}
+priv fn story_with(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, harness: miso_code.shared.conversation.Harness
+) -> Vec<str> {
+    server.with { r =>
+        for c in r.chats() {
+            if c.harness == harness && r.stored_chat(c.id) is .Some(kept) { return story(kept) }
+        }
+        []
+    }
+}
+
+@tag("live") test "an agent of which only the protocol is known answers, stops, goes on in a new program and is deleted" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        private_files.ensure_private_folder("$root/work")?
+        private_files.replace("$root/agent", SCRIPT, 0o700)?
+        let env = ["PATH=/usr/bin:/bin", "NAME=nobody", "HOME=$root"]
+        let (kimi, mine) = (
+            scripted_agent(root, miso_code.shared.conversation.KIMI_CODE, "Kimi"),
+            scripted_agent(root, .{ number: 100 }, "Mine")
+        )
+        let (first, second, other, signed_out): (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [])
+        scope {
+            // One for each program that is open.
+            let supervisor_1 = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisor_1)
+            let supervisor_2 = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisor_2)
+            first = serve_agent(root, env, [kimi.clone(), mine.clone()]) { server =>
+                start(server, kimi.harness, root, "Hello")
+                let _ = told_story(server, "turn 1.")
+                ask(server, 2, "Ask me", false)
+                let _ = told_story(server, "allowed.")
+                ask(server, 3, "Wait", false)
+                let _ = wait_until({ => (try std.sys.Fs.stat("$root/Kimi/waits")) is .Ok(_) })
+                if (try kept_of(server)) is .Ok(k) {
+                    miso_code.server.state.handle_request(server, 0, asked(4, .Stop(k.chat.id.clone())))
+                }
+                let _ = wait_until({ => (try kept_of(server)) is .Ok(k) && k.chat.status is .Idle })
+                let out = story_with(server, kimi.harness)
+                // Both have the same program file, and work at the same time.
+                start(server, mine.harness, root, "Hello")
+                let _ = wait_until({ => story_with(server, mine.harness).len() == 2 })
+                other = story_with(server, mine.harness)
+                if miso_code.server.state.take_unsaved_acp_agents(server) is .Some(all) {
+                    for s in all.models { out.push("${s.id.text()}: ${s.list.models.len()} models") }
+                }
+                out
+            }
+            let kept = miso_code.server.storage.load_chats(root)
+            assert kept.len() == 2
+            second = serve_agent(root, env, [kimi.clone(), mine.clone()]) { server =>
+                let chat = server.with { r => r.chats().find({ c => c.harness == kimi.harness }) }
+                if chat is .Some(c) { miso_code.server.state.handle_request(server, 0, more(c, "And now")) }
+                let _ = wait_until({ => story_with(server, kimi.harness).any({ line => line.ends_with("turn 4.") }) })
+                story_with(server, kimi.harness)
+            }
+            std.sys.write_text("$root/Mine/signed-out", "")?
+            private_files.ensure_private_folder("$root/other")?
+            private_files.ensure_private_folder("$root/other/work")?
+            signed_out = serve_agent("$root/other", env, [mine.clone()]) { server =>
+                start(server, mine.harness, "$root/other", "Hello")
+                let _ = wait_until({ => (try kept_of(server)) is .Ok(k) && k.chat.status is .Failed })
+                failure_texts(server)
+            }
+        }
+        let early = [
+            "> Hello", "Kimi as Kimi in yolo, turn 1.", "> Ask me", "It was allowed.", "> Wait"
+        ]
+        assert first[..5] == early[..]
+        assert first[first.len() - 2..] == ["kimi-code: 2 models", "agent-100: 2 models"]
+        assert other == ["> Hello", "Mine as Mine in default, turn 1."]
+        assert second[second.len() - 2..] == ["> And now", "Kimi as Kimi in yolo, turn 4."]
+        assert signed_out == ["Mine isn’t signed in."]
+        let session = miso_code.server.harness.AgentSession { harness: kimi.harness, id: "the-only-session" }
+        assert std.sys.Fs.stat("$root/Kimi/the-only-session")?.len > 0
+        let agents: Vec<miso_code.shared.conversation.AcpAgent> = [kimi.agent ?? return, mine.agent ?? return]
+        miso_code.server.agent_sessions.delete_sessions(root, [(session, "$root/agent")], env, root, agents) { _ => "" }
+        assert (try std.sys.Fs.stat("$root/Kimi/the-only-session")) is .Err(_)
+        assert std.sys.Fs.stat("$root/Mine/the-only-session")?.len > 0
+        assert miso_code.server.agent_sessions.pending_sessions(root).is_empty()
+    }
+}
