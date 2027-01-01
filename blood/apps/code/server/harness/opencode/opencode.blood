@@ -28,6 +28,8 @@ pub struct Adapter {
     priv text: str
     /// The message only asks it to sum up the session.
     priv is_compaction: bool
+    /// How much the model can read, or 0 if nobody knows.
+    priv context_tokens: u64
     /// The body of the call that says it, as JSON.
     priv prompt: str
     priv has_begun: bool = false
@@ -73,6 +75,7 @@ pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter 
         text: request.prompt_text(), prompt: prompt_body(request, message_id, ""), message_id
         has_begun: request.is_own_turn
         is_compaction: miso_code.protocol.chats.is_compact_command(request.text)
+        context_tokens: request.context_tokens
         questions: miso_code.server.harness.io.OpenQuestions.new(request)
     }
 }
@@ -150,6 +153,10 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
             path: "$SESSIONS_PATH/$session/permission/${miso_code.server.harness.io.text_at(data, "id")}/reply"
             body: "{\"decision\":\"once\"}", is_optional: true
         })
+        "mcp.status.changed" => {
+            let folder = miso_code.server.harness.io.text_at(n, "location/directory")
+            if folder.is_empty() || folder == t.folder { t.request_mcp_servers(mut w) }
+        }
         "form.created" => t.read_form(n, data, mut w)
         "form.replied" | "form.cancelled" => t.questions.remove(miso_code.server.harness.io.text_at(data, "id"), mut w)
         // `SubagentReader` hears what its subagents do.
@@ -169,10 +176,14 @@ fn Adapter.is_known_session(t: Adapter, session: str) -> bool {
 priv fn Adapter.read_job(mut t: Adapter, data: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput) {
     let id = miso_code.server.harness.io.text_at(data, "info/id")
     if id.is_empty() || !t.is_known_session(miso_code.server.harness.io.text_at(data, "info/sessionID")) { return }
-    let is_running = miso_code.server.harness.io.text_at(data, "info/status") == "running"
+    let status = miso_code.server.harness.io.text_at(data, "info/status")
+    let is_running = status == "running"
     let known = t.background_tasks.find_index({ b => b.id == id })
     if is_running == (known is .Some(_)) { return }
-    if known is .Some(i) { let _ = t.background_tasks.try_remove(i) } else {
+    if known is .Some(i) {
+        let _ = t.background_tasks.try_remove(i)
+        if status is "completed" | "error" { w.task_results.push(.{ task: id.clone(), has_failed: status == "error" }) }
+    } else {
         let .Some(info) = data.get("info") else { return }
         t.background_tasks.push(background_task(info))
     }
@@ -274,7 +285,9 @@ pub fn Adapter.read_http_response(
     mut t: Adapter, request: miso_code.server.harness.io.HttpRequest, n: std.json.DocNode
 ) -> miso_code.server.harness.io.HarnessOutput {
     let w = miso_code.server.harness.io.HarnessOutput {}
-    if request.path.ends_with("/prompt") {
+    if request.path.starts_with(MCP_SERVERS_PATH) {
+        if n.get("data") is .Some(data) { w.mcp_changes.push(.Replace(mcp_servers(data))) }
+    } else if request.path.ends_with("/prompt") {
         // One that was given on the way is the last one only once it is read, see
         // `miso_code.server.harness.Adapter.check_steer_messages`.
         if !request.body.ends_with("$STEER_FIELD}") {
@@ -333,10 +346,35 @@ pub fn Adapter.interrupt(t: Adapter, unread: [str]) -> miso_code.server.harness.
 }
 priv fn Adapter.send_prompt(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
     t.has_begun = true
+    t.request_prompt(mut w)
+    t.request_mcp_servers(mut w)
+}
+priv fn Adapter.request_prompt(t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
     if t.is_compaction {
         return w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/compact", "{\"id\":\"${t.message_id}\"}")
     }
     w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/prompt", t.prompt)
+}
+/// It starts them for each folder when it first works there, and says then that they changed.
+priv const MCP_SERVERS_PATH: str = "/api/mcp"
+priv fn Adapter.request_mcp_servers(t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    let place = "location%5Bdirectory%5D=${percent_encoded(t.folder, "-._~/")}"
+    w.http_requests.push(miso_code.server.harness.io.HttpRequest {
+        method: "GET", path: "$MCP_SERVERS_PATH?$place", is_optional: true
+    })
+}
+priv fn mcp_servers(data: std.json.DocNode) -> Vec<miso_code.protocol.chats.McpServer> {
+    let out: Vec<miso_code.protocol.chats.McpServer> = []
+    let all = data.elems()
+    while all.next(data) is .Some(server) {
+        let state: miso_code.protocol.chats.McpServerState =
+            match miso_code.server.harness.io.text_at(server, "status/status") {
+                "connected" => .Connected, "pending" => .Connecting, "needs_auth" => .NeedsSignIn
+                "disabled" => .Disabled, "failed" => .Failed, _ => continue
+            }
+        out.push(.{ name: miso_code.server.harness.io.text_at(server, "name"), state })
+    }
+    out
 }
 /// A model has the name of its provider before its own. Its efforts are variants of it, so they need its name.
 priv fn Adapter.model_param(t: Adapter) -> str {
