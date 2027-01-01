@@ -24,6 +24,7 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b headers                  # write the headers that C and Metal share with Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
 ./b tree text                # what each package of an app is, or of all apps without a name
+./b check-push apps/text/client/breadcrumbs  # the types, the style and these tests in one go, as before a push
 ./b ship "Title"             # check your commits, and bring them to main as one pull request
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
@@ -44,11 +45,22 @@ A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` an
 
 `./b sanitize` runs the tests of each folder with C in it under each sanitizer, one after the other. Of the engine it runs the test files that build small Mac programs, and checks those programs. Run it with the folder or the test file after a change to its C, and as a whole before a release. A failure leaves its whole output in `build`. Tests on virtual time can’t run this way, and it says how many.
 
-`./b style` checks the rules at the start of `tools/style/main.blood`: long lines, open names, who uses whom, whether what these documents name exists, and more. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. It keeps what the compiler said in `build/compiler-answers` until some code changes, so a second run takes a second or two. `./b test tools/style` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example in `tools/style/bad_tests.blood`, and something close to it that is fine in `tools/style/good_tests.blood`. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
+`./b style` checks the rules at the start of `tools/style/main.blood`: long lines, open names, who uses whom, whether what these documents name exists, and more. `--text` leaves out the few that need the compiler, and takes a second. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. It keeps what the compiler said in `build/compiler-answers` until some code changes, so a second run takes a second or two. `./b test tools/style` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example in `tools/style/bad_tests.blood`, and something close to it that is fine in `tools/style/good_tests.blood`. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
+
+## While you work on a part
+
+```sh
+./b check                                          # after each change
+./b test apps/text/features/search                 # all of a feature: its client, its server and what they share
+./b test apps/code/client/queue                    # a part of an app that is no feature
+./b test apps/text/client/tests/search_tests.blood  # how it goes on in the whole window, once before you ship
+```
+
+The folder of a feature is the one command for it, and its README names the files of its window tests. Those are apart because they cost more: before the first one runs, Blood builds the code of the whole window again, some seconds also for a single test, and nearly all of them run each time. So ask for a decision in a test without a window, beside the code, and keep one in the window for how it is wired. When such a test is slow, `--slowest 10` names it. It is mostly waiting: `TestWindow.skip_ms` lets time go by in large steps where no test looks at the motion.
 
 ## Test folders
 
-In a checkout with several worktrees, `./b check`, `./b style` and ordinary tests don’t run in the worktree but in a few checkouts that all of them share, the test folders in `~/Library/Caches/miso-tests`. They stay where they are, so what one worktree has compiled and tested is there for the next, also for a new one. The check before a push uses them too. The program is `tools/test_folders`.
+In a checkout with several worktrees, `./b check`, `./b style`, `./b check-push` and ordinary tests don’t run in the worktree but in a few checkouts that all of them share, the test folders in `~/Library/Caches/miso-tests`. They stay where they are, so what one worktree has compiled and tested is there for the next, also for a new one. The check before a push uses them too. The program is `tools/test_folders`.
 
 A run takes a snapshot of the worktree as it is, also with what isn’t committed but without what git ignores, and changes nothing in the worktree. Then it takes a free folder, the one that this worktree had last if it can, and gives it the files of the snapshot and no others. Output, paths and exit code are as if it ran in the worktree. The first line, on stderr, says where it runs. Control-C ends it there too.
 
@@ -68,7 +80,7 @@ When it doesn’t answer within a few seconds or breaks off, a line says so and 
 
 Main takes only pull requests. `./b ship` makes one of the commits of your worktree, merges it as one commit, and puts the worktree on the new main. Without a title it takes the one of your only commit. `--no-merge` leaves the pull request open for somebody to look at. Every push is refused in which files are again as main had them before, because then a merge has thrown away the work of others. `--reverts` is for whoever means that.
 
-GitHub runs no checks. The hook `.githooks/pre-push` runs them here before every push: `./b check`, `./b style`, and the tests in the folders of the changed files. A change of more than 40 files runs no tests, so run those of its packages first. Any command of `./b` tells git where the hook is.
+GitHub runs no checks. The hook `.githooks/pre-push` runs them here before every push: `./b check-push` with the tests in the folders of the changed files. That is `./b style --text`, `./b check`, and then `./b style` beside the tests, all in one test folder, because there the later ones find what the first has compiled. What fails first ends it. A change of more than 40 files runs no tests, so run those of its packages first. Any command of `./b` tells git where the hook is.
 
 Main can move on while you work. Don’t rebase and don’t test again for that: only a change of the same lines stops a merge, and then `./b ship` says what to do. Lines that two add to the same changelog are no conflict. What git can’t see, such as a call of a function that somebody renamed, shows when `./b ship` checks main after the merge. Whoever sees that main is broken corrects it at once.
 

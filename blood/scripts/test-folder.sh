@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs a command of b in a checkout that all worktrees share, here or on another Mac: see tools/test_folders.
-# Usage: scripts/test-folder.sh check|style|test [words]
+# Usage: scripts/test-folder.sh check|style|test|check-push [words]
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 # A checkout without other worktrees has nobody to share with.
