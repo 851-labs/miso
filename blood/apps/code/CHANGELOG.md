@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- When a turn fails, the chat shows all of the reason and of what you can do about it, where a long one was cut off after a line. So do the chats of subagents, and long notes among the steps of a turn. Only what goes on for more than eight lines ends there; point at it to read the rest.
+- “Retry” is there once under a turn that failed, and not where it would only fail again. While a harness waits for its update, “Cancel” isn’t the blue button any more, and a subagent that was stopped has no warning sign.
 - Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
 - Fixed: lists, numbers, quotes, lines and code in a thought, and in what an agent writes between its steps, showed as bare words. Now they look as in an answer, and code has its buttons.
 - Fixed: a table, code, an image or a file inside a list or a quote began at the left edge, lost its bullet or cut off the bar of the quote. Now all of them stand where the words around them do, files no longer touch each other, and long numbers such as “100.” no longer touch their words. A list with empty lines between its items has space between them.
