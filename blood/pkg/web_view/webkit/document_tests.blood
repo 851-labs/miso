@@ -1,0 +1,111 @@
+/// What a document may do in WebKit, without a window: its files, its links, its storage, and where it is scrolled to.
+namespace web_view.webkit
+
+priv fn show(page: u64, html: str, path: str, folder: str) needs { Native } {
+    Native.show_document(page, std.bytes.of_str(html), std.bytes.of_str(path), std.bytes.of_str(folder))
+}
+/// Waits until the page has this title, and gives the one that it has.
+priv fn title_of(page: u64, title: str) -> str needs { Native, std.sys.Clock } {
+    wait_for(page, { n => n.title == title && !n.is_loading }).title
+}
+/// A page that loads each of these scripts, and whose title says "+" for one that came and "-" for the others.
+priv fn script_page(sources: [str]) -> str {
+    let list = std.json.encode([s.clone() for s in sources])
+    "<script>const out = []; (async () => { for (const src of $list) out.push(await new Promise(done => {
+        const s = document.createElement('script'); s.src = src
+        s.onload = () => done('+'); s.onerror = () => done('-'); document.head.append(s)
+    })); document.title = out.join('') })()</script>"
+}
+priv fn write(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str("window.a = 1"))?
+}
+
+@tag("live") test "a document gets the files of its folder and nothing else of this Mac" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-document")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        for name in ["w/docs/a.js", "w/top.js", "w/.hidden.js", "w/.git/a.js", "w2/secret.js", "secret.js"] {
+            write("$top/$name")?
+        }
+        std.sys.Fs.symlink("$top/secret.js", "$top/w/docs/link.js")?
+        std.sys.Fs.symlink("$top/w2", "$top/w/docs/folder")?
+        std.sys.Fs.symlink("$top/w/top.js", "$top/w/docs/inside.js")?
+        let page = Native.create_document()
+        defer Native.close(page)
+        let html = script_page([
+            "a.js", "../top.js", "/top.js", "inside.js"
+            "missing.js", "link.js", "folder/secret.js", "../.hidden.js", "../.git/a.js", "../../secret.js"
+            "%2e%2e/%2e%2e/secret.js", "..%2f..%2fsecret.js", "file://$top/w/top.js", "/$top/secret.js"
+        ])
+        show(page, html, "$top/w/docs/page.html", "$top/w")
+        assert title_of(page, "++++----------") == "++++----------"
+        // One of another computer has no folder, though there is one with its path here.
+        show(page, script_page(["a.js", "../top.js", "miso-preview://project/top.js"]), "$top/w/docs/page.html", "")
+        assert title_of(page, "---") == "---"
+    }
+}
+@tag("live") test "a script of a document can't fetch the files, and its storage is gone with the page" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-document")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        write("$top/a.js")?
+        let html = "<script>fetch('a.js').then(() => 'read', () => 'refused').then(said => {
+            document.title = said + ' ' + localStorage.getItem('a'); localStorage.setItem('a', 'kept')
+        })</script>"
+        for _ in 0..2 {
+            let page = Native.create_document()
+            defer Native.close(page)
+            show(page, html, "$top/page.html", "$top")
+            assert title_of(page, "refused null") == "refused null"
+        }
+    }
+}
+@tag("live") test "a document never leaves its text, and tells of a link only once for each click" {
+    provide { Native, std.sys.Host } {
+        let page = Native.create_document()
+        defer Native.close(page)
+        let links: Vec<str> = []
+        for (href, told) in [
+            ("https://example.com/a", "https://example.com/a"), ("../b.html#part", "/w/b.html"), ("file:///etc/hosts", "")
+            ("../../etc/hosts", "/w/etc/hosts"), ("javascript:void(0)", ""), ("mailto:a@example.com", "")
+        ] {
+            for target in ["", "target=_blank"] {
+                show(page, "<title>$href$target</title><a href='$href' $target style='position: fixed; inset: 0'>x</a><script>
+                    setInterval(() => document.querySelector('a').click(), 20)
+                    setTimeout(() => location = 'https://example.com/left', 50)</script>", "/w/docs/page.html", "/w")
+                let _ = title_of(page, "$href$target")
+                Native.run_loop(200)
+                assert read_news(1, page, .None).opened.is_empty()
+                Native.click(page, 100.0, 100.0)
+                let until = std.sys.Clock.now() + 500_000_000
+                links.clear()
+                while std.sys.Clock.now() < until {
+                    Native.run_loop(ROUND_MS)
+                    for link in read_news(1, page, .None).opened { links.push(link.clone()) }
+                }
+                assert links == (if told.is_empty() { [] } else { [told.clone()] })
+                let news = read_news(1, page, .None)
+                assert news.title == "$href$target" && news.url.starts_with("miso-preview:") && news.failure is .None
+            }
+        }
+    }
+}
+@tag("live") test "a newer text stays where the old one was scrolled to, and another file begins at its top" {
+    provide { Native, std.sys.Host } {
+        let page = Native.create_document()
+        defer Native.close(page)
+        let html = "<body style='height: 5000px'><script>
+            const tell = () => document.title = 'NAME ' + window.scrollY; setInterval(tell, 20)</script>"
+        show(page, "${html.replace("NAME", "one")}<script>onload = () => scrollTo(0, 700)</script>", "/w/a.html", "/w")
+        assert title_of(page, "one 700") == "one 700"
+        show(page, html.replace("NAME", "two"), "/w/a.html", "/w")
+        assert title_of(page, "two 700") == "two 700"
+        show(page, html.replace("NAME", "three"), "/w/b.html", "/w")
+        assert title_of(page, "three 0") == "three 0"
+        Native.reload(page)
+        assert title_of(page, "three 0") == "three 0"
+    }
+}
