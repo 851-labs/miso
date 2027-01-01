@@ -6,6 +6,8 @@ namespace pixelbook.transcript_examples
 @derive(Copy, Eq) struct ExampleId { page: u64, group: u64, index: u64 }
 pub enum Msg {
     Example { id: ExampleId, msg: miso_code.client.conversation.Msg }
+    /// What the person does with the video of an example over its chat, or what its made-up player waited for.
+    Video { id: ExampleId, action: video.PlayerMsg }
     /// A page with a turn that runs is in sight, or a moment has gone by since then.
     Watch(u64), Tick(u64)
 }
@@ -16,6 +18,14 @@ struct Example {
     view: miso_code.client.conversation.State
     /// How long the last step of a running turn had taken when the page opened, in nanoseconds.
     elapsed_ns: u64
+    /// It has a small window of its own, for what covers the chat.
+    has_window: bool = false
+    /// Its video, if that has a state to show, and whether it covers the chat.
+    film: Option<video.Video> = .None
+    is_film_open: bool = false
+    /// Plays nothing and only stands there. It goes once somebody plays the video, which the window does.
+    sample_player: Option<video.Player> = .None
+    max_width: f32 = MAX_WIDTH
 }
 struct Group { title: str, examples: Vec<Example> }
 struct Page {
@@ -60,6 +70,8 @@ priv fn example_of(move one: miso_code.samples.TranscriptExample) -> Example {
     let view = miso_code.client.conversation.State.excerpt("Codex", !one.shows_prompt)
     view.can_open_files()
     view.allow_images([i.source.clone() for i in kit.images.sample_landscapes()])
+    view.allow_images([kit.images.sample_cutout().source])
+    view.allow_file_links(miso_code.samples.SAMPLE_FOLDER, "/Samples")
     view.set_time(miso_code.samples.SAMPLE_NOW_SECONDS)
     let conversation = miso_code.shared.conversation.Conversation {
         id: .new(if one.is_subagent { "example/subagent" } else { "example" }), entries: one.entries.clone()
@@ -67,8 +79,13 @@ priv fn example_of(move one: miso_code.samples.TranscriptExample) -> Example {
     }
     for message in one.sent_messages { conversation.queue_message(message.clone(), true) }
     if !one.picked_options.is_empty() { view.pick_options(conversation, one.picked_options) }
-    let made = Example { label: one.label.clone(), conversation, view, elapsed_ns: one.elapsed_seconds * NS_PER_S }
+    let made = Example {
+        label: one.label.clone(), conversation, view, elapsed_ns: one.elapsed_seconds * NS_PER_S
+        max_width: one.max_width ?? MAX_WIDTH
+    }
     made.view.update(made.conversation, 0)
+    if one.video is .Some(sample) { made.show_video(sample) }
+    made.open_sheet(one.sheet)
     match one.folds {
         .Default => {}
         .AllOpen => made.view.set_all_expanded(true)
@@ -108,28 +125,41 @@ priv fn draw_examples(
             v.col("label", ui.Box { w: .Fixed(LABEL_WIDTH), pad: ui.Insets { top: LABEL_TOP } }) { mut v =>
                 pixelbook.caption(mut v, "text", one.label, p)
             }
-            v.stack("rows", ui.Box { w: .Fixed(w) }) { mut v =>
-                let id = ExampleId { index: i, ..first }
-                v.scope("view", { (move msg: miso_code.client.conversation.Msg) -> Msg =>
-                    .Example { id, msg: move msg }
-                }) { mut v =>
-                    let _ = one.view.draw_excerpt(p, mut v, w, player)
-                }
+            let w = std.num.min(w, one.max_width)
+            let id = ExampleId { index: i, ..first }
+            if one.has_window { draw_window(one, id, w, player, p, mut v) } else {
+                v.stack("rows", ui.Box { w: .Fixed(w) }) { mut v => one.draw_rows(id, w, player, p, mut v) }
             }
             v.end(move row)
         }
     }
 }
 
+/// The rows at the top left of the open stack.
+fn Example.draw_rows(one: Example, id: ExampleId, w: f32, player: video.Player, p: kit.Palette, mut v: ui.View<Msg>) {
+    let of_window: view video.Player = player
+    let player: view video.Player = if one.sample_player is .Some(sample) { sample } else { of_window }
+    v.scope("view", { (move msg: miso_code.client.conversation.Msg) -> Msg => .Example { id, msg: move msg } }) { mut v =>
+        let _ = one.view.draw_excerpt(p, mut v, w, player)
+    }
+}
+
 pub fn draw_overlays(s: State, p: kit.Palette, mut v: ui.View<Msg>) {
     let id = s.last_used ?? return
+    // What is open in the window of an example stays there.
+    let one: view Example = s.pages[id.page].groups[id.group].examples[id.index]
+    if one.has_window && (one.view.sheet().is_open() || one.is_film_open) { return }
     v.scope("view", { (move msg: miso_code.client.conversation.Msg) -> Msg => .Example { id, msg: move msg } }) { mut v =>
         s.pages[id.page].groups[id.group].examples[id.index].view.draw_overlays(p, mut v)
     }
 }
 
 /// A film that an agent sent, and what the person wants of it.
-pub struct FilmRequest { pub film: video.Video, pub action: video.PlayerMsg }
+pub struct FilmRequest {
+    pub film: video.Video, pub action: video.PlayerMsg
+    /// Where a film that opens starts, between 0 and 1.
+    pub start: f32 = 0.0
+}
 
 /// The window has one player, which does what comes back.
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<FilmRequest> {
@@ -143,11 +173,16 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<FilmReq
                 s.pages[id.page].groups[id.group].examples[id.index].view.on(move msg, mut c)
             }
             if out is .Video { film, action } {
-                return .Some(FilmRequest { film: film.clone(), action: action.clone() })
+                return s.pages[id.page].groups[id.group].examples[id.index].on_video(film, action.clone(), id, mut cmds)
             }
             if move out is .Answer { question, text } {
                 s.pages[id.page].groups[id.group].examples[id.index].answer(move question, text, now)
             }
+        }
+        .Video { id, action } => {
+            s.last_used = .Some(id)
+            let film = s.pages[id.page].groups[id.group].examples[id.index].film.clone() ?? return .None
+            return s.pages[id.page].groups[id.group].examples[id.index].on_video(film, move action, id, mut cmds)
         }
         .Watch(at) => if !s.pages[at].is_ticking {
             s.pages[at].update_running(now)

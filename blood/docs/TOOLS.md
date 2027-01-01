@@ -62,7 +62,7 @@ These stay in the worktree: live tests, also those of `--all`, `--tag`, `--updat
 git config --local miso.testHost NAME
 ```
 
-When it doesn’t answer within a few seconds, breaks off, or has no free folder for half a minute, a line says so and the run is here. When tests of everything run there it doesn’t wait that long. A run that needs the machine alone waits longer. Whatever stays in the worktree also stays on this Mac.
+When it doesn’t answer within a few seconds or breaks off, a line says so and the run is here. When all its folders are busy, the run waits for the first free one on either Mac. A run that needs the machine alone waits for the other Mac. Whatever stays in the worktree also stays on this Mac.
 
 ## Bringing work to main
 
