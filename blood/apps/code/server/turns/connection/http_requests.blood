@@ -1,0 +1,74 @@
+/// A turn can ask the agent for more work in response to an earlier request.
+namespace miso_code.server.turns
+
+@derive(Eq, Show) enum RequestFailure { Refused(str), NoResponse }
+struct RequestResults {
+    outputs: Vec<miso_code.server.harness.io.HarnessOutput> = []
+    failure: Option<RequestFailure> = .None
+}
+
+fn send_agent_requests(
+    server: miso_code.server.harness.opencode.http.OpenCodeServer, requests: [miso_code.server.harness.io.HttpRequest]
+    mut adapter: miso_code.server.harness.Adapter
+) -> RequestResults needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    run_requests(requests) { request =>
+        let response = server.send(request) ?? return .Err(.NoResponse)
+        if response.status >= 400 { return .Err(.Refused(response.body)) }
+        .Ok(adapter.read_http_response(request, response.body))
+    }
+}
+
+/// Finish each request and its follow-ups before the next one. Preserve earlier outputs on failure.
+priv fn run_requests(
+    requests: [miso_code.server.harness.io.HttpRequest]
+    send: (miso_code.server.harness.io.HttpRequest) -> Result<miso_code.server.harness.io.HarnessOutput, RequestFailure>
+) -> RequestResults {
+    let out = RequestResults {}
+    let pending = requests.to_vec()
+    pending.reverse()
+    while pending.try_pop() is .Some(request) {
+        match move send(request) {
+            .Err(why) => {
+                if request.is_optional { continue }
+                out.failure = .Some(move why)
+                break
+            }
+            .Ok(output) => {
+                for i in 0..output.http_requests.len() {
+                    pending.push(output.http_requests[output.http_requests.len() - i - 1].clone())
+                }
+                out.outputs.push(move output)
+            }
+        }
+    }
+    out
+}
+
+priv fn test_request(path: str) -> miso_code.server.harness.io.HttpRequest {
+    miso_code.server.harness.io.HttpRequest { method: "POST", path: path.clone() }
+}
+test "a turn sends follow-ups in order before returning to pending requests" {
+    let results = run_requests([test_request("a"), test_request("b")]) { request =>
+        let output = miso_code.server.harness.io.HarnessOutput { reply: request.path.clone() }
+        if request.path == "a" { output.http_requests = [test_request("c"), test_request("d")] }
+        if request.path == "c" { output.http_requests = [test_request("e")] }
+        .Ok(output)
+    }
+    assert results.failure is .None
+    assert [output.reply.clone() for output in results.outputs] == ["a", "c", "e", "d", "b"]
+}
+test "optional failures are skipped and required failures preserve only completed work" {
+    let optional = test_request("optional")
+    optional.is_optional = true
+    for failure in [RequestFailure.NoResponse, RequestFailure.Refused("busy")] {
+        let requests = [optional.clone(), test_request("ok"), test_request("stop"), test_request("later")]
+        let results = run_requests(requests) { request =>
+            if request.path == "ok" || request.path == "later" {
+                return .Ok(miso_code.server.harness.io.HarnessOutput { reply: request.path.clone() })
+            }
+            .Err(failure.clone())
+        }
+        assert results.failure == .Some(failure.clone())
+        assert [output.reply.clone() for output in results.outputs] == ["ok"]
+    }
+}
