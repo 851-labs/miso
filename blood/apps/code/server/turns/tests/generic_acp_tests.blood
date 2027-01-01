@@ -149,3 +149,60 @@ priv fn story_with(
         assert miso_code.server.agent_sessions.pending_sessions(root).is_empty()
     }
 }
+/// What the window hears of a test.
+priv fn tested(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, n: u64, agent: miso_code.shared.conversation.AcpAgent
+) -> Option<miso_code.shared.conversation.AcpAgentState> needs {
+    std.sys.Clock, std.tasks.Tasks, miso_code.server.state.Signals
+} {
+    miso_code.server.state.handle_request(server, 0, asked(n, .ChangeAcpAgents(.Test(agent.clone()))))
+    let deadline_ms = worker.now_ms() + 10_000
+    while worker.now_ms() < deadline_ms {
+        for h in miso_code.server.state.take_messages(server, 0).1 {
+            if h is .AcpAgentTested { state, .. } { return .Some(state.clone()) }
+        }
+        pause()
+    }
+    .None
+}
+@tag("live") test "an agent is tried, added with its program, and removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        private_files.replace("$root/agent", SCRIPT, 0o700)?
+        private_files.replace("$root/broken", "#!/bin/sh\necho no such option >&2\nexit 2\n", 0o700)?
+        let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+        defer miso_code.server.state.close(move server)
+        let agent = scripted_agent(root, .{ number: 0 }, "Mine").agent ?? return
+        scope {
+            let requests = fork { miso_code.server.file_requests.run_git_requests(server, root, root) }
+            defer std.tasks.Task.cancel(move requests)
+            miso_code.server.state.add_client(server, 0)
+            assert tested(server, 1, agent) is .Some(.Failed(_))
+            miso_code.server.state.set_harnesses(server, [], ["PATH=$root:/usr/bin:/bin"])
+            assert tested(server, 2, agent) == .Some(.Works { name: "kimi-code 2", can_continue: true })
+            // Nothing stays of it, neither its session nor the folder.
+            assert (try std.sys.Fs.stat("$root/Mine/the-only-session")) is .Err(_)
+            assert (try std.sys.Fs.stat("$root/agent-test")) is .Err(_)
+            std.sys.write_text("$root/Mine/signed-out", "")?
+            assert tested(server, 3, agent) == .Some(.SignedOut)
+            let broken = miso_code.shared.conversation.AcpAgent { program: "broken", ..agent.clone() }
+            assert tested(server, 4, broken) == .Some(.Failed("It ended: no such option"))
+            let missing = miso_code.shared.conversation.AcpAgent { program: "missing", ..agent.clone() }
+            assert tested(server, 5, missing) == .Some(.Failed("There is no program “missing” on this Mac."))
+            let added = miso_code.shared.conversation.AcpAgent { program: "agent", ..agent.clone() }
+            miso_code.server.state.handle_request(server, 0, asked(6, .ChangeAcpAgents(.Save(added))))
+            let id = miso_code.shared.conversation.AcpAgentId { number: 100 }
+            assert wait_until({ => program_of(server, id) == "$root/agent" })
+            // Whoever looks for the other harnesses doesn't know of it.
+            miso_code.server.state.set_harnesses(server, [], ["PATH=$root:/usr/bin:/bin"])
+            assert program_of(server, id) == "$root/agent"
+            miso_code.server.state.handle_request(server, 0, asked(7, .ChangeAcpAgents(.Remove(id))))
+            assert program_of(server, id) == "" && miso_code.server.state.added_agents(server).is_empty()
+        }
+    }
+}
+priv fn program_of(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, id: miso_code.shared.conversation.AcpAgentId
+) -> str { server.with { r => r.program_path(.Acp(id)) } }
