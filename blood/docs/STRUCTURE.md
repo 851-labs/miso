@@ -24,7 +24,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The icons of files, the tiles beside the pages of the settings, and the marks of the harnesses | `tools/icons`, which draws them for the packages in `pkg` that have them |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, `pkg/shell/tab` for the tab that one is in, and `pkg/shell/server` for the program that keeps them without a window |
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
-| The terminal of Miso Text | `apps/text/client/terminal_panel` |
+| The terminal of Miso Text | `apps/text/features/terminal`, a feature with only a `client`: the panel and its commands. `pkg/shell` runs the shell |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files |
 | Going to where a name comes from in Miso Text | `apps/text/features/definitions`, a feature with all of its parts: `client` asks and shows the popover, `client/connection` is its end of the channel, `shared` has the service, `shared/symbols` reads the code and knows the answers, and `server` follows the files |
 | Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
