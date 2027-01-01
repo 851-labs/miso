@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: a message that you gave with “Send Now” to the next turn went back into the queue if the turn before had been stopped with it. An answer that you give again with a file reaches the agent now.
 - Fixed: when a new chat can’t begin, its files come back before those that you attached meanwhile, and each only once. If there are more than 20 files then, the message box says so, and the message can go once you take some away.
 - Fixed: a damaged image stayed an empty gray box in older chats, in your own messages and when its file broke later. Now it says “Damaged Image” everywhere, and one whose file is gone shows the symbol of a missing image. When the file is back, the image shows once you open the chat again.
 - Fixed: when you quit Miso Code while its server didn’t answer, a message that you had just sent could be lost. Now it is in the message box of its chat at the next start.
