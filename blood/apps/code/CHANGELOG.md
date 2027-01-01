@@ -1,5 +1,9 @@
 # Changelog of Miso Code
 
+## Unreleased
+
+- Fixed: when the server was lost while you took a waiting message out to edit it, the message came back but the keyboard stayed in the list, where Delete removes messages. Now the keyboard is in the message box. When you take out several messages, the last one comes first again.
+
 ## 0.7.0 · 2026-12-31
 
 - Google’s Antigravity and xAI’s Grok are harnesses now, beside Claude Code, Codex and OpenCode. Install the command line program, `agy` or `grok`, and sign in there with `agy login` or `grok login`: then it is in the model picker with its models and efforts. Chats can be stopped, rewound, forked and continued, and take messages while the agent works. Like the others, they work without asking whether they may run something.
