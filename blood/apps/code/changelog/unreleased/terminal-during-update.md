@@ -1,0 +1,1 @@
+- Fixed a terminal closing just after it opened when another version of the app connected.

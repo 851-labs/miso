@@ -3,9 +3,8 @@ namespace shell.server
 
 /// So many windows at once.
 priv const MAX_CLIENTS: u64 = 32
-/// How often it checks whether anybody needs it, and how often in a row nobody does before it ends.
+/// How often it checks whether anybody needs it.
 priv const IDLE_POLL_MS: i64 = 500
-priv const IDLE_CHECKS_BEFORE_EXIT: u64 = 20
 
 /// What the tasks wait for. Each `wait_for_client` is false when its task was cancelled.
 priv shareable service Signals {
@@ -53,82 +52,72 @@ fn serve(daemon: worker.daemon.Daemon, exits_with_last_window: bool) -> u8 needs
         .Err(e) => return exit_with_error("shells can’t run: $e")
     }
     defer shell.processes.ShellHost.close(move host)
-    let store = std.sync.Mutex.new(shell.sessions.SessionStore.new())
+    let store = std.sync.Mutex.new(ServerState {})
     defer close_shells(move store)
     let listener = match move (try daemon.listen()) { .Ok(fd) => move fd, .Err(e) => return exit_with_error(e.reason) }
     defer std.sys.Net.close_quiet(move listener)
     let login_shell = shell.processes.login_shell()
-    let is_outdated = std.sync.Atomic.new<bool>(false)
     provide { Signals.New } {
         scope {
             let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for client_slot in 0..MAX_CLIENTS {
                 all.push_linear(
-                    fork { serve_clients(daemon.hello, store, host, login_shell, listener, client_slot, is_outdated) }
+                    fork { serve_clients(daemon.hello, store, host, login_shell, listener, client_slot) }
                 )
             }
-            all.push_linear(fork { provide { OutputWake } { shell.processes.run_programs(host) } })
+            let programs = fork { provide { OutputWake } { shell.processes.run_programs(host) } }
             all.push_linear(fork { forward_shell_events(host, store) })
-            wait_until_idle(store, exits_with_last_window, is_outdated)
-            // The tasks wait for things that don't come any more. Terminals close with the process.
-            std.sys.Process.exit(0)
+            wait_until_idle(store, exits_with_last_window)
+            // No more requests. Let the PTY owner hang up and reap its programs before releasing the server lock.
             for t in move all { std.tasks.Task.cancel(move t) }
+            host.stop()
+            std.tasks.Task.join_ok(move programs)
         }
     }
     0
 }
-priv fn close_shells(move store: std.sync.Mutex<shell.sessions.SessionStore>) {
+priv fn close_shells(move store: std.sync.Mutex<ServerState>) {
     let _ = std.sync.Mutex.into_inner(move store)
 }
 /// Returns once nobody needs this server any more.
-priv fn wait_until_idle(
-    store: std.sync.Mutex<shell.sessions.SessionStore>, exits_with_last_window: bool, is_outdated: std.sync.Atomic<bool>
-) needs { std.tasks.Tasks } {
-    let idle: u64 = 0
-    while idle < IDLE_CHECKS_BEFORE_EXIT && !is_outdated.load(.SeqCst) {
+priv fn wait_until_idle(store: std.sync.Mutex<ServerState>, exits_with_last_window: bool) needs { std.tasks.Tasks } {
+    loop {
         std.tasks.sleep(std.time.millis(IDLE_POLL_MS)) ?? return
-        let is_idle = store.with { s => s.has_no_clients() && (exits_with_last_window || s.is_empty()) }
-        idle = if is_idle { idle + 1 } else { 0 }
+        if store.with({ mut s => s.check_idle(exits_with_last_window) }) { return }
     }
 }
 /// Serves one window after the other.
 priv fn serve_clients(
-    hello: worker.ipc.Hello, store: std.sync.Mutex<shell.sessions.SessionStore>, host: shell.processes.ShellHost
+    hello: worker.ipc.Hello, store: std.sync.Mutex<ServerState>, host: shell.processes.ShellHost
     login_shell: shell.Command
-    listener: std.os.Fd, client_slot: u64, is_outdated: std.sync.Atomic<bool>
+    listener: std.os.Fd, client_slot: u64
 ) needs { std.sys.Net, std.tasks.Tasks, worker.ipc.ProcessStarter, Signals } {
     worker.daemon.accept_clients(
         listener, hello
         { move connection =>
-            store.with { mut s => s.add_client(client_slot) }
+            if !store.with({ mut s => s.add_client(client_slot) }) { return connection.close() }
             provide { ClientWake(client_slot) } {
                 worker.ipc.serve_requests(
                     move connection, shorten
-                    { move request =>
-                        handle_request(host, store, login_shell, client_slot, move request)
-                        true
-                    }
-                    { => store.with { mut s => (s.flush_id(client_slot), s.take_updates(client_slot)) } }
+                    { move request => handle_request(host, store, login_shell, client_slot, move request) }
+                    { => store.with { mut s =>
+                        (s.sessions.flush_id(client_slot), s.sessions.take_updates(client_slot))
+                    } }
                 )
             }
             remove_client(host, store, client_slot)
         }
-        // A newer app brings a newer server, unless this one has something to lose.
-        { reason =>
-            if reason is .VersionMismatch { .. } && store.with({ s => s.is_empty() }) {
-                is_outdated.store(true, .SeqCst)
-            }
-        }
+        { reason => if reason is .VersionMismatch { .. } { store.with { mut s => s.request_upgrade() } } }
     )
 }
 /// `LocalShells` is provided here, in `remove_client` and in `forward_shell_events`, and not once in `serve`. This runs
 /// in `worker.ipc.serve_requests`, where only a `shareable service` comes along. No layer of one may borrow, as
 /// `LocalShells` does with the host and `ScriptedShell` with its mailbox.
 priv fn handle_request(
-    host: shell.processes.ShellHost, store: std.sync.Mutex<shell.sessions.SessionStore>, login_shell: shell.Command
+    host: shell.processes.ShellHost, store: std.sync.Mutex<ServerState>, login_shell: shell.Command
     client_slot: u64
     move request: shell.sessions.Request
-) needs { Signals } {
+) -> bool needs { Signals } {
     let shell.sessions.Request { request_id, body } = move request
     let is_flush = body is .Flush(_)
     let body: shell.sessions.RequestBody = match move body {
@@ -137,34 +126,37 @@ priv fn handle_request(
         }
         other => other
     }
-    provide { shell.processes.LocalShells(host) } {
-        store.with { mut s => s.handle_request(client_slot, request_id, body) }
+    let request = shell.sessions.Request { request_id, body }
+    let accepted = provide { shell.processes.LocalShells(host) } {
+        store.with { mut s => s.handle_request(client_slot, request) }
     }
+    if !accepted { return false }
     if is_flush { Signals.notify_client(client_slot) }
     notify_waiting_clients(store)
+    true
 }
 priv fn remove_client(
-    host: shell.processes.ShellHost, store: std.sync.Mutex<shell.sessions.SessionStore>, client_slot: u64
+    host: shell.processes.ShellHost, store: std.sync.Mutex<ServerState>, client_slot: u64
 ) needs { Signals } {
-    provide { shell.processes.LocalShells(host) } { store.with { mut s => s.remove_client(client_slot) } }
+    provide { shell.processes.LocalShells(host) } { store.with { mut s => s.sessions.remove_client(client_slot) } }
     notify_waiting_clients(store)
 }
 /// Passes on what the programs do, until its task is cancelled.
 priv fn forward_shell_events(
-    host: shell.processes.ShellHost, store: std.sync.Mutex<shell.sessions.SessionStore>
+    host: shell.processes.ShellHost, store: std.sync.Mutex<ServerState>
 ) needs { Signals } {
     provide { shell.processes.LocalShells(host) } { forward_all_events(store) }
 }
-priv fn forward_all_events(store: std.sync.Mutex<shell.sessions.SessionStore>) needs {
+priv fn forward_all_events(store: std.sync.Mutex<ServerState>) needs {
     Signals, shell.Shell, shell.ShellEvents
 } {
     while Signals.wait_for_output() {
-        for h in move shell.ShellEvents.take_events() { store.with { mut s => s.on_shell_event(move h) } }
+        for h in move shell.ShellEvents.take_events() { store.with { mut s => s.sessions.on_shell_event(move h) } }
         notify_waiting_clients(store)
     }
 }
-priv fn notify_waiting_clients(store: std.sync.Mutex<shell.sessions.SessionStore>) needs { Signals } {
-    for client_slot in store.with({ s => s.clients_with_updates() }) { Signals.notify_client(client_slot) }
+priv fn notify_waiting_clients(store: std.sync.Mutex<ServerState>) needs { Signals } {
+    for client_slot in store.with({ s => s.sessions.clients_with_updates() }) { Signals.notify_client(client_slot) }
 }
 /// Leaves the bytes out of a screen that is too long for a message.
 priv fn shorten(n: shell.sessions.ServerMessage) -> shell.sessions.ServerMessage {
