@@ -6,13 +6,16 @@ priv struct Blob { mode: str, id: str }
 
 fn read_versions(
     root: str, file: miso_text.protocol.source_control.FileSide, git: safe_git.live.GitProgram
-) -> miso_text.protocol.source_control.Event needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    images: miso_text.server.images.ImageCopies
+) -> miso_text.protocol.source_control.Event needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, miso_text.server.images.ImageReader
+} {
     let at = match move RepositoryPlace.find(root, git) { .Ok(at) => move at, .Err(event) => return move event }
     let path = at.repository_path(file.path) ?? return .Failed(.Unreadable)
     let old_path = match file.old_path {
         .Some(old) => at.repository_path(old) ?? return .Failed(.Unreadable), .None => path
     }
-    let reader = VersionReader { top: at.top.clone(), git: git.clone() }
+    let reader = VersionReader { top: at.top.clone(), git: git.clone(), images }
     let file = file.clone()
     let versions = match file.side {
         .Staged => {
@@ -54,7 +57,7 @@ fn read_last_message(
 }
 
 /// Paths are from `top`, the folder of the repository.
-struct VersionReader { top: str, git: safe_git.live.GitProgram }
+struct VersionReader { top: str, git: safe_git.live.GitProgram, images: view miso_text.server.images.ImageCopies }
 
 priv fn VersionReader.read(r: VersionReader, args: [str], max_bytes: u64) -> Vec<u8> needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock
@@ -92,7 +95,9 @@ priv fn VersionReader.filter_of(
 
 fn VersionReader.committed(
     r: VersionReader, commit: str, path: str
-) -> miso_text.protocol.source_control.FileVersion needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> miso_text.protocol.source_control.FileVersion needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, miso_text.server.images.ImageReader
+} {
     let said = match move try r.read(["ls-tree", "-z", commit.clone(), "--", path.clone()], MAX_LINE_BYTES) {
         .Ok(said) => move said
         // Without a commit there is no file in it.
@@ -108,7 +113,9 @@ fn VersionReader.committed(
 /// With `as_on_disk` it has the line breaks that git would write there.
 priv fn VersionReader.indexed(
     r: VersionReader, path: str, as_on_disk: bool
-) -> miso_text.protocol.source_control.FileVersion needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> miso_text.protocol.source_control.FileVersion needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, miso_text.server.images.ImageReader
+} {
     let .Ok(said) = try r.read(["ls-files", "--stage", "-z", "--", path.clone()], MAX_LINE_BYTES) else { return version(.Unreadable) }
     let found: Option<Blob> = .None
     // "MODE ID STAGE\tPATH". In a conflict 2 is the branch here, and 3 the other one. A folder at `path` has others.
@@ -123,16 +130,16 @@ priv fn VersionReader.indexed(
 }
 priv fn VersionReader.blob(
     r: VersionReader, b: Blob, path: str, as_on_disk: bool
-) -> miso_text.protocol.source_control.FileVersion needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> miso_text.protocol.source_control.FileVersion needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, miso_text.server.images.ImageReader
+} {
     if b.mode == "160000" { return version(.Commit(b.id.clone())) }
     // No filter runs here, since those files are refused before.
     let args: Vec<str> = if as_on_disk && b.mode != "120000" {
         ["cat-file", "--filters", "--path=$path", b.id.clone()]
     } else { ["cat-file", "blob", b.id.clone()] }
-    let content: miso_text.protocol.source_control.FileContent = match move try r.read(
-        args, miso_text.protocol.source_control.MAX_VERSION_BYTES
-    ) {
-        .Ok(said) => if b.mode == "120000" { .Link(std.text.from_utf8_lossy(said)) } else { content_of(said) }
+    let content: miso_text.protocol.source_control.FileContent = match move try r.read(args, max_bytes_of(path)) {
+        .Ok(said) => if b.mode == "120000" { .Link(std.text.from_utf8_lossy(said)) } else { r.content_of(path, said) }
         .Err(.TooLarge) => .TooLarge
         .Err(_) => .Unreadable
     }
@@ -140,7 +147,9 @@ priv fn VersionReader.blob(
 }
 priv fn VersionReader.on_disk(
     r: VersionReader, path: str
-) -> miso_text.protocol.source_control.FileVersion needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> miso_text.protocol.source_control.FileVersion needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, miso_text.server.images.ImageReader
+} {
     let full = "${r.top}/$path"
     // Git doesn't follow a link to a folder on the way.
     let folder = fs.paths.parent_folder(full)
@@ -162,11 +171,11 @@ priv fn VersionReader.on_disk(
         }
         .Other => version(.Unreadable)
         .File => {
-            let content: miso_text.protocol.source_control.FileContent = if found.len
-                > miso_text.protocol.source_control.MAX_VERSION_BYTES { .TooLarge } else {
-                match move try std.sys.Fs.read_regular_bounded_nofollow(
-                    full, miso_text.protocol.source_control.MAX_VERSION_BYTES
-                ) { .Ok(bytes) => content_of(bytes), .Err(_) => .Unreadable }
+            let limit = max_bytes_of(path)
+            let content: miso_text.protocol.source_control.FileContent = if found.len > limit { .TooLarge } else {
+                match move try std.sys.Fs.read_regular_bounded_nofollow(full, limit) {
+                    .Ok(bytes) => r.content_of(path, bytes), .Err(_) => .Unreadable
+                }
             }
             miso_text.protocol.source_control.FileVersion { content, is_executable: found.mode & 0x40 != 0 }
         }
@@ -176,6 +185,25 @@ priv fn version(
     move content: miso_text.protocol.source_control.FileContent
 ) -> miso_text.protocol.source_control.FileVersion {
     miso_text.protocol.source_control.FileVersion { content: move content }
+}
+/// What an image shows as, or the same as any other file if this Mac can't read it as one.
+priv fn VersionReader.content_of(
+    r: VersionReader, path: str, bytes: [u8]
+) -> miso_text.protocol.source_control.FileContent needs { std.sys.Fs, miso_text.server.images.ImageReader } {
+    if !miso_text.server.images.is_image(path) { return content_of(bytes) }
+    let size = miso_text.server.images.ImageReader.size(bytes) ?? return content_of(bytes)
+    match try r.images.save(path, bytes) {
+        .Ok(copy) => .Image(miso_text.protocol.source_control.ImageVersion {
+            source: "file:$copy", width: size.width, height: size.height, byte_count: bytes.len()
+        })
+        .Err(_) => .Unreadable
+    }
+}
+/// How much of a file is read: an image may be larger than a text.
+priv fn max_bytes_of(path: str) -> u64 {
+    if miso_text.server.images.is_image(path) { miso_text.protocol.source_control.MAX_IMAGE_BYTES } else {
+        miso_text.protocol.source_control.MAX_VERSION_BYTES
+    }
 }
 priv fn content_of(bytes: [u8]) -> miso_text.protocol.source_control.FileContent {
     if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() { return .Binary }

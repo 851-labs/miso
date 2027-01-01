@@ -3,8 +3,10 @@
 ## Unreleased
 
 - See what changed in a file: “Open Changes” in the Go menu, in the menu of a changed file or its tab, and in the panel that finds commands shows the lines in a tab of its own, in one column or side by side. It compares the file with what is staged or, if all of it is staged, that with the last commit, and follows the file while it changes, without losing your place. A double-click or a click with Command on a line opens the file there.
+- The changes of an image show both versions with their sizes in pixels and bytes, one over the other or side by side.
 - New: “Source Control” in the sidebar shows what differs from the last commit: merge conflicts, staged changes and changes, each file with its letter. A click shows what changed in the file, and a double-click keeps that tab. Control-Shift-G goes there.
 - New: under the changes, “Source Control” lists the commits of the branch, each with its author, its age and an arrow while it isn’t pushed (↑) or pulled (↓) yet. A click unfolds the files that a commit changed, and a click on one shows what it did to the file. Rest the pointer on a commit for its whole message and date. Its menu copies the message or the ID.
+- Stage, unstage and discard changes in “Source Control”: with the buttons that show on a row under the pointer, those of “Changes” and “Staged Changes” for all files in them, the menu of a row, or the Space bar. It works for several selected files too. Discard asks first, and what was on the disk goes to the Trash. The panel that finds commands has them for the open file.
 - Where the sidebar is too narrow for the name of a tab, the tabs over it are only symbols.
 - Fixed: an image that is damaged after its first bytes stayed an empty page. Now it says “Damaged Image”.
 

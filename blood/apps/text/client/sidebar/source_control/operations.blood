@@ -1,0 +1,182 @@
+/// Stage, Unstage and Discard on the rows of the page and on the file on screen: what they are about, and what is asked
+/// before one.
+namespace miso_text.client.sidebar.source_control
+
+/// In the order of their buttons.
+@derive(Copy, Eq, Show, std.Variants) pub enum Operation { Discard, Unstage, Stage }
+priv fn Operation.id(operation: Operation) -> str {
+    match operation { .Stage => "stage", .Unstage => "unstage", .Discard => "discard" }
+}
+fn operation_with_id(id: str) -> Option<Operation> { Operation.values().find({ o => o.id() == id }) }
+fn Operation.button(operation: Operation, is_about_all: bool) -> kit.tree.RowAction {
+    let (symbol, label): (kit.Symbol, str) = match operation {
+        .Stage => (.Plus, "Stage"), .Unstage => (.Minus, "Unstage"), .Discard => (.ArrowUturnBackward, "Discard")
+    }
+    kit.tree.RowAction { id: operation.id(), symbol, label: if is_about_all { "$label All" } else { label } }
+}
+/// Its name in the menu of a row.
+fn Operation.menu_title(operation: Operation, is_about_all: bool) -> str {
+    let all = if is_about_all { "All " } else { "" }
+    match operation {
+        .Stage => "Stage ${all}Changes", .Unstage => "Unstage ${all}Changes", .Discard => "Discard ${all}Changes…"
+    }
+}
+
+/// Whether this can be done to a file in this section. A name that isn't UTF-8 can't be told to git, only together with
+/// all others. What is in conflict has no older version to go back to, and the files of another repository are its own.
+priv fn can_apply(operation: Operation, section: Section, file: miso_text.protocol.source_control.ChangedFile) -> bool {
+    if file.has_invalid_name { return false }
+    match operation {
+        .Stage => section != .Staged, .Unstage => section == .Staged
+        .Discard => section == .Unstaged && !(file.kind is .Repository)
+    }
+}
+/// The buttons of a file in this section, or of the section itself.
+fn row_actions(
+    section: Section, files: [miso_text.protocol.source_control.ChangedFile], is_about_all: bool
+) -> Vec<kit.tree.RowAction> {
+    // Each conflict needs a look.
+    if is_about_all && section == .Conflicts { return [] }
+    [o.button(is_about_all) for o in Operation.values() if files.any({ f => can_apply(o, section, f) })]
+}
+
+/// A file that an operation is about, and what happened to it.
+@derive(Eq) pub struct OperationFile { pub path: str, pub status: kit.tree.FileStatus }
+/// What an operation on these rows is about. A section stands for all files in it.
+struct OperationTarget {
+    files: Vec<OperationFile> = []
+    /// What git is told: a file that was renamed has its old path in there too.
+    paths: Vec<str> = []
+    /// All staged files, or all others but conflicts, also those that the page doesn't show.
+    takes_all: bool = false
+    /// Those of `files` that are in conflict.
+    conflicts: Vec<str> = []
+}
+fn OperationTarget.is_empty(target: OperationTarget) -> bool { target.files.is_empty() && !target.takes_all }
+
+fn ChangesPage.target(page: ChangesPage, operation: Operation, rows: [str]) -> OperationTarget {
+    let (chosen, sections): (Set<str>, Vec<Section>) = (Set.new(), [])
+    for row in rows {
+        if file_of_row(row) is .Some(_) { let _ = chosen.insert(row.clone()) } else {
+            for section in Section.values() { if section.id() == row { sections.push(section) } }
+        }
+    }
+    let out = OperationTarget {}
+    for section in Section.values() {
+        let has_section = sections.contains(section) && !(section is .Conflicts)
+        let is_whole = has_section
+            && (operation is .Stage && section is .Unstaged || operation is .Unstage && section is .Staged)
+        for file in page.files {
+            let status = status_in(section, file) ?? continue
+            if !has_section && !chosen.contains(section.row_id(file.path)) { continue }
+            if is_whole { out.takes_all = true }
+            if !can_apply(operation, section, file) { continue }
+            out.files.push(OperationFile { path: file.path.clone(), status })
+            if section is .Conflicts { out.conflicts.push(file.path.clone()) }
+            out.paths.append_move(file.paths(if section is .Staged { .Staged } else { .Unstaged }))
+        }
+    }
+    out
+}
+/// The same for the file on screen. The page may not have asked for its files yet.
+fn ChangesPage.target_of(
+    page: ChangesPage, change: miso_text.client.window.contributions.ShownChange
+    side: miso_text.protocol.source_control.Side
+) -> OperationTarget {
+    let path = change.path
+    OperationTarget {
+        files: [OperationFile { path: path.clone(), status: change.status }]
+        paths: if page.file(path) is .Some(file) { file.paths(side) } else { [path.clone()] }
+        conflicts: if change.status is .Conflict { [path.clone()] } else { [] }
+    }
+}
+/// The rows that a button or a menu on `row` is about: all that are selected, if it is one of them.
+fn ChangesPage.rows_with(page: ChangesPage, row: str) -> Vec<str> {
+    let chosen = page.tree.selected_ids()
+    if chosen.contains(row) { chosen } else { [row.clone()] }
+}
+
+/// Begins it, or asks first.
+fn ChangesPage.begin(
+    mut page: ChangesPage, operation: Operation, move target: OperationTarget, mut cmds: ui.Cmds<Msg>
+) {
+    if target.is_empty() { return }
+    match operation {
+        .Stage => {
+            if !target.conflicts.is_empty() { return cmds.alert(conflict_alert(page.root, move target)) }
+            page.stage(move target.paths, target.takes_all)
+        }
+        .Unstage => page.queue_write(.Unstage {
+            root: page.root.clone(), files: if target.takes_all { .All } else { .Paths(target.paths) }
+        })
+        .Discard => cmds.alert(discard_alert(page.root, target.files, page.unsaved_paths))
+    }
+}
+fn ChangesPage.stage(mut page: ChangesPage, move paths: Vec<str>, takes_all: bool) {
+    page.queue_write(.Stage { root: page.root.clone(), files: if takes_all { .All } else { .Paths(move paths) } })
+}
+
+/// More names than this only make an alert long.
+priv const MAX_NAMES: u64 = 8
+priv fn name_list(paths: [str]) -> str {
+    let out = [path.clone() for path in paths[..std.num.min(paths.len(), MAX_NAMES)]]
+    if paths.len() > MAX_NAMES { out.push("and ${kit.format_thousands((paths.len() - MAX_NAMES).to_i64())} more") }
+    std.text.join(out, "\n")
+}
+priv fn file_count(n: u64) -> str { if n == 1 { "1 file" } else { "${kit.format_thousands(n.to_i64())} files" } }
+
+/// Asks before the files on the disk get an older version. `unsaved_paths` are the files with edits in a tab.
+priv fn discard_alert(root: str, files: [OperationFile], unsaved_paths: Vec<str>) -> ui.Alert<Msg> {
+    let (title, text, button) = discard_question(files, unsaved_paths)
+    // Answered late: "An answer about another project changes nothing"
+    let a = ui.Alert.new<Msg>(title, text)
+    a.button(button, .Destructive, .DiscardConfirmed { root: root.clone(), paths: [f.path.clone() for f in files] })
+    a.cancel("Cancel")
+    a
+}
+/// The title, the text and the button that does it.
+fn discard_question(files: [OperationFile], unsaved_paths: Vec<str>) -> (str, str, str) {
+    let paths = [f.path.clone() for f in files]
+    let new_count = [f.path.clone() for f in files if f.status is .Untracked].len()
+    let gone_count = [f.path.clone() for f in files if f.status is .Deleted].len()
+    let is_new = new_count == files.len()
+    let text: Vec<str> = []
+    if files.len() > 1 { text.push(name_list(paths)) }
+    text.push(if is_new {
+        if files.len() == 1 { "Git doesn’t know this file, so you can only get it back from the Trash." } else {
+            "Git doesn’t know these files, so you can only get them back from the Trash."
+        }
+    } else if gone_count == files.len() {
+        if files.len() == 1 { "The deleted file comes back." } else { "The deleted files come back." }
+    } else { "Git can’t undo this. What is on the disk now goes to the Trash first." })
+    if new_count > 0 && !is_new {
+        text.push("${file_count(new_count)} that git doesn’t know ${if new_count == 1 { "goes" } else { "go" }} there too.")
+    }
+    let unsaved: Vec<str> = [path.clone() for path in paths if unsaved_paths.contains(path)]
+    if unsaved.len() == 1 {
+        text.push("“${fs.paths.file_name(unsaved[0])}” has edits that aren’t saved. They stay in its tab.")
+    } else if !unsaved.is_empty() {
+        text.push("${file_count(unsaved.len())} have edits that aren’t saved. They stay in their tabs.")
+    }
+    let name = if files.len() == 1 { "“${fs.paths.file_name(paths[0])}”" } else { file_count(files.len()) }
+    let title = if is_new { "Do you want to move $name to the Trash?" } else {
+        "Do you want to discard the changes in $name?"
+    }
+    (title, std.text.join(text, "\n\n"), if is_new { "Move to Trash" } else { "Discard Changes" })
+}
+/// Staging is how git learns that a conflict is solved.
+priv fn conflict_alert(root: str, move target: OperationTarget) -> ui.Alert<Msg> {
+    let conflicts = target.conflicts.clone()
+    let is_single = conflicts.len() == 1
+    let name = if is_single { "“${fs.paths.file_name(conflicts[0])}”" } else { file_count(conflicts.len()) }
+    let text = "Git takes ${if is_single { "its conflict" } else { "their conflicts" }} for resolved then. Check that no lines with <<<<<<< or >>>>>>> are left."
+    // Answered late: "An answer about another project changes nothing"
+    let a = ui.Alert.new<Msg>(
+        "Do you want to stage $name?", if is_single { text } else { "${name_list(conflicts)}\n\n$text" }
+    )
+    a.button("Stage", .Normal, .StageConfirmed {
+        root: root.clone(), paths: target.paths, conflicts, takes_all: target.takes_all
+    })
+    a.cancel("Cancel")
+    a
+}

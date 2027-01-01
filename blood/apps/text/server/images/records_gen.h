@@ -1,6 +1,6 @@
-// Generated from mac.blood: ./b headers writes it.
-#ifndef MISO_TEXT_PROJECT_RECORDS_GEN_H
-#define MISO_TEXT_PROJECT_RECORDS_GEN_H
+// Generated from images.blood: ./b headers writes it.
+#ifndef MISO_TEXT_IMAGES_RECORDS_GEN_H
+#define MISO_TEXT_IMAGES_RECORDS_GEN_H
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
