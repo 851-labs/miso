@@ -1,0 +1,93 @@
+/// Forms as OpenCode 2.6 makes them, with what we don't read left out.
+namespace miso_code.server.harness.opencode
+
+priv const DATABASE: str = r#"{"key":"q0","title":"Database","description":"Which database?","type":"string","options":[{"value":"SQLite","label":"SQLite","description":"One file"},{"value":"Postgres","label":"Postgres"}],"custom":true}"#
+priv const EXTRAS: str = r#"{"key":"q1","title":"Extras","description":"Which extras?","type":"multiselect","options":[{"value":"Tests","label":"Tests"},{"value":"Docs","label":"Docs"}],"custom":true}"#
+priv fn form_line(id: str, session: str, fields: str, kind: str = "question") -> str {
+    let form = "\"id\":\"$id\",\"sessionID\":\"$session\",\"metadata\":{\"kind\":\"$kind\"},\"fields\":[$fields]"
+    "{\"type\":\"form.created\",\"location\":{\"directory\":\"/w/a b\"},\"data\":{\"form\":{$form}}}"
+}
+priv fn asked_turn() -> miso_code.server.harness.Adapter {
+    let uuid = "0123456789abcdef0123456789abcdef"
+    let t = miso_code.server.harness.Adapter.new(
+        miso_code.server.harness.io.TurnRequest { message_uuid: uuid, ..request(.OpenCode) }
+    )
+    let first = t.read_line("{\"type\":\"server.connected\",\"data\":{}}")
+    let _ = t.read_http_response(first.http_requests[0], "{\"data\":{\"id\":\"S\"}}")
+    t
+}
+/// The name of the question `index` of a form.
+priv fn id_of(form: str, index: u64) -> str { "0123456789abcdef0123456789abcdef $form $index" }
+/// The person answers this question, or just writes if `id` is empty.
+priv fn say(mut t: miso_code.server.harness.Adapter, id: str, text: str) -> miso_code.server.harness.io.HarnessOutput {
+    let question: Option<miso_code.shared.conversation.AnsweredQuestion> = if id.is_empty() { .None } else {
+        .Some(miso_code.shared.conversation.AnsweredQuestion { id: id.clone(), title: "Q" })
+    }
+    let message = miso_code.server.harness.io.TurnRequest { text: text.clone(), question, ..request(.OpenCode) }
+    t.steer(7, message, "0123456789abcdef0123456789abcdef")
+}
+
+test "the questions of a form come one after the other, and go back together" {
+    let t = asked_turn()
+    let w = t.read_line(form_line("f", "S", "$DATABASE,$EXTRAS"))
+    assert w.http_requests.is_empty() && w.events.len() == 1 && w.events[0] is .Question { question, .. }
+        && question.title == "Which database?" && question.details == "- **SQLite:** One file"
+        && question.blocks_turn && !question.allows_several
+    // After it was away it hears of the same form again.
+    assert t.read_line(form_line("f", "S", "$DATABASE,$EXTRAS")).events.is_empty()
+    let next = say(mut t, id_of("f", 0), "MySQL")
+    assert next.http_requests.is_empty() && next.events.len() == 2
+    let done = say(mut t, id_of("f", 1), "Tests, Docs")
+    assert done.http_requests.len() == 2 && done.http_requests[0] == miso_code.server.harness.io.HttpRequest {
+        method: "POST", path: "/api/session/S/form/f/reply"
+        body: "{\"answer\":{\"q0\":\"MySQL\",\"q1\":[\"Tests\",\"Docs\"]}}", is_optional: true
+    }
+    // If the form doesn't take the words, the agent still gets them.
+    let close = done.http_requests[1]
+    assert close.method == "DELETE" && close.is_optional && close.path.contains("MySQL")
+    assert t.read_line("{\"type\":\"form.replied\",\"data\":{\"id\":\"f\",\"sessionID\":\"S\"}}").events.is_empty()
+}
+test "other words than an answer close the form and go to the agent" {
+    let t = asked_turn()
+    let _ = t.read_line(form_line("f", "S", DATABASE))
+    let w = say(mut t, "", "Stop that")
+    assert w.http_requests.len() == 2 && w.http_requests[0].path.starts_with("/api/session/S/form/f?message=The%20person")
+    assert w.http_requests[1].path.ends_with("/prompt") && w.http_requests[1].body.contains("Stop that")
+}
+test "a form of another chat is left to that, and one of an MCP server is closed" {
+    let t = asked_turn()
+    let other = t.read_line(form_line("f", "OTHER", DATABASE))
+    assert other.http_requests.is_empty() && other.events.is_empty()
+    let global = t.read_line(form_line("g", "global", DATABASE, "mcp-elicitation"))
+    assert global.http_requests.len() == 1 && global.events.is_empty()
+    assert global.http_requests[0].path.starts_with("/api/session/global/form/g?message=")
+    assert global.http_requests[0].path.ends_with("&location%5Bdirectory%5D=/w/a%20b")
+}
+test "nobody is asked for a secret, to open a page, or between turns" {
+    let t = asked_turn()
+    for field in [
+        r#"{"key":"key","title":"API key","type":"string"}"#, r#"{"key":"page","type":"external","url":"https://a.example"}"#
+    ] {
+        let w = t.read_line(form_line("f", "S", field, "plugin"))
+        assert w.events.is_empty() && w.http_requests.len() == 1 && w.http_requests[0].method == "DELETE"
+    }
+    t.set_unattended()
+    let w = t.read_line(form_line("g", "S", DATABASE))
+    assert w.events.is_empty() && w.http_requests[0].path.contains("can%27t%20answer")
+}
+test "a field that need not be filled can be skipped, and then so is what depends on it" {
+    let t = asked_turn()
+    let sure = r#"{"key":"sure","title":"Sure?","type":"boolean"}"#
+    let count = r#"{"key":"count","title":"How many?","type":"integer","required":true,"when":[{"key":"sure","op":"eq","value":true}]}"#
+    let _ = t.read_line(form_line("f", "S", "$sure,$count", "plugin"))
+    assert say(mut t, id_of("f", 0), "Skip").http_requests[0].body == "{\"answer\":{}}"
+    let _ = t.read_line(form_line("g", "S", "$sure,$count", "plugin"))
+    assert say(mut t, id_of("g", 0), "Yes").events.len() == 2
+    assert say(mut t, id_of("g", 1), "3").http_requests[0].body == "{\"answer\":{\"sure\":true,\"count\":3}}"
+}
+test "the next server answers a form that still waits although it has every answer" {
+    let t = asked_turn()
+    t.set_earlier_answers([(id_of("f", 0), "SQLite")])
+    let w = t.read_line(form_line("f", "S", DATABASE))
+    assert w.events.is_empty() && w.http_requests[0].body == "{\"answer\":{\"q0\":\"SQLite\"}}"
+}
