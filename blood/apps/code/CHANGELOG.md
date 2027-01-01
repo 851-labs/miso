@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- When you start a new chat, your message leaves the message box at once, as in every other chat. While a branch or a worktree is made ready, its first line stays there in gray, and what you type meanwhile is for the new chat, word for word. If the chat can’t begin, your message comes back.
+- Fixed: a message that had come back to you, and that you changed, emptied and brought back with Undo, was lost when its chat was deleted. Now what is in the message box then goes to New Chat.
 - Fixed: when the server was lost while you took a waiting message out or moved one, and its chat was gone afterwards, another chat could say “This chat was deleted.” Now only the chat of the message says so.
 - Fixed: what an ACP agent did could be missing from the chat when a step of an earlier turn had gone on after that turn, or when Miso Code’s server ended just as a turn did.
 - Fixed: when an ACP agent said that a step changes several files and then left one out, that file stayed in the chat as if it had been changed. Now it goes.
