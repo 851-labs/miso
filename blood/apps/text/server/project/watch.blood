@@ -1,0 +1,87 @@
+/// The project worker owns this watch. Its request task and its change task both refresh the paths.
+namespace miso_text.server.project
+
+struct ProjectWatch { priv disk: fs.disk.Watch, priv watch_lock: std.sync.Mutex<()> }
+
+fn ProjectWatch.new() -> ProjectWatch needs { fs.disk.WatchCalls } {
+    ProjectWatch { disk: fs.disk.Watch.new(), watch_lock: std.sync.Mutex.new(()) }
+}
+fn ProjectWatch.open(
+    w: ProjectWatch, root: str, git_folders: Option<miso_text.server.changes.GitFolders>
+) -> bool needs { fs.disk.WatchCalls } {
+    w.disk.open(watch_roots(root, git_folders))
+}
+/// Git can keep its own files outside the project, and share some with other worktrees.
+fn watch_roots(root: str, git_folders: Option<miso_text.server.changes.GitFolders>) -> Vec<str> {
+    let roots: Vec<str> = [root.clone()]
+    if git_folders is .Some(g) {
+        for folder in [g.own.clone(), g.common.clone()] {
+            if !roots.any({ r => fs.paths.is_inside(folder, r) }) { roots.push(folder.clone()) }
+        }
+    }
+    roots
+}
+/// Closing a project leaves the task waiting for the next project.
+fn ProjectWatch.close(w: ProjectWatch) needs { fs.disk.WatchCalls } { w.disk.close() }
+/// Shutdown ends the wait. Join the task before releasing the watch.
+fn ProjectWatch.stop(w: ProjectWatch) needs { fs.disk.WatchCalls } { w.disk.stop() }
+fn ProjectWatch.release(move w: ProjectWatch) needs { fs.disk.WatchCalls } {
+    let ProjectWatch { disk, watch_lock } = move w
+    std.sync.Mutex.into_inner(move watch_lock)
+    fs.disk.Watch.release(move disk)
+}
+
+/// Serialize the snapshot and its installation so an older list cannot replace a newer one.
+/// The watcher looks at each path on disk, so release the project lock before calling it.
+fn ProjectWatch.refresh(
+    w: ProjectWatch, project: std.sync.Mutex<worker.SharedState<OpenProject, miso_text.protocol.project.ServerMessage>>
+) needs { fs.disk.WatchCalls } {
+    w.watch_lock.with { _ =>
+        let shown = project.with { p => p.state.watched_paths() }
+        w.disk.watch_paths(shown)
+    }
+}
+fn ProjectWatch.run(
+    w: ProjectWatch, project: std.sync.Mutex<worker.SharedState<OpenProject, miso_text.protocol.project.ServerMessage>>
+) needs { std.sys.Fs, fs.disk.WatchCalls, worker.Wake } {
+    while w.disk.next_change() is .Some(change) {
+        worker.shared_lock(project).with { mut p =>
+            if p.state.git_change(change) is .Some(event) {
+                p.post_merged(
+                    miso_text.protocol.project.ServerMessage { event }, { old, new => merge_git_changes(old, mut new) }
+                )
+            }
+            let (folders, files) = p.state.find_changes(change)
+            if folders.is_empty() && files.is_empty() { return }
+            p.post_merged(
+                miso_text.protocol.project.ServerMessage { event: .Changed { folders, files } },
+                { old, new => merge_changes(old, mut new) }
+            )
+        }
+        // A file that was replaced is another one now.
+        w.refresh(project)
+    }
+}
+
+/// Merges an update that the app hasn't taken yet into the newer one.
+fn merge_changes(
+    old: miso_text.protocol.project.ServerMessage, mut new: miso_text.protocol.project.ServerMessage
+) -> bool {
+    let .Changed { folders, files } = old.event else { return false }
+    let .Changed { folders: has_more, files: others } = new.event else { return false }
+    let (all, both) = (folders.clone(), files.clone())
+    for f in has_more { if !all.contains(f) { all.push(f.clone()) } }
+    for f in others { if !both.contains(f) { both.push(f.clone()) } }
+    new.event = .Changed { folders: move all, files: move both }
+    true
+}
+
+/// The same for `GitChanged`.
+priv fn merge_git_changes(
+    old: miso_text.protocol.project.ServerMessage, mut new: miso_text.protocol.project.ServerMessage
+) -> bool {
+    let .GitChanged { is_repository_changed: before } = old.event else { return false }
+    let .GitChanged { is_repository_changed: now } = new.event else { return false }
+    new.event = .GitChanged { is_repository_changed: before || now }
+    true
+}

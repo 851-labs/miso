@@ -1,4 +1,5 @@
 // Starts the program at the other end of a connection, and sees it end.
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -67,14 +68,50 @@ int32_t worker_ipc_start(const uint8_t *words, uint64_t len, int32_t *end, uint6
     return pid;
 }
 
-// Waits so many milliseconds at most for the end of a program that was started here.
-bool worker_ipc_wait_for_exit(int32_t pid, uint64_t timeout_ms) {
+static bool try_reap(pid_t pid) {
+    pid_t it;
+    do { it = waitpid(pid, NULL, WNOHANG); } while (it < 0 && errno == EINTR);
+    return it != 0;
+}
+
+// Only children still running at the deadline enter this group.
+static dispatch_group_t late_children(void) {
+    static dispatch_once_t once;
+    static dispatch_group_t group;
+    dispatch_once(&once, ^{ group = dispatch_group_create(); });
+    return group;
+}
+
+// A child may still be saving. Keep just its pid and one pending check, with no thread waiting for it.
+static void reap_later(pid_t pid) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (try_reap(pid)) dispatch_group_leave(late_children());
+        else reap_later(pid);
+    });
+}
+
+void worker_ipc_reap(int32_t pid, uint64_t timeout_ms) {
+    if (pid <= 0) return;
     for (uint64_t ms = 0;; ms += 5) {
-        pid_t it = waitpid(pid, NULL, WNOHANG);
-        if (it == pid || (it < 0 && errno != EINTR)) return true;
-        if (ms >= timeout_ms) return false;
+        if (try_reap(pid)) return;
+        if (ms >= timeout_ms) break;
         usleep(5000);
     }
+    dispatch_group_enter(late_children());
+    reap_later(pid);
+}
+
+// A live test waits for the actual reaper to finish, even on a busy machine.
+bool worker_ipc_wait_for_reapers(uint64_t timeout_ms) {
+    return dispatch_group_wait(late_children(), dispatch_time(DISPATCH_TIME_NOW, timeout_ms * NSEC_PER_MSEC)) == 0;
+}
+
+// Tests check for an unreaped child without taking its exit status from the reaper.
+bool worker_ipc_is_child(int32_t pid) {
+    siginfo_t info;
+    int result;
+    do { result = waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT); } while (result < 0 && errno == EINTR);
+    return result == 0;
 }
 
 // The socket that this program was started with, or -1. What the program prints goes to its errors from now on, so

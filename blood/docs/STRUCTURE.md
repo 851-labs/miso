@@ -22,9 +22,9 @@ Start with the name a caller would look up. Keep a small capability in one file.
 Check both `./b tree pkg/NAME --users` and `./b tree pkg/NAME --deps`. If two parts always travel together, check whether joining them would add a capability, native dependency or test dependency to any caller. Keep separate executables and test helpers independent. When speed is the reason to split, compare the same focused tests before and after. Otherwise a file or folder usually suffices.
 
 - Put the simplest useful API at the root. The first sentence of the manifest tells a caller what it does. Name children for the part they add. A folder such as `pkg/fs` can group packages without defining a package itself.
-- A model uses only models. A view can use models and other screens. A live implementation can use models and other live packages. A host integration such as `pkg/web_view/live` uses the screen and model APIs from the window loop. Screens cannot import it back. Give each package its kind in `tools/style/exceptions.blood`.
-- Use `view` for optional rendering, `live` for a real implementation and `client` and `server` for process endpoints. A more specific name such as `settings.appearance` can make the choice easier. Only create the pieces the capability needs.
-- Keep tests beside the code. Use `samples` for made-up layers and common contract cases. Import test helpers under `pkg/testing`, including the protocol checks in `pkg/testing/wire`, through `test_deps`.
+- A model uses only models. A view can use models and other screens. A live implementation can use models and other live packages. A host integration such as `pkg/web_view/webkit` uses the screen and model APIs from the window loop. Screens cannot import it back. Give each package its kind in `tools/style/exceptions.blood`.
+- Name an implementation for its responsibility or dependency. `settings.files` owns disk access and `video.avfoundation` hosts the native player. Use `view` for optional rendering and `client` and `server` for process endpoints.
+- Keep tests beside the code. Put a reusable in-memory implementation beside its service, such as `pkg/settings/memory.blood`. Keep gallery scenarios in `samples`. Import test helpers under `pkg/testing`, including the protocol checks in `pkg/testing/wire`, through `test_deps`.
 - Count production use by distinct apps, including indirect use. A demo in Pixelbook, a repository tool or a test alone doesn't make a second product. Explain any independent reason for a single consumer beside that package's exception. Revisit it when a second app adopts it.
 
 Keep product decisions in the app. Text owns when a project's shell ends. Code owns which terminal tabs to restore. Both use the same parser in `pkg/terminal`, drawing in `pkg/terminal/view` and programs in `pkg/shell`.
@@ -34,9 +34,12 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | You look for | It is in |
 |---|---|
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/appearance` for the shared choices of appearance, theme and icons, `pkg/settings/window` for the window, its pages, rows, icons and search |
+| When to check for app updates and how to install them | [Schedule](../pkg/updates/schedule.blood) decides when to check. [The macOS worker](../pkg/updates/macos/) checks, downloads and verifies releases. |
+| Copying and pasting files | `pkg/fs/clipboard` defines the operations and has an in-memory clipboard. `pkg/fs/clipboard/macos` uses the Mac pasteboard. |
+| Listing files and respecting Git exclusions | `pkg/fs/names/scan` |
 | The files of a project, for Miso Text | `apps/text/protocol/project`, and `apps/text/server` for the program that reads and saves them. Its windows are `apps/text/client` |
 | The icons of files, the tiles beside the pages of the settings, and the marks of the harnesses | `tools/icons`, which draws them for the packages in `pkg` that have them |
-| Shells and their lifetimes | `pkg/shell` defines the requests and events. `pkg/shell/live` runs programs. Text owns its [shell connection](../apps/text/client/connection/shells/). Code uses `pkg/shell/client` to reach `pkg/shell/server` for persistent sessions. |
+| Shells and their lifetimes | `pkg/shell` defines the requests and events. `pkg/shell/processes` runs programs. Text owns its [shell connection](../apps/text/client/connection/shells/). Code uses `pkg/shell/client` to reach `pkg/shell/server` for persistent sessions. |
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/editor/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/editor/change_popover` shows the old lines, and `apps/text/client/sidebar/explorer/changed_files.blood` marks the files. The tab with the changes of a file is `apps/text/client/editor/file_changes`. The repository itself, with the index, is read by `apps/text/server/source_control`, and `apps/text/protocol/source_control` has the words for it. The branch and pulling are `apps/text/client/sidebar/source_control` |
 | Back and Forward in Miso Text | `apps/text/client/editor/navigation_history` has the positions, and `apps/text/client/editor/navigation.blood` goes there |
@@ -45,7 +48,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | The pages of the sidebar of Miso Text | `apps/text/client/sidebar/sidebar.blood` |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/editor/document`. `apps/text/client/editor/tabs` has all that are open |
 | What is in a folder of a project in Miso Text, as rows | `apps/text/client/sidebar/folder_listing`, for the explorer and for the menus of the path |
-| Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
+| Made-up data for galleries and tests | `samples` where a feature needs scenarios. `apps/code/samples` plays the server for a window in Miso Code. |
 | The settings of Miso Code: what each of them does, every page and their window | `apps/code/client/settings` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/protocol/chats` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/protocol/files`, answered in `apps/code/server/file_requests` |
@@ -56,7 +59,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | What a harness is told and what its words mean, and how it is run | `apps/code/server/harness/claude`, `apps/code/server/harness/codex`, `apps/code/server/harness/opencode` and, for Antigravity, Grok and the Agent Client Protocol, `apps/code/server/harness/acp`, a package for each, with what they share in `apps/code/server/harness/io`. What Codex writes into its answers only for its own app is read in `apps/code/server/harness/codex/directives`. `apps/code/server/harness` chooses between them and is what the rest uses. A turn is in `apps/code/server/turns`: `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness/discovery`, newer versions of it in `apps/code/server/harness/updater`, and what all of them know together is in `apps/code/server/state` |
 | A control, a color, a font size | [Kit](../pkg/kit/README.md) links each control group with its tests and Pixelbook examples. |
 | Markdown and blocks of code as they are drawn, selected and copied | [Markdown layout](../pkg/markdown/layout/), [drawing](../pkg/markdown/drawing/) and [selection](../pkg/markdown/selection/). `pkg/text` reads the source. |
-| How a video is shown and controlled, and what plays it | `pkg/video`, and `pkg/video/live` with the player of macOS |
+| How a video is shown and controlled, and what plays it | `pkg/video` and its AVFoundation player in `pkg/video/avfoundation` |
 | A chart, a sparkline, or the strip of bars in the frame HUD | `pkg/charts` |
 | The code editor, and its Vim mode | [`editor.State`](../pkg/editor/state.blood), [editing](../pkg/editor/editing/), [search](../pkg/editor/search/), [layout](../pkg/editor/layout/) and [Vim](../pkg/editor/vim/) |
 | The view of changes in files, and patches | `pkg/diff` draws the lines and works with patches. `pkg/diff/compare` tracks changed lines and computes edits for the editor. |
@@ -72,12 +75,12 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | The files of a chat, as a tree and as tabs | `apps/code/client/inspector/tabs` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/chat/transcript`. It knows no conversation: `apps/code/client/chat/conversation` makes its rows |
 | The window as it was left, from one start to the next | `apps/code/client/window/saved_window/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/inspector/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window/saved_window/file` the file |
-| What is typed for a chat and not sent, from one start to the next | `apps/code/client/chat/messages/drafts/save_state.blood` says when, and `apps/code/client/chat/messages/saved_drafts/live` has the file |
+| Unsent drafts in Miso Code | `apps/code/client/chat/messages/drafts/save_state.blood` decides when to save. `apps/code/client/chat/messages/saved_drafts/writes.blood` tracks pending writes and `apps/code/client/chat/messages/saved_drafts/disk` stores them. |
 | The messages that wait over the composer | `apps/code/client/chat/messages/queue`, and `apps/code/client/chat/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/chat/messages/composer` |
 | A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order. What a chat of Miso Code can show is in `apps/pixelbook/sections/conversation`, with its examples in `apps/code/samples/examples` |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
-| A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, `pkg/web_view/live`, and `pkg/ui/window/surface_views.blood` for where the shell puts them |
+| A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, `pkg/web_view/webkit`, and `pkg/ui/window/surface_views.blood` for where the shell puts them |
 
 An app that works with files, programs or the network has two ends, and a folder for each:
 
@@ -88,7 +91,7 @@ An app that works with files, programs or the network has two ends, and a folder
 | `apps/NAME/server` | What reads and changes files and runs programs. It has no window |
 | `apps/NAME/protocol` | What both know: the questions and answers between them, the types in these, the services, and samples of them. Keep it small |
 
-The client and the server never use each other, only `protocol`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it over a connection, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the server of Miso Text and `pkg/shell/server` both have them. Inside each folder are packages, as the next part says. `./b style` checks the sides.
+The client and server share `protocol` and cannot import each other. The app starts its server and speaks to it over a connection. See [A worker in another process](SERVICES.md#a-worker-in-another-process). The server of Miso Text and `pkg/shell/server` both run shells through `pkg/shell/processes`. `./b style` checks the sides.
 
 In `pkg`, `./b style` checks that a model uses only models, and that screens never use a live package. The compiler refuses packages that go in a circle.
 
@@ -100,7 +103,7 @@ A folder is a package that does one thing. Its name says what, the first line of
 
 | Kind | What it is | May use, of its app |
 |---|---|---|
-| Words | What two ends say to each other: ids, records, a `service` with what can be asked, and its `samples` | words |
+| Words | The IDs, records and service contracts that the two ends share | words |
 | Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/code/client/drawing`. It may have a service of its own with its layers | words, tools |
 | Model | What is known now, and who may change it: the answers of a service, or the state that a server guards | words, tools, models |
 | Part | What a person sees and would name, such as `apps/code/client/sidebar` | words, tools, models, parts |
@@ -143,7 +146,7 @@ The harnesses are no features either. They are several ways to do one thing, and
 |---|---|
 | `client/PLACE/NAME` | What a person sees of it and what it decides: `State`, `Msg`, `on`, `draw` and its commands. Every feature has this one |
 | `client/connection/NAME` | Its end of the channel to its own server, and what happens when that is lost |
-| `protocol/NAME` | What its two ends say to each other: the service, the requests and responses, and `samples` with the mock |
+| `protocol/NAME` | The service, requests and responses that the two ends share, with sample scenarios where needed |
 | `server/NAME` | Its work with files and programs, without a window |
 
 A feature has only those that it needs. If a package in `pkg` does the work, as `pkg/shell` does for terminals, the first is enough.
@@ -203,7 +206,9 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 | `…_id`, `…_index` | What names a thing, and its place in a list | `client_id`, `item_index` |
 | `MAX_…`, `MIN_…` | A limit | `worker.MAX_QUEUED_JOBS` |
 | `…_MS`, `…_NS`, `…_BYTES`, `…_WIDTH` | The unit or the direction of a number, also in small letters, as in `deadline_ms` | `core.QUIT_TIMEOUT_MS` |
-| `Fake…`, `…Mock` | Stands in for the real thing: `Fake…` in tests, `…Mock` as a layer in `samples` | `fs.disk.FakeDisk`, `miso_text.protocol.project.samples.ProjectMock` |
+| `InMemory…` | Keeps state for one caller without external resources | `settings.InMemorySettingsFiles`, `fs.clipboard.InMemoryClipboard` |
+| `Scripted…` | Records requests and lets the caller supply the replies | `shell.ScriptedShell` |
+| `Fake…` | A test double that simulates a resource | `fs.disk.FakeDisk` |
 
 ## Add something
 
@@ -228,7 +233,7 @@ A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b
 
 Search of Miso Text has all the parts: `apps/text/client/sidebar/search`, `apps/text/client/connection/search`, `apps/text/protocol/search` and `apps/text/server/search`. Terminal has only the first. Steps 1, 3 and 5 are for a feature with a server of its own. Until step 4 the app doesn’t know the feature, and its tests run all the same. `workspace.blood` finds new packages in these folders by itself.
 
-1. **`protocol/NAME`:** the service in `service.blood`, and what goes through the stream in `protocol.blood`. `samples` gets the mock, and a contract with a test that the mock keeps it. `protocol_tests.blood` fails at first and says which hash belongs in it.
+1. In **`protocol/NAME`**, describe what the caller can do in `service.blood` and what goes over the stream in `protocol.blood`. Write one contract test for the behavior that both implementations promise. Keep gallery scenarios in `samples`. `protocol_tests.blood` fails at first and says which hash belongs in it.
 2. **`client/PLACE/NAME`:** `State`, `Msg`, `on` and `draw` as in any part. `commands.blood` has the `Command`s with a `contribution()` for each, and what else it lists, such as a `pane()`. A feature also changes its state in `run`, for a command, and in `update`, where it sends its requests after each message. Test what it decides in `update_tests.blood`, without a window, on the mock. `./b test apps/APP/client/PLACE/NAME apps/APP/protocol/NAME` runs these tests and those of step 1.
 3. **`server/NAME` and `client/connection/NAME`:** the worker, and the layer that asks it. A live test runs the contract through both: `./b test apps/APP/server/NAME --live`.
 4. **The window:** the package in `apps/APP/client/package.blood`, and in `features.blood` a field in `Features` and a case in `FeatureMsg`, `FeatureCommand` and whichever else of its enums fits. `./b check` then names each `match` that misses it. It doesn’t notice what is missing in a list or a row of calls, without which the feature compiles and does nothing. In Miso Text they are `feature_commands`, `Features.update` and `take_feature_message`. `./b style` names the commands that are missing there, and each function of the feature that asks a server or has to do with `feature_api`. Look yourself for whatever else it gives the window, such as something to keep for the next start.
@@ -256,11 +261,12 @@ In Miso Code: an entry in `entries()` in `apps/code/client/settings/settings.blo
 
 ### A service
 
-In the folder of whoever asks, such as `apps/text/protocol/project`:
+Follow the [settings example in Services](SERVICES.md#choose-the-boundary-by-caller).
 
-1. `service.blood`: what can be asked, and what comes back.
-2. `samples`: the mock, and one contract that every working layer has to keep.
-3. `live`: the layer, if it has work of its own, with a `worker.ClientEnd` for its jobs and a worker that does them. `apps/code/client/chat/messages/saved_drafts/live` is the shortest one. If another process does the work, the layer is in a `client/connection` instead.
+1. Write the decision as a function of state and input. Give it ordinary tests.
+2. Define the operations that need outside help in the caller’s package. Group them by who can use them. Keep implementation dependencies out of `needs` on the caller.
+3. Implement related services with one layer when they share state. Use a file for a small implementation or a package for a separate dependency. For example, `apps/code/client/chat/messages/saved_drafts/disk` owns the disk worker. A layer that talks to a separate server goes in `client/connection`.
+4. Provide the layer where the app, worker, sample or test starts. Name the owner that takes replies and closes resources. Test shared behavior against each implementation.
 
 ### A transcript row
 
@@ -301,7 +307,7 @@ Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end 
 
 An ordinary test uses only made-up layers, such as `std.sys.MemFs`, `std.sys.Clock.Test` and the mocks in `samples`, so its result only depends on the code. A test that uses the real Mac has `@tag("live")` before its name: real files, processes, sockets, terminals, threads, clocks, or a window, letters or pasteboard of macOS, even off screen. `./b test` leaves it out, see [TOOLS.md](TOOLS.md).
 
-Keep a live test for what is only true of the real thing: locks, a crash in the middle of a save, what macOS says of changes, our C. Try everything else on made-up layers. A live test of the mock’s contract checks that both do the same.
+Test decisions with values and use in-memory or scripted layers for interactions. Use a live test for locks, a crash during a save, file notifications or native code. Run the shared contract against the real implementation too.
 
 `apps/code/server/turns/tests/real_harness_tests.blood` runs the real harnesses of this Mac against a made-up model, see “A made-up model” in [TOOLS.md](TOOLS.md). Each runs in a sandbox with an empty home: it reaches only this Mac, and neither your home nor your keychain. A harness that isn’t here is left out. `MISO_TEST_HARNESSES` names folders with more of them.
 
@@ -355,9 +361,6 @@ A folder in a package uses only those after it in this table. `files` are those 
 | Package | Folders |
 |---|---|
 | `apps/pixelbook` | files, `window`, `page`, `sections`, `parts` |
-| `pkg/fs/clipboard` | `samples`, files |
-| `pkg/settings` | `samples`, files |
-| `pkg/shell` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |
 | `pkg/markdown` | files |

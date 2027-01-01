@@ -1,14 +1,8 @@
 /// Hears what the program of a turn says and answers it, until it is gone.
 namespace miso_code.server.turns
 
-/// The same when something runs in the background, which would end with the program.
-priv const BUSY_INTERRUPT_TIMEOUT_MS: u64 = 15_000
 /// How long a program may still take that was told to end. Its supervisor is quicker.
 priv const EXIT_TIMEOUT_MS: u64 = 2 * miso_code.server.agent_process.EXIT_TIMEOUT_MS
-/// A person who stops an agent waits for this if they wrote something else already.
-priv const INTERRUPT_TIMEOUT_MS: u64 = 1_500
-/// Nobody knows how fast an agent is of which only the protocol is known.
-priv const ACP_INTERRUPT_TIMEOUT_MS: u64 = 10_000
 /// The longest line. A picture that an agent looks at is one.
 priv const MAX_LINE_BYTES: u64 = 134_217_728
 /// Instead of what the harness says of another app.
@@ -16,9 +10,6 @@ const OPEN_IN_EARLIER_TEXT: str =
     "This chat is still open in an earlier Codex of Miso Code. Send your message again once the other chats are done."
 /// How often it is looked whether the turn still goes on.
 const EVENT_WAIT_NS: u64 = 40_000_000
-
-/// Why nobody hears a program any more. `Detached` is the end of this server.
-@derive(Copy, Eq) priv enum StopCause { Exited, Killed, Detached, TurnEnded }
 
 /// What became of the program of a turn.
 linear enum FollowResult {
@@ -50,12 +41,7 @@ priv linear struct AgentConnection {
     is_over: bool = false
     has_failed: bool = false
     exit_deadline_ms: u64 = 0
-    /// Once the person stopped it, the harness has until then to write down how far it got.
-    interrupt_deadline_ms: u64 = 0
-    /// Its server said that it stops. Killed before that is done, it would go on when the person starts the harness.
-    is_stop_confirmed: bool = false
-    /// The same for one that was stopped before the harness had begun with it.
-    begin_deadline_ms: u64 = 0
+    interrupt: TurnInterrupt = .None
     /// What it writes now, for the images in that.
     reply_images: miso_code.server.images.ReplyImages
 }
@@ -104,6 +90,8 @@ fn follow_agent(
         c.report_output(server, turn, data, move outputs)
     }
     let cause: StopCause = loop {
+        // A busy program may never reach the cancellable wait for output.
+        if std.tasks.scope_cancelled() { break .Detached }
         if c.check_stop(server, turn) is .Some(cause) { break cause }
         c.send_waiting_messages(server, writer, turn)
         c.agent.stop_tasks(server)
@@ -116,7 +104,7 @@ fn follow_agent(
                 if c.end_after_quiet() is .Some(end) {
                     c.report_output(server, turn, data, [end].to_vec())
                     if c.can_stay(server, turn) { break .TurnEnded }
-                    if !c.start_exit() { break .Killed }
+                    if !c.start_exit() { break .Forced }
                 }
                 c.agent.wait_for_output(c.last_output_ms) ?? break .Detached
                 continue
@@ -135,7 +123,7 @@ fn follow_agent(
         if outputs.any(ends_turn) { c.is_over = true }
         c.report_output(server, turn, data, move outputs)
         if c.is_over && c.can_stay(server, turn) { break .TurnEnded }
-        if !c.start_exit() || c.agent.output.len() > MAX_LINE_BYTES { break .Killed }
+        if !c.start_exit() || c.agent.output.len() > MAX_LINE_BYTES { break .Forced }
     }
     if cause is .TurnEnded { return .Open(AgentConnection.into_agent(move c)) }
     if cause is .Detached {
@@ -143,15 +131,15 @@ fn follow_agent(
         return .Detached
     }
     if c.agent.is_shared() {
-        if cause is .Killed && !miso_code.server.state.has_other_chats(server, c.agent.name, turn.chat) {
+        if cause is .Forced && !miso_code.server.state.has_other_chats(server, c.agent.name, turn.chat) {
             kill_and_wait(mut c.agent.process)
         }
         // One that was stopped is no failure.
-        let reason = if cause is .Killed { "" } else { c.exit_error() }
+        let reason = if cause is .Forced { "" } else { c.exit_error() }
         return .Left { agent: AgentConnection.into_agent(move c), reason }
     }
     // With everything that it started, if it doesn't go by itself.
-    if cause is .Killed { kill_and_wait(mut c.agent.process) }
+    if cause is .Forced { kill_and_wait(mut c.agent.process) }
     let reason = c.exit_error()
     AgentConnection.close(move c)
     .Ended { reason }
@@ -170,38 +158,31 @@ priv fn AgentConnection.can_stay(
 
 // The steps of a round, in their order.
 
-/// Tells the program when the person stops the turn. Gives how it goes on once its time is up: it is killed, or only
-/// the turn is over, as a server that has confirmed the stop ends the rest by itself.
+/// Send Stop at most once, after replaying the output that an earlier server saw.
 priv fn AgentConnection.check_stop(
     mut c: AgentConnection, server: std.sync.Mutex<miso_code.server.state.ServerState>
     turn: miso_code.server.state.TurnJob
 ) -> Option<StopCause> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let now = worker.now_ms()
     // One that was over for the earlier server is so for this one, and still writes down its session.
-    let may_stop = c.has_caught_up && c.interrupt_deadline_ms == 0 && !(c.is_over && turn.is_over)
+    let may_stop = c.has_caught_up && !(c.interrupt is .Sent { .. }) && !(c.is_over && turn.is_over)
     if may_stop && !miso_code.server.state.is_wanted(server, turn.run_id) {
+        if c.is_over { return .Some(.Forced) }
         let last = c.adapter.interrupt()
         let is_shared = c.agent.is_shared()
-        if c.is_over { return .Some(.Killed) }
         if last.reply.is_empty() && last.http_requests.is_empty() {
-            if !is_shared { return .Some(.Killed) }
-            // It is told as soon as it has begun.
-            if c.begin_deadline_ms == 0 { c.begin_deadline_ms = now + BUSY_INTERRUPT_TIMEOUT_MS }
-            return if now > c.begin_deadline_ms { .Some(.Killed) } else { .None }
+            return c.interrupt.wait_for_turn(now, is_shared)
         }
-        if c.agent.opencode_server is .Some(there) {
-            c.is_stop_confirmed = there.send_all(last.http_requests, mut c.adapter).outcome is .Done
-        }
+        let is_confirmed = if c.agent.opencode_server is .Some(there) {
+            there.send_all(last.http_requests, mut c.adapter).outcome is .Done
+        } else { false }
         let is_busy = c.agent.has_background_tasks
             || is_shared && miso_code.server.state.has_other_chats(server, c.agent.name, turn.chat)
-        let has_more_time = is_busy && !c.is_stop_confirmed
-        c.interrupt_deadline_ms = now + if has_more_time { BUSY_INTERRUPT_TIMEOUT_MS }
-            else if turn.request.harness is .Acp(_) { ACP_INTERRUPT_TIMEOUT_MS } else { INTERRUPT_TIMEOUT_MS }
-        if !c.agent.process.send("stop:${c.message_uuid}", last.reply) { return .Some(.Killed) }
+        if !c.agent.process.send("stop:${c.message_uuid}", last.reply) { return .Some(.Forced) }
+        c.interrupt = TurnInterrupt.sent(now, turn.request.harness, is_busy, is_confirmed)
     }
-    if c.is_over && now > c.exit_deadline_ms { return .Some(.Killed) }
-    if c.interrupt_deadline_ms == 0 || now <= c.interrupt_deadline_ms { return .None }
-    .Some(if c.is_stop_confirmed { .TurnEnded } else { .Killed })
+    if c.is_over && now > c.exit_deadline_ms { return .Some(.Forced) }
+    c.interrupt.on_timeout(now)
 }
 /// Gives it what the person wrote for the turn that runs.
 priv fn AgentConnection.send_waiting_messages(

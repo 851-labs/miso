@@ -16,20 +16,20 @@ priv fn some_entries() -> Vec<Setting> {
 /// An app's settings and the files behind them.
 priv struct TestSettings {
     s: Settings = Settings.new(some_entries())
-    world: samples.SettingsWorld = samples.SettingsWorld.new()
+    world: SettingsWorld = SettingsWorld.new()
 }
 priv enum Step { Follow(Option<str>), Choose(Scope, str, Option<Value>), Hear }
 priv fn TestSettings.does(mut d: TestSettings, move steps: Vec<Step>) {
-    let held = std.sync.Mutex.new(std.mem.replace(mut d.world, samples.SettingsWorld.new()))
-    provide { samples.SettingsMock(held) } {
+    let held = std.sync.Mutex.new(std.mem.replace(mut d.world, SettingsWorld.new()))
+    provide { InMemorySettingsFiles(held) } {
         for step in move steps {
             match move step {
-                .Follow(root) => d.s.watch_project(root)
+                .Follow(root) => d.s.select_project(root)
                 .Choose(scope, id, to) => d.s.set(scope, id, move to)
                 .Hear => ()
             }
         }
-        for heard in SettingsFiles.take_updates() { let _ = d.s.on_update(heard) }
+        for heard in d.s.take_updates() { let _ = d.s.on_update(heard) }
     }
     d.world = std.sync.Mutex.into_inner(move held)
 }
@@ -97,13 +97,13 @@ test "an entry is found by every word it has, and reads as a person would say it
 }
 
 test "the answer to an earlier change doesn’t take back a later one" {
-    let held = std.sync.Mutex.new(samples.SettingsWorld.new())
+    let held = std.sync.Mutex.new(SettingsWorld.new())
     let f = File.new(.User)
-    let was_there = provide { samples.SettingsMock(held) } {
+    let was_there = provide { InMemorySettingsFiles(held) } {
         f.change([Change { key: "a", new_value: .Some(.Switch(true)) }])
         f.change([Change { key: "b", new_value: .Some(.Switch(true)) }])
         let all: Vec<bool> = []
-        for heard in SettingsFiles.take_updates() {
+        for heard in SettingsFeed.take_updates() {
             let _ = f.on_update(heard)
             all.push(f.find("b") is .Some(_))
         }
@@ -111,6 +111,68 @@ test "the answer to an earlier change doesn’t take back a later one" {
     }
     let _ = std.sync.Mutex.into_inner(move held)
     assert was_there == [true, true] && !f.is_saving()
+}
+
+test "a failed second write restores the first write even when the refusal arrives first" {
+    for failure in [FileError.CannotSave, .QueueFull] {
+        let held = std.sync.Mutex.new(SettingsWorld.new())
+        let f = File.new(.User)
+        let updates = provide { InMemorySettingsFiles(held) } {
+            f.change([Change { key: "a", new_value: .Some(.Switch(true)) }])
+            held.with { mut w => w.error = .Some(failure) }
+            f.change([Change { key: "b", new_value: .Some(.Switch(true)) }])
+            SettingsFeed.take_updates()
+        }
+        let world = std.sync.Mutex.into_inner(move held)
+        let first: u64 = if failure == .QueueFull { 1 } else { 0 }
+        assert !f.on_update(updates[first]) && f.is_saving()
+        assert f.on_update(updates[1 - first]) && !f.is_saving()
+        assert f.text == world.text(.User) && f.find("a") == .Some(.Switch(true)) && f.find("b") is .None
+        assert f.save_error == failure.message(.User)
+    }
+}
+
+test "a failed write restores an external edit that arrived while the write was pending" {
+    let d = TestSettings {}
+    d.does([.Follow(.None)])
+    d.world.edit(.User, "{ \"view.size\": 16 }")
+    d.world.error = .Some(.CannotSave)
+    d.does([.Choose(.User, "wrap", .Some(.Switch(true)))])
+    assert d.s.number("view.size") == 16.0 && !d.s.is_on("wrap")
+    assert d.s.user_file.text == d.world.text(.User)
+}
+
+test "a broken external edit leaves only the last confirmed choices in effect" {
+    let d = TestSettings {}
+    d.world.edit(.User, "{ \"view.size\": 15 }")
+    d.does([.Follow(.None)])
+    d.world.edit(.User, "{")
+    d.does([.Choose(.User, "wrap", .Some(.Switch(true)))])
+    assert !d.s.is_on("wrap") && d.s.number("view.size") == 15.0
+    assert d.s.user_file.text == "{" && d.s.user_file.syntax_error is .Some(_)
+    assert d.s.user_file.save_error == FileError.InvalidJson.message(.User)
+}
+
+test "a broken file keeps the newest valid text confirmed during overlapping writes" {
+    for edited in [false, true] {
+        let held = std.sync.Mutex.new(SettingsWorld.new())
+        let s = Settings.new(some_entries())
+        s.select_project(.None)
+        provide { InMemorySettingsFiles(held) } {
+            for update in s.take_updates() { let _ = s.on_update(update) }
+            s.set(.User, "view.size", .Some(.Number(15.0)))
+            held.with { mut w =>
+                if edited { w.edit(.User, "{ \"view.size\": 16 }") }
+                w.edit(.User, "{")
+            }
+            s.set(.User, "wrap", .Some(.Switch(true)))
+            for update in s.take_updates() { let _ = s.on_update(update) }
+        }
+        let _ = std.sync.Mutex.into_inner(move held)
+        let expected = if edited { 16.0 } else { 15.0 }
+        assert s.number("view.size") == expected && !s.is_on("wrap")
+        assert s.user_file.syntax_error is .Some(_) && !s.is_saving()
+    }
 }
 
 test "an open setting takes any name, and the usual one isn't written down" {
@@ -165,4 +227,18 @@ test "a line that doesn’t count says which page its setting is on, if it has a
         "settings.json, line 1: “Default Model” of B needs a name in quotes."
         "settings.json, line 1: “Wrap” needs true or false."
     ]
+}
+
+test "a turn starts only its last watch and takes the first answers immediately" {
+    let s = Settings.new(some_entries())
+    s.select_project(.Some("/old"))
+    s.select_project(.Some("/new"))
+    let held = std.sync.Mutex.new(SettingsWorld.new())
+    provide { InMemorySettingsFiles(held) } {
+        let updates = s.take_updates()
+        assert updates.len() == 3
+        assert updates.any({ u => u.location == .Project("/new") })
+        assert s.take_updates().is_empty()
+    }
+    let _ = std.sync.Mutex.into_inner(move held)
 }

@@ -48,7 +48,7 @@ fn run_worker_with(
     fs.disk.WatchCalls, fs.disk.CopyCalls, BranchPuller, miso_text.server.changes.GitReader
 } {
     let end = worker_end.recv() ?? return
-    let watch = fs.disk.Watch.new()
+    let watch = ProjectWatch.new()
     let (jobs, project) =
         worker.WorkerEnd.split<
             miso_text.protocol.project.Request, miso_text.protocol.project.ServerMessage, OpenProject
@@ -60,9 +60,8 @@ fn run_worker_with(
     // The app has one such request at a time. With another one waiting, the answer to this is that.
     let status_requests = std.sync.Channel.new<GitRequest>(1)
     let copies = CopyQueue.new()
-    let watch_lock = std.sync.Mutex.new(())
     scope {
-        let watching = fork { watch_changes(watch, project, watch_lock) }
+        let watching = fork { watch.run(project) }
         let naming = fork { run_git_requests(git_requests, project, git) }
         let pulling = fork { run_pulls(pulls, project, folder) }
         let finding_changes = fork { run_git_requests(status_requests, project, git) }
@@ -116,7 +115,7 @@ fn run_worker_with(
                 continue
             }
             handle_request(request, watch, folder, project)
-            update_watch(watch, project, watch_lock)
+            watch.refresh(project)
         }
         watch.stop()
         copies.close()
@@ -134,70 +133,9 @@ fn run_worker_with(
     std.sync.Channel.release(move git_requests)
     std.sync.Channel.release(move pulls)
     copies.release()
-    std.sync.Mutex.into_inner(move watch_lock)
-    fs.disk.Watch.release(move watch)
+    ProjectWatch.release(move watch)
     worker.release_state<OpenProject, miso_text.protocol.project.ServerMessage>(move project)
     worker.JobReceiver.release<miso_text.protocol.project.Request, miso_text.protocol.project.ServerMessage>(move jobs)
-}
-
-/// Says which files and folders the app shows by now. The watcher looks at each, so the project isn't locked meanwhile.
-/// `watch_lock` makes the two tasks that do this take turns, or the older list could come last. No other task waits for
-/// it.
-priv fn update_watch(
-    watch: fs.disk.Watch
-    project: std.sync.Mutex<worker.SharedState<OpenProject, miso_text.protocol.project.ServerMessage>>,
-    watch_lock: std.sync.Mutex<()>
-) needs { fs.disk.WatchCalls } {
-    watch_lock.with { _ =>
-        let shown = project.with { p => p.state.watched_paths() }
-        watch.watch_paths(shown)
-    }
-}
-priv fn watch_changes(
-    watch: fs.disk.Watch
-    project: std.sync.Mutex<worker.SharedState<OpenProject, miso_text.protocol.project.ServerMessage>>,
-    watch_lock: std.sync.Mutex<()>
-) needs { std.sys.Fs, fs.disk.WatchCalls, worker.Wake } {
-    while watch.next_change() is .Some(change) {
-        worker.shared_lock(project).with { mut p =>
-            if p.state.git_change(change) is .Some(event) {
-                p.post_merged(
-                    miso_text.protocol.project.ServerMessage { event }, { old, new => merge_git_changes(old, mut new) }
-                )
-            }
-            let (folders, files) = p.state.find_changes(change)
-            if folders.is_empty() && files.is_empty() { return }
-            p.post_merged(
-                miso_text.protocol.project.ServerMessage { event: .Changed { folders, files } },
-                { old, new => merge_changes(old, mut new) }
-            )
-        }
-        // A file that was replaced is another one now.
-        update_watch(watch, project, watch_lock)
-    }
-}
-
-/// Merges an update that the app hasn't taken yet into the newer one.
-fn merge_changes(
-    old: miso_text.protocol.project.ServerMessage, mut new: miso_text.protocol.project.ServerMessage
-) -> bool {
-    let .Changed { folders, files } = old.event else { return false }
-    let .Changed { folders: has_more, files: others } = new.event else { return false }
-    let (all, both) = (folders.clone(), files.clone())
-    for f in has_more { if !all.contains(f) { all.push(f.clone()) } }
-    for f in others { if !both.contains(f) { both.push(f.clone()) } }
-    new.event = .Changed { folders: move all, files: move both }
-    true
-}
-
-/// The same for `GitChanged`.
-priv fn merge_git_changes(
-    old: miso_text.protocol.project.ServerMessage, mut new: miso_text.protocol.project.ServerMessage
-) -> bool {
-    let .GitChanged { is_repository_changed: before } = old.event else { return false }
-    let .GitChanged { is_repository_changed: now } = new.event else { return false }
-    new.event = .GitChanged { is_repository_changed: before || now }
-    true
 }
 
 /// Pulls for one request at a time, in the folder that it names, also when another project is open by now.
@@ -214,7 +152,7 @@ priv fn run_pulls(
 
 /// Responds before another task can change the project.
 fn handle_request(
-    request: miso_text.protocol.project.Request, watch: fs.disk.Watch, folder: str
+    request: miso_text.protocol.project.Request, watch: ProjectWatch, folder: str
     project: std.sync.Mutex<worker.SharedState<OpenProject, miso_text.protocol.project.ServerMessage>>
 ) needs { FileServices, worker.Wake, Finder, fs.disk.WatchCalls } {
     match request.body {
@@ -230,13 +168,7 @@ fn handle_request(
             }
             // Before anything is read, so that no change is missed.
             let git_folders = miso_text.server.changes.GitFolders.find(real)
-            let roots: Vec<str> = [real.clone()]
-            if git_folders is .Some(g) {
-                for folder in [g.own.clone(), g.common.clone()] {
-                    if !roots.any({ r => fs.paths.is_inside(folder, r) }) { roots.push(folder.clone()) }
-                }
-            }
-            let is_open = watch.open(roots)
+            let is_open = watch.open(real, git_folders)
             if is_open { add_recent(folder, real) }
             worker.shared_lock(project).with { mut p =>
                 if !is_open {

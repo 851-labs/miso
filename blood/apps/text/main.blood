@@ -46,12 +46,13 @@ pub fn main() -> u8 {
             s.client.set_time(SAMPLE_NOW_S, kit.LocalClock {})
             let r = dev_tools.start.runner<client.WindowId, client.Msg>(s.tools)
             provide {
-                protocol.project.samples.ProjectMock(worlds.project), settings.samples.SettingsMock(worlds.settings)
-                server.definitions.symbols.samples.DefinitionsMock(worlds.definitions)
-                shell.samples.ShellMock(worlds.shells)
-                protocol.search.samples.ProjectSearchMock(worlds.search)
-                protocol.source_control.samples.RepositoryMock(worlds.repository)
-                fs.clipboard.samples.ClipboardMock(worlds.clipboard)
+                protocol.project.samples.InMemoryProject(worlds.project)
+                settings.InMemorySettingsFiles(worlds.settings)
+                server.definitions.symbols.samples.InMemoryDefinitions(worlds.definitions)
+                shell.ScriptedShell(worlds.shells)
+                protocol.search.samples.InMemorySearch(worlds.search)
+                protocol.source_control.samples.InMemoryRepository(worlds.repository)
+                fs.clipboard.InMemoryClipboard(worlds.clipboard)
             } {
                 while r.next(mut s, windows, draw_window, on, { (mut s, id, mut sh, mut w, move t) -> (bool, u64) =>
                     run_sample_turn(id, mut s, worlds, mut sh, mut w, t)
@@ -103,8 +104,8 @@ pub fn main() -> u8 {
         let (settings_client_end, settings_worker_end) = settings.files.open_channel()
         // A trial build stays the version that it is.
         let app = if args.contains("--data") || s.tools.headless.is_on { "" } else { me }
-        let place = updates.live.Installation.locate(release_app(), app, s.client.data_folder)
-        let (updates_client_end, updates_worker_end) = updates.live.open_channel()
+        let place = updates.macos.Installation.locate(release_app(), app, s.client.data_folder)
+        let (updates_client_end, updates_worker_end) = updates.macos.open_channel()
         let (definitions_client_end, definitions_worker_end) = client.connection.definitions.open_channel()
         let named = std.sync.Mutex.new(
             client.connection.definitions.DefinitionsClient.new(definitions_client_end)
@@ -126,7 +127,7 @@ pub fn main() -> u8 {
         let r = dev_tools.start.runner<client.WindowId, client.Msg>(s.tools)
         provide {
             std.tasks.PoolTasks, worker.window_wake.Native, worker.window_wake.WindowWake, fs.disk.Native
-            fs.disk.MacWatchCalls(.System), updates.live.NativeUpdateTools, kit.MacCalendar
+            fs.disk.MacWatchCalls(.System), updates.macos.NativeUpdateTools, kit.MacCalendar
         } {
             scope {
                 let running = fork {
@@ -151,7 +152,7 @@ pub fn main() -> u8 {
                     client.connection.source_control.run_proxy(repository_worker_end, programs[4], first_streams[4])
                 }
                 defer std.tasks.Task.cancel(move running_git)
-                let looking = fork { updates.live.run_worker(updates_worker_end, place) }
+                let looking = fork { updates.macos.run_worker(updates_worker_end, place) }
                 defer std.tasks.Task.cancel(move looking)
                 provide {
                     client.connection.Project(client.connection.ProjectClient.new(client_end))
@@ -160,7 +161,7 @@ pub fn main() -> u8 {
                     client.connection.shells.RemoteShells(shells_client_end)
                     client.connection.search.ProjectSearch(searching)
                     client.connection.source_control.Repository(repository_client)
-                    fs.clipboard.live.Pasteboard, fs.clipboard.live.Clipboard(pasteboard_name)
+                    fs.clipboard.macos.Pasteboard, fs.clipboard.macos.Clipboard(pasteboard_name)
                 } {
                     while r.next(mut s, windows, draw_window, on, { (mut s, id, mut sh, mut w, move t) -> (bool, u64) =>
                         s.tools.is_waiting = client.connection.PendingWork.is_waiting()
@@ -177,14 +178,13 @@ pub fn main() -> u8 {
                         write_saved_session(data, s.current_session(""))
                         write_saved_drafts(data, s.client.commit_drafts())
                     }
-                    let deadline_ms = worker.now_ms() + core.QUIT_TIMEOUT_MS
                     // The windows are gone. Whoever is here has said to quit anyway, or was asked by nobody. Each gets
                     // its own timeout, also when the other took too long.
-                    if !client.connection.PendingWork.flush(deadline_ms) {
-                        std.sys.Stdio.eprintln("code: the last changes of the project may not be saved")
+                    if !client.connection.PendingWork.flush(worker.now_ms() + core.QUIT_TIMEOUT_MS) {
+                        std.sys.Stdio.eprintln("text: the last changes of the project may not be saved")
                     }
-                    if !settings.files.SettingsFlush.flush(deadline_ms) {
-                        std.sys.Stdio.eprintln("code: the last changes of the settings may not be saved")
+                    if !settings.files.SettingsFlush.flush(worker.now_ms() + core.QUIT_TIMEOUT_MS) {
+                        std.sys.Stdio.eprintln("text: the last changes of the settings may not be saved")
                     }
                 }
             }
@@ -224,35 +224,38 @@ priv fn exchange_updates(
     id: client.WindowId, mut s: State, mut w: ui.Scene<client.Msg>
     client_end: worker.ClientEnd<updates.Request, updates.Response>
 ) needs { WindowServices } {
-    for what in s.client.quit.updates.take_requests() { updates.live.send_request(client_end, what) }
-    let news = client_end.take_events()
+    let news = updates.macos.exchange(client_end, s.client.quit.updates.take_requests())
     if news.is_empty() { return }
     ui.dispatch_with(mut w, mut s, .UpdateMessages(move news), { s, mut v => draw_window(id, s, mut v) }, on)
 }
 priv fn run_turn(
     id: client.WindowId, mut s: State, mut sh: ui.Window, mut w: ui.Scene<client.Msg>, t: ui.Turn
 ) -> (bool, u64) needs {
-        WindowServices, ui.WindowHost, ui.ProbeHost, dev_tools.drive.Socket
+        WindowServices, shell.ShellEvents, ui.WindowHost, ui.ProbeHost, dev_tools.drive.Socket
         std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio
     } {
     if take_news(id, mut s, mut w) { (false, 0) } else { end_turn(id, mut s, mut sh, mut w, t) }
 }
 /// Gives the window what came from one service, and says whether there was something.
-fn take_news(id: client.WindowId, mut s: State, mut w: ui.Scene<client.Msg>) -> bool needs { WindowServices } {
-    let news = next_news()
+fn take_news(
+    id: client.WindowId, mut s: State, mut w: ui.Scene<client.Msg>
+) -> bool needs { WindowServices, shell.ShellEvents } {
+    let news = next_news(mut s)
     if move news is .Some(m) {
         ui.dispatch_with(mut w, mut s, move m, { s, mut v => draw_window(id, s, mut v) }, on)
         return true
     }
     false
 }
-priv fn next_news() -> Option<client.Msg> needs { WindowServices } {
+priv fn next_news(mut s: State) -> Option<client.Msg> needs {
+    protocol.project.Inbox, protocol.source_control.RepositoryInbox, settings.SettingsFeed
+    client.FeatureInboxes
+} {
     let news = protocol.project.Inbox.take_messages()
     if !news.is_empty() { return .Some(.Project(move news)) }
     let repository = protocol.source_control.RepositoryInbox.take_responses()
     if !repository.is_empty() { return .Some(.Repository(move repository)) }
-    let chosen = settings.SettingsFiles.take_updates()
-    if !chosen.is_empty() { return .Some(.Settings(move chosen)) }
+    if move s.client.take_settings_message() is .Some(m) { return .Some(move m) }
     if move client.take_feature_message() is .Some(m) { .Some(.Feature(move m)) } else { .None }
 }
 /// The tools have their turn when there is no news.

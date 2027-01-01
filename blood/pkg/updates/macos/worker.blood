@@ -1,0 +1,121 @@
+/// The task that looks for new versions: a little after the start and then every few hours, or when the person asks.
+///
+///     let installation = updates.macos.Installation.locate(app, program, folder)
+///     let (client_end, worker_end) = updates.macos.open_channel()
+///     provide { updates.macos.NativeUpdateTools } {
+///         scope {
+///             let updating = fork { updates.macos.run_worker(worker_end, installation) }
+///             defer std.tasks.Task.cancel(move updating)
+///             ..
+///         }
+///         if is_ready { let _ = installation.install(should_reopen) }
+///     }
+///     client_end.close(move worker_end)
+namespace updates.macos
+
+/// The list with all releases is far from that.
+priv const MAX_LIST_BYTES: u64 = 65_536
+
+pub fn open_channel() -> (
+    worker.ClientEnd<updates.Request, updates.Response>
+    std.sync.Channel<worker.WorkerEnd<updates.Request, updates.Response>>
+) {
+    worker.open<updates.Request, updates.Response>()
+}
+/// Sends the window's requests and returns all answers so far. Only the latest pending request of each kind waits.
+pub fn exchange(
+    client_end: worker.ClientEnd<updates.Request, updates.Response>, move requests: Vec<updates.Request>
+) -> Vec<updates.Response> {
+    for request in move requests { client_end.send_latest(request, { old => is_same_kind(old, request) }) }
+    client_end.take_events()
+}
+priv fn is_same_kind(a: updates.Request, b: updates.Request) -> bool {
+    match (a, b) {
+        (.CheckNow, .CheckNow) | (.SetAutomatic(_), .SetAutomatic(_)) | (.SetChannel(_), .SetChannel(_)) => true
+        _ => false
+    }
+}
+
+struct UpdaterState {
+    installation: Installation
+    schedule: updates.Schedule
+    /// What waits in the folder.
+    ready_version: Option<updates.Version> = .None
+}
+
+/// Works until the channel is closed or the task is cancelled.
+pub fn run_worker(
+    worker_end: std.sync.Channel<worker.WorkerEnd<updates.Request, updates.Response>>, installation: Installation
+) needs { std.sys.Fs, std.sys.Clock, worker.Wake, UpdateTools } {
+    let worker_end = worker_end.recv() ?? return
+    // What an earlier run left there is not known to be whole.
+    installation.clear_staging()
+    let has_bundle = !installation.bundle.is_empty()
+    let is_official = has_bundle && UpdateTools.is_signed_by_us(installation.bundle, installation.app)
+    let w = UpdaterState {
+        installation: installation.clone(), schedule: updates.Schedule.new(is_official, worker.now_ms())
+    }
+    loop {
+        let was_requested = match move worker_end.next_within(w.schedule.wait_ms(worker.now_ms())) {
+            .Job(.CheckNow) => true
+            .Job(.SetAutomatic(is_automatic)) => {
+                w.schedule.is_automatic = is_automatic
+                continue
+            }
+            .Job(.SetChannel(channel)) => {
+                w.set_channel(channel, worker.now_ms())
+                continue
+            }
+            .TimedOut => {
+                if w.schedule.wait_ms(worker.now_ms()) > 0 { continue }
+                false
+            }
+            .Closed => break
+        }
+        let status = w.check()
+        if w.schedule.finish_check(status, was_requested, worker.now_ms()) is .Some(response) {
+            worker_end.post(response)
+        }
+    }
+    worker.WorkerEnd.release<updates.Request, updates.Response>(move worker_end)
+}
+/// A snapshot that the person no longer wants must never be installed at exit.
+fn UpdaterState.set_channel(mut w: UpdaterState, channel: updates.Channel, now_ms: u64) needs { std.sys.Fs } {
+    w.schedule.set_channel(channel, now_ms)
+    if w.ready_version is .Some(v) && !channel.includes(v) {
+        w.installation.clear_staging()
+        w.ready_version = .None
+    }
+}
+fn UpdaterState.check(mut w: UpdaterState) -> updates.UpdateStatus needs { std.sys.Fs, UpdateTools } {
+    if !w.schedule.is_official() { return .Failed(.NotOurs) }
+    let app: view updates.App = w.installation.app
+    let current = w.ready_version ?? app.version
+    let newest: Option<updates.Release> = .None
+    let has_failed = false
+    for source in w.schedule.channel().sources() {
+        let list = UpdateTools.fetch_text(app.list_url(source), MAX_LIST_BYTES) ?? ""
+        match app.newest(source, list, current) {
+            .Malformed => has_failed = true
+            .UpToDate => {}
+            .Newer(release) => {
+                current = release.version
+                newest = .Some(release)
+            }
+        }
+    }
+    let .Some(release) = newest else {
+        if has_failed { return w.ready_or_failed(.Unreachable) }
+        return if w.ready_version is .Some(v) { .Ready(v) } else { .UpToDate }
+    }
+    if !UpdateTools.can_replace(w.installation.bundle) { return w.ready_or_failed(.NotAllowed) }
+    // The one that waits makes room for it.
+    w.ready_version = .None
+    if w.installation.prepare(release) is .Some(error) { return .Failed(error) }
+    w.ready_version = .Some(release.version)
+    .Ready(release.version)
+}
+/// One that is ready stays so without the network.
+priv fn UpdaterState.ready_or_failed(w: UpdaterState, error: updates.UpdateError) -> updates.UpdateStatus {
+    if w.ready_version is .Some(v) { .Ready(v) } else { .Failed(error) }
+}
