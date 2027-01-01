@@ -1,0 +1,200 @@
+/// The questions that an agent waits with. One request of it can have several, and the person gets them one after the
+/// other, so that the words in the message box always answer the one in sight. The agent gets all answers at once.
+namespace miso_code.server.harness.io
+
+/// How an answer goes back.
+@derive(Copy, Eq, Show) pub enum AnswerKind {
+    /// As the person wrote it.
+    Words
+    Number
+    YesNo
+    /// As the value of the option.
+    Choice
+    /// As a list of them.
+    Choices
+}
+/// A question of a request, with what its answer needs to go back.
+@derive(Eq) pub struct RequestedAnswer {
+    pub title: str
+    /// What the agent calls it.
+    pub key: str
+    pub kind: AnswerKind = AnswerKind.Words
+    pub options: Vec<str> = []
+    /// What the agent calls each of them.
+    pub values: Vec<str> = []
+    pub details: str = ""
+    /// Where words go that are none of the options. Empty is the same place.
+    pub other_key: str = ""
+    /// It is only asked if the answer to an earlier one is this, or isn’t.
+    pub conditions: Vec<AnswerCondition> = []
+    /// What the person said.
+    pub answer: Option<str> = .None
+}
+/// `value` is JSON.
+@derive(Eq) pub struct AnswerCondition { pub key: str, pub value: str, pub is_negated: bool = false }
+
+/// Something that the agent waits for.
+@derive(Eq) pub struct QuestionRequest {
+    /// What the answer names, as the agent wrote it.
+    pub id: str
+    /// What the adapter needs for the answer, in its own words.
+    pub kind: str = ""
+    pub input: str = ""
+    pub questions: Vec<RequestedAnswer>
+}
+
+pub struct OpenQuestions {
+    /// What the ids begin with. No other turn has it.
+    priv prefix: str
+    priv requests: Vec<QuestionRequest> = []
+    /// What the person answered before this server had the turn, by the ids of the questions.
+    priv earlier_answers: Vec<(str, str)> = []
+    /// No turn runs, so nobody would see a question.
+    priv is_unattended: bool = false
+}
+pub fn OpenQuestions.new(request: TurnRequest) -> OpenQuestions {
+    OpenQuestions { prefix: request.message_uuid.clone() }
+}
+/// Says to an agent that asks while no turn runs.
+pub const UNATTENDED_TEXT: str =
+    "The person can't answer right now. Choose what you think is best and say what you chose, or leave it and ask in your next answer."
+/// Says to an agent whose question was left for other words.
+pub const LEFT_QUESTION_TEXT: str =
+    "The person didn't answer this, and wrote something else instead. Go by their next message."
+
+pub fn OpenQuestions.set_earlier_answers(mut q: OpenQuestions, answers: Vec<(str, str)>) {
+    q.earlier_answers = answers.clone()
+}
+pub fn OpenQuestions.set_unattended(mut q: OpenQuestions) { q.is_unattended = true }
+pub fn OpenQuestions.is_unattended(q: OpenQuestions) -> bool { q.is_unattended }
+pub fn OpenQuestions.is_empty(q: OpenQuestions) -> bool { q.requests.is_empty() }
+priv fn OpenQuestions.question_id(q: OpenQuestions, request: QuestionRequest, index: u64) -> str {
+    "${q.prefix} ${request.id} $index"
+}
+
+/// The agent asks this. Gives it back if the person has answered all of it already.
+pub fn OpenQuestions.add(
+    mut q: OpenQuestions, move request: QuestionRequest, mut w: HarnessOutput
+) -> Option<QuestionRequest> {
+    for i in 0..request.questions.len() {
+        let id = q.question_id(request, i)
+        if q.earlier_answers.find({ a => a.0 == id }) is .Some(known) {
+            request.questions[i].answer = .Some(known.1.clone())
+        }
+    }
+    if request.next_question() is .None { return .Some(request) }
+    q.requests.push(move request)
+    if q.requests.len() == 1 { q.ask_next(mut w) }
+    .None
+}
+/// Shows the person the question that is next.
+priv fn OpenQuestions.ask_next(q: OpenQuestions, mut w: HarnessOutput) {
+    if q.requests.is_empty() { return }
+    let request: view QuestionRequest = q.requests[0]
+    let i = request.next_question() ?? return
+    let one: view RequestedAnswer = request.questions[i]
+    let id = q.question_id(request, i)
+    let question = miso_code.shared.conversation.Question {
+        id: id.clone(), title: one.title.clone(), options: one.options.clone(), details: one.details.clone()
+        allows_several: one.kind is .Choices, blocks_turn: true
+    }
+    w.add_event(.Question { id, question })
+}
+@derive(Eq) pub enum AnswerStep {
+    /// The agent doesn’t wait for this one, or not any more.
+    Unknown
+    /// The person gets the next question.
+    AsksNext
+    /// The agent can have all of it now.
+    Done(QuestionRequest)
+}
+/// The person answers the question of this id.
+pub fn OpenQuestions.answer(mut q: OpenQuestions, id: str, text: str, mut w: HarnessOutput) -> AnswerStep {
+    if q.requests.is_empty() { return .Unknown }
+    let i = q.requests[0].next_question() ?? return .Unknown
+    if q.question_id(q.requests[0], i) != id { return .Unknown }
+    q.requests[0].questions[i].answer = .Some(text.trim().clone())
+    let is_done = q.requests[0].next_question() is .None
+    if !is_done {
+        q.ask_next(mut w)
+        return .AsksNext
+    }
+    let request = q.requests.try_remove(0) ?? return .Unknown
+    q.ask_next(mut w)
+    .Done(request)
+}
+/// The agent doesn’t wait for this any more.
+pub fn OpenQuestions.remove(mut q: OpenQuestions, id: str, mut w: HarnessOutput) {
+    let i = q.requests.find_index({ r => r.id == id }) ?? return
+    let _ = q.requests.try_remove(i)
+    if i == 0 { q.ask_next(mut w) }
+}
+/// All that the agent waits for, which it isn’t going to get.
+pub fn OpenQuestions.take_all(mut q: OpenQuestions) -> Vec<QuestionRequest> { std.mem.take(mut q.requests) }
+
+/// The first one without an answer that has to be asked.
+priv fn QuestionRequest.next_question(r: QuestionRequest) -> Option<u64> {
+    for i in 0..r.questions.len() {
+        if r.questions[i].answer is .None && r.is_asked(r.questions[i]) { return .Some(i) }
+    }
+    .None
+}
+priv fn QuestionRequest.is_asked(r: QuestionRequest, one: RequestedAnswer) -> bool {
+    one.conditions.all({ condition =>
+        let .Some(earlier) = r.questions.find({ q => q.key == condition.key && q.answer is .Some(_) }) else {
+            return false
+        }
+        let values = earlier.answer_values()
+        values.contains(condition.value) != condition.is_negated
+    })
+}
+/// The answer as JSON, one for each option.
+priv fn RequestedAnswer.answer_values(one: RequestedAnswer) -> Vec<str> {
+    let text = one.answer ?? return []
+    let as_question = miso_code.shared.conversation.Question {
+        id: "", title: "", options: one.options.clone(), allows_several: one.kind is .Choices
+    }
+    let chosen = as_question.chosen_options(text)
+    if one.kind is .YesNo { return [if chosen == [0] { "true" } else { "false" }] }
+    if one.kind is .Number {
+        return [if (try std.num.parse_f64(text)) is .Ok(_) { text.clone() } else { std.json.encode(text) }]
+    }
+    if chosen.is_empty() { return [std.json.encode(text)] }
+    [std.json.encode(if i < one.values.len() { one.values[i] } else { one.options[i] }) for i in chosen]
+}
+/// The answers to the fields of a form, as a JSON object.
+pub fn QuestionRequest.form_content(r: QuestionRequest) -> str {
+    let fields: Vec<str> = []
+    for one in r.questions {
+        if one.answer is .None || one.answer == .Some(SKIP_TEXT.clone()) { continue }
+        let text = one.answer ?? ""
+        let is_other = !one.options.is_empty() && !one.options.any({ o => text.contains(o.trim()) })
+        if is_other && !one.other_key.is_empty() {
+            fields.push("${std.json.encode(one.other_key)}:${std.json.encode(text)}")
+            continue
+        }
+        let values = one.answer_values()
+        let value = if one.kind is .Choices { "[${std.text.join(values, ",")}]" } else { values.get(0) ?? "null" }
+        fields.push("${std.json.encode(one.key)}:$value")
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+/// The option of a question that needs no answer.
+pub const SKIP_TEXT: str = "Skip"
+/// What each option means, for `RequestedAnswer.details`. Nothing if no option says more than its name.
+pub fn option_details(options: [str], descriptions: [str]) -> str {
+    let lines: Vec<str> = []
+    for i in 0..std.num.min(options.len(), descriptions.len()) {
+        let words = std.text.join(std.text.lines(descriptions[i]), " ")
+        if !words.trim().is_empty() { lines.push("- **${options[i].trim()}:** ${words.trim()}") }
+    }
+    std.text.join(lines, "\n")
+}
+/// Whether an answer would be a secret. Nobody should give an agent one in a chat, which keeps it.
+pub fn is_secret(text: str) -> bool {
+    let words = std.text.lower(text)
+    for word in ["password", "passphrase", "passcode", "secret", "api key", "api_key", "apikey", "access token"] {
+        if words.contains(word) { return true }
+    }
+    false
+}
