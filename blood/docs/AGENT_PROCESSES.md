@@ -166,6 +166,11 @@ no new ones. Work in the background goes on, and has its own button.
 
 ## Work in the background
 
+Claude Code gets an `initialize` with `perTaskStopAffordance` before anything else, also when it starts while the person
+writes. Without it, `interrupt` ends its agents in the background too. A second one does no harm. By itself `claude -p`
+ends a command in the background after 30 minutes. `BASH_DEFAULT_BACKGROUND_TIMEOUT_MS` raises that to two hours at most,
+and further only together with `BASH_MAX_TIMEOUT_MS`, so it gets both with a week.
+
 Claude Code says what runs with `background_tasks_changed`. When some of it ends, it begins a turn by itself and says
 what came of it. In the chat that is a turn without a message of the person. It begins with a line such as "Background
 work finished". What the person sends meanwhile waits, as in any turn.
