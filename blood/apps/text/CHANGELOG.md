@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New: “Source Control” in the sidebar shows what differs from the last commit: merge conflicts, staged changes and changes, each file with its letter. A click opens the file. Control-Shift-G goes there.
+- Where the sidebar is too narrow for the name of a tab, the tabs over it are only symbols.
 - Fixed: an image that is damaged after its first bytes stayed an empty page. Now it says “Damaged Image”.
 
 ## 0.5.0 · 2026-12-31
