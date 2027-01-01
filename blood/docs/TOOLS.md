@@ -16,7 +16,7 @@
 ./b review [section ...]      # capture sections of Pixelbook in every look, into build/review/sheet.png
 ./b dev code                 # Miso Code of this worktree beside the installed one, and again after every saved change. Also text, blocks
 ./b blocks                   # Miso Blocks, a small window that says hello
-./b code                     # Miso Code, with Claude Code, Codex and OpenCode. --samples for made-up chats
+./b code                     # Miso Code, with Claude Code, Codex, OpenCode and Antigravity. --samples for made-up chats
 ./b drive start text FOLDER   # run an app without a window and drive it from the command line, see below
 ./b hot [flags]              # open Pixelbook and load every saved change into it
 ./b speed [code|text]        # how fast and how large the apps are, against the baseline, about a minute each

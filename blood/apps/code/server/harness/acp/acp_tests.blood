@@ -1,0 +1,160 @@
+/// Lines as Antigravity 1.6.7 writes them, with what we don't read left out.
+namespace miso_code.server.harness.acp
+
+priv const TURN_UUID: str = "00001000-0000-4000-8000-000000000000"
+/// The numbers of that turn begin with 1024.
+priv const HELLO: str = r#"{"jsonrpc":"2.0","result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{},"fork":{}}}},"id":1}"#
+priv const OPENED: str = r#"{"jsonrpc":"2.0","result":{"sessionId":"S","configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon"},{"value":"gemini-4-argon"}]},{"id":"effort","category":"thought_level","currentValue":"high","options":[{"value":"low"},{"value":"high"}]}]},"id":1027}"#
+priv const ENDED: str = r#"{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":1030}"#
+
+priv fn request() -> miso_code.server.harness.io.TurnRequest {
+    miso_code.server.harness.io.TurnRequest {
+        message_uuid: TURN_UUID, ..miso_code.server.harness.request(.Antigravity)
+    }
+}
+priv fn update(body: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"S\",\"update\":{$body}}}"
+}
+priv fn text(step: str, words: str) -> str {
+    update("\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"$step\",\"content\":{\"type\":\"text\",${field("text", words)}}")
+}
+priv fn usage() -> str { update("\"sessionUpdate\":\"usage_update\",\"used\":9,\"size\":99") }
+/// A turn whose prompt is out.
+priv fn working(how: miso_code.server.harness.io.TurnRequest) -> miso_code.server.harness.Adapter {
+    let t = miso_code.server.harness.Adapter.new(how)
+    let _ = t.told([HELLO, OPENED, r#"{"id":1028,"result":{}}"#])
+    t
+}
+
+test "a turn of an ACP agent: it says what it can, opens a session, gets its model and then the message" {
+    let t = miso_code.server.harness.Adapter.new(request())
+    let launch = miso_code.server.harness.launch(request())
+    assert launch.args == ["acp", "--dangerously-skip-permissions"] && launch.first_input.is_empty()
+    assert launch.setup_input.contains("\"method\":\"initialize\"")
+    assert t.told([HELLO]) == [
+        r#"answer {"jsonrpc":"2.0","id":1027,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#
+    ]
+    // It says that it has this model, and takes another one until it is told.
+    let w = t.read_line(OPENED)
+    assert w.session == "S" && w.connection == .Some(miso_code.server.harness.io.AcpConnection {
+        can_resume: true, can_load: true, can_fork: true, can_see_images: true, model_option: "model"
+        default_model: "gemini-4-neon", effort_option: "effort", default_effort: "high"
+    })
+    assert w.reply.contains(r#""id":1028,"method":"session/set_config_option","params":{"sessionId":"S","configId":"model","value":"gemini-4-neon"}"#)
+    assert t.told([r#"{"jsonrpc":"2.0","result":{},"id":1028}"#]) == [
+        r#"answer {"jsonrpc":"2.0","id":1030,"method":"session/prompt","params":{"sessionId":"S","prompt":[{"type":"text","text":"Say \"hi\"\nnow"}]}}"#
+    ]
+    assert t.told([usage(), text("step-1", "\n\nHello "), text("step-1", "there.\n"), usage(), ENDED]) == [
+        "$TURN_UUID/step-1 + Hello ", "$TURN_UUID/step-1 + there.\n", "finished"
+    ]
+}
+test "a session goes on with the model and the effort of the message, in a new program and in the same one" {
+    let how = miso_code.server.harness.io.TurnRequest {
+        session: "S", model: "gemini-4-argon", effort: "low", ..request()
+    }
+    let t = miso_code.server.harness.Adapter.new(how)
+    assert t.read_line(HELLO).reply.contains("\"session/resume\",\"params\":{\"sessionId\":\"S\",\"cwd\":\"/w\",")
+    let opened = t.read_line(OPENED)
+    assert opened.reply.contains("\"configId\":\"model\",\"value\":\"gemini-4-argon\"")
+    let model = t.read_line(OPENED.replace("1027", "1028").replace("\"currentValue\":\"gemini-4-neon\"", "\"currentValue\":\"gemini-4-argon\""))
+    assert model.reply.contains("\"id\":1029,") && model.reply.contains("\"configId\":\"effort\",\"value\":\"low\"")
+    assert t.read_line(OPENED.replace("1027", "1029")).reply.contains("session/prompt")
+    // The program is there for the next message, and is only told what is another.
+    let connection = opened.connection ?? miso_code.server.harness.io.AcpConnection {}
+    assert next_turn_input(how, .Some(how.clone()), connection).contains("session/prompt")
+    let back = miso_code.server.harness.io.TurnRequest { model: "", ..how.clone() }
+    assert next_turn_input(back, .Some(how.clone()), connection).contains("\"configId\":\"model\",\"value\":\"gemini-4-neon\"")
+    let next = miso_code.server.harness.Adapter.new(back)
+    next.set_connection(connection)
+    assert next.read_line(OPENED.replace("1027", "1028")).reply.contains("\"value\":\"low\"")
+    assert next.read_line(OPENED.replace("1027", "1029")).reply.contains("session/prompt")
+    // Stopped before it had the message, it doesn't get that any more.
+    let stopped = miso_code.server.harness.Adapter.new(back)
+    stopped.set_connection(connection)
+    assert stopped.interrupt().reply.contains("session/cancel")
+    assert stopped.told([OPENED.replace("1027", "1028")]) == ["finished"]
+}
+test "an agent that can't resume loads the session, and what it says once more meanwhile isn't new" {
+    let t = miso_code.server.harness.Adapter.new(miso_code.server.harness.io.TurnRequest { session: "S", ..request() })
+    let w = t.read_line(r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#)
+    assert w.reply.contains("\"session/load\"")
+    assert t.told([text("step-1", "Old words"), r#"{"id":1027,"result":{}}"#]).len() == 2
+    assert t.told([text("step-9", "New")]) == ["$TURN_UUID/step-9 + New"]
+}
+test "a chat forks after the answer that the person goes back to" {
+    let t = miso_code.server.harness.Adapter.new(miso_code.server.harness.io.TurnRequest {
+        session: "S0", should_fork_session: true, session_position: "step-3", ..request()
+    })
+    assert t.read_line(HELLO).reply.contains(
+        r#""method":"session/fork","params":{"sessionId":"S0","cwd":"/w","mcpServers":[],"_meta":{"jetbrains":{"air":{"fork":{"messageId":"step-3"}}}}}"#
+    )
+    let _ = t.told([OPENED, r#"{"id":1028,"result":{}}"#, text("step-5", "One"), text("step-7", "Two")])
+    assert t.read_line(ENDED).session_position == "step-7"
+}
+test "only a key that the person chose is used, and without a sign-in the chat says what to do" {
+    let t = miso_code.server.harness.Adapter.new(miso_code.server.harness.io.TurnRequest {
+        sign_in_method: "gemini-api-key", ..request()
+    })
+    assert t.read_line(HELLO).reply.contains("\"authenticate\",\"params\":{\"methodId\":\"gemini-api-key\"}")
+    assert t.read_line(r#"{"id":2,"result":{}}"#).reply.contains("session/new")
+    let words = "failed: Antigravity isn’t signed in. Run “agy login” in a terminal, then send your message again."
+    assert t.told([r#"{"id":1027,"error":{"code":-32000,"message":"Authentication required"}}"#]) == [words]
+    let by_key = r#"{"modelProvider":"gemini","model":"x"}"#
+    assert antigravity_sign_in_method(by_key, ["GEMINI_API_KEY=k"]) == "gemini-api-key"
+    assert antigravity_sign_in_method(by_key, ["A=b"]).is_empty()
+    assert antigravity_sign_in_method("{}", ["GEMINI_API_KEY=k"]).is_empty()
+}
+test "a turn that failed says so, though Antigravity calls it ended" {
+    let error = "\n⚠ agent executor error: generating and executing: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []\n"
+    let t = working(request())
+    assert t.told([text("step-1", "Half"), text("step-2", error), ENDED]) == [
+        "$TURN_UUID/step-1 + Half", "failed: Request contains an invalid argument."
+    ]
+    // An answer can have such a line, too.
+    let talks = working(request())
+    assert talks.told([text("step-1", "\n⚠ Take care.\n"), text("step-1", "It is hot."), ENDED]) == [
+        "$TURN_UUID/step-1 + ⚠ Take care.\n", "$TURN_UUID/step-1 + It is hot.", "finished"
+    ]
+}
+test "a message on the way counts as read once the model is asked again, and the last answer is the end" {
+    let t = working(request())
+    assert !t.can_steer()
+    let _ = t.told([text("step-1", "I sleep.")])
+    assert t.can_steer()
+    let first = t.steered(1)
+    assert first.reply.contains("\"id\":1089,\"method\":\"session/prompt\"")
+    let _ = t.steered(2)
+    // The first ones are answered at once, which only says that the next one came.
+    assert t.told([ENDED, r#"{"id":1089,"result":{"stopReason":"end_turn"}}"#, text("step-1", " On.")]) == [
+        "$TURN_UUID/step-1 +  On."
+    ]
+    assert t.told([usage()]).is_empty()
+    assert t.told([text("step-5", "Yes?")]) == ["took 1", "took 2", "$TURN_UUID/step-5 + Yes?"]
+    assert t.told([r#"{"id":1090,"result":{"stopReason":"end_turn"}}"#]) == ["finished"]
+}
+test "a failure while a message is on the way leaves Antigravity waiting for ever, so the turn ends by itself" {
+    let t = working(request())
+    let _ = t.told([text("step-1", "I")])
+    let _ = t.steered(1)
+    assert t.quiet_timeout_ms() == 0
+    assert t.told([ENDED, text("step-2", "\n⚠ You have exhausted your quota on this model.\n")]) == [
+        "took 1"
+    ]
+    assert t.quiet_timeout_ms() == 2_000 && !t.can_steer()
+    let end = t.end_after_quiet()
+    assert end.reply.contains("session/cancel")
+    assert end.events == [.Failed("You have exhausted your quota on this model.")]
+}
+test "a message that the agent refuses isn't taken as read, and the turn goes on" {
+    let t = working(request())
+    let _ = t.told([text("step-1", "I")])
+    let _ = t.steered(1)
+    assert t.told([r#"{"id":1089,"error":{"code":-32603,"message":"Can't add this prompt"}}"#]).is_empty()
+    assert t.told([ENDED]) == ["finished"] && t.has_unconfirmed_messages()
+}
+test "a model that gives nothing but empty answers is stopped" {
+    let t = working(request())
+    for _ in 0..40 { assert t.told([usage()]).is_empty() }
+    let w = t.read_line(usage())
+    assert w.reply.contains("session/cancel") && w.events == [.Failed("The model gave only empty answers.")]
+}
