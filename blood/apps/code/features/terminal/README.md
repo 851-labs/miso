@@ -1,4 +1,4 @@
-# Terminals
+# Terminal
 
 Shells in tabs beside the conversation of Miso Code, in the folder of the chat. “Terminal” in the palette for a new tab opens one, and so does a button under a turn that failed when a command helps, such as “Sign In”.
 
@@ -13,15 +13,15 @@ A shell goes on when the window closes, and the next start finds it by its numbe
 ## Where it meets the app
 
 - `apps/code/client/features.blood` lists it, one for each chat, with what it sends to the server and hears from it. No other file of the window names it.
-- `apps/code/client/contributions` has the words for both sides: what Terminals lists (`TabChoice`), what it is told (`TabArea`, `TabPart`, `TabEvent`), what the next start gets of a tab (`TabContent`), and what it asks for (`HostRequest`).
+- `apps/code/client/contributions` has the words for both sides: what Terminal lists (`TabChoice`), what it is told (`TabArea`, `TabPart`, `TabEvent`), what the next start gets of a tab (`TabContent`), and what it asks for (`HostRequest`).
 - `apps/code/window_round.blood` takes what the server says and gives it back as `FeatureNews`.
-- The window keeps the order of the tabs, which one is selected, and the keyboard. When a person closes tabs, Terminals hears of all of them at once, and asks first if a program runs in one.
+- The window keeps the order of the tabs, which one is selected, and the keyboard. When a person closes tabs, Terminal hears of all of them at once, and asks first if a program runs in one.
 
 ## Work on it
 
 ```
 ./b code --samples                              # the app with made-up chats. Press ⌘T, then choose Terminal
-./b test apps/code/features/terminals           # what a terminal does, without a window
+./b test apps/code/features/terminal            # what a terminal does, without a window
 ./b test apps/code/client/tests/terminal_tests.blood apps/code/client/tests/feature_tabs_tests.blood   # in the window, and its tabs among the others
 ./b test pkg/shell --live                       # real shells
 ```
