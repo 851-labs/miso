@@ -3,7 +3,7 @@
 # `is_needed=false` when nothing that goes into the app differs from its last snapshot or its last stable release. It
 # needs the whole history, with the tags and `origin/snapshots`.
 # Usage: scripts/release/plan.sh code|text stable|snapshot [--dry-run]
-# With --dry-run a stable one may be out already, and its changelog may still say “Unreleased”. A snapshot is needed
+# With --dry-run a stable one may be out already, and its changelog may still have entries in `unreleased`. A snapshot is needed
 # then even when nothing changed.
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)

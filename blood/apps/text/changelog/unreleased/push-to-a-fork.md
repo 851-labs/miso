@@ -1,0 +1,1 @@
+- Push to a fork: if your Git settings push to another remote than the one you pull from (`remote.pushDefault` or `branch.NAME.pushRemote`), the button, the menu and the status bar say where it goes, such as “Push to fork/main”, and count what that branch doesn’t have yet.

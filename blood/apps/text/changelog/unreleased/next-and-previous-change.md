@@ -1,0 +1,1 @@
+- Two buttons over the changes of a file, and the commands “Next Change” (Option-F5) and “Previous Change” (Shift-Option-F5), go from one change to the next and select its first line.

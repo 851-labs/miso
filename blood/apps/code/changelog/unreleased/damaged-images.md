@@ -1,0 +1,1 @@
+- Fixed: a damaged image stayed an empty gray box in older chats, in your own messages and when its file broke later. Now it says “Damaged Image” everywhere, and one whose file is gone shows the symbol of a missing image. When the file is back, the image shows once you open the chat again.

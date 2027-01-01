@@ -1,0 +1,1 @@
+- Switching branches never changes the files in a submodule. With the Git setting `submodule.recurse`, Git would write over your edits there. A stash with another commit of a submodule comes back too.
