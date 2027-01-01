@@ -1,0 +1,152 @@
+/// What the window does for its features. `features.blood` has the features.
+namespace miso_text.client
+
+/// The file of the project that is on screen with a text that can be edited now, or "".
+priv fn State.editable_path(s: State) -> str {
+    let .Some(f) = s.project.tabs.active_file() else { return "" }
+    if s.is_opening_folder() || !(f.body() is .Text) || f.is_settings_file() { "" } else { f.path().to_owned() }
+}
+/// Whether their commands can be done now, in the order of `feature_commands`. They are all about the project.
+fn State.available_features(s: State) -> Vec<bool> {
+    let (is_in_front, path) = (s.has_project() && !(s.front_window.id is .Settings), s.editable_path())
+    let is_opening = s.is_opening_folder()
+    [is_in_front && s.features.is_available(command, path, is_opening) for (command, _) in feature_commands()]
+}
+fn State.can_run_feature(s: State, command: FeatureCommand) -> bool {
+    s.has_project() && !(s.front_window.id is .Settings)
+        && s.features.is_available(command, s.editable_path(), s.is_opening_folder())
+}
+/// What a name in this file leads to when it is clicked with Command. Without it names are no links.
+fn command_for_names_in(f: editor.document.State) -> Option<FeatureCommand> {
+    if f.body() is .Text && !f.is_settings_file() { command_for_names(f.path()) } else { .None }
+}
+fn feature_command_named(id: str) -> Option<FeatureCommand> {
+    for (command, offer) in feature_commands() { if offer.command.id == id { return .Some(command) } }
+    .None
+}
+/// Does a command for the row at `path`, or for the one that is chosen in the explorer.
+fn State.run_feature(
+    mut s: State, command: FeatureCommand, path: Option<str>, mut cmds: ui.Cmds<Msg>
+) needs { miso_text.shared.project.ProjectReader, miso_text.shared.project.ProjectWriter } {
+    if !s.can_run_feature(command) { return }
+    let folder = s.project.explorer.folder_for(path ?? s.project.explorer.target()) ?? ""
+    let selected = if command.needs_selected_text() && s.project.tabs.active_file() is .Some(f) && f.body() is .Text {
+        f.text().selected()
+    } else { "" }
+    if selected.contains("\n") { selected = "" }
+    let full_folder = s.full_path(folder)
+    let context = contributions.CommandContext { folder: move folder, full_folder, selected_text: move selected }
+    let out = cmds.scope({ (move m: FeatureMsg) -> Msg => .Feature(move m) }) { mut c =>
+        s.features.run(command, s.project.root, context, mut c)
+    }
+    if move out is .Some(r) { s.do_for_feature(move r, mut cmds) }
+}
+fn State.on_feature(
+    mut s: State, move m: FeatureMsg, mut cmds: ui.Cmds<Msg>
+) needs { miso_text.shared.project.ProjectReader } {
+    // All that they had is gone with the project.
+    if !s.has_project() { return }
+    let (vim, shown) = (s.has_vim(), s.shown_file())
+    let out = cmds.scope({ (move m: FeatureMsg) -> Msg => .Feature(move m) }) { mut c =>
+        s.features.on(vim, shown, move m, mut c)
+    }
+    if move out is .Some(r) { s.do_for_feature(move r, mut cmds) }
+}
+/// Whether a feature has to read this file from its tab and not from the disk.
+priv fn is_unsaved(f: editor.document.State) -> bool { f.is_changed() && !f.is_settings_file() }
+fn State.update_features(mut s: State, mut cmds: ui.Cmds<Msg>) needs {
+    miso_text.shared.project.ProjectReader, FeatureServices
+} {
+    s.project.history.update_positions(mut s.project.tabs)
+    s.apply_pending_positions(cmds.now())
+    loop {
+        let request = s.take_host_request(mut cmds)
+        let .Some(r) = move request else { break }
+        s.do_for_feature(move r, mut cmds)
+        // They learn where the caret is now.
+        s.apply_pending_positions(cmds.now())
+    }
+    s.project.history.record_move(s.project.tabs)
+    s.project.history.pin_positions(mut s.project.tabs)
+}
+priv fn State.apply_pending_positions(mut s: State, now: u64) {
+    s.project.tabs.apply_pending_position({ f => command_for_names_in(f) is .Some(_) }, now)
+}
+/// What a feature asks of the window after this message.
+priv fn State.take_host_request(
+    mut s: State, mut cmds: ui.Cmds<Msg>
+) -> Option<contributions.HostRequest> needs { FeatureServices } {
+    let now = contributions.WindowInfo {
+        root: s.project.root.clone(), icons: s.icons(), edit_count: s.edit_count
+        unsaved_paths: [f.path().to_owned() for f in s.project.tabs.files() if is_unsaved(f)]
+        caret: s.project.tabs.active_file().map({ move f => location_of(f.position()) })
+        can_use_editor: !s.quick_open.is_open() && s.front_window.id is .Main && !s.is_opening_folder()
+    }
+    let shown: Option<FeaturePane> = if s.sidebar.is_open && s.sidebar.tab is .Feature(pane) { .Some(pane) } else {
+        .None
+    }
+    let open: view editor.tabs.State = s.project.tabs
+    cmds.scope({ (move m: FeatureMsg) -> Msg => .Feature(move m) }) { mut c =>
+        s.features.update(now, shown, mut c, { => caret_name(open) }, { needs_text => editor_texts(open, needs_text) })
+    }
+}
+priv fn location_of(at: editor.document.CaretPosition) -> contributions.Location {
+    contributions.Location { path: at.path.clone(), line: at.line, col: at.col }
+}
+priv fn caret_name(open: editor.tabs.State) -> Option<contributions.CaretName> {
+    let f = open.active_file()?
+    if !(f.body() is .Text) || f.is_settings_file() { return .None }
+    let (offset, col) = (f.text().caret_offset(), f.position().col)
+    let .Some((lo, hi)) = f.text().name_at(offset) else {
+        return .Some(contributions.CaretName { offset, start_col: col })
+    }
+    .Some(contributions.CaretName { offset, name: f.text().buffer.slice(lo, hi), start_col: col - (offset - lo) })
+}
+/// The texts that the disk doesn't have like that. Settings are in no project. It copies only what is needed.
+priv fn editor_texts(
+    open: editor.tabs.State, needs_text: (str, bool, text.Buffer) -> bool
+) -> Vec<contributions.EditorText> {
+    let all: Vec<contributions.EditorText> = []
+    for f in open.files() {
+        if !(f.body() is .Text) || f.is_settings_file() { continue }
+        if !f.is_changed() && !f.has_other_line_ends() { continue }
+        let (path, is_unsaved) = (f.path().to_owned(), f.is_changed())
+        let is_needed = needs_text(path, is_unsaved, f.text().buffer)
+        all.push(contributions.EditorText {
+            path: move path, is_unsaved, text: if is_needed { .Some(f.text().buffer.to_str()) } else { .None }
+        })
+    }
+    all
+}
+fn State.do_for_feature(
+    mut s: State, move request: contributions.HostRequest, mut cmds: ui.Cmds<Msg>
+) needs { miso_text.shared.project.ProjectReader } {
+    if request is .ShowLocation { .. } | .JumpTo(_) {
+        cmds.scope({ (move m: FeatureMsg) -> Msg => .Feature(move m) }) { mut c =>
+            s.features.end_lookups(mut c)
+        }
+    }
+    match move request {
+        .ShowPane(id) => if sidebar_tab_named(id) is .Some(tab) {
+            s.show_sidebar_tab(tab, mut cmds)
+            s.focus_sidebar()
+        }
+        .FocusPanel(id) => if FeaturePanel.values().find({ panel => panel.id() == id }) is .Some(panel) {
+            s.pending_focus = .Some(panel.focus_id(editor_area_id()))
+        }
+        .ShowLocation { at, pin, focuses_text } => {
+            s.show(at.path, pin, mut cmds)
+            s.project.tabs.go_to(editor.document.CaretPosition {
+                path: at.path.clone(), line: at.line, col: at.col, length: at.length
+            })
+            if focuses_text { s.pending_focus = .Some(code_id(at.path)) }
+        }
+        .JumpTo(at) => s.jump_to(editor.document.CaretPosition { path: at.path, line: at.line, col: at.col }, mut cmds)
+        .ShowFile { path, pin } => s.show(path, pin, mut cmds)
+        .RevealPath(path) => s.reveal_path(path, mut cmds)
+        .Focus(id) => s.pending_focus = .Some(id)
+        .FocusEditor => s.focus_editor()
+        .RefreshRepository => s.refresh_git()
+        .ReportFailure { title, text } => cmds.alert(failure_alert(title, text))
+    }
+}
