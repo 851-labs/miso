@@ -118,6 +118,10 @@ The access can be missing in these cases:
 Deleting a chat, or going back to an earlier message, ends its work in the background and its program. In a shared
 program only the work of that chat ends.
 
+What a harness keeps of a deleted chat goes too. Only the Codex that has a thread open can delete it, so ours is asked
+over its input with `thread/delete`, and if none has it, one is started for that. Codex also refuses while a fork still
+needs the thread. Then it stays noted in `deleted-sessions`, and goes after the fork or when the next server begins.
+
 When the last window closes, the server stays as long as there is work in the background. Programs that only wait end
 with it.
 
@@ -183,9 +187,12 @@ What runs shows in a panel over the message box, with the messages that wait. Th
 
 If the server is replaced while only such work goes on, the next one finds the program by a note in the chat.
 
-Two things are missing. If the person stops a turn before Claude Code has read a message that was meant for that turn,
-the program is killed, and its work with it. And a session that somebody goes on with in a terminal meanwhile isn't
-noticed.
+If the person stops a turn before Claude Code has read a message that was meant for it, `interrupt` also has
+`cancel_queued`. Claude Code then says which messages it never read, and those wait again. Without such a message
+`cancel_queued` is left out: it would also drop the notice that some work has ended. An older Claude Code doesn't know it
+and is killed, with its work.
+
+A session that somebody goes on with in a terminal meanwhile isn't noticed.
 
 Codex doesn't begin by itself. Its subagents can go on after the turn, each in a thread of its own; the button of one sends
 `turn/interrupt` to that thread. A command that hasn't ended when its turn does goes on, shows in the same panel, and the

@@ -75,10 +75,23 @@ pub fn message_line(request: miso_code.server.harness.io.TurnRequest, name: str)
 pub fn message_name(id_seed: str) -> str {
     "${id_seed[0..8]}-${id_seed[8..12]}-4${id_seed[13..16]}-8${id_seed[17..20]}-${id_seed[20..32]}"
 }
-/// The message that this line says it reads now, by its name, or empty.
+/// The message that this line says it reads now, by its name, or empty. One that a hook of the person's blocks is never
+/// read, and only said to be done with.
 pub fn accepted_message_name(n: std.json.DocNode) -> str {
-    let is_message = miso_code.server.harness.io.text_at(n, "type") == "user"
-    if is_message { miso_code.server.harness.io.text_at(n, "uuid") } else { "" }
+    match miso_code.server.harness.io.text_at(n, "type") {
+        "user" => miso_code.server.harness.io.text_at(n, "uuid")
+        "command_lifecycle" => if miso_code.server.harness.io.text_at(n, "state") == "completed" {
+            miso_code.server.harness.io.text_at(n, "command_uuid")
+        } else { "" }
+        _ => ""
+    }
+}
+/// The message that this line says it will never read, by its name, or empty.
+pub fn declined_message_name(n: std.json.DocNode) -> str {
+    if miso_code.server.harness.io.text_at(n, "type") != "command_lifecycle" { return "" }
+    match miso_code.server.harness.io.text_at(n, "state") {
+        "cancelled" | "discarded" | "refused" => miso_code.server.harness.io.text_at(n, "command_uuid"), _ => ""
+    }
 }
 
 /// What it said before that a later line needs.
@@ -103,8 +116,11 @@ pub struct Adapter {
 pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter {
     Adapter { message_uuid: request.message_uuid.clone(), is_own_turn: request.is_own_turn }
 }
-pub fn Adapter.interrupt(t: Adapter) -> miso_code.server.harness.io.HarnessOutput {
-    let reply = control_request("stop:${t.message_uuid}", "{\"subtype\":\"interrupt\"}")
+/// With `has_unread_messages` it also gives back what it hasn't read, and would begin once more for otherwise. Without
+/// any that isn't asked for, as it would forget as well that something in the background has ended.
+pub fn Adapter.interrupt(t: Adapter, has_unread_messages: bool) -> miso_code.server.harness.io.HarnessOutput {
+    let more = if has_unread_messages { ",\"cancel_queued\":true" } else { "" }
+    let reply = control_request("stop:${t.message_uuid}", "{\"subtype\":\"interrupt\"$more}")
     miso_code.server.harness.io.HarnessOutput { reply }
 }
 pub fn Adapter.has_begun(t: Adapter) -> bool { t.has_session }
@@ -146,7 +162,7 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
             // One that can't go on from a place names a session that isn't there.
             if t.has_session { w.session = miso_code.server.harness.io.text_at(n, "session_id") }
             // Before the message it may tell itself that a command of an earlier turn has ended. That turn is its own.
-            let is_own = miso_code.server.harness.io.text_at(n, "origin/kind") == "task-notification"
+            let is_own = is_own_origin(miso_code.server.harness.io.text_at(n, "origin/kind"))
             if is_own && !t.is_own_turn && !t.has_message { return w }
             let is_error = miso_code.server.harness.io.bool_at(n, "is_error")
             let is_failed = is_error || miso_code.server.harness.io.text_at(n, "subtype") != "success"
@@ -161,11 +177,23 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
     }
     w
 }
+/// Whether a turn began without the person. One that nobody knows counts as theirs: a turn that ends early is better
+/// than one that never ends.
+priv fn is_own_origin(kind: str) -> bool {
+    kind == "task-notification" || kind == "peer" || kind == "coordinator" || kind == "observer"
+        || kind == "observer-activity"
+}
+/// Before words that are meant for whoever works on Claude Code.
+priv const DIAGNOSTIC_MARK: str = "[ede_diagnostic]"
 priv fn error_reason(n: std.json.DocNode) -> str {
     let reason = miso_code.server.harness.io.text_at(n, "result")
     if !reason.is_empty() { return reason }
-    if n.get("errors") is .Some(all) && all.at(0) is .Some(first) {
-        return first.as_str() ?? "Claude Code ended with an error."
+    if n.get("errors") is .Some(errors) {
+        let all = errors.elems()
+        while all.next(errors) is .Some(one) {
+            let text = one.as_str() ?? ""
+            if !text.is_empty() && !text.starts_with(DIAGNOSTIC_MARK) { return text }
+        }
     }
     match miso_code.server.harness.io.text_at(n, "subtype") {
         "error_max_turns" => "Claude Code reached its limit of steps."
@@ -185,12 +213,17 @@ priv fn Adapter.read_system(mut t: Adapter, n: std.json.DocNode, mut w: miso_cod
             t.is_compacting = true
             t.compactions += 1
             w.add_event(.Compaction { id: t.compaction_id(), now: .Running })
+        } else if miso_code.server.harness.io.text_at(n, "compact_result") == "failed" && t.is_compacting {
+            t.is_compacting = false
+            w.add_event(.Compaction { id: t.compaction_id(), now: .Dismissed })
         }
         "compact_boundary" => {
             if !t.is_compacting { t.compactions += 1 }
             t.is_compacting = false
             w.add_event(.Compaction { id: t.compaction_id(), now: .Completed })
         }
+        "informational" => if blocked_by_hook_text(n) is .Some(text) { w.add_event(.Status(text)) }
+        "task_started" => t.read_forked_skill(n, mut w)
         "background_tasks_changed" => w.background_tasks = .Some(background_tasks(n))
         "task_notification" => w.background_result = match miso_code.server.harness.io.text_at(n, "status") {
             "completed" => "Background work finished", "stopped" => "Background work stopped"
@@ -199,11 +232,30 @@ priv fn Adapter.read_system(mut t: Adapter, n: std.json.DocNode, mut w: miso_cod
         _ => {}
     }
 }
+/// What the person reads if a hook of theirs kept a message from the model. Nothing else would say it.
+priv fn blocked_by_hook_text(n: std.json.DocNode) -> Option<str> {
+    if miso_code.server.harness.io.text_at(n, "prompt_submit_outcome/kind") != "blocked_by_hook" { return .None }
+    let reason = miso_code.server.harness.io.text_at(n, "prompt_submit_outcome/reason").trim()
+    .Some(if reason.is_empty() { "A hook blocked this message" } else { "A hook blocked this message: $reason" })
+}
+/// A skill may run as a subagent, which only shows once it has begun.
+priv fn Adapter.read_forked_skill(
+    mut t: Adapter, n: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    if miso_code.server.harness.io.text_at(n, "task_type") != "local_agent" { return }
+    let id = miso_code.server.harness.io.text_at(n, "tool_use_id")
+    let i = t.running_calls.find_index({ c => c.0 == id && c.1.subagent.is_empty() }) ?? return
+    t.running_calls[i].1.subagent = id.clone()
+    t.running_calls[i].1.kind = .Subagent(miso_code.server.harness.io.text_at(n, "description"))
+    w.add_tool_call(id, t.running_calls[i].1.clone())
+}
 priv fn background_tasks(n: std.json.DocNode) -> Vec<miso_code.shared.conversation.BackgroundTask> {
     let out: Vec<miso_code.shared.conversation.BackgroundTask> = []
     let .Some(tasks) = n.get("tasks") else { return out }
     let all = tasks.elems()
     while all.next(tasks) is .Some(task) {
+        // Something that it does for itself, which may never end.
+        if miso_code.server.harness.io.bool_at(task, "ambient") { continue }
         let task_type = miso_code.server.harness.io.text_at(task, "task_type")
         let kind: miso_code.shared.conversation.BackgroundTaskKind = match task_type {
             "local_bash" => .Command, "local_agent" => .Agent, _ => .Other
@@ -266,50 +318,6 @@ priv fn Adapter.read_message(mut t: Adapter, n: std.json.DocNode, mut w: miso_co
     }
 }
 
-/// What a tool of Claude Code does, in our words.
-priv fn tool_call(name: str, input: std.json.DocNode) -> miso_code.shared.conversation.ToolCall {
-    let path = miso_code.server.harness.io.text_at(input, "file_path")
-    let kind: miso_code.shared.conversation.ToolKind = match name {
-        "Read" => if miso_code.shared.conversation.is_image_path(path) {
-            miso_code.server.harness.io.image_kind(path, 0, 0)
-        } else { .Read(path) }
-        "Edit" | "Write" | "MultiEdit" => .Edit(path)
-        "NotebookEdit" => .Edit(miso_code.server.harness.io.text_at(input, "notebook_path"))
-        "Bash" => .Command(miso_code.server.harness.io.text_at(input, "command"))
-        "Glob" | "Grep" => .SearchFiles(miso_code.server.harness.io.text_at(input, "pattern"))
-        "LS" => .List(.Some(miso_code.server.harness.io.text_at(input, "path")))
-        "WebSearch" => .SearchWeb(miso_code.server.harness.io.text_at(input, "query"))
-        "WebFetch" => .Other("Read ${miso_code.server.harness.io.text_at(input, "url")}")
-        "Task" | "Agent" => .Subagent(miso_code.server.harness.io.text_at(input, "description"))
-        "TodoWrite" | "TaskCreate" | "TaskUpdate" => .Other(miso_code.shared.conversation.PLAN_UPDATE_TITLE)
-        "ToolSearch" => .Other(miso_code.shared.conversation.TOOL_SEARCH_TITLE)
-        "BashOutput" => .Other("Read the output of a command")
-        "SendUserFile" => .SentFiles(sent_files(input))
-        _ => if (try name.strip_prefix("mcp__")) is .Ok(rest) {
-            .Integration(rest[0..rest.find("__") ?? rest.len()].clone())
-        } else { .Other("Used $name") }
-    }
-    let description = if name == "Bash" {
-        miso_code.server.harness.io.text_at(input, "description").trim().clone()
-    } else { "" }
-    miso_code.shared.conversation.ToolCall { kind, description }
-}
-
-/// What `SendUserFile` gave the person: its files, which may be pictures, and the words for them.
-priv fn sent_files(input: std.json.DocNode) -> miso_code.shared.conversation.SentFiles {
-    let files: Vec<miso_code.shared.conversation.SentFile> = []
-    if input.get("files") is .Some(list) {
-        let all = list.elems()
-        while all.next(list) is .Some(one) {
-            let path = one.as_str() ?? continue
-            if path.is_empty() { continue }
-            files.push(miso_code.shared.conversation.SentFile.at(path))
-        }
-    }
-    let caption = miso_code.server.harness.io.text_at(input, "caption").trim().clone()
-    miso_code.shared.conversation.SentFiles { files, caption }
-}
-
 priv fn Adapter.read_tool_results(
     mut t: Adapter, n: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
 ) {
@@ -330,47 +338,5 @@ priv fn Adapter.read_tool_results(
             call.detail = miso_code.server.harness.io.shortened(tool_output(block))
         }
         w.add_tool_call(id, call)
-    }
-}
-priv fn tool_output(block: std.json.DocNode) -> str {
-    let .Some(content) = block.get("content") else { return "" }
-    if content.as_str() is .Some(text) { return text }
-    let out = ""
-    let all = content.elems()
-    while all.next(content) is .Some(part) {
-        let more = miso_code.server.harness.io.text_at(part, "text")
-        if more.is_empty() { continue }
-        if !out.is_empty() { out.push("\n") }
-        out.push(more)
-    }
-    out
-}
-/// What the harness itself knows of the result: the lines of an edit, or the size of an image.
-priv fn add_result_details(mut call: miso_code.shared.conversation.ToolCall, result: std.json.DocNode) {
-    if call.kind is .Edit(_) {
-        let is_new_file = miso_code.server.harness.io.text_at(result, "type") == "create"
-        let edit = miso_code.shared.conversation.EditResult { is_new_file }
-        if edit.is_new_file {
-            edit.added_lines = .Some(std.text.lines(miso_code.server.harness.io.text_at(result, "content")).len())
-            edit.removed_lines = .Some(0)
-        } else if result.get("structuredPatch") is .Some(patch) {
-            edit.added_lines = .Some(0)
-            edit.removed_lines = .Some(0)
-            let hunks = patch.elems()
-            while hunks.next(patch) is .Some(hunk) {
-                let .Some(lines) = hunk.get("lines") else { continue }
-                let all = lines.elems()
-                while all.next(lines) is .Some(line) {
-                    miso_code.server.harness.io.count_lines(mut edit, line.as_str() ?? "")
-                }
-            }
-        }
-        call.edit = edit
-    }
-    if call.kind is .Images(images) && images.len() == 1 {
-        let wide = miso_code.server.harness.io.number_at(result, "file/dimensions/originalWidth") ?? 0
-        let high = miso_code.server.harness.io.number_at(result, "file/dimensions/originalHeight") ?? 0
-        let path = images[0].id
-        call.kind = miso_code.server.harness.io.image_kind(path, wide, high)
     }
 }

@@ -1,0 +1,81 @@
+/// Has Codex delete a session: the program that has it open if there is one, and otherwise one that is started for it.
+namespace miso_code.server.agent_sessions
+
+priv const ANSWER_INTERVAL_MS: i64 = 20
+
+/// `running` is the folder of the program that has the session open, or empty.
+fn delete_codex_session(
+    session: str, running: str, program: str, env: [str], home: str
+) -> miso_code.server.harness.codex.DeleteResult needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks
+} {
+    if !running.is_empty() && ask_running_codex(running, session) is .Some(result) { return result }
+    ask_new_codex(program, session, env, home)
+}
+/// Nothing if the program is gone, or doesn't answer.
+priv fn ask_running_codex(
+    folder: str, session: str
+) -> Option<miso_code.server.harness.codex.DeleteResult> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let process = match move (try miso_code.server.agent_process.join(folder)) {
+        .Ok(process) => move process, .Err(_) => return .None
+    }
+    let process = move process
+    defer miso_code.server.agent_process.AgentProcess.close(move process)
+    let start = process.output_size()
+    process.seek(start)
+    // An earlier try has another place in what it says.
+    if !process.send("delete:$session:$start", miso_code.server.harness.codex.delete_session_input(session)) {
+        return .None
+    }
+    let output = std.bytes.Bytes.new()
+    let deadline_ms = worker.now_ms() + DELETE_TIMEOUT_MS
+    while worker.now_ms() < deadline_ms {
+        match process.read(mut output) {
+            .Ended => return .None
+            .Empty => std.tasks.sleep(std.time.millis(ANSWER_INTERVAL_MS)) ?? return .None
+            .Data => if find_answer(mut output, session) is .Some(result) { return .Some(result) }
+        }
+    }
+    .None
+}
+/// It reads until its input ends, and would leave at once without an answer.
+priv fn ask_new_codex(
+    program: str, session: str, env: [str], home: str
+) -> miso_code.server.harness.codex.DeleteResult needs { std.sys.Process, std.sys.Clock } {
+    if program.is_empty() { return .Failed }
+    let launch = miso_code.server.harness.codex.launch(false)
+    let cmd = std.sys.command(program)
+    cmd.args = launch.args.clone()
+    // The folder of the chat may be gone.
+    cmd.cwd = home.clone()
+    cmd.env = .Some(env.to_vec())
+    let how = std.sys.SpawnOptions { stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = match move (try std.sys.spawn_io(cmd, how)) { .Ok(child) => move child, .Err(_) => return .Failed }
+    let child = move child
+    // One that doesn't listen doesn't answer either.
+    let _ = try child.write_all("${launch.first_input}${miso_code.server.harness.codex.delete_session_input(session)}")
+    let output = std.bytes.Bytes.new()
+    let deadline_ms = worker.now_ms() + DELETE_TIMEOUT_MS
+    let result: miso_code.server.harness.codex.DeleteResult = .Failed
+    while worker.now_ms() < deadline_ms {
+        match try child.read_stdout_within(mut output, 200_000_000) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if e.kind == .TimedOut { continue } else { break }
+        }
+        if find_answer(mut output, session) is .Some(found) {
+            result = found
+            break
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    result
+}
+/// Takes the whole lines out of `output`.
+priv fn find_answer(
+    mut output: std.bytes.Bytes, session: str
+) -> Option<miso_code.server.harness.codex.DeleteResult> {
+    for (line, _) in miso_code.server.harness.io.take_lines(mut output) {
+        if miso_code.server.harness.codex.read_delete_response(line, session) is .Some(result) { return .Some(result) }
+    }
+    .None
+}

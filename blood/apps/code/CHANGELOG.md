@@ -3,6 +3,10 @@
 ## Unreleased
 
 - Fixed: a turn of OpenCode failed when the connection to it broke off for a moment, although OpenCode went on. Miso Code connects again now, and shows what happened in between.
+- Fixed: a chat with Codex that you deleted here often stayed in Codex itself, with all that was said in it. Now it goes there too, also while other chats use Codex, and the earlier versions of a chat that you had rewound go with it.
+- Fixed: several things with Claude Code. A message that one of your hooks blocks no longer leaves the chat working forever, and the chat says what the hook said. After Stop, a message that Claude hadn't read simply waits again. An update of Miso Code no longer changes the effort that you set up for Claude Code yourself, and a slow start no longer drops the effort or speed that you chose.
+- Skills of Claude Code that run as a subagent now show like one, with everything that they do.
+- Fixed: when a subagent of Codex or OpenCode asked for permission while it worked in the background and no turn ran, it waited for an answer that never came. Now it gets it at once, as during a turn.
 - Fixed: a message that you sent to OpenCode right after you stopped it could end at once as interrupted.
 - Fixed: “Stop” in a chat with Claude Code also ended its agents that worked in the background. Now they go on, as the commands there do, and each has its own button to stop it.
 - Fixed: Claude Code ended a command in the background, such as a dev server, after half an hour. Now it may run for a week, and if you set `BASH_DEFAULT_BACKGROUND_TIMEOUT_MS` or `BASH_MAX_TIMEOUT_MS` yourself, yours counts.
