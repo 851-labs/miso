@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: after you dragged a message that waits for the agent, the panel could show the messages in the wrong order: when you moved it back with the keyboard or its menu, in another chat with as many messages waiting, or when the agent took the message meanwhile.
 - You can add any agent that speaks the Agent Client Protocol: “Agents” in the settings has “Add Agent…”, where you give it a name and its command. “Test” says whether it starts, whether it is signed in, and whether its chats can go on later. It is then in the model picker and has a page of its own in the settings. Such an agent works without asking you, so only add one that you trust.
 - Kimi Code and Gemini CLI work in Miso Code now, over the Agent Client Protocol. If `kimi` or `gemini` is on your Mac, it is in the model picker. Sign in to it in a terminal first. Its models show after your first message, as only a chat with it says which there are. When you delete a chat, the agent deletes its conversation too, if it can. Both are new and were only tried with a made-up agent so far, so please say what doesn’t work.
 - Fixed: when Miso Code had too much to do for a moment, or something was too long to send, the message box said “The agents can’t be reached” and kept saying so, although they could be. Now it says what was wrong, until you type.
