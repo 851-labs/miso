@@ -5,32 +5,85 @@ namespace miso_text.server.source_control
 priv const PUSH_TIMEOUT_NS: u64 = 1_800_000_000_000
 
 fn GitWriter.push(
-    w: GitWriter, at: RepositoryPlace, target: miso_text.protocol.source_control.PushTarget
+    w: GitWriter, at: RepositoryPlace, shown: str, target: miso_text.protocol.source_control.PushTarget
+    is_stopped: () -> bool
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
-    let branch = w.read_line(at, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    // The short name has "heads/" before it when a tag has the same.
+    let head = w.read_line(at, ["symbolic-ref", "--quiet", "HEAD"])
         ?? fail miso_text.protocol.source_control.WriteError.NoBranch
+    let branch = head.strip_prefix("refs/heads/") ?? fail miso_text.protocol.source_control.WriteError.NoBranch
+    if branch != shown { fail miso_text.protocol.source_control.WriteError.BranchChanged }
     if w.read_line(at, ["rev-parse", "--verify", "--quiet", "HEAD"]) is .None {
         fail miso_text.protocol.source_control.WriteError.NoCommit
     }
-    let args: Vec<str> = ["push", "--quiet"]
-    if target is .Publish {
-        let remote = w.remote_to_publish(at, branch)?
-        let name = "refs/heads/$branch"
-        args.append_move(["--set-upstream", "--", remote, "$name:$name"])
+    // Always with both branches by their names. Otherwise settings say what else goes along, and where.
+    let args: Vec<str> = match target {
+        .Publish => ["push", "--quiet", "--set-upstream", "--", w.remote_to_publish(at, branch)?, "$head:$head"]
+        .Upstream => {
+            let (remote, name) = w.upstream_to_push(at, branch)?
+            ["push", "--quiet", "--", remote, "$head:$name"]
+        }
+        .Fork(seen) => {
+            let settings = w.git.read_settings(at.top, SHORT_TIMEOUT_NS) catch { e => fail write_error(e) }
+            let to = safe_git.fork_destination(settings, branch)
+                ?? fail miso_text.protocol.source_control.WriteError.PushGoesElsewhere
+            if to.name() != seen { fail miso_text.protocol.source_control.WriteError.PushBranchChanged }
+            ["push", "--quiet", "--", to.remote.clone(), "$head:${to.ref_name}"]
+        }
     }
-    w.git.change_detached(at.top, args, w.temp_folder, .StopAfter { timeout_ns: PUSH_TIMEOUT_NS }) catch {
+    w.git.change_until_stopped(
+        at.top, args, w.temp_folder, .StopAfter { timeout_ns: PUSH_TIMEOUT_NS }, safe_git.live.DetachedOptions {}
+        is_stopped
+    ) catch {
         safe_git.live.GitError.Failed(said) => fail push_error(said)
         safe_git.live.GitError.TimedOut => fail miso_text.protocol.source_control.WriteError.Unreachable
         e => fail write_error(e)
     }
 }
 /// Nothing if git has no answer, or an empty one.
-priv fn GitWriter.read_line(
+fn GitWriter.read_line(
     w: GitWriter, at: RepositoryPlace, args: [str]
 ) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let said = w.git.read_text(at.top, args, timeout_ns: SHORT_TIMEOUT_NS, max_bytes: MAX_LINE_BYTES) ?? return .None
     let line = std.text.trim(said)
     if line.is_empty() { .None } else { .Some(line) }
+}
+/// The remote and the branch there that this one follows, which is where the window says that it goes. Fails if the
+/// settings of the person push it somewhere else.
+priv fn GitWriter.upstream_to_push(
+    w: GitWriter, at: RepositoryPlace, branch: str
+) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    if w.read_line(at, ["remote"]) is .None { fail miso_text.protocol.source_control.WriteError.NoRemote }
+    let settings = w.git.read_settings(at.top, SHORT_TIMEOUT_NS) catch { e => fail write_error(e) }
+    let remote = safe_git.value_of(settings, "branch.$branch.remote")
+        ?? fail miso_text.protocol.source_control.WriteError.NoUpstream
+    let name = safe_git.value_of(settings, "branch.$branch.merge")
+        ?? fail miso_text.protocol.source_control.WriteError.NoUpstream
+    let followed = w.read_line(at, ["for-each-ref", "--format=%(upstream)", "refs/heads/$branch"])
+        ?? fail miso_text.protocol.source_control.WriteError.NoUpstream
+    // Nothing if git wouldn’t know where to.
+    let pushed = w.read_line(at, ["for-each-ref", "--format=%(push)", "refs/heads/$branch"])
+    if pushed == .Some(followed) { return (remote, name) }
+    if pushed is .None && name != "refs/heads/$branch" {
+        fail miso_text.protocol.source_control.WriteError.UpstreamNameDiffers
+    }
+    fail miso_text.protocol.source_control.WriteError.PushGoesElsewhere
+}
+/// What git keeps of the branch that the one here is pushed to, if that is one of a fork.
+fn fork_tracking_ref(git: safe_git.live.GitProgram, top: str) -> Option<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { safe_git.live.GitError } {
+    // No branch is checked out without it.
+    let head = match move try git.read_text(
+        top, ["symbolic-ref", "--quiet", "HEAD"], timeout_ns: SHORT_TIMEOUT_NS, max_bytes: MAX_LINE_BYTES
+    ) {
+        .Ok(said) => std.text.trim(said), .Err(.Failed(_)) => return .None, .Err(e) => fail e
+    }
+    let settings = git.read_settings(top, SHORT_TIMEOUT_NS)?
+    let to = safe_git.fork_destination(settings, head.strip_prefix("refs/heads/") ?? head) ?? return .None
+    to.tracking_ref
 }
 /// The one that the settings name, or else "origin", or else the only one.
 priv fn GitWriter.remote_to_publish(
@@ -49,9 +102,6 @@ priv fn GitWriter.remote_to_publish(
 }
 priv fn push_error(said: str) -> miso_text.protocol.source_control.WriteError {
     if is_locked(said) { return .Locked }
-    if said.contains("has no upstream branch") { return .NoUpstream }
-    if said.contains("upstream branch of your current branch does not match") { return .UpstreamNameDiffers }
-    if said.contains("No configured push destination") { return .NoRemote }
     if said.contains("! [remote rejected]") { return .RefusedByServer(server_words(said)) }
     if said.contains("! [rejected]") { return .RemoteHasCommits }
     match safe_git.remote_error(said) {
@@ -82,9 +132,6 @@ priv fn server_words(said: str) -> str {
 test "each reason why a push fails is told from the others" {
     let end = "error: failed to push some refs to 'https://a:b@x.org/r'\n"
     let cases: Vec<(str, miso_text.protocol.source_control.WriteError)> = [
-        ("fatal: The current branch a has no upstream branch.\n", .NoUpstream)
-        ("fatal: The upstream branch of your current branch does not match\nthe name", .UpstreamNameDiffers)
-        ("fatal: No configured push destination.\n", .NoRemote)
         ("To x\n ! [rejected]        main -> main (fetch first)\n$end", .RemoteHasCommits)
         ("remote: Protected   \nremote: \nTo x\n ! [remote rejected] main -> main (hook declined)\n$end", .RefusedByServer("Protected"))
         ("To x\n ! [remote rejected] main -> main (hook declined)\n$end", .RefusedByServer("hook declined"))

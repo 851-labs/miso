@@ -21,7 +21,7 @@ Package {
         Dep { name: "fs.disk", allow_ffi: true, caps: [.Fs] }
         Dep { name: "miso_code.server.changes", allow_ffi: true, caps: [.Clock, .Fs, .Process] }
         Dep { name: "miso_code.server.images", allow_ffi: true, caps: [.Fs] }
-        Dep { name: "miso_text.server.project", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Scheduler] }
+        Dep { name: "miso_text.server.images", allow_ffi: true }
     ]
 }
 END
@@ -36,7 +36,7 @@ fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("changes.h", miso_code.server.changes.records_c_header())?
     std.sys.write_text("disk.h", disk.records_c_header())?
     std.sys.write_text("images.h", miso_code.server.images.records_c_header())?
-    std.sys.write_text("project.h", miso_text.server.project.records_c_header())?
+    std.sys.write_text("text_images.h", miso_text.server.images.records_c_header())?
 }
 END
 cd "$work"
@@ -55,5 +55,5 @@ put kit.h pkg/kit/pickers/records_gen.h
 put changes.h apps/code/server/changes/records_gen.h
 put disk.h pkg/fs/disk/records_gen.h
 put images.h apps/code/server/images/records_gen.h
-put project.h apps/text/server/project/records_gen.h
+put text_images.h apps/text/server/images/records_gen.h
 echo "ok: headers"

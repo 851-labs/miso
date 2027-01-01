@@ -1,0 +1,302 @@
+/// The branches of a repository without a disk, and what every layer makes of the same changes to them.
+namespace miso_text.protocol.source_control.samples
+
+/// A branch that isn't checked out here.
+pub struct SampleBranch {
+    pub name: miso_text.protocol.source_control.BranchName
+    /// The files of its last commit.
+    pub files: std.BTreeMap<str, str>
+    pub commits: Vec<SampleCommit> = []
+    pub time_s: i64 = 0
+    pub upstream: Option<miso_text.protocol.project.UpstreamBranch> = .None
+    pub worktree: Option<str> = .None
+}
+/// Adds one with another commit after the last one here, which makes its files these.
+pub fn RepositoryWorld.add_branch(
+    mut w: RepositoryWorld, title: str, message: str, files: [(str, str)], time_s: i64 = 0
+) {
+    let remote = if w.remotes.is_empty() { "" } else { w.remotes[0].clone() }
+    let name = match try title.strip_prefix("$remote/") {
+        .Ok(short) => miso_text.protocol.source_control.BranchName { name: short, remote: .Some(remote) }
+        .Err(_) => miso_text.protocol.source_control.BranchName { name: title.clone() }
+    }
+    let old = w.head.clone() ?? std.BTreeMap.new<str, str>()
+    let parents: Vec<str> = if w.commits.is_empty() { [] } else { [w.commits[0].commit.id.clone()] }
+    let latest = sample_commit(w.commits.len() + 100 * (w.branches.len() + 1), message, parents, old, tree(files))
+    latest.commit.time_s = time_s
+    let commits: Vec<SampleCommit> = [move latest]
+    commits.append_cloned(w.commits)
+    w.branches.push(SampleBranch { name, files: tree(files), commits, time_s })
+}
+fn RepositoryWorld.branch_list(w: RepositoryWorld) -> miso_text.protocol.source_control.BranchList {
+    let out = miso_text.protocol.source_control.BranchList { current: w.branch.clone() }
+    let all = w.branches.clone()
+    if w.branch is .Some(name) && !w.commits.is_empty() {
+        let name = miso_text.protocol.source_control.BranchName { name: name.clone() }
+        let time_s = w.commits[0].commit.time_s
+        let files = w.head.clone() ?? std.BTreeMap.new<str, str>()
+        all.push(SampleBranch { name, files, commits: w.commits.clone(), time_s, upstream: w.upstream.clone() })
+    }
+    for b in all {
+        out.branches.push(miso_text.protocol.source_control.Branch {
+            name: b.name.clone(), time_s: b.time_s, worktree: b.worktree.clone()
+            commit: if b.commits.is_empty() { "" } else { b.commits[0].commit.id.clone() }
+            subject: if b.commits.is_empty() { "" } else { b.commits[0].commit.subject.clone() }
+            upstream: if b.upstream is .Some(u) { .Some(u.name.clone()) } else { .None }
+        })
+    }
+    out.branches.sort_by({ a, b =>
+        if a.time_s != b.time_s { b.time_s.cmp(a.time_s) } else if a.name.remote.is_some() != b.name.remote.is_some() {
+            a.name.remote.is_some().cmp(b.name.remote.is_some())
+        } else { a.name.title().cmp(b.name.title()) }
+    })
+    out
+}
+priv fn RepositoryWorld.find_branch(
+    w: RepositoryWorld, name: miso_text.protocol.source_control.BranchName
+) -> u64 fails { miso_text.protocol.source_control.WriteError } {
+    w.branches.find_index({ b => b.name == name })
+        ?? fail miso_text.protocol.source_control.WriteError.Branch(.Gone(name.title()))
+}
+fn RepositoryWorld.change_branch(
+    mut w: RepositoryWorld, change: miso_text.protocol.source_control.BranchChange
+) fails { miso_text.protocol.source_control.WriteError } {
+    match change {
+        .Switch(name) => {
+            let local = miso_text.protocol.source_control.BranchName { name: name.name.clone() }
+            if name.remote is .None && w.branch == .Some(name.name.clone()) { return }
+            let at = w.find_branch(name)?
+            if name.remote is .None {
+                if w.branches[at].worktree is .Some(folder) {
+                    fail miso_text.protocol.source_control.WriteError.Branch(.InOtherWorktree(folder.clone()))
+                }
+                let target = w.branches[at].clone()
+                w.check_out(target.files)?
+                w.leave_branch()
+                w.branches.retain { b => b.name != local }
+                return w.enter_branch(target)
+            }
+            if w.is_taken(local.name) {
+                fail miso_text.protocol.source_control.WriteError.Branch(.NameTaken(local.name.clone()))
+            }
+            let upstream = miso_text.protocol.project.UpstreamBranch { name: name.title() }
+            let target = SampleBranch { name: local, upstream: .Some(upstream), ..w.branches[at].clone() }
+            w.check_out(target.files)?
+            w.leave_branch()
+            w.enter_branch(target)
+        }
+        .Create { name, start } => {
+            w.require_free_name(name)?
+            if start is .Some(from) && !(from.remote is .None && w.branch == .Some(from.name.clone())) {
+                let target = w.branches[w.find_branch(from)?].clone()
+                target.name = miso_text.protocol.source_control.BranchName { name: name.clone() }
+                target.upstream = .None
+                target.worktree = .None
+                w.check_out(target.files)?
+                w.leave_branch()
+                return w.enter_branch(target)
+            }
+            w.leave_branch()
+            w.branch = .Some(name.clone())
+            w.upstream = .None
+        }
+        .Rename { old, new } => {
+            w.require_free_name(new)?
+            if w.branch == .Some(old.clone()) {
+                w.branch = .Some(new.clone())
+                return
+            }
+            let at = w.find_branch(miso_text.protocol.source_control.BranchName { name: old.clone() })?
+            w.branches[at].name.name = new.clone()
+        }
+        .Delete { name, confirmed_commit } => w.delete_branch(name, confirmed_commit)?
+    }
+}
+priv fn RepositoryWorld.delete_branch(
+    mut w: RepositoryWorld, name: str, confirmed_commit: Option<str>
+) fails { miso_text.protocol.source_control.WriteError } {
+    if w.branch == .Some(name.clone()) { fail miso_text.protocol.source_control.WriteError.Branch(.IsCurrent) }
+    let at = w.find_branch(miso_text.protocol.source_control.BranchName { name: name.clone() })?
+    let kept = std.BTreeSet.new<str>()
+    for c in w.commits { kept.insert(c.commit.id.clone()) }
+    for i in 0..w.branches.len() {
+        if i == at { continue }
+        for c in w.branches[i].commits { kept.insert(c.commit.id.clone()) }
+    }
+    let lost = [c.commit.clone() for c in w.branches[at].commits if !kept.contains(c.commit.id)]
+    if !lost.is_empty() && confirmed_commit != .Some(lost[0].id.clone()) {
+        let named = std.num.min(lost.len(), miso_text.protocol.source_control.MAX_LOST_SUBJECTS)
+        fail miso_text.protocol.source_control.WriteError.Branch(.NotMerged {
+            commit: lost[0].id.clone(), count: lost.len(), subjects: [c.subject.clone() for c in lost[..named]]
+        })
+    }
+    let _ = try w.branches.remove(at)
+}
+priv fn RepositoryWorld.is_taken(w: RepositoryWorld, name: str) -> bool {
+    w.branch == .Some(name.clone()) || w.branches.any({ b => b.name.remote is .None && b.name.name == name })
+}
+priv fn RepositoryWorld.require_free_name(w: RepositoryWorld, name: str) fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    if name.is_empty() || name.starts_with("-") || name.contains(" ") || name.contains("..") {
+        fail miso_text.protocol.source_control.WriteError.Branch(.InvalidName(name.clone()))
+    }
+    if w.is_taken(name) { fail miso_text.protocol.source_control.WriteError.Branch(.NameTaken(name.clone())) }
+}
+/// Gives the index and the disk these files of a commit, and keeps what was changed there.
+priv fn RepositoryWorld.check_out(
+    mut w: RepositoryWorld, files: std.BTreeMap<str, str>
+) fails { miso_text.protocol.source_control.WriteError } {
+    let old = w.head.clone() ?? std.BTreeMap.new<str, str>()
+    let paths = std.BTreeSet.new<str>()
+    for path in old.keys_cloned() { paths.insert(path.clone()) }
+    for path in files.keys_cloned() { paths.insert(path.clone()) }
+    let changed = [p.clone() for p in paths.to_vec_cloned() if old.get_cloned(p) != files.get_cloned(p)]
+    let lost = [
+        p.clone() for p in changed
+            if w.index.get_cloned(p) != old.get_cloned(p) || w.disk.get_cloned(p) != old.get_cloned(p)
+    ]
+    if !lost.is_empty() { fail miso_text.protocol.source_control.WriteError.Branch(.WouldOverwrite(lost)) }
+    for path in changed {
+        if files.get_cloned(path) is .Some(text) {
+            w.index.insert(path.clone(), text.clone())
+            w.disk.insert(path.clone(), text)
+        } else {
+            let _ = w.index.remove(path)
+            let _ = w.disk.remove(path)
+        }
+    }
+}
+priv fn RepositoryWorld.leave_branch(mut w: RepositoryWorld) {
+    let name = w.branch.clone() ?? return
+    let files = w.head.clone() ?? return
+    let time_s = if w.commits.is_empty() { 0 } else { w.commits[0].commit.time_s }
+    w.branches.push(SampleBranch {
+        name: miso_text.protocol.source_control.BranchName { name }, files, commits: w.commits.clone(), time_s
+        upstream: w.upstream.clone()
+    })
+}
+priv fn RepositoryWorld.enter_branch(mut w: RepositoryWorld, b: SampleBranch) {
+    w.branch = .Some(b.name.name.clone())
+    w.head = .Some(b.files.clone())
+    w.commits = b.commits.clone()
+    w.upstream = b.upstream.clone()
+}
+
+/// A repository with these files on its only branch "main", the branch "other" with one more commit "Other", and what
+/// is on the disk. Then the steps, and what there is to say after them: each failure, the status, and the branches.
+pub struct BranchCase {
+    pub disk: Vec<(str, str)>
+    pub steps: Vec<miso_text.protocol.source_control.BranchChange>
+    pub expected: str
+}
+pub const MAIN_FILES: [(str, str); 3] = [("a", "1\n"), ("b", "1\n"), ("gone", "1\n")]
+pub const OTHER_FILES: [(str, str); 3] = [("a", "2\n"), ("b", "1\n"), ("new", "1\n")]
+pub fn branch_cases() -> Vec<BranchCase> {
+    let clean = MAIN_FILES.to_vec()
+    let other = miso_text.protocol.source_control.BranchName { name: "other" }
+    let nowhere = miso_text.protocol.source_control.BranchName { name: "nowhere" }
+    [
+        BranchCase { disk: clean.clone(), steps: [.Switch(other.clone())], expected: "other; main, other*" }
+        // What both have is carried along.
+        BranchCase {
+            disk: [("a", "1\n"), ("b", "mine\n"), ("gone", "1\n"), ("mine", "1\n")], steps: [.Switch(other.clone())]
+            expected: "other, .M b, .? mine; main, other*"
+        }
+        BranchCase {
+            disk: [("a", "mine\n"), ("b", "1\n"), ("gone", "1\n"), ("new", "mine\n")]
+            steps: [.Switch(other.clone()), .Create { name: "n", start: .Some(other.clone()) }]
+            expected: "overwrites a, new; overwrites a, new; main, .M a, .? new; main*, other"
+        }
+        BranchCase {
+            disk: [("a", "mine\n"), ("b", "1\n"), ("gone", "1\n")]
+            steps: [
+                .Create { name: "n", start: .None }, .Create { name: "main", start: .None }
+                .Create { name: "a b", start: .None }, .Create { name: "-d", start: .None }, .Switch(nowhere.clone())
+                .Create { name: "m", start: .Some(nowhere) }
+            ]
+            expected: "taken main; invalid a b; invalid -d; gone nowhere; gone nowhere; n, .M a; main, n*, other"
+        }
+        BranchCase {
+            disk: clean.clone()
+            steps: [
+                .Rename { old: "main", new: "x/y" }, .Rename { old: "other", new: "x/y" }
+                .Rename { old: "other", new: "z" }, .Rename { old: "other", new: "w" }
+            ]
+            expected: "taken x/y; gone other; x/y; x/y*, z"
+        }
+        BranchCase {
+            disk: clean
+            steps: [
+                .Create { name: "same", start: .None }, .Delete { name: "same", confirmed_commit: .None }
+                .Delete { name: "main", confirmed_commit: .None }, .Delete { name: "main", confirmed_commit: .None }
+                .Delete { name: "other", confirmed_commit: .Some("12ab") }, .Create { name: "b", start: .Some(other) }
+                .Delete { name: "other", confirmed_commit: .None }
+            ]
+            expected: "current; gone main; not merged Other; b; b*, same"
+        }
+    ]
+}
+/// Takes the steps without waiting for one before the next. `wait` gives the response to a request.
+pub fn run_branch_steps(
+    root: str, steps: Vec<miso_text.protocol.source_control.BranchChange>
+    wait: core.RequestId -> miso_text.protocol.source_control.Event
+) -> str needs {
+    miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryWriter
+} {
+    let requests = [miso_text.protocol.source_control.RepositoryWriter.change_branch(root, step) for step in steps]
+    let out: Vec<str> = []
+    for request_id in requests {
+        if wait(request_id) is .WriteFailed(reason) { out.push(describe_branch_error(reason)) }
+    }
+    out.push(describe_status(wait(miso_text.protocol.source_control.RepositoryReader.read_status(root))))
+    out.push(describe_branches(wait(miso_text.protocol.source_control.RepositoryReader.read_branches(root))))
+    std.text.join(out, "; ")
+}
+priv fn describe_branch_error(reason: miso_text.protocol.source_control.WriteError) -> str {
+    let .Branch(error) = reason else { return "$reason" }
+    match error {
+        .WouldOverwrite(files) => "overwrites ${std.text.join(files, ", ")}"
+        .NameTaken(name) => "taken $name", .InvalidName(name) => "invalid $name", .Gone(name) => "gone $name"
+        .IsCurrent => "current", .NotMerged { subjects, .. } => "not merged ${std.text.join(subjects, ", ")}"
+        .CommitsWithoutBranch(_) | .InOtherWorktree(_) | .OperationRunning(_) | .NameBlocked { .. }
+        | .HookFailed(_) => "$error"
+    }
+}
+/// The branches by their names, and a star after the current one.
+pub fn describe_branches(event: miso_text.protocol.source_control.Event) -> str {
+    let .Branches(list) = event else { return describe_status(event) }
+    let out: Vec<str> = []
+    for b in list.branches {
+        let is_current = b.name.remote is .None && list.current == .Some(b.name.name.clone())
+        out.push("${b.name.title()}${if is_current { "*" } else { "" }}")
+    }
+    out.sort()
+    if list.has_more { out.push("more") }
+    std.text.join(out, ", ")
+}
+
+test "the mock does with branches what git does" {
+    for c in branch_cases() {
+        let w = RepositoryWorld.new(MAIN_FILES)
+        w.add_branch("other", "Other", OTHER_FILES)
+        w.disk = tree(c.disk)
+        let held = std.sync.Mutex.new(move w)
+        let seen: Vec<miso_text.protocol.source_control.Response> = []
+        let said = provide { RepositoryMock(held) } {
+            run_branch_steps("/p", c.steps, { request_id => take(request_id, mut seen) })
+        }
+        let _ = std.sync.Mutex.into_inner(move held)
+        std.r#test.assert_eq_str("after", said, c.expected)
+    }
+}
+test "the mock makes a branch that follows the one of a remote" {
+    let w = RepositoryWorld.new(MAIN_FILES)
+    w.add_branch("origin/other", "Other", OTHER_FILES, 9)
+    let remote = w.branches[0].name.clone()
+    assert remote.remote == .Some("origin")
+    assert w.write(.ChangeBranch { root: "/p", change: .Switch(remote) }) is .WriteDone
+    assert describe_branches(.Branches(w.branch_list())) == "main, origin/other, other*"
+    assert w.upstream is .Some(u) && u.name == "origin/other"
+    assert w.write(.Fetch { root: "/p", is_automatic: false }) is .WriteDone
+}

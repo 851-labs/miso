@@ -32,6 +32,9 @@ fn RepositoryWorld.record_commit(mut w: RepositoryWorld, message: str, is_amend:
     if is_amend && !older.is_empty() { let _ = try older.remove(0) } else if w.upstream is .Some(u) {
         w.upstream = .Some(miso_text.protocol.project.UpstreamBranch { ahead: u.ahead + 1, ..u.clone() })
     }
+    if !is_amend && w.push_branch is .Some(to) && !to.is_new {
+        w.push_branch = .Some(miso_text.protocol.project.PushBranch { ahead: to.ahead + 1, ..to.clone() })
+    }
     for c in mut older { c.commit.refs.retain { r => !(r.kind is .CurrentBranch) } }
     let nothing = std.BTreeMap.new<str, str>()
     let (parents, before): (Vec<str>, std.BTreeMap<str, str>) = if older.is_empty() { ([], nothing.clone()) } else {
@@ -87,29 +90,52 @@ fn RepositoryWorld.commits_event(
     }
     // What came since isn't in the later parts.
     let first = w.commits.find_index({ c => c.commit.id == head }) ?? 0
-    let end = std.num.min(first + skip + range.count, w.commits.len())
-    let start = std.num.min(first + skip, end)
+    let all = if range.path is .Some(path) { commits_of_file(w.commits[first..], path) } else {
+        [c.commit.clone() for c in w.commits[first..]]
+    }
+    let end = std.num.min(skip + range.count, all.len())
+    let start = std.num.min(skip, end)
     .Commits(miso_text.protocol.source_control.CommitList {
-        commits: [c.commit.clone() for c in w.commits[start..end]]
-        next: if end == w.commits.len() { .None } else {
+        commits: all[start..end].to_vec()
+        next: if end == all.len() { .None } else {
             .Some(miso_text.protocol.source_control.CommitPosition { head, skip: skip + range.count })
         }
     })
 }
+/// Those that changed the file that is at `path` in the newest one.
+priv fn commits_of_file(commits: [SampleCommit], path: str) -> Vec<miso_text.protocol.source_control.Commit> {
+    let (out, path): (Vec<miso_text.protocol.source_control.Commit>, str) = ([], path.clone())
+    for c in commits {
+        let i = c.files.find_index({ f => f.file.path == path }) ?? continue
+        let file = c.files[i].file.clone()
+        if file.change is .Renamed(old) { path = old.clone() }
+        out.push(miso_text.protocol.source_control.Commit { file: .Some(move file), ..c.commit.clone() })
+    }
+    out
+}
+/// Also one of a stash.
+priv fn RepositoryWorld.commit_with(w: RepositoryWorld, id: str) -> Option<SampleCommit> {
+    let all = w.commits.clone()
+    for s in w.stashes {
+        all.push(s.tracked.clone())
+        if s.untracked is .Some(c) { all.push(c.clone()) }
+    }
+    all.find({ c => c.commit.id == id })
+}
 fn RepositoryWorld.commit_files_event(w: RepositoryWorld, id: str) -> miso_text.protocol.source_control.Event {
-    let i = w.commits.find_index({ c => c.commit.id == id }) ?? return .Failed(.Unreadable)
-    .CommitFiles { commit: id.clone(), files: [f.file.clone() for f in w.commits[i].files], has_more: false }
+    let c = w.commit_with(id) ?? return .Failed(.Unreadable)
+    .CommitFiles { commit: id.clone(), files: [f.file.clone() for f in c.files], has_more: false }
 }
 /// How a file was before this commit and after it.
 fn RepositoryWorld.texts_in_commit(w: RepositoryWorld, id: str, path: str) -> (Option<str>, Option<str>) {
-    let i = w.commits.find_index({ c => c.commit.id == id }) ?? return (.None, .None)
-    for f in w.commits[i].files { if f.file.path == path { return (f.before.clone(), f.after.clone()) } }
+    let c = w.commit_with(id) ?? return (.None, .None)
+    for f in c.files { if f.file.path == path { return (f.before.clone(), f.after.clone()) } }
     (.None, .None)
 }
 /// Where a file was before this commit renamed it.
 fn RepositoryWorld.old_path_in_commit(w: RepositoryWorld, id: str, path: str) -> Option<str> {
-    let i = w.commits.find_index({ c => c.commit.id == id })?
-    for f in w.commits[i].files {
+    let c = w.commit_with(id)?
+    for f in c.files {
         if f.file.path == path && f.file.change is .Renamed(old) { return .Some(old.clone()) }
     }
     .None
@@ -151,12 +177,44 @@ pub fn describe_commit_files(event: miso_text.protocol.source_control.Event) -> 
     std.text.join(out, ", ")
 }
 
+/// Commits with all files of each, a file of the last one, and what `describe_file_history` says about it.
+pub fn file_history_cases() -> Vec<(Vec<(str, Vec<(str, str)>)>, str, str)> {
+    let lines = "one\ntwo\nthree\n"
+    let commits: Vec<(str, Vec<(str, str)>)> = [
+        ("First", [("docs/a*", lines.clone()), ("other", "1\n")]), ("Other", [("docs/a*", lines.clone()), ("other", "2\n")])
+        ("Move", [("in/b c", lines.clone()), ("other", "3\n")]), ("Change", [("in/b c", "four\n"), ("other", "3\n")])
+    ]
+    [
+        (commits.clone(), "in/b c", "Change: M in/b c, Move: R in/b c from docs/a*, First: A docs/a*")
+        (commits.clone(), "other", "Move: M other, Other: M other, First: A other"), (move commits, "nothing", "")
+    ]
+}
+/// Each commit with what it did to the file, the newest first.
+pub fn describe_file_history(event: miso_text.protocol.source_control.Event) -> str {
+    let .Commits(list) = event else { return describe_status(event) }
+    let out: Vec<str> = []
+    for c in list.commits {
+        let files: Vec<miso_text.protocol.source_control.CommitFile> = if c.file is .Some(f) { [f.clone()] } else { [] }
+        out.push("${c.subject}: ${describe_commit_files(.CommitFiles { commit: c.id.clone(), files, has_more: false })}")
+    }
+    if list.next is .Some(_) { out.push("more") }
+    std.text.join(out, ", ")
+}
+
 test "the commits of the mock are as git has them" {
     for (commits, expected) in history_cases() {
         let w = RepositoryWorld { head: .None, commits: [], ..RepositoryWorld.new([]) }
         for (message, files) in commits { w.add_commit(message, files) }
         let all = w.commits_event(miso_text.protocol.source_control.CommitRange {})
         std.r#test.assert_eq_str("commits", describe_commits(all, { id => w.commit_files_event(id) }), expected)
+    }
+}
+test "the history of one file in the mock is as git has it" {
+    for (commits, path, expected) in file_history_cases() {
+        let w = RepositoryWorld { head: .None, commits: [], ..RepositoryWorld.new([]) }
+        for (message, files) in commits { w.add_commit(message, files) }
+        let all = w.commits_event(miso_text.protocol.source_control.CommitRange { path: .Some(path.clone()) })
+        std.r#test.assert_eq_str("history of a file", describe_file_history(all), expected)
     }
 }
 test "later parts go on where the last one ended, also after another commit" {

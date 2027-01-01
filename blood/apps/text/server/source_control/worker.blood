@@ -1,6 +1,7 @@
-/// The tasks behind the layer. One takes the requests, one reads the status, one the commits, and one the files and the
-/// last message, so that a large repository keeps nobody from looking at a file. One does all writes in their order,
-/// and hands a push to the last one when it is its turn, so that nobody waits for a slow server to stage a file.
+/// The tasks behind the layer. One takes the requests, one reads the status, one the commits, and one the files, the
+/// branches, the stashes and the last message, so that a large repository keeps nobody from looking at a file. One does
+/// all writes in their order, and hands a push or fetch to the last one when it is its turn, so that nobody waits for a
+/// slow server to stage a file.
 namespace miso_text.server.source_control
 
 /// What waits. The newest status takes the place of an older one, and so do the newest commits. Of the files there is
@@ -12,6 +13,8 @@ priv struct ServerState {
     files: Vec<miso_text.protocol.source_control.Request> = []
     /// The newest one.
     message: Option<miso_text.protocol.source_control.Request> = .None
+    branches: Option<miso_text.protocol.source_control.Request> = .None
+    stashes: Option<miso_text.protocol.source_control.Request> = .None
 }
 /// What only the newest request counts for.
 @derive(Copy, Eq) priv enum NewestOnly { Status, Commits }
@@ -26,6 +29,16 @@ priv fn ServerState.has_newer(s: ServerState, kind: NewestOnly) -> bool {
 priv fn ServerState.add(mut s: ServerState, request: miso_text.protocol.source_control.Request) {
     s.files.retain { old => !request.body.replaces(old.body) }
     if s.message is .Some(old) && request.body.replaces(old.body) { s.message = .None }
+    if s.branches is .Some(old) && request.body.replaces(old.body) { s.branches = .None }
+    if s.stashes is .Some(old) && request.body.replaces(old.body) { s.stashes = .None }
+    if request.body is .ReadStashes { .. } {
+        s.stashes = .Some(request.clone())
+        return
+    }
+    if request.body is .ReadBranches { .. } {
+        s.branches = .Some(request.clone())
+        return
+    }
     if request.body is .ReadLastMessage { .. } {
         s.message = .Some(request.clone())
         return
@@ -40,15 +53,16 @@ priv fn ServerState.add(mut s: ServerState, request: miso_text.protocol.source_c
 }
 /// More than anybody asks for while one of them runs. The next one is refused, and never began.
 priv const MAX_QUEUED_WRITES: u64 = 64
-/// Handles requests until the channel is closed. All writes that were asked for by then are done first.
-/// `temp_folder` is a private folder of the app.
+/// Handles requests until the channel is closed. All writes that were asked for by then are done first, and nothing of
+/// `images` is left. `temp_folder` is a private folder of the app.
 pub fn run_worker(
     worker_end: std.sync.Channel<
         worker.WorkerEnd<miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response>
     >
-    git: safe_git.live.GitProgram, temp_folder: str
+    git: safe_git.live.GitProgram, temp_folder: str, images: miso_text.server.images.ImageCopies
 ) needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, fs.disk.FileCalls, fs.disk.Trash
+    miso_text.server.images.ImageReader
 } {
     let end = worker_end.recv() ?? return
     // Each response has the request id that the app compares, so their order doesn't matter.
@@ -61,16 +75,30 @@ pub fn run_worker(
     let commits_signal = std.sync.Channel.new<()>(1)
     let writes = std.sync.Channel.new<miso_text.protocol.source_control.Request>(MAX_QUEUED_WRITES)
     let pushes = std.sync.Channel.new<miso_text.protocol.source_control.Request>(MAX_QUEUED_WRITES)
+    // Nobody waits for these, so a push doesn't either, and they end with the app.
+    let automatic = std.sync.Channel.new<miso_text.protocol.source_control.Request>(1)
+    let stopped = std.sync.Mutex.new<Vec<core.RequestId>>([])
     let writer = GitWriter { git: git.clone(), temp_folder: temp_folder.clone() }
     scope {
-        let writing = fork { run_writes(writes, pushes, writer, responses) }
-        let pushing = fork { run_pushes(pushes, writer, responses) }
+        let writing = fork { run_writes(writes, pushes, writer, stopped, responses) }
+        let pushing = fork { run_pushes(pushes, writer, stopped, responses) }
         // A scope of its own, as cancelling ends all tasks of one.
         scope {
             let reading_status = fork { run_newest_reads(.Status, waiting, git, status_signal, responses) }
             let reading_commits = fork { run_newest_reads(.Commits, waiting, git, commits_signal, responses) }
-            let reading_files = fork { run_file_reads(waiting, git, files_signal, responses) }
+            let reading_files = fork { run_file_reads(waiting, git, images, files_signal, responses) }
+            let fetching = fork { run_pushes(automatic, writer, stopped, responses) }
             while jobs.next() is .Some(request) {
+                if request.body is .StopWrite { write_id } {
+                    stopped.with { mut ids => ids.push(write_id) }
+                    continue
+                }
+                if request.body is .Fetch { is_automatic, .. } && is_automatic {
+                    if automatic.try_send(request.clone()) is .Err(_) {
+                        post(responses, request.request_id, .WriteFailed(.Busy))
+                    }
+                    continue
+                }
                 if request.body.is_write() {
                     if writes.try_send(request.clone()) is .Err(_) {
                         post(responses, request.request_id, .WriteFailed(.Busy))
@@ -78,7 +106,8 @@ pub fn run_worker(
                     continue
                 }
                 waiting.with { mut s => s.add(request) }
-                if request.body is .ReadVersions { .. } | .ReadCommitFiles { .. } | .ReadLastMessage { .. } {
+                if request.body is .ReadVersions { .. } | .ReadCommitFiles { .. } | .ReadLastMessage { .. }
+                    | .ReadBranches { .. } | .ReadStashes { .. } {
                     let _ = files_signal.try_send(())
                     continue
                 }
@@ -88,18 +117,22 @@ pub fn run_worker(
             std.tasks.Task.cancel(move reading_status)
             std.tasks.Task.cancel(move reading_commits)
             std.tasks.Task.cancel(move reading_files)
+            std.tasks.Task.cancel(move fetching)
         }
         std.sync.Channel.close(writes)
         std.tasks.Task.join_ok(move writing)
         std.sync.Channel.close(pushes)
         std.tasks.Task.join_ok(move pushing)
     }
+    images.remove()
     std.sync.Channel.release(move writes)
     std.sync.Channel.release(move pushes)
+    std.sync.Channel.release(move automatic)
     std.sync.Channel.release(move status_signal)
     std.sync.Channel.release(move commits_signal)
     std.sync.Channel.release(move files_signal)
     let _ = std.sync.Mutex.into_inner(move waiting)
+    let _ = std.sync.Mutex.into_inner(move stopped)
     worker.release_state<(), miso_text.protocol.source_control.Response>(move responses)
     worker.JobReceiver.release<
         miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response
@@ -118,23 +151,41 @@ priv fn post(
 priv fn run_writes(
     writes: std.sync.Channel<miso_text.protocol.source_control.Request>
     pushes: std.sync.Channel<miso_text.protocol.source_control.Request>, writer: GitWriter
+    stopped: std.sync.Mutex<Vec<core.RequestId>>
     responses: std.sync.Mutex<worker.SharedState<(), miso_text.protocol.source_control.Response>>
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, worker.Wake, fs.disk.FileCalls, fs.disk.Trash } {
     while (try writes.recv()) is .Ok(request) {
-        if request.body is .Push { .. } {
+        if request.body is .Push { .. } | .Fetch { .. } {
             if pushes.try_send(request.clone()) is .Err(_) {
                 post(responses, request.request_id, .WriteFailed(.Busy))
             }
             continue
         }
-        post(responses, request.request_id, writer.write(request.body))
+        run_write(request, writer, stopped, responses)
     }
 }
 priv fn run_pushes(
     pushes: std.sync.Channel<miso_text.protocol.source_control.Request>, writer: GitWriter
+    stopped: std.sync.Mutex<Vec<core.RequestId>>
     responses: std.sync.Mutex<worker.SharedState<(), miso_text.protocol.source_control.Response>>
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, worker.Wake, fs.disk.FileCalls, fs.disk.Trash } {
-    while (try pushes.recv()) is .Ok(request) { post(responses, request.request_id, writer.write(request.body)) }
+    while (try pushes.recv()) is .Ok(request) { run_write(request, writer, stopped, responses) }
+}
+priv fn is_stopped(stopped: std.sync.Mutex<Vec<core.RequestId>>, id: core.RequestId) -> bool {
+    stopped.with { ids => ids.contains(id) }
+}
+/// One that was stopped before its turn doesn't begin.
+priv fn run_write(
+    request: miso_text.protocol.source_control.Request, writer: GitWriter
+    stopped: std.sync.Mutex<Vec<core.RequestId>>
+    responses: std.sync.Mutex<worker.SharedState<(), miso_text.protocol.source_control.Response>>
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, worker.Wake, fs.disk.FileCalls, fs.disk.Trash } {
+    let id = request.request_id
+    let event: miso_text.protocol.source_control.Event = if is_stopped(stopped, id) { .WriteFailed(.Stopped) } else {
+        writer.write(request.body, { => is_stopped(stopped, id) })
+    }
+    post(responses, id, move event)
+    stopped.with { mut ids => ids.retain { old => old != id } }
 }
 /// How long it can take until the next one begins after one that is done.
 priv const FINISH_CHECK_NS: u64 = 20_000_000
@@ -165,19 +216,32 @@ priv fn read_newest(
     if body is .ReadStatus { root } { read_status(root, git) } else { .Failed(.Unreadable) }
 }
 priv fn run_file_reads(
-    waiting: std.sync.Mutex<ServerState>, git: safe_git.live.GitProgram, signal: std.sync.Channel<()>
+    waiting: std.sync.Mutex<ServerState>, git: safe_git.live.GitProgram, images: miso_text.server.images.ImageCopies
+    signal: std.sync.Channel<()>
     responses: std.sync.Mutex<worker.SharedState<(), miso_text.protocol.source_control.Response>>
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, worker.Wake } {
+) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, worker.Wake, miso_text.server.images.ImageReader
+} {
     while (try signal.recv()) is .Ok(_) {
         if waiting.with({ mut s => std.mem.replace(mut s.message, .None) }) is .Some(request) {
             if request.body is .ReadLastMessage { root } {
                 post(responses, request.request_id, read_last_message(root, git))
             }
         }
+        if waiting.with({ mut s => std.mem.replace(mut s.branches, .None) }) is .Some(request) {
+            if request.body is .ReadBranches { root } {
+                post(responses, request.request_id, read_branches(root, git))
+            }
+        }
+        if waiting.with({ mut s => std.mem.replace(mut s.stashes, .None) }) is .Some(request) {
+            if request.body is .ReadStashes { root } {
+                post(responses, request.request_id, read_stashes(root, git))
+            }
+        }
         // The newest first: that is the file on screen.
         while waiting.with({ mut s => (try s.files.pop()).ok() }) is .Some(request) {
             if request.body is .ReadVersions { root, file } {
-                post(responses, request.request_id, read_versions(root, file, git))
+                post(responses, request.request_id, read_versions(root, file, git, images))
             }
             if request.body is .ReadCommitFiles { root, commit } {
                 post(responses, request.request_id, read_commit_files(root, commit, git))

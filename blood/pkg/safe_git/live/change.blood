@@ -48,33 +48,64 @@ pub struct DetachedOptions {
     /// What git reads from its input.
     pub input: Vec<u8> = []
 }
+/// Opens the input, takes its name away and becomes git. Its arguments are the file, and then the command.
+priv const WITH_INPUT_SCRIPT: str = "exec < \"$$0\" && /bin/rm -f \"$$0\" && exec \"$$@\""
+/// The same command with all of `input` in a file that it reads. From a pipe git would take a part for the whole if the
+/// app ended in the middle. Nothing stays of the file once git runs.
+priv fn with_input(
+    command: std.sys.Command, path: str, input: Vec<u8>
+) -> std.sys.Command needs { std.sys.Fs } fails { std.sys.IoError } {
+    fs.private.replace(path, "", 0o600)?
+    std.sys.Fs.write(path, input)?
+    let args: Vec<str> = ["-c", WITH_INPUT_SCRIPT, path.clone(), command.program.clone()]
+    args.append_cloned(command.args)
+    std.sys.Command { program: "/bin/sh", args, ..command.clone() }
+}
 /// A change that the app doesn't have to wait for. Git has a session of its own, and says everything in a file in
 /// `temp_folder`, so that it can go on without the app. That is a private folder of the app.
 pub fn GitProgram.change_detached(
     git: GitProgram, folder: str, args: [str], temp_folder: str, end: DetachedEnd
     move o: DetachedOptions = DetachedOptions {}
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { GitError } {
+    git.change_until_stopped(folder, args, temp_folder, end, move o, { => false })?
+}
+/// The same for what can take very long. Once `is_stopped` says so, git ends with all that it started.
+pub fn GitProgram.change_until_stopped(
+    git: GitProgram, folder: str, args: [str], temp_folder: str, end: DetachedEnd, move o: DetachedOptions
+    is_stopped: () -> bool
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { GitError } {
+    if is_stopped() { fail GitError.Stopped }
     let env = git.change_env()
     env.append_cloned(o.env)
     safe_git.push_overrides(mut env, o.overrides)
     let command = git.command(folder, args, move env)?
     let errors = "$temp_folder/git-${std.sys.Clock.wall().ns}"
+    let input = "$errors-input"
     if (try fs.private.replace(errors, "", 0o600)) is .Err(e) { fail GitError.CannotStart("$e") }
     // Also when git goes on alone: it has the file open.
     defer { let _ = try std.sys.Fs.remove(errors) }
+    if !o.input.is_empty() {
+        match try with_input(command, input, o.input) {
+            .Ok(changed) => command = changed
+            .Err(e) => {
+                // It may not be there, and the person hears of the other failure.
+                let _ = try std.sys.Fs.remove(input)
+                fail GitError.CannotStart("$e")
+            }
+        }
+    }
     let how = std.sys.SpawnOptions {
-        stdin: if o.input.is_empty() { .Null } else { .Pipe }, stdout: .File { path: errors.clone(), append: true }
+        stdin: .Null, stdout: .File { path: errors.clone(), append: true }
         stderr: .File { path: errors.clone(), append: true }, own_group: true
         reset_sigpipe: true, detached: true
     }
     let child = match move (try std.sys.spawn_io(command, how)) {
         .Ok(child) => move child
-        .Err(e) => fail GitError.CannotStart("$e")
-    }
-    if !o.input.is_empty() {
-        // Git that ends before it has read all says why.
-        let _ = try child.write_all(o.input)
-        child.close_stdin()
+        .Err(e) => {
+            // It may not be there, and the person hears of the other failure.
+            let _ = try std.sys.Fs.remove(input)
+            fail GitError.CannotStart("$e")
+        }
     }
     let from_ns = std.sys.Clock.now()
     let exit: Result<std.sys.Exit, GitError> = loop {
@@ -83,10 +114,15 @@ pub fn GitProgram.change_detached(
             .Ok(.None) => ()
             .Err(e) => break .Err(.Failed("$e"))
         }
+        if is_stopped() { break .Err(.Stopped) }
         if std.tasks.scope_cancelled() { break .Err(.Cancelled) }
         if end is .StopAfter { timeout_ns } && std.sys.Clock.now() - from_ns > timeout_ns { break .Err(.TimedOut) }
     }
-    if exit is .Err(_) && end is .StopAfter { .. } { std.sys.IoChild.abort(move child) } else {
+    if exit is .Err(.Stopped) {
+        stop_process(move child)
+    } else if exit is .Err(_) && end is .StopAfter { .. } {
+        std.sys.IoChild.abort(move child)
+    } else {
         release_child(move child)
     }
     if exit? is .Code { code: 0 } { return }

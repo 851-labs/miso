@@ -1,0 +1,258 @@
+/// The commits under the changed files: what the page knows of them, and when it asks for more.
+namespace miso_text.client.sidebar.source_control
+
+const COMMITS_ID: str = "commits"
+/// Scrolling down brings so many more at once.
+priv const COMMITS_PER_SCROLL: u64 = 200
+
+struct CommitsRequest {
+    id: core.RequestId
+    /// The commits after those that are here. Otherwise it reads all of these again.
+    is_for_older: bool
+}
+struct CommitHistory {
+    /// Only the commits that changed this file, by its path in the last one.
+    path: Option<str> = .None
+    /// The newest first.
+    commits: Vec<miso_text.protocol.source_control.Commit> = []
+    /// Where older ones begin.
+    next: Option<miso_text.protocol.source_control.CommitPosition> = .None
+    is_shallow: bool = false
+    /// The person asked for older ones.
+    wants_older: bool = false
+    /// What the commits changed that were opened.
+    files: std.BTreeMap<str, Vec<miso_text.protocol.source_control.CommitFile>> =
+        std.BTreeMap.new<str, Vec<miso_text.protocol.source_control.CommitFile>>()
+    /// Why the last request had no answer, or "". It isn't asked again before the person wants it, or git is used.
+    error: str = ""
+    /// The person closed the section.
+    is_closed: bool = false
+    /// The panel about the commit under the pointer.
+    card: kit.HoverCardState = kit.HoverCardState.new()
+
+    request: Option<CommitsRequest> = .None
+    /// The first commits take long.
+    shows_progress: bool = false
+    /// There may be others now.
+    is_stale: bool = true
+    /// Commits that were opened, and nobody asked yet what they changed.
+    files_to_request: Vec<str> = []
+    file_requests: Vec<(core.RequestId, str)> = []
+}
+
+/// What a row under the commits is about.
+@derive(Eq) enum CommitRow {
+    Commit(str)
+    File { commit: str, path: str }
+    /// Something couldn't be read: the commits, or the files of this one.
+    RetryCommits
+    ShowMore
+    RetryFiles(str)
+}
+fn commit_row_id(commit: str) -> str { "commit:$commit" }
+fn commit_file_row_id(commit: str, path: str) -> str { "commit:$commit:$path" }
+priv const RETRY_COMMITS_ID: str = "retry"
+priv const MORE_COMMITS_ID: str = "more commits"
+priv fn retry_files_id(commit: str) -> str { "retry:$commit" }
+/// Nothing for the other rows, and for those that only say something.
+fn commit_row_of(id: str) -> Option<CommitRow> {
+    if id == RETRY_COMMITS_ID { return .Some(.RetryCommits) }
+    if id == MORE_COMMITS_ID { return .Some(.ShowMore) }
+    if (try id.strip_prefix("retry:")) is .Ok(commit) { return .Some(.RetryFiles(commit)) }
+    let .Ok(rest) = (try id.strip_prefix("commit:")) else { return .None }
+    .Some(match try rest.split_once(":") {
+        .Ok(parts) => .File { commit: parts.before.clone(), path: parts.after.clone() }, .Err(_) => .Commit(rest)
+    })
+}
+
+/// The branch or what it follows may have other commits now.
+fn CommitHistory.mark_stale(mut h: CommitHistory) {
+    h.is_stale = true
+    h.error = ""
+}
+/// Sends what is needed. `can_refresh` says whether those that are here may be read again now, and `is_near_end`
+/// that the person is about to see the last one.
+fn CommitHistory.send_requests(
+    mut h: CommitHistory, root: str, can_refresh: bool, is_near_end: bool
+) needs { miso_text.protocol.source_control.RepositoryReader } {
+    for commit in std.mem.take(mut h.files_to_request) {
+        let id = miso_text.protocol.source_control.RepositoryReader.read_commit_files(root, commit)
+        h.file_requests.push((id, commit.clone()))
+    }
+    if !h.error.is_empty() { return }
+    let is_refreshing = h.request is .Some(r) && !r.is_for_older
+    if h.is_stale {
+        if !can_refresh || is_refreshing { return }
+        h.is_stale = false
+        let count = std.num.clamp(
+            h.commits.len(), miso_text.protocol.source_control.COMMITS_PER_PART
+            miso_text.protocol.source_control.MAX_COMMITS_PER_PART
+        )
+        let range = miso_text.protocol.source_control.CommitRange { count, path: h.path.clone() }
+        return h.request_commits(root, range, false)
+    }
+    if h.request is .None && (is_near_end || h.wants_older) && h.next is .Some(_) {
+        h.wants_older = false
+        let range = miso_text.protocol.source_control.CommitRange {
+            from: h.next.clone(), count: COMMITS_PER_SCROLL, path: h.path.clone()
+        }
+        h.request_commits(root, range, true)
+    }
+}
+priv fn CommitHistory.request_commits(
+    mut h: CommitHistory, root: str, range: miso_text.protocol.source_control.CommitRange, is_for_older: bool
+) needs { miso_text.protocol.source_control.RepositoryReader } {
+    // It ends the one before.
+    let id = miso_text.protocol.source_control.RepositoryReader.read_commits(root, range)
+    h.request = .Some(CommitsRequest { id, is_for_older })
+}
+fn CommitHistory.request_id(h: CommitHistory) -> Option<core.RequestId> {
+    if h.request is .Some(r) { .Some(r.id) } else { .None }
+}
+/// Another list of commits is asked for now, and that ends the request for this one.
+fn CommitHistory.drop_request(mut h: CommitHistory) {
+    if h.request is .Some(r) && !r.is_for_older { h.is_stale = true }
+    h.request = .None
+}
+/// The first commits are still on their way.
+fn CommitHistory.is_first_load(h: CommitHistory) -> bool { h.commits.is_empty() && h.request is .Some(_) }
+/// Forgets the commits, when there is no repository.
+fn CommitHistory.clear(mut h: CommitHistory) {
+    h = CommitHistory { path: h.path.clone(), is_closed: h.is_closed, request: std.mem.replace(mut h.request, .None) }
+}
+
+/// Takes the commits. Returns whether the rows are others now, or `.None` if the response is for somebody else.
+fn CommitHistory.on_commits(
+    mut h: CommitHistory, heard: miso_text.protocol.source_control.Response
+) -> Option<bool> {
+    let .Some(request) = h.request else { return .None }
+    if request.id != heard.request_id { return .None }
+    let is_for_older = request.is_for_older
+    h.request = .None
+    h.shows_progress = false
+    match heard.event {
+        .Commits(list) => if is_for_older { h.add_older(list) } else { return .Some(h.replace_newest(list)) }
+        .Failed(reason) => {
+            h.error = error_text(reason)
+            if !is_for_older { h.is_stale = true }
+        }
+        // The status says so too.
+        .NoRepository | .NoGit => return .Some(h.replace_newest(miso_text.protocol.source_control.CommitList {}))
+        .Status(_) | .Versions { .. } | .CommitFiles { .. } | .LastMessage(_) | .Branches(_) | .Stashes(_) | .WriteDone
+        | .WriteFailed(_) => {}
+    }
+    .Some(true)
+}
+priv fn CommitHistory.add_older(mut h: CommitHistory, list: miso_text.protocol.source_control.CommitList) {
+    h.commits.append_cloned(list.commits)
+    h.next = list.next.clone()
+    h.is_shallow = list.is_shallow
+}
+/// The newest commits are these. Older ones that are here stay if they go on from there, as no more than
+/// `MAX_COMMITS_PER_PART` come at once.
+fn CommitHistory.replace_newest(mut h: CommitHistory, list: miso_text.protocol.source_control.CommitList) -> bool {
+    let commits = list.commits.clone()
+    let has_all = h.commits.len() > commits.len() && !commits.is_empty() && list.next is .Some(_)
+    let last = if has_all { commits[commits.len() - 1].id.clone() } else { "" }
+    if h.commits.find_index({ c => c.id == last }) is .Some(i) {
+        for c in h.commits[i + 1..] { commits.push(c.clone()) }
+    } else {
+        h.next = list.next.clone()
+        h.is_shallow = list.is_shallow
+    }
+    if commits == h.commits { return false }
+    h.commits = move commits
+    let here: Set<str> = Set.new()
+    for c in h.commits { let _ = here.insert(c.id.clone()) }
+    for id in h.files.keys_cloned() { if !here.contains(id) { let _ = h.files.remove(id) } }
+    true
+}
+/// Takes what a commit changed, and returns which commit that is with its rows.
+fn CommitHistory.on_files(
+    mut h: CommitHistory, heard: miso_text.protocol.source_control.Response, set: icons.files.IconSet
+) -> Option<(str, Vec<kit.tree.Node>)> {
+    let i = h.file_requests.find_index({ r => r.0 == heard.request_id })?
+    let (_, commit) = (try h.file_requests.remove(i)).ok()?
+    match heard.event {
+        .CommitFiles { files, has_more, .. } => {
+            h.files.insert(commit.clone(), files.clone())
+            let rows = h.file_rows(commit, set)
+            if has_more { rows.push(note_row("more:$commit", "Only the first ${count_text(files.len())}")) }
+            .Some((commit, move rows))
+        }
+        .Failed(.NoParent) => .Some((commit, [note_row("note:$commit", error_text(.NoParent))]))
+        .Failed(reason) => .Some((commit, [retry_row(retry_files_id(commit), error_text(reason))]))
+        .NoRepository | .NoGit | .Status(_) | .Versions { .. } | .Commits(_) | .LastMessage(_) | .Branches(_)
+        | .Stashes(_) | .WriteDone | .WriteFailed(_) => .None
+    }
+}
+priv fn count_text(n: u64) -> str { "${kit.format_thousands(n.to_i64())} files" }
+/// What to do for a press on a row that says that something couldn't be read.
+fn CommitHistory.retry(mut h: CommitHistory, row: CommitRow) {
+    match row {
+        .RetryCommits => h.error = ""
+        .ShowMore => h.wants_older = true
+        .RetryFiles(commit) => if !h.file_requests.any({ r => r.1 == commit }) && !h.files_to_request.contains(commit) {
+            h.files_to_request.push(commit.clone())
+        }
+        .Commit(_) | .File { .. } => {}
+    }
+}
+
+fn CommitHistory.commit(h: CommitHistory, id: str) -> Option<miso_text.protocol.source_control.Commit> {
+    h.commits.find({ c => c.id == id })
+}
+fn CommitHistory.file(
+    h: CommitHistory, commit: str, path: str
+) -> Option<miso_text.protocol.source_control.CommitFile> { h.files.get_cloned(commit)?.find({ f => f.path == path }) }
+
+/// The section with a row for each commit, or nothing where there are none. With `has_more_row` a row at its end brings
+/// older ones.
+fn CommitHistory.section(
+    h: CommitHistory, time: PresentTime, has_more_row: bool
+) -> Option<kit.tree.FolderContents> {
+    if h.commits.is_empty() && h.error.is_empty() { return .None }
+    let rows = h.rows(time)
+    if has_more_row && h.error.is_empty() && h.next is .Some(_) {
+        rows.push(note_row(MORE_COMMITS_ID, "Show More Commits"))
+    }
+    .Some(kit.tree.FolderContents {
+        folder: kit.tree.Node { has_symbol: false, ..kit.tree.Node.folder(COMMITS_ID, "Commits") }
+        children: move rows
+    })
+}
+/// A commit in the history of a file has no rows in it: it shows what it did to the file.
+fn CommitHistory.rows(h: CommitHistory, time: PresentTime) -> Vec<kit.tree.Node> {
+    let rows = [commit_row(c, time) for c in h.commits]
+    if !h.error.is_empty() { rows.push(retry_row(RETRY_COMMITS_ID, h.error)) } else if h.is_shallow && h.next is .None {
+        rows.push(note_row("shallow", "This clone doesn’t have older commits."))
+    }
+    rows
+}
+priv fn commit_row(c: miso_text.protocol.source_control.Commit, time: PresentTime) -> kit.tree.Node {
+    let (mark, said) = match c.sync {
+        .Synced => ("", ""), .NotPushed => ("↑ ", ", not pushed"), .NotPulled => ("↓ ", ", not pulled")
+    }
+    let (id, name) = (commit_row_id(c.id), subject_of(c))
+    let node = if c.file is .Some(_) { kit.tree.Node.file(id, name) } else { kit.tree.Node.folder(id, name) }
+    kit.tree.Node {
+        has_symbol: false, detail: c.author.clone(), trailing: "$mark${text_rules.short_age(c.time_s, time.now_s)}"
+        trailing_label: "${time.age(c.time_s)}$said", ..node
+    }
+}
+fn subject_of(c: miso_text.protocol.source_control.Commit) -> str {
+    if c.subject.is_empty() { "No Message" } else { c.subject.clone() }
+}
+/// The files of a commit that was opened.
+fn CommitHistory.file_rows(h: CommitHistory, commit: str, set: icons.files.IconSet) -> Vec<kit.tree.Node> {
+    let files = h.files.get_cloned(commit) ?? []
+    // An empty commit, or a merge that took everything from its first parent.
+    if files.is_empty() { return [note_row("note:$commit", "No Changes")] }
+    [changed_file_row(commit_file_row_id(commit, f.path), f.path, f.change, f.kind, set) for f in files]
+}
+fn note_row(id: str, text: str) -> kit.tree.Node {
+    kit.tree.Node { has_symbol: false, status: .Ignored, ..kit.tree.Node.file(id, text) }
+}
+fn retry_row(id: str, reason: str) -> kit.tree.Node {
+    kit.tree.Node { has_symbol: false, detail: reason.clone(), ..kit.tree.Node.file(id, "Try Again") }
+}

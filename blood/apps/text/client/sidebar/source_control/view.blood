@@ -1,4 +1,5 @@
-/// Draws the page: the sections with their files, or why there are none.
+/// Draws the page: the message of the next commit, the sections with their files, and the commits, or why there are
+/// none.
 namespace miso_text.client.sidebar.source_control
 
 priv const NOTE_HEIGHT: f32 = 24.0
@@ -9,31 +10,42 @@ pub fn focus_id_at(at: ui.Id) -> ui.Id {
 }
 /// What the page says in place of the rows, as a title and a text. Nothing while it has rows, or waits only shortly.
 fn ChangesPage.empty_text(page: ChangesPage) -> Option<(str, str)> {
+    if page.repository is .Found && page.file_history.is_shown() { return page.empty_file_text() }
     match page.repository {
         .NoRepository => .Some(("No Repository", "This folder isn’t in a Git repository."))
         .NoGit => .Some(("No Git", "Git isn’t installed on this Mac."))
         .Unknown => if !page.error.is_empty() {
             .Some(("No Changes to Show", page.error.clone()))
         } else if page.shows_progress { .Some(("Reading Changes…", "")) } else { .None }
-        .Found => if page.files.is_empty() { .Some(("No Changes", page.error.clone())) } else { .None }
+        .Found => if page.tree.ids().is_empty() && !page.history.is_first_load() {
+            .Some(("No Changes", page.error.clone()))
+        } else { .None }
     }
 }
 /// The line over the rows, or "".
 fn ChangesPage.note(page: ChangesPage) -> str {
-    if page.files.is_empty() { return "" }
+    if page.tree.ids().is_empty() || page.file_history.is_shown() { return "" }
     if !page.error.is_empty() { return page.error.clone() }
+    if page.files.is_empty() { return if page.is_merging { "Merge in Progress" } else { "No Changes" } }
     if page.has_more { "Only the first ${kit.format_thousands(page.files.len().to_i64())} files" } else { "" }
 }
 
 /// Draws it `size` large in the open stack. The toolbar over it is the window's.
 pub fn State.draw(s: State, size: ui.Size, p: kit.Palette, mut v: ui.View<Msg>) {
-    v.stack("page", ui.Box { h: .Fill }) { mut v => s.page.draw(size, p, mut v) }
+    v.stack("page", ui.Box { h: .Fill }) { mut v => s.page.draw(s.push_title(), size, p, mut v) }
 }
-priv fn ChangesPage.draw(page: ChangesPage, size: ui.Size, p: kit.Palette, mut v: ui.View<Msg>) {
+priv fn ChangesPage.draw(page: ChangesPage, push_title: str, size: ui.Size, p: kit.Palette, mut v: ui.View<Msg>) {
     let ui.Size { w, h } = size
-    if v.focus_within(v.scope_id()) { v.key(.Escape, ui.Mods {}, .Leave) }
+    if v.focus_within(v.scope_id()) {
+        v.key(.Escape, ui.Mods {}, if page.file_history.is_shown() { .HideFileHistory } else { .Leave })
+    }
     let note = page.note()
-    let top = kit.TOOLBAR_HEIGHT + if note.is_empty() { 0.0 } else { NOTE_HEIGHT }
+    let has_form = page.repository is .Found && !page.file_history.is_shown()
+    let bar_h = if page.file_history.is_shown() { FILE_HISTORY_BAR_HEIGHT } else if has_form {
+        page.form.height(size, p, mut v)
+    } else { 0.0 }
+    let note_y = kit.TOOLBAR_HEIGHT + bar_h
+    let top = note_y + if note.is_empty() { 0.0 } else { NOTE_HEIGHT }
     // The rows go on under the toolbar, and are blurred there.
     kit.place(mut v, "tree", ui.Rect.new(0.0, 0.0, w, h)) { mut v =>
         v.scope("files", { (move m: kit.tree.Msg) -> Msg => .Tree(move m) }) { mut v =>
@@ -42,19 +54,93 @@ priv fn ChangesPage.draw(page: ChangesPage, size: ui.Size, p: kit.Palette, mut v
             page.tree.draw_with(page.icons.tree_icons(), carry, p, mut v, w, std.num.max(1.0, h - top), bars)
         }
     }
+    if has_form { page.draw_commit_form(push_title, size, p, mut v) }
+    page.watch_pointer(mut v)
+    if page.file_history.is_shown() {
+        page.file_history.draw_bar(ui.Rect.new(0.0, kit.TOOLBAR_HEIGHT, w, bar_h), p, mut v)
+    }
     if !note.is_empty() {
         let (font, line) = (p.font(.Subheadline), p.line_height(.Subheadline))
         let at = ui.Rect.new(
-            kit.SPACE_M, kit.TOOLBAR_HEIGHT + (NOTE_HEIGHT - line) / 2.0 - 2.0, std.num.max(1.0, w - kit.SPACE_M * 2.0)
+            kit.SPACE_M, note_y + (NOTE_HEIGHT - line) / 2.0 - 2.0, std.num.max(1.0, w - kit.SPACE_M * 2.0)
             line
         )
         kit.place_text(mut v, "note", kit.truncate(mut v, note, font, at.w, .Tail), at, font, p.secondary)
     }
     if page.empty_text() is .Some((title, text)) {
         kit.place(mut v, "nothing", ui.Rect.new(0.0, top, w, std.num.max(1.0, h - top))) { mut v =>
-            kit.empty_state(
-                mut v, "none", kit.EmptyState { symbol: PANE_SYMBOL, title, text }, p, .None, .None
-            )
+            let can_initialize = page.repository is .NoRepository
+            let look = kit.EmptyState {
+                symbol: PANE_SYMBOL, title, text, action: "Initialize Repository"
+                state: kit.ControlState { is_enabled: !page.is_writing({ body => body is .Initialize { .. } }) }
+            }
+            kit.empty_state(mut v, "none", look, p, if can_initialize { .Some(.Initialize) } else { .None }, .None)
         }
+    }
+}
+
+/// A longer message scrolls.
+priv const MAX_MESSAGE_HEIGHT: f32 = 160.0
+/// In a low window the files keep most of it.
+priv const MAX_MESSAGE_PART: f32 = 0.4
+priv const MENU_BUTTON_WIDTH: f32 = 28.0
+priv const STOP_BUTTON_WIDTH: f32 = 56.0
+
+/// How high the form is on a page of this size.
+priv fn CommitForm.height(f: CommitForm, size: ui.Size, p: kit.Palette, mut v: ui.View<Msg>) -> f32 {
+    f.field_height(size, p, mut v) + kit.SPACE_S + p.height(.Regular) + kit.SPACE_S
+}
+priv fn CommitForm.field_height(f: CommitForm, size: ui.Size, p: kit.Palette, mut v: ui.View<Msg>) -> f32 {
+    let most = std.num.min(MAX_MESSAGE_HEIGHT, size.h * MAX_MESSAGE_PART)
+    std.num.min(kit.text_area_height(mut v, f.message, form_width(size), p), most)
+}
+@budget(max_heap_allocs: 0)
+priv fn form_width(size: ui.Size) -> f32 { std.num.max(1.0, size.w - kit.SPACE_S * 2.0) }
+
+/// Draws it under the toolbar of a page of this size. Return with Command commits, wherever on the page the keyboard
+/// is. With a `push_title` the button pushes.
+priv fn ChangesPage.draw_commit_form(
+    page: ChangesPage, push_title: str, size: ui.Size, p: kit.Palette, mut v: ui.View<Msg>
+) {
+    let w = form_width(size)
+    let field_h = page.form.field_height(size, p, mut v)
+    let field = kit.text_area_id(v.scope_id().child("message").child("at").child("form").child("field"))
+    if v.focus_within(v.scope_id()) { v.key(.Enter, ui.Mods { cmd: true }, .Commit(field)) }
+    kit.place(mut v, "message", ui.Rect.new(kit.SPACE_S, kit.TOOLBAR_HEIGHT, w, field_h)) { mut v =>
+        v.scope("form", { (move m: ui.AreaMsg) -> Msg => .Message(move m) }) { mut v =>
+            let prompt = if page.form.is_amend() { "Message of the Last Commit" } else { "Message" }
+            let look = kit.TextArea { w, h: field_h, prompt }
+            kit.text_area(mut v, "field", "Commit Message", page.form.message, look, p)
+        }
+    }
+    let y = kit.TOOLBAR_HEIGHT + field_h + kit.SPACE_S
+    let h = p.height(.Regular)
+    let stoppable = page.stoppable_write()
+    let side_w = if stoppable is .Some(_) { STOP_BUTTON_WIDTH } else { MENU_BUTTON_WIDTH }
+    let button_w = std.num.max(1.0, w - side_w - kit.SPACE_XS)
+    kit.place(mut v, "commit", ui.Rect.new(kit.SPACE_S, y, button_w, h)) { mut v =>
+        let pushes = !push_title.is_empty()
+        let state = kit.ControlState { is_enabled: pushes || page.can_commit() }
+        let look = kit.Button { role: .Primary, w: button_w, state }
+        if pushes { kit.button(mut v, "button", push_title, look, p, .Push) } else {
+            kit.button(mut v, "button", page.commit_title(), look, p, .Commit(field))
+        }
+    }
+    if stoppable is .Some(i) {
+        let write = page.running_writes[i]
+        kit.place(mut v, "stop", ui.Rect.new(kit.SPACE_S + w - side_w, y, side_w, h)) { mut v =>
+            let look = kit.Button {
+                w: side_w, state: kit.ControlState { is_enabled: !write.is_stopping }
+                accessibility_label: if write.body is .Commit { .. } { "Stop Commit" } else { "Stop Push" }
+            }
+            kit.button(mut v, "button", "Stop", look, p, .StopWrite)
+        }
+        return
+    }
+    kit.place(mut v, "more", ui.Rect.new(kit.SPACE_S + w - MENU_BUTTON_WIDTH, y, MENU_BUTTON_WIDTH, h)) { mut v =>
+        let look = kit.Button {
+            w: MENU_BUTTON_WIDTH, symbol: .ChevronDown, accessibility_label: "More Ways to Commit", opens_menu: true
+        }
+        kit.button(mut v, "button", "", look, p, .ShowCommitMenu(field))
     }
 }

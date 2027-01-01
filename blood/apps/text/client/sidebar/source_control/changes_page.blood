@@ -1,4 +1,4 @@
-/// The page with the changed files: what it knows, and when it asks again.
+/// The page with the changed files and the commits: what it knows, and when it asks again.
 namespace miso_text.client.sidebar.source_control
 
 pub enum Msg {
@@ -12,7 +12,44 @@ pub enum Msg {
     OpenFile(str)
     ShowInExplorer(str)
     CopyText(str)
+    /// From the menu of a row, for all selected ones if it is one of them.
+    RunOperation { operation: Operation, row: str }
+    /// The answers to what is asked before, for the project in `root`.
+    DiscardConfirmed { root: str, paths: Vec<str> }
+    DiscardLinesConfirmed { root: str, change: miso_text.protocol.source_control.LineChange }
+    StageConfirmed { root: str, paths: Vec<str>, conflicts: Vec<str>, takes_all: bool }
+    /// Saves these files first.
+    UnsavedAnswered { paths: Vec<str>, writes: WritesAfterSave }
     SetOpen { section: str, is_open: bool }
+    Message(ui.AreaMsg)
+    DraftPauseEnded
+    /// These have the field of the message, for when it is to get the keyboard.
+    Commit(ui.Id)
+    CommitAndPush(ui.Id)
+    Push
+    Fetch
+    Branches(kit.CommandPaletteMsg)
+    OpenStashPrompt
+    StashPrompt(kit.CommandPaletteMsg)
+    ChangeStash(miso_text.protocol.source_control.StashChange)
+    /// Asks first.
+    DeleteStash(str)
+    DeleteStashConfirmed { root: str, commit: str }
+    DeleteBranchConfirmed { root: str, name: str, commit: str }
+    /// The write with this request id takes long.
+    OfferStop(core.RequestId)
+    StopWrite
+    ToggleAmend(ui.Id)
+    AmendConfirmed { root: str, field: ui.Id }
+    AmendPushedConfirmed { root: str, field: ui.Id }
+    ShowCommitMenu(ui.Id)
+    Initialize
+    Card(kit.HoverCardMsg)
+    /// Opens the panel about this commit.
+    ShowCommit(str)
+    /// Shows the commits of the file at this path.
+    ShowFileHistory(str)
+    HideFileHistory
     Leave
 }
 
@@ -26,18 +63,44 @@ struct ChangesPage {
     /// What the rows show.
     files: Vec<miso_text.protocol.source_control.ChangedFile> = []
     has_more: bool = false
+    /// The next commit ends a merge, also without changed files.
+    is_merging: bool = false
+    /// The id of the last commit, or "" before the first.
+    last_commit: str = ""
     /// Why the last request had no answer, or "". The rows stay as they were.
     error: str = ""
-    tree: kit.tree.State = kit.tree.State.new(
-        "Changed Files", kit.tree.Options {
-            can_rename: false, can_drag: false, keeps_order: true, marks_changed_folders: false, has_row_menus: true
-            empty_text: ""
-        }
-    )
+    tree: kit.tree.State = new_tree("Changed Files")
     /// Sections that the person closed. They come back closed.
     closed: Vec<Section> = []
+    history: CommitHistory = CommitHistory {}
+    stashes: StashSection = StashSection {}
+    file_history: FileHistory = FileHistory {}
+    time: PresentTime = PresentTime {}
+    /// The minute in which the ages on the page were right.
+    shown_minute: i64 = 0
     icons: icons.files.IconSet = .Pierre
     vim_keys: miso_text.client.sidebar.list_keys.State = miso_text.client.sidebar.list_keys.State.new()
+
+    /// The open files with edits that aren't saved.
+    unsaved_paths: Vec<str> = []
+    /// Those of them that git ignores.
+    ignored_unsaved_paths: Vec<str> = []
+    /// These wait until the window has saved files.
+    writes_after_save: Vec<WritesAfterSave> = []
+    /// In the order that the person asked for them.
+    queued_writes: Vec<miso_text.protocol.source_control.RequestBody> = []
+    running_writes: Vec<RunningWrite> = []
+    writes_to_stop: Vec<core.RequestId> = []
+    /// Each is sent once the commit that runs in its project is made.
+    pushes_after_commit: Vec<miso_text.protocol.source_control.RequestBody> = []
+    /// The person changed something from here, so the next request doesn't wait.
+    is_changed_here: bool = false
+
+    form: CommitForm = CommitForm {}
+    /// The drafts have to be written.
+    are_drafts_due: bool = false
+    /// A message will say that they are.
+    has_draft_timer: bool = false
 
     request_id: Option<core.RequestId> = .None
     /// The answer may be another one than the last.
@@ -49,6 +112,14 @@ struct ChangesPage {
     /// When the running request began, and when the next one may.
     asked_ns: u64 = 0
     next_ns: u64 = 0
+}
+fn new_tree(label: str) -> kit.tree.State {
+    kit.tree.State.new(
+        label, kit.tree.Options {
+            can_rename: false, can_drag: false, keeps_order: true, marks_changed_folders: false, has_row_menus: true
+            has_space_action: true, empty_text: ""
+        }
+    )
 }
 /// Programs often write many files after each other.
 priv const MIN_PAUSE_MS: u64 = 500
@@ -62,24 +133,66 @@ pub fn State.mark_status_stale(mut s: State) { s.page.is_stale = true }
 /// Asks for the status, once everything else of a message is done. A page that nobody sees asks for nothing.
 pub fn State.update(
     mut s: State, now: miso_text.client.window.contributions.WindowInfo, is_visible: bool, mut cmds: ui.Cmds<Msg>
-) needs { miso_text.protocol.source_control.RepositoryReader } { s.page.update(now, is_visible, mut cmds) }
+) needs { miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryWriter } {
+    if s.page.root != now.root { s.show_draft(now.root) }
+    s.branch_picker.update(now, mut cmds)
+    s.stash_prompt.update(now, mut cmds)
+    if std.mem.replace(mut s.unmerged_branch, .None) is .Some(b) { cmds.alert(delete_alert(b)) }
+    s.fetch_if_due(now, cmds.now())
+    s.page.update(now, is_visible, mut cmds)
+}
 priv fn ChangesPage.update(
     mut page: ChangesPage, now: miso_text.client.window.contributions.WindowInfo, is_visible: bool
     mut cmds: ui.Cmds<Msg>
-) needs { miso_text.protocol.source_control.RepositoryReader } {
-    page.root = now.root.clone()
+) needs { miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryWriter } {
+    page.unsaved_paths = now.unsaved_paths.clone()
+    page.ignored_unsaved_paths = now.ignored_unsaved_paths.clone()
+    page.send_writes(mut cmds)
+    page.request_last_message()
     if page.icons != now.icons {
         page.icons = now.icons
         page.show_files(cmds.now())
+        show_commit_files(page.history, mut page.tree, page.icons, cmds.now())
+        if page.file_history.is_shown() {
+            page.stashes.show_files(mut page.file_history.page_tree, page.icons, cmds.now())
+        } else { page.stashes.show_files(mut page.tree, page.icons, cmds.now()) }
+        show_commit_files(page.file_history.page_history, mut page.file_history.page_tree, page.icons, cmds.now())
     }
-    if is_visible && !page.root.is_empty() { page.request_if_stale(mut cmds) }
+    if page.shown_minute != page.time.minute() { page.show_files(cmds.now()) }
+    if !is_visible || page.root.is_empty() { return }
+    page.request_if_stale(mut cmds)
+    if page.file_history.is_shown() { page.request_file_history(mut cmds) } else {
+        page.request_commits()
+        page.request_stashes()
+    }
+}
+/// Gives the files of all opened commits their rows again.
+priv fn show_commit_files(h: CommitHistory, mut tree: kit.tree.State, set: icons.files.IconSet, now: u64) {
+    for commit in h.files.keys_cloned() {
+        tree.set_children(.Some(commit_row_id(commit)), h.file_rows(commit, set), now)
+    }
+}
+/// The commits are read after the status, so never more often, and the first ones together with it.
+priv fn ChangesPage.request_commits(
+    mut page: ChangesPage
+) needs { miso_text.protocol.source_control.RepositoryReader } {
+    if page.repository is .NoRepository | .NoGit { return }
+    let is_first = page.history.commits.is_empty()
+    let is_open = page.tree.is_open(COMMITS_ID)
+    let can_refresh = is_first || is_open && page.request_id is .None && !page.is_stale
+    // The stashes are after the commits, and would move away from a person who scrolls down to them.
+    let loads_at_end = is_open && page.stashes.stashes.is_empty()
+    page.history.send_requests(page.root, can_refresh, loads_at_end && page.tree.is_near_end())
 }
 priv fn ChangesPage.request_if_stale(
     mut page: ChangesPage, mut cmds: ui.Cmds<Msg>
 ) needs { miso_text.protocol.source_control.RepositoryReader } {
-    if !page.is_stale || page.request_id is .Some(_) || page.has_timer { return }
+    if !page.is_stale { return }
+    // A request that runs is from before the change, and this one takes its place.
+    let is_urgent = std.mem.replace(mut page.is_changed_here, false)
+    if !is_urgent && (page.request_id is .Some(_) || page.has_timer) { return }
     let now = cmds.now()
-    if now < page.next_ns {
+    if !is_urgent && now < page.next_ns {
         page.has_timer = true
         cmds.after(std.time.nanos(page.next_ns - now), .PauseEnded)
         return
@@ -90,13 +203,31 @@ priv fn ChangesPage.request_if_stale(
     page.request_id = .Some(request_id)
     if page.repository is .Unknown { cmds.after(std.time.millis(PROGRESS_DELAY_MS), .ShowProgress(request_id)) }
 }
-/// Takes the status. Anything else is for somebody else.
-pub fn State.on_repository_response(mut s: State, heard: miso_text.protocol.source_control.Response, now: u64) {
+/// Takes the status, the commits, and what came of a change. Anything else is for somebody else.
+pub fn State.on_repository_response(
+    mut s: State, heard: miso_text.protocol.source_control.Response, now: u64
+) -> Vec<miso_text.client.window.contributions.HostRequest> {
+    if s.branch_picker.on_response(heard, s.page.time) { return [] }
+    if s.on_write_response(heard) is .Some(out) { return out }
+    if s.page.on_last_message(heard) is .Some(out) { return out }
     s.page.on_response(heard, now)
+    []
 }
 priv fn ChangesPage.on_response(
     mut page: ChangesPage, heard: miso_text.protocol.source_control.Response, now: u64
 ) {
+    if page.on_stash_response(heard, now) { return }
+    if page.history.on_commits(heard) is .Some(is_changed) {
+        if is_changed { page.show_files(now) }
+        return
+    }
+    if page.history.on_files(heard, page.icons) is .Some((commit, rows)) {
+        return page.tree.set_children(.Some(commit_row_id(commit)), rows, now)
+    }
+    // A commit that was unfolded before the history of a file came.
+    if page.file_history.page_history.on_files(heard, page.icons) is .Some((commit, rows)) {
+        return page.file_history.page_tree.set_children(.Some(commit_row_id(commit)), rows, now)
+    }
     if page.request_id != .Some(heard.request_id) { return }
     page.request_id = .None
     page.shows_progress = false
@@ -108,6 +239,8 @@ priv fn ChangesPage.on_response(
         .Status(status) => {
             page.repository = .Found
             page.has_more = status.has_more
+            page.is_merging = status.is_merging
+            page.last_commit = status.commit.clone() ?? ""
             if page.files == status.files && !page.tree.ids().is_empty() { return }
             page.files = status.files.clone()
             page.show_files(now)
@@ -115,16 +248,23 @@ priv fn ChangesPage.on_response(
         .NoRepository => page.clear(.NoRepository)
         .NoGit => page.clear(.NoGit)
         .Failed(reason) => page.error = error_text(reason)
-        .Versions { .. } | .Commits(_) | .CommitFiles { .. } | .LastMessage(_) | .WriteDone | .WriteFailed(_) => {}
+        .Versions { .. } | .Commits(_) | .CommitFiles { .. } | .LastMessage(_) | .Branches(_) | .Stashes(_)
+        | .WriteDone
+        | .WriteFailed(_) => {}
     }
 }
 priv fn ChangesPage.clear(mut page: ChangesPage, move repository: Repository) {
     page.repository = move repository
     page.files = []
     page.has_more = false
+    page.is_merging = false
+    page.hide_file_history(0)
+    page.last_commit = ""
+    page.history.clear()
+    page.stashes.clear()
     page.tree.clear()
 }
-priv fn error_text(reason: miso_text.protocol.source_control.RepositoryError) -> str {
+fn error_text(reason: miso_text.protocol.source_control.RepositoryError) -> str {
     match reason {
         .TimedOut => "Git took too long to answer."
         .TooLarge => "There are too many changes to show."
@@ -134,18 +274,36 @@ priv fn error_text(reason: miso_text.protocol.source_control.RepositoryError) ->
         .CannotStart(said) => "Git couldn’t start: $said"
     }
 }
-/// Gives the tree the rows for `files`. Without any it is empty, and the page says so.
+/// Gives the tree the rows for the files and the commits. Without any it is empty, and the page says so.
 fn ChangesPage.show_files(mut page: ChangesPage, now: u64) {
+    if page.file_history.is_shown() {
+        page.shown_minute = page.time.minute()
+        return page.tree.replace_rows(page.history.rows(page.time), now)
+    }
     for section in Section.values() {
         if !page.tree.is_folder(section.id()) { continue }
         let is_closed = !page.tree.is_open(section.id())
         page.closed.retain { c => c != section }
         if is_closed { page.closed.push(section) }
     }
-    if page.files.is_empty() { return page.tree.clear() }
-    page.tree.replace_folders(section_contents(page.files, page.icons), now)
+    if page.tree.is_folder(COMMITS_ID) { page.history.is_closed = !page.tree.is_open(COMMITS_ID) }
+    if page.tree.is_folder(STASHES_ID) { page.stashes.is_closed = !page.tree.is_open(STASHES_ID) }
+    page.shown_minute = page.time.minute()
+    let all = if page.files.is_empty() { [] } else { section_contents(page.files, page.icons) }
+    // Until the status is there, the page says something in place of the rows.
+    let has_stashes = !page.stashes.stashes.is_empty()
+    if page.repository is .Found && move page.history.section(page.time, has_stashes) is .Some(commits) {
+        all.push(move commits)
+    }
+    if page.repository is .Found && move page.stashes.section(page.time) is .Some(stashes) { all.push(move stashes) }
+    if all.is_empty() { return page.tree.clear() }
+    page.tree.replace_folders(move all, now, true)
+    if page.history.is_closed { page.tree.set_open(COMMITS_ID, false) }
+    if page.stashes.is_closed { page.tree.set_open(STASHES_ID, false) }
     for section in page.closed { page.tree.set_open(section.id(), false) }
 }
+/// The rows that are selected, by their ids. For tests of the window.
+pub fn State.selected_rows(s: State) -> Vec<str> { s.page.tree.selected_ids() }
 fn ChangesPage.file(page: ChangesPage, path: str) -> Option<miso_text.protocol.source_control.ChangedFile> {
     page.files.find({ f => f.path == path })
 }

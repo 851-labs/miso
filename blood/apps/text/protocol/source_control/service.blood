@@ -28,14 +28,20 @@ pub service RepositoryReader {
     fn read_commit_files(root: str, commit: str) -> core.RequestId
     /// What the last commit says, for amending it. The response is `LastMessage`. A newer one replaces it.
     fn read_last_message(root: str) -> core.RequestId
+    /// The local branches and those of remotes. The response is `Branches`. A newer one replaces it.
+    fn read_branches(root: str) -> core.RequestId
+    /// The stashes. The response is `Stashes`. A newer one replaces it. What is in one comes from `read_commit_files`
+    /// with each of its commits.
+    fn read_stashes(root: str) -> core.RequestId
     /// Ends all that reads.
     fn stop()
 }
 /// Changes the repository, as the person would in a terminal: their hooks, filters, signatures and sign-ins work, but
 /// git can't ask for anything there. Call it only for something that the person has chosen.
 ///
-/// All of it is done one after the other, in the order in which it was asked for, and nothing ends or replaces it. A
-/// push begins in its turn too, but what was asked for later doesn't wait for its end. The response to each is
+/// All of it is done one after the other, in the order in which it was asked for, and nothing replaces it. Only
+/// `stop_write` ends one. A
+/// push or fetch begins in its turn too, but what was asked for later doesn't wait for its end. The response to each is
 /// `WriteDone` or `WriteFailed`. Read the status after both: a part can be done when it fails.
 pub service RepositoryWriter {
     /// Puts files as they are on the disk into the index, also those that are gone or new. `All` leaves out files in
@@ -48,10 +54,25 @@ pub service RepositoryWriter {
     /// git doesn't know only goes there. A file without such changes stays as it is. Nothing is done if one of them is
     /// in conflict.
     fn discard(root: str, paths: Vec<str>) -> core.RequestId
+    /// Stages, unstages or discards some lines of a file. Nothing is written if a version of it isn't what the person
+    /// saw any more. Before a discard the file as it is goes to the Trash.
+    fn change_lines(root: str, change: LineChange) -> core.RequestId
     fn commit(root: str, commit: NewCommit) -> core.RequestId
     /// Makes a repository of the folder.
     fn initialize(root: str) -> core.RequestId
-    fn push(root: str, target: PushTarget) -> core.RequestId
+    /// `branch` is the one that the person saw. It fails if another one is checked out by then.
+    fn push(root: str, branch: str, target: PushTarget) -> core.RequestId
+    /// Switches, creates, renames or deletes a branch. Git refuses a switch that would lose anything.
+    fn change_branch(root: str, change: BranchChange) -> core.RequestId
+    /// Gets the commits of all remotes, and forgets the branches that they don't have any more.
+    /// One that `is_automatic` is the only thing here that nobody has to choose: it runs nothing that the repository
+    /// names, asks for nothing, doesn't wait for its turn, and ends with the app.
+    fn fetch(root: str, is_automatic: bool) -> core.RequestId
+    /// Makes a stash, or does something with one. Git refuses to bring one back over other changes.
+    fn change_stash(root: str, change: StashChange) -> core.RequestId
+    /// Ends a commit or a push that takes too long, with its hooks, or one that hasn't begun. Its response is
+    /// `WriteFailed(.Stopped)` then, or `WriteDone` if the commit was made already.
+    fn stop_write(write_id: core.RequestId)
 }
 pub service RepositoryInbox {
     /// The responses since the last call.
@@ -71,6 +92,8 @@ pub service RepositoryInbox {
     CommitFiles { commit: str, files: Vec<CommitFile>, has_more: bool }
     /// Nothing in a repository without a commit.
     LastMessage(Option<str>)
+    Branches(BranchList)
+    Stashes(StashList)
     Failed(RepositoryError)
     WriteDone
     WriteFailed(WriteError)
@@ -98,10 +121,16 @@ pub service RepositoryInbox {
     Busy
     /// The process that runs git ended in the middle of it, so it may be done or not.
     OutcomeUnknown
+    /// The person stopped it. A push may have reached the remote.
+    Stopped
     /// Another git is at work, or one that crashed has left its lock.
     Locked
     /// A file that was asked for is neither on the disk nor in the index any more.
     FileGone(str)
+    /// The file or what is staged of it isn't any more what the person saw, so nothing was done.
+    FileChanged(str)
+    /// Git changes this file on its way into the index so that other lines would change too.
+    OnlyWholeFile(str)
     HasConflicts
     /// These files are as they were. The others are done.
     NotDiscarded { paths: Vec<str>, reason: DiscardError }
@@ -109,6 +138,8 @@ pub service RepositoryInbox {
     NothingToCommit
     /// There is none to amend or to push.
     NoCommit
+    /// The commit to amend isn’t the last one any more.
+    LastCommitChanged
     /// Git doesn't know the name and email of the person.
     NoIdentity
     /// A hook of the repository or the person didn't let it through. It has all that the hook said.
@@ -116,19 +147,29 @@ pub service RepositoryInbox {
     SigningFailed(str)
     /// No branch is checked out.
     NoBranch
+    /// Another branch is checked out than the one to push.
+    BranchChanged
     /// The branch follows none of a remote. `PushTarget.Publish` makes one.
     NoUpstream
     /// It follows a branch with another name, and git doesn't guess which one is meant.
     UpstreamNameDiffers
+    /// The settings push the branch to another remote or branch than the one that it follows, or to none.
+    PushGoesElsewhere
+    /// The settings push the branch somewhere else than where the person saw that it goes.
+    PushBranchChanged
     NoRemote
     /// None of them is called "origin", and no setting says which one is meant.
     ManyRemotes
+    /// Only a person may fetch here: the settings of the repository name a program for it, or change branches.
+    NotAutomatic
     /// The remote branch has commits that aren't here.
     RemoteHasCommits
     /// The server doesn't take it, for example because the branch is protected.
     RefusedByServer(str)
     SignInNeeded
     Unreachable
+    Branch(BranchError)
+    Stash(StashError)
     /// Anything else that git says.
     Git(str)
 }
@@ -147,19 +188,40 @@ pub service RepositoryInbox {
     /// Also the old path of a file that was renamed: `ChangedFile.paths` has both.
     Paths(Vec<str>)
 }
+@derive(Copy, Eq, Show, bind.Pack, std.Variants) pub enum LineOperation { Stage, Unstage, Discard }
+/// For a file whose versions are texts, or where one of them is missing.
+@derive(Eq, Show, bind.Pack) pub struct LineChange {
+    pub operation: LineOperation
+    /// `Staged` to unstage, and otherwise `Unstaged`.
+    pub file: FileSide
+    /// What the person saw.
+    pub versions: FileVersions
+    /// All of the file with the change: in the index, or for a discard on the disk. Nothing if it isn't there then.
+    pub result: Option<str>
+    /// How many lines the person picked.
+    pub line_count: u64
+}
 @derive(Eq, Show, bind.Pack) pub struct NewCommit {
     pub message: str
     /// Replaces the last commit, with what it has and what is staged.
     pub is_amend: bool = false
-    /// When nothing is staged it takes the changes of all files that git knows. Otherwise there is nothing to commit
-    /// then.
+    /// The id of the commit that the person wants to amend. It fails if another one is the last by then. With "" it is
+    /// whichever is the last.
+    pub amended_commit: str = ""
+    /// When nothing is staged it takes all changes, also new files. If it fails, nothing is staged again. Without this
+    /// there is nothing to commit then.
     pub takes_all_if_none_staged: bool = false
+    /// These are staged first, as they are on the disk. If that fails there is no commit.
+    pub paths_to_stage: Vec<str> = []
 }
-@derive(Copy, Eq, Show, bind.Pack, std.Variants) pub enum PushTarget {
-    /// Where `git push` goes by the settings of the person, which is the branch that this one follows.
+@derive(Eq, Show, bind.Pack) pub enum PushTarget {
+    /// The branch that this one follows, and nothing else. It fails if the settings push this one somewhere else.
     Upstream
     /// A branch with the same name on the remote, which this one follows from then on.
     Publish
+    /// The branch of a fork that the settings push this one to, by the name that the person saw, such as "fork/main".
+    /// It fails if they say something else by now.
+    Fork(str)
 }
 
 /// How many files a status has. Those in conflict and those that git knows come before new ones.
@@ -168,6 +230,8 @@ pub const MAX_CHANGED_FILES: u64 = 10_000
 pub const MAX_STATUS_BYTES: u64 = 64 * 1024 * 1024
 /// A larger file isn't compared.
 pub const MAX_VERSION_BYTES: u64 = 5 * 1024 * 1024
+/// A larger image isn't shown.
+pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024
 
 @derive(Eq, Show, bind.Pack) pub struct Status {
     /// Nothing when no branch is checked out.
@@ -179,6 +243,8 @@ pub const MAX_VERSION_BYTES: u64 = 5 * 1024 * 1024
     pub files: Vec<ChangedFile> = []
     /// There are others after `MAX_CHANGED_FILES`.
     pub has_more: bool = false
+    /// Another branch is merged into this one, and the next commit ends that. It may need no changed files.
+    pub is_merging: bool = false
 }
 /// A file can have changes in the index and others on the disk.
 @derive(Eq, Show, bind.Pack) pub struct ChangedFile {
@@ -243,6 +309,8 @@ pub fn ChangedFile.paths(f: ChangedFile, side: Side) -> Vec<str> {
     Missing
     /// All of it, with its line breaks. The version in the index has those that git would write to the disk.
     Text(str)
+    /// An image that this Mac can read. It has no lines.
+    Image(ImageVersion)
     /// It has other bytes than UTF-8.
     Binary
     TooLarge
@@ -255,4 +323,12 @@ pub fn ChangedFile.paths(f: ChangedFile, side: Side) -> Vec<str> {
     Filtered(str)
     /// It couldn't be read.
     Unreadable
+}
+@derive(Eq, Show, bind.Pack) pub struct ImageVersion {
+    /// What the window draws it by, such as `file:` and a path. Another version has another one.
+    pub source: str
+    /// In pixels, as it shows.
+    pub width: u32
+    pub height: u32
+    pub byte_count: u64
 }

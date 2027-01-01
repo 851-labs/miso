@@ -1,0 +1,137 @@
+/// Ways in which a write could reach more than what the page showed.
+namespace miso_text.server.source_control
+
+@tag("live") test "a repository whose files are elsewhere is refused" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.write("profile", "theirs\n")?
+        r.write("sub/a", "1\n")?
+        r.commit_all()?
+        r.write("profile", "other\n")?
+        std.sys.Fs.make_dir_all("${r.top}/away")?
+        r.git(["config", "core.worktree", "${r.top}/away"])?
+        provide { fs.disk.FolderTrash("${r.top}/trash") } {
+            std.r#test.assert_eq_str("discard", r.discard(["profile"]), "WriteError.Repository { 0: RepositoryError.Unreadable }")
+            assert !std.sys.Fs.exists("${r.top}/away/profile")? && r.read("profile") == "other\n"
+            assert read_status(r.root, r.git) is .Failed(.Unreadable)
+        }
+    }
+}
+@tag("live") test "a deleted file is staged without the folder that took its place" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.write("lib", "1\n")?
+        r.commit_all()?
+        std.sys.Fs.remove("${r.root}/lib")?
+        r.write("lib/secret", "s\n")?
+        std.r#test.assert_eq_str("before", r.status(), "main, .D lib, .? lib/secret")
+        assert r.stage(["lib"]) == "done"
+        std.r#test.assert_eq_str("after", r.status(), "main, D. lib, .? lib/secret")
+    }
+}
+@tag("live") test "a discard finds files in folders with decomposed names" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.git(["config", "core.precomposeunicode", "true"])?
+        r.write("a\u{308}/x", "1\n")?
+        r.commit_all()?
+        r.write("a\u{308}/x", "2\n")?
+        r.write("a\u{308}/new", "2\n")?
+        provide { fs.disk.FolderTrash("${r.top}/trash") } {
+            std.r#test.assert_eq_str("status", r.status(), "main, .M ä/x, .? ä/new")
+            std.r#test.assert_eq_str("discard", r.discard(["ä/x", "ä/new"]), "done")
+            std.r#test.assert_eq_str("after", r.status(), "main")
+        }
+    }
+}
+/// What the branches of a remote are at.
+priv fn TestRepository.branches(r: TestRepository, remote: str) -> str needs { std.sys.Fs, std.sys.Process } fails {
+    safe_git.live.GitError
+} {
+    r.said(["--git-dir=../$remote", "for-each-ref", "--format=%(refname:short)=%(subject)", "refs/heads"])?.replace("\n", " ")
+}
+@tag("live") test "a push goes to the branch that the window shows, and nowhere else" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.set_identity()?
+        for name in ["theirs", "fork"] { r.git(["init", "-q", "--bare", "-b", "main", "../$name"])? }
+        r.git(["remote", "add", "origin", "../theirs"])?
+        r.git(["remote", "add", "fork", "../fork"])?
+        r.write("a", "1\n")?
+        r.commit_all()?
+        r.git(["push", "-q", "-u", "origin", "main"])?
+        r.git(["checkout", "-qb", "private"])?
+        r.git(["push", "-q", "-u", "origin", "private"])?
+        r.git(["commit", "-q", "--allow-empty", "-m", "secret"])?
+        r.git(["checkout", "-q", "main"])?
+        r.git(["commit", "-q", "--allow-empty", "-m", "second"])?
+        r.git(["config", "push.default", "matching"])?
+        std.r#test.assert_eq_str("push", r.push(.Upstream), "done")
+        std.r#test.assert_eq_str("matching", r.branches("theirs")?, "main=second private=first")
+        r.git(["commit", "-q", "--allow-empty", "-m", "third"])?
+        for (key, value) in [
+            ("branch.main.pushRemote", "fork"), ("remote.pushDefault", "fork")
+            ("remote.origin.push", "refs/heads/*:refs/heads/x/*"), ("remote.origin.mirror", "true")
+        ] {
+            r.git(["config", key.clone(), value.clone()])?
+            let said = r.push(.Upstream)
+            r.git(["config", "--unset", key.clone()])?
+            assert said != "done"
+            std.r#test.assert_eq_str(key, r.branches("theirs")?, "main=second private=first")
+            assert r.branches("fork")?.is_empty()
+        }
+        r.git(["config", "push.default", "upstream"])?
+        r.git(["branch", "-q", "-m", "mine"])?
+        assert r.push(.Upstream) == "done"
+        std.r#test.assert_eq_str("another name", r.branches("theirs")?, "main=third private=first")
+    }
+}
+@tag("live") test "a branch is published also when a tag has its name" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.git(["init", "-q", "--bare", "-b", "main", "../theirs"])?
+        r.git(["remote", "add", "origin", "../theirs"])?
+        r.write("a", "1\n")?
+        r.commit_all()?
+        r.git(["tag", "main"])?
+        std.r#test.assert_eq_str("publish", r.push(.Publish), "done")
+        r.git(["commit", "-q", "--allow-empty", "-m", "second"])?
+        std.r#test.assert_eq_str("push", r.push(.Upstream), "done")
+        std.r#test.assert_eq_str("theirs", r.branches("theirs")?, "main=second")
+    }
+}
+@tag("live") test "only the commit and the branch that the window shows are amended and pushed" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.set_identity()?
+        r.git(["init", "-q", "--bare", "-b", "main", "../theirs"])?
+        r.git(["remote", "add", "origin", "../theirs"])?
+        r.write("a", "1\n")?
+        r.commit_all()?
+        let commit = miso_text.protocol.source_control.NewCommit {
+            message: "better", is_amend: true, amended_commit: r.said(["rev-parse", "HEAD"])?
+        }
+        r.write("a", "2\n")?
+        r.git(["commit", "-qam", "another"])?
+        assert r.ask(.Commit { root: r.root.clone(), commit: commit.clone() }) == "WriteError.LastCommitChanged"
+        assert r.said(["log", "--format=%s"])? == "another\nfirst"
+        commit.amended_commit = r.said(["rev-parse", "HEAD"])?
+        assert r.ask(.Commit { root: r.root.clone(), commit }) == "done"
+        assert r.said(["log", "--format=%s"])? == "better\nfirst"
+        r.git(["checkout", "-qb", "private"])?
+        let said = r.ask(.Push { root: r.root.clone(), branch: "main", target: .Publish })
+        assert said == "WriteError.BranchChanged" && r.branches("theirs")?.is_empty()
+    }
+}

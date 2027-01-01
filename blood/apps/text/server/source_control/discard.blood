@@ -1,5 +1,5 @@
-/// Giving files back what the index has. Nothing is ever overwritten or deleted: what is on the disk goes to the Trash,
-/// and then git writes only where nothing is.
+/// Giving files, or some of their lines, back what the index has. Nothing is ever overwritten or deleted: what is
+/// on the disk goes to the Trash, and then git writes only where nothing is.
 namespace miso_text.server.source_control
 
 /// A file that went to the Trash, by its path from the top.
@@ -54,6 +54,72 @@ fn GitWriter.discard(w: GitWriter, at: RepositoryPlace, paths: Vec<str>) needs {
         }
     }
 }
+/// Gives the file a text without some of its changes. `mode` is for one that isn't there.
+fn GitWriter.discard_lines(
+    w: GitWriter, at: RepositoryPlace, path: str, mode: str, change: miso_text.protocol.source_control.LineChange
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    let own = change.file.path.clone()
+    let seen = change.versions.after.content.clone()
+    let text = change.result.clone() ?? return w.discard(at, [own])?
+    // Git brings a deleted file back as it was.
+    if seen is .Missing && change.versions.before.content == .Text(text.clone()) { return w.discard(at, [own])? }
+    let full = "${at.top}/$path"
+    // Complete before the old file goes.
+    let part = "$full.miso-${std.sys.Clock.wall().ns}"
+    let written = try {
+        if seen is .Missing { std.sys.Fs.make_dir_all(fs.paths.parent_folder(full))? }
+        // What is behind a link to a folder isn't in the repository.
+        let folder = fs.paths.parent_folder(full)
+        if std.sys.Fs.resolve(folder)? != folder { fail std.sys.io(.Exists, folder) }
+        fs.private.replace(part, text, if mode == "100755" { 0o755 } else { 0o644 })?
+    }
+    if written is .Err(e) { fail not_discarded(own, .Other("$e")) }
+    let done = try put_in_place(at, path, part, seen)
+    if done is .Err(reason) {
+        // It has nothing that isn't in the file or the index.
+        let _ = try std.sys.Fs.remove(part)
+        fail if reason is .PathTaken { miso_text.protocol.source_control.WriteError.FileChanged(own) } else {
+            not_discarded(own, reason)
+        }
+    }
+    // So that the next status needn't compare it. It changes nothing else, and can wait for the next time.
+    let _ = try w.git.change_detached(at.top, ["update-index", "-q", "--refresh"], w.temp_folder, .KeepRunning)
+}
+priv fn not_discarded(
+    path: str, reason: miso_text.protocol.source_control.DiscardError
+) -> miso_text.protocol.source_control.WriteError { .NotDiscarded { paths: [path.clone()], reason: reason.clone() } }
+/// Puts the file at `part` in the place of the one at `path`, which goes to the Trash. If that had something else than
+/// `seen` by then it comes back.
+priv fn put_in_place(
+    at: RepositoryPlace, path: str, part: str, seen: miso_text.protocol.source_control.FileContent
+) needs { std.sys.Fs, fs.disk.FileCalls, fs.disk.Trash } fails { miso_text.protocol.source_control.DiscardError } {
+    let full = "${at.top}/$path"
+    let old: Option<TrashedFile> = .None
+    if !(seen is .Missing) {
+        fs.disk.copy_metadata(full, part) catch { e => fail miso_text.protocol.source_control.DiscardError.Other("$e") }
+        old = trash_file(at, path, false)?
+        if old is .None { fail miso_text.protocol.source_control.DiscardError.PathTaken }
+    }
+    let is_same = true
+    if old is .Some(t) && t.trash_path is .Some(place) && seen is .Text(text) {
+        // A Trash that can't be read has the file all the same.
+        let now: Option<str> = try std.sys.Fs.read_text(place)
+        if now is .Some(words) { is_same = words == text }
+    }
+    let moved: Result<(), fs.disk.MoveError> = if is_same { try fs.disk.rename(part, full) } else {
+        .Err(.FileReplaced)
+    }
+    let .Err(e) = moved else { return }
+    if old is .Some(t) && t.trash_path is .Some(place) {
+        // If that fails too it stays in the Trash, where the person finds it.
+        let _ = try fs.disk.rename_expected(t.identity, place, full)
+    }
+    fail if e is .FileReplaced | .NameTaken { miso_text.protocol.source_control.DiscardError.PathTaken } else {
+        miso_text.protocol.source_control.DiscardError.Other("$e")
+    }
+}
 /// Those that stay as they are, and why the first one does.
 priv struct KeptFiles {
     paths: Vec<str> = []
@@ -65,7 +131,7 @@ priv fn KeptFiles.add(mut k: KeptFiles, path: str, move reason: miso_text.protoc
 }
 
 /// What is at a path from the top, or nothing. A link is what it is, and not what it leads to.
-priv fn stat_in(
+fn stat_in(
     at: RepositoryPlace, path: str
 ) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
     let full = "${at.top}/$path"
@@ -115,7 +181,8 @@ priv fn GitWriter.restore(
     let _ = try w.git.change_detached(at.top, ["update-index", "-q", "--refresh"], w.temp_folder, .KeepRunning)
     let .Err(e) = done else { return }
     let said = match e {
-        .Failed(said) | .CannotStart(said) => said.clone(), .NotFound | .TimedOut | .Cancelled | .TooLarge => ""
+        .Failed(said) | .CannotStart(said) => said.clone(), .NotFound | .TimedOut | .Cancelled | .Stopped
+        | .TooLarge => ""
     }
     for path in paths {
         if (try stat_in(at, path)) is .Ok(.Some(_)) {

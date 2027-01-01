@@ -3,39 +3,52 @@ namespace miso_text.server.source_control
 
 fn GitWriter.commit(
     w: GitWriter, at: RepositoryPlace, commit: miso_text.protocol.source_control.NewCommit
+    is_stopped: () -> bool
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
     if std.text.trim(commit.message).is_empty() { fail miso_text.protocol.source_control.WriteError.EmptyMessage }
-    let now = w.changed_files(at, false)?
-    // With `--all` git would take files in conflict for done.
+    let now = w.changed_files(at, commit.takes_all_if_none_staged)?
+    // With all changes git would take files in conflict for done.
     if now.files.any({ f => f.conflict is .Some(_) }) {
         fail miso_text.protocol.source_control.WriteError.HasConflicts
     }
     if commit.is_amend && now.commit is .None { fail miso_text.protocol.source_control.WriteError.NoCommit }
+    if commit.is_amend && !commit.amended_commit.is_empty() && (now.commit ?? "") != commit.amended_commit {
+        fail miso_text.protocol.source_control.WriteError.LastCommitChanged
+    }
+    if !commit.paths_to_stage.is_empty() {
+        w.stage(at, .Paths(commit.paths_to_stage.clone()))?
+        // They may be as in the last commit again.
+        now = w.changed_files(at, commit.takes_all_if_none_staged)?
+    }
     let has_staged = now.files.any({ f => f.staged is .Some(_) })
     let takes_all = !has_staged && commit.takes_all_if_none_staged && !now.files.is_empty()
-    if !has_staged && !takes_all && !commit.is_amend && !w.is_merging(at) {
+    if !has_staged && !takes_all && !commit.is_amend && !is_merging(at, w.git) {
         fail miso_text.protocol.source_control.WriteError.NothingToCommit
     }
     // A line that begins with "#" is a part of the message here.
     let args: Vec<str> = ["commit", "--quiet", "--cleanup=whitespace", "--file=-"]
     if commit.is_amend { args.push("--amend") }
-    if takes_all { args.push("--all") }
+    if takes_all { w.stage(at, .All)? }
     // Otherwise git makes up a name and an address from those of the Mac.
     let overrides: Vec<safe_git.ConfigOverride> = [safe_git.ConfigOverride { key: "user.useConfigOnly", value: "true" }]
-    w.git.change_detached(
-        at.top, args, w.temp_folder, .KeepRunning, overrides: overrides, input: std.bytes.of_str(commit.message)
-    ) catch {
-        safe_git.live.GitError.Failed(said) => fail commit_error(said)
+    let o = safe_git.live.DetachedOptions { overrides, input: std.bytes.of_str(commit.message) }
+    w.git.change_until_stopped(at.top, args, w.temp_folder, .KeepRunning, move o, is_stopped) catch {
+        safe_git.live.GitError.Stopped => {
+            // Only a hook that runs after the commit was left.
+            let last = w.read_line(at, ["rev-parse", "--verify", "--quiet", "HEAD"])
+            if last is .Some(_) && last != now.commit { return }
+            // Nothing was staged before. If this fails, the files stay staged, and the page shows that.
+            if takes_all { let _ = try w.unstage(at, .All) }
+            fail miso_text.protocol.source_control.WriteError.Stopped
+        }
+        safe_git.live.GitError.Failed(said) => {
+            // Nothing was staged before. Otherwise the next try would only commit the files as they are now, without
+            // what the person corrects meanwhile.
+            if takes_all { let _ = try w.unstage(at, .All) }
+            fail commit_error(said)
+        }
         e => fail write_error(e)
     }
-}
-/// A merge can have nothing of its own to commit, and is one all the same.
-priv fn GitWriter.is_merging(
-    w: GitWriter, at: RepositoryPlace
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    (try w.git.read(
-        at.top, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], timeout_ns: SHORT_TIMEOUT_NS, max_bytes: MAX_LINE_BYTES
-    )) is .Ok(_)
 }
 priv fn commit_error(said: str) -> miso_text.protocol.source_control.WriteError {
     if is_locked(said) { return .Locked }

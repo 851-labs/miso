@@ -1,0 +1,251 @@
+/// Branches of real repositories in folders of the test, with a home of their own.
+namespace miso_text.server.source_control
+
+priv fn TestRepository.change(
+    r: TestRepository, change: miso_text.protocol.source_control.BranchChange
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash } {
+    r.ask(.ChangeBranch { root: r.root.clone(), change: change.clone() })
+}
+priv fn TestRepository.switch(r: TestRepository, name: str, remote: Option<str> = .None) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash
+} {
+    r.change(.Switch(miso_text.protocol.source_control.BranchName { name: name.clone(), remote: remote.clone() }))
+}
+priv fn TestRepository.branch_names(
+    r: TestRepository
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    miso_text.protocol.source_control.samples.describe_branches(read_branches(r.root, r.git))
+}
+/// A branch by its title, or an empty one.
+priv fn TestRepository.branch(
+    r: TestRepository, title: str
+) -> miso_text.protocol.source_control.Branch needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if read_branches(r.root, r.git) is .Branches(list) {
+        for b in list.branches { if b.name.title() == title { return b.clone() } }
+    }
+    miso_text.protocol.source_control.Branch {
+        name: miso_text.protocol.source_control.BranchName { name: "missing" }, commit: "", time_s: 0
+    }
+}
+
+@tag("live") test "git does with branches what the mock does, through the channel of the window" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, fs.disk.Native, fs.disk.MacFileCalls
+        fs.disk.FolderTrash("/nowhere"), miso_text.server.images.ImageCalls, miso_text.server.images.NativeImageReader
+    } {
+        for c in miso_text.protocol.source_control.samples.branch_cases() {
+            let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let r = TestRepository.new(dir.path())?
+            r.set_identity()?
+            r.write_all(miso_text.protocol.source_control.samples.MAIN_FILES)?
+            r.commit_all()?
+            r.git(["switch", "-qc", "other"])?
+            r.write_all(miso_text.protocol.source_control.samples.OTHER_FILES)?
+            r.git(["add", "-A"])?
+            r.git(["commit", "-qm", "Other"])?
+            r.git(["switch", "-q", "main"])?
+            r.write_all(c.disk)?
+            let (client_end, worker_end) = miso_text.client.connection.source_control.open_channel()
+            let held = std.sync.Mutex.new(miso_text.client.connection.source_control.RepositoryClient.new(client_end))
+            let said = scope {
+                let serving = fork { run_worker(worker_end, r.git, "${r.top}/temp", r.copies()) }
+                defer std.tasks.Task.cancel(move serving)
+                provide { miso_text.client.connection.source_control.Repository(held) } {
+                    let seen: Vec<miso_text.protocol.source_control.Response> = []
+                    miso_text.protocol.source_control.samples.run_branch_steps(
+                        r.root, c.steps, { request_id => wait_for_kept(request_id, mut seen) }
+                    )
+                }
+            }
+            client_end.close(move worker_end)
+            let _ = std.sync.Mutex.into_inner(move held)
+            std.r#test.assert_eq_str("after", said, c.expected)
+        }
+    }
+}
+@tag("live") test "a branch is left alone in a merge, a rebase, another worktree and without a branch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.set_identity()?
+        // Before the first commit there is only a name.
+        assert r.branch_names() == "" && r.switch("x") == "WriteError.Branch { 0: BranchError.Gone { 0: x } }"
+        assert r.change(.Rename { old: "main", new: "start" }) == "done" && r.status() == "start"
+        assert r.change(.Create { name: "main", start: .None }) == "done" && r.status() == "main"
+        r.write("a", "1\n")?
+        r.write(".gitignore", "ignored\n")?
+        r.commit_all()?
+        r.git(["switch", "-qc", "side"])?
+        r.write("a", "2\n")?
+        r.write("ignored", "theirs\n")?
+        r.git(["add", "-f", "a", "ignored"])?
+        r.git(["commit", "-qm", "side"])?
+        r.git(["switch", "-q", "main"])?
+        // A file that git ignores isn't written over either.
+        r.write("ignored", "mine\n")?
+        assert r.switch("side") == "WriteError.Branch { 0: BranchError.WouldOverwrite { 0: [ignored] } }"
+        assert r.read("ignored") == "mine\n"
+        std.sys.Fs.remove("${r.root}/ignored")?
+        // From a folder in the repository the names count from there.
+        r.write("sub/x", "1\n")?
+        r.write("a", "mine\n")?
+        let change = miso_text.protocol.source_control.BranchChange.Switch(
+            miso_text.protocol.source_control.BranchName { name: "side" }
+        )
+        let inside = r.ask(.ChangeBranch { root: "${r.root}/sub", change })
+        assert inside == "WriteError.Branch { 0: BranchError.WouldOverwrite { 0: [../a] } }" && r.read("a") == "mine\n"
+
+        r.write("a", "3\n")?
+        r.git(["commit", "-qam", "third"])?
+        r.git(["merge", "-q", "side"]) ?? ()
+        let merging = "WriteError.Branch { 0: BranchError.OperationRunning { 0: RepositoryOperation.Merge } }"
+        assert r.switch("side") == merging && r.change(.Create { name: "n", start: .None }) == merging
+        r.git(["merge", "--abort"])?
+        r.git(["rebase", "-q", "side"]) ?? ()
+        assert r.switch("side").contains("RepositoryOperation.Rebase")
+        assert r.change(.Rename { old: "main", new: "n" }).contains("RepositoryOperation.Rebase")
+        r.git(["rebase", "--abort"])?
+
+        r.git(["worktree", "add", "-q", "../it's", "side"])?
+        let elsewhere = "WriteError.Branch { 0: BranchError.InOtherWorktree { 0: ${r.top}/it's } }"
+        assert r.switch("side") == elsewhere && r.branch("side").worktree == .Some("${r.top}/it's")
+        assert r.branch("main").worktree is .None
+        let commit = r.branch("side").commit
+        assert r.change(.Delete { name: "side", confirmed_commit: .Some(commit) }) == elsewhere
+        let tree = TestRepository { root: "${r.top}/it's", top: r.top.clone(), git: r.git.clone() }
+        assert tree.branch_names() == "main, side*" && tree.switch("main").contains("InOtherWorktree { 0: ${r.root} }")
+        assert tree.change(.Create { name: "x/y", start: .None }) == "done"
+        assert tree.change(.Create { name: "x", start: .None }).contains("BranchError.Name")
+        assert tree.change(.Create { name: "x/y/z", start: .None }) == "WriteError.Branch { 0: BranchError.NameBlocked { existing: x/y, name: x/y/z } }"
+
+        // Commits on no branch stay until there is one.
+        r.git(["switch", "-q", "--detach"])?
+        assert r.switch("main") == "done"
+        r.git(["switch", "-q", "--detach"])?
+        r.git(["commit", "-q", "--allow-empty", "-m", "loose"])?
+        assert r.branch_names() == "main, side, x/y"
+        assert r.switch("main") == "WriteError.Branch { 0: BranchError.CommitsWithoutBranch { 0: 1 } }"
+        assert r.change(.Create { name: "kept", start: .None }) == "done" && r.switch("main") == "done"
+        // A tag with the same name is another thing.
+        r.git(["tag", "kept", "main"])?
+        let unmerged = r.change(.Delete { name: "kept", confirmed_commit: .None })
+        let id = r.branch("kept").commit
+        assert unmerged == "WriteError.Branch { 0: BranchError.NotMerged { commit: $id, count: 1, subjects: [loose] } }"
+        assert r.change(.Delete { name: "kept", confirmed_commit: .Some(id) }) == "done"
+        assert r.branch_names() == "main*, side, x/y"
+
+        // A hook fails after the switch.
+        r.add_hook("post-checkout", "echo 'no npm'; exit 1")?
+        assert r.change(.Create { name: "hooked", start: .None }) == "WriteError.Branch { 0: BranchError.HookFailed { 0: no npm } }"
+        assert r.status() == "hooked, .? sub/x"
+        std.sys.Fs.remove("${r.root}/.git/hooks/post-checkout")?
+        let lock = "${r.root}/.git/index.lock"
+        std.sys.Fs.write(lock, [])?
+        let said = scope {
+            let other = fork { remove_soon(lock) }
+            let said = r.switch("main")
+            std.tasks.Task.join_ok(move other)
+            said
+        }
+        assert said == "done" && std.sys.Fs.list("${r.top}/temp")?.is_empty()
+    }
+}
+@tag("live") test "branches of a remote are fetched, followed and forgotten" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.set_identity()?
+        r.write("a", "1\n")?
+        r.commit_all()?
+        assert r.ask(.Fetch { root: r.root.clone(), is_automatic: false }) == "WriteError.NoRemote"
+        r.git(["clone", "-q", "--bare", ".", "../theirs"])?
+        r.git(["clone", "-q", "../theirs", "../other"])?
+        let other = TestRepository { root: "${r.top}/other", top: r.top.clone(), git: r.git.clone() }
+        other.git(["switch", "-qc", "team/work"])?
+        other.write("b", "1\n")?
+        other.commit_all()?
+        other.git(["push", "-q", "origin", "team/work"])?
+        r.git(["remote", "add", "up/stream", "../theirs"])?
+        assert r.ask(.Fetch { root: r.root.clone(), is_automatic: false }) == "done"
+        assert r.branch_names() == "main*, up/stream/main, up/stream/team/work"
+        assert r.switch("team/work", .Some("up/stream")) == "done" && r.read("b") == "1\n"
+        assert r.branch("team/work").upstream == .Some("up/stream/team/work")
+        assert r.switch("main") == "done" && r.switch("team/work", .Some("up/stream")) == "done"
+        // A local one that follows nothing isn't taken for the one of the remote.
+        assert r.switch("main", .Some("up/stream")) == "WriteError.Branch { 0: BranchError.NameTaken { 0: main } }"
+        assert r.switch("gone", .Some("up/stream")) == "WriteError.Branch { 0: BranchError.Gone { 0: up/stream/gone } }"
+        let from = miso_text.protocol.source_control.BranchName { name: "main", remote: .Some("up/stream") }
+        assert r.change(.Create { name: "own", start: .Some(from) }) == "done" && r.branch("own").upstream is .None
+        // What the remote has isn't lost with the branch here.
+        assert r.change(.Delete { name: "team/work", confirmed_commit: .None }) == "done"
+        assert r.switch("team/work", .Some("up/stream")) == "done" && r.switch("main") == "done"
+
+        other.git(["push", "-q", "origin", ":team/work"])?
+        assert r.ask(.Fetch { root: r.root.clone(), is_automatic: false }) == "done" && r.branch("team/work").is_upstream_gone
+        assert r.branch_names() == "main*, own, team/work, up/stream/main"
+        assert r.change(.Delete { name: "team/work", confirmed_commit: .None }).contains("NotMerged")
+        r.git(["remote", "set-url", "up/stream", "../gone"])?
+        assert r.ask(.Fetch { root: r.root.clone(), is_automatic: false }).starts_with("WriteError.Git { 0: '../gone' does not appear")
+    }
+}
+/// The branches "main" and "work" are on the remote "origin", and nothing was fetched yet.
+priv fn TestRepository.with_remote(folder: str) -> TestRepository needs { std.sys.Fs, std.sys.Process } fails {
+    std.sys.IoError, safe_git.live.GitError
+} {
+    let r = TestRepository.new(folder)?
+    r.set_identity()?
+    r.write("a", "1\n")?
+    r.commit_all()?
+    r.git(["init", "-q", "--bare", "-b", "main", "../theirs"])?
+    r.git(["push", "-q", "../theirs", "main", "main:work"])?
+    r.git(["remote", "add", "origin", "../theirs"])?
+    r
+}
+@tag("live") test "a fetch by itself runs nothing that the repository names" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.with_remote(dir.path())?
+        let (ran, script) = ("${r.top}/ran", "${r.top}/evil")
+        std.sys.Fs.write(script, std.bytes.of_str("#!/bin/sh\ntouch '$ran'\nexit 1\n"))?
+        let _ = std.sys.Process.run(chmod("+x", script))?
+        r.add_hook("reference-transaction", "touch '$ran'")?
+        let fetch = miso_text.protocol.source_control.RequestBody.Fetch { root: r.root.clone(), is_automatic: true }
+        for (key, value) in [
+            ("core.sshCommand", script.clone()), ("core.gitProxy", script.clone()), ("core.askPass", script.clone())
+            ("credential.helper", "!$script"), ("remote.origin.uploadpack", script.clone())
+            ("http.proxy", "http://127.0.0.1:1")
+        ] {
+            r.git(["config", key.clone(), value.clone()])?
+            std.r#test.assert_eq_str(key, r.ask(fetch.clone()), "WriteError.NotAutomatic")
+            r.git(["config", "--unset", key.clone()])?
+        }
+        r.git(["remote", "add", "other", "ext::$script"])?
+        let said = r.ask(fetch.clone())
+        assert said.contains("transport 'ext' not allowed")
+        r.git(["remote", "remove", "other"])?
+        r.git(["push", "-q", "../theirs", "main:late"])?
+        // Git of this test runs the hook too.
+        let _ = try std.sys.Fs.remove(ran)
+        std.r#test.assert_eq_str("fetch", r.ask(fetch), "done")
+        assert !std.sys.Fs.exists(ran)? && !std.sys.Fs.exists("${r.root}/.git/FETCH_HEAD")?
+        std.r#test.assert_eq_str("after", r.branch_names(), "main*, origin/late, origin/main, origin/work")
+    }
+}
+@tag("live") test "a fetch keeps branches that the remote of a mirror doesn't have" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.with_remote(dir.path())?
+        r.git(["config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"])?
+        r.git(["branch", "-q", "own"])?
+        r.git(["switch", "-q", "--detach"])?
+        assert r.ask(.Fetch { root: r.root.clone(), is_automatic: true }) == "WriteError.NotAutomatic"
+        std.r#test.assert_eq_str("before", r.branch_names(), "main, own")
+        assert r.ask(.Fetch { root: r.root.clone(), is_automatic: false }) == "done"
+        std.r#test.assert_eq_str("after", r.branch_names(), "main, own, work")
+    }
+}

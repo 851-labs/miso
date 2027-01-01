@@ -1,0 +1,171 @@
+/// Making a stash, bringing one back, and deleting one. Nothing is written over, and a stash only goes when all that
+/// was in it is back.
+namespace miso_text.server.source_control
+
+fn GitWriter.change_stash(
+    w: GitWriter, at: RepositoryPlace, change: miso_text.protocol.source_control.StashChange
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    match change {
+        .Create { message } => w.create_stash(at, message)?
+        .Apply { commit } => { let _ = w.apply_stash(at, commit)? }
+        .Pop { commit } => {
+            // The stash has what was staged, and that isn't all back.
+            if !w.apply_stash(at, commit)? { fail miso_text.protocol.source_control.WriteError.Stash(.NotStaged) }
+            w.delete_stash(at, commit)?
+        }
+        .Delete { commit } => w.delete_stash(at, commit)?
+    }
+}
+priv fn GitWriter.create_stash(
+    w: GitWriter, at: RepositoryPlace, message: str
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    if w.commit_at(at, "HEAD")? is .None { fail miso_text.protocol.source_control.WriteError.NoCommit }
+    w.require_no_conflicts(at)?
+    // Git would forget that a merge waits for its commit, and with it the other branch.
+    let operations: [(str, miso_text.protocol.source_control.RepositoryOperation); 3] = [
+        ("MERGE_HEAD", .Merge), ("CHERRY_PICK_HEAD", .CherryPick), ("REVERT_HEAD", .Revert)
+    ]
+    for (name, operation) in operations {
+        if w.commit_at(at, name)? is .Some(_) {
+            fail miso_text.protocol.source_control.WriteError.Branch(.OperationRunning(operation))
+        }
+    }
+    let before = w.commit_at(at, "refs/stash")?
+    let args: Vec<str> = ["stash", "push", "--quiet", "--include-untracked"]
+    if !message.is_empty() { args.push("--message=$message") }
+    w.git.change_detached(at.top, args, w.temp_folder, .KeepRunning) catch { e => fail write_error(e) }
+    if w.commit_at(at, "refs/stash")? == before {
+        fail miso_text.protocol.source_control.WriteError.Stash(.NothingToStash)
+    }
+}
+/// Returns false if the changes are back, but not staged as they were.
+priv fn GitWriter.apply_stash(
+    w: GitWriter, at: RepositoryPlace, commit: str
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    let _ = w.stash_index(at, commit)?
+    w.require_no_conflicts(at)?
+    let in_the_way = w.files_in_the_way(at, commit)?
+    if !in_the_way.is_empty() {
+        fail miso_text.protocol.source_control.WriteError.Stash(.WouldOverwrite(in_the_way))
+    }
+    match move try w.run_apply(at, ["--index", commit.clone()]) {
+        .Ok(_) => return true
+        // Then git has changed nothing yet.
+        .Err(.Failed(said)) => if !said.contains("Try without --index") { fail w.apply_error(at, said) }
+        .Err(e) => fail write_error(e)
+    }
+    w.run_apply(at, [commit.clone()]) catch {
+        safe_git.live.GitError.Failed(said) => fail w.apply_error(at, said)
+        e => fail write_error(e)
+    }
+    false
+}
+priv fn GitWriter.run_apply(
+    w: GitWriter, at: RepositoryPlace, args: [str]
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { safe_git.live.GitError } {
+    let all: Vec<str> = ["stash", "apply", "--quiet"]
+    all.append_cloned(args.to_vec())
+    w.git.change_detached(at.top, all, w.temp_folder, .KeepRunning)?
+}
+priv fn GitWriter.apply_error(
+    w: GitWriter, at: RepositoryPlace, said: str
+) -> miso_text.protocol.source_control.WriteError needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if is_locked(said) { return .Locked }
+    let files = files_in_error(said, at)
+    if !files.is_empty() { return .Stash(.WouldOverwrite(files)) }
+    if (try w.require_no_conflicts(at)) is .Err(.HasConflicts) { return .Stash(.HasConflicts) }
+    .Git(safe_git.error_line(said))
+}
+priv fn GitWriter.require_no_conflicts(
+    w: GitWriter, at: RepositoryPlace
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    if !w.list_paths(at, ["ls-files", "-z", "--unmerged"])?.is_empty() {
+        fail miso_text.protocol.source_control.WriteError.HasConflicts
+    }
+}
+/// Files with changes of their own that the stash changes too, and those that it would make where there are others that
+/// git doesn't know. Git brings the new files back before it stops at a changed one, and can write over one that it
+/// ignores.
+priv fn GitWriter.files_in_the_way(
+    w: GitWriter, at: RepositoryPlace, commit: str
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    let changed = w.list_paths(at, [
+        "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--no-ext-diff", "$commit^1", commit.clone()
+    ])?
+    let is_changed = std.BTreeSet.new<str>()
+    for path in changed { is_changed.insert(path.clone()) }
+    let edited = w.list_paths(at, [
+        "diff", "-z", "--name-only", "--no-renames", "--no-ext-diff", "--no-relative", "--ignore-submodules=dirty"
+    ])?
+    let out = [at.project_path(path) for path in edited if is_changed.contains(path)]
+    let known = std.BTreeSet.new<str>()
+    for path in w.list_paths(at, ["ls-files", "-z"])? { known.insert(path.clone()) }
+    for path in changed {
+        if !known.contains(path) && is_path_taken(at.top, path, known) { out.push(at.project_path(path)) }
+    }
+    if w.commit_at(at, "$commit^3")? is .Some(untracked) {
+        let paths = w.list_paths(at, ["ls-tree", "-r", "-z", "--name-only", "--full-tree", untracked])?
+        for path in paths { if is_path_taken(at.top, path, known) { out.push(at.project_path(path)) } }
+    }
+    out
+}
+/// Whether something is at `path` that git would have to remove first: that can be a link that leads nowhere, or a file
+/// where a folder on the way should be.
+priv fn is_path_taken(top: str, path: str, known: std.BTreeSet<str>) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat("$top/$path")).is_ok() { return true }
+    let folder = path.clone()
+    loop {
+        let above = std.path.parent(folder) ?? return false
+        if above.is_empty() || known.contains(above) { return false }
+        if (try std.sys.Fs.lstat("$top/$above")) is .Ok(found) { return !(found.kind is .Dir) }
+        folder = above
+    }
+    false
+}
+/// What git lists with a zero after each.
+priv fn GitWriter.list_paths(
+    w: GitWriter, at: RepositoryPlace, args: [str]
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    let said = w.git.read_text(
+        at.top, args, timeout_ns: STATUS_TIMEOUT_NS, max_bytes: miso_text.protocol.source_control.MAX_STATUS_BYTES
+    ) catch { e => fail write_error(e) }
+    [path.clone() for path in said.split("\0") if !path.is_empty()]
+}
+/// Where the stash is in the list by now. Each new one and each that goes moves the others.
+priv fn GitWriter.stash_index(
+    w: GitWriter, at: RepositoryPlace, commit: str
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    let said = w.git.read_text(
+        at.top, ["stash", "list", "--format=%H"], timeout_ns: STATUS_TIMEOUT_NS
+    ) catch { e => fail write_error(e) }
+    if !miso_text.protocol.source_control.is_commit_id(commit) {
+        fail miso_text.protocol.source_control.WriteError.Stash(.Gone)
+    }
+    said.split("\n").find_index({ id => id == commit })
+        ?? fail miso_text.protocol.source_control.WriteError.Stash(.Gone)
+}
+priv fn GitWriter.delete_stash(
+    w: GitWriter, at: RepositoryPlace, commit: str
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { miso_text.protocol.source_control.WriteError } {
+    let i = w.stash_index(at, commit)?
+    let said = w.git.change(at.top, ["stash", "drop", "stash@{$i}"], timeout_ns: STATUS_TIMEOUT_NS) catch {
+        e => fail write_error(e)
+    }
+    // "Dropped stash@{0} (1a2b…)". A terminal can have made another one just before, which then went in its place.
+    let parts = std.text.trim(said).rsplit_once("(") ?? return
+    let dropped = parts.after.replace(")", "")
+    if dropped == commit || !miso_text.protocol.source_control.is_commit_id(dropped) { return }
+    let message = std.text.trim(w.read_text(at, ["log", "--max-count=1", "--format=%s", dropped.clone(), "--"])?)
+    w.git.change_detached(
+        at.top, ["stash", "store", "--message=$message", dropped], w.temp_folder, .KeepRunning
+    ) catch { e => fail write_error(e) }
+    fail miso_text.protocol.source_control.WriteError.Locked
+}

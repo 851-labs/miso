@@ -15,12 +15,79 @@ pub fn State.on(
         }
         .Tree(m) => return s.page.on_tree(move m, mut cmds)
         .PauseEnded => s.page.has_timer = false
-        .ShowProgress(t) => if s.page.request_id == .Some(t) { s.page.shows_progress = true }
+        .ShowProgress(t) => if s.page.request_id == .Some(t) { s.page.shows_progress = true } else if
+            s.page.history.request_id() == .Some(t) { s.page.history.shows_progress = true }
         .OpenChanges(row) => return s.page.open_changes(row, true)
         .OpenFile(path) => return .Some(.ShowFile { path, pin: true })
         .ShowInExplorer(path) => return .Some(.ShowInExplorer(path))
         .CopyText(text) => cmds.copy_text(text)
+        .RunOperation { operation, row } => s.page.begin(
+            operation, s.page.target(operation, s.page.rows_with(row)), mut cmds
+        )
+        .DiscardConfirmed { root, paths } => if root == s.page.root { s.page.queue_write(.Discard { root, paths }) }
+        .DiscardLinesConfirmed { root, change } => if root == s.page.root {
+            s.page.queue_write(.ChangeLines { root, change })
+        }
+        .StageConfirmed { root, paths, conflicts, takes_all } => if root == s.page.root {
+            // All others, but no conflict that came meanwhile.
+            s.page.stage_saved(if takes_all { [.All, .Paths(conflicts)] } else { [.Paths(paths)] }, mut cmds)
+        }
+        .UnsavedAnswered { paths, writes } => return s.page.on_unsaved_answer(paths, writes)
         .SetOpen { section, is_open } => s.page.tree.set_open(section, is_open, cmds.now())
+        .Message(m) => s.page.on_message(move m, mut cmds)
+        .DraftPauseEnded => {
+            s.page.has_draft_timer = false
+            s.page.are_drafts_due = true
+        }
+        .Commit(field) => return s.commit(field, .None, mut cmds)
+        .CommitAndPush(field) => return s.commit(field, s.push_request(s.page.root), mut cmds)
+        .Push => s.push(s.page.root)
+        .OfferStop(request_id) => s.page.offer_stop(request_id)
+        .StopWrite => s.page.stop_write()
+        .Fetch => {
+            let root = s.page.root.clone()
+            s.fetch(root, cmds.now())
+        }
+        .Branches(m) => if s.branch_picker.on(move m, s.page.time, mut cmds) is .Some(change) {
+            s.page.queue_write(.ChangeBranch { root: s.branch_picker.root.clone(), change })
+        }
+        .OpenStashPrompt => {
+            let root = s.page.root.clone()
+            s.open_stash_prompt(root, mut cmds)
+        }
+        .StashPrompt(m) => {
+            let message = s.stash_prompt.on(move m, mut cmds)
+            if message is .Some(text) && s.stash_prompt.root == s.page.root {
+                s.page.change_stash(.Create { message: text.clone() })
+            }
+        }
+        .ChangeStash(change) => s.page.change_stash(change)
+        .DeleteStash(commit) => s.page.ask_to_delete_stash(commit, mut cmds)
+        .DeleteStashConfirmed { root, commit } => if root == s.page.root { s.page.change_stash(.Delete { commit }) }
+        .DeleteBranchConfirmed { root, name, commit } => if root == s.page.root {
+            s.page.queue_write(.ChangeBranch { root, change: .Delete { name, confirmed_commit: .Some(commit) } })
+        }
+        .ToggleAmend(field) => s.toggle_amend(field, mut cmds)
+        .AmendConfirmed { root, field } => if root == s.page.root {
+            s.page.form.can_amend_pushed = true
+            s.page.begin_amend(field)
+        }
+        .AmendPushedConfirmed { root, field } => if root == s.page.root && s.page.form.is_amend() {
+            s.page.form.can_amend_pushed = true
+            return s.commit(field, .None, mut cmds)
+        }
+        .ShowCommitMenu(field) => cmds.pull_down(s.commit_menu(field))
+        .Initialize => if s.page.repository is .NoRepository && !s.page.is_writing({ _ => true }) {
+            s.page.queue_write(.Initialize { root: s.page.root.clone() })
+        }
+        .Card(m) => s.page.history.card.on(m, mut cmds) { m => .Card(m) }
+        .ShowCommit(id) => s.page.history.card.open(s.page.tree.row_id(commit_row_id(id)), id.hash())
+        .ShowFileHistory(path) => s.page.show_file_history(path, mut cmds)
+        .HideFileHistory => {
+            s.page.close_card(mut cmds)
+            s.page.history.drop_request()
+            s.page.hide_file_history(cmds.now())
+        }
         .Leave => return .Some(.FocusEditor)
     }
     .None
@@ -47,6 +114,7 @@ priv fn ChangesPage.move_by(
 priv fn ChangesPage.on_tree(
     mut page: ChangesPage, move m: kit.tree.Msg, mut cmds: ui.Cmds<Msg>
 ) -> Option<miso_text.client.window.contributions.HostRequest> {
+    if m is .Rows(.Press { .. }) { page.close_card(mut cmds) }
     let is_return = m is .Rows(.Key { key: .Enter, .. })
     let out = cmds.scope({ (move m: kit.tree.Msg) -> Msg => .Tree(move m) }) { mut c => page.tree.on(move m, mut c) }
     match move out {
@@ -55,31 +123,81 @@ priv fn ChangesPage.on_tree(
             if id is .Some(row) { page.show_menu(row, mut cmds) }
             .None
         }
-        // The sections are filled already, and none of the rest can be done here.
-        .Some(.SelectionChanged | .Load(_) | .Renamed { .. } | .Created { .. } | .Remove | .Drag(_) | .Dropped { .. })
+        // The sections are filled already.
+        .Some(.Load(id)) => {
+            if commit_row_of(id) is .Some(.Commit(commit)) { page.history.files_to_request.push(commit) }
+            if stash_row_of(id) is .Some(.Stash(stash)) { page.stashes.files_to_request.push(stash) }
+            .None
+        }
+        .Some(.Action { id, action }) => {
+            if operation_with_id(action) is .Some(operation) {
+                page.begin(operation, page.target(operation, page.rows_with(id)), mut cmds)
+            }
+            .None
+        }
+        .Some(.Space) => {
+            let chosen = page.tree.selected_ids()
+            let to_stage = page.target(.Stage, chosen)
+            if to_stage.is_empty() { page.begin(.Unstage, page.target(.Unstage, chosen), mut cmds) } else {
+                page.begin(.Stage, move to_stage, mut cmds)
+            }
+            .None
+        }
+        .Some(.Remove) => {
+            page.begin(.Discard, page.target(.Discard, page.tree.selected_ids()), mut cmds)
+            .None
+        }
+        // None of these can be done here.
+        .Some(.SelectionChanged | .Renamed { .. } | .Created { .. } | .Drag(_) | .Dropped { .. })
         | .None => .None
     }
 }
 /// Shows what changed in the file of a row. Without `pin` it is a preview, from a click that only chooses a file that
 /// has none.
 priv fn ChangesPage.open_changes(
-    page: ChangesPage, row: str, pin: bool
+    mut page: ChangesPage, row: str, pin: bool
 ) -> Option<miso_text.client.window.contributions.HostRequest> {
-    let (section, path) = file_of_row(row)?
-    if page.file(path)?.has_invalid_name {
+    if stash_row_of(row) is .Some(.Retry(stash)) {
+        if !page.stashes.file_requests.any({ r => r.stash == stash }) { page.stashes.files_to_request.push(stash) }
+        return .None
+    }
+    let (path, side, has_invalid_name) = if page.stash_file(row) is .Some((commit, file)) {
+        (file.path.clone(), miso_text.protocol.source_control.Side.Commit(commit), file.has_invalid_name)
+    } else if commit_row_of(row) is .Some(r) {
+        let (commit, file) = match r {
+            .File { commit, path } => (commit.clone(), page.history.file(commit, path)?)
+            // In the history of a file.
+            .Commit(id) => (id.clone(), page.history.commit(id)?.file.clone()?)
+            .RetryCommits | .ShowMore | .RetryFiles(_) => {
+                page.history.retry(r)
+                return .None
+            }
+        }
+        (file.path.clone(), miso_text.protocol.source_control.Side.Commit(commit), file.has_invalid_name)
+    } else {
+        let (section, path) = file_of_row(row)?
+        let side: miso_text.protocol.source_control.Side = if section is .Staged { .Staged } else { .Unstaged }
+        (path.clone(), side, page.file(path)?.has_invalid_name)
+    }
+    if has_invalid_name {
         if !pin { return .None }
         return .Some(.ReportFailure {
             title: "“${fs.paths.file_name(path)}” can’t be opened", text: "Its name isn’t valid UTF-8."
         })
     }
-    .Some(.ShowChanges { path, side: if section is .Staged { .Staged } else { .Unstaged }, pin })
+    .Some(.ShowChanges { path, side, pin })
 }
 
 /// The menu of a row. If it is one of several that are selected, it is about all of them.
-priv fn ChangesPage.show_menu(page: ChangesPage, row: str, mut cmds: ui.Cmds<Msg>) {
+priv fn ChangesPage.show_menu(mut page: ChangesPage, row: str, mut cmds: ui.Cmds<Msg>) {
+    if commit_row_of(row) is .Some(r) { return page.show_commit_menu(r, mut cmds) }
+    if stash_row_of(row) is .Some(_) { return page.show_stash_menu(row, mut cmds) }
+    // A row that only says something has none.
+    if !page.tree.is_folder(row) && file_of_row(row) is .None { return }
     let m = ui.Menu.new<Msg>()
     let .Some((_, path)) = file_of_row(row) else {
         let is_open = page.tree.is_open(row)
+        if page.add_operations(mut m, row) { m.line() }
         m.item(if is_open { "Collapse" } else { "Expand" }, .SetOpen { section: row.clone(), is_open: !is_open })
         return cmds.context_menu(move m)
     }
@@ -93,9 +211,14 @@ priv fn ChangesPage.show_menu(page: ChangesPage, row: str, mut cmds: ui.Cmds<Msg
         m.enabled(file is .Some(f) && !f.has_invalid_name)
         m.item("Open File", .OpenFile(path.clone()))
         m.enabled(can_open)
-        m.item("Reveal in Files", .ShowInExplorer(path.clone()))
-        m.enabled(can_open)
+        m.item("Show File History", .ShowFileHistory(path.clone()))
+        m.enabled(file is .Some(f) && !f.has_invalid_name)
         m.line()
+    }
+    if page.add_operations(mut m, row) { m.line() }
+    if is_single {
+        m.item("Reveal in Files", .ShowInExplorer(path.clone()))
+        m.enabled(page.file(path) is .Some(f) && can_open_file(f))
     }
     let full = [full_path(page.root, p) for p in paths]
     m.item(if is_single { "Copy Path" } else { "Copy Paths" }, .CopyText(std.text.join(full, "\n")))
@@ -103,6 +226,22 @@ priv fn ChangesPage.show_menu(page: ChangesPage, row: str, mut cmds: ui.Cmds<Msg
     m.item(if is_single { "Copy Relative Path" } else { "Copy Relative Paths" }, .CopyText(std.text.join(paths, "\n")))
     m.enabled(!paths.is_empty())
     cmds.context_menu(move m)
+}
+/// What can be done to the rows that a menu on `row` is about. Says whether there was something.
+priv fn ChangesPage.add_operations(page: ChangesPage, mut m: ui.Menu<Msg>, row: str) -> bool {
+    let rows = page.rows_with(row)
+    let has_any = false
+    // What can lose something is the last one.
+    let all = Operation.values()
+    for i in 0..all.len() {
+        let operation = all[all.len() - 1 - i]
+        if page.target(operation, rows).is_empty() { continue }
+        // One section says it already for all in it.
+        let is_about_all = rows.len() == 1 && file_of_row(row) is .None
+        m.item(operation.menu_title(is_about_all), .RunOperation { operation, row: row.clone() })
+        has_any = true
+    }
+    has_any
 }
 /// The paths of these rows, each once. A name that isn't UTF-8 has none that could be used elsewhere.
 fn ChangesPage.paths_to_copy(page: ChangesPage, rows: [str]) -> Vec<str> {

@@ -1,0 +1,224 @@
+/// What changes the repository: it is sent once everything else of a message is done, and its response is told if it
+/// failed.
+namespace miso_text.client.sidebar.source_control
+
+struct RunningWrite {
+    request_id: core.RequestId
+    body: miso_text.protocol.source_control.RequestBody
+    /// It takes long enough to offer a button for it.
+    can_stop: bool = false
+    is_stopping: bool = false
+}
+
+fn ChangesPage.queue_write(mut page: ChangesPage, move body: miso_text.protocol.source_control.RequestBody) {
+    page.queued_writes.push(move body)
+}
+/// Most commits are there sooner, and a button that only flashes would distract.
+priv const STOP_DELAY_MS: i64 = 500
+
+fn ChangesPage.send_writes(
+    mut page: ChangesPage, mut cmds: ui.Cmds<Msg>
+) needs { miso_text.protocol.source_control.RepositoryWriter } {
+    for id in std.mem.replace(mut page.writes_to_stop, []) {
+        miso_text.protocol.source_control.RepositoryWriter.stop_write(id)
+    }
+    for body in std.mem.replace(mut page.queued_writes, []) {
+        let request_id = match body {
+            .Stage { root, files } => miso_text.protocol.source_control.RepositoryWriter.stage(root, files)
+            .Unstage { root, files } => miso_text.protocol.source_control.RepositoryWriter.unstage(root, files)
+            .Discard { root, paths } => miso_text.protocol.source_control.RepositoryWriter.discard(root, paths)
+            .ChangeLines { root, change } => {
+                miso_text.protocol.source_control.RepositoryWriter.change_lines(root, change)
+            }
+            .Commit { root, commit } => miso_text.protocol.source_control.RepositoryWriter.commit(root, commit)
+            .Initialize { root } => miso_text.protocol.source_control.RepositoryWriter.initialize(root)
+            .Push { root, branch, target } => {
+                miso_text.protocol.source_control.RepositoryWriter.push(root, branch, target)
+            }
+            .ChangeBranch { root, change } => {
+                miso_text.protocol.source_control.RepositoryWriter.change_branch(root, change)
+            }
+            .ChangeStash { root, change } => {
+                miso_text.protocol.source_control.RepositoryWriter.change_stash(root, change)
+            }
+            .Fetch { root, is_automatic } => {
+                miso_text.protocol.source_control.RepositoryWriter.fetch(root, is_automatic)
+            }
+            .ReadStatus { .. } | .ReadVersions { .. } | .ReadLastMessage { .. } | .ReadCommits { .. }
+            | .ReadCommitFiles { .. } | .ReadBranches { .. } | .ReadStashes { .. }
+            | .StopWrite { .. } | .Stop => continue
+        }
+        if body is .Commit { .. } | .Push { .. } { cmds.after(std.time.millis(STOP_DELAY_MS), .OfferStop(request_id)) }
+        page.running_writes.push(RunningWrite { request_id, body: body.clone() })
+    }
+}
+fn ChangesPage.offer_stop(mut page: ChangesPage, request_id: core.RequestId) {
+    for w in mut page.running_writes { if w.request_id == request_id { w.can_stop = true } }
+}
+/// The commit or push that the page has a button for, to end it.
+fn ChangesPage.stoppable_write(page: ChangesPage) -> Option<u64> {
+    page.running_writes.find_index({ w => w.can_stop && w.body.root() == page.root })
+}
+/// Ends the commit or push. What was to follow the commit doesn't happen either.
+fn ChangesPage.stop_write(mut page: ChangesPage) {
+    let i = page.stoppable_write() ?? return
+    if page.running_writes[i].is_stopping { return }
+    page.running_writes[i].is_stopping = true
+    page.writes_to_stop.push(page.running_writes[i].request_id)
+    let root = page.root.clone()
+    page.pushes_after_commit.retain { request => request.root() != root }
+}
+/// Takes the response to a write, also of a project that was left meanwhile. `.None` if it is for somebody else.
+fn State.on_write_response(
+    mut s: State, heard: miso_text.protocol.source_control.Response
+) -> Option<Vec<miso_text.client.window.contributions.HostRequest>> {
+    let i = s.page.running_writes.find_index({ w => w.request_id == heard.request_id })?
+    let write = s.page.running_writes.remove(i) ?? return .None
+    // Nobody asked for it, so nobody is told.
+    if write.body is .Fetch { is_automatic, .. } && is_automatic && heard.event is .WriteFailed(_) {
+        return .Some([])
+    }
+    // After a failure too, as a part can be done.
+    s.page.is_stale = true
+    s.page.is_changed_here = true
+    let out: Vec<miso_text.client.window.contributions.HostRequest> = [.RefreshRepository]
+    if !s.on_branch_write(write.body, heard.event) && heard.event is .WriteFailed(reason) && reason != .Stopped {
+        let root = write.body.root()
+        // A pull doesn't get what a fork has.
+        let text = if reason is .RemoteHasCommits && write.body is .Push { target: .Fork(name), .. } {
+            "“$name” has commits that you don’t have. Merge them in the terminal first, then push again."
+        } else { write_error_text(reason) }
+        out.push(.ReportFailure {
+            title: failure_title(write.body, reason)
+            text: if root == s.page.root { text } else { "In the project “${fs.paths.file_name(root)}”: $text" }
+        })
+    }
+    if write.body is .Commit { root, commit } { s.on_commit_response(root, commit, heard.event is .WriteDone) }
+    .Some(move out)
+}
+
+priv fn failure_title(
+    body: miso_text.protocol.source_control.RequestBody, reason: miso_text.protocol.source_control.WriteError
+) -> str {
+    match body {
+        .Stage { files, .. } => "${set_name(files)} couldn’t be staged"
+        .Unstage { files, .. } => "${set_name(files)} couldn’t be unstaged"
+        .Discard { paths, .. } => {
+            let left = if reason is .NotDiscarded { paths, .. } { paths.clone() } else { paths.clone() }
+            "The changes in ${set_name(.Paths(left))} couldn’t be discarded"
+        }
+        .ChangeLines { change, .. } => {
+            let done = match change.operation { .Stage => "staged", .Unstage => "unstaged", .Discard => "discarded" }
+            "The lines in “${fs.paths.file_name(change.file.path)}” couldn’t be $done"
+        }
+        .Commit { .. } => "Couldn’t commit", .Push { target, .. } => if target is .Publish { "Couldn’t publish the branch" } else { "Couldn’t push" }
+        .Initialize { .. } => "Couldn’t make a repository"
+        .ChangeBranch { change, .. } => branch_failure_title(change)
+        .Fetch { .. } => "Couldn’t fetch"
+        .ChangeStash { change, .. } => stash_failure_title(change, reason)
+        .ReadStatus { .. } | .ReadVersions { .. } | .ReadLastMessage { .. } | .ReadCommits { .. }
+        | .ReadCommitFiles { .. } | .ReadBranches { .. } | .ReadStashes { .. } | .StopWrite { .. } | .Stop => "Git couldn’t do this"
+    }
+}
+priv fn set_name(files: miso_text.protocol.source_control.FileSet) -> str {
+    match files {
+        .All => "The changes"
+        .Paths(paths) => if paths.len() == 1 { "“${fs.paths.file_name(paths[0])}”" } else { "${paths.len()} files" }
+    }
+}
+fn write_error_text(reason: miso_text.protocol.source_control.WriteError) -> str {
+    match reason {
+        .NoGit => "Git isn’t installed on this Mac."
+        .NoRepository => "This folder isn’t in a Git repository."
+        .Repository(reason) => error_text(reason)
+        .Busy => "There is too much to do already. Try again in a moment."
+        .OutcomeUnknown => "The part of Miso Text that runs git ended meanwhile, so it may be done or not."
+        .Stopped => "It was stopped."
+        .Locked => "Another git is at work in this repository. Try again in a moment. If it stays like this, a git that crashed has left the file “index.lock” in the folder “.git”."
+        .FileGone(path) => "“$path” was moved or deleted."
+        .FileChanged(path) => "“$path” or what is staged of it changed meanwhile. Nothing was done. Look at the changes again."
+        .OnlyWholeFile(path) => "Git would change other lines of “$path” too, such as their line breaks. Stage the whole file."
+        .HasConflicts => "There are conflicts left. Resolve them and stage the files first."
+        .NotDiscarded { paths, reason } => "${std.text.join(paths, "\n")}\n\n${discard_error_text(reason)}"
+        .EmptyMessage => "Write a message first."
+        .NothingToCommit => "There is nothing to commit."
+        .NoCommit => "There is no commit yet."
+        .LastCommitChanged => "The last commit is another one now, and nothing was changed."
+        .NoIdentity => "Git doesn’t know your name and email. Set them in the terminal:\n\ngit config --global user.name \"Your Name\"\ngit config --global user.email you@example.com"
+        .HookRefused(said) => if said.is_empty() { "A hook of this repository refused it, and didn’t say why." } else {
+            "A hook of this repository refused it:\n\n$said"
+        }
+        .SigningFailed(said) => "Git couldn’t sign the commit. If your key has a password, commit once in the terminal, where you can type it.\n\n$said"
+        .NoBranch => "No branch is checked out. Create one with “Switch Branch…” first."
+        .BranchChanged => "Another branch is checked out by now, and nothing was pushed."
+        .NoUpstream => "This branch follows none of a remote. Publish it first."
+        .UpstreamNameDiffers => "This branch follows one with another name. Push in the terminal, where you can say which one you mean."
+        .PushGoesElsewhere => "Your Git settings don’t push this branch to the one that it follows. Push in the terminal, where you can say where it goes."
+        .PushBranchChanged => "Your Git settings push this branch somewhere else by now, and nothing was pushed. Look where it goes, then push again."
+        .NoRemote => "This repository has no remote. Add one in the terminal with “git remote add origin” and its address."
+        .NotAutomatic => "The settings of this repository name a program for it. Fetch it yourself."
+        .ManyRemotes => "This repository has several remotes, and none is called “origin”. Push once in the terminal, where you can say which one you mean."
+        .RemoteHasCommits => "The remote branch has commits that you don’t have. Pull first, then push again."
+        .RefusedByServer(said) => if said.is_empty() { "The server refused it." } else { "The server refused it: $said" }
+        .SignInNeeded => "Git couldn’t sign in. Do it once in the terminal, where git can ask you, or check your keys."
+        .Unreachable => "The server doesn’t answer. Check your connection, then try again."
+        .Branch(reason) => branch_error_text(reason)
+        .Stash(reason) => stash_error_text(reason)
+        .Git(said) => if said.is_empty() { "Git didn’t say why." } else { "Git says: $said" }
+    }
+}
+priv fn discard_error_text(reason: miso_text.protocol.source_control.DiscardError) -> str {
+    match reason {
+        .NoTrash => "This disk has no Trash, and Miso Text doesn’t delete files for good."
+        .PathTaken => "Something else is there by now."
+        .IsRepository => "It is a repository of its own. Open it to change it."
+        .Other(said) => if said.is_empty() { "The disk refused it." } else { "The disk refused it: $said" }
+    }
+}
+
+/// Begins it, or asks first. `root` is the project that the lines are in.
+pub fn State.change_lines(
+    mut s: State, root: str, change: miso_text.protocol.source_control.LineChange, mut cmds: ui.Cmds<Msg>
+) {
+    if root != s.page.root { return }
+    if change.operation is .Discard { return cmds.alert(discard_lines_alert(root, change, s.page.unsaved_paths)) }
+    s.page.queue_write(.ChangeLines { root: root.clone(), change: change.clone() })
+}
+priv fn discard_lines_alert(
+    root: str, change: miso_text.protocol.source_control.LineChange, unsaved_paths: Vec<str>
+) -> ui.Alert<Msg> {
+    let (title, text, button) = discard_lines_question(change, unsaved_paths)
+    // Answered late: "An answer about another project changes nothing"
+    let a = ui.Alert.new<Msg>(title, text)
+    a.button(button, .Destructive, .DiscardLinesConfirmed { root: root.clone(), change: change.clone() })
+    a.cancel("Cancel")
+    a
+}
+/// The title, the text and the button that does it.
+priv fn discard_lines_question(
+    change: miso_text.protocol.source_control.LineChange, unsaved_paths: Vec<str>
+) -> (str, str, str) {
+    let path = change.file.path.clone()
+    // All of a new file is the file.
+    if change.result is .None { return discard_question([OperationFile { path, status: .Untracked }], unsaved_paths) }
+    let (name, n) = (fs.paths.file_name(path), change.line_count)
+    let count = if n == 1 { "1 changed line" } else { "${kit.format_thousands(n.to_i64())} changed lines" }
+    let text: Vec<str> = [if change.versions.after.content is .Missing { "The file comes back with the lines." } else {
+        "Git can’t undo this. The file as it is on the disk now goes to the Trash first."
+    }]
+    if unsaved_paths.contains(path) { text.push("“$name” has edits that aren’t saved. They stay in its tab.") }
+    ("Do you want to discard $count in “$name”?", std.text.join(text, "\n\n"), "Discard Lines")
+}
+
+priv fn question_about(before: Option<str>, after: Option<str>, result: Option<str>) -> (str, str, str) {
+    discard_lines_question(miso_text.protocol.source_control.samples.line_change(
+        "src/a.rs", .Discard, before, after, result
+    ), ["src/a.rs"])
+}
+test "the question says how many lines, what goes to the Trash and what stays in a tab" {
+    let (title, text, button) = question_about(.Some("a"), .Some("b"), .Some("a"))
+    assert title == "Do you want to discard 1 changed line in “a.rs”?" && button == "Discard Lines"
+    assert text.contains("goes to the Trash first") && text.ends_with("They stay in its tab.")
+    assert question_about(.None, .Some("b"), .None).2 == "Move to Trash"
+    assert question_about(.Some("a\nb"), .None, .Some("a")).1.starts_with("The file comes back with the lines.")
+}
