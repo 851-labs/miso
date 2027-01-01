@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Claude Code can ask you something and wait for it: the chat shows the question with what each answer means, and the answers as buttons, or as checkboxes where you can pick several. Write in the message box to answer in your own words. Several questions come one after the other. While a chat waits for you, the line under it says so, and the sidebar has a sign beside its name. Before, Claude Code had no way to ask in Miso Code.
+- Claude Code and OpenCode can ask you something and wait for it: the chat shows the question with what each answer means, and the answers as buttons, or as checkboxes where you can pick several. Write in the message box to answer in your own words. Several questions come one after the other. While a chat waits for you, the line under it says so, and the sidebar has a sign beside its name. Before, Claude Code had no way to ask in Miso Code, and OpenCode was told that nobody can answer.
 - Claude Code can make a plan first when you ask it to. The chat shows the plan with “Go Ahead”; write what you want changed instead, and it works on the plan. Nothing is changed until you agree.
 - When your own Claude Code settings say that a command needs your permission, the chat asks you, with “Allow” and “Don’t Allow”. Before, such a command was always refused. One that deletes files with `rm` still is.
 - Fixed: when you answered a question of Codex or sent it a message while it was writing, the half sentence that it broke off stayed in the chat above your message. Codex drops it and writes anew, so now it goes here too. What was there when you stop a turn still stays.
