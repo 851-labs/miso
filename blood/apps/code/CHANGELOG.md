@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when you took a waiting message out just as the agent got it and went to another chat, that chat said “This message doesn’t wait any more.” Now only the chat of the message says so.
 - Fixed: the line under a chat said “Thinking” while a command still ran, if a later step had ended before it, and also while the agent compacted the context. Now it names what runs and for how long, and under “Compacting context” there is none.
 - Fixed: in the to-do list of a turn that is over, the step that the agent was at last looked as if it were still at it. Now it is a step that is still to do.
 - Fixed: when a terminal rang and then came to the front in a chat that you didn’t look at, because the tab before it closed, the sign on its tab was gone before you saw it. Now it stays until the terminal shows.
