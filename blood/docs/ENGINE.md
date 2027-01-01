@@ -39,7 +39,7 @@ What we left out of v0.0.28:
 
 ## Files that only we have
 
-Upstream has none of these, so a merge never touches them. Tests beside them, and the programs in `mac_tests` that they build, are left out here.
+Upstream has none of these, so a merge never touches them. Tests beside them, and the programs in `mac_tests` that they build, are left out here. A bare Blood filename refers to `pkg/ui` and a bare native filename to `pkg/ui/mac`. For other locations, include the full path from `pkg/`.
 
 Blood, in `pkg/ui`:
 
