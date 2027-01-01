@@ -1,0 +1,1 @@
+- You can scroll through images an agent viewed even when no message text is on screen.
