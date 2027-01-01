@@ -13,6 +13,10 @@ fn Adapter.add_item(
 ) {
     let (id, state) = (miso_code.server.harness.io.text_at(item, "id"), tool_state(item, is_done))
     let item_type = miso_code.server.harness.io.text_at(item, "type")
+    if item_type == "userMessage" {
+        t.directives = directives.DirectiveReader.new()
+        return t.retries.drop_open_message(mut w)
+    }
     if item_type != "agentMessage" && item_type != "reasoning" { t.retries.keep_draft() }
     let subagent = started_subagent(item)
     let kind: miso_code.shared.conversation.ToolKind = match item_type {
@@ -20,7 +24,10 @@ fn Adapter.add_item(
             // The turn goes on after such a message, whatever its phase says.
             let is_async = miso_code.server.harness.io.text_at(item, "delivery") == "async"
             let has_questions = item.get("questions") is .Some(all) && all.len() > 0
-            if is_done { t.directives = directives.DirectiveReader.new() }
+            if is_done {
+                t.directives = directives.DirectiveReader.new()
+                t.retries.end_message()
+            }
             if is_done && has_questions { t.add_questions(item, id, mut w) }
             else if is_done {
                 let text = directives.without_directives(miso_code.server.harness.io.text_at(item, "text"))
@@ -94,7 +101,6 @@ priv fn add_integration(
     let arguments = item.get("arguments")
     let call = miso_code.server.harness.io.integration_call(server, tool, arguments)
     call.state = state
-    if tool == WEB_TOOL && arguments is .Some(given) { name_web_call(mut call, given) }
     // `error` is only there if the tool couldn't be called. One that failed says why in its result.
     let text = miso_code.server.harness.io.text_at(item, "error/message")
     if text.is_empty() && item.get("result") is .Some(result) {
@@ -102,32 +108,90 @@ priv fn add_integration(
         if text.is_empty() && miso_code.server.harness.io.has_value(result, "structuredContent")
             && result.get("structuredContent") is .Some(data) { text = data.encode() }
     }
+    let more_pages: Vec<miso_code.shared.conversation.ToolKind> = []
+    if tool == WEB_TOOL && arguments is .Some(given) {
+        let kinds = web_kinds(given, text)
+        if !kinds.is_empty() {
+            call.kind = kinds[0].clone()
+            call.description = ""
+            more_pages = kinds[1..].to_vec()
+        }
+    }
     miso_code.server.harness.io.add_result_text(mut call, text)
     w.add_tool_call(id, call)
+    for i in 0..more_pages.len() {
+        // The one after the first is for the images that came back.
+        let page_id = miso_code.server.harness.io.sub_call_id(id, i + 2)
+        w.add_tool_call(page_id, miso_code.shared.conversation.ToolCall { kind: more_pages[i].clone(), state })
+    }
     if item.get("result") is .Some(result) && result.get("content") is .Some(content) {
         w.add_result_images(id, content)
     }
 }
 /// The tool of ChatGPT for everything on the web. Only its arguments say what it does.
 priv const WEB_TOOL: str = "web_run"
-priv fn name_web_call(mut call: miso_code.shared.conversation.ToolCall, arguments: std.json.DocNode) {
+/// A page that a call of it opened, or looked for `query` in. Without an address nobody knows it.
+priv struct WebPage { url: str, query: Option<str> = .None }
+/// What a call of it did: a search first, as that says the most, and then each page. `result` is the text that came
+/// back.
+priv fn web_kinds(arguments: std.json.DocNode, result: str) -> Vec<miso_code.shared.conversation.ToolKind> {
+    let kinds: Vec<miso_code.shared.conversation.ToolKind> = []
+    let pages: Vec<WebPage> = []
     let fields = arguments.fields()
     while fields.next(arguments) is .Some(field) {
+        let name = field.key_str()
         let steps = field.value.elems()
-        let first = steps.next(field.value) ?? continue
-        // A page is only a number of an earlier result there.
-        let kind: miso_code.shared.conversation.ToolKind = match field.key_str() {
-            "open" | "click" | "screenshot" => .ReadPage("")
-            "find" => .SearchPage { url: "", query: miso_code.server.harness.io.text_at(first, "pattern") }
-            name => if name.ends_with("_query") { .SearchWeb(miso_code.server.harness.io.text_at(first, "q")) } else {
-                continue
+        while steps.next(field.value) is .Some(step) {
+            // It is an address, or the name of an earlier result such as "turn3search0".
+            let url = web_url_or_empty(miso_code.server.harness.io.text_at(step, "ref_id"))
+            match name {
+                // A click opens the page behind a link of this one.
+                "click" => pages.push(WebPage { url: "" })
+                "open" | "screenshot" => pages.push(WebPage { url })
+                "find" => {
+                    pages.push(WebPage { url, query: .Some(miso_code.server.harness.io.text_at(step, "pattern")) })
+                }
+                _ => if name.ends_with("_query") && kinds.is_empty() {
+                    kinds.push(.SearchWeb(miso_code.server.harness.io.text_at(step, "q")))
+                }
             }
         }
-        call.kind = kind
-        call.description = ""
-        // A search says the most.
-        if call.kind is .SearchWeb(_) { return }
     }
+    let urls = result_page_urls(result)
+    // Only then it is sure which is which.
+    let has_all = urls.len() == pages.len()
+    for i in 0..pages.len() {
+        let url = if pages[i].url.is_empty() && has_all { urls[i].clone() } else { pages[i].url.clone() }
+        let query = pages[i].query.clone()
+        kinds.push(if query is .Some(words) { .SearchPage { url, query: words.clone() } } else { .ReadPage(url) })
+    }
+    kinds
+}
+/// The addresses of the pages in what came back. Each begins with a line "TITLE (ADDRESS)", and the next one has its
+/// name, "【turn3view0】". One that didn't load has no address.
+priv fn result_page_urls(result: str) -> Vec<str> {
+    let urls: Vec<str> = []
+    let heading = ""
+    for line in std.text.lines(result) {
+        if is_page_name(line) {
+            let start = heading.rfind(" (http") ?? heading.len()
+            let url = if start < heading.len() && heading.ends_with(")") {
+                heading[start + 2..heading.len() - 1].clone()
+            } else { "" }
+            urls.push(web_url_or_empty(url))
+        }
+        heading = line.trim_end()
+    }
+    urls
+}
+priv fn web_url_or_empty(text: str) -> str {
+    if text.starts_with("https://") || text.starts_with("http://") { text.clone() } else { "" }
+}
+priv fn is_page_name(line: str) -> bool {
+    if !line.starts_with("【turn") { return false }
+    let name = line[..line.find("】") ?? return false]
+    let view = name.find("view") ?? return false
+    std.bytes.of_str(name["【turn".len()..view]).all({ b => std.text.is_ascii_digit(b) })
 }
 
 /// Codex reads and searches with commands, and says itself what each is for. Only what it can't tell is a command here.
