@@ -1,0 +1,1 @@
+- When an update is ready, “Relaunch to Update” is in a glass footer at the bottom of the sidebar, and the chats scroll under it.
