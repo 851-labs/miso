@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A chat with Codex says which web pages it opened (“Read example.com/docs”) and where it looked for something (“Searched example.com/docs for price”). Before, all of that was “Searched the web”, often without saying for what. When it searches for several things at once, the step says so and opens to all of them. The address in such a step is a link, also in chats with Claude Code and OpenCode.
 - When a turn fails, the chat says why and offers what helps, for every harness that says so: “Sign In” if nobody is signed in, “Choose Model” if the model can’t be used or the chat is too long for it, “Start New Session” if the harness has lost the chat, and otherwise “Retry”, with the time when a usage limit resets if that is known. “Sign In” runs the harness’s own sign-in in a terminal beside the chat. For Claude Code the chat names the command, and you run it. Before, there was only “couldn’t finish” with the words of the harness. The reason is still there after you restart Miso Code.
 - While Claude Code tries again because its service is too busy or there is no connection, the chat says so.
 - Fixed: after you dragged a message that waits for the agent, the panel could show the messages in the wrong order: when you moved it back with the keyboard or its menu, in another chat with as many messages waiting, or when the agent took the message meanwhile.
