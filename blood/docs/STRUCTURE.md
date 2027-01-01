@@ -26,8 +26,8 @@ A package in the folder of an app is for that app alone. When a second one needs
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files. The branch and pulling are `apps/text/features/git` |
 | Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
-| What a feature does and how it is built | The `README.md` in its folder. In `apps/text/features`: Search, Definitions, Terminal, Git with the branch and pulling, and Breadcrumbs, the path over a file. In `apps/code/features`: Browser and Terminal |
-| Which features an app has, and what one can give the window or ask of it | “Features” below. What they ask is done in `apps/text/client/flows/feature_requests.blood` and in `apps/code/client/flows/inspector/feature_requests.blood` |
+| What a feature does and how it is built | The `README.md` in its folder. In `apps/text/features`: Search, Definitions, Terminal, Git with the branch and pulling, and Breadcrumbs, the path over a file. In Miso Code: Browser and Terminal in `apps/code/client/inspector` |
+| Which features an app has, and what one can give the window or ask of it | “Features” below. What they ask is done in `apps/text/client/flows/feature_requests.blood` and in `apps/code/client/inspector/feature_requests.blood` |
 | The pages of the sidebar of Miso Text | `apps/text/client/sidebar.blood` |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open |
 | What is in a folder of a project in Miso Text, as rows | `apps/text/client/folder_listing`, for the explorer and for the menus of the path |
@@ -54,9 +54,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What Miso Text does when it is asked to quit while it saves | `apps/text/client/quitting`, asked by `apps/text/client/ending.blood` |
 | Files that only this user can read | `pkg/fs/private` |
 | What the screens of Miso Code draw alike | `apps/code/client/chrome` |
-| The files of a chat, as a tree and as tabs | `apps/code/client/tabs` |
+| The files of a chat, as a tree and as tabs | `apps/code/client/inspector/tabs` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/transcript`. It knows no conversation: `apps/code/client/conversation` makes its rows |
-| The window as it was left, from one start to the next | `apps/code/client/flows/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window_file` the file |
+| The window as it was left, from one start to the next | `apps/code/client/flows/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/inspector/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window_file` the file |
 | What is typed for a chat and not sent, from one start to the next | `apps/code/client/drafts/save_state.blood` says when, and `apps/code/client/saved_drafts/live` has the file |
 | The messages that wait over the composer | `apps/code/client/queue`, and `apps/code/client/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/composer` |
@@ -109,11 +109,11 @@ Packages in `pkg` are for all of them. Tests may use any package of their own ap
 
 **When not to cut.** A cut is right if one sentence says what the package is, its `on` takes at most three things from the composition or one struct, and the composition gets shorter by more than the glue is long. Otherwise it stays a file or a flow, and that is no fault. This beats the numbers.
 
-`./b style` checks the kinds, who uses whom, that words are only words and an `on` takes little, the room, the files of compositions, that no composition writes into the state of a part, that `apps/APP/client/features.blood` leaves out nothing of a feature, and near names. `tools/style/shape` has these rules.
+`./b style` checks the kinds, who uses whom, that words are only words and an `on` takes little, the room, the files of compositions, that no composition writes into the state of a part, that `features.blood` of an app leaves out nothing of a feature, and near names. `tools/style/shape` has these rules.
 
 ## Features
 
-A feature is something that a person would name and that the app could go without: take it out, and all the rest still works. Only Miso Text and Miso Code have features. Each has one folder, `apps/APP/features/NAME`, and a `README.md` there, which says what it does, where it meets the app and how to work on it.
+A feature is something that a person would name and that the app could go without: take it out, and all the rest still works. Only Miso Text and Miso Code have features. In Miso Text each has one folder, `apps/text/features/NAME`. In Miso Code they are the kinds of tabs in the inspector, Terminal and Browser, and so in `apps/code/client/inspector/NAME` beside its other parts. Each has a `README.md`, which says what it does, where it meets the app and how to work on it.
 
 **It stays in the window,** as a part in `apps/APP/client`, if one of these is true:
 
@@ -136,7 +136,7 @@ A feature has only those that it needs. If a package in `pkg` does the work, as 
 **Two places join it to the window:**
 
 - `apps/APP/client/contributions` has the words between them, as plain types: what a feature lists, such as a `Command`, what it hears, such as `CommandContext`, and what it asks of the window, a `HostRequest`. It names no feature. Each app has its own, because their windows differ. A new word there is for what a feature needs and the window can’t give yet. Name it for what the window does, not for the feature.
-- `apps/APP/client/features.blood` is the list of its features, written by hand: their states, messages and commands, and who gets what. No other file of the window names one. Outside of the window, `main.blood`, `samples.blood` and the `main.blood` of the server give a feature its channel, its mock and its process.
+- `features.blood`, in `apps/text/client` and in `apps/code/client/inspector`, is the list of its features, written by hand: their states, messages and commands, and who gets what. No other file of the window names one. Outside of the window, `main.blood`, `samples.blood` and the `main.blood` of the server give a feature its channel, its mock and its process.
 
 A feature uses `pkg`, and of its app only `shared` and the packages of the kind Tool, such as `client/contributions`. It never uses another feature or the window. Only a composition uses a feature. `./b style` checks both.
 
@@ -224,7 +224,7 @@ A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b
 
 ### A feature of Miso Code
 
-The steps are the same. Here most of what a feature gives the window is a tab beside the conversation. `features.blood` asks by the kind of a tab or by its id who it belongs to, so the compiler names few of the places: go through all its functions, from `feature_tab_choices` to `take_feature_news`. What differs from Miso Text:
+The steps are the same, but the feature is one package, `apps/code/client/inspector/NAME`. Here most of what a feature gives the window is a tab beside the conversation. `features.blood` asks by the kind of a tab or by its id who it belongs to, so the compiler names few of the places: go through all its functions, from `feature_tab_choices` to `take_feature_news`. What differs from Miso Text:
 
 - **A feature has tabs, and no page in a sidebar.** It offers a `TabChoice` for the palette that opens a tab, makes what is in the tab in `open_tab`, and gives it an id. The window has all the rest: the order of the tabs, which one is selected, closing them, and which of their parts is to have the keyboard. That wish is only in `tabs.State`, as a `TabPart`, and ends when the tab is left. A feature asks with `FocusTab` and remembers nothing of it.
 - **Each chat has its own `Features`,** beside its tabs, and they go together. So a message for a feature says for which chat it is, and comes to the right one when another chat shows by then. `HostRequest` works for that chat too, and the window itself moves only if the chat is the one that shows.
