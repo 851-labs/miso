@@ -1,0 +1,96 @@
+namespace fs.disk
+
+@tag("live") test "C has the record of disk.blood" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("pkg/fs/disk/records_gen.h")? == records_c_header() }
+}
+
+@tag("live") test "a rename never replaces a file, and a deleted one says where it is" {
+    provide { std.sys.Host, Native, MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        for name in ["a", "b"] { std.sys.Fs.write("$top/$name", std.bytes.of_str(name))? }
+        rename("$top/a", "$top/A")?
+        assert (
+            try rename("$top/A", "$top/b")
+        ) == .Err(.NameTaken) && (try rename("$top/z", "$top/y")) == .Err(.System(2))
+        provide { FolderTrash("$top/trash") } {
+            assert Trash.move_to_trash("$top/A", .Any)? == .Some("$top/trash/0 A")
+            std.sys.Fs.write("$top/A", [])?
+            assert Trash.move_to_trash("$top/A", .Any)? == .Some("$top/trash/1 A")
+            assert (try Trash.move_to_trash("$top/A", .Any)) == .Err(.System(2))
+            for (number, why) in [(1u64, MoveError.FileReplaced), (0, MoveError.System(22))] {
+                assert (try Trash.move_to_trash("$top/b", .File { volume: 1, number })) == .Err(why)
+            }
+        }
+        std.sys.Fs.symlink("$top/trash", "$top/door")?
+        provide { FolderTrash("$top/door") } { assert (try Trash.move_to_trash("$top/b", .Any)) is .Err(_) }
+        provide { FolderTrash("") } { assert (try Trash.move_to_trash("$top/b", .Any)) == .Err(.NoTrash) }
+        assert std.sys.Fs.read_text("$top/b")? == "b" && std.sys.Fs.read_text("$top/trash/0 A")? == "a"
+    }
+}
+/// What a program of the Mac says, or why it failed.
+priv fn sh(folder: str, script: str) -> str needs { std.sys.Process } {
+    let command = std.sys.Command {
+        program: "/bin/sh", args: ["-c", script.clone()], cwd: folder.clone(), stdout: .Capture, stderr: .Capture
+        timeout_ns: 60_000_000_000
+    }
+    let out: Option<std.sys.Output> = try std.sys.Process.run(command)
+    match move out {
+        .Some(out) => if out.status is .Code { code: 0 } { out.stdout } else { "failed: ${out.stderr}" }
+        .None => "failed: $script"
+    }
+}
+priv fn detach_volume(top: str) needs { std.sys.Process } { let _ = sh(top, "hdiutil detach -quiet -force far") }
+@tag("live") test "a rename replaces no file on a disk that can't promise it either" {
+    provide { std.sys.Host, Native, MacFileCalls } {
+        // `tools/eject_test_disks` knows this name.
+        let dir = std.r#test.TempDir.with_prefix("miso-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        assert testing.disks.attach_empty(top, "d.sparseimage", "far", "ExFAT", 20) == ""
+        defer detach_volume(top)
+        let far = "$top/far"
+        assert sh(far, "echo a > a; echo b > b; : > empty; mkdir in full none; echo c > full/c; ln -s b link") == ""
+        for from in ["a", "in", "full", "link", "empty"] {
+            for to in ["b", "empty", "full", "none", "link"] {
+                if from != to { assert (try rename("$far/$from", "$far/$to")) == .Err(.NameTaken) }
+            }
+        }
+        assert sh(far, "cat a b full/c; LC_ALL=C ls; readlink link") == "a\nb\nc\na\nb\nempty\nfull\nin\nlink\nnone\nb\n"
+        // Into a free place, and to the same name in other capitals.
+        for (from, to) in [("a", "a2"), ("full", "full2"), ("link", "link2"), ("a2", "A2"), ("full2", "Full2")] {
+            rename("$far/$from", "$far/$to")?
+        }
+        for (from, to) in [("gone", "new"), ("b", "gone/b")] {
+            assert (try rename("$far/$from", "$far/$to")) == .Err(.System(2))
+        }
+        assert sh(far, "cat A2 Full2/c; LC_ALL=C ls; readlink link2") == "a\nc\nA2\nFull2\nb\nempty\nin\nlink2\nnone\nb\n"
+    }
+}
+/// The way of such a disk alone, on any disk.
+priv shareable extern service PlaceholderRename {
+    fn rename(from: [u8], to: [u8]) -> i32 = "disk_rename_with_placeholder"
+}
+@tag("live") test "a file that turns up just before a rename stays on a disk that can't promise it" {
+    provide { std.sys.Host, PlaceholderRename } {
+        let dir = std.r#test.TempDir.with_prefix("miso-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        let names = "echo a > a; echo b > b; : > empty; mkdir in full none; echo c > full/c; ln -s b link; ln a A2"
+        assert sh(top, names) == ""
+        for from in ["a", "in", "full", "link", "empty"] {
+            // The last one is the same file under another name, which would lose one of them.
+            for to in ["b", "empty", "full", "none", "link", "A2"] {
+                if from != to { assert PlaceholderRename.rename("$top/$from", "$top/$to") == 17 }
+            }
+        }
+        assert sh(top, "cat a A2 b full/c; ls | wc -l; readlink link") == "a\na\nb\nc\n       8\nb\n"
+        assert PlaceholderRename.rename("$top/a", "$top/new") == 0 && PlaceholderRename.rename(
+            "$top/full", "$top/Full"
+        ) == 0
+        assert sh(top, "cat new Full/c; ls | wc -l") == "a\nc\n       8\n"
+        // Nothing of ours stays where nothing came: a folder can't go into itself.
+        assert PlaceholderRename.rename("$top/in", "$top/in/x") == 22 && sh(top, "ls in | wc -l") == "       0\n"
+    }
+}
