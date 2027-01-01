@@ -66,10 +66,10 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | File names, parent folders and containment without reading the disk | `pkg/fs/paths`. When access depends on where a link points, resolve the real path on disk first. |
 | What Miso Text does when it is asked to quit while it saves | `apps/text/client/window/quitting`, asked by `apps/text/client/window/ending.blood` |
 | Files that only this user can read | `pkg/fs/private` |
-| What the screens of Miso Code draw alike | `apps/code/client/window/chrome` |
+| What the screens of Miso Code draw alike | `apps/code/client/drawing` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/inspector/tabs` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/chat/transcript`. It knows no conversation: `apps/code/client/chat/conversation` makes its rows |
-| The window as it was left, from one start to the next | `apps/code/client/window/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/inspector/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window/window_file` the file |
+| The window as it was left, from one start to the next | `apps/code/client/window/saved_window/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/inspector/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window/saved_window/file` the file |
 | What is typed for a chat and not sent, from one start to the next | `apps/code/client/chat/messages/drafts/save_state.blood` says when, and `apps/code/client/chat/messages/saved_drafts/live` has the file |
 | The messages that wait over the composer | `apps/code/client/chat/messages/queue`, and `apps/code/client/chat/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/chat/messages/composer` |
@@ -99,7 +99,7 @@ A folder is a package that does one thing. Its name says what, the first line of
 | Kind | What it is | May use, of its app |
 |---|---|---|
 | Words | What two ends say to each other: ids, records, a `service` with what can be asked, and its `samples` | words |
-| Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/code/client/window/chrome`. It may have a service of its own with its layers | words, tools |
+| Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/code/client/drawing`. It may have a service of its own with its layers | words, tools |
 | Model | What is known now, and who may change it: the answers of a service, or the state that a server guards | words, tools, models |
 | Part | What a person sees and would name, such as `apps/code/client/sidebar` | words, tools, models, parts |
 | Subject | One job of a server | words, tools, models, subjects |
@@ -148,12 +148,12 @@ A feature has only those that it needs. If a package in `pkg` does the work, as 
 
 **Two places join it to the window:**
 
-- `contributions`, in `client/window` of both apps, has the words between them, as plain types: what a feature lists, such as a `Command`, what it hears, such as `CommandContext`, and what it asks of the window, a `HostRequest`. It names no feature. Each app has its own, because their windows differ. A new word there is for what a feature needs and the window can’t give yet. Name it for what the window does, not for the feature.
+- `feature_api`, in `client` of both apps, has the words between them, as plain types: what a feature lists, such as a `Command`, what it hears, such as `CommandContext`, and what it asks of the window, a `HostRequest`. It names no feature. Each app has its own, because their windows differ. A new word there is for what a feature needs and the window can’t give yet. Name it for what the window does, not for the feature.
 - `features.blood`, in `apps/text/client/window` and in `apps/code/client/inspector`, is the list of its features, written by hand: their states, messages and commands, and who gets what. No other file of the window names one. Outside of the window, `main.blood`, `samples.blood` and the `main.blood` of the server give a feature its channel, its mock and its process.
 
-A feature uses `pkg`, and of its app only `protocol` and packages that are no part of the window, such as the tool `contributions`. It never uses another feature or the window. Only a composition uses a feature. `./b style` checks both.
+A feature uses `pkg`, and of its app only `protocol` and packages that are no part of the window, such as the tool `feature_api`. It never uses another feature or the window. Only a composition uses a feature. `./b style` checks both.
 
-All features are built into their app. Nothing loads one from outside, and `contributions` is no interface for plugins: it changes whenever a feature here needs it to.
+All features are built into their app. Nothing loads one from outside, and `feature_api` is no interface for plugins: it changes whenever a feature here needs it to.
 
 ## A part of the screen
 
@@ -229,7 +229,7 @@ Search of Miso Text has all the parts: `apps/text/client/sidebar/search`, `apps/
 1. **`protocol/NAME`:** the service in `service.blood`, and what goes through the stream in `protocol.blood`. `samples` gets the mock, and a contract with a test that the mock keeps it. `protocol_tests.blood` fails at first and says which hash belongs in it.
 2. **`client/PLACE/NAME`:** `State`, `Msg`, `on` and `draw` as in any part. `commands.blood` has the `Command`s with a `contribution()` for each, and what else it lists, such as a `pane()`. A feature also changes its state in `run`, for a command, and in `update`, where it sends its requests after each message. Test what it decides in `update_tests.blood`, without a window, on the mock. `./b test apps/APP/client/PLACE/NAME apps/APP/protocol/NAME` runs these tests and those of step 1.
 3. **`server/NAME` and `client/connection/NAME`:** the worker, and the layer that asks it. A live test runs the contract through both: `./b test apps/APP/server/NAME --live`.
-4. **The window:** the package in `apps/APP/client/package.blood`, and in `features.blood` a field in `Features` and a case in `FeatureMsg`, `FeatureCommand` and whichever else of its enums fits. `./b check` then names each `match` that misses it. It doesn’t notice what is missing in a list or a row of calls, without which the feature compiles and does nothing. In Miso Text they are `feature_commands`, `Features.update` and `take_feature_message`. `./b style` names the commands that are missing there, and each function of the feature that asks a server or has to do with `contributions`. Look yourself for whatever else it gives the window, such as something to keep for the next start.
+4. **The window:** the package in `apps/APP/client/package.blood`, and in `features.blood` a field in `Features` and a case in `FeatureMsg`, `FeatureCommand` and whichever else of its enums fits. `./b check` then names each `match` that misses it. It doesn’t notice what is missing in a list or a row of calls, without which the feature compiles and does nothing. In Miso Text they are `feature_commands`, `Features.update` and `take_feature_message`. `./b style` names the commands that are missing there, and each function of the feature that asks a server or has to do with `feature_api`. Look yourself for whatever else it gives the window, such as something to keep for the next start.
 5. **The server and the mock:** the service in `FeatureServices`, which `Features.update` and `take_feature_message` need. `./b check` then names each place that has to provide it: `apps/text/main.blood`, once for the samples and once for the real app, and the tests that open a whole window. The mock’s world is in `apps/text/samples.blood`. The real one needs its channel, its task and its program in `main.blood`, where the programs go by their place in a list, a `Role` in `apps/text/server/main.blood`, and the packages in the `package.blood` beside both.
 6. **In the whole window:** `apps/APP/client/tests/NAME_tests.blood`, for the keyboard, the menus and what the window does for it. Then try it with `./b APP --samples`, and with its real server on a folder that you made for this, as “Without a window” in [TOOLS.md](TOOLS.md) shows. If it has a look of its own, add a `Picture` in `apps/text/pictures.blood`.
 7. **The words:** its name under “Find it” on this page, its service and its process in [SERVICES.md](SERVICES.md), and a line in the changelog of the app.
