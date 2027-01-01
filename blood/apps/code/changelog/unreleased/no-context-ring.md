@@ -1,0 +1,1 @@
+- The small ring beside the send button, which showed how full the context of the model is, is gone, and so is its menu. To sum up a chat and go on with the summary, write `/compact`, which works with Claude Code, Codex, OpenCode, Antigravity and Grok.

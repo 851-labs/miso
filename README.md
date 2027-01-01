@@ -20,6 +20,22 @@ cd miso/blood
 
 [docs/TOOLS.md](blood/docs/TOOLS.md) has the other commands. `./b pixelbook` shows the controls that the apps are made of.
 
+## Find your way around
+
+Start with [Blocks](blood/apps/blocks/) for a complete window in a few files. For a feature that runs across processes, follow Find in Project from the [search panel](blood/apps/text/client/sidebar/search/) through its [service](blood/apps/text/protocol/search/service.blood) and [connection](blood/apps/text/client/connection/search/) to the [search worker](blood/apps/text/server/search/).
+
+- [Structure](blood/docs/STRUCTURE.md) explains where a change belongs in each app.
+- [Shared packages](blood/pkg/README.md) lists controls, file operations and other building blocks by task.
+- [Services](blood/docs/SERVICES.md) follows a setting from a window to disk and shows how to test it in memory.
+
+From `blood/`, start with the file you have open or the behavior you want to change.
+
+```sh
+./b tree pkg/settings/settings.blood --deps
+./b tree pkg/settings --effects Settings.set
+./b test pkg/settings
+```
+
 ## License
 
 [MIT](LICENSE) © 2026 851 Labs
