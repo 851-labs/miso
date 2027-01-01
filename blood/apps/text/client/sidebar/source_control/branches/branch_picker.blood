@@ -1,0 +1,277 @@
+/// The list of branches over the window: to switch to one, to make one, and to rename or delete one.
+namespace miso_text.client.sidebar.source_control
+
+/// What the list was opened for.
+@derive(Eq) enum PickerPurpose {
+    Switch
+    /// Chooses where a new branch begins, and after that `Name` asks what it is called.
+    CreateFrom
+    Name { start: miso_text.protocol.source_control.BranchName }
+    /// The branch that is checked out.
+    Rename
+    Delete
+}
+struct BranchPicker {
+    palette: kit.CommandPalette = kit.CommandPalette.presorted()
+    purpose: PickerPurpose = .Switch
+    root: str = ""
+    /// As of the last response. They stay until the new ones come.
+    list: Option<miso_text.protocol.source_control.BranchList> = .None
+    /// Why the last request had no answer, or "".
+    error: str = ""
+    needs_list: bool = false
+    request_id: Option<core.RequestId> = .None
+    items: Vec<kit.CommandPaletteItem> = []
+}
+/// More rows than this of each kind are no help. Typing another letter is quicker.
+priv const MAX_ROWS: u64 = 100
+priv const NEW_NAME_ID: str = "new"
+priv const BRANCH_SECTION: str = "Branches"
+priv const REMOTE_SYMBOL: kit.Symbol = .Custom { name: "cloud", width: 16.0 }
+priv const REMOTE_SECTION: str = "Remote Branches"
+
+fn BranchPicker.is_open(b: BranchPicker) -> bool { b.palette.is_open() }
+/// Opens it, or closes it if it is open for the same. `query` is what is in its field first.
+fn BranchPicker.open(
+    mut b: BranchPicker, move purpose: PickerPurpose, root: str, query: str, time: PresentTime, mut cmds: ui.Cmds<Msg>
+) {
+    if b.is_open() && b.purpose == purpose { return b.palette.dismiss(mut cmds) }
+    if b.root != root { b.list = .None }
+    b.root = root.clone()
+    b.purpose = move purpose
+    b.error = ""
+    b.needs_list = true
+    b.filter(query, time)
+    let _ = b.palette.on(.Open { query: query.clone() }, b.items, mut cmds) { move m => .Branches(move m) }
+}
+/// Asks for the branches, and goes once something else lies over the window.
+fn BranchPicker.update(
+    mut b: BranchPicker, now: miso_text.client.window.contributions.WindowInfo, mut cmds: ui.Cmds<Msg>
+) needs { miso_text.protocol.source_control.RepositoryReader } {
+    if b.is_open() && (b.root != now.root || !now.can_use_editor) { b.palette.dismiss(mut cmds) }
+    if std.mem.replace(mut b.needs_list, false) && b.is_open() {
+        b.request_id = .Some(miso_text.protocol.source_control.RepositoryReader.read_branches(b.root))
+    }
+}
+/// Takes the branches. Returns whether they were for the list.
+fn BranchPicker.on_response(
+    mut b: BranchPicker, heard: miso_text.protocol.source_control.Response, time: PresentTime
+) -> bool {
+    if b.request_id != .Some(heard.request_id) { return false }
+    b.request_id = .None
+    match heard.event {
+        .Branches(list) => b.list = .Some(list.clone())
+        .Failed(reason) => b.error = error_text(reason)
+        .NoGit => b.error = write_error_text(.NoGit)
+        .NoRepository | .Status(_) | .Versions { .. } | .Commits(_) | .CommitFiles { .. } | .LastMessage(_)
+        | .WriteDone | .WriteFailed(_) => b.error = write_error_text(.NoRepository)
+    }
+    if b.is_open() {
+        b.filter(b.palette.query(), time)
+        b.palette.items_changed(b.items)
+    }
+    true
+}
+/// Returns what the person wants done with a branch.
+fn BranchPicker.on(
+    mut b: BranchPicker, move m: kit.CommandPaletteMsg, time: PresentTime, mut cmds: ui.Cmds<Msg>
+) -> Option<miso_text.protocol.source_control.BranchChange> {
+    if m is .Query { text, .. } { b.filter(text, time) }
+    let name = name_from(b.palette.query())
+    let id = b.palette.on(move m, b.items, mut cmds) { move m => .Branches(move m) }?
+    let list = b.list.clone()?
+    if id == NEW_NAME_ID {
+        return match b.purpose {
+            .Switch => .Some(.Create { name, start: .None })
+            .Name { start } => .Some(.Create { name, start: .Some(start.clone()) })
+            .Rename => .Some(.Rename { old: list.current.clone()?, new: name })
+            .CreateFrom | .Delete => .None
+        }
+    }
+    let chosen = list.branches.find({ one => row_id_of(one.name) == id })?.name.clone()
+    match b.purpose {
+        .Switch => .Some(.Switch(chosen))
+        .CreateFrom => {
+            let root = b.root.clone()
+            b.open(.Name { start: chosen }, root, "", time, mut cmds)
+            .None
+        }
+        .Delete => .Some(.Delete { name: chosen.name, confirmed_commit: .None })
+        .Name { .. } | .Rename => .None
+    }
+}
+/// Git allows no space in a name, and a person types one between two words.
+priv fn name_from(typed: str) -> str { std.text.join(std.text.split_whitespace(typed), "-") }
+priv fn row_id_of(name: miso_text.protocol.source_control.BranchName) -> str {
+    if name.remote is .Some(remote) { "remote:$remote:${name.name}" } else { "local:${name.name}" }
+}
+
+/// Makes the rows for what was typed.
+priv fn BranchPicker.filter(mut b: BranchPicker, typed: str, time: PresentTime) {
+    b.items = []
+    let list = b.list.clone() ?? return
+    let name = name_from(typed)
+    match b.purpose {
+        .Switch => {
+            // The one that follows it is there already.
+            let followed = std.BTreeSet.new<str>()
+            for one in list.branches {
+                if one.name.remote is .None && one.upstream is .Some(upstream) { followed.insert(upstream.clone()) }
+            }
+            b.add_branches(list, typed, time, { one =>
+                one.name.remote is .None || !followed.contains(one.name.title())
+            })
+            if !name.is_empty() && !list.branches.any({ one => one.name.title() == name }) {
+                b.add_name_row("Create Branch “$name”")
+            }
+        }
+        .CreateFrom => b.add_branches(list, typed, time, { _ => true })
+        .Delete => b.add_branches(list, typed, time, { one =>
+            one.name.remote is .None && list.current != .Some(one.name.name.clone())
+        })
+        .Name { start } => if !name.is_empty() { b.add_name_row("Create Branch “$name” from “${start.title()}”") }
+        .Rename => if list.current is .Some(old) && !name.is_empty() && name != old {
+            b.add_name_row("Rename “$old” to “$name”")
+        }
+    }
+}
+priv fn BranchPicker.add_name_row(mut b: BranchPicker, title: str) {
+    let symbol: kit.Symbol = if b.purpose is .Rename { .Pencil } else { .Plus }
+    b.items.push(kit.CommandPaletteItem { id: NEW_NAME_ID, title: title.clone(), symbol })
+}
+/// Those with all typed words in their names: first the one that is called like that, then those that begin so, and
+/// of each the ones with the newest commits.
+priv fn BranchPicker.add_branches(
+    mut b: BranchPicker, list: miso_text.protocol.source_control.BranchList, typed: str, time: PresentTime
+    is_offered: (miso_text.protocol.source_control.Branch) -> bool
+) {
+    let words = std.text.split_whitespace(std.text.lower(typed))
+    let whole = std.text.join(words, " ")
+    for is_remote in [false, true] {
+        let ranks: Vec<Vec<kit.CommandPaletteItem>> = [[], [], []]
+        for one in list.branches {
+            if one.name.remote.is_some() != is_remote || !is_offered(one) { continue }
+            let title = std.text.lower(one.name.title())
+            if !words.all({ word => title.contains(word) }) { continue }
+            let short = std.text.lower(one.name.name)
+            let rank: u64 = if title == whole || short == whole { 0 } else if title.starts_with(whole)
+                || short.starts_with(whole) { 1 } else { 2 }
+            if ranks[rank].len() < MAX_ROWS { ranks[rank].push(branch_item(one, list.current, time)) }
+        }
+        let count = 0u64
+        for rank in ranks {
+            for item in rank {
+                if count == MAX_ROWS { break }
+                b.items.push(item.clone())
+                count += 1
+            }
+        }
+    }
+}
+priv fn branch_item(
+    one: miso_text.protocol.source_control.Branch, current: Option<str>, time: PresentTime
+) -> kit.CommandPaletteItem {
+    let is_remote = one.name.remote is .Some(_)
+    let is_current = !is_remote && current == .Some(one.name.name.clone())
+    let hints: Vec<str> = []
+    if one.worktree is .Some(_) { hints.push("In another worktree") }
+    if one.is_upstream_gone { hints.push("Gone from the remote") }
+    hints.push(time.age(one.time_s))
+    kit.CommandPaletteItem {
+        id: row_id_of(one.name), title: one.name.title(), hint: std.text.join(hints, " · ")
+        symbol: if is_current { .Checkmark } else if is_remote { REMOTE_SYMBOL } else { .ArrowTriangleBranch }
+        section: if is_remote { REMOTE_SECTION } else { BRANCH_SECTION }
+    }
+}
+
+priv fn BranchPicker.labels(b: BranchPicker) -> kit.CommandPaletteStyle {
+    let (prompt, nothing): (str, str) = match b.purpose {
+        .Switch => ("Switch to a branch or create one", "No branches yet")
+        .CreateFrom => ("Choose where the new branch begins", "No matching branches")
+        .Name { start } => ("Name of the new branch from “${start.title()}”", "Type a name for the branch")
+        .Rename => ("New name of the branch", "Type another name")
+        .Delete => ("Choose a branch to delete", "No other branches")
+    }
+    let is_detached = b.purpose is .Rename && b.list is .Some(list) && list.current is .None
+    kit.CommandPaletteStyle {
+        prompt, label: "Branches"
+        empty_text: if b.list is .None && b.error.is_empty() { "Reading the branches…" } else if b.list is .None {
+            b.error.clone()
+        } else if is_detached { "No branch is checked out" } else if b.purpose is .CreateFrom | .Delete
+            && !b.palette.query().is_empty() { "No matching branches" } else { nothing }
+    }
+}
+fn BranchPicker.draw(b: BranchPicker, p: kit.Palette, mut v: ui.View<Msg>) {
+    let size = ui.Size { w: v.width(), h: v.height() }
+    kit.command_palette(mut v, "branches", b.palette, b.items, b.labels(), size, p) { move m => .Branches(move m) }
+}
+/// What there is to choose from. For tests of the window.
+pub fn State.offered_branches(s: State) -> Vec<str> { [i.title.clone() for i in s.branch_picker.items] }
+
+/// A branch with commits that would be lost with it, for a question before it is deleted.
+struct UnmergedBranch { root: str, name: str, commit: str, text: str }
+/// Git may have deleted nothing, because something would be lost. Then the person is asked.
+priv fn unmerged_branch(
+    body: miso_text.protocol.source_control.RequestBody, event: miso_text.protocol.source_control.Event
+) -> Option<UnmergedBranch> {
+    let .ChangeBranch { root, change: .Delete { name, .. } } = body else { return .None }
+    let .WriteFailed(.Branch(reason)) = event else { return .None }
+    let .NotMerged { commit, .. } = reason else { return .None }
+    .Some(UnmergedBranch {
+        root: root.clone(), name: name.clone(), commit: commit.clone(), text: branch_error_text(reason)
+    })
+}
+/// Something was done with a branch of this project, or not. Returns whether the person will be asked about it.
+fn State.on_branch_write(
+    mut s: State, body: miso_text.protocol.source_control.RequestBody, event: miso_text.protocol.source_control.Event
+) -> bool {
+    if body.root() != s.page.root { return false }
+    if unmerged_branch(body, event) is .Some(b) {
+        s.unmerged_branch = .Some(b)
+        return true
+    }
+    let current: Option<str> = if s.branch is .Some(b) { .Some(b.name.clone()) } else { .None }
+    // Git is asked about the rest of it.
+    if event is .WriteDone && new_branch_name(body, current) is .Some(name) && current != .Some(name.clone()) {
+        s.branch = .Some(miso_text.protocol.project.Branch { name })
+    }
+    false
+}
+fn delete_alert(b: UnmergedBranch) -> ui.Alert<Msg> {
+    // Answered late: "An answer about another project changes nothing"
+    let a = ui.Alert.new<Msg>(
+        "Do you want to delete “${b.name}” with commits that aren’t merged?", "${b.text}\n\nGit can’t undo this."
+    )
+    a.button("Delete Branch", .Destructive, .DeleteBranchConfirmed {
+        root: b.root.clone(), name: b.name.clone(), commit: b.commit.clone()
+    })
+    a.cancel("Cancel")
+    a
+}
+/// The branch that is being checked out, or "".
+fn ChangesPage.next_branch(page: ChangesPage) -> str {
+    let bodies = [w.body.clone() for w in page.running_writes]
+    bodies.append_cloned(page.queued_writes)
+    for body in bodies {
+        let .ChangeBranch { root, change } = body else { continue }
+        if root != page.root { continue }
+        match change {
+            .Switch(name) => return name.name.clone()
+            .Create { name, .. } => return name.clone()
+            .Rename { .. } | .Delete { .. } => ()
+        }
+    }
+    ""
+}
+/// What the current branch is called after this, if it is another one then.
+priv fn new_branch_name(
+    body: miso_text.protocol.source_control.RequestBody, current: Option<str>
+) -> Option<str> {
+    let .ChangeBranch { change, .. } = body else { return .None }
+    match change {
+        .Switch(name) => .Some(name.name.clone())
+        .Create { name, .. } => .Some(name.clone())
+        .Rename { old, new } => if current == .Some(old.clone()) { .Some(new.clone()) } else { .None }
+        .Delete { .. } => .None
+    }
+}
