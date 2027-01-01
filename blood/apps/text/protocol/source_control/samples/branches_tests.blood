@@ -1,0 +1,119 @@
+namespace miso_text.protocol.source_control.samples
+
+/// A repository with these files on its only branch "main", the branch "other" with one more commit "Other", and what
+/// is on the disk. Then the steps, and what there is to say after them: each failure, the status, and the branches.
+pub struct BranchCase {
+    pub disk: Vec<(str, str)>
+    pub steps: Vec<miso_text.protocol.source_control.BranchChange>
+    pub expected: str
+}
+pub const MAIN_FILES: [(str, str); 3] = [("a", "1\n"), ("b", "1\n"), ("gone", "1\n")]
+pub const OTHER_FILES: [(str, str); 3] = [("a", "2\n"), ("b", "1\n"), ("new", "1\n")]
+pub fn branch_cases() -> Vec<BranchCase> {
+    let clean = MAIN_FILES.to_vec()
+    let other = miso_text.protocol.source_control.BranchName { name: "other" }
+    let nowhere = miso_text.protocol.source_control.BranchName { name: "nowhere" }
+    [
+        BranchCase { disk: clean.clone(), steps: [.Switch(other.clone())], expected: "other; main, other*" }
+        // What both have is carried along.
+        BranchCase {
+            disk: [("a", "1\n"), ("b", "mine\n"), ("gone", "1\n"), ("mine", "1\n")], steps: [.Switch(other.clone())]
+            expected: "other, .M b, .? mine; main, other*"
+        }
+        BranchCase {
+            disk: [("a", "mine\n"), ("b", "1\n"), ("gone", "1\n"), ("new", "mine\n")]
+            steps: [.Switch(other.clone()), .Create { name: "n", start: .Some(other.clone()) }]
+            expected: "overwrites a, new; overwrites a, new; main, .M a, .? new; main*, other"
+        }
+        BranchCase {
+            disk: [("a", "mine\n"), ("b", "1\n"), ("gone", "1\n")]
+            steps: [
+                .Create { name: "n", start: .None }, .Create { name: "main", start: .None }
+                .Create { name: "a b", start: .None }, .Create { name: "-d", start: .None }, .Switch(nowhere.clone())
+                .Create { name: "m", start: .Some(nowhere) }
+            ]
+            expected: "taken main; invalid a b; invalid -d; gone nowhere; gone nowhere; n, .M a; main, n*, other"
+        }
+        BranchCase {
+            disk: clean.clone()
+            steps: [
+                .Rename { old: "main", new: "x/y" }, .Rename { old: "other", new: "x/y" }
+                .Rename { old: "other", new: "z" }, .Rename { old: "other", new: "w" }
+            ]
+            expected: "taken x/y; gone other; x/y; x/y*, z"
+        }
+        BranchCase {
+            disk: clean
+            steps: [
+                .Create { name: "same", start: .None }, .Delete { name: "same", confirmed_commit: .None }
+                .Delete { name: "main", confirmed_commit: .None }, .Delete { name: "main", confirmed_commit: .None }
+                .Delete { name: "other", confirmed_commit: .Some("12ab") }, .Create { name: "b", start: .Some(other) }
+                .Delete { name: "other", confirmed_commit: .None }
+            ]
+            expected: "current; gone main; not merged Other; b; b*, same"
+        }
+    ]
+}
+/// Takes the steps without waiting for one before the next. `wait` gives the response to a request.
+pub fn run_branch_steps(
+    root: str, steps: Vec<miso_text.protocol.source_control.BranchChange>
+    wait: core.RequestId -> miso_text.protocol.source_control.Event
+) -> str needs {
+    miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryWriter
+} {
+    let requests = [miso_text.protocol.source_control.RepositoryWriter.change_branch(root, step) for step in steps]
+    let out: Vec<str> = []
+    for request_id in requests {
+        if wait(request_id) is .WriteFailed(reason) { out.push(describe_branch_error(reason)) }
+    }
+    out.push(describe_status(wait(miso_text.protocol.source_control.RepositoryReader.read_status(root))))
+    out.push(describe_branches(wait(miso_text.protocol.source_control.RepositoryReader.read_branches(root))))
+    std.text.join(out, "; ")
+}
+priv fn describe_branch_error(reason: miso_text.protocol.source_control.WriteError) -> str {
+    let .Branch(error) = reason else { return "$reason" }
+    match error {
+        .WouldOverwrite(files) => "overwrites ${std.text.join(files, ", ")}"
+        .NameTaken(name) => "taken $name", .InvalidName(name) => "invalid $name", .Gone(name) => "gone $name"
+        .IsCurrent => "current", .NotMerged { subjects, .. } => "not merged ${std.text.join(subjects, ", ")}"
+        .CommitsWithoutBranch(_) | .InOtherWorktree(_) | .OperationRunning(_) | .NameBlocked { .. }
+        | .HookFailed(_) | .SharesFile { .. } => "$error"
+    }
+}
+/// The branches by their names, and a star after the current one.
+pub fn describe_branches(event: miso_text.protocol.source_control.Event) -> str {
+    let .Branches(list) = event else { return describe_status(event) }
+    let out: Vec<str> = []
+    for b in list.branches {
+        let is_current = b.name.remote is .None && list.current == .Some(b.name.name.clone())
+        out.push("${b.name.title()}${if is_current { "*" } else { "" }}")
+    }
+    out.sort()
+    if list.has_more { out.push("more") }
+    std.text.join(out, ", ")
+}
+
+test "the in-memory repository matches Git on branch changes" {
+    for c in branch_cases() {
+        let w = RepositoryWorld.new(MAIN_FILES)
+        w.add_branch("other", "Other", OTHER_FILES)
+        w.disk = tree(c.disk)
+        let held = std.sync.Mutex.new(move w)
+        let seen: Vec<miso_text.protocol.source_control.Response> = []
+        let said = provide { InMemoryRepository(held) } {
+            run_branch_steps("/p", c.steps, { request_id => take_response(request_id, mut seen) })
+        }
+        let _ = std.sync.Mutex.into_inner(move held)
+        std.r#test.assert_eq_str("after", said, c.expected)
+    }
+}
+test "the in-memory repository tracks a remote branch after switching to it" {
+    let w = RepositoryWorld.new(MAIN_FILES)
+    w.add_branch("origin/other", "Other", OTHER_FILES, 9)
+    let remote = w.branches[0].name.clone()
+    assert remote.remote == .Some("origin")
+    assert w.write(.ChangeBranch { root: "/p", change: .Switch(remote) }) is .WriteDone
+    assert describe_branches(.Branches(w.branch_list())) == "main, origin/other, other*"
+    assert w.upstream is .Some(u) && u.name == "origin/other"
+    assert w.write(.Fetch { root: "/p", is_automatic: false }) is .WriteDone
+}

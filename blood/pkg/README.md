@@ -11,7 +11,7 @@ Start with the change you want to make. For a list of packages with their own de
 | Mark a changed line | [diff.compare](diff/compare/) finds changes. [editor](editor/changes.blood) puts marks beside lines. [diff](diff/) shows a patch and lets the reader pick lines. |
 | Format a label, count or date | [text.format](text/format/) formats values without loading the Markdown or syntax parsers. |
 | Interpret a local file link or media type | [fs.paths](fs/paths/) resolves the spelling of a path or local link without opening files. [fs.names](fs/names/) handles ordering, ignored names and media extensions. |
-| Find, copy or watch files | [fs.names](fs/names/) ranks names. [fs.disk](fs/disk/) does the work on disk. [fs.clipboard](fs/clipboard/) describes a clipboard operation. [fs.private](fs/private/) protects the app’s own files. |
+| Find, copy or watch files | [fs.names](fs/names/) ranks names. [scan](fs/names/scan/) lists them. [fs.disk](fs/disk/) does the work on disk. [fs.clipboard](fs/clipboard/) describes a clipboard operation and [macos](fs/clipboard/macos/) uses the pasteboard. [fs.private](fs/private/) protects the app’s own files. |
 | Read a repository | [git](git/) owns the rules for invoking Git. The app decides what to do with the result. |
 
 ## Windows and controls
@@ -20,8 +20,8 @@ Start with the change you want to make. For a list of packages with their own de
 | --- | --- |
 | Draw a control or choose its color | [Kit](kit/README.md) links controls to their tests and examples. For a glyph use [icons](icons/), for a plot use [charts](charts/). |
 | Add a preference | Each app owns its catalog. The [settings](settings/) model stores choices, [appearance](settings/appearance/) defines the shared ones, [files](settings/files/) handles persistence and the [window](settings/window/) draws the pages, [rows](settings/window/rows.blood) and [icons](settings/window/page_icons.blood). |
-| Embed a web page or play a video | [web_view](web_view/) and [video](video/) describe what a window shows. Their `live` children connect to macOS from the window loop. |
-| Tell the user about a new release | [updates](updates/) defines the service. Its [notice](updates/notice/) draws the prompt. |
+| Embed a web page or play a video | [web_view](web_view/) and [video](video/) describe what a window shows. The window loop uses [WebKit](web_view/webkit/) and [AVFoundation](video/avfoundation/). |
+| Tell the user about a new release | [updates](updates/) decides when to check. [macos](updates/macos/) downloads and verifies releases. [notice](updates/notice/) draws the prompt. |
 | Inspect a running app | [dev_tools](dev_tools/) provides the frame display, pictures and scripted input. Repository commands live in [tools](../tools/). |
 | Change the engine or a native type layout | [ui](ui/) and [abi](abi/) follow Blood. Read the [engine notes](../docs/ENGINE.md) before editing either. |
 
@@ -30,9 +30,9 @@ Start with the change you want to make. For a list of packages with their own de
 | Change | Start here |
 | --- | --- |
 | Read terminal escape sequences or draw a cursor | [terminal](terminal/) owns the parser and screen. [terminal.view](terminal/view/) handles drawing and input. |
-| Run a terminal program | [shell](shell/) defines commands and events. [live](shell/live/) starts programs. Use [Text’s shell connection](../apps/text/client/connection/shells/) for shells owned by the app or [sessions](shell/sessions/) with [client](shell/client/) and [server](shell/server/) for sessions that outlive a window. The app chooses the lifetime. |
+| Run a terminal program | [shell](shell/) defines commands and events. [processes](shell/processes/) starts programs. Use [Text’s shell connection](../apps/text/client/connection/shells/) for shells owned by the app or [sessions](shell/sessions/) with [client](shell/client/) and [server](shell/server/) for sessions that outlive a window. The app chooses the lifetime. |
 | Send work off the window thread | [worker](worker/) owns the queue, [worker.ipc](worker/ipc/) carries jobs and events between processes, and [worker.window_wake](worker/window_wake/) wakes the window. Use [worker.daemon](worker/daemon/) for servers that outlive their client. [core](core/) holds the request numbers shared by services. |
-| Exercise a service | Look beside its implementation for tests and in its `samples` for made-up layers. Put [testing](testing/) helpers and [wire checks](testing/wire/) in `test_deps`. |
+| Exercise a service | Find implementations with `./b tree pkg/settings --effects SettingsWriter`. See [Services](../docs/SERVICES.md) for in-memory layers, scripts and shared tests. Put [testing](testing/) helpers and [wire checks](testing/wire/) in `test_deps`. |
 
 ## Before adding a package
 

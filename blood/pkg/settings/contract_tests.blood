@@ -1,0 +1,75 @@
+/// Both implementations run the same sequence. Only the disk worker needs time to answer.
+namespace settings
+
+/// One dispatch may contain any number of answers. Keep the whole last batch so extra answers fail the test.
+priv fn receive_updates(count: u64, wait: () -> () from { wait }) -> Vec<Update> needs { SettingsFeed } {
+    let updates: Vec<Update> = []
+    // The worker may still have wakeups from answers we have already seen.
+    for _ in 0..16 {
+        for update in move SettingsFeed.take_updates() { updates.push(move update) }
+        if updates.len() >= count { break }
+        wait()
+    }
+    move updates
+}
+
+priv fn change_value(location: Location, key: str, move to: Option<Value>) -> core.RequestId needs { SettingsWriter } {
+    SettingsWriter.change_values(location, [Change { key: key.clone(), new_value: move to }])
+}
+
+priv fn answer(id: core.RequestId, location: Location, move event: Event) -> Update {
+    Update { request_id: .Some(id), location: location.clone(), event: move event }
+}
+
+/// Start with an empty project and user folder. The owner supplies the wait for a worker wakeup.
+pub fn assert_files_contract(root: str, wait: () -> () from { wait }) needs { SettingsWriter, SettingsFeed } {
+    let project: Location = .Project(root.clone())
+    SettingsFeed.watch_project(.Some(root.clone()))
+    assert receive_updates(3) { => wait() } == [
+        Update { location: .User, event: .Text("") }
+        Update { location: .Keys, event: .Text("") }
+        Update { location: project.clone(), event: .Text("") }
+    ]
+
+    let first = change_value(.User, "a", .Some(.Switch(true)))
+    let original = "{\n    \"a\": true\n}\n"
+    assert receive_updates(1) { => wait() } == [answer(first, .User, .Text(original.clone()))]
+
+    // A hand edit can break the file. Neither a stale editor nor a settings control can overwrite it.
+    let broken = "{ // by hand\n"
+    let edit = SettingsWriter.replace_text(.User, broken, original)
+    let stale = SettingsWriter.replace_text(.User, "{}", original)
+    let remove = change_value(.User, "a", .None)
+    assert edit != stale && stale != remove && edit != remove
+    assert receive_updates(3) { => wait() } == [
+        answer(edit, .User, .Text(broken.clone()))
+        answer(stale, .User, .Failed(.ChangedOnDisk))
+        answer(remove, .User, .Failed(.InvalidJson))
+    ]
+
+    // Repair only succeeds if the failed writes left the exact text alone.
+    let repair = SettingsWriter.replace_text(.User, "{}", broken)
+    let set_size = change_value(project, "size", .Some(.Number(2.0)))
+    let reset_size = change_value(project, "size", .None)
+    let keys = change_value(.Keys, "save", .Some(.TextList(["cmd+s"])))
+    let shortcuts = "{\n    \"save\": [\"cmd+s\"]\n}\n"
+    assert receive_updates(4) { => wait() } == [
+        answer(repair, .User, .Text("{}"))
+        answer(set_size, project, .Text("{\n    \"size\": 2\n}\n"))
+        answer(reset_size, project, .Text("{\n}\n"))
+        answer(keys, .Keys, .Text(shortcuts.clone()))
+    ]
+
+    SettingsFeed.watch_project(.None)
+    assert receive_updates(2) { => wait() } == [
+        Update { location: .User, event: .Text("{}") }
+        Update { location: .Keys, event: .Text(shortcuts.clone()) }
+    ]
+    assert SettingsFeed.take_updates().is_empty()
+}
+
+test "settings in memory keep the file contract" {
+    let held = std.sync.Mutex.new(SettingsWorld.new())
+    provide { InMemorySettingsFiles(held) } { assert_files_contract("/p") { => () } }
+    let _ = std.sync.Mutex.into_inner(move held)
+}

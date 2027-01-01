@@ -2,28 +2,29 @@
 namespace settings.files
 
 /// Waits for the next thing the service says about `location`.
-priv fn next(location: settings.Location) -> str needs { settings.SettingsFiles, worker.WakeSignal } {
+priv fn next(location: settings.Location) -> Option<settings.Event> needs { settings.SettingsFeed, worker.WakeSignal } {
     for _ in 0..400 {
-        for update in settings.SettingsFiles.take_updates() {
-            if update.location == location { return "${update.event}" }
+        for update in settings.SettingsFeed.take_updates() {
+            if update.location == location { return .Some(update.event.clone()) }
         }
         worker.WakeSignal.wait()
     }
-    "nothing"
+    .None
 }
 priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "nothing" }
 priv fn write(path: str, words: str) needs { std.sys.Fs } {
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/") ?? return
     std.sys.Fs.write(path, std.bytes.of_str(words)) ?? return
 }
-priv fn text(words: str) -> str { "${settings.Event.Text(words.clone())}" }
-priv fn turn_on(location: settings.Location, key: str) -> str needs { settings.SettingsFiles, worker.WakeSignal } {
+priv fn turn_on(
+    location: settings.Location, key: str
+) -> Option<settings.Event> needs { settings.SettingsWriter, settings.SettingsFeed, worker.WakeSignal } {
     let changes: Vec<settings.Change> = [settings.Change { key: key.clone(), new_value: .Some(.Switch(true)) }]
-    let _ = settings.SettingsFiles.change_values(location, changes)
+    let _ = settings.SettingsWriter.change_values(location, changes)
     next(location)
 }
 
-@tag("live") test "the live layer of settings keeps the contract" {
+@tag("live") test "the settings worker keeps the file contract on disk" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake
         fs.disk.Native, fs.disk.MacFileCalls, fs.disk.MacWatchCalls(
@@ -35,15 +36,14 @@ priv fn turn_on(location: settings.Location, key: str) -> str needs { settings.S
         let top = std.sys.Fs.resolve(dir.path())?
         std.sys.Fs.make_dir_all("$top/project")?
         let (client_end, worker_end) = open_channel()
-        let told = scope {
+        scope {
             let serving = fork { run_worker(worker_end, "$top/app") }
             defer std.tasks.Task.cancel(move serving)
             provide { NativeSettingsFiles(SettingsClient.new(client_end)) } {
-                settings.samples.settings_story("$top/project") { => worker.WakeSignal.wait() }
+                settings.assert_files_contract("$top/project") { => worker.WakeSignal.wait() }
             }
         }
         client_end.close(move worker_end)
-        for i in 0..told.len() { assert told[i] == settings.samples.SETTINGS_STORY[i] }
         assert std.sys.Fs.stat("$top/app/settings.json")?.mode & 0x3f == 0
         assert std.sys.Fs.list("$top/project/.miso")?.len() == 1
     }
@@ -74,27 +74,29 @@ priv fn turn_on(location: settings.Location, key: str) -> str needs { settings.S
             let serving = fork { run_worker(worker_end, "$top/app") }
             defer std.tasks.Task.cancel(move serving)
             provide { NativeSettingsFiles(SettingsClient.new(client_end)) } {
-                settings.SettingsFiles.watch_project(.Some("$top/one"))
-                assert next(.User) == text("{}")
-                assert turn_on(.User, "a") == text("{\n    \"a\": true\n}")
+                settings.SettingsFeed.watch_project(.Some("$top/one"))
+                assert next(.User) == .Some(.Text("{}"))
+                assert turn_on(.User, "a") == .Some(.Text("{\n    \"a\": true\n}"))
                 assert read("$top/dots/mine.json") == "{\n    \"a\": true\n}"
                 assert (std.sys.Fs.read_link("$top/app/settings.json") ?? "") == "$top/dots/mine.json"
                 write("$top/dots/mine.json", "{ // by hand\n}")
-                assert next(.User) == text("{ // by hand\n}")
+                assert next(.User) == .Some(.Text("{ // by hand\n}"))
                 // The folder comes only now.
-                                write("$top/one/.miso/settings.json", "{ \"b\": 1 }")
+                write("$top/one/.miso/settings.json", "{ \"b\": 1 }")
                 let heard = next(one)
                 // The watch can see the file before its text.
-                assert heard == text("{ \"b\": 1 }") || heard == text("") && next(one) == text("{ \"b\": 1 }")
-                assert turn_on(.Keys, "a").contains("Unreadable")
+                let written: Option<settings.Event> = .Some(.Text("{ \"b\": 1 }"))
+                assert heard == written || heard == .Some(.Text("")) && next(one) == written
+                assert turn_on(.Keys, "a") == .Some(.Failed(.Unreadable))
                 assert (std.sys.Fs.read("$top/app/keys.json") ?? []).len() == 2
-                let _ = settings.SettingsFiles.replace_text(.Keys, "{}", "")
-                assert next(.Keys).contains("Unreadable")
+                let _ = settings.SettingsWriter.replace_text(.Keys, "{}", "")
+                assert next(.Keys) == .Some(.Failed(.Unreadable))
                 assert (std.sys.Fs.read("$top/app/keys.json") ?? []).len() == 2
-                settings.SettingsFiles.watch_project(.Some("$top/two"))
-                assert next(two).contains("Unreadable") && turn_on(two, "a").contains("Unreadable")
+                settings.SettingsFeed.watch_project(.Some("$top/two"))
+                assert next(two) == .Some(.Failed(.Unreadable))
+                assert turn_on(two, "a") == .Some(.Failed(.Unreadable))
                 assert read("$top/dots/mine.json") == "{ // by hand\n}"
-                assert turn_on(.Project("$top/three"), "a").contains("CannotSave")
+                assert turn_on(.Project("$top/three"), "a") == .Some(.Failed(.CannotSave))
                 assert read("$top/dots/settings.json") == "nothing"
             }
         }
@@ -105,11 +107,11 @@ priv fn turn_on(location: settings.Location, key: str) -> str needs { settings.S
 @tag("live") test "a change that finds no room is answered at once, and the project to follow waits" {
     let (client_end, worker_end) = open_channel()
     provide { std.sys.Host, NativeSettingsFiles(SettingsClient.new(client_end)) } {
-        for _ in 0..worker.MAX_QUEUED_JOBS { let _ = settings.SettingsFiles.change_values(.User, []) }
-        assert settings.SettingsFiles.take_updates().is_empty()
-        for name in ["/one", "/two"] { settings.SettingsFiles.watch_project(.Some(name.clone())) }
-        let late = settings.SettingsFiles.replace_text(.Keys, "{}", "")
-        let heard = settings.SettingsFiles.take_updates()
+        for _ in 0..worker.MAX_QUEUED_JOBS { let _ = settings.SettingsWriter.change_values(.User, []) }
+        assert settings.SettingsFeed.take_updates().is_empty()
+        for name in ["/one", "/two"] { settings.SettingsFeed.watch_project(.Some(name.clone())) }
+        let late = settings.SettingsWriter.replace_text(.Keys, "{}", "")
+        let heard = settings.SettingsFeed.take_updates()
         assert heard.len() == 1 && heard[0].request_id == .Some(late)
         assert heard[0].location == .Keys && heard[0].event == .Failed(.QueueFull)
         // Nobody has saved the others yet, and whoever quits has to know.

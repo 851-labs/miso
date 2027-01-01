@@ -1,69 +1,95 @@
 # Services
 
-A screen asks for things in the words of the app: open this folder, copy these files, start an agent. A **service** lists what can be asked and what can come back. A **layer** does it. The compiler knows which services a function uses, because its `needs` row names them, and refuses a call that nobody provided a layer for.
+A page that changes a setting needs permission to write. If it could also take the replies, it could accidentally consume another page’s answer. Blood lets us give it just the write operations and check that choice at compile time.
 
-A package’s name is its path, so `miso_text.protocol.project.ProjectReader` is in `apps/text/protocol/project`, its samples are in `samples` there, and its live layer is in `apps/text/client/connection`, which asks `apps/text/server/project`.
+- A **service** describes a capability in the caller’s words. `SettingsWriter` lets a caller change entries or replace a file’s text.
+- A function’s **`needs`** lists the services it uses, including those required by functions it calls. Follow [`Settings.set`](../pkg/settings/settings.blood) into [`File.change`](../pkg/settings/file.blood). Both need only `SettingsWriter`.
+- A **layer** implements one or more services. `NativeSettingsFiles` handles requests through a worker. `InMemorySettingsFiles` handles them in a test or gallery.
+- **`provide`** chooses the implementation for a block of code. [Miso Text’s main](../apps/text/main.blood) provides a different layer for each way of running the same window. Blood checks that each caller has the services it needs.
 
-## The shape
+## Start with the decision
 
-The loop of a part stays as [STRUCTURE.md](STRUCTURE.md) has it: `State`, `Msg`, `on`, `draw`, `Out`. There are no controllers. In the terms of MVVM, `State` with `on` is the view model, `draw` is the view, and the service is what the view model talks to.
+Can you describe what should happen using just the current state and an input? Write that function first. Pass in a value such as `now_ms` when the decision depends on time. The [update schedule](../pkg/updates/schedule.blood) decides when to check again. The [macOS worker](../pkg/updates/macos/worker.blood) reads the clock, waits, checks for a release and reports the result. A test can cover hours of retries in a few calls.
 
-1. `on` calls the service. The call returns a `core.RequestId` at once, and never waits.
-2. The owner of the part calls the service's `take_messages()` when something may have come, and gives each answer to the part that asked, such as to its `on_response`. A service whose answers are a `Response` or an `Event` has `take_responses()` or `take_events()`.
-3. That part drops an answer whose `RequestId` the state no longer waits for.
-4. An owner that lets a part go calls its `close`, which ends what must not run on, and keeps calling `take_messages()`. Answers that nobody takes stay where they are.
-5. `Out` is only for what the owner alone can do, such as closing the form.
+Use a service when code needs to ask something outside the state it owns. Describe the result, how failures arrive and whether the caller can cancel or replace a request. Keep details such as the worker’s queue, the system clock and the file watcher in the implementation. A screen that asks to save a setting should compile without the disk package.
 
-`draw` has no `needs`, so it can't call a service. That is checked, not agreed.
+## Choose the boundary by caller
 
-To see one whole path, read `apps/text/protocol/project/service.blood` (the contract) and `apps/text/client/connection`.
+Split a service when one caller should be able to do something another caller cannot. Keep operations together when they have the same callers, authority and lifetime. For example, [Miso Text](../apps/text/protocol/project/service.blood) separates reading, writing and moving a file to the Trash. A file listing needs only `ProjectReader`.
 
-## Three layers
-
-| Layer | Where | What it does |
+| Who asks | Capability | Operations |
 |---|---|---|
-| Live | `client/connection` of the app or of a feature, or a `live` beside the service | Turns calls into jobs for a worker, and the answers into the app's events |
-| Mock | `samples` beside the service | A small believable world, for the galleries |
-| Test | `samples` beside the service, or a `_tests` file when only tests use it | Notes each call, and answers what the test says |
+| A settings page or text editor | [`settings.SettingsWriter`](../pkg/settings/service.blood) | `change_values`, `replace_text` |
+| The owner that follows a project and delivers updates | [`settings.SettingsFeed`](../pkg/settings/service.blood) | `watch_project`, `take_updates` |
+| App shutdown | [`settings.files.SettingsFlush`](../pkg/settings/files/worker_client.blood) | `flush` up to a deadline |
 
-Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `SampleWorld.advance_to` in `apps/code/samples` tells it the time, and `take_messages` gives what is due.
+**Share the implementation when callers share a resource.** The [native layer](../pkg/settings/files/worker_client.blood) implements all three services with one client, one queue and one sequence of request IDs. The layer itself needs `std.sys.Clock` to enforce the deadline. A page still needs only the writer. Methods of services implemented by one layer must have distinct names.
 
-A layer can also own its data: it takes it by value, `pub layer SavedNotes(move start: Notes): NoteStore`, and its first line puts it in a lock of its own, `let notes: Mutex<Notes> = std.sync.Mutex.new(move start)`. One such layer can give several services over the same data. That fits an app that never needs the data back. Whoever takes it back or starts again, as galleries and tests do, lends it. The live layers of `miso_text.protocol.project` and `settings` do it. What the app itself asks them, whether an answer is on its way and whether the last saves are done, is a small service of its own beside them, which no window has in its `needs` row: `PendingWork` and `SettingsFlush`.
+The [in-memory layer](../pkg/settings/memory.blood) implements the writer and feed. It has no background work to flush. A test lends the layer a `Mutex<SettingsWorld>` so it can inspect the saved text or simulate an external edit. Each example starts with its own world. When nobody needs the state back, move it into the layer and let the layer own the mutex, as `NativeSettingsFiles` does with its `SettingsClient`.
 
-Services that share a connection or a world have one layer together, such as `miso_text.client.connection.Project` and `miso_text.protocol.project.samples.ProjectMock`. So the place that provides it has one line. Each function still names only the services that it uses. No two services in such a layer can have a function of the same name.
+Read the [settings contract test](../pkg/settings/contract_tests.blood) alongside its [disk counterpart](../pkg/settings/files/live_tests.blood). Both call `assert_files_contract`. The last argument tells the test how to wait for a reply. In memory the answer is already there.
 
-Live and Mock run the same contract, such as `apps/text/protocol/project/samples/contract.blood`. A gallery can't show a flow that the live layer doesn't have.
+## Place the implementation
+
+Start with a file beside the contract. Add a package when a caller can then avoid a dependency, such as native code, or when a program runs separately. See [Shared packages](STRUCTURE.md#shared-packages).
+
+| What to look for | Example |
+|---|---|
+| Operations and their answers | [`pkg/settings/service.blood`](../pkg/settings/service.blood) |
+| An implementation that remembers changes | [`pkg/settings/memory.blood`](../pkg/settings/memory.blood) |
+| A caller that supplies the answers itself | [`shell.ScriptedShell`](../pkg/shell/scripted_shell.blood) records requests and lets the caller push events |
+| A platform or process dependency | [`shell/processes`](../pkg/shell/processes/) starts local programs, [`web_view/webkit`](../pkg/web_view/webkit/) hosts web views |
+| A connection to another program | [`apps/text/client/connection`](../apps/text/client/connection/) talks to [`apps/text/server`](../apps/text/server/) |
+| Examples that need a believable world | [`apps/code/samples`](../apps/code/samples/) lets a gallery advance time and play out a chat |
+
+Name implementations for what they do. Add a second one when a caller needs it. A fake used by one test belongs in the same file as that test. Keep gallery scenarios in `samples`. Install native layers where an app or worker starts and substitutes where a test or sample starts. Keep the choice out of the feature.
+
+## Deliver replies once
+
+The [window loop](STRUCTURE.md) still uses `State`, `Msg`, `on`, `draw` and `Out`. A service call belongs in `on`. A `draw` function has no `needs`. Use `Out` for actions only the owner can take, such as closing a form.
+
+1. For an asynchronous write, return a `core.RequestId` immediately. The caller remembers the ID. Even refusal needs an answer with that ID.
+2. Give one owner responsibility for taking messages and routing each to the interested parts. A worker may wake the loop later. An in-memory implementation can have a reply ready in the same turn. `Settings.select_project` records the selection without calling a service. `Settings.take_updates` starts the latest watch before draining replies. Both delivery paths go through `take_settings_message` in [Code](../apps/code/client/settings/settings.blood) and [Text](../apps/text/client/settings/files.blood).
+3. Check the destination and the request ID before applying a reply. [`File.on_update`](../pkg/settings/file.blood) keeps confirmed disk text for rollback while the newest save owns the error. A change observed on disk can arrive without a request ID.
+4. When a part closes, stop its watches and cancel work that belongs only to it. Keep draining the shared queue so other parts still receive their replies.
+
+## Test the promises
+
+- Test decisions directly with values. Include boundaries such as a deadline, a second edit before the first answer, and a project switch.
+- Run the same contract against implementations that promise the same behavior. Compare typed results, request IDs and state after failure. For example, replacing settings with stale expected text must produce `ChangedOnDisk` and leave the newer file intact. See the [settings contract](../pkg/settings/contract_tests.blood) and [project contract](../apps/text/protocol/project/samples/contract_tests.blood).
+- Keep implementation details in separate tests. A scripted shell can test how a window handles an exit. A test of process termination needs a real process and `@tag("live")`. The tag follows the resources a test uses, regardless of its folder. Run `./b test pkg/settings` for ordinary tests and `./b test pkg/settings --live` for the disk tests.
+
+## Own the lifetime
+
+Give each worker, watcher and child process an owner that knows when it should end. Choose the smallest lifetime that covers its work. A project switch replaces a watch. A terminal in Miso Code can outlive its window, so its server owns the process.
+
+In [Miso Text](../apps/text/main.blood), startup opens the channels, starts each worker with `fork` inside a `scope`, and registers cancellation with `defer`. On quit, it flushes accepted writes while the workers can still answer and reports a missed deadline. It leaves the scope before closing the client handles. A clone of [`worker.ClientEnd`](../pkg/worker/channel.blood) refers to the same handle. Use it only on the creating thread and only until close.
 
 ## What waits between threads
 
-One rule for every channel and every list that one thread fills and another empties:
+1. Bound each channel and each list passed between tasks. Document what happens at capacity. If a list has no explicit limit, explain what keeps it short.
+2. Give a channel that hands over one value, such as a `worker.WorkerEnd`, capacity one.
+3. Coalesce replaceable state. For example, a new project watch supersedes a queued watch. When the state lives under a lock, one wake signal suffices.
+4. Preserve each request that needs an answer. A background task can wait for room. The drawing thread must return immediately. When a write cannot even start, report the full queue so the person knows it is safe to retry. An uncertain outcome needs a different error.
+5. The owner closes the channel. Cancellation must also wake a task waiting for room.
 
-1. It has a bound, and a line beside it says what happens when it is full. Where a list can't have one, that line says why it stays short.
-2. A channel that hands something over, such as a `worker.WorkerEnd`, has room for just that.
-3. Of a state, only the newest waits: it replaces or joins what nobody took yet. The channel then only wakes the other side and has room for one, and the state is in a lock.
-4. Work that needs an answer is never dropped without a word. A background task waits for room. The thread that draws never waits: a job that finds no room is told at once that there is too much to do already, so that it never began. It is not told as "offline", "failed" or "couldn’t confirm", since then the person looks in the wrong place.
-5. Whoever makes a channel closes it, and cancelling a task ends its wait for room.
+When several tasks publish changes to the same state, post each change while still holding the lock that protects it. Otherwise an older event can arrive last. `worker.WorkerEnd.split` gives the tasks a `SharedState` for that purpose. A single producer or a caller matching answers by request ID can use a simpler arrangement.
 
-What a task tells the app is posted under the lock that it was made under: `worker.WorkerEnd.split` gives a worker's tasks a `SharedState`, which has their state and is their only way to speak. Otherwise another task can get in between, and the app ends with the older state. Answers that only one task gives, or that the app compares by their `RequestId`, need no state in it.
+Keep slow work outside the lock. Copy out what a file read, process or server call needs, do the work, then take the lock again. See [definitions](../apps/text/server/definitions/state.blood).
 
-A lock is never held while a file is read, a program runs or a server answers. Copy out what that needs, do it, and take the lock again. `apps/text/server/definitions/state.blood` is an example of both.
+Two exceptions serialize operations on the worker side. No window waits on these locks.
 
-These are the exception, because taking turns with the files or a server is what they are for:
-
-- `miso_text.server.project` and `settings.files` hold the lock of their `SharedState` while they read, save or use the Trash. The task that hears about changes would otherwise see a save half done, and tell the app about its own change as if it were another program's.
-- `miso_text.server.project` has `watch_lock`, for the two tasks that tell the watcher what the app shows. Without it the older list could come last.
-
-No window waits for any of them. Only the workers' own tasks do.
+- `miso_text.server.project` and `settings.files` hold the lock of their `SharedState` during file operations. Otherwise the watcher could observe half a save and report it as an external edit.
+- `miso_text.server.project` uses `watch_lock` to order requests from two tasks that tell the watcher what the app shows. Otherwise an older list could replace a newer one.
 
 ## The services
 
-A `needs` row says what a function can do, so what reads, what changes and what deletes are services of their own in `miso_text.protocol.project`. One layer gives all five.
-
-A service of a list gives the whole state once, and then typed changes. `miso_code.protocol.chats.ChatService` does it for each conversation that a window follows.
+For a list, publish the whole state once and then typed changes. `miso_code.protocol.chats.ChatService` does this for each conversation a window follows.
 
 | Service | Asks | Gets back |
 |---|---|---|
-| `settings.SettingsFiles` | follow the files with settings and keys, change entries of one, replace its text | the text of a file, also when another program wrote it, or why a change failed |
+| `settings.SettingsWriter` | change entries or replace the text of a settings file | a request ID for the result delivered through `SettingsFeed` |
+| `settings.SettingsFeed` | watch a project and take updates | file texts, changes made by other programs and answers to writes |
 | `miso_text.protocol.project.ProjectReader` | open a project folder, list and read in it, the names of its files. It only reads | entries, texts, names, or why not |
 | `miso_text.protocol.project.ProjectWriter` | save, rename and make in it, put something back from the Trash | saved, moved, made, restored, or why not |
 | `miso_text.protocol.project.Trash` | delete in it, into the Trash | trashed, or why not |
@@ -75,12 +101,12 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `miso_text.protocol.source_control.RepositoryWriter` | stage, unstage, discard into the Trash, commit, push, make a repository. Nothing ends or replaces a write, and they go in their order | done, or why not |
 | `shell.Shell` | start a program in a terminal, type into it, close it, for shells that end with their app | what it writes, and its end |
 | `shell.sessions.Sessions` | the same for shells that go on without a window, by groups | the messages of their server, with the screen of each |
-| `fs.clipboard.Clipboard` | copy files, find out whether there are some to paste, and which | |
+| `fs.clipboard.Clipboard` | copy files or inspect the clipboard | whether files are available, their paths and a change count |
 | `miso_code.protocol.chats.ChatService` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 
 ## A worker in another process
 
-An app with a `server` folder is two programs. The one with the windows starts the other, which has the workers and is the only one that touches the files or the shells. `pkg/worker/ipc` carries the requests and events between them over a connection, so no service and no screen knows about it. Made-up samples need no server, and the tests of a worker have it in their own process.
+An app with a `server` folder runs some workers in a separate program. The app starts or connects to a server, which owns the resources for those workers. `pkg/worker/ipc` carries requests and events across the connection. Screens use the same services in a gallery without a server. Tests can run the worker in their own process.
 
 | App | Its server | Processes |
 |---|---|---|

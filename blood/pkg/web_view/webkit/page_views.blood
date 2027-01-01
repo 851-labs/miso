@@ -1,0 +1,226 @@
+/// The pages of a window in WebKit, for its loop. A page is made once its surface first shows, and goes with its tab.
+namespace web_view.webkit
+
+pub extern service Native {
+    fn create() -> u64 = "web_view_create"
+    fn close(page: u64) = "web_view_close"
+    fn view(page: u64) -> u64 = "web_view_view"
+    fn load(page: u64, url: [u8]) = "web_view_load"
+    fn load_html(page: u64, html: [u8], base: [u8]) = "web_view_load_html"
+    fn back(page: u64) = "web_view_back"
+    fn forward(page: u64) = "web_view_forward"
+    fn reload(page: u64) = "web_view_reload"
+    fn stop(page: u64) = "web_view_stop"
+    fn changes(page: u64) -> u64 = "web_view_changes"
+    fn status(page: u64, mut out: [f64]) -> u64 = "web_view_status"
+    fn text(page: u64, which: u64, mut out: [u8]) -> u64 = "web_view_text"
+    fn snapshot(page: u64) = "web_view_snapshot"
+    fn take_snapshot(page: u64) -> u64 = "web_view_take_snapshot"
+    fn release_snapshot(buffer: u64) = "web_view_release_snapshot"
+    fn run_loop(ms: u64) = "web_view_run_loop"
+}
+
+/// The bits of `Native.status`, as in `web_view.m`.
+priv const STATUS_LOADING: u64 = 1
+priv const STATUS_CAN_GO_BACK: u64 = 2
+priv const STATUS_CAN_GO_FORWARD: u64 = 4
+priv const STATUS_FAILED: u64 = 8
+priv const STATUS_HAS_SNAPSHOT: u64 = 16
+/// What `Native.text` reads.
+priv const TEXT_TITLE: u64 = 0
+priv const TEXT_URL: u64 = 1
+priv const TEXT_OPENED: u64 = 2
+/// A page that shows gets a new picture so often, so that the one under whatever covers it is new enough.
+pub const SNAPSHOT_INTERVAL_MS: u64 = 1500
+/// The external slots of `ui.Window.bind_external` for the pictures of pages, the last ones of the window.
+pub const FIRST_SNAPSHOT_SLOT: u32 = 41
+pub const LAST_SNAPSHOT_SLOT: u32 = 64
+
+/// The picture of the page with this number, which `View.image` draws under its surface.
+pub fn PageViews.snapshot_image(v: PageViews, id: u64) -> Option<ui.ImageId> {
+    let i = v.views.find_index({ one => one.id == id })?
+    let slot = v.views[i].image_slot?
+    .Some(ui.ImageId.external(slot))
+}
+
+/// The pages of one window that WebKit has.
+pub struct PageViews {
+    priv views: Vec<PageView> = []
+    /// The page whose view had the keyboard in the last turn.
+    priv keyboard: Option<u64> = .None
+}
+priv struct PageView {
+    id: u64
+    handle: u64
+    slot: u32
+    image_slot: Option<ui.ExternalSlot> = .None
+    /// What `Native.changes` said the last time, and the news that it was.
+    changes: u64 = 0xffff_ffff_ffff_ffff
+    news: web_view.PageNews
+    /// When it last showed without anything over it, and when its last picture was asked for.
+    snapshot_at_ms: u64 = 0
+    was_shown: bool = false
+}
+pub fn PageViews.new() -> PageViews { PageViews {} }
+/// Whether WebKit has the page with this number.
+pub fn PageViews.has(v: PageViews, id: u64) -> bool { v.views.any({ one => one.id == id }) }
+
+/// One turn of the window: makes the pages whose surfaces show for the first time, does what was asked of them, and
+/// gives what is new. Those of `orders` are all pages that exist: the others are closed. `now_ms` is the time of the
+/// window.
+pub fn PageViews.update<Msg>(
+    mut v: PageViews, mut sh: ui.Window, w: ui.Scene<Msg>, orders: Vec<web_view.PageOrder>, now_ms: u64
+) -> Vec<web_view.PageNews> needs { Native, ui.WindowHost, ui.MacUnsafeHost, ui.MacViewHost } {
+    v.close_others(mut sh, orders)
+    let out: Vec<web_view.PageNews> = []
+    for order in orders {
+        let slot = web_view.surface_slot(order.id)
+        let placement = w.surface(slot)
+        let i = v.views.find_index({ one => one.id == order.id }) ?? {
+            if placement is .None { continue }
+            // What is asked loads soon enough, and only once.
+            let url = if order.requests.any({ r => r is .Load(_) }) { web_view.BLANK_PAGE } else { order.url }
+            if v.open(mut sh, w, order.id, url) is .None { continue }
+            v.views.len() - 1
+        }
+        let took = v.run(i, mut sh, order.requests)
+        let shown = placement is .Some(p) && p.visible && !p.covered
+        let page = v.views[i].handle
+        // A picture while it shows: the first at once, then now and then.
+        if shown && (!v.views[i].was_shown || now_ms >= v.views[i].snapshot_at_ms + SNAPSHOT_INTERVAL_MS) {
+            Native.snapshot(page)
+            v.views[i].snapshot_at_ms = now_ms
+        }
+        v.views[i].was_shown = shown
+        let bound = v.bind_snapshot(i, mut sh)
+        if Native.changes(page) != v.views[i].changes || bound || took {
+            v.views[i].changes = Native.changes(page)
+            let news = read_news(order.id, page, v.views[i].image_slot)
+            news.took_keyboard = took
+            if news != v.views[i].news || took {
+                v.views[i].news = news.clone()
+                out.push(news)
+            }
+        }
+    }
+    v.follow_keyboard(sh, w, mut out)
+    out
+}
+/// The keyboard went into a page by a click, or out of it to the app, which the window has given to something else.
+priv fn PageViews.follow_keyboard<Msg>(
+    mut v: PageViews, sh: ui.Window, w: ui.Scene<Msg>, mut out: Vec<web_view.PageNews>
+) needs { ui.MacViewHost } {
+    let now: Option<u64> = if sh.view_with_keyboard() is .Some(slot) {
+        if v.views.find_index({ one => one.slot == slot }) is .Some(i) { .Some(v.views[i].id) } else { .None }
+    } else { .None }
+    let asked = out.any({ n => n.took_keyboard })
+    if now is .Some(id) && v.keyboard != .Some(id) && !asked {
+        let i = v.views.find_index({ one => one.id == id }) ?? 0
+        let news = v.views[i].news.clone()
+        news.took_keyboard = true
+        out.push(news)
+    } else if now is .Some(_) && !asked && v.keyboard == now && !w.focused().is_none() {
+        sh.unfocus_views()
+        v.keyboard = .None
+        return
+    }
+    v.keyboard = now
+}
+priv fn PageViews.open<Msg>(mut v: PageViews, mut sh: ui.Window, w: ui.Scene<Msg>, id: u64, url: str) -> Option<()>
+    needs { Native, ui.WindowHost, ui.MacViewHost } {
+    let handle = Native.create()
+    if handle == 0 { return .None }
+    let slot = web_view.surface_slot(id)
+    if !sh.attach_view(w, slot, Native.view(handle)) {
+        Native.close(handle)
+        return .None
+    }
+    if url != web_view.BLANK_PAGE { Native.load(handle, std.bytes.of_str(url)) }
+    v.views.push(PageView { id, handle, slot, image_slot: v.free_image_slot(), news: web_view.PageNews { page: id } })
+    .Some(())
+}
+priv fn PageViews.free_image_slot(v: PageViews) -> Option<ui.ExternalSlot> {
+    for n in FIRST_SNAPSHOT_SLOT..LAST_SNAPSHOT_SLOT + 1 {
+        let slot = ui.ExternalSlot.new(n) ?? continue
+        if !v.views.any({ one => one.image_slot == .Some(slot) }) { return .Some(slot) }
+    }
+    .None
+}
+/// Does what was asked. True if the page was to take the keyboard.
+priv fn PageViews.run(mut v: PageViews, i: u64, mut sh: ui.Window, requests: Vec<web_view.PageRequest>) -> bool
+    needs { Native, ui.MacViewHost } {
+    let page = v.views[i].handle
+    let took = false
+    for r in requests {
+        match r {
+            .Load(url) => Native.load(page, std.bytes.of_str(url))
+            .Back => Native.back(page)
+            .Forward => Native.forward(page)
+            .Reload => Native.reload(page)
+            .Stop => Native.stop(page)
+            .Focus => {
+                sh.focus_view(v.views[i].slot)
+                took = true
+            }
+        }
+    }
+    if took { v.keyboard = .Some(v.views[i].id) }
+    took
+}
+/// Gives the window the picture that came. True if there was one.
+priv fn PageViews.bind_snapshot(mut v: PageViews, i: u64, mut sh: ui.Window) -> bool
+    needs { Native, ui.WindowHost, ui.MacUnsafeHost } {
+    let buffer = Native.take_snapshot(v.views[i].handle)
+    if buffer == 0 { return false }
+    let bound = v.views[i].image_slot is .Some(slot) && sh.bind_external(slot, .PixelBuffer, buffer, true)
+    // The window holds it itself, for as long as it draws it.
+    Native.release_snapshot(buffer)
+    bound
+}
+priv fn PageViews.close_others(mut v: PageViews, mut sh: ui.Window, orders: Vec<web_view.PageOrder>)
+    needs { Native, ui.WindowHost, ui.MacViewHost } {
+    for one in v.views {
+        if orders.any({ o => o.id == one.id }) { continue }
+        sh.detach_view(one.slot)
+        if one.image_slot is .Some(slot) { sh.clear_external(slot) }
+        Native.close(one.handle)
+    }
+    v.views.retain { one => orders.any({ o => o.id == one.id }) }
+}
+/// Lets go of all of them, as when the window goes.
+pub fn PageViews.close(mut v: PageViews, mut sh: ui.Window) needs { Native, ui.WindowHost, ui.MacViewHost } {
+    v.close_others(mut sh, [])
+}
+
+priv fn read_news(id: u64, page: u64, image_slot: Option<ui.ExternalSlot>) -> web_view.PageNews needs { Native } {
+    let numbers: [f64; 4] = [0.0; 4]
+    let status = Native.status(page, mut numbers)
+    let opened: Vec<str> = []
+    loop {
+        let link = read_text(page, TEXT_OPENED)
+        if link.is_empty() { break }
+        opened.push(move link)
+    }
+    let failed = status & STATUS_FAILED != 0
+    web_view.PageNews {
+        page: id, url: read_text(page, TEXT_URL), title: read_text(page, TEXT_TITLE)
+        progress: numbers[0].to_f32(), is_loading: status & STATUS_LOADING != 0
+        can_go_back: status & STATUS_CAN_GO_BACK != 0, can_go_forward: status & STATUS_CAN_GO_FORWARD != 0
+        failure: if failed { .Some(web_view.PageFailure { code: numbers[1].to_i64() }) } else { .None }
+        snapshot: if status & STATUS_HAS_SNAPSHOT != 0 && image_slot is .Some(slot) {
+            .Some(ui.ImageId.external(slot))
+        } else { .None }
+        snapshot_size: ui.Size { w: numbers[2].to_f32(), h: numbers[3].to_f32() }
+        opened: move opened
+    }
+}
+/// A text of WebKit's, however long it is.
+priv fn read_text(page: u64, which: u64) -> str needs { Native } {
+    let room: u64 = 2048
+    loop {
+        let buf: Vec<u8> = Vec.filled(room, 0)
+        let len = Native.text(page, which, mut buf)
+        if len <= room { return std.text.from_utf8_lossy(buf.view_of()[0..len]) }
+        room = len
+    }
+}
