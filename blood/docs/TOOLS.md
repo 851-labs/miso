@@ -59,7 +59,7 @@ A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` an
 ./b test apps/text/client/tests/search_tests.blood  # how it goes on in the whole window, once before you ship
 ```
 
-`apps/APP/client/tests` has the tests in the whole window. They are apart because they cost more: before the first one runs, Blood builds the code of the whole window again, some seconds also for a single test, and nearly all of them run each time. So ask for a decision in a test without a window, beside the code, and keep one in the window for how it is wired. When such a test is slow, `--slowest 10` names it. It is mostly waiting: `TestWindow.skip_ms` lets time go by in large steps where no test looks at the motion.
+The folders `tests` in `client` of an app have the tests in the whole window. One about a single place is beside that place, as in `apps/code/client/settings/tests`, and `client/tests` has the rest. They are apart because they cost more: before the first one runs, Blood builds the code of the whole window again, some seconds also for a single test, and nearly all of them run each time. So ask for a decision in a test without a window, beside the code, and keep one in the window for how it is wired. When such a test is slow, `--slowest 10` names it. It is mostly waiting: `TestWindow.skip_ms` lets time go by in large steps where no test looks at the motion.
 
 ## Test folders
 
