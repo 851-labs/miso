@@ -1,0 +1,150 @@
+/// A commit and the index have files as they are on the disk. So the person is asked first about those with edits in a
+/// tab, and what they wanted waits until these are saved.
+namespace miso_text.client.sidebar.source_control
+
+/// What is done once the files are saved, or at once.
+@derive(Eq) pub struct WritesAfterSave {
+    /// The folder of the project.
+    pub root: str
+    pub writes: Vec<miso_text.protocol.source_control.RequestBody>
+    /// Follows a commit that was made.
+    pub push: Option<miso_text.protocol.source_control.RequestBody> = .None
+}
+priv fn WritesAfterSave.has_commit(w: WritesAfterSave) -> bool { w.writes.any({ body => body is .Commit { .. } }) }
+
+/// The open files whose edits the next commit would leave out.
+struct UnsavedFiles {
+    paths: Vec<str> = []
+    /// Those that are staged as they are on the disk, so they have to be staged again once they are saved.
+    staged: Vec<str> = []
+    /// Those that the person staged only a part of.
+    partly_staged: Vec<str> = []
+}
+priv fn ChangesPage.unsaved_commit_files(page: ChangesPage) -> UnsavedFiles {
+    let out = UnsavedFiles {}
+    if page.takes_all() {
+        out.paths = page.unsaved_known_paths()
+        return out
+    }
+    for path in page.unsaved_paths {
+        let .Some(f) = page.file(path) else { continue }
+        if f.staged is .None | .Some(.Deleted) { continue }
+        out.paths.push(path.clone())
+        if f.unstaged is .None { out.staged.push(path.clone()) } else { out.partly_staged.push(path.clone()) }
+    }
+    out
+}
+/// Without those that git ignores.
+priv fn ChangesPage.unsaved_known_paths(page: ChangesPage) -> Vec<str> {
+    [path.clone() for path in page.unsaved_paths if !page.ignored_unsaved_paths.contains(path)]
+}
+
+/// Commits, or asks first if it would leave out edits.
+fn ChangesPage.commit_saved(
+    mut page: ChangesPage, move commit: miso_text.protocol.source_control.NewCommit
+    push: Option<miso_text.protocol.source_control.RequestBody>, mut cmds: ui.Cmds<Msg>
+) {
+    let unsaved = page.unsaved_commit_files()
+    let root = page.root.clone()
+    let anyway = WritesAfterSave {
+        root: root.clone(), writes: [.Commit { root: root.clone(), commit: commit.clone() }], push: push.clone()
+    }
+    if unsaved.paths.is_empty() { return page.start_writes(anyway) }
+    commit.paths_to_stage = unsaved.staged.clone()
+    let saved = WritesAfterSave { root: root.clone(), writes: [.Commit { root, commit }], push: push.clone() }
+    let (title, text) = unsaved_commit_question(unsaved)
+    // Answered late: "An answer about another project changes nothing"
+    let a = ui.Alert.new<Msg>(title, text)
+    a.button("Save All and Commit", .Normal, .UnsavedAnswered { paths: unsaved.paths, writes: saved })
+    a.button("Commit Anyway", .Normal, .UnsavedAnswered { paths: [], writes: anyway })
+    a.cancel("Cancel")
+    cmds.alert(a)
+}
+/// Stages, or asks first if it would leave out edits.
+fn ChangesPage.stage_saved(
+    mut page: ChangesPage, sets: Vec<miso_text.protocol.source_control.FileSet>, mut cmds: ui.Cmds<Msg>
+) {
+    let root = page.root.clone()
+    let writes = WritesAfterSave {
+        root: root.clone(), writes: [.Stage { root: root.clone(), files: files.clone() } for files in sets]
+    }
+    let all = page.unsaved_known_paths()
+    let unsaved = [
+        path.clone() for path in page.unsaved_paths
+        if sets.any({ files => match files {
+            .Paths(paths) => paths.contains(path)
+            .All => all.contains(path) && !(page.file(path) is .Some(f) && f.conflict is .Some(_))
+        } })
+    ]
+    if unsaved.is_empty() { return page.start_writes(writes) }
+    let title = "Do you want to save ${files_name(unsaved)} before staging?"
+    // Answered late: "An answer about another project changes nothing"
+    let a = ui.Alert.new<Msg>(title, unsaved_text(unsaved, "Git stages only what is on the disk."))
+    a.button("Save All and Stage", .Normal, .UnsavedAnswered { paths: unsaved, writes: writes.clone() })
+    a.button("Stage Anyway", .Normal, .UnsavedAnswered { paths: [], writes })
+    a.cancel("Cancel")
+    cmds.alert(a)
+}
+/// Goes on after the question. Nothing is written to the repository before all `paths` are on the disk.
+fn ChangesPage.on_unsaved_answer(
+    mut page: ChangesPage, paths: Vec<str>, writes: WritesAfterSave
+) -> Option<miso_text.client.window.contributions.HostRequest> {
+    if writes.root != page.root || writes.has_commit() && page.is_committing() { return .None }
+    // Auto Save may have been faster.
+    let left = [path.clone() for path in paths if page.unsaved_paths.contains(path)]
+    if left.is_empty() {
+        page.start_writes(writes)
+        return .None
+    }
+    page.writes_after_save.push(writes.clone())
+    .Some(.SaveFiles(left))
+}
+/// The files are on the disk, or one of them couldn't be saved. Then nothing is done, and the message stays.
+pub fn State.on_files_saved(mut s: State, is_saved: bool) {
+    for writes in std.mem.replace(mut s.page.writes_after_save, []) { if is_saved { s.page.start_writes(writes) } }
+}
+priv fn ChangesPage.start_writes(mut page: ChangesPage, writes: WritesAfterSave) {
+    if writes.has_commit() {
+        page.pushes_after_commit.retain { old => old.root() != writes.root }
+        if writes.push is .Some(request) { page.pushes_after_commit.push(request.clone()) }
+    }
+    for body in writes.writes { page.queue_write(body.clone()) }
+}
+
+priv fn files_name(paths: [str]) -> str {
+    if paths.len() == 1 { "“${fs.paths.file_name(paths[0])}”" } else { file_count(paths.len()) }
+}
+priv fn unsaved_text(paths: [str], consequence: str) -> str {
+    if paths.len() == 1 { return "It has edits that aren’t saved. $consequence" }
+    "${name_list(paths)}\n\nThey have edits that aren’t saved. $consequence"
+}
+/// The title and the text.
+priv fn unsaved_commit_question(unsaved: UnsavedFiles) -> (str, str) {
+    let text = unsaved_text(unsaved.paths, "Without saving, the commit leaves them out.")
+    if !unsaved.partly_staged.is_empty() {
+        let verb = if unsaved.partly_staged.len() == 1 { "is" } else { "are" }
+        text = "$text\n\nOnly a part of ${files_name(unsaved.partly_staged)} $verb staged. That stays so, and the commit has only this part."
+    }
+    ("Do you want to save ${files_name(unsaved.paths)} before the commit?", text)
+}
+
+test "the question names the files, and says what becomes of one that is staged in part" {
+    let page = ChangesPage { root: "/p", unsaved_paths: ["a", "src/b", "c", "gone"] }
+    page.files = [
+        miso_text.protocol.source_control.ChangedFile { path: "a", staged: .Some(.Modified) }
+        miso_text.protocol.source_control.ChangedFile {
+            path: "src/b", staged: .Some(.Added), unstaged: .Some(.Modified)
+        }
+        miso_text.protocol.source_control.ChangedFile { path: "c", unstaged: .Some(.Modified) }
+        miso_text.protocol.source_control.ChangedFile { path: "gone", staged: .Some(.Deleted) }
+    ]
+    let unsaved = page.unsaved_commit_files()
+    assert unsaved.paths == ["a", "src/b"] && unsaved.staged == ["a"] && unsaved.partly_staged == ["src/b"]
+    let (title, text) = unsaved_commit_question(unsaved)
+    assert title == "Do you want to save 2 files before the commit?" && text.starts_with("a\nsrc/b\n\nThey have edits")
+    assert text.contains("Only a part of “b” is staged.")
+    // With nothing staged it takes all, but not what git ignores.
+    page.files = [miso_text.protocol.source_control.ChangedFile { path: "c", unstaged: .Some(.Modified) }]
+    page.ignored_unsaved_paths = ["gone"]
+    assert page.unsaved_commit_files().paths == ["a", "src/b", "c"]
+}
