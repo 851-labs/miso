@@ -28,6 +28,8 @@
 - An error over the message box is red and shows all of its words, in as many lines as it takes. Before, it was as pale as “Switching to main…”, and a long one was cut off.
 - Fixed: the send button said “Respond to the pending request first” while it waited for a branch or a worktree, and had no tooltip at all while it was off. Now its tooltip says what it waits for, such as “Waiting for the branch” or “Connecting to the agents”.
 - When the name of a model is too long for the message box, the name is cut and how hard it thinks stays beside it. Point at the name to read all of it.
+- A waiting message that is only several files says how many, such as “2 files”. Before, it showed the name of the first one and nothing of the others. VoiceOver says the number too.
+- Fixed: VoiceOver called the button of a command, a subagent or a task without a title in the background only “Stop”. Now it says what stops, such as “Stop command”.
 - Many files in the message box keep their symbol and name, and you scroll sideways to the rest. Before, each got so narrow that only its cross was left.
 - An image in the message box that was deleted or moved shows its name and “File is gone”. Before, it was an empty gray box.
 - Fixed: the lower part of letters such as “g” and “p” was cut off in the names of files in the message box.
