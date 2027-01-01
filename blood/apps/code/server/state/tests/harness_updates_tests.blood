@@ -8,8 +8,11 @@ priv fn ask(
     })
 }
 priv fn update_of(server: std.sync.Mutex<ServerState>) -> miso_code.shared.conversation.HarnessUpdate {
-    server.with { r => r.harness_updates.harnesses[0].update.clone() }
+    server.with { r => r.updates_for_windows().harnesses[0].update.clone() }
 }
+priv fn waits_for(
+    server: std.sync.Mutex<ServerState>, wait: miso_code.shared.conversation.HarnessUpdateWait
+) -> bool { update_of(server) is .Waiting(found) && found == wait }
 /// What the newest turn of the only chat says that it waits for.
 priv fn waiting_text(server: std.sync.Mutex<ServerState>) -> str {
     server.with { r =>
@@ -236,17 +239,22 @@ priv fn with_waiting_update() -> ServerState {
 priv fn running(chat: str, harness: miso_code.shared.conversation.Harness, is_stopped: bool = false) -> RunningTurn {
     RunningTurn { run_id: 1, chat: .new(chat), turn_id: "t", folder: "/f", harness, can_resume: true, is_stopped }
 }
-/// Tells the windows, and gives what they heard.
+priv fn preparation_of_codex() -> TurnJob {
+    TurnJob {
+        run_id: 0, chat: NEW_CHAT, turn_id: "", program: "/codex", env: []
+        request: miso_code.server.harness.io.TurnRequest { harness: .Codex, folder: "/f", text: "" }
+    }
+}
+/// What a window hears of it now, if it does.
 priv fn sent_wait(mut r: ServerState) -> Option<miso_code.shared.conversation.HarnessUpdateWait> {
-    let _ = r.all_chats.take_messages(4)
-    r.send_harness_waits()
-    for m in r.all_chats.take_messages(4) {
+    for m in r.take_messages(4) {
         if m is .HarnessUpdates(all) && all.harnesses[0].update is .Waiting(wait) { return .Some(wait.clone()) }
     }
     .None
 }
 test "the windows hear what an update waits for, and again only when that is something else" {
     let r = with_waiting_update()
+    let _ = r.take_messages(4)
     assert sent_wait(mut r) is .None
     r.running = [running("a", .Codex), running("b", .Claude)]
     let one = miso_code.shared.conversation.HarnessUpdateWait { chat_count: 1 }
@@ -255,14 +263,107 @@ test "the windows hear what an update waits for, and again only when that is som
     r.running = [running("a", .Codex, true)]
     assert sent_wait(mut r) is .None && r.is_harness_in_use(.Codex)
     r.running.clear()
-    r.prepare_jobs = [TurnJob {
-        run_id: 0, chat: NEW_CHAT, turn_id: "", program: "/codex", env: []
-        request: miso_code.server.harness.io.TurnRequest { harness: .Codex, folder: "/f", text: "" }
-    }]
+    r.prepare_jobs = [preparation_of_codex()]
     assert sent_wait(mut r) == .Some(miso_code.shared.conversation.HarnessUpdateWait { is_preparing: true })
     assert r.is_harness_in_use(.Codex) && !r.is_harness_in_use(.Claude)
     r.prepare_jobs.clear()
     r.harness_updates.harnesses[1].update = .Running
     assert sent_wait(mut r) == .Some(miso_code.shared.conversation.HarnessUpdateWait { is_behind_update: true })
     assert !r.is_harness_in_use(.Codex)
+}
+priv fn release_count(move count: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex(move count) }
+/// Counts how often windows are woken. No task waits for anything.
+priv layer CountedSignals(move count: std.sync.Shared<std.sync.Mutex<u64>>): Signals {
+    defer release_count(move count)
+    fn notify_client(client_slot: u64) { std.sync.Shared.with_mutex(count) { mut n => n += 1 } }
+    fn wait_for_client(client_slot: u64) -> bool { true }
+    fn notify_turn() {}
+    fn wait_for_turn() -> bool { true }
+    fn notify_file_request() {}
+    fn wait_for_file_request() -> bool { true }
+    fn notify_prepare() {}
+    fn wait_for_prepare() -> bool { true }
+    fn notify_git_request() {}
+    fn wait_for_git_request() -> bool { true }
+    fn notify_watch_list() {}
+    fn wait_for_watch_list() -> bool { true }
+}
+/// The updates as a window hears of them now, if it does.
+priv fn heard_updates(
+    server: std.sync.Mutex<ServerState>, client_slot: u64
+) -> Option<miso_code.shared.conversation.HarnessUpdates> {
+    for m in take_messages(server, client_slot).1 { if m is .HarnessUpdates(all) { return .Some(all.clone()) } }
+    .None
+}
+test "the windows hear it when a task has taken the last program to make ready" {
+    let r = with_waiting_update()
+    r.clients = [Client { client_slot: 4, client_id: 1 }]
+    r.prepare_jobs = [preparation_of_codex()]
+    let server = std.sync.Mutex.new(move r)
+    defer close(move server)
+    let wait = miso_code.shared.conversation.HarnessUpdateWait { is_preparing: true }
+    assert heard_updates(server, 4) is .Some(_) && waits_for(server, wait)
+    let woken_count = std.sync.Shared.new_mutex<u64>(0)
+    provide { CountedSignals(woken_count.share()) } { assert next_job(server) is .Some(.Prepare(_)) }
+    assert std.sync.Shared.with_mutex(woken_count, { n => n }) == 1
+    release_count(move woken_count)
+    assert heard_updates(server, 4) is .Some(all)
+        && all.harnesses[0].update == .Waiting(miso_code.shared.conversation.HarnessUpdateWait {})
+}
+test "a window that asks between two steps of an update hears of both harnesses as they are then" {
+    let server = std.sync.Mutex.new(with_waiting_update())
+    defer close(move server)
+    let _ = heard_updates(server, 4)
+    for is_running in [true, false] {
+        server.with { mut r =>
+            r.harness_updates.harnesses[1].update = if is_running { .Running } else { .None }
+        }
+        let wait = miso_code.shared.conversation.HarnessUpdateWait { is_behind_update: is_running }
+        assert heard_updates(server, 4) is .Some(all) && all.harnesses[0].update == .Waiting(wait)
+    }
+}
+/// Starts a turn of Codex in a new chat. Gives its number.
+priv fn start_codex(server: std.sync.Mutex<ServerState>, text: str) -> u64 needs { std.sys.Clock, Signals } {
+    let how = miso_code.shared.conversation.NewChat { harness: .Codex, folder: "/f", text: text.clone() }
+    handle_request(server, 0, miso_code.shared.conversation.Request {
+        request_id: core.RequestId.new(2), body: .Start(how)
+    })
+    server.with { r => r.last_run_id }
+}
+@tag("live") test "an update waits for work in the background, and says so as soon as the turn is over" {
+    provide { std.sys.Host, Signals.Channels } {
+        let server = std.sync.Mutex.new(ServerState.new([]))
+        defer close(move server)
+        add_codex(server)
+        let run_id = start_codex(server, "Site")
+        let chat = server.with { r => r.running[0].chat.clone() }
+        ask(server, .Update(.Codex))
+        let one = miso_code.shared.conversation.HarnessUpdateWait { chat_count: 1, chat_title: "Site" }
+        assert waits_for(server, one)
+        // A chat that does both counts once.
+        let task = miso_code.shared.conversation.BackgroundTask { id: "a", kind: .Command, title: "Start the server" }
+        apply_output(server, run_id, [miso_code.server.harness.io.HarnessOutput { background_tasks: .Some([task]) }])
+        assert waits_for(server, one)
+        // What the turn changed is still being recorded.
+        apply_output(server, run_id, [miso_code.server.harness.io.HarnessOutput {
+            events: [.Text { id: "t", text: "Done" }, .Finished]
+        }])
+        let in_background = miso_code.shared.conversation.HarnessUpdateWait { background_only_count: 1, ..one }
+        assert server.with({ r => r.running.len() }) == 1 && waits_for(server, in_background)
+        keep_agent(server, run_id, "program", 0)
+        assert server.with({ r => r.running.is_empty() }) && waits_for(server, in_background)
+        assert server.with { r => r.is_harness_in_use(.Codex) && !r.is_harness_in_use(.Claude) }
+        assert next_harness_job(server) is .None && waits_for(server, in_background)
+
+        let other_run_id = start_codex(server, "Other")
+        let both = miso_code.shared.conversation.HarnessUpdateWait { chat_count: 2, background_only_count: 1 }
+        assert waits_for(server, both)
+        finish_turn(server, other_run_id, "It ended")
+        assert waits_for(server, in_background)
+        set_background_tasks(server, open_agent_key("program", chat.text), [], 0)
+        assert waits_for(server, miso_code.shared.conversation.HarnessUpdateWait {})
+        assert !server.with { r => r.is_harness_in_use(.Codex) }
+        // It begins once the program is gone, too.
+        assert next_harness_job(server) is .None && update_of(server) == .Running
+    }
 }

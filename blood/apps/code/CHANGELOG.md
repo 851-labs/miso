@@ -5,6 +5,11 @@
 - Fixed: two images in one paragraph of an answer showed only as their names. Now both show.
 - Fixed: a damaged image stayed gray as if it were still loading, or was a file with its name. Now it says “Damaged Image”. An image of unknown size has room from the start and shows whole in it, so nothing below it moves.
 - Fixed: a video whose file is gone said that it may be damaged. Now it says that the file isn’t there any more.
+- Fixed: the line under a chat said “Thinking” while a command still ran, if a later step had ended before it, and also while the agent compacted the context. Now it names what runs and for how long, and under “Compacting context” there is none.
+- Fixed: in the to-do list of a turn that is over, the step that the agent was at last looked as if it were still at it. Now it is a step that is still to do.
+- Fixed: when a terminal rang and then came to the front in a chat that you didn’t look at, because the tab before it closed, the sign on its tab was gone before you saw it. Now it stays until the terminal shows.
+- When a turn fails, the chat shows all of the reason and of what you can do about it, where a long one was cut off after a line. So do the chats of subagents, and long notes among the steps of a turn. Only what goes on for more than eight lines ends there; point at it to read the rest.
+- “Retry” is there once under a turn that failed, and not where it would only fail again. While a harness waits for its update, “Cancel” isn’t the blue button any more, and a subagent that was stopped has no warning sign.
 - Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
 - Fixed: lists, numbers, quotes, lines and code in a thought, and in what an agent writes between its steps, showed as bare words. Now they look as in an answer, and code has its buttons.
 - Fixed: a table, code, an image or a file inside a list or a quote began at the left edge, lost its bullet or cut off the bar of the quote. Now all of them stand where the words around them do, files no longer touch each other, and long numbers such as “100.” no longer touch their words. A list with empty lines between its items has space between them.
