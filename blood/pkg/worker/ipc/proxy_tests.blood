@@ -48,8 +48,10 @@ fn open_socket_pairs(count: u64) -> Vec<i32> needs { std.sys.Unix } fails { std.
     }
     out
 }
+shareable service StartCounter { fn attempts() -> u64 }
+
 /// Starts nothing. Whoever calls `inherited_fd` gets the other end of the next socket.
-layer SocketPairStarter(pairs: Vec<i32>): ProcessStarter {
+layer SocketPairStarter(pairs: Vec<i32>): ProcessStarter, StartCounter {
     let ends: std.sync.Channel<i32> = std.sync.Channel.new<i32>(16)
     let begun: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     defer release_ends(move ends)
@@ -62,6 +64,7 @@ layer SocketPairStarter(pairs: Vec<i32>): ProcessStarter {
     }
     fn reap(process: i32, timeout_ms: u64) {}
     fn inherited_fd() -> i32 { ends.recv() ?? -1 }
+    fn attempts() -> u64 { begun.load(.SeqCst) }
 }
 priv fn release_ends(move ends: std.sync.Channel<i32>) { std.sync.Channel.release(move ends) }
 
@@ -398,5 +401,30 @@ priv extern service ChildStatus {
         connection.close()
         assert ChildStatus.wait_for_reapers(10_000)
         assert !ChildStatus.is_child(process)
+    }
+}
+
+@tag("live") test "a failed start rejects a full queue and the next attempt handles the overflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.Wake.Silent, SocketPairStarter([]) } {
+        let (client_end, worker_end) = worker.open<Job, Event>()
+        let first_connection = std.sync.Channel.new<Connection>(1)
+        for i in 0..worker.MAX_QUEUED_JOBS { client_end.send(.Add(i), { _ => .Unknown(0) }) }
+        client_end.send_latest(.Add(worker.MAX_QUEUED_JOBS), { _ => false })
+        let seen: Vec<str> = []
+        scope {
+            let work = fork {
+                run_proxy_worker(worker_end, Program { path: "it" }, HI, first_connection, TestRequests {})
+            }
+            for _ in 0..500 {
+                for e in client_end.take_events() { seen.push(e.words()) }
+                if seen.len() > worker.MAX_QUEUED_JOBS { break }
+                std.tasks.sleep(std.time.millis(10)) ?? break
+            }
+            std.tasks.Task.cancel(move work)
+        }
+        client_end.close(move worker_end)
+        close_unused(move first_connection)
+        assert seen == ["never $i" for i in 0..worker.MAX_QUEUED_JOBS + 1]
+        assert StartCounter.attempts() == 2
     }
 }
