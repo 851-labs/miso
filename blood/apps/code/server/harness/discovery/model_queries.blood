@@ -6,6 +6,7 @@ priv const MODELS_TIMEOUT_MS: u64 = 15_000
 priv const QUERY_EXIT_TIMEOUT_MS: u64 = 5_000
 /// Nobody asked for this start, so mise must not download anything for it.
 priv const MISE_OFFLINE: str = "MISE_OFFLINE=1"
+priv const READ_TIMEOUT_NS: u64 = 200_000_000
 priv const QUIET_BEFORE_DONE_NS: u64 = 700_000_000
 
 /// What a program said until it was stopped, or ended by itself.
@@ -29,66 +30,86 @@ priv fn asks_for_sign_in(words: str) -> bool {
 }
 priv fn ProgramOutput.read_line(mut o: ProgramOutput, line: str) {
     if line.starts_with("{") && (try std.json.Doc.parse(line)) is .Ok(_) { o.has_answered = true } else {
-        o.words = "${o.words}$line\n"
+        o.words.push(line)
+        o.words.push("\n")
     }
 }
-/// Reads what it says for a moment. False once it has ended.
-priv fn ProgramOutput.read(
-    mut o: ProgramOutput, mut child: std.sys.IoChild, mut output: std.bytes.Bytes, mut lines: Vec<str>
-) -> bool {
-    match try child.read_stdout_within(mut output, 200_000_000) {
-        .Ok(n) => o.has_ended = n == 0
-        .Err(e) => if e.kind != .TimedOut { o.has_ended = true }
+/// A query owns its child and unread bytes until the caller closes it.
+priv linear struct ModelQuery {
+    child: std.sys.IoChild
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    output: ProgramOutput = ProgramOutput {}
+    deadline_ms: u64
+}
+priv struct QueryOptions { password: str = "" }
+priv fn UserEnvironment.start_query(
+    h: UserEnvironment, program: str, args: Vec<str>, env: [str], opts: QueryOptions = QueryOptions {}
+) -> Result<ModelQuery, std.sys.IoError> needs { std.sys.Process, std.sys.Clock } {
+    let all = [e.clone() for e in env]
+    all.push(MISE_OFFLINE.clone())
+    if !opts.password.is_empty() { miso_code.server.harness.opencode.http.set_password(mut all, opts.password) }
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = h.folder.clone()
+    cmd.env = .Some(move all)
+    let how = std.sys.SpawnOptions { stderr: .Capture, detached: true, ..std.sys.SpawnOptions.piped() }
+    match move (try std.sys.spawn_io(cmd, how)) {
+        .Ok(child) => .Ok(ModelQuery { child: move child, deadline_ms: worker.now_ms() + MODELS_TIMEOUT_MS })
+        .Err(e) => .Err(e)
     }
-    for (line, _) in miso_code.server.harness.io.take_lines(mut output) {
-        o.read_line(line)
-        lines.push(line.clone())
+}
+priv fn ModelQuery.read(mut q: ModelQuery) -> Vec<(str, u64)> needs { std.sys.Clock } {
+    match try q.child.read_stdout_within(mut q.pending, READ_TIMEOUT_NS) {
+        .Ok(n) => q.output.has_ended = n == 0
+        .Err(e) => if e.kind != .TimedOut { q.output.has_ended = true }
     }
-    if !o.has_ended { return true }
-    let errors = std.bytes.Bytes.new()
-    // What it left running may hold this open, so it isn't waited for.
-    while (try child.read_stderr_within(mut errors, 200_000_000)) is .Ok(n) && n > 0 {}
-    o.words = "${o.words}${std.text.from_utf8_lossy(errors.view_of())}"
-    false
+    let lines = miso_code.server.harness.io.take_lines(mut q.pending)
+    for (line, _) in lines { q.output.read_line(line) }
+    if q.output.has_ended {
+        let errors = std.bytes.Bytes.new()
+        // A descendant can keep stderr open and writing after the program exits.
+        while worker.now_ms() < q.deadline_ms && (try q.child.read_stderr_within(mut errors, READ_TIMEOUT_NS)) is .Ok(n)
+            && n > 0 {}
+        q.output.words.push(std.text.from_utf8_lossy(errors.view_of()))
+    }
+    move lines
+}
+priv fn ModelQuery.close(move q: ModelQuery) -> HarnessStart needs { std.sys.Process } {
+    let ModelQuery { child, output, .. } = move q
+    std.sys.IoChild.abort(move child)
+    output.start()
+}
+/// Closing stdin gives a program time to finish renewing the person's sign-in.
+priv fn ModelQuery.finish_input(move q: ModelQuery) -> HarnessStart needs { std.sys.Process, std.sys.Clock } {
+    let q = move q
+    q.child.close_stdin()
+    let exit_deadline_ms = worker.now_ms() + QUERY_EXIT_TIMEOUT_MS
+    // Output after the answer cannot change the result of the query.
+    while !q.output.has_ended && worker.now_ms() < exit_deadline_ms {
+        match try q.child.read_stdout_within(mut q.pending, READ_TIMEOUT_NS) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if e.kind != .TimedOut { break }
+        }
+        q.pending.clear()
+    }
+    ModelQuery.close(move q)
 }
 
 /// Asks a program over its input, and gives the first `count` of its lines that answer. Fewer if it takes too long.
 priv fn UserEnvironment.query_program(
     h: UserEnvironment, program: str, args: Vec<str>, env: [str], request: str, count: u64, is_response: (str) -> bool
 ) -> (Vec<str>, HarnessStart) needs { std.sys.Process, std.sys.Clock } {
-    let cmd = std.sys.command(program)
-    cmd.args = args.clone()
-    cmd.cwd = h.folder.clone()
-    let all = [e.clone() for e in env]
-    all.push(MISE_OFFLINE.clone())
-    cmd.env = .Some(move all)
-    let how = std.sys.SpawnOptions { stderr: .Capture, detached: true, ..std.sys.SpawnOptions.piped() }
-    let child = match move (try std.sys.spawn_io(cmd, how)) {
-        .Ok(child) => move child, .Err(e) => return ([], .Failed("$e"))
+    let q = match move h.start_query(program, args, env) {
+        .Ok(query) => move query, .Err(e) => return ([], .Failed("$e"))
     }
-    let child = move child
+    let q = move q
     // One that doesn't listen doesn't answer either.
-    let _ = try child.write_all(request)
-    let output = std.bytes.Bytes.new()
-    let deadline_ms = worker.now_ms() + MODELS_TIMEOUT_MS
-    let said = ProgramOutput {}
+    let _ = try q.child.write_all(request)
     let out: Vec<str> = []
-    while worker.now_ms() < deadline_ms && out.len() < count {
-        let lines: Vec<str> = []
-        let goes_on = said.read(mut child, mut output, mut lines)
-        for line in lines { if is_response(line) { out.push(line.clone()) } }
-        if !goes_on { break }
+    while !q.output.has_ended && worker.now_ms() < q.deadline_ms && out.len() < count {
+        for (line, _) in q.read() { if is_response(line) { out.push(line.clone()) } }
     }
-    // It may be renewing the person's sign-in, which a program that is killed in the middle of it loses.
-    child.close_stdin()
-    let exit_deadline_ms = worker.now_ms() + QUERY_EXIT_TIMEOUT_MS
-    let start = said.start()
-    while !said.has_ended && worker.now_ms() < exit_deadline_ms {
-        let rest: Vec<str> = []
-        let _ = said.read(mut child, mut output, mut rest)
-    }
-    std.sys.IoChild.abort(move child)
-    (out, start)
+    (out, ModelQuery.finish_input(move q))
 }
 /// Asks Codex for its models. Without an answer there are none to choose from, and it still works with its own choice.
 fn UserEnvironment.codex_models(
@@ -150,26 +171,14 @@ fn UserEnvironment.opencode_models(
 ) -> (Vec<miso_code.protocol.chats.Model>, HarnessStart)
     needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let password = miso_code.server.harness.opencode.http.new_password() ?? return ([], .Unknown)
-    let all = [e.clone() for e in env]
-    all.push(MISE_OFFLINE.clone())
-    miso_code.server.harness.opencode.http.set_password(mut all, password)
-    let cmd = std.sys.command(program)
-    cmd.args = miso_code.server.harness.opencode.args()
-    cmd.cwd = h.folder.clone()
-    cmd.env = .Some(move all)
-    let how = std.sys.SpawnOptions { stderr: .Capture, detached: true, ..std.sys.SpawnOptions.piped() }
-    let child = match move (try std.sys.spawn_io(cmd, how)) {
-        .Ok(child) => move child, .Err(e) => return ([], .Failed("$e"))
+    let args = miso_code.server.harness.opencode.args()
+    let q = match move h.start_query(program, args, env, password: password.clone()) {
+        .Ok(query) => move query, .Err(e) => return ([], .Failed("$e"))
     }
-    let child = move child
-    let output = std.bytes.Bytes.new()
-    let deadline_ms = worker.now_ms() + MODELS_TIMEOUT_MS
+    let q = move q
     let opencode_server: Option<miso_code.server.harness.opencode.http.OpenCodeServer> = .None
-    let said = ProgramOutput {}
-    while worker.now_ms() < deadline_ms && opencode_server is .None && !said.has_ended {
-        let lines: Vec<str> = []
-        let _ = said.read(mut child, mut output, mut lines)
-        for line in lines {
+    while worker.now_ms() < q.deadline_ms && opencode_server is .None && !q.output.has_ended {
+        for (line, _) in q.read() {
             if miso_code.server.harness.opencode.http.parse_server_port(line) is .Some(port) {
                 opencode_server = .Some(
                     miso_code.server.harness.opencode.http.OpenCodeServer { port, password: password.clone() }
@@ -181,15 +190,14 @@ fn UserEnvironment.opencode_models(
     // At first it knows none, and then more than the person can use, so two answers have to be the same. Without them
     // it works with its own choice.
     let last = ""
-    while worker.now_ms() < deadline_ms && opencode_server is .Some(there) && models.is_empty() {
+    while worker.now_ms() < q.deadline_ms && opencode_server is .Some(there) && models.is_empty() {
         let response = (try there.send(miso_code.server.harness.opencode.models_request())).ok() ?? break
         if response.body == last { models = miso_code.server.harness.opencode.models(response.body) }
         last = response.body
         // Nothing is said here, so this only waits.
-        let _ = try child.read_stdout_within(mut output, QUIET_BEFORE_DONE_NS)
+        let _ = try q.child.read_stdout_within(mut q.pending, QUIET_BEFORE_DONE_NS)
     }
-    std.sys.IoChild.abort(move child)
-    (models, said.start())
+    (models, ModelQuery.close(move q))
 }
 
 priv fn start_of(lines: [str], has_ended: bool) -> HarnessStart {
