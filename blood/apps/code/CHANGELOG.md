@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when you quit Miso Code while its server didn’t answer, a message that you had just sent could be lost. Now it is in the message box of its chat at the next start.
 - Fixed: when the server was lost while you took a waiting message out to edit it, the message came back but the keyboard stayed in the list, where Delete removes messages. Now the keyboard is in the message box. When you take out several messages, the last one comes first again.
 
 ## 0.7.0 · 2026-12-31
