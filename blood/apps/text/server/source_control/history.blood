@@ -28,6 +28,12 @@ fn read_commits(
     if from.upstream is .Some(id) { ids.push(id.clone()) }
     for id in ids { if !miso_text.protocol.source_control.is_commit_id(id) { return .Failed(.Unreadable) } }
     let count = std.num.min(range.count, miso_text.protocol.source_control.MAX_COMMITS_PER_PART)
+    if range.path is .Some(path) {
+        let file = at.repository_path(path) ?? return .Failed(.Unreadable)
+        return match move try reader.file_commits(at, from, count, file) {
+            .Ok(list) => .Commits(move list), .Err(e) => failure_of(e)
+        }
+    }
     match move try reader.commits(from, count) {
         .Ok(list) => .Commits(move list), .Err(e) => failure_of(e)
     }
@@ -101,25 +107,57 @@ priv fn HistoryReader.commits(
 ) -> miso_text.protocol.source_control.CommitList needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
     safe_git.live.GitError
 } {
-    let args: Vec<str> = [
-        "log", "-z", "--no-patch", "--no-color", "--no-mailmap", "--no-notes", "--encoding=UTF-8", "--decorate=full"
-        "--skip=${from.skip}", "--max-count=${count + 1}"
-    ]
     let end: Vec<str> = [from.head.clone()]
     if from.upstream is .Some(id) { end.push(id.clone()) }
     end.push("--")
+    let said = r.log(["--no-patch", "--skip=${from.skip}", "--max-count=${count + 1}"], end)?
+    let found = parse_commits(said, .None) ?? fail safe_git.live.GitError.Failed("")
+    r.part(move found, from, count)?
+}
+/// Only those of the branch here that changed the file at `path` in the repository, also under its older names. Git
+/// shows no merges there.
+priv fn HistoryReader.file_commits(
+    r: HistoryReader, at: RepositoryPlace, from: miso_text.protocol.source_control.CommitPosition, count: u64, path: str
+) -> miso_text.protocol.source_control.CommitList needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    safe_git.live.GitError
+} {
+    // With `--follow` git skips commits before it looks whether they changed the file, so those that came before are
+    // read again.
+    let options: Vec<str> = [
+        "--follow", "--raw", "--no-abbrev", "--find-renames", "-l$MAX_RENAMED_FILES", "--no-ext-diff", "--no-textconv"
+        "--max-count=${from.skip + count + 1}"
+    ]
+    let said = r.log(options, [from.head.clone(), "--", path.clone()])?
+    let all = parse_commits(said, .Some(at.clone())) ?? fail safe_git.live.GitError.Failed("")
+    r.part(all[std.num.min(from.skip, all.len())..].to_vec(), from, count)?
+}
+/// What `git log` says of these commits, for `parse_commits`.
+priv fn HistoryReader.log(
+    r: HistoryReader, options: [str], end: [str]
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { safe_git.live.GitError } {
+    let args: Vec<str> = [
+        "log", "-z", "--no-color", "--no-mailmap", "--no-notes", "--encoding=UTF-8", "--decorate=full"
+    ]
+    args.append_cloned(options.to_vec())
     let full = args.clone()
     full.push("--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s%x00%B")
-    full.append_cloned(end)
+    full.append_cloned(end.to_vec())
     let answer: Result<Vec<u8>, safe_git.live.GitError> = try r.read(full)
     if answer is .Err(.TooLarge) {
         // Somebody wrote a book into one of them. Then only the start of each subject comes.
         args.push("--format=%H%x00%P%x00%<(200,trunc)%an%x00%<(200,trunc)%ae%x00%at%x00%D%x00%<(1000,trunc)%s%x00%x01")
-        args.append_cloned(end)
+        args.append_cloned(end.to_vec())
         answer = try r.read(args)
     }
-    let said = (move answer)?
-    let commits = parse_commits(said) ?? fail safe_git.live.GitError.Failed("")
+    (move answer)?
+}
+/// The first `count` of these commits, which begin at `from`. One more says that there are older ones.
+priv fn HistoryReader.part(
+    r: HistoryReader, move commits: Vec<miso_text.protocol.source_control.Commit>
+    from: miso_text.protocol.source_control.CommitPosition, count: u64
+) -> miso_text.protocol.source_control.CommitList needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    safe_git.live.GitError
+} {
     let has_more = commits.len() > count
     commits.truncate(count)
     r.mark_unsynced(mut commits, from)?
@@ -207,8 +245,9 @@ priv fn HistoryReader.changed_files(
 priv const FIELDS_PER_COMMIT: u64 = 8
 /// In place of a message that is left out. Git lets nobody write it as the only thing in a message.
 priv const LEFT_OUT: str = "\x01"
-/// Nothing if it isn't what `git log` says in that format.
-priv fn parse_commits(d: [u8]) -> Option<Vec<miso_text.protocol.source_control.Commit>> {
+/// Nothing if it isn't what `git log` says in that format. In the history of one file each commit is followed by what
+/// it did to that, and `at` is where the repository is.
+priv fn parse_commits(d: [u8], at: Option<RepositoryPlace>) -> Option<Vec<miso_text.protocol.source_control.Commit>> {
     let out: Vec<miso_text.protocol.source_control.Commit> = []
     let pos: u64 = 0
     while pos < d.len() {
@@ -228,10 +267,17 @@ priv fn parse_commits(d: [u8]) -> Option<Vec<miso_text.protocol.source_control.C
         if subject.len() > MAX_SUBJECT_BYTES {
             subject = "${subject[..subject.floor_char_boundary(MAX_SUBJECT_BYTES)]}…"
         }
+        let file: Option<miso_text.protocol.source_control.CommitFile> = .None
+        if at is .Some(place) {
+            // A line ends before it.
+            if pos < d.len() && d[pos] == '\n' { pos += 1 }
+            file = .Some(parse_changed_file(d, mut pos, place)?)
+        }
         out.push(miso_text.protocol.source_control.Commit {
             id: fields[0].clone(), parents: [p.clone() for p in fields[1].split(" ") if !p.is_empty()]
             author: std.text.trim(fields[2]), email: std.text.trim(fields[3]), time_s: seconds_of(fields[4])
             subject: move subject, message: move message, is_message_cut, refs: parse_refs(fields[5])
+            file: move file
         })
     }
     .Some(move out)
@@ -263,52 +309,68 @@ priv fn parse_ref(word: str) -> Option<(str, miso_text.protocol.source_control.R
     for (start, kind) in kinds { if (try word.strip_prefix(start)) is .Ok(name) { return .Some((name, kind)) } }
     .None
 }
-/// ":100644 100644 ID ID M", and then the path, or the old one and the new one. Nothing if it is something else.
 priv fn parse_changed_files(
     d: [u8], at: RepositoryPlace
 ) -> Option<(Vec<miso_text.protocol.source_control.CommitFile>, bool)> {
     let out: Vec<miso_text.protocol.source_control.CommitFile> = []
     let pos: u64 = 0
     while pos < d.len() {
-        let words = std.text.from_utf8_lossy(next_field(d, mut pos)).split(" ")
-        if words.len() != 5 || !words[0].starts_with(":") || words[4].is_empty() { return .None }
-        let letter = std.bytes.of_str(words[4])[0]
-        let (old_name, old_is_valid) = if letter == 'R' || letter == 'C' { path_text(next_field(d, mut pos)) } else {
-            ("", true)
-        }
-        let (name, is_valid) = path_text(next_field(d, mut pos))
-        if name.is_empty() { return .None }
+        let file = parse_changed_file(d, mut pos, at)?
         if out.len() == miso_text.protocol.source_control.MAX_CHANGED_FILES { return .Some((move out, true)) }
-        let mode = if words[1] == "000000" { words[0][1..].clone() } else { words[1].clone() }
-        out.push(miso_text.protocol.source_control.CommitFile {
-            path: at.project_path(name)
-            change: change_of(letter, if old_name.is_empty() { "" } else { at.project_path(old_name) })?
-            kind: match mode { "160000" => .Repository, "120000" => .Link, _ => .File }
-            has_invalid_name: !is_valid || !old_is_valid
-        })
+        out.push(move file)
     }
     .Some((move out, false))
+}
+/// ":100644 100644 ID ID M", and then the path, or the old one and the new one. Nothing if it is something else.
+priv fn parse_changed_file(
+    d: [u8], mut pos: u64, at: RepositoryPlace
+) -> Option<miso_text.protocol.source_control.CommitFile> {
+    let words = std.text.from_utf8_lossy(next_field(d, mut pos)).split(" ")
+    if words.len() != 5 || !words[0].starts_with(":") || words[4].is_empty() { return .None }
+    let letter = std.bytes.of_str(words[4])[0]
+    let (old_name, old_is_valid) = if letter == 'R' || letter == 'C' { path_text(next_field(d, mut pos)) } else {
+        ("", true)
+    }
+    let (name, is_valid) = path_text(next_field(d, mut pos))
+    if name.is_empty() { return .None }
+    let mode = if words[1] == "000000" { words[0][1..].clone() } else { words[1].clone() }
+    .Some(miso_text.protocol.source_control.CommitFile {
+        path: at.project_path(name)
+        change: change_of(letter, if old_name.is_empty() { "" } else { at.project_path(old_name) })?
+        kind: match mode { "160000" => .Repository, "120000" => .Link, _ => .File }
+        has_invalid_name: !is_valid || !old_is_valid
+    })
 }
 
 priv fn bytes_of(words: str) -> Vec<u8> { std.bytes.of_str(words.replace("|", "\0")) }
 test "a commit is read with its parents, its branches and tags, and all of its message" {
     let (a, b) = ("a".repeat(40), "b".repeat(40))
     let refs = "HEAD -> refs/heads/x,y, tag: refs/tags/v1, refs/remotes/origin/HEAD, refs/remotes/origin/x, refs/stash"
-    let all = parse_commits(bytes_of("$a|$b $a|Ä|a@b|-5|$refs|One two|One\ntwo\n\nBody\n|$b||||||||")) ?? []
+    let all = parse_commits(bytes_of("$a|$b $a|Ä|a@b|-5|$refs|One two|One\ntwo\n\nBody\n|$b||||||||"), .None) ?? []
     assert all.len() == 2 && all[0].parents == [b, a] && all[0].time_s == -5 && all[0].message == "One\ntwo\n\nBody"
     assert ["${r.kind} ${r.name}" for r in all[0].refs] == [
         "RefKind.CurrentBranch x,y", "RefKind.Tag v1", "RefKind.RemoteBranch origin/x"
     ]
     assert all[1].parents.is_empty() && all[1].time_s == 0 && all[1].refs.is_empty() && !all[1].is_message_cut
-    assert parse_commits(bytes_of("no id|")) is .None && parse_commits([]) == .Some([])
+    assert parse_commits(bytes_of("no id|"), .None) is .None && parse_commits([], .None) == .Some([])
 }
 test "a very long message is cut between two letters, and one that was left out is its subject" {
     let id = "a".repeat(40)
     let long = "ä".repeat(miso_text.protocol.source_control.MAX_MESSAGE_BYTES)
-    let all = parse_commits(bytes_of("$id||A|a|1||$long|x$long|$id||A   |a|1||Short   |\x01|")) ?? []
+    let all = parse_commits(bytes_of("$id||A|a|1||$long|x$long|$id||A   |a|1||Short   |\x01|"), .None) ?? []
     assert all[0].is_message_cut && all[0].message.len() == miso_text.protocol.source_control.MAX_MESSAGE_BYTES - 1
     assert all[0].subject.ends_with("ä…")
     assert all[1].is_message_cut && all[1].message == "Short" && all[1].author == "A"
+}
+test "in the history of a file each commit has what it did to that" {
+    let (a, b) = ("a".repeat(40), "b".repeat(40))
+    let at = RepositoryPlace { top: "/r", prefix: "in/" }
+    let moved = "$a|$b|A|a|1||Two|Two\n|\n:100644 100644 1 2 R090|x|in/y|"
+    let d = bytes_of("$moved$b||A|a|1||One|One\n|\n:000000 100644 0 1 A|x|")
+    let all = parse_commits(d, .Some(at.clone())) ?? []
+    let files = [if c.file is .Some(f) { "${f.path} ${f.change}" } else { "" } for c in all]
+    assert files == ["y ${miso_text.protocol.source_control.Change.Renamed("../x")}", "../x Change.Added"]
+    assert all[0].message == "Two" && parse_commits(bytes_of("$a||A|a|1||One|One|"), .Some(at)) is .None
 }
 test "the files of a commit have their paths from the project" {
     let at = RepositoryPlace { top: "/r", prefix: "in/" }
