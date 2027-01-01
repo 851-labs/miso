@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Google’s Antigravity is a harness now, beside Claude Code, Codex and OpenCode. Install its command line program `agy` and sign in there with `agy login`, and it is in the model picker with all its models and efforts. Chats can be stopped, rewound, forked and continued, take messages while Antigravity works, and show its dev servers. Stopping Antigravity ends those too, and the stop button says so. “Updates” in the settings covers it as well. An API key is only used if you set Antigravity up for one yourself.
 - Fixed: when Codex lost its connection in the middle of an answer, the chat had the broken half and then the whole answer once more. Now the new one takes its place, and the chat says “Reconnecting to the model” meanwhile, where it only said “Thinking”.
 - Subagents that Codex starts with an older model, such as GPT-5.5, have their tab in the inspector and can be stopped, too. Before, there was only a line “Started a subagent”.
 - A subagent of Codex that was stopped says so, where it said “Codex was interrupted.” before.

@@ -3,7 +3,7 @@ namespace miso_code.server.harness
 
 /// Whether the harness wants an image as `io.InputFile.base64`.
 pub fn needs_inline_images(harness: miso_code.shared.conversation.Harness) -> bool {
-    match harness { .Claude => true, .Codex | .OpenCode => false }
+    match harness { .Claude | .Antigravity => true, .Codex | .OpenCode => false }
 }
 /// How a server and the program of a harness talk with each other.
 @derive(Copy, Eq, Show) pub enum Transport {
@@ -14,7 +14,7 @@ pub fn needs_inline_images(harness: miso_code.shared.conversation.Harness) -> bo
     Http
 }
 pub fn transport(harness: miso_code.shared.conversation.Harness) -> Transport {
-    match harness { .Claude | .Codex => .Stdio, .OpenCode => .Http }
+    match harness { .Claude | .Codex | .Antigravity => .Stdio, .OpenCode => .Http }
 }
 /// Whether another server can hear what this one didn't, and so go on with the turn. A server of a harness says it only
 /// once.
@@ -23,17 +23,24 @@ pub fn Transport.can_resume(t: Transport) -> bool { t is .Stdio }
 pub fn is_shared(harness: miso_code.shared.conversation.Harness) -> bool { harness is .Codex | .OpenCode }
 /// Whether a program keeps a session open for itself until it ends, so that no other one can open it.
 pub fn locks_sessions(harness: miso_code.shared.conversation.Harness) -> bool { harness is .Codex }
-/// What a program that is there gets for a turn. `previous` is what it had last, or nothing if nobody knows.
-pub fn next_turn_input(request: io.TurnRequest, previous: Option<io.TurnRequest>) -> str {
+/// Whether it takes so long to start that it does before the person has written.
+pub fn has_slow_start(harness: miso_code.shared.conversation.Harness) -> bool { !(harness is .Antigravity) }
+/// What a program that is there gets for a turn. `previous` is what it had last, or nothing if nobody knows, and
+/// `connection` what it said of itself, if it does.
+pub fn next_turn_input(
+    request: io.TurnRequest, previous: Option<io.TurnRequest>, connection: io.AcpConnection
+) -> str {
     match request.harness {
         .Claude => claude.next_turn_input(request, previous), .Codex => codex.turn_input(request), .OpenCode => ""
+        .Antigravity => acp.next_turn_input(request, previous, connection)
     }
 }
 /// What the program gets when the person ends some of its work in the background. OpenCode is asked for it with
-/// `stop_task_request`.
+/// `stop_task_request`. Antigravity can only end all of it at once.
 pub fn stop_task_input(harness: miso_code.shared.conversation.Harness, session: str, task: str) -> str {
     match harness {
         .Claude => claude.stop_task_input(task), .Codex => codex.stop_task_input(session, task), .OpenCode => ""
+        .Antigravity => acp.cancel_input(session)
     }
 }
 pub fn stop_task_request(task: str) -> io.HttpRequest { opencode.stop_task_request(task) }
@@ -48,17 +55,19 @@ pub struct Adapter {
     priv claude: claude.Adapter
     priv codex: codex.Adapter
     priv opencode: opencode.Adapter
+    priv acp: acp.Adapter
 }
 pub fn Adapter.new(request: io.TurnRequest) -> Adapter {
     Adapter {
         harness: request.harness, claude: claude.Adapter.new(request)
         codex: codex.Adapter.new(request), opencode: opencode.Adapter.new(request)
+        acp: acp.Adapter.new(request)
     }
 }
 pub fn launch(request: io.TurnRequest) -> io.LaunchOptions {
     match request.harness {
         .Claude => claude.launch(request), .Codex => codex.launch(request.has_codex_extras)
-        .OpenCode => opencode.launch()
+        .OpenCode => opencode.launch(), .Antigravity => acp.launch(request.harness)
     }
 }
 /// This still goes on in the background of the session, from earlier turns.
@@ -68,8 +77,11 @@ pub fn Adapter.watch_background(
     match t.harness {
         .Claude => {}, .Codex => t.codex.watch_background(session, tasks)
         .OpenCode => t.opencode.watch_background(session, tasks)
+        .Antigravity => t.acp.watch_background(session, tasks)
     }
 }
+/// What an ACP agent said of itself before this turn.
+pub fn Adapter.set_connection(mut t: Adapter, connection: io.AcpConnection) { t.acp.set_connection(connection) }
 /// Begins the turn where the events of its server were heard already.
 pub fn Adapter.open_session(mut t: Adapter) -> io.HarnessOutput { t.opencode.begin() }
 /// What to ask its server for when nobody heard its events for a while.
@@ -95,6 +107,7 @@ pub fn Adapter.read_line_with_subagents(
 priv fn Adapter.read_node(mut t: Adapter, n: std.json.DocNode) -> io.HarnessOutput {
     let output = match t.harness {
         .Claude => t.claude.read_line(n), .Codex => t.codex.read_line(n), .OpenCode => t.opencode.read_line(n)
+        .Antigravity => t.acp.read_line(n)
     }
     t.check_steer_messages(n, mut output)
     output
@@ -107,6 +120,7 @@ pub fn Adapter.can_steer(t: Adapter) -> bool {
     if t.delayed_end is .Some(_) { return false }
     match t.harness {
         .Claude => t.claude.has_begun(), .Codex => t.codex.has_begun(), .OpenCode => t.opencode.has_begun()
+        .Antigravity => t.acp.has_begun()
     }
 }
 /// Gives it a message while it works. It says `SteerAccepted` where it reads it, or `SteerDeclined`. `id_seed` is some
@@ -118,6 +132,7 @@ pub fn Adapter.steer(mut t: Adapter, id: u64, request: io.TurnRequest, id_seed: 
         .Claude => w.reply = claude.message_line(request, name)
         .Codex => w.reply = t.codex.steer(request, id, name)
         .OpenCode => t.opencode.steer(request, name, mut w)
+        .Antigravity => w.reply = t.acp.steer(request, id)
     }
     t.unconfirmed.push(SentMessage { id, name })
     w
@@ -125,12 +140,14 @@ pub fn Adapter.steer(mut t: Adapter, id: u64, request: io.TurnRequest, id_seed: 
 priv fn Adapter.message_name(adapter: Adapter, id_seed: str) -> str {
     match adapter.harness {
         .Claude => claude.message_name(id_seed), .Codex => codex.message_name(id_seed)
-        .OpenCode => opencode.message_name(id_seed)
+        .OpenCode => opencode.message_name(id_seed), .Antigravity => ""
     }
 }
 /// An earlier `Adapter` gave it this message, with the same `id_seed`. This one is about to hear all of the turn again.
 pub fn Adapter.mark_sent(mut t: Adapter, id: u64, id_seed: str) {
-    t.unconfirmed.push(SentMessage { id, name: t.message_name(id_seed) })
+    let name = t.message_name(id_seed)
+    if t.harness is .Antigravity { t.acp.mark_sent(id) }
+    t.unconfirmed.push(SentMessage { id, name })
 }
 /// It refused to take this one.
 pub fn Adapter.mark_declined(mut t: Adapter, id: u64) -> io.HarnessOutput {
@@ -139,12 +156,24 @@ pub fn Adapter.mark_declined(mut t: Adapter, id: u64) -> io.HarnessOutput {
 }
 /// Whether it still has messages that nobody knows it to have read.
 pub fn Adapter.has_unconfirmed_messages(t: Adapter) -> bool { !t.unconfirmed.is_empty() }
+/// An ACP agent doesn't say which message it read, so its adapter counts them.
+priv fn Adapter.confirm_acp_messages(mut t: Adapter, mut w: io.HarnessOutput) {
+    let ids = t.acp.take_accepted_messages()
+    // The last one first, as each goes before the others.
+    for k in 0..ids.len() {
+        let id = ids[ids.len() - 1 - k]
+        let i = t.unconfirmed.find_index({ g => g.id == id }) ?? continue
+        let one = t.unconfirmed.try_remove(i) ?? continue
+        w.insert_first(.SteerAccepted(one.id))
+    }
+}
 /// What a line says of the messages that were given on the way.
 priv fn Adapter.check_steer_messages(mut t: Adapter, n: std.json.DocNode, mut w: io.HarnessOutput) {
     if t.unconfirmed.is_empty() { return }
+    if t.harness is .Antigravity { return t.confirm_acp_messages(mut w) }
     let accepted_name = match t.harness {
         .Claude => claude.accepted_message_name(n), .Codex => codex.accepted_message_name(n)
-        .OpenCode => opencode.accepted_message_name(n)
+        .OpenCode => opencode.accepted_message_name(n), .Antigravity => ""
     }
     if t.unconfirmed.find_index({ g => g.name == accepted_name }) is .Some(i) {
         let one = t.unconfirmed.try_remove(i) ?? return
@@ -186,11 +215,22 @@ pub fn Adapter.read_http_response(mut t: Adapter, request: io.HttpRequest, body:
     t.opencode.read_http_response(request, doc.root())
 }
 /// What the harness is told when the person stops the turn, so that its session is as whole as it can be.
-pub fn Adapter.interrupt(t: Adapter) -> io.HarnessOutput {
+pub fn Adapter.interrupt(mut t: Adapter) -> io.HarnessOutput {
     match t.harness {
         .Claude => t.claude.interrupt(t.has_unconfirmed_messages())
         .Codex => t.codex.interrupt(), .OpenCode => t.opencode.interrupt()
+        .Antigravity => t.acp.interrupt()
     }
+}
+/// A turn without a proper end is over once the program said nothing for so long. 0 if it isn't over by that.
+pub fn Adapter.quiet_timeout_ms(t: Adapter) -> u64 {
+    if t.harness is .Antigravity { t.acp.quiet_timeout_ms() } else { 0 }
+}
+/// It said nothing for that long.
+pub fn Adapter.end_after_quiet(mut t: Adapter) -> io.HarnessOutput {
+    let w = t.acp.end_after_quiet()
+    t.confirm_acp_messages(mut w)
+    w
 }
 /// Where its server is, if this line says it.
 pub fn parse_server_port(line: str) -> Option<u16> {
