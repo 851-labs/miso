@@ -21,7 +21,7 @@ Follow the [Blood style guide](https://github.com/anomalyco/blood/blob/HEAD/docs
 - **Standard library first:** `std.num.min/max/clamp`, `std.Vec.insert_top_k`, `std.Vec.sort_by`, `std.enc.*`, `std.text.is_ascii_*`, `std.text.find_sub_in`.
 - **Variants and options:** `let x = opt ?? return .None`, `.Some(x)` where the type is known, and explicit error types in `catch` arms. Give optional parameters an options struct with defaults: `f(a, field1: v1)`.
 - **Ownership:** parameters borrow by default. Use `move` to pass ownership, `@derive(Copy)` for small scalar types and `.clone()` for a second owner.
-- **Services:** compose with `pub layer Name: Service { ... }`, and name in `needs` only what the function uses. Provide live layers where a program or a worker starts, and mocks in `samples` and tests. See `docs/SERVICES.md`.
+- **Services:** compose with `pub layer Name: Service { ... }`, and name in `needs` only what the function uses. Provide live layers where a program or a worker starts. Keep in-memory layers beside their services and scripted app scenarios in `simulation`. See `docs/SERVICES.md`.
 - **Platform calls:** only the `main.blood` of an app, the loop of its window, `pkg/dev_tools` and packages that wrap a part of macOS may need `ui.WindowHost`. Views and models never do.
 - **Time:** use `std.sys.Clock.now()` for monotonic time, not `std.perf.now_ns()`, outside tests and measurements.
 - **Layout:** use the `Rect` helpers (`inset`, `offset`, `split_left` and so on). Hit-testing reads the same rect that draws.
