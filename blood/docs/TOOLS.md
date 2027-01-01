@@ -89,7 +89,7 @@ The hook picks ordinary tests beside changed files and in the adjacent `tests` f
 
 When more than 40 Blood files change, run the affected ordinary tests yourself before shipping. The hook skips that step for large changes. The live tests in `scripts/live-before-push.txt` still run when those folders change.
 
-Main can move on while you work. Don’t rebase and don’t test again for that: `./b ship` first merges main into your worktree, so that it checks what main will be. Only a change of the same lines stops it, and then it says at once what to do. Lines that two add to the same changelog are no conflict. When main moves on during the checks, `./b ship` checks the types of main again after the merge, because git can’t see everything, such as a call of a function that somebody renamed. Whoever sees that main is broken corrects it at once.
+Main can move on while you work. Don’t rebase and don’t test again for that: `./b ship` first merges main into your worktree, so that it checks what main will be. Only a change of the same lines stops it, and then it says at once what to do. When main moves on during the checks, `./b ship` checks the types of main again after the merge, because git can’t see everything, such as a call of a function that somebody renamed. Whoever sees that main is broken corrects it at once.
 
 ## Tools of the repository
 
