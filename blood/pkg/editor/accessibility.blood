@@ -1,0 +1,89 @@
+/// The text, caret, selection and character locations shared with assistive apps and input methods.
+namespace editor
+
+/// The part of the file that assistive apps and input methods hear about: all of a small one, and of a large one
+/// what is around the rows in sight. They get the text again in every frame, so 100,000 lines would be too much.
+priv const MAX_ACCESSIBLE_BYTES: u64 = 64 * 1024
+priv const ACCESSIBLE_MARGIN_LINES: u64 = 100
+priv fn State.accessible_range(s: State, rows: Vec<VisibleRow>) -> (u64, u64) {
+    if s.buffer.len() <= MAX_ACCESSIBLE_BYTES || rows.is_empty() { return (0, s.buffer.len()) }
+    let first = rows[0].line
+    let last = rows[rows.len() - 1].line
+    let lo = s.buffer.line_start(first.saturating_sub(ACCESSIBLE_MARGIN_LINES))
+    let hi = std.num.max(lo, s.buffer.line_end(last + ACCESSIBLE_MARGIN_LINES))
+    if hi - lo <= 4 * MAX_ACCESSIBLE_BYTES { return (lo, hi) }
+    // Long lines. Around the caret if it shows, and else around the first row.
+    let head = s.cursors[s.main_cursor].caret.head
+    let i = rows.find_index({ r => head >= r.start + r.run.lo && head <= r.start + r.run.hi }) ?? 0
+    let at = rows[i].start + rows[i].run.lo
+    (s.buffer.floor(
+        std.num.max(lo, at.saturating_sub(MAX_ACCESSIBLE_BYTES))
+    ), s.buffer.floor(std.num.min(hi, at + 2 * MAX_ACCESSIBLE_BYTES)))
+}
+/// The system counts UTF-16 units from the start of the exposed range. Compute the prefix once per frame.
+@derive(Copy) struct AccessibleText { lo: u64, hi: u64, base_units: u64 }
+fn State.accessible_text(s: State, rows: Vec<VisibleRow>) -> AccessibleText {
+    let (lo, hi) = s.accessible_range(rows)
+    AccessibleText.of(s.buffer, lo, hi)
+}
+priv fn AccessibleText.of(buffer: text.Buffer, lo: u64, hi: u64) -> AccessibleText {
+    AccessibleText { lo, hi, base_units: buffer.units_at(lo) }
+}
+priv fn AccessibleText.unit_at(t: AccessibleText, buffer: text.Buffer, byte: u64) -> u32 {
+    (buffer.units_at(std.num.clamp(byte, t.lo, t.hi)) - t.base_units).to_u32()
+}
+fn AccessibleText.selection(t: AccessibleText, buffer: text.Buffer, lo: u32, hi: u32) -> Msg {
+    .Select {
+        lo: buffer.byte_at_units(t.base_units + lo.to_u64()), hi: buffer.byte_at_units(t.base_units + hi.to_u64())
+    }
+}
+fn State.describe_text(
+    s: State, mut v: ui.View<Msg>, rows: Vec<VisibleRow>, across: f32, over: f32, told: AccessibleText
+) {
+    let c = s.cursors[s.main_cursor].caret
+    let start = match s.composition { .Some(m) => m.lo, .None => c.lo() }
+    let end = if s.composition is .Some(_) { start } else { c.hi() }
+    // The candidates line up with the start of the clause.
+    let spot = match s.composition {
+        .Some(m) => Cursor.at(m.lo + std.num.min(m.from, m.to)), .None => s.cursors[s.main_cursor]
+    }
+    let gutter = s.gutter()
+    let (x, y) = caret_at(rows, spot) ?? (0.0, 0.0 - s.line())
+    let at = ui.Rect.new(gutter + x - across, y + over, 1.0, s.line())
+    v.text_input(at, told.unit_at(s.buffer, start), told.unit_at(s.buffer, end), "", s.input_epoch)
+    v.text_copies()
+    if s.options.read_only { v.text_read_only() } else { v.text_history(s.history.can_undo(), s.history.can_redo()) }
+    if s.modal_input is .Some(lead) && !lead.accepts_text { v.text_commands() }
+    if s.focused {
+        for r in rows {
+            if r.start + r.run.lo < told.lo || r.start + r.run.hi > told.hi { continue }
+            let words = s.buffer.slice(r.start + r.run.lo, r.start + r.run.hi)
+            let bytes: [u8] = words
+            let at: u64 = 0
+            let unit = told.unit_at(s.buffer, r.start + r.run.lo)
+            loop {
+                v.text_spot(unit, r.run.x_of(r.run.lo + at) - x, r.y - y)
+                if at >= bytes.len() { break }
+                let next = ui.next_utf8_cluster(bytes, at, bytes.len())
+                unit += ui.edit_utf16(bytes, at, next - at, next - at)
+                at = next
+            }
+        }
+    }
+    v.describe_role(.TextArea)
+    v.describe_name(s.options.name)
+    v.describe(if s.options.read_only { ui.READ_ONLY } else { 0 }, s.buffer.slice(told.lo, told.hi))
+}
+
+test "assistive selections count UTF-16 from the exposed part of a file in both directions" {
+    let prefix = "🙂é\n".repeat(1000)
+    let buffer = text.Buffer.of("${prefix}a🎯éz")
+    let lo = prefix.len()
+    let told = AccessibleText.of(buffer, lo, lo + "a🎯é".len())
+    assert told.unit_at(buffer, 0) == 0 && told.unit_at(buffer, buffer.len()) == 4
+    let start = told.unit_at(buffer, lo + 1)
+    let end = told.unit_at(buffer, lo + "a🎯".len())
+    assert start == 1 && end == 3
+    let .Select { lo: from, hi: to } = told.selection(buffer, start, end) else { fail std.NotFound {} }
+    assert buffer.slice(from, to) == "🎯"
+}
