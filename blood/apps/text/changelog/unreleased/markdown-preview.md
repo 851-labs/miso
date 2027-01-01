@@ -1,0 +1,1 @@
+- Markdown files have a button with an eye at the end of the path that shows a preview in place of the text. Show Preview is also in the View menu, with ⇧⌘V.
