@@ -1,0 +1,118 @@
+/// One question after the other, each with its answer.
+namespace miso_code.server.harness.acp.queries
+
+pub struct AgentProgram {
+    pub path: str, pub args: Vec<str> = [], pub env: Vec<str> = []
+    /// Where it runs.
+    pub folder: str
+}
+/// Nobody asked for this start, so it must not open a page to sign in.
+priv const NO_BROWSER: str = "NO_BROWSER=true"
+/// How long a program may take to end by itself. It may be renewing the person’s sign-in, which it loses otherwise.
+priv const EXIT_TIMEOUT_MS: u64 = 3_000
+priv const READ_TIMEOUT_NS: u64 = 200_000_000
+/// So much of what it says of an error is for a person to read.
+priv const MAX_ERROR_CHARS: u64 = 400
+
+enum Answer {
+    /// The whole line, with its `result`.
+    Result(str)
+    Error { code: str, text: str }
+    /// The program is gone, after these words.
+    Ended(str)
+    TimedOut
+}
+linear struct Dialog {
+    child: std.sys.IoChild, output: std.bytes.Bytes = std.bytes.Bytes.new(), last_id: u64 = 1, has_ended: bool = false
+}
+
+fn Dialog.start(p: AgentProgram) -> Result<Dialog, std.sys.IoError> needs { std.sys.Process } {
+    let cmd = std.sys.command(p.path)
+    cmd.args = p.args.clone()
+    cmd.cwd = p.folder.clone()
+    let env = p.env.clone()
+    env.push(NO_BROWSER.clone())
+    cmd.env = .Some(move env)
+    let how = std.sys.SpawnOptions { stderr: .Capture, detached: true, ..std.sys.SpawnOptions.piped() }
+    match move (try std.sys.spawn_io(cmd, how)) {
+        .Ok(child) => .Ok(Dialog { child: move child }), .Err(e) => .Err(e)
+    }
+}
+fn Dialog.ask(
+    mut d: Dialog, method: str, params: str, timeout_ms: u64
+) -> Answer needs { std.sys.Clock } {
+    d.last_id += 1
+    d.send(d.last_id, miso_code.server.harness.acp.request_line(d.last_id, method, params), timeout_ms)
+}
+/// Says hello, which comes before everything else.
+fn Dialog.initialize(mut d: Dialog, timeout_ms: u64) -> Answer needs { std.sys.Clock } {
+    let id = miso_code.shared.conversation.FIRST_ADDED_AGENT
+    d.send(1, miso_code.server.harness.acp.initialize_line(.Acp(.{ number: id })), timeout_ms)
+}
+priv fn Dialog.send(
+    mut d: Dialog, id: u64, line: str, timeout_ms: u64
+) -> Answer needs { std.sys.Clock } {
+    // One that doesn’t listen doesn’t answer either.
+    let _ = try d.child.write_all(line)
+    let deadline_ms = worker.now_ms() + timeout_ms
+    let words = ""
+    while worker.now_ms() < deadline_ms {
+        if !d.has_ended {
+            match try d.child.read_stdout_within(mut d.output, READ_TIMEOUT_NS) {
+                .Ok(n) => d.has_ended = n == 0
+                .Err(e) => if e.kind != .TimedOut { d.has_ended = true }
+            }
+        }
+        for (line, _) in miso_code.server.harness.io.take_lines(mut d.output) {
+            if read_answer(line, id) is .Some(answer) { return answer }
+            if !line.starts_with("{") { words = "$words$line\n" }
+        }
+        if d.has_ended { return .Ended(d.last_words(words)) }
+    }
+    .TimedOut
+}
+priv fn Dialog.last_words(mut d: Dialog, words: str) -> str {
+    let errors = std.bytes.Bytes.new()
+    // What it left running may hold this open, so it isn’t waited for.
+    while (try d.child.read_stderr_within(mut errors, READ_TIMEOUT_NS)) is .Ok(n) && n > 0 {}
+    let all = "$words${std.text.from_utf8_lossy(errors.view_of())}".trim().clone()
+    if all.len() <= MAX_ERROR_CHARS { return all }
+    // The end says why.
+    let out = ""
+    for line in std.text.lines(all) { out = if out.len() + line.len() > MAX_ERROR_CHARS { line.clone() } else { "$out\n$line" } }
+    out.trim().clone()
+}
+/// Nothing if the line is about something else.
+priv fn read_answer(line: str, id: u64) -> Option<Answer> {
+    let doc = (try std.json.Doc.parse(line)).ok()?
+    let n = doc.root()
+    if n.get("method") is .Some(_) || miso_code.server.harness.io.number_at(n, "id") != .Some(id) { return .None }
+    if n.get("error") is .Some(error) && !error.is_null() {
+        return .Some(.Error {
+            code: miso_code.server.harness.acp.error_code(error), text: miso_code.server.harness.acp.error_text(error)
+        })
+    }
+    .Some(.Result(line.clone()))
+}
+fn Dialog.close(move d: Dialog) needs { std.sys.Process, std.sys.Clock } {
+    let d = move d
+    d.child.close_stdin()
+    let deadline_ms = worker.now_ms() + EXIT_TIMEOUT_MS
+    while !d.has_ended && worker.now_ms() < deadline_ms {
+        match try d.child.read_stdout_within(mut d.output, READ_TIMEOUT_NS) {
+            .Ok(n) => d.has_ended = n == 0
+            .Err(e) => if e.kind != .TimedOut { d.has_ended = true }
+        }
+        d.output.clear()
+    }
+    let Dialog { child, .. } = move d
+    std.sys.IoChild.abort(move child)
+}
+
+test "an answer has the number of its question, and isn’t a request" {
+    assert read_answer(r#"{"id":2,"result":{"a":1}}"#, 2) is .Some(.Result(_))
+    assert read_answer(r#"{"id":3,"result":{}}"#, 2) is .None && read_answer("Welcome", 2) is .None
+    assert read_answer(r#"{"id":2,"method":"fs/read_text_file","params":{}}"#, 2) is .None
+    assert read_answer(r#"{"id":2,"error":{"code":-32000,"message":"Sign in"}}"#, 2) is .Some(.Error { code, text })
+        && code == "-32000" && text == "Sign in"
+}
