@@ -172,6 +172,11 @@ Stop ends the turn, and not the program: Claude Code gets `interrupt`, Codex `tu
 doesn't answer in time is killed if no other chat is in it. If there is another, the turn is left, and the program takes
 no new ones. Work in the background goes on, and has its own button.
 
+OpenCode isn't killed once it has confirmed the stop. Its tools can take 5 seconds to end, and a session that is cut off
+before that goes on by itself when the person starts OpenCode. So after 1.5 seconds only our turn is over. The chat can
+have its next message, and OpenCode reads that when the tools have ended. It is the same when its input closes: OpenCode
+ends at once and the session goes on later, so that only happens when nothing runs.
+
 ## Work in the background
 
 Claude Code gets an `initialize` with `perTaskStopAffordance` before anything else, also when it starts while the person

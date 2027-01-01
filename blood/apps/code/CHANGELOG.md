@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: after Stop in an OpenCode chat, a tool that took long to end cut off OpenCode, and the stopped work could go on by itself the next time you opened OpenCode. A message that OpenCode hadn’t read yet when you stopped it isn’t read twice any more.
 - Fixed: a turn of OpenCode failed when the connection to it broke off for a moment, although OpenCode went on. Miso Code connects again now, and shows what happened in between.
 - Fixed: a chat with Codex that you deleted here often stayed in Codex itself, with all that was said in it. Now it goes there too, also while other chats use Codex, and the earlier versions of a chat that you had rewound go with it.
 - Fixed: several things with Claude Code. A message that one of your hooks blocks no longer leaves the chat working forever, and the chat says what the hook said. After Stop, a message that Claude hadn't read simply waits again. An update of Miso Code no longer changes the effort that you set up for Claude Code yourself, and a slow start no longer drops the effort or speed that you chose.

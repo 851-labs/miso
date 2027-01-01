@@ -50,6 +50,8 @@ priv linear struct AgentConnection {
     exit_deadline_ms: u64 = 0
     /// Once the person stopped it, the harness has until then to write down how far it got.
     interrupt_deadline_ms: u64 = 0
+    /// Its server said that it stops. Killed before that is done, it would go on when the person starts the harness.
+    is_stop_confirmed: bool = false
     /// The same for one that was stopped before the harness had begun with it.
     begin_deadline_ms: u64 = 0
 }
@@ -92,7 +94,7 @@ fn follow_agent(
         c.report_output(server, turn, data, move outputs)
     }
     let cause: StopCause = loop {
-        if c.should_kill(server, turn) { break .Killed }
+        if c.check_stop(server, turn) is .Some(cause) { break cause }
         c.send_waiting_messages(server, writer, turn)
         c.agent.stop_tasks(server)
         c.agent.read_missed_events(c.adapter)
@@ -152,33 +154,37 @@ priv fn AgentConnection.can_stay(
 
 // The steps of a round, in their order.
 
-/// Whether the program is ended now: it was stopped and has said goodbye, or had its time after the end.
-priv fn AgentConnection.should_kill(
+/// Tells the program when the person stops the turn. Gives how it goes on once its time is up: it is killed, or only
+/// the turn is over, as a server that has confirmed the stop ends the rest by itself.
+priv fn AgentConnection.check_stop(
     mut c: AgentConnection, server: std.sync.Mutex<miso_code.server.state.ServerState>
     turn: miso_code.server.state.TurnJob
-) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) -> Option<StopCause> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let now = worker.now_ms()
     // One that was over for the earlier server is so for this one, and still writes down its session.
     let may_stop = c.has_caught_up && c.interrupt_deadline_ms == 0 && !(c.is_over && turn.is_over)
     if may_stop && !miso_code.server.state.is_wanted(server, turn.run_id) {
         let last = c.adapter.interrupt()
         let is_shared = c.agent.is_shared()
-        if c.is_over { return true }
+        if c.is_over { return .Some(.Killed) }
         if last.reply.is_empty() && last.http_requests.is_empty() {
-            if !is_shared { return true }
+            if !is_shared { return .Some(.Killed) }
             // It is told as soon as it has begun.
             if c.begin_deadline_ms == 0 { c.begin_deadline_ms = now + BUSY_INTERRUPT_TIMEOUT_MS }
-            return now > c.begin_deadline_ms
+            return if now > c.begin_deadline_ms { .Some(.Killed) } else { .None }
+        }
+        if c.agent.opencode_server is .Some(there) {
+            c.is_stop_confirmed = there.send_all(last.http_requests, mut c.adapter).outcome is .Done
         }
         let is_busy = c.agent.has_background_tasks
             || is_shared && miso_code.server.state.has_other_chats(server, c.agent.name, turn.chat)
-        c.interrupt_deadline_ms = now + if is_busy { BUSY_INTERRUPT_TIMEOUT_MS } else {
-            INTERRUPT_TIMEOUT_MS
-        }
-        if c.agent.opencode_server is .Some(there) { let _ = there.send_all(last.http_requests, mut c.adapter) }
-        if !c.agent.process.send("stop:${c.message_uuid}", last.reply) { return true }
+        let has_more_time = is_busy && !c.is_stop_confirmed
+        c.interrupt_deadline_ms = now + if has_more_time { BUSY_INTERRUPT_TIMEOUT_MS } else { INTERRUPT_TIMEOUT_MS }
+        if !c.agent.process.send("stop:${c.message_uuid}", last.reply) { return .Some(.Killed) }
     }
-    c.interrupt_deadline_ms > 0 && now > c.interrupt_deadline_ms || c.is_over && now > c.exit_deadline_ms
+    if c.is_over && now > c.exit_deadline_ms { return .Some(.Killed) }
+    if c.interrupt_deadline_ms == 0 || now <= c.interrupt_deadline_ms { return .None }
+    .Some(if c.is_stop_confirmed { .TurnEnded } else { .Killed })
 }
 /// Gives it what the person wrote for the turn that runs.
 priv fn AgentConnection.send_waiting_messages(
@@ -239,12 +245,12 @@ priv fn AgentConnection.handle_lines(
         // Also an end that an earlier server knew is one.
         if ends_turn(w) { c.is_over = true }
         if c.agent.bytes_read > c.bytes_saved || c.transport is .Http { outputs.push(move w) }
+        outputs.append_move(c.send_http_requests(calls))
         // What comes after the end belongs to what the program does next.
         if c.is_over && c.exit_deadline_ms == 0 {
             c.agent.read_again(lines, i + 1, c.agent.bytes_read)
             break
         }
-        outputs.append_move(c.send_http_requests(calls))
     }
     outputs
 }
