@@ -231,6 +231,7 @@ The steps are the same. Here most of what a feature gives the window is a tab be
 - **Closing goes through the feature.** When a person closes its tabs, `close_tabs` gets all of them at once and may ask first. What may go comes back as `CloseTab`. A tab that went in another way is forgotten in `keep_tabs`, after every message. What comes later for it finds nothing.
 - **A feature hears which tab was selected or left** as a `TabEvent`, in the order in which it happened.
 - **`TabContent` is what the next start gets** of a tab: a word for its kind, and a value. Saved windows have the word, so it never changes. A tab of a kind that no feature knows is left out.
+- **A feature can have rows on a page of the settings, or a page of its own there,** with a form if it needs one. It gives them as a `SettingsContribution`. `SettingsFeatures` in `features.blood` lists these features, once for all chats, and the ids of their buttons and fields come back to its `run_action` and `edit_field`. `apps/code/features/agents` has a page, and `apps/code/features/harness_updates` has rows on “Updates”.
 
 `apps/code/client/tests/feature_tabs_tests.blood` has these rules as tests without a window.
 
