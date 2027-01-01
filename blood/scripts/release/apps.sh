@@ -1,6 +1,6 @@
 # What the scripts here know of an app, for `. scripts/release/apps.sh`. Set `root` and `app` before.
 case "$app" in
-code) name="Miso Code" source=apps/code/shared/conversation/service.blood ;;
+code) name="Miso Code" source=apps/code/protocol/chats/service.blood ;;
 text) name="Miso Text" source=apps/text/client/state.blood ;;
 *) echo "There are releases of code and text, and not of \"$app\"" >&2; exit 2 ;;
 esac

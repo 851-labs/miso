@@ -59,7 +59,7 @@ No window waits for any of them. Only the workers' own tasks do.
 
 A `needs` row says what a function can do, so what reads, what changes and what deletes are services of their own in `miso_text.shared.project`. One layer gives all five.
 
-A service of a list gives the whole state once, and then typed changes. `miso_code.shared.conversation.ChatService` does it for each conversation that a window follows.
+A service of a list gives the whole state once, and then typed changes. `miso_code.protocol.chats.ChatService` does it for each conversation that a window follows.
 
 | Service | Asks | Gets back |
 |---|---|---|
@@ -74,7 +74,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `shell.Shell` | start a program in a terminal, type into it, close it, for shells that end with their app | what it writes, and its end |
 | `shell.sessions.Sessions` | the same for shells that go on without a window, by groups | the messages of their server, with the screen of each |
 | `fs.clipboard.Clipboard` | copy files, find out whether there are some to paste, and which | |
-| `miso_code.shared.conversation.ChatService` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
+| `miso_code.protocol.chats.ChatService` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 
 ## A worker in another process
 
@@ -104,13 +104,13 @@ In Miso Code:
 
 - `pkg/remote/daemon` has what a server needs that goes on without an app: its folder with a lock and a socket, and how an app connects to it. `miso_code.server --attach` is what `pkg/remote` starts. It looks for `miso_code.server --serve` at the socket `server.sock` in `~/Library/Application Support/Miso Code`, starts it if there is none, and passes on the bytes of both. So the app knows nothing of it, and the same way can lead to another Mac later.
 - `apps/code/server/agent_process` has what lets an agent of Miso Code go on without that server. Each program of a turn has a supervisor, which is `miso_code.server --hold`, a process that does nothing else. It and the server meet only in a folder of the turn, in `turns` beside the chats: what the server says to the program, with a name for each thing so that nothing is said twice, and everything that the program says. A server that starts finds the turns in the chats, hears what each program said from the start, and goes on where the last one had written down. So the server may crash or be replaced at any moment. OpenCode is the exception: it speaks through a server of its own, and nobody can hear later what that said.
-- Folders and files are read by four tasks of the server, without its lock, so a slow disk holds up no message to an agent. The service is `miso_code.shared.files.FileService`, and it only reads.
+- Folders and files are read by four tasks of the server, without its lock, so a slow disk holds up no message to an agent. The service is `miso_code.protocol.files.FileService`, and it only reads.
 - The server ends ten seconds after the last window closed and the last agent stopped. The next window starts the one of its own version. An older one that is still at work is not disturbed: the new window says so.
 - Each turn is a new run of the harness, which goes on with its own session. `apps/code/server/harness` turns its lines into `Event`s, and needs no program for its tests. `apps/code/server/turns` starts the programs, with the environment of the person’s login shell, which `apps/code/server/harness/discovery` asks for.
 - A chat that forks, or goes back to before a message, has no session of its own until its next turn. `StoredChat.session_position` is the place in the other session where that one begins, which each turn leaves in its `SessionPoint`. Claude Code and Codex fork after a message or a turn, OpenCode before the message that follows.
 - Before and after each turn, `apps/code/server/changes` keeps how the folder is, in a git store of its own in `changes` in the data folder. It never writes to the project’s `.git`, and it leaves out what the project ignores. The first time it reads everything, up to 200,000 files, 2 GB and one minute, which one task does ahead with a low priority, one folder at a time, once a window shows a chat there or a message begins (`RequestBody.PrepareFolder`). A turn stops that work, keeps what it got, and reads the rest itself before the agent begins, so nothing is older than the turn. What was read ahead is of no turn yet, but the index of the store names it, so it is still there after a new start. At most 16 folders wait to be read ahead, and one more drops the oldest. The store goes when no chat has the folder any more.
 - An undo writes down in a journal what it is about to do, and each file changes only if it still has the bytes that the turn left. When a server starts, it clears up after one that ended in the middle, before any window can ask.
-- Messages sent while an agent works wait in the chat, in `apps/code/shared/conversation/queue.blood`. A chat is on the disk before its message goes to a harness, so none goes out twice by itself: after a crash, one that was on its way says that it may have been sent. After a stop, a failure or a new server nothing goes on until the person resumes it.
+- Messages sent while an agent works wait in the chat, in `apps/code/protocol/chats/queue.blood`. A chat is on the disk before its message goes to a harness, so none goes out twice by itself: after a crash, one that was on its way says that it may have been sent. After a stop, a failure or a new server nothing goes on until the person resumes it.
 - All harnesses take a message while they work: Claude Code on its input, Codex with `turn/steer`, OpenCode with `"delivery":"steer"`, Antigravity as a second prompt, and Grok with `_x.ai/interject`. Each says when it reads it, or shows it by its next answer, and the message stands in the conversation at that place.
 - Claude Code and Codex talk over their input and output. OpenCode has a server on this Mac instead, one for each turn, with a password that only the server knows. It ends with the turn.
 - Images that an agent looks at are copied into `pictures` in that folder, one folder for each chat, since the next screenshot often goes over the last one. They go with the chat.
