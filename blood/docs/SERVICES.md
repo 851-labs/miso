@@ -40,9 +40,17 @@ Start with a file beside the contract. Add a package when a caller can then avoi
 | A caller that supplies the answers itself | [`shell.ScriptedShell`](../pkg/shell/scripted_shell.blood) records requests and lets the caller push events |
 | A platform or process dependency | [`shell/processes`](../pkg/shell/processes/) starts local programs, [`web_view/webkit`](../pkg/web_view/webkit/) hosts web views |
 | A connection to another program | [`apps/text/client/connection`](../apps/text/client/connection/) talks to [`apps/text/server`](../apps/text/server/) |
-| Examples that need a believable world | [`apps/code/samples`](../apps/code/samples/) lets a gallery advance time and play out a chat |
+| Examples that need a believable world | [`apps/code/simulation`](../apps/code/simulation/) lets a gallery advance time and play out a chat |
 
-Name implementations for what they do. Add a second one when a caller needs it. A fake used by one test belongs in the same file as that test. Keep gallery scenarios in `samples`. Install native layers where an app or worker starts and substitutes where a test or sample starts. Keep the choice out of the feature.
+Name implementations for what they do. Add a second one when a caller needs it. A fake used by one test belongs in the same file as that test. Keep scripted scenarios in the app’s `simulation` package. Install native layers where an app or worker starts and substitutes where a test or sample starts. Keep the choice out of the feature.
+
+## Simulate an app
+
+Use `InMemory` for a service that remembers changes, `Scripted` when the caller supplies the replies, and `Simulated` when a clock or several services drive a scenario together. Keep static input data in fixtures beside the tests that need it.
+
+In Code, [startup](../apps/code/startup/demo.blood) owns one [simulation.Server](../apps/code/simulation/server.blood). [SimulatedChats](../apps/code/simulation/chat_service.blood), [SimulatedFiles](../apps/code/simulation/files.blood), [SimulatedAgentSettings](../apps/code/simulation/agent_settings.blood) and [SimulatedShells](../apps/code/simulation/shells.blood) borrow the same state. A test provides only the layers it uses. The file service sends replies through the chat inbox, just as it does over a connection.
+
+Use `@sealed` when callers need to inspect a value but construction must establish an invariant. For example, even an empty simulated server registers a client. Leave a service open when another package supplies its implementation.
 
 ## Deliver replies once
 
