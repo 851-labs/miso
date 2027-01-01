@@ -1,0 +1,275 @@
+/// What Codex writes into its answers for its own app, and what the chat shows for it. A directive is a name with
+/// attributes, such as `::git-push{branch="main"}`, and a reference is the same between characters for private use.
+/// What a person can read in them stays: titles, and files as links. All else goes.
+namespace miso_code.server.harness.codex.directives
+
+/// `colons` is how many it begins with: one inside a line, two for a block and more around lines of text. A reference
+/// has none.
+struct Directive {
+    priv name: str
+    colons: u64 = 0
+    /// The text in brackets.
+    priv label: str = ""
+    priv attributes: Vec<(str, str)> = []
+}
+enum ParsedDirective { Nothing, Found(Directive, u64), Unfinished }
+/// What stands before it.
+@derive(Copy, Eq) enum DirectivePlace { LineStart, InLine, AfterWord }
+
+const CONTAINER_COLONS: u64 = 3
+/// A longer one is none, as an answer would wait for its end.
+priv const MAX_DIRECTIVE_BYTES: u64 = 16_384
+/// How a name begins that is surely one of Codex.
+priv const OWN_NAME_START: str = "codex-"
+
+/// The line that ends one around lines of text.
+fn Directive.ends_container(d: Directive) -> bool { d.name.is_empty() && d.colons >= CONTAINER_COLONS }
+
+/// The directive that begins at byte `start`, if one does, and where it ends. At the end of a message an unfinished one
+/// counts as it is.
+fn parse_directive(text: str, start: u64, place: DirectivePlace, is_over: bool) -> ParsedDirective {
+    let b: [u8] = text
+    if start == b.len() { return .Nothing }
+    if text[start..].starts_with(REFERENCE_START) { return parse_reference(text, start, is_over) }
+    if b[start] != ':' { return .Nothing }
+    let can_go_on = !is_over && b.len() - start < MAX_DIRECTIVE_BYTES
+    let name_start = run_end(b, start)
+    let at = name_start
+    while at < b.len() && is_name_byte(b[at]) { at += 1 }
+    let d = Directive { name: text[name_start..at].clone(), colons: name_start - start }
+    let is_own = d.name.starts_with(OWN_NAME_START)
+    if at < b.len() && d.name.is_empty() || !d.name.is_empty() && !std.text.is_ascii_alpha(b[name_start]) {
+        let is_end = place == .LineStart && d.ends_container() && is_line_over(b, blank_end(b, at))
+        return if is_end { .Found(d, at) } else { .Nothing }
+    }
+    // Other colons after a word belong to code, or to a time.
+    if place == .AfterWord && !is_own && !(at == b.len() && OWN_NAME_START.starts_with(d.name)) { return .Nothing }
+    if at == b.len() && can_go_on { return .Unfinished }
+    if at < b.len() && b[at] == '[' {
+        let end = bracket_end(b, at) ?? return if can_go_on { .Unfinished } else { .Nothing }
+        if end == 0 { return .Nothing }
+        d.label = text[at + 1..end - 1].clone()
+        at = end
+        if at == b.len() && can_go_on { return .Unfinished }
+    }
+    if at < b.len() && b[at] == '{' {
+        match parse_attributes(text, at + 1, mut d.attributes) {
+            .Ended(end) => at = end
+            .Open => if can_go_on { return .Unfinished } else if is_over { at = b.len() } else { return .Nothing }
+            .Wrong => return .Nothing
+        }
+        // `:set{a}` may be anything.
+        let is_sure = is_own || d.colons > 1 || d.attributes.any({ a => !a.1.is_empty() })
+        return if is_sure { .Found(d, at) } else { .Nothing }
+    }
+    if !d.label.is_empty() { return if is_own || d.colons > 1 { .Found(d, at) } else { .Nothing } }
+    // Without both it is one only if it has the line for itself.
+    if place != .LineStart || d.colons < 2 || d.colons == 2 && !d.name.contains("-") { return .Nothing }
+    let rest = blank_end(b, at)
+    if rest == b.len() && can_go_on { return .Unfinished }
+    if is_line_over(b, rest) { .Found(d, at) } else { .Nothing }
+}
+/// After the bracket that closes the one at `start`, in the same line. 0 if the line ends before, and nothing if the
+/// text does.
+priv fn bracket_end(b: [u8], start: u64) -> Option<u64> {
+    let (at, depth): (u64, u64) = (start, 0)
+    while at < b.len() {
+        match b[at] {
+            '\n' => return .Some(0)
+            '\\' => at += 1
+            '[' => depth += 1
+            ']' => {
+                depth -= 1
+                if depth == 0 { return .Some(at + 1) }
+            }
+            _ => {}
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Where attributes end, after their brace. `Open` if the text ends before, and `Wrong` if they are none.
+priv enum AttributesEnd { Ended(u64), Open, Wrong }
+/// `name="value" name=value name`, also with `'`. Of a value that the text breaks off in, `into` gets what is there.
+priv fn parse_attributes(text: str, start: u64, mut into: Vec<(str, str)>) -> AttributesEnd {
+    let b: [u8] = text
+    let at = start
+    loop {
+        while at < b.len() && (b[at] is ' ' | '\t' | '\n' | '\r' | ',') { at += 1 }
+        if at == b.len() { return .Open }
+        if b[at] == '}' { return .Ended(at + 1) }
+        // `#id` and `.class`.
+        let name_start = if b[at] is '#' | '.' { at + 1 } else { at }
+        let name_end = name_start
+        while name_end < b.len() && is_name_byte(b[name_end]) { name_end += 1 }
+        if name_end == b.len() { return .Open }
+        if name_end == name_start || name_start == at && !std.text.is_ascii_alpha(b[at]) { return .Wrong }
+        let name = text[name_start..name_end].clone()
+        at = name_end
+        if b[at] != '=' {
+            if !(b[at] is ' ' | '\t' | '\n' | '\r' | ',' | '}') { return .Wrong }
+            into.push((move name, ""))
+            continue
+        }
+        at += 1
+        if at == b.len() { return .Open }
+        if b[at] is '"' | '\'' {
+            let (value, end) = parse_quoted(text, at)
+            into.push((move name, move value))
+            at = end ?? return .Open
+        } else {
+            let value_start = at
+            while at < b.len() && !(b[at] is ' ' | '\t' | '\n' | '\r' | '}') { at += 1 }
+            into.push((move name, text[value_start..at].clone()))
+        }
+    }
+}
+/// What is in the quotes at `start`, and after them, if they close. A backslash keeps a quote or itself.
+priv fn parse_quoted(text: str, start: u64) -> (str, Option<u64>) {
+    let b: [u8] = text
+    let (value, from, at) = ("", start + 1, start + 1)
+    while at < b.len() && b[at] != b[start] {
+        let is_escape = b[at] == '\\' && at + 1 < b.len() && (b[at + 1] == b[start] || b[at + 1] == '\\')
+        if is_escape {
+            value.push(text[from..at])
+            from = at + 1
+            at += 1
+        }
+        at += 1
+    }
+    value.push(text[from..at])
+    (move value, if at < b.len() { .Some(at + 1) } else { .None })
+}
+
+/// A reference is its name and its arguments, with a character for private use before, between and after them.
+priv const REFERENCE_START: str = "\u{e200}"
+priv const REFERENCE_SEPARATOR: str = "\u{e202}"
+priv const REFERENCE_END: str = "\u{e201}"
+/// The first byte of each of them.
+const REFERENCE_BYTE: u8 = 0xEE
+
+priv fn parse_reference(text: str, start: u64, is_over: bool) -> ParsedDirective {
+    let b: [u8] = text
+    let name_start = start + REFERENCE_START.len()
+    let name_end = name_start
+    while name_end < b.len() && is_name_byte(b[name_end]) { name_end += 1 }
+    let line = line_end(b, name_end)
+    let has_line = is_over || line > name_end && b[line - 1] == '\n' || b.len() - start >= MAX_DIRECTIVE_BYTES
+    // Fonts for a terminal draw their symbols with the same characters.
+    let is_reference = name_end > name_start && text[name_end..].starts_with(REFERENCE_SEPARATOR)
+    if !is_reference { return if name_end == b.len() && !is_over { .Unfinished } else { .Nothing } }
+    let end = std.text.find_sub_in(text, name_end, line, REFERENCE_END)
+    if end is .None && !has_line { return .Unfinished }
+    // One without its end goes up to the end of its line.
+    let inside_end = end ?? name_end + text[name_end..line].trim_end().len()
+    let d = Directive { name: text[name_start..name_end].clone() }
+    // What a citation names is in a list that only the app of Codex gets.
+    if !d.name.ends_with("cite") {
+        let arguments = text[name_end + REFERENCE_SEPARATOR.len()..inside_end].clone()
+        for argument in arguments.split(REFERENCE_SEPARATOR) { d.add_argument(argument) }
+    }
+    .Found(move d, if end is .None { inside_end } else { inside_end + REFERENCE_END.len() })
+}
+/// An argument is an object of JSON with attributes, a list with a kind and a name, a place in such a list, or words.
+priv fn Directive.add_argument(mut d: Directive, argument: str) {
+    let b: [u8] = argument
+    if b.is_empty() || argument.starts_with("turn") && b.len() > 4 && std.text.is_ascii_digit(b[4]) { return }
+    if b[0] != '{' && b[0] != '[' {
+        let name = if argument.starts_with("http://") || argument.starts_with("https://") { "url" } else { "text" }
+        return d.attributes.push((name.clone(), argument.clone()))
+    }
+    // Without its end it can't be read, and no person could read it either.
+    let json = std.json.Doc.parse(argument) ?? return
+    let root = json.root()
+    if root.is_array() {
+        let name = root.at(std.num.min(root.len(), 2) - 1) ?? return
+        return d.attributes.push(("text", name.as_str() ?? return))
+    }
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let value = field.value.as_str() ?? if field.value.is_number() { field.value.encode() } else { continue }
+        d.attributes.push((field.key_str(), move value))
+    }
+}
+
+/// The attributes that a person can read, and not only a program.
+priv const WORD_ATTRIBUTES: [str; 15] = [
+    "title", "name", "subject", "label", "text", "body", "summary", "message", "description", "content", "reason"
+    "question", "caption", "quote", "note"
+]
+priv const FILE_ATTRIBUTES: [str; 4] = ["path", "file", "file_path", "filePath"]
+priv const LINE_ATTRIBUTES: [str; 5] = ["line_range_start", "line", "start_line", "startLine", "start"]
+priv const ANNOTATION_NAME: str = "codex-annotation"
+
+priv fn Directive.attribute(d: Directive, names: [str]) -> str {
+    for (name, value) in d.attributes { if names.any({ n => n == name }) { return value.clone() } }
+    ""
+}
+/// What the chat shows for it, in Markdown. Empty if it only tells the app of Codex what to do.
+fn Directive.markdown(d: Directive) -> str {
+    let words: Vec<str> = []
+    // Some have their name there.
+    if !d.label.trim().is_empty() && d.label != d.name { words.push(d.label.trim().clone()) }
+    for (name, value) in d.attributes {
+        if WORD_ATTRIBUTES.any({ w => w == name }) && !value.trim().is_empty() { words.push(value.trim().clone()) }
+    }
+    if d.name == ANNOTATION_NAME && words.is_empty() {
+        let index = d.attribute(["index"])
+        return if number_of(index) is .Some(n) { "*Annotation $n*" } else { "" }
+    }
+    let (path, url) = (d.attribute(FILE_ATTRIBUTES), d.attribute(["url"]))
+    let all_words = std.text.join(words, " – ")
+    let (place, name) = if !path.is_empty() {
+        let line = if number_of(d.attribute(LINE_ATTRIBUTES)) is .Some(n) { ":$n" } else { "" }
+        // An address already has its signs in this way.
+        ("${path.replace("%", "%25")}$line", "${text_rules.file_name(path)}$line")
+    } else if url.starts_with("https://") || url.starts_with("http://") { (url.clone(), url.clone()) } else {
+        return all_words
+    }
+    if words.len() > 1 { return "$all_words (${link(escape_markdown(name), place)})" }
+    link(if words.is_empty() { escape_markdown(name) } else { all_words.replace("[", "\\[").replace("]", "\\]") }, place)
+}
+priv fn number_of(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    n
+}
+priv fn link(words: str, place: str) -> str {
+    let out = "[$words](<"
+    for c in place.chars() {
+        match c {
+            '<' => out.push("%3C"), '>' => out.push("%3E"), '\\' => out.push("%5C")
+            '\n' | '\r' => {}
+            _ => out.push_char(c)
+        }
+    }
+    "$out>)"
+}
+/// So that a name such as "__init__.py" stays one.
+priv fn escape_markdown(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c < 0x80 && is_punctuation(c.to_u8()) && !(c is '.' | '-' | '/' | ':' | ',' | '\'') { out.push("\\") }
+        out.push_char(c)
+    }
+    move out
+}
+
+priv fn is_name_byte(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '-' || byte == '_' }
+fn is_word_byte(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte >= 0x80 }
+fn is_punctuation(byte: u8) -> bool { byte > ' ' && byte < 0x7f && !std.text.is_ascii_alnum(byte) }
+fn is_line_over(b: [u8], at: u64) -> bool { at == b.len() || b[at] == '\n' }
+/// After the next line break, or the end.
+fn line_end(b: [u8], from: u64) -> u64 { std.num.min(std.bytes.find_byte(b, from, b.len(), '\n') + 1, b.len()) }
+/// After the same bytes as the one at `from`.
+fn run_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && b[at] == b[from] { at += 1 }
+    at
+}
+/// After blanks, in the same line.
+fn blank_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && (b[at] is ' ' | '\t' | '\r') { at += 1 }
+    at
+}
