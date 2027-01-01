@@ -17,7 +17,9 @@ A package in the folder of an app is for that app alone. When a second one needs
 
 ## Shared packages
 
-Start with the name a caller would look up. Keep a small capability in one file. Group related files in a plain folder when they share private state and dependencies. Add a `package.blood` when the compiler should keep something separate. For example, a program can parse terminal output without linking a window.
+Start with the name a caller would look up. Keep a small capability in one file. Group related files in a plain folder when they share private state and dependencies. Before adding a manifest, name the caller that benefits from the split. A program can parse terminal output without linking a window. A screen can format dates with `text.format` without importing the Markdown parser.
+
+Check both `./b tree pkg/NAME --users` and `./b tree pkg/NAME --deps`. If two parts always travel together, check whether joining them would add a capability, native dependency or test dependency to any caller. Keep separate executables and test helpers independent. When speed is the reason to split, compare the same focused tests before and after. Otherwise a file or folder usually suffices.
 
 - Put the simplest useful API at the root. The first sentence of the manifest tells a caller what it does. Name children for the part they add. A folder such as `pkg/fs` can group packages without defining a package itself.
 - A model uses only models. A view can use models and other screens. A live implementation can use models and other live packages. A host integration such as `pkg/web_view/live` uses the screen and model APIs from the window loop. Screens cannot import it back. Give each package its kind in `tools/style/exceptions.blood`.
@@ -63,7 +65,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/dev_tools/start.blood` |
 | A worker in another process | `pkg/worker/ipc`: the connection to it, the handshake, and what happens when it is lost |
 | Random tests, and how a failure gets short | `pkg/testing/random`, and “Random steps” below |
-| File names, parent folders and containment without reading the disk | `pkg/fs/paths`. When access depends on where a link points, resolve the real path on disk first. |
+| File names, local links, parent folders and containment without reading the disk | `pkg/fs/paths`. When access depends on where a link points, resolve the real path on disk first. |
 | What Miso Text does when it is asked to quit while it saves | `apps/text/client/window/quitting`, asked by `apps/text/client/window/ending.blood` |
 | Files that only this user can read | `pkg/fs/private` |
 | What the screens of Miso Code draw alike | `apps/code/client/drawing` |
@@ -314,7 +316,7 @@ Keep a live test for what is only true of the real thing: locks, a crash in the 
 - `ui.Scene.new` and `ui.Scene.open`. A test takes `ui.Scene.headless`, as `kit.testing.TestWindow` does.
 - `dbg`. Compare texts in the `assert`: it prints both.
 - `clear` of a `str`, which goes through an atomic cell. Write `text = ""`. `clear` of a `Vec` is fine.
-- `sort_by_key`, `std.path.join`, `std.enc.push_percent` and its `push_percent_decode_lossy`, `std.text.reserve` and `std.text.with_capacity`, which ask the allocator. `sort_by` does the same as the first. The others matter only where many tests reach them and nothing else is in the way. One such call in `text_rules.path_of_link` kept all tests from it that draw Markdown, 159 of them.
+- `sort_by_key`, `std.path.join`, `std.enc.push_percent` and its `push_percent_decode_lossy`, `std.text.reserve` and `std.text.with_capacity`, which ask the allocator. `sort_by` does the same as the first. The others matter only where many tests reach them and nothing else is in the way. One such call in `fs.paths.path_of_link` kept all tests from it that draw Markdown, 159 of them.
 
 `./b test PATH --json` says for each test its `tier`, and whether it was `cached`. `Pure` and `TargetPure` can be.
 
