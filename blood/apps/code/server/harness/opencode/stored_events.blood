@@ -1,0 +1,200 @@
+/// What a session did while nobody could hear its events. Its server keeps the messages and not the events, so this
+/// makes the lines again that would have said it. Some of it may have been heard, and hearing it twice changes nothing.
+namespace miso_code.server.harness.opencode
+
+/// What is asked for, and what of it was heard.
+pub struct MissedTurn {
+    pub session: str
+    /// The session's name for the message of the turn, or empty for a turn without one.
+    pub message_id: str
+    /// When a turn without a message began, by the clock of the server. Zero if no turn runs.
+    pub began_at_ms: u64
+    pub working_subagents: Vec<str>
+    pub known_subagents: Vec<str>
+}
+/// A subagent whose beginning nobody heard.
+@derive(Eq) pub struct NewSubagent { pub session: str, pub parent: str, pub title: str }
+
+/// Reads the messages of a session, from the last one back to where the turn began.
+pub struct StoredMessages {
+    priv session: str
+    priv message_id: str = ""
+    priv began_at_ms: u64 = 0
+    /// Without a message and a time, whether what runs now is all that counts. Otherwise it is all of the session.
+    priv is_current_run: bool = false
+    /// Whether the message of the turn was there.
+    pub is_found: bool = false
+    /// Nobody has heard what it was asked for.
+    priv is_new: bool = false
+    priv has_later_answer: bool = false
+    /// The lines of each message, the last one first.
+    priv lines: Vec<Vec<str>> = []
+    pub started_subagents: Vec<NewSubagent> = []
+}
+pub fn StoredMessages.of_turn(turn: MissedTurn) -> StoredMessages {
+    StoredMessages {
+        session: turn.session.clone(), message_id: turn.message_id.clone(), began_at_ms: turn.began_at_ms
+        is_current_run: turn.message_id.is_empty() && turn.began_at_ms == 0
+    }
+}
+pub fn StoredMessages.of_subagent(session: str, is_new: bool) -> StoredMessages {
+    StoredMessages { session: session.clone(), is_new }
+}
+pub fn StoredMessages.path(s: StoredMessages, cursor: str) -> str {
+    let more = if cursor.is_empty() { "" } else { "&cursor=${percent_encoded(cursor, "-._~")}" }
+    "$SESSIONS_PATH/${s.session}/message?limit=$MESSAGES_PER_PAGE$more"
+}
+/// Gives where the next page is, or nothing if that isn't needed.
+pub fn StoredMessages.add_page(mut s: StoredMessages, body: str) -> str {
+    let doc = std.json.Doc.parse(body) ?? return ""
+    let .Some(data) = doc.root().get("data") else { return "" }
+    let all = data.elems()
+    while all.next(data) is .Some(m) {
+        let (what, id) = (
+            miso_code.server.harness.io.text_at(m, "type"), miso_code.server.harness.io.text_at(m, "id")
+        )
+        let created_at_ms = miso_code.server.harness.io.number_at(m, "time/created") ?? 0
+        if created_at_ms < s.began_at_ms { return "" }
+        // The last one can be the end of the run itself.
+        if s.is_current_run && what == "idle" && !s.lines.is_empty() { return "" }
+        // When the agent went on by itself after the end of the turn, that is part of it too.
+        if what == "assistant" { s.has_later_answer = true }
+        s.lines.push(if what == "idle" && s.has_later_answer { [] } else { s.message_lines(what, id, m) })
+        if !s.message_id.is_empty() && id == s.message_id {
+            s.is_found = true
+            return ""
+        }
+    }
+    if data.len() == 0 { "" } else { miso_code.server.harness.io.text_at(doc.root(), "cursor/next") }
+}
+pub fn StoredMessages.into_lines(move s: StoredMessages) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = move s.lines
+    while (try all.pop()) is .Ok(lines) { out.append_move(lines) }
+    out
+}
+priv fn StoredMessages.line(s: StoredMessages, what: str, more: str) -> str { event_line(s.session, what, "", more) }
+/// `event` is the name of the event, and `more` the rest of its data.
+priv fn event_line(session: str, what: str, event: str, more: str) -> str {
+    let data = "\"sessionID\":${std.json.encode(session)}$more"
+    "{\"id\":${std.json.encode(event)},\"type\":\"session.$what\",\"data\":{$data}}"
+}
+priv fn field(name: str, value: str) -> str { ",\"$name\":${std.json.encode(value)}" }
+/// The same with all that is there, or nothing without it.
+priv fn node_field(name: str, n: std.json.DocNode) -> str {
+    if n.get(name) is .Some(value) { ",\"$name\":${value.encode()}" } else { "" }
+}
+priv fn StoredMessages.message_lines(mut s: StoredMessages, what: str, id: str, m: std.json.DocNode) -> Vec<str> {
+    // A message that an event made has the name of that.
+    let event = if id.starts_with("msg_") { "evt_${id[4..]}" } else { id.clone() }
+    match what {
+        "user" => {
+            let text = miso_code.server.harness.io.text_at(m, "text")
+            let item = ",\"item\":{\"type\":\"user\",\"payload\":{\"text\":${std.json.encode(text)}}}"
+            let delivered = s.line("inbox.delivered", field("inboxID", id))
+            if s.is_new { [s.line("inbox.enqueued", "${field("inboxID", id)}$item"), delivered] } else { [delivered] }
+        }
+        "assistant" => s.answer_lines(id, m)
+        "compaction" => {
+            let begins = event_line(s.session, "compaction.started", event, "")
+            match miso_code.server.harness.io.text_at(m, "status") {
+                "completed" => [begins, s.line("compaction.ended", "")]
+                "failed" => [begins, s.line("compaction.failed", "")], _ => [begins]
+            }
+        }
+        "idle" => {
+            let outcome = miso_code.server.harness.io.text_at(m, "outcome")
+            [event_line(s.session, "execution.$outcome", event, node_field("error", m))]
+        }
+        _ => []
+    }
+}
+priv fn StoredMessages.answer_lines(mut s: StoredMessages, id: str, m: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(content) = m.get("content") else { return out }
+    let text_count: u64 = 0
+    let all = content.elems()
+    while all.next(content) is .Some(part) {
+        match miso_code.server.harness.io.text_at(part, "type") {
+            "text" => {
+                let text = field("text", miso_code.server.harness.io.text_at(part, "text"))
+                out.push(s.line("text.stored", "${field("assistantMessageID", id)},\"ordinal\":$text_count$text"))
+                text_count += 1
+            }
+            "tool" => out.append_move(s.call_lines(part))
+            _ => {}
+        }
+    }
+    out
+}
+priv fn StoredMessages.call_lines(mut s: StoredMessages, part: std.json.DocNode) -> Vec<str> {
+    let call = field("id", miso_code.server.harness.io.text_at(part, "id"))
+    let out = [s.line("tool.input.started", "$call${node_field("name", part)}")].to_vec()
+    let .Some(state) = part.get("state") else { return out }
+    let status = miso_code.server.harness.io.text_at(state, "status")
+    if status == "streaming" { return out }
+    out.push(s.line("tool.called", "$call${node_field("input", state)}"))
+    let metadata = node_field("metadata", state)
+    if !metadata.is_empty() { out.push(s.line("tool.progress", "$call$metadata")) }
+    let result = "$call${node_field("content", state)}${node_field("error", state)}$metadata"
+    if status == "completed" { out.push(s.line("tool.success", result)) }
+    if status == "error" { out.push(s.line("tool.failed", result)) }
+    let subagent = miso_code.server.harness.io.text_at(state, "metadata/sessionID")
+    if !subagent.is_empty() {
+        let title = miso_code.server.harness.io.text_at(state, "input/description")
+        s.started_subagents.push(NewSubagent { session: subagent, parent: s.session.clone(), title })
+    }
+    out
+}
+
+pub fn created_line(subagent: NewSubagent) -> str {
+    let more = "${field("parentID", subagent.parent)}${field("title", subagent.title)}"
+    event_line(subagent.session, "created", "", more)
+}
+pub const ACTIVE_SESSIONS_PATH: str = "/api/session/active"
+/// Whether the session runs, by what the server says of all.
+pub fn is_active(body: str, session: str) -> bool {
+    let doc = std.json.Doc.parse(body) ?? return false
+    if doc.root().get("data") is .Some(data) { data.get(session) is .Some(_) } else { false }
+}
+pub fn MissedTurn.inbox_path(turn: MissedTurn) -> str { "$SESSIONS_PATH/${turn.session}/inbox" }
+/// Whether the message of the turn still waits, by what the server says of those that do.
+pub fn MissedTurn.is_waiting(turn: MissedTurn, body: str) -> bool {
+    let doc = std.json.Doc.parse(body) ?? return false
+    let .Some(data) = doc.root().get("data") else { return false }
+    let all = data.elems()
+    while all.next(data) is .Some(item) {
+        if miso_code.server.harness.io.text_at(item, "id") == turn.message_id { return true }
+    }
+    false
+}
+pub fn MissedTurn.last_end_path(turn: MissedTurn) -> str {
+    "$SESSIONS_PATH/${turn.session}/message?type=idle&limit=1"
+}
+/// What a turn whose message still waits has missed. Without a run, that has failed before it read the message, and
+/// `last_end` is what the server says at `last_end_path`.
+pub fn MissedTurn.waiting_lines(turn: MissedTurn, last_end: Option<str>) -> Vec<str> {
+    let waits = event_line(turn.session, "inbox.enqueued", "", field("inboxID", turn.message_id))
+    let .Some(body) = last_end else { return [waits] }
+    let error = if (try std.json.Doc.parse(body)) is .Ok(doc) && doc.root().get("data") is .Some(data) {
+        let all = data.elems()
+        if all.next(data) is .Some(end) { node_field("error", end) } else { "" }
+    } else { "" }
+    [waits, turn.begun_line(), event_line(turn.session, "execution.failed", "", error)]
+}
+pub fn MissedTurn.begun_line(turn: MissedTurn) -> str { event_line(turn.session, "execution.started", "", "") }
+/// For a session that has nothing of the message.
+pub fn MissedTurn.lost_lines(turn: MissedTurn) -> Vec<str> {
+    turn.waiting_lines(.Some("{\"data\":[{\"error\":{\"message\":\"OpenCode doesn’t have your message any more.\"}}]}"))
+}
+pub fn MissedTurn.jobs_path(turn: MissedTurn) -> str {
+    "/api/experimental/job?sessionID=${turn.session}&descendants=true&status=running"
+}
+/// All that runs in the background, as a line of our own.
+pub fn jobs_line(body: str) -> Option<str> {
+    let doc = std.json.Doc.parse(body) ?? return .None
+    let .Some(data) = doc.root().get("data") else { return .None }
+    .Some("{\"type\":\"miso.jobs.stored\",\"data\":{\"jobs\":${data.encode()}}}")
+}
+/// Whether it is known where the turn begins.
+pub fn MissedTurn.has_begun(turn: MissedTurn) -> bool { !turn.message_id.is_empty() || turn.began_at_ms > 0 }

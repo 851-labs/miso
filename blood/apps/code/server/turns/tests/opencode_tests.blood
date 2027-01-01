@@ -107,6 +107,74 @@ priv fn run_fake_server(
     }
 }
 
+priv const STREAM_HEAD: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+/// Gets a message and breaks off in the middle of the answer. Gives the name of the message.
+priv fn begin_answer(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let events = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move events)
+    let _ = question(events)
+    std.sys.Net.send(events, std.bytes.of_str("$STREAM_HEAD${event("server.connected", "")}"))?
+    let _ = answer(listener, CREATED)?
+    let name = message_name_in(answer(listener, OK)?)
+    std.sys.Net.send(events, std.bytes.of_str(event("session.inbox.delivered", ",\"inboxID\":\"$name\"")))?
+    let half = ",\"assistantMessageID\":\"m\",\"ordinal\":0,\"delta\":\"Do\""
+    std.sys.Net.send(events, std.bytes.of_str(event("session.text.delta", half)))?
+    name
+}
+/// The rest of the answer is only in the session.
+priv fn run_broken_server(
+    listener: std.os.Fd, requests: std.sync.Mutex<Vec<str>>
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let name = begin_answer(listener)?
+    let events = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move events)
+    let _ = question(events)
+    std.sys.Net.send(events, std.bytes.of_str("$STREAM_HEAD${event("server.connected", "")}"))?
+    let text = "{\"id\":\"m\",\"type\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}]}"
+    let messages = "{\"type\":\"idle\",\"outcome\":\"succeeded\"},$text,{\"id\":\"$name\",\"type\":\"user\"}"
+    for body in ["{\"data\":[]}", "{\"data\":{}}", "{\"data\":[]}", "{\"data\":[$messages]}"] {
+        let asked = answer(listener, http_ok(body))?
+        requests.with { mut all => all.push(asked) }
+    }
+}
+
+@tag("live") test "a turn goes on when the events of OpenCode break off, and has what came in between" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let found = slow_server(root, std.sys.Net.local_port(listener)?)?
+        let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+        defer miso_code.server.state.close(move server)
+        let writer = std.sync.Mutex.new(ChatWriter.new(root))
+        defer close_writer(move writer)
+        let requests = std.sync.Mutex.new(Vec.new<str>())
+        defer { let _ = std.sync.Mutex.into_inner(move requests) }
+        scope {
+            let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisors)
+            defer end_programs(root)
+            let work = fork { run_turns(server, writer, "/nobody") }
+            defer std.tasks.Task.cancel(move work)
+            let opencode = fork { run_broken_server(listener, requests)? }
+            defer std.tasks.Task.cancel(move opencode)
+            miso_code.server.state.set_harnesses(server, found, ["PATH=/usr/bin:/bin"])
+            miso_code.server.state.add_client(server, 0)
+            let start = miso_code.shared.conversation.NewChat { harness: .OpenCode, folder: root.clone(), text: "Hi" }
+            miso_code.server.state.handle_request(server, 0, asked(1, .Start(start)))
+            let _ = hear(server, { c => c.status is .Idle })?
+            assert story(kept_of(server)?) == ["> Hi", "Done."]
+            let all = requests.with { all => all.clone() }
+            assert all[1].starts_with("GET /api/session/active ") && all[2].starts_with("GET /api/session/S/inbox ")
+        }
+    }
+}
+
 /// A turn in the middle of its work: the server has its message, and says nothing more until `is_done`. It puts what it
 /// was asked into `requests`: the message and so many requests after it.
 priv fn hold_server(

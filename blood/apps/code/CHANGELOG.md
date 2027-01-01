@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: a turn of OpenCode failed when the connection to it broke off for a moment, although OpenCode went on. Miso Code connects again now, and shows what happened in between.
 - Fixed: a message that you sent to OpenCode right after you stopped it could end at once as interrupted.
 - Fixed: “Stop” in a chat with Claude Code also ended its agents that worked in the background. Now they go on, as the commands there do, and each has its own button to stop it.
 - Fixed: Claude Code ended a command in the background, such as a dev server, after half an hour. Now it may run for a week, and if you set `BASH_DEFAULT_BACKGROUND_TIMEOUT_MS` or `BASH_MAX_TIMEOUT_MS` yourself, yours counts.
