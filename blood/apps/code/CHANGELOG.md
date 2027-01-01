@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Miso Code starts the way you left it, also after an update or a crash: with the chat that was open and where you were in it, or a new chat with the folder that you chose, the sidebar with its folded groups, and the inspector with its width and its tabs. Terminals that still run have their tabs again, and a page of the browser loads once you look at it. What is gone by then, such as a deleted chat or file, is left out.
 - Fixed: a chat with Codex that you deleted here often stayed in Codex itself, with all that was said in it. Now it goes there too, also while other chats use Codex, and the earlier versions of a chat that you had rewound go with it.
 - Fixed: several things with Claude Code. A message that one of your hooks blocks no longer leaves the chat working forever, and the chat says what the hook said. After Stop, a message that Claude hadn't read simply waits again. An update of Miso Code no longer changes the effort that you set up for Claude Code yourself, and a slow start no longer drops the effort or speed that you chose.
 - Skills of Claude Code that run as a subagent now show like one, with everything that they do.
