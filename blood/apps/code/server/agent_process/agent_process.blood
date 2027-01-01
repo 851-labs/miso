@@ -52,6 +52,7 @@ pub linear struct AgentProcess {
     priv sent_keys: std.Set<str>
     priv started_at_ms: u64
     priv last_check_ms: u64
+    priv exit_confirmed: bool = false
     priv is_input_closed: bool = false
 }
 /// What there was to read.
@@ -85,6 +86,26 @@ pub fn start(
     NotFound
 }
 @derive(Copy, Show) pub struct ReattachError { pub kind: ReattachErrorKind }
+
+priv enum SupervisorStatus { Pending, Exited, NeverStarted, Unknown }
+/// The caller has waited long enough for startup. Only the keeper lock lets us cancel it or confirm exit.
+priv fn cancel_unclaimed_start(folder: str) -> SupervisorStatus needs { std.sys.Fs } {
+    let lock = match move (try std.sys.Fs.try_lock_path("$folder/keeper")) {
+        .Ok(.Some(lock)) => move lock
+        .Ok(.None) | .Err(_) => return .Pending
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    // It could have started and finished between the caller's last check and taking the lock.
+    if std.sys.Fs.exists("$folder/out") ?? return .Unknown { return .Exited }
+    if std.sys.Fs.exists("$folder/end") ?? return .Unknown { return .Exited }
+    if std.sys.Fs.exists("$folder/cancelled") ?? return .Unknown { return .NeverStarted }
+    // Another chat opening the input for append can recreate it. Keep the cancellation visible either way.
+    match try std.sys.Fs.rename("$folder/in", "$folder/cancelled") {
+        .Ok(_) => .NeverStarted
+        .Err(_) => .Unknown
+    }
+}
+
 /// The program that an earlier server started in this folder.
 pub fn reattach(folder: str) -> AgentProcess needs { std.sys.Fs, std.sys.Clock } fails { ReattachError } {
     if !file_exists("$folder/in") {
@@ -92,17 +113,11 @@ pub fn reattach(folder: str) -> AgentProcess needs { std.sys.Fs, std.sys.Clock }
     }
     let started_at_ms = worker.now_ms()
     while !file_exists("$folder/out") && !file_exists("$folder/end") {
-        // Its supervisor may have been started a moment ago.
-        match move (try std.sys.Fs.try_lock_path("$folder/keeper")) {
-            .Ok(.Some(lock)) => {
-                // From here on none can begin. One that did in this moment has made `out` before it let go.
-                let ran = file_exists("$folder/out") || file_exists("$folder/end")
-                let gone = !ran && (try std.sys.Fs.remove("$folder/in")) is .Ok(_)
-                std.sys.Fs.Lock.release(move lock)
-                if ran { break }
-                fail ReattachError { kind: if gone { .NeverStarted } else { .NotFound } }
-            }
-            .Ok(.None) | .Err(_) => {}
+        match cancel_unclaimed_start(folder) {
+            .Exited => break
+            .NeverStarted => fail ReattachError { kind: .NeverStarted }
+            .Unknown => fail ReattachError { kind: .NotFound }
+            .Pending => {}
         }
         if worker.now_ms() - started_at_ms >= START_TIMEOUT_MS { fail ReattachError { kind: .NotFound } }
         // The supervisor holds the lock while starting. Leave time for it to create the output file.
@@ -208,19 +223,18 @@ pub fn AgentProcess.seek(mut h: AgentProcess, position: u64) {
 }
 /// Whether the program is gone, as far as anybody can tell by now.
 pub fn AgentProcess.has_exited(mut h: AgentProcess) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if file_exists("${h.folder}/end") { return true }
+    if h.exit_confirmed { return true }
+    if file_exists("${h.folder}/end") {
+        h.exit_confirmed = true
+        return true
+    }
     let now = worker.now_ms()
     if now - h.last_check_ms < ALIVE_CHECK_MS { return false }
     h.last_check_ms = now
     // One that is about to come up needs the lock itself.
     if h.output.len() == 0 && now - h.started_at_ms < START_TIMEOUT_MS { return false }
-    match move (try std.sys.Fs.try_lock_path("${h.folder}/keeper")) {
-        .Ok(.Some(lock)) => {
-            std.sys.Fs.Lock.release(move lock)
-            true
-        }
-        .Ok(.None) | .Err(_) => false
-    }
+    h.exit_confirmed = cancel_unclaimed_start(h.folder) is .Exited | .NeverStarted
+    h.exit_confirmed
 }
 /// Why it could not be started, or an empty text.
 pub fn AgentProcess.start_error(h: AgentProcess) -> str needs { std.sys.Fs } {
