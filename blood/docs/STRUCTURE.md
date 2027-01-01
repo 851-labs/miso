@@ -64,6 +64,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | A worker in another process | `pkg/remote`: the connection to it, the handshake, and what happens when it is lost |
 | Random tests, and how a failure gets short | `pkg/testing/random`, and “Random steps” below |
 | What Miso Text does when it is asked to quit while it saves | `apps/text/client/quitting`, asked by `apps/text/client/ending.blood` |
+| File names, parent folders and containment without reading the disk | `pkg/fs/paths`. When access depends on where a link points, resolve the real path on disk first. |
 | Files that only this user can read | `pkg/fs/private` |
 | What the screens of Miso Code draw alike | `apps/code/client/window/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/inspector/tabs` |
