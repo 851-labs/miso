@@ -1,1 +1,1 @@
-- The hint in an empty message box, such as “Ask anything…”, has the color that macOS gives to placeholders.
+- What an empty field says, such as “Ask anything…”, is as light as in Messages.
