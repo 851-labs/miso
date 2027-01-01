@@ -38,11 +38,11 @@ sh scripts/tool.sh measure   # time clean and incremental builds of Pixelbook
 
 Pass a filename or a folder to `./b tree`. A source file shows the package that owns it. For example, `./b tree apps/code/client/settings/window.blood --deps` shows the dependencies of the client. A folder also lists any nested packages.
 
-Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows the declared services, the workspace layers that implement them and the `provide` sites for each layer. Each result includes a path and line number. To find functions that need a service, use its name instead, as in `./b tree text --effects SettingsWriter`.
+Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows the declared services, the workspace layers that implement them and the `provide` sites for each layer. Each result includes a path and line number. To find functions and layers that need a service, use its name, as in `./b tree text --effects SettingsWriter`.
 
 To see the services a layer provides and the ones it needs itself, run `./b tree pkg/settings --effects NativeSettingsFiles`. You can also ask about a bundle with `./b tree text --effects WindowServices`.
 
-The path limits the functions shown. Layers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
+For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` finds `MacProcessStarter` and shows where it is installed. The path limits which functions and layers are searched for requirements. Providers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
 `./b test pkg/fs/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `fs.disk.MacWatchCalls(.Polling)`, which looks by itself.
 
@@ -77,13 +77,15 @@ The folders `tests` in `client` of an app have the tests in the whole window. On
 
 In a checkout with several worktrees, `./b check`, `./b style`, `./b check-push` and ordinary tests don’t run in the worktree but in a few checkouts that all of them share, the test folders in `~/Library/Caches/miso-tests`. They stay where they are, so what one worktree has compiled and tested is there for the next, also for a new one. The check before a push uses them too. The program is `tools/test_folders`.
 
-A run takes a snapshot of the worktree as it is, also with what isn’t committed but without what git ignores, and changes nothing in the worktree. Then it takes a free folder, the one that this worktree had last if it can, and gives it the files of the snapshot and no others. Output, paths and exit code are as if it ran in the worktree. The first line, on stderr, says where it runs. Control-C ends it there too.
+A run takes a snapshot of the worktree as it is, also with what isn’t committed but without what git ignores, and changes nothing in the worktree. Each invocation reserves its own Git reference on the runner. If the runner already has the exact snapshot and program, the reservation skips the transfer. Then it takes a free folder, the one that this worktree had last if it can, and gives it the files of the snapshot and no others. Output, paths and exit code are as if it ran in the worktree. The first line, on stderr, says where it runs. Control-C ends it there too.
 
 Use `MISO_TEST_TIMING=1 ./b test PATH` to see where the time goes. The runner prints milliseconds on stderr for the snapshot, preparing each machine and sending the snapshot, waiting for a folder on each attempt, setting up the checkout and compiler, and running the command. The command includes compilation and test execution. The total includes connection and retry time and starts when `tools/test_folders` runs. The same setting works with `./b check` and `./b style`.
 
 A machine takes one run for every 5 cores and 12 GB of memory. The tests of everything, of `apps`, `pkg` or `tools` as a whole, with `--callers`, or of more than four apps and packages wait until they have it alone. When all folders are busy, a run waits: warm that is shorter than to begin with nothing in the worktree. The stores of the test folders take at most 80 GB.
 
-These stay in the worktree: live tests, also those of `--all`, `--tag`, `--update`, `./b style --shrink`, `MISO_REPLAY`, every option of Blood that `tools/test_folders/run_plan.blood` doesn’t name, and all other commands. `MISO_IN_PLACE=1 ./b test pkg/fs/disk` keeps any run there.
+`./b test pkg/settings --list --all` lists ordinary and live tests in one shared query. Use `--list --live` for live tests alone. Listings execute no tests and can wait for a free folder.
+
+Live test execution (including the live part of `--all`), `--tag`, `--update`, `./b style --shrink`, `MISO_REPLAY` and unrecognized Blood options stay in the worktree. `MISO_IN_PLACE=1 ./b test pkg/fs/disk` keeps any run there.
 
 **On another Mac.** With this setting the test folders of another Mac are used, in `~/miso-tests` there. `ssh` has to reach it without a question, and it needs git, a network and nothing of Miso: it gets the snapshot and the program, and installs Blood by itself. The setting is only in your checkout, for all its worktrees.
 

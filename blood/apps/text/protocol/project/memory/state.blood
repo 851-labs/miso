@@ -1,0 +1,336 @@
+/// Project files, watched paths and pending replies for an in-memory project.
+namespace miso_text.protocol.project
+
+/// What the in-memory project stores at a path. A folder is also there if something is in it.
+@derive(Eq) pub enum ProjectItem {
+    Folder
+    Text(str)
+    Picture { width: u32, height: u32 }
+    /// Can't be read, for this reason.
+    Broken(FileError)
+    Link(LinkTarget)
+}
+pub struct ProjectState {
+    /// Every folder that can be opened, by its full path.
+    pub roots: Vec<str> = []
+    /// What is in the project, whichever is open.
+    priv items: Vec<(str, ProjectItem)> = []
+    priv recents: Vec<str> = []
+    priv project: Option<str> = .None
+    /// The files that were read and are still watched.
+    priv watched: Vec<str> = []
+    priv listed: Vec<str> = []
+    /// The next saves fail for this reason.
+    pub save_error: Option<FileError> = .None
+    /// The next `rename`, `move_into`, `copy`, `create_empty`, `trash` and `restore` fail for this one.
+    pub operation_error: Option<FileError> = .None
+    /// Where git is.
+    pub branch: Option<Branch> = .None
+    /// The files of the last commit, by their paths. Without any there is no repository.
+    pub head: Vec<(str, str)> = []
+    /// Files whose changes are all in the index.
+    pub staged: Vec<str> = []
+    /// The next `pull` fails for this reason.
+    pub pull_error: Option<PullError> = .None
+    /// What git ignores, with everything in it.
+    pub ignores: Vec<str> = []
+    /// What was shown in the Finder, and what was opened in another app.
+    pub revealed: Vec<str> = []
+    pub opened: Vec<str> = []
+    /// What there is outside of the project, by its full path.
+    pub outside: Vec<(str, ProjectItem)> = []
+    /// Copies run until they are stopped, or until `finish_copies`.
+    pub holds_copies: bool = false
+    priv held_copies: Vec<HeldCopy> = []
+    /// What went to the Trash: the request id, the path, and everything at and below it.
+    priv trashed: Vec<(core.RequestId, str, Vec<(str, ProjectItem)>)> = []
+    priv request_ids: core.RequestIds = core.RequestIds.new()
+    priv messages: Vec<ServerMessage> = []
+}
+pub fn ProjectState.new(root: str, move items: Vec<(str, ProjectItem)>) -> ProjectState {
+    ProjectState { roots: [root.clone()], items: move items }
+}
+/// A small project at `/Projects/lamp` with one of everything, and a recent folder that is gone.
+pub fn ProjectState.sample() -> ProjectState {
+    let w = ProjectState.new("/Projects/lamp", [
+        ("README.md", .Text("# Lamp\n\nTurns the light on and off.\n")), (".gitignore", .Text("build\n"))
+        ("src/main.rs", .Text("mod lamp;\n\nfn main() {\n    lamp::toggle();\n}\n"))
+        ("src/lamp/mod.rs", .Text("pub fn toggle() {\n    println!(\"on\");\n}\n"))
+        ("src/shade/mod.rs", .Text("pub const COLOR: &str = \"amber\";\n"))
+        ("assets/lamp.png", .Picture { width: 640, height: 400 }), ("assets/lamp.bin", .Broken(.Binary))
+        ("assets/log.txt", .Broken(.TooLarge)), ("assets/secret.txt", .Broken(.NoPermission))
+        ("shared", .Link(.Outside))
+    ])
+    w.set_recents(["/Projects/lamp", "/Projects/gone"])
+    move w
+}
+/// Brings the branch up to the one that it follows.
+fn ProjectState.pull(mut w: ProjectState, root: str) -> Event {
+    if w.pull_error is .Some(reason) { return .PullFailed(reason.clone()) }
+    let .Some(branch) = w.branch.clone() else { return .PullFailed(.NoUpstream) }
+    let .Some(upstream) = move branch.upstream else { return .PullFailed(.NoUpstream) }
+    if w.project != .Some(root.clone()) { return .PullFailed(.NoUpstream) }
+    let commits = upstream.behind
+    upstream.behind = 0
+    w.branch = .Some(Branch { upstream: .Some(move upstream), ..branch })
+    .Pulled { commits }
+}
+/// As if the person had opened these before.
+priv fn ProjectState.set_recents(mut w: ProjectState, roots: [str]) { w.recents = roots.to_vec() }
+/// Another program writes a file, or makes one.
+pub fn ProjectState.write(mut w: ProjectState, path: str, words: str) {
+    let is_new = w.find(path) is .None
+    w.put(path, .Text(words.clone()))
+    w.push_change(path, is_new)
+}
+/// Whether the app would hear of a change in this file.
+pub fn ProjectState.is_watched(w: ProjectState, path: str) -> bool { w.watched.contains(path) }
+/// The same with an image.
+pub fn ProjectState.paint(mut w: ProjectState, path: str, width: u32, height: u32) {
+    let is_new = w.find(path) is .None
+    w.put(path, .Picture { width, height })
+    w.push_change(path, is_new)
+}
+/// Another program deletes a file.
+pub fn ProjectState.remove(mut w: ProjectState, path: str) {
+    let _ = w.remove_items(path)
+    w.push_change(path, true)
+}
+/// Whether there is a file or a folder.
+pub fn ProjectState.has(w: ProjectState, path: str) -> bool { w.find(path) is .Some(_) || w.is_folder(path) }
+/// Another program gives something another path.
+pub fn ProjectState.carry(mut w: ProjectState, from: str, to: str) {
+    if !w.has(from) || w.has(to) { return }
+    for (path, item) in w.remove_items(from) {
+        w.put(path_after_rename(path, from, to) ?? path.clone(), item.clone())
+    }
+    w.push_change(from, true)
+    w.push_change(to, true)
+}
+/// Takes out what is at `path` and below it. The folder around it stays, also when it is empty now.
+priv fn ProjectState.remove_items(mut w: ProjectState, path: str) -> Vec<(str, ProjectItem)> {
+    let out = [(at.clone(), item.clone()) for (at, item) in w.items if is_in(at, path)]
+    w.items.retain({ item => !is_in(item.0, path) })
+    let around = fs.paths.parent_folder(path)
+    if !out.is_empty() && !around.is_empty() && !w.is_folder(around) { w.items.push((around, .Folder)) }
+    out
+}
+/// Why nothing can be made at `path`. `own` is what moves there.
+priv fn ProjectState.new_path_error(
+    w: ProjectState, path: str, own: str
+) -> Option<FileError> {
+    if w.root_error(path) is .Some(reason) { return .Some(reason) }
+    let around = fs.paths.parent_folder(path)
+    if !w.is_folder(around) { return .Some(if w.find(around) is .None { .Missing } else { .WrongKind }) }
+    // The disk of a Mac doesn't tell capitals apart.
+    let low = std.text.lower(path)
+    let twin = w.items.any({ item =>
+        is_in(std.text.lower(item.0), low)
+            && !(!own.is_empty() && is_in(item.0, own))
+    })
+    if twin { return .Some(.Exists) }
+    if !own.is_empty() && path.starts_with("$own/") { .Some(.Other) } else { w.operation_error }
+}
+fn ProjectState.path_error(w: ProjectState, root: str, path: str) -> Option<FileError> {
+    if w.project != .Some(root.clone()) || path.is_empty() { return .Some(.Outside) }
+    if w.root_error(path) is .Some(reason) { return .Some(reason) }
+    if w.has(path) { .None } else { .Some(.Missing) }
+}
+fn ProjectState.rename(mut w: ProjectState, root: str, by: Rename) -> core.RequestId {
+    let (from, to) = (by.from.clone(), by.to.clone())
+    let reason = w.path_error(root, from)
+    if reason is .None { reason = if to.is_empty() { .Some(.Outside) } else { w.new_path_error(to, from) } }
+    if reason is .Some(reason) { return w.respond(.Failed { path: from, reason }) }
+    for (path, item) in w.remove_items(from) {
+        w.put(path_after_rename(path, from, to) ?? path.clone(), item.clone())
+    }
+    w.watched = [path_after_rename(path, from, to) ?? path.clone() for path in w.watched]
+    w.listed = [path_after_rename(path, from, to) ?? path.clone() for path in w.listed]
+    let request_id = w.respond(.Moved { from: from.clone(), to: to.clone() })
+    w.push_folder_change([fs.paths.parent_folder(from), fs.paths.parent_folder(to)])
+    request_id
+}
+fn ProjectState.make(
+    mut w: ProjectState, root: str, path: str, kind: NewKind
+) -> core.RequestId {
+    let top = path.clone()
+    while !w.has(fs.paths.parent_folder(top)) { top = fs.paths.parent_folder(top) }
+    let reason: Option<FileError> =
+        if w.project != .Some(root.clone()) || path.is_empty() { .Some(.Outside) } else { w.new_path_error(top, "") }
+    if reason is .Some(reason) { return w.respond(.Failed { path: path.clone(), reason }) }
+    w.put(path, match kind { .File => .Text(""), .Folder => .Folder })
+    let request_id = w.respond(.Created { path: path.clone(), kind, top: top.clone() })
+    w.push_folder_change([fs.paths.parent_folder(top)])
+    request_id
+}
+fn ProjectState.trash(mut w: ProjectState, root: str, path: str) -> core.RequestId {
+    let reason: Option<FileError> =
+        if w.path_error(root, path) is .Some(reason) { .Some(reason) } else { w.operation_error }
+    if reason is .Some(reason) { return w.respond(.Failed { path: path.clone(), reason }) }
+    let items = w.remove_items(path)
+    w.watched.retain({ p => !is_in(p, path) })
+    w.listed.retain({ p => !is_in(p, path) })
+    let request_id = w.respond(.Trashed { path: path.clone() })
+    w.trashed.push((request_id, path.clone(), items))
+    w.push_folder_change([fs.paths.parent_folder(path)])
+    request_id
+}
+fn ProjectState.restore(mut w: ProjectState, root: str, trashed: core.RequestId) -> core.RequestId {
+    let found = w.trashed.find_index({ t => t.0 == trashed })
+    let path = match found { .Some(i) => w.trashed[i].1.clone(), .None => "" }
+    let reason: Option<FileError> = if w.project != .Some(root.clone()) { .Some(.Outside) }
+        else if found is .None { .Some(.Missing) } else { w.new_path_error(path, "") }
+    if reason is .Some(reason) { return w.respond(.Failed { path, reason }) }
+    let items = match found { .Some(i) => w.trashed[i].2.clone(), .None => [] }
+    for (at, item) in items { w.put(at, item.clone()) }
+    w.trashed.retain({ t => t.0 != trashed })
+    let request_id = w.respond(.Restored { path: path.clone() })
+    w.push_folder_change([fs.paths.parent_folder(path)])
+    request_id
+}
+fn ProjectState.push_folder_change(mut w: ProjectState, all: Vec<str>) {
+    w.push_git_change()
+    let folders: Vec<str> = []
+    for f in all { if w.listed.contains(f) && !folders.contains(f) { folders.push(f.clone()) } }
+    if folders.is_empty() { return }
+    w.messages.push(ServerMessage { event: .Changed { folders: move folders, files: [] } })
+}
+/// The files are compared with the last commit again, if there is one.
+priv fn ProjectState.push_git_change(mut w: ProjectState) {
+    if w.head.is_empty() { return }
+    w.messages.push(ServerMessage { event: .GitChanged { is_repository_changed: false } })
+}
+/// Every file that has a text, with it.
+pub fn ProjectState.texts(w: ProjectState) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (path, item) in w.items { if item is .Text(words) { out.push((path.clone(), words.clone())) } }
+    out
+}
+/// The text currently stored at a path.
+pub fn ProjectState.text(w: ProjectState, path: str) -> Option<str> {
+    match w.find(path) { .Some(.Text(words)) => .Some(words), _ => .None }
+}
+priv fn ProjectState.push_change(mut w: ProjectState, path: str, moved: bool) {
+    if w.project is .None { return }
+    w.push_git_change()
+    let around = fs.paths.parent_folder(path)
+    let folders: Vec<str> = if moved && w.listed.contains(around) { [around] } else { [] }
+    let files: Vec<str> = if w.watched.contains(path) { [path.clone()] } else { [] }
+    if folders.is_empty() && files.is_empty() { return }
+    let event: Event = .Changed { folders: move folders, files: move files }
+    w.messages.push(ServerMessage { event: move event })
+}
+fn ProjectState.find(w: ProjectState, path: str) -> Option<ProjectItem> {
+    for (at, item) in w.items { if at == path { return .Some(item.clone()) } }
+    .None
+}
+fn ProjectState.put(mut w: ProjectState, path: str, move item: ProjectItem) {
+    w.items.retain({ old => old.0 != path })
+    w.items.push((path.clone(), move item))
+}
+fn ProjectState.is_folder(w: ProjectState, path: str) -> bool {
+    path.is_empty() || w.items.any({ item => item.0.starts_with("$path/") || item.0 == path && item.1 is .Folder })
+}
+fn ProjectState.next_request_id(mut w: ProjectState) -> core.RequestId { w.request_ids.next() }
+fn ProjectState.respond(mut w: ProjectState, move event: Event) -> core.RequestId {
+    let request_id = w.request_ids.next()
+    w.messages.push(ServerMessage { request_id: .Some(request_id), event: move event })
+    request_id
+}
+fn ProjectState.entries_of(w: ProjectState, folder: str) -> Event {
+    if w.root_error(folder) is .Some(reason) { return .Failed { path: folder.clone(), reason } }
+    if !w.is_folder(folder) {
+        let reason: FileError = if w.find(folder) is .None { .Missing } else { .WrongKind }
+        return .Failed { path: folder.clone(), reason }
+    }
+    let before = if folder.is_empty() { "" } else { "$folder/" }
+    let entries: Vec<Entry> = []
+    for (path, item) in w.items {
+        let rest = path.strip_prefix(before) ?? continue
+        if rest.is_empty() { continue }
+        let (name, kind): (str, Kind) = match try rest.find("/") {
+            .Ok(at) => (rest[0..at].clone(), .Folder)
+            .Err(_) => (rest.clone(), match item {
+                .Link(to) => .Link(to), .Folder => .Folder, .Text(_) | .Picture { .. } | .Broken(_) => .File
+            })
+        }
+        if fs.names.is_ignored_name(name) || entries.any({ e => e.name == name }) { continue }
+        entries.push(Entry { name: move name, kind })
+    }
+    sort(mut entries)
+    .Listed { folder: folder.clone(), entries: move entries }
+}
+/// Somebody commits everything.
+pub fn ProjectState.commit(mut w: ProjectState) {
+    w.head = []
+    w.staged = []
+    for (path, item) in w.items { if item is .Text(words) { w.head.push((path.clone(), words.clone())) } }
+    w.messages.push(ServerMessage { event: .GitChanged { is_repository_changed: true } })
+}
+fn ProjectState.head_text(w: ProjectState, path: str) -> Option<str> {
+    let i = w.head.find_index({ f => f.0 == path }) ?? return .None
+    .Some(w.head[i].1.clone())
+}
+fn ProjectState.changed_files(w: ProjectState) -> Event {
+    let files: Vec<ChangedFile> = []
+    if w.head.is_empty() { return .ChangedFiles { files, has_more: false } }
+    for (path, item) in w.items {
+        let .Text(words) = item else { continue }
+        if w.ignores.any({ i => is_in(path, i) }) { continue }
+        let was = w.head_text(path)
+        if was == .Some(words.clone()) { continue }
+        files.push(ChangedFile {
+            path: path.clone(), change: if was is .None { .Added } else { .Modified }
+            is_staged: w.staged.contains(path)
+        })
+    }
+    for (path, _) in w.head {
+        if w.find(path) is .None {
+            files.push(ChangedFile {
+                path: path.clone(), change: .Deleted, is_staged: w.staged.contains(path)
+            })
+        }
+    }
+    .ChangedFiles { files, has_more: false }
+}
+fn ProjectState.ignored_event(w: ProjectState, folder: str) -> Event {
+    if !w.listed.contains(folder) { return .Failed { path: folder.clone(), reason: .Missing } }
+    let entries = match w.entries_of(folder) { .Listed { entries, .. } => entries, _ => [] }
+    let paths = [join(folder, e.name) for e in entries]
+    paths.retain({ path => w.ignores.any({ i => is_in(path, i) }) })
+    .IgnoredPaths { folder: folder.clone(), paths: move paths }
+}
+fn ProjectState.root_error(w: ProjectState, path: str) -> Option<FileError> {
+    if w.project is .None { return .Some(.Missing) }
+    if is_valid_path(path) { .None } else { .Some(.Outside) }
+}
+fn ProjectState.read_text(w: ProjectState, path: str) -> Result<str, FileError> {
+    if w.root_error(path) is .Some(reason) { return .Err(reason) }
+    if w.is_folder(path) { return .Err(.WrongKind) }
+    match w.find(path) {
+        .Some(.Text(words)) => .Ok(words)
+        .Some(.Picture { .. }) => .Err(.Binary)
+        .Some(.Broken(reason)) => .Err(reason)
+        .Some(.Link(to)) => .Err(match to { .Outside => .Outside, .Folder => .WrongKind, .File | .Missing => .Missing })
+        .Some(.Folder) => .Err(.WrongKind)
+        .None => .Err(.Missing)
+    }
+}
+fn ProjectState.recents_event(w: ProjectState) -> Event {
+    .Recents([
+        Recent {
+            root: root.clone(), name: fs.paths.file_name(root), is_missing: !w.roots.contains(root)
+        } for root in w.recents
+    ])
+}
+/// Two texts of one length can only share a fingerprint by a rare accident.
+fn fingerprint_of(words: str) -> Fingerprint {
+    let bytes: [u8] = words
+    let high: u64 = 7
+    let low: u64 = 11
+    for b in bytes {
+        high = (high * 31 + b.to_u64()) % 4_294_967_291
+        low = (low * 131 + b.to_u64()) % 4_294_967_279
+    }
+    Fingerprint.new(bytes.len(), high, low)
+}
