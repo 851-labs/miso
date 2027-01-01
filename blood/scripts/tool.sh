@@ -32,7 +32,8 @@ code=$(cd "$root" && {
     find package.lock $folders -type f ! -name '*_tests.blood' | sort -u | xargs shasum
 } | shasum | cut -c1-16)
 made=$root/build/tools/$name
-if [ ! -x "$made" ] || [ "$(cat "$made.code" 2>/dev/null)" != "$code" ]; then
+# A worktree from before this file wrote the code puts its program here without a word, and then that is the newer one.
+if [ ! -x "$made" ] || [ "$made" -nt "$made.code" ] || [ "$(cat "$made.code" 2>/dev/null)" != "$code" ]; then
     mkdir -p "$root/build/tools"
     # The caller's folder and home stay as they are.
     (
