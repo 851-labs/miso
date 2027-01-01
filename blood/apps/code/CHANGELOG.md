@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: a message that couldn’t be sent, for example because it was too long or the server of Miso Code couldn’t be started, was gone. Now it is in the message box of its chat again, with its files, and a line there says why.
 - Fixed: when you deleted a chat while the file of another one couldn’t be read, images that only the other one still showed, such as a fork, were deleted too. Now they stay.
 - Fixed: when a subagent of OpenCode left a command running after its turn, the chat didn’t show it, and Miso Code could end OpenCode and the command with it. Now it stays above the message box until it is done, and the agent goes on with what came out.
 - When OpenCode works with a script of its own (“Code Mode”), the chat shows each command, file and search of that script, and the files that it changed. Before, it only said that a script ran. Newer versions of OpenCode do most of their work that way.
