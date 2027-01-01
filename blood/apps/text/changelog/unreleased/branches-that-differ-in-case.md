@@ -1,0 +1,1 @@
+- Deleting a branch never takes along another one whose name differs only in capital letters, and “Fetch” in a mirror keeps the branches that only you have.

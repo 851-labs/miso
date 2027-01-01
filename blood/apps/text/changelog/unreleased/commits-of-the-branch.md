@@ -1,0 +1,1 @@
+- New: under the changes, “Source Control” lists the commits of the branch, each with its author, its age and an arrow while it isn’t pushed (↑) or pulled (↓) yet. A click unfolds the files that a commit changed, and a click on one shows what it did to the file. Rest the pointer on a commit for its whole message and date. Its menu copies the message or the ID.

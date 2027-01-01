@@ -1,0 +1,1 @@
+- Fixed: a message that you gave with “Send Now” to the next turn went back into the queue if the turn before had been stopped with it. An answer that you give again with a file reaches the agent now.

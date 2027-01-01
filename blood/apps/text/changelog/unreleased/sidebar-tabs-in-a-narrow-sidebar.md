@@ -1,0 +1,1 @@
+- All tabs over the sidebar show in a narrow one too: the selected tab has its name, and the others are symbols that say theirs when the pointer rests on them. Where not even that one name fits, all are symbols. The names open and close in one movement with the selection.

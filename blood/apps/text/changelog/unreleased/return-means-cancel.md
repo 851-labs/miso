@@ -1,0 +1,1 @@
+- In questions before something is discarded or deleted, Return now presses “Cancel”, which is the blue button. Before, it did nothing.

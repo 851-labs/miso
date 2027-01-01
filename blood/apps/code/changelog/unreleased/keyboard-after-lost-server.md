@@ -1,0 +1,1 @@
+- Fixed: when the server was lost while you took a waiting message out to edit it, the message came back but the keyboard stayed in the list, where Delete removes messages. Now the keyboard is in the message box. When you take out several messages, the last one comes first again.

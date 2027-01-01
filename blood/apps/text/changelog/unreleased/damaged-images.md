@@ -1,0 +1,1 @@
+- Fixed: an image that is damaged after its first bytes stayed an empty page. Now it says “Damaged Image”.
