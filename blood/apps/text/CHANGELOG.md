@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: at the end of a file or of the files in the sidebar, the scroll bar went into the round corner of the window, which cut it off. Now it stops just before it, as in other Mac apps. In the sidebar of the settings its thumb goes all the way down at the end.
 - The sidebar turns around smoothly when you open or close it again on the way. The line at its edge moves out of the window with it.
 - The number of matches in the find bar keeps its place while you go from one to the next, because all digits are equally wide.
 - In context menus, a shortcut of several presses, such as ⌘K ⌘S, is gray at the right edge like all others, and no longer right behind the name.

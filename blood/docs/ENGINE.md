@@ -116,7 +116,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - Past an end, content follows the hand and comes back like in `NSScrollView` (`motion/roll.blood`, `routing/scroll_input.blood`). Upstream's `Overscroll.Stretch`, `Style.overscroll`, `Shown.scales_y` and `Ephemera.pixel_scale` are not here, so `Shown.scale_y_at` is `scale_at`. `LOCK_WAY` and `UNLOCK_NS` are public, because `kit.scroll.HorizontalAreas` picks the way of a gesture by them too. `InputEvent.is_swipe_locked` tells a handler under the pointer that a scroll view has the gesture, so code in a page of the engine lets a swipe down the page go by.
 - A step of a mouse wheel eases, unless motion is off. Steps that follow at once stay with the view that the first one moved. They pass to the one around it only after a pause.
 - A scroll view that has only a scroller along its bottom doesn't give up or down (`only_goes_sideways`).
-- Scrollers are ours (`routing/scrollers.blood`).
+- Scrollers are ours (`routing/scrollers.blood`). They end before a round corner of the window. For those that a list draws itself, `Place.edges` says which edges of the window it reaches.
 - A line of a mouse wheel is 10 points, as in `NSScrollView`. Upstream moves 40.
 - A wheel or pinch passes over controls that are gone but still on the screen (`Scene.pick_wheel`). It asks one `on_input` after the other outwards, also while content moves by itself: upstream then leaves out those beside the view that moves.
 - Content that gets shorter while it is scrolled to its end stops at the new end (`Roll.shortened`). Upstream jumps there.
