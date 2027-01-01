@@ -1,0 +1,267 @@
+/// The two versions of one file that git would compare: in the last commit, in the index and on the disk.
+namespace miso_text.server.changes
+
+priv const MAX_LIST_BYTES: u64 = 4 * 1024 * 1024
+priv const SUBMODULE_MODE: str = "160000"
+priv const LINK_MODE: str = "120000"
+
+/// Nothing if the project is in no repository, or if git has no answer.
+fn compare_file(
+    root: str, path: str, side: miso_text.shared.project.ChangeSide, git: safe_git.live.GitProgram
+) -> Option<miso_text.shared.project.FileComparison> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if path.is_empty() || !miso_text.shared.project.is_valid_path(path) { return .None }
+    let place = FilePlace.find(root, path)?
+    let entries = place.index_entries(git)?
+    match side {
+        .Staged => place.compare_staged(path, entries, git)
+        .Unstaged => place.compare_unstaged(entries, git)
+    }
+}
+
+/// Where git is asked about a file: the nearest folder around it that is there, by its real path, and the path from it.
+priv struct FilePlace { folder: str, name: str }
+priv fn FilePlace.find(root: str, path: str) -> Option<FilePlace> needs { std.sys.Fs } {
+    let around = std.path.join(root, text_rules.parent_folder(path))
+    // Where a file is in place of a folder, this fails, and the path as it is will do.
+    let folder = std.sys.Fs.resolve(around) ?? around
+    let name = text_rules.file_name(path)
+    loop {
+        if !text_rules.is_inside(folder, root) { return .None }
+        if (try std.sys.Fs.stat(folder)) is .Ok(found) && found.kind is .Dir { return .Some(FilePlace { folder, name }) }
+        name = "${text_rules.file_name(folder)}/$name"
+        folder = std.path.parent(folder) ?? return .None
+    }
+}
+priv fn FilePlace.read(
+    at: FilePlace, git: safe_git.live.GitProgram, args: [str]
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { safe_git.live.GitError } {
+    git.read(at.folder, args, timeout_ns: GIT_TIMEOUT_NS, max_bytes: MAX_LIST_BYTES)?
+}
+
+/// A file as a tree or the index has it. `stage` is 0 but in a conflict: 1 is where the branches parted, 2 is ours and
+/// 3 theirs.
+@derive(Eq) priv struct TreeEntry { mode: str, object_id: str, stage: u64 = 0 }
+
+priv fn FilePlace.index_entries(at: FilePlace, git: safe_git.live.GitProgram) -> Option<Vec<TreeEntry>> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
+    let said = at.read(git, ["ls-files", "--stage", "-z", "--", at.name.clone()]) ?? return .None
+    let out: Vec<TreeEntry> = []
+    // "MODE OBJECT STAGE<tab>PATH". For a folder there is a line for each file in it.
+    for (words, path) in records(said) {
+        if words.len() != 3 || depth(path) != depth(at.name) { continue }
+        out.push(TreeEntry {
+            mode: words[0].clone(), object_id: words[1].clone(), stage: std.num.parse_u64(words[2]) ?? 0
+        })
+    }
+    .Some(out)
+}
+/// The file in the last commit. Without a commit it isn't in there. `.Err` if nobody knows.
+priv fn FilePlace.head_entry(at: FilePlace, git: safe_git.live.GitProgram) -> Option<TreeEntry> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { safe_git.live.GitError } {
+    // "MODE KIND OBJECT<tab>PATH"
+    let said = match move (try at.read(git, ["ls-tree", "-z", "HEAD", "--", at.name.clone()])) {
+        .Ok(said) => move said
+        .Err(reason) => {
+            let has_commit = (try at.read(git, ["rev-parse", "--quiet", "--verify", "HEAD"])) is .Ok(_)
+            if has_commit || !(reason is .Failed(_)) { fail reason }
+            return .None
+        }
+    }
+    for (words, _) in records(said) {
+        if words.len() == 3 && words[1] != "tree" {
+            return .Some(TreeEntry { mode: words[0].clone(), object_id: words[2].clone() })
+        }
+    }
+    .None
+}
+/// The words before the tab of each record, and the path after it.
+priv fn records(said: [u8]) -> Vec<(Vec<str>, str)> {
+    let out: Vec<(Vec<str>, str)> = []
+    for record in std.text.from_utf8_lossy(said).split("\0") {
+        let parts = record.split_once("\t") ?? continue
+        out.push((parts.before.split(" "), parts.after.clone()))
+    }
+    out
+}
+priv fn depth(path: str) -> u64 { std.bytes.count_byte(path, '/') }
+
+priv fn FilePlace.compare_staged(
+    at: FilePlace, path: str, entries: Vec<TreeEntry>, git: safe_git.live.GitProgram
+) -> Option<miso_text.shared.project.FileComparison> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if entries.any({ e => e.stage != 0 }) {
+        return .Some(miso_text.shared.project.FileComparison { is_conflict: true, is_changed: true })
+    }
+    let head = at.head_entry(git) ?? return .None
+    let index: Option<TreeEntry> = if entries.is_empty() { .None } else { .Some(entries[0].clone()) }
+    let old_path = ""
+    if head is .None && index is .Some(_) && at.find_rename(path, git) is .Some((from, old)) {
+        head = .Some(move old)
+        old_path = move from
+    }
+    .Some(miso_text.shared.project.FileComparison {
+        old: at.version_of(head, git), new: at.version_of(index, git)
+        is_changed: head != index || !old_path.is_empty(), old_mode: mode_of(head), new_mode: mode_of(index)
+        old_path: move old_path
+    })
+}
+/// What a file of the index was in the last commit, if git takes it for a renamed one.
+priv fn FilePlace.find_rename(at: FilePlace, path: str, git: safe_git.live.GitProgram) -> Option<(str, TreeEntry)> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
+    let prefix = std.text.from_utf8_lossy(at.read(git, ["rev-parse", "--show-prefix"]) ?? return .None)
+    let full = "${prefix.strip_suffix("\n") ?? prefix}${at.name}"
+    let said = at.read(git, [
+        "diff-index", "--cached", "--find-renames", "--raw", "--no-ext-diff", "--no-textconv", "-z", "HEAD"
+    ]) ?? return .None
+    // ":OLD_MODE NEW_MODE OLD_OBJECT NEW_OBJECT R100", the old path, and the new one.
+    let words = std.text.from_utf8_lossy(said).split("\0")
+    let i: u64 = 0
+    while i + 2 < words.len() {
+        let fields = words[i].split(" ")
+        let has_old_path = fields.len() == 5 && fields[4].starts_with("R") || fields.len() == 5 && fields[4].starts_with("C")
+        if !has_old_path {
+            i += 2
+            continue
+        }
+        if words[i + 2] == full {
+            let old = TreeEntry { mode: fields[0].strip_prefix(":") ?? return .None, object_id: fields[2].clone() }
+            // The folder of the project in the repository. One that a link leads to has another name there.
+            let around = full.strip_suffix(path) ?? ""
+            return .Some((words[i + 1].strip_prefix(around) ?? words[i + 1].clone(), old))
+        }
+        i += 3
+    }
+    .None
+}
+priv fn mode_of(e: Option<TreeEntry>) -> str { match e { .Some(e) => e.mode.clone(), .None => "" } }
+
+priv fn FilePlace.version_of(
+    at: FilePlace, e: Option<TreeEntry>, git: safe_git.live.GitProgram
+) -> miso_text.shared.project.FileVersion needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(e) = e else { return .Missing }
+    if e.mode == SUBMODULE_MODE { return .Text(submodule_text(e.object_id)) }
+    match try git.read(
+        at.folder, ["cat-file", "blob", e.object_id.clone()], timeout_ns: GIT_TIMEOUT_NS
+        max_bytes: miso_text.shared.project.MAX_COMPARED_BYTES
+    ) {
+        .Ok(bytes) => text_version(bytes)
+        .Err(reason) => .Unreadable(if reason is .TooLarge { .TooLarge } else { .Other })
+    }
+}
+priv fn submodule_text(commit: str) -> str { "Subproject commit $commit\n" }
+priv fn text_version(bytes: [u8]) -> miso_text.shared.project.FileVersion {
+    // Text in 16 bits has zeros too, and a mark that says so.
+    if bytes.starts_with([0xff, 0xfe]) || bytes.starts_with([0xfe, 0xff]) { return .Unreadable(.NotUtf8) }
+    if std.bytes.count_byte(bytes, 0) > 0 { return .Unreadable(.Binary) }
+    let from: u64 = if bytes.starts_with(UTF8_BOM) { 3 } else { 0 }
+    match try std.text.from_utf8_slice(bytes[from..bytes.len()]) {
+        .Ok(text) => .Text(text), .Err(_) => .Unreadable(.NotUtf8)
+    }
+}
+
+priv fn FilePlace.compare_unstaged(
+    at: FilePlace, entries: Vec<TreeEntry>, git: safe_git.live.GitProgram
+) -> Option<miso_text.shared.project.FileComparison> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let index: Option<TreeEntry> = .None
+    for e in entries { if e.stage == 0 || e.stage == 2 { index = .Some(e.clone()) } }
+    let out = miso_text.shared.project.FileComparison {
+        old: at.version_of(index, git), old_mode: mode_of(index), is_conflict: entries.any({ e => e.stage != 0 })
+    }
+    let settings = git.read_settings(at.folder, GIT_TIMEOUT_NS) ?? return .None
+    let (new, new_mode) = at.disk_version(index, git, settings)
+    out.new = move new
+    out.new_mode = move new_mode
+    if out.new is .Text(text) && is_regular(out.new_mode) {
+        let conversion = at.conversion(git, settings) ?? return .None
+        let keeps_crlf = out.old is .Text(old) && old.contains("\r\n")
+        match conversion {
+            .Filter => out.new = .Filtered
+            .LineEnds => out.new = .Text(text.replace("\r\n", "\n"))
+            .LineEndsOfNewText => if !keeps_crlf { out.new = .Text(text.replace("\r\n", "\n")) }
+            .None => {}
+        }
+    }
+    out.is_changed = out.old != out.new || out.old_mode != out.new_mode || out.new is .Unreadable(_)
+    .Some(out)
+}
+priv fn is_regular(mode: str) -> bool { mode.starts_with("100") }
+/// The file on the disk, and what git would call its kind.
+priv fn FilePlace.disk_version(
+    at: FilePlace, index: Option<TreeEntry>, git: safe_git.live.GitProgram, settings: Vec<safe_git.Setting>
+) -> (miso_text.shared.project.FileVersion, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let real = std.path.join(at.folder, at.name)
+    let found = match try std.sys.Fs.stat(real) {
+        .Ok(found) => found
+        .Err(e) => return match e.kind {
+            .NotFound | .NotDir => (.Missing, "")
+            .Denied | .NotPermitted => (.Unreadable(.NoPermission), mode_of(index))
+            _ => (.Unreadable(.Other), mode_of(index))
+        }
+    }
+    match found.kind {
+        .Symlink => match try std.sys.Fs.read_link(real) {
+            .Ok(target) => (.Text(target), LINK_MODE), .Err(_) => (.Unreadable(.Other), LINK_MODE)
+        }
+        .File => {
+            let was = mode_of(index)
+            let has_modes = std.text.lower(safe_git.value_of(settings, "core.filemode") ?? "true") != "false"
+            let mode = if !has_modes && is_regular(was) { was } else if found.mode & 0x40 != 0 { "100755" } else { "100644" }
+            if found.len > miso_text.shared.project.MAX_COMPARED_BYTES { return (.Unreadable(.TooLarge), mode) }
+            match try std.sys.Fs.read_regular_bounded_nofollow(real, miso_text.shared.project.MAX_COMPARED_BYTES) {
+                .Ok(bytes) => (text_version(bytes), mode), .Err(_) => (.Unreadable(.NoPermission), mode)
+            }
+        }
+        .Dir => if index is .Some(e) {
+            // A folder in place of a file: the file is gone.
+            if e.mode != SUBMODULE_MODE { return (.Missing, "") }
+            // One that was never checked out is as the index says.
+            if !(std.sys.Fs.exists("$real/.git") ?? false) { return (.Text(submodule_text(e.object_id)), SUBMODULE_MODE) }
+            match try git.read_text(
+                real, ["rev-parse", "--verify", "HEAD"], timeout_ns: GIT_TIMEOUT_NS, max_bytes: MAX_LINE_BYTES
+            ) {
+                .Ok(commit) => (.Text(submodule_text(std.text.trim(commit))), SUBMODULE_MODE)
+                .Err(_) => (.Unreadable(.Other), SUBMODULE_MODE)
+            }
+        } else { (.Unreadable(.WrongKind), "") }
+        .Other => (.Unreadable(.WrongKind), "")
+    }
+}
+
+/// What git does to a text on its way from the disk into the index.
+@derive(Copy, Eq) priv enum Conversion {
+    None
+    /// A program or another encoding changes all of it.
+    Filter
+    LineEnds
+    /// The same, unless the index already has the line ends of Windows.
+    LineEndsOfNewText
+}
+priv fn FilePlace.conversion(
+    at: FilePlace, git: safe_git.live.GitProgram, settings: Vec<safe_git.Setting>
+) -> Option<Conversion> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let said = at.read(git, ["check-attr", "-z", "filter", "working-tree-encoding", "text", "eol", "--", at.name.clone()])
+        ?? return .None
+    let words = std.text.from_utf8_lossy(said).split("\0")
+    let filter = attribute(words, "filter")
+    let has_program = ["clean", "process"].any({ kind =>
+        !(safe_git.value_of(settings, "filter.$filter.$kind") ?? "").is_empty()
+    })
+    let has_encoding = !(attribute(words, "working-tree-encoding") is "unspecified" | "unset")
+    if has_program || has_encoding { return .Some(.Filter) }
+    let (text, line_end) = (attribute(words, "text"), attribute(words, "eol"))
+    if text == "unset" { return .Some(.None) }
+    if text == "set" || text != "auto" && line_end is "lf" | "crlf" { return .Some(.LineEnds) }
+    let autocrlf = std.text.lower(safe_git.value_of(settings, "core.autocrlf") ?? "false")
+    .Some(if text == "auto" || autocrlf is "true" | "input" { .LineEndsOfNewText } else { .None })
+}
+/// The output of `check-attr -z`: a path, the name of an attribute and its value, for each of them.
+priv fn attribute(words: Vec<str>, name: str) -> str {
+    let i: u64 = 0
+    while i + 2 < words.len() {
+        if words[i + 1] == name { return words[i + 2].clone() }
+        i += 3
+    }
+    "unspecified"
+}
