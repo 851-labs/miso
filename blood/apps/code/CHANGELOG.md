@@ -8,6 +8,7 @@
 - Fixed: when you quit Miso Code while its server didn’t answer, a message that you had just sent could be lost. Now it is in the message box of its chat at the next start.
 - Fixed: when the server was lost while you took a waiting message out to edit it, the message came back but the keyboard stayed in the list, where Delete removes messages. Now the keyboard is in the message box. When you take out several messages, the last one comes first again.
 - Fixed: when the connection to the server broke right after you had dragged a waiting message, the arrow keys could go to another message than the one that shows there, and Delete removed the wrong one.
+- In questions before something is deleted, removed or closed, Return now presses “Cancel”, which is the blue button. Before, it did nothing.
 
 ## 0.7.0 · 2026-12-31
 
