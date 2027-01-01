@@ -1,0 +1,197 @@
+/// A project whose responses a test can release one at a time, in request order.
+namespace miso_text.client
+
+/// Folders with files of the same names, and the requests and responses that are still open.
+struct DelayedProjectState {
+    folders: Vec<(str, miso_text.protocol.project.samples.ProjectWorld)>
+    open: str = ""
+    requests: Vec<miso_text.protocol.project.Request> = []
+    responses: Vec<miso_text.protocol.project.ServerMessage> = []
+    request_ids: core.RequestIds = core.RequestIds.new()
+    /// Pair the caller’s Trash request ID with the one used by the simulated folder.
+    trashed: Vec<(core.RequestId, core.RequestId)> = []
+}
+priv fn DelayedProjectState.enqueue(
+    mut d: DelayedProjectState, move call: miso_text.protocol.project.RequestBody
+) -> core.RequestId {
+    let request_id = d.request_ids.next()
+    d.requests.push(miso_text.protocol.project.Request { request_id, body: move call })
+    request_id
+}
+fn DelayedProjectState.folder(d: DelayedProjectState, root: str) -> Option<u64> {
+    d.folders.find_index({ f => f.0 == root })
+}
+fn DelayedProjectState.text(d: DelayedProjectState, root: str, path: str) -> str {
+    let i = d.folder(root) ?? return ""
+    d.folders[i].1.text(path) ?? ""
+}
+/// Does the oldest call, or tells what another program did.
+fn DelayedProjectState.process_next(mut d: DelayedProjectState) {
+    let request = d.requests.remove(0) catch {
+        std.NotFound {} => return d.in_folder(.new(0), .None)
+    }
+    let miso_text.protocol.project.Request { request_id, body: call } = move request
+    if call is .Open(root) && d.folder(root) is .Some(_) {
+        if d.open != root { d.in_folder(request_id, .Some(.Close)) }
+        d.open = root.clone()
+    }
+    let closes = call is .Close
+    d.in_folder(request_id, .Some(move call))
+    if closes { d.open = "" }
+}
+priv fn DelayedProjectState.in_folder(
+    mut d: DelayedProjectState, request_id: core.RequestId, move body: Option<miso_text.protocol.project.RequestBody>
+) {
+    // Without a project any folder can say so.
+    let i = d.folder(d.open) ?? 0
+    let world = std.mem.replace(mut d.folders[i].1, miso_text.protocol.project.samples.ProjectWorld.new("", []))
+    let held = std.sync.Mutex.new(move world)
+    let news = provide { miso_text.protocol.project.samples.InMemoryProject(held) } {
+        // What another program did before comes first.
+        let before = miso_text.protocol.project.Inbox.take_messages()
+        if move body is .Some(call) { d.apply_request(request_id, move call) }
+        before.append_move(miso_text.protocol.project.Inbox.take_messages())
+        move before
+    }
+    d.folders[i].1 = std.sync.Mutex.into_inner(move held)
+    for heard in move news {
+        let miso_text.protocol.project.ServerMessage { request_id: known, event } = move heard
+        d.responses.push(miso_text.protocol.project.ServerMessage {
+            request_id: if known is .Some(_) { .Some(request_id) } else { .None }, event
+        })
+    }
+}
+priv fn DelayedProjectState.apply_request(
+    mut d: DelayedProjectState, request_id: core.RequestId, move call: miso_text.protocol.project.RequestBody
+) needs {
+    miso_text.protocol.project.ProjectReader, miso_text.protocol.project.ProjectWriter
+    miso_text.protocol.project.Trash, miso_text.protocol.project.Recents
+} {
+    match move call {
+        .Open(root) => { let _ = miso_text.protocol.project.ProjectReader.open(root) }
+        .Close => miso_text.protocol.project.ProjectReader.close()
+        .List(folder) => { let _ = miso_text.protocol.project.ProjectReader.list(folder) }
+        .Read(path) => { let _ = miso_text.protocol.project.ProjectReader.read(path) }
+        .Unwatch(path) => miso_text.protocol.project.ProjectReader.unwatch(path)
+        .Save { root, path, contents, fingerprint } => {
+            let _ = miso_text.protocol.project.ProjectWriter.save(root, path, contents, fingerprint)
+        }
+        .Create { root, path, contents } => {
+            let _ = miso_text.protocol.project.ProjectWriter.create(root, path, contents)
+        }
+        .Rename { root, by } => { let _ = miso_text.protocol.project.ProjectWriter.rename(root, by) }
+        .MoveInto { root, from, folder } => {
+            let _ = miso_text.protocol.project.ProjectWriter.move_into(root, from, folder)
+        }
+        .Copy { root, from, folder } => {
+            let _ = miso_text.protocol.project.ProjectWriter.copy(root, from, folder)
+        }
+        // Every copy is done at once here.
+        .StopCopy(_) => {}
+        // A flush is only sent by the real connection during shutdown.
+        .Flush { .. } => {}
+        .OpenInDefaultApp { root, path } => {
+            miso_text.protocol.project.ProjectReader.open_in_default_app(root, path)
+        }
+        .CreateEmpty { root, path, kind: what } => {
+            let _ = miso_text.protocol.project.ProjectWriter.create_empty(root, path, what)
+        }
+        .Trash { root, path } => d.trashed.push((request_id, miso_text.protocol.project.Trash.trash(root, path)))
+        .Restore { root, trash_request_id: trashed } => {
+            let known = d.trashed.find_index({ t => t.0 == trashed })
+            let theirs = match known { .Some(i) => d.trashed[i].1, .None => trashed }
+            let _ = miso_text.protocol.project.ProjectWriter.restore(root, theirs)
+        }
+        .Reveal { root, path } => miso_text.protocol.project.ProjectReader.reveal(root, path)
+        .FileNames => { let _ = miso_text.protocol.project.ProjectReader.file_names() }
+        .Branch => { let _ = miso_text.protocol.project.ProjectReader.branch() }
+        .HeadText(path) => { let _ = miso_text.protocol.project.ProjectReader.head_text(path) }
+        .ChangedFiles => { let _ = miso_text.protocol.project.ProjectReader.changed_files() }
+        .Pull { root } => { let _ = miso_text.protocol.project.ProjectWriter.pull(root) }
+        .IgnoredPaths(folder) => { let _ = miso_text.protocol.project.ProjectReader.ignored_paths(folder) }
+        .Recents => { let _ = miso_text.protocol.project.Recents.recents() }
+        .RemoveRecent(root) => { let _ = miso_text.protocol.project.Recents.remove(root) }
+    }
+}
+
+layer DelayedProject(held: view Mutex<DelayedProjectState>):
+    miso_text.protocol.project.ProjectReader, miso_text.protocol.project.ProjectWriter,
+    miso_text.protocol.project.Trash, miso_text.protocol.project.Recents, miso_text.protocol.project.Inbox
+{
+    fn open(root: str) -> core.RequestId { held.with { mut d => d.enqueue(.Open(root.clone())) } }
+    fn close() { let _ = held.with { mut d => d.enqueue(.Close) } }
+    fn list(folder: str) -> core.RequestId { held.with { mut d => d.enqueue(.List(folder.clone())) } }
+    fn read(path: str) -> core.RequestId { held.with { mut d => d.enqueue(.Read(path.clone())) } }
+    fn unwatch(path: str) { let _ = held.with { mut d => d.enqueue(.Unwatch(path.clone())) } }
+    fn save(
+        root: str, path: str, contents: miso_text.protocol.project.FileContents
+        fingerprint: miso_text.protocol.project.Fingerprint
+    ) -> core.RequestId {
+        let (root, path, contents) = (root.clone(), path.clone(), contents.clone())
+        held.with { mut d => d.enqueue(.Save { root, path, contents, fingerprint }) }
+    }
+    fn create(root: str, path: str, contents: miso_text.protocol.project.FileContents) -> core.RequestId {
+        held.with { mut d =>
+            d.enqueue(.Create { root: root.clone(), path: path.clone(), contents: contents.clone()
+        }) }
+    }
+    fn rename(root: str, by: miso_text.protocol.project.Rename) -> core.RequestId {
+        held.with { mut d => d.enqueue(.Rename { root: root.clone(), by: by.clone() }) }
+    }
+    fn move_into(root: str, from: str, folder: str) -> core.RequestId {
+        held.with { mut d =>
+            d.enqueue(.MoveInto { root: root.clone(), from: from.clone(), folder: folder.clone()
+        }) }
+    }
+    fn copy(root: str, from: str, folder: str) -> core.RequestId {
+        held.with { mut d =>
+            d.enqueue(.Copy { root: root.clone(), from: from.clone(), folder: folder.clone()
+        }) }
+    }
+    fn stop_copy(copying: core.RequestId) { let _ = held.with { mut d => d.enqueue(.StopCopy(copying)) } }
+    fn open_in_default_app(root: str, path: str) {
+        let _ = held.with { mut d => d.enqueue(.OpenInDefaultApp { root: root.clone(), path: path.clone() }) }
+    }
+    fn create_empty(root: str, path: str, what: miso_text.protocol.project.NewKind) -> core.RequestId {
+        held.with { mut d => d.enqueue(.CreateEmpty { root: root.clone(), path: path.clone(), kind: what }) }
+    }
+    fn trash(root: str, path: str) -> core.RequestId {
+        held.with { mut d => d.enqueue(.Trash { root: root.clone(), path: path.clone() }) }
+    }
+    fn restore(root: str, trashed: core.RequestId) -> core.RequestId {
+        held.with { mut d => d.enqueue(.Restore { root: root.clone(), trash_request_id: trashed }) }
+    }
+    fn reveal(root: str, path: str) {
+        let _ = held.with { mut d => d.enqueue(.Reveal { root: root.clone(), path: path.clone() }) }
+    }
+    fn file_names() -> core.RequestId { held.with { mut d => d.enqueue(.FileNames) } }
+    fn branch() -> core.RequestId { held.with { mut d => d.enqueue(.Branch) } }
+    fn head_text(path: str) -> core.RequestId { held.with { mut d => d.enqueue(.HeadText(path.clone())) } }
+    fn changed_files() -> core.RequestId { held.with { mut d => d.enqueue(.ChangedFiles) } }
+    fn pull(root: str) -> core.RequestId { held.with { mut d => d.enqueue(.Pull { root: root.clone() }) } }
+    fn ignored_paths(folder: str) -> core.RequestId { held.with { mut d => d.enqueue(.IgnoredPaths(folder.clone())) } }
+    fn recents() -> core.RequestId { held.with { mut d => d.enqueue(.Recents) } }
+    fn remove(root: str) -> core.RequestId { held.with { mut d => d.enqueue(.RemoveRecent(root.clone())) } }
+    fn take_messages() -> Vec<miso_text.protocol.project.ServerMessage> {
+        held.with { mut d => std.mem.replace(mut d.responses, []) }
+    }
+}
+
+test "a delayed project answers one request at a time with the caller's request id" {
+    let world = miso_text.protocol.project.samples.ProjectWorld.new("/one", [("a.txt", .Text("hello"))])
+    let held = std.sync.Mutex.new(DelayedProjectState { folders: [("/one", move world)] })
+    provide { DelayedProject(held) } {
+        let opening = miso_text.protocol.project.ProjectReader.open("/one")
+        let reading = miso_text.protocol.project.ProjectReader.read("a.txt")
+        assert miso_text.protocol.project.Inbox.take_messages().is_empty()
+        held.with { mut d => d.process_next() }
+        let first = miso_text.protocol.project.Inbox.take_messages()
+        assert first.len() == 1 && first[0].request_id == .Some(opening) && first[0].event is .Opened(_)
+        held.with { mut d => d.process_next() }
+        let second = miso_text.protocol.project.Inbox.take_messages()
+        assert second.len() == 1 && second[0].request_id == .Some(reading)
+        assert second[0].event is .Read { contents, .. } && contents.text == "hello"
+        assert miso_text.protocol.project.Inbox.take_messages().is_empty()
+    }
+    let _ = std.sync.Mutex.into_inner(move held)
+}
