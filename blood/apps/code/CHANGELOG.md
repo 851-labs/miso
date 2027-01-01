@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: pictures that a tool gave back to Claude Code or Codex, such as a screenshot of a page, were missing in the chat. Now they show below the step, and stay with the chat.
 - When Codex asks you something while it works, the chat shows the question with its answers as buttons. Click one, or write your own in the message box, and Codex gets it at once. Your message then shows the question above your answer, and the question shows which answer you chose. Codex goes on meanwhile, so you can also leave it. Before, a question was only text with a list, and Codex didn’t know which one you answered.
 - A step with an integration says what it did, such as “Listed issues with Linear”, where it only said “Used Linear integration”. Open it to see what the tool was given and what came back. Where an agent has a title of its own for the work, such as “Opened the beta page”, the step has that. This goes for Claude Code, Codex and Grok, and what ChatGPT’s own web tool searches for shows, too.
 - Fixed: when an integration failed in a chat with Codex, the step didn’t say why. Now the reason is there when you open it.
