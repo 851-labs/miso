@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- xAI’s Grok is a harness now, in version 1 and 2. Install its command line program `grok` and sign in there with `grok login`, and it is in the model picker with its models and efforts. Chats can be stopped, rewound, forked and continued, and take messages while Grok works. Its subagents have their tab in the inspector, and its commands in the background go on after Stop and can be stopped one by one. “Updates” in the settings covers it too, and never goes from version 1 to 2 by itself. Until you trust a folder in Grok, it leaves out the instructions, skills and hooks there, and the chat says so.
 - When OpenCode works with a script of its own (“Code Mode”), the chat shows each command, file and search of that script, and the files that it changed. Before, it only said that a script ran. Newer versions of OpenCode do most of their work that way.
 - Fixed: the scroll bar of the sidebar stopped a little above the bottom when the chats were scrolled to their end. Now its thumb goes all the way down, also in the sidebar of the settings, and it stays under the pointer while you drag it. Where a list or code ends at a round corner of the window, the thumb stops just before it instead of being cut off.
 - While the inspector is open, the scroll bar of the chat reaches the bottom too.
