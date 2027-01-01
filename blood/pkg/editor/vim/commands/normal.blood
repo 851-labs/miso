@@ -1,0 +1,174 @@
+/// Normal mode commands, jump history and repeating a change.
+namespace editor.vim
+
+fn State.press_normal(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key, mut step: KeyResult
+) {
+    let p = s.pending
+    // What stands for an operator and a motion.
+    let short: Option<(Operator, Key)> = match key {
+        .Char('x') | .Delete => .Some((.Delete, .Char('l'))), .Char('X') => .Some((.Delete, .Char('h')))
+        .Char('D') => .Some((.Delete, .Char('$'))), .Char('C') => .Some((.Change, .Char('$')))
+        .Char('s') => .Some((.Change, .Char('l'))), _ => .None
+    }
+    if short is .Some((op, motion)) {
+        s.pending.operator = op
+        return s.move_carets(b, ctx, mut m, mut step) { s, c, a =>
+            s.motion(b, ctx, c, motion, a) ?? MotionResult.none(c.offset)
+        }
+    }
+    match key {
+        .Char('S') | .Char('Y') => {
+            s.pending.operator = if key == .Char('S') { .Change } else { .Yank }
+            return s.operate_lines(b, ctx, mut m, mut step)
+        }
+        .Char('u') | .Ctrl('r') => {
+            step.effects.push(if key == .Char('u') { .Undo(p.n()) } else { .Redo(p.n()) })
+            return s.finish_command(mut m, false)
+        }
+        .Char('q') => {
+            let .Some((name, keys)) = std.mem.take(mut m.recording) else { return step.has_failed = true }
+            // The key that ends it was recorded too.
+            let _ = keys.try_pop()
+            m.store(name, Register { parts: [words_of(keys)], kind: .Characters })
+            return s.finish_command(mut m, false)
+        }
+        .Ctrl('o') | .Tab | .Ctrl('i') => return s.travel_jumps(b, mut m, key != .Ctrl('o'), p.n(), mut step)
+        .Ctrl(']') => return s.ask_name(mut m, mut step)
+        .Char('.') => return s.repeat(b, ctx, mut m, mut step)
+        _ => {}
+    }
+    if ctx.is_read_only { return step.has_failed = true }
+    match key {
+        .Char('i') | .Insert => s.start_typing(mut m)
+        .Char('a') => {
+            for c in mut s.cursors {
+                let w = TextCursor.of(b, c.offset)
+                if !w.is_end() { c = Cursor.new(w.start + after(w.words, w.line_offset)) }
+            }
+            s.start_typing(mut m)
+        }
+        .Char('A') => {
+            for c in mut s.cursors { c = Cursor.new(b.line_end(b.line_of(c.offset))) }
+            s.start_typing(mut m)
+        }
+        .Char('I') => {
+            for c in mut s.cursors {
+                let line = b.line_of(c.offset)
+                c = Cursor.new(b.line_start(line) + kit.cells.indent_bytes(b.line(line)))
+            }
+            s.start_typing(mut m)
+        }
+        .Char('o') => {
+            for c in mut s.cursors { c = Cursor.new(b.line_end(b.line_of(c.offset))) }
+            step.effects.push(.Type(.Enter))
+            s.start_typing(mut m)
+            s.has_opened_line = true
+            s.is_auto_indented = true
+        }
+        .Char('O') => {
+            let parts: Vec<CaretEdits> = []
+            for c in s.cursors {
+                let line = b.line_of(c.offset)
+                let words = b.line(line)
+                let indent = if ctx.auto_indents { words[0..kit.cells.indent_bytes(words)] } else { "" }
+                let start = b.line_start(line)
+                parts.push(CaretEdits {
+                    caret: start + indent.len(), edits: [text.Edit { lo: start, hi: start, with: "$indent\n" }]
+                })
+            }
+            s.combine(move parts, mut step)
+            s.start_typing(mut m)
+            s.has_opened_line = true
+            s.is_auto_indented = true
+        }
+        .Char('R') => {
+            s.begin_typing(.Replace, p.n())
+            s.replaced_text = [[] for _ in s.cursors]
+            s.finish_command(mut m, true)
+        }
+        .Char('J') => s.join_lines(b, ctx, mut m, true, mut step)
+        .Char('p') | .Char('P') => s.put_register(b, ctx, mut m, key == .Char('p'), false, mut step)
+        .Char('~') => {
+            let parts: Vec<CaretEdits> = []
+            for c in s.cursors {
+                let w = TextCursor.of(b, c.offset)
+                let to = w.line_offset
+                for _ in 0..std.num.min(p.n(), w.words.len()) { if to < w.words.len() { to = after(w.words, to) } }
+                let part = change_case(b, [OperatorRange { lo: c.offset, hi: w.start + to }], .Toggle, c.offset)
+                let end = w.start + to
+                parts.push(CaretEdits { caret: editor.map_offset(part.edits, end), edits: part.edits })
+            }
+            if all_empty(b, s.cursors) { return step.has_failed = true }
+            s.combine(move parts, mut step)
+            s.finish_command(mut m, true)
+        }
+        .Ctrl('a') | .Ctrl('x') => {
+            let by = p.n().to_i64()
+            if key == .Ctrl('x') { by = 0 - by }
+            let parts: Vec<CaretEdits> = []
+            let any = false
+            for c in s.cursors {
+                if add(b, c.offset, by) is .Some(part) {
+                    any = true
+                    parts.push(move part)
+                } else { parts.push(CaretEdits { caret: c.offset }) }
+            }
+            if !any { return step.has_failed = true }
+            s.combine(move parts, mut step)
+            s.finish_command(mut m, true)
+        }
+        _ => step.refuse(s.pending.shown)
+    }
+}
+/// Whether every caret is on an empty line.
+priv fn all_empty(b: text.Buffer, cursors: Vec<Cursor>) -> bool {
+    cursors.all({ c => b.line_start(b.line_of(c.offset)) == b.line_end(b.line_of(c.offset)) })
+}
+
+priv fn State.travel_jumps(mut s: State, b: text.Buffer, mut m: Globals, forward: bool, n: u64, mut step: KeyResult) {
+    // The keys of a macro can't wait for another file, so it goes along the places in this one.
+    if m.app_keeps_jumps && !s.is_played {
+        step.effects.push(.RequestApp(if forward { .Forward(n) } else { .Back(n) }))
+        return s.finish_command(mut m, false)
+    }
+    if forward {
+        if s.jump_index + n >= s.jump_list.len() { return step.has_failed = true }
+        s.jump_index += n
+    } else {
+        if s.jump_index < n || s.jump_list.is_empty() { return step.has_failed = true }
+        if s.jump_index >= s.jump_list.len() {
+            // Where it is now is what Control-I comes back to.
+            s.add_jump(b, s.cursors[s.main].offset)
+            s.jump_index = s.jump_list.len() - 1
+            if s.jump_index < n { return step.has_failed = true }
+        }
+        s.jump_index -= n
+    }
+    s.cursors = [Cursor.new(std.num.min(s.jump_list[s.jump_index], b.len()))]
+    s.main = 0
+    s.clamp_carets(b)
+    s.finish_command(mut m, false)
+}
+
+/// The period.
+priv fn State.repeat(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, mut step: KeyResult) {
+    let .Some(r) = std.mem.take(mut m.dot_repeat) else { return step.has_failed = true }
+    // What was selected says how much, whatever the count.
+    if s.pending.times() is .Some(n) && r.selection is .None { r.count = n }
+    // Each time the next of the numbered registers, to go through what was deleted.
+    if r.register >= '1' && r.register < '9' { r.register += 1 }
+    let keys: Vec<Key> = []
+    if r.register != 0 {
+        keys.push(.Char('"'))
+        keys.push(.Char(r.register))
+    }
+    if r.count > 0 { for c in "${r.count}".chars() { keys.push(.Char(c)) } }
+    keys.append_cloned(r.keys)
+    let over = r.selection
+    m.dot_repeat = .Some(move r)
+    s.finish_command(mut m, false)
+    if over is .Some(x) { s.select_again(b, ctx, x) }
+    s.queue_keys(keys)
+    s.is_dot_repeat = true
+}

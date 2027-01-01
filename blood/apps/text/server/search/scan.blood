@@ -1,0 +1,97 @@
+/// Search one immutable file list. Unsaved buffers take precedence over disk content.
+namespace miso_text.server.search
+
+/// More don't make it faster, since the disk is what they wait for.
+priv const MAX_TASKS: u64 = 8
+
+/// Move the editor texts into stable slots once. A search task looks up only a slot number,
+/// so the matcher can read even a large buffer without copying it or holding a map entry.
+priv struct UnsavedBuffers { by_path: std.BTreeMap<str, u64>, texts: Vec<str> }
+priv fn UnsavedBuffers.new(move edits: Vec<miso_text.protocol.search.UnsavedText>) -> UnsavedBuffers {
+    let by_path = std.BTreeMap.new<str, u64>()
+    let texts: Vec<str> = []
+    for edit in move edits {
+        by_path.insert(move edit.path, texts.len())
+        texts.push(move edit.text)
+    }
+    UnsavedBuffers { by_path: move by_path, texts: move texts }
+}
+
+fn search_files(
+    state: std.sync.Mutex<ServerState>, request_id: core.RequestId
+    move search: miso_text.protocol.search.SearchRequest, files: FileList
+    responses: std.sync.Mutex<worker.SharedState<(), miso_text.protocol.search.Response>>
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
+    let unsaved = UnsavedBuffers.new(std.mem.take(mut search.unsaved_texts))
+    let query = search.query()
+    let collector = std.sync.Mutex.new(Collector.new(miso_text.protocol.search.MAX_MATCHES))
+    std.tasks.par_for([n for n in 0..std.num.clamp(std.tasks.Tasks.width(), 1, MAX_TASKS)]) { _ =>
+        while collector.with({ mut c => c.claim(files.paths.len()) }) is .Some(block) {
+            let found: Vec<miso_text.protocol.search.FileMatches> = []
+            let room = block.room
+            let is_whole = true
+            for path in files.paths[block.start..block.end] {
+                if room == 0 { break }
+                if !search.includes(path) { continue }
+                if !state.with({ s => s.latest_id == request_id }) { return }
+                let matches = find_matches(files.root, path, unsaved, query, room) ?? {
+                    is_whole = false
+                    continue
+                }
+                if matches.is_empty() { continue }
+                room -= matches.len()
+                found.push(miso_text.protocol.search.FileMatches { path: path.clone(), matches: move matches })
+            }
+            let now = worker.now_ms()
+            collector.with { mut c =>
+                if !is_whole { c.has_unreadable_files = true }
+                let batch = c.add(block.index, move found, now)
+                if !batch.is_empty() { post(responses, request_id, .Matches(move batch)) }
+            }
+        }
+    }
+    let last = std.sync.Mutex.into_inner(move collector)
+    if !state.with({ s => s.latest_id == request_id }) { return }
+    let omission: miso_text.protocol.search.Omission = if last.is_full() { .MoreMatches }
+        else if last.has_unreadable_files || !files.is_whole { .MoreFiles } else { .Nothing }
+    if !last.batch.is_empty() { post(responses, request_id, .Matches(std.mem.take(mut last.batch))) }
+    post(responses, request_id, .Finished(omission))
+}
+
+/// Only an unreadable file makes the result incomplete. A missing, oversized or binary file has no matches.
+priv fn find_matches(
+    root: str, name: str, unsaved: UnsavedBuffers, query: text.Query, room: u64
+) -> Option<Vec<text.LineMatch>> needs { std.sys.Fs } {
+    if unsaved.by_path.get_cloned(name) is .Some(i) {
+        return .Some(text.find_lines(unsaved.texts[i], query, room))
+    }
+    let path = "$root/$name"
+    try {
+        if std.sys.Fs.stat(path)?.len > miso_text.protocol.search.MAX_FILE_BYTES { return .Some([]) }
+        let words = std.sys.Fs.read_text(path)?
+        if std.bytes.find_byte(words, 0, words.len(), 0) < words.len() { return .Some([]) }
+        .Some(text.find_lines(words, query, room))
+    } catch {
+        // A file removed since the scan can be skipped. Every other read failure appears in Finished(.MoreFiles).
+        std.sys.IoError { kind, .. } => if kind is .NotFound | .NotDir { .Some([]) } else { .None }
+        std.Malformed { .. } => .Some([])
+    }
+}
+
+test "search uses unsaved text in preference to disk and stops at the block budget" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/a", "on disk")?
+        let query = miso_text.protocol.search.SearchRequest { root: "/p", text: "match" }.query()
+        assert find_matches("/p", "a", UnsavedBuffers.new([]), query, 10) == .Some([])
+        let unsaved = UnsavedBuffers.new([
+            miso_text.protocol.search.UnsavedText { path: "a", text: "old" }
+            miso_text.protocol.search.UnsavedText { path: "a", text: "match match" }
+        ])
+        let matches = find_matches("/p", "a", unsaved, query, 1) ?? fail std.NotFound {}
+        assert matches.len() == 1 && matches[0].start == 0
+        assert find_matches("/p", "gone", unsaved, query, 10) == .Some([])
+        std.sys.write_text("/p/binary", "match\0match")?
+        assert find_matches("/p", "binary", unsaved, query, 10) == .Some([])
+    }
+}
