@@ -12,6 +12,11 @@ pub enum Msg {
     OpenFile(str)
     ShowInExplorer(str)
     CopyText(str)
+    /// From the menu of a row, for all selected ones if it is one of them.
+    RunOperation { operation: Operation, row: str }
+    /// The answers to what is asked before, for the project in `root`.
+    DiscardConfirmed { root: str, paths: Vec<str> }
+    StageConfirmed { root: str, paths: Vec<str>, conflicts: Vec<str>, takes_all: bool }
     SetOpen { section: str, is_open: bool }
     Leave
 }
@@ -31,6 +36,7 @@ struct ChangesPage {
     tree: kit.tree.State = kit.tree.State.new(
         "Changed Files", kit.tree.Options {
             can_rename: false, can_drag: false, keeps_order: true, marks_changed_folders: false, has_row_menus: true
+            has_space_action: true
             empty_text: ""
         }
     )
@@ -38,6 +44,14 @@ struct ChangesPage {
     closed: Vec<Section> = []
     icons: icons.files.IconSet = .Pierre
     vim_keys: miso_text.client.sidebar.list_keys.State = miso_text.client.sidebar.list_keys.State.new()
+
+    /// The open files with edits that aren't saved.
+    unsaved_paths: Vec<str> = []
+    /// In the order that the person asked for them.
+    queued_writes: Vec<miso_text.protocol.source_control.RequestBody> = []
+    running_writes: Vec<RunningWrite> = []
+    /// The person changed something from here, so the next request doesn't wait.
+    is_changed_here: bool = false
 
     request_id: Option<core.RequestId> = .None
     /// The answer may be another one than the last.
@@ -62,12 +76,16 @@ pub fn State.mark_status_stale(mut s: State) { s.page.is_stale = true }
 /// Asks for the status, once everything else of a message is done. A page that nobody sees asks for nothing.
 pub fn State.update(
     mut s: State, now: miso_text.client.window.contributions.WindowInfo, is_visible: bool, mut cmds: ui.Cmds<Msg>
-) needs { miso_text.protocol.source_control.RepositoryReader } { s.page.update(now, is_visible, mut cmds) }
+) needs { miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryWriter } {
+    s.page.update(now, is_visible, mut cmds)
+}
 priv fn ChangesPage.update(
     mut page: ChangesPage, now: miso_text.client.window.contributions.WindowInfo, is_visible: bool
     mut cmds: ui.Cmds<Msg>
-) needs { miso_text.protocol.source_control.RepositoryReader } {
+) needs { miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryWriter } {
     page.root = now.root.clone()
+    page.unsaved_paths = now.unsaved_paths.clone()
+    page.send_writes()
     if page.icons != now.icons {
         page.icons = now.icons
         page.show_files(cmds.now())
@@ -77,9 +95,12 @@ priv fn ChangesPage.update(
 priv fn ChangesPage.request_if_stale(
     mut page: ChangesPage, mut cmds: ui.Cmds<Msg>
 ) needs { miso_text.protocol.source_control.RepositoryReader } {
-    if !page.is_stale || page.request_id is .Some(_) || page.has_timer { return }
+    if !page.is_stale { return }
+    // A request that runs is from before the change, and this one takes its place.
+    let is_urgent = std.mem.replace(mut page.is_changed_here, false)
+    if !is_urgent && (page.request_id is .Some(_) || page.has_timer) { return }
     let now = cmds.now()
-    if now < page.next_ns {
+    if !is_urgent && now < page.next_ns {
         page.has_timer = true
         cmds.after(std.time.nanos(page.next_ns - now), .PauseEnded)
         return
@@ -90,9 +111,13 @@ priv fn ChangesPage.request_if_stale(
     page.request_id = .Some(request_id)
     if page.repository is .Unknown { cmds.after(std.time.millis(PROGRESS_DELAY_MS), .ShowProgress(request_id)) }
 }
-/// Takes the status. Anything else is for somebody else.
-pub fn State.on_repository_response(mut s: State, heard: miso_text.protocol.source_control.Response, now: u64) {
+/// Takes the status, and what came of a change. Anything else is for somebody else.
+pub fn State.on_repository_response(
+    mut s: State, heard: miso_text.protocol.source_control.Response, now: u64
+) -> Vec<miso_text.client.window.contributions.HostRequest> {
+    if s.page.on_write_response(heard) is .Some(out) { return out }
     s.page.on_response(heard, now)
+    []
 }
 priv fn ChangesPage.on_response(
     mut page: ChangesPage, heard: miso_text.protocol.source_control.Response, now: u64
@@ -143,9 +168,11 @@ fn ChangesPage.show_files(mut page: ChangesPage, now: u64) {
         if is_closed { page.closed.push(section) }
     }
     if page.files.is_empty() { return page.tree.clear() }
-    page.tree.replace_folders(section_contents(page.files, page.icons), now)
+    page.tree.replace_folders(section_contents(page.files, page.icons), now, true)
     for section in page.closed { page.tree.set_open(section.id(), false) }
 }
+/// The rows that are selected, by their ids. For tests of the window.
+pub fn State.selected_rows(s: State) -> Vec<str> { s.page.tree.selected_ids() }
 fn ChangesPage.file(page: ChangesPage, path: str) -> Option<miso_text.protocol.source_control.ChangedFile> {
     page.files.find({ f => f.path == path })
 }
