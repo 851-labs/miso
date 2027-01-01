@@ -1,0 +1,324 @@
+/// The names that a file defines.
+namespace miso_text.features.definitions.shared.symbols
+
+/// `container` is what it is a part of, without the namespace. `signature` is the text of its type: of a function
+/// all from its parameters on, of a struct the names of its types, and of a case what it holds.
+@derive(Eq) struct Declaration {
+    word: str
+    kind: miso_text.features.definitions.shared.Kind
+    span: miso_text.features.definitions.shared.Span
+    container: str = ""
+    signature: str = ""
+}
+
+/// A namespace, from a line on.
+struct Namespace { line: u32, name: str }
+
+@derive(std.Default) struct Declarations {
+    language: text.Language = .Plain, namespaces: Vec<Namespace> = [], items: Vec<Declaration> = []
+}
+pub fn Declarations.declaration(f: Declarations, i: u32) -> view Declaration { f.items[i.to_u64()] }
+fn Declarations.namespace_at(f: Declarations, line: u32) -> view str {
+    let i = f.namespaces.len()
+    while i > 0 {
+        i -= 1
+        if f.namespaces[i].line <= line { return f.namespaces[i].name }
+    }
+    ""
+}
+
+priv struct DeclarationReader { namespaces: Vec<Namespace> = [], declarations: Vec<Declaration> = [] }
+
+/// What a Blood file defines.
+fn blood_declarations(p: TokenFile) -> Declarations {
+    let r = DeclarationReader {}
+    r.read_declarations(p, 0, p.len(), "")
+    Declarations {
+        language: .Blood, namespaces: std.mem.take(mut r.namespaces), items: std.mem.take(mut r.declarations)
+    }
+}
+priv fn DeclarationReader.add(
+    mut r: DeclarationReader, p: TokenFile, i: u64, kind: miso_text.features.definitions.shared.Kind, container: str
+    move signature: str
+) {
+    r.declarations.push(Declaration {
+        word: p.word(i).to_owned(), kind, span: p.span(i), container: container.clone(), signature: move signature
+    })
+}
+/// Declarations one after the other, at the top of a file or in the body of a service.
+priv fn DeclarationReader.read_declarations(
+    mut r: DeclarationReader, p: TokenFile, from: u64, to: u64, container: str
+) {
+    let i = from
+    while i < to {
+        if p.is(i, '{') || p.is(i, '(') {
+            i = p.matching(i) + 1
+            continue
+        }
+        if !p.is_name(i) {
+            i += 1
+            continue
+        }
+        let next = i + 1
+        match p.word(i) {
+            "namespace" => {
+                let end = dotted_end(p, next)
+                r.namespaces.push(Namespace { line: p.line_of(i), name: p.text_between(next, end) })
+                i = end
+            }
+            "fn" => i = r.read_function(p, next, to, container)
+            "struct" => i = r.read_struct(p, next)
+            "enum" => i = r.read_enum(p, next)
+            "trait" | "service" => i = r.read_members(p, next, .Interface)
+            "layer" => i = r.read_members(p, next, .Struct)
+            "bundle" => {
+                if p.is_name(next) { r.add(p, next, .Alias, "", "") }
+                i = expr_end(p, next)
+            }
+            "impl" => i = r.read_impl(p, next, to)
+            "type" => {
+                if p.is_name(next) {
+                    let is = next + 1
+                    if p.is(is, '<') { is = after_angles(p, is) }
+                    let end = expr_end(p, is + 1)
+                    r.add(p, next, .Alias, "", p.text_between(is + 1, end))
+                }
+                i = next + 1
+            }
+            "const" => {
+                if p.is_name(next) {
+                    let end = type_end(p, next + 2)
+                    r.add(
+                        p, next, .Constant, container, if p.is(next + 1, ':') {
+                            p.text_between(next + 2, end)
+                        } else { "" }
+                    )
+                    i = expr_end(p, std.num.max(end, next + 1) + 1)
+                } else { i = next }
+            }
+            _ => i = next
+        }
+    }
+}
+/// `T.name<U>(…) -> V needs { … } { … }`, from its name on. Gives where it ends.
+priv fn DeclarationReader.read_function(
+    mut r: DeclarationReader, p: TokenFile, at: u64, to: u64, container: str
+) -> u64 {
+    let end = dotted_end(p, at)
+    if end == at { return at }
+    let name = end - 1
+    let open = if p.is(end, '<') { after_angles(p, end) } else { end }
+    if !p.is(open, '(') { return end }
+    let (stop, body) = signature_end(p, p.matching(open) + 1, to)
+    let own = if name > at { p.word(name - 2).to_owned() } else { container.clone() }
+    r.add(p, name, .Function, own, p.text_between(end, stop))
+    if body is .Some(b) { p.matching(b) + 1 } else { stop }
+}
+/// Where the type of a function's result ends, and the brace of its body.
+fn signature_end(p: TokenFile, from: u64, to: u64) -> (u64, Option<u64>) {
+    let i = from
+    let stop: Option<u64> = .None
+    while i < to {
+        if p.is(i, '{') {
+            if i > from && starts_clause(p, i - 1) {
+                i = p.matching(i) + 1
+                continue
+            }
+            return (stop ?? i, .Some(i))
+        }
+        if p.is(i, '(') || p.is(i, '[') {
+            i = p.matching(i) + 1
+            continue
+        }
+        if p.is(i, '=') || p.is(i, '}') || p.is(i, '@') { return (stop ?? i, .None) }
+        if p.is_name(i) {
+            match p.word(i) {
+                "needs" | "fails" | "requires" | "ensures" => if stop is .None { stop = .Some(i) }
+                "fn" | "pub" | "priv" | "const" | "struct" | "enum" => return (stop ?? i, .None)
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    (stop ?? i, .None)
+}
+/// The brace after one of these words lists services, failures or what lives as long.
+fn starts_clause(p: TokenFile, i: u64) -> bool {
+    p.is_word(i, "needs") || p.is_word(i, "fails") || p.is_word(i, "from") || p.is_word(i, "ensures")
+}
+
+priv fn DeclarationReader.read_struct(mut r: DeclarationReader, p: TokenFile, at: u64) -> u64 {
+    if !p.is_name(at) { return at }
+    let open = if p.is(at + 1, '<') { after_angles(p, at + 1) } else { at + 1 }
+    r.add(p, at, .Struct, "", p.text_between(at + 1, open))
+    if !p.is(open, '{') { return open }
+    let container = p.word(at).to_owned()
+    r.read_fields(p, open, container)
+    p.matching(open) + 1
+}
+/// `pub name: Type = value`, one after the other.
+priv fn DeclarationReader.read_fields(mut r: DeclarationReader, p: TokenFile, open: u64, container: str) {
+    let end = p.matching(open)
+    let i = open + 1
+    while i < end {
+        if p.is(i, '@') {
+            i = i + 2
+            if p.is(i, '(') { i = p.matching(i) + 1 }
+            continue
+        }
+        if p.is_name(i) && p.is(i + 1, ':') {
+            let stop = type_end(p, i + 2)
+            r.add(p, i, .Field, container, p.text_between(i + 2, stop))
+            i = if p.is(stop, '=') { expr_end(p, stop + 1) } else { stop }
+            continue
+        }
+        i += 1
+    }
+}
+priv fn DeclarationReader.read_enum(mut r: DeclarationReader, p: TokenFile, at: u64) -> u64 {
+    if !p.is_name(at) { return at }
+    let open = if p.is(at + 1, '<') { after_angles(p, at + 1) } else { at + 1 }
+    let container = p.word(at).to_owned()
+    r.add(p, at, .Enum, "", p.text_between(at + 1, open))
+    if !p.is(open, '{') { return open }
+    let end = p.matching(open)
+    let i = open + 1
+    while i < end {
+        if p.is(i, '@') {
+            i = i + 2
+            if p.is(i, '(') { i = p.matching(i) + 1 }
+            continue
+        }
+        if !p.is_name(i) {
+            i += 1
+            continue
+        }
+        let holds = p.is(i + 1, '(') || p.is(i + 1, '{')
+        let stop = if holds { p.matching(i + 1) + 1 } else { i + 1 }
+        r.add(p, i, .Case, container, p.text_between(i + 1, stop))
+        if p.is(i + 1, '{') { r.read_fields(p, i + 1, "$container.${p.word(i)}") }
+        // `Name = 3`
+        i = if p.is(stop, '=') { expr_end(p, stop + 1) } else { stop }
+    }
+    end + 1
+}
+/// `service Name { … }` and `layer Name(…): Service needs { … } { … }`.
+priv fn DeclarationReader.read_members(
+    mut r: DeclarationReader, p: TokenFile, at: u64, kind: miso_text.features.definitions.shared.Kind
+) -> u64 {
+    if !p.is_name(at) { return at }
+    // `Service.Memory` is one of the layers of a service.
+    let last = dotted_end(p, at)
+    r.add(p, last - 1, kind, if last > at + 1 { p.text_between(at, last - 2) } else { "" }, "")
+    let i = last
+    while i < p.len() && !(p.is(i, '{') && !starts_clause(p, i - 1)) {
+        i = if p.is(i, '(') || p.is(i, '{') { p.matching(i) + 1 } else { i + 1 }
+    }
+    if i >= p.len() { return at + 1 }
+    let container = p.text_between(at, last)
+    r.read_declarations(p, i + 1, p.matching(i), container)
+    p.matching(i) + 1
+}
+/// `impl Trait for Type { … }`, whose functions belong to the type.
+priv fn DeclarationReader.read_impl(mut r: DeclarationReader, p: TokenFile, at: u64, to: u64) -> u64 {
+    let i = at
+    let container = ""
+    while i < to && !p.is(i, '{') {
+        if p.is(i, '<') {
+            i = after_angles(p, i)
+            continue
+        }
+        if p.is_name(i) && !p.is_word(i, "for") && !p.is_word(i, "where") { container = p.word(i).to_owned() }
+        i += 1
+    }
+    if i >= to { return at }
+    r.read_declarations(p, i + 1, p.matching(i), container)
+    p.matching(i) + 1
+}
+
+/// Past `a.b.c`.
+fn dotted_end(p: TokenFile, at: u64) -> u64 {
+    if !p.is_name(at) { return at }
+    let i = at + 1
+    while p.is(i, '.') && p.is_name(i + 1) { i += 2 }
+    i
+}
+/// Past `<A, B<C>>`.
+fn after_angles(p: TokenFile, at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < p.len() {
+        if p.is(i, '<') { depth += 1 }
+        if p.is(i, '>') {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        if p.is(i, '{') || p.is(i, '}') || p.is(i, ')') || p.is(i, AND) || p.is(i, OR) { return at + 1 }
+        i = if p.is(i, '(') || p.is(i, '[') { p.matching(i) + 1 } else { i + 1 }
+    }
+    at + 1
+}
+/// Past the type that starts here.
+fn type_end(p: TokenFile, at: u64) -> u64 {
+    let i = at
+    let bars: u64 = 0
+    while i < p.len() {
+        let goes_on = i == at || p.line_of(i) == p.line_of(i - 1) || bars % 2 == 1 || p.is(i, ARROW)
+            || p.is(i - 1, ARROW)
+        if !goes_on { return i }
+        if p.is(i, '(') || p.is(i, '[') || p.is(i, '{') && i > at && p.is_word(i - 1, "from") {
+            i = p.matching(i) + 1
+            continue
+        }
+        if p.is(i, '<') {
+            i = after_angles(p, i)
+            continue
+        }
+        if p.is(i, '|') {
+            // The bar that closes a closure's parameters, of which this was the last.
+            if bars == 0 && i > at && !p.is(i - 1, ARROW) { return i }
+            bars += 1
+        }
+        let inside = bars % 2 == 1
+        if p.is(i, ',') && !inside || p.is(i, '=') || p.is_closing(i) || p.is(i, '{')
+            || p.is(i, '>') || p.is(i, FAT_ARROW) || p.is(i, AND) { return i }
+        i += 1
+    }
+    i
+}
+/// Past the expression that starts here: at a comma, a closing bracket, or a line that begins something else.
+priv fn expr_end(p: TokenFile, at: u64) -> u64 {
+    let i = at
+    while i < p.len() {
+        if i > at && p.line_of(i) != p.line_of(i - 1) && !continues_expression(p, i) { return i }
+        let .Sign(mark) = p.kind(i) else {
+            i += 1
+            continue
+        }
+        match mark {
+            ',' | ';' | ')' | ']' | '}' | FAT_ARROW => return i
+            '(' | '[' | '{' => i = p.matching(i) + 1
+            _ => i += 1
+        }
+    }
+    i
+}
+/// Whether the line that starts here belongs to the expression on the one before.
+fn continues_expression(p: TokenFile, i: u64) -> bool {
+    if p.is_name(i) { if p.word(i) is "else" | "catch" | "is" { return true } }
+    if p.kind(i) is .Sign(mark) {
+        match mark {
+            // A method, and not a case.
+            '.' => if p.is_name(i + 1) {
+                let first = p.word(i + 1).byte(0)
+                return std.text.is_ascii_lower(first)
+            }
+            AND | OR | OR_ELSE | COMPARISON | '+' | '-' | '*' | '/' | '%' | '=' => return true
+            _ => {}
+        }
+    }
+    if p.kind(i - 1) is .Sign(mark) {
+        return mark is AND | OR | OR_ELSE | COMPARISON | '+' | '-' | '*' | '/' | '=' | '<' | '>' | '.'
+    }
+    p.is_name(i - 1) && p.word(i - 1) is "is" | "move" | "try" | "else" | "in"
+}
