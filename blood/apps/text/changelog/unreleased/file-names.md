@@ -1,0 +1,1 @@
+- Go to File clears the previous project’s file names when you switch folders.

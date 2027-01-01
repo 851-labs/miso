@@ -25,7 +25,7 @@
 ./b drive start text FOLDER   # run an app without a window and drive it from the command line, see below
 ./b hot [flags]              # open Pixelbook and load every saved change into it
 ./b speed [code|text]        # how fast and how large the apps are, against the baseline, about a minute each
-sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
+sh scripts/tool.sh measure   # time clean and incremental builds of Pixelbook
 ./b headers                  # write the headers that C and Metal share with Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
 ./b tree text                # what each package of an app is, or of all apps without a name
@@ -76,6 +76,8 @@ The folders `tests` in `client` of an app have the tests in the whole window. On
 In a checkout with several worktrees, `./b check`, `./b style`, `./b check-push` and ordinary tests don’t run in the worktree but in a few checkouts that all of them share, the test folders in `~/Library/Caches/miso-tests`. They stay where they are, so what one worktree has compiled and tested is there for the next, also for a new one. The check before a push uses them too. The program is `tools/test_folders`.
 
 A run takes a snapshot of the worktree as it is, also with what isn’t committed but without what git ignores, and changes nothing in the worktree. Then it takes a free folder, the one that this worktree had last if it can, and gives it the files of the snapshot and no others. Output, paths and exit code are as if it ran in the worktree. The first line, on stderr, says where it runs. Control-C ends it there too.
+
+Use `MISO_TEST_TIMING=1 ./b test PATH` to see where the time goes. The runner prints milliseconds on stderr for the snapshot, preparing each machine and sending the snapshot, waiting for a folder on each attempt, setting up the checkout and compiler, and running the command. The command includes compilation and test execution. The total includes connection and retry time and starts when `tools/test_folders` runs. The same setting works with `./b check` and `./b style`.
 
 A machine takes one run for every 5 cores and 12 GB of memory. The tests of everything, of `apps`, `pkg` or `tools` as a whole, with `--callers`, or of more than four apps and packages wait until they have it alone. When all folders are busy, a run waits: warm that is shorter than to begin with nothing in the worktree. The stores of the test folders take at most 80 GB.
 
@@ -257,4 +259,4 @@ A change takes about 2.5 s to show on a busy M-series Mac. Pixelbook keeps the w
 
 ## Build times
 
-`tools/measure` times clean builds and builds after an edit. A busy Mac doubles them, so compare runs with a similar load.
+`sh scripts/tool.sh measure 5` times two clean builds of Pixelbook and five runs of each incremental command in a private copy. It first measures a build with no changes. Then it changes the gap in Pixelbook’s springs example or the press duration in `kit`, one value at a time. It reports the median and range for each command. Compare runs with a similar machine load.
