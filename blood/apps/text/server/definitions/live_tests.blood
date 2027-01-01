@@ -1,0 +1,447 @@
+/// Every test has a folder of its own in the temporary directory, and touches nothing else.
+namespace miso_text.server.definitions
+
+priv fn put(path: str, words: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/") ?? return
+    std.sys.Fs.write(path, std.bytes.of_str(words)) ?? return
+}
+
+@tag("live") test "the live layer of definitions keeps the contract" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake
+        fs.disk.Native, fs.disk.MacFileCalls, fs.disk.MacWatchCalls(
+            .Polling
+        )
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-names")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for (path, words) in miso_text.server.definitions.symbols.samples.contract_files() {
+            put("${dir.path()}/$path", words)
+        }
+        let (client_end, worker_end) = miso_text.client.connection.definitions.open_channel()
+        let held = std.sync.Mutex.new(
+            miso_text.client.connection.definitions.DefinitionsClient.new(client_end)
+        )
+        let git = safe_git.live.GitProgram.new([])
+        let told = scope {
+            let serving = fork { run_worker(worker_end, git) }
+            defer std.tasks.Task.cancel(move serving)
+            provide { miso_text.client.connection.definitions.Definitions(held) } {
+                miso_text.server.definitions.symbols.samples.definitions_story(dir.path()) { =>
+                    worker.WakeSignal.wait()
+                }
+            }
+        }
+        client_end.close(move worker_end)
+        let _ = std.sync.Mutex.into_inner(move held)
+        for i in 0..told.len() {
+            assert told[i] == miso_text.server.definitions.symbols.samples.DEFINITIONS_STORY[i]
+        }
+    }
+}
+
+/// Where `b` is in a call of `a.b`, by asking until it is `wanted`, as changes on the disk take a moment to arrive.
+priv fn until(
+    wanted: str
+) -> str needs { miso_text.protocol.definitions.Definitions, worker.WakeSignal, std.sys.Clock } {
+    let last = "nothing"
+    // On a busy Mac changes on the disk have taken 8 s to arrive.
+    for _ in 0..1500 {
+        let offset = miso_text.protocol.definitions.TextOffset { path: "main.blood", offset: 23 }
+        let request_id = miso_text.protocol.definitions.Definitions.find_definition(offset)
+        let answer: Option<miso_text.protocol.definitions.Event> = .None
+        while answer is .None {
+            for heard in miso_text.protocol.definitions.Definitions.take_responses() {
+                if heard.request_id == request_id { answer = .Some(heard.event.clone()) }
+            }
+            if answer is .None { worker.WakeSignal.wait() }
+        }
+        last = match answer {
+            .Some(.Definition(a)) => std.text.join(["${p.path}:${p.span.line}" for p in a.locations], " ")
+            .Some(.References { .. } | .Outdated | .Busy) | .None => "other"
+        }
+        if last == wanted { return last }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    last
+}
+priv fn set_mode(path: str, mode: str) needs { std.sys.Process } {
+    let request = std.sys.Command { args: [mode.clone(), path.clone()], ..std.sys.command("/bin/chmod") }
+    let _ = std.sys.Process.run(request) ?? return
+}
+/// Changes the project in one way after another, and says where the name was found after each.
+priv fn changes(top: str) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, miso_text.protocol.definitions.Definitions, worker.WakeSignal
+} fails { std.sys.IoError } {
+    miso_text.protocol.definitions.Definitions.open_project(top)
+    let response: Vec<str> = [until("src/a.blood:1")]
+    put("$top/src/a.blood", "namespace a\n\n\nfn bb() {}")
+    response.push(until("src/a.blood:3"))
+    std.sys.Fs.make_dir_all("$top/deep/er")?
+    std.sys.Fs.rename("$top/src/a.blood", "$top/deep/er/c.blood")?
+    response.push(until("deep/er/c.blood:3"))
+    std.sys.Fs.remove("$top/deep/er/c.blood")?
+    response.push(until(""))
+    // Too large to be written by a person.
+    let long = "namespace a\nfn bb() {}\n${" ".repeat(miso_text.protocol.definitions.MAX_FILE_BYTES)}"
+    put("$top/src/long.blood", long)
+    put("$top/src/d.blood", "namespace a\nfn bb() {}")
+    response.push(until("src/d.blood:1"))
+    // It looks the same once it can be read again.
+    std.sys.Fs.remove("$top/src/d.blood")?
+    response.push(until(""))
+    put("$top/shut/e.txt", "namespace a\nfn bb() {}")
+    set_mode("$top/shut/e.txt", "000")
+    std.sys.Fs.rename("$top/shut/e.txt", "$top/shut/e.blood")?
+    put("$top/src/f.blood", "namespace a\n\n\n\nfn bb() {}")
+    response.push(until("src/f.blood:4"))
+    set_mode("$top/shut/e.blood", "644")
+    std.sys.Fs.remove("$top/src/f.blood")?
+    response.push(until("shut/e.blood:1"))
+    response
+}
+/// Whether each of these changes is noticed.
+priv fn notices_changes() needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, worker.WakeSignal
+    fs.disk.WatchCalls
+} fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("miso-names")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let top = std.sys.Fs.resolve(dir.path())?
+    put("$top/main.blood", "namespace m\nfn f() { a.bb() }")
+    put("$top/src/a.blood", "namespace a\nfn bb() {}")
+    let (client_end, worker_end) = miso_text.client.connection.definitions.open_channel()
+    let held = std.sync.Mutex.new(miso_text.client.connection.definitions.DefinitionsClient.new(client_end))
+    let git = safe_git.live.GitProgram.new([])
+    let response = scope {
+        let serving = fork { run_worker(worker_end, git) }
+        defer std.tasks.Task.cancel(move serving)
+        provide { miso_text.client.connection.definitions.Definitions(held) } { try changes(top) }
+    }
+    client_end.close(move worker_end)
+    let _ = std.sync.Mutex.into_inner(move held)
+    assert response? == [
+        "src/a.blood:1", "src/a.blood:3", "deep/er/c.blood:3", "", "src/d.blood:1", "", "src/f.blood:4", "shut/e.blood:1"
+    ]
+}
+@tag("live") test "what other programs write, move and delete is followed, and a huge file isn't read" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake
+        fs.disk.Native, fs.disk.MacFileCalls, fs.disk.MacWatchCalls(
+            .Polling
+        )
+    } {
+        notices_changes()?
+    }
+}
+@tag("live") test "what other programs do is followed also while macOS loses events" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake
+        fs.disk.Native, fs.disk.MacFileCalls, fs.disk.MacWatchCalls(
+            .PathsOnly
+        )
+    } { notices_changes()? }
+}
+test "folders of a build are asked about once" {
+    let r = ServerState.new("/p", 1)
+    r.folders.insert("src")
+    assert r.has_code_in(["/p/src"]) && r.has_code_in(["/p"]) && r.has_code_in(["/p/out/a"]) && !r.has_code_in(
+        ["/p/.git/refs", "/q"]
+    )
+    let build = ScanTask { generation: 1, changes: .Some(.Folders(["/p/out/a"])) }
+    assert r.unknown_folders(build) == ["out/a"]
+    assert !r.set_ignored_folders(build, ["out/a"]) && !r.has_code_in(["/p/out/a"]) && r.has_code_in(
+        ["/p/out/a", "/p/src"]
+    )
+    let ours = ScanTask { generation: 1, changes: .Some(.Folders(["/p/src"])) }
+    assert r.unknown_folders(ours).is_empty() && r.set_ignored_folders(ours, []) && r.has_code_in(["/p/out/a"])
+}
+priv fn release_shared(move state: std.sync.Shared<std.sync.Mutex<ServerState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+/// A disk that gives no text while the state is locked.
+priv layer ReadsUnlocked(move state: std.sync.Shared<std.sync.Mutex<ServerState>>): std.sys.Fs needs { std.sys.Fs } {
+    defer release_shared(move state)
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if std.sync.Shared.try_with_mutex(state, { _ => () }) is .None { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+/// While a text is read, the task that reads the project comes first with a newer one of `main.blood`.
+priv layer ScansMeanwhile(move state: std.sync.Shared<std.sync.Mutex<ServerState>>, newer: FileStat): std.sys.Fs needs {
+    std.sys.Fs
+} {
+    defer release_shared(move state)
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        std.sync.Shared.with_mutex(state) { mut r =>
+            r.files.insert("main.blood", newer)
+            r.index.set_file(
+                miso_text.server.definitions.symbols.read_symbols("main.blood", "namespace m\nfn newer() {}")
+            )
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+test "the state isn’t locked while a file is read, and a change that comes meanwhile isn’t lost" {
+    let shared = std.sync.Shared.new_mutex<ServerState>(ServerState.new("/p", 1))
+    std.sync.Shared.with_mutex(shared) { mut r =>
+        r.is_reading = false
+        r.index.set_file(
+            miso_text.server.definitions.symbols.read_symbols("a.blood", "namespace a\nfn bb() {}")
+        )
+        r.index.set_text("main.blood", 1, "namespace m\nfn f() {}")
+    }
+    let asked = miso_text.protocol.definitions.Request {
+        request_id: .new(1), body: .FindDefinition(
+            miso_text.protocol.definitions.TextOffset { path: "other.blood", offset: 23 }
+        )
+    }
+    let newer = FileStat { inode: 1, size: 9, modified: 9 }
+    let find = miso_text.protocol.definitions.Request {
+        request_id: .new(2), body: .FindDefinition(
+            miso_text.protocol.definitions.TextOffset { path: "a.blood", offset: 2 }
+        )
+    }
+    provide { std.sys.MemFs } {
+        put("/p/a.blood", "namespace a\nfn bb() {}")
+        put("/p/other.blood", "namespace m\nfn f() { a.bb() }")
+        provide { ReadsUnlocked(shared.share()) } {
+            let event = shared.with { room => find_definition(room, asked, 1) }
+            // It read the file with the name, and the one with its definition.
+            assert event is .Some(.Definition(a)) && a.locations.len() == 1 && a.locations[0].text == "fn bb() {}"
+            assert shared.with({ room => find_definition(room, asked, 2) }) is .None
+        }
+        put("/p/main.blood", "namespace m\nfn older() {}")
+        provide { ScansMeanwhile(shared.share(), newer) } { shared.with { room => clear_text(room, "main.blood") } }
+        put("/p/a.blood", "m.newer()")
+        let known = shared.with { room => find_definition(room, find, 1) }
+        assert known is .Some(.Definition(a)) && a.locations.len() == 1 && a.locations[0].path == "main.blood"
+        assert std.sync.Shared.with_mutex(shared, { mut r => r.files.get_cloned("main.blood") }) == .Some(newer)
+    }
+    std.sync.Shared.release_mutex(move shared)
+}
+test "changes that no task has read yet become one scan, however many there are" {
+    let r = ServerState.new("/p", 3)
+    r.schedule_scan(.Some(.Folders(["/p/a"])))
+    r.schedule_scan(.Some(.Folders(["/p/b", "/p/a"])))
+    assert r.next_scan is .Some(task) && task.generation == 3 && task.changes is .Some(.Folders(all)) && all == [
+        "/p/a", "/p/b"
+    ]
+    for i in 0..MAX_CHANGED_FOLDERS { r.schedule_scan(.Some(.Folders(["/p/$i"]))) }
+    assert r.next_scan is .Some(task) && task.changes is .None
+    // The whole project has every folder in it.
+    r.schedule_scan(.Some(.Folders(["/p/a"])))
+    assert r.next_scan is .Some(task) && task.changes is .None
+}
+
+/// Counts the wakes, one for each response of the tasks.
+priv shareable service Rings {
+    /// Whether one came, now or within some seconds.
+    fn wait() -> bool
+    fn is_there() -> bool
+}
+priv layer Counted: worker.Wake, Rings {
+    let rung: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn notify() { rung.release(1) }
+    fn wait() -> bool { rung.acquire_timeout(1, std.time.seconds(5)) }
+    fn is_there() -> bool { rung.try_acquire(1) }
+}
+
+@tag("live") test "whenever it is closed, all tasks end and say nothing more" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, Counted
+        fs.disk.Native, fs.disk.MacFileCalls, fs.disk.MacWatchCalls(.Polling)
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-names")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        for i in 0..200 { put("$top/src/f$i.blood", "namespace a\nfn bb$i() {}") }
+        let (said, late): (u64, u64) = (0, 0)
+        for round in 0..12 {
+            let (client_end, worker_end) = miso_text.client.connection.definitions.open_channel()
+            let held = std.sync.Mutex.new(
+                miso_text.client.connection.definitions.DefinitionsClient.new(client_end)
+            )
+            let git = safe_git.live.GitProgram.new([])
+            scope {
+                let serving = fork { run_worker(worker_end, git) }
+                defer std.tasks.Task.cancel(move serving)
+                provide { miso_text.client.connection.definitions.Definitions(held) } {
+                    miso_text.protocol.definitions.Definitions.open_project(top)
+                    for i in 0..20 {
+                        let at = miso_text.protocol.definitions.TextOffset { path: "src/f$i.blood", offset: 16 }
+                        let _ = miso_text.protocol.definitions.Definitions.find_definition(at)
+                        let home = miso_text.protocol.definitions.Location {
+                            path: "src/f$i.blood", span: miso_text.protocol.definitions.Span {
+                                line: 1, start: 3, end: 6
+                            }
+                            kind: .Function, text: ""
+                        }
+                        let _ = miso_text.protocol.definitions.Definitions.find_references("bb$i", home)
+                    }
+                }
+                // From before it begins until most requests have a response.
+                for _ in 0..round { if Rings.wait() { said += 1 } }
+            }
+            while Rings.is_there() {}
+            put("$top/src/f0.blood", "namespace a\nfn after$round() {}")
+            client_end.close(move worker_end)
+            let _ = std.sync.Mutex.into_inner(move held)
+            if Rings.is_there() { late += 1 }
+        }
+        assert said == 66 && late == 0
+    }
+}
+
+/// How many files have names, whether the reading was whole, and what the references to `one` say.
+priv fn scan_and_report(
+    state: std.sync.Mutex<ServerState>
+) -> (Vec<str>, bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let is_whole = scan_project(state, ScanTask { generation: 1 }, safe_git.live.GitProgram.new([]))
+    let definition = miso_text.protocol.definitions.Location {
+        path: "b.rs", span: miso_text.protocol.definitions.Span {
+            line: 0, start: 3, end: 6
+        }, kind: .Function, text: ""
+    }
+    let request = miso_text.protocol.definitions.Request {
+        request_id: .new(1), body: .FindReferences { word: "one", definition }
+    }
+    state.with { mut r => r.latest_search_id = request.request_id }
+    let said = match find_references(state, request) {
+        .Some(.References { locations: places, omission: missing }) => {
+            let rest = match missing { .Nothing => "all", .More => "more", .Unreadable => "unread" }
+            "${std.text.join([p.path.clone() for p in places], " ")} $rest"
+        }
+        _ => "other"
+    }
+    (state.with({ r => r.index.paths() }), is_whole, said)
+}
+@tag("live") test "what can't be read keeps its names, and the references say so until it can be" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-names")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        put("$top/b.rs", "fn one() {}\nfn four() { one() }")
+        put("$top/sub/a.rs", "fn two() { one() }")
+        put("$top/sub/c.rs", "fn three() {}")
+        let room = std.sync.Mutex.new(ServerState.new(top, 1))
+        room.with { mut r => r.is_reading = false }
+        let all: Vec<str> = ["b.rs", "sub/a.rs", "sub/c.rs"]
+        let before = scan_and_report(room)
+        set_mode("$top/sub", "000")
+        let shut = scan_and_report(room)
+        set_mode("$top/sub", "700")
+        // One file alone. Another program has written it since, so it was to be read again.
+        put("$top/sub/a.rs", "fn two() { one(); one() }")
+        set_mode("$top/sub/a.rs", "000")
+        let alone = scan_and_report(room)
+        // An editor gives its text back meanwhile.
+        room.with { mut r => r.index.set_text("sub/a.rs", 1, "fn mine() { one() }") }
+        let kept = scan_and_report(room)
+        clear_text(room, "sub/a.rs")
+        let is_planned = room.with { mut r => std.mem.replace(mut r.next_scan, .None) is .Some(_) }
+        let left = scan_and_report(room)
+        set_mode("$top/sub/a.rs", "600")
+        let open = scan_and_report(room)
+        let _ = try std.sys.Fs.remove("$top/sub/a.rs")
+        let gone = scan_and_report(room)
+        let _ = std.sync.Mutex.into_inner(move room)
+        assert before == (all.clone(), true, "b.rs sub/a.rs all")
+        assert shut == (all.clone(), false, "b.rs unread")
+        assert alone == (all.clone(), false, "b.rs unread")
+        assert kept.0 == all && kept.2.starts_with("b.rs sub/a.rs")
+        assert is_planned && left == (all.clone(), false, "b.rs unread")
+        assert open == (all, true, "b.rs sub/a.rs sub/a.rs all")
+        assert gone == (["b.rs", "sub/c.rs"], true, "b.rs all")
+    }
+}
+test "what couldn't be read is tried again after a while, but not forever" {
+    assert retry_delay_ns(0) is .None && retry_delay_ns(1) == .Some(
+        1_000_000_000
+    ) && retry_delay_ns(3) == .Some(4_000_000_000)
+    assert retry_delay_ns(MAX_RETRIES) is .Some(_) && retry_delay_ns(MAX_RETRIES + 1) is .None
+    let room = std.sync.Mutex.new(ServerState.new("/p", 1))
+    let tasks = std.sync.Channel.new<()>(1)
+    // No signal comes, so the timeout schedules the scan.
+    let is_again = wait_for_scan(room, tasks, 1)
+    let is_planned = room.with { r => r.next_scan is .Some(_) }
+    std.sync.Channel.close(tasks)
+    let is_open = wait_for_scan(room, tasks, 1)
+    std.sync.Channel.release(move tasks)
+    let _ = std.sync.Mutex.into_inner(move room)
+    assert is_again && is_planned && !is_open
+}
+
+test "a request for references waits until the project has been read" {
+    let r = ServerState.new("/p", 1)
+    let home = miso_text.protocol.definitions.Location {
+        path: "b.rs", span: miso_text.protocol.definitions.Span {
+            line: 0, start: 3, end: 6
+        }, kind: .Function, text: ""
+    }
+    let asked = miso_text.protocol.definitions.Request {
+        request_id: .new(1), body: .FindReferences { word: "one", definition: home.clone() }
+    }
+    r.latest_search_id = asked.request_id
+    assert !r.must_wait(asked, miso_text.protocol.definitions.Location { kind: .Local, ..home.clone() })
+        && r.pending_search is .None
+    assert r.must_wait(asked, home) && r.pending_search is .Some(a) && a.request_id == asked.request_id
+    // A newer request isn't replaced by the one that waited.
+    let newer = miso_text.protocol.definitions.Request {
+        request_id: .new(2), body: .FindReferences { word: "two", definition: home.clone() }
+    }
+    r.latest_search_id = newer.request_id
+    r.pending_search = .Some(newer.clone())
+    assert r.must_wait(asked, home) && r.pending_search is .Some(a) && a.request_id == newer.request_id
+    r.is_reading = false
+    assert !r.must_wait(newer, home)
+}
+@tag("live") test "references asked for right after opening are all there" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake
+        fs.disk.Native, fs.disk.MacFileCalls, fs.disk.MacWatchCalls(
+            .Polling
+        )
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-names")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        put("$top/a.rs", "fn one() {}")
+        for i in 0..100 { put("$top/z$i.rs", "fn f$i() { one() }") }
+        let (client_end, worker_end) = miso_text.client.connection.definitions.open_channel()
+        let held = std.sync.Mutex.new(
+            miso_text.client.connection.definitions.DefinitionsClient.new(client_end)
+        )
+        let home = miso_text.protocol.definitions.Location {
+            path: "a.rs", span: miso_text.protocol.definitions.Span {
+                line: 0, start: 3, end: 6
+            }, kind: .Function, text: ""
+        }
+        let found: Option<u64> = .None
+        let git = safe_git.live.GitProgram.new([])
+        scope {
+            let serving = fork { run_worker(worker_end, git) }
+            defer std.tasks.Task.cancel(move serving)
+            provide { miso_text.client.connection.definitions.Definitions(held) } {
+                miso_text.protocol.definitions.Definitions.open_project(top)
+                let request_id = miso_text.protocol.definitions.Definitions.find_references("one", home)
+                for _ in 0..1500 {
+                    for heard in miso_text.protocol.definitions.Definitions.take_responses() {
+                        if heard.request_id == request_id && heard.event is .References {
+                            locations: places, omission: .Nothing
+                        } {
+                            found = .Some(places.len())
+                        }
+                    }
+                    if found.is_some() { break }
+                    worker.WakeSignal.wait()
+                }
+            }
+        }
+        client_end.close(move worker_end)
+        let _ = std.sync.Mutex.into_inner(move held)
+        assert found == .Some(100)
+    }
+}
