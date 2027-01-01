@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Claude Code can ask you something and wait for it: the chat shows the question with what each answer means, and the answers as buttons, or as checkboxes where you can pick several. Write in the message box to answer in your own words. Several questions come one after the other. While a chat waits for you, the line under it says so, and the sidebar has a sign beside its name. Before, Claude Code had no way to ask in Miso Code.
+- Claude Code can make a plan first when you ask it to. The chat shows the plan with “Go Ahead”; write what you want changed instead, and it works on the plan. Nothing is changed until you agree.
+- When your own Claude Code settings say that a command needs your permission, the chat asks you, with “Allow” and “Don’t Allow”. Before, such a command was always refused. One that deletes files with `rm` still is.
 - A small ring beside the send button shows how full the context of the model is. Point at it for the numbers, such as “84K of 200K tokens”. Click it for “Compact”: the agent then sums up the chat and goes on with the summary. You can also write `/compact` yourself, with any of Claude Code, Codex, OpenCode, Antigravity and Grok. The ring shows once the harness has said how full it is, and with other ACP agents it has no “Compact”.
 - When a chat is too long for the model, the chat offers “Compact”, which sums it up and then sends your message again.
 - Chats with Grok and Antigravity say when the agent sums up the chat, as the others did already.

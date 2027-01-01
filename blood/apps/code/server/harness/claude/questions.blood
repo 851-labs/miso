@@ -1,0 +1,179 @@
+/// What Claude Code asks while it works. It does so only as it is started with `--permission-prompt-tool stdio`, which
+/// also gives it its tools for questions and plans. Everything waits for the answer.
+namespace miso_code.server.harness.claude
+
+priv const QUESTION_TOOL: str = "AskUserQuestion"
+priv const PLAN_TOOL: str = "ExitPlanMode"
+/// Whether the chat shows what comes of the tool, and so not the call.
+fn is_question_tool(name: str) -> bool { name == QUESTION_TOOL || name == PLAN_TOOL }
+
+// The kinds of a `QuestionRequest`.
+priv const QUESTION: str = "question"
+priv const PLAN: str = "plan"
+priv const PERMISSION: str = "permission"
+
+priv const GO_AHEAD: str = "Go Ahead"
+priv const ALLOW: str = "Allow"
+priv const DO_NOT_ALLOW: str = "Don’t Allow"
+
+priv fn response_line(id: str, response: str) -> str {
+    let named = "\"request_id\":${std.json.encode(id)}"
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",$named,\"response\":$response}}\n"
+}
+/// `input` is what the tool gets, as JSON.
+priv fn allow_line(id: str, input: str) -> str {
+    response_line(id, "{\"behavior\":\"allow\",\"updatedInput\":$input}")
+}
+priv fn deny_line(id: str, why: str) -> str {
+    response_line(id, "{\"behavior\":\"deny\",\"message\":${std.json.encode(why)}}")
+}
+
+fn Adapter.read_control_request(
+    mut t: Adapter, n: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    let id = miso_code.server.harness.io.text_at(n, "request_id")
+    let .Some(request) = n.get("request") else { return }
+    if miso_code.server.harness.io.text_at(request, "subtype") != "can_use_tool" {
+        // Without an answer it would wait.
+        let named = "\"request_id\":${std.json.encode(id)}"
+        w.reply.push("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",$named,\"error\":\"Not supported\"}}\n")
+        return
+    }
+    let .Some(input) = request.get("input") else { return w.reply.push(deny_line(id, "There is no input.")) }
+    let tool = miso_code.server.harness.io.text_at(request, "tool_name")
+    let asked = match tool {
+        "AskUserQuestion" => questions_of(id, input)
+        "ExitPlanMode" => {
+            let question = miso_code.server.harness.io.RequestedAnswer {
+                title: "Go ahead with this plan?", key: "", options: [GO_AHEAD.clone()]
+                details: miso_code.server.harness.io.text_at(input, "plan")
+            }
+            miso_code.server.harness.io.QuestionRequest {
+                id: id.clone(), kind: PLAN.clone(), input: input.encode(), questions: [move question]
+            }
+        }
+        _ => {
+            if t.permission_reply(id, tool, request, input) is .Some(reply) { return w.reply.push(reply) }
+            permission_question(id, tool, request, input)
+        }
+    }
+    if asked.questions.is_empty() { return w.reply.push(deny_line(id, "There is no question.")) }
+    if t.questions.is_unattended() {
+        return w.reply.push(deny_line(id, miso_code.server.harness.io.UNATTENDED_TEXT))
+    }
+    // One that is answered already has its answer from an earlier server.
+    let _ = t.questions.add(move asked, mut w)
+}
+priv fn questions_of(id: str, input: std.json.DocNode) -> miso_code.server.harness.io.QuestionRequest {
+    let out = miso_code.server.harness.io.QuestionRequest {
+        id: id.clone(), kind: QUESTION.clone(), input: input.encode(), questions: []
+    }
+    let .Some(questions) = input.get("questions") else { return out }
+    let all = questions.elems()
+    while all.next(questions) is .Some(one) {
+        let title = miso_code.server.harness.io.text_at(one, "question")
+        let (options, descriptions): (Vec<str>, Vec<str>) = ([], [])
+        if one.get("options") is .Some(offered) {
+            let each = offered.elems()
+            while each.next(offered) is .Some(option) {
+                options.push(miso_code.server.harness.io.text_at(option, "label"))
+                descriptions.push(miso_code.server.harness.io.text_at(option, "description"))
+            }
+        }
+        let allows_several = miso_code.server.harness.io.bool_at(one, "multiSelect")
+        out.questions.push(miso_code.server.harness.io.RequestedAnswer {
+            title: title.clone(), key: title, kind: if allows_several { .Choices } else { .Choice }
+            details: miso_code.server.harness.io.option_details(options, descriptions), options
+        })
+    }
+    out
+}
+
+/// The answer to what nobody has to be asked about. Nothing if it is a question for the person.
+priv fn Adapter.permission_reply(
+    t: Adapter, id: str, tool: str, request: std.json.DocNode, input: std.json.DocNode
+) -> Option<str> {
+    let reason = miso_code.server.harness.io.text_at(request, "decision_reason_type")
+    // Claude Code refuses a delete of a critical folder by itself if nobody can be asked, and so it stays.
+    if reason == "safetyCheck" {
+        let why = miso_code.server.harness.io.text_at(request, "decision_reason")
+        return .Some(deny_line(id, "$why\n\nThis requires explicit approval and wasn't allowed."))
+    }
+    let is_delete = deletes_files(tool, input)
+    if t.is_planning && reason != "rule" {
+        // It may look around as it likes, and only changes wait for the plan.
+        let is_change = is_delete || reason == "mode" || miso_code.server.harness.io.has_value(request, "blocked_path")
+        return .Some(if is_change {
+            deny_line(id, "Plan mode is on, so nothing changes yet. Finish the plan and call $PLAN_TOOL.")
+        } else { allow_line(id, input.encode()) })
+    }
+    if is_delete { return .Some(deny_line(id, not_granted_text(tool))) }
+    if t.questions.is_unattended() { return .Some(deny_line(id, not_granted_text(tool))) }
+    .None
+}
+/// What Claude Code itself says if nobody can be asked.
+priv fn not_granted_text(tool: str) -> str { "Claude requested permissions to use $tool, but you haven't granted it yet." }
+/// Whether a command has a delete in it.
+priv fn deletes_files(tool: str, input: std.json.DocNode) -> bool {
+    if tool != "Bash" { return false }
+    let command = miso_code.server.harness.io.text_at(input, "command")
+    for line in std.text.lines(command) {
+        for word in line.split(" ") {
+            let name = word.trim()
+            if name == "rm" || name == "rmdir" || name.ends_with("/rm") || name.ends_with(";rm") { return true }
+        }
+    }
+    false
+}
+priv fn permission_question(
+    id: str, tool: str, request: std.json.DocNode, input: std.json.DocNode
+) -> miso_code.server.harness.io.QuestionRequest {
+    let command = if tool == "Bash" { miso_code.server.harness.io.text_at(input, "command") } else { "" }
+    let name = miso_code.server.harness.io.or_else(miso_code.server.harness.io.text_at(request, "display_name"), tool)
+    let what = miso_code.server.harness.io.text_at(request, "description")
+    let question = miso_code.server.harness.io.RequestedAnswer {
+        title: if command.is_empty() { "Allow $name?" } else { "Allow this command?" }, key: ""
+        details: if command.is_empty() { what } else { "````sh\n${command.trim()}\n````" }
+        options: [ALLOW.clone(), DO_NOT_ALLOW.clone()]
+    }
+    miso_code.server.harness.io.QuestionRequest {
+        id: id.clone(), kind: PERMISSION.clone(), input: input.encode(), questions: [move question]
+    }
+}
+
+/// The person answers one of its questions. False if it doesn’t wait for that.
+pub fn Adapter.answer_question(
+    mut t: Adapter, id: str, text: str, mut w: miso_code.server.harness.io.HarnessOutput
+) -> bool {
+    match t.questions.answer(id, text, mut w) {
+        .Unknown => false, .AsksNext => true
+        .Done(request) => {
+            w.reply = answer_line(request)
+            true
+        }
+    }
+}
+priv fn answer_line(request: miso_code.server.harness.io.QuestionRequest) -> str {
+    let text = if request.questions.len() == 1 { request.questions[0].answer ?? "" } else { "" }
+    match request.kind {
+        "question" => {
+            let answers = ["${std.json.encode(q.key)}:${std.json.encode(q.answer ?? "")}" for q in request.questions]
+            let known = request.input[..request.input.len() - 1]
+            allow_line(request.id, "$known,\"answers\":{${std.text.join(answers, ",")}}}")
+        }
+        "plan" => if text == GO_AHEAD { allow_line(request.id, request.input) } else {
+            deny_line(request.id, "The person doesn't agree with the plan yet. They said: $text")
+        }
+        _ => match text {
+            "Allow" => allow_line(request.id, request.input)
+            "Don’t Allow" => deny_line(request.id, "The person doesn't allow this.")
+            _ => deny_line(request.id, "The person doesn't allow this. They said: $text")
+        }
+    }
+}
+/// The person says something else, and so all that it waits for is over.
+pub fn Adapter.leave_questions(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    for request in t.questions.take_all() {
+        w.reply.push(deny_line(request.id, miso_code.server.harness.io.LEFT_QUESTION_TEXT))
+    }
+}

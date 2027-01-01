@@ -1,0 +1,188 @@
+/// Agents that do nothing until the person answers.
+namespace miso_code.server.turns
+
+/// The last question of the only chat, once it has this title.
+priv fn wait_for_question(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, title: str
+) -> Option<miso_code.shared.conversation.Question> needs { std.sys.Clock, std.tasks.Tasks } {
+    let _ = wait_until({ => last_question(server) is .Some(q) && q.title == title })
+    let question = last_question(server)?
+    if question.title == title { .Some(question) } else { .None }
+}
+priv fn last_question(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>
+) -> Option<miso_code.shared.conversation.Question> {
+    let kept = (try kept_of(server)).ok()?
+    let n = kept.entries.len()
+    while n > 0 {
+        n -= 1
+        if kept.entries[n].block is .Question(question) { return .Some(question.clone()) }
+    }
+    .None
+}
+/// Says what was wrong, or nothing.
+priv fn answer_question(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, n: u64, title: str, text: str
+) -> Vec<str> needs { std.sys.Clock, std.tasks.Tasks, miso_code.server.state.Signals } {
+    let question = wait_for_question(server, title) ?? return ["no question “$title”"]
+    let kept = (try kept_of(server)).ok() ?? return ["no chat"]
+    if !kept.chat.waits_for_answer { return ["“$title” holds nothing up"] }
+    miso_code.server.state.handle_request(server, 0, asked(n, .Send {
+        chat: kept.chat.id.clone(), is_steer: true
+        message: miso_code.shared.conversation.Message { text: text.clone(), question: .Some(question.reference()) }
+    }))
+    []
+}
+
+/// What a real program asks, as JSON, and what the person answers.
+priv struct AskedTurn {
+    script: str
+    answers: Vec<(str, str)>
+    /// The person stops the turn at this question.
+    stops_at: str = ""
+}
+/// The chat after the first message, and all that the model was told.
+priv fn asked_story(
+    harness: miso_code.shared.conversation.Harness, name: str, turn: AskedTurn
+) -> Option<(Vec<str>, str)> needs {
+    std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random
+    std.tasks.Tasks, miso_code.server.state.Signals, miso_code.server.changes.FileCalls
+    miso_code.server.images.ImageCalls, miso_code.server.agent_process.ServerControl
+    miso_code.server.agent_process.TestLaunches, miso_code.server.agent_process.SupervisorLauncher
+} fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("miso-code")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = std.sys.Fs.resolve(dir.path())?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let env = prepare_home(root, harness, name, std.sys.Net.local_port(listener)?)? ?? return .None
+    let log = std.sync.Mutex.new(tools.model_server.ServerLog.new())
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    let out: Vec<str> = []
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..4 { all.push_linear(fork { tools.model_server.serve_requests(listener, log) }) }
+        defer { for t in move all { std.tasks.Task.cancel(move t) } }
+        let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+        defer std.tasks.Task.cancel(move supervisors)
+        let installed = miso_code.shared.conversation.InstalledHarness {
+            harness, program: .Some("$root/$name")
+            sign_in_method: if harness is .Antigravity { "gemini-api-key" } else { "" }
+        }
+        out = serve_agent(root, env, [installed]) { server =>
+            start(server, harness, root, "Go. MODEL: ${turn.script}")
+            let wrong: Vec<str> = []
+            for i in 0..turn.answers.len() {
+                wrong.append_cloned(answer_question(server, i + 2, turn.answers[i].0, turn.answers[i].1))
+            }
+            if !turn.stops_at.is_empty() && wait_for_question(server, turn.stops_at) is .Some(_) {
+                let chat = server.with { r => r.chats()[0].id.clone() }
+                miso_code.server.state.handle_request(server, 0, asked(80, .Stop(chat)))
+            }
+            let seen = told_story(server, if turn.stops_at.is_empty() { "All done." } else { "" })
+            seen.append_cloned(wrong)
+            seen.append_cloned(failure_texts(server))
+            seen[1..].to_vec()
+        }
+    }
+    .Some((out, log.with { l => std.text.join(l.bodies, "\n") }))
+}
+
+priv const CLAUDE_QUESTIONS: str = r#"[{"call":"AskUserQuestion","input":{"questions":[{"question":"Which database?","header":"Database","multiSelect":false,"options":[{"label":"SQLite","description":"One file"},{"label":"Postgres","description":"A server"}]},{"question":"Which extras?","header":"Extras","multiSelect":true,"options":[{"label":"Tests","description":"t"},{"label":"Docs","description":"d"}]}]}},{"text":"All done."}]"#
+priv const CLAUDE_PLAN: str = r#"[{"call":"EnterPlanMode","input":{}},{"call":"ExitPlanMode","input":{}},{"text":"All done."}]"#
+
+@tag("live") test "the real Claude Code waits for answers, and gets them" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher, miso_code.server.changes.FileCalls
+    } {
+        let turn = AskedTurn {
+            script: CLAUDE_QUESTIONS, answers: [("Which database?", "MySQL"), ("Which extras?", "Tests, Docs")]
+        }
+        if asked_story(.Claude, "claude", turn)? is .Some((seen, model)) {
+            if seen != ["Which database?", ">> MySQL", "Which extras?", ">> Tests, Docs", "All done."] {
+                std.r#test.fail_msg(std.text.join(seen, " | "))
+            }
+            assert model.contains("MySQL") && model.contains("Tests, Docs")
+        }
+        let stopped = AskedTurn { script: CLAUDE_QUESTIONS, answers: [], stops_at: "Which database?" }
+        if asked_story(.Claude, "claude", stopped)? is .Some((seen, _)) {
+            if seen.len() > 2 || seen[0] != "Which database?" { std.r#test.fail_msg(std.text.join(seen, " | ")) }
+        }
+        let plan = AskedTurn { script: CLAUDE_PLAN, answers: [("Go ahead with this plan?", "Go Ahead")] }
+        if asked_story(.Claude, "claude", plan)? is .Some((seen, _)) {
+            if seen[seen.len() - 3..] != ["Go ahead with this plan?", ">> Go Ahead", "All done."] {
+                std.r#test.fail_msg(std.text.join(seen, " | "))
+            }
+        }
+    }
+}
+
+/// A made-up Claude Code that asks two things in one request.
+priv const ASKING: str = """
+echo '{"type":"system","subtype":"init","session_id":"s1"}'
+echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"One?","options":[{"label":"A"}]},{"question":"Two?","options":[{"label":"B"}]}]},"tool_use_id":"t"}}'
+read -r line
+echo "$$line" >> asked
+echo '{"type":"assistant","message":{"id":"n","content":[{"type":"text","text":"Done."}]}}'
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}'
+while read -r line; do echo "$$line" >> asked; done
+"""
+/// A server that is there for so long as `act` takes, and leaves the programs running.
+priv fn serve_while(
+    root: str, agents: Vec<miso_code.shared.conversation.InstalledHarness>
+    act: (std.sync.Mutex<miso_code.server.state.ServerState>) -> Vec<str>
+) -> Vec<str> needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Signals, miso_code.server.images.ImageCalls
+    miso_code.server.agent_process.SupervisorLauncher
+} {
+    let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new(miso_code.server.storage.load_chats(root)))
+    defer miso_code.server.state.close(move server)
+    let writer = std.sync.Mutex.new(ChatWriter.new(root))
+    defer close_writer(move writer)
+    let out: Vec<str> = []
+    scope {
+        let running = fork { run_turns(server, writer, "/nobody") }
+        defer std.tasks.Task.cancel(move running)
+        miso_code.server.state.dispatch(server)
+        miso_code.server.state.set_harnesses(server, agents, ["PATH=/usr/bin:/bin"])
+        miso_code.server.state.add_client(server, 0)
+        out = act(server)
+        let _ = save_changed_chats(server, writer)
+    }
+    out
+}
+
+@tag("live") test "the next server asks what is left, and the agent gets all answers once" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let test_turn = create_test_turn(root, ASKING)?
+        std.sys.Fs.make_dir_all("$root/work")?
+        let wrong: Vec<str> = []
+        let seen: Vec<str> = []
+        scope {
+            let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisors)
+            wrong = serve_while(root, test_turn.installed_harnesses()) { server =>
+                start(server, .Claude, root, "Hi")
+                let out = answer_question(server, 2, "One?", "A")
+                if wait_for_question(server, "Two?") is .None { out.push("no second question") }
+                out
+            }
+            seen = serve_while(root, test_turn.installed_harnesses()) { server =>
+                let out = answer_question(server, 3, "Two?", "Mine")
+                out.append_cloned(told_story(server, "Done."))
+                out
+            }
+        }
+        assert wrong.is_empty() && seen == ["> Hi", "One?", ">> A", "Two?", ">> Mine", "Done."]
+        let lines = std.text.lines(std.sys.Fs.read_text("$root/work/asked")?)
+        assert lines.len() == 2 && lines[1].contains(r#""answers":{"One?":"A","Two?":"Mine"}"#)
+    }
+}
