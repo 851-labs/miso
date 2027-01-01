@@ -77,6 +77,8 @@ In a checkout with several worktrees, `./b check`, `./b style`, `./b check-push`
 
 A run takes a snapshot of the worktree as it is, also with what isn’t committed but without what git ignores, and changes nothing in the worktree. Then it takes a free folder, the one that this worktree had last if it can, and gives it the files of the snapshot and no others. Output, paths and exit code are as if it ran in the worktree. The first line, on stderr, says where it runs. Control-C ends it there too.
 
+Use `MISO_TEST_TIMING=1 ./b test PATH` to see where the time goes. The runner prints milliseconds on stderr for the snapshot, preparing each machine and sending the snapshot, waiting for a folder on each attempt, setting up the checkout and compiler, and running the command. The command includes compilation and test execution. The total includes connection and retry time and starts when `tools/test_folders` runs. The same setting works with `./b check` and `./b style`.
+
 A machine takes one run for every 5 cores and 12 GB of memory. The tests of everything, of `apps`, `pkg` or `tools` as a whole, with `--callers`, or of more than four apps and packages wait until they have it alone. When all folders are busy, a run waits: warm that is shorter than to begin with nothing in the worktree. The stores of the test folders take at most 80 GB.
 
 These stay in the worktree: live tests, also those of `--all`, `--tag`, `--update`, `./b style --shrink`, `MISO_REPLAY`, every option of Blood that `tools/test_folders/run_plan.blood` doesn’t name, and all other commands. `MISO_IN_PLACE=1 ./b test pkg/fs/disk` keeps any run there.
@@ -253,7 +255,7 @@ A section that crashes or never opens doesn't stop the others. The sheet and the
 
 ## Hot reload
 
-A change takes about 2.5 s to show on a busy M-series Mac. The window, the page and its state stay. When `State` changes shape, only the page and theme stay. Changes to C code, to the fields of `Handover` in `pkg/dev_tools/hot.blood` or to packages' settings need a restart. A change that doesn't compile prints the error and leaves the window as it was.
+A change takes about 2.5 s to show on a busy M-series Mac. Pixelbook keeps the window, the selected section and the choices in `WindowSession`. Each build recreates the catalog, drawing functions and measurements. If `WindowSession` changes shape, the window reopens the same section with the same appearance. Changes to C code, to the fields of `Handover` in `pkg/dev_tools/hot.blood` or to packages' settings need a restart. A change that doesn't compile prints the error and leaves the window as it was.
 
 ## Build times
 
