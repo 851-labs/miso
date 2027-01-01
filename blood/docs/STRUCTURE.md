@@ -15,6 +15,18 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 
 A package in the folder of an app is for that app alone. When a second one needs it, move it to `pkg`, or only its general part. `./b style` checks both. The few exceptions are in `tools/style/exceptions.blood`. Only the gallery may use the packages of an app, to show its parts.
 
+## Shared packages
+
+Start with the name a caller would look up. Keep a small capability in one file. Group related files in a plain folder when they share private state and dependencies. Add a `package.blood` when the compiler should keep something separate. For example, a program can parse terminal output without linking a window.
+
+- Put the simplest useful API at the root. The first sentence of the manifest tells a caller what it does. Name children for the part they add. A folder such as `pkg/fs` can group packages without defining a package itself.
+- A model uses only models. A view can use models and other screens. A live implementation can use models and other live packages. A host integration such as `pkg/web_view/live` uses the screen and model APIs from the window loop. Screens cannot import it back. Give each package its kind in `tools/style/exceptions.blood`.
+- Use `view` for optional rendering, `live` for a real implementation and `client` and `server` for process endpoints. A more specific name such as `settings.rows` can make the choice easier. Only create the pieces the capability needs.
+- Keep tests beside the code. Use `samples` for made-up layers and common contract cases. Import test helpers under `pkg/testing` and the protocol checks in `pkg/remote/wire_tests` through `test_deps`.
+- Count production use by distinct apps, including indirect use. A demo in Pixelbook, a repository tool or a test alone doesn't make a second product. Explain any independent reason for a single consumer beside that package's exception. Revisit it when a second app adopts it.
+
+Keep product decisions in the app. Text owns when a project's shell ends. Code owns which terminal tabs to restore. Both use the same parser in `pkg/terminal`, drawing in `pkg/terminal/view` and programs in `pkg/shell`.
+
 ## Find it
 
 | You look for | It is in |
