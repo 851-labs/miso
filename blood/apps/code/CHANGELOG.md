@@ -27,6 +27,9 @@
 - An error over the message box is red and shows all of its words, in as many lines as it takes. Before, it was as pale as “Switching to main…”, and a long one was cut off.
 - Fixed: the send button said “Respond to the pending request first” while it waited for a branch or a worktree, and had no tooltip at all while it was off. Now its tooltip says what it waits for, such as “Waiting for the branch” or “Connecting to the agents”.
 - When the name of a model is too long for the message box, the name is cut and how hard it thinks stays beside it. Point at the name to read all of it.
+- Many files in the message box keep their symbol and name, and you scroll sideways to the rest. Before, each got so narrow that only its cross was left.
+- An image in the message box that was deleted or moved shows its name and “File is gone”. Before, it was an empty gray box.
+- Fixed: the lower part of letters such as “g” and “p” was cut off in the names of files in the message box.
 - Fixed: while an agent wrote a heading, VoiceOver could come to one without words. Now it finds the heading once it has some.
 - Fixed: “Close” and “Close Others” in the menu of a tab with a terminal or a page did nothing if another chat came to the front while the menu was open. Now they close the tabs of the chat that you opened the menu in.
 - Fixed: a message could get lost when Miso Code lost its server just after you sent it, when you took it out of the queue to edit it at such a moment, or when somebody had deleted the chat in another window. Now it is in the message box again, with its files, and a line says why. If it may have arrived all the same, the line says that too, and nothing is sent twice by itself. When the chat is gone the message is in New Chat.
