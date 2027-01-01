@@ -133,6 +133,7 @@ A section can follow without `--page`.
 | `--size WxH`, `--scale 1` or `2` | the window of `--headless`, in points, and how many pixels a point has |
 | `--listen NAME` | take requests from `./b drive` under this name, only with `--headless` |
 | `--pictures [name ...]`, `--approve` | compare with the approved pictures, or replace them; `./b pictures` runs Pixelbook and Miso Text |
+| `--samples [NAME]` | Miso Text: a made-up project, shown as in the picture with this name. It touches no file |
 | `--wide N` | Pixelbook: how wide the window opens, 820 at least and 1240 without it |
 
 `--light` and `--dark` hold that look. Without them the gallery follows the Mac.
