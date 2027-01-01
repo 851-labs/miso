@@ -17,7 +17,7 @@ It has no server of its own. Looking for versions and installing them must be ri
 
 ## Work on it
 
-```
+```sh
 ./b pixelbook                                   # “Outdated Harness” has each state of the card
 ./b test apps/code/features/harness_updates     # the rows, the card, their words and the actions, without a window
 ./b test apps/code/client/tests/version_card_tests.blood apps/code/client/tests/harness_updates_tests.blood   # in the window

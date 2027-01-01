@@ -19,7 +19,7 @@ Goes to where a name in the code comes from, and from there to where it is used.
 
 ## Work on it
 
-```
+```sh
 ./b text --samples                              # the app with a made-up project
 ./b test apps/text/features/definitions         # without a window
 ./b test apps/text/features/definitions --live  # the server with real files
