@@ -27,6 +27,7 @@ linear struct OpenAgent {
     /// That server, once its program said where it is, and what it says since then.
     opencode_server: Option<miso_code.server.harness.opencode.http.OpenCodeServer> = .None
     event_streams: Vec<miso_code.server.harness.opencode.http.EventStream> = []
+    stream_state: EventStreamState = .Connected
     /// It started before its first turn.
     is_unused: bool = false
     /// What it said and nobody has looked at yet.
@@ -57,43 +58,27 @@ fn OpenAgent.close(move agent: OpenAgent) needs { std.sys.Fs, std.sys.Net, std.s
     for stream in move event_streams { miso_code.server.harness.opencode.http.EventStream.close(move stream) }
     miso_code.server.agent_process.AgentProcess.close(move process)
 }
-fn OpenAgent.close_event_stream(mut agent: OpenAgent) needs { std.sys.Net, std.sys.Poll } {
-    if agent.event_streams.is_empty() { return }
-    let streams = std.mem.replace(
-        mut agent.event_streams, Vec.new_linear<miso_code.server.harness.opencode.http.EventStream>()
-    )
-    for stream in move streams { miso_code.server.harness.opencode.http.EventStream.close(move stream) }
-    agent.opencode_server = .None
-}
-/// Listens to its server from now on, if that answers.
-fn OpenAgent.open_event_stream(
-    mut agent: OpenAgent, port: u16
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { miso_code.server.harness.opencode.http.EventsError } {
-    let found = miso_code.server.harness.opencode.http.OpenCodeServer { port, password: agent.password.clone() }
-    agent.opencode_server = .Some(found.clone())
-    agent.output.clear()
-    agent.event_streams.push_linear(found.open_events(mut agent.output)?)
-    // The first events can come with the answer.
-    agent.has_lines_again = agent.output.len() > 0
-}
 /// Adds what is new to `output`. OpenCode's server is waited for a moment.
 fn OpenAgent.read_output(
     mut agent: OpenAgent
 ) -> miso_code.server.agent_process.ReadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if agent.event_streams.is_empty() { return agent.process.read(mut agent.output) }
     if std.mem.replace(mut agent.has_lines_again, false) { return .Data }
+    if agent.stream_state is .Lost { since_ms, next_try_ms } { return agent.reconnect(since_ms, next_try_ms) }
     let before = agent.output.len()
-    match try agent.event_streams[0].read(mut agent.output, EVENT_WAIT_NS) {
-        // It also comes back when its time is up.
-        .Ok(is_more) => if !is_more { .Ended } else if agent.output.len() == before { .Empty } else { .Data }
-        .Err(e) => if e.kind == .TimedOut { .Empty } else { .Ended }
+    let is_lost = match try agent.event_streams[0].read(mut agent.output, EVENT_WAIT_NS) {
+        .Ok(is_more) => !is_more, .Err(e) => e.kind != .TimedOut
     }
+    if is_lost { agent.lose_events() }
+    // It also comes back when its time is up.
+    if agent.output.len() == before { .Empty } else { .Data }
 }
 /// Waits before the next look. It fails when this server ends.
 fn OpenAgent.wait_for_output(
     agent: OpenAgent, last_output_ms: u64
 ) needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
-    let pause = if !agent.event_streams.is_empty() { 1 } else {
+    // `read_output` has waited already.
+    let pause = if !agent.event_streams.is_empty() && agent.stream_state == .Connected { 1 } else {
         miso_code.server.agent_process.poll_interval_ms(worker.now_ms() - last_output_ms)
     }
     std.tasks.sleep(std.time.millis(pause.to_i64()))?
@@ -269,6 +254,7 @@ priv fn OpenAgent.wait_for_work(
             .Wait => {}
         }
         agent.stop_tasks(server)
+        agent.read_missed_events(adapter)
         match agent.read_output() {
             .Ended => return .Exited
             .Empty => {
