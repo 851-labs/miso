@@ -1,0 +1,119 @@
+/// Read the declarations and provide blocks in source order, including tests and private functions.
+/// The compiler's public signatures omit both, and a tree should work during a rename.
+namespace tools.tree
+
+struct Declaration { home: str, name: str, place: str, references: Vec<str> }
+struct Effects {
+    functions: Vec<Declaration> = []
+    layers: Vec<Declaration> = []
+    installations: Vec<Declaration> = []
+    groups: Map<str, Declaration> = Map.new()
+    services: Map<str, str> = Map.new()
+    names: Set<str> = Set.new()
+}
+
+struct Patterns {
+    home: tools.regex.Regex = tools.regex.Regex.new(r"(?m)^namespace ([\w.]+)")
+    declaration: tools.regex.Regex = tools.regex.Regex.new(
+        r"(?m)^(?:@\w+(?:\([^\n]*?\))? )*(?:pub |priv )?(?:shareable )?(?:extern )?(fn|bundle|service|layer) ([\w.]+)"
+    )
+    provide: tools.regex.Regex = tools.regex.Regex.new(r"\bprovide\s*\{")
+    word: tools.regex.Regex = tools.regex.Regex.new(r"[\w.]+")
+}
+
+/// The first byte after the closing bracket, also for a constructor with nested calls and structures.
+priv fn after_brackets(code: str, start: u64) -> u64 {
+    let deep: u64 = 0
+    for i in start..code.len() {
+        match code.byte(i) {
+            '(' | '{' | '[' => deep += 1
+            ')' | '}' | ']' => {
+                if deep <= 1 { return i + 1 }
+                deep -= 1
+            }
+            _ => {}
+        }
+    }
+    code.len()
+}
+priv fn provided_layers(p: Patterns, code: str, start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < code.len() {
+        let c = code.byte(i)
+        if c == '}' { break }
+        if c == '(' { i = after_brackets(code, i); continue }
+        if p.word.match_at(code, i) is .Some(m) {
+            out.push(m.group(code, 0).to_owned())
+            i = m.end
+        } else { i += 1 }
+    }
+    out
+}
+priv fn namespace_at(code: str, homes: [tools.regex.Match], at: u64) -> str {
+    let i: u64 = 0
+    while i + 1 < homes.len() && homes[i + 1].start < at { i += 1 }
+    homes[i].group(code, 1).to_owned()
+}
+/// A signature can have a return borrow or failure row before its needs row.
+priv fn Patterns.requirements(p: Patterns, code: str, start: u64) -> Vec<str> {
+    let i = start
+    while true {
+        let brace = code.find_from("{", i) ?? break
+        let before = std.text.trim_end_view(code[i..brace])
+        if before.ends_with("needs") {
+            let end = code.find_from("}", brace) ?? break
+            return p.word.find_groups(code[brace..end], 0)
+        }
+        if !before.ends_with("fails") && !before.ends_with("from") { break }
+        i = after_brackets(code, brace)
+    }
+    []
+}
+fn Effects.add_source(mut e: Effects, p: Patterns, path: str, source: str, inside: bool, wanted: str) {
+    let read_functions = inside && (source.contains("needs") || !wanted.is_empty())
+    if !read_functions && !source.contains("provide") && !source.contains("service ")
+        && !source.contains("layer ") && !source.contains("bundle ") { return }
+    let code = tools.common.split_source(source).code.replace("r#", "")
+    let homes = p.home.find_all(code)
+    if homes.is_empty() { return }
+    for m in p.provide.find_all(code) {
+        e.installations.push(Declaration {
+            home: namespace_at(code, homes, m.start), name: ""
+            place: "$path:${tools.regex.line_number(code, m.start)}"
+            references: provided_layers(p, code, m.end)
+        })
+    }
+    for m in p.declaration.find_all(code) {
+        let kind = m.group(code, 1)
+        if kind == "fn" && !read_functions { continue }
+        let ns = namespace_at(code, homes, m.start)
+        let name = "$ns.${m.group(code, 2)}"
+        let place = "$path:${tools.regex.line_number(code, m.start)}"
+        if kind != "fn" { e.names.insert(name.clone()) }
+        if kind == "service" { e.services.insert(name, place); continue }
+        let start = m.end
+        if kind == "fn" || code[start..].starts_with("(") {
+            let opening = code.find_from("(", start) ?? continue
+            start = after_brackets(code, opening)
+        }
+        let d = Declaration { home: ns, name, place, references: [] }
+        if kind == "fn" {
+            d.references = p.requirements(code, start)
+            if !d.references.is_empty() || !wanted.is_empty() && matches_name(d.name, wanted) {
+                e.functions.push(move d)
+            }
+            continue
+        }
+        let brace = code.find_from("{", start) ?? continue
+        let head = code[start..brace]
+        if head.contains("=") {
+            let end = code.find_from("}", brace) ?? continue
+            d.references = p.word.find_groups(code[brace..end], 0)
+            e.groups.insert(d.name.clone(), move d)
+        } else {
+            d.references = p.word.find_groups(head[..head.find("needs") ?? head.len()], 0)
+            e.layers.push(move d)
+        }
+    }
+}

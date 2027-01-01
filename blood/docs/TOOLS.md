@@ -7,6 +7,8 @@
 ./b tree pkg                   # shared packages, by family
 ./b tree pkg/editor --deps     # local dependencies, with test imports separate
 ./b tree pkg/kit --users       # direct callers in the workspace, including tests
+./b tree pkg/settings --effects Settings.set  # the services a function needs and where layers provide them
+./b tree text --effects SettingsWriter        # Text functions that ask for the writer
 ./b test pkg/fs/disk            # the tests of a package, a folder or a file; without a path all of them. --live, --all: see below
 ./b crash-trials             # end the servers and the apps in the middle of their work, and look for losses
 ./b lint                     # what the compiler advises
@@ -31,6 +33,10 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b ship "Title"             # check your commits, and bring them to main as one pull request
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
+
+Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows the declared services, the workspace layers that implement them and the `provide` sites for each layer. Each result includes a path and line number. To find functions that need a service, use its name instead, as in `./b tree text --effects SettingsWriter`.
+
+The folder limits the functions shown. Layers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
 `./b test pkg/fs/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `fs.disk.MacWatchCalls(.Polling)`, which looks by itself.
 
