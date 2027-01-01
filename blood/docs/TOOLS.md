@@ -91,7 +91,7 @@ Main takes only pull requests. `./b ship` makes one of the commits of your workt
 
 Before each push, `.githooks/pre-push` runs the checks locally. Any command of `./b` tells Git where the hook is. The hook runs `./b style --text`, `./b check`, then `./b style` alongside the selected tests. They share a test folder and stop at the first failure.
 
-The hook picks ordinary tests beside changed files and in the adjacent `tests` folder. Under `pkg` it also looks in each enclosing folder up to and including the first one with a `package.blood`. To preview that selection, try `sh scripts/tool.sh test_all --select pkg/kit/controls/fields/find_bar.blood`.
+The hook picks ordinary tests beside each changed file and in the adjacent `tests` folder. In `apps` and `tools`, if neither has ordinary tests, it tries each parent until it finds some. Under `pkg` it includes all those parents. Both searches stop at the first `package.blood` after including its folder. To preview that selection, try `sh scripts/tool.sh test_all --select pkg/kit/controls/fields/find_bar.blood`.
 
 When more than 40 Blood files change, run the affected ordinary tests yourself before shipping. The hook skips that step for large changes. The live tests in `scripts/live-before-push.txt` still run when those folders change.
 
