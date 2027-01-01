@@ -1,0 +1,168 @@
+/// What Antigravity 1.6.7 and Grok 1.0.122 and 2.0.31 ask, as they write it. Other agents are made up after the
+/// protocol.
+namespace miso_code.server.harness.acp
+
+priv const ASKED_UUID: str = "00001000-0000-4000-8000-000000000000"
+priv const FORM_LINE: str = r#"{"jsonrpc":"2.0","method":"elicitation/create","params":{"sessionId":"S","toolCallId":"c","mode":"form","message":"The agent has 2 questions.","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which database?","oneOf":[{"const":"1","title":"(Recommended) SQLite"},{"const":"2","title":"Postgres"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which database?"},"q2":{"type":"array","title":"Which extras?","items":{"anyOf":[{"const":"1","title":"Tests"},{"const":"2","title":"Docs"}]}},"q2_other":{"type":"string","title":"Other"}}}},"id":"1"}"#
+priv const GROK_ASKS: str = r#"{"jsonrpc":"2.0","id":0,"method":"_x.ai/ask_user_question","params":{"sessionId":"S","toolCallId":"c","questions":[{"question":"Which colour?","options":[{"label":"Red","description":"Warm"},{"label":"Blue","description":""}],"multiSelect":null}],"mode":"default"}}"#
+priv const GROK_PLANS: str = r#"{"id":0,"method":"_x.ai/exit_plan_mode","params":{"sessionId":"S","toolCallId":"c","planContent":"---\nname: x\n---\n\n# Plan\n\n1. Do it."}}"#
+
+priv fn asking(harness: miso_code.shared.conversation.Harness) -> miso_code.server.harness.Adapter {
+    let t = miso_code.server.harness.Adapter.new(miso_code.server.harness.io.TurnRequest {
+        message_uuid: ASKED_UUID, ..miso_code.server.harness.request(harness)
+    })
+    let _ = t.told([
+        r#"{"id":1,"result":{"agentCapabilities":{}}}"#, r#"{"id":1027,"result":{"sessionId":"S"}}"#
+    ])
+    t
+}
+/// The person answers the question `index` of the request `id`, or just writes if that is empty.
+priv fn reply_to(
+    mut t: miso_code.server.harness.Adapter, id: str, index: u64, text: str
+) -> miso_code.server.harness.io.HarnessOutput {
+    let question: Option<miso_code.shared.conversation.AnsweredQuestion> = if id.is_empty() { .None } else {
+        .Some(miso_code.shared.conversation.AnsweredQuestion { id: "$ASKED_UUID $id $index", title: "Q" })
+    }
+    t.steer(7, miso_code.server.harness.io.TurnRequest {
+        text: text.clone(), question, ..miso_code.server.harness.request(.Antigravity)
+    }, "0123456789abcdef0123456789abcdef")
+}
+priv fn result(w: miso_code.server.harness.io.HarnessOutput) -> str {
+    let start = w.reply.find("\"result\":") ?? return w.reply.clone()
+    w.reply[start + "\"result\":".len()..].trim().clone()
+}
+
+test "the questions of Antigravity come one after the other, and go back together" {
+    let t = asking(.Antigravity)
+    let w = t.read_line(FORM_LINE)
+    assert w.reply.is_empty() && w.events.len() == 1 && w.events[0] is .Question { question, .. }
+        && question.title == "Which database?" && question.options == ["(Recommended) SQLite", "Postgres"]
+        && question.blocks_turn && !question.allows_several
+    // It waits as long as the person likes.
+    assert t.quiet_timeout_ms() == 0 && t.can_steer()
+    let next = reply_to(mut t, "\"1\"", 0, "Postgres")
+    assert next.reply.is_empty() && next.events.len() == 2 && next.events[1] is .Question { question, .. }
+        && question.allows_several
+    let done = reply_to(mut t, "\"1\"", 1, "Tests, Docs")
+    assert done.reply == "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"action\":\"accept\",\"content\":{\"q1\":\"2\",\"q2\":[\"1\",\"2\"]}}}\n"
+}
+test "own words go into the field that a form has for them" {
+    let t = asking(.Antigravity)
+    let _ = t.read_line(FORM_LINE)
+    let _ = reply_to(mut t, "\"1\"", 0, "MySQL")
+    assert result(reply_to(mut t, "\"1\"", 1, "Tests")) == r#"{"action":"accept","content":{"q1_other":"MySQL","q2":["1"]}}}"#
+}
+test "a message that is no answer leaves the question, and so does Stop" {
+    let t = asking(.Antigravity)
+    let _ = t.read_line(FORM_LINE)
+    let w = reply_to(mut t, "", 0, "Leave that")
+    assert w.reply.starts_with("{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"action\":\"decline\"}}\n")
+        && w.reply.contains("\"session/prompt\"") && w.reply.contains("Leave that")
+    // The line comes too soon at times, and then once more.
+    let early = r#"{"error":{"code":-32603,"message":"Can't add this prompt to session S: the running prompt is waiting for a permission or question answer; answer it"},"id":1095}"#
+    let again = t.read_line(early)
+    assert again.events.is_empty() && again.reply.contains("\"id\":1095,\"method\":\"session/prompt\"")
+    assert t.read_line(early).events == [.SteerDeclined(7)]
+    let stopped = asking(.Antigravity)
+    let _ = stopped.read_line(FORM_LINE)
+    let end = stopped.interrupt().reply
+    assert end.contains("session/cancel") && end.ends_with("\"id\":\"1\",\"result\":{\"action\":\"cancel\"}}\n")
+    assert !stopped.can_steer()
+}
+test "nobody is asked for a secret, to open a page, or between turns" {
+    let t = asking(.Antigravity)
+    for form in [
+        r#""mode":"form","message":"Sign in","requestedSchema":{"type":"object","properties":{"token":{"type":"string","title":"API key"}}}"#
+        r#""mode":"url","message":"Sign in","url":"https://a.example""#
+    ] {
+        let w = t.read_line("{\"id\":4,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"S\",$form}}")
+        assert w.events.is_empty() && result(w) == r#"{"action":"decline"}}"#
+    }
+    t.set_unattended()
+    let w = t.read_line(FORM_LINE)
+    assert w.events.is_empty() && !w.begins_turn && result(w) == r#"{"action":"decline"}}"#
+}
+test "a form can have numbers, yes or no, and fields that need no answer" {
+    let t = asking(.Acp(.{ number: 100 }))
+    let form = r#"{"id":5,"method":"elicitation/create","params":{"sessionId":"S","mode":"form","message":"Settings","requestedSchema":{"type":"object","properties":{"port":{"type":"integer","title":"Port"},"sure":{"type":"boolean","title":"Sure?"},"name":{"type":"string","description":"A name"},"size":{"type":"string","enum":["s","m"]}},"required":["port","sure","size"]}}}"#
+    assert t.read_line(form).events.len() == 1
+    let _ = reply_to(mut t, "5", 0, "8080")
+    let name = reply_to(mut t, "5", 1, "No")
+    assert name.events[1] is .Question { question, .. } && question.title == "A name" && question.options == ["Skip"]
+    let _ = reply_to(mut t, "5", 2, "Skip")
+    assert result(reply_to(mut t, "5", 3, "m")) == r#"{"action":"accept","content":{"port":8080,"sure":false,"size":"m"}}}"#
+}
+
+priv const PLAN_LINE: str = r#"{"id":"p","method":"session/request_permission","params":{"sessionId":"S","toolCall":{"toolCallId":"c","kind":"switch_mode","title":"Ready to code?","content":[{"type":"content","content":{"type":"text","text":"1. Do it."}}]},"options":[{"optionId":"auto","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No, keep planning","kind":"reject_once"}]}}"#
+test "a plan that an agent shows as a permission waits for one of its options" {
+    let t = asking(.Acp(.{ number: 100 }))
+    assert !t.can_steer()
+    let w = t.read_line(PLAN_LINE)
+    assert w.events.len() == 1 && w.events[0] is .Question { question, .. } && question.title == "Ready to code?"
+        && question.details == "1. Do it." && question.options == ["Yes", "No, keep planning"]
+    assert t.can_steer()
+    assert result(reply_to(mut t, "\"p\"", 0, "Yes")) == r#"{"outcome":{"outcome":"selected","optionId":"auto"}}}"#
+    assert !t.can_steer()
+}
+test "other words refuse what an agent asks with options only, and are the next message" {
+    let t = asking(.Acp(.{ number: 100 }))
+    let _ = t.read_line(PLAN_LINE)
+    let w = reply_to(mut t, "\"p\"", 0, "Make it shorter")
+    assert w.answered_question.is_empty() && result(w) == r#"{"outcome":{"outcome":"selected","optionId":"no"}}}"#
+    // The agent takes no message while it works, so this one waits for the next turn.
+    let after = t.read_line(r#"{"id":1030,"result":{"stopReason":"end_turn"}}"#)
+    assert after.events == [.SteerDeclined(7), .Finished]
+}
+
+test "Grok gets the names of the options, or what the person wrote" {
+    let t = asking(.Grok)
+    let w = t.read_line(GROK_ASKS)
+    assert w.events.len() == 1 && w.events[0] is .Question { question, .. } && question.title == "Which colour?"
+        && question.details == "- **Red:** Warm"
+    assert result(reply_to(mut t, "0", 0, "Blue")) == r#"{"outcome":"accepted","answers":{"Which colour?":["Blue"]}}}"#
+    let own = asking(.Grok)
+    let _ = own.read_line(GROK_ASKS)
+    assert result(reply_to(mut own, "0", 0, "Something green")) == r#"{"outcome":"accepted","answers":{"Which colour?":["Something green"]}}}"#
+    let left = asking(.Grok)
+    let _ = left.read_line(GROK_ASKS)
+    // It takes no message while it waits, so that is the answer.
+    let other = reply_to(mut left, "", 0, "Never mind")
+    assert other.events == [.SteerAccepted(7)] && !other.reply.contains("_x.ai/interject")
+        && result(other) == r#"{"outcome":"accepted","answers":{"Which colour?":["The person didn't answer this, and wrote instead: Never mind"]}}}"#
+    assert reply_to(mut left, "", 0, "And now?").reply.contains("_x.ai/interject")
+}
+test "a message that refuses a permission of Grok isn't lost" {
+    let t = asking(.Grok)
+    let _ = t.read_line(PLAN_LINE)
+    let w = reply_to(mut t, "", 0, "Make it shorter")
+    assert w.answered_question.is_empty() && w.reply.contains("\"optionId\":\"no\"")
+        && w.reply.contains("_x.ai/interject") && w.reply.contains("Make it shorter")
+}
+test "a plan of Grok waits until the person agrees" {
+    let t = asking(.Grok)
+    let w = t.read_line(GROK_PLANS)
+    assert w.reply.is_empty() && w.events[0] is .Question { question, .. }
+        && question.details == "# Plan\n\n1. Do it." && question.options == ["Go Ahead"]
+    assert result(reply_to(mut t, "0", 0, "Go Ahead")) == r#"{"outcome":"approved"}}"#
+    let changed = asking(.Grok)
+    let _ = changed.read_line(GROK_PLANS)
+    assert result(reply_to(mut changed, "0", 0, "Shorter")) == r#"{"outcome":"rejected","feedback":"Shorter"}}"#
+}
+test "the next server asks nothing that is answered already" {
+    let t = asking(.Grok)
+    t.set_earlier_answers([("$ASKED_UUID 0 0", "Blue")])
+    let w = t.read_line(GROK_ASKS)
+    assert w.events.is_empty() && w.reply.is_empty() && t.quiet_timeout_ms() == 0
+}
+test "the call behind a question doesn't show, as the question does" {
+    let t = asking(.Grok)
+    for (name, title, kind) in [
+        ("ask_user_question", "Ask: Which colour?", "other"), ("exit_plan_mode", "Plan: Exit", "other")
+        ("", "CreatePlan", "think")
+    ] {
+        let meta = if name.is_empty() { "" } else { ",\"_meta\":{\"x.ai/tool\":{\"name\":\"$name\"}}" }
+        let call = "\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c$title\",\"kind\":\"$kind\",\"title\":\"$title\"$meta"
+        let w = t.read_line("{\"method\":\"session/update\",\"params\":{\"sessionId\":\"S\",\"update\":{$call}}}")
+        assert w.events.is_empty()
+    }
+}
