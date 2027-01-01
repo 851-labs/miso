@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when many files were open, a gap stayed between their tabs in the title bar and the sidebar. Now the tabs reach as close to the sidebar, or to its button while it is closed, as to Back and Forward at the other end. Over and under them the title bar still moves the window.
 - The sidebar turns around smoothly when you open or close it again on the way. The line at its edge moves out of the window with it.
 - The number of matches in the find bar keeps its place while you go from one to the next, because all digits are equally wide.
 - In context menus, a shortcut of several presses, such as ⌘K ⌘S, is gray at the right edge like all others, and no longer right behind the name.
