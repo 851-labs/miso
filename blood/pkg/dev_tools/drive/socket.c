@@ -1,4 +1,4 @@
-// The private socket of `--listen`, for drive.blood. Clients come and go between two turns of the app's loop, on its
+// The private socket of `--listen`, for socket.blood. Clients come and go between two turns of the app's loop, on its
 // thread. Nothing here waits for a client: one that sends half a line, reads nothing or dies costs a slot at most.
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 enum { CLIENTS = 8, LONGEST_LINE = 65536 };
-// What dev_tools_socket_open says. The numbers of `drive.blood`.
+// What dev_tools_socket_open says. The numbers of `socket.blood`.
 enum { OPENED = 0, IN_USE = 1, TOO_LONG = 2, NOT_PRIVATE = 3, FAILED = 4 };
 
 typedef struct {
