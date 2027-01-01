@@ -2,7 +2,10 @@
 
 ## Unreleased
 
+- Fixed: a step that reads a file, asks a subagent, looks at images or sends you files looked done while it still ran, and also when it failed or was stopped. Now it says so, such as “Read NoteIndex.swift · Failed”, as all other steps do, and files that couldn’t be sent open to the reason.
 - Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
+- A line that sums up several steps names those that run or failed, such as “2 commands failed” instead of “2 calls failed”. What an agent only does for itself has words too, such as “Updated the to-do list, looked for tools” instead of “2 tool calls”, and a step that still runs isn’t in the past any more: “Use the calendar · Running”.
+- OpenAI, OpenRouter and GitHub Copilot have their own capitals in the steps with their integrations, and a name such as “OpenaiDeveloperDocs” is in words: “OpenAI Developer Docs”. The integrations of Claude’s own app show as “the Claude app” and not as “CCD Turn”.
 - Fixed: with the keyboard on a video over the whole window, nothing showed that the video itself had it. Now it has a focus ring, which goes and comes back with the controls.
 - Fixed: while an agent wrote a heading, VoiceOver could come to one without words. Now it finds the heading once it has some.
 - Fixed: “Close” and “Close Others” in the menu of a tab with a terminal or a page did nothing if another chat came to the front while the menu was open. Now they close the tabs of the chat that you opened the menu in.
