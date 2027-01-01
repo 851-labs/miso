@@ -9,6 +9,7 @@
 - New: under the changes, “Source Control” lists the commits of the branch, each with its author, its age and an arrow while it isn’t pushed (↑) or pulled (↓) yet. A click unfolds the files that a commit changed, and a click on one shows what it did to the file. Rest the pointer on a commit for its whole message and date. Its menu copies the message or the ID.
 - Stage, unstage and discard changes in “Source Control”: with the buttons that show on a row under the pointer, those of “Changes” and “Staged Changes” for all files in them, the menu of a row, or the Space bar. It works for several selected files too. Discard asks first, and what was on the disk goes to the Trash. The panel that finds commands has them for the open file.
 - Commit in “Source Control”: write the message at the top, and press Commit or ⌘↩. With nothing staged the button says “Commit All” and takes all changes. The menu beside it also pushes the commit or amends the last one. Each project keeps its message until it is committed, also when you quit. A folder without a repository gets one with “Initialize Repository”.
+- Push commits with the count “↑” in the status bar, and publish a branch that the remote doesn’t have yet. Once everything is committed, the button in “Source Control” does the same. “Push Commits” is also in the menu File.
 - Where the sidebar is too narrow for the name of a tab, the tabs over it are only symbols.
 - Fixed: an image that is damaged after its first bytes stayed an empty page. Now it says “Damaged Image”.
 
