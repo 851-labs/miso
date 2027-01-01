@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed: a step that reads a file, asks a subagent, looks at images or sends you files looked done while it still ran, and also when it failed or was stopped. Now it says so, such as “Read NoteIndex.swift · Failed”, as all other steps do, and files that couldn’t be sent open to the reason.
+- Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
+- A line that sums up several steps names those that run or failed, such as “2 commands failed” instead of “2 calls failed”. What an agent only does for itself has words too, such as “Updated the to-do list, looked for tools” instead of “2 tool calls”, and a step that still runs isn’t in the past any more: “Use the calendar · Running”.
+- OpenAI, OpenRouter and GitHub Copilot have their own capitals in the steps with their integrations, and a name such as “OpenaiDeveloperDocs” is in words: “OpenAI Developer Docs”. The integrations of Claude’s own app show as “the Claude app” and not as “CCD Turn”.
 - Fixed: two images in one paragraph of an answer showed only as their names. Now both show.
 - Fixed: a damaged image stayed gray as if it were still loading, or was a file with its name. Now it says “Damaged Image”. An image of unknown size has room from the start and shows whole in it, so nothing below it moves.
 - Fixed: a video whose file is gone said that it may be damaged. Now it says that the file isn’t there any more.
