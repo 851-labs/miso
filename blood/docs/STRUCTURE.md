@@ -26,7 +26,8 @@ A package in the folder of an app is for that app alone. When a second one needs
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
 | The terminal of Miso Text | `apps/text/client/terminal_panel` |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files |
-| Going to where a name comes from in Miso Text, and back | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/symbols` reads the code and knows the answers |
+| Going to where a name comes from in Miso Text | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/symbols` reads the code and knows the answers |
+| Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
 | Finding words in all files of a project in Miso Text | `apps/text/features/search`, a feature with all of its parts: `client` has the page and its commands, `client/connection` its end of the channel, `shared` the service, and `server` goes through the files. `pkg/text/find_lines.blood` finds the lines |
 | Which features Miso Text has, and what one can give the window or ask of it | `apps/text/client/features.blood` has the list, `apps/text/client/contributions` the words, and `apps/text/client/flows/feature_requests.blood` does what they ask. The pages of the sidebar are in `apps/text/client/sidebar.blood` |
 | Which features Miso Code has, and what one can give the window or ask of it | `apps/code/client/features.blood` has the list, `apps/code/client/contributions` the words, and `apps/code/client/flows/inspector/feature_requests.blood` does what they ask |
@@ -185,7 +186,7 @@ A feature has one folder, `apps/text/features/NAME`, with `client`, `shared` and
 
 1. `client`: `State`, `Msg`, `on` and `draw` as in any part, a `Command` with its `contribution()`, and a `pane()` if it has a page in the sidebar. The words for these are in `apps/text/client/contributions`.
 2. `shared` and `server`, if it asks a server for something: see “A service”.
-3. `apps/text/client/features.blood`: one field in `Features`, and one case in `FeatureMsg`, `FeatureCommand` and `FeaturePane`. The compiler then names each `match` that misses it. The lists in `feature_commands`, `Features.update` and `take_feature_messages` need a line too.
+3. `apps/text/client/features.blood`: one field in `Features`, and one case in `FeatureMsg`, `FeatureCommand` and `FeaturePane`. The compiler then names each `match` that misses it. The lists in `feature_commands`, `Features.update` and `take_feature_message` need a line too.
 4. `apps/text/main.blood` and `apps/text/server/main.blood`, if it has a server: its channel, its layer, its mock in `samples.blood`, and its role.
 
 `./b style` refuses a feature that uses another one, or more of its app than `shared` and the packages of the kind Tool, such as `client/contributions`, and any package but a composition that uses a feature.
