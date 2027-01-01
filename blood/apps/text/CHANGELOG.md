@@ -36,6 +36,7 @@
 - Fixed: a double-click, or Option with an arrow or Delete, took words of Arabic, Hebrew, Hindi and other languages together with the punctuation between them, and signs such as ™ and № with the word beside them. Now they end where the word does, as in other Mac apps.
 - Fixed: showing the branch of a project could contact its remote when commits were missing, with an SSH command that the repository itself names. Now only a pull does that.
 - In the settings, the plus and the round button that clears a shortcut are there the moment the pointer or the keyboard comes to the row, and gone the moment it leaves.
+- Fixed: when a search of the project ended with an error while files changed, it could start again by itself and end the same way. Now it waits until you press Return.
 
 ## 0.4.0 · 2026-12-31
 
