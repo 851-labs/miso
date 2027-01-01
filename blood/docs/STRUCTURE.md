@@ -9,11 +9,11 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 | `apps/code` | Miso Code, a window for Claude Code, Codex, OpenCode, Antigravity and Grok |
 | `apps/text` | Miso Text |
 | `apps/blocks` | Miso Blocks, a small window that says hello |
-| `apps/pixelbook` | The gallery of the kit |
+| `apps/pixelbook` | The gallery of the kit, and of what a chat of Miso Code can show |
 | `pkg` | What two or more apps use |
 | `tools` | The programs that work on this repository, which `scripts/tool.sh` builds and runs |
 
-A package in the folder of an app is for that app alone. When a second one needs it, move it to `pkg`, or only its general part. `./b style` checks both. The few exceptions are in `tools/style/exceptions.blood`.
+A package in the folder of an app is for that app alone. When a second one needs it, move it to `pkg`, or only its general part. `./b style` checks both. The few exceptions are in `tools/style/exceptions.blood`. Only the gallery may use the packages of an app, to show its parts.
 
 ## Find it
 
@@ -60,7 +60,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What is typed for a chat and not sent, from one start to the next | `apps/code/client/drafts/save_state.blood` says when, and `apps/code/client/saved_drafts/live` has the file |
 | The messages that wait over the composer | `apps/code/client/queue`, and `apps/code/client/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/composer` |
-| A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order |
+| A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order. What a chat of Miso Code can show is in `apps/pixelbook/sections/conversation`, with its examples in `apps/code/samples/examples` |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
 | A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, `pkg/web_view/live`, and `pkg/ui/window/surface_views.blood` for where the shell puts them |
 
