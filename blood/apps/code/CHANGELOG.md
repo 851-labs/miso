@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when Miso Code had too much to do for a moment, or something was too long to send, the message box said “The agents can’t be reached” and kept saying so, although they could be. Now it says what was wrong, until you type.
 - OpenCode’s chats say “Deleted notes.txt” for a file that it deleted with a patch, where they said “Edited”. A patch for one file shows its name from the start, also when it fails; before, that was only “Edit a file”.
 - Fixed: when the model failed in the middle of an answer, a chat with OpenCode had the broken half and then the whole answer once more. Now the new one takes its place. While OpenCode tries again, the line at the end of the chat says so with the reason, where each try, up to ten, left a line of its own in the chat.
 - Fixed: a message that couldn’t be sent, for example because it was too long or the server of Miso Code couldn’t be started, was gone. Now it is in the message box of its chat again, with its files, and a line there says why.
