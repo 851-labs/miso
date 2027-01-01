@@ -2,6 +2,9 @@
 /// than there is they scroll sideways, and fade out under a chevron where they go on. Where not even one of them would
 /// show whole, they are only symbols.
 ///
+/// With `.Selected` names, tabs without room for all names are symbols, except for the chosen one where its name fits
+/// beside them. They scroll only where not even the symbols fit.
+///
 /// ```blood
 /// s.tabs.draw(mut v, "Inspector", items, s.panel, w, p) { move m => .Tabs(move m) }
 /// // in `on`:
@@ -9,12 +12,24 @@
 /// ```
 namespace kit
 
+/// Which tabs keep their names where there is no room for all of them.
+@derive(Copy, Eq) pub enum TabNamePriority {
+    /// All of them, and the row scrolls.
+    All
+    /// The chosen one. Each of the others is its symbol, which needs `tab_tooltips`.
+    Selected
+}
+
 /// What the row remembers.
 @derive(Copy, Eq) pub struct ScrollingTabs {
+    priv names: TabNamePriority = .All
     /// The tab that was last brought into sight.
     priv revealed_tab: Option<u64> = .None
+    /// The tab under the pointer when that last moved.
+    priv hovered_tab: Option<u64> = .None
 }
 pub fn ScrollingTabs.new() -> ScrollingTabs { ScrollingTabs {} }
+pub fn ScrollingTabs.with_names(names: TabNamePriority) -> ScrollingTabs { ScrollingTabs { names } }
 
 @derive(Copy, Eq) pub enum ScrollingTabsMsg {
     Choose(u64)
@@ -26,6 +41,8 @@ pub fn ScrollingTabs.new() -> ScrollingTabs { ScrollingTabs {} }
     AllVisible
     /// A chevron was pressed.
     ScrollTo(ui.Id)
+    /// The pointer went to another tab, or left them.
+    Hover(Option<u64>)
 }
 
 /// Answers which tab the person chose.
@@ -42,6 +59,7 @@ pub fn ScrollingTabs.on<Msg>(mut s: ScrollingTabs, m: ScrollingTabsMsg, mut cmds
         }
         .AllVisible => s.revealed_tab = .None
         .ScrollTo(at) => cmds.scroll(at, .Reveal, true)
+        .Hover(tab) => s.hovered_tab = tab
     }
     .None
 }
@@ -64,19 +82,26 @@ pub fn ScrollingTabs.draw<Msg: std.Clone>(
     s: ScrollingTabs, mut v: ui.View<Msg>, label: str, items: [Segment], selected: u64, w: f32, p: Palette,
     send: ScrollingTabsMsg -> Msg
 ) {
-    let look = Tabs { is_borderless: true }
-    let (named_rects, named_all) = tab_rects(mut v, items, look, p.metrics)
-    let can_shorten = items.all({ i => !i.symbol.is_none() && !i.title.is_empty() })
-    if named_all > w && can_shorten && is_too_wide(named_rects, named_all, w) {
+    let (named_rects, named_all) = tab_rects(mut v, items, Tabs { is_borderless: true }, p.metrics)
+    let names = s.tab_names(items, named_rects, named_all, selected, w)
+    if names is .None && named_all > w && has_symbols_and_names(items) && is_too_wide(named_rects, named_all, w) {
         return s.draw(mut v, label, [symbol_only(i) for i in items], selected, w, p, send)
     }
-    let (rects, all) = (move named_rects, named_all)
+    let (rects, all) = match names {
+        .None => (move named_rects, named_all)
+        .Some(t) => {
+            let rest = TabPlaces.at_rest(named_rects, named_all, t)
+            (rest.rects.clone(), rest.w)
+        }
+    }
     let fits = all <= w
+    let look = NamedTabs { tabs: Tabs { is_borderless: true }, names }
     let selected_index = std.num.min(selected, items.len().saturating_sub(1))
     let row = v.open_stack(label, ui.Box { w: .Fixed(w), h: .Fixed(TAB_ROW_HEIGHT) })
     if fits {
         if s.revealed_tab is .Some(_) { v.tell(send(.AllVisible)) }
-        tabs(mut v, "tabs", label, items, selected, look, p) { i => send(.Choose(i)) }
+        draw_tabs(mut v, "tabs", label, items, selected, look, p) { i => send(.Choose(i)) }
+        if look.names is .Some(_) { s.watch_pointer(mut v, rects, send) }
         v.end(move row)
         return
     }
@@ -109,7 +134,8 @@ pub fn ScrollingTabs.draw<Msg: std.Clone>(
                 decoration(mut v, "aim-$i", reveal_rects[i], style) { mut _v => }
             }
             place(mut v, "all", ui.Rect.new(END_SCROLL_PADDING, HELD_GLASS_MARGIN, all, TAB_ROW_HEIGHT)) { mut v =>
-                tabs(mut v, "tabs", label, items, selected, look, p) { i => send(.Choose(i)) }
+                draw_tabs(mut v, "tabs", label, items, selected, look, p) { i => send(.Choose(i)) }
+                if look.names is .Some(_) { s.watch_pointer(mut v, rects, send) }
             }
         }
     }
@@ -143,6 +169,37 @@ pub fn ScrollingTabs.draw<Msg: std.Clone>(
     v.end(move field)
     v.end(move room)
     v.end(move row)
+}
+
+/// Where the tabs of a `ScrollingTabs` with this `label` in the open stack can be: in the row itself, or in what
+/// scrolls in it.
+fn scrolling_tabs_ids<Msg>(v: ui.View<Msg>, label: str) -> [ui.Id; 2] {
+    let row = v.scope_id().child(label)
+    let line = kit.scroll.content_id(row.child("room").child("field").child("scroll")).child("line")
+    [row.child("tabs"), line.child("all").child("at").child("tabs")]
+}
+/// Draws again when the pointer goes from one tab to the next, for `tab_tooltips`. Call it after the tabs at `rects`.
+priv fn ScrollingTabs.watch_pointer<Msg>(
+    s: ScrollingTabs, mut v: ui.View<Msg>, rects: [ui.Rect], send: ScrollingTabsMsg -> Msg
+) {
+    v.on_input { move e =>
+        let tab: Option<u64> = match e.kind {
+            .Move => .Some(tab_index_at(rects, e.x)), .Leave => .None, _ => return .Pass
+        }
+        if tab == s.hovered_tab { .Pass } else { .Send(send(.Hover(tab))) }
+    }
+}
+/// Which tabs show their names in a row `w` wide. None where that isn't up to the row.
+priv fn ScrollingTabs.tab_names(
+    s: ScrollingTabs, items: [Segment], rects: [ui.Rect], all: f32, selected: u64, w: f32
+) -> Option<TabNames> {
+    if s.names is .All || items.is_empty() || !has_symbols_and_names(items) { return .None }
+    let chosen = std.num.min(selected, items.len() - 1)
+    let has_room = compact_title_width(rects[chosen].w) + COMPACT_TAB_WIDTH * (items.len() - 1).to_f32() <= w
+    .Some(TabNames { is_shown: [all <= w || has_room && i == chosen for i in 0..items.len()], room: w })
+}
+priv fn has_symbols_and_names(items: [Segment]) -> bool {
+    items.all({ i => !i.symbol.is_none() && !i.title.is_empty() })
 }
 
 /// Whether one of the tabs has no room between the chevrons beside it.
