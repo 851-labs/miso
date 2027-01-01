@@ -72,7 +72,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | What Miso Text does when it is asked to quit while it saves | `apps/text/client/window/quitting`, asked by `apps/text/client/window/ending.blood` |
 | Files that only this user can read | `pkg/fs/private` |
 | What the screens of Miso Code draw alike | `apps/code/client/drawing` |
-| The files of a chat, as a tree and as tabs | `apps/code/client/inspector/tabs`. `apps/code/client/inspector/tabs/files/preview.blood` has the preview that can take the place of the source |
+| The files of a chat, as a tree and as tabs | `apps/code/client/inspector/tabs`. `apps/code/client/inspector/tabs/files/preview.blood` has the preview that can take the place of the source, and `page_preview.blood` beside it that of HTML |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/chat/transcript`. It knows no conversation: `apps/code/client/chat/conversation` makes its rows |
 | The window as it was left, from one start to the next | `apps/code/client/window/saved_window/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/inspector/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window/saved_window/file` the file |
 | Unsent drafts in Miso Code | `apps/code/client/chat/messages/drafts/save_state.blood` decides when to save. `apps/code/client/chat/messages/saved_drafts/writes.blood` tracks pending writes and `apps/code/client/chat/messages/saved_drafts/disk` stores them. |
@@ -80,7 +80,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | How the composer looks, and its text, files and pickers | `apps/code/client/chat/messages/composer` |
 | A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order. What a chat of Miso Code can show is in `apps/pixelbook/sections/conversation`, with its examples in `apps/code/simulation/examples` |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
-| A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, `pkg/web_view/webkit`, and `pkg/ui/window/surface_views.blood` for where the shell puts them |
+| A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, `pkg/web_view/webkit`, and `pkg/ui/window/surface_views.blood` for where the shell puts them. `web_view.Document` is an untrusted file as a page |
 
 An app that works with files, programs or the network has two ends, and a folder for each:
 
