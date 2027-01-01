@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The to-do list of an agent shows while it works: under the chat, with what is done, what it is at and what comes next. Once the turn is over, you find it among the work of that turn. It works with Claude Code, Codex, Antigravity, Grok and other ACP agents, for subagents too. Claude Code and Codex had theirs turned off for newer models, and Miso Code turns it on for its own chats. OpenCode has one only if you turned it on there.
 - When a turn fails, the chat says why and offers what helps, for every harness that says so: “Sign In” if nobody is signed in, “Choose Model” if the model can’t be used or the chat is too long for it, “Start New Session” if the harness has lost the chat, and otherwise “Retry”, with the time when a usage limit resets if that is known. “Sign In” runs the harness’s own sign-in in a terminal beside the chat. For Claude Code the chat names the command, and you run it. Before, there was only “couldn’t finish” with the words of the harness. The reason is still there after you restart Miso Code.
 - While Claude Code tries again because its service is too busy or there is no connection, the chat says so.
 - Fixed: after you dragged a message that waits for the agent, the panel could show the messages in the wrong order: when you moved it back with the keyboard or its menu, in another chat with as many messages waiting, or when the agent took the message meanwhile.
