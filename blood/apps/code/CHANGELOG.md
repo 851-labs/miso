@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Links to files in an answer can be clicked now, where they were plain words: the file opens in the inspector, at its line if the link names one, such as `Sidebar.swift:12`. A folder or an app is selected in the Finder, and nothing is ever started. A file that is gone says so in its tab. Control-click a link for “Show in Finder” and “Copy Path”.
 - A step with an integration says what it did, such as “Listed issues with Linear”, where it only said “Used Linear integration”. Open it to see what the tool was given and what came back. Where an agent has a title of its own for the work, such as “Opened the beta page”, the step has that. This goes for Claude Code, Codex and Grok, and what ChatGPT’s own web tool searches for shows, too.
 - Fixed: when an integration failed in a chat with Codex, the step didn’t say why. Now the reason is there when you open it.
 - A chat with Codex says which web pages it opened (“Read example.com/docs”) and where it looked for something (“Searched example.com/docs for price”). Before, all of that was “Searched the web”, often without saying for what. When it searches for several things at once, the step says so and opens to all of them. The address in such a step is a link, also in chats with Claude Code and OpenCode.
