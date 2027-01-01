@@ -1,0 +1,91 @@
+/// A message that its window gets back, because its chat was deleted, never reaches the agent after that.
+namespace miso_code.server.turns
+
+/// Another window deletes the chat as soon as the message with this text is being written down for the agent.
+priv layer DeletesDuringSave(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, text: str
+): miso_code.server.state.Signals needs { miso_code.server.state.Signals, std.sys.Clock } {
+    fn notify_client(client_slot: u64) {
+        miso_code.server.state.Signals.notify_client(client_slot)
+        for chat in server.with({ r => r.chats() }) {
+            let kept = server.with({ r => r.stored_chat(chat.id) }) ?? continue
+            if !is_on_its_way(kept, text) { continue }
+            miso_code.server.state.handle_request(server, 0, asked(9, .Delete(chat.id.clone())))
+        }
+    }
+    fn wait_for_client(client_slot: u64) -> bool { miso_code.server.state.Signals.wait_for_client(client_slot) }
+    fn notify_turn() { miso_code.server.state.Signals.notify_turn() }
+    fn wait_for_turn() -> bool { miso_code.server.state.Signals.wait_for_turn() }
+    fn notify_file_request() { miso_code.server.state.Signals.notify_file_request() }
+    fn wait_for_file_request() -> bool { miso_code.server.state.Signals.wait_for_file_request() }
+    fn notify_prepare() { miso_code.server.state.Signals.notify_prepare() }
+    fn wait_for_prepare() -> bool { miso_code.server.state.Signals.wait_for_prepare() }
+    fn notify_git_request() { miso_code.server.state.Signals.notify_git_request() }
+    fn wait_for_git_request() -> bool { miso_code.server.state.Signals.wait_for_git_request() }
+    fn notify_watch_list() { miso_code.server.state.Signals.notify_watch_list() }
+    fn wait_for_watch_list() -> bool { miso_code.server.state.Signals.wait_for_watch_list() }
+}
+priv fn is_on_its_way(kept: miso_code.server.chats.StoredChat, text: str) -> bool {
+    if kept.queue.messages.any({ w => w.message.text == text && w.delivery is .Sent }) { return true }
+    let e = kept.entries.find_index({ e => e.block == .Prompt(text.clone()) }) ?? return false
+    kept.processes.any({ p => p.turn == kept.entries[e].id && !p.process_name.is_empty() })
+}
+/// Writes down all that it is told.
+priv const LOGS: str = "while read -r line; do echo \"$$line\" >> asked; done"
+
+/// Gives what the program was told until it is gone.
+priv fn told_until_deleted(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>, root: str, text: str
+) -> str needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    miso_code.server.state.Signals, miso_code.server.images.ImageCalls
+    miso_code.server.agent_process.SupervisorLauncher, miso_code.server.agent_process.TestLaunches
+    miso_code.server.agent_process.ServerControl
+} fails { std.sys.IoError, std.NotFound, std.Malformed } {
+    let begin = "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}'"
+    let test_turn = create_test_turn(root, "$begin\n$LOGS")?
+    provide { DeletesDuringSave(server, text) } {
+        scope {
+            let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisors)
+            defer end_programs(root)
+            let running = fork { run_turns(server, writer, "/nobody") }
+            defer std.tasks.Task.cancel(move running)
+            miso_code.server.state.set_harnesses(server, test_turn.installed_harnesses(), test_turn.env)
+            miso_code.server.state.add_client(server, 0)
+            miso_code.server.state.handle_request(server, 0, asked(1, .Start(test_turn.new_chat)))
+            if text != "Hi" {
+                let chat = hear(server, { c => c.status is .Working })?
+                wait_for_file("$root/asked")?
+                let message = miso_code.shared.conversation.Message { text: text.clone() }
+                miso_code.server.state.handle_request(
+                    server, 0, asked(2, .Send { chat: chat.id, message, is_steer: true })
+                )
+            }
+            assert wait_until({ => server.with({ r => r.chats().is_empty() }) })
+            assert wait_until({ => (std.sys.Fs.list(turns_folder(root)) ?? []).is_empty() })
+        }
+    }
+    if std.sys.Fs.exists("$root/asked")? { std.sys.Fs.read_text("$root/asked")? } else { "" }
+}
+
+@tag("live") test "an agent never gets a message whose chat is deleted while that is written down" {
+    // The first message of a program, and one for the turn that runs. Another turn in the same program is written down
+    // before it is looked whether anybody wants it.
+    for text in ["Hi", "Now"] {
+        provide {
+            std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels
+            miso_code.server.images.ImageCalls, miso_code.server.agent_process.TestLauncher
+        } {
+            let dir = std.r#test.TempDir.with_prefix("miso-code")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.sys.Fs.resolve(dir.path())?
+            let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+            defer miso_code.server.state.close(move server)
+            let writer = std.sync.Mutex.new(ChatWriter.new(root))
+            defer close_writer(move writer)
+            let told = told_until_deleted(server, writer, root, text)?
+            assert !told.contains("\"$text\"") && told.is_empty() == (text == "Hi")
+        }
+    }
+}
