@@ -1,0 +1,153 @@
+/// A submodule, as a row of the repository around it and as the project itself. Nothing in its folder may get lost.
+namespace miso_text.server.source_control
+
+/// The repository has the submodule "lib" on the branch "main", and not on "plain". "main" is checked out.
+priv fn TestRepository.with_submodule(folder: str) -> TestRepository needs { std.sys.Fs, std.sys.Process } fails {
+    std.sys.IoError, safe_git.live.GitError
+} {
+    let r = TestRepository.new(folder)?
+    r.set_identity()?
+    r.write("a", "1\n")?
+    r.commit_all()?
+    r.git(["branch", "plain"])?
+    r.git(["clone", "-q", ".", "../lib"])?
+    r.git(["submodule", "--quiet", "add", "../lib", "lib"])?
+    r.commit_all()?
+    move r
+}
+priv fn TestRepository.submodule(r: TestRepository) -> TestRepository {
+    TestRepository { root: "${r.root}/lib", top: r.top.clone(), git: r.git.clone() }
+}
+priv fn TestRepository.switch_to(r: TestRepository, name: str) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash
+} {
+    let branch = miso_text.protocol.source_control.BranchName { name: name.clone() }
+    r.ask(.ChangeBranch { root: r.root.clone(), change: .Switch(branch) })
+}
+priv fn TestRepository.stash(r: TestRepository) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash
+} { r.ask(.ChangeStash { root: r.root.clone(), change: .Create { message: "" } }) }
+/// Brings the newest stash back.
+priv fn TestRepository.pop(r: TestRepository) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash
+} {
+    let commit = r.said(["rev-parse", "refs/stash"]) ?? ""
+    r.ask(.ChangeStash { root: r.root.clone(), change: .Pop { commit } })
+}
+
+@tag("live") test "a submodule that is the project itself is a repository like any other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fs.disk.Native, fs.disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let around = TestRepository.with_submodule(dir.path())?
+        let r = around.submodule()
+        provide { fs.disk.FolderTrash("${r.top}/trash") } {
+            r.write("a", "2\n")?
+            r.write("dir/new", "new\n")?
+            std.r#test.assert_eq_str("edited", r.status(), "main, .M a, .? dir/new")
+            assert r.stage(["a"]) == "done" && r.status() == "main, M. a, .? dir/new"
+            assert r.ask(.Unstage { root: r.root.clone(), files: .All }) == "done"
+            assert r.discard(["a"]) == "done" && r.read("a") == "1\n" && trashed("${r.top}/trash") == ["0 a=2\n"]
+            r.write("a", "3\n")?
+            assert r.stash() == "done" && r.status() == "main" && r.pop() == "done"
+            std.r#test.assert_eq_str("popped", r.status(), "main, .M a, .? dir/new")
+            assert r.ask(.ChangeBranch { root: r.root.clone(), change: .Create { name: "own", start: .None } }) == "done"
+            assert r.commit_all_changes("Own") == "done" && r.status() == "own"
+            assert r.switch_to("main") == "done" && r.read("a") == "1\n" && r.switch_to("own") == "done"
+            std.r#test.assert_eq_str("around", around.status(), "main, .M lib")
+        }
+    }
+}
+@tag("live") test "the row of a submodule is staged, and never discarded" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.with_submodule(dir.path())?
+        let lib = r.submodule()
+        provide { fs.disk.FolderTrash("${r.top}/trash") } {
+            lib.git(["commit", "-q", "--allow-empty", "-m", "second"])?
+            lib.write("a", "mine\n")?
+            let refused = "WriteError.NotDiscarded { paths: [lib], reason: DiscardError.IsRepository }"
+            std.r#test.assert_eq_str("discard", r.discard(["lib"]), refused)
+            assert lib.read("a") == "mine\n" && trashed("${r.top}/trash").is_empty() && r.status() == "main, .M lib"
+            assert r.stage(["lib"]) == "done" && r.status() == "main, M. lib"
+            assert r.ask(.Unstage { root: r.root.clone(), files: .Paths(["lib"]) }) == "done"
+            assert r.status() == "main, .M lib"
+            assert r.ask(.Stage { root: r.root.clone(), files: .All }) == "done" && r.status() == "main, M. lib"
+            assert r.commit("Lib") == "done" && r.status() == "main" && lib.read("a") == "mine\n"
+            std.sys.Fs.remove_tree(lib.root)?
+            assert r.status() == "main, .D lib"
+            std.r#test.assert_eq_str("gone", r.discard(["lib"]), refused)
+        }
+    }
+}
+@tag("live") test "switching branches leaves the folder of a submodule as it is" {
+    provide { std.sys.Host, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.with_submodule(dir.path())?
+        let lib = r.submodule()
+        r.git(["switch", "-qc", "newer"])?
+        lib.write("b", "1\n")?
+        lib.commit_all()?
+        r.commit_all()?
+        r.git(["switch", "-q", "plain"]) ?? ()
+        r.git(["switch", "-q", "newer"])?
+        lib.write("a", "mine\n")?
+        lib.write("new", "mine\n")?
+        for recurses in ["true", "false"] {
+            r.git(["config", "submodule.recurse", recurses.clone()])?
+            std.r#test.assert_eq_str(recurses, r.switch_to("main"), "done")
+            std.r#test.assert_eq_str("older", r.status(), "main, .M lib")
+            assert r.switch_to("plain") == "done" && r.status() == "plain, .? lib"
+            assert r.switch_to("newer") == "done" && r.status() == "newer"
+            assert lib.read("a") == "mine\n" && lib.read("new") == "mine\n" && lib.read("b") == "1\n"
+        }
+        // Here a file would take the place of one in there.
+        r.git(["switch", "-q", "--orphan", "folder"])?
+        std.sys.Fs.rename(lib.root, "${r.top}/away")?
+        r.write_all([("lib/a", "other\n")])?
+        r.commit_all()?
+        std.sys.Fs.remove_tree(lib.root)?
+        r.git(["switch", "-q", "--force", "newer"])?
+        std.sys.Fs.remove(lib.root) ?? ()
+        std.sys.Fs.rename("${r.top}/away", lib.root)?
+        let said = r.switch_to("folder")
+        std.r#test.assert_eq_str("folder", said, "WriteError.Branch { 0: BranchError.WouldOverwrite { 0: [lib/a] } }")
+        assert r.status() == "newer" && lib.read("a") == "mine\n"
+    }
+}
+@tag("live") test "a stash brings back which commit a submodule had, also one that was new" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.with_submodule(dir.path())?
+        let lib = r.submodule()
+        lib.write("a", "mine\n")?
+        std.r#test.assert_eq_str("edits in it", r.stash(), "WriteError.Stash { 0: StashError.NothingToStash }")
+        lib.git(["commit", "-q", "--allow-empty", "-m", "second"])?
+        std.r#test.assert_eq_str("only it", r.stash(), "WriteError.Stash { 0: StashError.NothingToStash }")
+        r.write("a", "2\n")?
+        // Git leaves the submodule at its commit, so its row stays.
+        assert r.stash() == "done" && r.status() == "main, .M lib"
+        std.r#test.assert_eq_str("changed", r.pop(), "done")
+        std.r#test.assert_eq_str("changed", r.status(), "main, .M a, .M lib")
+        r.git(["add", "lib"])?
+        assert r.stash() == "done" && r.pop() == "done" && r.status() == "main, .M a, M. lib"
+        r.git(["commit", "-qam", "second"])?
+
+        r.git(["submodule", "--quiet", "add", "../lib", "more"])?
+        r.write("more/a", "mine\n")?
+        assert r.stash() == "done" && r.status() == "main, .? more"
+        std.r#test.assert_eq_str("new", r.pop(), "done")
+        std.r#test.assert_eq_str("new", r.status(), "main, M. .gitmodules, A. more")
+        assert lib.read("a") == "mine\n" && r.read("more/a") == "mine\n"
+        // A file in its place is still in the way.
+        assert r.stash() == "done"
+        std.sys.Fs.rename("${r.root}/more", "${r.top}/more")?
+        r.write("more", "mine\n")?
+        let in_the_way = "WriteError.Stash { 0: StashError.WouldOverwrite { 0: [more] } }"
+        std.r#test.assert_eq_str("file", r.pop(), in_the_way)
+        assert r.read("more") == "mine\n"
+    }
+}
