@@ -94,12 +94,12 @@ Anything. MODEL: [{"call":"Bash","input":{"command":"ls"}},{"wait_ms":3000,"text
 
 Each worktree has a copy of its own: “Miso Code (NAME)” in the Dock and the menu bar, with a band on the icon in a color of the worktree. Copies run side by side with each other and with the installed app, and don’t see each other’s chats, settings, tabs and shells. Files, repositories, and what the agents keep in the home are the real ones. A copy looks for no new version of itself.
 
-After a restart the window is where it was, with the open chat and its files, or the project with its files. It stays behind the app that you are in. Miso Text also brings back its open folders, carets and scroll positions, as it does after every quit. What ran in a terminal doesn’t come back.
+After a restart the window is where it was, with the open chat and its tabs, or the project with its files. It stays behind the app that you are in. Miso Code brings back what it does after every quit, and Miso Text also its open folders, carets and scroll positions. What ran in a terminal doesn’t come back.
 
 - The data is in `~/.miso-dev`, in a folder for each worktree. `./b dev --list` names them, also those of worktrees that are gone. Nothing deletes them.
-- `tools/dev` has the code. `scripts/bundle.sh APP --dev NAME` makes the bundle, `pkg/dev_tools/session.blood` keeps what was open.
+- `tools/dev` has the code. `scripts/bundle.sh APP --dev NAME` makes the bundle, `pkg/dev_tools/session.blood` keeps what was open in Miso Text.
 - All copies of an app have the bundle id of the app with `.dev`, and the signature of `./b app`. Started from a terminal, a copy may open the folders that this terminal may.
-- For a test by itself, `./b dev code --headless` shows no window. Such an app keeps nothing of what was open.
+- For a test by itself, `./b dev code --headless` shows no window. Miso Text keeps nothing of what was open then.
 
 ## Miso Code.app and Miso Blocks.app
 
