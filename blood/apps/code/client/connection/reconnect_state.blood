@@ -15,16 +15,9 @@ pub fn server_program(app_path: str, data_folder: str) -> remote.Program {
     remote.Program.next_to(app_path, "miso_code.server", args)
 }
 
-/// A message that the server hasn't confirmed yet.
-priv struct UnconfirmedMessage {
-    request_id: core.RequestId
-    /// A new chat has its id once it began.
-    chat: Option<miso_code.shared.conversation.ChatId>
-    message: miso_code.shared.conversation.Message
-}
 pub struct ReconnectState {
-    /// What the window has nowhere else any more.
-    priv unconfirmed_messages: Vec<UnconfirmedMessage> = []
+    /// Those that send a message or take one back. The window has the messages.
+    priv message_requests: Vec<core.RequestId> = []
     /// New chats that nobody has confirmed yet, each with what is said if nobody does.
     priv start_requests: Vec<(core.RequestId, str)> = []
     /// What it wants to see of the disk.
@@ -42,15 +35,11 @@ impl remote.ReconnectState<
     miso_code.shared.conversation.Request, miso_code.shared.conversation.ServerMessage> for ReconnectState {
     fn on_sent(mut s: Self, request: miso_code.shared.conversation.Request) {
         match request.body {
-            .Start(how) => {
+            .Start(_) => {
                 s.start_requests.push((request.request_id, "The new chat may have begun: look in the list."))
-                s.unconfirmed_messages.push(
-                    UnconfirmedMessage { request_id: request.request_id, chat: .None, message: how.message() }
-                )
+                s.message_requests.push(request.request_id)
             }
-            .Send { chat, message, .. } => s.unconfirmed_messages.push(UnconfirmedMessage {
-                request_id: request.request_id, chat: .Some(chat.clone()), message: message.clone()
-            })
+            .Send { .. } | .EditQueue { action: .Edit(_), .. } => s.message_requests.push(request.request_id)
             .Fork { .. } => s.start_requests.push((request.request_id, "The fork may be there: look in the list."))
             .Rewind { .. } => s.start_requests.push(
                 (request.request_id, "The chat may have gone back: look at how it ends.")
@@ -71,24 +60,21 @@ impl remote.ReconnectState<
     }
     fn on_event(mut s: Self, event: miso_code.shared.conversation.ServerMessage) {
         match event {
-            .Started { request_id, chat } => {
-                s.start_requests.retain { t => t.0 != request_id }
-                // The window has cleared its message box now.
-                for m in mut s.unconfirmed_messages { if m.request_id == request_id { m.chat = .Some(chat.clone()) } }
-            }
+            .Started { request_id, .. } => s.start_requests.retain { t => t.0 != request_id }
             .Refused { request_id, .. } | .Rewound { request_id, .. } => {
                 s.start_requests.retain { t => t.0 != request_id }
-                s.unconfirmed_messages.retain { m => m.request_id != request_id }
+                s.message_requests.retain { id => id != request_id }
             }
-            .MessageSaved(request_id) | .SendRefused { request_id, .. } => {
-                s.unconfirmed_messages.retain { m => m.request_id != request_id }
+            .MessageSaved(request_id) | .MessageReturned { request_id, .. } => {
+                s.message_requests.retain { id => id != request_id }
             }
             .AcpAgentTested { request_id, .. } => s.start_requests.retain { t => t.0 != request_id }
             .ChangeResponse { request_id, .. } => s.change_requests.retain { t => t != request_id }
             .FileResponse { request_id, .. } => s.file_requests.retain { l => l.0 != request_id }
             .Chats(_) | .Sidebar(_) | .Branches(_) | .Harnesses(_) | .HarnessUpdates(_) | .Conversation {
                 ..
-            } | .MessageReturned { .. } | .QueueChanged(_) | .FileUpdate(_) | .ConnectionChanged(_) => {}
+            } | .MessageQueued { .. } | .RequestsLost(_) | .QueueChanged(_)
+            | .FileUpdate(_) | .ConnectionChanged(_) => {}
         }
     }
     fn reject_unsent(
@@ -100,7 +86,8 @@ impl remote.ReconnectState<
         let reply = failure_reply(request, text)
         if reason is .TooLong { return [reply] }
         // For what nobody waits for it is enough that the server is away. The reason would still show once it is back.
-        let is_awaited = request.body is .Start(_) | .Fork { .. } | .Rewind { .. } | .ChangeAcpAgents(.Test(_))
+        let is_awaited = request.body is .Start(_) | .Send { .. } | .EditQueue { action: .Edit(_), .. }
+            | .Fork { .. } | .Rewind { .. } | .ChangeAcpAgents(.Test(_))
         if reply is .Refused { .. } && !is_awaited { return [.ConnectionChanged(.Disconnected(text))] }
         [reply, .ConnectionChanged(.Disconnected(text))]
     }
@@ -109,13 +96,8 @@ impl remote.ReconnectState<
             .Refused { request_id: t.0, reason: "Miso Code lost its server. ${t.1}" }
             for t in std.mem.take(mut s.start_requests)
         ]
-        for m in move std.mem.take(mut s.unconfirmed_messages) {
-            // The message box still has one of a chat that never began.
-            let chat = m.chat ?? continue
-            out.push(.SendRefused {
-                request_id: m.request_id, chat, message: m.message, reason: LOST_TEXT, may_have_arrived: true
-            })
-        }
+        let message_requests = std.mem.take(mut s.message_requests)
+        if !message_requests.is_empty() { out.push(.RequestsLost(message_requests)) }
         // The window asks again when there is a server.
         for l in s.file_requests {
             out.push(.FileResponse { request_id: l.0, response: .Failed { path: l.1.clone(), error: .Disconnected } })
@@ -153,7 +135,6 @@ impl remote.ReconnectState<
         out
     }
 }
-priv const LOST_TEXT: str = "Miso Code lost its server."
 priv fn error_text(reason: remote.RequestError) -> str {
     match reason {
         .Disconnected => "The server that runs the agents can’t be started."
@@ -189,11 +170,12 @@ test "a new chat gets its answer also when the server is lost, and what shows is
     s.on_event(.Started { request_id: .new(1), chat: id.clone() })
     s.on_event(.MessageSaved(.new(1)))
     let messages = s.fail_all(.Disconnected)
-    assert messages.len() == 3 && messages[0] is .Refused { request_id, .. } && request_id == .new(2)
-    assert messages[1] is .FileResponse {
+    assert messages.len() == 4 && messages[0] is .Refused { request_id, .. } && request_id == .new(2)
+    assert messages[1] == miso_code.shared.conversation.ServerMessage.RequestsLost([.new(2)])
+    assert messages[2] is .FileResponse {
         request_id, response: .Failed { error: .Disconnected, .. }
     } && request_id == .new(4)
-    assert messages[2] == miso_code.shared.conversation.ServerMessage.ConnectionChanged(.Connecting)
+    assert messages[3] == miso_code.shared.conversation.ServerMessage.ConnectionChanged(.Connecting)
     // Nothing that changes something is asked again.
     assert s.jobs_after_reconnect() == [
         miso_code.shared.conversation.Request { request_id: .new(0), body: .Subscribe([id]) }
@@ -210,42 +192,42 @@ test "a message that can’t go out comes back with the reason" {
         }
         let s = ReconnectState.new()
         // The server is there, and only this was too long for it.
-        assert s.reject_unsent(request, .TooLong) == [miso_code.shared.conversation.ServerMessage.SendRefused {
-            request_id: .new(1), chat: chat.clone(), message: message.clone(), reason: error_text(.TooLong)
-            may_have_arrived: false
-        }]
+        assert s.reject_unsent(request, .TooLong) == [
+            miso_code.shared.conversation.ServerMessage.Refused { request_id: .new(1), reason: error_text(.TooLong) }
+        ]
         let text = error_text(.Disconnected)
         assert s.reject_unsent(request, .Disconnected) == [
-            miso_code.shared.conversation.ServerMessage.SendRefused {
-                request_id: .new(1), chat: chat.clone(), message: message.clone(), reason: text.clone()
-                may_have_arrived: false
-            }
+            miso_code.shared.conversation.ServerMessage.Refused { request_id: .new(1), reason: text.clone() }
             miso_code.shared.conversation.ServerMessage.ConnectionChanged(.Disconnected(text))
         ]
     }
 }
-test "a message that no chat is known to have comes back once, and nothing is sent again" {
-    let (chat, new) = (miso_code.shared.conversation.ChatId.new("a"), miso_code.shared.conversation.ChatId.new("b"))
+test "the window hears once which messages nobody answers for, and nothing is sent again" {
+    let chat = miso_code.shared.conversation.ChatId.new("a")
+    let message = miso_code.shared.conversation.Message { text: "1" }
+    let edit: miso_code.shared.conversation.RequestBody = .EditQueue { chat: chat.clone(), action: .Edit(1) }
+    let bodies: Vec<miso_code.shared.conversation.RequestBody> = [
+        .Send { chat: chat.clone(), message: message.clone(), is_steer: false }
+        .Send { chat: chat.clone(), message: message.clone(), is_steer: true }
+        .Start(miso_code.shared.conversation.NewChat { harness: .Codex, folder: "/w", text: "3" })
+        edit.clone(), edit.clone(), .EditQueue { chat: chat.clone(), action: .Remove(2) }
+    ]
     let s = ReconnectState.new()
-    for id in 1..=4 {
-        let message = miso_code.shared.conversation.Message { text: "$id" }
-        let body: miso_code.shared.conversation.RequestBody = if id > 2 {
-            .Start(miso_code.shared.conversation.NewChat { harness: .Codex, folder: "/w", text: message.text.clone() })
-        } else { .Send { chat: chat.clone(), message, is_steer: false } }
-        s.on_sent(miso_code.shared.conversation.Request { request_id: .new(id), body })
+    for i in 0..bodies.len() {
+        s.on_sent(miso_code.shared.conversation.Request { request_id: .new(i + 1), body: bodies[i].clone() })
     }
     s.on_event(.MessageSaved(.new(1)))
-    // This one has left the message box, and that of 4 is still in it.
-    s.on_event(.Started { request_id: .new(3), chat: new.clone() })
-    let back: Vec<(miso_code.shared.conversation.ChatId, str)> = []
-    for m in s.fail_all(.Disconnected) {
-        if m is .SendRefused { chat, message, may_have_arrived, .. } && may_have_arrived {
-            back.push((chat.clone(), message.text.clone()))
-        }
-    }
-    assert back == [(chat, "2"), (new, "3")]
-    assert !s.fail_all(.Disconnected).any({ m => m is .SendRefused { .. } })
-    assert !s.jobs_after_reconnect().any({ r => r.body is .Send { .. } | .Start(_) })
+    s.on_event(.Started { request_id: .new(3), chat: .new("b") })
+    s.on_event(.MessageReturned { request_id: .new(4), chat, message })
+    let lost: miso_code.shared.conversation.ServerMessage = .RequestsLost([.new(2), .new(3), .new(5)])
+    assert s.fail_all(.Disconnected) == [lost, .ConnectionChanged(.Connecting)]
+    assert s.fail_all(.Disconnected) == [
+        miso_code.shared.conversation.ServerMessage.ConnectionChanged(.Connecting)
+    ]
+    assert !s.jobs_after_reconnect().any({ r => r.body is .Send { .. } | .Start(_) | .EditQueue { .. } })
+    // One that never went out isn't lost: the message still waits where it was.
+    let unsent = miso_code.shared.conversation.Request { request_id: .new(7), body: edit }
+    assert s.reject_unsent(unsent, .Disconnected)[0] is .Refused { request_id, .. } && request_id == .new(7)
 }
 test "what is too long for the server doesn’t count as a lost connection" {
     let s = ReconnectState.new()
