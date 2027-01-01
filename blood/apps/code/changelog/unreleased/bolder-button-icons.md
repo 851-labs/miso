@@ -1,0 +1,1 @@
+- The icons of small buttons are bolder: the plus and the arrow of the message box, the arrow that jumps to the latest message, the buttons of queued messages, and those of the browser and “Changes”.
