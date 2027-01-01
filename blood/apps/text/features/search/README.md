@@ -17,7 +17,7 @@ Finds words in all files of a project, as a page in the sidebar of Miso Text. â‡
 
 ## Work on it
 
-```
+```sh
 ./b text --samples find-in-project              # the app with a made-up project, and a search in it
 ./b test apps/text/features/search              # without a window
 ./b test apps/text/features/search --live       # the server with real files

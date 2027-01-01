@@ -17,7 +17,7 @@ It has no server of its own, and it doesn’t keep the agents. They belong to th
 
 ## Work on it
 
-```
+```sh
 ./b code --samples                              # the app with made-up chats. Press ⌘, then choose Agents
 ./b test apps/code/features/agents              # what the page does, without a window
 ./b test apps/code/client/tests/agents_tests.blood   # in the window
