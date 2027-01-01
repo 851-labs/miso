@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: in a chat with Codex, “Default” for the effort kept the last one that you had chosen, such as High. Now the next message goes back to what you set up in Codex, or to what the model takes by itself.
 - Fixed: in a chat with Codex, a command that an earlier turn had left running, such as a dev server, showed up as a step of the current turn when it ended.
 - Fixed: when a turn of Codex that you had stopped ended late, it could also end your next message, and the answer to that was missing.
 - Fixed: when OpenCode wanted to ask you something, its turn just ended, and you never saw the question. Now the chat has a line such as “Asked “Which database?””, which opens to the answers that OpenCode offers, and OpenCode asks in its answer, so that you can reply with your next message.
