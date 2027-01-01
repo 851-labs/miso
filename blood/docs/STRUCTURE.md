@@ -51,7 +51,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/dev_tools/start.blood` |
 | A worker in another process | `pkg/remote`: the connection to it, the handshake, and what happens when it is lost |
 | Random tests, and how a failure gets short | `pkg/random_tests`, and “Random steps” below |
-| What every app does when it is asked to quit | `pkg/quitting` |
+| What Miso Text does when it is asked to quit while it saves | `apps/text/client/quitting`, asked by `apps/text/client/ending.blood` |
 | Files that only this user can read | `pkg/private_files` |
 | What the screens of Miso Code draw alike | `apps/code/client/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/tabs` |
@@ -296,7 +296,6 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/pierre_icons` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
 | `pkg/material_icons` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
 | `pkg/file_icons` | The sets of icons that a person can choose for files and folders | `pierre_icons`, `material_icons`, `kit` |
-| `pkg/quitting` | Quitting an app that still has something to do: it waits a little, then asks | `core`, `ui` |
 | `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `kit.cells`, `text`, `ui`, and `random_tests` in tests |
 | `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `kit.cells`, `text`, `ui`, and `random_tests` in tests |
 | `pkg/terminal/view` | Draws the screen of a terminal, and turns keys, the mouse and the clipboard into what its program reads | `terminal`, `kit`, `ui`, and `random_tests` in tests |
