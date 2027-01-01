@@ -3,6 +3,7 @@
 ## Unreleased
 
 - See what changed in a file: “Open Changes” in the Go menu, in the menu of a changed file or its tab, and in the panel that finds commands shows the lines in a tab of its own, in one column or side by side. It compares the file with what is staged or, if all of it is staged, that with the last commit, and follows the file while it changes, without losing your place. A double-click or a click with Command on a line opens the file there.
+- Find works in the changes of a file too: Command-F looks through old and new lines, and Command-G goes to the next place, also in lines that are folded.
 - The changes of an image show both versions with their sizes in pixels and bytes, one over the other or side by side.
 - New: “Source Control” in the sidebar shows what differs from the last commit: merge conflicts, staged changes and changes, each file with its letter. A click shows what changed in the file, and a double-click keeps that tab. Control-Shift-G goes there.
 - Where the sidebar is too narrow for the name of a tab, the tabs over it are only symbols.
