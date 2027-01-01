@@ -31,3 +31,22 @@ bool miso_code_image_size(const uint8_t *path, uint64_t len, ImageSize *size, ui
     *size = (ImageSize){.width = turned ? h : w, .height = turned ? w : h};
     return w > 0 && h > 0;
 }
+
+// The smallest picture of it is made from all of its pixels, which is the only way to know.
+bool miso_code_can_draw_image(const uint8_t *path, uint64_t len) {
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, path, (CFIndex)len, false);
+    CGImageSourceRef file = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
+    if (url) CFRelease(url);
+    int32_t side = 16;
+    CFNumberRef most = CFNumberCreate(NULL, kCFNumberSInt32Type, &side);
+    const void *keys[] = { kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceThumbnailMaxPixelSize };
+    const void *values[] = { kCFBooleanTrue, most };
+    CFDictionaryRef how = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CGImageRef image = file ? CGImageSourceCreateThumbnailAtIndex(file, 0, how) : NULL;
+    bool can_draw = image != NULL;
+    CGImageRelease(image);
+    CFRelease(how);
+    CFRelease(most);
+    if (file) CFRelease(file);
+    return can_draw;
+}
