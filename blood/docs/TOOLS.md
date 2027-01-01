@@ -4,6 +4,9 @@
 
 ```sh
 ./b check                    # type-check everything, with the tests and as an app is built
+./b tree pkg                   # shared packages, by family
+./b tree pkg/editor --deps     # local dependencies, with test imports separate
+./b tree pkg/kit --users       # direct callers in the workspace, including tests
 ./b test pkg/fs/disk            # the tests of a package, a folder or a file; without a path all of them. --live, --all: see below
 ./b crash-trials             # end the servers and the apps in the middle of their work, and look for losses
 ./b lint                     # what the compiler advises

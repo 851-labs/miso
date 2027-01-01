@@ -36,7 +36,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | The icons of files, the tiles beside the pages of the settings, and the marks of the harnesses | `tools/icons`, which draws them for the packages in `pkg` that have them |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/server` for the program that keeps them without a window |
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
-| What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/sidebar/explorer/changed_files.blood` marks the files. The branch and pulling are `apps/text/features/git` |
+| What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/sidebar/explorer/changed_files.blood` marks the files. The branch and pulling are `apps/text/features/source_control` |
 | Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
 | The features | In `apps/text/features`: Search, Definitions, Terminal, Git with the branch and pulling, and Breadcrumbs, the path over a file. In Miso Code: Browser and Terminal in `apps/code/client/inspector` |
 | Which features an app has, and what one can give the window or ask of it | “Features” below. What they ask is done in `apps/text/client/window/feature_requests.blood` and in `apps/code/client/inspector/feature_requests.blood` |
@@ -346,61 +346,9 @@ A test of one made-up text or value, without steps, can stay with `verify.proper
 
 ## The packages
 
-A row names all that a package uses. A folder in a package uses only those after it. `files` are those beside `package.blood`, and those in a folder that has no namespace of its own and no place in the table. `./b style` compares both tables with the code, so change them together. The packages in `apps` need no row: their kind says what they may use, their `package.blood` lists it, and `./b tree` prints them.
+Run `./b tree pkg` for the inventory, `./b tree pkg --deps` for dependencies, and `./b tree pkg/kit --users` for direct callers of each package in a family. The lists come from the manifests and show test imports separately. The compiler checks imports and `./b style` checks which layers may use each other and which dependencies are unused.
 
-| Package | What it is | Uses |
-|---|---|---|
-| `pkg/dev_tools` | How an app starts, the options that all share, the frame HUD, replays, captures, the picture check and the bench report | `charts`, `kit`, `ui` |
-| `pkg/charts` | Lines, areas and bars on an axis, sparklines, and a history of thin bars | `kit`, `ui` |
-| `pkg/icons/brands` | An icon for each company and tool that Miso works with, from their logos | `kit`, `ui` |
-| `pkg/icons/pierre` | An icon in one or two colors for each kind of file, from Pierre's set, for trees and tabs | `kit`, `ui` |
-| `pkg/icons/material` | An icon in many colors for each kind of file and folder, from Material Icon Theme | `kit`, `ui` |
-| `pkg/icons/files` | The sets of icons that a person can choose for files and folders | `icons.pierre`, `icons.material`, `kit` |
-| `pkg/editor` | An editor of code, and in `vim` the keys of Vim for it | `diff`, `kit`, `kit.cells`, `text`, `ui`, and `testing.random` in tests |
-| `pkg/diff` | What changed in files, in one column or side by side, and the patches of picked lines | `kit`, `kit.cells`, `text`, `ui`, and `testing.random` in tests |
-| `pkg/terminal/view` | Draws the screen of a terminal, and turns keys, the mouse and the clipboard into what its program reads | `terminal`, `kit`, `ui`, and `testing.random` in tests |
-| `pkg/video/live` | Plays the video that is open in a window with the player of macOS, for its loop, and paints the first picture of any video | `video`, `ui` |
-| `pkg/video` | A player for videos: what a window knows of the one that is open, and how it is drawn | `kit`, `ui` |
-| `pkg/markdown` | Markdown, plain words and code as they are drawn, selected and copied | `kit`, `text`, `text_rules`, `ui`, and `testing.random` in tests |
-| `pkg/kit/cells` | Lines of source code as they are drawn: where each letter is, where a long line wraps, and the colors | `kit`, `text`, `ui` |
-| `pkg/kit` | Our tokens and controls | `abi`, `ui`, and `testing.appkit` and `testing.random` in tests |
-| `pkg/settings/rows` | A row with a control for each setting, and what is wrong with their file | `kit`, `settings`, `ui` |
-| `pkg/settings/page_icons` | A small tile in colors of its own for each page of the settings of an app | `kit` |
-| `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
-| `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `fs.private`, `core`, `fs.disk`, `settings` |
-| `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.wire_tests` in tests |
-| `pkg/shell/live` | Those programs on this Mac, and what they say over a connection | `shell`, `worker`, `remote` |
-| `pkg/shell/sessions` | Shells that a server keeps for windows that come and go: their requests, the messages of the server, and what is on each screen | `core`, `shell`, `terminal`, `remote.wire_tests` in tests |
-| `pkg/shell/client` | The client of an app for them | `core`, `shell`, `shell.sessions`, `worker`, `remote`, `terminal` in tests |
-| `pkg/shell/server` | The program that runs them, for all apps | `shell`, `shell.sessions`, `shell.live`, `worker`, `remote`, `remote.daemon` |
-| `pkg/shell/remote` | The client of an app for that connection | `shell`, `worker`, `remote` |
-| `pkg/settings` | The settings of an app: what can be set, what holds, and the service that keeps the files | `core` |
-| `pkg/fs/disk` | Moving and copying files without replacing others, the Trash, and watching folders for changes | `abi`, and `testing.disks` in tests |
-| `pkg/fs/clipboard` | Files on the clipboard: what an app can ask of it | nothing |
-| `pkg/fs/clipboard/live` | The clipboard of this Mac | `fs.clipboard` |
-| `pkg/window_wake` | Wakes the window of an app from its workers | `worker` |
-| `pkg/web_view` | Pages of the web for the tabs of an app: what the app keeps of one, and what its address field makes of words | `kit`, `ui` |
-| `pkg/web_view/live` | Those pages in WebKit, for the loop of a window that is on screen | `web_view`, `ui` |
-| `pkg/updates` | New versions of an app: which releases there are, and what is said about them | nothing |
-| `pkg/updates/live` | Finds, downloads and checks a new version on GitHub, and puts it in the place of the app | `updates`, `worker`, `fs.private` |
-| `pkg/updates/notice` | What an app says about them: the command, the button and the answers | `updates`, `ui` |
-| `pkg/worker` | A queue to a worker in the background, and what comes back from it | nothing |
-| `pkg/remote` | A `worker.ClientEnd` whose worker is in another process, over a connection | `worker` |
-| `pkg/remote/daemon` | A server that goes on without the app that started it, and how an app connects to it | `remote`, `worker`, `fs.private` |
-| `pkg/testing/random` | For tests: random steps, and the few of them that break something, to be taken again | nothing |
-| `pkg/testing/disks` | For tests: small empty disks of any file system | nothing |
-| `pkg/remote/wire_tests` | For tests: what two processes say to each other, as bytes and back | nothing |
-| `pkg/fs/names` | The files of a folder by name, and which ones a part of a name means | `text_rules` |
-| `pkg/fs/names/live` | The files that git knows in a folder on this Mac, or all of them | `text_rules`, `safe_git.live` |
-| `pkg/safe_git/live` | Runs git: to read a repository, or to change it as the person would, with a time limit | `safe_git`, `fs.private` |
-| `pkg/safe_git` | How git reads a repository without running what that names | nothing |
-| `pkg/text_rules` | Small text rules that several models share | nothing |
-| `pkg/fs/private` | Files of an app that only this user can read or change | nothing |
-| `pkg/core` | The number that ties an answer to its request, and how long an app that quits waits | nothing |
-| `pkg/text` | Markdown and source highlighting, without drawing | nothing |
-| `pkg/terminal` | What command-line programs write, and the screen of a terminal, without drawing | nothing |
-| `pkg/testing/appkit` | AppKit's own colors and fonts, to hold the tokens against | nothing |
-| `pkg/ui` | The engine: layout, text, input, motion, accessibility, the Metal renderer and the macOS host | `abi` |
+A folder in a package uses only those after it in this table. `files` are those beside `package.blood`, and those in a folder that has no namespace of its own and no place in the table. `./b style` checks the order against the code.
 
 | Package | Folders |
 |---|---|
