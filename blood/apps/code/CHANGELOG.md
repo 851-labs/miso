@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: an update of a harness that waits says what for also when that is a chat that you stopped and whose agent still has to end, or one that is being made ready for your message. Before, it only said “once its chats are done”.
 - Fixed: a message could get lost when Miso Code lost its server just after you sent it, when you took it out of the queue to edit it at such a moment, or when somebody had deleted the chat in another window. Now it is in the message box again, with its files, and a line says why. If it may have arrived all the same, the line says that too, and nothing is sent twice by itself. When the chat is gone the message is in New Chat.
 - Fixed: “Wrap Code” in the settings did nothing once you opened a chat. Now long lines of code break in every chat while it is on.
 - Claude Code, OpenCode, Antigravity, Grok and any ACP agent can ask you something and wait for it: the chat shows the question with what each answer means, and the answers as buttons, or as checkboxes where you can pick several. Write in the message box to answer in your own words. Several questions come one after the other. While a chat waits for you, the line under it says so, and the sidebar has a sign beside its name. A plan waits in the same way until you choose “Go Ahead” or write what should change. Before, Claude Code and Grok had no way to ask in Miso Code, OpenCode was told that nobody can answer, and a plan of Grok began by itself.
