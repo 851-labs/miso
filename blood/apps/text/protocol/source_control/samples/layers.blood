@@ -1,0 +1,156 @@
+/// A repository without a disk. The caller keeps the state between calls.
+namespace miso_text.protocol.source_control.samples
+
+/// Its files as the last commit, the index and the disk have them. What differs between them is its status.
+pub struct RepositoryWorld {
+    /// The files of the last commit, by their paths. Nothing in a repository without one.
+    pub head: Option<std.BTreeMap<str, str>> = .None
+    pub index: std.BTreeMap<str, str>
+    pub disk: std.BTreeMap<str, str>
+    /// Files in conflict.
+    pub conflicts: Vec<(str, miso_text.protocol.source_control.Conflict)> = []
+    pub branch: Option<str> = .Some("main")
+    pub upstream: Option<miso_text.protocol.project.UpstreamBranch> = .None
+    /// Files on the disk that git ignores, and all in them.
+    pub ignores: Vec<str> = []
+    /// What `read_status` answers instead of the status, such as `NoRepository`.
+    pub answer: Option<miso_text.protocol.source_control.Event> = .None
+    /// Responses wait until this is off again, as in a large repository.
+    pub is_busy: bool = false
+    /// All that was asked for.
+    pub requests: Vec<miso_text.protocol.source_control.RequestBody> = []
+    priv last_request_id: u64 = 0
+    priv responses: Vec<(
+        miso_text.protocol.source_control.RequestBody, miso_text.protocol.source_control.Response
+    )> = []
+}
+/// A repository where these files are committed, and nothing has changed.
+pub fn RepositoryWorld.new(files: [(str, str)]) -> RepositoryWorld {
+    RepositoryWorld { head: .Some(tree(files)), index: tree(files), disk: tree(files) }
+}
+/// A folder that is in no repository.
+pub fn RepositoryWorld.none() -> RepositoryWorld {
+    RepositoryWorld { answer: .Some(.NoRepository), ..RepositoryWorld.new([]) }
+}
+pub fn tree(files: [(str, str)]) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    for (path, text) in files { out.insert(path.clone(), text.clone()) }
+    move out
+}
+/// All files on the disk at once, as another program writes them.
+pub fn RepositoryWorld.set_disk(mut w: RepositoryWorld, files: [(str, str)]) { w.disk = tree(files) }
+
+pub fn RepositoryWorld.status(w: RepositoryWorld) -> miso_text.protocol.source_control.Status {
+    let nothing = std.BTreeMap.new<str, str>()
+    let head = w.head.clone() ?? nothing
+    let paths = std.BTreeSet.new<str>()
+    for path in head.keys_cloned() { paths.insert(path.clone()) }
+    for path in w.index.keys_cloned() { paths.insert(path.clone()) }
+    let files: Vec<miso_text.protocol.source_control.ChangedFile> = []
+    // Git takes a file with the same text for one that was renamed.
+    let all = paths.to_vec_cloned()
+    let gone = [p.clone() for p in all if head.contains(p) && !w.index.contains(p)]
+    for path in all {
+        if w.conflict_of(path) is .Some(conflict) {
+            files.push(miso_text.protocol.source_control.ChangedFile { path: path.clone(), conflict: .Some(conflict) })
+            continue
+        }
+        let (old, indexed, now) = (head.get_cloned(path), w.index.get_cloned(path), w.disk.get_cloned(path))
+        let staged: Option<miso_text.protocol.source_control.Change> = if old is .None && indexed is .Some(text) {
+            let at = gone.find_index({ g => head.get_cloned(g) == .Some(text.clone()) })
+            if at is .Some(i) { .Some(.Renamed(gone.remove(i) ?? "")) } else { .Some(.Added) }
+        } else if old is .Some(_) && indexed is .None { .Some(.Deleted) } else if old != indexed { .Some(.Modified) }
+            else { .None }
+        let unstaged: Option<miso_text.protocol.source_control.Change> = if indexed is .None || indexed == now { .None }
+            else if now is .None { .Some(.Deleted) } else { .Some(.Modified) }
+        if staged is .None && unstaged is .None { continue }
+        files.push(miso_text.protocol.source_control.ChangedFile { path: path.clone(), staged, unstaged })
+    }
+    let renamed: Vec<str> = []
+    for f in files { if f.staged is .Some(.Renamed(old)) { renamed.push(old.clone()) } }
+    files.retain { f => !(f.staged is .Some(.Deleted) && renamed.contains(f.path)) }
+    for path in w.disk.keys_cloned() {
+        if w.index.contains(path) || w.is_ignored(path) || w.conflict_of(path) is .Some(_) { continue }
+        files.push(miso_text.protocol.source_control.ChangedFile { path: path.clone(), unstaged: .Some(.Untracked) })
+    }
+    let has_more = files.len() > miso_text.protocol.source_control.MAX_CHANGED_FILES
+    files.truncate(miso_text.protocol.source_control.MAX_CHANGED_FILES)
+    miso_text.protocol.source_control.Status {
+        branch: w.branch.clone(), commit: if w.head is .Some(_) { .Some("1a2b3c4d") } else { .None }
+        upstream: w.upstream.clone(), files, has_more
+    }
+}
+priv fn RepositoryWorld.conflict_of(
+    w: RepositoryWorld, path: str
+) -> Option<miso_text.protocol.source_control.Conflict> {
+    let i = w.conflicts.find_index({ c => c.0 == path })?
+    .Some(w.conflicts[i].1)
+}
+priv fn RepositoryWorld.is_ignored(w: RepositoryWorld, path: str) -> bool {
+    w.ignores.any({ i => path == i || path.starts_with("$i/") })
+}
+/// A staged file that was renamed has its old path in there.
+priv fn RepositoryWorld.versions_event(
+    w: RepositoryWorld, file: miso_text.protocol.source_control.FileSide
+) -> miso_text.protocol.source_control.Event {
+    let file = file.clone()
+    for f in w.status().files {
+        let is_same = f.path == file.path && file.side is .Staged && file.old_path is .None
+        if is_same && f.staged is .Some(.Renamed(old)) { file.old_path = .Some(old.clone()) }
+    }
+    let versions = w.versions(file)
+    .Versions { file: move file, versions }
+}
+pub fn RepositoryWorld.versions(
+    w: RepositoryWorld, file: miso_text.protocol.source_control.FileSide
+) -> miso_text.protocol.source_control.FileVersions {
+    let old = file.old_path ?? file.path
+    let (before, after) = match file.side {
+        .Staged => (
+            (w.head.clone() ?? std.BTreeMap.new<str, str>()).get_cloned(old), w.index.get_cloned(file.path)
+        )
+        .Unstaged => (w.index.get_cloned(old), w.disk.get_cloned(file.path))
+    }
+    miso_text.protocol.source_control.FileVersions { before: version_of(before), after: version_of(after) }
+}
+priv fn version_of(text: Option<str>) -> miso_text.protocol.source_control.FileVersion {
+    miso_text.protocol.source_control.FileVersion {
+        content: if text is .Some(words) { .Text(words.clone()) } else { .Missing }
+    }
+}
+priv fn RepositoryWorld.request(
+    mut w: RepositoryWorld, move body: miso_text.protocol.source_control.RequestBody
+) -> core.RequestId {
+    w.last_request_id += 1
+    let request_id = core.RequestId.new(w.last_request_id)
+    w.responses.retain { r => !body.replaces(r.0) }
+    let event: Option<miso_text.protocol.source_control.Event> = match body {
+        .ReadStatus { .. } => .Some(w.answer.clone() ?? .Status(w.status()))
+        .ReadVersions { file, .. } => .Some(w.answer.clone() ?? w.versions_event(file))
+        .Stop => .None
+    }
+    if event is .Some(event) {
+        w.responses.push((
+            body.clone(), miso_text.protocol.source_control.Response { request_id, event: event.clone() }
+        ))
+    }
+    w.requests.push(move body)
+    request_id
+}
+
+pub layer RepositoryMock(held: view Mutex<RepositoryWorld>):
+    miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryInbox
+{
+    fn read_status(root: str) -> core.RequestId {
+        held.with { mut w => w.request(.ReadStatus { root: root.clone() }) }
+    }
+    fn read_versions(root: str, file: miso_text.protocol.source_control.FileSide) -> core.RequestId {
+        held.with { mut w => w.request(.ReadVersions { root: root.clone(), file: file.clone() }) }
+    }
+    fn stop() { held.with { mut w => let _ = w.request(.Stop) } }
+    fn take_responses() -> Vec<miso_text.protocol.source_control.Response> {
+        held.with { mut w =>
+            if w.is_busy { [] } else { [r.1.clone() for r in std.mem.replace(mut w.responses, [])] }
+        }
+    }
+}

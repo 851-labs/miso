@@ -15,19 +15,32 @@ pub enum Msg {
     Stale
     /// `is_stale` when they may have changed since the request.
     Requested { request_id: core.RequestId, is_stale: bool }
-    /// The server had no room. It is asked again after its next response.
-    Deferred
     Known
 }
+/// What came last, or why nothing did.
+@derive(Eq) enum Answer {
+    Waiting
+    Compared(Comparison)
+    /// This Mac has no git.
+    NoGit
+    NoRepository
+    Failed(miso_text.protocol.source_control.RepositoryError)
+}
+@derive(Eq) struct Comparison {
+    versions: miso_text.protocol.source_control.FileVersions
+    /// Where the file was before, if it was renamed.
+    old_path: Option<str>
+}
+fn Comparison.is_changed(c: Comparison) -> bool { c.old_path is .Some(_) || c.versions.before != c.versions.after }
+
 pub struct State {
     priv path: str
-    priv side: miso_text.shared.project.ChangeSide
+    priv side: miso_text.protocol.source_control.Side
     priv request: RequestState = .Stale
     /// A message will ask for them.
     priv has_timer: bool = false
     /// When the next request may begin.
     priv next_ns: u64 = 0
-    /// What came last, or why nothing did.
     priv answer: Answer = .Waiting
     /// The lines, if there are any.
     priv lines: Option<diff.State> = .None
@@ -38,17 +51,14 @@ pub struct State {
     priv tab_width: u64 = 4
     /// Another tab has the file with edits that the disk doesn't have.
     priv has_unsaved_edits: bool = false
+    priv is_in_conflict: bool = false
 }
-@derive(Eq) enum Answer {
-    Waiting
-    /// Without a repository there is nothing to compare.
-    Compared(Option<miso_text.shared.project.FileComparison>)
-    Failed(miso_text.shared.project.FileError)
+pub fn State.new(path: str, side: miso_text.protocol.source_control.Side) -> State {
+    State { path: path.clone(), side }
 }
-pub fn State.new(path: str, side: miso_text.shared.project.ChangeSide) -> State { State { path: path.clone(), side } }
 /// The file in the project, and which of its changes show.
 pub fn State.path(s: State) -> view str { s.path }
-pub fn State.side(s: State) -> miso_text.shared.project.ChangeSide { s.side }
+pub fn State.side(s: State) -> miso_text.protocol.source_control.Side { s.side }
 pub fn State.layout(s: State) -> diff.Layout { s.layout }
 
 /// Programs often write many files after each other.
@@ -60,8 +70,10 @@ pub fn State.mark_stale(mut s: State) {
         .Requested { request_id, is_stale: true }
     } else { .Stale }
 }
-/// Asks for both versions if nobody knows them, and not too often. Call it while the tab shows.
-pub fn State.request_if_stale(mut s: State, mut cmds: ui.Cmds<Msg>) needs { miso_text.shared.project.ProjectReader } {
+/// Asks for both versions if nobody knows them, and not too often. Call it while the tab shows. `root` is the project.
+pub fn State.request_if_stale(
+    mut s: State, root: str, mut cmds: ui.Cmds<Msg>
+) needs { miso_text.protocol.source_control.RepositoryReader } {
     if s.request != .Stale || s.has_timer { return }
     let now = cmds.now()
     if now < s.next_ns {
@@ -70,27 +82,25 @@ pub fn State.request_if_stale(mut s: State, mut cmds: ui.Cmds<Msg>) needs { miso
         return
     }
     s.next_ns = now + MIN_PAUSE_NS
+    let file = miso_text.protocol.source_control.FileSide { path: s.path.clone(), side: s.side }
     s.request = .Requested {
-        request_id: miso_text.shared.project.ProjectReader.compare(s.path, s.side), is_stale: false
+        request_id: miso_text.protocol.source_control.RepositoryReader.read_versions(root, file), is_stale: false
     }
 }
 pub fn State.waits_for(s: State, request_id: core.RequestId) -> bool {
     s.request is .Requested { request_id: own, .. } && own == request_id
 }
-/// The server has room again.
-pub fn State.retry(mut s: State) { if s.request is .Deferred { s.request = .Stale } }
-pub fn State.on_response(mut s: State, event: miso_text.shared.project.Event) {
+pub fn State.on_response(mut s: State, event: miso_text.protocol.source_control.Event) {
     let is_stale = s.request is .Requested { is_stale: true, .. }
     s.request = if is_stale { .Stale } else { .Known }
     match event {
-        .Compared { comparison, .. } => s.show(.Compared(comparison.clone()))
-        .Failed { reason: .Busy, .. } => s.request = .Deferred
-        .Failed { reason, .. } => s.show(.Failed(reason))
-        .Opened(_) | .Listed { .. } | .Read { .. } | .ImageRead { .. } | .Saved { .. } | .Copied { .. }
-        | .FileNames { .. }
-        | .Branch(_) | .HeadText { .. } | .ChangedFiles { .. } | .GitChanged { .. } | .Pulled { .. } | .PullFailed(_)
-        | .IgnoredPaths { .. } | .Recents(_) | .Changed { .. } | .RevealFailed { .. } | .ProjectReopened | .Moved { .. }
-        | .Created { .. } | .Trashed { .. } | .Restored { .. } => {}
+        .Versions { file, versions } => s.show(.Compared(Comparison {
+            versions: versions.clone(), old_path: file.old_path.clone()
+        }))
+        .NoGit => s.show(.NoGit), .NoRepository => s.show(.NoRepository)
+        .Failed(reason) => s.show(.Failed(reason.clone()))
+        // Nobody asks for it here.
+        .Status(_) => {}
     }
 }
 /// The file has another path now.
@@ -98,7 +108,11 @@ pub fn State.rename(mut s: State, path: str) {
     s.path = path.clone()
     s.mark_stale()
 }
-pub fn State.set_unsaved_edits(mut s: State, on: bool) { s.has_unsaved_edits = on }
+/// What the window knows about the file.
+pub fn State.set_file_state(mut s: State, has_unsaved_edits: bool, is_in_conflict: bool) {
+    s.has_unsaved_edits = has_unsaved_edits
+    s.is_in_conflict = is_in_conflict
+}
 
 priv fn State.show(mut s: State, move answer: Answer) {
     if s.answer == answer { return }
@@ -121,22 +135,39 @@ priv fn State.show(mut s: State, move answer: Answer) {
         tab_width: s.tab_width
     }))
 }
-/// Both versions as lines, unless one of them has none.
+/// Both versions as lines, unless one of them has none or they are the same.
 priv fn State.file(s: State) -> Option<diff.File> {
-    let .Compared(.Some(c)) = s.answer else { return .None }
-    if s.message() is .Some(_) { return .None }
-    let (old, new) = (text_of(c.old)?, text_of(c.new)?)
+    let .Compared(c) = s.answer else { return .None }
+    if !c.is_changed() { return .None }
+    let (old, new) = (lines_of(c.versions.before.content)?, lines_of(c.versions.after.content)?)
     let file = diff.File.of_texts(s.path, old, new)
-    if c.old is .Missing { file.status = .Added }
-    if c.new is .Missing { file.status = .Removed }
-    file.old_path = c.old_path.clone()
-    if !c.old_mode.is_empty() && !c.new_mode.is_empty() && c.old_mode != c.new_mode {
-        file.note = "The file mode changed from ${c.old_mode} to ${c.new_mode}."
-    } else if !c.old_path.is_empty() && old == new { file.note = "Renamed without changes" }
+    if c.versions.before.content is .Missing { file.status = .Added }
+    if c.versions.after.content is .Missing { file.status = .Removed }
+    if c.old_path is .Some(path) { file.old_path = path.clone() }
+    file.note = note_of(c)
     .Some(file)
 }
-priv fn text_of(v: miso_text.shared.project.FileVersion) -> Option<str> {
-    match v { .Text(text) => .Some(text.clone()), .Missing => .Some(""), .Unreadable(_) | .Filtered => .None }
+/// What changed beside the lines, or "".
+priv fn note_of(c: Comparison) -> str {
+    let old: view miso_text.protocol.source_control.FileContent = c.versions.before.content
+    let new: view miso_text.protocol.source_control.FileContent = c.versions.after.content
+    if old is .Missing || new is .Missing { return "" }
+    if c.versions.before.is_executable != c.versions.after.is_executable && old is .Text(_) && new is .Text(_) {
+        return if c.versions.after.is_executable { "The file is executable now." } else {
+            "The file isn’t executable any more."
+        }
+    }
+    if new is .Link(_) && !(old is .Link(_)) { return "The file is a symbolic link now." }
+    if old is .Link(_) && !(new is .Link(_)) { return "The file was a symbolic link." }
+    if c.old_path is .Some(_) && old == new { "Renamed without changes" } else { "" }
+}
+/// What git shows of it. A link has where it leads to, and a repository in this one has its commit.
+priv fn lines_of(content: miso_text.protocol.source_control.FileContent) -> Option<str> {
+    match content {
+        .Text(text) => .Some(text.clone()), .Missing => .Some(""), .Link(target) => .Some(target.clone())
+        .Commit(id) => .Some("Subproject commit $id\n")
+        .Binary | .TooLarge | .Filtered(_) | .Unreadable => .None
+    }
 }
 
 /// Wraps long lines or not, with tabs this wide.

@@ -4,27 +4,24 @@ namespace miso_text.client.editor.file_changes
 @derive(Copy, Eq) enum MessageAction { None, OpenFile, Retry }
 struct Message { symbol: kit.Symbol, title: str, text: str, action: MessageAction = .None }
 
-/// Whether the disk has the file, as far as known.
+/// Whether the project has the file, as far as known. One beside the project can't be opened.
 fn State.has_file(s: State) -> bool {
-    match s.answer {
-        .Compared(.Some(c)) => !(s.side is .Unstaged && c.new is .Missing)
-        .Waiting | .Compared(.None) | .Failed(_) => true
-    }
+    if s.path.starts_with("../") { return false }
+    !(s.side is .Unstaged && s.answer is .Compared(c) && c.versions.after.content is .Missing)
 }
-/// The names of both versions, in the words of git.
+/// The names of both versions, in the words of git. For a renamed file it is both paths.
 fn State.compared_versions(s: State) -> str {
-    let (from, to) = match s.side { .Staged => ("HEAD", "Index"), .Unstaged => ("Index", "Working Tree") }
-    if s.answer is .Compared(.Some(c)) {
-        if c.is_conflict && s.side is .Unstaged { from = "Ours" }
-        if !c.old_path.is_empty() { return "${c.old_path} → ${s.path}" }
+    if s.answer is .Compared(c) && c.old_path is .Some(old) { return "$old → ${s.path}" }
+    match s.side {
+        .Staged => "HEAD → Index"
+        .Unstaged => if s.is_in_conflict { "Ours → Working Tree" } else { "Index → Working Tree" }
     }
-    "$from → $to"
 }
 /// What a person should know before they read the lines.
 pub fn State.notice(s: State) -> Option<str> {
     if s.side is .Staged { return .None }
     if s.has_unsaved_edits { return .Some("This file has unsaved edits. Only what is saved shows here.") }
-    if s.answer is .Compared(.Some(c)) && c.is_conflict {
+    if s.is_in_conflict {
         return .Some("This file has a conflict. It is compared with the version of the current branch.")
     }
     .None
@@ -33,37 +30,29 @@ pub fn State.notice(s: State) -> Option<str> {
 fn State.message(s: State) -> Option<Message> {
     let c = match s.answer {
         .Waiting => return .None
-        .Failed(_) => return .Some(Message {
-            symbol: .ExclamationmarkTriangle, title: "The Changes Can’t Be Shown"
-            text: "The part of Miso Text that asks git has no answer.", action: .Retry
-        })
-        .Compared(.None) => return .Some(Message {
-            symbol: .ExclamationmarkTriangle, title: "The Changes Can’t Be Shown"
-            text: "This folder is in no git repository, or git has no answer.", action: .Retry
-        })
-        .Compared(.Some(c)) => c
+        .NoGit => return .Some(failure("Git isn’t installed on this Mac."))
+        .NoRepository => return .Some(failure("This folder is in no Git repository."))
+        .Failed(reason) => return .Some(failure(match reason {
+            .TimedOut => "Git took too long to answer.", .TooLarge => "Git has too much to say about this file."
+            .Unreadable => "Git can’t read this repository or this file in it."
+            .ServerLost => "The part of Miso Text that runs Git has stopped."
+            .CannotStart(why) => "Git can’t be started: $why"
+        }))
+        .Compared(c) => c
     }
-    if c.is_conflict && s.side is .Staged {
+    if s.is_in_conflict && s.side is .Staged {
         return .Some(Message {
             symbol: .ExclamationmarkTriangle, title: "Nothing Is Staged"
             text: "The file has a conflict. It can be staged once that is resolved.", action: .OpenFile
         })
     }
     let open: MessageAction = if s.has_file() { .OpenFile } else { .None }
-    for is_old in [true, false] {
-        let version: view miso_text.shared.project.FileVersion = if is_old { c.old } else { c.new }
-        if version is .Filtered {
-            return .Some(Message {
-                symbol: .DocText, title: "The File Can’t Be Compared"
-                text: "A program such as Git LFS changes it on its way into the repository.", action: open
-            })
-        }
-        if version is .Unreadable(reason) {
-            let (title, text) = unreadable_words(reason, s.path, c)
-            return .Some(Message { symbol: .DocText, title, text, action: open })
-        }
+    let words = s.words_without_lines(c.versions.after.content, c)
+    if words is .None { words = s.words_without_lines(c.versions.before.content, c) }
+    if words is .Some((title, text)) {
+        return .Some(Message { symbol: .DocText, title: title.clone(), text: text.clone(), action: open })
     }
-    if c.is_changed { return .None }
+    if c.is_changed() { return .None }
     .Some(Message {
         symbol: .Plusminus, title: if s.side is .Staged { "No Staged Changes" } else { "No Unstaged Changes" }
         text: if s.side is .Staged { "The index has the same as the last commit." } else {
@@ -71,25 +60,29 @@ fn State.message(s: State) -> Option<Message> {
         }, action: open
     })
 }
-priv fn unreadable_words(
-    reason: miso_text.shared.project.FileError, path: str, c: miso_text.shared.project.FileComparison
-) -> (str, str) {
-    let what = if c.old is .Missing { "It is new." } else if c.new is .Missing { "It was deleted." } else {
-        "It has other bytes than before."
+priv fn failure(text: str) -> Message {
+    Message {
+        symbol: .ExclamationmarkTriangle, title: "The Changes Can’t Be Shown", text: text.clone(), action: .Retry
     }
-    match reason {
-        .Binary => (
-            if is_image(path) { "An Image Changed" } else { "A Binary File Changed" }, "$what There are no lines to compare."
-        )
-        .TooLarge => ("The File Is Too Large", "Changes in files of more than ${
-            miso_text.shared.project.MAX_COMPARED_BYTES / 1024 / 1024} MB don’t show.")
-        .NotUtf8 => ("Unknown Encoding", "Only text in UTF-8 can be compared.")
-        .NoPermission => ("No Permission", "Your account can’t read this file.")
-        .WrongKind => ("Not a File", "There is something else at this place now.")
-        .Missing | .Outside | .Changed | .SavedBeside(_) | .DiskFull | .Exists | .BadName | .NoTrash | .IntoItself
-        | .Stopped | .Busy | .ServerLost | .OutcomeUnknown | .VersionMismatch | .Other => (
-            "The Changes Can’t Be Shown", "One of the versions can’t be read."
-        )
+}
+/// Title and text for a version that has no lines to compare.
+priv fn State.words_without_lines(
+    s: State, content: miso_text.protocol.source_control.FileContent, c: Comparison
+) -> Option<(str, str)> {
+    match content {
+        .Missing | .Text(_) | .Link(_) | .Commit(_) => .None
+        .Binary => {
+            let what = if c.versions.before.content is .Missing { "It is new." } else if c.versions.after.content
+                is .Missing { "It was deleted." } else { "It isn’t text in UTF-8." }
+            let title = if is_image(s.path) { "Image" } else { "Binary File" }
+            .Some((title, "$what There are no lines to compare."))
+        }
+        .TooLarge => .Some(("The File Is Too Large", "Changes in files of more than ${
+            miso_text.protocol.source_control.MAX_VERSION_BYTES / 1024 / 1024} MB don’t show."))
+        .Filtered(name) => .Some((
+            "The File Can’t Be Compared", "The Git filter “$name” changes it on its way into the repository."
+        ))
+        .Unreadable => .Some(("The Changes Can’t Be Shown", "One of the versions can’t be read."))
     }
 }
 priv fn is_image(path: str) -> bool {

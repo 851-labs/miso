@@ -1,0 +1,296 @@
+/// Real repositories in folders of the test, with a home of their own. Nothing here uses the settings of the person.
+namespace miso_text.server.source_control
+
+priv const LIMIT_NS: u64 = 20_000_000_000
+priv struct TestRepository { top: str, root: str, git: safe_git.live.GitProgram }
+priv fn TestRepository.new(folder: str) -> TestRepository needs { std.sys.Fs, std.sys.Process } fails {
+    std.sys.IoError, safe_git.live.GitError
+} {
+    let top = std.sys.Fs.resolve(folder)?
+    let r = TestRepository {
+        root: "$top/p", top: top.clone()
+        git: safe_git.live.GitProgram {
+            paths: safe_git.live.GIT_PATHS.to_vec()
+            env: ["HOME=$top/home", "PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1"]
+        }
+    }
+    for folder in [r.root.clone(), "$top/home"] { std.sys.Fs.make_dir_all(folder)? }
+    r.git(["init", "-q", "-b", "main"])?
+    move r
+}
+priv fn TestRepository.git(r: TestRepository, args: [str]) needs { std.sys.Fs, std.sys.Process } fails {
+    safe_git.live.GitError
+} {
+    let all: Vec<str> = ["-c", "user.name=A", "-c", "user.email=a@example.com", "-c", "protocol.file.allow=always"]
+    all.append_cloned(args.to_vec())
+    let _ = r.git.change(r.root, all, timeout_ns: LIMIT_NS)?
+}
+priv fn TestRepository.write(r: TestRepository, path: str, words: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent("${r.root}/$path") ?? r.root)?
+    std.sys.Fs.write("${r.root}/$path", std.bytes.of_str(words))?
+}
+/// Makes these files the only ones.
+priv fn TestRepository.write_all(r: TestRepository, files: [(str, str)]) needs { std.sys.Fs } fails {
+    std.sys.IoError
+} {
+    let names = [e.name.clone() for e in std.sys.Fs.list(r.root)? if e.name != ".git"]
+    for name in names { std.sys.Fs.remove_tree("${r.root}/$name")? }
+    for (path, words) in files { r.write(path, words)? }
+}
+priv fn TestRepository.commit_all(r: TestRepository) needs { std.sys.Fs, std.sys.Process } fails {
+    safe_git.live.GitError
+} {
+    r.git(["add", "-A"])?
+    r.git(["commit", "-q", "--allow-empty", "-m", "first"])?
+}
+priv fn TestRepository.status(r: TestRepository, folder: str = "") -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} { miso_text.protocol.source_control.samples.describe_status(read_status(std.path.join(r.root, folder), r.git)) }
+/// Both versions in short.
+priv fn TestRepository.versions(
+    r: TestRepository, path: str, side: miso_text.protocol.source_control.Side, old_path: Option<str> = .None
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let file = miso_text.protocol.source_control.FileSide { path: path.clone(), side, old_path: old_path.clone() }
+    match read_versions(r.root, file, r.git) {
+        .Versions { versions, .. } => "${short(versions.before)} > ${short(versions.after)}"
+        _ => "refused"
+    }
+}
+priv fn short(v: miso_text.protocol.source_control.FileVersion) -> str {
+    let content = match v.content {
+        .Missing => "missing", .Text(words) => words.replace("\r", "\\r").replace("\n", "\\n"), .Binary => "binary"
+        .TooLarge => "too large", .Link(target) => "link to $target", .Commit(id) => "commit of ${id.len()}"
+        .Filtered(name) => "filter $name", .Unreadable => "unreadable"
+    }
+    if v.is_executable { "$content (runs)" } else { content }
+}
+
+@tag("live") test "git says what the mock says" {
+    provide { std.sys.Host } {
+        for c in miso_text.protocol.source_control.samples.contract_cases() {
+            let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let r = TestRepository.new(dir.path())?
+            r.write_all(c.head)?
+            r.commit_all()?
+            r.write_all(c.index)?
+            r.git(["add", "-A"])?
+            r.write_all(c.disk)?
+            std.r#test.assert_eq_str("status", r.status(), c.expected)
+        }
+    }
+}
+@tag("live") test "a repository without a commit, a folder in one, a worktree and a folder without one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.write("sub/a", "1\n")?
+        r.write("b", "2\n")?
+        r.git(["add", "sub"])?
+        assert r.status() == "main, A. sub/a, .? b" && r.status("sub") == "main, A. a, .? ../b"
+        assert r.versions("sub/a", .Staged) == "missing > 1\\n" && r.versions("b", .Unstaged) == "missing > 2\\n"
+        let inside = miso_text.protocol.source_control.FileSide { path: "../b", side: .Unstaged }
+        assert read_versions("${r.root}/sub", inside, r.git) is .Versions { versions, .. }
+            && versions.after.content == .Text("2\n")
+        let outside = miso_text.protocol.source_control.FileSide { path: "../../b", side: .Unstaged }
+        assert read_versions("${r.root}/sub", outside, r.git) is .Failed(.Unreadable)
+        r.commit_all()?
+        r.git(["worktree", "add", "-q", "-b", "other", "../w"])?
+        let w = TestRepository { root: "${r.top}/w", top: r.top.clone(), git: r.git.clone() }
+        w.write("b", "3\n")?
+        assert w.status() == "other, .M b" && w.versions("b", .Unstaged) == "2\\n > 3\\n" && r.status() == "main"
+        r.git(["checkout", "-q", "--detach"])?
+        assert r.status() == "no branch"
+        assert read_status("${r.top}/home", r.git) is .NoRepository
+        assert read_status(r.root, safe_git.live.GitProgram { paths: [], env: [] }) is .NoGit
+        std.sys.Fs.write("${r.root}/.git/HEAD", std.bytes.of_str("nonsense"))?
+        assert read_status(r.root, r.git) is .Failed(.Unreadable)
+    }
+}
+@tag("live") test "both versions of a file come from the commit, the index and the disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        for name in ["a b:c", "gone", "was", "kind", "dir/in"] { r.write(name, "one of $name\nmore\n")? }
+        r.write("*", "star\n")?
+        r.write(".gitattributes", "lines text eol=crlf\nbig filter=lfs\nfree filter=nobody\n")?
+        r.write("lines", "1\r\n2\r\n")?
+        r.write("big", "pointer\n")?
+        r.write("free", "free\n")?
+        r.commit_all()?
+        r.git(["config", "filter.lfs.clean", "touch '${r.top}/ran'; cat"])?
+        r.write("a b:c", "two\n")?
+        r.git(["add", "--", "a b:c"])?
+        r.write("a b:c", "three\n")?
+        r.git(["mv", "was", "is"])?
+        for name in ["gone", "kind", "dir/in"] { std.sys.Fs.remove("${r.root}/$name")? }
+        std.sys.Fs.symlink("a b:c", "${r.root}/kind")?
+        std.sys.Fs.write("${r.root}/data", [0xff, 1, 0])?
+        r.write("lines", "1\r\n3\r\n")?
+        r.write("big", "large\n")?
+        r.write("free", "freer\n")?
+        // What is behind a link to a folder isn't in the repository.
+        std.sys.Fs.remove_tree("${r.root}/dir")?
+        std.sys.Fs.make_dir_all("${r.top}/away")?
+        std.sys.Fs.write("${r.top}/away/in", std.bytes.of_str("secret"))?
+        std.sys.Fs.symlink("../away", "${r.root}/dir")?
+        // The commands of the test ran the filter.
+        std.sys.Fs.remove("${r.top}/ran") ?? ()
+        let first = "one of a b:c\\nmore\\n"
+        assert r.versions("a b:c", .Staged) == "$first > two\\n" && r.versions("a b:c", .Unstaged) == "two\\n > three\\n"
+        assert r.versions("gone", .Unstaged) == "one of gone\\nmore\\n > missing"
+        assert r.versions("is", .Staged, .Some("was")) == "one of was\\nmore\\n > one of was\\nmore\\n"
+        // Git finds the old path by itself.
+        assert r.versions("is", .Staged) == "one of was\\nmore\\n > one of was\\nmore\\n"
+        let renamed = miso_text.protocol.source_control.FileSide { path: "is", side: .Staged }
+        assert read_versions(r.root, renamed, r.git) is .Versions { file, .. } && file.old_path == .Some("was")
+        assert r.versions("kind", .Unstaged) == "one of kind\\nmore\\n > link to a b:c"
+        assert r.versions("data", .Unstaged) == "missing > binary"
+        assert r.versions("lines", .Unstaged) == "1\\r\\n2\\r\\n > 1\\r\\n3\\r\\n"
+        assert r.versions("big", .Unstaged) == "filter lfs > filter lfs"
+        assert r.versions("free", .Unstaged) == "free\\n > freer\\n"
+        assert r.versions("dir/in", .Unstaged) == "one of dir/in\\nmore\\n > missing"
+        assert r.versions("*", .Unstaged) == "star\\n > star\\n"
+        r.write("long", "a".repeat(miso_text.protocol.source_control.MAX_VERSION_BYTES + 1))?
+        assert r.versions("long", .Unstaged) == "missing > too large"
+        let _ = std.sys.Process.run(chmod("+x", "${r.root}/free"))?
+        assert r.versions("free", .Unstaged) == "free\\n > freer\\n (runs)"
+        assert !std.sys.Fs.exists("${r.top}/ran")?
+    }
+}
+priv fn chmod(how: str, path: str) -> std.sys.Command {
+    let c = std.sys.command("/bin/chmod")
+    c.args = [how.clone(), path.clone()]
+    c
+}
+@tag("live") test "a file in conflict has the version of the branch here, and one submodule is one row" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.write("a", "1\n")?
+        r.write("b", "1\n")?
+        r.commit_all()?
+        r.git(["clone", "-q", ".", "../lib"])?
+        r.git(["submodule", "--quiet", "add", "../lib", "lib"])?
+        assert r.status() == "main, A. .gitmodules, A. lib" && r.versions("lib", .Staged) == "missing > commit of 40"
+        r.commit_all()?
+        // Git keeps which commit it has, and not what is changed in it.
+        r.write("lib/a", "2\n")?
+        assert r.status() == "main"
+        r.git(["-C", "lib", "commit", "-qam", "second"])?
+        assert r.status() == "main, .M lib" && r.versions("lib", .Unstaged) == "commit of 40 > commit of 40"
+        r.git(["add", "lib"])?
+        r.git(["commit", "-qm", "lib"])?
+        r.git(["checkout", "-qb", "other"])?
+        r.write("a", "2\n")?
+        r.git(["rm", "-q", "b"])?
+        r.git(["commit", "-qam", "second"])?
+        r.git(["checkout", "-q", "main"])?
+        r.write("a", "3\n")?
+        r.write("b", "3\n")?
+        r.git(["commit", "-qam", "third"])?
+        r.git(["merge", "-q", "other"]) ?? ()
+        assert r.status() == "main, Conflict.BothModified a, Conflict.DeletedByThem b"
+        assert r.versions("a", .Unstaged).starts_with("3\\n > <<<<<<< HEAD\\n3\\n")
+        r.git(["init", "-q", "own"])?
+        r.write("own/x", "1\n")?
+        assert r.status().ends_with(", .? own")
+    }
+}
+@tag("live") test "reading runs nothing that a repository names, and leaves its index alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        for name in ["a", "b", "c"] { r.write(name, "one\n")? }
+        r.commit_all()?
+        let ran = "${r.top}/ran"
+        std.sys.Fs.make_dir_all(ran)?
+        for key in [
+            "core.fsmonitor", "filter.evil.clean", "filter.evil.smudge", "filter.server.process", "diff.external"
+            "diff.evil.command", "diff.evil.textconv", "core.pager", "core.sshCommand", "core.alternateRefsCommand"
+            "credential.helper", "core.editor", "core.askPass", "gpg.program"
+        ] { r.git(["config", key.clone(), "touch '$ran/$key'; cat"])? }
+        for (key, value) in [
+            ("filter.evil.required", "true"), ("core.hooksPath", "hooks"), ("status.submoduleSummary", "true")
+            ("remote.origin.url", "ext::touch '$ran/remote'"), ("remote.origin.promisor", "true")
+            ("extensions.partialClone", "origin")
+        ] { r.git(["config", key.clone(), value.clone()])? }
+        for hook in ["post-index-change", "pre-commit", "reference-transaction", "post-checkout"] {
+            r.write("hooks/$hook", "#!/bin/sh\ntouch '$ran/$hook'\n")?
+            let _ = std.sys.Process.run(chmod("+x", "${r.root}/hooks/$hook"))?
+        }
+        r.write(".gitattributes", "a filter=evil diff=evil\nb filter=server\n")?
+        for name in ["a", "b", "c"] { r.write(name, "two\n")? }
+        for name in std.sys.Fs.list(ran)? { std.sys.Fs.remove("$ran/${name.name}")? }
+        let index = "${r.root}/.git/index"
+        let before = std.sys.Fs.read(index)?
+        // So git would like to write what it finds out.
+        r.write("c", "one\n")?
+        assert r.status().starts_with("main, .M a, .M b, .? .gitattributes, .? hooks/")
+        assert r.versions("a", .Unstaged) == "filter evil > filter evil"
+        assert r.versions("c", .Staged) == "one\\n > one\\n" && r.versions("c", .Unstaged) == "one\\n > one\\n"
+        assert std.sys.Fs.list(ran)?.is_empty() && std.sys.Fs.read(index)? == before
+        assert !std.sys.Fs.exists("$index.lock")?
+        // They would run without that.
+        r.git(["status"])?
+        assert !std.sys.Fs.list(ran)?.is_empty()
+    }
+}
+
+priv fn wait_for(
+    request_id: core.RequestId
+) -> miso_text.protocol.source_control.Event needs {
+    miso_text.protocol.source_control.RepositoryInbox, worker.WakeSignal
+} {
+    loop {
+        for r in miso_text.protocol.source_control.RepositoryInbox.take_responses() {
+            if r.request_id == request_id { return r.event.clone() }
+        }
+        worker.WakeSignal.wait()
+    }
+}
+priv fn wait_for_file(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    while !(std.sys.Fs.exists(path) ?? false) { std.sys.Clock.sleep(std.time.millis(10)) }
+}
+@tag("live") test "a newer status ends the git of the one before, and files don't wait for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.write("a", "1\n")?
+        // It takes its time with a status in the folder "slow".
+        std.sys.Fs.make_dir_all("${r.root}/slow")?
+        let real = safe_git.live.find_git(safe_git.live.GIT_PATHS) ?? ""
+        let script = "${r.top}/git"
+        std.sys.Fs.write(script, std.bytes.of_str(
+            "#!/bin/sh\nif [ \"$$1\" = rev-parse ] && [ \"$${PWD##*/}\" = slow ]; then echo $$$$ > '${r.top}/id'; exec sleep 60; fi\nexec '$real' \"$$@\"\n"
+        ))?
+        let _ = std.sys.Process.run(chmod("+x", script))?
+        let git = safe_git.live.GitProgram { paths: [script], env: r.git.env.clone() }
+        let (client_end, worker_end) = miso_text.client.connection.source_control.open_channel()
+        let held = std.sync.Mutex.new(miso_text.client.connection.source_control.RepositoryClient.new(client_end))
+        let from_ns = std.sys.Clock.now()
+        let (versions, status) = scope {
+            let serving = fork { run_worker(worker_end, git) }
+            defer std.tasks.Task.cancel(move serving)
+            provide { miso_text.client.connection.source_control.Repository(held) } {
+                let _ = miso_text.protocol.source_control.RepositoryReader.read_status("${r.root}/slow")
+                wait_for_file("${r.top}/id")
+                let file = miso_text.protocol.source_control.FileSide { path: "a", side: .Unstaged }
+                let versions = wait_for(miso_text.protocol.source_control.RepositoryReader.read_versions(r.root, file))
+                (versions, wait_for(miso_text.protocol.source_control.RepositoryReader.read_status(r.root)))
+            }
+        }
+        client_end.close(move worker_end)
+        let _ = std.sync.Mutex.into_inner(move held)
+        assert versions is .Versions { versions: v, .. } && v.after.content == .Text("1\n")
+        assert miso_text.protocol.source_control.samples.describe_status(status) == "main, .? a"
+        assert std.sys.Clock.now() - from_ns < LIMIT_NS
+        let id = std.num.parse_u64(std.text.trim(std.sys.Fs.read_text("${r.top}/id")?))?
+        assert (try std.sys.Process.kill(id, 0)) is .Err(_)
+    }
+}
