@@ -69,18 +69,43 @@ static bool may_be_shortcut(NSEvent *e) {
     return named == 0 && (flags & NSEventModifierFlagFunction) != 0;
 }
 
+static const NSEventModifierFlags kChordFlags = NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption
+    | NSEventModifierFlagControl;
+
 // Cmd+Z, X, C, V and A belong to the text that Metal draws, so the Edit menu doesn't get to see them. One that the
 // person gave another shortcut in System Settings no longer has its own.
 static bool is_editing_chord(NSEvent *e) {
-    NSEventModifierFlags all = NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption
-        | NSEventModifierFlagControl;
     for (NSMenuItem *item in g_edit_menu.itemArray) {
         if (!is_editing_item(item) || item.userKeyEquivalent.length > 0) continue;
-        if (first_scalar(item.keyEquivalent) == chord_key(e) && item.keyEquivalentModifierMask == (e.modifierFlags & all)) {
+        if (first_scalar(item.keyEquivalent) == chord_key(e) && item.keyEquivalentModifierMask == (e.modifierFlags & kChordFlags)) {
             return true;
         }
     }
     return false;
+}
+
+// The app's own item for a key that is held, if it may run now. One that the person gave another shortcut is AppKit's to find.
+static NSMenuItem *item_for_repeat(NSMenu *menu, NSEvent *e, uint32_t key) {
+    for (NSMenuItem *item in menu.itemArray) {
+        NSMenuItem *inside = item.submenu ? item_for_repeat(item.submenu, e, key) : nil;
+        if (inside) return inside;
+        if (item.action == @selector(choose:) && item.userKeyEquivalent.length == 0 && first_scalar(item.keyEquivalent) == key
+            && item.keyEquivalentModifierMask == (e.modifierFlags & kChordFlags) && [item.target validateMenuItem:item]) return item;
+    }
+    return nil;
+}
+
+// A shortcut with Command that AppKit takes longer over than the app may go without a frame.
+static const uint64_t kSlowKeyNs = 16000000uLL;
+static NSEvent *g_slow_key;
+
+// Whether the same held key already waits again after one that AppKit was slow with. The steps would pile up and go on
+// after the release.
+static bool is_stale_repeat(NSEvent *e) {
+    if (!e.isARepeat || !g_slow_key || g_slow_key.keyCode != e.keyCode) return false;
+    NSEvent *next = [NSApp nextEventMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp untilDate:[NSDate distantPast]
+                                          inMode:NSDefaultRunLoopMode dequeue:NO];
+    return next && next.keyCode == e.keyCode;
 }
 
 // Offers a key to the menu bar and to the system's own shortcuts, such as Cmd+` for the next window. AppKit does
@@ -91,6 +116,9 @@ static bool menu_takes_key(NSEvent *e, bool skip_close_key, bool alone) {
     if (is_editing_chord(e)) return false;
     bool command = (e.modifierFlags & NSEventModifierFlagCommand) != 0;
     if (skip_close_key && command && event_is_close_key(e)) return false;
+    // AppKit lights the menu for 50 ms each time and waits for that, longer than a held key takes to come again.
+    NSMenuItem *again = e.isARepeat ? item_for_repeat(NSApp.mainMenu, e, chord_key(e)) : nil;
+    if (again) return [NSApp sendAction:again.action to:again.target from:again];
     if (!alone || ![e.window.firstResponder isKindOfClass:UiMetalView.class]) {
         return [NSApp.mainMenu performKeyEquivalent:e];
     }

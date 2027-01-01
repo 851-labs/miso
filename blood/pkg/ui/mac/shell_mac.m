@@ -3603,9 +3603,11 @@ static uint64_t blood_ui_poll_impl(
             : [NSDate dateWithTimeIntervalSinceNow:(double)pump_ms / 1000.0];
 
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+        uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), before = began;
         while (e) {
             NSEventType t = e.type;
-            if (t != NSEventTypeApplicationDefined) {
+            bool stale = t == NSEventTypeKeyDown && is_stale_repeat(e);
+            if (t != NSEventTypeApplicationDefined && !stale) {
                 uint64_t dst_handle = 0uLL;
                 MacShell *dst __attribute__((cleanup(shell_borrow_cleanup))) =
                     borrow_shell_for_nswindow(e.window, &dst_handle);
@@ -3898,6 +3900,13 @@ static uint64_t blood_ui_poll_impl(
                 }
                 if (is_mouse_place(t)) cursor_follow(dst_handle, e);
             }
+            uint64_t after = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (t == NSEventTypeKeyDown && !stale) {
+                g_slow_key = after - before > kSlowKeyNs && (e.modifierFlags & NSEventModifierFlagCommand) != 0 ? e : nil;
+            }
+            // Events that take long and keep coming, such as a held shortcut, would leave the app no time to draw.
+            if (after - began > kSlowKeyNs) break;
+            before = after;
             e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
         }
         [NSApp updateWindows];
