@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when Miso Code had too much to do for a moment, or something was too long to send, the message box said “The agents can’t be reached” and kept saying so, although they could be. Now it says what was wrong, until you type.
 - xAI’s Grok is a harness now, in version 1 and 2. Install its command line program `grok` and sign in there with `grok login`, and it is in the model picker with its models and efforts. Chats can be stopped, rewound, forked and continued, and take messages while Grok works. Its subagents have their tab in the inspector, and its commands in the background go on after Stop and can be stopped one by one. “Updates” in the settings covers it too, and never goes from version 1 to 2 by itself. Until you trust a folder in Grok, it leaves out the instructions, skills and hooks there, and the chat says so.
 - Miso Code starts the way you left it, also after an update or a crash: with the chat that was open and where you were in it, or a new chat with the folder that you chose, the sidebar with its folded groups, and the inspector with its width and its tabs. Terminals that still run have their tabs again, and a page of the browser loads once you look at it. What is gone by then, such as a deleted chat or file, is left out.
 - OpenCode’s chats say “Deleted notes.txt” for a file that it deleted with a patch, where they said “Edited”. A patch for one file shows its name from the start, also when it fails; before, that was only “Edit a file”.
