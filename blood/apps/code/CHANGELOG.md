@@ -4,6 +4,9 @@
 
 - When a turn fails, the chat shows all of the reason and of what you can do about it, where a long one was cut off after a line. So do the chats of subagents, and long notes among the steps of a turn. Only what goes on for more than eight lines ends there; point at it to read the rest.
 - “Retry” is there once under a turn that failed, and not where it would only fail again. While a harness waits for its update, “Cancel” isn’t the blue button any more, and a subagent that was stopped has no warning sign.
+- Fixed: the server of Miso Code could stay after you closed the last window, if you had tested, added, changed or removed an ACP agent in the settings, and a newer version of the app couldn’t replace it. Now it goes as it should.
+- Fixed: “Close Others” in the menu of a tab that closed by itself while the menu was open, such as a terminal whose shell ended, closed all other tabs and left the inspector empty. Now it does nothing.
+- Fixed: an update of a harness that waits says what for also when that is a chat that you stopped and whose agent still has to end, or one that is being made ready for your message. Before, it only said “once its chats are done”.
 - Fixed: a subagent that works in the background, over the composer, had no ring when Tab went to it. Now you see where the keyboard is.
 - Fixed: with the keyboard on a video over the whole window, nothing showed that the video itself had it. Now it has a focus ring, which goes and comes back with the controls.
 - Fixed: while an agent wrote a heading, VoiceOver could come to one without words. Now it finds the heading once it has some.

@@ -16,7 +16,7 @@ It has no server of its own: it lists folders with `ProjectReader`, as the explo
 
 ## Work on it
 
-```
+```sh
 ./b text --samples                         # the app with a made-up project
 ./b test apps/text/features/breadcrumbs    # without a window
 ./b test apps/text/client/tests/breadcrumbs_tests.blood   # in the whole window

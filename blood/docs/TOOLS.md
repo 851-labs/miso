@@ -4,7 +4,7 @@
 
 ```sh
 ./b check                    # type-check everything, with the tests and as an app is built
-./b test pkg/disk            # the tests of a package, a folder or a file; without a path all of them. --live, --all: see below
+./b test pkg/fs/disk            # the tests of a package, a folder or a file; without a path all of them. --live, --all: see below
 ./b crash-trials             # end the servers and the apps in the middle of their work, and look for losses
 ./b lint                     # what the compiler advises
 ./b map apps/text --deps     # what is in a package, and who uses whom
@@ -29,15 +29,15 @@ sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
 
-`./b test pkg/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `disk.MacWatchCalls(.Polling)`, which looks by itself.
+`./b test pkg/fs/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `fs.disk.MacWatchCalls(.Polling)`, which looks by itself.
 
-`./b test` leaves out the tests with `@tag("live")`, which use real files, processes, windows or clocks, see “Live tests” in [STRUCTURE.md](STRUCTURE.md). `./b test pkg/disk --live` runs only those, and `--all` both. The check before a push runs live tests only for the folders in `scripts/live-before-push.txt`, whose code deletes, moves or overwrites a person’s files. All of them run before a stable release, and those of the app before a snapshot. So run the ones of what you changed by hand.
+`./b test` leaves out the tests with `@tag("live")`, which use real files, processes, windows or clocks, see “Live tests” in [STRUCTURE.md](STRUCTURE.md). `./b test pkg/fs/disk --live` runs only those, and `--all` both. The check before a push runs live tests only for the folders in `scripts/live-before-push.txt`, whose code deletes, moves or overwrites a person’s files. All of them run before a stable release, and those of the app before a snapshot. So run the ones of what you changed by hand.
 
 `./b test` runs all tests as groups side by side, see `tools/test_all`. Each group has a store of its own, so its first run compiles everything. After a change, test what you touched and leave this for the end.
 
-`./b test pkg/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
+`./b test pkg/fs/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
 
-`./b test pkg/disk` runs only the tests in that folder, by their namespace. `./b test pkg/disk --callers` adds those of the code that calls it, such as Miso Text, for minutes: Blood does that by itself for code with tests in the same file. With `-k`, `--exact` or the name of a function, `./b test` leaves everything as Blood has it.
+`./b test pkg/fs/disk` runs only the tests in that folder, by their namespace. `./b test pkg/fs/disk --callers` adds those of the code that calls it, such as Miso Text, for minutes: Blood does that by itself for code with tests in the same file. With `-k`, `--exact` or the name of a function, `./b test` leaves everything as Blood has it.
 
 A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Blood keeps the verdicts for the path of a checkout, so a new worktree has none. That is why tests run in test folders, see below. What does run in a worktree, such as live tests and builds of apps, is in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for each worktree, and at most 60 GB for all, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Any command of `./b` there deletes the stores of worktrees that are gone.
 
@@ -47,6 +47,17 @@ A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` an
 
 `./b style` checks the rules at the start of `tools/style/main.blood`: long lines, open names, who uses whom, whether what these documents name exists, and more. `--text` leaves out the few that need the compiler, and takes a second. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. It keeps what the compiler said in `build/compiler-answers` until some code changes, so a second run takes a second or two. `./b test tools/style` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example in `tools/style/bad_tests.blood`, and something close to it that is fine in `tools/style/good_tests.blood`. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
 
+## While you work on a part
+
+```sh
+./b check                                          # after each change
+./b test apps/text/features/search                 # all of a feature: its client, its server and what they share
+./b test apps/code/client/queue                    # a part of an app that is no feature
+./b test apps/text/client/tests/search_tests.blood  # how it goes on in the whole window, once before you ship
+```
+
+The folder of a feature is the one command for it, and its README names the files of its window tests. Those are apart because they cost more: before the first one runs, Blood builds the code of the whole window again, some seconds also for a single test, and nearly all of them run each time. So ask for a decision in a test without a window, beside the code, and keep one in the window for how it is wired. When such a test is slow, `--slowest 10` names it. It is mostly waiting: `TestWindow.skip_ms` lets time go by in large steps where no test looks at the motion.
+
 ## Test folders
 
 In a checkout with several worktrees, `./b check`, `./b style`, `./b check-push` and ordinary tests don’t run in the worktree but in a few checkouts that all of them share, the test folders in `~/Library/Caches/miso-tests`. They stay where they are, so what one worktree has compiled and tested is there for the next, also for a new one. The check before a push uses them too. The program is `tools/test_folders`.
@@ -55,7 +66,7 @@ A run takes a snapshot of the worktree as it is, also with what isn’t committe
 
 A machine takes one run for every 5 cores and 12 GB of memory. The tests of everything, of `apps`, `pkg` or `tools` as a whole, with `--callers`, or of more than four apps and packages wait until they have it alone. When all folders are busy, a run waits: warm that is shorter than to begin with nothing in the worktree. The stores of the test folders take at most 80 GB.
 
-These stay in the worktree: live tests, also those of `--all`, `--tag`, `--update`, `./b style --shrink`, `MISO_REPLAY`, every option of Blood that `tools/test_folders/run_plan.blood` doesn’t name, and all other commands. `MISO_IN_PLACE=1 ./b test pkg/disk` keeps any run there.
+These stay in the worktree: live tests, also those of `--all`, `--tag`, `--update`, `./b style --shrink`, `MISO_REPLAY`, every option of Blood that `tools/test_folders/run_plan.blood` doesn’t name, and all other commands. `MISO_IN_PLACE=1 ./b test pkg/fs/disk` keeps any run there.
 
 **On another Mac.** With this setting the test folders of another Mac are used, in `~/miso-tests` there. `ssh` has to reach it without a question, and it needs git, a network and nothing of Miso: it gets the snapshot and the program, and installs Blood by itself. The setting is only in your checkout, for all its worktrees.
 
@@ -71,11 +82,11 @@ Main takes only pull requests. `./b ship` makes one of the commits of your workt
 
 GitHub runs no checks. The hook `.githooks/pre-push` runs them here before every push: `./b check-push` with the tests in the folders of the changed files. That is `./b style --text`, `./b check`, and then `./b style` beside the tests, all in one test folder, because there the later ones find what the first has compiled. What fails first ends it. A change of more than 40 files runs no tests, so run those of its packages first. Any command of `./b` tells git where the hook is.
 
-Main can move on while you work. Don’t rebase and don’t test again for that: only a change of the same lines stops a merge, and then `./b ship` says what to do. Lines that two add to the same changelog are no conflict. What git can’t see, such as a call of a function that somebody renamed, shows when `./b ship` checks main after the merge. Whoever sees that main is broken corrects it at once.
+Main can move on while you work. Don’t rebase and don’t test again for that: `./b ship` first merges main into your worktree, so that it checks what main will be. Only a change of the same lines stops it, and then it says at once what to do. Lines that two add to the same changelog are no conflict. When main moves on during the checks, `./b ship` checks the types of main again after the merge, because git can’t see everything, such as a call of a function that somebody renamed. Whoever sees that main is broken corrects it at once.
 
 ## Tools of the repository
 
-A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.sh NAME` builds it when its code is newer than its program, and runs it. `tools/common` has what they share.
+A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.sh NAME` builds it when this Mac has no program of the same code yet, and runs it. All checkouts with the same cache share the programs, so a test folder that gets the files of another worktree builds none again. `tools/common` has what they share.
 
 ### A made-up model
 
