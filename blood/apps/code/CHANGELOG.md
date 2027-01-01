@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A small ring beside the send button shows how full the context of the model is. Point at it for the numbers, such as “84K of 200K tokens”. Click it for “Compact”: the agent then sums up the chat and goes on with the summary. You can also write `/compact` yourself, with any of Claude Code, Codex, OpenCode, Antigravity and Grok. The ring shows once the harness has said how full it is, and with other ACP agents it has no “Compact”.
+- When a chat is too long for the model, the chat offers “Compact”, which sums it up and then sends your message again.
+- Chats with Grok and Antigravity say when the agent sums up the chat, as the others did already.
 - Fixed: “Retry” beside “Sign In” or “Choose Model” under a turn that failed did nothing. Now it sends the message again.
 - The to-do list of an agent shows while it works: under the chat, with what is done, what it is at and what comes next. Once the turn is over, you find it among the work of that turn. It works with Claude Code, Codex, Antigravity, Grok and other ACP agents, for subagents too. Claude Code and Codex had theirs turned off for newer models, and Miso Code turns it on for its own chats. OpenCode has one only if you turned it on there.
 - Chats with Codex show what it thinks about: while it thinks, the line under the chat says that in the place of “Thinking”, such as “Checking the layout”. Afterwards it is a quiet line among the steps and folds away with them, and it opens if Codex said more. Codex often says nothing, and then nothing shows.
