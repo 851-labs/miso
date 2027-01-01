@@ -307,7 +307,7 @@ static inline uint64_t ui_clamp_scale_milli(uint64_t scale_milli, bool is_panel)
 #define UI_CAP_QUAD_FROST        (1uLL << 18)
 #endif
 
-// Prototype contracts for ui_host_abi_gen.h (61 WindowHost functions + Blood-side callback
+// Prototype contracts for ui_host_abi_gen.h (WindowHost functions and the Blood-side callback
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
 // their UI_CAP_* bit is unset):
 // - blood_ui_now_ns: returns monotonic host nanoseconds on the same clock domain as HostEvent.t_ns
