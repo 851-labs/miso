@@ -1,0 +1,87 @@
+/// How a message gets back to its draft after refusal, queue editing, disconnection, deletion or shutdown.
+namespace miso_code.client
+
+fn State.on_refused(mut s: State, request_id: core.RequestId, move reason: str) {
+    // The person can be in another chat by now.
+    if s.queue.on_request_answered(request_id) is .Some(chat) && s.open_chat != .Some(chat) { return }
+    match s.sending.pending.on_refused(request_id) {
+        .None => {}
+        .Send(m) => {
+            s.return_pending_message(m, .Failed("Your message wasn’t sent. $reason"))
+            return
+        }
+        .Edit { chat, lost } => {
+            if lost is .Some(m) { s.return_pending_message(m, .Failed(LOST_TEXT)) }
+            else if s.open_chat == .Some(chat) && s.notice.is_empty() { s.show_error(reason) }
+            return
+        }
+    }
+    if s.sending.fork_request_id == .Some(request_id) {
+        s.sending.fork_request_id = .None
+        s.show_error(reason)
+    } else if s.sending.new_chat_message is .Some(sent) && sent.request_id == request_id {
+        s.sending.new_chat_message = .None
+        s.drafts.on_start_refused()
+        s.show_error(reason)
+        s.sending.checkout_progress = chat.new_chat.CheckoutProgress {}
+        s.new_chat.refresh_branches()
+    } else if s.notice.is_empty() {
+        // Nobody waits for the answer, so what is said already may matter more.
+        s.show_error(reason)
+    }
+}
+priv const LOST_TEXT: str =
+    "Miso Code lost its server. Your message may have arrived: look at the chat before you send it again."
+const CHAT_DELETED_TEXT: str = "The chat was deleted, so your message is in New Chat now."
+/// Only taking a message out of the queue puts it ahead of earlier returns.
+priv enum ReturnReason { QueueEdit, Unconfirmed, Failed(str) }
+
+/// Restore the text even when its chat isn't visible. A background chat keeps its errors to itself.
+priv fn State.return_message(
+    mut s: State, chat: miso_code.protocol.chats.ChatId, message: miso_code.protocol.chats.Message
+    reason: ReturnReason
+) -> bool {
+    let is_deleted = !s.server_data.chats().any({ c => c.id == chat })
+    let draft_id = if is_deleted { "" } else { chat.text.clone() }
+    let is_shown = s.drafts.return_message(draft_id, message, reason is .QueueEdit)
+    if is_shown { s.sending.animated_message = .None }
+    match reason {
+        .QueueEdit | .Unconfirmed => if is_deleted { s.show_info(CHAT_DELETED_TEXT.clone()) }
+        .Failed(notice) => if is_shown {
+            s.show_error(notice.clone())
+        } else if is_deleted { s.show_error("$notice It is in New Chat now.") }
+    }
+    is_shown
+}
+/// Whoever wanted to edit it can go on, even if the server lost the request.
+priv fn State.return_pending_message(
+    mut s: State, m: chat.messages.pending_messages.PendingMessage, reason: ReturnReason
+) {
+    if s.return_message(m.chat, m.message, reason) && m.is_edited { s.next_focus = .Some(.Composer) }
+}
+fn State.on_message_returned(
+    mut s: State, request_id: core.RequestId, chat: miso_code.protocol.chats.ChatId
+    message: miso_code.protocol.chats.Message
+) {
+    s.sending.pending.on_returned(request_id)
+    if s.return_message(chat, message, .QueueEdit) { s.next_focus = .Some(.Composer) }
+}
+/// Move drafts before adding messages still in flight, so they end up in the same New Chat draft.
+fn State.recover_deleted_chats(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let has_moved = cmds.scope({ (move m: chat.messages.drafts.Msg) -> Msg => .Drafts(move m) }) { mut c =>
+        s.drafts.remove_deleted(s.server_data.chats().view_of(), mut c)
+    }
+    for m in s.sending.pending.take_deleted(s.server_data.chats().view_of()) {
+        s.return_pending_message(m, .Unconfirmed)
+    }
+    if has_moved { s.show_info(CHAT_DELETED_TEXT.clone()) }
+}
+/// The app ends before the server has said that it has these, so their drafts have them at the next start.
+pub fn State.return_unconfirmed_messages(mut s: State) {
+    for m in s.sending.pending.take_all() { s.return_pending_message(m, .Unconfirmed) }
+}
+/// Nobody answers these requests any more.
+fn State.on_requests_lost(mut s: State, request_ids: [core.RequestId]) {
+    s.queue.on_requests_lost(request_ids)
+    for m in s.sending.pending.on_lost(request_ids) { s.return_pending_message(m, .Failed(LOST_TEXT)) }
+}
