@@ -1,0 +1,1 @@
+- Miso Code skips images larger than 128 MB that an agent sends directly in a chat.
