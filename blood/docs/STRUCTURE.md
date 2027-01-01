@@ -62,7 +62,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | How a video is shown and controlled, and what plays it | `pkg/video` and its AVFoundation player in `pkg/video/avfoundation` |
 | A chart, a sparkline, or the strip of bars in the frame HUD | `pkg/charts` |
 | The code editor, and its Vim mode | [`editor.State`](../pkg/editor/state.blood), [editing](../pkg/editor/editing/), [search](../pkg/editor/search/), [layout](../pkg/editor/layout/) and [Vim](../pkg/editor/vim/) |
-| The view of changes in files, and patches | `pkg/diff` draws the lines and works with patches. `pkg/diff/compare` tracks changed lines and computes edits for the editor. |
+| The view of changes in files, and patches | [File updates](../pkg/diff/files/), [row layout](../pkg/diff/layout/) and [patches](../pkg/diff/patch/) belong to `pkg/diff`. [Comparison](../pkg/diff/compare/) also serves the editor. |
 | Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, which also has the colors of code, and `pkg/kit/gutter.blood` |
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the number that ties an answer to its request |
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/dev_tools/start.blood` |
@@ -363,6 +363,7 @@ A folder in a package uses only those after it in this table. `files` are those 
 | `apps/pixelbook` | files, `window`, `page`, `sections`, `parts` |
 | `pkg/charts` | files |
 | `pkg/text` | `markdown`, files, `code` |
+| `pkg/diff` | files |
 | `pkg/editor` | `vim`, files |
 | `pkg/markdown` | files |
 | `pkg/terminal` | files |
