@@ -15,6 +15,7 @@
 - A commit no longer leaves out edits that you haven’t saved without a word: “Commit” and “Stage” name such files first, and “Save All and Commit” saves them and takes them along. If one can’t be saved, nothing is committed and the message stays.
 - Push commits with the count “↑” in the status bar, and publish a branch that the remote doesn’t have yet. Once everything is committed, the button in “Source Control” does the same. “Push Commits” is also in the menu File.
 - Switch branches: a click on the branch in the status bar, or “Switch Branch…” in the menu File, lists the branches with the newest commits first, then those of the remote. Type to find one, or a new name to create it. “Create Branch From…”, “Rename Branch…” and “Delete Branch…” are in the panel that finds commands. A switch that would overwrite your changes doesn’t happen and names the files, and a branch with commits that aren’t merged is only deleted after a question.
+- “Fetch” in the menu beside Commit, and in the panel that finds commands, gets the commits of the remotes without changing your files. With the new setting “Fetch Automatically”, Miso Text also does that when you come back to its window, at most every five minutes. It is off at first, and skips repositories whose own settings run programs for it.
 - Where the sidebar is too narrow for the name of a tab, the tabs over it are only symbols.
 - Fixed: an image that is damaged after its first bytes stayed an empty page. Now it says “Damaged Image”.
 
