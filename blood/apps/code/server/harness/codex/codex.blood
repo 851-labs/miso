@@ -11,8 +11,6 @@ pub fn launch(has_extras: bool) -> miso_code.server.harness.io.LaunchOptions {
     if !has_extras { args.append_cloned(NO_EXTRAS_ARGS.to_vec()) }
     miso_code.server.harness.io.LaunchOptions { args, first_input: greeting() }
 }
-/// How Codex deletes a session of its own for good.
-pub fn delete_session_args(id: str) -> Vec<str> { ["delete", "--force", id.clone()] }
 priv fn greeting() -> str {
     let version = std.json.encode(miso_code.shared.conversation.APP_VERSION)
     let who = "\"clientInfo\":{\"name\":\"miso_code\",\"title\":\"Miso Code\",\"version\":$version}"
@@ -58,6 +56,8 @@ pub struct Adapter {
     priv is_turn_requested: bool = false
     /// Turns of the thread that ended before that answer, by their names. One of them may be ours.
     priv early_ends: Vec<(str, miso_code.server.harness.io.HarnessOutput)> = []
+    priv retries: Retries = Retries {}
+    priv is_subagent: bool = false
     /// The parts of the message, as JSON.
     priv input_json: str
 }
@@ -103,7 +103,10 @@ pub fn turn_input(request: miso_code.server.harness.io.TurnRequest) -> str {
     "{\"id\":${t.request_id(CONFIG_REQUEST_ID)},\"method\":\"config/read\",\"params\":{\"cwd\":$folder}}\n"
 }
 /// Only hears what this thread does.
-fn Adapter.follow_thread(mut t: Adapter, thread: str) { t.thread_id = thread.clone() }
+fn Adapter.follow_thread(mut t: Adapter, thread: str) {
+    t.thread_id = thread.clone()
+    t.is_subagent = true
+}
 /// This still goes on from earlier turns.
 pub fn Adapter.watch_background(
     mut t: Adapter, session: str, tasks: Vec<miso_code.shared.conversation.BackgroundTask>
@@ -146,16 +149,18 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
     )
     if !turn.is_empty() && !t.turn_id.is_empty() && turn != t.turn_id { return w }
     match method {
-        "item/agentMessage/delta" => w.add_event(
-            .Delta {
-                id: miso_code.server.harness.io.text_at(params, "itemId")
-                more: miso_code.server.harness.io.text_at(params, "delta")
-            }
-        )
-        "item/started" => if params.get("item") is .Some(item) { add_item(item, false, mut w) }
-        "item/completed" => if params.get("item") is .Some(item) { add_item(item, true, mut w) }
+        "item/agentMessage/delta" => {
+            t.retries.on_answer(mut w)
+            let more = miso_code.server.harness.io.text_at(params, "delta")
+            t.retries.add_delta(miso_code.server.harness.io.text_at(params, "itemId"), more, mut w)
+        }
+        "item/started" | "item/completed" => if params.get("item") is .Some(item) {
+            t.retries.on_answer(mut w)
+            t.add_item(item, method == "item/completed", mut w)
+        }
+        "error" => if miso_code.server.harness.io.bool_at(params, "willRetry") { t.retries.on_retry(mut w) }
         "turn/completed" => {
-            let end = turn_end(params)
+            let end = turn_end(params, t.is_subagent)
             if t.is_turn_requested && t.turn_id.is_empty() && !turn.is_empty() {
                 t.early_ends.push((turn, move end))
             } else { add_turn_end(end, mut w) }
@@ -172,9 +177,11 @@ priv fn add_turn_end(
     w.events.append_cloned(end.events)
 }
 /// What the end of a turn comes to. Nothing goes on from a turn that has no end.
-priv fn turn_end(params: std.json.DocNode) -> miso_code.server.harness.io.HarnessOutput {
+priv fn turn_end(params: std.json.DocNode, is_subagent: bool) -> miso_code.server.harness.io.HarnessOutput {
     let event: miso_code.shared.conversation.Event = match miso_code.server.harness.io.text_at(params, "turn/status") {
-        "completed" => .Finished, "interrupted" => .Failed("Codex was interrupted.")
+        "completed" => .Finished, "interrupted" => {
+            .Failed(if is_subagent { "The subagent was stopped." } else { "Codex was interrupted." })
+        }
         _ => {
             let reason = miso_code.server.harness.io.text_at(params, "turn/error/message")
             if version_refusal(reason) is .Some(refusal) { .HarnessTooOld { refusal, text: reason } } else {
@@ -216,6 +223,8 @@ priv fn Adapter.thread_request(t: Adapter) -> str {
     let which = "\"threadId\":${std.json.encode(t.session)}$last,\"excludeTurns\":true"
     "{\"id\":$id,\"method\":\"$what\",\"params\":{$which,$how}}\n"
 }
+/// What Codex says of a thread that another program has open.
+priv const ACTIVE_WRITER: str = "already has an active writer"
 priv const OPEN_ELSEWHERE_TEXT: str =
     "This chat is open in another app, such as ChatGPT. Quit that app, then send your message again."
 /// Each answer brings the next question: first the thread, then the turn.
@@ -243,7 +252,7 @@ priv fn Adapter.read_response(mut t: Adapter, n: std.json.DocNode, mut w: miso_c
     } else if miso_code.server.harness.io.has_value(n, "error") {
         let reason = miso_code.server.harness.io.or_else(error_text, "Codex refused the turn.")
         // Codex lets one program at a time write to a chat, and the ChatGPT app keeps those that it showed.
-        w.is_session_open_elsewhere = reason.contains("already has an active writer")
+        w.is_session_open_elsewhere = reason.contains(ACTIVE_WRITER)
         if w.is_session_open_elsewhere { reason = OPEN_ELSEWHERE_TEXT }
         return w.add_event(.Failed(reason))
     }
@@ -280,114 +289,5 @@ priv fn reply_to_request(method: str, id: str) -> str {
             "{\"id\":$id,\"result\":{\"decision\":\"accept\"}}\n"
         }
         _ => "{\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Miso Code can’t do this\"}}\n"
-    }
-}
-
-priv fn tool_state(item: std.json.DocNode, is_done: bool) -> miso_code.shared.conversation.ToolState {
-    match miso_code.server.harness.io.text_at(item, "status") {
-        "inProgress" => .Running, "failed" => .Failed, "declined" => .Declined
-        _ => if is_done { .Completed } else { .Running }
-    }
-}
-priv fn add_item(item: std.json.DocNode, is_done: bool, mut w: miso_code.server.harness.io.HarnessOutput) {
-    let (id, state) = (miso_code.server.harness.io.text_at(item, "id"), tool_state(item, is_done))
-    let kind: miso_code.shared.conversation.ToolKind = match miso_code.server.harness.io.text_at(item, "type") {
-        "agentMessage" | "plan" => {
-            if is_done { w.add_event(.Text { id, text: miso_code.server.harness.io.text_at(item, "text") }) }
-            else if miso_code.server.harness.io.text_at(item, "phase") == "final_answer" { w.add_event(.Answering) }
-            return
-        }
-        "contextCompaction" => return w.add_event(.Compaction { id, now: if is_done { .Completed } else { .Running } })
-        "commandExecution" => return add_command(item, id, state, mut w)
-        "fileChange" => return add_file_changes(item, id, state, mut w)
-        "mcpToolCall" => .Integration(miso_code.server.harness.io.text_at(item, "server"))
-        "dynamicToolCall" => .Other("Used ${miso_code.server.harness.io.text_at(item, "tool")}")
-        "webSearch" => .SearchWeb(miso_code.server.harness.io.text_at(item, "query"))
-        "imageView" => miso_code.server.harness.io.image_kind(miso_code.server.harness.io.text_at(item, "path"), 0, 0)
-        "imageGeneration" => {
-            let path = miso_code.server.harness.io.text_at(item, "savedPath")
-            if path.is_empty() { .Other("Made an image") } else { miso_code.server.harness.io.image_kind(path, 0, 0) }
-        }
-        "subAgentActivity" => if miso_code.server.harness.io.text_at(item, "kind") == "completed" { return } else {
-            .Subagent(subagent_name(item))
-        }
-        "collabAgentToolCall" => match miso_code.server.harness.io.text_at(item, "tool") {
-            "spawnAgent" => .Other("Started a subagent"), "wait" => .Other("Waited for its subagents")
-            _ => .Other("Spoke with a subagent")
-        }
-        _ => return
-    }
-    let detail = if state is .Failed { miso_code.server.harness.io.text_at(item, "error/message") } else { "" }
-    let is_subagent = miso_code.server.harness.io.text_at(item, "type") == "subAgentActivity"
-    let subagent = if is_subagent { miso_code.server.harness.io.text_at(item, "agentThreadId") } else { "" }
-    w.add_tool_call(id, miso_code.shared.conversation.ToolCall { kind, state, detail, subagent })
-}
-
-/// Codex reads and searches with commands, and says itself what each is for. Only what it can't tell is a command here.
-priv fn add_command(
-    item: std.json.DocNode, id: str, state: miso_code.shared.conversation.ToolState
-    mut w: miso_code.server.harness.io.HarnessOutput
-) {
-    let kinds: Vec<miso_code.shared.conversation.ToolKind> = []
-    let plain = ""
-    if item.get("commandActions") is .Some(actions) {
-        let all = actions.elems()
-        while all.next(actions) is .Some(a) {
-            match miso_code.server.harness.io.text_at(a, "type") {
-                "read" => kinds.push(.Read(miso_code.server.harness.io.text_at(a, "path")))
-                "listFiles" => kinds.push(.List(.Some(miso_code.server.harness.io.text_at(a, "path"))))
-                "search" => kinds.push(.SearchFiles(miso_code.server.harness.io.text_at(a, "query")))
-                _ => plain = miso_code.server.harness.io.text_at(a, "command")
-            }
-        }
-        if actions.len() != 1 { plain = "" }
-        if kinds.len() != actions.len() { kinds.clear() }
-    }
-    let output = miso_code.server.harness.io.shortened(miso_code.server.harness.io.text_at(item, "aggregatedOutput"))
-    if kinds.is_empty() {
-        let command = if plain.is_empty() {
-            strip_shell(miso_code.server.harness.io.text_at(item, "command"))
-        } else { plain }
-        return w.add_tool_call(
-            id, miso_code.shared.conversation.ToolCall { kind: .Command(command), state, detail: output }
-        )
-    }
-    for i in 0..kinds.len() {
-        let detail = if kinds[i] is .Read(_) && !(state is .Failed) { "" } else { output.clone() }
-        let sub_id = miso_code.server.harness.io.sub_call_id(id, i)
-        w.add_tool_call(sub_id, miso_code.shared.conversation.ToolCall { kind: kinds[i].clone(), state, detail })
-    }
-}
-/// "/bin/zsh -lc 'make'" is "make" to a person.
-priv fn strip_shell(command: str) -> str {
-    let at = command.find(" -lc ") ?? return command.clone()
-    let inner = command[at + 5..].trim()
-    let quote = if inner.starts_with("'") { "'" } else if inner.starts_with("\"") { "\"" } else { return inner }
-    if inner.len() < 2 || !inner.ends_with(quote) { return inner }
-    inner[1..inner.len() - 1].clone()
-}
-
-priv fn add_file_changes(
-    item: std.json.DocNode, id: str, state: miso_code.shared.conversation.ToolState
-    mut w: miso_code.server.harness.io.HarnessOutput
-) {
-    let .Some(changes) = item.get("changes") else { return }
-    let i: u64 = 0
-    let all = changes.elems()
-    while all.next(changes) is .Some(change) {
-        let edit = miso_code.shared.conversation.EditResult {
-            is_new_file: miso_code.server.harness.io.text_at(change, "kind/type") == "add", added_lines: .Some(0)
-            removed_lines: .Some(0)
-        }
-        let is_patch = miso_code.server.harness.io.text_at(change, "kind/type") == "update"
-        for line in std.text.lines(miso_code.server.harness.io.text_at(change, "diff")) {
-            // A new file comes as it is, and one that is gone as it was.
-            let counted: view str = if is_patch { line } else if edit.is_new_file { "+" } else { "-" }
-            miso_code.server.harness.io.count_lines(mut edit, counted)
-        }
-        let sub_id = miso_code.server.harness.io.sub_call_id(id, i)
-        let kind: miso_code.shared.conversation.ToolKind = .Edit(miso_code.server.harness.io.text_at(change, "path"))
-        w.add_tool_call(sub_id, miso_code.shared.conversation.ToolCall { kind, state, edit })
-        i += 1
     }
 }

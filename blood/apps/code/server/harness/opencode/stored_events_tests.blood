@@ -1,0 +1,124 @@
+/// Messages as OpenCode 2.6 keeps them, with what we don't read left out.
+namespace miso_code.server.harness.opencode
+
+priv fn turn(message_id: str, began_at_ms: u64) -> MissedTurn {
+    MissedTurn {
+        folder: "/w", session: "S", message_id: message_id.clone(), began_at_ms, working_subagents: []
+        known_subagents: []
+    }
+}
+/// What a turn hears from these messages, the last one first.
+priv fn heard(from: MissedTurn, messages: Vec<str>) -> Vec<str> {
+    let stored = StoredMessages.of_turn(from)
+    assert stored.add_page("{\"data\":[${std.text.join(messages, ",")}],\"cursor\":{}}").is_empty()
+    let t = miso_code.server.harness.Adapter.new(miso_code.server.harness.io.TurnRequest {
+        session: "S", message_uuid: "01234567-89ab-4cde-8f01-23456789abcd", is_own_turn: from.message_id.is_empty()
+        ..request(.OpenCode)
+    })
+    if from.message_id.is_empty() { t.watch_background("S", []) }
+    let _ = t.open_session()
+    t.told(StoredMessages.into_lines(move stored))
+}
+priv const ID: str = "msg_miso0123456789ab4cde8f0123"
+priv fn user(id: str) -> str { "{\"id\":\"$id\",\"type\":\"user\",\"text\":\"Hi\",\"time\":{\"created\":5}}" }
+priv fn answer(id: str, content: str) -> str {
+    "{\"id\":\"$id\",\"type\":\"assistant\",\"content\":[$content],\"time\":{\"created\":6}}"
+}
+priv fn said(text: str) -> str { "{\"type\":\"text\",\"text\":\"$text\"}" }
+priv fn end(outcome: str, more: str) -> str {
+    "{\"id\":\"msg_e\",\"type\":\"idle\",\"outcome\":\"$outcome\",\"time\":{\"created\":7}$more}"
+}
+priv fn call(id: str, status: str, more: str) -> str {
+    let state = "{\"status\":\"$status\",\"input\":{\"command\":\"make\"}$more}"
+    "{\"type\":\"tool\",\"id\":\"$id\",\"name\":\"shell\",\"state\":$state}"
+}
+
+test "a turn of OpenCode is made whole from what its session has stored" {
+    let calls: Vec<str> = [
+        call("c1", "completed", ",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"metadata\":{\"exit\":0}")
+        call("c2", "error", ",\"error\":{\"message\":\"Too late\"}"), call("c3", "running", ",\"metadata\":{}")
+    ]
+    assert heard(turn(ID, 0), [
+        answer("b", "${said("Two")},${said("Three")}"), answer("a", "${said("One")},${std.text.join(calls, ",")}")
+        user(ID), end("succeeded", ""), answer("z", said("Before"))
+    ]) == [
+        "a:0 = One", "c1: Running make", "c1: Ran make | ok", "c2: Running make"
+        "c2: Run make · Failed | Too late", "c3: Running make", "b:0 = Two", "b:1 = Three"
+    ]
+    // What the agent did by itself after the end is part of it, so only the last end is one.
+    assert heard(turn(ID, 0), [
+        end("failed", ",\"error\":{\"message\":\"Too busy\"}"), answer("b", said("Two")), end("succeeded", "")
+        answer("a", said("One")), user(ID)
+    ]) == ["a:0 = One", "b:0 = Two", "failed: Too busy"]
+}
+test "a turn that OpenCode began by itself is made whole from its time or its last run" {
+    let compaction = "{\"id\":\"msg_c\",\"type\":\"compaction\",\"status\":\"completed\",\"time\":{\"created\":6}}"
+    let messages: Vec<str> = [
+        answer("b", said("Two")), compaction, end("succeeded", ""), answer("a", said("One")), user("msg_other")
+    ]
+    let last = [
+        "evt_c: Compacting context · This can take a few minutes", "evt_c: Context compacted", "b:0 = Two"
+    ]
+    assert heard(turn("", 7), [end("succeeded", ""), answer("b", said("Two"))]) == ["finished"]
+    assert heard(turn("", 0), messages) == last
+}
+test "a text that was read from the session isn't written twice by the pieces that come later" {
+    let t = miso_code.server.harness.Adapter.new(miso_code.server.harness.io.TurnRequest {
+        text: "", is_own_turn: true, ..request(.OpenCode)
+    })
+    t.watch_background("S", [])
+    let where_it_is = ",\"assistantMessageID\":\"m\",\"ordinal\":0"
+    let stored = event_line("S", "text.stored", "", "$where_it_is,\"text\":\"One two\"")
+    let more = event_line("S", "text.delta", "", "$where_it_is,\"delta\":\" two\"")
+    let whole = event_line("S", "text.ended", "", "$where_it_is,\"text\":\"One two three\"")
+    assert t.told([stored, more, whole]) == ["m:0 = One two", "m:0 = One two three"]
+}
+test "a message that OpenCode never read fails its turn only when nothing runs" {
+    let waiting = turn(ID, 0)
+    assert waiting.is_waiting("{\"data\":[{\"id\":\"$ID\"}]}") && !waiting.is_waiting("{\"data\":[]}")
+    assert is_active("{\"data\":{\"S\":{\"type\":\"running\"}}}", "S") && !is_active("{\"data\":{}}", "S")
+    for (lines, said) in [
+        (waiting.waiting_lines(.None), ""), (waiting.lost_lines(), "failed: OpenCode doesn’t have your message any more.")
+        (waiting.waiting_lines(.Some("{\"data\":[{\"error\":{\"message\":\"No agent\"}}]}")), "failed: No agent")
+    ] {
+        let t = miso_code.server.harness.Adapter.new(miso_code.server.harness.io.TurnRequest {
+            session: "S", message_uuid: "01234567-89ab-4cde-8f01-23456789abcd", ..request(.OpenCode)
+        })
+        let _ = t.open_session()
+        assert std.text.join(t.told(lines), "") == said
+    }
+}
+test "a subagent of OpenCode that nobody heard of is told from its session" {
+    let at_work = "{\"type\":\"tool\",\"id\":\"c\",\"name\":\"subagent\",\"state\":{\"status\":\"running\",\"input\":{\"description\":\"Look\"},\"metadata\":{\"sessionID\":\"H\"}}}"
+    let own = StoredMessages.of_turn(turn(ID, 0))
+    let _ = own.add_page("{\"data\":[${answer("a", at_work)},${user(ID)}]}")
+    let found = own.started_subagents[0].clone()
+    assert found == NewSubagent { session: "H", parent: "S", title: "Look" }
+    let its = StoredMessages.of_subagent("H", true)
+    let _ = its.add_page("{\"data\":[${end("succeeded", "")},${answer("h", said("Yes"))},${user("msg_h")}]}")
+    let lines = [created_line(found)].to_vec()
+    lines.append_move(StoredMessages.into_lines(move its))
+    assert miso_code.server.harness.subagent_texts(.OpenCode, "S", lines) == [
+        "H began Look: Hi", "H h:0 = Yes", "H finished"
+    ]
+}
+test "what OpenCode asked while nobody heard it is answered" {
+    let missed = turn(ID, 0)
+    assert missed.questions_path() == "/api/form?location%5Bdirectory%5D=/w"
+    let t = miso_code.server.harness.Adapter.new(request(.OpenCode))
+    let paths: Vec<str> = [t.read_line(line).http_requests[0].path.clone() for line in missed.question_lines(
+        "{\"data\":[{\"id\":\"f\",\"sessionID\":\"global\"}]}", "{\"data\":[{\"id\":\"p\",\"sessionID\":\"H\"}]}"
+    )]
+    assert paths[0].starts_with("/api/session/global/form/f?") && paths[0].ends_with("=/w")
+    assert paths[1] == "/api/session/H/permission/p/reply"
+}
+test "what OpenCode has in the background is known from its list" {
+    let t = miso_code.server.harness.Adapter.new(
+        miso_code.server.harness.io.TurnRequest { session: "S", ..request(.OpenCode) }
+    )
+    let job = "{\"kind\":\"shell\",\"id\":\"sh\",\"sessionID\":\"H\",\"status\":\"running\",\"title\":\"Go\",\"time\":{\"started\":5000}}"
+    let list = jobs_line("{\"data\":[$job]}") ?? ""
+    let task = miso_code.shared.conversation.BackgroundTask { id: "sh", kind: .Command, title: "Go", started_at: 5 }
+    assert t.read_line(list).background_tasks == .Some([task]) && t.read_line(list).background_tasks is .None
+    assert t.read_line(jobs_line("{\"data\":[]}") ?? "").background_tasks == .Some([])
+}

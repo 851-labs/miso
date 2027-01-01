@@ -1,0 +1,90 @@
+/// The same for the calls of tools, and for what goes on after a turn.
+namespace miso_code.server.harness.acp
+
+priv fn call(what: str, id: str, body: str) -> str {
+    "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"S\",\"update\":{\"sessionUpdate\":\"$what\",\"toolCallId\":\"$id\",$body}}}"
+}
+priv fn running() -> miso_code.server.harness.Adapter {
+    let t = miso_code.server.harness.Adapter.new(miso_code.server.harness.request(.Antigravity))
+    let _ = t.told([r#"{"id":1,"result":{}}"#, r#"{"id":3,"result":{"sessionId":"S"}}"#])
+    t
+}
+priv const FINISHED: str = r#"{"id":6,"result":{"stopReason":"end_turn"}}"#
+priv const SERVER: str = r#""name":"run_command","status":"in_progress","kind":"execute","title":"npm run dev","rawInput":{"CommandLine":"npm run dev","IsDaemon":true}"#
+
+test "the tools of an ACP agent show like those of the others" {
+    let t = running()
+    let command = r#""name":"run_command","kind":"execute","title":"make","rawInput":{"CommandLine":"make","toolSummary":"Build it"}"#
+    let output = t.told([
+        call("tool_call", "c", "$command,\"status\":\"in_progress\"")
+        call("tool_call_update", "c", r#""status":"completed","rawOutput":{"exit_code":3},"content":[{"type":"content","content":{"type":"text","text":"Command exited with code 3.\n\nCommand output:\nno rule\r\n"}}]"#)
+        call("tool_call", "r", r#""kind":"read","status":"in_progress","title":"File a.txt","locations":[{"path":"/w/a.txt"}]"#)
+        call("tool_call_update", "r", r#""status":"completed","rawOutput":"Showing lines 1-4 of 4""#)
+        call("tool_call", "e", r#""kind":"edit","status":"in_progress","title":"File a.txt","locations":[{"path":"/w/a.txt"}]"#)
+        call("tool_call_update", "e", r#""status":"completed","content":[{"type":"diff","path":"/w/a.txt","oldText":"one\ntwo\n","newText":"one\nTWO\nthree\n"}]"#)
+        call("tool_call_update", "n", r#""kind":"edit","status":"completed","content":[{"type":"diff","path":"/w/n.txt","newText":"x\n"}]"#)
+        call("tool_call", "s", r#""name":"update_steps","kind":"other","status":"in_progress","title":"Run update_steps""#)
+        FINISHED
+    ])
+    assert output == [
+        "/c: Build it", "/c: Build it · Failed | no rule", "/r: Read a.txt · Running", "/r: Read a.txt"
+        "/e: Edit a.txt · Running", "/e: Edited a.txt +2 −1", "/n: Created n.txt +1 −0"
+        "/s: Updated the plan · Running", "finished"
+    ]
+}
+test "a dev server goes on after the turn, and when it ends by itself the agent looks into it" {
+    let t = running()
+    assert t.told([call("tool_call", "d", SERVER)]) == ["/d: Running npm run dev"]
+    let end = t.read_line(FINISHED)
+    let tasks = end.background_tasks ?? []
+    assert tasks.len() == 1 && tasks[0].title == "npm run dev" && !tasks[0].can_stop_alone
+    // Antigravity only ends all of it, and that is what the person is told.
+    assert miso_code.server.harness.stop_task_input(.Antigravity, "S", "d").contains("session/cancel")
+    let own = miso_code.server.harness.io.TurnRequest {
+        text: "", is_own_turn: true, ..miso_code.server.harness.request(.Antigravity)
+    }
+    let after = miso_code.server.harness.Adapter.new(own)
+    after.watch_background("S", tasks)
+    let gone = after.read_line(call("tool_call_update", "d", r#""status":"completed","rawOutput":{"exit_code":1}"#))
+    assert gone.background_tasks == .Some([]) && gone.background_result == "“npm run dev” failed" && !gone.begins_turn
+    let says = r#"{"method":"session/update","params":{"sessionId":"S","update":{"sessionUpdate":"agent_message_chunk","messageId":"step-5","content":{"type":"text","text":"It crashed."}}}}"#
+    assert after.read_line(says).begins_turn
+    // Nothing says that this turn is over but the silence, unless a call still runs.
+    assert after.quiet_timeout_ms() == 4_000
+    let _ = after.told([call("tool_call", "x", r#""kind":"execute","status":"in_progress","title":"ls""#)])
+    assert after.quiet_timeout_ms() == 0
+    let _ = after.told([call("tool_call_update", "x", r#""status":"completed""#)])
+    let quiet = after.end_after_quiet()
+    assert quiet.events == [.Finished] && quiet.reply.is_empty()
+}
+priv fn permission(options: str) -> str {
+    let tool = "\"toolCall\":{\"title\":\"rm -rf build\",\"kind\":\"execute\"}"
+    "{\"id\":\"7\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"S\",$tool,\"options\":[$options]}}"
+}
+test "nobody is asked before a tool runs, but a question that is for the person isn't answered for them" {
+    let t = running()
+    let (once, no) = (r#"{"optionId":"allow","name":"Allow","kind":"allow_once"}"#, r#"{"optionId":"deny","name":"Deny","kind":"reject_once"}"#)
+    assert t.told([permission("$once,$no")]) == [
+        r#"answer {"jsonrpc":"2.0","id":"7","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}"#
+    ]
+    let other = r#"{"optionId":"b","name":"Postgres","kind":"allow_once"}"#
+    assert t.told([permission("$once,$other")]) == [
+        r#"answer {"jsonrpc":"2.0","id":"7","result":{"outcome":{"outcome":"cancelled"}}}"#
+        "rm -rf build (Allow, Postgres)"
+    ]
+    // “Always” would change what the person set up.
+    let always = r#"{"optionId":"always","name":"Always","kind":"allow_always"}"#
+    assert t.told([permission("$always,$no")]).len() == 2
+    assert t.told([r#"{"id":8,"method":"fs/read_text_file","params":{}}"#]) == [
+        r#"answer {"jsonrpc":"2.0","id":8,"error":{"code":-32601,"message":"Method not found"}}"#
+    ]
+}
+test "the models of Antigravity are one for each family, with its efforts" {
+    let list = read_antigravity_models(
+        r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"gemini-4-neon-high","label":"Gemini 4 Neon (High)"},{"id":"gemini-4-neon-low","label":"Gemini 4 Neon (Low)"},{"id":"plain","label":"Plain (Beta)"}]}}}"#
+    )
+    assert list.models.len() == 2 && list.models[0].id == "gemini-4-neon" && list.models[0].name == "Gemini 4 Neon"
+    assert list.models[0].efforts == ["low", "high"]
+    assert list.models[1].name == "Plain (Beta)" && list.models[1].efforts.is_empty()
+    assert !is_antigravity_models_response("Fetching available models...")
+}

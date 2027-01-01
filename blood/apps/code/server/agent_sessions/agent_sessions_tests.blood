@@ -5,9 +5,15 @@ priv const OTHER: str = "74a45747-f65e-410d-867f-15629300d9bd"
 priv fn session(harness: miso_code.shared.conversation.Harness) -> miso_code.server.harness.AgentSession {
     miso_code.server.harness.AgentSession { harness, id: SESSION }
 }
+/// No program has one open.
+priv fn delete(
+    data: str, sessions: Vec<miso_code.server.harness.AgentSession>, program: str, env: [str], home: str
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    delete_sessions(data, [(s.clone(), program.clone()) for s in sessions], env, home) { _ => "" }
+}
 
 @tag("live") test "of Claude Code only what belongs to the session goes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("miso-code")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.sys.Fs.resolve(dir.path())?
@@ -21,7 +27,7 @@ priv fn session(harness: miso_code.shared.conversation.Harness) -> miso_code.ser
         }
         std.sys.Fs.make_dir_all("$c/projects/-tree/memory")?
         std.sys.Fs.write_atomic("$c/projects/-tree/$SESSION.jsonl", "{}")?
-        delete_session("$home/data", session(.Claude), "", [], home)
+        delete("$home/data", [session(.Claude)], "", [], home)
         assert !std.sys.Fs.exists("$c/projects/-tree")? && !std.sys.Fs.exists("$c/file-history/$SESSION")?
         let left = [e.name.clone() for e in std.sys.Fs.list("$c/projects/-w")?]
         left.sort()
@@ -29,32 +35,108 @@ priv fn session(harness: miso_code.shared.conversation.Harness) -> miso_code.ser
         assert pending_sessions("$home/data").is_empty()
         // Another place for its files, as the person's terminal has it.
         std.sys.Fs.write_atomic("$home/own/projects/-w/$SESSION.jsonl", "{}")?
-        delete_session("$home/data", session(.Claude), "", ["CLAUDE_CONFIG_DIR=$home/own"], home)
+        delete("$home/data", [session(.Claude)], "", ["CLAUDE_CONFIG_DIR=$home/own"], home)
         assert [e.name.clone() for e in std.sys.Fs.list("$home/own/projects/-w")?] == ["memory"]
         assert std.sys.Fs.exists("$home/own/projects/-w/memory/a.md")?
     }
 }
+
+/// A real program ends meanwhile, and nothing tells when.
+priv fn wait_until_gone(mut process: miso_code.server.agent_process.AgentProcess) needs {
+    std.sys.Fs, std.sys.Clock, std.tasks.Tasks
+} { while !process.has_exited() { std.tasks.sleep(std.time.millis(5)) ?? break } }
+
+/// Takes the place of Codex and of OpenCode, and deletes only while there is a file "works". As with Codex, a session
+/// stays while there is a fork of it, whose name is in the file "fork of ID".
+priv const PROGRAM: str = """
+#!/bin/sh
+if [ "$$1" = session ]; then
+  echo "$$@" >> said
+  test -e works
+  exit
+fi
+while read -r line; do
+  case "$$line" in *'"thread/delete"'*) ;; *) continue;; esac
+  id=$$(echo "$$line" | sed 's/.*"threadId":"\\([^"]*\\)".*/\\1/')
+  echo "$$NAME $$id" >> said
+  why="failed to delete thread"
+  test -e works && why=""
+  fork=$$(cat "fork of $$id" 2>/dev/null)
+  if [ -n "$$fork" ] && [ ! -e "gone $$fork" ]; then why="forked history still references it"; fi
+  if [ -n "$$why" ]; then
+    echo '{"error":{"code":-32600,"message":"'"$$why"'"},"id":"delete:'$$id'"}'
+  else
+    echo > "gone $$id"
+    echo '{"id":"delete:'$$id'","result":{}}'
+  fi
+done
+"""
+priv const ENV: [str; 2] = ["PATH=/usr/bin:/bin", "NAME=new"]
+
 @tag("live") test "Codex and OpenCode delete it themselves, and what fails is tried again" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("miso-code")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = std.sys.Fs.resolve(dir.path())?
-        let program = "$home/program"
-        private_files.replace(program, "#!/bin/sh\necho \"$$@\" >> said\ntest -e works\n", 0o700)?
-        let env: Vec<str> = ["PATH=/usr/bin:/bin"]
-        delete_session("$home/data", session(.Codex), program, env, home)
-        assert pending_sessions("$home/data") == [session(.Codex)]
+        let (data, program) = ("$home/data", "$home/program")
+        private_files.replace(program, PROGRAM.trim_start(), 0o700)?
+        let both: Vec<miso_code.server.harness.AgentSession> = [session(.Codex), session(.OpenCode)]
+        delete(data, both, program, ENV, home)
+        assert pending_sessions(data).len() == 2
         std.sys.Fs.write_atomic("$home/works", "")?
-        for one in [session(.Codex), session(.OpenCode)] { delete_session("$home/data", one, program, env, home) }
-        assert pending_sessions("$home/data").is_empty()
-        assert std.sys.Fs.read_text("$home/said")?
-            == "delete --force $SESSION\ndelete --force $SESSION\nsession delete --standalone $SESSION\n"
+        delete(data, both, program, ENV, home)
+        assert pending_sessions(data).is_empty()
+        let open_code = "session delete --standalone $SESSION\n"
+        assert std.sys.Fs.read_text("$home/said")? == "new $SESSION\n${open_code}new $SESSION\n$open_code"
         // Not forever.
         for n in 0..MAX_TRIES {
-            assert n == 0 || pending_sessions("$home/data").len() == 1
-            delete_session("$home/data", session(.Codex), "", env, home)
+            assert n == 0 || pending_sessions(data).len() == 1
+            delete(data, [session(.Codex)], "", ENV, home)
         }
-        assert pending_sessions("$home/data").is_empty()
+        assert pending_sessions(data).is_empty()
+    }
+}
+@tag("live") test "a session of Codex waits for its fork, however often it is tried" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.sys.Fs.resolve(dir.path())?
+        let (data, program) = ("$home/data", "$home/program")
+        private_files.replace(program, PROGRAM.trim_start(), 0o700)?
+        std.sys.Fs.write_atomic("$home/works", "")?
+        std.sys.Fs.write_atomic("$home/fork of $SESSION", OTHER)?
+        for _ in 0..MAX_TRIES + 1 { delete(data, [session(.Codex)], program, ENV, home) }
+        assert pending_sessions(data) == [session(.Codex)]
+        // The chat with the fork is deleted too.
+        delete(data, [miso_code.server.harness.AgentSession { harness: .Codex, id: OTHER }], program, ENV, home)
+        assert pending_sessions(data).is_empty() && std.sys.Fs.exists("$home/gone $SESSION")?
+    }
+}
+@tag("live") test "the Codex that has a session open deletes it, or another one once that is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, miso_code.server.agent_process.TestLauncher } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.sys.Fs.resolve(dir.path())?
+        let (data, program) = ("$home/data", "$home/program")
+        private_files.replace(program, PROGRAM.trim_start(), 0o700)?
+        std.sys.Fs.write_atomic("$home/works", "")?
+        let folder = miso_code.server.agent_process.process_folder(data, "p")
+        scope {
+            let supervisor = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisor)
+            let process = miso_code.server.agent_process.start(folder, "", miso_code.server.agent_process.Program {
+                path: program.clone(), args: ["app-server"], env: .Some(["PATH=/usr/bin:/bin", "NAME=running"]), folder: home.clone()
+            })?
+            defer miso_code.server.agent_process.AgentProcess.close(move process)
+            for _ in 0..2 {
+                delete_sessions(data, [(session(.Codex), program.clone())], ENV, home) { _ => folder.clone() }
+            }
+            process.close_input()
+            wait_until_gone(mut process)
+            delete_sessions(data, [(session(.Codex), program.clone())], ENV, home) { _ => folder.clone() }
+        }
+        assert std.sys.Fs.read_text("$home/said")? == "running $SESSION\nrunning $SESSION\nnew $SESSION\n"
+        assert pending_sessions(data).is_empty()
     }
 }
 test "nothing else is taken for a session" {
