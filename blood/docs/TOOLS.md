@@ -25,7 +25,7 @@
 ./b drive start text FOLDER   # run an app without a window and drive it from the command line, see below
 ./b hot [flags]              # open Pixelbook and load every saved change into it
 ./b speed [code|text]        # how fast and how large the apps are, against the baseline, about a minute each
-sh scripts/tool.sh measure   # time clean and incremental builds, about a minute
+sh scripts/tool.sh measure   # time clean and incremental builds of Pixelbook
 ./b headers                  # write the headers that C and Metal share with Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
 ./b tree text                # what each package of an app is, or of all apps without a name
@@ -259,4 +259,4 @@ A change takes about 2.5 s to show on a busy M-series Mac. Pixelbook keeps the w
 
 ## Build times
 
-`tools/measure` times clean builds and builds after an edit. A busy Mac doubles them, so compare runs with a similar load.
+`sh scripts/tool.sh measure 5` times two clean builds of Pixelbook and five runs of each incremental command in a private copy. It first measures a build with no changes. Then it changes the gap in Pixelbook’s springs example or the press duration in `kit`, one value at a time. It reports the median and range for each command. Compare runs with a similar machine load.

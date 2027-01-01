@@ -3,8 +3,6 @@ namespace tools.model_server
 
 /// As many requests can wait for the model at once.
 pub const MAX_REQUESTS: u64 = 12
-priv const READ_BYTES: u64 = 65_536
-priv const MAX_REQUEST_BYTES: u64 = 67_108_864
 
 /// What it was asked, for the tests, and how often an error was said that comes only so often.
 pub struct ServerLog {
@@ -17,33 +15,6 @@ pub struct ServerLog {
 }
 pub fn ServerLog.new() -> ServerLog { ServerLog {} }
 
-struct HttpRequest { method: str, path: str, body: str }
-priv fn read_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net } {
-    let said = std.bytes.Bytes.new()
-    loop {
-        // A harness that hangs up asks nothing.
-        let n = std.sys.Net.recv_upto(fd, mut said, READ_BYTES) ?? return .None
-        if said.len() > MAX_REQUEST_BYTES { return .None }
-        if find_request(said) is .Some(request) { return .Some(request) }
-        if n == 0 { return .None }
-    }
-}
-/// The request, once it is there as a whole.
-priv fn find_request(said: std.bytes.Bytes) -> Option<HttpRequest> {
-    let end = std.bytes.find(said, 0, said.len(), std.bytes.of_str("\r\n\r\n"))
-    if end >= said.len() { return .None }
-    let head = std.text.from_utf8_lossy(said.view_range(0, end))
-    let size: u64 = 0
-    for line in std.text.lines(std.text.lower(head)) {
-        let length = line.strip_prefix("content-length:") ?? continue
-        size = std.num.parse_u64_radix(length.trim(), 10) ?? 0
-    }
-    if said.len() < end + 4 + size { return .None }
-    let words = std.text.split_whitespace(head[0..head.find("\r\n") ?? head.len()])
-    if words.len() < 2 { return .None }
-    let body = std.text.from_utf8_lossy(said.view_range(end + 4, end + 4 + size))
-    .Some(HttpRequest { method: words[0].clone(), path: words[1].clone(), body })
-}
 priv fn send_whole(fd: std.os.Fd, status: u64, body: str) needs { std.sys.Net } {
     let head = "HTTP/1.1 $status Made-up\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}"
     // One that doesn't listen any more has lost nothing.
@@ -54,8 +25,8 @@ pub fn serve_requests(listener: std.os.Fd, log: std.sync.Mutex<ServerLog>) needs
     while !std.tasks.scope_cancelled() {
         // One that is gone already lost nothing.
         let fd = std.sys.Net.accept(listener) ?? continue
+        defer std.sys.Net.close_quiet(move fd)
         if read_request(fd) is .Some(request) { answer(fd, request, log) }
-        std.sys.Net.close_quiet(move fd)
     }
 }
 priv fn answer(
@@ -101,13 +72,6 @@ fn ServerLog.next_step(mut l: ServerLog, asked: ModelRequest) -> Step {
     if at < position.steps.len() { position.steps[at].clone() } else { Step { text: "Nothing more to say." } }
 }
 
-test "a request is whole once its body is there" {
-    let said = std.bytes.Bytes.new()
-    said.push_str("POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n{\"a")
-    assert find_request(said) is .None
-    said.push_str("\"")
-    assert find_request(said) is .Some(request) && request.path == "/v1/messages" && request.body == "{\"a\""
-}
 test "an error that comes only so often makes way for the next step" {
     let conversation: Vec<Said> = [.Person("MODEL: [{\"error\":529,\"times\":2},{\"text\":\"A\"},{\"text\":\"B\"}]")]
     let log = ServerLog.new()
@@ -118,4 +82,27 @@ test "an error that comes only so often makes way for the next step" {
     assert log.next_step(asked).text == "B"
     asked.conversation.push(.Model)
     assert log.next_step(asked).text == "Nothing more to say."
+}
+
+@tag("live") @timeout(ms: 10000) test "a refused request releases the worker and stopping cancels its next accept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let log = std.sync.Mutex.new(ServerLog.new())
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        scope {
+            let worker = fork { serve_requests(listener, log) }
+            defer std.tasks.Task.cancel(move worker)
+            for request in ["POST / HTTP/1.1\r\nContent-Length: missing\r\n\r\n", "GET /models HTTP/1.1\r\n\r\n"] {
+                let fd = std.sys.Net.connect(address, .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.send(fd, std.bytes.of_str(request))?
+                let reply = std.bytes.Bytes.new()
+                while std.sys.Net.recv_upto(fd, mut reply, 1024)? != 0 {}
+                if request.starts_with("GET") { assert !reply.is_empty() } else { assert reply.is_empty() }
+            }
+            assert log.with({ l => l.requests.clone() }) == ["GET /models"]
+        }
+    }
 }

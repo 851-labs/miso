@@ -1,0 +1,1 @@
+- A Markdown file can show its preview in place of its source, with the eye button at the end of its path or Shift-Command-V.
