@@ -9,7 +9,6 @@ pub struct OpenCodeServer {
 priv const READ_BYTES: u64 = 65_536
 /// How long an answer may take.
 priv const RESPONSE_TIMEOUT_MS: u64 = 30_000
-priv const STATUS_TIMEOUT: u64 = 504
 priv const MAX_RESPONSE_BYTES: u64 = 67_108_864
 
 /// A password that only this program and the one that it starts know. Other programs could use the server without it.
@@ -18,8 +17,15 @@ pub fn new_password() -> Option<str> needs { std.sys.Random } {
     .Some(std.enc.hex_str(bytes))
 }
 
-/// What tells the program which password its server asks for.
-pub fn password_env(password: str) -> str { "OPENCODE_SERVER_PASSWORD=$password" }
+/// Where OpenCode looks for the password of its server. The first one wins, and the person may have set either.
+priv const PASSWORD_VARIABLES: [str; 2] = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"]
+/// Tells the program which password its server asks for, whatever the environment of the person says.
+pub fn set_password(mut env: Vec<str>, password: str) {
+    for name in PASSWORD_VARIABLES {
+        env.retain { e => !e.starts_with("$name=") }
+        env.push("$name=$password")
+    }
+}
 
 pub struct HttpResponse { pub status: u64, pub body: str }
 
@@ -43,7 +49,7 @@ pub fn OpenCodeServer.start_request(
     }
     fd
 }
-/// Asks and waits for the whole answer.
+/// Asks and waits for the whole answer. Without one it fails, and nobody knows whether the server did it.
 pub fn OpenCodeServer.send(s: OpenCodeServer, request: miso_code.server.harness.io.HttpRequest) -> HttpResponse
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let stream = EventStream.new(s.start_request(request, false)?)?
@@ -52,20 +58,38 @@ pub fn OpenCodeServer.send(s: OpenCodeServer, request: miso_code.server.harness.
     let body = std.bytes.Bytes.new()
     while stream.read(mut body, RESPONSE_TIMEOUT_MS * 1_000_000)? {
         if worker.now_ms() > deadline_ms || body.len() > MAX_RESPONSE_BYTES {
-            return HttpResponse { status: STATUS_TIMEOUT, body: "" }
+            fail std.sys.IoError { kind: .TimedOut, path: request.path.clone() }
         }
     }
+    if !stream.decoder.is_whole() { fail std.sys.IoError { kind: .UnexpectedEof, path: request.path.clone() } }
     HttpResponse { status: stream.decoder.status, body: std.text.from_utf8_lossy(body.view_of()) }
 }
 
-/// Hears everything that is new, from now on.
+/// Why nobody can hear the events of a server.
+@derive(Copy, Eq, Show) pub enum EventsError { NoResponse, Refused { status: u64 } }
+pub fn EventsError.message(e: EventsError, name: str) -> str {
+    match e {
+        .NoResponse => "$name doesn’t answer.", .Refused { status } => "$name refused the connection (HTTP $status)."
+    }
+}
+/// Hears everything that is new, from now on. What comes with the answer is added to `output`.
 pub fn OpenCodeServer.open_events(
-    s: OpenCodeServer
-) -> EventStream needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    s: OpenCodeServer, mut output: std.bytes.Bytes
+) -> EventStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { EventsError } {
     let request = miso_code.server.harness.io.HttpRequest {
         method: "GET", path: miso_code.server.harness.opencode.EVENTS_PATH
     }
-    EventStream.new(s.start_request(request, true)?)?
+    let fd = s.start_request(request, true) ?? fail EventsError.NoResponse
+    let stream = EventStream.new(move fd) ?? fail EventsError.NoResponse
+    let deadline_ms = worker.now_ms() + RESPONSE_TIMEOUT_MS
+    while stream.decoder.status == 0 && worker.now_ms() < deadline_ms {
+        if !(stream.read(mut output, RESPONSE_TIMEOUT_MS * 1_000_000) ?? false) { break }
+    }
+    let status = stream.decoder.status
+    if status == 200 { return stream }
+    EventStream.close(move stream)
+    if status == 0 { fail EventsError.NoResponse }
+    fail EventsError.Refused { status }
 }
 /// What a server said of the things that it was asked for. It ends with the first that isn't done.
 pub struct RequestResults {
@@ -88,7 +112,7 @@ pub fn OpenCodeServer.send_all(
         }
         if response.status >= 400 {
             if request.is_optional { continue }
-            out.outcome = if response.status == STATUS_TIMEOUT { .NoResponse } else { .Refused(response.body) }
+            out.outcome = .Refused(response.body)
             break
         }
         let w = adapter.read_http_response(request, response.body)
@@ -101,7 +125,7 @@ pub fn OpenCodeServer.send_all(
     out
 }
 pub fn unreachable_error(name: str) -> miso_code.server.harness.io.HarnessOutput {
-    miso_code.server.harness.io.HarnessOutput { events: [.Failed("$name doesn’t answer.")] }
+    miso_code.server.harness.io.HarnessOutput { events: [.Failed(EventsError.NoResponse.message(name))] }
 }
 
 /// An answer that is still coming.
@@ -150,6 +174,10 @@ pub struct ChunkedDecoder {
     priv is_chunked: bool = false
     /// How much of the current piece is still to come, or of the whole.
     priv remaining_bytes: Option<u64> = .None
+}
+/// Whether nothing is missing if the other side closes now.
+priv fn ChunkedDecoder.is_whole(p: ChunkedDecoder) -> bool {
+    p.is_complete || p.status > 0 && !p.is_chunked && p.remaining_bytes is .None
 }
 pub fn ChunkedDecoder.decode(mut p: ChunkedDecoder, mut raw: std.bytes.Bytes, mut out: std.bytes.Bytes) {
     if p.status == 0 {
@@ -221,6 +249,23 @@ test "an answer comes out whole, whatever pieces it came in" {
     assert decode_all(["HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nno", "pe"]) == (404, "nope", true)
     assert decode_all(["HTTP/1.1 204 No Content\r\n\r\n"]) == (204, "", true)
     assert decode_all(["HTTP/1.1 200 OK\r\n\r\nand", " on"]) == (200, "and on", false)
+}
+test "an answer that breaks off is none" {
+    for (said, is_whole) in [
+        ("", false), ("HTTP/1.1 200 OK\r\nContent-Le", false), ("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nno", false)
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", false)
+        ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno", true), ("HTTP/1.1 200 OK\r\n\r\nno", true)
+    ] {
+        let (p, raw, out) = (ChunkedDecoder {}, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        raw.push_str(said)
+        p.decode(mut raw, mut out)
+        assert p.is_whole() == is_whole
+    }
+}
+test "our password replaces one that the person set" {
+    let env = ["OPENCODE_PASSWORD=theirs", "PATH=/bin", "OPENCODE_SERVER_PASSWORD=old", "OPENCODE_DB=x"].to_vec()
+    set_password(mut env, "ours")
+    assert env == ["PATH=/bin", "OPENCODE_DB=x", "OPENCODE_PASSWORD=ours", "OPENCODE_SERVER_PASSWORD=ours"]
 }
 test "only lines with data are events" {
     assert event_json("data: {}") == .Some("{}") && event_json(": heartbeat") is .None && event_json("") is .None
