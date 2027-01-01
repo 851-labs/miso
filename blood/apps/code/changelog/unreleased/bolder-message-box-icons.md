@@ -1,1 +1,0 @@
-- The plus and the arrow of the message box, the arrow that jumps to the latest message, and the arrows and X buttons of queued messages, the browser and “Changes” are bolder.
