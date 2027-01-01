@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- An error over the message box is red and shows all of its words, in as many lines as it takes. Before, it was as pale as “Switching to main…”, and a long one was cut off.
+- Fixed: the send button said “Respond to the pending request first” while it waited for a branch or a worktree, and had no tooltip at all while it was off. Now its tooltip says what it waits for, such as “Waiting for the branch” or “Connecting to the agents”.
+- When the name of a model is too long for the message box, the name is cut and how hard it thinks stays beside it. Point at the name to read all of it.
 - Fixed: with the keyboard on a video over the whole window, nothing showed that the video itself had it. Now it has a focus ring, which goes and comes back with the controls.
 - Fixed: while an agent wrote a heading, VoiceOver could come to one without words. Now it finds the heading once it has some.
 - Fixed: “Close” and “Close Others” in the menu of a tab with a terminal or a page did nothing if another chat came to the front while the menu was open. Now they close the tabs of the chat that you opened the menu in.
