@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when the server was lost while you took a waiting message out or moved one, and its chat was gone afterwards, another chat could say “This chat was deleted.” Now only the chat of the message says so.
 - Fixed: what an ACP agent did could be missing from the chat when a step of an earlier turn had gone on after that turn, or when Miso Code’s server ended just as a turn did.
 - Fixed: when an ACP agent said that a step changes several files and then left one out, that file stayed in the chat as if it had been changed. Now it goes.
 - Fixed: when an ACP agent, Antigravity or Grok couldn’t change a file, the step only said “Failed”. Now it opens to the reason.
