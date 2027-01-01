@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when a chat was deleted in another window just as its agent was about to get a message, the message came back to you and the agent could get it all the same. A message that you took out of the queue, or a second click on an answer, could come back too. Now what comes back was never sent, and only that comes back.
 - Fixed: a step that reads a file, asks a subagent, looks at images or sends you files looked done while it still ran, and also when it failed or was stopped. Now it says so, such as “Read NoteIndex.swift · Failed”, as all other steps do, and files that couldn’t be sent open to the reason.
 - Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
 - A line that sums up several steps names those that run or failed, such as “2 commands failed” instead of “2 calls failed”. What an agent only does for itself has words too, such as “Updated the to-do list, looked for tools” instead of “2 tool calls”, and a step that still runs isn’t in the past any more: “Use the calendar · Running”.
