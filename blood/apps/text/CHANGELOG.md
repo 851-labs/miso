@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when many files were open, a gap stayed between their tabs in the title bar and the sidebar. Now the tabs reach as close to the sidebar, or to its button while it is closed, as to Back and Forward at the other end. Over and under them the title bar still moves the window.
 - Fixed: at the end of a file or of the files in the sidebar, the scroll bar went into the round corner of the window, which cut it off. Now it stops just before it, as in other Mac apps. In the sidebar of the settings its thumb goes all the way down at the end.
 - The sidebar turns around smoothly when you open or close it again on the way. The line at its edge moves out of the window with it.
 - The number of matches in the find bar keeps its place while you go from one to the next, because all digits are equally wide.
