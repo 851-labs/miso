@@ -1,0 +1,1 @@
+- Go to Definition cancels a pending jump when you move the caret, even if you move back before the answer arrives.
