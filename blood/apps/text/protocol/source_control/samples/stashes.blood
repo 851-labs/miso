@@ -1,0 +1,221 @@
+/// The stashes of a repository without a disk, and what every layer makes of the same changes to them.
+namespace miso_text.protocol.source_control.samples
+
+pub struct SampleStash {
+    pub stash: miso_text.protocol.source_control.Stash
+    /// What it did to files that git knew, and the files that it didn't know.
+    priv tracked: SampleCommit
+    priv untracked: Option<SampleCommit> = .None
+    /// What was staged then.
+    priv index: std.BTreeMap<str, str>
+}
+/// Away from the numbers of the other commits.
+priv const FIRST_STASH_NUMBER: u64 = 50_000
+
+/// Puts what is changed away at this time.
+pub fn RepositoryWorld.add_stash(mut w: RepositoryWorld, message: str, time_s: i64) {
+    if (try w.create_stash(message)) is .Err(_) { return }
+    w.stashes[0].stash.time_s = time_s
+}
+fn RepositoryWorld.stash_list(w: RepositoryWorld) -> miso_text.protocol.source_control.StashList {
+    miso_text.protocol.source_control.StashList { stashes: [s.stash.clone() for s in w.stashes] }
+}
+fn RepositoryWorld.change_stash(
+    mut w: RepositoryWorld, change: miso_text.protocol.source_control.StashChange
+) fails { miso_text.protocol.source_control.WriteError } {
+    match change {
+        .Create { message } => w.create_stash(message)?
+        .Apply { commit } => w.apply_stash(w.find_stash(commit)?)?
+        .Pop { commit } => {
+            let i = w.find_stash(commit)?
+            w.apply_stash(i)?
+            let _ = try w.stashes.remove(i)
+        }
+        .Delete { commit } => { let _ = try w.stashes.remove(w.find_stash(commit)?) }
+    }
+}
+priv fn RepositoryWorld.find_stash(
+    w: RepositoryWorld, commit: str
+) -> u64 fails { miso_text.protocol.source_control.WriteError } {
+    w.stashes.find_index({ s => s.stash.commit == commit })
+        ?? fail miso_text.protocol.source_control.WriteError.Stash(.Gone)
+}
+priv fn RepositoryWorld.create_stash(
+    mut w: RepositoryWorld, message: str
+) fails { miso_text.protocol.source_control.WriteError } {
+    if !w.conflicts.is_empty() { fail miso_text.protocol.source_control.WriteError.HasConflicts }
+    let head = w.head.clone() ?? fail miso_text.protocol.source_control.WriteError.NoCommit
+    let files = w.status().files
+    if files.is_empty() { fail miso_text.protocol.source_control.WriteError.Stash(.NothingToStash) }
+    let (known, new, ignored) = (
+        std.BTreeMap.new<str, str>(), std.BTreeMap.new<str, str>(), std.BTreeMap.new<str, str>()
+    )
+    for path in w.disk.keys_cloned() {
+        let text = w.disk.get_cloned(path) ?? ""
+        if w.index.contains(path) { known.insert(path.clone(), text) } else if w.is_ignored(path) {
+            ignored.insert(path.clone(), text)
+        } else { new.insert(path.clone(), text) }
+    }
+    let number = FIRST_STASH_NUMBER + 2 * w.requests.len() + 100 * w.stashes.len()
+    let nothing = std.BTreeMap.new<str, str>()
+    let tracked = sample_commit(number, message, [w.last_commit.clone()], head, known)
+    let untracked: Option<SampleCommit> = if new.keys_cloned().is_empty() { .None } else {
+        .Some(sample_commit(number + 1, "untracked files", [], nothing, new))
+    }
+    let stash = miso_text.protocol.source_control.Stash {
+        commit: tracked.commit.id.clone(), message: message.clone(), branch: w.branch.clone() ?? "", time_s: 0
+        untracked_commit: if untracked is .Some(c) { .Some(c.commit.id.clone()) } else { .None }
+    }
+    let all: Vec<SampleStash> = [SampleStash { stash, tracked, untracked, index: w.index.clone() }]
+    all.append_move(std.mem.replace(mut w.stashes, []))
+    w.stashes = move all
+    w.index = head.clone()
+    w.disk = head
+    for path in ignored.keys_cloned() { w.disk.insert(path.clone(), ignored.get_cloned(path) ?? "") }
+}
+priv fn RepositoryWorld.apply_stash(mut w: RepositoryWorld, i: u64) fails {
+    miso_text.protocol.source_control.WriteError
+} {
+    if !w.conflicts.is_empty() { fail miso_text.protocol.source_control.WriteError.HasConflicts }
+    let s = w.stashes[i].clone()
+    let new: Vec<SampleChange> = if s.untracked is .Some(c) { c.files.clone() } else { [] }
+    let in_the_way = [f.file.path.clone() for f in new if w.disk.contains(f.file.path)]
+    for f in s.tracked.files {
+        let path = f.file.path.clone()
+        if w.disk.get_cloned(path) != w.index.get_cloned(path) { in_the_way.push(path) }
+    }
+    if !in_the_way.is_empty() {
+        fail miso_text.protocol.source_control.WriteError.Stash(.WouldOverwrite(in_the_way))
+    }
+    for f in s.tracked.files {
+        let path = f.file.path.clone()
+        if w.index.get_cloned(path) != f.before && w.index.get_cloned(path) != f.after {
+            w.conflicts.push((path, .BothModified))
+            continue
+        }
+        if s.index.get_cloned(path) != f.before { set_file(mut w.index, path, s.index.get_cloned(path)) }
+        set_file(mut w.disk, path, f.after)
+    }
+    for f in new { set_file(mut w.disk, f.file.path, f.after) }
+    if !w.conflicts.is_empty() { fail miso_text.protocol.source_control.WriteError.Stash(.HasConflicts) }
+}
+priv fn set_file(mut files: std.BTreeMap<str, str>, path: str, text: Option<str>) {
+    if text is .Some(words) { files.insert(path.clone(), words.clone()) } else { let _ = files.remove(path) }
+}
+
+/// What to do with the stash at this place in the list, as it is then.
+@derive(Eq) pub enum StashStep { Create(str), Apply(u64), Pop(u64), Delete(u64), Discard(Vec<str>) }
+/// `MAIN_FILES` are committed on "main". Then the steps, and what there is to say after them: each failure, the status,
+/// and the stashes with their files.
+pub struct StashCase {
+    pub index: Vec<(str, str)>
+    pub disk: Vec<(str, str)>
+    pub steps: Vec<StashStep>
+    pub expected: str
+}
+pub fn stash_cases() -> Vec<StashCase> {
+    let clean = MAIN_FILES.to_vec()
+    let changed: Vec<(str, str)> = [("a", "2\n"), ("b", "1\n"), ("new", "1\n")]
+    let staged: Vec<(str, str)> = [("a", "2\n"), ("added", "1\n"), ("b", "1\n"), ("gone", "1\n")]
+    let partly: Vec<(str, str)> = [("a", "3\n"), ("added", "2\n"), ("b", "1\n"), ("gone", "1\n")]
+    [
+        StashCase { index: clean.clone(), disk: clean.clone(), steps: [.Create("m")], expected: "nothing; main; " }
+        StashCase {
+            index: clean.clone(), disk: changed.clone(), steps: [.Create("-m: x")]
+            expected: "main; -m: x on main: M a, D gone, A new"
+        }
+        StashCase {
+            index: clean.clone(), disk: changed.clone(), steps: [.Create(""), .Pop(0)]
+            expected: "main, .M a, .D gone, .? new; "
+        }
+        StashCase {
+            index: staged, disk: partly, steps: [.Create("s"), .Apply(0)]
+            expected: "main, MM a, AM added; s on main: M a, A added"
+        }
+        // Applied twice, the second one finds the files of the first.
+        StashCase {
+            index: clean.clone(), disk: [("a", "1\n"), ("b", "1\n"), ("gone", "1\n"), ("new", "1\n")]
+            steps: [.Create("n"), .Apply(0), .Pop(0), .Discard(["new"]), .Pop(0), .Pop(0)]
+            expected: "overwrites new; gone; main, .? new; "
+        }
+        StashCase {
+            index: clean.clone(), disk: [("a", "2\n"), ("b", "1\n"), ("gone", "1\n")]
+            steps: [.Create("one"), .Apply(0), .Apply(0), .Create("two"), .Delete(1)]
+            expected: "overwrites a; main; two on main: M a"
+        }
+    ]
+}
+/// `wait` gives the response to a request.
+pub fn run_stash_steps(
+    root: str, steps: Vec<StashStep>, wait: core.RequestId -> miso_text.protocol.source_control.Event
+) -> str needs {
+    miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryWriter
+} {
+    let out: Vec<str> = []
+    for step in steps {
+        let list = read_list(wait(miso_text.protocol.source_control.RepositoryReader.read_stashes(root)))
+        let request_id = match step {
+            .Create(message) => miso_text.protocol.source_control.RepositoryWriter.change_stash(
+                root, .Create { message: message.clone() }
+            )
+            .Apply(i) => miso_text.protocol.source_control.RepositoryWriter.change_stash(
+                root, .Apply { commit: commit_at(list, i) }
+            )
+            .Pop(i) => miso_text.protocol.source_control.RepositoryWriter.change_stash(
+                root, .Pop { commit: commit_at(list, i) }
+            )
+            .Delete(i) => miso_text.protocol.source_control.RepositoryWriter.change_stash(
+                root, .Delete { commit: commit_at(list, i) }
+            )
+            .Discard(paths) => miso_text.protocol.source_control.RepositoryWriter.discard(root, paths)
+        }
+        if wait(request_id) is .WriteFailed(reason) { out.push(describe_stash_error(reason)) }
+    }
+    out.push(describe_status(wait(miso_text.protocol.source_control.RepositoryReader.read_status(root))))
+    let named: Vec<str> = []
+    for s in read_list(wait(miso_text.protocol.source_control.RepositoryReader.read_stashes(root))) {
+        let files: Vec<str> = []
+        let commits: Vec<str> = [s.commit.clone()]
+        if s.untracked_commit is .Some(id) { commits.push(id.clone()) }
+        for commit in commits {
+            let event = wait(miso_text.protocol.source_control.RepositoryReader.read_commit_files(root, commit))
+            let .CommitFiles { files: changed, .. } = event else {
+                files.push(describe_status(event))
+                continue
+            }
+            for f in changed { files.push("${letter(.Some(f.change.clone()))} ${f.path}") }
+        }
+        named.push("${s.message} on ${s.branch}: ${std.text.join(files, ", ")}")
+    }
+    out.push(std.text.join(named, ", "))
+    std.text.join(out, "; ")
+}
+/// One that nobody has stands for a place after the last.
+priv fn commit_at(list: Vec<miso_text.protocol.source_control.Stash>, i: u64) -> str {
+    if i < list.len() { list[i].commit.clone() } else { "0".repeat(40) }
+}
+priv fn read_list(
+    event: miso_text.protocol.source_control.Event
+) -> Vec<miso_text.protocol.source_control.Stash> {
+    if event is .Stashes(list) { list.stashes.clone() } else { [] }
+}
+priv fn describe_stash_error(reason: miso_text.protocol.source_control.WriteError) -> str {
+    let .Stash(error) = reason else { return "$reason" }
+    match error {
+        .NothingToStash => "nothing", .Gone => "gone", .HasConflicts => "conflicts", .NotStaged => "not staged"
+        .WouldOverwrite(files) => "overwrites ${std.text.join(files, ", ")}"
+    }
+}
+
+test "the mock does with stashes what git does" {
+    for c in stash_cases() {
+        let w = RepositoryWorld { index: tree(c.index), disk: tree(c.disk), ..RepositoryWorld.new(MAIN_FILES) }
+        let held = std.sync.Mutex.new(move w)
+        let seen: Vec<miso_text.protocol.source_control.Response> = []
+        let said = provide { RepositoryMock(held) } {
+            run_stash_steps("/p", c.steps, { request_id => take(request_id, mut seen) })
+        }
+        let _ = std.sync.Mutex.into_inner(move held)
+        std.r#test.assert_eq_str("after", said, c.expected)
+    }
+}

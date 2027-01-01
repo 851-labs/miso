@@ -1,0 +1,168 @@
+/// Stashes of real repositories in folders of the test, with a home of their own.
+namespace miso_text.server.source_control
+
+priv fn TestRepository.change_stash(
+    r: TestRepository, change: miso_text.protocol.source_control.StashChange
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, fs.disk.FileCalls, fs.disk.Trash } {
+    r.ask(.ChangeStash { root: r.root.clone(), change: change.clone() })
+}
+priv fn TestRepository.stashes(r: TestRepository) -> Vec<miso_text.protocol.source_control.Stash> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} { if read_stashes(r.root, r.git) is .Stashes(list) { list.stashes.clone() } else { [] } }
+priv fn TestRepository.stash_messages(r: TestRepository) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock
+} { [s.message.clone() for s in r.stashes()] }
+
+@tag("live") test "git does with stashes what the mock does, through the channel of the window" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, worker.SemaphoreWake, fs.disk.Native, fs.disk.MacFileCalls
+        miso_text.server.images.ImageCalls, miso_text.server.images.NativeImageReader
+    } {
+        for c in miso_text.protocol.source_control.samples.stash_cases() {
+            let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let r = TestRepository.new(dir.path())?
+            r.set_identity()?
+            r.write_all(miso_text.protocol.source_control.samples.MAIN_FILES)?
+            r.commit_all()?
+            r.write_all(c.index)?
+            r.git(["add", "-A"])?
+            r.write_all(c.disk)?
+            let (client_end, worker_end) = miso_text.client.connection.source_control.open_channel()
+            let held = std.sync.Mutex.new(miso_text.client.connection.source_control.RepositoryClient.new(client_end))
+            let said = provide { fs.disk.FolderTrash("${r.top}/trash") } { scope {
+                let serving = fork { run_worker(worker_end, r.git, "${r.top}/temp", r.copies()) }
+                defer std.tasks.Task.cancel(move serving)
+                provide { miso_text.client.connection.source_control.Repository(held) } {
+                    let seen: Vec<miso_text.protocol.source_control.Response> = []
+                    miso_text.protocol.source_control.samples.run_stash_steps(
+                        r.root, c.steps, { request_id => wait_for_kept(request_id, mut seen) }
+                    )
+                }
+            } }
+            client_end.close(move worker_end)
+            let _ = std.sync.Mutex.into_inner(move held)
+            std.r#test.assert_eq_str("after", said, c.expected)
+        }
+    }
+}
+@tag("live") test "a stash takes files of all folders, leaves ignored ones, and shows what was in each" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere")
+        miso_text.server.images.ImageCalls, miso_text.server.images.NativeImageReader
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.set_identity()?
+        r.write("a", "1\n")?
+        // There is nothing to go back to yet.
+        assert r.change_stash(.Create { message: "" }) == "WriteError.NoCommit" && r.read("a") == "1\n"
+        r.write(".gitignore", "ignored\n")?
+        r.commit_all()?
+        r.write("a", "2\n")?
+        r.write("ignored", "mine\n")?
+        r.write("sub/é \"x\"", "new\n")?
+        let change = miso_text.protocol.source_control.StashChange.Create { message: "--all \"é\": 'x'" }
+        assert r.ask(.ChangeStash { root: "${r.root}/sub", change }) == "done"
+        assert r.status() == "main" && r.read("a") == "1\n" && r.read("ignored") == "mine\n"
+        let list = r.stashes()
+        assert list.len() == 1 && list[0].message == "--all \"é\": 'x'" && list[0].branch == "main"
+        let untracked = list[0].untracked_commit.clone() ?? ""
+        assert r.versions("a", .Commit(list[0].commit.clone())) == "1\\n > 2\\n"
+        assert r.versions("sub/é \"x\"", .Commit(untracked.clone())) == "missing > new\\n"
+        // Another one came from a terminal, and the right one goes.
+        r.write("a", "3\n")?
+        r.git(["stash", "push", "-q", "-m", "other"])?
+        assert r.change_stash(.Pop { commit: list[0].commit.clone() }) == "done"
+        assert r.status() == "main, .M a, .? sub/é \"x\"" && r.stash_messages() == ["other"]
+        assert r.change_stash(.Delete { commit: list[0].commit.clone() }).contains("StashError.Gone")
+        assert r.change_stash(.Delete { commit: "stash@{0}" }).contains("StashError.Gone")
+        assert r.stash_messages() == ["other"]
+        // A repository in the folder is left alone.
+        r.git(["init", "-q", "nested"])?
+        r.write("nested/x", "1\n")?
+        assert r.change_stash(.Create { message: "n" }) == "done" && r.read("nested/x") == "1\n"
+    }
+}
+@tag("live") test "a stash writes over nothing, and stays when it doesn't fit or only in part" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.set_identity()?
+        r.write("a", "1\n")?
+        r.write("b", "1\n")?
+        r.commit_all()?
+        r.write("b", "2\n")?
+        r.write("new", "stash\n")?
+        r.write("added", "stash\n")?
+        r.git(["add", "added"])?
+        assert r.change_stash(.Create { message: "files" }) == "done"
+        let files = r.stashes()[0].commit.clone()
+        // Git itself would write over what it ignores, and stop halfway at the others.
+        r.write(".git/info/exclude", "new\nadded\n")?
+        r.write("new", "mine\n")?
+        r.write("added", "mine\n")?
+        let in_the_way = "WriteError.Stash { 0: StashError.WouldOverwrite { 0: [added, new] } }"
+        assert r.change_stash(.Pop { commit: files.clone() }) == in_the_way && r.status() == "main"
+        assert r.read("new") == "mine\n" && r.read("added") == "mine\n" && r.read("b") == "1\n"
+        std.sys.Fs.remove("${r.root}/new")?
+        std.sys.Fs.remove("${r.root}/added")?
+        // A link that leads nowhere is in the way too.
+        std.sys.Fs.symlink("nowhere", "${r.root}/new")?
+        assert r.change_stash(.Apply { commit: files.clone() }).contains("[new]")
+        std.sys.Fs.remove("${r.root}/new")?
+        r.write("new/mine", "1\n")?
+        assert r.change_stash(.Apply { commit: files.clone() }).contains("[new]") && r.read("new/mine") == "1\n"
+        std.sys.Fs.remove_tree("${r.root}/new")?
+        r.write("b", "mine\n")?
+        assert r.change_stash(.Apply { commit: files.clone() }).contains("WouldOverwrite { 0: [b] }")
+        assert r.read("b") == "mine\n" && r.status() == "main, .M b"
+        r.git(["restore", "b"])?
+        assert r.change_stash(.Pop { commit: files.clone() }) == "done" && r.stashes().is_empty()
+        assert r.status() == "main, A. added, .M b" && r.read("new") == "stash\n"
+        r.git(["reset", "-q", "--hard"])?
+
+        // The same line is another one by now.
+        r.write("a", "2\n")?
+        assert r.change_stash(.Create { message: "conflict" }) == "done"
+        r.write("a", "3\n")?
+        r.git(["commit", "-qam", "third"])?
+        let conflict = r.stashes()[0].commit.clone()
+        assert r.change_stash(.Pop { commit: conflict.clone() }) == "WriteError.Stash { 0: StashError.HasConflicts }"
+        assert r.status().contains("BothModified a") && r.stash_messages() == ["conflict"]
+        assert r.change_stash(.Apply { commit: conflict.clone() }) == "WriteError.HasConflicts"
+        assert r.change_stash(.Create { message: "" }) == "WriteError.HasConflicts"
+        r.git(["reset", "-q", "--hard"])?
+
+        // What was staged doesn't fit, and the file itself does.
+        r.write("a", "staged\n")?
+        r.git(["add", "a"])?
+        r.write("a", "3\n")?
+        r.write("b", "5\n")?
+        assert r.change_stash(.Create { message: "partly" }) == "done"
+        r.write("a", "4\n")?
+        r.git(["commit", "-qam", "fourth"])?
+        let partly = r.stashes()[0].commit.clone()
+        assert r.change_stash(.Pop { commit: partly }) == "WriteError.Stash { 0: StashError.NotStaged }"
+        assert r.read("a") == "4\n" && r.read("b") == "5\n" && r.stash_messages() == ["partly", "conflict"]
+    }
+}
+@tag("live") test "no stash is made while a merge waits for its commit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fs.disk.Native, fs.disk.MacFileCalls, fs.disk.FolderTrash("/nowhere") } {
+        let dir = std.r#test.TempDir.with_prefix("miso-source-control")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.set_identity()?
+        r.write("a", "1\n")?
+        r.commit_all()?
+        r.git(["switch", "-qc", "side"])?
+        r.write("b", "1\n")?
+        r.commit_all()?
+        r.git(["switch", "-q", "main"])?
+        r.git(["merge", "-q", "--no-ff", "--no-commit", "side"])?
+        assert r.change_stash(.Create { message: "" }).contains("OperationRunning { 0: RepositoryOperation.Merge }")
+        assert r.status() == "main, A. b" && r.stashes().is_empty()
+    }
+}
