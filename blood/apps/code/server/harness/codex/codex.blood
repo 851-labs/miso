@@ -50,6 +50,10 @@ pub struct Adapter {
     priv background: Background = Background {}
     /// The turn that goes on.
     priv turn_id: str = ""
+    /// It was asked for that turn, and its answer says the name.
+    priv is_turn_requested: bool = false
+    /// Turns of the thread that ended before that answer, by their names. One of them may be ours.
+    priv early_ends: Vec<(str, miso_code.server.harness.io.HarnessOutput)> = []
     /// The parts of the message, as JSON.
     priv input_json: str
 }
@@ -133,6 +137,11 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
     }
     // Subagents have threads of their own, which `SubagentReader` hears.
     if thread.is_empty() || thread != t.thread_id { return w }
+    // The thread may still tell of an earlier turn: its late end, or a command that it left running.
+    let turn = miso_code.server.harness.io.or_else(
+        miso_code.server.harness.io.text_at(params, "turnId"), miso_code.server.harness.io.text_at(params, "turn/id")
+    )
+    if !turn.is_empty() && !t.turn_id.is_empty() && turn != t.turn_id { return w }
     match method {
         "item/agentMessage/delta" => w.add_event(
             .Delta {
@@ -143,24 +152,35 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
         "item/started" => if params.get("item") is .Some(item) { add_item(item, false, mut w) }
         "item/completed" => if params.get("item") is .Some(item) { add_item(item, true, mut w) }
         "turn/completed" => {
-            // Nothing goes on from a turn that has no end.
-            w.session_position = miso_code.server.harness.io.text_at(params, "turn/id")
-            match miso_code.server.harness.io.text_at(params, "turn/status") {
-                "completed" => w.add_event(.Finished)
-                "interrupted" => w.add_event(.Failed("Codex was interrupted."))
-                _ => {
-                    let reason = miso_code.server.harness.io.text_at(params, "turn/error/message")
-                    w.add_event(
-                        if version_refusal(reason) is .Some(refusal) { .HarnessTooOld { refusal, text: reason } } else {
-                            .Failed(miso_code.server.harness.io.or_else(reason, "Codex ended with an error."))
-                        }
-                    )
-                }
-            }
+            let end = turn_end(params)
+            if t.is_turn_requested && t.turn_id.is_empty() && !turn.is_empty() {
+                t.early_ends.push((turn, move end))
+            } else { add_turn_end(end, mut w) }
         }
         _ => {}
     }
     w
+}
+
+priv fn add_turn_end(
+    end: miso_code.server.harness.io.HarnessOutput, mut w: miso_code.server.harness.io.HarnessOutput
+) {
+    w.session_position = end.session_position.clone()
+    w.events.append_cloned(end.events)
+}
+/// What the end of a turn comes to. Nothing goes on from a turn that has no end.
+priv fn turn_end(params: std.json.DocNode) -> miso_code.server.harness.io.HarnessOutput {
+    let event: miso_code.shared.conversation.Event = match miso_code.server.harness.io.text_at(params, "turn/status") {
+        "completed" => .Finished, "interrupted" => .Failed("Codex was interrupted.")
+        _ => {
+            let reason = miso_code.server.harness.io.text_at(params, "turn/error/message")
+            if version_refusal(reason) is .Some(refusal) { .HarnessTooOld { refusal, text: reason } } else {
+                .Failed(miso_code.server.harness.io.or_else(reason, "Codex ended with an error."))
+            }
+        }
+    }
+    let session_position = miso_code.server.harness.io.text_at(params, "turn/id")
+    miso_code.server.harness.io.HarnessOutput { session_position, events: [move event] }
 }
 
 priv fn Adapter.model_param(t: Adapter) -> str {
@@ -217,9 +237,13 @@ priv fn Adapter.read_response(mut t: Adapter, n: std.json.DocNode, mut w: miso_c
             let effort = if t.effort.is_empty() { "" } else { ",\"effort\":${std.json.encode(t.effort)}" }
             let how = "${t.model_param()}$effort${t.speed_param()}"
             let what = "\"threadId\":${std.json.encode(t.session)},\"input\":${t.input_json}$how"
+            t.is_turn_requested = true
             w.reply = "{\"id\":${t.request_id(TURN_REQUEST_ID)},\"method\":\"turn/start\",\"params\":{$what}}\n"
         }
-        TURN_REQUEST_ID => t.turn_id = miso_code.server.harness.io.text_at(n, "result/turn/id")
+        TURN_REQUEST_ID => {
+            t.turn_id = miso_code.server.harness.io.text_at(n, "result/turn/id")
+            for (turn, end) in std.mem.take(mut t.early_ends) { if turn == t.turn_id { add_turn_end(end, mut w) } }
+        }
         _ => {}
     }
 }
