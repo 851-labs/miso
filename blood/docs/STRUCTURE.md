@@ -29,6 +29,8 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Going to where a name comes from in Miso Text, and back | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/symbols` reads the code and knows the answers |
 | Finding words in all files of a project in Miso Text | `apps/text/features/search`, a feature with all of its parts: `client` has the page and its commands, `client/connection` its end of the channel, `shared` the service, and `server` goes through the files. `pkg/text/find_lines.blood` finds the lines |
 | Which features Miso Text has, and what one can give the window or ask of it | `apps/text/client/features.blood` has the list, `apps/text/client/contributions` the words, and `apps/text/client/flows/feature_requests.blood` does what they ask. The pages of the sidebar are in `apps/text/client/sidebar.blood` |
+| Which features Miso Code has, and what one can give the window or ask of it | `apps/code/client/features.blood` has the list, `apps/code/client/contributions` the words, and `apps/code/client/flows/inspector/feature_requests.blood` does what they ask |
+| The pages of the web in tabs of Miso Code | `apps/code/client/browser`. `apps/code/live.blood` brings them to WebKit in the loop of the window |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/client/breadcrumbs` the path over them |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
 | The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
@@ -187,6 +189,17 @@ A feature has one folder, `apps/text/features/NAME`, with `client`, `shared` and
 4. `apps/text/main.blood` and `apps/text/server/main.blood`, if it has a server: its channel, its layer, its mock in `samples.blood`, and its role.
 
 `./b style` refuses a feature that uses another one, or more of its app than `shared` and the packages of the kind Tool, such as `client/contributions`, and any package but a composition that uses a feature.
+
+### A feature of Miso Code
+
+As in Miso Text, with its own `apps/code/client/contributions` and `apps/code/client/features.blood`. What differs comes from the tabs beside the conversation:
+
+- **A feature has tabs, and no page in a sidebar.** It offers a `TabChoice` for the palette that opens a tab, makes what is in the tab in `open_tab`, and gives it an id. The window has all the rest: the order of the tabs, which one is selected, closing them, and which of their parts is to have the keyboard.
+- **Each chat has its own `Features`,** beside its tabs, and they go together. So a message for a feature says for which chat it is, and comes to the right one when another chat shows by then. `HostRequest` works for that chat too, and the window itself moves only if the chat is the one that shows.
+- **A closed tab is forgotten** in `keep_tabs`, after every message and whoever closed it. What comes later for it finds nothing.
+- **`TabContent` is what the next start gets** of a tab: a word for its kind, and a value. Saved windows have the word, so it never changes. A tab of a kind that no feature knows is left out.
+
+`apps/code/client/tests/feature_tabs_tests.blood` has these rules as tests without a window.
 
 ### A setting
 
