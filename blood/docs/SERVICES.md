@@ -69,6 +69,14 @@ The [window loop](STRUCTURE.md) still uses `State`, `Msg`, `on`, `draw` and `Out
 
 A menu choice can arrive late too. Capture the owner when building the menu. In [Code’s queue](../apps/code/client/chat/messages/queue/line_menu.blood), two chats can both have a message numbered 1. Check the chat before acting on the number. [Pending messages](../apps/code/client/chat/messages/pending_messages/pending_messages.blood) track two replies for the same text. A save confirms the original send. An edit returns the queued copy to the composer. If the send loses its connection while the edit is still in flight, wait for the edit. A refusal then restores the local copy. A successful edit uses the server copy. Either way, consume the request once so a late reply leaves the new draft alone. [Recovery](../apps/code/client/chat/messages/recovery.blood) chooses the destination draft, focus and notice for every return.
 
+[Code’s client](../apps/code/client/server_requests.blood) forgets what it told the chat server when it receives a disconnect. Waiting until the end of a batch can miss a disconnect followed immediately by a reconnect. The new server needs the current settings and preparation requests. The connection itself replays watches. A draft stays local until the person sends it.
+
+## Wake the owner of the work
+
+[Request routing](../apps/code/server/state/clients.blood) chooses who needs a wakeup. A flush wakes the requesting window. A file read wakes a disk worker. A subscription can change read status for other windows, so it goes through [dispatch](../apps/code/server/state/dispatch.blood).
+
+Schedule work under the lock and signal after releasing it. Count the jobs added to the queues. A turn passed directly to an open agent needs no extra worker. The [channel layer](../apps/code/server/state/signals.blood) provides both `Signals` for sending and `SignalInbox` for waiting. A request handler needs only the first. [Tests](../apps/code/server/state/tests/signals_tests.blood) can record the destination slots without starting workers.
+
 ## Test the promises
 
 - Test decisions directly with values. Include boundaries such as a deadline, a second edit before the first answer, and a project switch.
