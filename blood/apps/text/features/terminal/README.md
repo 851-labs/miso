@@ -17,7 +17,7 @@ It has no server of its own: `pkg/shell` runs programs, and `pkg/terminal` reads
 
 ## Work on it
 
-```
+```sh
 ./b text --samples                      # the app with a made-up shell
 ./b test apps/text/features/terminal    # without a window
 ./b test apps/text/client/tests/terminal_tests.blood   # in the whole window

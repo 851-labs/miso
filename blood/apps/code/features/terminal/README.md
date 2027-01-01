@@ -19,7 +19,7 @@ A shell goes on when the window closes, and the next start finds it by its numbe
 
 ## Work on it
 
-```
+```sh
 ./b code --samples                              # the app with made-up chats. Press ⌘T, then choose Terminal
 ./b test apps/code/features/terminal            # without a window
 ./b test apps/code/client/tests/terminal_tests.blood apps/code/client/tests/feature_tabs_tests.blood   # in the whole window, and its tabs among the others

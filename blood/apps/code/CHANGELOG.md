@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
+- Fixed: an update of a harness that waits says what for also when that is a chat that you stopped and whose agent still has to end, or one that is being made ready for your message. Before, it only said “once its chats are done”.
+- Fixed: a subagent that works in the background, over the composer, had no ring when Tab went to it. Now you see where the keyboard is.
 - Fixed: with the keyboard on a video over the whole window, nothing showed that the video itself had it. Now it has a focus ring, which goes and comes back with the controls.
 - Fixed: while an agent wrote a heading, VoiceOver could come to one without words. Now it finds the heading once it has some.
 - Fixed: “Close” and “Close Others” in the menu of a tab with a terminal or a page did nothing if another chat came to the front while the menu was open. Now they close the tabs of the chat that you opened the menu in.
