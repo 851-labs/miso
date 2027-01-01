@@ -1,0 +1,144 @@
+/// The window as a person left it, for the next start. Whoever runs the app gives `restore_window` what was kept, and
+/// keeps what `take_changed_window` gives after each turn.
+namespace miso_code.client
+
+/// Another number makes the app start as if nothing had been kept. Raise it when a field gets another meaning.
+pub const SAVED_WINDOW_VERSION: u64 = 1
+
+/// Open menus, dialogs, searches and the settings aren't in it.
+@derive(Eq, std.Json) pub struct SavedWindow {
+    pub version: u64
+    /// Nothing for a new one. Who works in it and where is here too, so that it shows before the server has answered.
+    pub chat: Option<miso_code.shared.conversation.Chat> = .None
+    /// The folder that was chosen for a new chat, or an empty text.
+    pub new_chat_folder: str = ""
+    pub panes: panes.SavedPanes = panes.SavedPanes {}
+    /// The groups of the sidebar that are folded, and the archive if it is open.
+    pub toggled_groups: Vec<str> = []
+    /// Where the person was in the conversation.
+    pub position: transcript.SavedPosition = transcript.SavedPosition {}
+    pub tabs: tabs.SavedTabs = tabs.SavedTabs {}
+}
+pub fn SavedWindow.encode(w: SavedWindow) -> str { std.json.encode(w) }
+/// Nothing when the text is damaged or of another version.
+pub fn SavedWindow.decode(text: str) -> Option<SavedWindow> {
+    let saved = std.json.decode<SavedWindow>(text) ?? return .None
+    if saved.version == SAVED_WINDOW_VERSION { .Some(saved) } else { .None }
+}
+/// The files and folders in it that may be gone by the next start.
+pub fn SavedWindow.paths(w: SavedWindow) -> Vec<str> {
+    let out = w.tabs.file_paths()
+    if !w.new_chat_folder.is_empty() { out.push(w.new_chat_folder.clone()) }
+    out
+}
+/// Leaves these out. An inspector that has lost all of its tabs is closed.
+pub fn SavedWindow.remove_paths(mut w: SavedWindow, gone: Vec<str>) {
+    if gone.contains(w.new_chat_folder) { w.new_chat_folder = "" }
+    let had_tabs = !w.tabs.tabs.is_empty()
+    w.tabs.remove_files(gone)
+    if had_tabs && w.tabs.tabs.is_empty() { w.panes.has_inspector = false }
+}
+
+/// What is new in the window since it was kept last.
+enum WindowChange {
+    None
+    /// The last check found this, and it may still go on.
+    Found(SavedWindow)
+    /// It can be kept now.
+    Due
+}
+/// When the window is kept: once it has rested for a moment, and never while an edge is dragged.
+struct WindowSaving {
+    /// Made-up chats keep nothing.
+    is_enabled: bool = false
+    /// What was kept last.
+    saved: Option<SavedWindow> = .None
+    change: WindowChange = .None
+    /// When the next check comes, in nanoseconds.
+    next_check_at: Option<u64> = .None
+    /// The draft that shows is from the last start, and nobody has written on it since.
+    has_untouched_draft: bool = false
+}
+/// Two checks that find the same new window make it due.
+priv const CHECK_DELAY_MS: u64 = 500
+
+/// Nothing while the chat that shows is too new for the list of chats.
+pub fn State.saved_window(s: State) -> Option<SavedWindow> {
+    let saved = SavedWindow {
+        version: SAVED_WINDOW_VERSION, new_chat_folder: s.new_chat.chosen_folder(), panes: s.panes.saved_panes()
+        toggled_groups: s.sidebar.toggled_groups().to_owned()
+    }
+    let id = s.open_chat ?? return .Some(saved)
+    let .Some(chat) = s.chat() else { return .None }
+    // What changes by itself isn't kept.
+    saved.chat = .Some(miso_code.shared.conversation.Chat {
+        status: .Idle, changed_at: 0, is_unread: false, background_tasks: [], ..chat.to_owned()
+    })
+    saved.position = s.conversation.saved_position(id)
+    if s.open_tabs_index() is .Some(i) { saved.tabs = s.chat_tabs[i].files.saved_tabs() }
+    .Some(saved)
+}
+/// Something happened, so the window may be another one soon. Comparing waits for the timer.
+fn State.start_window_check(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !s.window_saving.is_enabled { return }
+    let (now, delay_ns) = (cmds.now(), CHECK_DELAY_MS * 1_000_000)
+    // A timer goes with its window, as with the one of the settings. Then the next message starts another.
+    if s.window_saving.next_check_at is .Some(at) && now <= at + delay_ns { return }
+    s.window_saving.next_check_at = .Some(now + delay_ns)
+    cmds.after(std.time.millis(CHECK_DELAY_MS.to_i64()), .CheckWindow)
+}
+fn State.check_window(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.window_saving.next_check_at = .None
+    let is_dragging = s.panes.is_dragging() || s.chat_tabs.any({ d => d.files.is_dragging_tree() })
+    // The end of a drag and the list with the new chat are messages too.
+    let found = (if is_dragging { Option<SavedWindow>.None } else { s.saved_window() }) ?? return
+    if s.window_saving.saved is .Some(saved) && saved == found { return s.window_saving.change = .None }
+    if s.window_saving.change is .Found(last) && last == found { return s.window_saving.change = .Due }
+    s.window_saving.change = .Found(found)
+    s.start_window_check(mut cmds)
+}
+/// The window to keep now, if it is another one than the last. With `all` nobody changes it anymore, as the app ends.
+pub fn State.take_changed_window(mut s: State, all: bool = false) -> Option<SavedWindow> {
+    if !s.window_saving.is_enabled || !(s.window_saving.change is .Due) && !all { return .None }
+    s.window_saving.change = .None
+    let now = s.saved_window()?
+    if s.window_saving.saved is .Some(saved) && saved == now { return .None }
+    s.window_saving.saved = .Some(now.clone())
+    .Some(now)
+}
+
+/// Brings back the window of the last start, before the first frame, and keeps it from now on. The chat fills in when
+/// the server has it. A folder from the command line is for a new chat, so that one shows then.
+pub fn State.restore_window(mut s: State, last: Option<SavedWindow>)
+    needs { miso_code.shared.conversation.ChatService, miso_code.shared.files.FileService } {
+    s.window_saving.is_enabled = true
+    s.window_saving.saved = last.clone()
+    // No agent starts for a draft that nobody writes on.
+    s.window_saving.has_untouched_draft = true
+    let saved = last ?? return
+    s.sidebar.restore_toggled_groups(saved.toggled_groups)
+    let has_given_folder = !s.new_chat.chosen_folder().is_empty()
+    if !has_given_folder { s.new_chat.set_folder(saved.new_chat_folder) }
+    let chat = saved.chat.clone()
+    if has_given_folder { chat = .None }
+    let chat = chat ?? return s.panes.restore(panes.SavedPanes { has_inspector: false, ..saved.panes })
+    s.server_data.restore_chat(chat)
+    s.conversation.restore_position(chat.id, saved.position)
+    s.select(.Some(chat.id.clone()), 0)
+    s.window_saving.has_untouched_draft = true
+    // It was there all the time.
+    s.composer_moved_at = .None
+    let page = s.new_page_id()
+    if s.open_tabs_index() is .Some(i) { s.chat_tabs[i].files.restore(saved.tabs, page) }
+    s.panes.restore(saved.panes)
+}
+/// The server has said which chats there are, and the one of the last start isn't among them.
+fn State.leave_missing_chat(mut s: State, now: u64)
+    needs { miso_code.shared.conversation.ChatService, miso_code.shared.files.FileService } {
+    let id = s.open_chat.clone() ?? return
+    if s.server_data.chat(id) is .Some(_) { return }
+    s.server_data.remove_conversation(id)
+    s.chat_tabs.retain { d => d.chat != id }
+    s.select(.None, now)
+    s.composer_moved_at = .None
+}
