@@ -22,7 +22,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/rows` for the rows of their window, and `pkg/settings/window` for a whole window with pages, a search and the keys |
 | The files of a project, for Miso Text | `apps/text/shared/project`, and `apps/text/server` for the program that reads and saves them. Its windows are `apps/text/client` |
 | The icons of files, the tiles beside the pages of the settings, and the marks of the harnesses | `tools/icons`, which draws them for the packages in `pkg` that have them |
-| Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, `pkg/shell/tab` for the tab that one is in, and `pkg/shell/server` for the program that keeps them without a window |
+| Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/server` for the program that keeps them without a window |
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
 | The terminal of Miso Text | `apps/text/features/terminal`, a feature with only a `client`: the panel and its commands. `pkg/shell` runs the shell |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files |
@@ -37,7 +37,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/shared/conversation` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/file_requests` |
-| The terminals of Miso Code | `apps/code/client/terminals` for the tabs. `pkg/shell/server` runs the shells, and `pkg/shell/sessions` has what both ends say and their screens |
+| The terminals of Miso Code | `apps/code/features/terminals`, a feature. `pkg/shell/server` runs the shells, and `pkg/shell/sessions` has what both ends say and their screens |
 | What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/turns/changes.blood` asks it around each turn, and `apps/code/server/file_requests/change_requests.blood` when a window does |
 | The branches of a project, and the worktrees that new chats work in | `apps/code/server/branches` runs git, asked by `apps/code/server/file_requests/git_requests.blood`. `checkout.blood` in `apps/code/shared/conversation/chats` has the words for it, and `apps/code/client/new_chat` the bar where one chooses |
 | What goes with a deleted chat | `apps/code/server/state/cleanups.blood` waits until its agent is gone and no other chat needs it. `apps/code/server/branches/remove_worktree.blood` deletes the worktree, and `apps/code/server/agent_sessions` what the harness keeps of the conversation |
@@ -324,7 +324,6 @@ A package uses only those below it, and a folder in a package only those after i
 | `pkg/settings/window` | The window with a person's settings: a list of pages, a search, and the keys of all commands | `settings`, `settings.rows`, `settings.page_icons`, `kit`, `ui` |
 | `pkg/settings/files` | The files with settings on this Mac's disk | `worker`, `private_files`, `core`, `disk`, `settings` |
 | `pkg/shell` | Shells and other programs on pseudo-terminals, as an app asks for them | `remote.wire_tests` in tests |
-| `pkg/shell/tab` | A terminal as one of the tabs of a window: its shell, its name, and what closing it asks | `shell`, `shell.sessions`, `terminal`, `terminal.view`, `kit`, `ui`, `text_rules` |
 | `pkg/shell/live` | Those programs on this Mac, and what they say over a connection | `shell`, `worker`, `remote` |
 | `pkg/shell/sessions` | Shells that a server keeps for windows that come and go: their requests, the messages of the server, and what is on each screen | `core`, `shell`, `terminal`, `remote.wire_tests` in tests |
 | `pkg/shell/client` | The client of an app for them | `core`, `shell`, `shell.sessions`, `worker`, `remote`, `terminal` in tests |
