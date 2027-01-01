@@ -112,6 +112,12 @@ pub struct Adapter {
     priv has_session: bool = false
     /// Why it was refused, from the last message if Claude Code wrote it about that.
     priv refusal: Option<miso_code.shared.conversation.VersionRefusal> = .None
+    /// The kind of error, from the last message if Claude Code wrote it about one.
+    priv api_error: str = ""
+    /// When the limit of the plan that was reached is over, in seconds since 1970, or 0.
+    priv reached_limit: Option<u64> = .None
+    /// The chat says so.
+    priv is_retrying: bool = false
 }
 pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter {
     Adapter { message_uuid: request.message_uuid.clone(), is_own_turn: request.is_own_turn }
@@ -140,14 +146,22 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
     let w = miso_code.server.harness.io.HarnessOutput {}
     // `SubagentReader` hears what a subagent does.
     if miso_code.server.harness.io.has_value(n, "parent_tool_use_id") { return w }
-    match miso_code.server.harness.io.text_at(n, "type") {
+    let kind = miso_code.server.harness.io.text_at(n, "type")
+    if t.is_retrying && (kind == "stream_event" || kind == "assistant") {
+        t.is_retrying = false
+        w.add_event(.WaitingFor(""))
+    }
+    match kind {
         "system" => t.read_system(n, mut w)
+        "rate_limit_event" => t.read_limit(n)
         "stream_event" => if n.get("event") is .Some(event) { t.read_stream_event(event, mut w) }
         "assistant" => {
             w.session_position = miso_code.server.harness.io.text_at(n, "uuid")
             t.refusal = message_refusal(n)
-            // The end of the turn tells it.
-            if t.refusal is .None { t.read_message(n, mut w) }
+            // The end of the turn tells these.
+            t.api_error = miso_code.server.harness.io.text_at(n, "error")
+            let is_error = miso_code.server.harness.io.bool_at(n, "is_api_error_message")
+            if t.refusal is .None && !is_error { t.read_message(n, mut w) }
         }
         "user" => {
             w.session_position = miso_code.server.harness.io.text_at(n, "uuid")
@@ -170,7 +184,9 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
             if version_refusal(text) is .Some(refusal) { t.refusal = .Some(refusal) }
             w.add_event(
                 if t.refusal is .Some(refusal) { .HarnessTooOld { refusal: refusal.clone(), text } }
-                else if is_failed { .Failed(text) } else { .Finished }
+                else if is_failed {
+                    miso_code.shared.conversation.failure_event(t.failure_cause(n), text)
+                } else { .Finished }
             )
         }
         _ => {}
@@ -221,6 +237,10 @@ priv fn Adapter.read_system(mut t: Adapter, n: std.json.DocNode, mut w: miso_cod
             if !t.is_compacting { t.compactions += 1 }
             t.is_compacting = false
             w.add_event(.Compaction { id: t.compaction_id(), now: .Completed })
+        }
+        "api_retry" => {
+            t.is_retrying = true
+            w.add_event(.WaitingFor(retry_text(n)))
         }
         "informational" => if blocked_by_hook_text(n) is .Some(text) { w.add_event(.Status(text)) }
         "task_started" => t.read_forked_skill(n, mut w)
