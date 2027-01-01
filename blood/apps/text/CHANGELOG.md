@@ -6,6 +6,7 @@
 - The changes of an image show both versions with their sizes in pixels and bytes, one over the other or side by side.
 - New: “Source Control” in the sidebar shows what differs from the last commit: merge conflicts, staged changes and changes, each file with its letter. A click shows what changed in the file, and a double-click keeps that tab. Control-Shift-G goes there.
 - Stage, unstage and discard changes in “Source Control”: with the buttons that show on a row under the pointer, those of “Changes” and “Staged Changes” for all files in them, the menu of a row, or the Space bar. It works for several selected files too. Discard asks first, and what was on the disk goes to the Trash. The panel that finds commands has them for the open file.
+- Commit in “Source Control”: write the message at the top, and press Commit or ⌘↩. With nothing staged the button says “Commit All” and takes all changes. The menu beside it also pushes the commit or amends the last one. Each project keeps its message until it is committed, also when you quit. A folder without a repository gets one with “Initialize Repository”.
 - Where the sidebar is too narrow for the name of a tab, the tabs over it are only symbols.
 - Fixed: an image that is damaged after its first bytes stayed an empty page. Now it says “Damaged Image”.
 
