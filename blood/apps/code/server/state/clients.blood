@@ -3,22 +3,33 @@ namespace miso_code.server.state
 
 /// Whether this client is still there. Another one can have its slot by now.
 pub fn ServerState.is_connected(r: ServerState, client_slot: u64, client_id: u64) -> bool {
-    r.clients.any({ s => s.client_slot == client_slot && s.client_id == client_id })
+    r.connected_client_index(client_slot, client_id) is .Some(_)
+}
+priv fn ServerState.connected_client_index(r: ServerState, client_slot: u64, client_id: u64) -> Option<u64> {
+    r.clients.find_index({ s => s.client_slot == client_slot && s.client_id == client_id })
 }
 
-/// Queues a request for the tasks. False if there are too many already.
-priv fn ServerState.add_file_request(mut r: ServerState, move q: QueuedDiskRequest) -> bool {
-    if r.file_requests.len() >= MAX_FILE_REQUESTS { return false }
-    r.file_requests.push(move q)
-    true
+/// File reads and change requests share a queue. Only the requesting window hears of an overflow.
+priv fn ServerState.queue_disk_request(mut r: ServerState, move q: QueuedDiskRequest) -> RequestWake {
+    if r.file_requests.len() < MAX_FILE_REQUESTS {
+        r.file_requests.push(move q)
+        return .FileRequests
+    }
+    match q.body {
+        .Files(ask) => r.all_chats.send_file_response(q.client_slot, q.request_id, .Failed {
+            path: ask.path(), error: .Busy
+        })
+        .Changes(_) => r.all_chats.send_change_response(q.client_slot, q.request_id, .Failed(TOO_BUSY_TEXT))
+    }
+    .Client
 }
 pub fn ServerState.next_file_request(mut r: ServerState) -> Option<QueuedDiskRequest> { r.file_requests.try_remove(0) }
 /// The answer goes to whoever asked, if they are still there.
 pub fn ServerState.send_file_response(
     mut r: ServerState, q: QueuedDiskRequest, move response: miso_code.protocol.files.FileResponse
 ) {
-    if !r.is_connected(q.client_slot, q.client_id) { return }
-    for s in mut r.clients { if s.client_slot == q.client_slot { s.watch_list.mark_read(response) } }
+    let i = r.connected_client_index(q.client_slot, q.client_id) ?? return
+    r.clients[i].watch_list.mark_read(response)
     r.all_chats.send_file_response(q.client_slot, q.request_id, move response)
 }
 /// What each window shows of the disk.
@@ -64,21 +75,28 @@ pub fn remove_client(server: std.sync.Mutex<ServerState>, client_slot: u64) need
     Signals.notify_watch_list()
     dispatch(server)
 }
-/// Which tasks have something to do after a request, beside the turns.
-@derive(Copy, Eq, Show) enum RequestWake { None, FileRequests, WatchList, Preparation, GitRequests }
+/// Who has work once the lock is released. Dispatch schedules turns and notifies every window.
+@derive(Copy, Eq, Show) enum RequestWake {
+    None, Client, FileRequests, WatchList, Preparation, GitRequests, Dispatch, GitThenDispatch
+}
 pub fn handle_request(
     server: std.sync.Mutex<ServerState>, client_slot: u64, move request: miso_code.protocol.chats.Request
 ) needs { std.sys.Clock, Signals } {
     let now = now_seconds()
-    let wake = server.with { mut r => r.route_request(client_slot, request.clone(), now) }
+    let wake = server.with { mut r => r.route_request(client_slot, move request, now) }
     match wake {
         .None => {}
-        .FileRequests => Signals.notify_file_request(), .Preparation => Signals.notify_prepare()
+        .Client => Signals.notify_client(client_slot)
+        .FileRequests => Signals.notify_file_request()
+        .WatchList => Signals.notify_watch_list()
+        .Preparation => Signals.notify_prepare()
         .GitRequests => Signals.notify_git_request()
-        // Nobody has an answer to this, and no chat is different.
-        .WatchList => return Signals.notify_watch_list()
+        .Dispatch => dispatch(server)
+        .GitThenDispatch => {
+            Signals.notify_git_request()
+            dispatch(server)
+        }
     }
-    dispatch(server)
 }
 /// Every kind of request is handled here, or by the chats.
 fn ServerState.route_request(
@@ -87,46 +105,50 @@ fn ServerState.route_request(
     let i = r.clients.find_index({ s => s.client_slot == client_slot }) ?? return .None
     let (client_id, request_id) = (r.clients[i].client_id, request.request_id)
     match request.body {
-        .Flush(flush_id) => r.clients[i].flush_id = flush_id
-        .SetCodexExtras(is_on) => r.has_codex_extras = is_on
-        .UpdateHarnesses(what) => r.request_harness_update(what)
+        .Flush(flush_id) => {
+            r.clients[i].flush_id = flush_id
+            .Client
+        }
+        // Only the next launch reads this setting.
+        .SetCodexExtras(is_on) => {
+            r.has_codex_extras = is_on
+            .None
+        }
+        .UpdateHarnesses(what) => {
+            r.request_harness_update(what)
+            .Dispatch
+        }
         .PrepareFolder(folder) => {
             r.request_prepare(folder)
-            return .Preparation
+            .Preparation
         }
-        // `dispatch` makes a job of it.
-        .PrepareAgent(agent) => r.agents_to_prepare.push(agent.clone())
-        .ChangeAcpAgents(how) => {
-            r.change_acp_agents(client_slot, request_id, how)
-            return .GitRequests
+        .PrepareAgent(agent) => {
+            r.agents_to_prepare.push(agent.clone())
+            .Dispatch
         }
+        .ChangeAcpAgents(how) => r.change_acp_agents(client_slot, request_id, how)
         .ListBranches(folder) => {
             // The window asks again whenever somebody looks at it.
-            let _ = r.add_git_request(client_slot, .ListBranches(folder.clone()))
-            return .GitRequests
+            if r.add_git_request(client_slot, .ListBranches(folder.clone())) { .GitRequests } else { .None }
         }
         .Files(.Watch(shown)) => {
             r.clients[i].watch_list.replace(shown)
-            return .WatchList
+            .WatchList
         }
-        .Files(ask) => {
-            let path = ask.path()
-            let q = QueuedDiskRequest { client_slot, client_id, request_id, body: .Files(ask.clone()) }
-            if r.add_file_request(move q) { return .FileRequests }
-            r.all_chats.send_file_response(client_slot, request_id, .Failed { path, error: .Busy })
-        }
-        .Changes(ask) => {
-            let q = QueuedDiskRequest { client_slot, client_id, request_id, body: .Changes(ask.clone()) }
-            if r.add_file_request(move q) { return .FileRequests }
-            r.all_chats.send_change_response(client_slot, request_id, .Failed(TOO_BUSY_TEXT))
-        }
+        .Files(ask) => r.queue_disk_request(QueuedDiskRequest {
+            client_slot, client_id, request_id, body: .Files(ask.clone())
+        })
+        .Changes(ask) => r.queue_disk_request(QueuedDiskRequest {
+            client_slot, client_id, request_id, body: .Changes(ask.clone())
+        })
+        // Even a subscription can mark a chat as read for other windows.
         .Start(_) | .Send { .. } | .EditQueue { .. } | .Retry(_) | .RetryInNewSession(_) | .Fork { .. }
         | .Rewind { .. } | .Stop(_) | .StopBackgroundTask { .. } | .Rename { .. } | .SetModel { .. } | .SetEffort { .. }
         | .SetSpeed { .. } | .Delete(_) | .ChangeSidebar(_) | .Subscribe(_) => {
             r.all_chats.handle_request(client_slot, move request, now)
+            .Dispatch
         }
     }
-    .None
 }
 /// Everything that this client hasn’t heard, with the updates of the harnesses as they are now. Those come before the
 /// conversations: a turn that failed because its harness is too old shows whether a newer one is looked for.
