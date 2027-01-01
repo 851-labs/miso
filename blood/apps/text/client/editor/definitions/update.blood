@@ -1,0 +1,208 @@
+/// Requests for definitions, and what the responses do.
+namespace miso_text.client.editor.definitions
+
+/// Most responses are there sooner, and a message that only flashes would distract.
+priv const LOADING_DELAY_MS: i64 = 400
+priv const MESSAGE_DURATION_MS: i64 = 1800
+
+pub fn State.on(
+    mut n: State, move m: Msg, mut cmds: ui.Cmds<Msg>
+) -> Option<miso_text.client.contributions.HostRequest> {
+    match move m {
+        // `update` has them all.
+        .Responses(all) => n.responses.append_move(move all)
+        .ShowLoading(t) => n.slow_request = .Some(t)
+        .HideMessage(said) => if n.message_count == said { n.close(mut cmds) }
+        .Popover(m) => cmds.scope({ (move m: kit.PopoverMsg) -> Msg => .Popover(m) }) { mut c =>
+            n.popover.on(m, mut c)
+        }
+        .List(m) => {
+            let out = cmds.scope({ (move m: kit.list.Msg) -> Msg => .List(move m) }) { mut c =>
+                n.list.on(move m, mut c)
+            }
+            let .Some(.Opened(id)) = move out else { return .None }
+            let i = std.num.parse_u64(id) ?? return .None
+            if i >= n.locations.len() { return .None }
+            return .Some(n.leave_for(n.locations[i].clone()))
+        }
+    }
+    .None
+}
+/// Closes the popover and goes there.
+priv fn State.leave_for(
+    mut n: State, move to: miso_text.protocol.definitions.Location
+) -> miso_text.client.contributions.HostRequest {
+    n.popover = .Closed
+    .JumpTo(miso_text.client.contributions.Location {
+        path: to.path, line: to.span.line.to_u64(), col: to.span.start.to_u64()
+    })
+}
+
+/// Forgets the lookup that was asked for, sent or not, and the message about it. A list of locations stays.
+pub fn State.end_lookup(mut n: State, mut cmds: ui.Cmds<Msg>) {
+    n.is_lookup_requested = false
+    n.pending_lookup = .None
+    if n.is_open() && n.locations.is_empty() { n.close(mut cmds) }
+}
+/// Whether nothing else happened since the request.
+priv fn is_waiting(q: PendingLookup, now: miso_text.client.contributions.WindowInfo) -> bool {
+    now.caret is .Some(at) && at == q.from && now.edit_count == q.edit_count && now.can_use_editor
+}
+/// Whether the caret is still on the name of the popover.
+priv fn State.is_at_anchor(n: State, now: miso_text.client.contributions.WindowInfo) -> bool {
+    let a: view miso_text.client.contributions.Location = n.anchor
+    now.caret is .Some(at) && at.path == a.path && at.line == a.line && at.col >= a.col && at.col <= a.col + a.length
+}
+/// The responses since the last call, for an app that was woken by them. `State.update` takes those that come at once.
+pub fn take_message() -> Option<Msg> needs { miso_text.protocol.definitions.Definitions } {
+    let all = miso_text.protocol.definitions.Definitions.take_responses()
+    if all.is_empty() { .None } else { .Some(.Responses(move all)) }
+}
+/// Sends lookups and handles their responses, once everything else of a message is done. Only a lookup that is sent
+/// asks for the name at the caret and for the texts of the editors.
+pub fn State.update(
+    mut n: State, now: miso_text.client.contributions.WindowInfo, mut cmds: ui.Cmds<Msg>
+    caret_name: () -> Option<miso_text.client.contributions.CaretName>
+    editor_texts: ((str, bool, text.Buffer) -> bool) -> Vec<miso_text.client.contributions.EditorText>
+) -> Option<miso_text.client.contributions.HostRequest> needs { miso_text.protocol.definitions.Definitions } {
+    if n.root != now.root {
+        n = State { root: now.root.clone(), message_count: n.message_count, last_version: n.last_version }
+        miso_text.protocol.definitions.Definitions.open_project(now.root)
+    }
+    if std.mem.replace(mut n.slow_request, .None) is .Some(t) && n.pending_lookup is .Some(q) && q.request_id == t
+        && is_waiting(q, now) { n.show_message("Reading the project…", .None, mut cmds) }
+    if std.mem.replace(mut n.is_lookup_requested, false) && now.caret is .Some(at) && can_look_up(at.path) {
+        if caret_name() is .Some(name) {
+            let sent: view Vec<(str, u64, str)> = n.sent_texts
+            let texts = editor_texts({ path, _, buffer =>
+                can_look_up(path) && !sent.any({ k => k.0 == path && buffer.equals(k.2) })
+            })
+            n.send_lookup(now, at, name, move texts, mut cmds)
+        }
+    }
+    let out: Option<miso_text.client.contributions.HostRequest> = .None
+    loop {
+        let news = std.mem.replace(mut n.responses, [])
+        news.append_move(miso_text.protocol.definitions.Definitions.take_responses())
+        if news.is_empty() { break }
+        for heard in news { if n.on_response(now, heard, mut cmds) is .Some(o) { out = .Some(move o) } }
+    }
+    // A message about a name that isn't at the caret any more.
+    if n.is_open() && n.locations.is_empty() && !n.is_at_anchor(now) { n.close(mut cmds) }
+    out
+}
+
+priv fn State.send_lookup(
+    mut n: State, now: miso_text.client.contributions.WindowInfo, at: miso_text.client.contributions.Location
+    name: miso_text.client.contributions.CaretName, move texts: Vec<miso_text.client.contributions.EditorText>
+    mut cmds: ui.Cmds<Msg>
+) needs { miso_text.protocol.definitions.Definitions } {
+    n.send_texts(move texts)
+    n.anchor = miso_text.client.contributions.Location {
+        path: at.path.clone(), line: at.line, col: name.start_col, length: std.num.max(name.name.len(), 1)
+    }
+    let version = if n.sent_texts.find_index({ k => k.0 == at.path }) is .Some(k) { n.sent_texts[k].1 } else { 0 }
+    let request_id = miso_text.protocol.definitions.Definitions.find_definition(
+        miso_text.protocol.definitions.TextOffset { path: at.path.clone(), version, offset: name.offset }
+    )
+    n.pending_lookup = .Some(
+        PendingLookup { request_id, from: at.clone(), word: name.name.clone(), edit_count: now.edit_count }
+    )
+    cmds.after(std.time.millis(LOADING_DELAY_MS), .ShowLoading(request_id))
+}
+/// Sends the server the texts that differ from the disk, and clears those that don't any more. One without a text is
+/// the same as last time.
+priv fn State.send_texts(mut n: State, move texts: Vec<miso_text.client.contributions.EditorText>) needs {
+    miso_text.protocol.definitions.Definitions
+} {
+    let old = std.mem.take(mut n.sent_texts)
+    for t in move texts {
+        // Two tabs can have one path for a while. The first is the one that the window means by it.
+        if !can_look_up(t.path) || n.sent_texts.any({ k => k.0 == t.path }) { continue }
+        let before: Option<(str, u64, str)> = if old.find_index({ k => k.0 == t.path }) is .Some(i) {
+            .Some(old.swap_remove(i) ?? continue)
+        } else { .None }
+        let .Some(words) = t.text else {
+            if move before is .Some(same) { n.sent_texts.push(move same) }
+            continue
+        }
+        n.last_version += 1
+        miso_text.protocol.definitions.Definitions.set_text(t.path, n.last_version, words)
+        n.sent_texts.push((t.path.clone(), n.last_version, words.clone()))
+    }
+    for (path, _, _) in old { miso_text.protocol.definitions.Definitions.clear_text(path) }
+}
+
+priv fn State.on_response(
+    mut n: State, now: miso_text.client.contributions.WindowInfo, heard: miso_text.protocol.definitions.Response
+    mut cmds: ui.Cmds<Msg>
+) -> Option<miso_text.client.contributions.HostRequest> needs { miso_text.protocol.definitions.Definitions } {
+    if !(n.pending_lookup is .Some(q) && q.request_id == heard.request_id) { return .None }
+    let .Some(q) = std.mem.replace(mut n.pending_lookup, .None) else { return .None }
+    if !is_waiting(q, now) { return .None }
+    match heard.event {
+        .Outdated => n.close(mut cmds)
+        .Busy => n.show_message("Too much to do already. Try again in a moment.", .Some(MESSAGE_DURATION_MS), mut cmds)
+        .Definition(a) => {
+            if a.locations.is_empty() || a.word != q.word {
+                let words = if q.word.is_empty() { "No name here" } else { "No definition found for “${q.word}”" }
+                n.show_message(words, .Some(MESSAGE_DURATION_MS), mut cmds)
+            } else if a.is_definition {
+                let request_id = miso_text.protocol.definitions.Definitions.find_references(
+                    a.word, a.locations[0]
+                )
+                n.pending_lookup = .Some(PendingLookup { request_id, ..q })
+                cmds.after(std.time.millis(LOADING_DELAY_MS), .ShowLoading(request_id))
+            } else if a.locations.len() == 1 && a.is_sure {
+                return .Some(n.leave_for(a.locations[0].clone()))
+            } else {
+                let title = counted(a.locations.len(), "definition", q.word)
+                return .Some(n.show_locations(title, a.locations, now.icons, mut cmds))
+            }
+        }
+        .References { locations: places, omission: missing } => {
+            let len = places.len()
+            let title = match missing {
+                .Nothing => counted(len, "use", q.word)
+                .More => "The first $len uses of “${q.word}”"
+                .Unreadable => "${counted(len, "use", q.word)}. Some files couldn’t be read."
+            }
+            if len > 0 { return .Some(n.show_locations(title, places, now.icons, mut cmds)) }
+            if missing == .Unreadable { n.show_message(title, .Some(MESSAGE_DURATION_MS), mut cmds) }
+            else { n.close(mut cmds) }
+        }
+    }
+    .None
+}
+priv fn counted(n: u64, what: str, word: str) -> str { "$n $what${if n == 1 { "" } else { "s" }} of “$word”" }
+
+/// Opens the popover under the name. One that is there stays where it is.
+priv fn State.open(mut n: State) {
+    if !n.popover.is_open() { n.popover = .Opening { anchor: anchor_id() } }
+    n.message_count += 1
+}
+priv fn State.show_message(mut n: State, words: str, hush: Option<i64>, mut cmds: ui.Cmds<Msg>) {
+    n.open()
+    n.title = words.clone()
+    n.locations = []
+    if hush is .Some(ms) { cmds.after(std.time.millis(ms), .HideMessage(n.message_count)) }
+}
+/// Shows these, and the list gets the keyboard.
+priv fn State.show_locations(
+    mut n: State, title: str, places: Vec<miso_text.protocol.definitions.Location>, icons: icons.files.IconSet
+    mut cmds: ui.Cmds<Msg>
+) -> miso_text.client.contributions.HostRequest {
+    n.open()
+    n.title = title.clone()
+    n.locations = places.clone()
+    n.list.set_items([
+        kit.list.Item {
+            id: "$i", title: "${text_rules.file_name(places[i].path)}:${places[i].span.line + 1}"
+            detail: text_rules.parent_folder(places[i].path), subtitle: places[i].text.clone()
+            symbol: icons.file_icon(text_rules.file_name(places[i].path))
+        } for i in 0..places.len()
+    ])
+    n.list.select("0", cmds.now())
+    .Focus(locations_id())
+}
+priv fn State.close(mut n: State, mut cmds: ui.Cmds<Msg>) { n.popover.dismiss(mut cmds) }
