@@ -4,26 +4,36 @@ namespace miso_text.client
 
 /// What the features ask their servers with.
 pub layer FeatureServices = {
-    miso_text.features.definitions.shared.Definitions, miso_text.features.search.shared.ProjectSearch
+    miso_text.features.definitions.shared.Definitions, miso_text.features.search.shared.ProjectSearch, shell.Shell
 }
 struct Features {
     definitions: miso_text.features.definitions.client.State = miso_text.features.definitions.client.State.new()
     search: miso_text.features.search.client.State = miso_text.features.search.client.State.new()
+    terminal: terminal_panel.State = terminal_panel.State.new()
+    /// The person's shell.
+    shell: shell.Command = shell.Command { program: "/bin/zsh", args: ["-l"] }
 }
+/// What the terminal runs, for the start of the app.
+pub fn State.set_shell(mut s: State, move command: shell.Command) { s.features.shell = move command }
 pub enum FeatureMsg {
     Definitions(miso_text.features.definitions.client.Msg)
     Search(miso_text.features.search.client.Msg)
+    Terminal(terminal_panel.Msg)
 }
 @derive(Copy, Eq) pub enum FeatureCommand {
     Definitions(miso_text.features.definitions.client.Command)
     Search(miso_text.features.search.client.Command)
+    Terminal(terminal_panel.Command)
 }
 /// Those with a page in the sidebar, in the order of their tabs.
 @derive(Copy, Eq, Show, std.Variants) enum FeaturePane { Search }
+/// Those with a panel under the files.
+@derive(Copy, Eq, Show, std.Variants) enum FeaturePanel { Terminal }
 
 fn feature_commands() -> Vec<(FeatureCommand, contributions.Command)> {
     let all: Vec<(FeatureCommand, contributions.Command)> = []
     for c in miso_text.features.definitions.client.Command.values() { all.push((.Definitions(c), c.contribution())) }
+    for c in terminal_panel.Command.values() { all.push((.Terminal(c), c.contribution())) }
     for c in miso_text.features.search.client.Command.values() { all.push((.Search(c), c.contribution())) }
     all
 }
@@ -32,10 +42,12 @@ fn feature_commands() -> Vec<(FeatureCommand, contributions.Command)> {
 fn FeatureCommand.is_available(command: FeatureCommand, text_path: str, is_opening_folder: bool) -> bool {
     match command {
         .Definitions(.GoToDefinition) => miso_text.features.definitions.client.can_look_up(text_path)
-        .Search(.FindInProject) => true
-        .Search(.FindInFolder) => !is_opening_folder
+        .Search(.FindInProject) | .Terminal(.ToggleTerminal) => true
+        .Search(.FindInFolder) | .Terminal(.OpenInTerminal) => !is_opening_folder
     }
 }
+/// Whether it uses what is selected in the open file. The window copies that only for those.
+fn FeatureCommand.needs_selected_text(command: FeatureCommand) -> bool { command is .Search(_) }
 /// What a click with Command on a name in this file does, and `gd` with the keys of Vim. Without it names are no links.
 fn command_for_names(path: str) -> Option<FeatureCommand> {
     if miso_text.features.definitions.client.can_look_up(path) { .Some(.Definitions(.GoToDefinition)) } else { .None }
@@ -47,9 +59,15 @@ fn FeaturePane.contribution(pane: FeaturePane) -> contributions.Pane {
 fn FeaturePane.focus_id(pane: FeaturePane, at: ui.Id) -> ui.Id {
     match pane { .Search => miso_text.features.search.client.field_id(at.child("search")) }
 }
+fn FeaturePanel.id(panel: FeaturePanel) -> str { match panel { .Terminal => terminal_panel.PANEL_ID } }
+/// What takes the keyboard in a panel that is drawn in the stack at `at`.
+fn FeaturePanel.focus_id(panel: FeaturePanel, at: ui.Id) -> ui.Id {
+    match panel { .Terminal => terminal_panel.focus_id(at.child(panel.id())) }
+}
 
 priv fn from_definitions(move m: miso_text.features.definitions.client.Msg) -> FeatureMsg { .Definitions(move m) }
 priv fn from_search(move m: miso_text.features.search.client.Msg) -> FeatureMsg { .Search(move m) }
+priv fn from_terminal(move m: terminal_panel.Msg) -> FeatureMsg { .Terminal(move m) }
 
 fn Features.run(
     mut f: Features, command: FeatureCommand, context: contributions.CommandContext, mut cmds: ui.Cmds<FeatureMsg>
@@ -62,6 +80,7 @@ fn Features.run(
         .Search(c) => cmds.scope(from_search) { mut cmds =>
             f.search.run(c, context, mut cmds)
         }
+        .Terminal(c) => f.terminal.run(c, context)
     }
 }
 /// With `vim` its keys move through lists.
@@ -75,23 +94,31 @@ fn Features.on(
         .Search(m) => cmds.scope(from_search) { mut cmds =>
             f.search.on(vim, move m, mut cmds)
         }
+        .Terminal(m) => cmds.scope(from_terminal) { mut cmds =>
+            f.terminal.on(move m, mut cmds)
+        }
     }
 }
 /// Sends requests and handles their responses, once everything else of a message is done. It stops at the first
 /// feature that asks for something: what the window does then can change what the next one needs to know. So the
 /// window calls it until nobody asks. `shown` is the page on screen. `caret_name` and `editor_texts` are only called
-/// for what needs them: that copies texts.
+/// for what needs them. That copies the texts that the feature needs, by their path, whether they are unsaved, and
+/// what they are.
 fn Features.update(
     mut f: Features, now: contributions.WindowInfo, shown: Option<FeaturePane>, mut cmds: ui.Cmds<FeatureMsg>
-    caret_name: () -> Option<contributions.CaretName>, editor_texts: () -> Vec<contributions.EditorText>
+    caret_name: () -> Option<contributions.CaretName>
+    editor_texts: ((str, bool, text.Buffer) -> bool) -> Vec<contributions.EditorText>
 ) -> Option<contributions.HostRequest> needs { FeatureServices } {
     let for_search = cmds.scope(from_search) { mut cmds =>
-        f.search.update(now, shown == .Some(.Search), mut cmds) { => editor_texts() }
+        f.search.update(now, shown == .Some(.Search), mut cmds) { needs_text => editor_texts(needs_text) }
     }
     if for_search is .Some(_) { return move for_search }
-    cmds.scope(from_definitions) { mut cmds =>
-        f.definitions.update(now, mut cmds, { => caret_name() }, { => editor_texts() })
+    let for_definitions = cmds.scope(from_definitions) { mut cmds =>
+        f.definitions.update(now, mut cmds, { => caret_name() }, { needs_text => editor_texts(needs_text) })
     }
+    if for_definitions is .Some(_) { return move for_definitions }
+    f.terminal.send_to_shell(now.root, f.shell)
+    .None
 }
 /// The caret goes to another place for a feature. What was asked about the old one ends, even if it comes back there.
 fn Features.end_lookups(mut f: Features, mut cmds: ui.Cmds<FeatureMsg>) {
@@ -104,6 +131,7 @@ fn Features.end_lookups(mut f: Features, mut cmds: ui.Cmds<FeatureMsg>) {
 pub fn take_feature_message() -> Option<FeatureMsg> needs { FeatureServices } {
     if move miso_text.features.definitions.client.take_message() is .Some(m) { return .Some(.Definitions(move m)) }
     if move miso_text.features.search.client.take_message() is .Some(m) { return .Some(.Search(move m)) }
+    if move terminal_panel.take_message() is .Some(m) { return .Some(.Terminal(move m)) }
     .None
 }
 fn Features.draw(f: Features, pane: FeaturePane, size: ui.Size, p: kit.Palette, mut v: ui.View<FeatureMsg>) {
@@ -113,6 +141,32 @@ fn Features.draw(f: Features, pane: FeaturePane, size: ui.Size, p: kit.Palette, 
         }
     }
 }
+/// What the panels take of a stack that is `h` high.
+@budget(max_heap_allocs: 0)
+fn Features.panels_height(f: Features, h: f32) -> f32 { f.terminal.height_in(h) }
+/// Draws them at the bottom of the open stack, which is `w` by `h`.
+fn Features.draw_panels(f: Features, w: f32, h: f32, p: kit.Palette, mut v: ui.View<Msg>) {
+    v.scope(terminal_panel.PANEL_ID, { (move m: terminal_panel.Msg) -> Msg => .Feature(.Terminal(move m)) }) { mut v =>
+        f.terminal.draw(w, h, p, mut v)
+    }
+}
+/// Hides the panel that has the keyboard. Returns whether there was one.
+fn Features.hide_focused_panel(mut f: Features) -> bool {
+    if !f.terminal.is_focused() { return false }
+    f.terminal.hide()
+    true
+}
+
+/// What the features keep for the next start of the app.
+fn Features.save_session(f: Features, mut session: Session) {
+    session.has_terminal = f.terminal.is_open()
+    session.terminal_height = f.terminal.height()
+}
+/// How they divide the window, before it is drawn.
+fn Features.restore_layout(mut f: Features, session: Session) { f.terminal.set_height(session.terminal_height) }
+/// What they showed, once the folder is open.
+fn Features.restore_session(mut f: Features, session: Session) { if session.has_terminal { f.terminal.show() } }
+
 /// What lies over the window. `place_of` says where a part of a text is.
 fn Features.draw_overlays(
     f: Features, p: kit.Palette, mut v: ui.View<Msg>
