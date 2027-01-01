@@ -1,0 +1,48 @@
+# Shared packages
+
+Start with the change you want to make. For a list of packages with their own descriptions, run `./b tree pkg` from the Blood workspace.
+
+## Documents and files
+
+| Change | Start here |
+| --- | --- |
+| Read Markdown or highlight source code | [text](text/) parses the source. [markdown](markdown/view.blood) handles [layout](markdown/layout/), [drawing](markdown/drawing/), [selection](markdown/selection/) and [links](markdown/links/). |
+| Edit a document | Start at [editor.State](editor/state.blood). Follow a command from [input](editor/input.blood) to [editing](editor/editing/) or [search](editor/search/). For a drawn row, see [layout](editor/layout/) and [view](editor/view.blood). [kit.cells](kit/cells/) measures the source lines the editor and diff share. |
+| Mark a changed line | [diff.compare](diff/compare/) finds changes. [editor](editor/changes.blood) puts marks beside lines. [diff](diff/) shows a patch and lets the reader pick lines. |
+| Interpret a link or media type | [text_rules](text_rules/) handles links and media. [fs.paths](fs/paths/) works on the spelling of paths without opening files. |
+| Find, copy or watch files | [fs.names](fs/names/) ranks names. [fs.disk](fs/disk/) does the work on disk. [fs.clipboard](fs/clipboard/) describes a clipboard operation. [fs.private](fs/private/) protects the app’s own files. |
+| Read a repository | [safe_git](safe_git/) owns the rules for invoking Git. The app decides what to do with the result. |
+
+## Windows and controls
+
+| Change | Start here |
+| --- | --- |
+| Draw a control or choose its color | [Kit](kit/README.md) links controls to their tests and examples. For a glyph use [icons](icons/), for a plot use [charts](charts/). |
+| Add a preference | Each app owns its catalog. The [settings](settings/) model stores choices, [appearance](settings/appearance/) defines the shared ones, [files](settings/files/) handles persistence and [rows](settings/rows/) and [window](settings/window/) draw the controls. |
+| Embed a web page or play a video | [web_view](web_view/) and [video](video/) describe what a window shows. Their `live` children connect to macOS from the window loop. |
+| Tell the user about a new release | [updates](updates/) defines the service. Its [notice](updates/notice/) draws the prompt. |
+| Inspect a running app | [dev_tools](dev_tools/) provides the frame display, pictures and scripted input. Repository commands live in [tools](../tools/). |
+| Change the engine or a native type layout | [ui](ui/) and [abi](abi/) follow Blood. Read the [engine notes](../docs/ENGINE.md) before editing either. |
+
+## Processes and tests
+
+| Change | Start here |
+| --- | --- |
+| Read terminal escape sequences or draw a cursor | [terminal](terminal/) owns the parser and screen. [terminal.view](terminal/view/) handles drawing and input. |
+| Run a terminal program | [shell](shell/) defines commands and events. [live](shell/live/) starts programs. Use [remote](shell/remote/) for an app’s own process or [sessions](shell/sessions/) with [client](shell/client/) and [server](shell/server/) for sessions that outlive a window. The app chooses the lifetime. |
+| Send work off the window thread | [worker](worker/) owns the queue, [remote](remote/) carries it across processes and [window_wake](window_wake/) wakes the window. [core](core/) holds the request numbers shared by services. |
+| Exercise a service | Look beside its implementation for tests and in its `samples` for made-up layers. Put [testing](testing/) helpers and [wire checks](remote/wire_tests/) in `test_deps`. |
+
+## Before adding a package
+
+Keep a product decision in the app. When a second product needs the same rule, move that rule and its tests together. Use a folder to group related files. Give it a manifest when callers can use one part without taking on the dependencies of another.
+
+These commands show what the diff uses, who uses its comparison code and how to test that code on its own.
+
+```sh
+./b tree pkg/diff --deps
+./b tree pkg/diff/compare --users
+./b test pkg/diff/compare
+```
+
+See [Structure](../docs/STRUCTURE.md#shared-packages) for the dependency rules and [Services](../docs/SERVICES.md) for wiring up real and made-up implementations.

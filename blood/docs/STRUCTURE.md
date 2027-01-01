@@ -10,7 +10,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 | `apps/text` | Miso Text |
 | `apps/blocks` | Miso Blocks, a small window that says hello |
 | `apps/pixelbook` | The gallery of the kit, and of what a chat of Miso Code can show |
-| `pkg` | What two or more apps use |
+| [`pkg`](../pkg/README.md) | Shared packages, with a guide by task |
 | `tools` | The programs that work on this repository, which `scripts/tool.sh` builds and runs |
 
 A package in the folder of an app is for that app alone. When a second one needs it, move it to `pkg`, or only its general part. `./b style` checks both. The few exceptions are in `tools/style/exceptions.blood`. Only the gallery may use the packages of an app, to show its parts.
@@ -53,10 +53,10 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | Forks of a chat, going back in it, and turns that run again | `apps/code/server/chats/forks.blood`, and `forks.blood` in `apps/code/protocol/chats` says where one can |
 | What a harness is told and what its words mean, and how it is run | `apps/code/server/harness/claude`, `apps/code/server/harness/codex`, `apps/code/server/harness/opencode` and, for Antigravity, Grok and the Agent Client Protocol, `apps/code/server/harness/acp`, a package for each, with what they share in `apps/code/server/harness/io`. What Codex writes into its answers only for its own app is read in `apps/code/server/harness/codex/directives`. `apps/code/server/harness` chooses between them and is what the rest uses. A turn is in `apps/code/server/turns`: `run.blood` there begins and ends a turn, and `agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness/discovery`, newer versions of it in `apps/code/server/harness/updater`, and what all of them know together is in `apps/code/server/state` |
 | A control, a color, a font size | [Kit](../pkg/kit/README.md) links each control group with its tests and Pixelbook examples. |
-| Markdown and blocks of code as they are drawn, selected and copied | `pkg/markdown`, and `pkg/text` for what reads them |
+| Markdown and blocks of code as they are drawn, selected and copied | [Markdown layout](../pkg/markdown/layout/), [drawing](../pkg/markdown/drawing/) and [selection](../pkg/markdown/selection/). `pkg/text` reads the source. |
 | How a video is shown and controlled, and what plays it | `pkg/video`, and `pkg/video/live` with the player of macOS |
 | A chart, a sparkline, or the strip of bars in the frame HUD | `pkg/charts` |
-| The code editor, and its Vim mode | `pkg/editor`, and `pkg/editor/vim` |
+| The code editor, and its Vim mode | [`editor.State`](../pkg/editor/state.blood), [editing](../pkg/editor/editing/), [search](../pkg/editor/search/), [layout](../pkg/editor/layout/) and [Vim](../pkg/editor/vim/) |
 | The view of changes in files, and patches | `pkg/diff` draws the lines and works with patches. `pkg/diff/compare` tracks changed lines and computes edits for the editor. |
 | Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, which also has the colors of code, and `pkg/kit/gutter.blood` |
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the number that ties an answer to its request |
@@ -358,6 +358,7 @@ A folder in a package uses only those after it in this table. `files` are those 
 | `pkg/shell` | `samples`, files |
 | `pkg/text` | `markdown`, files, `code` |
 | `pkg/editor` | `vim`, files |
+| `pkg/markdown` | files |
 | `pkg/kit` | `testing`, `dock`, `panes`, `navigation`, `tab_bar`, `bars`, `viewer`, `toolbar`, `pickers`, `commands`, `overlays`, `images`, `tree`, `list`, `display`, `controls`, `symbols`, `scroll`, `reorder`, files |
 
 In `pkg/kit` a folder is a namespace too, such as `kit.list`. Only what is in `controls`, `display`, `overlays`, `pickers`, `symbols`, `toolbar` and beside `package.blood` is in `kit` itself.
