@@ -93,7 +93,7 @@ What is lost with each, and what comes back, is in a `remote.ReconnectState` in 
 
 In the terminals of Miso Code:
 
-- `pkg/shell/server` runs shells and knows nothing of what they are for, so it rarely changes. Each window has a group, and every shell is in one. A window can move the shells of groups that no window watches into its own (`RequestBody.Adopt`), and gets the screen of each with its history (`ServerMessage.Screen`).
+- `pkg/shell/server` runs shells and knows nothing of what they are for, so it rarely changes. Each window has a group, and every shell is in one. A window subscribes to groups, and gets the screen of each shell in them with its history (`ServerMessage.Screen`).
 - Its lock and socket are in `~/Library/Application Support/Miso Shells`, which only the person can open. It ends ten seconds after the last shell and the last window. `shell.server --end` ends it with all that it runs, whichever version it is.
 - Quit and closing the window leave the shells. Closing a tab ends its shell, and so does deleting the chat.
 
