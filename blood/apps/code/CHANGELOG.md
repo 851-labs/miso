@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Several steps with integrations in a row fold into a line that says what they did, such as “Opened the beta page and 3 more”, for every harness. Before, it only said “Used Cua Repl integration”. Beside other work they are counted: “Used the computer 2 times, ran 2 commands”. Names that only developers know, such as Cua Repl or Node Repl, don’t show any more.
 - An image on your Mac that an agent shows in its answer is there between the words now, for every harness. A click opens it large, and Miso Code keeps a copy with the chat, so it stays when the file changes or goes. A sound shows as a file with its name and opens in your app for it, and so does a link to one. Before, there were only the words that describe them. An image that Miso Code has no copy of, also in older chats, shows as a file with its name. Images on the web still aren’t loaded.
 - Fixed: “Retry” beside “Sign In” or “Choose Model” under a turn that failed did nothing. Now it sends the message again.
 - The to-do list of an agent shows while it works: under the chat, with what is done, what it is at and what comes next. Once the turn is over, you find it among the work of that turn. It works with Claude Code, Codex, Antigravity, Grok and other ACP agents, for subagents too. Claude Code and Codex had theirs turned off for newer models, and Miso Code turns it on for its own chats. OpenCode has one only if you turned it on there.
