@@ -22,7 +22,7 @@ Start with the name a caller would look up. Keep a small capability in one file.
 - Put the simplest useful API at the root. The first sentence of the manifest tells a caller what it does. Name children for the part they add. A folder such as `pkg/fs` can group packages without defining a package itself.
 - A model uses only models. A view can use models and other screens. A live implementation can use models and other live packages. A host integration such as `pkg/web_view/live` uses the screen and model APIs from the window loop. Screens cannot import it back. Give each package its kind in `tools/style/exceptions.blood`.
 - Use `view` for optional rendering, `live` for a real implementation and `client` and `server` for process endpoints. A more specific name such as `settings.appearance` can make the choice easier. Only create the pieces the capability needs.
-- Keep tests beside the code. Use `samples` for made-up layers and common contract cases. Import test helpers under `pkg/testing` and the protocol checks in `pkg/remote/wire_tests` through `test_deps`.
+- Keep tests beside the code. Use `samples` for made-up layers and common contract cases. Import test helpers under `pkg/testing`, including the protocol checks in `pkg/testing/wire`, through `test_deps`.
 - Count production use by distinct apps, including indirect use. A demo in Pixelbook, a repository tool or a test alone doesn't make a second product. Explain any independent reason for a single consumer beside that package's exception. Revisit it when a second app adopts it.
 
 Keep product decisions in the app. Text owns when a project's shell ends. Code owns which terminal tabs to restore. Both use the same parser in `pkg/terminal`, drawing in `pkg/terminal/view` and programs in `pkg/shell`.
@@ -34,7 +34,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | What every app does with settings | `pkg/settings`, `pkg/settings/files` for the disk, `pkg/settings/appearance` for the shared choices of appearance, theme and icons, `pkg/settings/window` for the window, its pages, rows, icons and search |
 | The files of a project, for Miso Text | `apps/text/protocol/project`, and `apps/text/server` for the program that reads and saves them. Its windows are `apps/text/client` |
 | The icons of files, the tiles beside the pages of the settings, and the marks of the harnesses | `tools/icons`, which draws them for the packages in `pkg` that have them |
-| Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/server` for the program that keeps them without a window |
+| Shells and their lifetimes | `pkg/shell` defines the requests and events. `pkg/shell/live` runs programs. Text owns its [shell connection](../apps/text/client/connection/shells/). Code uses `pkg/shell/client` to reach `pkg/shell/server` for persistent sessions. |
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/editor/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/editor/change_popover` shows the old lines, and `apps/text/client/sidebar/explorer/changed_files.blood` marks the files. The tab with the changes of a file is `apps/text/client/editor/file_changes`. The repository itself, with the index, is read by `apps/text/server/source_control`, and `apps/text/protocol/source_control` has the words for it. The branch and pulling are `apps/text/client/sidebar/source_control` |
 | Back and Forward in Miso Text | `apps/text/client/editor/navigation_history` has the positions, and `apps/text/client/editor/navigation.blood` goes there |
@@ -61,7 +61,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 | Where the letters of code are, where its lines wrap and its line numbers, for the editor and the diff | `pkg/kit/cells`, which also has the colors of code, and `pkg/kit/gutter.blood` |
 | The queue between a window and its worker | `pkg/worker`, and `pkg/core` for the number that ties an answer to its request |
 | How an app starts: `--help`, why it refuses, with or without a window, the person’s home | `pkg/dev_tools/start.blood` |
-| A worker in another process | `pkg/remote`: the connection to it, the handshake, and what happens when it is lost |
+| A worker in another process | `pkg/worker/ipc`: the connection to it, the handshake, and what happens when it is lost |
 | Random tests, and how a failure gets short | `pkg/testing/random`, and “Random steps” below |
 | File names, parent folders and containment without reading the disk | `pkg/fs/paths`. When access depends on where a link points, resolve the real path on disk first. |
 | What Miso Text does when it is asked to quit while it saves | `apps/text/client/window/quitting`, asked by `apps/text/client/window/ending.blood` |
@@ -182,11 +182,11 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 | `ClientEnd`, `WorkerEnd` | The two ends of the queue to a worker | `pkg/worker/channel.blood` |
 | `open_channel` | Makes both ends for one worker | `settings.files.open_channel` |
 | `run_worker` | The task that does the jobs of the queue | `settings.files.run_worker` |
-| `run_proxy_worker` | The same task when another process does the jobs | `remote.run_proxy_worker` |
+| `run_proxy_worker` | The same task when another process does the jobs | `worker.ipc.run_proxy_worker` |
 | `Client` | A window that is connected to a server, in that server | `Client` in `apps/code/server/state/state.blood` |
 | `ServerState` | All that a server knows, behind a lock | `miso_code.server.state.ServerState` |
-| `Daemon` | A server that goes on without the app that started it | `remote.daemon.Daemon` |
-| `ReconnectState` | What an app remembers for the case that its server is lost | `remote.ReconnectState` |
+| `Daemon` | A server that goes on without the app that started it | `worker.daemon.Daemon` |
+| `ReconnectState` | What an app remembers for the case that its server is lost | `worker.ipc.ReconnectState` |
 | `State`, `Msg`, `Out` | What a part remembers, what can happen to it, and what its owner has to do | `miso_code.client.sidebar.State` |
 | `on`, `draw` | Changes the state for a message, and builds the frame from it | `apps/code/client/sidebar` |
 | `on_…` | Handles what its name says, such as `on_response` | `miso_text.client.editor.document.State.on_response` |
