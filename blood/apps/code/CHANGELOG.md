@@ -5,6 +5,14 @@
 - An error over the message box is red and shows all of its words, in as many lines as it takes. Before, it was as pale as “Switching to main…”, and a long one was cut off.
 - Fixed: the send button said “Respond to the pending request first” while it waited for a branch or a worktree, and had no tooltip at all while it was off. Now its tooltip says what it waits for, such as “Waiting for the branch” or “Connecting to the agents”.
 - When the name of a model is too long for the message box, the name is cut and how hard it thinks stays beside it. Point at the name to read all of it.
+- Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
+- Fixed: lists, numbers, quotes, lines and code in a thought, and in what an agent writes between its steps, showed as bare words. Now they look as in an answer, and code has its buttons.
+- Fixed: a table, code, an image or a file inside a list or a quote began at the left edge, lost its bullet or cut off the bar of the quote. Now all of them stand where the words around them do, files no longer touch each other, and long numbers such as “100.” no longer touch their words. A list with empty lines between its items has space between them.
+- In a diff in an answer, the line with “@@” is gray and no longer as red as what was removed. The symbol of “Wrap lines” is brighter in the dark look while it is on.
+- Fixed: the server of Miso Code could stay after you closed the last window, if you had tested, added, changed or removed an ACP agent in the settings, and a newer version of the app couldn’t replace it. Now it goes as it should.
+- Fixed: “Close Others” in the menu of a tab that closed by itself while the menu was open, such as a terminal whose shell ended, closed all other tabs and left the inspector empty. Now it does nothing.
+- Fixed: an update of a harness that waits says what for also when that is a chat that you stopped and whose agent still has to end, or one that is being made ready for your message. Before, it only said “once its chats are done”.
+- Fixed: a subagent that works in the background, over the composer, had no ring when Tab went to it. Now you see where the keyboard is.
 - Fixed: with the keyboard on a video over the whole window, nothing showed that the video itself had it. Now it has a focus ring, which goes and comes back with the controls.
 - Fixed: while an agent wrote a heading, VoiceOver could come to one without words. Now it finds the heading once it has some.
 - Fixed: “Close” and “Close Others” in the menu of a tab with a terminal or a page did nothing if another chat came to the front while the menu was open. Now they close the tabs of the chat that you opened the menu in.

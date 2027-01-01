@@ -28,7 +28,7 @@ SOFTWARE.
 
 ## Pierre's file icons
 
-The icons for files and folders (`pkg/pierre_icons/shapes.c`), their colors and the list of the names they belong to (`pkg/pierre_icons/catalog.blood`) come from `@pierre/vscode-icons` 0.0.14, https://github.com/pierrecomputer/vscode-icons, except for the drawing of the Docker icon, which comes from 0.0.12 of the same package. `tools/icons` converted the SVG files to outlines. The fading stroke of the Next.js icon fades in steps here. The steps between the closed and the open folder are ours, worked out from these two (`tools/icons/pierre_folder_steps.blood`). The icons for Blood and Metal aren't Pierre's, and the one for lock files is from the set below.
+The icons for files and folders (`pkg/icons/pierre/shapes.c`), their colors and the list of the names they belong to (`pkg/icons/pierre/catalog.blood`) come from `@pierre/vscode-icons` 0.0.14, https://github.com/pierrecomputer/vscode-icons, except for the drawing of the Docker icon, which comes from 0.0.12 of the same package. `tools/icons` converted the SVG files to outlines. The fading stroke of the Next.js icon fades in steps here. The steps between the closed and the open folder are ours, worked out from these two (`tools/icons/pierre_folder_steps.blood`). The icons for Blood and Metal aren't Pierre's, and the one for lock files is from the set below.
 
 MIT License
 
@@ -54,7 +54,7 @@ SOFTWARE.
 
 ## Material Icon Theme
 
-The larger set of icons for files and folders (`pkg/material_icons/shapes.c` and `turns.c`), their colors and the list of the names they belong to (`pkg/material_icons/catalog.blood`) come from `material-icon-theme` 5.27.0, https://github.com/material-extensions/vscode-material-icon-theme. They are a choice of its icons. We changed them: `tools/icons` converted the SVG files to outlines on one grid, and `tools/icons/material_folder_steps.blood` made the drawings between its closed and open folders. The package has no NOTICE file.
+The larger set of icons for files and folders (`pkg/icons/material/shapes.c` and `turns.c`), their colors and the list of the names they belong to (`pkg/icons/material/catalog.blood`) come from `material-icon-theme` 5.27.0, https://github.com/material-extensions/vscode-material-icon-theme. They are a choice of its icons. We changed them: `tools/icons` converted the SVG files to outlines on one grid, and `tools/icons/material_folder_steps.blood` made the drawings between its closed and open folders. The package has no NOTICE file.
 
 The MIT License (MIT)
 Copyright (c) 2025 Material Extensions
@@ -67,7 +67,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ## Pierre's lock icon
 
-The lock in `pkg/pierre_icons/shapes.c` comes from `@pierre/icons` 0.9.0, https://github.com/pierrecomputer/icons. We changed it: `tools/icons` converted the SVG file to an outline. The package has no NOTICE file.
+The lock in `pkg/icons/pierre/shapes.c` comes from `@pierre/icons` 0.9.0, https://github.com/pierrecomputer/icons. We changed it: `tools/icons` converted the SVG file to an outline. The package has no NOTICE file.
 
                                  Apache License
                            Version 2.0, January 2004
