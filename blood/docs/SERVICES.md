@@ -71,6 +71,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `miso_text.protocol.project.Inbox` | everything that the four above answer, and what other programs change, once a turn | |
 | `miso_text.protocol.definitions.Definitions` | read a project's code, what a name in it means, where it is used | the locations, and whether it can only be those |
 | `miso_text.protocol.search.ProjectSearch` | find words in all files of a project, stop | the matches, file by file, what was left out, and that files have changed since |
+| `miso_text.protocol.source_control.RepositoryReader` | what differs between the last commit, the index and the disk, and both versions of a file. It only reads, and runs nothing that the repository names | the branch and the changed files, two contents, or why not. `RepositoryInbox` has them |
 | `shell.Shell` | start a program in a terminal, type into it, close it, for shells that end with their app | what it writes, and its end |
 | `shell.sessions.Sessions` | the same for shells that go on without a window, by groups | the messages of their server, with the screen of each |
 | `fs.clipboard.Clipboard` | copy files, find out whether there are some to paste, and which | |
@@ -82,7 +83,7 @@ An app with a `server` folder is two programs. The one with the windows starts t
 
 | App | Its server | Processes |
 |---|---|---|
-| Miso Text | `apps/text/server` | Four of the same program: `files`, `definitions`, `search` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
+| Miso Text | `apps/text/server` | Five of the same program: `files`, `definitions`, `search`, `source-control` and `shells`. So a shell that writes without end holds up no save, and one that is lost takes nothing else with it |
 | The terminals of Miso Code | `pkg/shell/server` | One for all windows, which has the shells and goes on when they close, and a small one for each window that leads there |
 | Miso Code | `apps/code/server` | One for all windows, which goes on when they close, and a small one for each window that leads there |
 

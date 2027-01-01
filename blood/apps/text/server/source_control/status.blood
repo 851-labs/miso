@@ -1,0 +1,198 @@
+/// What differs between the last commit, the index and the disk.
+namespace miso_text.server.source_control
+
+/// A repository with very many files takes seconds the first time.
+priv const STATUS_TIMEOUT_NS: u64 = 60_000_000_000
+
+fn read_status(
+    root: str, git: safe_git.live.GitProgram
+) -> miso_text.protocol.source_control.Event needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let at = match move RepositoryPlace.find(root, git) { .Ok(at) => move at, .Err(event) => return move event }
+    let said = match move try status_bytes(at, git) { .Ok(said) => move said, .Err(e) => return failure_of(e) }
+    match parse_status(said, at) { .Some(status) => .Status(status), .None => .Failed(.Unreadable) }
+}
+priv fn status_bytes(
+    at: RepositoryPlace, git: safe_git.live.GitProgram
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { safe_git.live.GitError } {
+    let filters = safe_git.filters(git.read_settings(at.top, SHORT_TIMEOUT_NS)?)
+    // A look into submodules would run what their own settings name.
+    git.read(at.top, [
+        "status", "--porcelain=v2", "-z", "--branch", "--ahead-behind", "--untracked-files=all", "--ignored=no"
+        "--find-renames", "--ignore-submodules=dirty"
+    ], timeout_ns: STATUS_TIMEOUT_NS, max_bytes: miso_text.protocol.source_control.MAX_STATUS_BYTES, filters: filters)?
+}
+
+/// Nothing if it is no output of `git status --porcelain=v2 -z --branch`.
+fn parse_status(d: [u8], at: RepositoryPlace) -> Option<miso_text.protocol.source_control.Status> {
+    let out = miso_text.protocol.source_control.Status {}
+    // Git has those in conflict after the changed ones, and new ones at the end.
+    let conflicts: Vec<miso_text.protocol.source_control.ChangedFile> = []
+    let files: Vec<miso_text.protocol.source_control.ChangedFile> = []
+    let limit = miso_text.protocol.source_control.MAX_CHANGED_FILES
+    let upstream = ""
+    let pos: u64 = 0
+    while pos < d.len() {
+        let line = next_field(d, mut pos)
+        if line.len() < 3 { return .None }
+        if line[0] == '#' {
+            read_header(mut out, mut upstream, std.text.from_utf8_lossy(line))
+            continue
+        }
+        let words: u64 = match line[0] { '1' => 8, '2' => 9, 'u' => 10, '?' => 1, _ => return .None }
+        // The old path of a renamed file comes after it.
+        let old: [u8] = if line[0] == '2' { next_field(d, mut pos) } else { line[0..0] }
+        let fields: Vec<str> = []
+        let start: u64 = 0
+        for _ in 0..words {
+            let end = std.bytes.find_byte(line, start, line.len(), ' ')
+            fields.push(std.text.from_utf8_lossy(line[start..end]))
+            start = end + 1
+            if start >= line.len() { return .None }
+        }
+        let list_is_full = conflicts.len() + files.len() >= limit
+        if list_is_full && line[0] != 'u' {
+            out.has_more = true
+            continue
+        }
+        let file = changed_file(fields, line[start..line.len()], old, at)?
+        if file.conflict is .Some(_) { conflicts.push(move file) } else { files.push(move file) }
+    }
+    conflicts.append_move(move files)
+    if conflicts.len() > limit {
+        conflicts.truncate(limit)
+        out.has_more = true
+    }
+    out.files = move conflicts
+    .Some(move out)
+}
+/// Up to the next zero, and past it.
+fn next_field(d: [u8], mut pos: u64) -> [u8] from { d } {
+    let start = pos
+    let end = std.bytes.find_byte(d, start, d.len(), 0)
+    pos = std.num.min(end + 1, d.len())
+    d[start..end]
+}
+/// Takes a line about the branch. `upstream` is the name of the one that it follows, until there are counts for it.
+priv fn read_header(mut s: miso_text.protocol.source_control.Status, mut upstream: str, line: str) {
+    let words = line.split(" ")
+    if words.len() < 3 { return }
+    match words[1] {
+        "branch.oid" => s.commit = if words[2] == "(initial)" { .None } else { .Some(words[2].clone()) }
+        "branch.head" => s.branch = if words[2] == "(detached)" { .None } else { .Some(words[2].clone()) }
+        "branch.upstream" => upstream = words[2].clone()
+        // Without this line the branch is gone from the remote.
+        "branch.ab" => if words.len() == 4 {
+            s.upstream = .Some(miso_text.protocol.project.UpstreamBranch {
+                name: upstream.clone(), ahead: count_of(words[2]), behind: count_of(words[3])
+            })
+        }
+        _ => ()
+    }
+}
+/// "+1" or "-1".
+priv fn count_of(word: str) -> u64 { std.num.parse_u64(word[1..]) ?? 0 }
+
+/// The file of one line: what comes before its path, the path, and the old one of a file that was renamed.
+priv fn changed_file(
+    fields: Vec<str>, path: [u8], old: [u8], at: RepositoryPlace
+) -> Option<miso_text.protocol.source_control.ChangedFile> {
+    let (name, is_valid) = path_text(path)
+    let file = miso_text.protocol.source_control.ChangedFile {
+        path: at.project_path(name), has_invalid_name: !is_valid
+    }
+    if fields[0] == "?" {
+        file.unstaged = .Some(.Untracked)
+        // Git doesn't look into another repository, and its name ends with a slash.
+        if (try file.path.strip_suffix("/")).ok() is .Some(folder) {
+            file.path = folder
+            file.kind = .Repository
+        }
+        return .Some(move file)
+    }
+    let letters = std.bytes.of_str(fields[1])
+    if letters.len() != 2 { return .None }
+    // Those of the last commit, the index and the disk, or of the three versions in conflict and the disk. The last one
+    // that is there counts.
+    let modes = if fields[0] == "u" { fields[3..7] } else { fields[3..6] }
+    for mode in modes {
+        if mode == "160000" { file.kind = .Repository } else if mode == "120000" { file.kind = .Link } else if mode
+            != "000000" { file.kind = .File }
+    }
+    if fields[0] == "u" {
+        file.conflict = .Some(conflict_of(fields[1])?)
+        return .Some(move file)
+    }
+    let (old_name, old_is_valid) = path_text(old)
+    let old_path = if old_name.is_empty() { "" } else { at.project_path(old_name) }
+    if !old_is_valid { file.has_invalid_name = true }
+    file.staged = change_of(letters[0], old_path)
+    file.unstaged = change_of(letters[1], old_path)
+    .Some(move file)
+}
+priv fn change_of(letter: u8, old_path: str) -> Option<miso_text.protocol.source_control.Change> {
+    match letter {
+        'M' => .Some(.Modified), 'D' => .Some(.Deleted), 'T' => .Some(.TypeChanged)
+        'R' => .Some(.Renamed(old_path.clone()))
+        // A copy is a new file too.
+        'A' | 'C' => .Some(.Added), _ => .None
+    }
+}
+priv fn conflict_of(letters: str) -> Option<miso_text.protocol.source_control.Conflict> {
+    match letters {
+        "UU" => .Some(.BothModified), "AA" => .Some(.BothAdded), "DD" => .Some(.BothDeleted)
+        "AU" => .Some(.AddedByUs), "UA" => .Some(.AddedByThem), "DU" => .Some(.DeletedByUs)
+        "UD" => .Some(.DeletedByThem), _ => .None
+    }
+}
+/// A path as text, and whether it is UTF-8. Other bytes look as git prints them, so two paths are never the same.
+priv fn path_text(d: [u8]) -> (str, bool) {
+    if (try std.text.from_utf8_slice(d)) is .Ok(text) { return (text, true) }
+    let out = ""
+    for b in d {
+        if b >= 0x80 { out.push("\\${b >> 6}${(b >> 3) & 7}${b & 7}") } else { out.push_byte(b) }
+    }
+    (move out, false)
+}
+
+priv fn parsed(lines: str, prefix: str = "") -> str {
+    let d = std.bytes.of_str(lines.replace("|", "\0"))
+    match parse_status(d, RepositoryPlace { top: "/r", prefix: prefix.clone() }) {
+        .Some(s) => miso_text.protocol.source_control.samples.describe_status(.Status(s)), .None => "broken"
+    }
+}
+test "every kind of line is read, and the files in conflict come first" {
+    let ids = "N... 100644 100644 100644 1a 2b"
+    let all = "# branch.oid 12ab|# branch.head main|# branch.upstream origin/a|# branch.ab +3 -4|1 MT $ids a b.txt|1 .D $ids x/y|2 R. $ids R100 x/new|x/old|u AA N... 100644 100644 100644 100644 1 2 3 both|? new file|"
+    std.r#test.assert_eq_str("top", parsed(all), "main, Conflict.BothAdded both, MT a b.txt, .D x/y, R. x/new from x/old, .? new file")
+    std.r#test.assert_eq_str("in a folder", parsed(all, "x/"), "main, Conflict.BothAdded ../both, MT ../a b.txt, .D y, R. new from old, .? ../new file")
+    for bad in ["1 M. x|", "9 a b c|", "1|", "u XX N... 1 2 3 4 5 6 7 a|"] { assert parsed(bad) == "broken" }
+    let .Some(s) = parse_status(std.bytes.of_str(all.replace("|", "\0")), RepositoryPlace { top: "/r", prefix: "" }) else {
+        std.r#test.fail_msg("nothing")
+        return
+    }
+    assert s.commit == .Some("12ab")
+    assert s.upstream == .Some(miso_text.protocol.project.UpstreamBranch { name: "origin/a", ahead: 3, behind: 4 })
+}
+test "a name that isn't UTF-8 is shown as git prints it, and links and repositories are told apart" {
+    let d = std.bytes.of_str("? a")
+    d.append_copy([0xff, 'b', 0])
+    d.append_cloned(std.bytes.of_str("1 .M S... 160000 160000 160000 1 2 sub\01 T. N... 100644 120000 120000 1 2 link\0? other/\0"))
+    let .Some(s) = parse_status(d, RepositoryPlace { top: "/r", prefix: "" }) else {
+        std.r#test.fail_msg("nothing")
+        return
+    }
+    assert ["${f.path} ${f.kind} ${f.has_invalid_name}" for f in s.files] == [
+        "a\\377b FileKind.File true", "sub FileKind.Repository false", "link FileKind.Link false"
+        "other FileKind.Repository false"
+    ]
+}
+test "after the limit only files in conflict still count" {
+    let lines = "? a|".repeat(miso_text.protocol.source_control.MAX_CHANGED_FILES + 1)
+    let all = "$lines${"u UU N... 1 1 1 1 1 2 3 both|"}"
+    let .Some(s) = parse_status(std.bytes.of_str(all.replace("|", "\0")), RepositoryPlace { top: "/r", prefix: "" }) else {
+        std.r#test.fail_msg("nothing")
+        return
+    }
+    assert s.has_more && s.files.len() == miso_text.protocol.source_control.MAX_CHANGED_FILES
+    assert s.files[0].conflict == .Some(.BothModified)
+}
