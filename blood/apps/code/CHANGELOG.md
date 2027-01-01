@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: “Retry” beside “Sign In” or “Choose Model” under a turn that failed did nothing. Now it sends the message again.
 - The to-do list of an agent shows while it works: under the chat, with what is done, what it is at and what comes next. Once the turn is over, you find it among the work of that turn. It works with Claude Code, Codex, Antigravity, Grok and other ACP agents, for subagents too. Claude Code and Codex had theirs turned off for newer models, and Miso Code turns it on for its own chats. OpenCode has one only if you turned it on there.
 - Chats with Codex show what it thinks about: while it thinks, the line under the chat says that in the place of “Thinking”, such as “Checking the layout”. Afterwards it is a quiet line among the steps and folds away with them, and it opens if Codex said more. Codex often says nothing, and then nothing shows.
 - Links to files in an answer can be clicked now, where they were plain words: the file opens in the inspector, at its line if the link names one, such as `Sidebar.swift:12`. A folder or an app is selected in the Finder, and nothing is ever started. A file that is gone says so in its tab. Control-click a link for “Show in Finder” and “Copy Path”.
