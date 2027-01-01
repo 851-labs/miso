@@ -1,18 +1,32 @@
 /// The sidebar: a row of tabs over the page that they choose.
 namespace miso_text.client
 
-/// Its pages, in the order of their tabs. A new one needs a case here, a segment and what `draw_sidebar` shows.
-@derive(Copy, Eq, Show, std.Variants) enum SidebarTab { Files, Search }
+/// Its pages: the explorer, and those of the features.
+@derive(Copy, Eq, Show) enum SidebarTab { Files, Feature(FeaturePane) }
+/// All of them, in the order of their tabs.
+fn sidebar_tabs() -> Vec<SidebarTab> {
+    let all: Vec<SidebarTab> = [.Files]
+    for pane in FeaturePane.values() { all.push(.Feature(pane)) }
+    all
+}
+/// What it is called in the saved session.
+fn SidebarTab.id(t: SidebarTab) -> str {
+    match t { .Files => "files", .Feature(pane) => pane.contribution().id }
+}
+fn sidebar_tab_named(id: str) -> Option<SidebarTab> { sidebar_tabs().find({ t => t.id() == id }) }
 priv fn SidebarTab.segment(t: SidebarTab) -> kit.Segment {
     match t {
         .Files => kit.Segment { title: "Files", symbol: .Folder }
-        .Search => kit.Segment { title: "Search", symbol: .Magnifyingglass }
+        .Feature(pane) => {
+            let it = pane.contribution()
+            kit.Segment { title: it.title.clone(), symbol: it.symbol.clone() }
+        }
     }
 }
 
 fn State.on_sidebar_tabs(mut s: State, m: kit.ScrollingTabsMsg, mut cmds: ui.Cmds<Msg>) {
     let .Some(i) = s.sidebar.tabs.on(m, mut cmds) else { return }
-    s.sidebar.tab = SidebarTab.values()[i]
+    s.sidebar.tab = sidebar_tabs()[i]
     s.focus_sidebar()
 }
 /// Shows this page, and opens the sidebar for it.
@@ -22,7 +36,7 @@ fn State.show_sidebar_tab(mut s: State, tab: SidebarTab, mut cmds: ui.Cmds<Msg>)
 }
 /// The keyboard goes to the page that shows.
 fn State.focus_sidebar(mut s: State) {
-    s.pending_focus = .Some(match s.sidebar.tab { .Files => explorer_id(), .Search => search_field_id() })
+    s.pending_focus = .Some(match s.sidebar.tab { .Files => explorer_id(), .Feature(pane) => feature_pane_id(pane) })
 }
 fn State.toggle_sidebar(mut s: State, mut cmds: ui.Cmds<Msg>) {
     s.sidebar.toggle(cmds.now())
@@ -46,8 +60,8 @@ fn State.draw_sidebar(s: State, side: f32, p: kit.Palette, mut v: ui.View<Msg>) 
                     let name = text_rules.file_name(pr.root)
                     pr.explorer.draw(name, s.icons(), pr.tabs.drag(), size, on_pane, mut v)
                 }
-                .Search => v.scope("search", { (move m: search.Msg) -> Msg => .Search(move m) }) { mut v =>
-                    s.sidebar.search.draw(size, on_pane, mut v)
+                .Feature(pane) => v.scope("feature", { (move m: FeatureMsg) -> Msg => .Feature(move m) }) { mut v =>
+                    s.features.draw(pane, size, on_pane, mut v)
                 }
             }
             s.draw_sidebar_tabs(whole, on_pane, mut v)
@@ -64,8 +78,8 @@ priv fn State.draw_sidebar_tabs(s: State, w: f32, p: kit.Palette, mut v: ui.View
     let wide = std.num.max(1.0, w - from - sidebar_button_width(p) - kit.SPACE_M)
     let at = ui.Rect.new(from, (kit.TOOLBAR_HEIGHT - kit.TAB_ROW_HEIGHT) / 2.0, wide, kit.TAB_ROW_HEIGHT)
     kit.place(mut v, "tabs", at) { mut v =>
-        let items = [t.segment() for t in SidebarTab.values()]
-        let selected = SidebarTab.values().find_index({ t => t == s.sidebar.tab }) ?? 0
+        let items = [t.segment() for t in sidebar_tabs()]
+        let selected = sidebar_tabs().find_index({ t => t == s.sidebar.tab }) ?? 0
         s.sidebar.tabs.draw(mut v, "Sidebar Tabs", items, selected, wide, p) { m => .SidebarTabs(m) }
     }
 }
@@ -112,49 +126,40 @@ fn State.sidebar_button_x(s: State, w: f32, side: f32, lights: bool, p: kit.Pale
 @budget(max_heap_allocs: 0)
 fn window_buttons_width(lights: bool) -> f32 { if lights { 90.0 } else { 6.0 } }
 
-/// Opens the search in the sidebar with the keyboard in its field. `folder` is the only one that is searched, or "" for
-/// all of them. A selection in the text that is one line goes into the field.
-fn State.find_in_folder(mut s: State, folder: str, mut cmds: ui.Cmds<Msg>) {
-    if !s.has_project() { return }
-    let selected = if s.project.tabs.active_file() is .Some(f) && f.body() is .Text { f.text().selected() } else { "" }
-    if selected.contains("\n") { selected = "" }
-    s.show_sidebar_tab(.Search, mut cmds)
-    s.focus_sidebar()
-    cmds.scope({ (move m: search.Msg) -> Msg => .Search(move m) }) { mut c =>
-        s.sidebar.search.start(selected, folder, mut c)
-    }
-}
-fn State.on_search(
-    mut s: State, move m: search.Msg, mut cmds: ui.Cmds<Msg>
-) needs { miso_text.shared.project.ProjectReader } {
-    let vim = s.has_vim()
-    let out = cmds.scope({ (move m: search.Msg) -> Msg => .Search(move m) }) { mut c =>
-        s.sidebar.search.on(vim, move m, mut c)
-    }
-    s.do_for_search(move out, mut cmds)
-}
-/// Sends searches and shows their results, once everything else of a message is done.
-fn State.update_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs {
-    miso_text.shared.project.ProjectReader, miso_text.shared.search.ProjectSearch
+/// What the person did in the explorer. After each `Out` for the window, the tree goes on with its queued moves.
+fn State.on_explorer(
+    mut s: State, move m: explorer.Msg, mut cmds: ui.Cmds<Msg>
+) needs {
+    miso_text.shared.project.ProjectReader, miso_text.shared.project.ProjectWriter, miso_text.shared.project.Trash,
+    miso_text.shared.project.Recents, settings.SettingsFiles
 } {
-    let is_visible = s.sidebar.is_open && s.sidebar.tab is .Search
-    let now = search.WindowInfo { edit_count: s.edit_count, is_visible, icons: s.icons() }
-    let out = cmds.scope({ (move m: search.Msg) -> Msg => .Search(move m) }) { mut c =>
-        s.sidebar.search.update(now, s.project.root, s.project.tabs, mut c)
+    let vim = s.has_vim()
+    let out = cmds.scope({ (move m: explorer.Msg) -> Msg => .InProject(.Explorer(move m)) }) { mut c =>
+        s.project.explorer.on(vim, move m, mut c)
     }
-    s.do_for_search(move out, mut cmds)
-}
-priv fn State.do_for_search(
-    mut s: State, move out: Option<search.Out>, mut cmds: ui.Cmds<Msg>
-) needs { miso_text.shared.project.ProjectReader } {
-    match move out {
-        .Some(.Show { to, pin, focuses_text }) => {
-            s.show(to.path, pin, mut cmds)
-            s.project.tabs.go_to(to)
-            if focuses_text { s.pending_focus = .Some(code_id(to.path)) }
+    while std.mem.replace(mut out, .None) is .Some(what) {
+        s.do_for_explorer(what, mut cmds)
+        out = cmds.scope({ (move m: explorer.Msg) -> Msg => .InProject(.Explorer(move m)) }) { mut c =>
+            s.project.explorer.run_queued_moves(mut c)
         }
-        .Some(.FocusField) => s.pending_focus = .Some(search_field_id())
-        .Some(.Leave) => s.focus_editor()
-        .None => {}
+    }
+}
+priv fn State.do_for_explorer(
+    mut s: State, move what: explorer.Out, mut cmds: ui.Cmds<Msg>
+) needs {
+    miso_text.shared.project.ProjectReader, miso_text.shared.project.ProjectWriter, miso_text.shared.project.Trash,
+    miso_text.shared.project.Recents, settings.SettingsFiles
+} {
+    match move what {
+        .Show { path, pin: keep } => s.show(path, keep, mut cmds)
+        .Menu(path) => {
+            // The keys go on from the row that the menu is about.
+            s.pending_focus = .Some(s.project.explorer.focus_id())
+            s.project.operations.clipboard.requests.push(.ShowRowMenu(path))
+        }
+        .Rename { from, to } => s.handle(.InProject(.Rename { from, to }), mut cmds)
+        .Create { path, kind: what } => s.handle(Msg.for_path(path, .Create(what)), mut cmds)
+        .Delete => s.handle(.Run(.Delete), mut cmds)
+        .Search => s.run(.GoToFile, mut cmds)
     }
 }
