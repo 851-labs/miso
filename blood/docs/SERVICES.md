@@ -100,7 +100,7 @@ For a list, publish the whole state once and then typed changes. `miso_code.prot
 | `miso_text.protocol.source_control.RepositoryReader` | what differs between the last commit, the index and the disk, the commits, the files of one, and both versions of a file. It only reads, and runs nothing that the repository names | the branch and the changed files, commits, two contents, or why not. `RepositoryInbox` has them |
 | `miso_text.protocol.source_control.RepositoryWriter` | stage, unstage, discard into the Trash, commit, push, make a repository. Nothing ends or replaces a write, and they go in their order | done, or why not |
 | `shell.Shell` | start a program in a terminal, type into it, close it, for shells that end with their app | what it writes, and its end |
-| `shell.sessions.Sessions` | the same for shells that go on without a window, by groups | the messages of their server, with the screen of each |
+| `shell.sessions.Sessions` | send commands to shells that can outlive the window and subscribe to groups | `shell.sessions.SessionEvents` lets the window loop drain all groups and route their screens and events |
 | `fs.clipboard.Clipboard` | copy files or inspect the clipboard | whether files are available, their paths and a change count |
 | `miso_code.protocol.chats.ChatService` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 
