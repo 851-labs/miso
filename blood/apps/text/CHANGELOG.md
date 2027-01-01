@@ -1,5 +1,9 @@
 # Changelog of Miso Text
 
+## Unreleased
+
+- Fixed: an image that is damaged after its first bytes stayed an empty page. Now it says “Damaged Image”.
+
 ## 0.5.0 · 2026-12-31
 
 - The tabs over the sidebar have names beside their symbols: “Files” and “Search”. When the sidebar is too narrow for both, they scroll and fade out where they go on. A sidebar at the left no longer gets narrower than it is at first.

@@ -94,6 +94,11 @@ static bool paint_study(CGContextRef c, const char *name, uint32_t w, uint32_t h
 static bool paint_cutout(CGContextRef c, const char *name, uint32_t w, uint32_t h) {
     return paint_lake(c, atoi(name + strlen("cutout-")), false, w, h);
 }
+static bool paint_nothing(CGContextRef c, const char *name, uint32_t w, uint32_t h) {
+    (void)c; (void)name; (void)w; (void)h;
+    return false;
+}
 
 UI_PICTURE_PAINTER(ridge_painter, "ridge-", paint_study);
 UI_PICTURE_PAINTER(cutout_painter, "cutout-", paint_cutout);
+UI_PICTURE_PAINTER(damaged_painter, "damaged-", paint_nothing);

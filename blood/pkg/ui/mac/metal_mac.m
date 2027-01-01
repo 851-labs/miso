@@ -501,6 +501,8 @@ struct UiMetal {
     void                     (*glass_turned)(uint64_t, uint32_t, bool);
     uint64_t                   glass_host;
     uint32_t                   glass_idle_frames;
+    void                     (*picture_told)(uint64_t, uint32_t, uint32_t);
+    uint64_t                   picture_host;
     CAMetalLayer              *layer;
     // What the window shows where nothing is drawn. Glass sees it too.
     MTLClearColor              clear;
@@ -4844,6 +4846,11 @@ uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len) {
 void ui_metal_set_glass_cb(UiMetal *m, void (*turned)(uint64_t, uint32_t, bool), uint64_t host) {
     m->glass_turned = turned;
     m->glass_host = host;
+}
+
+void ui_metal_set_picture_cb(UiMetal *m, void (*told)(uint64_t, uint32_t, uint32_t), uint64_t host) {
+    m->picture_told = told;
+    m->picture_host = host;
 }
 
 void ui_metal_set_icon_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx) {

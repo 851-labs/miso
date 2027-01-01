@@ -87,6 +87,11 @@
 #define UI_EV_PINCH       1027u
 // The watched glass a lies over something dark (b = 1) or bright (b = 0) now. Matches ui.engine.EV_GLASS.
 #define UI_EV_GLASS       1028u
+// The pictures with the number a (`same` of a request) could not be drawn: b = UI_PICTURE_*, or 0 once one could again.
+// Matches ui.engine.EV_PICTURE.
+#define UI_EV_PICTURE     1029u
+#define UI_PICTURE_MISSING    1u
+#define UI_PICTURE_UNREADABLE 2u
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.

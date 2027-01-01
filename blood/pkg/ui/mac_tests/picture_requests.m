@@ -92,7 +92,7 @@ static bool solid(CGContextRef c, const char *name, uint32_t w, uint32_t h) {
 // A frame that asks for `name`, `side` pixels large, as a picture of the thing `thing`. How wide the one is that shows,
 // or 0. All of it has to show.
 static uint32_t width_shown(UiMetal *m, uint32_t number, uint32_t side, uint32_t thing, const char *name) {
-    char text[100];
+    char text[1200];
     uint32_t texels = 0u, len = (uint32_t)snprintf(text, sizeof text, "%s%u %u %u %u 0 0 0 0 0 %u %s", picture_tag, number, side, side, PICTURE_FADES, thing, name);
     IconRun run = { .byte_len = len, .kind = UI_ICON_PREWARM };
     m->frame_ix++;
@@ -129,6 +129,59 @@ static void check_sizes(UiMetal *m) {
     dispatch_sync(m->pictures->queue, ^{});
 }
 
+// What the renderer told about the pictures of one thing, and how often.
+static _Atomic uint32_t g_same, g_failure, g_answers;
+static void answered(uint64_t host, uint32_t same, uint32_t failure) {
+    CHECK(host == 5u);
+    g_same = same;
+    g_failure = failure;
+    g_answers++;
+}
+// A frame that asks for `name`, once its painter is done. Whether there are pixels to show.
+static bool settled(UiMetal *m, uint32_t number, uint32_t side, uint32_t thing, const char *name) {
+    (void)width_shown(m, number, side, thing, name);
+    dispatch_sync(m->pictures->queue, ^{});
+    uint32_t texels = 0u;
+    return picture_texture(m, number, &texels) != nil;
+}
+static void check_failures(UiMetal *m) {
+    ui_metal_set_picture_cb(m, answered, 5u);
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    CHECK([files createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL]);
+    NSString *path = [folder stringByAppendingPathComponent:@"one.gif"];
+    char name[1024];
+    CHECK(snprintf(name, sizeof name, "file:%s", path.fileSystemRepresentation) < (int)sizeof name);
+    static const uint8_t gif[] = { 0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 2, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0x2c,
+                                   0, 0, 0, 0, 2, 0, 1, 0, 0, 2, 2, 0x0c, 0x0a, 0, 0x3b };
+    NSData *whole = [NSData dataWithBytes:gif length:sizeof gif], *cut = [whole subdataWithRange:NSMakeRange(0, 12)];
+
+    // Gone: it says so once, and nobody looks again while the picture stays in sight.
+    CHECK(!settled(m, 200u, 8u, 21u, name));
+    CHECK(g_same == 21u && g_failure == UI_PICTURE_MISSING && g_answers == 1u);
+    CHECK([cut writeToFile:path atomically:NO]);
+    for (int i = 0; i < 20; i++) CHECK(!settled(m, 200u, 8u, 21u, name));
+    CHECK(g_answers == 1u);
+    // Away and back: there is a file now, but half of one.
+    (void)settled(m, 99u, 8u, 0u, "none:");
+    CHECK(!settled(m, 200u, 8u, 21u, name) && g_failure == UI_PICTURE_UNREADABLE && g_answers == 2u);
+    // Whole: it shows, and says that once.
+    CHECK([whole writeToFile:path atomically:NO]);
+    (void)settled(m, 99u, 8u, 0u, "none:");
+    for (int i = 0; i < 5; i++) CHECK(settled(m, 200u, 8u, 21u, name));
+    CHECK(g_failure == 0u && g_answers == 3u);
+    // Deleted since: another size finds out.
+    CHECK([files removeItemAtPath:folder error:NULL]);
+    (void)settled(m, 201u, 16u, 21u, name);
+    CHECK(g_failure == UI_PICTURE_MISSING && g_answers == 4u);
+    // A painter that can't, and a picture that nobody paints.
+    CHECK(!settled(m, 202u, 8u, 22u, "never:") && g_same == 22u && g_failure == UI_PICTURE_UNREADABLE && g_answers == 5u);
+    CHECK(!settled(m, 203u, 8u, 23u, "none:") && g_answers == 5u);
+    ui_metal_set_picture_cb(m, NULL, 0u);
+}
+static bool never(CGContextRef c, const char *name, uint32_t w, uint32_t h) { (void)c; (void)name; (void)w; (void)h; return false; }
+
+UI_PICTURE_PAINTER(never_painter, "never:", never);
 UI_PICTURE_PAINTER(late_painter, "late:", late);
 UI_PICTURE_PAINTER(solid_painter, "solid:", solid);
 
@@ -156,6 +209,7 @@ int main(void) {
 
         check_fades(m);
         check_sizes(m);
+        check_failures(m);
 
         // Too much memory: what the last frame showed stays, and what is older goes.
         frame(m, 30u, 8u, 8u, 100u);
