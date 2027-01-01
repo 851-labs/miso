@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when OpenCode wanted to ask you something, its turn just ended, and you never saw the question. Now the chat has a line such as “Asked “Which database?””, which opens to the answers that OpenCode offers, and OpenCode asks in its answer, so that you can reply with your next message.
 - Close your terminals before you install this version. Those that still run from the version before don’t show anymore, and a new one says “The terminal couldn’t open” until they are gone. To end them all afterwards, run `"/Applications/Miso Code.app/Contents/MacOS/shell.server" --end` in another terminal.
 - When an agent ends without an answer, so that nothing at all came back for your message, the chat says so with the version of the harness, for example “Nothing came back from Codex 0.180.0”, and offers “Retry”. Before, it looked as if it had finished.
 - A chat with OpenCode 1 says at once “Miso Code needs OpenCode 2” with what to run in a terminal, where it failed in some other way before. Once OpenCode 2 is there, your next message goes on.
