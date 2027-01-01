@@ -5,6 +5,9 @@
 - An error over the message box is red and shows all of its words, in as many lines as it takes. Before, it was as pale as “Switching to main…”, and a long one was cut off.
 - Fixed: the send button said “Respond to the pending request first” while it waited for a branch or a worktree, and had no tooltip at all while it was off. Now its tooltip says what it waits for, such as “Waiting for the branch” or “Connecting to the agents”.
 - When the name of a model is too long for the message box, the name is cut and how hard it thinks stays beside it. Point at the name to read all of it.
+- Fixed: the line under a chat said “Thinking” while a command still ran, if a later step had ended before it, and also while the agent compacted the context. Now it names what runs and for how long, and under “Compacting context” there is none.
+- Fixed: in the to-do list of a turn that is over, the step that the agent was at last looked as if it were still at it. Now it is a step that is still to do.
+- Fixed: when a terminal rang and then came to the front in a chat that you didn’t look at, because the tab before it closed, the sign on its tab was gone before you saw it. Now it stays until the terminal shows.
 - When a turn fails, the chat shows all of the reason and of what you can do about it, where a long one was cut off after a line. So do the chats of subagents, and long notes among the steps of a turn. Only what goes on for more than eight lines ends there; point at it to read the rest.
 - “Retry” is there once under a turn that failed, and not where it would only fail again. While a harness waits for its update, “Cancel” isn’t the blue button any more, and a subagent that was stopped has no warning sign.
 - Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
