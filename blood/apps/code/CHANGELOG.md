@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when the model failed in the middle of an answer, a chat with OpenCode had the broken half and then the whole answer once more. Now the new one takes its place. While OpenCode tries again, the line at the end of the chat says so with the reason, where each try, up to ten, left a line of its own in the chat.
 - Fixed: when a subagent of OpenCode left a command running after its turn, the chat didn’t show it, and Miso Code could end OpenCode and the command with it. Now it stays above the message box until it is done, and the agent goes on with what came out.
 - When OpenCode works with a script of its own (“Code Mode”), the chat shows each command, file and search of that script, and the files that it changed. Before, it only said that a script ran. Newer versions of OpenCode do most of their work that way.
 - Fixed: the scroll bar of the sidebar stopped a little above the bottom when the chats were scrolled to their end. Now its thumb goes all the way down, also in the sidebar of the settings, and it stays under the pointer while you drag it. Where a list or code ends at a round corner of the window, the thumb stops just before it instead of being cut off.
