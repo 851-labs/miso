@@ -6,6 +6,7 @@
 #include <os/lock.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <unistd.h>
 #include "sample_film.h"
 
 /// How often the queue looks at a video that loads, so that the window hears at once when it can play.
@@ -16,6 +17,8 @@ typedef struct {
     CMTime time;
     double duration, width, height;
     bool is_ready, has_failed;
+    /// It failed, and there is no file.
+    bool is_missing;
 } VideoState;
 
 @interface MisoVideo : NSObject {
@@ -41,6 +44,10 @@ typedef struct {
 static double seconds_of(CMTime t) { return CMTIME_IS_NUMERIC(t) ? CMTimeGetSeconds(t) : 0; }
 
 @implementation MisoVideo
+- (bool)hasNoFile {
+    NSURL *url = [item.asset isKindOfClass:AVURLAsset.class] ? ((AVURLAsset *)item.asset).URL : nil;
+    return url.isFileURL && access(url.fileSystemRepresentation, F_OK) != 0;
+}
 /// Sees how far the video is. On its queue.
 - (void)look {
     if (!item || is_closed) return;
@@ -50,6 +57,7 @@ static double seconds_of(CMTime t) { return CMTIME_IS_NUMERIC(t) ? CMTimeGetSeco
         .time = player.currentTime, .duration = seconds_of(item.duration), .width = size.width,
         .height = size.height, .is_ready = status == AVPlayerItemStatusReadyToPlay,
         .has_failed = status == AVPlayerItemStatusFailed,
+        .is_missing = status == AVPlayerItemStatusFailed && [self hasNoFile],
     };
     os_unfair_lock_lock(&lock);
     state = now;
@@ -212,7 +220,7 @@ uint64_t video_status(uint64_t handle, double *out, uint64_t room) {
         out[1] = now.duration;
         out[2] = now.width;
         out[3] = now.height;
-        if (now.has_failed) return 2;
+        if (now.has_failed) return now.is_missing ? 10 : 2;
         return (now.is_ready ? 1 : 0) + (is_moving ? 4 : 0);
     }
 }
