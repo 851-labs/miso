@@ -1,0 +1,214 @@
+/// What the model says, in the words of each service.
+namespace tools.model_server
+
+/// An answer in pieces. The model thinks between both parts.
+pub struct Answer { pub first: str = "", pub rest: str = "" }
+priv fn event(name: str, data: str) -> str { "event: $name\ndata: $data\n\n" }
+priv fn data_line(data: str) -> str { "data: $data\n\n" }
+/// The first half of a text and the rest, cut between two letters.
+priv fn halves(text: str) -> (str, str) {
+    let first = text_rules.first_chars(text, std.text.char_count(text) / 2)
+    (first.clone(), text[first.len()..].clone())
+}
+/// A tool needs its own name for a call, which nobody had before. `id` is one.
+pub fn write_answer(request: ModelRequest, step: Step, id: str) -> Answer {
+    match request.api {
+        .Messages => if request.is_stream { messages_stream(request, step, id) } else {
+            Answer { rest: messages_body(request, step, id) }
+        }
+        .Responses => responses_stream(step, id)
+        .ChatCompletions => if request.is_stream { chat_stream(request, step, id) } else {
+            Answer { rest: chat_body(request, step, id) }
+        }
+        .Gemini => if request.is_stream { gemini_stream(step, id) } else {
+            Answer { rest: gemini_part(step, id, true) }
+        }
+    }
+}
+
+// Anthropic.
+
+priv const MESSAGES_USAGE: str = "{\"input_tokens\":100,\"output_tokens\":20}"
+priv fn messages_head(request: ModelRequest, id: str, content: str, stop_reason: str) -> str {
+    let model = std.json.encode(request.model)
+    let who = "\"id\":\"msg_$id\",\"type\":\"message\",\"role\":\"assistant\",\"model\":$model"
+    "{$who,\"content\":$content,\"stop_reason\":$stop_reason,\"stop_sequence\":null,\"usage\":$MESSAGES_USAGE}"
+}
+priv fn messages_stop_reason(step: Step) -> str { if step.call.is_empty() { "\"end_turn\"" } else { "\"tool_use\"" } }
+priv fn tool_use(step: Step, id: str, input: str) -> str {
+    "{\"type\":\"tool_use\",\"id\":\"toolu_$id\",\"name\":${std.json.encode(step.call)},\"input\":$input}"
+}
+priv fn messages_body(request: ModelRequest, step: Step, id: str) -> str {
+    let block = if step.call.is_empty() { "{\"type\":\"text\",\"text\":${std.json.encode(step.text)}}" } else {
+        tool_use(step, id, step.input)
+    }
+    messages_head(request, id, "[$block]", messages_stop_reason(step))
+}
+priv fn block_delta(kind: str, key: str, text: str) -> str {
+    let what = "{\"type\":\"$kind\",\"$key\":${std.json.encode(text)}}"
+    event("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":$what}")
+}
+priv fn messages_stream(request: ModelRequest, step: Step, id: str) -> Answer {
+    let (begin, more) = halves(step.text)
+    let block = if step.call.is_empty() { "{\"type\":\"text\",\"text\":\"\"}" } else { tool_use(step, id, "{}") }
+    let first = "${event("message_start", "{\"type\":\"message_start\",\"message\":${messages_head(request, id, "[]", "null")}}")}"
+    first.push(event(
+        "content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":$block}"
+    ))
+    if step.call.is_empty() { first.push(block_delta("text_delta", "text", begin)) }
+    let rest = if step.call.is_empty() { block_delta("text_delta", "text", more) } else {
+        block_delta("input_json_delta", "partial_json", step.input)
+    }
+    rest.push(event("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}"))
+    let end = "{\"stop_reason\":${messages_stop_reason(step)},\"stop_sequence\":null}"
+    rest.push(event("message_delta", "{\"type\":\"message_delta\",\"delta\":$end,\"usage\":{\"output_tokens\":20}}"))
+    rest.push(event("message_stop", "{\"type\":\"message_stop\"}"))
+    Answer { first, rest }
+}
+
+// OpenAI, and what is like it.
+
+priv fn responses_message(id: str, status: str, content: str) -> str {
+    "{\"type\":\"message\",\"id\":\"msg_$id\",\"role\":\"assistant\",\"status\":\"$status\",\"content\":$content}"
+}
+priv fn responses_delta(id: str, text: str) -> str {
+    let what = "\"item_id\":\"msg_$id\",\"output_index\":0,\"content_index\":0,\"delta\":${std.json.encode(text)}"
+    event("response.output_text.delta", "{\"type\":\"response.output_text.delta\",$what}")
+}
+priv fn responses_stream(step: Step, id: str) -> Answer {
+    let first = event("response.created", "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_$id\"}}")
+    let rest = ""
+    if step.call.is_empty() {
+        let (begin, more) = halves(step.text)
+        first.push(event(
+            "response.output_item.added"
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":${responses_message(id, "in_progress", "[]")}}"
+        ))
+        first.push(responses_delta(id, begin))
+        rest.push(responses_delta(id, more))
+        let content = "[{\"type\":\"output_text\",\"text\":${std.json.encode(step.text)},\"annotations\":[]}]"
+        rest.push(event(
+            "response.output_item.done"
+            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":${responses_message(id, "completed", content)}}"
+        ))
+    } else {
+        let what = "\"name\":${std.json.encode(step.call)},\"arguments\":${std.json.encode(step.input)}"
+        let item = "{\"type\":\"function_call\",\"id\":\"fc_$id\",\"call_id\":\"call_$id\",\"status\":\"completed\",$what}"
+        rest.push(event(
+            "response.output_item.done", "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$item}"
+        ))
+    }
+    let usage = "{\"input_tokens\":100,\"input_tokens_details\":null,\"output_tokens\":20,\"output_tokens_details\":null,\"total_tokens\":120}"
+    rest.push(event(
+        "response.completed"
+        "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_$id\",\"status\":\"completed\",\"usage\":$usage}}"
+    ))
+    Answer { first, rest }
+}
+
+priv const CHAT_USAGE: str = "{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120}"
+priv fn chat_call(step: Step, id: str, index: str) -> str {
+    let function = "{\"name\":${std.json.encode(step.call)},\"arguments\":${std.json.encode(step.input)}}"
+    "{$index\"id\":\"call_$id\",\"type\":\"function\",\"function\":$function}"
+}
+priv fn chat_head(request: ModelRequest, id: str, object: str) -> str {
+    "\"id\":\"chatcmpl-$id\",\"object\":\"$object\",\"created\":1,\"model\":${std.json.encode(request.model)}"
+}
+priv fn chat_finish(step: Step) -> str { if step.call.is_empty() { "stop" } else { "tool_calls" } }
+priv fn chat_body(request: ModelRequest, step: Step, id: str) -> str {
+    let message = if step.call.is_empty() { "{\"role\":\"assistant\",\"content\":${std.json.encode(step.text)}}" } else {
+        "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[${chat_call(step, id, "")}]}"
+    }
+    let choice = "{\"index\":0,\"message\":$message,\"finish_reason\":\"${chat_finish(step)}\"}"
+    "{${chat_head(request, id, "chat.completion")},\"choices\":[$choice],\"usage\":$CHAT_USAGE}"
+}
+priv fn chat_chunk(head: str, delta: str, finish: str) -> str {
+    data_line("{$head,\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}]}")
+}
+priv fn chat_stream(request: ModelRequest, step: Step, id: str) -> Answer {
+    let head = chat_head(request, id, "chat.completion.chunk")
+    let (begin, more) = halves(step.text)
+    let first = chat_chunk(head, "{\"role\":\"assistant\",\"content\":${std.json.encode(begin)}}", "null")
+    let rest = if step.call.is_empty() { chat_chunk(head, "{\"content\":${std.json.encode(more)}}", "null") } else {
+        chat_chunk(head, "{\"tool_calls\":[${chat_call(step, id, "\"index\":0,")}]}", "null")
+    }
+    rest.push(chat_chunk(head, "{}", "\"${chat_finish(step)}\""))
+    rest.push(data_line("{$head,\"choices\":[],\"usage\":$CHAT_USAGE}"))
+    rest.push(data_line("[DONE]"))
+    Answer { first, rest }
+}
+
+// Google.
+
+priv fn gemini_part(step: Step, id: str, is_last: bool) -> str {
+    let part = if step.call.is_empty() { "{\"text\":${std.json.encode(step.text)}}" } else {
+        "{\"functionCall\":{\"id\":\"call_$id\",\"name\":${std.json.encode(step.call)},\"args\":${step.input}}}"
+    }
+    let end = if is_last { ",\"finishReason\":\"STOP\"" } else { "" }
+    let usage = "{\"promptTokenCount\":100,\"candidatesTokenCount\":20,\"totalTokenCount\":120}"
+    let content = "{\"role\":\"model\",\"parts\":[$part]}"
+    "{\"candidates\":[{\"index\":0,\"content\":$content$end}],\"usageMetadata\":$usage,\"responseId\":\"$id\"}"
+}
+priv fn gemini_stream(step: Step, id: str) -> Answer {
+    if !step.call.is_empty() { return Answer { rest: data_line(gemini_part(step, id, true)) } }
+    let (begin, more) = halves(step.text)
+    Answer {
+        first: data_line(gemini_part(Step { text: begin }, id, false))
+        rest: data_line(gemini_part(Step { text: more }, id, true))
+    }
+}
+
+/// Why the service refuses, as each says it.
+pub fn write_error(api: Api, step: Step) -> str {
+    let message = std.json.encode(if step.text.is_empty() { "The made-up model refuses." } else { step.text.clone() })
+    let kind = std.json.encode(if step.error_kind.is_empty() { default_kind(api, step.error) } else {
+        step.error_kind.clone()
+    })
+    match api {
+        .Messages => "{\"type\":\"error\",\"error\":{\"type\":$kind,\"message\":$message}}"
+        .Responses | .ChatCompletions => "{\"error\":{\"message\":$message,\"type\":$kind,\"code\":$kind}}"
+        .Gemini => "{\"error\":{\"code\":${step.error},\"message\":$message,\"status\":$kind}}"
+    }
+}
+priv fn default_kind(api: Api, status: u64) -> str {
+    match api {
+        .Messages => match status {
+            400 => "invalid_request_error", 401 => "authentication_error", 403 => "permission_error"
+            429 => "rate_limit_error", 529 => "overloaded_error", _ => "api_error"
+        }
+        .Responses | .ChatCompletions => match status {
+            400 => "invalid_request_error", 401 => "invalid_api_key", 429 => "rate_limit_exceeded", _ => "server_error"
+        }
+        .Gemini => match status {
+            400 => "INVALID_ARGUMENT", 401 => "UNAUTHENTICATED", 403 => "PERMISSION_DENIED"
+            429 => "RESOURCE_EXHAUSTED", 503 => "UNAVAILABLE", _ => "INTERNAL"
+        }
+    }
+}
+
+/// The data of each event, which has to be JSON.
+priv fn all_data(answer: Answer) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line in std.text.lines("${answer.first}${answer.rest}") {
+        let data = line.strip_prefix("data: ") ?? continue
+        if data != "[DONE]" { out.push(std.json.Value.parse(data) ?? .Null) }
+    }
+    out
+}
+test "every answer is JSON, in pieces and whole" {
+    let steps: Vec<Step> = [
+        Step { text: "Grüße \"you\"\n" }, Step { call: "Bash", input: "{\"command\":\"echo \\\"a\\\"\"}" }, Step {}
+    ]
+    for api in Api.values() {
+        for step in steps {
+            let request = ModelRequest { api, model: "m", has_tools: true, is_stream: true, conversation: [] }
+            let all = all_data(write_answer(request, step, "1"))
+            assert !all.is_empty() && !all.any({ v => v is .Null })
+            if !(api is .Responses) {
+                let whole = write_answer(ModelRequest { is_stream: false, ..request }, step, "1")
+                assert (try std.json.Value.parse(whole.rest)) is .Ok(_)
+            }
+            assert (try std.json.Value.parse(write_error(api, Step { error: 429 }))) is .Ok(_)
+        }
+    }
+}

@@ -76,6 +76,18 @@ Main can move on while you work. Don’t rebase and don’t test again for that:
 
 A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.sh NAME` builds it when its code is newer than its program, and runs it. `tools/common` has what they share.
 
+### A made-up model
+
+`sh scripts/tool.sh model_server` is a model on this Mac for the real harnesses, without an account and without cost. It prints its address, and then what it is asked. It speaks as Anthropic, as OpenAI (Responses and Chat Completions) and as Gemini. The message itself says what the model answers, one step for each request:
+
+```text
+Anything. MODEL: [{"call":"Bash","input":{"command":"ls"}},{"wait_ms":3000,"text":"Done"}]
+```
+
+- A step is a `text`, or a `call` of a tool with its `input`, or an `error` with an HTTP status. An error with `"times":2` comes twice, and then the next step counts. With `wait_ms` the model says half of a text, and the rest later.
+- The prompt of a subagent can have a list of its own. A request without tools, such as one for a title, always gets the same few words.
+- Live tests start it with `tools.model_server.serve_requests`. Give a harness an empty home and a made-up key, never yours.
+
 ## An app that follows the code
 
 `./b dev code`, `./b dev text FOLDER` and `./b dev blocks` build the app of this worktree, start it, and after every saved change build it again and restart it with all its servers. Its terminals and agents end with that, and nobody is asked. Only Miso Text still asks about text that isn’t saved, and then the restart waits. When a build fails, the last version goes on and the error is in the terminal. Control-C ends the app and what it started, and so does quitting it.
