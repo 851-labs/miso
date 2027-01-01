@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fixed: when you deleted a chat while the file of another one couldn’t be read, images that only the other one still showed, such as a fork, were deleted too. Now they stay.
+- Fixed: when a subagent of OpenCode left a command running after its turn, the chat didn’t show it, and Miso Code could end OpenCode and the command with it. Now it stays above the message box until it is done, and the agent goes on with what came out.
 - When OpenCode works with a script of its own (“Code Mode”), the chat shows each command, file and search of that script, and the files that it changed. Before, it only said that a script ran. Newer versions of OpenCode do most of their work that way.
 - Fixed: the scroll bar of the sidebar stopped a little above the bottom when the chats were scrolled to their end. Now its thumb goes all the way down, also in the sidebar of the settings, and it stays under the pointer while you drag it. Where a list or code ends at a round corner of the window, the thumb stops just before it instead of being cut off.
 - While the inspector is open, the scroll bar of the chat reaches the bottom too.
