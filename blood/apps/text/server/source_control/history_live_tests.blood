@@ -1,0 +1,247 @@
+/// The commits of real repositories in folders of the test. Nothing here uses the settings of the person.
+namespace miso_text.server.source_control
+
+/// Commits everything, with the message as it is.
+priv fn TestRepository.commit(r: TestRepository, message: str) needs { std.sys.Fs, std.sys.Process } fails {
+    safe_git.live.GitError
+} {
+    r.git(["add", "-A"])?
+    r.git(["commit", "-q", "--allow-empty", "--cleanup=verbatim", "-m", message.clone()])?
+}
+priv fn TestRepository.part(
+    r: TestRepository, range: miso_text.protocol.source_control.CommitRange
+) -> miso_text.protocol.source_control.CommitList needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.r#test.Asserts
+} {
+    match move read_commits(r.root, range, r.git) {
+        .Commits(list) => move list
+        other => {
+            std.r#test.fail_msg("no commits: ${miso_text.protocol.source_control.samples.describe_status(other)}")
+            miso_text.protocol.source_control.CommitList {}
+        }
+    }
+}
+priv fn TestRepository.commits(r: TestRepository) -> Vec<miso_text.protocol.source_control.Commit> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.r#test.Asserts
+} { r.part(miso_text.protocol.source_control.CommitRange {}).commits }
+/// The commits with their files.
+priv fn TestRepository.history(r: TestRepository) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let all = read_commits(r.root, miso_text.protocol.source_control.CommitRange {}, r.git)
+    miso_text.protocol.source_control.samples.describe_commits(all, { id => read_commit_files(r.root, id, r.git) })
+}
+/// Both versions of a file in a commit.
+priv fn TestRepository.versions_in(
+    r: TestRepository, commit: str, path: str, old_path: Option<str> = .None
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { r.versions(path, .Commit(commit.clone()), old_path) }
+/// The commits with what the remote knows of them.
+priv fn TestRepository.sync_states(r: TestRepository) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.r#test.Asserts
+} {
+    let all = [
+        "${c.subject} ${match c.sync { .Synced => "synced", .NotPushed => "not pushed", .NotPulled => "not pulled" }}"
+        for c in r.commits()
+    ]
+    // Those of one second can come in any order.
+    all.sort()
+    all
+}
+
+@tag("live") test "git has the commits that the mock has" {
+    provide { std.sys.Host } {
+        for (commits, expected) in miso_text.protocol.source_control.samples.history_cases() {
+            let dir = std.r#test.TempDir.with_prefix("miso-history")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let r = TestRepository.new(dir.path())?
+            for (message, files) in commits {
+                r.write_all(files)?
+                r.commit(message)?
+            }
+            std.r#test.assert_eq_str("commits", r.history(), expected)
+        }
+    }
+}
+@tag("live") test "both versions of a file in a commit, also of a renamed one and in a folder of the repository" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.write_all([("a", "1\n"), ("sub/was", "one\ntwo\nthree\n")])?
+        r.commit("first")?
+        r.write_all([("a", "2\n"), ("sub/is", "one\ntwo\nthree\nfour\n")])?
+        r.commit("second")?
+        r.write_all([("a", "3\n")])?
+        r.commit("third")?
+        let ids = [c.id.clone() for c in r.commits()]
+        assert r.versions_in(ids[1], "a") == "1\\n > 2\\n" && r.versions_in(ids[2], "a") == "missing > 1\\n"
+        assert r.versions_in(ids[0], "sub/is") == "one\\ntwo\\nthree\\nfour\\n > missing"
+        let renamed = "one\\ntwo\\nthree\\n > one\\ntwo\\nthree\\nfour\\n"
+        assert r.versions_in(ids[1], "sub/is") == renamed
+        assert r.versions_in(ids[1], "sub/is", .Some("sub/was")) == renamed
+        std.sys.Fs.make_dir_all("${r.root}/sub")?
+        let inner = TestRepository { root: "${r.root}/sub", top: r.top.clone(), git: r.git.clone() }
+        assert miso_text.protocol.source_control.samples.describe_commit_files(
+            read_commit_files(inner.root, ids[1], r.git)
+        ) == "M ../a, R is from was"
+        assert inner.versions_in(ids[1], "is") == renamed && inner.versions_in(ids[1], "../a") == "1\\n > 2\\n"
+        for bad in ["HEAD", "--all", "${"0".repeat(40)}", ""] {
+            assert read_commit_files(r.root, bad, r.git) is .Failed(.Unreadable) && r.versions_in(bad, "a") == "refused"
+        }
+    }
+}
+@tag("live") test "a merge has both parents and what it brought into the branch here" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.write("a", "1\n")?
+        r.commit("first")?
+        r.git(["checkout", "-qb", "other"])?
+        r.write("b", "1\n")?
+        r.commit("on other")?
+        r.git(["checkout", "-q", "main"])?
+        r.write("a", "2\n")?
+        r.commit("on main")?
+        r.git(["merge", "-q", "--no-ff", "-m", "merge", "other"])?
+        r.git(["tag", "-a", "-m", "words", "v1,0"])?
+        let all = r.commits()
+        assert all.len() == 4 && all[0].subject == "merge" && all[0].parents.len() == 2
+        assert ["${ref.kind} ${ref.name}" for ref in all[0].refs] == ["RefKind.CurrentBranch main", "RefKind.Tag v1,0"]
+        assert r.history().starts_with("merge: A b, ") && r.versions_in(all[0].id, "b") == "missing > 1\\n"
+        r.git(["checkout", "-q", "--detach"])?
+        assert r.commits()[0].refs.any({ one => one.name == "main" && one.kind is .Branch })
+    }
+}
+@tag("live") test "commits come in parts that go on where the last one ended, also after another commit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        for i in 0..5u64 { r.commit("$i")? }
+        let first = r.part(miso_text.protocol.source_control.CommitRange { count: 2 })
+        r.commit("5")?
+        let second = r.part(miso_text.protocol.source_control.CommitRange { from: first.next.clone(), count: 2 })
+        let last = r.part(miso_text.protocol.source_control.CommitRange { from: second.next.clone(), count: 2 })
+        let subjects = [c.subject.clone() for c in first.commits]
+        for c in second.commits { subjects.push(c.subject.clone()) }
+        for c in last.commits { subjects.push(c.subject.clone()) }
+        subjects.sort()
+        assert subjects == ["0", "1", "2", "3", "4"] && last.next is .None && !last.is_shallow
+        let bad = miso_text.protocol.source_control.CommitPosition { head: "--output=x" }
+        let range = miso_text.protocol.source_control.CommitRange { from: .Some(bad) }
+        assert read_commits(r.root, range, r.git) is .Failed(.Unreadable)
+    }
+}
+@tag("live") test "it says which commits only one side has" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.commit("a")?
+        assert r.sync_states() == ["a synced"]
+        r.git(["init", "-q", "--bare", "../remote"])?
+        r.git(["remote", "add", "origin", "../remote"])?
+        // Nobody has fetched or pushed yet.
+        assert r.sync_states() == ["a synced"]
+        r.git(["push", "-q", "-u", "origin", "main"])?
+        r.commit("b")?
+        assert r.sync_states() == ["a synced", "b not pushed"]
+        r.git(["push", "-q"])?
+        r.git(["reset", "-q", "--hard", "HEAD~1"])?
+        r.commit("c")?
+        assert r.sync_states() == ["a synced", "b not pulled", "c not pushed"]
+        // A branch that follows none.
+        r.git(["checkout", "-q", "--no-track", "-b", "new"])?
+        assert r.sync_states() == ["a synced", "c not pushed"]
+    }
+}
+@tag("live") test "a repository without a commit, and the end of a shallow clone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        let nothing = r.part(miso_text.protocol.source_control.CommitRange {})
+        assert nothing == miso_text.protocol.source_control.CommitList {}
+        let nowhere = read_commits("${r.top}/home", miso_text.protocol.source_control.CommitRange {}, r.git)
+        assert nowhere is .NoRepository
+        for i in 0..3u64 {
+            r.write("a", "$i\n")?
+            r.commit("$i")?
+        }
+        r.git(["clone", "-q", "--depth", "2", "file://${r.root}", "../clone"])?
+        let clone = TestRepository { root: "${r.top}/clone", top: r.top.clone(), git: r.git.clone() }
+        let list = clone.part(miso_text.protocol.source_control.CommitRange {})
+        assert [c.subject.clone() for c in list.commits] == ["2", "1"] && list.is_shallow
+        assert clone.versions_in(list.commits[0].id, "a") == "1\\n > 2\\n"
+        // Without this all files of the project would seem new in it.
+        assert read_commit_files(clone.root, list.commits[1].id, r.git) is .Failed(.NoParent)
+        assert clone.versions_in(list.commits[1].id, "a") == "refused"
+    }
+}
+@tag("live") test "messages in other encodings and very long ones, and names that aren’t UTF-8" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        // "Gr\374\337e" in Latin-1, once with the encoding and once without.
+        for (name, head) in [("said", "encoding ISO-8859-1\n"), ("unsaid", "")] {
+            r.commit("base $name")?
+            let tree = std.text.trim(r.git.read_text(r.root, ["rev-parse", "HEAD^{tree}"], timeout_ns: LIMIT_NS)?)
+            let words = std.bytes.of_str("tree $tree\nauthor A <a@example.com> 86400 +0000\ncommitter A <a@example.com> 86400 +0000\n$head\nGr")
+            words.append_copy([0xfc, 0xdf])
+            words.append_cloned(std.bytes.of_str("e\n"))
+            std.sys.Fs.write("${r.top}/$name", words)?
+            let id = r.git.change(r.root, ["hash-object", "-t", "commit", "-w", "${r.top}/$name"], timeout_ns: LIMIT_NS)?
+            r.git(["reset", "-q", "--hard", std.text.trim(id)])?
+            let found = r.commits()[0].clone()
+            assert found.subject == if head.is_empty() { "Gr\u{fffd}\u{fffd}e" } else { "Grüße" }
+            assert found.time_s == 86_400 && found.message == found.subject
+        }
+        r.git(["config", "i18n.logOutputEncoding", "UTF-16"])?
+        let limit = miso_text.protocol.source_control.MAX_MESSAGE_BYTES
+        std.sys.Fs.write("${r.top}/long", std.bytes.of_str("Long\n\n${"ä".repeat(limit)}"))?
+        r.git(["commit", "-q", "--allow-empty", "-F", "../long"])?
+        let long = r.commits()[0].clone()
+        assert long.subject == "Long" && long.is_message_cut && long.message.len() <= limit && long.message.ends_with("ä")
+        // All of them together are too long to read.
+        std.sys.Fs.write("${r.top}/long", std.bytes.of_str("Longer\n\n${"a".repeat(MAX_COMMIT_LIST_BYTES)}"))?
+        r.git(["commit", "-q", "--allow-empty", "-F", "../long"])?
+        let longer = r.commits()
+        assert longer[0].subject == "Longer" && longer[0].is_message_cut && longer[0].author == "A"
+        assert longer.len() == 3 && longer[2].message == "Gr\u{fffd}\u{fffd}e"
+    }
+}
+@tag("live") test "reading commits runs nothing that a repository names, and shows links, modes and repositories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = TestRepository.new(dir.path())?
+        r.write("a", "one\n")?
+        r.write(".gitattributes", "* diff=evil filter=evil\n")?
+        r.commit("first")?
+        r.git(["clone", "-q", ".", "../lib"])?
+        r.git(["submodule", "--quiet", "add", "../lib", "lib"])?
+        std.sys.Fs.symlink("a", "${r.root}/link")?
+        let _ = std.sys.Process.run(chmod("+x", "${r.root}/a"))?
+        r.commit("second")?
+        let ran = "${r.top}/ran"
+        std.sys.Fs.make_dir_all(ran)?
+        for key in [
+            "core.fsmonitor", "filter.evil.clean", "filter.evil.smudge", "diff.external", "diff.evil.command"
+            "diff.evil.textconv", "core.pager", "core.sshCommand", "core.alternateRefsCommand", "gpg.program"
+            "credential.helper"
+        ] { r.git(["config", key.clone(), "touch '$ran/$key'; cat"])? }
+        for (key, value) in [
+            ("log.showSignature", "true"), ("format.pretty", "%GG"), ("log.follow", "true"), ("color.ui", "always")
+            ("diff.ignoreSubmodules", "all"), ("diff.renames", "copies"), ("diff.relative", "true"), ("log.decorate", "no")
+            ("remote.origin.url", "ext::touch '$ran/remote'"), ("remote.origin.promisor", "true")
+            ("extensions.partialClone", "origin"), ("mailmap.file", "/dev/zero")
+        ] { r.git(["config", key.clone(), value.clone()])? }
+        for name in std.sys.Fs.list(ran)? { std.sys.Fs.remove("$ran/${name.name}")? }
+        assert r.history() == "second: A .gitmodules, M a, A lib, A link, first: A .gitattributes, A a"
+        let id = r.commits()[0].id.clone()
+        assert r.commits()[0].refs.len() == 1
+        assert r.versions_in(id, "a") == "one\\n > one\\n (runs)" && r.versions_in(id, "link") == "missing > link to a"
+        assert r.versions_in(id, "lib") == "missing > commit of 40"
+        assert std.sys.Fs.list(ran)?.is_empty()
+    }
+}

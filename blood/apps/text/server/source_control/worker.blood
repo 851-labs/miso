@@ -1,18 +1,36 @@
-/// The tasks behind the layer. One takes the requests, one reads the status, and one the versions of files, so that a
+/// The tasks behind the layer. One takes the requests, one reads the status, one the commits and one the files. So a
 /// large repository keeps nobody from looking at a file.
 namespace miso_text.server.source_control
 
-/// What waits. The newest status takes the place of an older one, and of the versions there is one for each side of a
-/// file, so the list is as short as the window has tabs.
+/// What waits. The newest status takes the place of an older one, and so do the newest commits. Of the files there is
+/// one request for each side of a file and for each commit, so the list is as short as the window has tabs and open
+/// rows.
 priv struct ServerState {
     status: Option<miso_text.protocol.source_control.Request> = .None
-    versions: Vec<miso_text.protocol.source_control.Request> = []
+    commits: Option<miso_text.protocol.source_control.Request> = .None
+    files: Vec<miso_text.protocol.source_control.Request> = []
+}
+/// What only the newest request counts for.
+@derive(Copy, Eq) priv enum NewestOnly { Status, Commits }
+priv fn ServerState.take(mut s: ServerState, kind: NewestOnly) -> Option<miso_text.protocol.source_control.Request> {
+    match kind {
+        .Status => std.mem.replace(mut s.status, .None), .Commits => std.mem.replace(mut s.commits, .None)
+    }
+}
+priv fn ServerState.has_newer(s: ServerState, kind: NewestOnly) -> bool {
+    match kind { .Status => s.status is .Some(_), .Commits => s.commits is .Some(_) }
 }
 priv fn ServerState.add(mut s: ServerState, request: miso_text.protocol.source_control.Request) {
-    s.versions.retain { old => !request.body.replaces(old.body) }
-    // A stop takes the place of a status too, which ends the one that is being read.
-    if request.body is .ReadVersions { .. } { s.versions.push(request.clone()) } else {
-        s.status = .Some(request.clone())
+    s.files.retain { old => !request.body.replaces(old.body) }
+    match request.body {
+        .ReadVersions { .. } | .ReadCommitFiles { .. } => s.files.push(request.clone())
+        .ReadStatus { .. } => s.status = .Some(request.clone())
+        .ReadCommits { .. } => s.commits = .Some(request.clone())
+        // It takes their places too, which ends what is being read.
+        .Stop => {
+            s.status = .Some(request.clone())
+            s.commits = .Some(request.clone())
+        }
     }
 }
 /// Handles requests until the channel is closed.
@@ -29,21 +47,31 @@ pub fn run_worker(
     >(move end, ())
     let waiting = std.sync.Mutex.new(ServerState {})
     // They only say that there is something in the state.
-    let (status_signal, versions_signal) = (std.sync.Channel.new<()>(1), std.sync.Channel.new<()>(1))
+    let (status_signal, files_signal) = (std.sync.Channel.new<()>(1), std.sync.Channel.new<()>(1))
+    let commits_signal = std.sync.Channel.new<()>(1)
     scope {
-        let reading_status = fork { run_status_reads(waiting, git, status_signal, responses) }
-        let reading_versions = fork { run_version_reads(waiting, git, versions_signal, responses) }
+        let reading_status = fork { run_newest_reads(.Status, waiting, git, status_signal, responses) }
+        let reading_commits = fork { run_newest_reads(.Commits, waiting, git, commits_signal, responses) }
+        let reading_files = fork { run_file_reads(waiting, git, files_signal, responses) }
         while jobs.next() is .Some(request) {
             waiting.with { mut s => s.add(request) }
-            let _ = if request.body is .ReadVersions { .. } { versions_signal.try_send(()) } else {
-                status_signal.try_send(())
+            match request.body {
+                .ReadVersions { .. } | .ReadCommitFiles { .. } => { let _ = files_signal.try_send(()) }
+                .ReadStatus { .. } => { let _ = status_signal.try_send(()) }
+                .ReadCommits { .. } => { let _ = commits_signal.try_send(()) }
+                .Stop => {
+                    let _ = status_signal.try_send(())
+                    let _ = commits_signal.try_send(())
+                }
             }
         }
         std.tasks.Task.cancel(move reading_status)
-        std.tasks.Task.cancel(move reading_versions)
+        std.tasks.Task.cancel(move reading_commits)
+        std.tasks.Task.cancel(move reading_files)
     }
     std.sync.Channel.release(move status_signal)
-    std.sync.Channel.release(move versions_signal)
+    std.sync.Channel.release(move commits_signal)
+    std.sync.Channel.release(move files_signal)
     let _ = std.sync.Mutex.into_inner(move waiting)
     worker.release_state<(), miso_text.protocol.source_control.Response>(move responses)
     worker.JobReceiver.release<
@@ -60,20 +88,21 @@ priv fn post(
         l.post(miso_text.protocol.source_control.Response { request_id, event: move event })
     }
 }
-/// How long it can take until the next status begins after one that is done.
+/// How long it can take until the next one begins after one that is done.
 priv const FINISH_CHECK_NS: u64 = 20_000_000
-priv fn run_status_reads(
-    waiting: std.sync.Mutex<ServerState>, git: safe_git.live.GitProgram, signal: std.sync.Channel<()>
+/// Reads the status or the commits, and ends that as soon as a newer request is there.
+priv fn run_newest_reads(
+    kind: NewestOnly, waiting: std.sync.Mutex<ServerState>, git: safe_git.live.GitProgram, signal: std.sync.Channel<()>
     responses: std.sync.Mutex<worker.SharedState<(), miso_text.protocol.source_control.Response>>
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
     while (try signal.recv()) is .Ok(_) {
-        while waiting.with({ mut s => std.mem.replace(mut s.status, .None) }) is .Some(request) {
-            let .ReadStatus { root } = request.body else { continue }
+        while waiting.with({ mut s => s.take(kind) }) is .Some(request) {
+            if request.body is .Stop { continue }
             // A scope of its own, as cancelling ends all tasks of one.
             scope {
-                let reading = fork { post(responses, request.request_id, read_status(root, git)) }
+                let reading = fork { post(responses, request.request_id, read(request.body, git)) }
                 while !reading.is_finished() {
-                    if std.tasks.scope_cancelled() || waiting.with({ s => s.status is .Some(_) }) { break }
+                    if std.tasks.scope_cancelled() || waiting.with({ s => s.has_newer(kind) }) { break }
                     let _ = signal.recv_timeout(FINISH_CHECK_NS)
                 }
                 std.tasks.Task.cancel(move reading)
@@ -81,16 +110,26 @@ priv fn run_status_reads(
         }
     }
 }
-priv fn run_version_reads(
+priv fn run_file_reads(
     waiting: std.sync.Mutex<ServerState>, git: safe_git.live.GitProgram, signal: std.sync.Channel<()>
     responses: std.sync.Mutex<worker.SharedState<(), miso_text.protocol.source_control.Response>>
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, worker.Wake } {
     while (try signal.recv()) is .Ok(_) {
         // The newest first: that is the file on screen.
-        while waiting.with({ mut s => (try s.versions.pop()).ok() }) is .Some(request) {
-            if request.body is .ReadVersions { root, file } {
-                post(responses, request.request_id, read_versions(root, file, git))
-            }
+        while waiting.with({ mut s => (try s.files.pop()).ok() }) is .Some(request) {
+            post(responses, request.request_id, read(request.body, git))
         }
+    }
+}
+priv fn read(
+    body: miso_text.protocol.source_control.RequestBody, git: safe_git.live.GitProgram
+) -> miso_text.protocol.source_control.Event needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match body {
+        .ReadStatus { root } => read_status(root, git)
+        .ReadVersions { root, file } => read_versions(root, file, git)
+        .ReadCommits { root, range } => read_commits(root, range, git)
+        .ReadCommitFiles { root, commit } => read_commit_files(root, commit, git)
+        // Nobody reads anything for it.
+        .Stop => .Failed(.Unreadable)
     }
 }
