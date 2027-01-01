@@ -24,21 +24,17 @@ A package in the folder of an app is for that app alone. When a second one needs
 | The icons of files, the tiles beside the pages of the settings, and the marks of the harnesses | `tools/icons`, which draws them for the packages in `pkg` that have them |
 | Shells, and what runs in them | `pkg/shell`, `pkg/shell/live` for the program that has them, `pkg/shell/sessions` where they outlive a window, `pkg/shell/remote` for the app that shows them, and `pkg/shell/server` for the program that keeps them without a window |
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
-| The terminal of Miso Text | `apps/text/features/terminal`, a feature with only a `client`: the panel and its commands. `pkg/shell` runs the shell |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files |
-| Going to where a name comes from in Miso Text | `apps/text/features/definitions`, a feature with all of its parts: `client` asks and shows the popover, `client/connection` is its end of the channel, `shared` has the service, `shared/symbols` reads the code and knows the answers, and `server` follows the files |
 | Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
-| Finding words in all files of a project in Miso Text | `apps/text/features/search`, a feature with all of its parts: `client` has the page and its commands, `client/connection` its end of the channel, `shared` the service, and `server` goes through the files. `pkg/text/find_lines.blood` finds the lines |
-| Which features Miso Text has, and what one can give the window or ask of it | `apps/text/client/features.blood` has the list, `apps/text/client/contributions` the words, and `apps/text/client/flows/feature_requests.blood` does what they ask. The pages of the sidebar are in `apps/text/client/sidebar.blood` |
-| Which features Miso Code has, and what one can give the window or ask of it | `apps/code/client/features.blood` has the list, `apps/code/client/contributions` the words, and `apps/code/client/flows/inspector/feature_requests.blood` does what they ask |
-| The pages of the web in tabs of Miso Code | `apps/code/features/browser`, a feature. `apps/code/live.blood` brings them to WebKit in the loop of the window |
-| An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open, and `apps/text/features/breadcrumbs`, a feature, the path over them |
+| What a feature does and how it is built | The `README.md` in its folder. In `apps/text/features`: Search, Definitions, Terminal, and Breadcrumbs, the path over a file. In `apps/code/features`: Browser and Terminals |
+| Which features an app has, and what one can give the window or ask of it | “Features” below. What they ask is done in `apps/text/client/flows/feature_requests.blood` and in `apps/code/client/flows/inspector/feature_requests.blood` |
+| The pages of the sidebar of Miso Text | `apps/text/client/sidebar.blood` |
+| An open file of Miso Text: its text, its image, saving it | `apps/text/client/document`. `apps/text/client/tabs` has all that are open |
 | What is in a folder of a project in Miso Text, as rows | `apps/text/client/folder_listing`, for the explorer and for the menus of the path |
 | Made-up data for galleries and tests | `samples` in each feature, and `apps/code/samples` for Miso Code: it plays the server for the window, so only `main` and tests use it |
 | The settings of Miso Code, and what each of them does | `apps/code/client/settings.blood` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/shared/conversation` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/shared/files`, answered in `apps/code/server/file_requests` |
-| The terminals of Miso Code | `apps/code/features/terminals`, a feature. `pkg/shell/server` runs the shells, and `pkg/shell/sessions` has what both ends say and their screens |
 | What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/turns/changes.blood` asks it around each turn, and `apps/code/server/file_requests/change_requests.blood` when a window does |
 | The branches of a project, and the worktrees that new chats work in | `apps/code/server/branches` runs git, asked by `apps/code/server/file_requests/git_requests.blood`. `checkout.blood` in `apps/code/shared/conversation/chats` has the words for it, and `apps/code/client/new_chat` the bar where one chooses |
 | What goes with a deleted chat | `apps/code/server/state/cleanups.blood` waits until its agent is gone and no other chat needs it. `apps/code/server/branches/remove_worktree.blood` deletes the worktree, and `apps/code/server/agent_sessions` what the harness keeps of the conversation |
@@ -76,12 +72,13 @@ An app that works with files, programs or the network has two ends, and a folder
 | `apps/NAME/client` | What a person sees and touches, and what only the Mac in front of them has: the clipboard, drags, Quick Look. `client/connection` asks the server |
 | `apps/NAME/server` | What reads and changes files and runs programs. It has no window |
 | `apps/NAME/shared` | What both know: the questions and answers between them, the types in these, the services, and samples of them. Keep it small |
+| `apps/NAME/features` | What the app could go without. Each feature has a folder with its own `client`, `server` and `shared`, see “Features” |
 
 The client and the server never use each other, only `shared`: so they can be two programs, on two computers. They are two already on this Mac: the app starts its server and speaks to it over a connection, as [SERVICES.md](SERVICES.md) says under “A worker in another process”. Shells are in `pkg/shell/live`, as the server of Miso Text and `pkg/shell/server` both have them. Inside each folder are packages, as the next part says. `./b style` checks the sides.
 
 In `pkg`, `./b style` checks that a model uses only models, and that screens never use a live package. The compiler refuses packages that go in a circle.
 
-**The name of a package is its path** without `apps` or `pkg`, with a dot for each `/` and `_` for `-`: `apps/pixelbook` is `pixelbook`, and `pkg/settings/files` is `settings.files`. So a name says where to look. `./b style` checks that too.
+**The name of a package is its path** without `apps` or `pkg`, with a dot for each `/` and `_` for `-`: `apps/pixelbook` is `pixelbook`, and `pkg/settings/files` is `settings.files`. Miso Code, Miso Text and Miso Blocks have `miso_` before it: `apps/text/client` is `miso_text.client`. So a name says where to look. `./b style` checks that too.
 
 ## Packages in an app
 
@@ -97,7 +94,7 @@ A folder is a package that does one thing. Its name says what, the first line of
 | Adapter | The layer behind a service: a connection, the disk, the clipboard | words, tools, models |
 | Composition | Puts the others together: a window, or a `main` | all, and only a composition uses a composition |
 
-Packages in `pkg` are for all of them, and tests may use anything.
+Packages in `pkg` are for all of them. Tests may use any package of their own app.
 
 1. **What must be kept is a package.** Only that seals `priv` fields, makes `deps` say what is used, and refuses circles. A folder inside a package only sorts files. It is for packages with more than 10 files, and for folders that callers name as a namespace, such as `kit.list`. The first line of its main file says what is in it.
 2. **A part never names a composition.** It is given what it needs, asks services through `needs`, and says with `Out` what others should do. To change another part it has that one in `deps` and takes it as a `mut` argument.
@@ -113,6 +110,37 @@ Packages in `pkg` are for all of them, and tests may use anything.
 **When not to cut.** A cut is right if one sentence says what the package is, its `on` takes at most three things from the composition or one struct, and the composition gets shorter by more than the glue is long. Otherwise it stays a file or a flow, and that is no fault. This beats the numbers.
 
 `./b style` checks the kinds, who uses whom, that words are only words and an `on` takes little, the room, the files of compositions, that no composition writes into the state of a part, and near names. `tools/style/shape` has these rules.
+
+## Features
+
+A feature is something that a person would name and that the app could go without: take it out, and all the rest still works. Only Miso Text and Miso Code have features. Each has one folder, `apps/APP/features/NAME`, and a `README.md` there, which says what it does, where it meets the app and how to work on it.
+
+**It stays in the window,** as a part in `apps/APP/client`, if one of these is true:
+
+- The app isn’t right without it. Documents, tabs, saving, undo, chats, drafts, messages that wait, sessions and quitting belong to the app.
+- Other parts need what it knows. Back and Forward in Miso Text do: the window adds places to them, and so does what Definitions asks for.
+- The window would need a word that is only about this one thing, or several of its files would still name it.
+- Nothing gets simpler by it.
+
+The harnesses are no features either. They are several ways to do one thing, and `apps/code/server/harness` chooses between them.
+
+| Folder in the feature | Holds |
+|---|---|
+| `client` | What a person sees of it and what it decides: `State`, `Msg`, `on`, `draw` and its commands. Every feature has this one |
+| `client/connection` | Its end of the channel to its own server, and what happens when that is lost |
+| `shared` | What its two ends say to each other: the service, the requests and responses, and `samples` with the mock |
+| `server` | Its work with files and programs, without a window |
+
+A feature has only those that it needs. If a package in `pkg` does the work, as `pkg/shell` does for terminals, `client` is enough.
+
+**Two places join it to the window:**
+
+- `apps/APP/client/contributions` has the words between them, as plain types: what a feature lists, such as a `Command`, what it hears, such as `CommandContext`, and what it asks of the window, a `HostRequest`. It names no feature. Each app has its own, because their windows differ. A new word there is for what a feature needs and the window can’t give yet. Name it for what the window does, not for the feature.
+- `apps/APP/client/features.blood` is the list of its features, written by hand: their states, messages and commands, and who gets what. No other file of the window names one. Outside of the window, `main.blood`, `samples.blood` and the `main.blood` of the server give a feature its channel, its mock and its process.
+
+A feature uses `pkg`, and of its app only `shared` and the packages of the kind Tool, such as `client/contributions`. It never uses another feature or the window. Only a composition uses a feature. `./b style` checks both.
+
+All features are built into their app. Nothing loads one from outside, and `client/contributions` is no interface for plugins: it changes whenever a feature here needs it to.
 
 ## A part of the screen
 
@@ -166,8 +194,8 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 
 - **A control or a token** that two screens need: `pkg/kit`, with a section in Pixelbook.
 - **An app:** see below.
-- **A feature of Miso Text** that has a page, commands or a server of its own: see below.
-- **Another feature:** a package in `client`, `server` or `shared` of its app, of one of the kinds above. A folder with packages in it needs a line in `workspace.blood`. [SERVICES.md](SERVICES.md) has the pattern.
+- **Something new in Miso Text or Miso Code:** “Features” above says whether it is a feature. If so, see below.
+- **Another part of a window or job of a server:** a package in `client`, `server` or `shared` of its app, of one of the kinds above. A folder with packages in it needs a line in `workspace.blood`. [SERVICES.md](SERVICES.md) has the pattern.
 - **A flag, a replay step or a number in the report:** `pkg/dev_tools`.
 - **What every app needs** of layout, text, input or rendering: `pkg/ui`. It follows upstream, so keep changes there small.
 
@@ -177,24 +205,26 @@ A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b
 
 1. `apps/NAME/package.blood`: the name, `entry`, `caps`, and what it uses, with `ui`, `kit` and `dev_tools` among it. Its first line is what `./b help` says of the app. Keep the empty `ffi` of `apps/blocks/package.blood`, which `./b drive` needs.
 2. `apps/NAME/client`: `State` with a `dev_tools.tools.DevTools`, `Msg`, `windows`, `draw_window` and `on`. In `apps/text/client` they are in `state.blood`, `window.blood` and `update.blood`. `apps/NAME/main.blood` has `main`, which joins the ends. `pkg/dev_tools/start.blood` has what every `main` begins with.
-3. Its first feature: what it knows and asks for in `apps/NAME/shared/FEATURE`, what it draws in `apps/NAME/client/FEATURE`, and what does the work in `apps/NAME/server/FEATURE`. `apps/NAME/client/connection` joins the last two. `workspace.blood` gets `"apps/NAME/*"`, and `"apps/NAME/client/*"` and the like for the folders in them.
+3. Its first part: what it knows and asks for in `apps/NAME/shared/PART`, what it draws in `apps/NAME/client/PART`, and what does the work in `apps/NAME/server/PART`. `apps/NAME/client/connection` joins the last two. `workspace.blood` gets `"apps/NAME/*"`, and `"apps/NAME/client/*"` and the like for the folders in them.
 4. On this page: a row in the first table.
 5. `./b check` and `./b style` say what is still missing.
 
-### A feature of Miso Text
+### A feature
 
-A feature has one folder, `apps/text/features/NAME`, with `client`, `shared` and `server` in it like an app, and a `README.md`. `apps/text/features/search` is the example. The window knows none of them by name: a feature lists what it has as data, and asks for what only the window can do.
+`apps/text/features/search` has all the parts, and `apps/text/features/terminal` only a `client`. Steps 1, 3 and 5 are for a feature with a server of its own. Until step 4 the app doesn’t know the feature, and its tests run all the same. `workspace.blood` finds the new packages by itself.
 
-1. `client`: `State`, `Msg`, `on` and `draw` as in any part, a `Command` with its `contribution()`, and a `pane()` if it has a page in the sidebar. The words for these are in `apps/text/client/contributions`.
-2. `shared` and `server`, if it asks a server for something: see “A service”.
-3. `apps/text/client/features.blood`: one field in `Features`, and one case in `FeatureMsg`, `FeatureCommand` and `FeaturePane`. The compiler then names each `match` that misses it. The lists in `feature_commands`, `Features.update` and `take_feature_message` need a line too.
-4. `apps/text/main.blood` and `apps/text/server/main.blood`, if it has a server: its channel, its layer, its mock in `samples.blood`, and its role.
-
-`./b style` refuses a feature that uses another one, or more of its app than `shared` and the packages of the kind Tool, such as `client/contributions`, and any package but a composition that uses a feature.
+1. **`shared`:** the service in `service.blood`, and what goes through the stream in `protocol.blood`. `samples` gets the mock, and a contract with a test that the mock keeps it. `protocol_tests.blood` fails at first and says which hash belongs in it.
+2. **`client`:** `State`, `Msg`, `on` and `draw` as in any part. `commands.blood` has the `Command`s with a `contribution()` for each, and what else it lists, such as a `pane()`. A feature also changes its state in `run`, for a command, and in `update`, where it sends its requests after each message. Test what it decides in `update_tests.blood`, without a window, on the mock. `./b test apps/APP/features/NAME` runs these tests and those of step 1.
+3. **`server` and `client/connection`:** the worker, and the layer that asks it. A live test runs the contract through both: `./b test apps/APP/features/NAME --live`.
+4. **The window:** the package in `apps/APP/client/package.blood`, and in `features.blood` a field in `Features` and a case in `FeatureMsg`, `FeatureCommand` and whichever else of its enums fits. `./b check` then names each `match` that misses it. It **doesn’t** notice what is missing in a list or a row of calls. Without these the feature compiles and does nothing, so look for them yourself. In Miso Text they are `feature_commands`, `Features.update` and `take_feature_message`, and for whatever else it gives the window, such as a panel or something to keep for the next start, the functions for that.
+5. **The server and the mock:** the service in `FeatureServices`, which `Features.update` and `take_feature_message` need. `./b check` then names each place that has to provide it: `apps/text/main.blood`, once for the samples and once for the real app, and the tests that open a whole window. The mock’s world is in `apps/text/samples.blood`. The real one needs its channel, its task and its program in `main.blood`, where the programs go by their place in a list, a `Role` in `apps/text/server/main.blood`, and the packages in the `package.blood` beside both.
+6. **In the whole window:** `apps/APP/client/tests/NAME_tests.blood`, for the keyboard, the menus and what the window does for it. Then try it with `./b APP --samples`, and with its real server on a folder that you made for this, as “Without a window” in [TOOLS.md](TOOLS.md) shows. If it has a look of its own, add a `Picture` in `apps/text/pictures.blood`.
+7. **The words:** its `README.md`, in the order of the one of Search, its name under “Find it” on this page, its service and its process in [SERVICES.md](SERVICES.md), and a line in the changelog of the app.
+8. `./b check`, `./b style`, and the tests of steps 2, 3 and 6.
 
 ### A feature of Miso Code
 
-As in Miso Text, with its own `apps/code/client/contributions` and `apps/code/client/features.blood`. What differs comes from the tabs beside the conversation:
+The steps are the same. Here most of what a feature gives the window is a tab beside the conversation. `features.blood` asks by the kind of a tab or by its id who it belongs to, so the compiler names few of the places: go through all its functions, from `feature_tab_choices` to `take_feature_news`. What differs from Miso Text:
 
 - **A feature has tabs, and no page in a sidebar.** It offers a `TabChoice` for the palette that opens a tab, makes what is in the tab in `open_tab`, and gives it an id. The window has all the rest: the order of the tabs, which one is selected, closing them, and which of their parts is to have the keyboard. That wish is only in `tabs.State`, as a `TabPart`, and ends when the tab is left. A feature asks with `FocusTab` and remembers nothing of it.
 - **Each chat has its own `Features`,** beside its tabs, and they go together. So a message for a feature says for which chat it is, and comes to the right one when another chat shows by then. `HostRequest` works for that chat too, and the window itself moves only if the chat is the one that shows.
@@ -210,11 +240,11 @@ In Miso Code: an entry in `entries()` in `apps/code/client/settings.blood`, and 
 
 ### A service
 
-In the feature's folder:
+In the folder of whoever asks, such as `apps/text/shared/project` or the `shared` of a feature:
 
 1. `service.blood`: what can be asked, and what comes back.
 2. `samples`: the mock, and one contract that every working layer has to keep.
-3. `live`: the layer, if it has work of its own, with a `worker.ClientEnd` for its jobs and a worker that does them. `apps/code/client/saved_drafts/live` is the shortest one.
+3. `live`: the layer, if it has work of its own, with a `worker.ClientEnd` for its jobs and a worker that does them. `apps/code/client/saved_drafts/live` is the shortest one. If another process does the work, the layer is in a `client/connection` instead.
 
 ### A transcript row
 
@@ -302,7 +332,7 @@ A test of one made-up text or value, without steps, can stay with `verify.proper
 
 ## The packages
 
-A package uses only those below it, and a folder in a package only those after it. `files` are those beside `package.blood`, and those in a folder that has no namespace of its own and no place in the table. `./b style` compares both tables with the code, so change them together. The packages in `apps` need no row: their kind says what they may use, their `package.blood` lists it, and `./b tree` prints them.
+A row names all that a package uses. A folder in a package uses only those after it. `files` are those beside `package.blood`, and those in a folder that has no namespace of its own and no place in the table. `./b style` compares both tables with the code, so change them together. The packages in `apps` need no row: their kind says what they may use, their `package.blood` lists it, and `./b tree` prints them.
 
 | Package | What it is | Uses |
 |---|---|---|
