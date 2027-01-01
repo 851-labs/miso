@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
 - Fixed: lists, numbers, quotes, lines and code in a thought, and in what an agent writes between its steps, showed as bare words. Now they look as in an answer, and code has its buttons.
 - Fixed: a table, code, an image or a file inside a list or a quote began at the left edge, lost its bullet or cut off the bar of the quote. Now all of them stand where the words around them do, files no longer touch each other, and long numbers such as “100.” no longer touch their words. A list with empty lines between its items has space between them.
 - In a diff in an answer, the line with “@@” is gray and no longer as red as what was removed. The symbol of “Wrap lines” is brighter in the dark look while it is on.
