@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: with the keyboard on a video over the whole window, nothing showed that the video itself had it. Now it has a focus ring, which goes and comes back with the controls.
+- Fixed: while an agent wrote a heading, VoiceOver could come to one without words. Now it finds the heading once it has some.
 - Fixed: “Close” and “Close Others” in the menu of a tab with a terminal or a page did nothing if another chat came to the front while the menu was open. Now they close the tabs of the chat that you opened the menu in.
 - Fixed: a message could get lost when Miso Code lost its server just after you sent it, when you took it out of the queue to edit it at such a moment, or when somebody had deleted the chat in another window. Now it is in the message box again, with its files, and a line says why. If it may have arrived all the same, the line says that too, and nothing is sent twice by itself. When the chat is gone the message is in New Chat.
 - Fixed: “Wrap Code” in the settings did nothing once you opened a chat. Now long lines of code break in every chat while it is on.
