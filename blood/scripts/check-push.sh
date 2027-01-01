@@ -1,6 +1,7 @@
 #!/bin/sh
 # What has to pass before a push, for what is new since main: the types, the style, and the tests in the
-# folders of the changed files. Those of the code that calls them can be most of all, and are for ./b test on main.
+# folders of the changed files. Under pkg this includes enclosing folders up to the package manifest.
+# Tests of callers can be most of the repository, and are for ./b test on main.
 # Live tests only run for the folders in live-before-push.txt. The hook .githooks/pre-push runs it.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -38,13 +39,8 @@ if [ "$count" -gt "$MAX_TESTED_FILES" ]; then
     changed=
 fi
 # No path of ours has a space.
-tests=$(
-    for folder in $(for file in $changed; do dirname "$file"; done | sort -u); do
-        for file in "$folder"/*.blood "$folder"/tests/*.blood; do
-            if [ -f "$file" ] && grep -qE '^(@timeout[^"]*)?test "' "$file"; then echo "$file"; fi
-        done
-    done | sort -u
-)
+tests=
+if [ -n "$changed" ]; then tests=$(sh scripts/tool.sh test_all --select $changed); fi
 if [ -z "$tests$live" ]; then run ./b check-push; echo "ok: types and style. No tests ran"; exit 0; fi
 passed() { echo "$said" | grep -o 'passed=[0-9]*' | tail -1 | cut -d= -f2; }
 ordinary=0 real=0

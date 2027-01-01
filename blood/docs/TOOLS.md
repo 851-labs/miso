@@ -83,7 +83,11 @@ When it doesn’t answer within a few seconds or breaks off, a line says so and 
 
 Main takes only pull requests. `./b ship` makes one of the commits of your worktree, merges it as one commit, and puts the worktree on the new main. Without a title it takes the one of your only commit. `--no-merge` leaves the pull request open for somebody to look at. Every push is refused in which files are again as main had them before, because then a merge has thrown away the work of others. `--reverts` is for whoever means that.
 
-GitHub runs no checks. The hook `.githooks/pre-push` runs them here before every push: `./b check-push` with the tests in the folders of the changed files. That is `./b style --text`, `./b check`, and then `./b style` beside the tests, all in one test folder, because there the later ones find what the first has compiled. What fails first ends it. A change of more than 40 files runs no tests, so run those of its packages first. Any command of `./b` tells git where the hook is.
+Before each push, `.githooks/pre-push` runs the checks locally. Any command of `./b` tells Git where the hook is. The hook runs `./b style --text`, `./b check`, then `./b style` alongside the selected tests. They share a test folder and stop at the first failure.
+
+The hook picks ordinary tests beside changed files and in the adjacent `tests` folder. Under `pkg` it also looks in each enclosing folder up to and including the first one with a `package.blood`. To preview that selection, try `sh scripts/tool.sh test_all --select pkg/kit/controls/fields/find_bar.blood`.
+
+When more than 40 Blood files change, run the affected ordinary tests yourself before shipping. The hook skips that step for large changes. The live tests in `scripts/live-before-push.txt` still run when those folders change.
 
 Main can move on while you work. Don’t rebase and don’t test again for that: `./b ship` first merges main into your worktree, so that it checks what main will be. Only a change of the same lines stops it, and then it says at once what to do. Lines that two add to the same changelog are no conflict. When main moves on during the checks, `./b ship` checks the types of main again after the merge, because git can’t see everything, such as a call of a function that somebody renamed. Whoever sees that main is broken corrects it at once.
 

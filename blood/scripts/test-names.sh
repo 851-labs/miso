@@ -11,11 +11,5 @@ for argument in "$@"; do
         echo "test: \"$argument\" can be any function. For the package: ./b test $(dirname "$manifest")" >&2
         wrong=2
     done
-    # A feature has its packages in client, server and shared.
-    for feature in apps/*/features/"$folder"; do
-        [ -d "$feature" ] || continue
-        echo "test: \"$argument\" can be any function. For the feature: ./b test $feature" >&2
-        wrong=2
-    done
 done
 exit $wrong
