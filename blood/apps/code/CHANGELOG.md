@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: when an ACP agent, Antigravity or Grok couldn’t change a file, the step only said “Failed”. Now it opens to the reason.
 - Fixed: when a chat was deleted in another window just as its agent was about to get a message, the message came back to you and the agent could get it all the same. A message that you took out of the queue, or a second click on an answer, could come back too. Now what comes back was never sent, and only that comes back.
 - When Claude Code isn’t signed in, the chat has the button “Run claude auth login”. It opens a terminal and runs that command of Claude Code there, which you had to type before.
 - Fixed: a step that reads a file, asks a subagent, looks at images or sends you files looked done while it still ran, and also when it failed or was stopped. Now it says so, such as “Read NoteIndex.swift · Failed”, as all other steps do, and files that couldn’t be sent open to the reason.
