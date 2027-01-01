@@ -125,7 +125,7 @@ Packages in `pkg` are for all of them. Tests may use any package of their own ap
 
 ## Features
 
-A feature is something that a person would name and that the app could go without: take it out, and all the rest still works. Only Miso Text and Miso Code have features. In Miso Text each has one folder, `apps/text/features/NAME`. In Miso Code they are the kinds of tabs in the inspector, Terminal and Browser, and so in `apps/code/client/inspector/NAME` beside its other parts. The first lines of its `package.blood` say what it does.
+A feature is something that a person would name and that the app could go without: take it out, and all the rest still works. Only Miso Text and Miso Code have features. What a person sees of it is a part in the folder of the place where they see it: Search in `apps/text/client/sidebar`, Definitions in `apps/text/client/editor`. In Miso Code they are the kinds of tabs in the inspector, Terminal and Browser, and so in `apps/code/client/inspector/NAME` beside its other parts. The first lines of its `package.blood` say what it does.
 
 **It stays in the window,** as a part in `apps/APP/client`, if one of these is true:
 
@@ -136,21 +136,21 @@ A feature is something that a person would name and that the app could go withou
 
 The harnesses are no features either. They are several ways to do one thing, and `apps/code/server/harness` chooses between them.
 
-| Folder in the feature | Holds |
+| Folder | Holds, such as for Search |
 |---|---|
-| `client` | What a person sees of it and what it decides: `State`, `Msg`, `on`, `draw` and its commands. Every feature has this one |
-| `client/connection` | Its end of the channel to its own server, and what happens when that is lost |
-| `shared` | What its two ends say to each other: the service, the requests and responses, and `samples` with the mock |
-| `server` | Its work with files and programs, without a window |
+| `client/PLACE/NAME` | What a person sees of it and what it decides: `State`, `Msg`, `on`, `draw` and its commands. Every feature has this one |
+| `client/connection/NAME` | Its end of the channel to its own server, and what happens when that is lost |
+| `protocol/NAME` | What its two ends say to each other: the service, the requests and responses, and `samples` with the mock |
+| `server/NAME` | Its work with files and programs, without a window |
 
-A feature has only those that it needs. If a package in `pkg` does the work, as `pkg/shell` does for terminals, `client` is enough.
+A feature has only those that it needs. If a package in `pkg` does the work, as `pkg/shell` does for terminals, the first is enough.
 
 **Two places join it to the window:**
 
-- `contributions`, in `apps/text/client` and in `apps/code/client/window`, has the words between them, as plain types: what a feature lists, such as a `Command`, what it hears, such as `CommandContext`, and what it asks of the window, a `HostRequest`. It names no feature. Each app has its own, because their windows differ. A new word there is for what a feature needs and the window can’t give yet. Name it for what the window does, not for the feature.
-- `features.blood`, in `apps/text/client` and in `apps/code/client/inspector`, is the list of its features, written by hand: their states, messages and commands, and who gets what. No other file of the window names one. Outside of the window, `main.blood`, `samples.blood` and the `main.blood` of the server give a feature its channel, its mock and its process.
+- `contributions`, in `client/window` of both apps, has the words between them, as plain types: what a feature lists, such as a `Command`, what it hears, such as `CommandContext`, and what it asks of the window, a `HostRequest`. It names no feature. Each app has its own, because their windows differ. A new word there is for what a feature needs and the window can’t give yet. Name it for what the window does, not for the feature.
+- `features.blood`, in `apps/text/client/window` and in `apps/code/client/inspector`, is the list of its features, written by hand: their states, messages and commands, and who gets what. No other file of the window names one. Outside of the window, `main.blood`, `samples.blood` and the `main.blood` of the server give a feature its channel, its mock and its process.
 
-A feature uses `pkg`, and of its app only `shared` and the packages of the kind Tool, such as `contributions`. It never uses another feature or the window. Only a composition uses a feature. `./b style` checks both.
+A feature uses `pkg`, and of its app only `protocol` and packages that are no part of the window, such as the tool `contributions`. It never uses another feature or the window. Only a composition uses a feature. `./b style` checks both.
 
 All features are built into their app. Nothing loads one from outside, and `contributions` is no interface for plugins: it changes whenever a feature here needs it to.
 
@@ -207,7 +207,7 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 - **A control or a token** that two screens need: `pkg/kit`, with a section in Pixelbook.
 - **An app:** see below.
 - **Something new in Miso Text or Miso Code:** “Features” above says whether it is a feature. If so, see below.
-- **Another part of a window or job of a server:** a package in `client`, `server`, or `shared` or `protocol` of its app, of one of the kinds above. A folder with packages in it needs a line in `workspace.blood`. [SERVICES.md](SERVICES.md) has the pattern.
+- **Another part of a window or job of a server:** a package in `client`, `server` or `protocol` of its app, of one of the kinds above. A folder with packages in it needs a line in `workspace.blood`. [SERVICES.md](SERVICES.md) has the pattern.
 - **A flag, a replay step or a number in the report:** `pkg/dev_tools`.
 - **What every app needs** of layout, text, input or rendering: `pkg/ui`. It follows upstream, so keep changes there small.
 
@@ -223,11 +223,11 @@ A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b
 
 ### A feature
 
-Search of Miso Text has all the parts: `apps/text/client/sidebar/search`, `apps/text/client/connection/search`, `apps/text/protocol/search` and `apps/text/server/search`. Terminal has only the first. Steps 1, 3 and 5 are for a feature with a server of its own. Until step 4 the app doesn’t know the feature, and its tests run all the same. `workspace.blood` finds the new packages by itself.
+Search of Miso Text has all the parts: `apps/text/client/sidebar/search`, `apps/text/client/connection/search`, `apps/text/protocol/search` and `apps/text/server/search`. Terminal has only the first. Steps 1, 3 and 5 are for a feature with a server of its own. Until step 4 the app doesn’t know the feature, and its tests run all the same. `workspace.blood` finds new packages in these folders by itself.
 
-1. **`shared`:** the service in `service.blood`, and what goes through the stream in `protocol.blood`. `samples` gets the mock, and a contract with a test that the mock keeps it. `protocol_tests.blood` fails at first and says which hash belongs in it.
-2. **`client`:** `State`, `Msg`, `on` and `draw` as in any part. `commands.blood` has the `Command`s with a `contribution()` for each, and what else it lists, such as a `pane()`. A feature also changes its state in `run`, for a command, and in `update`, where it sends its requests after each message. Test what it decides in `update_tests.blood`, without a window, on the mock. `./b test apps/APP/features/NAME` runs these tests and those of step 1.
-3. **`server` and `client/connection`:** the worker, and the layer that asks it. A live test runs the contract through both: `./b test apps/APP/features/NAME --live`.
+1. **`protocol/NAME`:** the service in `service.blood`, and what goes through the stream in `protocol.blood`. `samples` gets the mock, and a contract with a test that the mock keeps it. `protocol_tests.blood` fails at first and says which hash belongs in it.
+2. **`client/PLACE/NAME`:** `State`, `Msg`, `on` and `draw` as in any part. `commands.blood` has the `Command`s with a `contribution()` for each, and what else it lists, such as a `pane()`. A feature also changes its state in `run`, for a command, and in `update`, where it sends its requests after each message. Test what it decides in `update_tests.blood`, without a window, on the mock. `./b test apps/APP/client/PLACE/NAME apps/APP/protocol/NAME` runs these tests and those of step 1.
+3. **`server/NAME` and `client/connection/NAME`:** the worker, and the layer that asks it. A live test runs the contract through both: `./b test apps/APP/server/NAME --live`.
 4. **The window:** the package in `apps/APP/client/package.blood`, and in `features.blood` a field in `Features` and a case in `FeatureMsg`, `FeatureCommand` and whichever else of its enums fits. `./b check` then names each `match` that misses it. It doesn’t notice what is missing in a list or a row of calls, without which the feature compiles and does nothing. In Miso Text they are `feature_commands`, `Features.update` and `take_feature_message`. `./b style` names the commands that are missing there, and each function of the feature that asks a server or has to do with `contributions`. Look yourself for whatever else it gives the window, such as something to keep for the next start.
 5. **The server and the mock:** the service in `FeatureServices`, which `Features.update` and `take_feature_message` need. `./b check` then names each place that has to provide it: `apps/text/main.blood`, once for the samples and once for the real app, and the tests that open a whole window. The mock’s world is in `apps/text/samples.blood`. The real one needs its channel, its task and its program in `main.blood`, where the programs go by their place in a list, a `Role` in `apps/text/server/main.blood`, and the packages in the `package.blood` beside both.
 6. **In the whole window:** `apps/APP/client/tests/NAME_tests.blood`, for the keyboard, the menus and what the window does for it. Then try it with `./b APP --samples`, and with its real server on a folder that you made for this, as “Without a window” in [TOOLS.md](TOOLS.md) shows. If it has a look of its own, add a `Picture` in `apps/text/pictures.blood`.
