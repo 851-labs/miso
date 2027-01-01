@@ -56,7 +56,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | What the screens of Miso Code draw alike | `apps/code/client/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/tabs` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/transcript`. It knows no conversation: `apps/code/client/conversation` makes its rows |
-| The window as it was left, from one start to the next | `apps/code/client/flows/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/tabs/browser.blood` has the tabs, and `apps/code/client/window_file` the file |
+| The window as it was left, from one start to the next | `apps/code/client/flows/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window_file` the file |
 | What is typed for a chat and not sent, from one start to the next | `apps/code/client/drafts/save_state.blood` says when, and `apps/code/client/saved_drafts/live` has the file |
 | The messages that wait over the composer | `apps/code/client/queue`, and `apps/code/client/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/composer` |
