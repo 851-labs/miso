@@ -22,9 +22,9 @@ To see one whole path, read `apps/text/shared/project/service.blood` (the contra
 
 | Layer | Where | What it does |
 |---|---|---|
-| Live | The app's `client/connection`, or the feature's `live` | Turns calls into jobs for a worker, and the answers into the app's events |
-| Mock | `samples` in the feature | A small believable world, for the galleries |
-| Test | `samples` in the feature, or a `_tests` file when only tests use it | Notes each call, and answers what the test says |
+| Live | `client/connection` of the app or of a feature, or a `live` beside the service | Turns calls into jobs for a worker, and the answers into the app's events |
+| Mock | `samples` beside the service | A small believable world, for the galleries |
+| Test | `samples` beside the service, or a `_tests` file when only tests use it | Notes each call, and answers what the test says |
 
 Each layer borrows its data from whoever provides it, inside a `Mutex`. So every example in Pixelbook has a world of its own, and Reset starts it again. A mock whose answers take time leaves the clock to its owner: `SampleWorld.advance_to` in `apps/code/samples` tells it the time, and `take_messages` gives what is due.
 
@@ -70,6 +70,9 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `miso_text.shared.project.Recents` | the projects opened last, and take one off the list | the list |
 | `miso_text.shared.project.Inbox` | everything that the four above answer, and what other programs change, once a turn | |
 | `miso_text.features.definitions.shared.Definitions` | read a project's code, what a name in it means, where it is used | the locations, and whether it can only be those |
+| `miso_text.features.search.shared.ProjectSearch` | find words in all files of a project, stop | the matches, file by file, what was left out, and that files have changed since |
+| `shell.Shell` | start a program in a terminal, type into it, close it, for shells that end with their app | what it writes, and its end |
+| `shell.sessions.Sessions` | the same for shells that go on without a window, by groups | the messages of their server, with the screen of each |
 | `file_clipboard.Clipboard` | copy files, find out whether there are some to paste, and which | |
 | `miso_code.shared.conversation.ChatService` | start an agent, send it more, stop it, rename and delete chats, follow the conversations that windows show | the chats, the harnesses on this Mac, and each conversation once, then what is new in it |
 

@@ -21,3 +21,5 @@ It has no server of its own: it lists folders with `ProjectReader`, as the explo
 ./b test apps/text/features/breadcrumbs    # without a window
 ./b test apps/text/client/tests/breadcrumbs_tests.blood   # in the whole window
 ```
+
+What the steps and a click on one do goes into `client/state_tests.blood`, which needs no window.
