@@ -1,0 +1,1 @@
+- After you stop Codex and send a new message, late replies from the stopped turn no longer appear in the new answer.
