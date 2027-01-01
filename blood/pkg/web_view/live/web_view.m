@@ -23,7 +23,7 @@ enum { TEXT_TITLE = 0, TEXT_URL = 1, TEXT_OPENED = 2 };
 // The code of a failure in which the page itself stopped, and no address failed.
 enum { FAILURE_PAGE_STOPPED = 0 };
 
-// Wakes the loop of the window, however often something changes. As in pkg/window_wake.
+// Wakes the loop of the window, however often something changes. As in pkg/worker/window_wake.
 static atomic_bool g_is_wake_pending;
 static void wake_window(void) {
     if (atomic_exchange(&g_is_wake_pending, true)) return;

@@ -29,9 +29,9 @@ Start with the change you want to make. For a list of packages with their own de
 | Change | Start here |
 | --- | --- |
 | Read terminal escape sequences or draw a cursor | [terminal](terminal/) owns the parser and screen. [terminal.view](terminal/view/) handles drawing and input. |
-| Run a terminal program | [shell](shell/) defines commands and events. [live](shell/live/) starts programs. Use [remote](shell/remote/) for an app’s own process or [sessions](shell/sessions/) with [client](shell/client/) and [server](shell/server/) for sessions that outlive a window. The app chooses the lifetime. |
-| Send work off the window thread | [worker](worker/) owns the queue, [remote](remote/) carries it across processes and [window_wake](window_wake/) wakes the window. [core](core/) holds the request numbers shared by services. |
-| Exercise a service | Look beside its implementation for tests and in its `samples` for made-up layers. Put [testing](testing/) helpers and [wire checks](remote/wire_tests/) in `test_deps`. |
+| Run a terminal program | [shell](shell/) defines commands and events. [live](shell/live/) starts programs. Use [Text’s shell connection](../apps/text/client/connection/shells/) for shells owned by the app or [sessions](shell/sessions/) with [client](shell/client/) and [server](shell/server/) for sessions that outlive a window. The app chooses the lifetime. |
+| Send work off the window thread | [worker](worker/) owns the queue, [worker.ipc](worker/ipc/) carries jobs and events between processes, and [worker.window_wake](worker/window_wake/) wakes the window. Use [worker.daemon](worker/daemon/) for servers that outlive their client. [core](core/) holds the request numbers shared by services. |
+| Exercise a service | Look beside its implementation for tests and in its `samples` for made-up layers. Put [testing](testing/) helpers and [wire checks](testing/wire/) in `test_deps`. |
 
 ## Before adding a package
 
