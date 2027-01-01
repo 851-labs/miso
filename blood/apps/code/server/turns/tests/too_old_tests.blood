@@ -1,0 +1,62 @@
+/// A turn with a version of OpenCode that Miso Code can't use. A script stands for it.
+namespace miso_code.server.turns
+
+/// Says its version from a file, and notes every other start.
+priv const OLD_OPENCODE: str = """
+#!/bin/sh
+cd "$$(dirname "$$0")"
+if [ "$$1" = --version ]; then cat version; exit; fi
+echo started >> starts
+exit 1
+"""
+
+@tag("live") test "OpenCode 1 doesn’t start, and its chat says what to run until another version is there" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher
+    } {
+        let dir = std.r#test.TempDir.with_prefix("miso-code")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        private_files.replace("$root/opencode", OLD_OPENCODE.trim(), 0o700)?
+        std.sys.write_text("$root/version", "1.19.6\n")?
+        let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+        defer miso_code.server.state.close(move server)
+        let writer = std.sync.Mutex.new(ChatWriter.new(root))
+        defer close_writer(move writer)
+        scope {
+            let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+            defer std.tasks.Task.cancel(move supervisors)
+            defer end_programs(root)
+            let work = fork { run_turns(server, writer, "/nobody") }
+            defer std.tasks.Task.cancel(move work)
+            miso_code.server.state.set_harnesses(server, [
+                miso_code.shared.conversation.InstalledHarness { harness: .OpenCode, program: .Some("$root/opencode") }
+            ], ["PATH=/usr/bin:/bin"])
+            miso_code.server.state.finish_harness_check(server, [miso_code.shared.conversation.HarnessVersion {
+                harness: .OpenCode, installed: "1.19.6"
+                manual_update: .TooOld { needed: "OpenCode 2", command: "opencode upgrade --major" }
+            }])
+            miso_code.server.state.add_client(server, 0)
+            let start = miso_code.shared.conversation.NewChat { harness: .OpenCode, folder: root.clone(), text: "Hi" }
+            miso_code.server.state.handle_request(server, 0, asked(1, .Start(start)))
+            let chat = hear(server, { c => c.status is .Failed })?
+            miso_code.server.state.handle_request(server, 0, asked(2, .Subscribe([chat.id.clone()])))
+            let why = ""
+            for h in miso_code.server.state.take_messages(server, 0).1 {
+                if h is .Conversation { update: .Full { phase: .Failed(reason), .. }, .. } { why = reason.clone() }
+            }
+            assert why.starts_with("Miso Code needs OpenCode 2. Run “opencode upgrade --major” in a terminal")
+            assert (try std.sys.Fs.stat("$root/starts")) is .Err(_)
+            assert miso_code.server.state.next_harness_job(server) is .None
+
+            // The person updated it in a terminal, and nobody has looked since then.
+            std.sys.write_text("$root/version", "2.7.0\n")?
+            miso_code.server.state.handle_request(server, 0, more(chat, "More"))
+            let _ = hear(server, { c => c.status is .Working })?
+            let _ = hear(server, { c => c.status is .Failed })?
+            assert std.sys.Fs.read_text("$root/starts")? == "started\n"
+            assert miso_code.server.state.next_harness_job(server) is .Some(.Check)
+        }
+    }
+}

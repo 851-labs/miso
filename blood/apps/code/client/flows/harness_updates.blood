@@ -8,9 +8,19 @@ priv const UPDATE_ACTION: str = "harnesses.update."
 priv const CANCEL_ACTION: str = "harnesses.cancel."
 priv const HARNESSES_SECTION: str = "Harnesses"
 
-fn harness_update_rows(
-    all: miso_code.shared.conversation.HarnessUpdates, last_check: str
-) -> Vec<settings.window.ActionRow> {
+/// What the rows are made of. `last_check` is as `State.last_harness_check` says it.
+struct HarnessUpdatesInput {
+    updates: view miso_code.shared.conversation.HarnessUpdates
+    chats: view Vec<miso_code.shared.conversation.Chat>
+    last_check: str
+}
+fn State.harness_updates_input(s: State) -> HarnessUpdatesInput {
+    HarnessUpdatesInput {
+        updates: s.server_data.harness_updates(), chats: s.server_data.chats(), last_check: s.last_harness_check()
+    }
+}
+fn harness_update_rows(input: HarnessUpdatesInput) -> Vec<settings.window.ActionRow> {
+    let all = input.updates
     if all.harnesses.is_empty() && !all.is_checking { return [] }
     let count = all.available_count()
     let title = if all.is_checking { "Checking for Updates…" } else if count > 0 {
@@ -29,16 +39,52 @@ fn harness_update_rows(
     }
     let rows: Vec<settings.window.ActionRow> = [settings.window.ActionRow {
         group: UPDATES_PAGE.clone(), section: HARNESSES_SECTION.clone(), title, is_busy: all.is_checking, buttons
-        detail: if last_check.is_empty() { "" } else { "Last checked: $last_check" }
+        detail: if input.last_check.is_empty() { "" } else { "Last checked: ${input.last_check}" }
         symbol: .ArrowClockwise
     }]
-    let is_other_running = all.harnesses.any({ v => v.update is .Running })
-    for v in all.harnesses { rows.push(harness_update_row(v, is_other_running)) }
+    for v in all.harnesses { rows.push(harness_update_row(v, input)) }
     rows
 }
-/// They are updated one after the other.
+const BROKEN_TEXT: str = "Doesn’t start since its update"
+/// Why Miso Code doesn't update it, or empty if it can.
+fn manual_status_text(v: miso_code.shared.conversation.HarnessVersion) -> str {
+    match v.manual_update {
+        .None => "", .ManagedBy { owner, .. } => "Managed by $owner", .PartOf(app) => "Part of $app"
+        .TurnedOff => "Updates Are Off", .TooOld { needed, .. } => "Needs $needed"
+    }
+}
+fn update_command_text(command: str) -> str { "To update it, run “$command” in a terminal." }
+/// When an update that waits begins. They are updated one after the other.
+fn waiting_update_text(v: miso_code.shared.conversation.HarnessVersion, input: HarnessUpdatesInput) -> str {
+    let version = if v.newer.is_empty() { "the newest version" } else { v.newer.clone() }
+    if input.updates.harnesses.any({ other => other.update is .Running }) { return "Updates to $version next" }
+    "Updates to $version once ${awaited_work(v.harness, input.chats.view_of())}"
+}
+/// What an update of this harness waits for: the same as `is_harness_in_use` in the server. Work in the background goes
+/// on without its chat, so it has to be named, or a forgotten one would hold the update for ever.
+priv fn awaited_work(
+    harness: miso_code.shared.conversation.Harness, chats: [miso_code.shared.conversation.Chat]
+) -> str {
+    let title = ""
+    let (count, background_count) = (0u64, 0u64)
+    for c in chats {
+        let is_working = c.status is .Working
+        if c.harness != harness || !is_working && c.background_tasks.is_empty() { continue }
+        count += 1
+        if !is_working { background_count += 1 }
+        title = c.title.clone()
+    }
+    // One that ended just now, or a program that is being made ready.
+    if count == 0 { return "its chats are done" }
+    if background_count == count {
+        return "the work in the background of ${if count == 1 { "“$title”" } else { "$count chats" }} is done"
+    }
+    if count == 1 { return "“$title” is done" }
+    if background_count == 0 { return "$count chats are done" }
+    "$count chats are done, $background_count of them only with work in the background"
+}
 priv fn harness_update_row(
-    v: miso_code.shared.conversation.HarnessVersion, is_other_running: bool
+    v: miso_code.shared.conversation.HarnessVersion, input: HarnessUpdatesInput
 ) -> settings.window.ActionRow {
     let (name, id) = (v.harness.title(), v.harness.id())
     let row = settings.window.ActionRow {
@@ -51,9 +97,7 @@ priv fn harness_update_row(
     let version = if v.newer.is_empty() { "the newest version" } else { v.newer.clone() }
     match v.update {
         .Waiting => {
-            row.detail = if is_other_running { "Updates to $version next" } else {
-                "Updates to $version once its chats are done"
-            }
+            row.detail = waiting_update_text(v, input)
             row.buttons = [settings.window.ActionButton {
                 id: "$CANCEL_ACTION$id", title: "Cancel", accessibility_label: "Cancel Update of $name"
             }]
@@ -63,7 +107,7 @@ priv fn harness_update_row(
             row.is_busy = true
         }
         .None | .Failed(_) => if v.can_update() {
-            if v.is_broken { row.detail = "Doesn’t start since its update" }
+            if v.is_broken { row.detail = BROKEN_TEXT.clone() }
             if v.update is .Failed(reason) { row.detail = "Couldn’t update to $version: $reason" }
             let title = if v.is_broken || v.update is .Failed(_) { "Try Again" } else { "Update" }
             row.buttons = [settings.window.ActionButton {
@@ -78,16 +122,13 @@ priv fn manual_update_row(
     v: miso_code.shared.conversation.HarnessVersion, row: settings.window.ActionRow
 ) -> settings.window.ActionRow {
     let row = row.clone()
+    row.status = manual_status_text(v)
     match v.manual_update {
-        .None => {}
-        .ManagedBy { owner, command } => {
-            row.status = "Managed by $owner"
-            if !v.newer.is_empty() { row.detail = "${row.detail}. To update it, run “$command” in a terminal." }
+        .None | .PartOf(_) | .TurnedOff => {}
+        .ManagedBy { command, .. } => if !v.newer.is_empty() {
+            row.detail = "${row.detail}. ${update_command_text(command)}"
         }
-        .PartOf(app) => row.status = "Part of $app"
-        .TurnedOff => row.status = "Updates Are Off"
-        .TooOld { needed, command } => {
-            row.status = "Needs $needed"
+        .TooOld { command, .. } => {
             let effect = "Its chats move to a new database, and there is no way back."
             row.detail = "${row.detail}. Run “$command” in a terminal. $effect"
         }
@@ -113,4 +154,6 @@ fn State.run_settings_action(s: State, id: str) needs { miso_code.shared.convers
     }
 }
 /// As in "3 minutes ago", or empty before the first time.
-fn State.last_harness_check(s: State) -> str { s.conversation.age_text(s.server_data.harness_updates().checked_at) }
+priv fn State.last_harness_check(s: State) -> str {
+    s.conversation.age_text(s.server_data.harness_updates().checked_at)
+}

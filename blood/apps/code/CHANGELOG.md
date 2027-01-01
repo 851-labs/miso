@@ -2,11 +2,16 @@
 
 ## Unreleased
 
+- A chat with OpenCode 1 says at once “Miso Code needs OpenCode 2” with what to run in a terminal, where it failed in some other way before. Once OpenCode 2 is there, your next message goes on.
+- When a model needs a newer Claude Code or Codex than you have, the chat says so instead of showing the raw error, for example “This model needs Claude Code 2.1.354 or newer”, and has an “Update” button. The card shows how the update goes, and once it is done you can send your message again with “Retry”. If there is no version that is new enough where you installed yours from, or Miso Code can’t update it, the card says why.
+- While an update of Claude Code, Codex or OpenCode waits, “Updates” in the settings names the chat that it waits for, or how many, and says when only work in the background is left, such as a dev server that you forgot.
 - Fixed: after an update of Codex, a change of “ChatGPT Extras” or a new version of Miso Code, the next message in a Codex chat could fail for some minutes and say that the chat is open in another app. Now it goes on. If other chats still work in the replaced Codex, the chat says “Waiting for other chats to finish in the earlier Codex”, and you can stop that.
 - Before Miso Code updates Claude Code, Codex or OpenCode, it ends their programs that only wait, so none is left without its files.
 - “Updates” in the settings says who keeps a harness that Miso Code can’t update itself, such as mise, Volta, asdf or an app, and what to run in a terminal. If you turned the updates of Claude Code off, it says “Updates Are Off”. What npm, pnpm or bun installed is updated by the one that installed it.
 - OpenCode 1 shows “Needs OpenCode 2” in “Updates”, with what to run for it, and another major version of OpenCode is no longer offered as an ordinary update.
 - Fixed: an update after which a harness didn’t start anymore, or still had its old version, looked as if it had gone well. Now “Updates” says what went wrong, with “Try Again”, and messages to a harness that doesn’t start wait, say so in their chat, and go on once it starts again.
+- After an update, Miso Code starts the harness once before your messages go to it. If it ends at once, “Updates” says so with the reason, such as “Codex 0.181.0 doesn’t start”, also when it still tells its version.
+- When Homebrew in a terminal or Claude Code itself updates a harness, “Updates” shows the new version after a few seconds, and the list of models is read again. Before, that could take 4 hours, and the models stayed until Miso Code started anew.
 - Fixed: when a look for updates failed, for example without a network, “Updates” forgot the newer version, an update that you had asked for and why the last one failed. Now it keeps them, and looks again after a minute.
 - When an update fails, “Updates” gives the reason instead of the last line of the installer, and says so when it isn’t allowed to change a folder or took too long.
 - The sidebar and the inspector turn around smoothly when you open or close them again on the way, also while the inspector grows to the whole window: they go on from where they are, as fast as they were. The line at their edge moves out of the window with them, where it stood a little before the side and then was gone.

@@ -47,24 +47,66 @@ The links and folders of a program say who installed it, and only that one updat
   the owner and the command. A program inside an app comes with that app.
 - `DISABLE_UPDATES` turns the updates of Claude Code off, in the environment, in its settings or in those of a company.
 - OpenCode 1 has another database and another server than version 2, so another major version is never offered. The
-  settings say what to run.
+  settings say what to run. A turn with version 1 fails with the same words before a program starts, and none is made
+  ready. As the person may have updated it since the last check, the turn asks the program for its version first, and
+  runs if that is another one or isn't known.
 
 Checks and the question for models run with `MISE_OFFLINE=1`, or mise could install something that nobody asked for.
 Updates and turns run without it.
 
-An update begins once no turn and no work in the background of that harness is left. From then on new turns of the
-harness wait, and its programs that only wait are ended. The installer starts when all of them are gone. Homebrew
-deletes the old version, and a program whose file is gone can't start its helpers any more; it can also cost the whole
-app its access to folders.
+An update begins once no turn and no work in the background of that harness is left. Until then the settings name the
+chat that it waits for, or how many, and say whether that is only work in the background. Each window works that out from
+its list of chats, so the server sends nothing more for it, and `awaited_work` has to follow `is_harness_in_use`.
+
+From then on new turns of the harness wait, and its programs that only wait are ended. The installer starts when all of
+them are gone. Homebrew deletes the old version, and a program whose file is gone can't start its helpers any more; it can
+also cost the whole app its access to folders.
 
 What counts afterwards is the version that the program says, not how the installer ended. The update failed if there is
-none, if it is older than before, or if a newer one is still offered. If the program can't be started or ends with an
-error, the harness is broken: its turns stay in `waiting_turns`, their chats say why (`Event.WaitingFor`), and none of its
-programs is made ready. They go on as soon as a check reads a version. One that only takes too long doesn't count as
-broken. A new server doesn't know of a broken harness, and its turns fail then with what the program says.
+none, if it is older than before, or if a newer one is still offered.
+
+A harness can say its version and still not work. So before its turns go on, a new version is started once as for a turn,
+and asked for its models. The update failed if it ends before its first answer, and the reason is in its last words. One
+that only takes long, or that wants the person to sign in, counts as good. Nothing is sent to a model for this, so an
+error that only shows in the middle of a turn isn't found.
+
+If the program can't be started, ends with an error or ends before its first answer, the harness is broken: its turns
+stay in `waiting_turns`, their chats say why (`Event.WaitingFor`), and none of its programs is made ready. They go on as
+soon as a check reads a version and the program answers. One that only takes too long doesn't count as broken. A new
+server doesn't know of a broken harness, and its turns fail then with what the program says.
 
 Somebody can also update a harness in a terminal while its agents work. Those go on, and the next turn that needs a
-program gets one of the new version. The next section says what that means for Codex.
+program gets one of the new version. “Several chats in one program” says what that means for Codex.
+
+`program_files.blood` notices that too, also when no turn begins. Every 5 seconds the updater compares the file behind the
+program's link with the one whose version it read last, by its path, number, size and date. Once another file stays the
+same for two looks, all versions are read again and that harness is asked for its models. This happens once for each
+change, whatever comes of it, and never marks a harness as broken. A link that stays the same for all versions, as mise
+and Volta make them, says nothing of a change: that waits for the next check.
+
+A model can need a newer harness than the one that is there. Only the servers of Anthropic and OpenAI know that, and
+their refusal comes as the error of the turn. The `version_refusal.blood` of Claude Code and of Codex recognize its words
+and say where they are recorded. Any other error stays as it is. The chat then offers the same update as the settings,
+if a newer version is there, and never sends the message again by itself. Miso Code has no list of models and versions.
+
+## Access to folders
+
+macOS asks before a program reads Documents, Desktop or Downloads, and keeps the answer for the app that is responsible
+for the program. A program gets the responsible app from the one that starts it. The server, the supervisors and the
+agents are all started in the plain way, without a LaunchAgent, and none of them gives that up. So Miso Code is
+responsible for all of them, and the settings of macOS list “Miso Code” and not the agents.
+
+That stays so when the window closes and the server goes on: macOS remembers the path of the app. It also stays so when
+a supervisor starts a new server, or when a new version of Miso Code is in the same place, as its signature names the
+same app and team. An update of an agent changes only the path of the agent, which doesn't count here.
+
+The access can be missing in these cases:
+
+- Something else started the server, such as `./b code` in a terminal. Then the terminal is responsible, also for a
+  Miso Code that is opened later and finds this server. It is over once that server has ended.
+- The app was moved or deleted while its server works, or the new one has another signature.
+- The file of a running agent was deleted, see “Updates”.
+- Claude Code runs what it calls a background session. Such a session is responsible for itself.
 
 ## How long it stays
 

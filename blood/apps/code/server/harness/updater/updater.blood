@@ -6,6 +6,8 @@ priv const CHECK_INTERVAL_MS: u64 = 14_400_000
 /// When it looks again after a check that failed. Each pause after that is `RETRY_FACTOR` times as long.
 priv const FIRST_RETRY_MS: u64 = 60_000
 priv const RETRY_FACTOR: u64 = 4
+/// How often it looks whether somebody else updated a harness.
+priv const FILE_CHECK_INTERVAL_MS: u64 = 5_000
 /// How often it asks whether there is something to do.
 priv const POLL_INTERVAL_MS: i64 = 500
 priv const VERSION_TIMEOUT_NS: u64 = 15_000_000_000
@@ -25,50 +27,106 @@ priv const MANAGED_CLAUDE_SETTINGS: str = "/Library/Application Support/ClaudeCo
 /// What it needs of this Mac.
 pub struct HarnessPrograms { pub home: str, pub env: Vec<str> }
 
-/// Goes on until its task is cancelled. `on_updated` hears of each harness that has another version now.
+/// Goes on until its task is cancelled. `start_harness` starts one that has another version now as for a turn, asks it
+/// what is new, and gives its last words if it ended instead of an answer.
 pub fn run_updates(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, programs: HarnessPrograms
-    on_updated: (miso_code.shared.conversation.Harness) -> ()
+    start_harness: (miso_code.shared.conversation.Harness) -> Option<str>
 ) needs {
     std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, miso_code.server.state.Signals
 } {
     let next_check_ms: u64 = 0
     let retry_ms: u64 = 0
+    let next_file_check_ms: u64 = 0
+    let memory = HarnessMemory {}
     loop {
         if worker.now_ms() >= next_check_ms {
-            retry_ms = if check_all(server, programs, MAX_LIST_AGE_S) { 0 } else { next_retry_ms(retry_ms) }
+            let is_checked = check_all(server, programs, MAX_LIST_AGE_S, mut memory, start_harness)
+            retry_ms = if is_checked { 0 } else { next_retry_ms(retry_ms) }
             next_check_ms = worker.now_ms() + if retry_ms > 0 { retry_ms } else { CHECK_INTERVAL_MS }
+        }
+        if worker.now_ms() >= next_file_check_ms {
+            if check_changed_files(server, programs, mut memory, start_harness) is .Some(is_checked) {
+                retry_ms = if is_checked { 0 } else { FIRST_RETRY_MS }
+                next_check_ms = worker.now_ms() + if retry_ms > 0 { retry_ms } else { CHECK_INTERVAL_MS }
+            }
+            next_file_check_ms = worker.now_ms() + FILE_CHECK_INTERVAL_MS
         }
         match miso_code.server.state.next_harness_job(server) {
             .Some(.Check) => {
-                retry_ms = if check_all(server, programs, MAX_REQUESTED_LIST_AGE_S) { 0 } else { FIRST_RETRY_MS }
+                let is_checked = check_all(server, programs, MAX_REQUESTED_LIST_AGE_S, mut memory, start_harness)
+                retry_ms = if is_checked { 0 } else { FIRST_RETRY_MS }
                 next_check_ms = worker.now_ms() + if retry_ms > 0 { retry_ms } else { CHECK_INTERVAL_MS }
             }
             .Some(.Update { harness, program }) => {
-                let result = programs.update(harness, program)
-                if result.version.is_check_failed {
+                if !update_harness(server, programs, harness, program, mut memory, start_harness) {
                     retry_ms = FIRST_RETRY_MS
                     next_check_ms = worker.now_ms() + retry_ms
                 }
-                // Turns of it wait until this is known.
-                let is_changed = result.is_changed
-                miso_code.server.state.finish_harness_update(server, harness, result.version, result.error)
-                if is_changed { on_updated(harness) }
             }
             .None => std.tasks.sleep(std.time.millis(POLL_INTERVAL_MS)) ?? return
         }
     }
 }
+/// Reads the versions again if somebody else updated a harness, and asks that for its models. Nothing if nobody did,
+/// and otherwise what `check_all` gives. It happens once for each change, whatever comes of it.
+fn check_changed_files(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, programs: HarnessPrograms
+    mut memory: HarnessMemory
+    start_harness: (miso_code.shared.conversation.Harness) -> Option<str>
+) -> Option<bool> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, miso_code.server.state.Signals } {
+    let changed = memory.take_changed()
+    if changed.is_empty() { return .None }
+    // The check itself starts those that are broken.
+    let unasked = [h for h in changed if !memory.broken.contains(h)]
+    let is_checked = check_all(server, programs, MAX_LIST_AGE_S, mut memory, start_harness)
+    // Only an update by Miso Code holds turns back. One that doesn't start says so itself in its next turn.
+    for h in unasked { let _ = start_harness(h) }
+    .Some(is_checked)
+}
+/// False if it should soon be looked at again. Its turns wait until this is done, and so until it was started once.
+fn update_harness(
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, programs: HarnessPrograms
+    harness: miso_code.shared.conversation.Harness, program: str
+    mut memory: HarnessMemory
+    start_harness: (miso_code.shared.conversation.Harness) -> Option<str>
+) -> bool needs { std.sys.Process, std.sys.Fs, miso_code.server.state.Signals } {
+    let result = programs.update(harness, program)
+    memory.mark_read(harness)
+    let has_new_version = result.is_changed || memory.broken.contains(harness) && !result.version.installed.is_empty()
+    if has_new_version && start_harness(harness) is .Some(words) {
+        result.version.is_broken = true
+        result.error = start_error(result.version, words)
+    }
+    memory.broken.retain { h => h != harness }
+    let is_fine = !result.version.is_check_failed && !result.version.is_broken
+    if result.version.is_broken { memory.broken.push(harness) }
+    miso_code.server.state.finish_harness_update(server, harness, result.version, result.error)
+    is_fine
+}
 /// `last_ms` is the pause before, or 0 if the check before that went well.
 priv fn next_retry_ms(last_ms: u64) -> u64 {
     if last_ms == 0 { FIRST_RETRY_MS } else { std.num.min(last_ms * RETRY_FACTOR, CHECK_INTERVAL_MS) }
 }
-/// False if one of them couldn't be checked.
-priv fn check_all(
+/// False if one of them couldn't be checked. The broken ones have to start too, or they don't count as read: their
+/// turns wait for that.
+fn check_all(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, programs: HarnessPrograms, max_list_age_s: str
+    mut memory: HarnessMemory
+    start_harness: (miso_code.shared.conversation.Harness) -> Option<str>
 ) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, miso_code.server.state.Signals } {
     let found = miso_code.server.state.begin_harness_check(server)
+    memory.watch(found)
     let versions = [programs.check(harness, program, max_list_age_s) for (harness, program) in found]
+    for i in 0..versions.len() {
+        let harness = versions[i].harness
+        if versions[i].installed.is_empty() || !memory.broken.contains(harness) { continue }
+        if start_harness(harness) is .Some(_) {
+            versions[i] = miso_code.shared.conversation.HarnessVersion {
+                harness, is_check_failed: true, is_broken: true
+            }
+        } else { memory.broken.retain { h => h != harness } }
+    }
     miso_code.server.state.finish_harness_check(server, versions)
     versions.all({ v => !v.is_check_failed })
 }
@@ -107,6 +165,7 @@ priv fn HarnessPrograms.check_file(
     }
     // Only the app knows what it brings next.
     if out.manual_update is .TurnedOff | .PartOf(_) { return out }
+    out.slow_channel = installer.slow_channel(f.harness, claude_channel(settings))
     let call = installer.check_call(f.harness, claude_channel(settings))
     let answer = p.run(call, CHECK_TIMEOUT_NS, .Check, max_list_age_s)
     // Homebrew ends with 1 when it found something.
@@ -170,6 +229,13 @@ priv fn update_error(
     } else { !after.newer.is_empty() }
     if is_behind { return if reason.is_empty() { is_still_old } else { reason.clone() } }
     if after.is_check_failed && !is_changed && !is_done { reason.clone() } else { "" }
+}
+
+/// It says its version, but ends before it could begin a turn.
+priv fn start_error(version: miso_code.shared.conversation.HarnessVersion, words: str) -> str {
+    let what = "${version.harness.title()} ${version.installed} doesn’t start."
+    let why = last_problem(words)
+    if why.is_empty() { what } else { "$what $why" }
 }
 
 priv fn find_program_file(
@@ -262,6 +328,12 @@ test "an update failed if the version can't be read, is older, or isn't the newe
     let unchecked = codex("1.0.0", "")
     unchecked.is_check_failed = true
     assert update_error(before, unchecked, "/codex", "", true) == is_still_old
+}
+test "a harness that says its version and doesn't start tells why" {
+    let panic = "thread 'main' panicked at src/main.rs:7:5:\nThe state couldn't be opened\nnote: run with `RUST_BACKTRACE=1`\n"
+    assert start_error(codex("1.1.0", ""), panic) == "Codex 1.1.0 doesn’t start. The state couldn't be opened"
+    assert start_error(codex("1.1.0", ""), "") == "Codex 1.1.0 doesn’t start."
+    assert start_error(codex("1.1.0", ""), "Bad token=abc\n") == "Codex 1.1.0 doesn’t start. Bad token=…"
 }
 test "after a failed check the next one comes after a minute, and then later and later" {
     let pauses: Vec<u64> = []
