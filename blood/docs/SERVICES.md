@@ -27,7 +27,7 @@ Split a service when one caller should be able to do something another caller ca
 
 The [in-memory layer](../pkg/settings/memory.blood) implements the writer and feed. It has no background work to flush. A test lends the layer a `Mutex<SettingsWorld>` so it can inspect the saved text or simulate an external edit. Each example starts with its own world. When nobody needs the state back, move it into the layer and let the layer own the mutex, as `NativeSettingsFiles` does with its `SettingsClient`.
 
-Read the [settings contract test](../pkg/settings/contract_tests.blood) alongside its [disk counterpart](../pkg/settings/files/live_tests.blood). Both call `assert_files_contract`. The last argument tells the test how to wait for a reply. In memory the answer is already there.
+Read the [settings contract test](../pkg/settings/contract_tests.blood) alongside its [disk counterpart](../pkg/settings/files/live_tests.blood). Both call [`assert_files_contract`](../pkg/settings/contract.blood). The last argument tells the test how to wait for a reply. In memory the answer is already there.
 
 ## Place the implementation
 
@@ -58,7 +58,7 @@ A menu choice can arrive late too. Capture the owner when building the menu. In 
 ## Test the promises
 
 - Test decisions directly with values. Include boundaries such as a deadline, a second edit before the first answer, and a project switch.
-- Run the same contract against implementations that promise the same behavior. Compare typed results, request IDs and state after failure. For example, replacing settings with stale expected text must produce `ChangedOnDisk` and leave the newer file intact. See the [settings contract](../pkg/settings/contract_tests.blood) and [project contract](../apps/text/protocol/project/samples/contract_tests.blood).
+- Run the same contract against implementations that promise the same behavior. Compare typed results, request IDs and state after failure. For example, replacing settings with stale expected text must produce `ChangedOnDisk` and leave the newer file intact. See the [settings contract](../pkg/settings/contract.blood) and [project contract](../apps/text/protocol/project/samples/contract.blood).
 - Reuse the production request type when a test delays replies. The [delayed project](../apps/text/client/tests/delayed_project_tests.blood) holds the actual requests and lets a test choose when to deliver the next one.
 - Keep implementation details in separate tests. A scripted shell can test how a window handles an exit. A test of process termination needs a real process and `@tag("live")`. The tag follows the resources a test uses, regardless of its folder. Run `./b test pkg/settings` for ordinary tests and `./b test pkg/settings --live` for the disk tests.
 
