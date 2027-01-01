@@ -137,6 +137,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - Text has CoreGraphics' weight for its color, so light text is heavier, and each weight has its own glyphs in the atlas. Ascent and descent are whole points.
 - Text moves as a shift from where it rests. Icons are up to 256 pixels.
 - System colors come from `Look`: labels, selection, and a 3 point focus ring directly around the control (`FOCUS_OUTSET`). `ui.Theme` has our colors.
+- The hint of an empty field can have a color of its own (`Style.hint_color`). Upstream gives it `Style.color`, and then also the text that an input method is composing in that field.
 - There are raised rows with a shadow, and dotted surfaces.
 - A shadow is drawn as far as it can be seen (`shadow_reach`), and has no line where a round corner begins. The noise against banding is half a step of the encoded color.
 - What clips a line of text leaves half a point under it and goes to whole pixels, because descents are rounded and lines rest on whole pixels. Upstream cuts at the box of the line, which takes the bottom off a “g”.

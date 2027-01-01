@@ -53,6 +53,8 @@ The [window loop](STRUCTURE.md) still uses `State`, `Msg`, `on`, `draw` and `Out
 3. Keep one [`core.RequestIds`](../pkg/core/core.blood) per connection or simulated world. Use `next()` when sending a numbered request. Zero is reserved for control messages. Check the destination and the request ID before applying a reply. [`File.on_update`](../pkg/settings/file.blood) keeps confirmed disk text for rollback while the newest save owns the error. A change observed on disk can arrive without a request ID.
 4. When a part closes, stop its watches and cancel work that belongs only to it. Keep draining the shared queue so other parts still receive their replies.
 
+A menu choice can arrive late too. Capture the owner when building the menu. In [Code’s queue](../apps/code/client/chat/messages/queue/line_menu.blood), two chats can both have a message numbered 1. Check the chat before acting on the number. Once an edit goes to the server, [`PendingMessages.finish_edit`](../apps/code/client/chat/messages/pending_messages/pending_messages.blood) consumes the matching request exactly once. A reply after disconnect recovery must leave the new draft alone.
+
 ## Test the promises
 
 - Test decisions directly with values. Include boundaries such as a deadline, a second edit before the first answer, and a project switch.
