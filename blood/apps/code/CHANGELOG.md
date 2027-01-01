@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- When Claude Code isn’t signed in, the chat has the button “Run claude auth login”. It opens a terminal and runs that command of Claude Code there, which you had to type before.
 - Fixed: a step that reads a file, asks a subagent, looks at images or sends you files looked done while it still ran, and also when it failed or was stopped. Now it says so, such as “Read NoteIndex.swift · Failed”, as all other steps do, and files that couldn’t be sent open to the reason.
 - Fixed: the output of a command had codes such as `[32m` between its words when the program prints in color. Now only the words show.
 - A line that sums up several steps names those that run or failed, such as “2 commands failed” instead of “2 calls failed”. What an agent only does for itself has words too, such as “Updated the to-do list, looked for tools” instead of “2 tool calls”, and a step that still runs isn’t in the past any more: “Use the calendar · Running”.
