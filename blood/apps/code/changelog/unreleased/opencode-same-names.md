@@ -1,0 +1,1 @@
+- When several providers of OpenCode have a model of the same name, the model picker shows the provider with each of them, not only from the second one on.
