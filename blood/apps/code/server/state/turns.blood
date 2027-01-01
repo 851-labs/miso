@@ -56,6 +56,10 @@ pub fn is_wanted(server: std.sync.Mutex<ServerState>, run_id: u64) -> bool {
         !r.running[i].is_stopped && r.all_chats.folder(r.running[i].chat) is .Some(_)
     }
 }
+/// The next message can open its turn before the previous program has finished closing.
+priv fn RunningTurn.owns_turn(t: RunningTurn, chats: miso_code.server.chats.Chats) -> bool {
+    !t.is_stopped && chats.is_open_turn(t.chat, t.turn_id)
+}
 /// `bytes_saved` is how much of what the program said is in these and the earlier outputs. Both are written down
 /// together.
 pub fn apply_output(
@@ -63,57 +67,66 @@ pub fn apply_output(
     bytes_saved: u64 = 0
 ) needs { std.sys.Clock, Signals } {
     let now = now_seconds()
-    server.with { mut r =>
-        let i = r.running_index(run_id) ?? return
-        let (chat, is_stopped) = (r.running[i].chat.clone(), r.running[i].is_stopped)
-        for w in outputs {
-            if w.background_tasks is .Some(tasks) { r.all_chats.set_background_tasks(chat, tasks.clone()) }
-            // The next turn goes on with it, also after one that was stopped.
-            if !w.session.is_empty() {
-                r.all_chats.set_session(chat, w.session)
-                r.add_deleted_session(chat, r.running[i].harness, w.session)
-            }
-            if !w.session_position.is_empty() {
-                r.all_chats.set_session_point(chat, r.running[i].turn_id, w.session_position)
-            }
-            if w.models is .Some(list) { r.note_models(r.running[i].harness, list) }
-            for e in w.subagent_events { r.all_chats.apply_subagent_event(chat, e, now) }
-            if is_stopped {
-                // What it surely never read can go to it again without a doubt.
-                for e in w.events { if e is .SteerDeclined(id) { r.all_chats.return_unread_message(chat, id) } }
+    server.with { mut r => r.record_output(run_id, outputs, bytes_saved, now) }
+    dispatch(server)
+}
+/// Session and process updates outlive the turn that owns the transcript.
+fn ServerState.record_output(
+    mut r: ServerState, run_id: u64, outputs: Vec<miso_code.server.harness.io.HarnessOutput>, bytes_saved: u64, now: u64
+) {
+    let i = r.running_index(run_id) ?? return
+    let chat = r.running[i].chat.clone()
+    let accepts_events = r.running[i].owns_turn(r.all_chats)
+    for w in outputs {
+        if w.background_tasks is .Some(tasks) { r.all_chats.set_background_tasks(chat, tasks.clone()) }
+        // The next turn goes on with it, also after one that was stopped.
+        if !w.session.is_empty() {
+            r.all_chats.set_session(chat, w.session)
+            r.add_deleted_session(chat, r.running[i].harness, w.session)
+        }
+        if !w.session_position.is_empty() {
+            r.all_chats.set_session_point(chat, r.running[i].turn_id, w.session_position)
+        }
+        if w.models is .Some(list) { r.note_models(r.running[i].harness, list) }
+        for e in w.subagent_events { r.all_chats.apply_subagent_event(chat, e, now) }
+        for e in w.events {
+            if !accepts_events {
+                // A stopped agent can still tell us it never read a message.
+                if e is .SteerDeclined(id) { r.all_chats.return_unread_message(chat, id) }
                 continue
             }
-            for e in w.events {
-                let harness = r.running[i].harness
-                let event = e.clone()
-                if e is .HarnessTooOld { refusal, text } {
-                    event = r.version_refusal_event(harness, refusal, text)
-                } else if e is .Finished && r.all_chats.is_unanswered(chat) {
-                    // A new version may say it in a way that Miso Code doesn't know.
-                    event = .Failed("Nothing came back from ${r.harness_title(harness)} ${r.installed_version(harness)}".trim())
-                }
-                r.note_sign_in(harness, event)
-                r.all_chats.apply_event(chat, event, now)
+            // An end can start the next queued turn in this very batch.
+            if e.ends_turn() { accepts_events = false }
+            let harness = r.running[i].harness
+            let event = e.clone()
+            if e is .HarnessTooOld { refusal, text } {
+                event = r.version_refusal_event(harness, refusal, text)
+            } else if e is .Finished && r.all_chats.is_unanswered(chat) {
+                // A new version may say it in a way that Miso Code doesn't know.
+                event = .Failed("Nothing came back from ${r.harness_title(harness)} ${r.installed_version(harness)}".trim())
             }
-        }
-        if bytes_saved > 0 {
-            r.all_chats.update_process(chat, r.running[i].turn_id) { mut process => process.bytes_saved = bytes_saved }
+            r.note_sign_in(harness, event)
+            r.all_chats.apply_event(chat, event, now)
         }
     }
-    dispatch(server)
+    if bytes_saved > 0 {
+        r.all_chats.update_process(chat, r.running[i].turn_id) { mut process => process.bytes_saved = bytes_saved }
+    }
 }
 /// The program is gone. If its turn isn't over yet, it failed with `reason`.
 pub fn finish_turn(server: std.sync.Mutex<ServerState>, run_id: u64, reason: str) needs { std.sys.Clock, Signals } {
     let now = now_seconds()
-    server.with { mut r =>
-        let i = r.running_index(run_id) ?? return
-        let RunningTurn { chat, turn_id, is_stopped, .. } = r.running.try_remove(i) ?? return
-        r.all_chats.remove_process(chat, turn_id)
-        r.forget_background(chat, now)
-        // The chats hear nothing of a turn that is over. The next one of this chat only begins after this.
-        if !reason.is_empty() && !is_stopped { r.all_chats.apply_event(chat, .Failed(reason.clone()), now) }
-    }
+    server.with { mut r => r.finish_run(run_id, reason, now) }
     dispatch(server)
+}
+fn ServerState.finish_run(mut r: ServerState, run_id: u64, reason: str, now: u64) {
+    let i = r.running_index(run_id) ?? return
+    let run = r.running.try_remove(i) ?? return
+    r.all_chats.remove_process(run.chat, run.turn_id)
+    r.forget_background(run.chat, now)
+    if !reason.is_empty() && run.owns_turn(r.all_chats) {
+        r.all_chats.apply_event(run.chat, .Failed(reason.clone()), now)
+    }
 }
 /// The program of this turn has a name from here on, by which another server finds it. It had said so much before.
 pub fn set_process_name(
@@ -137,22 +150,31 @@ pub fn restart_turn(server: std.sync.Mutex<ServerState>, turn: TurnJob) needs { 
     }
     dispatch(server)
 }
-pub fn mark_delivered(server: std.sync.Mutex<ServerState>, chat: str, delivered: [u64]) {
-    server.with { mut r => r.all_chats.mark_delivered(.new(chat), delivered) }
+/// Only the program of the open turn can read its answers or claim its messages.
+priv fn ServerState.open_run_index(r: ServerState, run_id: u64) -> Option<u64> {
+    let i = r.running_index(run_id)?
+    if r.running[i].owns_turn(r.all_chats) { .Some(i) } else { .None }
+}
+pub fn mark_delivered(server: std.sync.Mutex<ServerState>, run_id: u64, delivered: [u64]) {
+    server.with { mut r =>
+        let i = r.open_run_index(run_id) ?? return
+        r.all_chats.mark_delivered(r.running[i].chat, delivered)
+    }
 }
 /// What the person answered in the turn of this chat, each with the id of its question.
-pub fn answers_of_turn(server: std.sync.Mutex<ServerState>, chat: str) -> Vec<(str, str)> {
-    server.with { r => r.all_chats.answers_of_turn(.new(chat)) }
+pub fn answers_of_turn(server: std.sync.Mutex<ServerState>, run_id: u64) -> Vec<(str, str)> {
+    server.with { r =>
+        let i = r.open_run_index(run_id) ?? return []
+        r.all_chats.answers_of_turn(r.running[i].chat)
+    }
 }
 /// The messages that this turn should have now. Whoever asks writes that down and then gives them to the agent.
 pub fn take_steer_messages(
     server: std.sync.Mutex<ServerState>, run_id: u64
 ) -> Vec<miso_code.protocol.chats.QueuedMessage> {
     server.with { mut r =>
-        let i = r.running_index(run_id) ?? return []
-        if r.running[i].is_stopped { return [] }
-        let chat = r.running[i].chat
-        r.all_chats.take_steer_messages(chat)
+        let i = r.open_run_index(run_id) ?? return []
+        r.all_chats.take_steer_messages(r.running[i].chat)
     }
 }
 pub fn with_temporary_images(
