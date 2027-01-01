@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Pages that ChatGPT’s own web tool opened in a chat with Codex have their address, as a link: “Read example.com/docs”. Before, they all were “Read a web page”. Several pages that it opens at once are a step each.
 - Several steps with integrations in a row fold into a line that says what they did, such as “Opened the beta page and 3 more”, for every harness. Before, it only said “Used Cua Repl integration”. Beside other work they are counted: “Used the computer 2 times, ran 2 commands”. Names that only developers know, such as Cua Repl or Node Repl, don’t show any more.
 - An image on your Mac that an agent shows in its answer is there between the words now, for every harness. A click opens it large, and Miso Code keeps a copy with the chat, so it stays when the file changes or goes. A sound shows as a file with its name and opens in your app for it, and so does a link to one. Before, there were only the words that describe them. An image that Miso Code has no copy of, also in older chats, shows as a file with its name. Images on the web still aren’t loaded.
 - Fixed: “Retry” beside “Sign In” or “Choose Model” under a turn that failed did nothing. Now it sends the message again.
