@@ -64,50 +64,69 @@ pub fn remove_client(server: std.sync.Mutex<ServerState>, client_slot: u64) need
     Signals.notify_watch_list()
     dispatch(server)
 }
+/// Which tasks have something to do after a request, beside the turns.
+@derive(Copy, Eq, Show) enum RequestWake { None, FileRequests, WatchList, Preparation, GitRequests }
 pub fn handle_request(
     server: std.sync.Mutex<ServerState>, client_slot: u64, move request: miso_code.shared.conversation.Request
 ) needs { std.sys.Clock, Signals } {
     let now = now_seconds()
-    let is_queued = server.with { mut r =>
-        let i = r.clients.find_index({ s => s.client_slot == client_slot }) ?? return false
-        if request.body is .Flush(flush_id) { r.clients[i].flush_id = flush_id }
-        if request.body is .PrepareFolder(folder) { r.request_prepare(folder) }
-        if request.body is .PrepareAgent(agent) { r.agents_to_prepare.push(agent.clone()) }
-        if request.body is .SetCodexExtras(is_on) { r.has_codex_extras = is_on }
-        if request.body is .UpdateHarnesses(what) { r.request_harness_update(what) }
-        if request.body is .ChangeAcpAgents(how) { r.change_acp_agents(client_slot, request.request_id, how) }
-        // The window asks again whenever somebody looks at it.
-        if request.body is .ListBranches(folder) {
-            let _ = r.add_git_request(client_slot, .ListBranches(folder.clone()))
-        }
-        if request.body is .Files(.Watch(shown)) {
-            r.clients[i].watch_list.replace(shown)
-            return false
-        }
-        if request.body is .Files(ask) {
-            let (client_id, request_id) = (r.clients[i].client_id, request.request_id)
-            if r.add_file_request(QueuedDiskRequest { client_slot, client_id, request_id, body: .Files(ask.clone()) }) {
-                return true
-            }
-            r.all_chats.send_file_response(client_slot, request_id, .Failed { path: ask.path(), error: .Busy })
-        }
-        if request.body is .Changes(ask) {
-            let (client_id, request_id) = (r.clients[i].client_id, request.request_id)
-            if r.add_file_request(
-                QueuedDiskRequest { client_slot, client_id, request_id, body: .Changes(ask.clone()) }
-            ) { return true }
-            r.all_chats.send_change_response(
-                client_slot, request_id, .Failed(TOO_BUSY_TEXT)
-            )
-        }
-        r.all_chats.handle_request(client_slot, request.clone(), now)
-        false
+    let wake = server.with { mut r => r.route_request(client_slot, request.clone(), now) }
+    match wake {
+        .None => {}
+        .FileRequests => Signals.notify_file_request(), .Preparation => Signals.notify_prepare()
+        .GitRequests => Signals.notify_git_request()
+        // Nobody has an answer to this, and no chat is different.
+        .WatchList => return Signals.notify_watch_list()
     }
-    if is_queued { Signals.notify_file_request() }
-    if request.body is .PrepareFolder(_) { Signals.notify_prepare() }
-    if request.body is .ListBranches(_) || request.body is .ChangeAcpAgents(_) { Signals.notify_git_request() }
-    if request.body is .Files(.Watch(_)) { return Signals.notify_watch_list() }
     dispatch(server)
+}
+/// Every kind of request is handled here, or by the chats.
+fn ServerState.route_request(
+    mut r: ServerState, client_slot: u64, move request: miso_code.shared.conversation.Request, now: u64
+) -> RequestWake {
+    let i = r.clients.find_index({ s => s.client_slot == client_slot }) ?? return .None
+    let (client_id, request_id) = (r.clients[i].client_id, request.request_id)
+    match move request.body {
+        .Flush(flush_id) => r.clients[i].flush_id = flush_id
+        .SetCodexExtras(is_on) => r.has_codex_extras = is_on
+        .UpdateHarnesses(what) => r.request_harness_update(what)
+        .PrepareFolder(folder) => {
+            r.request_prepare(folder)
+            return .Preparation
+        }
+        // `dispatch` makes a job of it.
+        .PrepareAgent(agent) => r.agents_to_prepare.push(move agent)
+        .ChangeAcpAgents(how) => {
+            r.change_acp_agents(client_slot, request_id, how)
+            return .GitRequests
+        }
+        .ListBranches(folder) => {
+            // The window asks again whenever somebody looks at it.
+            let _ = r.add_git_request(client_slot, .ListBranches(move folder))
+            return .GitRequests
+        }
+        .Files(.Watch(shown)) => {
+            r.clients[i].watch_list.replace(shown)
+            return .WatchList
+        }
+        .Files(ask) => {
+            let path = ask.path()
+            if r.add_file_request(QueuedDiskRequest { client_slot, client_id, request_id, body: .Files(move ask) }) {
+                return .FileRequests
+            }
+            r.all_chats.send_file_response(client_slot, request_id, .Failed { path, error: .Busy })
+        }
+        .Changes(ask) => {
+            if r.add_file_request(QueuedDiskRequest { client_slot, client_id, request_id, body: .Changes(move ask) }) {
+                return .FileRequests
+            }
+            r.all_chats.send_change_response(client_slot, request_id, .Failed(TOO_BUSY_TEXT))
+        }
+        body => r.all_chats.handle_request(
+            client_slot, miso_code.shared.conversation.Request { request_id, body: move body }, now
+        )
+    }
+    .None
 }
 /// The last flush that this client asked about, and everything that it hasn't heard.
 pub fn take_messages(
