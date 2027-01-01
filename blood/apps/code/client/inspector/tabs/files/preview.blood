@@ -1,0 +1,192 @@
+/// The preview of a file in place of its source: Markdown as it reads. The source stays as it was underneath, with its
+/// selection and where it was scrolled to.
+namespace miso_code.client.inspector.tabs
+
+/// A longer text shows only as source. Laying out this much takes a few milliseconds, and the window does it in each
+/// frame that changes something.
+priv const MAX_PREVIEW_BYTES: u64 = 256_000
+/// So many images of one text are asked for. The others show by their names.
+priv const MAX_PREVIEW_IMAGES: u64 = 50
+/// Between the text and the sides of the tab, at least.
+priv const PREVIEW_MARGIN: f32 = kit.SPACE_L
+
+/// What the preview is made of. It is empty until it shows for the first time.
+struct Preview {
+    text: markdown.State = markdown.State.new("")
+    /// The version of the file that `text` is from.
+    version: Option<u64> = .None
+    is_too_large: bool = false
+    /// The images that the server has found, and those it was asked about.
+    images: Vec<PreviewImage> = []
+    image_requests: Vec<(core.RequestId, str)> = []
+    are_images_new: bool = false
+}
+/// `reload_count` counts how often it changed on disk.
+@derive(Eq) struct PreviewImage { path: str, width: u32, height: u32, version: u64, reload_count: u64 = 0 }
+
+/// Whether a file with this name has a preview.
+priv fn has_preview(name: str) -> bool {
+    let lower = std.text.lower(name)
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+/// Whether the preview can show now, or is to show once the file is read.
+priv fn File.can_preview(f: File) -> bool { has_preview(f.name) && f.content is .Loading | .Text }
+/// Whether the preview is there and not the source.
+fn File.is_previewed(f: File) -> bool { f.shows_preview && f.content is .Text && has_preview(f.name) }
+
+/// Reads the text again for the preview if it is another one, and asks for its images.
+fn File.update_preview(mut f: File) needs { miso_code.protocol.files.FileService } {
+    if !f.is_previewed() { return }
+    if f.preview.version != .Some(f.version) {
+        f.preview.version = .Some(f.version)
+        f.read_preview()
+    }
+    f.preview.image_requests = []
+    for path in f.preview.text.image_paths() {
+        if f.preview.image_requests.len() == MAX_PREVIEW_IMAGES { break }
+        f.preview.image_requests.push((miso_code.protocol.files.FileService.read(path), path.clone()))
+    }
+}
+priv fn File.read_preview(mut f: File) {
+    let source = f.editor.buffer.file_text()
+    f.preview.is_too_large = source.len() > MAX_PREVIEW_BYTES
+    if f.preview.is_too_large { source = "" }
+    let images: Vec<markdown.TextImage> = [markdown.TextImage {
+        path: i.path.clone(), image: kit.images.Image {
+            source: image_source(i.path, i.reload_count), name: fs.paths.file_name(i.path), width: i.width.to_u64()
+            height: i.height.to_u64()
+        }
+    } for i in f.preview.images]
+    f.preview.text = markdown.State.with_assets(source, markdown.Assets {
+        file_folder: .Some(fs.paths.parent_folder(f.path)), opens_headings: true
+    }, images)
+}
+/// True if the answer was for an image of the preview. The text shows them once all are there, so that it moves once.
+fn File.on_image_answer(
+    mut f: File, request_id: core.RequestId, answer: miso_code.protocol.files.FileResponse
+) -> bool {
+    let i = f.preview.image_requests.find_index({ r => r.0 == request_id }) ?? return false
+    let .Some((_, path)) = f.preview.image_requests.try_remove(i) else { return true }
+    let old = f.preview.images.find_index({ one => one.path == path })
+    if answer is .Image { width, height, version, .. } {
+        let image = PreviewImage { path: path.clone(), width, height, version }
+        if old is .Some(k) {
+            let was = f.preview.images[k].reload_count
+            image.reload_count = if f.preview.images[k].version == version { was } else { was + 1 }
+            if f.preview.images[k] != image { f.preview.are_images_new = true }
+            f.preview.images[k] = move image
+        } else {
+            f.preview.images.push(move image)
+            f.preview.are_images_new = true
+        }
+    } else if old is .Some(k) && !(answer is .Failed { error: .Busy | .Disconnected, .. }) {
+        let _ = f.preview.images.try_remove(k)
+        f.preview.are_images_new = true
+    }
+    if f.preview.image_requests.is_empty() && std.mem.replace(mut f.preview.are_images_new, false) { f.read_preview() }
+    true
+}
+
+/// Whether the preview of the file that shows is there, or nothing where a file has none.
+pub fn State.preview_state(s: State) -> Option<bool> {
+    let i = s.file_index(s.selected_tab)?
+    if s.files[i].can_preview() { .Some(s.files[i].shows_preview) } else { .None }
+}
+/// Shows the preview of the file that shows, or its source again. It takes the keyboard.
+pub fn State.show_preview(mut s: State, shows: bool) needs { miso_code.protocol.files.FileService } {
+    let .Some(i) = s.file_index(s.selected_tab) else { return }
+    if !s.files[i].can_preview() { return }
+    s.files[i].shows_preview = shows
+    s.files[i].update_preview()
+    s.focus_target = .Some(.Content)
+}
+fn State.on_preview(mut s: State, i: u64, page: ui.Id, move m: markdown.Msg, mut cmds: ui.Cmds<Msg>) -> Out {
+    let path = s.files[i].path.clone()
+    let out = cmds.scope({ (move m: markdown.Msg) -> Msg =>
+        .File(path.clone(), .Preview { page, message: move m })
+    }) { mut c =>
+        s.files[i].preview.text.on(move m, mut c)
+    }
+    // Whoever works with the file keeps it, as with its source. A link would otherwise take its place.
+    if out is .Some(_) || !s.files[i].preview.text.selected_text().is_empty() { s.files[i].is_preview = false }
+    match move out {
+        .Some(.Open(link)) => .OpenLink(link)
+        .Some(.FileOnDisk(file)) => .OpenFileLink { path: without_heading(file.path), line: file.line }
+        .Some(.File(path) | .Image(path)) => .OpenFileLink { path, line: .None }
+        .Some(.Heading(id)) => {
+            let below = path_bar_bottom(kit.TOOLBAR_HEIGHT) + PREVIEW_MARGIN
+            cmds.scroll(page, .Node { node: id, below }, true)
+            .Nothing
+        }
+        .None => .Nothing
+    }
+}
+/// A link such as "Setup.md#install" opens the file. Its heading isn't looked for.
+priv fn without_heading(path: str) -> str {
+    let at = path.rfind("#") ?? return path.clone()
+    if has_preview(path[..at]) { path[..at].clone() } else { path.clone() }
+}
+
+/// Draws the preview in `r`, below the bars that reach down to there, as `File.draw` does.
+fn File.draw_preview(f: File, r: ui.Rect, hover: f32, p: kit.Palette, mut v: ui.View<Msg>) {
+    let path = f.path.clone()
+    if f.preview.is_too_large {
+        let e = kit.EmptyState {
+            symbol: .DocText, title: "Too Large to Preview", text: "Files of more than 256 KB only show as source."
+            action: "Show Source"
+        }
+        return kit.empty_state(mut v, "too large", e, p, .Some(.File(path, .ShowPreview(false))), .None)
+    }
+    let w = std.num.max(1.0, std.num.min(kit.READING_WIDTH, r.w - PREVIEW_MARGIN * 2.0))
+    let look = kit.scroll.ScrollAreaStyle {
+        top_bar_height: r.y, edge: .Opaque, pad: ui.Insets {
+            left: std.f32.floor((r.w - w) / 2.0), top: PREVIEW_MARGIN, bottom: kit.SPACE_XL
+        }
+    }
+    let page = preview_page_id(v.scope_id(), path)
+    v.scope("preview $path", { (move m: markdown.Msg) -> Msg =>
+        .File(path.clone(), .Preview { page, message: move m })
+    }) { mut v =>
+        kit.scroll.area(mut v, "area", p, ui.Box { w: .Fixed(r.w), h: .Fixed(r.bottom()) }, look) { mut v =>
+            let _ = f.preview.text.draw(p, mut v, f.name, w)
+        }
+    }
+    kit.scroll.top_edge_effect(mut v, "edge", r.y, 0.0, p, hover)
+}
+/// The scroll view of the preview, from the scope that it is drawn in.
+priv fn preview_page_id(scope: ui.Id, path: str) -> ui.Id {
+    kit.scroll.content_id(scope.child("preview $path").child("area"))
+}
+/// What has the keyboard in the preview, from the scope that `State.draw` is in.
+fn preview_focus_id(scope: ui.Id, path: str) -> ui.Id {
+    preview_page_id(scope.child("preview").child("at"), path).child("text")
+}
+
+test "only a name that ends like Markdown has a preview" {
+    for name in ["README.md", "a.b.MD", "notes.markdown"] { assert has_preview(name) }
+    for name in ["md", "a.mdx", "README", "a.md.txt", "page.html"] { assert !has_preview(name) }
+    assert without_heading("/w/Setup.md#install") == "/w/Setup.md" && without_heading("/w/a#b.swift") == "/w/a#b.swift"
+}
+/// A Markdown file that shows its preview, and the answers about its images in the order it asked.
+priv fn answer_images(mut f: File, answers: [(u32, u64)]) {
+    let paths = f.preview.text.image_paths()
+    f.preview.image_requests = [(core.RequestId.new(i), paths[i].clone()) for i in 0..paths.len()]
+    for i in 0..answers.len() {
+        let (width, version) = answers[i]
+        assert f.on_image_answer(core.RequestId.new(i), if width == 0 {
+            .Failed { path: paths[i].clone(), error: .Missing }
+        } else { .Image { path: paths[i].clone(), width, height: 10, version } })
+    }
+}
+test "the images of a text are from its folder, and one that changed has another name" {
+    let f = File { shows_preview: true, ..File.new("/w/docs/a.md", false) }
+    f.on_answer(.Text { path: f.path.clone(), text: "![A](a.png)\n\n![B](../b.png)", version: 1 }, ViewerOptions {}, 0)
+    f.read_preview()
+    assert f.preview.text.image_paths() == ["/w/docs/a.png", "/w/b.png"]
+    answer_images(mut f, [(20, 1), (0, 0)])
+    assert [i.path.clone() for i in f.preview.images] == ["/w/docs/a.png"]
+    answer_images(mut f, [(20, 2), (30, 1)])
+    assert [i.reload_count for i in f.preview.images] == [1, 0]
+    assert image_source("/w/b.png", 0) == "file:/w/b.png" && image_source("/w/b.png", 1) == "file:/./w/b.png"
+    assert !f.on_image_answer(core.RequestId.new(9), .Failed { path: "", error: .Missing })
+}
