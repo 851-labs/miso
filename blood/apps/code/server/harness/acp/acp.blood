@@ -13,8 +13,12 @@ const STOPPED_QUIET_MS: u64 = 300
 /// So many answers of the model without a word or a call in them, one after the other, are no work.
 priv const MAX_EMPTY_ANSWERS: u64 = 40
 
-/// A message on the way: the number that it has here, and the one of its prompt.
-priv struct Steer { id: u64, request: u64 }
+/// Antigravity says this for some milliseconds after a question has its answer.
+priv const STILL_WAITS_ERROR: str = "waiting for a permission or question answer"
+
+/// A message on the way: the number that it has here, and the one of its prompt. `second_try` is its line once more, if
+/// it came right after a question was left.
+priv struct Steer { id: u64, request: u64, second_try: str = "" }
 pub struct Adapter {
     priv profile: AcpProfile
     priv request: miso_code.server.harness.io.TurnRequest
@@ -52,6 +56,8 @@ pub struct Adapter {
     priv tasks: Vec<miso_code.shared.conversation.BackgroundTask> = []
     priv grok: GrokTurn = GrokTurn {}
     priv context: ContextState = ContextState {}
+    /// What it waits for.
+    pub questions: miso_code.server.harness.io.OpenQuestions
 }
 pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter {
     Adapter {
@@ -59,6 +65,7 @@ pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter 
         session: if request.should_fork_session { "" } else { request.session.clone() }
         session_to_open: request.session.clone()
         open_prompts: if request.is_own_turn { 0 } else { 1 }
+        questions: miso_code.server.harness.io.OpenQuestions.new(request)
     }
 }
 /// What the program said of itself before this turn.
@@ -197,6 +204,12 @@ priv fn Adapter.read_error(
     let end = if number == AUTHENTICATE_REQUEST { t.signed_out_event() } else {
         t.error_event(error, is_from_session, why)
     }
+    if t.questions.is_empty() && why.contains(STILL_WAITS_ERROR) {
+        if t.steers.find_index({ s => s.request == number && !s.second_try.is_empty() }) is .Some(i) {
+            w.reply = std.mem.take(mut t.steers[i].second_try)
+            return
+        }
+    }
     if number == PROMPT_REQUEST || number >= FIRST_STEER_REQUEST {
         // A later prompt goes on, and this one was refused or is over. It isn’t in the conversation then.
         for s in t.steers { if s.request == number { t.declined_steers.push(s.id) } }
@@ -211,7 +224,10 @@ priv fn Adapter.read_error(
 fn Adapter.end_prompt(
     mut t: Adapter, move end: miso_code.shared.conversation.Event
     mut w: miso_code.server.harness.io.HarnessOutput
-) { if t.profile.has_grok_extensions { t.end_grok_prompt(move end, mut w) } else { t.end_turn(move end, mut w) } }
+) {
+    let _ = t.questions.take_all()
+    if t.profile.has_grok_extensions { t.end_grok_prompt(move end, mut w) } else { t.end_turn(move end, mut w) }
+}
 priv fn Adapter.read_prompt_answer(
     mut t: Adapter, result: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
 ) {
@@ -256,6 +272,8 @@ fn Adapter.end_turn(
 
 /// The turn is over after so much silence, or not by that if this is 0.
 pub fn Adapter.quiet_timeout_ms(t: Adapter) -> u64 {
+    // The person may take as long as they like.
+    if !t.questions.is_empty() { return 0 }
     if t.profile.has_grok_extensions { return t.grok_quiet_timeout_ms() }
     if t.open_prompts > 0 { return if t.failure.is_empty() { 0 } else { MISSING_ANSWER_MS } }
     if t.is_cancelled { return STOPPED_QUIET_MS }
@@ -278,15 +296,26 @@ pub fn Adapter.end_after_quiet(mut t: Adapter) -> miso_code.server.harness.io.Ha
 // The person, while it works.
 
 pub fn Adapter.has_begun(t: Adapter) -> bool {
+    // Any agent takes the answer to what it asked.
+    if !t.questions.is_empty() && !t.is_cancelled { return true }
     !(t.profile.steering is .None) && t.has_begun && !t.is_opening && !t.is_cancelled && t.failure.is_empty()
         && !t.grok.is_ending()
 }
 pub fn Adapter.steer(
     mut t: Adapter, request: miso_code.server.harness.io.TurnRequest, id: u64
 ) -> str {
+    // It isn't an answer, so all that the agent waits for is over.
+    let left = t.leave_questions()
+    if t.profile.steering is .None {
+        // It only got here as a question was open, and can be the next turn.
+        t.declined_steers.push(id)
+        return left
+    }
     t.mark_sent(id)
-    if t.profile.steering is .Interjection { return t.interjection_line(request, steer_request(id)) }
-    t.prompt_line(t.first_id + steer_request(id), request)
+    if t.profile.steering is .Interjection { return "$left${t.interjection_line(request, steer_request(id))}" }
+    let prompt = t.prompt_line(t.first_id + steer_request(id), request)
+    if !left.is_empty() { t.steers[t.steers.len() - 1].second_try = prompt.clone() }
+    "$left$prompt"
 }
 /// An earlier `Adapter` gave it this message.
 pub fn Adapter.mark_sent(mut t: Adapter, id: u64) {
@@ -311,5 +340,7 @@ pub fn Adapter.interrupt(mut t: Adapter) -> miso_code.server.harness.io.HarnessO
     if t.session.is_empty() || t.is_opening { return miso_code.server.harness.io.HarnessOutput {} }
     t.is_cancelled = true
     let reply = if t.profile.has_grok_extensions { t.grok_cancel_input() } else { cancel_input(t.session) }
+    // It has to hear of each that nobody answers it any more.
+    for request in t.questions.take_all() { reply.push(cancelled_line(request)) }
     miso_code.server.harness.io.HarnessOutput { reply }
 }
