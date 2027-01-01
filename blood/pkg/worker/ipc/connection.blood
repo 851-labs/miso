@@ -47,17 +47,26 @@ pub shareable extern service Native {
 }
 /// Starts programs, each with a connection to it. `MacProcessStarter` really does, and a test has its own.
 pub shareable service ProcessStarter {
-    /// `words` are the program and what it gets, with a 0 after each. Gives its number, or one of `errno.h` below 0.
-    fn start(words: [u8], mut end: [i32]) -> i32
+    /// A program and its arguments, each terminated by 0. Returns its PID and our end of the socket, or an errno.
+    fn start(words: [u8]) -> Result<(i32, std.os.Fd), i32>
     /// Takes responsibility for collecting this child's exit status. After the timeout it continues in the background.
     fn reap(process: i32, timeout_ms: u64)
-    /// The connection that this program itself was started with, or -1.
-    fn inherited_fd() -> i32
+    /// The connection that this program itself was started with.
+    fn inherited_fd() -> Option<std.os.Fd>
 }
-pub layer MacProcessStarter: ProcessStarter needs { Native } {
-    fn start(words: [u8], mut end: [i32]) -> i32 { Native.start(words, mut end) }
+pub layer MacProcessStarter: ProcessStarter needs { Native, std.os.Libc } {
+    fn start(words: [u8]) -> Result<(i32, std.os.Fd), i32> {
+        let end: [i32; 1] = [-1]
+        let process = Native.start(words, mut end)
+        if process <= 0 { return .Err(0 - process) }
+        .Ok((process, std.os.from_raw(end[0])))
+    }
     fn reap(process: i32, timeout_ms: u64) { Native.reap(process, timeout_ms) }
-    fn inherited_fd() -> i32 { Native.inherited_fd() }
+    fn inherited_fd() -> Option<std.os.Fd> {
+        let raw = Native.inherited_fd()
+        if raw < 0 { return .None }
+        .Some(std.os.from_raw(raw))
+    }
 }
 
 /// A program that is the other end.
@@ -84,10 +93,12 @@ fn Program.start_and_connect(p: Program, hello: Hello) -> Connection
     needs { ProcessStarter, std.sys.Net, std.tasks.Tasks } fails { ConnectionError } {
     let words = std.bytes.of_str("${p.path}\0")
     for a in p.args { words.append_move(std.bytes.of_str("$a\0")) }
-    let end: [i32; 1] = [0]
-    let process = ProcessStarter.start(words, mut end)
-    if process <= 0 { fail ConnectionError.CannotStart { path: p.path.clone(), code: 0 - process } }
-    match move (try Connection.handshake(std.os.from_raw(end[0]), hello)) {
+    let started = match move ProcessStarter.start(words) {
+        .Ok(started) => move started
+        .Err(code) => fail ConnectionError.CannotStart { path: p.path.clone(), code }
+    }
+    let (process, fd) = move started
+    match move (try Connection.handshake(move fd, hello)) {
         .Ok(connection) => {
             let connection = move connection
             connection.process = .Some(process)
@@ -102,9 +113,7 @@ fn Program.start_and_connect(p: Program, hello: Hello) -> Connection
 /// The connection that this program was started with. With `refusal` it only says why it won't work.
 pub fn Connection.inherited(hello: Hello, refusal: str) -> Connection
     needs { ProcessStarter, std.sys.Net, std.tasks.Tasks } fails { ConnectionError } {
-    let raw = ProcessStarter.inherited_fd()
-    if raw < 0 { fail .Disconnected }
-    let fd = std.os.from_raw(raw)
+    let fd = move (ProcessStarter.inherited_fd() ?? fail ConnectionError.Disconnected)
     if !refusal.is_empty() {
         let out = std.bytes.Bytes.new()
         write_frame(mut out, .Refusal, std.bytes.of_str(refusal))
