@@ -1,0 +1,83 @@
+/// Restoring a conversation and reconnecting to its programs after a server restart.
+namespace miso_code.server.chats
+
+/// A program that repeatedly brings down the server must eventually be left behind.
+priv const MAX_RESUMES: u64 = 20
+pub const INTERRUPTED_TEXT: str = "Miso Code quit while this was going on."
+
+priv struct RestoredChat {
+    record: ChatRecord
+    /// Older programs can still be finishing when this turn begins.
+    open_turn: str
+    should_start: bool
+    should_save: bool
+}
+
+/// The queue depends on the open turn. Subagents can also continue in a background program.
+priv fn restore_chat(move stored: StoredChat, now: u64) -> RestoredChat {
+    let StoredChat {
+        chat, session, should_fork_session, session_position, past_sessions, entries, queue
+        processes, background_process, subagents, failure
+    } = move stored
+    let conversation = miso_code.protocol.chats.Conversation { id: chat.id.clone(), entries: move entries }
+    let was_working = chat.status is .Working
+    let open_turn = if was_working && conversation.turn_start() is .Some(i) {
+        conversation.entries[i].id.clone()
+    } else { "" }
+    // Without a name nothing was started, and only the open turn still has to be.
+    processes.retain { r => r.resume_count < MAX_RESUMES && (!r.process_name.is_empty() || r.turn == open_turn) }
+    for r in mut processes { r.resume_count += 1 }
+    let current = processes.find_index({ r => r.turn == open_turn })
+    let can_continue = !open_turn.is_empty() && current is .Some(_)
+    let should_start = can_continue && current is .Some(i) && processes[i].process_name.is_empty()
+    conversation.queue = if can_continue { move queue } else { queue.after_restart() }
+    if can_continue {
+        conversation.phase = .Working
+        conversation.apply_event(.ReadingFolder(false), now)
+        conversation.apply_event(.WaitingFor(""), now)
+    } else if was_working {
+        conversation.phase = .Working
+        conversation.apply_event(.Failed(INTERRUPTED_TEXT), now)
+        chat.status = .Failed
+    } else if chat.status is .Failed {
+        if failure is .Some(phase) { conversation.phase = phase.clone() } else { chat.status = .Idle }
+    }
+    chat.waits_for_answer = conversation.waits_for_answer()
+    // A resumed turn already follows the background work of its program.
+    if background_process is .Some(p) && processes.any({ r => r.process_name == p.process_name }) {
+        background_process = .None
+    }
+    let has_program = background_process is .Some(_) || processes.any({ r => !r.process_name.is_empty() })
+    if !has_program { chat.background_tasks.clear() }
+    let subagents = load_subagents(chat.id, move subagents, has_program, now)
+    let should_save = was_working || !processes.is_empty()
+    let record = ChatRecord {
+        chat, session, should_fork_session, session_position, past_sessions
+        conversation, processes, background_process, subagents
+    }
+    RestoredChat { record, open_turn, should_start, should_save }
+}
+
+/// Reconnect to existing programs before starting a turn whose program never began.
+pub fn Chats.load(mut b: Chats, move kept: Vec<StoredChat>, now: u64) {
+    for stored in move kept {
+        let RestoredChat { record, open_turn, should_start, should_save } = restore_chat(move stored, now)
+        let id = record.chat.id.clone()
+        let harness = record.chat.harness
+        if should_save { b.mark_unsaved(id) }
+        for process in record.processes {
+            if process.process_name.is_empty() { continue }
+            b.commands.push(.Resume {
+                chat: id.clone(), turn: process.turn.clone(), harness, folder: record.chat.folder.clone()
+                process: process.clone(), is_over: process.turn != open_turn
+            })
+        }
+        if record.background_process is .Some(p) {
+            b.commands.push(.Follow {
+                chat: id.clone(), harness, folder: record.chat.folder.clone(), process: p.clone()
+            })
+        }
+        b.records.push(move record)
+        if should_start { b.restart_turn(id, open_turn) }
+    }
+}
