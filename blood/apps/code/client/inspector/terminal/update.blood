@@ -1,0 +1,199 @@
+/// What happens to the terminals: by the person, by their shells, and by other windows with the same chat.
+namespace miso_code.client.inspector.terminal
+
+pub fn State.on(
+    mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>
+) -> Vec<miso_code.client.contributions.HostRequest> {
+    match move msg {
+        .Screen(tab, m) => return s.on_screen(tab, move m, mut cmds)
+        .ScreenShown(id) => {
+            cmds.focus(id)
+            return [.FocusTaken]
+        }
+        .OutputPaused(tab) => if s.index(tab) is .Some(i) {
+            s.tabs[i].on_foreground_checked()
+            if s.tabs[i].status is .Running(id) { s.requests.push(.CheckProcess(id)) }
+        }
+        .CloseTimeout(attempt) => if s.closing.on_timeout(attempt, mut s.tabs) { return s.continue_closing(mut cmds) }
+        .CloseAnyway(tabs) => return s.remove(tabs, .Close, mut cmds)
+        .KeepOpen => s.closing.cancel()
+    }
+    []
+}
+priv fn State.on_screen(
+    mut s: State, tab: u64, move m: terminal.view.Msg, mut cmds: ui.Cmds<Msg>
+) -> Vec<miso_code.client.contributions.HostRequest> {
+    let i = s.index(tab) ?? return []
+    let orders = cmds.scope({ (move m: terminal.view.Msg) -> Msg => .Screen(tab, move m) }) { mut c =>
+        s.tabs[i].on(move m, mut c)
+    }
+    s.run_orders(tab, move orders, mut cmds)
+}
+/// Sends what happens in a terminal's tab to its shell. Returns what the window has to do.
+priv fn State.run_orders(
+    mut s: State, tab: u64, move orders: Vec<TabAction>, mut cmds: ui.Cmds<Msg>
+) -> Vec<miso_code.client.contributions.HostRequest> {
+    let out: Vec<miso_code.client.contributions.HostRequest> = []
+    for order in move orders {
+        let .Some(i) = s.index(tab) else { break }
+        let run = s.tabs[i].status
+        match move order {
+            .Start(fit) => s.requests.push(.Open { tab, fit })
+            .Write(text) => if run is .Running(id) { s.requests.push(.Write { id, text: move text }) }
+            .SetViewport(fit) => if run is .Running(id) { s.requests.push(.Resize { id, fit }) }
+            .Claim => if run is .Running(id) { s.requests.push(.TakeControl(id)) }
+            .Clear => if run is .Running(id) { s.requests.push(.Clear(id)) }
+            .QueryForeground => if run is .Running(id) { s.requests.push(.CheckProcess(id)) }
+            .OpenUrl(link) => out.push(.OpenLink(move link))
+            .CloseTab => return s.remove([tab], .Close, mut cmds)
+        }
+    }
+    out
+}
+/// One of the tabs was selected, or left.
+pub fn State.on_tab_event(mut s: State, event: miso_code.client.contributions.TabEvent) {
+    match event {
+        .Selected(id) => if s.index_of(id) is .Some(i) { s.tabs[i].has_alert = false }
+        // It may be gone from the window by now, so nobody else tells its program.
+        .Left(id) => if s.index_of(id) is .Some(i) && s.tabs[i].screen.is_focused {
+            // Leaving asks nothing of the window.
+            let cmds = ui.Cmds.new<terminal.view.Msg>()
+            for order in s.tabs[i].on(.Focus(false), mut cmds) {
+                if order is .Write(text) && s.tabs[i].status is .Running(shell_id) {
+                    s.requests.push(.Write { id: shell_id, text: text.clone() })
+                }
+            }
+        }
+    }
+}
+
+/// Takes what is new in the shells of this chat. `visible_tab` is the id of the tab that the person sees.
+pub fn State.on_shell_update(
+    mut s: State, move update: shell.sessions.ServerMessage, visible_tab: str, mut cmds: ui.Cmds<Msg>
+) -> Vec<miso_code.client.contributions.HostRequest> {
+    let now = cmds.now()
+    match move update {
+        .Opened { request_id, id, .. } => {
+            let .Some(i) = s.take_open_request(request_id) else {
+                // Its tab was closed meanwhile.
+                s.requests.push(.Close(id))
+                return []
+            }
+            let orders = s.tabs[i].on_started(id)
+            return s.run_orders(s.tabs[i].id, move orders, mut cmds)
+        }
+        .Refused { request_id, reason, .. } => if s.take_open_request(request_id) is .Some(i) {
+            return s.on_failed(s.tabs[i].id, reason, mut cmds)
+        }
+        .GroupShells { ids, .. } => return s.sync_shells(ids, mut cmds)
+        .Screen { id, size, bytes, .. } => if s.index_by_shell(id) is .Some(i) {
+            let orders = s.tabs[i].on_screen(size, bytes, now)
+            return s.run_orders(s.tabs[i].id, move orders, mut cmds)
+        }
+        .Resized { id, size, .. } => if s.index_by_shell(id) is .Some(i) {
+            s.tabs[i].screen.set_size(size.cols, size.rows, now)
+        }
+        .ShellEvent { id, event, .. } => {
+            let .Some(i) = s.index_by_shell(id) else { return [] }
+            let tab = s.tabs[i].id
+            if event is .Failed(reason) { return s.on_failed(tab, reason, mut cmds) }
+            let did = s.tabs[i].on_shell_event(move event, visible_tab == tab_id(tab), now)
+            if did.should_check_foreground {
+                cmds.after(std.time.millis(FOREGROUND_CHECK_DELAY_MS), .OutputPaused(tab))
+            }
+            if did.should_close { return s.remove([tab], .Close, mut cmds) }
+            if did.has_foreground && s.closing.on_answer(tab) { return s.continue_closing(mut cmds) }
+        }
+    }
+    []
+}
+/// A shell didn't start. Its tab goes, and the person is where they were.
+priv fn State.on_failed(
+    mut s: State, tab: u64, reason: str, mut cmds: ui.Cmds<Msg>
+) -> Vec<miso_code.client.contributions.HostRequest> {
+    // Answered late: "a shell that can't start says so and leaves no tab"
+    let a = ui.Alert.new<Msg>(
+        "The terminal couldn’t open", "Miso Code couldn’t start a shell in the folder of this chat: $reason."
+    )
+    a.cancel("OK")
+    cmds.alert(move a)
+    s.remove([tab], .Failed, mut cmds)
+}
+/// The tab that this is the answer for.
+priv fn State.take_open_request(mut s: State, request_id: core.RequestId) -> Option<u64> {
+    let i = s.open_requests.find_index({ w => w.0 == request_id })?
+    let (_, tab) = s.open_requests.try_remove(i)?
+    s.index(tab)
+}
+/// These are all the shells of the chat. Others may have been closed or opened in another window.
+priv fn State.sync_shells(
+    mut s: State, ids: Vec<shell.Id>, mut cmds: ui.Cmds<Msg>
+) -> Vec<miso_code.client.contributions.HostRequest> {
+    let has_restored = std.mem.replace(mut s.has_unconfirmed_shells, false)
+    let out: Vec<miso_code.client.contributions.HostRequest> = []
+    for id in ids { if s.index_by_shell(id) is .None { out.push(.AddTab(running_terminal(id))) } }
+    let ended: Vec<u64> = []
+    for t in mut s.tabs {
+        if !(t.status is .Running(id)) || ids.contains(id) { continue }
+        ended.push(t.id)
+        // Nobody closes it again: by now its number can be that of another shell.
+        t.status = .Ended
+    }
+    if ended.is_empty() { return move out }
+    let why: Removal = if has_restored { .Restored } else { .Close }
+    for request in move s.remove(ended, why, mut cmds) { out.push(move request) }
+    out
+}
+
+// Closing
+
+/// Asks first if something else than a shell runs in one of these tabs.
+pub fn State.close_tabs(
+    mut s: State, ids: Vec<str>, mut cmds: ui.Cmds<Msg>
+) -> Vec<miso_code.client.contributions.HostRequest> {
+    let tabs: Vec<u64> = []
+    for id in ids { if s.index_of(id) is .Some(i) { tabs.push(s.tabs[i].id) } }
+    if tabs.is_empty() { return [] }
+    for id in s.closing.begin(tabs, s.tabs) { s.requests.push(.CheckProcess(id)) }
+    if s.closing.is_ready() { return s.continue_closing(mut cmds) }
+    cmds.after(std.time.millis(CLOSE_CHECK_TIMEOUT_MS), .CloseTimeout(s.closing.attempt()))
+    []
+}
+priv fn State.continue_closing(
+    mut s: State, mut cmds: ui.Cmds<Msg>
+) -> Vec<miso_code.client.contributions.HostRequest> {
+    let tabs = s.closing.tabs()
+    match s.closing.question(s.tabs, false, Msg.CloseAnyway(tabs.clone()), Msg.KeepOpen) {
+        .Some(a) => {
+            cmds.alert(move a)
+            []
+        }
+        .None => s.remove(tabs, .Close, mut cmds)
+    }
+}
+/// Why a tab goes.
+@derive(Copy, Eq) priv enum Removal {
+    Close
+    /// Its shell never started.
+    Failed
+    /// Its shell was gone when the app started.
+    Restored
+}
+/// Closes these tabs, whatever runs in them, and ends their shells.
+priv fn State.remove(
+    mut s: State, tabs: Vec<u64>, why: Removal, mut cmds: ui.Cmds<Msg>
+) -> Vec<miso_code.client.contributions.HostRequest> {
+    let continues_closing = s.closing.remove_tabs(tabs)
+    let out: Vec<miso_code.client.contributions.HostRequest> = []
+    for tab in tabs {
+        let .Some(i) = s.index(tab) else { continue }
+        if s.tabs[i].status is .Running(id) { s.requests.push(.Close(id)) }
+        let _ = s.tabs.try_remove(i)
+        let id = tab_id(tab)
+        out.push(match why {
+            .Close => .CloseTab(move id), .Failed => .CloseFailedTab(move id), .Restored => .CloseRestoredTab(move id)
+        })
+    }
+    if continues_closing { for request in move s.continue_closing(mut cmds) { out.push(move request) } }
+    out
+}
