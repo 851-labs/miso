@@ -53,10 +53,10 @@ A package in the folder of an app is for that app alone. When a second one needs
 | Random tests, and how a failure gets short | `pkg/testing/random`, and “Random steps” below |
 | What Miso Text does when it is asked to quit while it saves | `apps/text/client/quitting`, asked by `apps/text/client/ending.blood` |
 | Files that only this user can read | `pkg/fs/private` |
-| What the screens of Miso Code draw alike | `apps/code/client/chrome` |
+| What the screens of Miso Code draw alike | `apps/code/client/window/chrome` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/inspector/tabs` |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/chat/transcript`. It knows no conversation: `apps/code/client/chat/conversation` makes its rows |
-| The window as it was left, from one start to the next | `apps/code/client/flows/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/inspector/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window_file` the file |
+| The window as it was left, from one start to the next | `apps/code/client/window/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/inspector/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window/window_file` the file |
 | What is typed for a chat and not sent, from one start to the next | `apps/code/client/chat/drafts/save_state.blood` says when, and `apps/code/client/chat/saved_drafts/live` has the file |
 | The messages that wait over the composer | `apps/code/client/chat/queue`, and `apps/code/client/chat/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/chat/composer` |
@@ -87,7 +87,7 @@ A folder is a package that does one thing. Its name says what, the first line of
 | Kind | What it is | May use, of its app |
 |---|---|---|
 | Words | What two ends say to each other: ids, records, a `service` with what can be asked, and its `samples` | words |
-| Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/code/client/chrome`. It may have a service of its own with its layers | words, tools |
+| Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/code/client/window/chrome`. It may have a service of its own with its layers | words, tools |
 | Model | What is known now, and who may change it: the answers of a service, or the state that a server guards | words, tools, models |
 | Part | What a person sees and would name, such as `apps/code/client/sidebar` | words, tools, models, parts |
 | Subject | One job of a server | words, tools, models, subjects |
@@ -99,13 +99,14 @@ Packages in `pkg` are for all of them. Tests may use any package of their own ap
 1. **What must be kept is a package.** Only that seals `priv` fields, makes `deps` say what is used, and refuses circles. A folder inside a package only sorts files. It is for packages with more than 10 files, and for folders that callers name as a namespace, such as `kit.list`. The first line of its main file says what is in it.
 2. **A part never names a composition.** It is given what it needs, asks services through `needs`, and says with `Out` what others should do. To change another part it has that one in `deps` and takes it as a `mut` argument.
 3. **What is known has one owner.** The model has the answers, and nothing that a person chose. What is chosen belongs to the part with the list. Arguments are single fields of the composition, as in `s.changes.on(s.server_data, move m, mut c)`, never a method of the whole composition, which Blood refuses, and never copies. Or they are one struct such as `SidebarInput` in `apps/code/client/sidebar/state.blood`, made in the call, with a `view` of whatever is long.
-4. **A composition has the same files everywhere:** `state`, `update` with an arm for each message and what each `Out` means, `window` or `draw`, `commands`, `menus`, `settings`, `layout` for where things are, and flows. A flow goes through several parts and has a file with its name, such as `send`. More than three flows go to `flows/`. What only a flow remembers is one struct in its file, and one field of the `State`.
-5. **A file is named for what it holds.** What shows has a file for each thing on screen, with its drawing and its messages, such as `list` and `sheet`. A small package is one file with its own name.
-6. **Room:** at most 10 files side by side and 400 lines in one, without tests. More than three files of tests go to `tests/`. Only the galleries in `apps/pixelbook/sections` may have more files, one for each page.
-7. **One thing has one name on every side,** and no package in an app is called like one in `pkg`, which it would hide.
-8. **Near names are short.** In `miso_code.client` it is `changes.State`. This works for packages below, and not for those beside or above.
-9. **Tests live with what they test.** Tests of a composition see a part by what shows, or through a `pub fn` whose comment says that it is for tests.
-10. **In a server the model has the state and guards it.** A subject takes what it changes as `mut`. If the state is in a lock, it takes the `Mutex`, copies out, works without the lock, and puts back. Moving code changes no check of a sandbox.
+4. **The folders are what a person sees.** In `apps/code/client` they are the window, its sidebar, the chat, the inspector and the settings. Whoever knows the app finds the code under the same name, and everything about one of them is in its folder, however many packages that takes.
+5. **A composition has the same files everywhere:** `state`, `update` with an arm for each message and what each `Out` means, `window` or `draw`, `commands`, `menus`, `settings`, `layout` for where things are, and flows. A flow goes through several parts and has a file with its name, such as `send`. More than three flows go to `flows/` in Miso Text. In Miso Code they and these files lie with what they are about: what sends a message is in `client/chat`, and the menus are in `client/window`. What only a flow remembers is one struct in its file, and one field of the `State`.
+6. **A file is named for what it holds.** What shows has a file for each thing on screen, with its drawing and its messages, such as `list` and `sheet`. A small package is one file with its own name.
+7. **Room:** at most 10 files side by side and 400 lines in one, without tests. More than three files of tests go to `tests/`. Only the galleries in `apps/pixelbook/sections` may have more files, one for each page.
+8. **One thing has one name on every side,** and no package in an app is called like one in `pkg`, which it would hide.
+9. **Near names are short.** In `miso_code.client` it is `inspector.changes.State`. This works for packages below, and not for those beside or above.
+10. **Tests live with what they test.** Tests of a composition see a part by what shows, or through a `pub fn` whose comment says that it is for tests.
+11. **In a server the model has the state and guards it.** A subject takes what it changes as `mut`. If the state is in a lock, it takes the `Mutex`, copies out, works without the lock, and puts back. Moving code changes no check of a sandbox.
 
 **When not to cut.** A cut is right if one sentence says what the package is, its `on` takes at most three things from the composition or one struct, and the composition gets shorter by more than the glue is long. Otherwise it stays a file or a flow, and that is no fault. This beats the numbers.
 
@@ -135,12 +136,12 @@ A feature has only those that it needs. If a package in `pkg` does the work, as 
 
 **Two places join it to the window:**
 
-- `apps/APP/client/contributions` has the words between them, as plain types: what a feature lists, such as a `Command`, what it hears, such as `CommandContext`, and what it asks of the window, a `HostRequest`. It names no feature. Each app has its own, because their windows differ. A new word there is for what a feature needs and the window can’t give yet. Name it for what the window does, not for the feature.
+- `contributions`, in `apps/text/client` and in `apps/code/client/window`, has the words between them, as plain types: what a feature lists, such as a `Command`, what it hears, such as `CommandContext`, and what it asks of the window, a `HostRequest`. It names no feature. Each app has its own, because their windows differ. A new word there is for what a feature needs and the window can’t give yet. Name it for what the window does, not for the feature.
 - `features.blood`, in `apps/text/client` and in `apps/code/client/inspector`, is the list of its features, written by hand: their states, messages and commands, and who gets what. No other file of the window names one. Outside of the window, `main.blood`, `samples.blood` and the `main.blood` of the server give a feature its channel, its mock and its process.
 
-A feature uses `pkg`, and of its app only `shared` and the packages of the kind Tool, such as `client/contributions`. It never uses another feature or the window. Only a composition uses a feature. `./b style` checks both.
+A feature uses `pkg`, and of its app only `shared` and the packages of the kind Tool, such as `contributions`. It never uses another feature or the window. Only a composition uses a feature. `./b style` checks both.
 
-All features are built into their app. Nothing loads one from outside, and `client/contributions` is no interface for plugins: it changes whenever a feature here needs it to.
+All features are built into their app. Nothing loads one from outside, and `contributions` is no interface for plugins: it changes whenever a feature here needs it to.
 
 ## A part of the screen
 

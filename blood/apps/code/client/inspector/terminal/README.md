@@ -11,7 +11,7 @@ A shell goes on when the window closes, and the next start finds it by its numbe
 ## Where it meets the app
 
 - `apps/code/client/inspector/features.blood` lists it, one for each chat, with what it sends to the server and hears from it. No other file of the window names it.
-- `apps/code/client/contributions` has the words for both sides: what it lists (`TabChoice`), what it hears (`TabArea`, `TabPart`, `TabEvent`), what the next start gets of a tab (`TabContent`), and what it asks for (`HostRequest`, such as `AddTab` and `CloseTab`).
+- `apps/code/client/window/contributions` has the words for both sides: what it lists (`TabChoice`), what it hears (`TabArea`, `TabPart`, `TabEvent`), what the next start gets of a tab (`TabContent`), and what it asks for (`HostRequest`, such as `AddTab` and `CloseTab`).
 - `apps/code/window_round.blood` takes what the server says and gives it back as `FeatureNews`.
 - The window keeps the order of the tabs, which one is selected, and the keyboard. When a person closes tabs, Terminal hears of all of them at once, and asks first if a program runs in one.
 

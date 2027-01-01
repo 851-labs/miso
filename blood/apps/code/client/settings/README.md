@@ -11,7 +11,7 @@ Everything about the settings of Miso Code: which there are, what each does, and
 | Agents: a person adds any agent that speaks the Agent Client Protocol by its command, tests it, changes it and removes it | `agents` |
 | Updates: the versions of Claude Code, Codex and the others, and the buttons that update them. Also the card in a chat whose harness is too old for the model, which has the same buttons | `harness_updates` |
 
-Neither package keeps anything that the app needs without it. The server saves the agents, finds their programs and tests them, and `apps/code/server/harness/updater` looks for versions and installs them. A package here gives its rows as a `SettingsContribution` from `apps/code/client/contributions`, and the ids of its buttons and fields come back to it.
+Neither package keeps anything that the app needs without it. The server saves the agents, finds their programs and tests them, and `apps/code/server/harness/updater` looks for versions and installs them. A package here gives its rows as a `SettingsContribution` from `apps/code/client/window/contributions`, and the ids of its buttons and fields come back to it.
 
 ## Work on it
 

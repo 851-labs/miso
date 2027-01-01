@@ -9,7 +9,7 @@ It has no server of its own: `pkg/web_view` knows what a page is, and `pkg/web_v
 ## Where it meets the app
 
 - `apps/code/client/inspector/features.blood` lists it, one for each chat. No other file of the window names it.
-- `apps/code/client/contributions` has the words for both sides: what it lists (`Command`, `TabChoice`), what it hears (`CommandContext`, `TabArea`, `TabPart`), what the next start gets of a tab (`TabContent`), and what it asks for (`HostRequest`, such as `OpenTab`, `FocusTab` and `ReleaseKeyboard`).
+- `apps/code/client/window/contributions` has the words for both sides: what it lists (`Command`, `TabChoice`), what it hears (`CommandContext`, `TabArea`, `TabPart`), what the next start gets of a tab (`TabContent`), and what it asks for (`HostRequest`, such as `OpenTab`, `FocusTab` and `ReleaseKeyboard`).
 - `apps/code/live.blood` takes what WebKit is to do out of the window after each round of its loop, and gives back what WebKit says, as `FeatureNews`.
 - The window keeps the order of the tabs, which one is selected, closing them, and the keyboard. “Open in Browser Tab” in the menu of a link belongs to the conversation, which only says that a tab is wanted.
 
