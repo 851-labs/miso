@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: “Stop” in a chat with Claude Code also ended its agents that worked in the background. Now they go on, as the commands there do, and each has its own button to stop it.
+- Fixed: Claude Code ended a command in the background, such as a dev server, after half an hour. Now it may run for a week, and if you set `BASH_DEFAULT_BACKGROUND_TIMEOUT_MS` or `BASH_MAX_TIMEOUT_MS` yourself, yours counts.
+- What a subagent of Claude Code writes between its steps shows in its conversation, also while Claude Code waits for it. Before, only its steps and its last message did.
 - Very long chats with Codex go on a little faster, as Codex no longer sends the whole conversation again for each of your messages.
 - Fixed: in a chat with Codex, “Default” for the effort kept the last one that you had chosen, such as High. Now the next message goes back to what you set up in Codex, or to what the model takes by itself.
 - Fixed: if you have set `OPENCODE_PASSWORD` in your shell, OpenCode had no models in Miso Code and every message to it failed.
