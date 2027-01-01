@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: in a chat with Codex, a command that an earlier turn had left running, such as a dev server, showed up as a step of the current turn when it ended.
+- Fixed: when a turn of Codex that you had stopped ended late, it could also end your next message, and the answer to that was missing.
 - When an agent ends without an answer, so that nothing at all came back for your message, the chat says so with the version of the harness, for example “Nothing came back from Codex 0.180.0”, and offers “Retry”. Before, it looked as if it had finished.
 - A chat with OpenCode 1 says at once “Miso Code needs OpenCode 2” with what to run in a terminal, where it failed in some other way before. Once OpenCode 2 is there, your next message goes on.
 - When a model needs a newer Claude Code or Codex than you have, the chat says so instead of showing the raw error, for example “This model needs Claude Code 2.1.354 or newer”, and has an “Update” button. The card shows how the update goes, and once it is done you can send your message again with “Retry”. If there is no version that is new enough where you installed yours from, or Miso Code can’t update it, the card says why.
