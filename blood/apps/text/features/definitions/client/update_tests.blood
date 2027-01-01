@@ -1,0 +1,197 @@
+/// Lookups on their own: what they send, and what they do with each response. How that looks in the window is in
+/// `miso_text.client`.
+namespace miso_text.features.definitions.client
+
+/// A lookup in a made-up file, without a window.
+struct LookupTest {
+    definitions: State = State.new()
+    log: miso_text.features.definitions.shared.symbols.samples.CallLog =
+        miso_text.features.definitions.shared.symbols.samples.CallLog.new()
+    now: miso_text.client.contributions.WindowInfo
+    name: str = "glow"
+    texts: Vec<miso_text.client.contributions.EditorText> = []
+    /// How often the window was asked for its texts.
+    text_reads: u64 = 0
+}
+priv fn location(path: str, line: u64, col: u64) -> miso_text.client.contributions.Location {
+    miso_text.client.contributions.Location { path: path.clone(), line, col }
+}
+priv fn LookupTest.new() -> LookupTest {
+    let now = miso_text.client.contributions.WindowInfo {
+        root: "/p", icons: .Pierre, caret: .Some(location("a.rs", 3, 6)), can_use_editor: true
+    }
+    let t = LookupTest { now: move now }
+    let _ = t.update()
+    t.log.calls = []
+    t
+}
+/// What the window does after each of its messages.
+priv fn LookupTest.update(mut t: LookupTest) -> Option<miso_text.client.contributions.HostRequest> {
+    let log = std.sync.Mutex.new(
+        std.mem.replace(mut t.log, miso_text.features.definitions.shared.symbols.samples.CallLog.new())
+    )
+    let reads: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    let cmds = ui.Cmds.new<Msg>()
+    let (name, texts): (view str, view Vec<miso_text.client.contributions.EditorText>) = (t.name, t.texts)
+    let out = provide { miso_text.features.definitions.shared.symbols.samples.DefinitionsRecorder(log) } {
+        t.definitions.update(t.now, mut cmds, { =>
+            .Some(miso_text.client.contributions.CaretName { offset: 40, name: name.to_owned(), start_col: 4 })
+        }, { =>
+            reads.with { mut n => n += 1 }
+            texts.to_owned()
+        })
+    }
+    t.log = std.sync.Mutex.into_inner(move log)
+    t.text_reads += std.sync.Mutex.into_inner(move reads)
+    move out
+}
+priv fn LookupTest.send(mut t: LookupTest, move m: Msg) -> Option<miso_text.client.contributions.HostRequest> {
+    let cmds = ui.Cmds.new<Msg>()
+    let out = t.definitions.on(move m, mut cmds)
+    let later = t.update()
+    if out is .Some(_) { return move out }
+    move later
+}
+/// Asks for the name at the caret, and gives the id of the request.
+priv fn LookupTest.ask(mut t: LookupTest) -> core.RequestId {
+    t.definitions.run(.GoToDefinition)
+    let _ = t.update()
+    t.last_request()
+}
+priv fn LookupTest.last_request(t: LookupTest) -> core.RequestId {
+    if t.definitions.pending_lookup is .Some(q) { q.request_id } else { .new(0) }
+}
+priv fn LookupTest.respond(
+    mut t: LookupTest, request_id: core.RequestId, move event: miso_text.features.definitions.shared.Event
+) -> Option<miso_text.client.contributions.HostRequest> {
+    t.send(.Responses([miso_text.features.definitions.shared.Response { request_id, event: move event }]))
+}
+priv fn place(path: str, line: u32) -> miso_text.features.definitions.shared.Location {
+    miso_text.features.definitions.shared.Location {
+        path: path.clone(), span: .{ line, start: 7, end: 11 }, kind: .Function, text: "pub fn glow() {}"
+    }
+}
+priv fn found(
+    move locations: Vec<miso_text.features.definitions.shared.Location>, is_sure: bool
+) -> miso_text.features.definitions.shared.Event {
+    .Definition(miso_text.features.definitions.shared.Definition { word: "glow", locations: move locations, is_sure })
+}
+
+test "one sure definition is a jump, and several are a list with the keyboard" {
+    let t = LookupTest.new()
+    let id = t.ask()
+    assert t.log.calls == ["find a.rs 0 40"]
+    assert t.respond(id, found([place("b.rs", 6)], true)) is .Some(.JumpTo(at)) && at == location("b.rs", 6, 7)
+    assert !t.definitions.is_open() && t.definitions.anchor() is .None
+    let id = t.ask()
+    let out = t.respond(id, found([place("b.rs", 6), place("c.rs", 1)], false))
+    assert out is .Some(.Focus(at)) && at == locations_id()
+    assert t.definitions.title() == "2 definitions of “glow”" && t.definitions.locations().len() == 2
+    assert t.definitions.anchor() == .Some(
+        miso_text.client.contributions.Location { path: "a.rs", line: 3, col: 4, length: 4 }
+    )
+    // It asks for the keyboard once.
+    assert t.update() is .None
+    assert t.send(.List(.Rows(.Key { key: .Down, mods: ui.Mods {} }))) is .None
+    assert t.send(.List(.Rows(.Key { key: .Enter, mods: ui.Mods {} }))) is .Some(.JumpTo(at))
+        && at == location("c.rs", 1, 7)
+    assert !t.definitions.is_open()
+}
+test "where a name is defined, the lookup goes on to its uses" {
+    let t = LookupTest.new()
+    let id = t.ask()
+    let own = miso_text.features.definitions.shared.Definition {
+        word: "glow", locations: [place("a.rs", 3)], is_sure: true, is_definition: true
+    }
+    assert t.respond(id, .Definition(move own)) is .None
+    assert t.log.calls == ["find a.rs 0 40", "uses glow a.rs 3"]
+    let uses = t.last_request()
+    assert uses != id
+    let _ = t.respond(uses, .References { locations: [place("b.rs", 1)], omission: .Unreadable })
+    assert t.definitions.title() == "1 use of “glow”. Some files couldn’t be read."
+}
+test "a response counts only while nothing else happened" {
+    for change in 0..5 {
+        let t = LookupTest.new()
+        let id = t.ask()
+        match change {
+            0 => t.now.caret = .Some(location("a.rs", 3, 7))
+            1 => t.now.edit_count += 1
+            2 => t.now.can_use_editor = false
+            3 => t.now.root = "/other"
+            _ => id = .new(99)
+        }
+        assert t.respond(id, found([place("b.rs", 6)], true)) is .None && !t.definitions.is_open()
+    }
+}
+test "a message goes away after its time or with the caret, and a list stays" {
+    let t = LookupTest.new()
+    t.name = "nowhere"
+    let id = t.ask()
+    assert t.respond(id, found([], false)) is .None
+    assert t.definitions.title() == "No definition found for “nowhere”" && t.definitions.is_open()
+    let count = t.definitions.message_count
+    let _ = t.send(.HideMessage(count - 1))
+    assert t.definitions.is_open()
+    let _ = t.send(.HideMessage(count))
+    assert !t.definitions.is_open()
+    let id = t.ask()
+    let _ = t.respond(id, .Busy)
+    assert t.definitions.is_open()
+    // Within the name it stays.
+    t.now.caret = .Some(location("a.rs", 3, 5))
+    let _ = t.update()
+    assert t.definitions.is_open()
+    t.now.caret = .Some(location("a.rs", 4, 5))
+    let _ = t.update()
+    assert !t.definitions.is_open()
+}
+test "a slow response says so only while it is waited for" {
+    let t = LookupTest.new()
+    let id = t.ask()
+    let _ = t.send(.ShowLoading(.new(99)))
+    assert !t.definitions.is_open()
+    let _ = t.send(.ShowLoading(id))
+    assert t.definitions.title() == "Reading the project…" && t.definitions.is_open()
+    let _ = t.respond(id, .Outdated)
+    assert !t.definitions.is_open()
+    let _ = t.send(.ShowLoading(id))
+    assert !t.definitions.is_open()
+}
+test "the texts that the disk doesn't have are sent once for each version" {
+    let t = LookupTest.new()
+    t.texts = [
+        miso_text.client.contributions.EditorText { path: "a.rs", text: "one" }
+        miso_text.client.contributions.EditorText { path: "b.rs", text: "a\r\nb", is_unsaved: false }
+        miso_text.client.contributions.EditorText { path: "notes.md", text: "# One" }
+    ]
+    let _ = t.update()
+    assert t.text_reads == 0 && t.log.calls.is_empty()
+    let _ = t.ask()
+    assert t.log.calls == ["keep a.rs 1 3", "keep b.rs 2 4", "find a.rs 1 40"]
+    t.log.calls = []
+    t.texts[0].text = "three"
+    t.texts.truncate(2)
+    let _ = t.ask()
+    assert t.log.calls == ["keep a.rs 3 5", "find a.rs 3 40"]
+    t.log.calls = []
+    t.texts = []
+    let _ = t.ask()
+    assert t.log.calls == ["let go a.rs", "let go b.rs", "find a.rs 0 40"] && t.text_reads == 3
+    // Versions go on in the next project.
+    t.log.calls = []
+    t.now.root = "/other"
+    let _ = t.update()
+    t.texts = [miso_text.client.contributions.EditorText { path: "a.rs", text: "one" }]
+    let _ = t.ask()
+    assert t.log.calls == ["follow /other", "keep a.rs 4 3", "find a.rs 4 40"]
+}
+test "only names in code are looked up" {
+    let t = LookupTest.new()
+    for caret in [Option<miso_text.client.contributions.Location>.None, .Some(location("notes.md", 3, 6))] {
+        t.now.caret = caret.clone()
+        let _ = t.ask()
+    }
+    assert t.log.calls.is_empty() && t.text_reads == 0
+    assert can_look_up("a.rs") && !can_look_up("notes.md") && !can_look_up("")
+}

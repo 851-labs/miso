@@ -26,7 +26,7 @@ A package in the folder of an app is for that app alone. When a second one needs
 | How every terminal looks, and what it does with keys and the mouse | `pkg/terminal/view`. `pkg/terminal` understands what programs write |
 | The terminal of Miso Text | `apps/text/client/terminal_panel` |
 | What changed since the last commit in Miso Text | `apps/text/server/changes` asks git, `apps/text/client/document/head_text.blood` gives the text of the commit to the editor, `pkg/editor/changes.blood` has the marks, `apps/text/client/change_popover` shows the old lines, and `apps/text/client/explorer/changed_files.blood` marks the files |
-| Going to where a name comes from in Miso Text | `apps/text/client/definitions`, which asks with `apps/text/shared/definitions`. `apps/text/shared/symbols` reads the code and knows the answers |
+| Going to where a name comes from in Miso Text | `apps/text/features/definitions`, a feature with all of its parts: `client` asks and shows the popover, `client/connection` is its end of the channel, `shared` has the service, `shared/symbols` reads the code and knows the answers, and `server` follows the files |
 | Back and Forward in Miso Text | `apps/text/client/navigation_history` has the positions, and `apps/text/client/flows/navigation.blood` goes there |
 | Finding words in all files of a project in Miso Text | `apps/text/features/search`, a feature with all of its parts: `client` has the page and its commands, `client/connection` its end of the channel, `shared` the service, and `server` goes through the files. `pkg/text/find_lines.blood` finds the lines |
 | Which features Miso Text has, and what one can give the window or ask of it | `apps/text/client/features.blood` has the list, `apps/text/client/contributions` the words, and `apps/text/client/flows/feature_requests.blood` does what they ask. The pages of the sidebar are in `apps/text/client/sidebar.blood` |
@@ -135,7 +135,7 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 | `RequestBody` | What it asks for, with the arguments, as an enum | `shell.sessions.RequestBody` |
 | `RequestId`, `request_id` | The number that ties an answer to its request | `core.RequestId` |
 | `ServerMessage` | All that a server sends: answers, and what it says by itself | `miso_code.shared.conversation.ServerMessage` |
-| `Response` | What comes back when each request has an answer, and nothing else comes | `miso_text.shared.definitions.Response` |
+| `Response` | What comes back when each request has an answer, and nothing else comes | `miso_text.features.definitions.shared.Response` |
 | `Event` | One thing that happened, often inside a message | `shell.Event` |
 | `ClientEnd`, `WorkerEnd` | The two ends of the queue to a worker | `pkg/worker/channel.blood` |
 | `open_channel` | Makes both ends for one worker | `settings.files.open_channel` |
