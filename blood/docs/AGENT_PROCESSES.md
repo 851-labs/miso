@@ -36,7 +36,7 @@ step. What comes later is another turn.
 Antigravity ends all that it has running when it is told to stop, also dev servers of earlier turns. So the stop button
 says “Stop and End Background Work” while there is some, and each of its background tasks has “Stop All”.
 
-Grok speaks the same protocol, with methods of its own (`_x.ai/…`) in `harness/acp/grok.blood`. Versions 1 and 2 are two
+Grok speaks the same protocol, with methods of its own (`_x.ai/…`) in `apps/code/server/harness/acp/grok.blood`. Versions 1 and 2 are two
 programs: version 2 has a background service, tells what became of each message, and begins a turn for one that came too
 late, where version 1 drops it. A turn that Grok begins by itself ends with `turn_completed`. After each turn Grok is
 asked for the number of its last prompt (`_x.ai/rewind/points`), as a fork goes by that. Version 1 counts the turns that

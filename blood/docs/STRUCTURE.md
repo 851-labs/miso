@@ -219,7 +219,7 @@ Add it to `Symbol` and `Symbol.info` in `pkg/kit/symbols/symbol.blood`. `swift s
 
 ## Tests
 
-Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end of the file they test instead. They are in the namespace of the code they test. In `kit` itself, whose folders share one namespace, a test file has its own, named after the file: `kit.forms_tests`. They run a real `ui.Scene` and find things by key or by accessible name. `kit.testing.TestWindow` opens a page in a window that nobody sees, and clicks, types and waits in it.
+Tests sit beside the code as `*_tests.blood`. A few short ones stand at the end of the file they test instead. They are in the namespace of the code they test. In `kit` itself, whose folders share one namespace, a test file has its own, named after the file: `kit.forms_tests`. They run a real `ui.Scene` and find things by key or by accessible name. `kit.testing.TestWindow` opens a page in a window that nobody sees, and clicks, types and waits in it. Whatever scrolls has a test with its `points_without_wheel`, which tries the wheel all over an area and names the points where nothing moves.
 
 ### Live tests
 

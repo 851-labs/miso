@@ -5,18 +5,21 @@ namespace miso_code.server.harness.opencode
 fn Adapter.read_session_event(
     mut t: Adapter, what: str, event: str, data: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
 ) {
+    if what.starts_with("session.text.") || what.starts_with("session.tool.") || what == "session.step.first-token" {
+        t.retries.on_answer(mut w)
+    }
     match what {
         "session.text.delta" => if !t.stored_texts.contains(text_id(data)) {
-            w.add_event(.Delta { id: text_id(data), more: miso_code.server.harness.io.text_at(data, "delta") })
+            t.retries.add_text(text_id(data), miso_code.server.harness.io.text_at(data, "delta"), false, mut w)
         }
         "session.text.ended" => {
-            w.add_event(.Text { id: text_id(data), text: miso_code.server.harness.io.text_at(data, "text") })
+            t.retries.add_text(text_id(data), miso_code.server.harness.io.text_at(data, "text"), true, mut w)
         }
         "session.text.stored" => {
             let text = miso_code.server.harness.io.text_at(data, "text")
             if text.is_empty() { return }
             t.stored_texts.push(text_id(data))
-            w.add_event(.Text { id: text_id(data), text })
+            t.retries.add_text(text_id(data), text, true, mut w)
         }
         "session.tool.input.started" => t.announced_tools.push((
             miso_code.server.harness.io.text_at(data, "id"), miso_code.server.harness.io.text_at(data, "name")
@@ -26,6 +29,7 @@ fn Adapter.read_session_event(
             let i = t.announced_tools.find_index({ c => c.0 == id }) ?? return
             let (_, name) = t.announced_tools.try_remove(i) ?? return
             let .Some(input) = data.get("input") else { return }
+            t.retries.on_call()
             let call = started_call(name, input, t.folder)
             w.add_tool_call(id, call)
             t.forget_script_calls(id)
@@ -48,10 +52,8 @@ fn Adapter.read_session_event(
         }
         "session.compaction.ended" => w.add_event(.Compaction { id: t.compaction_id.clone(), now: .Completed })
         "session.compaction.failed" => w.add_event(.Compaction { id: t.compaction_id.clone(), now: .Dismissed })
-        "session.retry.scheduled" => {
-            let reason = miso_code.server.harness.io.text_at(data, "error/message")
-            w.add_event(.Status("${miso_code.server.harness.io.or_else(reason, "That didn’t work.")} Trying again."))
-        }
+        "session.step.failed" => t.retries.on_failed_step(data)
+        "session.retry.scheduled" => t.retries.on_retry(data, mut w)
         "session.execution.started" => {
             w.begins_turn = true
             if t.progress is .Queued { t.progress = .Started }
@@ -92,7 +94,8 @@ priv fn tool_kind(name: str, input: std.json.DocNode, folder: str) -> miso_code.
         "read" => if miso_code.shared.conversation.is_image_path(path) {
             miso_code.server.harness.io.image_kind(path, 0, 0)
         } else { .Read(path) }
-        "edit" | "write" | "patch" => .Edit(path)
+        "edit" | "write" => .Edit(path)
+        "patch" => .Edit(absolute_path(patched_path(miso_code.server.harness.io.text_at(input, "patchText")), folder))
         "shell" => .Command(miso_code.server.harness.io.text_at(input, "command"))
         "glob" | "grep" => .SearchFiles(miso_code.server.harness.io.text_at(input, "pattern"))
         "websearch" => .SearchWeb(miso_code.server.harness.io.text_at(input, "query"))
@@ -129,7 +132,7 @@ priv fn question_text(input: std.json.DocNode) -> str {
     }
     std.text.join(out, "\n")
 }
-priv fn absolute_path(path: str, folder: str) -> str {
+fn absolute_path(path: str, folder: str) -> str {
     if path.is_empty() || path.starts_with("/") { path.clone() } else { "$folder/$path" }
 }
 
@@ -162,35 +165,6 @@ priv fn Adapter.read_tool_result(
 /// Whether the output of a call is nothing to read.
 fn is_plain_call(call: miso_code.shared.conversation.ToolCall) -> bool {
     call.kind.line_kind() is .Read | .Images | .Edit
-}
-/// Each file that a call changed. False if it names none.
-priv fn add_file_edits(
-    data: std.json.DocNode, id: str, folder: str, mut w: miso_code.server.harness.io.HarnessOutput
-) -> bool {
-    let files = changed_files(data, folder)
-    for i in 0..files.len() {
-        let kind: miso_code.shared.conversation.ToolKind = .Edit(files[i].0.clone())
-        let edit = files[i].1
-        let sub_id = miso_code.server.harness.io.sub_call_id(id, i)
-        w.add_tool_call(sub_id, miso_code.shared.conversation.ToolCall { kind, edit })
-    }
-    !files.is_empty()
-}
-/// The files in the metadata of a call, with what became of them.
-fn changed_files(data: std.json.DocNode, folder: str) -> Vec<(str, miso_code.shared.conversation.EditResult)> {
-    let .Some(metadata) = data.get("metadata") else { return [] }
-    let .Some(files) = metadata.get("files") else { return [] }
-    let out: Vec<(str, miso_code.shared.conversation.EditResult)> = []
-    let all = files.elems()
-    while all.next(files) is .Some(file) {
-        let edit = miso_code.shared.conversation.EditResult {
-            is_new_file: miso_code.server.harness.io.text_at(file, "status") == "added"
-            added_lines: miso_code.server.harness.io.number_at(file, "additions")
-            removed_lines: miso_code.server.harness.io.number_at(file, "deletions")
-        }
-        out.push((absolute_path(miso_code.server.harness.io.text_at(file, "file"), folder), edit))
-    }
-    out
 }
 fn tool_output(data: std.json.DocNode) -> str {
     let .Some(content) = data.get("content") else { return "" }
