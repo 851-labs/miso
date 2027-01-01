@@ -1,0 +1,1 @@
+- The buttons for the previous and the next image and for closing an opened image are larger, and their chevrons look centered.
