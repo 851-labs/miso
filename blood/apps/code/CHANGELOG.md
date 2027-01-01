@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: with an ACP agent that you added, a question could be missing in the chat, and a plan could be taken for one of Grok, when its tools had the same names as those of Grok or Antigravity. Now what only these two mean by a name counts only for them.
 - Fixed: “Wrap Code” in the settings did nothing once you opened a chat. Now long lines of code break in every chat while it is on.
 - Claude Code, OpenCode, Antigravity, Grok and any ACP agent can ask you something and wait for it: the chat shows the question with what each answer means, and the answers as buttons, or as checkboxes where you can pick several. Write in the message box to answer in your own words. Several questions come one after the other. While a chat waits for you, the line under it says so, and the sidebar has a sign beside its name. A plan waits in the same way until you choose “Go Ahead” or write what should change. Before, Claude Code and Grok had no way to ask in Miso Code, OpenCode was told that nobody can answer, and a plan of Grok began by itself.
 - Fixed: when you moved a message that waits for the agent, with the pointer, the keyboard or its menu, it could jump over one that was already on its way to the agent, and that one then showed at another place. Now a message only moves among those that wait beside it, and “Send Now” puts it after what is on its way.
