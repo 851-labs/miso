@@ -162,6 +162,10 @@ itself. Its password is only in memory, and it says each event once. So a turn o
 Code's server, and neither does its work in the background. While there is any of that, the server doesn't make room for
 a newer one.
 
+Its events can break off while it works, for example when somebody listens too slowly. Then `event_stream.blood` connects
+again every 250 ms, and reads what came in between from the messages of the session. Only when the program has ended, or
+says nothing for 30 seconds, the turn fails.
+
 ## Stop
 
 Stop ends the turn, and not the program: Claude Code gets `interrupt`, Codex `turn/interrupt`, OpenCode its own. One that
