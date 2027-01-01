@@ -1,0 +1,1 @@
+- The plus and the arrow of the message box, and the arrow that jumps to the latest message, are bolder.
