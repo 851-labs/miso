@@ -1,43 +1,30 @@
 # Changelog of Miso Text
 
-## Unreleased
+## 0.5.0 · 2026-12-31
 
-- Fixed: when you opened a result of Find in Project while Go to Definition was still looking for a name, the definition could open over the result, or that of another name. Now you stay at the result.
-- The tabs over the sidebar have names beside their symbols: “Files” and “Search”. When the sidebar is too narrow for both, they scroll, and fade out into what is behind them with an arrow where they go on. A sidebar at the left no longer gets narrower than it is at first, so that a whole name fits beside the buttons of the window.
-- Fixed: when many files were open, a gap stayed between their tabs in the title bar and the sidebar. Now the tabs reach as close to the sidebar, or to its button while it is closed, as to Back and Forward at the other end. Over and under them the title bar still moves the window.
-- Fixed: at the end of a file or of the files in the sidebar, the scroll bar went into the round corner of the window, which cut it off. Now it stops just before it, as in other Mac apps. In the sidebar of the settings its thumb goes all the way down at the end.
-- Fixed: the tabs in the title bar didn’t scroll while the pointer was on the line between two tabs or in the gap around it. Now they scroll wherever the pointer is over them, and so does the sidebar right at its edge, and the text over its scrollers in both directions.
-- The sidebar turns around smoothly when you open or close it again on the way. The line at its edge moves out of the window with it.
-- The number of matches in the find bar keeps its place while you go from one to the next, because all digits are equally wide.
-- In context menus, a shortcut of several presses, such as ⌘K ⌘S, is gray at the right edge like all others, and no longer right behind the name.
-- Fixed: an image could turn empty for a moment when you zoomed in or made the window much larger. Now it stays there until it is sharper.
-- The menu of the first folder in the path over a file opens exactly where macOS opens the menu of a button, and over it when there is no room below.
+- The tabs over the sidebar have names beside their symbols: “Files” and “Search”. When the sidebar is too narrow for both, they scroll and fade out where they go on. A sidebar at the left no longer gets narrower than it is at first.
+- The sidebar turns around smoothly when you open or close it again on the way, and the line at its edge moves out of the window with it.
+- In the sidebar, the row for the name of a new file or folder opens between the others and closes again if you give it up. Once you press Return, it glides to its place among the other files.
+- The menus of the path over a file look exactly like the Mac’s own, open exactly where macOS opens the menu of a button, and close faster.
+- The glass of buttons, bars and panels has a brighter edge of light, as the glass of macOS does. In a window that isn’t active it is flat, without that light and without a shadow.
+- The round buttons “Match Case” and “Match Whole Word” in the find bar and in the search of the sidebar are larger and easier to hit. The number of matches keeps its place while you go from one to the next.
+- The row to replace in the find bar opens and closes smoothly. The panel that finds files and commands grows and shrinks with what the search finds, and fades out when it closes.
+- In the settings, rows make room and close up smoothly: when you add or remove a shortcut, when a file has a problem, and when the text under a setting changes its length. When you remove a project from the recent ones in an empty window, the others close the gap in the same way.
+- The buttons in the title bar, and those for a shortcut in the settings, light up or show the moment the pointer comes to them, and no longer linger when it leaves.
+- In context menus, a shortcut of several presses, such as ⌘K ⌘S, is gray at the right edge like all others.
 - VoiceOver says “Expand” and “Collapse” for the arrows of folders in the sidebar.
-- In a window that isn’t active, glass is flat, as in macOS: the light along its edges and its shadow are gone.
-- When you remove a project from the recent ones in an empty window, it fades while the others close the gap, and what is around the list glides along. The note about a folder that couldn’t be opened makes room for itself smoothly too.
-- In “Keyboard Shortcuts”, the rows below make way smoothly for a shortcut that you add, which shows once there is room for it, and one that you remove closes up. While you search, the panel around the rows follows what is found.
-- The menus of the path over a file look exactly like the Mac’s own: names, icons, check marks, arrows, lines and shortcuts are in the same places, in the same grays, and the shadow is as strong.
-- The glass of buttons, bars and panels has a brighter edge of light, as the glass of macOS does, and large glass takes in the colors around it as far as its size says.
-- When you scroll the tabs over the sidebar, the fade and the arrow at an end come and go with the scrolling, and not in one step.
-- Fixed: when something new came into a window that had been still, such as an answer or a changed file, what should have glided to its new place jumped there at once.
-- Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles. Now they are whole.
-- The row to replace in the find bar opens and closes smoothly, with its arrow turning along.
-- Fixed: where the tabs in the title bar went on past an end, a darker rectangle lay over them and stuck out of the round ends. Now the tabs themselves fade out there.
-- “Match Case” and “Match Whole Word” fade in and out when you turn them on or off, in the find bar and in the search of the sidebar.
-- The round buttons “Match Case” and “Match Whole Word” in the find bar and in the search of the sidebar are larger, the same size as the arrows of the find bar, and easier to hit.
-- In the sidebar, the row for the name of a new file or folder opens between the others and closes again if you give it up. Once you press Return, it glides to its place among the other files. What is wrong with a name fades in and out, and so does the spinner of a folder that takes long to read.
-- The red edge around a name that a file can’t have fades in and out while you rename it.
-- The panel that finds files and commands fades out when it closes, and grows and shrinks smoothly with what the search finds.
-- In the settings, the rows make room smoothly when a file has a problem and close up when it is solved, as they do when the text under a setting gets longer or shorter.
-- The box in the settings that says what is wrong with a file keeps its round corners and its edge while it opens and closes.
 - Fixed: Miso Text could quit unexpectedly when Git answered which files changed.
-- The menus of the path over a file close faster, and so do the panels with a change or with several definitions.
-- The buttons in the title bar light up the moment the pointer is on them, and go dark the moment it leaves.
+- Fixed: showing the branch of a project could contact its remote when commits were missing, with an SSH command that the repository itself names. Now only a pull does that.
+- Fixed: when you opened a result of Find in Project while Go to Definition was still looking for a name, the definition could open over the result. Now you stay at the result.
+- Fixed: when a search of the project ended with an error while files changed, it could start again by itself and end the same way. Now it waits until you press Return.
 - Fixed: when you clicked a file in the sidebar while it still scrolled to the row for a new name, the file below it was selected and nothing opened.
 - Fixed: a double-click, or Option with an arrow or Delete, took words of Arabic, Hebrew, Hindi and other languages together with the punctuation between them, and signs such as ™ and № with the word beside them. Now they end where the word does, as in other Mac apps.
-- Fixed: showing the branch of a project could contact its remote when commits were missing, with an SSH command that the repository itself names. Now only a pull does that.
-- In the settings, the plus and the round button that clears a shortcut are there the moment the pointer or the keyboard comes to the row, and gone the moment it leaves.
-- Fixed: when a search of the project ended with an error while files changed, it could start again by itself and end the same way. Now it waits until you press Return.
+- Fixed: when many files were open, a gap stayed between their tabs and the sidebar, and a darker rectangle lay over the tabs where they went on past an end. Now they reach up to the sidebar and fade out themselves.
+- Fixed: the tabs in the title bar didn’t scroll while the pointer was between two of them or in the gap around them. Now everything scrolls wherever the pointer is over it, also right at the edge of the sidebar.
+- Fixed: at the end of a file or of the files in the sidebar, the round corner of the window cut off the scroll bar. Now it stops just before it.
+- Fixed: an image could turn empty for a moment when you zoomed in or made the window much larger. Now it stays there until it is sharper.
+- Fixed: letters that hang below the line, such as g, p and y, lost their lowest edge in many small labels and titles.
+- Fixed: when something new came into a window that had been still, such as a changed file, what should have glided to its new place jumped there at once.
 
 ## 0.4.0 · 2026-12-31
 
