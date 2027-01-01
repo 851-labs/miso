@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: a message that you sent to OpenCode right after you stopped it could end at once as interrupted.
 - Fixed: if you have set `OPENCODE_PASSWORD` in your shell, OpenCode had no models in Miso Code and every message to it failed.
 - Fixed: in a chat with Codex, a command that an earlier turn had left running, such as a dev server, showed up as a step of the current turn when it ended.
 - Fixed: when a turn of Codex that you had stopped ended late, it could also end your next message, and the answer to that was missing.
