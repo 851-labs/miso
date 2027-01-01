@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: the scroll bar of the sidebar stopped a little above the bottom when the chats were scrolled to their end. Now its thumb goes all the way down, also in the sidebar of the settings, and it stays under the pointer while you drag it. Where a list or code ends at a round corner of the window, the thumb stops just before it instead of being cut off.
+- While the inspector is open, the scroll bar of the chat reaches the bottom too.
 - Fixed: several things with Claude Code. A message that one of your hooks blocks no longer leaves the chat working forever, and the chat says what the hook said. After Stop, a message that Claude hadn't read simply waits again. An update of Miso Code no longer changes the effort that you set up for Claude Code yourself, and a slow start no longer drops the effort or speed that you chose.
 - Skills of Claude Code that run as a subagent now show like one, with everything that they do.
 - Fixed: when a subagent of Codex or OpenCode asked for permission while it worked in the background and no turn ran, it waited for an answer that never came. Now it gets it at once, as during a turn.
