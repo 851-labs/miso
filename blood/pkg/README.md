@@ -11,14 +11,14 @@ Start with the change you want to make. For a list of packages with their own de
 | Mark a changed line | [diff.compare](diff/compare/) finds changes. [editor](editor/changes.blood) puts marks beside lines. [diff](diff/) shows a patch and lets the reader pick lines. |
 | Interpret a link or media type | [text_rules](text_rules/) handles links and media. [fs.paths](fs/paths/) works on the spelling of paths without opening files. |
 | Find, copy or watch files | [fs.names](fs/names/) ranks names. [fs.disk](fs/disk/) does the work on disk. [fs.clipboard](fs/clipboard/) describes a clipboard operation. [fs.private](fs/private/) protects the app’s own files. |
-| Read a repository | [safe_git](safe_git/) owns the rules for invoking Git. The app decides what to do with the result. |
+| Read a repository | [git](git/) owns the rules for invoking Git. The app decides what to do with the result. |
 
 ## Windows and controls
 
 | Change | Start here |
 | --- | --- |
 | Draw a control or choose its color | [Kit](kit/README.md) links controls to their tests and examples. For a glyph use [icons](icons/), for a plot use [charts](charts/). |
-| Add a preference | Each app owns its catalog. The [settings](settings/) model stores choices, [appearance](settings/appearance/) defines the shared ones, [files](settings/files/) handles persistence and [rows](settings/rows/) and [window](settings/window/) draw the controls. |
+| Add a preference | Each app owns its catalog. The [settings](settings/) model stores choices, [appearance](settings/appearance/) defines the shared ones, [files](settings/files/) handles persistence and the [window](settings/window/) draws the pages, [rows](settings/window/rows.blood) and [icons](settings/window/page_icons.blood). |
 | Embed a web page or play a video | [web_view](web_view/) and [video](video/) describe what a window shows. Their `live` children connect to macOS from the window loop. |
 | Tell the user about a new release | [updates](updates/) defines the service. Its [notice](updates/notice/) draws the prompt. |
 | Inspect a running app | [dev_tools](dev_tools/) provides the frame display, pictures and scripted input. Repository commands live in [tools](../tools/). |
