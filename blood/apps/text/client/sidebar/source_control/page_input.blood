@@ -1,0 +1,115 @@
+/// What a person does on the page.
+namespace miso_text.client.sidebar.source_control
+
+/// With `vim` its keys move through the rows.
+pub fn State.on(
+    mut s: State, vim: bool, move m: Msg, mut cmds: ui.Cmds<Msg>
+) -> Option<miso_text.client.window.contributions.HostRequest> {
+    match move m {
+        .Tree(.Rows(.Type(text))) if vim => {
+            let out: Option<miso_text.client.window.contributions.HostRequest> = .None
+            for step in s.page.vim_keys.press(text) {
+                if s.page.move_by(step, mut cmds) is .Some(o) { out = .Some(move o) }
+            }
+            return move out
+        }
+        .Tree(m) => return s.page.on_tree(move m, mut cmds)
+        .PauseEnded => s.page.has_timer = false
+        .ShowProgress(t) => if s.page.request_id == .Some(t) { s.page.shows_progress = true }
+        .OpenChanges(row) => return s.page.open_changes(row, true)
+        .OpenFile(path) => return .Some(.ShowFile { path, pin: true })
+        .ShowInExplorer(path) => return .Some(.ShowInExplorer(path))
+        .CopyText(text) => cmds.copy_text(text)
+        .SetOpen { section, is_open } => s.page.tree.set_open(section, is_open, cmds.now())
+        .Leave => return .Some(.FocusEditor)
+    }
+    .None
+}
+priv fn ChangesPage.move_by(
+    mut page: ChangesPage, step: miso_text.client.sidebar.list_keys.ListMove, mut cmds: ui.Cmds<Msg>
+) -> Option<miso_text.client.window.contributions.HostRequest> {
+    let chosen = page.tree.selected_ids()
+    let is_file = !chosen.is_empty() && !page.tree.is_folder(chosen[0])
+    let keys: Vec<ui.KeyIn> = match step {
+        .Search => return .None
+        .Expand | .Open if is_file => return page.open_changes(chosen[0], true)
+        .Open => if chosen.is_empty() { [] } else if page.tree.is_open(chosen[0]) { [.Left] } else { [.Right] }
+        .Down(_) | .Up(_) | .First | .Last | .Row(_) | .Collapse | .Expand => step.arrow_keys()
+    }
+    for key in keys {
+        let before = page.tree.selected_ids()
+        let _ = page.on_tree(.Rows(.Key { key, mods: ui.Mods {} }), mut cmds)
+        // The end of the list is there.
+        if key is .Down | .Up && page.tree.selected_ids() == before { break }
+    }
+    .None
+}
+priv fn ChangesPage.on_tree(
+    mut page: ChangesPage, move m: kit.tree.Msg, mut cmds: ui.Cmds<Msg>
+) -> Option<miso_text.client.window.contributions.HostRequest> {
+    let is_return = m is .Rows(.Key { key: .Enter, .. })
+    let out = cmds.scope({ (move m: kit.tree.Msg) -> Msg => .Tree(move m) }) { mut c => page.tree.on(move m, mut c) }
+    match move out {
+        .Some(.Opened { id, is_permanent }) => page.open_changes(id, is_permanent || is_return)
+        .Some(.Menu(id)) => {
+            if id is .Some(row) { page.show_menu(row, mut cmds) }
+            .None
+        }
+        // The sections are filled already, and none of the rest can be done here.
+        .Some(.SelectionChanged | .Load(_) | .Renamed { .. } | .Created { .. } | .Remove | .Drag(_) | .Dropped { .. })
+        | .None => .None
+    }
+}
+/// Shows what changed in the file of a row. Without `pin` it is a preview, from a click that only chooses a file that
+/// has none.
+priv fn ChangesPage.open_changes(
+    page: ChangesPage, row: str, pin: bool
+) -> Option<miso_text.client.window.contributions.HostRequest> {
+    let (section, path) = file_of_row(row)?
+    if page.file(path)?.has_invalid_name {
+        if !pin { return .None }
+        return .Some(.ReportFailure {
+            title: "“${fs.paths.file_name(path)}” can’t be opened", text: "Its name isn’t valid UTF-8."
+        })
+    }
+    .Some(.ShowChanges { path, side: if section is .Staged { .Staged } else { .Unstaged }, pin })
+}
+
+/// The menu of a row. If it is one of several that are selected, it is about all of them.
+priv fn ChangesPage.show_menu(page: ChangesPage, row: str, mut cmds: ui.Cmds<Msg>) {
+    let m = ui.Menu.new<Msg>()
+    let .Some((_, path)) = file_of_row(row) else {
+        let is_open = page.tree.is_open(row)
+        m.item(if is_open { "Collapse" } else { "Expand" }, .SetOpen { section: row.clone(), is_open: !is_open })
+        return cmds.context_menu(move m)
+    }
+    let chosen = page.tree.selected_ids()
+    let paths = if chosen.contains(row) { page.paths_to_copy(chosen) } else { page.paths_to_copy([row.clone()]) }
+    let is_single = !chosen.contains(row) || chosen.len() == 1
+    if is_single {
+        let file = page.file(path)
+        let can_open = file is .Some(f) && can_open_file(f)
+        m.item("Open Changes", .OpenChanges(row.clone()))
+        m.enabled(file is .Some(f) && !f.has_invalid_name)
+        m.item("Open File", .OpenFile(path.clone()))
+        m.enabled(can_open)
+        m.item("Reveal in Files", .ShowInExplorer(path.clone()))
+        m.enabled(can_open)
+        m.line()
+    }
+    let full = [full_path(page.root, p) for p in paths]
+    m.item(if is_single { "Copy Path" } else { "Copy Paths" }, .CopyText(std.text.join(full, "\n")))
+    m.enabled(!paths.is_empty())
+    m.item(if is_single { "Copy Relative Path" } else { "Copy Relative Paths" }, .CopyText(std.text.join(paths, "\n")))
+    m.enabled(!paths.is_empty())
+    cmds.context_menu(move m)
+}
+/// The paths of these rows, each once. A name that isn't UTF-8 has none that could be used elsewhere.
+fn ChangesPage.paths_to_copy(page: ChangesPage, rows: [str]) -> Vec<str> {
+    let (seen, out): (Set<str>, Vec<str>) = (Set.new(), [])
+    for f in page.files { if f.has_invalid_name { let _ = seen.insert(f.path.clone()) } }
+    for row in rows {
+        if file_of_row(row) is .Some((_, path)) && seen.insert(path.clone()) { out.push(path) }
+    }
+    out
+}
