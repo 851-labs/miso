@@ -1,0 +1,1 @@
+- Fixed a waiting message appearing twice in the message box when a late reply arrived after a disconnect.

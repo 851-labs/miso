@@ -125,7 +125,10 @@ priv fn restart_program<
             .Err(error) => {
                 quick_restarts += 1
                 if std.tasks.scope_cancelled() { return .None }
-                while jobs.try_next() is .Some(job) { unsent.push(move job) }
+                // A producer can refill the queue while we drain it. Give this failed attempt a finite batch.
+                while unsent.len() < worker.MAX_QUEUED_JOBS && jobs.try_next() is .Some(job) {
+                    unsent.push(move job)
+                }
                 let reason: RequestError = if error is .VersionMismatch { .. } {
                     .VersionMismatch
                 } else { .Disconnected }
@@ -174,7 +177,7 @@ priv fn send_jobs<
 ) needs { std.sys.Net, worker.Wake } {
     let out = std.bytes.Bytes.new()
     for job in ahead { write_job(mut out, job, jobs, state) }
-    loop {
+    while !std.tasks.scope_cancelled() {
         if !out.is_empty() {
             // Whoever reads sees the end of the connection too, and `reconnect` knows what was in this.
             if (try std.sys.Net.send(fd, out)) is .Err(_) { return }
@@ -182,8 +185,12 @@ priv fn send_jobs<
         }
         let .Some(job) = jobs.next() else { break }
         write_job(mut out, job, jobs, state)
-        // What waits already goes with it.
-        while out.len() < MAX_FRAME_BYTES && jobs.try_next() is .Some(more) { write_job(mut out, more, jobs, state) }
+        // A rejected message adds no bytes. Bound the work even when every job is too large.
+        for _ in 1..worker.MAX_QUEUED_JOBS {
+            if out.len() >= MAX_FRAME_BYTES || std.tasks.scope_cancelled() { break }
+            let .Some(more) = jobs.try_next() else { break }
+            write_job(mut out, more, jobs, state)
+        }
     }
     if std.tasks.scope_cancelled() { return }
     state.with { mut s => s.state.is_app_done = true }

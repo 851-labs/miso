@@ -1,0 +1,1 @@
+- Restart to Update keeps the verified update available if a newer download fails.

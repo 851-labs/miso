@@ -1,0 +1,1 @@
+- In Vim mode, Back and Forward now stay put if the requested jump count exceeds the available stops after an edit.
