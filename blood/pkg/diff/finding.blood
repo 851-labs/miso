@@ -1,0 +1,192 @@
+/// The bar that finds words in old and new lines, also in those that are folded. Keep one beside each `State`, which it
+/// searches and moves, as `editor.FindSession` does for an editor.
+///
+/// ```blood
+/// find.start(mut changes)                  // Command-F, and then `kit.find_bar_over_focus_id` takes the keyboard
+/// match find.on(mut changes, move m, now)  // what the bar says
+/// find.step(mut changes, back, now)        // Command-G
+/// find.draw(mut v, "over", changes, r, p)  // in a scope of `kit.FindMsg`, over what shows of the lines
+/// ```
+namespace diff
+
+/// More matches than this aren't shown or counted.
+priv const MAX_MATCHES: u64 = 20_000
+
+/// Bytes `from..to` of a line, in the order of the files.
+@derive(Copy, Eq) struct LineMatch { file: u64, line: u64, from: u64, to: u64 }
+fn LineMatch.start(m: LineMatch) -> TextPosition { TextPosition { file: m.file, line: m.line, offset: m.from } }
+fn LineMatch.end(m: LineMatch) -> TextPosition { TextPosition { offset: m.to, ..m.start() } }
+struct Search { query: text.Query, matches: Vec<LineMatch> }
+
+/// Marks what `query` finds, until it is `.None`. Other files are searched as they come.
+fn State.find(mut s: State, move query: Option<text.Query>) {
+    let .Some(query) = move query else {
+        s.search = .None
+        return
+    }
+    if s.search is .Some(old) && old.query == query { return }
+    let finder = text.Finder.new(query)
+    let found: Vec<LineMatch> = []
+    for file in 0..s.files.len() {
+        let lines = s.files[file].file.lines
+        for line in 0..lines.len() {
+            if found.len() >= MAX_MATCHES { break }
+            for m in finder.find(lines[line].text, MAX_MATCHES - found.len()) {
+                found.push(LineMatch { file, line, from: m.lo, to: m.hi })
+            }
+        }
+    }
+    s.search = .Some(Search { query: move query, matches: move found })
+}
+fn State.find_again(mut s: State) {
+    let .Some(old) = move std.mem.replace(mut s.search, .None) else { return }
+    s.find(.Some(old.query))
+}
+/// Which match is selected, counted from 0, and how many there are.
+fn State.matches(s: State) -> (Option<u64>, u64) {
+    let .Some(found) = s.search else { return (.None, 0) }
+    let count = found.matches.len()
+    let .Some(m) = s.text_selection else { return (.None, count) }
+    let (from, to) = m.ends()
+    let i = first_match(found.matches, from)
+    let is_selected = i < count && found.matches[i].start() == from && found.matches[i].end() == to
+    (if is_selected { .Some(i) } else { .None }, count)
+}
+/// The first match that starts at `at` or later.
+priv fn first_match(matches: Vec<LineMatch>, at: TextPosition) -> u64 {
+    std.slice.partition_point(matches, { m => m.start().before(at) })
+}
+/// Selects the next match after the selection, or after the top of what shows, or the one before. It goes around at the
+/// ends. `covered` is how much at the top is behind the bar.
+fn State.find_next(mut s: State, back: bool, covered: f32, now: u64) {
+    let .Some(found) = s.search else { return }
+    let n = found.matches.len()
+    if n == 0 { return }
+    let (from, to) = match s.text_selection { .Some(m) => m.ends(), .None => (s.top_position(), s.top_position()) }
+    let i = if back { (first_match(found.matches, from) + n - 1) % n } else { first_match(found.matches, to) % n }
+    s.select_match(found.matches[i], covered, now)
+}
+/// The first line at the top of what shows, also in a fold.
+priv fn State.top_position(s: State) -> TextPosition {
+    if s.rows.is_empty() { return TextPosition { file: 0, line: 0, offset: 0 } }
+    for i in s.anchor(s.scroll_y.target())..s.rows.len() {
+        let file = s.rows[i].file.to_u64()
+        if s.rows[i].kind is .Fold(k) {
+            return TextPosition { file, line: s.files[file].folds[k.to_u64()].from, offset: 0 }
+        }
+        if s.rows[i].line() is .Some(line) { return TextPosition { file, line, offset: 0 } }
+    }
+    TextPosition { file: s.files.len(), line: 0, offset: 0 }
+}
+/// Selects it and brings it into sight. A file or a fold that it is in opens.
+priv fn State.select_match(mut s: State, m: LineMatch, covered: f32, now: u64) {
+    s.end_motions()
+    s.set_open(m.file, true)
+    if s.files[m.file].folds.any({ f => f.from <= m.line && m.line < f.to }) {
+        let (first, last) = (m.line.saturating_sub(CONTEXT_LINES), m.line + CONTEXT_LINES)
+        s.files[m.file].folds = folds_without(s.files[m.file].folds, { i => i >= first && i <= last })
+        s.rebuild_rows()
+    }
+    let is_removed = s.files[m.file].file.lines[m.line].change is .Removed
+    let side: Side = if s.options.layout is .Unified { .Both } else if is_removed { .Old } else { .New }
+    s.line_selection = .None
+    s.press = .None
+    s.text_selection = .Some(TextSelection { side, anchor: m.start(), head: m.end() })
+    let row = s.row_of(LinePosition { file: m.file, line: m.line, side }) ?? return
+    let words = s.files[m.file].file.lines[m.line].text
+    let (part, from, to) = s.measured(m.file, m.line) { l =>
+        let (a, b) = (l.column(words, l.mark_before(m.from), m.from), l.column(words, l.mark_before(m.to), m.to))
+        (l.rows.row_of(m.from, false), a, b)
+    }
+    let top = s.heights.top(row) + part.to_f32() * LINE_HEIGHT
+    let head = if s.options.headers is .Shown { HEADER_HEIGHT } else { 0.0 }
+    // With a line before and after it.
+    s.scroll_y.reveal(std.num.max(top - head - covered - LINE_HEIGHT, 0.0), top + LINE_HEIGHT * 2.0, now)
+    if s.options.wrap is .Off {
+        // From the start of the line if all of it shows from there.
+        let end = to.to_f32() * s.frame.letter + PAD_END
+        let start = if end <= s.scroll_x.viewport_len { 0.0 } else { from.to_f32() * s.frame.letter }
+        s.scroll_x.reveal(start, end, now)
+    }
+}
+/// The matches on a row, in the box of its column. The selected one stands out on the side where it is.
+fn State.paint_matches(s: State, mut v: ui.View<Msg>, p: kit.Palette, r: VisibleRow, across: f32, y: f32) {
+    let .Some(found) = s.search else { return }
+    let here = TextPosition { file: r.file, line: r.line, offset: r.run.lo }
+    let i = first_match(found.matches, here)
+    // One that started on the row before can reach into this one.
+    if i > 0 && here.before(found.matches[i - 1].end()) { i -= 1 }
+    while i < found.matches.len() && found.matches[i].start().before(TextPosition { offset: r.run.hi, ..here }) {
+        let m = found.matches[i]
+        let is_selected = s.text_selection is .Some(q) && q.side == r.pane.side && q.ends() == (m.start(), m.end())
+        let x = r.run.x_of(std.num.max(m.from, r.run.lo))
+        let w = r.run.x_of(std.num.min(m.to, r.run.hi)) - x
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(x - across, y, w, LINE_HEIGHT)
+            fill: p.find_highlight.scale_alpha(0.35)
+            border_color: p.find_highlight, border_w: if is_selected { 1.5 } else { 0.0 }
+            radius: p.clamped_radius(3.0)
+        })
+        i += 1
+    }
+}
+
+pub struct FindSession {
+    priv bar: kit.FindState = kit.FindState.new()
+    priv is_open: bool = false
+}
+/// What the owner has to do. After `Closed` the lines take the keyboard.
+@derive(Copy, Eq, Show) pub enum FindOut { Nothing, Closed }
+
+pub fn FindSession.new() -> FindSession { FindSession {} }
+pub fn FindSession.is_open(f: FindSession) -> bool { f.is_open }
+/// Opens the bar, with what is selected or else with what was looked for last.
+pub fn FindSession.start(mut f: FindSession, mut s: State) {
+    let words = if s.text_selection is .Some(_) { s.selected() } else { "" }
+    // More than a line is what to look in, not what to look for.
+    f.bar.start(if words.contains("\n") { "" } else { words }, false)
+    f.is_open = true
+    f.search(mut s)
+}
+/// Marks what the bar has, and nothing while it is closed. Call it for a new `State`.
+pub fn FindSession.search(f: FindSession, mut s: State) {
+    let query = f.query()
+    s.find(if f.is_open && !query.text.is_empty() { .Some(move query) } else { .None })
+}
+fn FindSession.query(f: FindSession) -> text.Query {
+    let q = f.bar.to_query()
+    text.Query { text: q.text.clone(), is_case_sensitive: q.options.case, is_whole_word: q.options.word }
+}
+/// Goes to the next match or the one before.
+pub fn FindSession.step(f: FindSession, mut s: State, back: bool, now: u64) {
+    let query = f.query()
+    if query.text.is_empty() { return }
+    s.find(.Some(move query))
+    s.find_next(back, if f.is_open { kit.find_bar_over_height(f.bar, f.look(s)) } else { 0.0 }, now)
+    f.search(mut s)
+}
+pub fn FindSession.on(mut f: FindSession, mut s: State, move m: kit.FindMsg, now: u64) -> FindOut {
+    match f.bar.on(move m) {
+        .Nothing | .Replace | .ReplaceAll => {}
+        .Search => f.search(mut s)
+        .Next => f.step(mut s, false, now)
+        .Previous => f.step(mut s, true, now)
+        .Close => {
+            f.is_open = false
+            f.search(mut s)
+            return .Closed
+        }
+    }
+    .Nothing
+}
+priv fn FindSession.look(f: FindSession, s: State) -> kit.FindBar {
+    let (at, count) = s.matches()
+    let index = if at is .Some(i) { i + 1 } else { 0 }
+    kit.FindBar {
+        can_replace: false, result: if f.query().text.is_empty() { .None } else { .Matches { index, count } }
+    }
+}
+/// Draws the bar while it is open. `r` is what shows of the lines, below the bars over them.
+pub fn FindSession.draw(f: FindSession, mut v: ui.View<kit.FindMsg>, key: str, s: State, r: ui.Rect, p: kit.Palette) {
+    if f.is_open { kit.find_bar_over(mut v, key, f.bar, f.look(s), r, p) }
+}
