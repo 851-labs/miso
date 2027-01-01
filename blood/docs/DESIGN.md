@@ -10,7 +10,7 @@ Everything is drawn in one Metal layer, glass and materials too. What a view dec
 ## Rules
 
 - Look like a Mac app at rest: its metrics, colors, type and wording. Be bolder in motion.
-- A sent message moves from the composer to its bubble (`apps/code/client/transcript/send_animation.blood`).
+- A sent message moves from the composer to its bubble (`apps/code/client/chat/transcript/send_animation.blood`).
 - Every animation is a spring that can be interrupted and keeps its velocity. Reduce Motion replaces movement with a fade.
 - Colors, sizes and springs come from `pkg/kit`. A view never invents a number that a token has. A corner is one of `p.metrics.radii`, or its own size through `p.clamped_radius`, so that a theme can make it square. A length that equals no token and is used in one place may be a number there; one that repeats gets a name. A heading in a panel over a list starts at `kit.list.TEXT_INSET`, where the words of its rows do. In rows and labels `kit.LABEL_GAP` lies between a mark and its words; controls have the gaps of their AppKit models.
 - An idle window draws nothing. A blinking caret only sends the last frame again, and nothing is laid out for it.

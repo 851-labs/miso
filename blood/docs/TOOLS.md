@@ -52,7 +52,7 @@ A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` an
 ```sh
 ./b check                                          # after each change
 ./b test apps/text/features/search                 # all of a feature: its client, its server and what they share
-./b test apps/code/client/queue                    # a part of an app that is no feature
+./b test apps/code/client/chat/queue                    # a part of an app that is no feature
 ./b test apps/text/client/tests/search_tests.blood  # how it goes on in the whole window, once before you ship
 ```
 

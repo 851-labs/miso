@@ -1,0 +1,387 @@
+/// What the agent has running in the background, and the messages that wait for it: a glass panel over the composer, a
+/// line for each.
+///
+/// A line that has the keyboard opens for editing with Return and goes with Delete. The arrow keys go through the
+/// lines, with Option they move one, and Command-Return sends it now. Everything is in its menu too.
+namespace miso_code.client.chat.queue
+
+priv const ROW_HEIGHT: f32 = 30.0
+/// The line that says that the queue is paused.
+priv const HEADER_HEIGHT: f32 = 30.0
+priv const PADDING: f32 = 5.0
+priv const RADIUS: f32 = 20.0
+/// So many lines of the background show.
+priv const MAX_VISIBLE_TASKS: f32 = 3.5
+/// With more lines it scrolls, and half of one shows that.
+priv const MAX_VISIBLE_ROWS: f32 = 4.5
+priv const BUTTON_SIZE: f32 = 22.0
+/// Where the words begin, after the symbol.
+priv const TEXT_LEFT: f32 = 34.0
+/// Behind the last button of a row, and behind its title.
+priv const END_GAP: f32 = 6.0
+/// Between the note at the end of a row and the buttons.
+priv const NOTE_GAP: f32 = 10.0
+priv const MARK_SIZE: f32 = 24.0
+/// Where the symbol lies in the mark.
+priv const SYMBOL_INSET: f32 = 4.0
+/// The mark at the start of a row.
+@budget(max_heap_allocs: 0)
+priv fn mark_rect() -> ui.Rect { ui.Rect.new(5.0, (ROW_HEIGHT - MARK_SIZE) / 2.0, MARK_SIZE, MARK_SIZE) }
+
+pub struct State {
+    priv drag: kit.reorder.DragSession = kit.reorder.DragSession.new()
+    priv tooltips: kit.TooltipState = kit.TooltipState.new()
+    priv dropped_order: Option<DroppedOrder> = .None
+    /// The moves and removals that the server hasn't answered yet, each with its chat.
+    priv queue_requests: Vec<(core.RequestId, miso_code.shared.conversation.ChatId)> = []
+}
+pub fn State.new() -> State { State {} }
+
+/// What the panel shows.
+pub struct Contents {
+    pub chat: view miso_code.shared.conversation.ChatId
+    pub queue: view miso_code.shared.conversation.Queue
+    pub tasks: Vec<miso_code.shared.conversation.BackgroundTask> = []
+}
+/// What the owner has to ask for.
+pub enum PanelRequest {
+    Queue(miso_code.shared.conversation.QueueAction), StopTask(str), OpenSubagent { id: str, title: str }
+}
+
+pub enum Msg {
+    StopTask(str)
+    OpenSubagent { id: str, title: str }
+    Run(miso_code.shared.conversation.QueueAction)
+    /// Drops a line at an index, counted without it.
+    Drop(u64)
+    Drag(kit.reorder.DragMsg), Tooltip(kit.TooltipMsg), Focus(ui.Id), Menu(u64)
+    /// A key of the line that has nothing to do now, so that nothing else takes it.
+    IgnoreKey
+    /// The line goes, and `next` has the keyboard afterwards.
+    RunAndFocus { act: miso_code.shared.conversation.QueueAction, next: ui.Id }
+}
+
+pub fn State.on(
+    mut s: State, chat: miso_code.shared.conversation.ChatId, q: miso_code.shared.conversation.Queue, move m: Msg
+    mut cmds: ui.Cmds<Msg>
+) -> Option<PanelRequest> {
+    match move m {
+        .StopTask(task) => return .Some(.StopTask(move task))
+        .OpenSubagent { id, title } => return .Some(.OpenSubagent { id, title })
+        // A menu can be open for longer than that was possible.
+        .Run(.Move { id, to }) if !q.can_move(id, to) => {}
+        .Run(act) => return .Some(.Queue(move act))
+        .RunAndFocus { act, next } => {
+            cmds.focus(next)
+            return .Some(.Queue(move act))
+        }
+        .Drop(to) => if s.drag.take_dropped() is .Some(h) {
+            let id = message_ids(q).find({ id => "$id" == h.id }) ?? return .None
+            return s.drop_message(chat, q, id, to)
+        }
+        .Drag(m) => s.drag.on(move m, mut cmds)
+        .Tooltip(m) => s.tooltips.on(move m, mut cmds) { move m => .Tooltip(move m) }
+        .Focus(to) => cmds.focus(to)
+        .IgnoreKey => {}
+        .Menu(id) => if q.messages.find_index({ w => w.id == id }) is .Some(i) { cmds.context_menu(menu(q, i)) }
+    }
+    .None
+}
+
+/// How tall the panel is for a queue, and 0 without anything in it.
+@budget(max_heap_allocs: 0)
+pub fn panel_height(contents: Contents) -> f32 {
+    let (q, tasks) = (contents.queue, contents.tasks_height())
+    if q.is_empty() { return if tasks > 0.0 { PADDING * 2.0 + tasks } else { 0.0 } }
+    let rows = std.num.min(q.messages.len().to_f32(), MAX_VISIBLE_ROWS) * ROW_HEIGHT
+    PADDING * 2.0 + tasks + rows + if q.is_paused { HEADER_HEIGHT } else { 0.0 }
+}
+@budget(max_heap_allocs: 0)
+priv fn Contents.tasks_height(contents: Contents) -> f32 {
+    std.num.min(contents.tasks.len().to_f32(), MAX_VISIBLE_TASKS) * ROW_HEIGHT
+}
+
+/// Draws the panel. `h` is what it has now, on its way to `panel_height`. `focus_when_empty` takes the keyboard when no
+/// line is left.
+pub fn State.draw(
+    s: State, contents: Contents, w: f32, h: f32, focus_when_empty: ui.Id, p: kit.Palette
+    mut v: ui.View<Msg>
+) {
+    if h < 1.0 { return }
+    let q = contents.queue
+    let clip = v.style(ui.Style { clip_children: true })
+    v.glass_box(
+        "panel", p.glass(p.clamped_radius(std.num.min(RADIUS, h / 2.0))), ui.Box { w: .Fixed(w), h: .Fixed(h) }
+    ) { mut v =>
+        v.stack("in", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
+            let motion = p.scaled_motion(kit.PANEL_RESIZE)
+            let tasks_height = v.spring("tasks tall", contents.tasks_height(), motion)
+            s.draw_tasks(contents.tasks, w, tasks_height, p, mut v)
+            let top = v.spring("top", if q.is_paused { HEADER_HEIGHT } else { 0.0 }, motion)
+            if q.is_paused {
+                kit.place_at(mut v, "header", 0.0, tasks_height) { mut v => draw_paused_header(mut v, w, p) }
+            }
+            kit.place(
+                mut v, "rows", ui.Rect.new(
+                    0.0, PADDING + tasks_height + top, w, std.num.max(h - tasks_height - top - PADDING * 2.0, 0.0)
+                )
+            ) { mut v =>
+                v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    let list_height = q.messages.len().to_f32() * ROW_HEIGHT
+                    v.stack("list", ui.Box { w: .Fill, h: .Fixed(list_height) }) { mut v =>
+                        Rows { s, chat: contents.chat, q, list: v.scope_id(), focus_when_empty, w, p }.draw(mut v)
+                    }
+                }
+            }
+        }
+    }
+    v.describe_name(if q.is_empty() { "Background work" } else if q.is_paused { "Waiting messages, paused" } else {
+        "Waiting messages"
+    })
+}
+/// What runs in the background, each with a button that ends it.
+priv fn State.draw_tasks(
+    s: State, tasks: Vec<miso_code.shared.conversation.BackgroundTask>, w: f32, h: f32, p: kit.Palette
+    mut v: ui.View<Msg>
+) {
+    if h < 1.0 { return }
+    kit.place(mut v, "tasks", ui.Rect.new(0.0, PADDING, w, h)) { mut v =>
+        v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.stack("list", ui.Box { w: .Fill, h: .Fixed(tasks.len().to_f32() * ROW_HEIGHT) }) { mut v =>
+                for i in 0..tasks.len() {
+                    let r = ui.Rect.new(PADDING, i.to_f32() * ROW_HEIGHT, w - PADDING * 2.0, ROW_HEIGHT)
+                    // Neither this nor the list cuts off the ring of the line at its sides.
+                    let hold = kit.open_place_at(mut v, "task ${tasks[i].id}", r.x, r.y)
+                    s.draw_task(tasks[i], r.w, p, mut v)
+                    v.end(move hold)
+                }
+            }
+        }
+    }
+}
+priv fn State.draw_task(
+    s: State, task: miso_code.shared.conversation.BackgroundTask, w: f32, p: kit.Palette, mut v: ui.View<Msg>
+) {
+    let g = p.on_glass()
+    let (symbol, kind, stop_name): (kit.Symbol, str, str) = match task.kind {
+        .Command => (.Terminal, "Command", "Stop command")
+        .Agent => (.PersonCropCircle, "Subagent", "Stop subagent"), .Other => (.Gearshape, "Task", "Stop task")
+    }
+    // Not every harness says what it is.
+    let words = std.text.join(std.text.split_whitespace(task.title), " ")
+    let look = ui.Style {
+        radius: p.clamped_radius(RADIUS - PADDING), focus_for: v.scope_id().child("line"), hover_bg: .Some(p.hover)
+    }
+    v.stack("line", ui.Box { w: .Fixed(w), h: .Fixed(ROW_HEIGHT), style: v.style(look) }) { mut v =>
+        kit.place(mut v, "mark", mark_rect()) { mut v =>
+            kit.Glyph { symbol, color: g.secondary }.draw(mut v, "s", SYMBOL_INSET, SYMBOL_INSET)
+            v.decorative()
+        }
+        let small = p.font(.Callout)
+        let note = if task.can_stop_alone { "Running in background" } else { "Running until you press Stop" }
+        let end = w - END_GAP - BUTTON_SIZE
+        let note_width = std.f32.ceil(v.measure_text(note, small)) + NOTE_GAP
+        let room = std.num.max(end - note_width - TEXT_LEFT - END_GAP, 0.0)
+        let title = kit.truncate(mut v, if words.is_empty() { kind } else { words }, p.font(.Body), room, .Tail)
+        let line = p.line_height(.Body)
+        kit.place_decorative_text(
+            mut v, "words", title, ui.Rect.new(TEXT_LEFT, (ROW_HEIGHT - line) / 2.0, room + 2.0, line), p.font(.Body)
+            p.label
+        )
+        let tall = p.line_height(.Callout)
+        let at = ui.Rect.new(end - note_width + 2.0, (ROW_HEIGHT - tall) / 2.0, note_width, tall)
+        kit.place_decorative_text(mut v, "note", note, at, small, g.secondary)
+        kit.place(mut v, "stop", ui.Rect.new(end, (ROW_HEIGHT - BUTTON_SIZE) / 2.0, BUTTON_SIZE, BUTTON_SIZE)) { mut v =>
+            let look = kit.IconButton { role: .Ghost, side: BUTTON_SIZE, symbol_size: 10.0 }
+            let name = if !task.can_stop_alone { "Stop all background work" }
+                else if words.is_empty() { stop_name } else { "Stop $words" }
+            kit.icon_button(mut v, "button", name, .StopFill, look, p, .StopTask(task.id.clone()))
+            v.keep_focus()
+            let me = v.scope_id().child("button")
+            let hint = if task.can_stop_alone { "Stop" } else { "Stop All" }
+            kit.tooltip_for(mut v, me, s.tooltips, hint) { move m => .Tooltip(move m) }
+        }
+    }
+    v.describe_name(if words.is_empty() { "$kind in the background" } else { "$kind in the background: $words" })
+    if task.subagent.is_empty() { return }
+    v.on_click(.OpenSubagent { id: task.subagent.clone(), title: task.title.clone() })
+    v.describe_role(.Button)
+}
+priv fn draw_paused_header(mut v: ui.View<Msg>, w: f32, p: kit.Palette) {
+    let g = p.on_glass()
+    let button = kit.Button { size: .Small, symbol: .PlayFill, accessibility_label: "Resume Queue" }
+    let button_width = kit.button_width(mut v, "Resume", button, p.metrics)
+    let line = ui.Rect.new(14.0, PADDING + 7.0, w - button_width - 40.0, p.line_height(.Body))
+    kit.place_text(mut v, "paused", "Queue paused", line, p.font(.Body), g.secondary)
+    let button_height = p.height(.Small)
+    kit.place_at(mut v, "resume", w - button_width - 9.0, PADDING + (HEADER_HEIGHT - button_height) / 2.0) { mut v =>
+        kit.button(mut v, "button", "Resume", button, p, .Run(.Resume))
+    }
+}
+
+priv fn row_id(list: ui.Id, id: u64) -> ui.Id { list.child("row $id").child("at") }
+
+/// What the lines share. They are in the box `list`, which is `w` wide.
+priv struct Rows {
+    s: view State, chat: view miso_code.shared.conversation.ChatId, q: view miso_code.shared.conversation.Queue
+    list: ui.Id, focus_when_empty: ui.Id, w: f32, p: kit.Palette
+}
+priv fn Rows.draw(r: Rows, mut v: ui.View<Msg>) {
+    let (s, q, p) = (r.s, r.q, r.p)
+    let order = s.display_order(r.chat, q)
+    let dragged_from: Option<u64> = .None
+    if s.drag.item() is .Some(h) { dragged_from = order.find_index({ i => "${q.messages[i].id}" == h.id }) }
+    let dragged_y: Option<f32> = .None
+    // Until its place is known it stays where it is.
+    let drop_index = dragged_from ?? 0
+    if dragged_from is .Some(from) && s.drag.item() is .Some(h) && v.place_of(r.list) is .Some(place) {
+        let top = h.rect().y - place.rect.y
+        let slots = [kit.reorder.ItemSpan { start: i.to_f32() * ROW_HEIGHT, len: ROW_HEIGHT } for i in 0..order.len()]
+        if q.movable_range(q.messages[order[from]].id) is .Some(range) {
+            let nearest = kit.reorder.drop_index(slots, dragged_from, top, top + ROW_HEIGHT)
+            drop_index = std.num.clamp(nearest, range.first, range.last)
+            dragged_y = .Some(
+                std.num.clamp<f32>(top, range.first.to_f32() * ROW_HEIGHT, range.last.to_f32() * ROW_HEIGHT)
+            )
+        }
+        // Also outside of the panel: it goes back between the lines, at the nearest place.
+        s.drag.on_drop(mut v, .Drop(drop_index))
+    }
+    let other_rows: u64 = 0
+    for position in 0..order.len() {
+        let is_dragged = dragged_from == .Some(position)
+        let place = if is_dragged { drop_index } else if dragged_from is .Some(_) && other_rows >= drop_index {
+            other_rows + 1
+        } else { other_rows }
+        if dragged_from is .None { place = position }
+        if !is_dragged { other_rows += 1 }
+        let y = place.to_f32() * ROW_HEIGHT
+        let lift: Option<f32> = if is_dragged { dragged_y } else { .None }
+        y = v.spring_held("y ${q.messages[order[position]].id}", y, lift, p.scaled_motion(motion.SETTLE))
+        r.draw_message(order[position], ui.Rect.new(PADDING, y, r.w - PADDING * 2.0, ROW_HEIGHT), is_dragged, mut v)
+    }
+    s.drag.on_drop_outside(mut v, .Drag(.Cancel)) { move m => .Drag(move m) }
+}
+
+/// How many files go with a message, unless its line has the name of the only one.
+priv fn file_count_text(message: miso_code.shared.conversation.Message) -> str {
+    let count = message.files.len()
+    if count > 1 { "$count files" } else if count == 1 && !message.text.trim().is_empty() { "1 file" } else { "" }
+}
+/// The status at the end of a line, if it does more than wait.
+priv fn status_text(stage: miso_code.shared.conversation.DeliveryState) -> str {
+    match stage { .Queued => "", .Requested | .Sent => "Sending…", .Unknown => "May have been sent" }
+}
+
+priv fn Rows.draw_message(rows: Rows, i: u64, r: ui.Rect, is_dragged: bool, mut v: ui.View<Msg>) {
+    let (s, p) = (rows.s, rows.p)
+    let queued: view miso_code.shared.conversation.QueuedMessage = rows.q.messages[i]
+    let id = queued.id
+    let me = row_id(rows.list, id)
+    let g = p.on_glass()
+    let text = std.text.join(std.text.split_whitespace(queued.message.summary()), " ")
+    let look = ui.Style {
+        radius: p.clamped_radius(RADIUS - PADDING), focus_for: me, hover_bg: .Some(p.hover)
+        bg: if is_dragged { .Some(p.press) } else { .None }
+    }
+    let hold = kit.open_place_at(mut v, "row $id", r.x, r.y)
+    v.stack("at", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(look) }) { mut v =>
+        let is_sending = queued.is_for_current_turn()
+        kit.place(mut v, "mark", mark_rect()) { mut v =>
+            if is_sending { 
+                kit.place(mut v, "at", ui.Rect.new(5.0, 5.0, 14.0, 14.0)) { mut v =>
+                    kit.spinner(mut v, "spin", "Sending", 14.0, p)
+                }
+            } else {
+                let symbol: kit.Symbol = if queued.delivery is .Unknown { .ExclamationmarkTriangle } else { .Clock }
+                kit.Glyph { symbol, color: g.secondary }.draw(mut v, "s", SYMBOL_INSET, SYMBOL_INSET)
+            }
+            v.decorative()
+        }
+        let buttons: f32 = if queued.delivery is .Sent { 0.0 } else if is_sending { 2.0 } else { 3.0 }
+        let end = r.w - END_GAP - buttons * BUTTON_SIZE
+        let small = p.font(.Callout)
+        let status = status_text(queued.delivery)
+        if status.is_empty() { status = file_count_text(queued.message) }
+        let status_width = if status.is_empty() { 0.0 } else { std.f32.ceil(v.measure_text(status, small)) + NOTE_GAP }
+        let room = std.num.max(end - status_width - TEXT_LEFT - END_GAP, 0.0)
+        let title = kit.truncate(mut v, text, p.font(.Body), room, .Tail)
+        let line = p.line_height(.Body)
+        kit.place_decorative_text(
+            mut v, "words", title, ui.Rect.new(TEXT_LEFT, (ROW_HEIGHT - line) / 2.0, room + 2.0, line), p.font(.Body)
+            if is_sending { g.secondary } else { p.label }
+        )
+        if !status.is_empty() {
+            let tall = p.line_height(.Callout)
+            let at = ui.Rect.new(end - status_width + 2.0, (ROW_HEIGHT - tall) / 2.0, status_width, tall)
+            kit.place_decorative_text(mut v, "note", status, at, small, g.secondary)
+        }
+        let x = end
+        if !is_sending {
+            s.draw_button("now", "Send Now", .ArrowUp, x, .Run(.SendNow(id)), p, mut v)
+            x += BUTTON_SIZE
+        }
+        if queued.can_edit() {
+            s.draw_button("edit", "Edit", .Pencil, x, .Run(.Edit(id)), p, mut v)
+            s.draw_button("remove", "Remove", .Xmark, x + BUTTON_SIZE, .Run(.Remove(id)), p, mut v)
+        }
+    }
+    rows.add_input(i, me, mut v)
+    v.end(move hold)
+}
+/// Handles the button that was just pressed on a line, and announces it with VoiceOver.
+priv fn Rows.add_input(r: Rows, i: u64, me: ui.Id, mut v: ui.View<Msg>) {
+    let (q, list) = (r.q, r.list)
+    let queued: view miso_code.shared.conversation.QueuedMessage = q.messages[i]
+    let (id, n) = (queued.id, q.messages.len())
+    v.on_click(.Focus(me))
+    v.on_menu(.Menu(id))
+    v.describe_role(.Button)
+    let files = file_count_text(queued.message)
+    let name = "${i + 1} of $n waiting: ${queued.message.summary()}"
+    v.describe_name(if files.is_empty() { name } else { "$name, $files" })
+    let key_help = "Return edits it, Delete removes it, Option with an arrow key moves it"
+    let status = status_text(queued.delivery)
+    v.describe(
+        0, if !queued.can_edit() { status } else if status.is_empty() { key_help } else { "$status. $key_help" }
+    )
+    for (key, to) in [(ui.KeyIn.Up, i.saturating_sub(1)), (ui.KeyIn.Down, std.num.min(i + 1, n - 1))] {
+        v.on_key(key, ui.Mods {}, .Focus(row_id(list, q.messages[to].id)))
+    }
+    for (key, place) in [(ui.KeyIn.Up, place_above(q, i)), (ui.KeyIn.Down, place_below(q, i))] {
+        // Without this the key would scroll the panel. A focus command would lose the keyboard of a line out of sight.
+        let msg: Msg = if place is .Some(to) { .Run(.Move { id, to }) } else { .IgnoreKey }
+        v.on_key(key, ui.Mods { opt: true }, msg)
+    }
+    if !queued.can_edit() { return }
+    v.on_key(.Enter, ui.Mods {}, .Run(.Edit(id)))
+    let next = if n == 1 { r.focus_when_empty } else {
+        row_id(list, q.messages[if i + 1 < n { i + 1 } else { i - 1 }].id)
+    }
+    for key in [ui.KeyIn.Backspace, ui.KeyIn.Delete] {
+        v.on_key(key, ui.Mods {}, .RunAndFocus { act: .Remove(id), next })
+    }
+    if queued.delivery is .Requested { return }
+    v.on_key(.Enter, ui.Mods { cmd: true }, .RunAndFocus { act: .SendNow(id), next: r.focus_when_empty })
+    if place_above(q, i) is .Some(_) || place_below(q, i) is .Some(_) {
+        kit.reorder.draggable(mut v, me, r.s.drag, "$id", .Click(.Focus(me))) { move m => .Drag(move m) }
+    }
+}
+
+/// The keyboard has the keys of the line for these.
+priv fn State.draw_button(
+    s: State, key: str, name: str, symbol: kit.Symbol, x: f32, move msg: Msg, p: kit.Palette, mut v: ui.View<Msg>
+) {
+    kit.place(mut v, key, ui.Rect.new(x, (ROW_HEIGHT - BUTTON_SIZE) / 2.0, BUTTON_SIZE, BUTTON_SIZE)) { mut v =>
+        let look = kit.IconButton { role: .Ghost, side: BUTTON_SIZE, symbol_size: 11.0, is_tab_stop: false }
+        kit.icon_button(mut v, "button", name, symbol, look, p, move msg)
+        v.keep_focus()
+        let me = v.scope_id().child("button")
+        kit.tooltip_for(mut v, me, s.tooltips, name) { move m => .Tooltip(move m) }
+    }
+}
+
+/// Draws the tip that is due. It goes at the end of the window's root.
+pub fn State.draw_overlays(s: State, p: kit.Palette, mut v: ui.View<Msg>) {
+    kit.tooltip_layer(mut v, s.tooltips, p) { move m => .Tooltip(move m) }
+}
