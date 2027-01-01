@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Links to files in an answer can be clicked now, where they were plain words: the file opens in the inspector, at its line if the link names one, such as `Sidebar.swift:12`. A folder or an app is selected in the Finder, and nothing is ever started. A file that is gone says so in its tab. Control-click a link for “Show in Finder” and “Copy Path”.
 - Fixed: pictures that a tool gave back to Claude Code or Codex, such as a screenshot of a page, were missing in the chat. Now they show below the step, and stay with the chat.
 - When Codex asks you something while it works, the chat shows the question with its answers as buttons. Click one, or write your own in the message box, and Codex gets it at once. Your message then shows the question above your answer, and the question shows which answer you chose. Codex goes on meanwhile, so you can also leave it. Before, a question was only text with a list, and Codex didn’t know which one you answered.
 - Fixed: answers of Codex had code in them that is only meant for its own app, such as `::git-push{…}`. Now a source or a page that it made shows as the name of its file, a note such as “Looked at three pages” as its words, and what only tells that app to do something not at all, also while the answer comes in. Chats from before keep what they have.
