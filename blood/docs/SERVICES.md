@@ -72,6 +72,7 @@ A service of a list gives the whole state once, and then typed changes. `miso_co
 | `miso_text.protocol.definitions.Definitions` | read a project's code, what a name in it means, where it is used | the locations, and whether it can only be those |
 | `miso_text.protocol.search.ProjectSearch` | find words in all files of a project, stop | the matches, file by file, what was left out, and that files have changed since |
 | `miso_text.protocol.source_control.RepositoryReader` | what differs between the last commit, the index and the disk, and both versions of a file. It only reads, and runs nothing that the repository names | the branch and the changed files, two contents, or why not. `RepositoryInbox` has them |
+| `miso_text.protocol.source_control.RepositoryWriter` | stage, unstage, discard into the Trash, commit, push, make a repository. Nothing ends or replaces a write, and they go in their order | done, or why not |
 | `shell.Shell` | start a program in a terminal, type into it, close it, for shells that end with their app | what it writes, and its end |
 | `shell.sessions.Sessions` | the same for shells that go on without a window, by groups | the messages of their server, with the screen of each |
 | `fs.clipboard.Clipboard` | copy files, find out whether there are some to paste, and which | |
@@ -91,7 +92,7 @@ What is lost with each, and what comes back, is in a `remote.ReconnectState` in 
 
 - Nothing that changes something is asked twice. If the server ends in the middle of it, the answer is `OutcomeUnknown`, and the app says that it may be done or not. What only reads fails with `ServerLost`, or is asked again where nobody would notice.
 - The server starts again by itself, a few times at most, and then when something is asked. It is told what the first one knew, such as the open project.
-- A save that was asked for before the app quits is done before the server ends. The shells of Miso Text end with either program, those of Miso Code only with their server.
+- A save, or a change with git, that was asked for before the app quits is done before the server ends. The shells of Miso Text end with either program, those of Miso Code only with their server.
 - The tests beside each `PROTOCOL_VERSION` (`protocol_tests.blood` for Miso Text, `request_tests.blood` for the other apps) and beside the `PROTOCOL_VERSION` of shells (`requests_tests.blood`) fail until the number is raised with a change, with `remote.wire_tests`.
 - `./b crash-trials` ends the servers and the apps while they work.
 

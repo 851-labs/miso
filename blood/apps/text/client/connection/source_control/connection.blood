@@ -27,14 +27,50 @@ priv fn RepositoryClient.send_read(
     a.client_end.send_latest(move request, { old => body.replaces(old.body) })
     request_id
 }
+/// For what changes something. Without room for it nothing begins.
+priv fn RepositoryClient.send_write(
+    mut a: RepositoryClient, move body: miso_text.protocol.source_control.RequestBody
+) -> core.RequestId {
+    a.last_request_id += 1
+    let request_id = core.RequestId.new(a.last_request_id)
+    a.client_end.send(
+        miso_text.protocol.source_control.Request { request_id, body: move body }
+        { late => miso_text.protocol.source_control.Response {
+            request_id: late.request_id, event: .WriteFailed(.Busy)
+        } }
+    )
+    request_id
+}
 pub layer Repository(client: view Mutex<RepositoryClient>):
-    miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryInbox
+    miso_text.protocol.source_control.RepositoryReader, miso_text.protocol.source_control.RepositoryWriter,
+    miso_text.protocol.source_control.RepositoryInbox
 {
     fn read_status(root: str) -> core.RequestId {
         client.with { mut a => a.send_read(.ReadStatus { root: root.clone() }) }
     }
     fn read_versions(root: str, file: miso_text.protocol.source_control.FileSide) -> core.RequestId {
         client.with { mut a => a.send_read(.ReadVersions { root: root.clone(), file: file.clone() }) }
+    }
+    fn read_last_message(root: str) -> core.RequestId {
+        client.with { mut a => a.send_read(.ReadLastMessage { root: root.clone() }) }
+    }
+    fn stage(root: str, files: miso_text.protocol.source_control.FileSet) -> core.RequestId {
+        client.with { mut a => a.send_write(.Stage { root: root.clone(), files: files.clone() }) }
+    }
+    fn unstage(root: str, files: miso_text.protocol.source_control.FileSet) -> core.RequestId {
+        client.with { mut a => a.send_write(.Unstage { root: root.clone(), files: files.clone() }) }
+    }
+    fn discard(root: str, paths: Vec<str>) -> core.RequestId {
+        client.with { mut a => a.send_write(.Discard { root: root.clone(), paths: paths.clone() }) }
+    }
+    fn commit(root: str, commit: miso_text.protocol.source_control.NewCommit) -> core.RequestId {
+        client.with { mut a => a.send_write(.Commit { root: root.clone(), commit: commit.clone() }) }
+    }
+    fn initialize(root: str) -> core.RequestId {
+        client.with { mut a => a.send_write(.Initialize { root: root.clone() }) }
+    }
+    fn push(root: str, target: miso_text.protocol.source_control.PushTarget) -> core.RequestId {
+        client.with { mut a => a.send_write(.Push { root: root.clone(), target }) }
     }
     fn stop() { client.with { mut a => let _ = a.send_read(.Stop) } }
     fn take_responses() -> Vec<miso_text.protocol.source_control.Response> {
@@ -49,10 +85,15 @@ pub fn handshake() -> remote.Hello {
         app: miso_text.protocol.source_control.PROTOCOL_NAME, version: ""
     }
 }
-/// The requests without a response. They fail when the server is lost: the window asks again when it needs to know.
+/// The requests without a response. They fail when the server is lost: the window asks again when it needs to know. A
+/// write is never sent twice. It may be done or not.
 priv struct RepositoryReconnectState { asked: Vec<miso_text.protocol.source_control.Request> = [] }
-priv fn lost(request: miso_text.protocol.source_control.Request) -> miso_text.protocol.source_control.Response {
-    miso_text.protocol.source_control.Response { request_id: request.request_id, event: .Failed(.ServerLost) }
+priv fn lost(
+    request: miso_text.protocol.source_control.Request, was_sent: bool
+) -> miso_text.protocol.source_control.Response {
+    let event: miso_text.protocol.source_control.Event = if !request.body.is_write() { .Failed(.ServerLost) } else if
+        was_sent { .WriteFailed(.OutcomeUnknown) } else { .WriteFailed(.Repository(.ServerLost)) }
+    miso_text.protocol.source_control.Response { request_id: request.request_id, event }
 }
 impl remote.ReconnectState<
     miso_text.protocol.source_control.Request, miso_text.protocol.source_control.Response
@@ -66,9 +107,9 @@ impl remote.ReconnectState<
     }
     fn reject_unsent(
         mut b: Self, job: miso_text.protocol.source_control.Request, reason: remote.RequestError
-    ) -> Vec<miso_text.protocol.source_control.Response> { if job.body is .Stop { [] } else { [lost(job)] } }
+    ) -> Vec<miso_text.protocol.source_control.Response> { if job.body is .Stop { [] } else { [lost(job, false)] } }
     fn fail_all(mut b: Self, reason: remote.RequestError) -> Vec<miso_text.protocol.source_control.Response> {
-        [lost(a) for a in std.mem.replace(mut b.asked, [])]
+        [lost(a, true) for a in std.mem.replace(mut b.asked, [])]
     }
     fn jobs_after_reconnect(b: Self) -> Vec<miso_text.protocol.source_control.Request> { [] }
 }
@@ -102,4 +143,11 @@ test "a lost server fails what still waits, and nothing that was replaced or ans
     b.on_sent(request(5, .ReadVersions { root: "/p", file }))
     b.on_sent(request(6, .Stop))
     assert b.fail_all(.Disconnected).is_empty() && b.reject_unsent(request(7, .Stop), .Disconnected).is_empty()
+    for id in 8..10 { b.on_sent(request(id, .Stage { root: "/p", files: .All })) }
+    b.on_sent(request(10, .Stop))
+    assert [r.event.clone() for r in b.fail_all(.Disconnected)] == [
+        .WriteFailed(.OutcomeUnknown), .WriteFailed(.OutcomeUnknown)
+    ]
+    let unsent = b.reject_unsent(request(11, .Stage { root: "/p", files: .All }), .Disconnected)
+    assert unsent[0].event == .WriteFailed(.Repository(.ServerLost))
 }
