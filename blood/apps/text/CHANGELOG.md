@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- New: “Source Control” in the sidebar shows what differs from the last commit: merge conflicts, staged changes and changes, each file with its letter. A click shows what changed in the file, and a double-click keeps that tab. Control-Shift-G goes there.
+- Where the sidebar is too narrow for the name of a tab, the tabs over it are only symbols.
+- See what changed in a file: “Open Changes” in the Go menu, in the menu of a changed file or its tab, and in the panel that finds commands shows the lines in a tab of its own, in one column or side by side. It compares the file with what is staged or, if all of it is staged, that with the last commit, and follows the file while it changes.
 - See what changed in a file: “Open Changes” in the Go menu, in the menu of a changed file or its tab, and in the panel that finds commands shows the lines in a tab of its own, in one column or side by side. It compares the file with what is staged or, if all of it is staged, that with the last commit, and follows the file while it changes, without losing your place.
 - Fixed: an image that is damaged after its first bytes stayed an empty page. Now it says “Damaged Image”.
 
