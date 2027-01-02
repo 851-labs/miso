@@ -20,17 +20,27 @@ struct Benchmark { page: str, phase: BenchPhase }
 
 @derive(Copy) priv enum BenchPhase {
     Starting
-    /// The start stays put when a wait or a screenshot puts off the next step.
-    Playing { start_ns: u64, first_frame_ns: i64 }
+    Playing(BenchStart)
     Settling(BenchTiming)
     MeasuringIdle { timing: BenchTiming, start_ns: u64, seq: u64, turns: u64, settled: bool }
 }
 
-@derive(Copy) priv struct BenchTiming {
-    ran_ns: u64
+/// A wait, a screenshot or a drive request can move the script's start, but the bench keeps its own.
+@derive(Copy) priv struct BenchStart {
+    start_ns: u64
     /// Nanoseconds since 1970: whoever started the app has that clock too.
     first_frame_ns: i64
+}
+
+@derive(Copy) priv struct BenchTiming {
+    start: BenchStart
+    ran_ns: u64
     cut_short: bool
+}
+
+/// Even without a script, a named bench lets a headless window load pictures after their frame.
+fn DevTools.prepare_benchmark(mut k: DevTools, move page: str) {
+    k.benchmark = .Some(Benchmark { page: move page, phase: .Starting })
 }
 
 /// The page being measured, or empty.
@@ -46,46 +56,59 @@ pub fn DevTools.benchmark_page(k: DevTools) -> view str {
 fn DevTools.advance_script(
     mut k: DevTools, now: u64, clock: () -> u64, count: () -> u64, refresh_hz: (DevTools) -> u64
 ) -> ScriptTurn needs { std.sys.Clock, std.sys.Stdio } {
-    if k.start_ns == 0 { k.start_ns = now + WARM_UP_NS }
+    let warm_up = k.start_ns == 0
+    if warm_up { k.start_ns = now + WARM_UP_NS }
     let pending = k.next_step < k.steps.len()
     let .Some(b) = move std.mem.replace(mut k.benchmark, .None) else {
         return if pending { .Play } else { .Sleep(SLEEP_MS) }
     }
-    let next: ScriptTurn = match b.phase {
-        .Starting => {
-            b.phase = .Playing { start_ns: k.start_ns, first_frame_ns: std.sys.Clock.wall().ns }
-            .Play
-        }
-        .Playing { start_ns, first_frame_ns } => if pending && now <= start_ns + MAX_BENCH_MS * NS_PER_MS {
-            .Play
+    let start = match b.phase {
+        .Starting => if warm_up {
+            BenchStart { start_ns: k.start_ns, first_frame_ns: std.sys.Clock.wall().ns }
         } else {
-            if pending {
-                k.next_step = k.steps.len()
-                k.settle_start_ns = 0
-            }
-            let end = clock()
-            let timing = BenchTiming { ran_ns: end - start_ns, first_frame_ns, cut_short: pending }
-            b.settle(mut k, timing, end, count)
+            // A drive request before the first turn skipped the warm-up and its two clock readings.
+            BenchStart { start_ns: 0, first_frame_ns: 0 }
         }
-        .Settling(timing) => b.settle(mut k, timing, clock(), count)
-        .MeasuringIdle { timing, start_ns, seq, turns, settled } => {
-            let elapsed = clock() - start_ns
-            let wakeups = turns + 1
-            if elapsed >= IDLE_NS {
-                let idle = dev_tools.report.IdleStats {
-                    ms: IDLE_NS / NS_PER_MS, frames: count() - seq, wakeups, is_settled: settled
-                }
-                let run = dev_tools.report.BenchRun {
-                    page: move b.page, refresh_hz: refresh_hz(k), duration_ns: timing.ran_ns
-                    was_cut_short: timing.cut_short, headless: k.headless.is_on
-                    first_frame_ns: timing.first_frame_ns, parts: k.parts.clone()
-                }
-                print(dev_tools.report.json(run, k.log, idle))
-                return .Quit
+        .Playing(start) => start
+        .Settling(timing) => timing.start
+        .MeasuringIdle { timing, .. } => timing.start
+    }
+    // Drive can supply steps even while the bench waits for rest or measures idle.
+    if pending && now <= start.start_ns + MAX_BENCH_MS * NS_PER_MS {
+        if b.phase is .Starting { b.phase = .Playing(start) }
+        k.benchmark = .Some(move b)
+        return .Play
+    }
+    if pending {
+        k.next_step = k.steps.len()
+        k.settle_start_ns = 0
+    }
+    let end = clock()
+    let timing = match b.phase {
+        .Starting | .Playing(_) => BenchTiming { start, ran_ns: end - start.start_ns, cut_short: false }
+        .Settling(timing) => timing
+        .MeasuringIdle { timing, .. } => timing
+    }
+    if pending { timing.cut_short = true }
+    let next: ScriptTurn = if b.phase is .MeasuringIdle { start_ns, seq, turns, settled, .. } {
+        let elapsed = end - start_ns
+        let wakeups = turns + 1
+        if elapsed >= IDLE_NS {
+            let idle = dev_tools.report.IdleStats {
+                ms: IDLE_NS / NS_PER_MS, frames: count() - seq, wakeups, is_settled: settled
             }
-            b.phase = .MeasuringIdle { timing, start_ns, seq, turns: wakeups, settled }
-            .Sleep((IDLE_NS - elapsed) / NS_PER_MS + 1)
+            let run = dev_tools.report.BenchRun {
+                page: move b.page, refresh_hz: refresh_hz(k), duration_ns: timing.ran_ns
+                was_cut_short: timing.cut_short, headless: k.headless.is_on
+                first_frame_ns: start.first_frame_ns, parts: k.parts.clone()
+            }
+            print(dev_tools.report.json(run, k.log, idle))
+            return .Quit
         }
+        b.phase = .MeasuringIdle { timing, start_ns, seq, turns: wakeups, settled }
+        .Sleep((IDLE_NS - elapsed) / NS_PER_MS + 1)
+    } else {
+        b.settle(mut k, timing, end, count)
     }
     k.benchmark = .Some(move b)
     next
