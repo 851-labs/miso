@@ -162,7 +162,9 @@ Anything. MODEL: [{"call":"Bash","input":{"command":"ls"}},{"wait_ms":3000,"text
 
 `./b dev code`, `./b dev text FOLDER` and `./b dev blocks` build the app of this worktree, start it, and after every saved change build it again and restart it with all its servers. Its terminals and agents end with that, and nobody is asked. Only Miso Text still asks about text that isn’t saved, and then the restart waits. When a build fails, the last version goes on and the error is in the terminal. Control-C ends the app and what it started, and so does quitting it.
 
-The watcher scans the chosen app and `pkg`, plus `workspace.blood` and `package.lock`. Changes in other apps, tests and documentation leave the copy running.
+The watcher scans the chosen app and `pkg`, plus `workspace.blood` and `package.lock`. It builds with `--dev` and follows production dependencies to decide which programs need a new build. A Kit edit rebuilds the window program alone. A protocol change can rebuild the window and its server. When program contents stay the same, the app keeps running.
+
+Manifest changes, native files and unknown dependencies trigger a build of every program in the copy. Changes in other apps, tests and documentation leave the copy running.
 
 Each worktree has a copy of its own: “Miso Code (NAME)” in the Dock and the menu bar, with a band on the icon in a color of the worktree. Copies run side by side with each other and with the installed app, and don’t see each other’s chats, settings, tabs and shells. Files, repositories, and what the agents keep in the home are the real ones. A copy looks for no new version of itself.
 
