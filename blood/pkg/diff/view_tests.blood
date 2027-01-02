@@ -66,6 +66,29 @@ test "a drag selects text, and in two columns only that of the side it began on"
     assert d.page.s.selected() == "a = 1\nlet b = 2\nprint"
 }
 
+test "a click on a marked number picks it, a second lets go, and an empty text drag leaves nothing" {
+    for layout in [Layout.Unified, .Split] {
+        let d = desk(read_patch(PATCH), Options { layout })
+        d.page.s.step_change(false, 0)
+        let .Change(at) = d.page.s.selection else { assert false; return }
+        let (x, y) = spot(d.page.s, at.file, at.line, at.side, 2)
+        let pane = d.page.s.pane_of(at.side) ?? d.page.s.first_pane()
+        d.click_at(pane.x + 10.0, y)
+        assert d.page.s.has_selected_lines() && d.page.s.can_copy()
+        d.click_at(pane.x + 10.0, y)
+        assert d.page.s.selection is .None
+        d.page.s.step_change(false, 0)
+        drag(mut d, (x, y), (x, y))
+        assert d.page.s.selection is .None
+        d.page.s.step_change(false, 0)
+        d.key(.Escape)
+        assert d.page.s.selection is .None
+        d.page.s.step_change(false, 0)
+        d.page.s.set_layout(if layout is .Unified { .Split } else { .Unified })
+        assert d.page.s.selection is .None
+    }
+}
+
 test "folded lines show from an end or all at once" {
     let d = desk(long(), Options {})
     // The header, two folds, three lines on both sides of the change, and the change.
@@ -91,6 +114,93 @@ test "a selection over folded lines copies them, and Select All takes all of the
     d.page.s.set_layout(.Split)
     d.send_msg(.SelectAll)
     assert d.page.s.selected() == std.text.join(all, "\n")
+}
+
+priv fn choose_at(mut d: kit.testing.TestWindow<Page, Msg>, x: f32, y: f32, name: str) fails { ui.MenuDecodeError } {
+    d.right_click_at(x, y)
+    let item: Option<u32> = .None
+    for e in d.scene.menus.errands {
+        let .Popup { wire, .. } = e else { continue }
+        for n in ui.decode_menu(wire.view_of())? {
+            if n is .Item { label, id, enabled, .. } && enabled && label == name { item = .Some(id) }
+        }
+    }
+    let id = item ?? return assert false
+    d.send_host_event(ui.engine.HostEvent {
+        kind: ui.engine.EV_MENU, mods: ui.engine.ANSWER_POPUP, a: id.to_i32()
+        b: d.scene.menus.popup_token.to_i32(), t_ns: d.scene.now_ns
+    })
+}
+
+test "Select All from a deleted word's menu copies the whole old side in a split diff" {
+    let words = "first\nsecond\nthird"
+    let d = desk([File.of_texts("a", words, "")], Options { layout: .Split, headers: .Hidden })
+    let (x, y) = spot(d.page.s, 0, 1, .Old, 2)
+    d.click_at(x, y)
+    choose_at(mut d, x, y, "Select All")?
+    d.key(.Char { ch: 'c' }, ui.Mods { cmd: true })
+    assert d.scene.clipboard == words
+}
+
+priv fn deleted_file(words: str) -> kit.testing.TestWindow<Page, Msg> {
+    let actions: Vec<Action> = [
+        Action { id: "stage", label: "Stage Hunk", selection_label: "Stage Selected Lines", symbol: .Plus, on: .Hunk }
+    ]
+    desk([File.of_texts("a", words, "")], Options { layout: .Split, headers: .Hidden, actions })
+}
+
+test "Up after Select All from a deleted line's number stages only the preceding line" {
+    for words in ["first\nsecond\n", "first\nsecond\n\n"] {
+        let d = deleted_file(words)
+        let (_, first) = spot(d.page.s, 0, 0, .Old, 0)
+        let (_, second) = spot(d.page.s, 0, 1, .Old, 0)
+        d.click_at(10.0, second)
+        choose_at(mut d, 10.0, second, "Select All")?
+        d.key(.Up)
+        choose_at(mut d, 10.0, first, "Stage Selected Lines")?
+        assert d.page.outs == [.RunAction { id: "stage", on: LineSet { file: 0, lines: [0] } }]
+    }
+}
+
+test "a range picked by number includes a deleted file's last blank line in Stage Selected Lines" {
+    let d = deleted_file("first\nsecond\n\n")
+    let (_, first) = spot(d.page.s, 0, 0, .Old, 0)
+    let (_, last) = spot(d.page.s, 0, 2, .Old, 0)
+    drag(mut d, (10.0, first), (10.0, last))
+    assert d.page.s.selected() == "first\nsecond\n"
+    choose_at(mut d, 10.0, first, "Stage Selected Lines")?
+    assert d.page.outs == [.RunAction { id: "stage", on: LineSet { file: 0, lines: [0, 1, 2] } }]
+}
+
+test "after Select All on a word, Shift-click starts a new line selection" {
+    let d = deleted_file("first\n\n")
+    let (x, first) = spot(d.page.s, 0, 0, .Old, 2)
+    let (_, last) = spot(d.page.s, 0, 1, .Old, 0)
+    choose_at(mut d, x, first, "Select All")?
+    assert d.page.s.selected() == "first\n"
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        d.send_host_event(ui.engine.HostEvent {
+            kind, mods: ui.engine.mac_mod_bits(ui.Mods { shift: true }), t_ns: d.scene.now_ns
+            a: 10 * 16, b: (last * 16.0).to_i32()
+        })
+    }
+    choose_at(mut d, 10.0, last, "Stage Selected Lines")?
+    assert d.page.outs == [.RunAction { id: "stage", on: LineSet { file: 0, lines: [1] } }]
+}
+
+test "Down during a text drag in a deleted file leaves the drag in progress" {
+    let d = desk([File.of_texts("a", "first\nsecond\n", "")], Options { layout: .Split, headers: .Hidden })
+    let (start, y) = spot(d.page.s, 0, 1, .Old, 0)
+    let (middle, _) = spot(d.page.s, 0, 1, .Old, 3)
+    let (end, _) = spot(d.page.s, 0, 1, .Old, 6)
+    d.send_input(.Down { x: start, y })
+    d.send_input(.Move { x: middle, y })
+    assert d.page.s.selected() == "sec"
+    d.key(.Down)
+    d.send_input(.Move { x: end, y })
+    d.send_input(.Up { x: end, y })
+    d.key(.Char { ch: 'c' }, ui.Mods { cmd: true })
+    assert d.scene.clipboard == "second"
 }
 
 test "a header folds its file, and other files of the same name stay folded" {
@@ -201,7 +311,7 @@ test "every prefix of a patch draws" {
 /// A row that shows has a line that its file has, and nothing points at more than there is.
 priv fn holds(s: State) -> bool {
     if s.heights.total() < 0.0 { return false }
-    if s.line_selection is .Some(p) {
+    if s.selection.line_range() is .Some(p) {
         if p.file >= s.file_count() || p.lines().end > s.file(p.file).lines.len() { return false }
     }
     s.can_copy() == !s.selected().is_empty()
@@ -363,7 +473,7 @@ test "scrolled sideways, code goes on under the numbers, which still pick their 
         // A drag to the left takes letters in sight, and scrolls there.
         d.send_input(.Down { x: pane.x + pane.code + 150.0, y: r.y + LINE_HEIGHT / 2.0 })
         d.send_input(.Move { x: pane.x + 4.0, y: r.y + LINE_HEIGHT / 2.0 })
-        let .Some(m) = d.page.s.text_selection else { assert false; return }
+        let .Text(m) = d.page.s.selection else { assert false; return }
         assert (m.head.offset.to_f32() - 200.0 / d.page.s.frame.letter).abs() <= 1.5
         d.advance_ms(100)
         assert d.page.s.scroll_x.target() < 200.0
@@ -408,11 +518,11 @@ test "a double-click or Command opens a line only for an owner that wants it" {
 
 test "copying empty lines keeps the breaks between them, even when selected backwards" {
     let s = State.new([File.of_texts("file", "", "\n\nnext\n")], Options {})
-    s.line_selection = .Some(LineSelection { file: 0, side: .Both, anchor: 0, head: 0 })
+    s.selection = .Lines(LineSelection { file: 0, side: .Both, anchor: 0, head: 0 })
     assert !s.can_copy() && s.selected().is_empty()
-    s.line_selection = .Some(LineSelection { file: 0, side: .Both, anchor: 1, head: 0 })
+    s.selection = .Lines(LineSelection { file: 0, side: .Both, anchor: 1, head: 0 })
     assert s.can_copy() && s.selected() == "\n"
-    s.line_selection = .Some(LineSelection { file: 0, side: .Both, anchor: 2, head: 0 })
+    s.selection = .Lines(LineSelection { file: 0, side: .Both, anchor: 2, head: 0 })
     assert s.can_copy() && s.selected() == "\n\nnext"
 }
 
