@@ -1,4 +1,4 @@
-/// Trace actual calls during one ordinary test. Only a temporary workspace gets markers.
+/// Trace actual calls during one ordinary test or an app's sample startup. Only a temporary workspace gets markers.
 /// Each dbg receives one literal identifier, never a value from the application.
 namespace tools.tree
 
@@ -6,7 +6,7 @@ struct ObserveError { reason: str }
 
 @derive(std.Json, Eq) struct Operation { layer: str, operation: str, path: str, line: u64 }
 @derive(std.Json) struct ObservedReport { nodes: Vec<EffectNode>, target: str, observed: Vec<Operation> }
-struct Probes { token: str, operations: Vec<Operation> = [] }
+struct Probes { token: str, operations: Vec<Operation> = [], entries: Vec<Entry> = [] }
 
 /// Skip a layer's constructor parameters and the rows in either kind of signature.
 priv fn body_start(code: str, start: u64) -> Option<u64> {
@@ -23,16 +23,36 @@ priv fn body_start(code: str, start: u64) -> Option<u64> {
     .None
 }
 
-/// Insert in source order. The scanner removes words inside strings, so use its column only if the
-/// original signature line agrees through the opening brace. Keep line numbers unchanged.
-fn Probes.instrument(mut probes: Probes, path: str, text: str, nodes: Vec<EffectNode>) -> str fails { ObserveError } {
-    let code = tools.source.split_source(text).code
-    let lines = text.split("\n")
-    let offsets: Vec<u64> = []
-    let offset: u64 = 0
-    for line in lines { offsets.push(offset); offset += line.len() + 1 }
+/// The scanner removes words inside strings. Use its column only if the signature agrees
+/// through the opening brace. Insert all markers in source order, without changing line numbers.
+struct Marker { brace: u64, line: u64, label: str }
+fn insert_markers(path: str, text: str, code: str, markers: Vec<Marker>) -> str fails { ObserveError } {
     let out = ""
     let last: u64 = 0
+    let at: u64 = 0
+    let row: u64 = 1
+    for m in markers {
+        while row < m.line {
+            at = (text.find_from("\n", at) ?? text.len()) + 1
+            row += 1
+        }
+        let start = if (try code[..m.brace].rfind("\n")) is .Ok(i) { i + 1 } else { 0 }
+        let prefix = code[start..m.brace + 1]
+        if at > text.len() || !text[at..].starts_with(prefix) {
+            fail ObserveError { reason: "cannot mark $path:$row safely" }
+        }
+        let insert = at + prefix.len()
+        out.push(text[last..insert])
+        out.push(" let _ = dbg(\"${m.label}\"); ")
+        last = insert
+    }
+    out.push(text[last..])
+    move out
+}
+
+fn Probes.instrument(mut probes: Probes, path: str, text: str, nodes: Vec<EffectNode>) -> str fails { ObserveError } {
+    let code = tools.source.split_source(text).code
+    let markers: Vec<Marker> = []
     let method = tools.regex.Regex.new(r"\bfn\s+((?:r#)?\w+)\s*\(")
     let p = Patterns {}
     for item in p.declaration.find_all(code) {
@@ -48,21 +68,12 @@ fn Probes.instrument(mut probes: Probes, path: str, text: str, nodes: Vec<Effect
             let brace = body_start(code, at + found.end - 1) ?? break
             if brace >= end { break }
             let row = tools.regex.line_number(code, brace)
-            let start = if (try code[..brace].rfind("\n")) is .Ok(i) { i + 1 } else { 0 }
-            let prefix = code[start..brace + 1]
-            if !lines[row - 1].starts_with(prefix) {
-                fail ObserveError { reason: "cannot mark $path:$row safely" }
-            }
-            let insert = offsets[row - 1] + prefix.len()
-            out.push(text[last..insert])
-            out.push(" let _ = dbg(\"${probes.token}-${probes.operations.len()}\"); ")
-            last = insert
+            markers.push(Marker { brace, line: row, label: "${probes.token}-${probes.operations.len()}" })
             probes.operations.push(Operation { layer: name.name.clone(), operation: op, path: path.clone(), line: row })
             at = after_brackets(code, brace)
         }
     }
-    out.push(text[last..])
-    move out
+    insert_markers(path, text, code, markers)?
 }
 
 /// Ignore arbitrary test output, including fragments of a diagnostic that quotes an injected call.
@@ -89,7 +100,7 @@ fn test_output(target: str, json: str) -> Option<str> {
 }
 
 /// Keep compiler state, package files and test output out of the developer's working tree.
-priv fn run_test(root: str, directory: str, target: str) -> str needs { std.sys.Process, std.sys.Env }
+priv fn compiler(root: str, directory: str) -> std.sys.Command needs { std.sys.Process, std.sys.Env }
     fails { ObserveError } {
     let tool = tools.common.run("sh", ["scripts/toolchain.sh"], root)
     if !tool.is_success { fail ObserveError { reason: "could not prepare the pinned compiler" } }
@@ -105,9 +116,13 @@ priv fn run_test(root: str, directory: str, target: str) -> str needs { std.sys.
         "BLOOD_PKG_CACHE=$packages", "BLOOD_NO_VERDICT_CACHE=1", "TMPDIR=$directory/tmp/"])
     c.env = .Some(move env)
     c.args = ["pkg", "fetch"]
-    let failed = ObserveError { reason: "could not prepare the test workspace" }
+    let failed = ObserveError { reason: "could not prepare the observation workspace" }
     let fetch = std.sys.Process.run_status(c) ?? fail failed
     if !(fetch.status is .Code(0)) { fail failed }
+    move c
+}
+
+priv fn run_test(move c: std.sys.Command, target: str) -> str needs { std.sys.Process } fails { ObserveError } {
     c.args = ["test", target.clone(), "-k", target.clone(), "--exact", "--show-output", "--engine", "native",
         "--skip-tag", "live", "--skip-tag", "real-watch", "--json"]
     let error = ObserveError {
@@ -120,11 +135,11 @@ priv fn run_test(root: str, directory: str, target: str) -> str needs { std.sys.
 
 /// Copy regular files without following links. Only files discovered inside this copy can get markers.
 fn copy_sources(root: str, copy: str) needs { std.sys.Process } fails { ObserveError } {
-    let copied = tools.common.run("rsync", ["-r", "workspace.blood", "package.lock", "apps", "pkg", "tools", "$copy/"], root)
+    let copied = tools.common.run("rsync", ["-r", "workspace.blood", "package.lock", "THIRD_PARTY_NOTICES.md", "apps", "pkg", "tools", "$copy/"], root)
     if !copied.is_success { fail ObserveError { reason: "could not copy workspace sources" } }
 }
 
-fn observe(root: str, folder: str, wanted: str, target: str, json: bool) -> str
+fn observe(root: str, folder: str, wanted: str, scope: Observation, json: bool) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
     fails { ObserveError, std.sys.IoError, std.Malformed } {
     let temp = std.r#test.TempDir.with_prefix("miso-effects")?
@@ -143,8 +158,23 @@ fn observe(root: str, folder: str, wanted: str, target: str, json: bool) -> str
         let marked = probes.instrument(n.path, std.sys.Fs.read_text(path)?, report.nodes)?
         std.sys.write_text(path, marked)?
     }
-    if probes.operations.is_empty() { fail ObserveError { reason: "no workspace layer operations to observe" } }
-    let seen = probes.observed(run_test(root, directory, target)?)
+    if scope is .Samples(app) {
+        let main = "apps/$app/main.blood"
+        let marked = probes.mark_installations(main, std.sys.Fs.read_text("$copy/$main")?, report.nodes)?
+        std.sys.write_text("$copy/$main", marked)?
+    }
+    if probes.operations.is_empty() && probes.entries.is_empty() {
+        fail ObserveError { reason: "no workspace layers to observe" }
+    }
+    let c = compiler(root, directory)?
+    let target = match scope {
+        .Samples(app) => {
+            let output = run_samples(move c, directory, app)?
+            return probes.app_report(move report, folder, wanted, app, output, json)
+        }
+        .Test(name) => name.clone()
+    }
+    let seen = probes.observed(run_test(move c, target)?)
     if json {
         let result = ObservedReport { nodes: move report.nodes, target: target.clone(), observed: move seen }
         return "${std.json.encode(result)}\n"
