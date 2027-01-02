@@ -34,7 +34,7 @@ sh scripts/tool.sh measure --warm 5  # median and p95 time for common developmen
 ./b headers                  # write the headers that C and Metal share with Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
 ./b tree text                # what each package of an app is, or of all apps without a name
-./b check-push apps/text/client/breadcrumbs  # the types, the style and these tests in one go, as before a push
+./b check-push apps/text/client/editor/breadcrumbs  # check types, style and these tests together, as before a push
 ./b ship "Title"             # check your commits, and bring them to main as one pull request
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
@@ -49,7 +49,11 @@ Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows
 
 To see the services a layer provides and the ones it needs itself, run `./b tree pkg/settings --effects NativeSettingsFiles`. You can also ask about a bundle with `./b tree text --effects WindowServices`.
 
-For a chain of layers, try `./b tree apps/text/server/project --effects MacFinder`. Under `Layer dependencies`, follow `MacFiles` through `NativeMacFiles` to `MacFilesCalls`. This lists each required workspace service once, with its possible implementations. Ask about one of those layers by name in its own folder to see its installation sites.
+For a chain of layers, try `./b tree apps/text/server/project --effects MacFinder`. Under `Layer dependencies`, follow `MacFiles` through `NativeMacFiles` to `MacFilesCalls`. A named query follows the requirements of each possible implementation, showing each service once. Asking for a layer by name limits the first step to that implementation.
+
+Each `provide` line marks the installation site. `[test]` means a test body, a file such as `settings_tests.blood`, a `tests` folder or a package under `pkg/testing`. `[source]` covers the rest, including simulations. The same layer can appear in both.
+
+For editor navigation, pass an absolute path inside the workspace or a path relative to `blood`. Add `--json` after `--effects` or its name, as in `./b tree pkg/settings --effects Settings.set --json`. Each entry in `nodes` has a kind, role, qualified name, path, one-based line, test flag, declared needs, provided services and installation sites. Paths are relative to `blood`. A service outside the index has an empty path and line zero. No match gives an empty list.
 
 For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` finds `MacProcessStarter` and shows where it is installed. The path limits which functions and layers are searched for requirements. Providers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
@@ -105,6 +109,8 @@ Live tests, `--tag`, `--update`, `./b style --shrink` and unrecognized Blood opt
 ```sh
 git config --local miso.testHost NAME
 ```
+
+Each run uses a private SSH connection for preparation, any upload and the command. The runner closes it when the command ends. If interrupted, the connection expires after ten idle seconds. When a private socket is unavailable the commands use separate connections.
 
 When it doesn’t answer within a few seconds or breaks off, a line says so and the run is here. When all its folders are busy, the run takes a free one on this Mac, or waits for the first on either. A run that needs the machine alone waits for the other Mac. Whatever stays in the worktree also stays on this Mac.
 
@@ -286,4 +292,15 @@ A change takes about 2.5 s to show on a busy M-series Mac. Pixelbook keeps the w
 
 `sh scripts/tool.sh measure --warm 5` times the actual `./b` commands in this checkout for package dependencies, service providers, a package check, one test and a small package of tests. Each command runs once to warm the caches before the five timed runs. This includes any wait for shared test folders. Compare against `MISO_IN_PLACE=1 sh scripts/tool.sh measure --warm 5` to measure with local caches only. The 95th percentile is the slowest run for fewer than 20 samples.
 
-`sh scripts/tool.sh measure 5` times two clean builds of Pixelbook and five runs of each incremental command in a private copy. It first measures a build with no changes. Then it changes the gap in Pixelbook’s springs example or the press duration in `kit`, one value at a time. It reports the median and range for each command. Compare runs with a similar machine load.
+To check a change to the development loop, save a baseline before editing and compare it afterwards in the same worktree.
+
+```sh
+sh scripts/tool.sh measure --warm 5 --save-baseline
+sh scripts/tool.sh measure --warm 5 --compare
+```
+
+Use `--check-push` in place of `--warm` to time `./b check-push tools/measure/main.blood`. This runs the type and style checks and tests one file. It leaves out the hook’s checks for reverted files, test selection and live tests.
+
+Each suite keeps separate baselines in `build/measure` for default and in-place runs. Compare the same commands and run count under similar load. An increase in a command’s median of more than **both 30% and 25 ms** makes `--compare` exit with status 1. Check the p95 as well if occasional long waits are the problem. Only `--save-baseline` replaces the saved times, after every command succeeds.
+
+`sh scripts/tool.sh measure 5` times two clean builds of Pixelbook and five runs of each incremental command in a private copy. Use `sh scripts/tool.sh measure --incremental 5` to skip the two clean builds. It first measures a build with no changes. Then it changes the gap in Pixelbook’s springs example or the press duration in `kit`, one value at a time. It reports the median and range for each command. Compare runs with a similar machine load.
