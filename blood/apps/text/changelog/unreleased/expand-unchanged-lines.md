@@ -1,1 +1,1 @@
-- Hidden unchanged lines in a diff have one chevron symbol in the column of the line numbers, and a click anywhere on their row shows them. The arrows that show only 20 more lines are at the end of the row while the pointer is on it.
+- Hidden lines in a diff have a chevron in the line number column. Click the row to show all hidden lines, or use the arrows at the end to show 20 more. Tab shows a full focus ring around the row.
