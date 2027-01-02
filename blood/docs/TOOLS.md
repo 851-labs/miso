@@ -7,6 +7,8 @@
 ./b tree pkg                   # shared packages, by family
 ./b tree pkg/editor --deps     # local dependencies, with test imports separate
 ./b tree pkg/kit --users       # direct callers in the workspace, including tests
+./b tree code --why editor      # one shortest import path from Miso Code to the editor
+./b tree pkg/editor --impact    # direct and indirect callers, with test-only callers listed separately
 ./b tree pkg/settings --effects Settings.set  # the services a function needs and where layers provide them
 ./b tree text --effects SettingsWriter        # Text functions that ask for the writer
 ./b test pkg/fs/disk            # the tests of a package, a folder or a file; without a path all of them. --live, --all: see below
@@ -38,9 +40,15 @@ sh scripts/tool.sh measure   # time clean and incremental builds of Pixelbook
 
 Pass a filename or a folder to `./b tree`. A source file shows the package that owns it. For example, `./b tree apps/code/client/settings/window.blood --deps` shows the dependencies of the client. A folder also lists any nested packages.
 
+For one package, `./b tree pkg/editor --impact` lists all local callers. For indirect callers, `via` names the first import on a shortest path. Follow that path with `./b tree code --why pkg/editor`. Each line names the package and its manifest. The target can also be a package name or a source file. Both commands use the nearest owning package and leave nested packages separate.
+
+A production path takes priority even if a test takes a shortcut. Try `./b tree pkg/editor --why kit.testing` for a path used only by the editor’s tests. An app that imports the editor does not inherit its test helpers. These commands trace manifest imports. Use `./b show` for callers of a particular function.
+
 Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows the declared services, the workspace layers that implement them and the `provide` sites for each layer. Each result includes a path and line number. To find functions and layers that need a service, use its name, as in `./b tree text --effects SettingsWriter`.
 
 To see the services a layer provides and the ones it needs itself, run `./b tree pkg/settings --effects NativeSettingsFiles`. You can also ask about a bundle with `./b tree text --effects WindowServices`.
+
+For a chain of layers, try `./b tree apps/text/server/project --effects MacFinder`. Under `Layer dependencies`, follow `MacFiles` through `NativeMacFiles` to `MacFilesCalls`. This lists each required workspace service once, with its possible implementations. Ask about one of those layers by name in its own folder to see its installation sites.
 
 For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` finds `MacProcessStarter` and shows where it is installed. The path limits which functions and layers are searched for requirements. Providers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
@@ -52,7 +60,9 @@ For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` fi
 
 `./b test pkg/fs/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
 
-`./b test pkg/fs/disk` runs only the tests in that folder, by their namespace. `./b test pkg/fs/disk --callers` adds those of the code that calls it, such as Miso Text, for minutes: Blood does that by itself for code with tests in the same file. With `-k`, `--exact` or the name of a function, `./b test` leaves everything as Blood has it.
+`./b test pkg/fs/disk` limits the selection by namespace. With `-k`, `--exact` or a function name, Blood selects the tests itself. `./b test pkg/fs/disk --callers` asks Blood for every reaching test, including callers it can omit in local scope. On a shared package this can take minutes.
+
+Use `./b test tools/common --callers --list` to see the selection without running it. Blood shows each test’s depth and why it matched. A direct match has depth zero. `ForcedAll` marks a test included by requesting the full set of callers. Add `--json` for each test’s path and the count omitted.
 
 A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Blood keeps the verdicts for the path of a checkout, so a new worktree has none. That is why tests run in test folders, see below. What does run in a worktree, such as live tests and builds of apps, is in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for each worktree, and at most 60 GB for all, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Commands that start the compiler there delete the stores of worktrees that are gone.
 
@@ -103,7 +113,9 @@ Main takes only pull requests. `./b ship` makes one of the commits of your workt
 
 Before each push, `.githooks/pre-push` runs the checks locally. Any command of `./b` tells Git where the hook is. The hook runs `./b style --text`, `./b check`, then `./b style` alongside the selected tests. They share a test folder and stop at the first failure.
 
-The hook picks ordinary tests beside each changed file and in the adjacent `tests` folder. In `apps` and `tools`, if neither has ordinary tests, it tries each parent until it finds some. Under `pkg` it includes all those parents. Both searches stop at the first `package.blood` after including its folder. To preview that selection, try `sh scripts/tool.sh test_all --select pkg/kit/controls/fields/find_bar.blood`.
+The hook picks ordinary tests beside each changed file and in the adjacent `tests` folder. In `apps` and `tools`, if neither has ordinary tests, it tries each parent until it finds some. Under `pkg` it includes all those parents. Both searches stop at the first `package.blood` after including its folder.
+
+`./b check-push --explain pkg/kit/controls/fields/find_bar.blood pkg/fs/private/private.blood` shows what each change selects and why, including any live tests. It accepts paths of deleted files too. It runs no checks. The hook combines those selections and runs each test once.
 
 When more than 40 Blood files change, run the affected ordinary tests yourself before shipping. The hook skips that step for large changes. The live tests in `scripts/live-before-push.txt` still run when those folders change.
 
@@ -247,11 +259,15 @@ Everything is in milliseconds. `with_a_gap` in `frames` says how many frames had
 | --- | --- |
 | `first_frame_ms` | from the start of the program to its first frame |
 | `frame_p50_ms`, `frame_p95_ms` | CPU time of a frame over the whole script |
+| `draw_p95_ms`, `layout_p95_ms`, `present_p95_ms` | 95th percentile of CPU time in each frame phase |
+| `idle_frames` | median number of frames drawn in the 1.5 seconds after the script settles |
 | `open_ms`, `open_cpu_ms` | opening the large file or the long chat: until nothing moves, and the CPU time of its frames |
 | `type_`, `scroll_`, `stream_` | the same for the frames of these parts of the script |
 | `open_minstr`, `scroll_frame_minstr` | millions of instructions that the app ran for a part, or for each frame of it. They hardly change on a busy Mac |
 | `memory_mb`, `memory_open_mb` | the app with its servers, at rest after its start, and with that open |
 | `size_mb` | the programs that `scripts/bundle.sh` packs, before they are signed |
+
+Each measured run must reach every mark in order, draw at least one frame for each interaction and settle. An incomplete run fails before it can become a baseline. Idle frames catch repeated redraws after the interaction. The comparison allows up to three extra frames or a 50% increase, whichever is larger.
 
 It refuses to measure while other programs keep the Mac busy. `--busy` goes on anyway, and then compares only instructions, memory and size. While it measures, it keeps three cores busy itself, because the cores of an idle Mac run slowly. It only compares numbers from Macs with the same chip. `tools/speed/metrics.blood` has the limits and how they were found.
 

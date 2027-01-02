@@ -1,0 +1,1 @@
+- Links that open a new tab in the browser or an HTML preview open once per click, even when you click the same link twice or return to the page.
