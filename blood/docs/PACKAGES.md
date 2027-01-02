@@ -55,6 +55,7 @@ Check production and test callers separately with `./b tree pkg/markdown/parser 
 | [apps/code/client/settings/agents](../apps/code/client/settings/agents/package.blood) | Owns the added agent form and translates edits into server requests without running programs. |
 | [apps/code/client/settings/harness_updates](../apps/code/client/settings/harness_updates/package.blood) | Renders version and update controls for the window and Pixelbook without installing software. |
 | [apps/code/client/sidebar](../apps/code/client/sidebar/package.blood) | Owns chat ordering and navigation actions without depending on the conversation view. |
+| [apps/code/client/update_card](../apps/code/client/update_card/package.blood) | Draws the steps of an update for the window and Pixelbook, and returns what was pressed without knowing the updater. |
 | [apps/code/client/window/panes](../apps/code/client/window/panes/package.blood) | Defines resize and visibility decisions against UI and Kit alone. |
 | [apps/code/client/window/saved_window/file](../apps/code/client/window/saved_window/file/package.blood) | Contains private file access and the save worker so the client can restore plain window values. |
 

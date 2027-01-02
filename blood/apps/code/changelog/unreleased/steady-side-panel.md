@@ -1,0 +1,1 @@
+- The side panel stays steady while the inspector or the sidebar opens or closes: its files and tabs no longer jump to their new places.

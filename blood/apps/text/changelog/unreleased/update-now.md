@@ -1,0 +1,1 @@
+- The button that starts an update that is ready now says “Update Now” instead of “Relaunch to Update”.

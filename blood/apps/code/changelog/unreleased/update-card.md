@@ -1,0 +1,1 @@
+- Updates now have a small glass card at the bottom of the sidebar instead of a wide button. “Check for Updates…” shows each step in it, with the progress of the download, and then “Update” and “Later”. In the menu, the command palette and the settings, “Update Now” starts an update that is ready.
