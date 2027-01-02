@@ -9,6 +9,9 @@
 /// ```
 namespace miso_code.client.chat.conversation
 
+/// The last turn on the page, which can be older than the turn that runs.
+enum DisplayedTurn { Idle, Working(Option<StatusLine>), Failed(str), FailedFrom, HarnessTooOld }
+
 pub struct State {
     /// The rows.
     priv transcript: miso_code.client.chat.transcript.State = new_transcript()
@@ -22,19 +25,17 @@ pub struct State {
     /// The icons of files that go with a message.
     priv icons: icons.files.IconSet = .Pierre
     /// What covers the window: a file or an image.
-    priv sheet: Sheet = .None
-    priv sheet_focus: SheetFocus = .Opening
+    priv sheet: Option<OpenSheet> = .None
     priv chat_id: Option<miso_code.protocol.chats.ChatId> = .None
-    priv phase: miso_code.protocol.chats.TurnPhase = miso_code.protocol.chats.TurnPhase.Idle
+    priv displayed_turn: DisplayedTurn = .Idle
     /// What stands under a turn whose harness is too old for the model.
     priv failure_card: Option<miso_code.client.feature_api.FailureCard> = .None
     priv row_tree: Option<RowTree> = .None
     /// The options that are picked and not sent, by the id of their question.
     priv picked_options: Map<str, Vec<u64>> = Map.new()
     priv answer_times: AnswerTimes = AnswerTimes {}
-    /// What the line under the turn goes by, and what it says now.
+    /// What the line under the turn goes by.
     priv turn_progress: TurnProgress = TurnProgress {}
-    priv status_line: Option<StatusLine> = .None
     /// When the last timer comes that was started for it, in nanoseconds.
     priv status_timer_at: u64 = 0
     priv history: History = History {}
@@ -124,7 +125,10 @@ pub fn State.animate_send(
 pub fn State.stop_speaking(mut s: State) { s.transcript.stop_speaking() }
 /// The last answer on the page, for a screen reader.
 pub fn State.last_answer(s: State) -> str { s.transcript.last_answer() }
-pub fn State.sheet(s: State) -> view Sheet { s.sheet }
+pub fn State.sheet(s: State) -> Option<view Sheet> {
+    let .Some(sheet) = s.sheet else { return .None }
+    .Some(sheet.content)
+}
 pub fn State.icons(s: State) -> icons.files.IconSet { s.icons }
 /// The icons that the first conversation comes up with. Once one shows, see `use_icons`.
 pub fn State.set_icons(mut s: State, icons: icons.files.IconSet) { s.icons = icons }
@@ -156,11 +160,17 @@ fn State.show(mut s: State, c: miso_code.protocol.chats.Conversation, keeps_unch
     if s.excerpt_options.hides_answer_actions { tree.nodes.retain({ n => !(n.body is .Actions(_)) }) }
     // An earlier page says nothing about the turn that runs.
     if !s.history.is_browsing() { s.turn_progress.observe(c, now) }
+    let turn: DisplayedTurn = match c.phase {
+        .Idle => .Idle
+        .Working => .Working(s.turn_progress.working_line(c, now))
+        .Failed(reason) => .Failed(reason.clone())
+        .FailedFrom { .. } => .FailedFrom
+        .HarnessTooOld(_) => .HarnessTooOld
+    }
     // It was opened before its messages were read, so only now can it come up as it was left.
     let has_just_loaded = s.entry_count == 0 && !c.entries.is_empty() && s.saved_views.contains(c.id)
     let is_same_chat = s.chat_id == .Some(c.id.clone()) && s.row_tree is .Some(_) && !has_just_loaded
-    let rows = s.rows_for(tree, c, is_same_chat && keeps_unchanged, now)
-    s.status_line = s.turn_progress.status_line(c, now)
+    let rows = s.rows_for(tree, c, turn, is_same_chat && keeps_unchanged)
     if is_same_chat { s.transcript.sync(move rows, now) } else {
         s.save_view()
         let saved: Option<miso_code.client.chat.transcript.SavedView> = if c.entries.is_empty() {
@@ -171,7 +181,7 @@ fn State.show(mut s: State, c: miso_code.protocol.chats.Conversation, keeps_unch
         if s.chat_id is .Some(_) { s.transcript.start_fade_in(now) }
     }
     s.chat_id = .Some(c.id.clone())
-    s.phase = c.phase.clone()
+    s.displayed_turn = move turn
     s.row_tree = .Some(tree)
     s.entry_count = c.entries.len()
     s.revision = c.revision
@@ -179,7 +189,7 @@ fn State.show(mut s: State, c: miso_code.protocol.chats.Conversation, keeps_unch
 
 /// The usual change while an answer is written: its last reply got longer.
 priv fn State.append_to_last_reply(mut s: State, c: miso_code.protocol.chats.Conversation, now: u64) -> bool {
-    if !(s.phase is .Working) || !(c.phase is .Working) || c.entries.len() != s.entry_count
+    if !(s.displayed_turn is .Working(_)) || !(c.phase is .Working) || c.entries.len() != s.entry_count
         || c.revision != s.revision || s.entry_count == 0 {
         return false
     }
@@ -200,11 +210,10 @@ priv fn State.append_to_last_reply(mut s: State, c: miso_code.protocol.chats.Con
 
 /// Every row for `plan`. One that shows the same as before is only named.
 priv fn State.rows_for(
-    s: State, tree: RowTree, c: miso_code.protocol.chats.Conversation, keeps_unchanged: bool, now: u64
+    s: State, tree: RowTree, c: miso_code.protocol.chats.Conversation, displayed: DisplayedTurn, keeps_unchanged: bool
 ) -> Vec<miso_code.client.chat.transcript.RowUpdate> {
     let old_index: Map<miso_code.client.chat.transcript.RowId, u64> = Map.new()
-    let is_working = c.phase is .Working
-    let was_working = s.phase is .Working
+    let was_working = s.displayed_turn is .Working(_)
     if keeps_unchanged && s.row_tree is .Some(old) {
         for i in 0..old.nodes.len() { old_index.insert(row_id(old.nodes[i].id), i) }
     }
@@ -214,7 +223,7 @@ priv fn State.rows_for(
     for i in 0..n {
         let node = tree.nodes[i]
         let id = row_id(node.id)
-        let is_streaming = is_working && i + 1 == n && is_streaming(c)
+        let is_streaming = i + 1 == n && is_streaming(c)
         // The last row's look depends on the turn, so it is made again when that ends.
         if !is_streaming && !(was_working && i + 2 >= n) && old_index.lookup(id) is .Some(k) && s.row_tree is .Some(old)
             && same_node(old.nodes[k], node) {
@@ -233,7 +242,7 @@ priv fn State.rows_for(
     }
     if s.history.is_browsing() { out.push(.Changed(s.history.newer_buttons())) }
     if tree.todo_row(s.transcript.assets, s.harness) is .Some(row) { out.push(.Changed(row)) }
-    if s.status_row(c, now) is .Some(row) { out.push(.Changed(row)) }
+    if s.status_row(displayed, c.id.is_subagent()) is .Some(row) { out.push(.Changed(row)) }
     out
 }
 
@@ -301,7 +310,7 @@ priv fn State.on_transcript_out(mut s: State, move out: miso_code.client.chat.tr
         .OpenSubagent(link) => .OpenSubagent(link)
         .OpenFile(path) => {
             if s.transcript.assets.files.get_cloned(path) is .Some(source) {
-                s.open_sheet(Sheet.file(path, source))
+                s.open_sheet(Sheet.file(path, source), .Opening)
                 return .Nothing
             }
             .OpenFile(path)
@@ -311,16 +320,16 @@ priv fn State.on_transcript_out(mut s: State, move out: miso_code.client.chat.tr
         .ShowInFinder(path) => .ShowInFinder(path)
         .Video { film, action } => .Video { film, action }
         .OpenImage(id) => {
-            s.open_sheet(.Images(s.gallery_at(id)))
+            s.open_sheet(.Images(s.gallery_at(id)), .Opening)
             .Nothing
         }
         // The card is about the last turn.
-        .Accept => match s.phase {
+        .Accept => match s.displayed_turn {
             .Failed(_) => .PressFailureButton(.Retry)
-            .FailedFrom { .. } | .HarnessTooOld(_) => if s.failure_card is .Some(card) {
+            .FailedFrom | .HarnessTooOld => if s.failure_card is .Some(card) {
                 .PressFailureButton(card.button.clone())
             } else { .Nothing }
-            .Idle | .Working => .Nothing
+            .Idle | .Working(_) => .Nothing
         }
         .ChooseOption { row, index } => s.choose_option(row, index)
         .RunRowAction { row, key } => {
@@ -376,8 +385,8 @@ pub fn State.draw_scroller(
 /// Draws what covers the whole window: the open sheet, or else the name of what the pointer rests on. It
 /// belongs last at the window's root, in the scope `draw` runs in.
 pub fn State.draw_overlays(s: State, p: kit.Palette, mut v: ui.View<Msg>) {
-    if s.sheet.is_open() {
-        s.draw_sheet(p, SheetPlace { size: ui.Size { w: v.width(), h: v.height() } }, mut v)
+    if s.sheet is .Some(sheet) {
+        sheet.draw(p, SheetPlace { size: ui.Size { w: v.width(), h: v.height() } }, mut v)
         return
     }
     v.scope("transcript", { (move m: miso_code.client.chat.transcript.Msg) -> Msg => .Transcript(move m) }) { mut v =>
