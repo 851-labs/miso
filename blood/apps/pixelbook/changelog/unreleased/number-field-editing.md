@@ -1,0 +1,1 @@
+- In Numbers and Text Areas, typing a Width stops the drag on W. The disabled Font size example now lets you finish typing in the active field.
