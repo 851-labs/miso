@@ -1,0 +1,1 @@
+- The branch that you chose for a new chat, and the one in the inspector, stay when you go from a chat to New Chat and back while Miso Code still looks up a branch.
