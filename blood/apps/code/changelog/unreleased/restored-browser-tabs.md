@@ -1,0 +1,1 @@
+- A restored Browser tab now stays open if you reload it with Command-R and the page fails to load.

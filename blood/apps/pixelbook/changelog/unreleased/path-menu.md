@@ -1,1 +1,1 @@
-- In Path and Status Bars, the … button in the path stays pressed while its menu is open. If VoiceOver opens a second path menu after a theme change, a choice in the first closes both.
+- In Path and Status Bars, the … button in the path stays pressed while its menu is open. Left Arrow keeps the parent folder highlighted when it closes a submenu. If VoiceOver opens a second path menu after a theme change, a choice in the first closes both.

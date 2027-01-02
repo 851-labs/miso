@@ -58,6 +58,9 @@ fn Cursor.at(at: u64) -> Cursor { Cursor { caret: text.Caret.at(at) } }
 /// A press that is held: what it took first, and where the pointer is now.
 @derive(Copy) struct Press { grip: ui.TextGrip, lo: u64, hi: u64, x: f32, y: f32 }
 
+/// A line that stays at the top can cover the caret once its block has been read.
+@derive(Copy, Eq) priv enum Coloring { Ready, Reading, ReadingForCaret }
+
 pub struct State {
     pub buffer: text.Buffer
     pub options: Options
@@ -90,10 +93,7 @@ pub struct State {
     priv input_epoch: u32 = 0
     priv composition: Option<Composition> = .None
     priv press: Option<Press> = .None
-    /// The colors are being read a part at a time.
-    priv is_coloring: bool = false
-    /// Once they are, the caret may have to come out from behind the lines that stay at the top.
-    priv should_uncover_caret: bool = false
+    priv coloring: Coloring = .Ready
     priv search: Option<Search> = .None
     priv folds: Vec<Fold> = []
     /// The pointer is on the gutter, which shows what can be folded.
@@ -113,12 +113,7 @@ pub struct State {
     /// What was cut, until the clipboard has it.
     priv cut: Option<Cut> = .None
     /// An input mode such as Vim decides what the keys do.
-    priv modal_input: Option<ModalInput> = .None
-    priv modal_carets: Option<ModalCarets> = .None
-    /// Edits that the input mode hasn't taken yet.
-    priv unread_edits: Vec<text.LineEdit> = []
-    priv highlights: Vec<text.Match> = []
-    priv main_highlight: Option<text.Match> = .None
+    priv modal: Option<ModalState> = .None
 }
 
 /// Tells a text from any other, but for a rare accident.
@@ -299,6 +294,7 @@ pub fn State.set_options(mut s: State, o: Options) {
         language: was.language.clone(), name: was.name.clone(), read_only: was.read_only, links: was.links, ..o.clone()
     }
     if s.options == was { return }
+    if !s.options.sticky_scroll { s.cancel_caret_reveal() }
     if (s.options.indent, s.options.tab_width) != (was.indent, was.tab_width) {
         s.indent = s.options.indent ?? indent_of(s.buffer, s.options.tab_width)
     }
@@ -319,8 +315,13 @@ priv const MAX_EDIT_WORK: u64 = 1_000_000
 /// Lays out the lines that were edited.
 fn State.edited(mut s: State, lines: Vec<text.LineEdit>) {
     if lines.is_empty() { return }
+    // The carets still refer to the text before the edit.
+    s.cancel_caret_reveal()
     s.edit_count += 1
-    if s.modal_input is .Some(_) { s.unread_edits.append_copy(lines) }
+    if move std.mem.take(mut s.modal) is .Some(m) {
+        m.unread_edits.append_copy(lines)
+        s.modal = .Some(move m)
+    }
     // Each of these takes a while in a long file, so many edits are one to them.
     let many = lines.len() > MAX_SEPARATE_EDITS
     let merged: Vec<text.LineEdit> = if many { [text.merge_edits(lines)] } else { [] }
@@ -353,26 +354,42 @@ fn State.edited(mut s: State, lines: Vec<text.LineEdit>) {
 /// Lines whose colors are read at a time, so that a jump to the end of a large file doesn't wait and what is typed
 /// meanwhile, as in the bar that finds words, shows at once.
 priv const COLOR_BATCH_LINES: u64 = 2000
+@budget(max_heap_allocs: 0)
+fn State.is_coloring(s: State) -> bool { s.coloring != .Ready }
+fn State.cancel_caret_reveal(mut s: State) { if s.coloring == .ReadingForCaret { s.coloring = .Reading } }
+/// Checks the lines that stay at the top now and again when the rest of the blocks are known.
+fn State.scroll_from_behind_sticky(mut s: State) {
+    if !s.options.sticky_scroll { return }
+    s.cancel_caret_reveal()
+    s.update_colors()
+    if s.is_coloring() { s.coloring = .ReadingForCaret }
+    if s.uncover_caret() { s.update_colors() }
+}
 /// Reads the colors down to the last line in sight, or a part of the way.
 fn State.update_colors(mut s: State) {
     let bottom = s.top_row(0) + (s.frame.h / s.line()).to_u64() + 2
     let (line, _) = s.rows.at(bottom)
-    let was = s.is_coloring
     // A block can open some lines after the one that it starts with.
     let wants = [x.line for x in s.long_lines if x.stale]
     let read: Vec<(u64, Vec<text.LineSpan>)> = []
-    s.is_coloring = !s.blocks.read(
+    let done = s.blocks.read(
         mut s.colors, s.buffer, line + text.MAX_STATEMENT_LINES, COLOR_BATCH_LINES
     ) { line, spans =>
         if wants.contains(line) { read.push((line, spans.clone())) }
     }
     s.read_long(read)
+    if !done {
+        if s.coloring == .Ready { s.coloring = .Reading }
+        return
+    }
+    let was = std.mem.replace(mut s.coloring, .Ready)
     // A comment above decides which brackets count.
-    if was && !s.is_coloring { s.find_pair() }
+    if was != .Ready { s.find_pair() }
+    if was == .ReadingForCaret { let _ = s.uncover_caret() }
 }
 
 /// Reads on after `reveal`. That has read a part already when the way is long, and the next frame goes on with it.
-fn State.continue_colors(mut s: State) { if !s.is_coloring || !s.options.sticky_scroll { s.update_colors() } }
+fn State.continue_colors(mut s: State) { if !s.is_coloring() || !s.options.sticky_scroll { s.update_colors() } }
 
 test "an editor compares the text on disk without copying it or depending on piece boundaries" {
     let source = std.text.repeat("one 🎯 two\n", 20_000)

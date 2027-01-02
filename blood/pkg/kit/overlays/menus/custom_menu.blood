@@ -42,48 +42,78 @@ namespace kit
     Click { node: u64, name: u64 }
     /// The pointer is over a node, at a place in the window. `next` is the submenu open beside its panel.
     Hover { level: u64, node: u64, name: u64, x: f32, y: f32, next: Option<ui.Rect> }
+    CancelHover
     /// The time is up that began with this turn.
     SubmenuDelay(u64)
     Type(u32)
 }
 
-/// Where it is open.
+/// A release chooses once the press that opened the menu has moved far enough.
+@derive(Copy, Eq) priv enum MenuPress { AwaitingPointer, Pressed { x: f32, y: f32 }, Dragging, Released }
+
 @derive(Copy, Eq) priv enum MenuAnchor {
-    Closed, Under(ui.Id), At { id: ui.Id, x: f32, y: f32 }, Over { id: ui.Id, lead: f32, row: u32 }
+    Under(ui.Id)
+    At { id: ui.Id, x: f32, y: f32 }
+    Over { id: ui.Id, lead: f32, row: u32, press: MenuPress }
+}
+
+/// Only a menu on screen has the keyboard. `back` is who had it before.
+@derive(Copy, Eq) priv enum MenuStage {
+    Closed, Opening(MenuAnchor), Shown { anchor: MenuAnchor, layer: ui.Id, back: ui.Id }
+}
+
+@derive(Copy, Eq) priv enum MenuCursor {
+    Rest(Option<u64>)
+    WaitingToOpen(u64)
+    /// Keep the inner highlight while the pointer crosses another row on its way to the submenu.
+    Aiming { level: u64, node: u64, highlighted: Option<u64> }
 }
 
 pub struct MenuState {
-    priv place: MenuAnchor = .Closed
-    /// Who had the keyboard before, and the layer that has it now. None before it is on screen.
-    priv return_focus: ui.Id = ui.Id.none()
-    priv layer: ui.Id = ui.Id.none()
-    /// The menu that `open_path`, `highlighted` and `pending_submenu` count in. Its owner can have another one by now.
+    priv stage: MenuStage = .Closed
+    /// The menu that `open_path` and `cursor` count in. Its owner can have another one by now.
     priv nodes: Vec<ui.MenuNode> = []
     /// The nodes whose submenus are open, from the outside in.
     priv open_path: Vec<u64> = []
-    /// The highlighted node of the innermost one.
-    priv highlighted: Option<u64> = .None
-    /// The node that the pointer waits on, to open it or to go there.
-    priv pending_submenu: Option<(u64, u64)> = .None
+    priv cursor: MenuCursor = .Rest(.None)
     /// Where the pointer was last on the row of an open submenu.
     priv from_x: f32 = 0.0
     priv from_y: f32 = 0.0
     priv generation: u64 = 0
-    /// The press that opened it goes on, and a release chooses once the pointer has moved from where it was.
-    priv is_press_drag: bool = false
-    priv first_x: f32 = 0.0
-    priv first_y: f32 = 0.0
-    priv moved: bool = false
     /// The first letters of a row, as far as they are typed.
     priv typed: str = ""
 }
 /// A closed one. One is enough for all menus that are never open together.
 pub fn MenuState.new() -> MenuState { MenuState {} }
 /// Whether it is on screen, to keep the look of a pressed button under it.
-pub fn MenuState.is_open(s: MenuState) -> bool { !(s.place is .Closed) }
+pub fn MenuState.is_open(s: MenuState) -> bool { !(s.stage is .Closed) }
 
+fn MenuState.place(s: MenuState) -> Option<MenuAnchor> {
+    match s.stage { .Closed => .None, .Opening(anchor) | .Shown { anchor, .. } => .Some(anchor) }
+}
 fn MenuState.anchor(s: MenuState) -> ui.Id {
-    match s.place { .Closed => ui.Id.none(), .Under(id) | .At { id, .. } | .Over { id, .. } => id }
+    let place = s.place() ?? return ui.Id.none()
+    match place { .Under(id) | .At { id, .. } | .Over { id, .. } => id }
+}
+fn MenuState.press(s: MenuState) -> MenuPress {
+    if s.place() is .Some(.Over { press, .. }) { press } else { .Released }
+}
+priv fn MenuState.set_press(mut s: MenuState, press: MenuPress) {
+    let .Some(.Over { id, lead, row, .. }) = s.place() else { return }
+    let anchor = MenuAnchor.Over { id, lead, row, press }
+    s.stage = match s.stage {
+        .Closed => .Closed
+        .Opening(_) => .Opening(anchor)
+        .Shown { layer, back, .. } => .Shown { anchor, layer, back }
+    }
+}
+/// The highlighted node of the innermost panel.
+@budget(max_heap_allocs: 0)
+fn MenuState.highlighted(s: MenuState) -> Option<u64> {
+    match s.cursor {
+        .Rest(highlighted) | .Aiming { highlighted, .. } => highlighted
+        .WaitingToOpen(node) => .Some(node)
+    }
 }
 
 pub struct CustomMenuStyle {
@@ -185,6 +215,8 @@ priv fn menu_spoken(node: ui.MenuNode) -> str {
 pub fn MenuState.on<Msg>(
     mut s: MenuState, m: MenuMsg, nodes: [ui.MenuNode], mut c: ui.Cmds<Msg>, send: MenuMsg -> Msg
 ) -> Option<u32> {
+    // Cancelling a hover keeps the selection even if the owner is showing other rows for a moment.
+    if m is .CancelHover { return s.handle_msg(m, nodes, mut c, send) }
     remap_menu(mut s, nodes)
     let was = s.inner()
     let chosen = s.handle_msg(m, nodes, mut c, send)
@@ -201,46 +233,53 @@ priv fn MenuState.handle_msg<Msg>(
     mut s: MenuState, m: MenuMsg, nodes: [ui.MenuNode], mut c: ui.Cmds<Msg>, send: MenuMsg -> Msg
 ) -> Option<u32> {
     let ms: i64 = 0
+    // Even a key that leaves the highlight in place cancels a pending hover.
+    if m is .Move(_) | .OpenSubmenu | .CloseSubmenu | .Choose | .Type(_) { s.cursor = .Rest(s.highlighted()) }
     match m {
         .Toggle(id) => {
-            if s.is_open() { s.close(mut c) } else { s = MenuState { place: .Under(id), generation: s.generation } }
+            if s.is_open() { s.close(mut c) } else {
+                s = MenuState { stage: .Opening(.Under(id)), generation: s.generation }
+            }
         }
-        .OpenAt { id, x, y } => { s = MenuState { place: .At { id, x, y }, generation: s.generation } }
+        .OpenAt { id, x, y } => s = MenuState { stage: .Opening(.At { id, x, y }), generation: s.generation }
         .OpenOver { id, lead, row } => {
-            s = MenuState { place: .Over {
-                id, lead, row
-            }, highlighted: node_of(nodes, row), generation: s.generation, is_press_drag: true }
-            s.nodes = [n.clone() for n in nodes]
+            s = MenuState {
+                stage: .Opening(.Over { id, lead, row, press: .AwaitingPointer })
+                cursor: .Rest(node_of(nodes, row)), generation: s.generation, nodes: [n.clone() for n in nodes]
+            }
             // The press goes on in the menu.
             c.revoke(id)
         }
         .Shown { back, layer, down, x, y } => {
-            if !s.layer.is_none() { return .None }
-            s.return_focus = back
-            s.layer = layer
-            s.first_x = x
-            s.first_y = y
+            let .Opening(anchor) = s.stage else { return .None }
+            if layer.is_none() { return .None }
+            s.stage = .Shown { anchor, layer, back }
+            if s.press() is .AwaitingPointer { s.set_press(.Pressed { x, y }) }
             c.focus(layer.child("keys"))
-            if down is .Some(below) && s.highlighted is .Some(at) {
+            if down is .Some(below) && s.highlighted() is .Some(at) {
                 c.scroll(menu_list_id(layer, 0), .Node { node: menu_row_id(layer, 0, at), below }, false)
             }
         }
         .Release(over) => {
-            let chooses = s.is_press_drag && s.moved
-            s.is_press_drag = false
-            if chooses && over is .Some((node, name)) { return s.handle_msg(.Click { node, name }, nodes, mut c, send) }
+            let press = s.press()
+            if press is .Released { return .None }
+            s.set_press(.Released)
+            if press is .Dragging && over is .Some((node, name)) {
+                return s.handle_msg(.Click { node, name }, nodes, mut c, send)
+            }
         }
         .Dismiss => s.close(mut c)
         .Move(by) => s.move_highlight(by, nodes, mut c)
-        .First => { s.highlighted = .None; s.move_highlight(1, nodes, mut c) }
-        .Last => { s.highlighted = .None; s.move_highlight(-1, nodes, mut c) }
+        .First => { s.cursor = .Rest(.None); s.move_highlight(1, nodes, mut c) }
+        .Last => { s.cursor = .Rest(.None); s.move_highlight(-1, nodes, mut c) }
         .OpenSubmenu => s.open_submenu(nodes, mut c)
-        .CloseSubmenu => if !s.open_path.is_empty() {
-            s.highlighted = .Some(s.open_path.pop() ?? 0)
+        .CloseSubmenu => {
+            let parent = s.open_path.pop() ?? return .None
+            s.cursor = .Rest(.Some(parent))
             s.reveal_highlight(nodes, mut c)
         }
         .Choose => {
-            let .Some(at) = s.highlighted else { return .None }
+            let at = s.highlighted() ?? return .None
             if nodes[at] is .SubmenuStart { .. } { s.open_submenu(nodes, mut c) } else {
                 return s.choose(at, nodes, mut c)
             }
@@ -250,48 +289,54 @@ priv fn MenuState.handle_msg<Msg>(
             if !(nodes[node] is .SubmenuStart { .. }) { return s.choose(node, nodes, mut c) }
             s.open_path = menu_path(nodes, node)
             s.open_path.push(node)
-            s.highlighted = .None
-            s.pending_submenu = .None
+            s.cursor = .Rest(.None)
         }
         .Hover { level, node, name, x, y, next } => {
             if !is_same_node(nodes, node, name) { return .None }
-            if (x - s.first_x).abs() + (y - s.first_y).abs() > MENU_CLICK_SLOP { s.moved = true }
+            if s.press() is .Pressed { x: start_x, y: start_y } &&
+                (x - start_x).abs() + (y - start_y).abs() > MENU_CLICK_SLOP {
+                s.set_press(.Dragging)
+            }
             let open = level < s.open_path.len()
             if open && s.open_path[level] == node {
                 s.open_path.truncate(level + 1)
-                s.highlighted = .None
-                s.pending_submenu = .None
+                s.cursor = .Rest(.None)
                 s.from_x = x
                 s.from_y = y
             } else if open && next is .Some(r) && is_heading_to_submenu((s.from_x, s.from_y), (x, y), r) {
-                ms = s.start_submenu_delay(level, node, SUBMENU_AIM_MS)
+                s.cursor = .Aiming { level, node, highlighted: s.highlighted() }
+                ms = SUBMENU_AIM_MS
             } else { ms = s.hover(level, node, nodes) }
         }
+        .CancelHover => s.cursor = .Rest(s.highlighted())
         .SubmenuDelay(turn) => {
             if turn != s.generation { return .None }
             s.typed = ""
-            let .Some((level, node)) = s.pending_submenu else { return .None }
-            s.pending_submenu = .None
-            if s.open_path.len() == level && s.highlighted == .Some(node) {
-                s.open_path.push(node)
-                s.highlighted = .None
-            } else { ms = s.hover(level, node, nodes) }
+            match s.cursor {
+                .Rest(_) => {}
+                .WaitingToOpen(node) => {
+                    s.open_path.push(node)
+                    s.cursor = .Rest(.None)
+                }
+                .Aiming { level, node, .. } => ms = s.hover(level, node, nodes)
+            }
         }
         .Type(ch) => {
             s.typed.push(std.text.from_scalar(ch))
             s.type_ahead(nodes, mut c)
-            s.generation += 1
-            s.pending_submenu = .None
             ms = MENU_TYPE_AHEAD_TIMEOUT_MS
         }
     }
     // The same clock forgets what was typed and does what the pointer waits for.
-    if ms > 0 { c.after(std.time.millis(ms), send(.SubmenuDelay(s.generation))) }
+    if ms > 0 {
+        s.generation += 1
+        c.after(std.time.millis(ms), send(.SubmenuDelay(s.generation)))
+    }
     .None
 }
 
 priv fn MenuState.close<Msg>(mut s: MenuState, mut c: ui.Cmds<Msg>) {
-    if !s.return_focus.is_none() { c.focus_back(s.return_focus) }
+    if s.stage is .Shown { back, .. } && !back.is_none() { c.focus_back(back) }
     s = MenuState { generation: s.generation + 1 }
 }
 
@@ -317,11 +362,16 @@ priv fn remap_menu(mut s: MenuState, nodes: [ui.MenuNode]) {
         if to is .Some(at) { path.push(at) } else { whole = false; break }
     }
     s.open_path = move path
-    s.highlighted = if whole && s.highlighted is .Some(i) { moved(s.nodes, nodes, i) } else { .None }
-    s.pending_submenu = if whole && s.pending_submenu is .Some((level, i)) {
-        let to = moved(s.nodes, nodes, i)
-        if to is .Some(at) { .Some((level, at)) } else { .None }
-    } else { .None }
+    let highlighted: Option<u64> = if whole && s.highlighted() is .Some(i) { moved(s.nodes, nodes, i) } else { .None }
+    s.cursor = match (s.cursor, highlighted) {
+        (.WaitingToOpen(_), .Some(node)) => .WaitingToOpen(node)
+        (.Aiming { level, node, .. }, _) if whole => {
+            if moved(s.nodes, nodes, node) is .Some(at) {
+                .Aiming { level, node: at, highlighted }
+            } else { .Rest(highlighted) }
+        }
+        _ => .Rest(highlighted)
+    }
     s.nodes = [n.clone() for n in nodes]
 }
 
@@ -354,19 +404,18 @@ priv fn MenuState.choices(s: MenuState, nodes: [ui.MenuNode]) -> Vec<u64> {
 priv fn MenuState.move_highlight<Msg>(mut s: MenuState, by: i32, nodes: [ui.MenuNode], mut c: ui.Cmds<Msg>) {
     let all = s.choices(nodes)
     if all.is_empty() { return }
-    let now: Option<u64> = if s.highlighted is .Some(at) { all.find_index { i => i == at } } else { .None }
+    let now: Option<u64> = if s.highlighted() is .Some(at) { all.find_index { i => i == at } } else { .None }
     let to: u64 = if now is .Some(i) { wrap_index(i, by, all.len()) } else if by > 0 { 0 } else { all.len() - 1 }
-    s.highlighted = .Some(all[to])
-    s.pending_submenu = .None
+    s.cursor = .Rest(.Some(all[to]))
     s.reveal_highlight(nodes, mut c)
 }
 
 /// Opens the submenu that is highlighted, or goes into the one the pointer opened.
 priv fn MenuState.open_submenu<Msg>(mut s: MenuState, nodes: [ui.MenuNode], mut c: ui.Cmds<Msg>) {
-    if s.highlighted is .Some(at) {
+    if s.highlighted() is .Some(at) {
         if !(nodes[at] is .SubmenuStart { .. }) { return }
         s.open_path.push(at)
-        s.highlighted = .None
+        s.cursor = .Rest(.None)
     }
     s.move_highlight(1, nodes, mut c)
 }
@@ -375,26 +424,25 @@ priv fn MenuState.open_submenu<Msg>(mut s: MenuState, nodes: [ui.MenuNode], mut 
 /// that this says.
 priv fn MenuState.hover(mut s: MenuState, level: u64, node: u64, nodes: [ui.MenuNode]) -> i64 {
     s.open_path.truncate(level)
-    s.pending_submenu = .None
-    s.highlighted = if is_selectable(nodes[node]) { .Some(node) } else { .None }
-    if nodes[node] is .SubmenuStart { .. } { s.start_submenu_delay(level, node, SUBMENU_DELAY_MS) } else { 0 }
-}
-priv fn MenuState.start_submenu_delay(mut s: MenuState, level: u64, node: u64, ms: i64) -> i64 {
-    s.generation += 1
-    s.pending_submenu = .Some((level, node))
-    ms
+    if nodes[node] is .SubmenuStart { .. } {
+        s.cursor = .WaitingToOpen(node)
+        return SUBMENU_DELAY_MS
+    }
+    s.cursor = .Rest(if is_selectable(nodes[node]) { .Some(node) } else { .None })
+    0
 }
 
 /// The row that starts with what was typed. The same letter again goes on to the next one.
 priv fn MenuState.type_ahead<Msg>(mut s: MenuState, nodes: [ui.MenuNode], mut c: ui.Cmds<Msg>) {
     let all = s.choices(nodes)
     let want = strip_accents(s.typed)
-    let at: u64 = if s.highlighted is .Some(lit) { all.find_index({ i => i == lit }) ?? 0 } else { 0 }
-    let skip: u64 = if want.len() == 1 && s.highlighted is .Some(_) { 1 } else { 0 }
+    let highlighted = s.highlighted()
+    let at: u64 = if highlighted is .Some(lit) { all.find_index({ i => i == lit }) ?? 0 } else { 0 }
+    let skip: u64 = if want.len() == 1 && highlighted is .Some(_) { 1 } else { 0 }
     for k in 0..all.len() {
         let i = all[(at + skip + k) % all.len()]
         if strip_accents(menu_label(nodes[i])).starts_with(want) {
-            s.highlighted = .Some(i)
+            s.cursor = .Rest(.Some(i))
             s.reveal_highlight(nodes, mut c)
             return
         }
@@ -403,8 +451,9 @@ priv fn MenuState.type_ahead<Msg>(mut s: MenuState, nodes: [ui.MenuNode], mut c:
 
 /// Scrolls to the highlighted row, and VoiceOver says it.
 priv fn MenuState.reveal_highlight<Msg>(s: MenuState, nodes: [ui.MenuNode], mut c: ui.Cmds<Msg>) {
-    let .Some(at) = s.highlighted else { return }
-    c.scroll(menu_row_id(s.layer, s.open_path.len(), at), .Reveal, false)
+    let at = s.highlighted() ?? return
+    let layer = if s.stage is .Shown { layer, .. } { layer } else { ui.Id.none() }
+    c.scroll(menu_row_id(layer, s.open_path.len(), at), .Reveal, false)
     c.announce(menu_spoken(nodes[at]))
 }
 
