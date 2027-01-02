@@ -10,6 +10,9 @@ const FOLD_HEIGHT: f32 = 28.0
 /// Between two files.
 priv const FILE_GAP_HEIGHT: f32 = kit.SPACE_M
 
+/// One column uses the left line. An unchanged line in two columns has the same index on both sides.
+@derive(Copy, Eq) enum CodeLines { Left(u32), Right(u32), Pair { left: u32, right: u32 } }
+
 @derive(Copy, Eq) enum RowKind {
     Header
     /// Words in place of lines.
@@ -17,21 +20,39 @@ priv const FILE_GAP_HEIGHT: f32 = kit.SPACE_M
     /// The gap numbered `i` of a patch, or the fold `i` of a file that has all of its lines.
     Gap(u32), Fold(u32)
     /// One line, or the lines beside each other.
-    Code { left: Option<u32>, right: Option<u32> }
+    Code(CodeLines)
     /// The owner's room `i` under the line before.
     Slot(u32)
     Space
 }
 @derive(Copy, Eq) struct Row { file: u32, kind: RowKind }
 
-/// The line in a row on a side. One column has it on the left.
+@budget(max_heap_allocs: 0)
+fn CodeLines.line_on(lines: CodeLines, side: Side) -> Option<u64> {
+    match lines {
+        .Left(i) => if side is .New { .None } else { .Some(i.to_u64()) }
+        .Right(i) => if side is .New { .Some(i.to_u64()) } else { .None }
+        .Pair { left, right } => .Some(if side is .New { right.to_u64() } else { left.to_u64() })
+    }
+}
+@budget(max_heap_allocs: 0)
+priv fn CodeLines.line(lines: CodeLines) -> u32 {
+    match lines { .Left(i) | .Right(i) => i, .Pair { left, .. } => left }
+}
+@budget(max_heap_allocs: 0)
+priv fn CodeLines.has(lines: CodeLines, line: u32) -> bool {
+    match lines { .Left(i) | .Right(i) => i == line, .Pair { left, right } => left == line || right == line }
+}
+
 fn Row.line_on(r: Row, side: Side) -> Option<u64> {
-    let .Code { left, right } = r.kind else { return .None }
-    let found = if side is .New { right } else { left }
-    found.map({ move i => i.to_u64() })
+    let .Code(lines) = r.kind else { return .None }
+    lines.line_on(side)
 }
 /// The line in a row, and the old one if there are two.
-pub fn Row.line(r: Row) -> Option<u64> { r.line_on(if r.line_on(.Old) is .None { .New } else { .Old }) }
+pub fn Row.line(r: Row) -> Option<u64> {
+    let .Code(lines) = r.kind else { return .None }
+    .Some(lines.line().to_u64())
+}
 
 /// Works out the rows again. What was at the top stays there.
 fn State.rebuild_rows(mut s: State) { s.rebuild_rows_at(s.scroll_y.target()) }
@@ -90,7 +111,7 @@ priv fn State.rebuild_vertical_layout(mut s: State) {
 fn State.anchor(s: State, top: f32) -> u64 {
     let first = s.heights.row_at(top)
     if !(s.rows[first].kind is .Slot(_)) { return first }
-    for i in first + 1..s.visible_rows(top).end { if s.rows[i].kind is .Code { .. } { return i } }
+    for i in first + 1..s.visible_rows(top).end { if s.rows[i].kind is .Code(_) { return i } }
     first
 }
 priv fn State.push(mut s: State, file: u64, kind: RowKind) { s.rows.push(Row { file: file.to_u32(), kind }) }
@@ -140,10 +161,10 @@ priv fn State.add_lines(mut s: State, file: u64) {
         let at = i.to_u32()
         let change = s.files[file].file.lines[i].change
         if s.options.layout is .Unified {
-            s.push_code(file, .Some(at), .None)
+            s.push_code(file, .Left(at))
             i += 1
         } else if change is .Same {
-            s.push_code(file, .Some(at), .Some(at))
+            s.push_code(file, .Pair { left: at, right: at })
             i += 1
         } else {
             i = s.add_change(file, i)
@@ -152,11 +173,10 @@ priv fn State.add_lines(mut s: State, file: u64) {
     if n == 0 || !s.files[file].file.note.is_empty() { s.push(file, .Note) }
 }
 /// A row of code, and what the owner has under its lines.
-priv fn State.push_code(mut s: State, file: u64, left: Option<u32>, right: Option<u32>) {
-    s.push(file, .Code { left, right })
+priv fn State.push_code(mut s: State, file: u64, lines: CodeLines) {
+    s.push(file, .Code(lines))
     for i in 0..s.slots.len() {
-        let line: Option<u32> = .Some(s.slots[i].line.to_u32())
-        if s.slots[i].file == file && (left == line || right == line) { s.push(file, .Slot(i.to_u32())) }
+        if s.slots[i].file == file && lines.has(s.slots[i].line.to_u32()) { s.push(file, .Slot(i.to_u32())) }
     }
 }
 /// Adds a run of changed lines side by side: what was removed, and beside it what came in its place.
@@ -165,12 +185,12 @@ priv fn State.add_change(mut s: State, file: u64, from: u64) -> u64 {
     while s.changes_at(file, removed, .Removed) && (removed == from || !s.has_gap_at(file, removed)) { removed += 1 }
     let added = removed
     while s.changes_at(file, added, .Added) && (added == from || !s.has_gap_at(file, added)) { added += 1 }
-    let (olds, news) = (removed - from, added - removed)
-    for k in 0..std.num.max(olds, news) {
-        let left: Option<u32> = if k < olds { .Some((from + k).to_u32()) } else { .None }
-        let right: Option<u32> = if k < news { .Some((removed + k).to_u32()) } else { .None }
-        s.push_code(file, left, right)
+    let pairs = std.num.min(removed - from, added - removed)
+    for k in 0..pairs {
+        s.push_code(file, .Pair { left: (from + k).to_u32(), right: (removed + k).to_u32() })
     }
+    for i in from + pairs..removed { s.push_code(file, .Left(i.to_u32())) }
+    for i in removed + pairs..added { s.push_code(file, .Right(i.to_u32())) }
     added
 }
 priv fn State.changes_at(s: State, file: u64, line: u64, how: Change) -> bool {
@@ -185,15 +205,14 @@ priv fn State.height_of(s: State, r: Row) -> f32 {
         .Gap(_) | .Fold(_) => FOLD_HEIGHT
         .Slot(i) => s.slot_height(i.to_u64())
         .Space => FILE_GAP_HEIGHT
-        .Code { left, right } => {
-            let cols = s.cols()
-            if cols is .None { return LINE_HEIGHT }
-            let high: u64 = 1
-            for side in [left, right] {
-                let .Some(i) = side else { continue }
-                high = std.num.max(high, s.measured(r.file.to_u64(), i.to_u64()) { m => m.rows.starts.len() })
+        .Code(lines) => {
+            if s.cols() is .None { return LINE_HEIGHT }
+            let file = r.file.to_u64()
+            let high = s.measured(file, lines.line().to_u64()) { m => m.rows.starts.len() }
+            if lines is .Pair { left, right } && left != right {
+                high = std.num.max(high, s.measured(file, right.to_u64()) { m => m.rows.starts.len() })
             }
-            high.to_f32() * LINE_HEIGHT
+            std.num.max(1, high).to_f32() * LINE_HEIGHT
         }
     }
 }
