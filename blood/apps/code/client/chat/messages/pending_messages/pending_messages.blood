@@ -3,20 +3,39 @@
 /// again. Then it is saved, or it comes back to the person, once.
 namespace miso_code.client.chat.messages.pending_messages
 
+/// A queue edit can race the original save. If the send was lost, refusing the edit must restore the text.
+@derive(Copy)
+priv enum Awaiting {
+    Save(core.RequestId)
+    SaveAndEdit { send: core.RequestId, edit: core.RequestId }
+    EditSaved(core.RequestId)
+    EditAfterLoss(core.RequestId)
+}
+
+@sealed
 pub struct PendingMessage {
     pub chat: miso_code.protocol.chats.ChatId
     pub message: miso_code.protocol.chats.Message
-    /// The person waits to edit it, so the keyboard goes along when it comes back.
-    pub is_edited: bool = false
-    /// The `Send` or `Start`, until its chat is on the disk with the message.
-    priv send_request_id: Option<core.RequestId> = .None
-    /// The request to edit it, until the server answers.
-    priv edit_request_id: Option<core.RequestId> = .None
-    /// What the queue of its chat calls it, if it waits there.
+    priv awaiting: Awaiting
+    /// Queue numbers are local to the chat.
     priv queue_id: Option<u64> = .None
-    /// The server was lost with one of its requests, so nobody knows who has it.
-    priv is_lost: bool = false
 }
+priv fn PendingMessage.send_id(m: PendingMessage) -> Option<core.RequestId> {
+    match m.awaiting {
+        .Save(id) | .SaveAndEdit { send: id, .. } => .Some(id)
+        .EditSaved(_) | .EditAfterLoss(_) => .None
+    }
+}
+priv fn PendingMessage.edit_id(m: PendingMessage) -> Option<core.RequestId> {
+    match m.awaiting {
+        .Save(_) => .None
+        .SaveAndEdit { edit: id, .. } | .EditSaved(id) | .EditAfterLoss(id) => .Some(id)
+    }
+}
+/// The person was waiting to edit the message, so the keyboard should follow it back to the composer.
+pub fn PendingMessage.is_edited(m: PendingMessage) -> bool { m.edit_id() is .Some(_) }
+
+@sealed
 pub struct PendingMessages { priv messages: Vec<PendingMessage> = [] }
 pub fn PendingMessages.new() -> PendingMessages { PendingMessages {} }
 /// What a refusal means for a message.
@@ -25,8 +44,10 @@ pub enum RefusedMessage {
     None
     /// It wasn't sent, and comes back.
     Send(PendingMessage)
-    /// It can't be edited, as the agent has it or nobody was asked. It comes back if nobody may have it.
-    Edit { chat: miso_code.protocol.chats.ChatId, lost: Option<PendingMessage> }
+    /// The edit failed, but the original send is saved or may still be saved.
+    Edit(miso_code.protocol.chats.ChatId)
+    /// The edit failed after the connection carrying the send was lost.
+    Lost(PendingMessage)
 }
 
 pub fn PendingMessages.add_sent(
@@ -34,7 +55,7 @@ pub fn PendingMessages.add_sent(
     message: miso_code.protocol.chats.Message
 ) {
     p.messages.push(PendingMessage {
-        chat: chat.clone(), message: message.clone(), send_request_id: .Some(request_id)
+        chat: chat.clone(), message: message.clone(), awaiting: .Save(request_id)
     })
 }
 pub fn PendingMessages.on_queued(mut p: PendingMessages, request_id: core.RequestId, queue_id: u64) {
@@ -44,7 +65,7 @@ pub fn PendingMessages.on_queued(mut p: PendingMessages, request_id: core.Reques
 pub fn PendingMessages.is_edit_requested(
     p: PendingMessages, chat: miso_code.protocol.chats.ChatId, queue_id: u64
 ) -> bool {
-    p.messages.any({ m => m.edit_request_id is .Some(_) && m.chat == chat && m.queue_id == .Some(queue_id) })
+    p.messages.any({ m => m.is_edited() && m.chat == chat && m.queue_id == .Some(queue_id) })
 }
 /// The person takes `message` out of the queue. One that isn't saved yet is the same message as the one that was sent.
 pub fn PendingMessages.on_edit_requested(
@@ -52,13 +73,13 @@ pub fn PendingMessages.on_edit_requested(
     message: miso_code.protocol.chats.Message
 ) {
     if p.messages.find_index({ m => m.chat == chat && m.queue_id == .Some(queue_id) }) is .Some(i) {
-        p.messages[i].edit_request_id = .Some(request_id)
-        p.messages[i].is_edited = true
+        // A second request must not take the first one's reply.
+        let .Save(send) = p.messages[i].awaiting else { return }
+        p.messages[i].awaiting = .SaveAndEdit { send, edit: request_id }
         return
     }
     let edited = PendingMessage {
-        chat: chat.clone(), message: message.clone(), is_edited: true, edit_request_id: .Some(request_id)
-        queue_id: .Some(queue_id)
+        chat: chat.clone(), message: message.clone(), awaiting: .EditSaved(request_id), queue_id: .Some(queue_id)
     }
     // It was sent before those that came into the queue after it, or that aren’t known to be there yet.
     let next = p.messages.find_index({ m => m.chat == chat && (m.queue_id ?? std.u64.MAX) > queue_id })
@@ -67,46 +88,41 @@ pub fn PendingMessages.on_edit_requested(
 /// Its chat is on the disk with it.
 pub fn PendingMessages.on_saved(mut p: PendingMessages, request_id: core.RequestId) {
     let i = p.index_of_send(request_id) ?? return
-    p.messages[i].send_request_id = .None
-    if p.messages[i].edit_request_id is .None { let _ = p.messages.try_remove(i) }
+    if p.messages[i].awaiting is .SaveAndEdit { edit, .. } {
+        p.messages[i].awaiting = .EditSaved(edit)
+    } else { let _ = p.messages.try_remove(i) }
 }
 /// Only a pending edit can return a message. Loss or deletion may have restored it already.
 pub fn PendingMessages.finish_edit(
     mut p: PendingMessages, request_id: core.RequestId, chat: miso_code.protocol.chats.ChatId
-) -> bool {
-    let i = p.messages.find_index({ m => m.edit_request_id == .Some(request_id) && m.chat == chat }) ?? return false
-    let _ = p.messages.try_remove(i)
-    true
+) -> Option<PendingMessage> {
+    let i = p.messages.find_index({ m => m.edit_id() == .Some(request_id) && m.chat == chat })?
+    p.messages.try_remove(i)
 }
 pub fn PendingMessages.on_refused(mut p: PendingMessages, request_id: core.RequestId) -> RefusedMessage {
     if p.index_of_send(request_id) is .Some(i) {
         return if p.messages.try_remove(i) is .Some(m) { .Send(m) } else { .None }
     }
-    let i = p.messages.find_index({ m => m.edit_request_id == .Some(request_id) }) ?? return .None
-    p.messages[i].edit_request_id = .None
-    let chat = p.messages[i].chat.clone()
-    // Whether the message that was sent is saved is still to come.
-    if p.messages[i].send_request_id is .Some(_) {
-        p.messages[i].is_edited = false
-        return .Edit { chat, lost: .None }
+    let i = p.messages.find_index({ m => m.edit_id() == .Some(request_id) }) ?? return .None
+    if p.messages[i].awaiting is .SaveAndEdit { send, .. } {
+        p.messages[i].awaiting = .Save(send)
+        return .Edit(p.messages[i].chat.clone())
     }
-    let m = p.messages.try_remove(i)
-    .Edit { chat, lost: if m is .Some(m) && m.is_lost { .Some(m.clone()) } else { .None } }
+    let m = p.messages.try_remove(i) ?? return .None
+    if m.awaiting is .EditAfterLoss(_) { .Lost(m) } else { .Edit(m.chat.clone()) }
 }
-/// Nobody answers these any more. Gives the messages that come back, in the order in which they were sent. One that the
-/// next server is still asked for waits for that answer.
+/// An edit can be on its way to the next server while the previous one loses the send. Wait for that edit.
+/// Losing the edit itself returns the message, even if its original save is acknowledged later.
 pub fn PendingMessages.on_lost(mut p: PendingMessages, request_ids: [core.RequestId]) -> Vec<PendingMessage> {
     for m in mut p.messages {
-        if m.send_request_id is .Some(id) && request_ids.any({ r => r == id }) {
-            m.send_request_id = .None
-            m.is_lost = true
-        }
-        if m.edit_request_id is .Some(id) && request_ids.any({ r => r == id }) {
-            m.edit_request_id = .None
-            m.is_lost = true
+        if m.awaiting is .SaveAndEdit { send, edit } && request_ids.any({ id => id == send }) {
+            m.awaiting = .EditAfterLoss(edit)
         }
     }
-    p.take_where({ m => m.is_lost && m.send_request_id is .None && m.edit_request_id is .None })
+    p.take_where { m =>
+        if m.edit_id() is .Some(edit) { return request_ids.any({ id => id == edit }) }
+        m.send_id() is .Some(send) && request_ids.any({ id => id == send })
+    }
 }
 /// Gives those whose chat isn't among these any more. What the server did for them before came before the list.
 pub fn PendingMessages.take_deleted(
@@ -119,5 +135,5 @@ priv fn PendingMessages.take_where(mut p: PendingMessages, is_taken: (PendingMes
     taken
 }
 priv fn PendingMessages.index_of_send(p: PendingMessages, request_id: core.RequestId) -> Option<u64> {
-    p.messages.find_index({ m => m.send_request_id == .Some(request_id) })
+    p.messages.find_index({ m => m.send_id() == .Some(request_id) })
 }

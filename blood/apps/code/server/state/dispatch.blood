@@ -1,0 +1,145 @@
+/// Turn chat commands into jobs under the server lock. Notify workers only after releasing it.
+namespace miso_code.server.state
+
+struct Dispatch { turns: u64, git_requests: u64, client_slots: Vec<u64> }
+
+pub fn dispatch(server: std.sync.Mutex<ServerState>) needs { Signals } {
+    let jobs = server.with { mut r => r.schedule_jobs() }
+    for _ in 0..jobs.git_requests { Signals.notify_git_request() }
+    for _ in 0..jobs.turns { Signals.notify_turn() }
+    for slot in jobs.client_slots { Signals.notify_client(slot) }
+}
+
+/// Only jobs added to a worker queue need a wakeup. An open agent picks up its own next turn.
+fn ServerState.schedule_jobs(mut r: ServerState) -> Dispatch {
+    let turns = r.queued_agent_jobs()
+    let git_requests = r.git_requests.len()
+    for command in move r.all_chats.take_commands() { r.apply_agent_command(move command) }
+    r.start_waiting_turns()
+    r.request_cleanups()
+    r.prepare_agents()
+    Dispatch {
+        turns: r.queued_agent_jobs() - turns, git_requests: r.git_requests.len() - git_requests
+        client_slots: [s.client_slot for s in r.clients]
+    }
+}
+priv fn ServerState.queued_agent_jobs(r: ServerState) -> u64 {
+    r.follow_jobs.len() + r.ready_turns.len() + r.prepare_jobs.len()
+}
+
+priv fn ServerState.apply_agent_command(mut r: ServerState, move command: miso_code.server.chats.AgentCommand) {
+    match move command {
+        .Stop(chat) => r.stop_turns(chat)
+        .Delete { chat, folder, sessions } => {
+            r.stop_turns(chat)
+            r.deleted_chats.push(DeletedChat { chat, folder, sessions })
+        }
+        .Follow { chat, harness, folder, process } => {
+            // Its time begins once its work in the background ends.
+            r.add_open_agent(process.process_name, harness, chat, folder, 0)
+            r.follow_jobs.push(FollowJob { chat, harness, folder, process })
+        }
+        .StopBackgroundTask { chat, task } => r.tasks_to_stop.push((chat, task))
+        .CheckOut { client_slot, request_id, chat } => {
+            if !r.add_git_request(client_slot, .CheckOut { request_id, chat }) {
+                r.all_chats.refuse_request(client_slot, request_id, TOO_BUSY_TEXT)
+            }
+        }
+        .Start { chat, turn: turn_id, harness, folder, model, effort, speed, message } => {
+            r.last_run_id += 1
+            let miso_code.protocol.chats.Message { text, question, files, .. } = move message
+            let request = miso_code.server.harness.io.TurnRequest {
+                harness, folder, model, effort, speed, text, question
+            }
+            let turn = TurnJob {
+                run_id: r.last_run_id, chat: chat.text.clone(), turn_id, request, files
+                program: ""
+                env: []
+            }
+            r.waiting_turns.push((move chat, move turn))
+        }
+        .Resume { chat, turn: turn_id, harness, folder, process, is_over } => {
+            r.last_run_id += 1
+            let turn = TurnJob {
+                run_id: r.last_run_id, chat: chat.text.clone(), turn_id, program: "", env: []
+                resumed_process: .Some(move process)
+                request: miso_code.server.harness.io.TurnRequest { harness, folder, text: "" }, is_over
+            }
+            r.waiting_turns.push((move chat, move turn))
+        }
+    }
+}
+
+/// A resumed process must still be collected, even when it was stopped before a worker picked it up.
+priv fn ServerState.stop_turns(mut r: ServerState, chat: miso_code.protocol.chats.ChatId) {
+    for w in mut r.waiting_turns {
+        if w.0 != chat { continue }
+        if w.1.resumed_process is .Some(_) { w.1.is_over = true }
+        else { r.all_chats.remove_process(chat, w.1.turn_id) }
+    }
+    r.waiting_turns.retain { w => w.0 != chat || w.1.resumed_process is .Some(_) }
+    for run in mut r.running { if run.chat == chat { run.is_stopped = true } }
+}
+
+priv fn ServerState.start_waiting_turns(mut r: ServerState) {
+    let later: Vec<(miso_code.protocol.chats.ChatId, TurnJob)> = []
+    for w in move std.mem.take(mut r.waiting_turns) {
+        let (chat, turn) = move w
+        // An agent that ends may still write down the session, too.
+        let is_ending = r.open_agents.any({ a => a.chat == chat && a.is_ending })
+        let wait_reason = if turn.resumed_process is .None { r.harness_wait_reason(turn.request.harness) } else { "" }
+        let turn = move turn
+        if turn.waiting_for != wait_reason {
+            turn.waiting_for = wait_reason.clone()
+            // The time is only for what ends or begins.
+            r.all_chats.apply_event(chat, .WaitingFor(wait_reason.clone()), 0)
+        }
+        let facts = TurnFacts {
+            is_resumed: turn.resumed_process is .Some(_)
+            has_busy_agent: is_ending || r.running.any({ x => x.chat == chat })
+            is_discovery_done: r.is_discovery_done, has_to_wait_for_harness: !wait_reason.is_empty()
+        }
+        if !facts.can_start() {
+            later.push((move chat, move turn))
+            continue
+        }
+        r.configure_turn(chat, mut turn)
+        r.add_running_turn(turn, turn.is_over)
+        if move r.hand_to_open_agent(move turn) is .Some(turn) { r.ready_turns.push(move turn) }
+    }
+    r.waiting_turns = move later
+}
+
+priv fn ServerState.configure_turn(r: ServerState, chat: miso_code.protocol.chats.ChatId, mut turn: TurnJob) {
+    // The chat may have a session that the last turn found out.
+    r.set_program(mut turn)
+    turn.too_old_reason = r.too_old_reason(turn.request.harness)
+    turn.request.default_model = r.default_model(turn.request.harness)
+    turn.request.context_tokens = r.context_tokens(turn.request.harness, turn.request.model)
+    turn.request.has_codex_extras = r.has_codex_extras
+    turn.request.sign_in_method = r.sign_in_method(turn.request.harness)
+    let base = r.all_chats.session_start(chat)
+    turn.request.session = base.session.clone()
+    turn.request.should_fork_session = base.should_fork_session
+    turn.request.session_position = base.session_position.clone()
+}
+priv fn ServerState.default_model(r: ServerState, harness: miso_code.protocol.chats.Harness) -> str {
+    for f in r.harnesses { if f.harness == harness { return f.default_model.id.clone() } }
+    ""
+}
+/// An empty model is the one that the harness takes by itself.
+priv fn ServerState.context_tokens(
+    r: ServerState, harness: miso_code.protocol.chats.Harness, model: str
+) -> u64 {
+    for f in r.harnesses {
+        if f.harness != harness { continue }
+        let id: view str = if model.is_empty() { f.default_model.id } else { model }
+        for m in f.models { if m.id == id { return m.context_tokens } }
+        return if model.is_empty() { f.default_model.context_tokens } else { 0 }
+    }
+    0
+}
+priv fn ServerState.sign_in_method(r: ServerState, harness: miso_code.protocol.chats.Harness) -> str {
+    for f in r.harnesses { if f.harness == harness { return f.sign_in_method.clone() } }
+    ""
+}

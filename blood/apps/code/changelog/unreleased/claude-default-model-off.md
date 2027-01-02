@@ -1,0 +1,1 @@
+- If you switch off the model that Claude Code uses by default, a new chat starts with the first model that is still on, and “Default” no longer stands for the one you switched off.

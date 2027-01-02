@@ -1,0 +1,1 @@
+- The small buttons beside the path of a file and in the bars over a page are rounded rectangles, like the path itself.

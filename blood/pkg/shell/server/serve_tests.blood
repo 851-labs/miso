@@ -56,3 +56,57 @@ priv fn open_cat(
         }
     }
 }
+
+priv fn remove_server_folder(folder: str) needs { std.sys.Fs } {
+    for name in [".server.lock.lock", ".server.pid.lock", "server.sock", "server.pid"] {
+        let _ = try std.sys.Fs.remove("$folder/$name")
+    }
+    let _ = try std.sys.Fs.remove(folder)
+}
+
+priv fn hold_window_open(
+    daemon: worker.daemon.Daemon, stopped: std.sync.Channel<()>
+) -> bool needs { std.os.Libc, std.sys.Net, std.tasks.Tasks, worker.ipc.ProcessStarter } {
+    let path = "${daemon.folder}/server.sock"
+    for _ in 0..500 {
+        if move (try std.os.unix_connect(path)) is .Ok(fd) {
+            let window = move (worker.ipc.Connection.handshake(move fd, daemon.hello) ?? return false)
+            defer window.close()
+            let newer = worker.ipc.Hello { protocol: 2, ..daemon.hello.clone() }
+            let other = move (std.os.unix_connect(path) ?? return false)
+            match move (try worker.ipc.Connection.handshake(move other, newer)) {
+                .Ok(unexpected) => {
+                    unexpected.close()
+                    return false
+                }
+                .Err(e) => if !(e is .VersionMismatch { .. }) { return false }
+            }
+            let released: Option<()> = try { with_timeout(std.time.seconds(5)) { stopped.recv()? } }
+            return released is .Some(_)
+        }
+        std.tasks.sleep(std.time.millis(10)) ?? return false
+    }
+    false
+}
+
+@tag("live") test "an upgrade releases the server lock even while a connected window is silent" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.os.Libc, worker.ipc.Native, worker.ipc.MacProcessStarter, pty.PtySys
+        shell.processes.Native
+    } {
+        // The socket name has to fit the short Unix path limit.
+        let folder = "/tmp/miso-shell-test-${std.perf.now_ns()}"
+        defer remove_server_folder(folder)
+        let hello = worker.ipc.Hello { protocol: 1, app: "test shell", version: "" }
+        let daemon = worker.daemon.Daemon { program: "shell.server", app: "test", folder: folder.clone(), args: [], hello }
+        let stopped = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move stopped)
+        scope {
+            let window = fork { hold_window_open(daemon, stopped) }
+            let code = serve(daemon, false)
+            let _ = stopped.try_send(())
+            assert std.tasks.Task.join_ok(move window)
+            assert code == 0 && !daemon.is_running()
+        }
+    }
+}

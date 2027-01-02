@@ -103,116 +103,8 @@ fn now_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_0
 
 pub fn close(move server: std.sync.Mutex<ServerState>) { let _ = std.sync.Mutex.into_inner(move server) }
 
-/// Begins what an earlier server left, and tells everybody what came of a change in the chats.
-pub fn dispatch(server: std.sync.Mutex<ServerState>) needs { Signals } {
-    let (turns, checkouts, clients) = server.with { mut r =>
-        let waiting = r.git_requests.len()
-        let turns = r.prepare_turns()
-        (turns, r.git_requests.len() - waiting, [s.client_slot for s in r.clients])
-    }
-    for _ in 0..checkouts { Signals.notify_git_request() }
-    for _ in 0..turns { Signals.notify_turn() }
-    for s in clients { Signals.notify_client(s) }
-}
 const TOO_BUSY_TEXT: str = "Miso Code has too much to do. Try again in a moment."
-/// Makes turns of what the chats want to be done. Gives how many can begin.
-priv fn ServerState.prepare_turns(mut r: ServerState) -> u64 {
-    let started_count: u64 = 0
-    for command in move r.all_chats.take_commands() {
-        if command is .Delete { chat, folder, sessions } {
-            r.deleted_chats.push(
-                DeletedChat { chat: chat.clone(), folder: folder.clone(), sessions: sessions.clone() }
-            )
-        }
-        match move command {
-            .Stop(chat) | .Delete { chat, .. } => {
-                for w in r.waiting_turns {
-                    if w.0 == chat && w.1.resumed_process is .None { r.all_chats.remove_process(chat, w.1.turn_id) }
-                }
-                r.waiting_turns.retain { w => w.0 != chat || w.1.resumed_process is .Some(_) }
-                for i in 0..r.waiting_turns.len() {
-                    if r.waiting_turns[i].0 == chat { r.waiting_turns[i].1.is_over = true }
-                }
-                for i in 0..r.running.len() { if r.running[i].chat == chat { r.running[i].is_stopped = true } }
-            }
-            .Follow { chat, harness, folder, process } => {
-                // Its time begins once its work in the background ends.
-                r.add_open_agent(process.process_name, harness, chat, folder, 0)
-                r.follow_jobs.push(FollowJob { chat, harness, folder, process: process.clone() })
-                started_count += 1
-            }
-            .StopBackgroundTask { chat, task } => r.tasks_to_stop.push((chat.clone(), task.clone()))
-            .CheckOut { client_slot, request_id, chat } => {
-                if !r.add_git_request(client_slot, .CheckOut { request_id, chat }) {
-                    r.all_chats.refuse_request(client_slot, request_id, TOO_BUSY_TEXT)
-                }
-            }
-            .Start { chat, turn: turn_id, harness, folder, model, effort, speed, message } => {
-                r.last_run_id += 1
-                let text = message.text
-                let request = miso_code.server.harness.io.TurnRequest {
-                    harness, folder, model, effort, speed, text, question: message.question.clone()
-                }
-                let turn = TurnJob {
-                    run_id: r.last_run_id, chat: chat.text.clone(), turn_id, request, files: message.files.clone()
-                    program: ""
-                    env: []
-                }
-                r.waiting_turns.push((chat.clone(), move turn))
-            }
-            .Resume { chat, turn: turn_id, harness, folder, process, is_over } => {
-                r.last_run_id += 1
-                let turn = TurnJob {
-                    run_id: r.last_run_id, chat: chat.text.clone(), turn_id, program: "", env: []
-                    resumed_process: .Some(process.clone())
-                    request: miso_code.server.harness.io.TurnRequest { harness, folder, text: "" }, is_over
-                }
-                r.waiting_turns.push((chat.clone(), move turn))
-            }
-        }
-    }
-    let later: Vec<(miso_code.protocol.chats.ChatId, TurnJob)> = []
-    for w in move std.mem.take(mut r.waiting_turns) {
-        let (chat, turn) = move w
-        // An agent that ends may still write down the session, too.
-        let is_ending = r.open_agents.any({ a => a.chat == chat && a.is_ending })
-        let wait_reason = if turn.resumed_process is .None { r.harness_wait_reason(turn.request.harness) } else { "" }
-        let turn = move turn
-        if turn.waiting_for != wait_reason {
-            turn.waiting_for = wait_reason.clone()
-            // The time is only for what ends or begins.
-            r.all_chats.apply_event(chat, .WaitingFor(wait_reason.clone()), 0)
-        }
-        let facts = TurnFacts {
-            is_resumed: turn.resumed_process is .Some(_)
-            has_busy_agent: is_ending || r.running.any({ x => x.chat == chat })
-            is_discovery_done: r.is_discovery_done, has_to_wait_for_harness: !wait_reason.is_empty()
-        }
-        if !facts.can_start() {
-            later.push((move chat, move turn))
-            continue
-        }
-        // The chat may have a session that the last turn found out.
-        r.set_program(mut turn)
-        turn.too_old_reason = r.too_old_reason(turn.request.harness)
-        turn.request.default_model = r.default_model(turn.request.harness)
-        turn.request.context_tokens = r.context_tokens(turn.request.harness, turn.request.model)
-        turn.request.has_codex_extras = r.has_codex_extras
-        turn.request.sign_in_method = r.sign_in_method(turn.request.harness)
-        let base = r.all_chats.session_start(chat)
-        turn.request.session = base.session.clone()
-        turn.request.should_fork_session = base.should_fork_session
-        turn.request.session_position = base.session_position.clone()
-        r.add_running_turn(turn, turn.is_over)
-        if move r.hand_to_open_agent(move turn) is .Some(turn) {
-            r.ready_turns.push(move turn)
-            started_count += 1
-        }
-    }
-    r.waiting_turns = move later
-    r.request_cleanups()
-    started_count + r.prepare_agents()
-}
+
 fn ServerState.add_running_turn(mut r: ServerState, turn: TurnJob, is_stopped: bool) {
     let folder = turn.request.folder.clone()
     let chat = miso_code.protocol.chats.ChatId.new(turn.chat)
@@ -240,26 +132,6 @@ pub fn ServerState.program_path(r: ServerState, harness: miso_code.protocol.chat
 fn ServerState.harness_title(r: ServerState, harness: miso_code.protocol.chats.Harness) -> str {
     for f in r.harnesses { if f.harness == harness { return f.title() } }
     harness.title()
-}
-priv fn ServerState.default_model(r: ServerState, harness: miso_code.protocol.chats.Harness) -> str {
-    for f in r.harnesses { if f.harness == harness { return f.default_model.id.clone() } }
-    ""
-}
-/// An empty model is the one that the harness takes by itself.
-priv fn ServerState.context_tokens(
-    r: ServerState, harness: miso_code.protocol.chats.Harness, model: str
-) -> u64 {
-    for f in r.harnesses {
-        if f.harness != harness { continue }
-        let id: view str = if model.is_empty() { f.default_model.id } else { model }
-        for m in f.models { if m.id == id { return m.context_tokens } }
-        return if model.is_empty() { f.default_model.context_tokens } else { 0 }
-    }
-    0
-}
-priv fn ServerState.sign_in_method(r: ServerState, harness: miso_code.protocol.chats.Harness) -> str {
-    for f in r.harnesses { if f.harness == harness { return f.sign_in_method.clone() } }
-    ""
 }
 fn ServerState.running_index(r: ServerState, run_id: u64) -> Option<u64> {
     r.running.find_index({ x => x.run_id == run_id })
