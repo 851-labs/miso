@@ -29,6 +29,17 @@ Check both `./b tree pkg/NAME --users` and `./b tree pkg/NAME --deps`. If two pa
 
 Keep product decisions in the app. Text owns when a project's shell ends. Code owns which terminal tabs to restore. Both use the same parser in `pkg/terminal`, drawing in `pkg/terminal/view` and programs in `pkg/shell`.
 
+## Follow a message in Miso Code
+
+When you press Send, two things can be true at once. The message can appear in the queue while the window still needs a copy for recovery.
+
+1. [Send](../apps/code/client/chat/send.blood) reads the draft and chooses whether to start a chat, send a message or steer a running turn. [SendState](../apps/code/client/chat/messages/sending.blood) keeps the starting chat separate from messages in existing chats. An animation needs only the text and where it came from.
+2. [ChatService](../apps/code/protocol/chats/service.blood) returns a request ID. The [connection](../apps/code/client/connection/chat_client.blood) sends the request. The [pending messages model](../apps/code/client/chat/messages/pending_messages/) keeps the message with its attachments.
+3. [The server](../apps/code/server/chats/received_messages.blood) decides whether to queue the message or start a turn. A queue ID identifies a waiting message within one chat. The request ID ties replies to the window that sent it.
+4. [The window](../apps/code/client/server_updates.blood) routes each reply. A queue notification lets the person edit the waiting message. A save confirmation releases the recovery copy unless an edit still needs it. [Recovery](../apps/code/client/chat/messages/recovery.blood) puts the text back in the right draft on failure, even after a switch to another chat.
+
+For a change to the order of replies, start with the [model tests](../apps/code/client/chat/messages/pending_messages/pending_messages_tests.blood). For a change to focus, attachments or the draft someone sees, start with the [window tests](../apps/code/client/chat/messages/tests/returned_messages_tests.blood).
+
 ## Find it
 
 | You look for | It is in |
