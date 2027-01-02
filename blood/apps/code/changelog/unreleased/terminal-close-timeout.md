@@ -1,0 +1,1 @@
+- If a shell takes too long to answer when you close a terminal tab, clicking Cancel now keeps the folder name on the tab.
