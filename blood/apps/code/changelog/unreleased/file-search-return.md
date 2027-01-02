@@ -1,0 +1,1 @@
+- If you press Return while a file search is still running, it no longer opens something else when the search fails, or when you press Escape or close the side panel.
