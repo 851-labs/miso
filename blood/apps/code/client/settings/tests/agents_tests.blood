@@ -10,6 +10,11 @@ priv fn fill_in(mut d: kit.testing.TestWindow<Page, Msg>, field: str, text: str)
     d.send_msg(.Settings(.EditField("agents.$field", text.clone())))
     d.draw_frames(4)
 }
+priv fn save_without_reply(mut d: kit.testing.TestWindow<Page, Msg>, button: str) -> core.RequestId {
+    d.page.world.defers_next_agent_save = true
+    d.click(button)
+    d.page.world.last_request_id()
+}
 priv fn add_to_list(mut d: kit.testing.TestWindow<Page, Msg>, agent: miso_code.protocol.chats.AcpAgent) {
     let found = d.page.inner.server_data.harnesses().to_owned()
     found.push(miso_code.protocol.chats.InstalledHarness {
@@ -50,6 +55,119 @@ test "a person adds an agent by its command, after a test" {
         id: .{ number: 0 }, title: "Mine", program: "mine", args: ["acp"], env: ["KEY=1"]
     }
     assert d.page.world.agent_changes.len() == 2 && d.page.world.agent_changes[1] == .Save(agent)
+}
+test "a refused Add puts the command and environment back for another try" {
+    let d = agents_page()
+    d.click("Add Agent…")
+    fill_in(mut d, "title", "Mine")
+    fill_in(mut d, "command", "mine --as 'a b'")
+    fill_in(mut d, "env", "MODE='a b'")
+    let request_id = save_without_reply(mut d, "Add")
+    d.send_msg(.ServerUpdates([.Refused { request_id, reason: "The queue is full." }]))
+    d.draw_frames(4)
+    assert d.shows("New Agent") && d.shows("The queue is full.")
+    d.click("Add")
+    assert d.page.world.agent_changes.len() == 2 && d.page.world.agent_changes[0] == d.page.world.agent_changes[1]
+}
+test "a refused Add waits for the next form to close" {
+    let d = agents_page()
+    d.click("Add Agent…")
+    fill_in(mut d, "title", "First")
+    fill_in(mut d, "command", "first --as 'a b'")
+    fill_in(mut d, "env", "MODE='a b'")
+    let request_id = save_without_reply(mut d, "Add")
+    d.click("Add Agent…")
+    fill_in(mut d, "title", "Second")
+    fill_in(mut d, "command", "second")
+    d.send_msg(.ServerUpdates([.Refused { request_id, reason: "The server is away." }]))
+    d.draw_frames(4)
+    d.click("Add")
+    assert d.page.world.agent_changes[1] is .Save(a) && a.title == "Second" && a.program == "second"
+    assert d.shows("The server is away.")
+    d.click("Add")
+    assert d.page.world.agent_changes[2] == d.page.world.agent_changes[0]
+}
+test "two clicks on Cancel before the next frame dismiss only the first returned edit" {
+    let d = agents_page()
+    add_to_list(mut d, .{ id: .{ number: 100 }, title: "Mine", program: "mine" })
+    let requests: Vec<core.RequestId> = []
+    for command in ["first acp", "second acp"] {
+        d.click("Edit Mine")
+        fill_in(mut d, "command", command)
+        requests.push(save_without_reply(mut d, "Save"))
+    }
+    d.send_msg(.ServerUpdates([
+        .Refused { request_id: requests[0], reason: "First refusal" }
+        .Refused { request_id: requests[1], reason: "Second refusal" }
+    ]))
+    d.draw_frames(4)
+    assert d.shows("First refusal")
+    let r = d.rect_of("Cancel")
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    for _ in 0..2 {
+        d.scene.input(mut d.page, .Down { x, y })
+        d.scene.input(mut d.page, .Up { x, y })
+    }
+    d.draw_frames(4)
+    assert d.shows("Second refusal")
+    d.click("Save")
+    assert d.page.world.agent_changes[2] == d.page.world.agent_changes[1]
+}
+test "releasing a list button after a refusal cannot replace the returned form" {
+    for button in ["Add Agent…", "Edit Mine"] {
+        let d = agents_page()
+        add_to_list(mut d, .{ id: .{ number: 100 }, title: "Mine", program: "mine" })
+        d.click("Add Agent…")
+        fill_in(mut d, "title", "Other")
+        fill_in(mut d, "command", "other acp")
+        fill_in(mut d, "env", "MODE=test")
+        let request_id = save_without_reply(mut d, "Add")
+        let r = d.rect_of(button)
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+        d.send_input(.Move { x, y })
+        d.send_input(.Down { x, y })
+        // The main window heard the refusal before Settings drew again.
+        let cmds = ui.Cmds.new<Msg>()
+        ui.App.on(mut d.page, .ServerUpdates([.Refused { request_id, reason: "Busy" }]), mut cmds)
+        d.send_input(.Up { x, y })
+        d.draw_frames(4)
+        assert d.shows("New Agent") && d.shows("Busy")
+        d.click("Add")
+        assert d.page.world.agent_changes[1] == d.page.world.agent_changes[0]
+    }
+}
+test "a lost Add survives the next server's list without sending it again" {
+    let d = agents_page()
+    d.click("Add Agent…")
+    fill_in(mut d, "title", "Mine")
+    fill_in(mut d, "command", "mine acp")
+    let request_id = save_without_reply(mut d, "Add")
+    d.send_msg(.ServerUpdates([
+        .RequestsLost([request_id]), .ConnectionChanged(.Connecting), .ConnectionChanged(.Connected), .Harnesses([])
+    ]))
+    d.draw_frames(4)
+    assert d.shows("New Agent") && d.shows("Save Not Confirmed") && d.page.world.agent_changes.len() == 1
+    d.click("Add")
+    assert d.page.world.agent_changes[1] == d.page.world.agent_changes[0]
+    let retry = d.page.world.last_request_id()
+    d.send_msg(.ServerUpdates([.RequestsLost([retry]), .ConnectionChanged(.Connecting)]))
+    d.draw_frames(4)
+    assert !d.shows("New Agent") && d.shows("Add Agent…")
+}
+test "a list with the same command does not confirm an edit to its quotation marks" {
+    let d = agents_page()
+    let agent = miso_code.protocol.chats.AcpAgent {
+        id: .{ number: 100 }, title: "Mine", program: "mine", args: ["a b"]
+    }
+    add_to_list(mut d, agent)
+    d.click("Edit Mine")
+    fill_in(mut d, "command", "mine  'a b'")
+    let request_id = save_without_reply(mut d, "Save")
+    assert d.page.world.agent_changes == [.Save(agent)]
+    let found = d.page.inner.server_data.harnesses().to_owned()
+    d.send_msg(.ServerUpdates([.Harnesses(found), .Refused { request_id, reason: "Busy" }]))
+    d.draw_frames(4)
+    assert d.shows("Edit Agent") && d.shows("Busy")
 }
 test "an agent that was added is changed and removed" {
     let d = agents_page()

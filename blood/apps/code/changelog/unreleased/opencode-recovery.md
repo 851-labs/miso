@@ -1,0 +1,1 @@
+- After reconnecting to OpenCode, Miso Code now recovers the answer even if your message was queued before OpenCode started working on it.

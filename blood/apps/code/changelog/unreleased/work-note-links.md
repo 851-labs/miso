@@ -1,0 +1,1 @@
+- When an agent changes the address of a link in the notes of its work, a click opens the new address.
