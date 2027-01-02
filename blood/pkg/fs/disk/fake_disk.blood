@@ -24,12 +24,20 @@ priv fn check_file(path: str, id: [FileIdentity]) -> i32 needs { std.sys.Fs } {
         .Err(error) => errno_of(error.kind)
     }
 }
+@derive(Copy) priv enum WatchState { Closed, Listening, Changed, Stopped }
 /// Says that something changed in any of the folders.
 pub shareable service FakeDiskControl { fn signal_change() }
 pub layer FakeDisk: FileCalls, WatchCalls, FakeDiskControl needs { std.sys.Fs } {
     let stirred: std.sync.Semaphore = std.sync.Semaphore.new(0)
-    let ended: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
-    fn signal_change() { stirred.release(1) }
+    let state: Mutex<WatchState> = std.sync.Mutex.new(WatchState.Closed)
+    fn signal_change() {
+        state.with { mut s =>
+            if s is .Listening {
+                s = .Changed
+                stirred.release(1)
+            }
+        }
+    }
     fn rename(from: [u8], to: [u8], id: [FileIdentity]) -> i32 {
         let (old, new) = (std.text.from_utf8_lossy(from), std.text.from_utf8_lossy(to))
         if new.starts_with("$old/") { return EINVAL }
@@ -57,22 +65,40 @@ pub layer FakeDisk: FileCalls, WatchCalls, FakeDiskControl needs { std.sys.Fs } 
         }
         0
     }
-    fn watch_new() -> WatchHandle { WatchHandle { raw: 1 } }
-    fn watch_open(watch: WatchHandle, roots: [u8], seconds: f64) -> bool { true }
+    fn watch_new() -> WatchHandle {
+        state.with { mut s => s = WatchState.Closed }
+        WatchHandle { raw: 1 }
+    }
+    fn watch_open(watch: WatchHandle, roots: [u8], seconds: f64) -> bool {
+        let has_roots = roots.any({ b => b != 0 })
+        state.with { mut s => if !(s is .Stopped) { s = if has_roots { .Listening } else { .Closed } } }
+        has_roots
+    }
     fn watch_paths(watch: WatchHandle, paths: [u8]) {}
-    fn watch_close(watch: WatchHandle) {}
+    fn watch_close(watch: WatchHandle) { state.with { mut s => if !(s is .Stopped) { s = .Closed } } }
     fn watch_wait(watch: WatchHandle, mut out: [u8]) -> u64 {
-        stirred.acquire(1)
-        if ended.load(.SeqCst) { return 0 }
-        // Whatever it was, anything can have changed.
-        out[0] = '*'
-        1
+        let stopped = state.with { mut s => s is .Stopped }
+        if stopped { return 0 }
+        loop {
+            stirred.acquire(1)
+            // A wakeup may belong to an earlier folder. Only the current watch can have a pending change.
+            let next = state.with { mut s =>
+                let before = s
+                if s is .Changed { s = .Listening }
+                before
+            }
+            match next {
+                .Stopped => return 0
+                .Changed => { out[0] = '*'; return 1 }
+                .Closed | .Listening => continue
+            }
+        }
     }
     fn watch_stop(watch: WatchHandle) {
-        ended.store(true, .SeqCst)
+        state.with { mut s => s = WatchState.Stopped }
         stirred.release(1)
     }
-    fn watch_free(watch: WatchHandle) {}
+    fn watch_free(watch: WatchHandle) { state.with { mut s => s = WatchState.Closed } }
 }
 /// A Mac without programs. Whoever asks whether one is there gets a no before it runs anything.
 pub layer NoProcesses: std.sys.Process {
