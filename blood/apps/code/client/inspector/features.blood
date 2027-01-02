@@ -8,8 +8,6 @@ pub layer FeatureServices = {
 }
 /// What features have in the tabs of one chat. It goes with the chat.
 struct Features {
-    /// The highest number that one of the tabs had, see `State.new_tab_number`.
-    last_tab_number: u64 = 0
     terminal: inspector.terminal.State
     browser: inspector.browser.State = inspector.browser.State.new()
 }
@@ -47,17 +45,15 @@ fn feature_content_for_command(command: str) -> feature_api.TabContent {
 priv fn from_terminal(move m: inspector.terminal.Msg) -> FeatureMsg { .Terminal(move m) }
 priv fn from_browser(move m: inspector.browser.Msg) -> FeatureMsg { .Browser(move m) }
 
-/// Makes what is in a new tab, and gives the id of the tab. Nothing for content that no feature knows. `number` is one
-/// that no other tab of the window has or had, for what macOS draws in it.
+/// Opens recognized tab content. Each web page gets a fresh number for the lifetime of the window.
 fn Features.open_tab(
-    mut f: Features, content: feature_api.TabContent, number: u64, origin: feature_api.TabOrigin
+    mut f: Features, content: feature_api.TabContent, mut pages: PageNumbers, origin: feature_api.TabOrigin
 ) -> Option<str> {
-    f.last_tab_number = number
     if content.kind == inspector.terminal.TAB_KIND {
         return f.terminal.open_tab(content.value, origin)
     }
     if content.kind == inspector.browser.TAB_KIND {
-        return .Some(f.browser.open_tab(content.value.as_str()?, number, origin))
+        return .Some(f.browser.open_tab(content.value.as_str()?, pages.take(), origin))
     }
     .None
 }
@@ -144,14 +140,13 @@ fn SentByFeatures.new() -> SentByFeatures {
 fn SentByFeatures.on_chat_deleted(mut s: SentByFeatures, chat: str) { s.terminal.on_chat_deleted(chat) }
 /// Sends all that the features ask of their servers. Call it after everything that they were told.
 fn State.send_feature_requests(mut s: State) needs { shell.sessions.Sessions } {
-    s.sent.by_features.terminal.send([d.chat.text.clone() for d in s.chat_tabs])
-    for i in 0..s.chat_tabs.len() {
+    s.sent.by_features.terminal.send([d.chat.text.clone() for d in s.inspector.chats])
+    for i in 0..s.inspector.chats.len() {
         s.send_tab_events(i)
-        s.chat_tabs[i].features.terminal.send_requests()
-        while s.chat_tabs[i].tabs.needs_page() {
-            let number = s.new_tab_number()
-            s.chat_tabs[i].features.last_tab_number = number
-            s.chat_tabs[i].tabs.make_page(number)
+        s.inspector.chats[i].features.terminal.send_requests()
+        while s.inspector.chats[i].tabs.needs_page() {
+            let number = s.inspector.pages.take()
+            s.inspector.chats[i].tabs.make_page(number)
         }
     }
 }
@@ -166,13 +161,13 @@ pub fn take_feature_news() -> Vec<FeatureNews> needs { shell.sessions.SessionEve
 /// that says back to `.FeatureNews`.
 pub fn State.take_page_orders(mut s: State) -> Vec<web_view.PageOrder> {
     let in_sight = s.visible_feature_tab()
-    if in_sight is .Some((i, id)) && s.chat_tabs[i].tabs.focus_target() is .Some(part)
-        && s.chat_tabs[i].features.browser.focus_page(id, part) {
-        s.chat_tabs[i].tabs.set_focus_target(.None)
+    if in_sight is .Some((i, id)) && s.inspector.chats[i].tabs.focus_target() is .Some(part)
+        && s.inspector.chats[i].features.browser.focus_page(id, part) {
+        s.inspector.chats[i].tabs.set_focus_target(.None)
     }
-    if s.panes.is_inspector_open() && s.open_tabs_index() is .Some(i) { s.chat_tabs[i].tabs.focus_page() }
+    if s.panes.is_inspector_open() && s.open_tabs_index() is .Some(i) { s.inspector.chats[i].tabs.focus_page() }
     let out: Vec<web_view.PageOrder> = []
-    for d in mut s.chat_tabs {
+    for d in mut s.inspector.chats {
         for order in move d.features.browser.take_orders() { out.push(move order) }
         for order in move d.tabs.take_page_orders() { out.push(move order) }
     }
@@ -183,19 +178,19 @@ fn State.on_feature_news(mut s: State, move news: FeatureNews, mut cmds: ui.Cmds
     match move news {
         .Shells(all) => for one in move all { s.on_shell_update(move one, mut cmds) }
         .WebPages(all) => for one in all {
-            if s.chat_tabs.find_index({ d => d.tabs.has_page(one.page) }) is .Some(i) {
+            if s.inspector.chats.find_index({ d => d.tabs.has_page(one.page) }) is .Some(i) {
                 s.on_preview_news(i, one, mut cmds)
                 continue
             }
-            let .Some(i) = s.chat_tabs.find_index({ d => d.features.browser.has_page(one.page) }) else { continue }
-            for r in move s.chat_tabs[i].features.browser.on_news(one) { s.do_for_feature(i, move r, mut cmds) }
+            let i = s.inspector.chats.find_index({ d => d.features.browser.has_page(one.page) }) ?? continue
+            for r in move s.inspector.chats[i].features.browser.on_news(one) { s.do_for_feature(i, move r, mut cmds) }
         }
     }
 }
 /// WebKit says something of the preview of an HTML file. Its links open like those of Markdown.
 priv fn State.on_preview_news(mut s: State, i: u64, news: web_view.PageNews, mut cmds: ui.Cmds<Msg>)
     needs { miso_code.protocol.chats.ChatService, miso_code.protocol.files.FileService } {
-    let links = s.chat_tabs[i].tabs.on_page_news(news)
+    let links = s.inspector.chats[i].tabs.on_page_news(news)
     if news.took_keyboard { s.do_for_feature(i, .ReleaseKeyboard, mut cmds) }
     // Nobody clicks in a chat that doesn't show.
     if s.open_tabs_index() != .Some(i) { return }
@@ -206,13 +201,13 @@ priv fn State.on_shell_update(mut s: State, move update: shell.sessions.ServerMe
     needs { miso_code.protocol.chats.ChatService, miso_code.protocol.files.FileService } {
     let id = inspector.terminal.chat_of_group(update.group()) ?? return
     let chat = miso_code.protocol.chats.ChatId.new(id)
-    let .Some(i) = s.chat_tabs.find_index({ d => d.chat == chat }) else { return }
+    let .Some(i) = s.inspector.index_of(chat) else { return }
     s.send_tab_events(i)
     let visible_tab = if s.visible_feature_tab() is .Some((at, id)) && at == i { id.clone() } else { "" }
     let out = cmds.scope({ (move m: inspector.terminal.Msg) -> Msg =>
         .Feature(chat.clone(), .Terminal(move m))
     }) { mut c =>
-        s.chat_tabs[i].features.terminal.on_shell_update(move update, visible_tab, mut c)
+        s.inspector.chats[i].features.terminal.on_shell_update(move update, visible_tab, mut c)
     }
     for request in move out { s.do_for_feature(i, move request, mut cmds) }
 }
