@@ -57,6 +57,16 @@ For editor navigation, pass an absolute path inside the workspace or a path rela
 
 For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` finds `MacProcessStarter` and shows where it is installed. The path limits which functions and layers are searched for requirements. Providers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
+To see which candidate layers actually handled calls in a test, pass its full name from `./b test pkg/settings --list`.
+
+```sh
+./b tree pkg/settings --effects Settings.set --observe 'settings.settings in memory keep the file contract'
+```
+
+The example lists both settings implementations and observes four operations on `InMemorySettingsFiles`. The observation covers the entire test, including setup and other services on the same layers. It cannot tell which call came from `Settings.set`. Add `--json` for the test name in `target` and distinct calls in `observed`, each with a layer, operation, path and line.
+
+This runs one ordinary test afresh on the native engine. It skips live and real-watch tests. The tool inserts literal markers in a temporary source copy and discards the copy and test output after reading the markers. No call arguments or return values are recorded. A missing marker is inconclusive, for instance if the test output was truncated. The extra compilation and markers make this unsuitable for timing tests.
+
 `./b test pkg/fs/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `fs.disk.MacWatchCalls(.Polling)`, which looks by itself.
 
 `./b test` leaves out the tests with `@tag("live")`, which use real files, processes, windows or clocks, see “Live tests” in [STRUCTURE.md](STRUCTURE.md). `./b test pkg/fs/disk --live` runs only those, and `--all` both. The check before a push runs live tests only for the folders in `scripts/live-before-push.txt`, whose code deletes, moves or overwrites a person’s files. All of them run before a stable release, and those of the app before a snapshot. So run the ones of what you changed by hand.
@@ -116,7 +126,7 @@ git config --local miso.testHost NAME
 
 Each run uses a private SSH connection for preparation, any upload and the command. The runner closes it when the command ends. If interrupted, the connection expires after ten idle seconds. When a private socket is unavailable the commands use separate connections.
 
-When it doesn’t answer within a few seconds or breaks off, a line says so and the run is here. When all its folders are busy, the run takes a free one on this Mac, or waits for the first on either. A run that needs the machine alone waits for the other Mac. Whatever stays in the worktree also stays on this Mac.
+When it doesn’t answer within a few seconds or breaks off, a line says so and the run is here. If the initial SSH connection fails, subsequent runs use this Mac for 30 seconds before trying that host again. Changing the host takes effect immediately. When all its folders are busy, the run takes a free one on this Mac, or waits for the first on either. A run that needs the machine alone waits for the other Mac. Whatever stays in the worktree also stays on this Mac.
 
 ## Bringing work to main
 
