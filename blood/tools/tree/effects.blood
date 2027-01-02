@@ -34,103 +34,12 @@ priv fn Effects.resolve_all(e: Effects, home: str, words: Vec<str>) -> Vec<str> 
 fn matches_name(full: str, wanted: str) -> bool {
     wanted.is_empty() || full == wanted || full.ends_with(".$wanted")
 }
-priv fn in_scope(place: str, path: str) -> bool { place.starts_with("$path/") || place.starts_with("$path:") }
-
-/// A named layer shows just that implementation. A bundle lists all the services it combines.
-priv fn Effects.named_services(e: Effects, path: str, wanted: str, mut out: str) -> Vec<str> {
-    let services: Vec<str> = []
-    if wanted.is_empty() { return services }
-    for d in e.groups.values_view() {
-        if !in_scope(d.place, path) || !matches_name(d.name, wanted) { continue }
-        let names = e.references(d)
-        out.push("${d.name}  ${d.place}\n  includes  ${std.text.join(names, ", ")}\n")
-        services.append_move(move names)
-    }
-    for layer in e.layers {
-        let d = layer.provides
-        if in_scope(d.place, path) && matches_name(d.name, wanted) { services.append_move(e.references(d)) }
-    }
-    move services
+priv fn Location.inside(place: Location, folder: str) -> bool {
+    place.path == folder || place.path.starts_with("$folder/")
 }
 
-/// A service lookup shows just the matching requirements of each function or layer.
-priv fn append_needs(
-    mut out: str, d: Declaration, names: Vec<str>, wanted: str, mut services: Vec<str>, prefix: str = ""
-) -> bool {
-    let found = [n.clone() for n in names if matches_name(n, wanted)]
-    if found.is_empty() { return false }
-    let other = names.len() - found.len()
-    let more = if other > 0 { "  (+$other more)" } else { "" }
-    out.push("$prefix${d.name}  ${d.place}\n  needs  ${std.text.join(found, ", ")}$more\n")
-    services.append_move(move found)
-    true
-}
-
-/// Many functions and layers can use the same services. Show where to look for each service only once.
-fn Effects.describe(e: Effects, folder: str, wanted: str) -> str {
-    let out = ""
-    let services = e.named_services(folder, wanted, mut out)
-    for f in e.functions {
-        let names = e.references(f)
-        let by_function = matches_name(f.name, wanted)
-        if by_function && names.is_empty() {
-            out.push("${f.name}  ${f.place}\n  no declared services\n")
-        } else {
-            let filter = if by_function { "" } else { wanted }
-            let _ = append_needs(mut out, f, names, filter, mut services)
-        }
-    }
-    let sites = e.sites()
-    if !wanted.is_empty() {
-        for item in e.layers {
-            let layer = item.provides
-            if item.requirements.is_empty() || !in_scope(layer.place, folder) { continue }
-            let names = e.resolve_all(layer.home, item.requirements)
-            if append_needs(mut out, layer, names, wanted, mut services, "layer ") {
-                if sites.get_view(layer.name) is .Some(files) { append_sites(mut out, files) }
-            }
-        }
-    }
-    for name in e.services.keys_view() {
-        let place = e.services.get_view(name) ?? continue
-        if in_scope(place, folder) && matches_name(name, wanted) { services.push(name.clone()) }
-    }
-    if services.is_empty() {
-        return if out.is_empty() { "No matching declaration in $folder.\n" } else { out }
-    }
-    services.sort()
-    services.dedup()
-    if !out.is_empty() { out.push("\n") }
-    out.push("Services\n")
-    for name in services {
-        let place = e.services.get_cloned(name) ?? "outside the index"
-        out.push("  $name  $place\n")
-        if sites.get_view(name) is .Some(files) { append_sites(mut out, files) }
-    }
-    let listed = false
-    let requirements: Vec<str> = []
-    let named = !wanted.is_empty() && e.layers.any({ l =>
-        in_scope(l.provides.place, folder) && matches_name(l.provides.name, wanted)
-    })
-    for item in e.layers {
-        let layer = item.provides
-        if named && !(in_scope(layer.place, folder) && matches_name(layer.name, wanted)) { continue }
-        let shared = [n.clone() for n in e.references(layer) if services.contains(n)]
-        if shared.is_empty() { continue }
-        if !listed { out.push("\nWorkspace layers\n"); listed = true }
-        out.push("  ${layer.name}  ${layer.place}\n    for  ${std.text.join(shared, ", ")}\n")
-        if !item.requirements.is_empty() {
-            let needs_here = e.resolve_all(layer.home, item.requirements)
-            out.push("    needs  ${std.text.join(needs_here, ", ")}\n")
-            if named { requirements.append_move(move needs_here) }
-        }
-        if sites.get_view(layer.name) is .Some(files) { append_sites(mut out, files) }
-    }
-    e.append_dependencies(mut out, move requirements)
-    out
-}
-priv fn Effects.sites(e: Effects) -> Map<str, Vec<str>> {
-    let sites = Map.new<str, Vec<str>>()
+priv fn Effects.sites(e: Effects) -> Map<str, Vec<Location>> {
+    let sites = Map.new<str, Vec<Location>>()
     for block in e.installations {
         for name in e.references(block) {
             let i = sites.ensure_str(name, [])
@@ -139,49 +48,133 @@ priv fn Effects.sites(e: Effects) -> Map<str, Vec<str>> {
     }
     move sites
 }
-priv fn append_sites(mut out: str, files: Vec<str>) {
-    for path in files { out.push("    provide  $path\n") }
+
+/// Look up consumers only in the requested folder. Resolve their services across the workspace.
+priv fn Effects.consumers(
+    e: Effects, folder: str, wanted: str, sites: Map<str, Vec<Location>>, mut report: EffectReport
+) -> Vec<str> {
+    let services: Vec<str> = []
+    for d in e.groups.values_view() {
+        if wanted.is_empty() || !d.place.inside(folder) || !matches_name(d.name, wanted) { continue }
+        let names = e.references(d)
+        report.add("bundle", d.name, d.place, "match", provides: names.clone())
+        services.append_move(move names)
+    }
+    for f in e.functions {
+        let needs_here = e.references(f)
+        let direct = matches_name(f.name, wanted)
+        let found = [n.clone() for n in needs_here if direct || matches_name(n, wanted)]
+        if !direct && found.is_empty() { continue }
+        report.add("function", f.name, f.place, "match", requirements: move needs_here)
+        services.append_move(move found)
+    }
+    if !wanted.is_empty() {
+        for item in e.layers {
+            let layer = item.provides
+            if !layer.place.inside(folder) { continue }
+            if matches_name(layer.name, wanted) {
+                services.append_move(e.references(layer))
+                continue
+            }
+            let names = e.resolve_all(layer.home, item.requirements)
+            let found = [n.clone() for n in names if matches_name(n, wanted)]
+            if found.is_empty() { continue }
+            let provided = e.references(layer)
+            // A decorator appears below with the other providers, including its own requirements.
+            if !provided.any({ n => found.contains(n) }) {
+                report.add("layer", layer.name, layer.place, "match", requirements: move names, provides: move provided,
+                    sites: sites.get_cloned(layer.name) ?? [])
+            }
+            services.append_move(move found)
+        }
+    }
+    for name in e.services.keys_view() {
+        let place = e.services.get_view(name) ?? continue
+        if place.inside(folder) && matches_name(name, wanted) { services.push(name.clone()) }
+    }
+    services.sort()
+    services.dedup()
+    move services
 }
 
-fn effects(root: str, folder: str, wanted: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+/// Visit a service once even when layers wrap each other. A named layer narrows only the first step.
+fn Effects.report(e: Effects, folder: str, wanted: str) -> EffectReport {
+    let result = EffectReport {}
+    let sites = e.sites()
+    let services = e.consumers(folder, wanted, sites, mut result)
+    if services.is_empty() { return result }
+    let named = !wanted.is_empty() && e.layers.any({ item =>
+        item.provides.place.inside(folder) && matches_name(item.provides.name, wanted)
+    })
+    let provided = [e.references(item.provides) for item in e.layers]
+    let seen = Set.new<str>()
+    let listed = Set.new<u64>()
+    let direct = true
+    while !services.is_empty() {
+        let role = if direct { "service" } else { "dependency" }
+        for name in services {
+            if !seen.insert(name.clone()) { continue }
+            result.add("service", name, e.services.get_cloned(name) ?? Location {}, role,
+                sites: sites.get_cloned(name) ?? [])
+        }
+        let next: Vec<str> = []
+        for i in 0..e.layers.len() {
+            let item = e.layers[i]
+            let d = item.provides
+            if direct && named && !(d.place.inside(folder) && matches_name(d.name, wanted)) { continue }
+            if !provided[i].any({ n => services.contains(n) }) || !listed.insert(i) { continue }
+            let requirements = e.resolve_all(d.home, item.requirements)
+            if !wanted.is_empty() {
+                for n in requirements {
+                    // A named wrapper can itself ask for the service it implements.
+                    if !seen.contains(n) || direct && named { next.push(n.clone()) }
+                }
+            }
+            result.add("layer", d.name, d.place, if direct { "provider" } else { "dependency" },
+                requirements: move requirements, provides: provided[i].clone(), sites: sites.get_cloned(d.name) ?? [])
+        }
+        direct = false
+        next.sort()
+        next.dedup()
+        services = move next
+    }
+    result
+}
+
+fn Effects.describe(e: Effects, folder: str, wanted: str) -> str {
+    e.report(folder, wanted).describe(folder, wanted)
+}
+priv fn read_folder(root: str, top: str, folder: str, wanted: str) -> Effects
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let e = Effects {}
     let p = Patterns {}
-    for top in ["apps", "pkg", "tools"] {
-        for path in tools.common.files("$root/$top", ".blood") {
-            let relative = path[root.len() + 1..]
-            let inside = relative == folder || relative.starts_with("$folder/")
-            e.add_source(p, relative, std.sys.Fs.read_text(path)?, inside, wanted)
-        }
+    for path in tools.common.files("$root/$top", ".blood") {
+        let relative = path[root.len() + 1..].clone()
+        if relative.ends_with("/package.blood") { continue }
+        let inside = relative == folder || relative.starts_with("$folder/")
+        e.add_source(p, relative, std.sys.Fs.read_text(path)?, inside, wanted)
     }
-    e.describe(folder, wanted)
+    move e
 }
-
-/// Follow a named layer's own needs without repeating the installation sites of every alternative.
-/// A layer that wraps another implementation of its service can need the very service it provides.
-priv fn Effects.append_dependencies(e: Effects, mut out: str, move pending: Vec<str>) {
-    if pending.is_empty() { return }
-    let providers = Map.new<str, Vec<u64>>()
-    for i in 0..e.layers.len() {
-        for service in e.references(e.layers[i].provides) { providers.push_entry(service.clone(), i) }
+priv fn Effects.append(mut e: Effects, move part: Effects) {
+    let Effects { functions, layers, installations, groups, services, names } = move part
+    e.functions.append_move(move functions)
+    e.layers.append_move(move layers)
+    e.installations.append_move(move installations)
+    for (name, d) in move groups.into_entries() { e.groups.insert(move name, move d) }
+    for (name, place) in move services.into_entries() { e.services.insert(move name, move place) }
+    e.names.append(move names)
+}
+/// Each root reads its own files. Resolve names only after joining in workspace order.
+fn effects(root: str, folder: str, wanted: str, json: bool = false) -> str
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let (e, packages, tools) = all {
+        read_folder(root, "apps", folder, wanted)?
+        read_folder(root, "pkg", folder, wanted)?
+        read_folder(root, "tools", folder, wanted)?
     }
-    let seen = Set.new<str>()
-    let i = 0
-    while i < pending.len() {
-        let name = pending[i].clone()
-        i += 1
-        let place = e.services.get_view(name) ?? continue
-        if !seen.insert(name.clone()) { continue }
-        if seen.len() == 1 { out.push("\nLayer dependencies\n") }
-        out.push("  $name  $place\n")
-        let layers = providers.get_view(name) ?? continue
-        for index in layers {
-            let layer = e.layers[index]
-            let d = layer.provides
-            out.push("    layer  ${d.name}  ${d.place}\n")
-            if layer.requirements.is_empty() { continue }
-            let names = e.resolve_all(d.home, layer.requirements)
-            out.push("      needs  ${std.text.join(names, ", ")}\n")
-            pending.append_move(move names)
-        }
-    }
+    e.append(move packages)
+    e.append(move tools)
+    if json { return "${std.json.encode(e.report(folder, wanted))}\n" }
+    e.describe(folder, wanted)
 }

@@ -1,5 +1,5 @@
 /// Times clean and incremental builds on fresh copies, or warm commands in the current checkout.
-/// sh scripts/tool.sh measure [--warm] [runs]
+/// sh scripts/tool.sh measure --help
 ///
 /// Each edit changes one number that Pixelbook draws with, in the same lines on every run.
 namespace tools.measure
@@ -13,7 +13,46 @@ priv const MAX_OUTPUT_BYTES: u64 = 4000
 
 /// A copy of the sources, with a cache of its own so that a clean build really is one.
 struct Copy { compiler: str, code: str, env: Vec<str> }
-struct Command { name: str, words: Vec<str> }
+@derive(Eq, std.Json) struct Command { name: str, words: Vec<str> }
+
+priv const HELP: str = """
+Usage: sh scripts/tool.sh measure [--incremental] [runs]
+       sh scripts/tool.sh measure (--warm | --check-push) [runs] [--save-baseline | --compare]
+
+The default is two clean builds and three runs per edit. --incremental skips the clean builds.
+--warm measures common ./b commands. --check-push measures types, style and one file of tests.
+--save-baseline saves the warm results under build/measure. --compare fails on a slower median
+when the increase is over both 30% and 25 ms. Use the same number of runs and MISO_IN_PLACE setting.
+"""
+
+@derive(Eq, Copy) enum Mode { Builds, Incremental, Warm, CheckPush }
+@derive(Eq, Copy) enum Baseline { None, Save, Compare }
+struct Options { mode: Mode = .Builds, runs: u64 = 3, baseline: Baseline = .None }
+
+fn options(words: [str]) -> Option<Options> {
+    let o = Options {}
+    let counted = false
+    for word in words {
+        match word {
+            "--incremental" | "--warm" | "--check-push" => {
+                if o.mode != .Builds { return .None }
+                o.mode = match word { "--warm" => .Warm, "--check-push" => .CheckPush, _ => .Incremental }
+            }
+            "--save-baseline" | "--compare" => {
+                if o.baseline != .None { return .None }
+                o.baseline = if word == "--compare" { .Compare } else { .Save }
+            }
+            _ => {
+                if counted { return .None }
+                counted = true
+                o.runs = std.num.parse_u64(word) ?? return .None
+                if o.runs == 0 { return .None }
+            }
+        }
+    }
+    if o.baseline != .None && (o.mode is .Builds | .Incremental) { return .None }
+    .Some(o)
+}
 
 priv fn release() -> Vec<str> { ["build", "pixelbook.main", "-o", "gallery"] }
 /// What is timed after an edit.
@@ -33,25 +72,24 @@ priv fn commands() -> Vec<Command> {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let words = tools.common.args()
-        let warm = words.get_cloned(0) == .Some("--warm")
-        let first = if warm { 1 } else { 0 }
-        let runs = if words.len() == first { 3 } else { std.num.parse_u64(words[first]) ?? 0 }
-        if runs == 0 || words.len() > first + 1 {
-            std.sys.Stdio.eprintln("Usage: measure [--warm] [runs]")
-            return 2
-        }
+        if words.any({ w => w is "--help" | "-h" }) { std.sys.Stdio.eprintln(HELP); return 0 }
+        let o = options(words) ?? { std.sys.Stdio.eprintln(HELP); return 2 }
         let result = try {
             let load = words_of("sysctl", ["-n", "vm.loadavg"])?.split(" ").get_cloned(1) ?? ""
             let whole = ((std.num.parse_f64(load) ?? 0.0) + 0.5).to_u64()
             let cores = words_of("sysctl", ["-n", "hw.ncpu"])?
-            print_line("load average $whole on $cores cores")?
-            if warm {
-                measure_warm_commands(runs)?
+            let machine = "load average $whole on $cores cores"
+            print_line(machine)?
+            if o.mode is .Warm | .CheckPush {
+                let here = !(std.sys.Env.var("MISO_IN_PLACE") ?? "").is_empty()
+                measure_warm_commands(tools.common.root(), here, o, machine)?
             } else {
-                let clean: Vec<u64> = []
-                for _ in 0..CLEAN_RUNS { clean.push(clean_build()?) }
-                report("Clean build", clean)?
-                incremental(runs)?
+                if o.mode is .Builds {
+                    let clean: Vec<u64> = []
+                    for _ in 0..CLEAN_RUNS { clean.push(clean_build()?) }
+                    report("Clean build", clean)?
+                }
+                incremental(o.runs)?
             }
         }
         if result is .Err(e) { return tools.common.print_error(e.reason) }
@@ -160,7 +198,8 @@ priv fn report(name: str, times: Vec<u64>) needs { std.sys.Stdio } fails { Measu
 }
 fn median_ns(sorted: Vec<u64>) -> u64 {
     let n = sorted.len()
-    (sorted[(n - 1) / 2] + sorted[n / 2]) / 2
+    let lower = sorted[(n - 1) / 2]
+    lower + (sorted[n / 2] - lower) / 2
 }
 priv fn times_text(name: str, times: Vec<u64>) -> str {
     let sorted = times.clone()
