@@ -13,12 +13,29 @@ struct NewItem {
     depth: u64
     name: str
     is_folder: bool
-    /// The owner makes it, and the row waits for that.
-    is_accepted: bool
-    /// What was made, while its row comes from `from_y` of what is scrolled.
-    made: Option<NodeRef> = .None
-    from_y: f32 = 0.0
+    phase: NewItemPhase
 }
+@derive(Copy) enum NewItemPhase {
+    Waiting, Closing
+    /// The owner supplied the node. Its row may already be in place.
+    Matched(NodeRef)
+    /// Its row comes from `from_y` in the scrolled content.
+    Gliding { node: NodeRef, from_y: f32 }
+}
+priv fn NewItemPhase.node(p: NewItemPhase) -> Option<NodeRef> {
+    match p {
+        .Waiting | .Closing => .None, .Matched(node) | .Gliding { node, .. } => .Some(node)
+    }
+}
+
+/// Only a name being edited or waiting for the owner needs a row in the next layout.
+fn State.new_item_folder_ref(s: State) -> Option<NodeRef> {
+    if s.edit is .Some(e) && e.kind is .Create { folder, .. } { return .Some(folder) }
+    let n = s.new_item?
+    if n.phase is .Waiting { .Some(n.folder) } else { .None }
+}
+fn State.new_item_folder(s: State) -> Option<u64> { s.nodes.at(s.new_item_folder_ref()?) }
+
 /// Where the row is in the tree's box, and how much of it shows.
 @derive(Copy) struct NewRowPose { top: f32, visible: motion.Pose }
 fn State.new_row_pose(s: State, now: u64) -> Option<NewRowPose> {
@@ -31,24 +48,22 @@ fn State.new_row_pose(s: State, now: u64) -> Option<NewRowPose> {
 
 /// Nobody edits the name any more. If it is `accepted`, the row waits for what the owner makes.
 fn State.leave_new_item(mut s: State, accepted: bool = false) {
-    let .Some(folder) = s.nodes.new_item_folder else { return }
-    if s.edit is .Some(e) && e.kind is .Create { is_folder } && s.nodes.row_of(NEW_NODE) is .Some(row) {
+    if s.edit is .Some(e) && e.kind is .Create { folder, is_folder } && s.nodes.row_of(NEW_NODE) is .Some(row) {
         let name = if accepted { e.field.value.trim() } else { e.field.value.clone() }
         // A path can begin with a folder that is here already.
-        let is_here = s.nodes.child_named(folder, name.split("/")[0]) is .Some(_)
+        let waits = accepted && s.nodes.child_named(folder.node, name.split("/")[0]) is .None
         s.new_item = .Some(NewItem {
-            folder: s.nodes.ref(folder), depth: s.nodes.rows[row].depth, name, is_folder
-            is_accepted: accepted && !is_here
+            folder, depth: s.nodes.rows[row].depth, name, is_folder, phase: if waits { .Waiting } else { .Closing }
         })
-        if accepted && !is_here { return }
-    } else if s.new_item is .Some(n) { s.new_item = .Some(NewItem { is_accepted: false, ..n.clone() }) }
-    s.nodes.new_item_folder = .None
+    } else if s.new_item is .Some(n) && n.phase is .Waiting {
+        s.new_item = .Some(NewItem { phase: .Closing, ..n.clone() })
+    }
 }
 /// Something new whose name is accepted, and that the owner hasn't put into the tree yet.
 pub struct AcceptedItem { pub parent: Option<str>, pub name: str }
 pub fn State.accepted_item(s: State) -> Option<AcceptedItem> {
     let n = s.new_item?
-    if !n.is_accepted { return .None }
+    if !(n.phase is .Waiting) { return .None }
     .Some(AcceptedItem { parent: s.id_of(s.nodes.at(n.folder)?), name: n.name.clone() })
 }
 /// It can't be made: its row closes.
@@ -60,11 +75,11 @@ pub fn State.cancel_accepted_item(mut s: State, now: u64) {
 /// This folder has other nodes now, or with `is_all` everything that there is.
 fn State.find_new_item(mut s: State, folder: u64, is_all: bool) {
     let .Some(n) = s.new_item else { return }
-    if !n.is_accepted || s.nodes.at(n.folder) != .Some(folder) { return }
-    let made = s.nodes.child_named(folder, n.name.split("/")[0]).map({ move i => s.nodes.ref(i) })
-    if made is .None && !is_all { return }
-    s.new_item = .Some(NewItem { is_accepted: false, made, ..n.clone() })
-    s.nodes.new_item_folder = .None
+    if !(n.phase is .Waiting) || s.nodes.at(n.folder) != .Some(folder) { return }
+    let phase: NewItemPhase = match s.nodes.child_named(folder, n.name.split("/")[0]) {
+        .Some(i) => .Matched(s.nodes.ref(i)), .None if is_all => .Closing, .None => return
+    }
+    s.new_item = .Some(NewItem { phase, ..n.clone() })
 }
 priv fn NodeStore.child_named(s: NodeStore, folder: u64, name: str) -> Option<u64> {
     s.entries[folder].children.find({ k => s.entries[k].node.name == name })
@@ -73,7 +88,7 @@ priv fn NodeStore.child_named(s: NodeStore, folder: u64, name: str) -> Option<u6
 priv fn State.new_row_in(s: State, folder: NodeRef) -> Option<u64> {
     let node = s.nodes.at(folder)?
     if node == ROOT { return .Some(0) }
-    if s.nodes.entries[node].is_open { .Some(s.nodes.row_of(node)? + 1) } else { .None }
+    if s.nodes.entries[node].node.is_open() { .Some(s.nodes.row_of(node)? + 1) } else { .None }
 }
 
 /// What opens and closes for it once the rows are laid out again. `was` is how it looked before, at the offset `at`.
@@ -85,7 +100,7 @@ fn State.new_item_expansions(
     let nothing = motion.Pose { x: 0.0, v: 0.0 }
     if s.nodes.row_of(NEW_NODE) is .Some(row) {
         // What was made before is in its place now.
-        if s.new_item is .Some(n) && n.made is .Some(_) {
+        if s.new_item is .Some(n) && n.phase.node() is .Some(_) {
             s.new_item = .None
             opening = .None
             closing = .None
@@ -100,19 +115,30 @@ fn State.new_item_expansions(
         }
         return rows_of(closing, gap, opening, .Some(row))
     }
+    // A folder that closed took the waiting row with it.
+    if s.new_item is .Some(n) && n.phase is .Waiting { s.leave_new_item() }
     let .Some(n) = s.new_item else { return [] }
     let gap = s.new_row_in(n.folder)
-    let to: Option<u64> = if n.made is .Some(r) && s.nodes.at(r) is .Some(i) { s.nodes.row_of(i) } else { .None }
-    if was is .Some(w) && to != gap {
+    let made = n.phase.node()
+    let to: Option<u64> = if made is .Some(r) && s.nodes.at(r) is .Some(i) { s.nodes.row_of(i) } else { .None }
+    if to == gap { return rows_of(closing, gap, opening, to) }
+    if was is .Some(w) {
         let view = s.rows.viewport_height()
         let moves = can_start && w.top > -tall && w.top < view
         closing = if moves { .Some(s.row_expansion(LEFT_ROW, w.visible, 0.0, now)) } else { .None }
-        let glides = moves && to is .Some(row) && {
+        let phase: NewItemPhase = .Closing
+        opening = .None
+        if moves && n.phase is .Matched(node) && to is .Some(row) {
             let end = s.rows.padding() + tall * row.to_f32() - at
-            end >= 0.0 && end + tall <= view
+            if end >= 0.0 && end + tall <= view {
+                phase = .Gliding { node, from_y: w.top + at }
+                opening = .Some(s.row_expansion(NEW_ROW, nothing, tall, now))
+            }
         }
-        opening = if glides { .Some(s.row_expansion(NEW_ROW, nothing, tall, now)) } else { .None }
-        s.new_item = .Some(NewItem { made: if glides { n.made } else { .None }, from_y: w.top + at, ..n.clone() })
+        s.new_item = .Some(NewItem { phase, ..n.clone() })
+    } else if n.phase is .Matched(node) && to is .Some(_) && opening is .Some(_) {
+        // A row made in place moved while still opening. It keeps that track and glides from the top of the content.
+        s.new_item = .Some(NewItem { phase: .Gliding { node, from_y: 0.0 }, ..n.clone() })
     }
     rows_of(closing, gap, opening, to)
 }
@@ -136,11 +162,12 @@ priv fn State.row_expansion(s: State, key: u64, from: motion.Pose, to: f32, now:
 @derive(Copy) struct GlidingRow { row: u64, progress: f32, y: f32 }
 fn State.gliding_row(s: State, now: u64) -> Option<GlidingRow> {
     let n = s.new_item?
-    let row = s.nodes.row_of(s.nodes.at(n.made?)?)?
+    let .Gliding { node, from_y } = n.phase else { return .None }
+    let row = s.nodes.row_of(s.nodes.at(node)?)?
     // One that takes over the place itself has nowhere to go.
     if s.new_row_in(n.folder) == .Some(row) { return .None }
     let progress = ui.clamp01(s.rows.expansion_of(NEW_ROW)?.progress.sample(now).x / s.row_height())
-    let from = n.from_y - s.rows.offset(now, s.rows.viewport_height())
+    let from = from_y - s.rows.offset(now, s.rows.viewport_height())
     .Some(GlidingRow { row, progress, y: ui.engine.on_pixels(from + (s.rows.top(row, now) - from) * progress) })
 }
 /// Draws it over the rows that it passes.
@@ -174,13 +201,14 @@ fn draw_new_symbol(
 fn State.draw_left_row(s: State, mut v: ui.View<Msg>, f: FrameContext, h: f32) {
     let .Some(n) = s.new_item else { return }
     let (w, tall) = (f.space.w, s.row_height())
-    let opacity = if n.made is .None { ui.clamp01(h / tall) } else { 1.0 }
+    let shows_name = n.phase.node() is .None
+    let opacity = if shows_name { ui.clamp01(h / tall) } else { 1.0 }
     let look = v.style(ui.Style { clip_children: true, opacity })
     let box = v.open_stack("left", ui.Box { w: .Fixed(w), h: .Fixed(h), style: look })
     let r = picture_of_row(w, tall, 0.0)
     kit.place(mut v, "row", ui.Rect.new(0.0, 0.0, w, tall)) { mut v =>
         draw_guides(mut v, f, r, n.depth)
-        if n.made is .None {
+        if shows_name {
             draw_new_symbol(mut v, f, r, n.depth, n.name, n.is_folder)
             let x = left_of(n.depth) + ARROW_WIDTH + ICON_WIDTH
             let at = name_field_rect(x, r)

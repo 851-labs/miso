@@ -1,0 +1,1 @@
+- Selecting text in a Markdown preview no longer opens a link by accident when images load during the drag.
