@@ -14,14 +14,17 @@ priv const RECONNECTING_TEXT: str = "Reconnecting to the model"
 
 /// A subagent that works.
 priv struct RunningSubagent { id: str, title: str, call_id: str = "" }
+/// What Grok still has to say before the turn can end.
+priv enum GrokEnd {
+    Running
+    Position(miso_code.protocol.chats.Event)
+    /// Even after the position arrives, a message that came too late can begin another turn.
+    NextTurn(miso_code.protocol.chats.Event)
+}
 /// What is only known of a turn with Grok.
 struct GrokTurn {
-    /// The end of the turn, while something is asked or waited for.
-    priv delayed_end: Option<miso_code.protocol.chats.Event> = .None
-    priv awaits_position: bool = false
-    /// Grok begins another turn for the messages that came too late for this one.
-    priv awaits_next_turn: bool = false
-    /// It said that it will.
+    priv end: GrokEnd = .Running
+    /// Grok said it will begin another turn for a message that came too late.
     priv will_begin_next_turn: bool = false
     /// The turn is over, and its answer is on the way.
     priv has_ended_prompt: bool = false
@@ -35,7 +38,7 @@ struct GrokTurn {
     priv stream: str = "", priv broken_stream: str = ""
     priv subagents: Vec<RunningSubagent> = []
 }
-fn GrokTurn.is_ending(g: GrokTurn) -> bool { g.delayed_end is .Some(_) }
+fn GrokTurn.is_ending(g: GrokTurn) -> bool { !(g.end is .Running) }
 /// Version 1 says less, and counts its prompts in another way.
 priv fn Adapter.is_grok_1(t: Adapter) -> bool { t.connection.version.starts_with("1.") }
 
@@ -82,7 +85,7 @@ fn Adapter.read_grok_line(
     match method {
         "_x.ai/queue/changed" => {
             let running = miso_code.server.harness.io.text_at(params, "runningPromptId")
-            if running.is_empty() || t.is_opening { return }
+            if running.is_empty() || t.is_opening() { return }
             t.has_begun = true
             if running == t.request.message_uuid { return }
             let text = miso_code.server.harness.io.text_at(params, "runningText")
@@ -166,12 +169,10 @@ priv fn Adapter.end_task_of_turn(
 /// Grok works at something that isn’t the prompt of this turn.
 priv fn Adapter.begin_grok_turn(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
     w.begins_turn = true
-    if !t.grok.awaits_next_turn { return }
+    if !(t.grok.end is .NextTurn(_)) { return }
     // It is about the messages that came too late, and so it is a part of this turn.
-    t.grok.awaits_next_turn = false
-    t.grok.awaits_position = false
+    t.grok.end = .Running
     t.grok.will_begin_next_turn = false
-    t.grok.delayed_end = .None
     t.accept_steers(t.steers.len())
     t.end_text()
     if t.is_cancelled { w.reply = cancel_input(t.session) }
@@ -198,21 +199,25 @@ fn Adapter.end_grok_prompt(
     mut t: Adapter, move end: miso_code.protocol.chats.Event
     mut w: miso_code.server.harness.io.HarnessOutput
 ) {
-    if t.session.is_empty() || t.is_opening { return t.end_turn(move end, mut w) }
+    if t.session.is_empty() || t.is_opening() { return t.end_turn(move end, mut w) }
     // One that was stopped drops them, if it doesn’t say otherwise. So does one that failed.
     if t.is_cancelled && !t.grok.will_begin_next_turn || end.is_failure() { t.decline_steers() }
-    t.grok.awaits_next_turn = !t.steers.is_empty()
-    t.grok.awaits_position = true
-    t.grok.delayed_end = .Some(move end)
+    t.grok.end = if t.steers.is_empty() { .Position(move end) } else { .NextTurn(move end) }
     w.reply = request_line(t.first_id + POSITION_REQUEST, "_x.ai/rewind/points", field("sessionId", t.session))
 }
 priv fn Adapter.decline_steers(mut t: Adapter) {
     for s in t.steers { t.declined_steers.push(s.id) }
     t.steers.clear()
 }
-priv fn Adapter.end_if_ready(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
-    if t.grok.awaits_position || t.grok.awaits_next_turn { return }
-    if std.mem.replace(mut t.grok.delayed_end, .None) is .Some(end) { t.end_turn(move end, mut w) }
+priv fn Adapter.finish_grok_turn(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    let end: miso_code.protocol.chats.Event = match move std.mem.replace(mut t.grok.end, .Running) {
+        .Position(end) | .NextTurn(end) => move end
+        .Running => .Finished
+    }
+    t.end_turn(move end, mut w)
+}
+priv fn Adapter.end_after_position(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    if t.grok.end is .Position(_) { t.finish_grok_turn(mut w) }
 }
 /// Where the session is: the number of its last prompt. Version 1 also counts the turns that it began by itself.
 fn Adapter.read_grok_position(
@@ -227,18 +232,20 @@ fn Adapter.read_grok_position(
         if t.is_grok_1() { last += t.grok.own_turn_count }
         t.position = "$last"
     }
-    t.grok.awaits_position = false
-    t.end_if_ready(mut w)
+    t.end_after_position(mut w)
 }
 fn Adapter.grok_quiet_timeout_ms(t: Adapter) -> u64 {
-    if t.grok.awaits_next_turn { return if t.is_cancelled { STOPPED_QUIET_MS } else { NEXT_TURN_TIMEOUT_MS } }
-    if t.grok.awaits_position { return POSITION_TIMEOUT_MS }
-    if t.grok.has_ended_prompt && !t.open_prompts.is_empty() { MISSING_ANSWER_MS } else { 0 }
+    match t.grok.end {
+        .Running => if t.grok.has_ended_prompt && !t.open_prompts.is_empty() { MISSING_ANSWER_MS } else { 0 }
+        .Position(_) => POSITION_TIMEOUT_MS
+        .NextTurn(_) => if t.is_cancelled { STOPPED_QUIET_MS } else { NEXT_TURN_TIMEOUT_MS }
+    }
 }
 fn Adapter.end_grok_after_quiet(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    if t.grok_quiet_timeout_ms() == 0 { return }
     t.decline_steers()
     t.open_prompts.clear()
-    t.end_turn(std.mem.replace(mut t.grok.delayed_end, .None) ?? .Finished, mut w)
+    t.finish_grok_turn(mut w)
 }
 /// Whether the error is about something that doesn’t end the turn.
 fn Adapter.read_grok_error(
@@ -248,8 +255,7 @@ fn Adapter.read_grok_error(
     let number = id - t.first_id
     if number == POSITION_REQUEST {
         // Without the place nobody can fork here, and that is all.
-        t.grok.awaits_position = false
-        t.end_if_ready(mut w)
+        t.end_after_position(mut w)
         return true
     }
     if number < FIRST_STEER_REQUEST { return false }
