@@ -3581,15 +3581,20 @@ static bool cp_glyph_lookup(
     return true;
 }
 
+// A row of pixels that a capital covers less than this can't be seen.
+#define CAP_MIN_ROW_SHARE 0.25f
+
+// Trimmed text has the rows of pixels that its capitals cover in the middle, not their exact height: the rest would
+// round to either side. When the rooms can't be equal, the lower one is a pixel less, as in AppKit's controls.
 static inline void single_line_origin(
-    const TextRun *tr, bool trim_cap, uint8_t al, double tw,
+    const TextRun *tr, bool trim_cap, float sc, uint8_t al, double tw,
     float asc, float desc, float cap, float *out_ox, float *out_by
 ) {
     float ox = tr->rect[0];
     if (al == 1u && tw < (double)tr->rect[2]) ox += (float)(((double)tr->rect[2] - tw) * 0.5);
     else if (al == 2u && tw < (double)tr->rect[2]) ox += (float)((double)tr->rect[2] - tw);
     float by = (trim_cap && cap > 0.0f)
-        ? (tr->rect[1] + (tr->rect[3] + cap) * 0.5f)
+        ? (tr->rect[1] + (tr->rect[3] + ceilf(cap * sc - CAP_MIN_ROW_SHARE) / sc) * 0.5f)
         : (tr->rect[1] + (tr->rect[3] + asc - desc) * 0.5f);
     *out_ox = ox;
     *out_by = by;
@@ -3623,7 +3628,6 @@ static bool try_emit_fast_single_line(
 #endif
     if (tr->face == FACE_TABULAR_MONO) return false; // Preserve tnum/case feature substitutions via CTLine.
     uint8_t al = tr->align & 0x03u;
-    if (trim_cap && al == 1u) return false; // Optical glyph-path centering stays on CTLine.
     if (font_id == 0u) return false;
     float sc = m->scale;
     float inv_atlas = 1.0f / (float)ATLAS_SIZE;
@@ -3637,7 +3641,7 @@ static bool try_emit_fast_single_line(
         double tw = (double)entry.advance;
         if (!self_clipped_scroll && tw > (double)tr->rect[2] + 1.0 && tr->rect[2] > 20.0f) return false;
         float ox = 0.0f, by = 0.0f;
-        single_line_origin(tr, trim_cap, al, tw, asc, desc, cap, &ox, &by);
+        single_line_origin(tr, trim_cap, sc, al, tw, asc, desc, cap, &ox, &by);
         *out_ok = emit_glyph_inst(m, rf, entry.res_font_id, entry.single_bin != 0u, false, entry.glyph,
                                   ox * sc, by * sc, shift_px, loose, col, 0u, inv_atlas,
                                   out_glyphs, out_glyph_count);
@@ -3666,7 +3670,7 @@ static bool try_emit_fast_single_line(
         }
         if (!self_clipped_scroll && pen > (double)tr->rect[2] + 1.0 && tr->rect[2] > 20.0f) return false;
         float ox = 0.0f, by = 0.0f;
-        single_line_origin(tr, trim_cap, al, pen, asc, desc, cap, &ox, &by);
+        single_line_origin(tr, trim_cap, sc, al, pen, asc, desc, cap, &ox, &by);
         float gy_px = by * sc;
         for (uint32_t i = 0; i < run_len; i++) {
             if (!emit_glyph_inst(m, font, font_id, single_bin, false, gs[i], (ox + xs[i]) * sc, gy_px,
@@ -4366,13 +4370,7 @@ static bool shape_runs_to_glyphs(
                     }
                     uint8_t al = sl->align & 0x03u;
                     float ox = 0.0f, by = 0.0f;
-                    single_line_origin(sl, trim_cap, al, tw, cur_asc, cur_desc, cur_cap, &ox, &by);
-                    if (al == 1u && tw < sl->rect[2] && trim_cap && draw_line == line && sl->byte_len <= 16u) {
-                        CGRect gb = CTLineGetBoundsWithOptions(draw_line, kCTLineBoundsUseGlyphPathBounds);
-                        if (gb.size.width > 0.0 && gb.size.width < sl->rect[2]) {
-                            ox = sl->rect[0] + (float)((sl->rect[2] - gb.size.width) * 0.5 - gb.origin.x);
-                        }
-                    }
+                    single_line_origin(sl, trim_cap, m->scale, al, tw, cur_asc, cur_desc, cur_cap, &ox, &by);
                     ok = emit_ct_line_glyphs(m, draw_line, sl->size_milli, sl->face, ox, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
                     if (draw_line != line) CFRelease(draw_line);
                     CFRelease(line);

@@ -1,0 +1,1 @@
+- The labels of small buttons, badges and keys are exactly in the middle. They were a pixel too low.
