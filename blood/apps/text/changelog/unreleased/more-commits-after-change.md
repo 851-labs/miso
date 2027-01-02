@@ -1,0 +1,1 @@
+- In Source Control, Show More Commits brings older commits also if the repository changes meanwhile.
