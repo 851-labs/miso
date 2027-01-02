@@ -82,7 +82,7 @@ For a change to the order of replies, start with the [model tests](../apps/code/
 | File names, local links, parent folders and containment without reading the disk | `pkg/fs/paths`. When access depends on where a link points, resolve the real path on disk first. |
 | What Miso Text does when it is asked to quit while it saves | `apps/text/client/window/quitting`, asked by `apps/text/client/window/ending.blood` |
 | Files that only this user can read | `pkg/fs/private` |
-| What the screens of Miso Code draw alike | `apps/code/client/drawing` |
+| Symbols for agents, integrations and work in a chat | `apps/code/client/agent_symbols` |
 | The files of a chat, as a tree and as tabs | `apps/code/client/inspector/tabs`. `apps/code/client/inspector/tabs/files/preview.blood` has the preview that can take the place of the source, and `page_preview.blood` beside it that of HTML |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/chat/transcript`. It knows no conversation: `apps/code/client/chat/conversation` makes its rows |
 | The window as it was left, from one start to the next | `apps/code/client/window/saved_window/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/inspector/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window/saved_window/file` the file |
@@ -116,7 +116,7 @@ A folder is a package that does one thing. Its name says what, the first line of
 | Kind | What it is | May use, of its app |
 |---|---|---|
 | Words | The IDs, records and service contracts that the two ends share | words |
-| Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/code/client/drawing`. It may have a service of its own with its layers | words, tools |
+| Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/code/client/agent_symbols`. It may have a service of its own with its layers | words, tools |
 | Model | What is known and who may change it. A model can decide a chat transition or simulate a service in memory | words, tools, models |
 | Part | What a person sees and would name, such as `apps/code/client/sidebar` | words, tools, models, parts |
 | Subject | A server job that needs the system, such as watching files or waking a worker | words, tools, models, subjects |
