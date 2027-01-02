@@ -39,11 +39,12 @@ pub fn OpenCodeServer.read_missed_lines(
         last = turn.waiting_lines(if is_active { .None } else { .Some(s.get(turn.last_end_path())?) })
     } else if turn.has_begun() || is_active {
         s.read_messages(mut own)?
-        if !turn.message_id.is_empty() && !own.is_found { last = turn.lost_lines() } else {
+        if !turn.message_id.is_empty() && !own.is_found() { last = turn.lost_lines() } else {
             if !turn.has_begun() { last.push(turn.begun_line()) }
         }
     }
-    let started = own.started_subagents.clone()
+    let can_replay = own.is_found() || turn.message_id.is_empty()
+    let started = if can_replay { own.started_subagents.clone() } else { [] }
     for id in turn.working_subagents {
         let messages = miso_code.server.harness.opencode.StoredMessages.of_subagent(id, false)
         s.read_messages(mut messages)?
@@ -62,8 +63,45 @@ pub fn OpenCodeServer.read_missed_lines(
     }
     // The end of the turn comes last.
     out.append_move(last)
-    if own.is_found || turn.message_id.is_empty() {
+    if can_replay {
         out.append_move(miso_code.server.harness.opencode.StoredMessages.into_lines(move own))
     }
     out
+}
+
+/// The session still has an earlier turn that asked H for help. W is working independently.
+priv layer HistoryReply(move listener: std.os.Fd): std.sys.Net needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move listener)
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Net.send(fd, bytes)?
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = std.text.from_utf8_lossy(bytes)
+        let body = if request.starts_with("GET /api/session/S/message?") {
+            let call = r#"{"type":"tool","state":{"status":"completed","metadata":{"sessionID":"H"}}}"#
+            "{\"data\":[{\"type\":\"assistant\",\"time\":{\"created\":3},\"content\":[$call]}]}"
+        } else if request.starts_with("GET /api/session/H/message?") {
+            fail std.sys.io(.Invalid, "Requested a subagent of an earlier turn.")
+        } else if request.starts_with("GET /api/session/W/message?") {
+            r#"{"data":[{"type":"user","id":"msg_w"}]}"#
+        } else { "{}" }
+        let reply = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        std.sys.Net.send(peer, std.bytes.of_str(reply))?
+    }
+    ..
+}
+test "a missing OpenCode message recovers working subagents but none from earlier turns" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let server = OpenCodeServer { port: 8080, password: "" }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(server.port), std.sys.ListenOptions {})?
+        let turn = miso_code.server.harness.opencode.MissedTurn {
+            folder: "/w", session: "S", message_id: "msg_missing", began_at_ms: 6
+            working_subagents: ["W"], known_subagents: ["W"]
+        }
+        let expected: Vec<str> = [
+            r#"{"id":"","type":"session.inbox.delivered","data":{"sessionID":"W","inboxID":"msg_w"}}"#
+        ]
+        expected.append_move(turn.lost_lines())
+        provide { HistoryReply(move listener) } { assert server.read_missed_lines(turn)? == expected }
+    }
 }

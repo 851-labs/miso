@@ -19,25 +19,23 @@ fn State.start(mut s: State, selected: str, folder: str, mut cmds: ui.Cmds<Msg>)
 }
 priv fn State.on_new_query(mut s: State, pause_ms: i64, mut cmds: ui.Cmds<Msg>) {
     s.goes_to_first = false
-    s.has_failed = false
+    if s.phase is .Failed { s.phase = .Idle }
     if s.has_text() { return s.schedule(.New, pause_ms, mut cmds) }
     s.pause_count += 1
     s.next = .None
-    s.is_pause_over = false
-    s.running = .None
-    s.request_id = .None
+    s.phase = .Idle
     s.is_outdated = false
-    s.shows_progress = false
     s.needs_stop = true
-    s.clear_files()
+    s.tree.clear()
+    s.match_count = 0
+    s.files = []
     s.omission = .None
 }
 priv fn State.schedule(mut s: State, kind: SearchKind, pause_ms: i64, mut cmds: ui.Cmds<Msg>) {
     // The new query will read the latest edits. A refresh must not restart its timer or delay Return.
-    if kind is .Refresh && s.next is .Some(.New) { return }
-    s.next = .Some(kind)
+    if kind is .Refresh && s.has_next_query() { return }
+    s.next = if pause_ms == 0 { .Ready(kind) } else { .Paused(kind) }
     s.pause_count += 1
-    s.is_pause_over = pause_ms == 0
     if pause_ms > 0 { cmds.after(std.time.millis(pause_ms), .PauseEnded(s.pause_count)) }
 }
 
@@ -66,11 +64,10 @@ pub fn State.on(
         .Tree(m) => return s.on_tree(move m, mut cmds)
         // `update` has them all.
         .Responses(all) => s.responses.append_move(move all)
-        .PauseEnded(n) => if n == s.pause_count { s.is_pause_over = true }
-        .ShowProgress(t) => if s.awaits(t) && s.running is .Some(kind) {
-            s.is_slow = true
-            s.shows_progress = true
-            return s.show_slow_files(kind, mut cmds)
+        .PauseEnded(n) => if n == s.pause_count { s.end_pause() }
+        .ShowProgress(t) => if s.awaits(t) && s.take_running() is .Some(running) {
+            running.progress = .Slow
+            return s.show_slow_files(move running, mut cmds)
         }
         .ClearFolder => {
             s.folder = ""
@@ -80,6 +77,7 @@ pub fn State.on(
     }
     .None
 }
+priv fn State.end_pause(mut s: State) { if s.next is .Paused(kind) { s.next = .Ready(kind) } }
 priv fn State.leave(mut s: State) -> Option<miso_text.client.feature_api.HostRequest> {
     s.goes_to_first = false
     .Some(.FocusEditor)
@@ -88,9 +86,9 @@ priv fn State.leave(mut s: State) -> Option<miso_text.client.feature_api.HostReq
 priv fn State.go_to_results(
     mut s: State, mut cmds: ui.Cmds<Msg>
 ) -> Option<miso_text.client.feature_api.HostRequest> {
-    if s.has_failed { s.on_new_query(0, mut cmds) }
-    if s.next is .Some(.New) || s.running is .Some(.New) && s.new_file_count == 0 {
-        s.is_pause_over = s.next is .Some(_)
+    if s.phase is .Failed { s.on_new_query(0, mut cmds) }
+    if s.has_next_query() || s.phase is .Running(r) && r.kind is .New && r.new_file_count == 0 {
+        s.end_pause()
         s.goes_to_first = true
         return .None
     }
@@ -136,7 +134,7 @@ pub fn State.update(
     miso_text.protocol.search.ProjectSearch, miso_text.protocol.search.SearchInbox
 } {
     if s.root != now.root {
-        let had_search = s.request_id is .Some(_)
+        let had_search = s.request_id() is .Some(_)
         s = State { root: now.root.clone(), pause_count: s.pause_count + 1, needs_stop: had_search }
     }
     if std.mem.replace(mut s.needs_stop, false) { miso_text.protocol.search.ProjectSearch.stop() }
@@ -148,7 +146,7 @@ pub fn State.update(
     if !is_visible { s.goes_to_first = false }
     if is_visible && s.has_text() {
         s.notice_edits(now, mut cmds)
-        if s.is_pause_over && s.next is .Some(kind) {
+        if s.next is .Ready(kind) {
             let unsaved = editor_texts({ _, is_unsaved, _ => is_unsaved })
             s.send(kind, move unsaved, mut cmds)
         }
@@ -160,7 +158,7 @@ pub fn State.update(
         if news.is_empty() { break }
         for heard in move news { if s.on_response(move heard, mut cmds) is .Some(o) { out = .Some(move o) } }
     }
-    if is_visible && s.is_outdated && s.running is .None && s.next is .None {
+    if is_visible && s.is_outdated && !(s.phase is .Running(_)) && s.next is .None {
         s.is_outdated = false
         s.schedule(.Refresh, REFRESH_PAUSE_MS, mut cmds)
     }
@@ -173,14 +171,14 @@ priv fn State.notice_edits(
     if s.seen_edit_count == now.edit_count && s.seen_unsaved_paths == now.unsaved_paths { return }
     s.seen_edit_count = now.edit_count
     s.seen_unsaved_paths = now.unsaved_paths.clone()
-    if s.request_id is .Some(_) { s.schedule(.Refresh, REFRESH_PAUSE_MS, mut cmds) }
+    if s.request_id() is .Some(_) { s.schedule(.Refresh, REFRESH_PAUSE_MS, mut cmds) }
 }
 priv fn State.send(
     mut s: State, kind: SearchKind, move editor_texts: Vec<miso_text.client.feature_api.EditorText>
     mut cmds: ui.Cmds<Msg>
 ) needs { miso_text.protocol.search.ProjectSearch } {
     // What shows may still be from other words when a file changes during a slow search.
-    let kind: SearchKind = if s.running is .Some(.New) { .New } else { kind }
+    let kind: SearchKind = if s.phase is .Running(r) && r.kind is .New { .New } else { kind }
     let wanted = s.find.to_query()
     let request = miso_text.protocol.search.SearchRequest {
         root: s.root.clone(), text: wanted.text, is_case_sensitive: wanted.options.case
@@ -192,27 +190,35 @@ priv fn State.send(
     }
     let request_id = miso_text.protocol.search.ProjectSearch.search(request)
     s.next = .None
-    s.is_pause_over = false
     s.is_outdated = false
-    s.request_id = .Some(request_id)
-    s.running = .Some(kind)
-    s.is_slow = false
-    s.new_file_count = 0
-    s.found_files = []
+    let progress: SearchProgress = if s.shows_progress() { .Continuing } else { .Hidden }
+    s.phase = .Running(RunningSearch { request_id, kind, progress })
     cmds.after(std.time.millis(PROGRESS_DELAY_MS), .ShowProgress(request_id))
 }
 
 /// Whether what this search says still counts. It doesn't once the person asked for other words.
 priv fn State.awaits(s: State, request_id: core.RequestId) -> bool {
-    s.request_id == .Some(request_id) && !(s.next is .Some(.New))
+    s.request_id() == .Some(request_id) && !s.has_next_query()
 }
-/// Shows what a slow search for other words has found so far.
+/// Other words were asked for, and their search isn't sent yet.
+priv fn State.has_next_query(s: State) -> bool { s.next is .Paused(.New) | .Ready(.New) }
+/// The running search, for a change of it. Whoever takes it sets the next phase.
+priv fn State.take_running(mut s: State) -> Option<RunningSearch> {
+    if !(s.phase is .Running(_)) { return .None }
+    match move std.mem.replace(mut s.phase, .Idle) {
+        .Running(running) => .Some(move running)
+        .Idle | .Watching(_) | .Failed => .None
+    }
+}
+/// `running` goes on. A slow search for other words shows what it has found so far.
 priv fn State.show_slow_files(
-    mut s: State, kind: SearchKind, mut cmds: ui.Cmds<Msg>
+    mut s: State, move running: RunningSearch, mut cmds: ui.Cmds<Msg>
 ) -> Option<miso_text.client.feature_api.HostRequest> {
-    if kind is .Refresh || !s.is_slow { return .None }
-    s.show_found_files(kind, false, cmds.now())
-    if s.new_file_count == 0 { return .None }
+    let shows_files = running.kind is .New && running.progress is .Slow
+    if shows_files { s.show_found_files(mut running, false, cmds.now()) }
+    let has_files = running.new_file_count > 0
+    s.phase = .Running(move running)
+    if !shows_files || !has_files { return .None }
     s.omission = .None
     if !std.mem.replace(mut s.goes_to_first, false) { return .None }
     s.go_to_results(mut cmds)
@@ -223,40 +229,32 @@ priv fn State.on_response(
     let miso_text.protocol.search.Response { request_id, event } = move heard
     if !s.awaits(request_id) { return .None }
     match move event {
-        .Matches(files) => if s.running is .Some(kind) {
-            s.found_files.append_move(move files)
-            return s.show_slow_files(kind, mut cmds)
+        .Matches(files) => if s.take_running() is .Some(running) {
+            running.found_files.append_move(move files)
+            return s.show_slow_files(move running, mut cmds)
         }
         .Finished(omission) => {
-            let kind = std.mem.replace(mut s.running, .None)
-            s.shows_progress = false
-            if kind is .Some(kind) { s.show_found_files(kind, true, cmds.now()) }
+            let running = s.take_running()
+            s.phase = .Watching(request_id)
             s.omission = .Some(omission)
-            if kind is .Some(.New) { cmds.announce(s.status()) }
+            if running is .Some(running) {
+                s.show_found_files(mut running, true, cmds.now())
+                if running.kind is .New { cmds.announce(s.status()) }
+            }
             if std.mem.replace(mut s.goes_to_first, false) { return s.go_to_results(mut cmds) }
         }
         .Changed => s.is_outdated = true
         .Failed => {
-            if s.running is .Some(.New) { s.show_found_files(.New, true, cmds.now()) }
-            s.running = .None
-            s.shows_progress = false
-            s.has_failed = true
-            s.goes_to_first = false
-            s.found_files = []
+            if s.take_running() is .Some(running) && running.kind is .New {
+                s.show_found_files(mut running, true, cmds.now())
+            }
             // Only the person tries again: what ended the server would end the next one too.
-            s.request_id = .None
+            s.phase = .Failed
+            s.goes_to_first = false
             s.next = .None
             s.pause_count += 1
-            s.is_pause_over = false
             s.is_outdated = false
         }
     }
     .None
-}
-priv fn State.clear_files(mut s: State) {
-    s.tree.clear()
-    s.match_count = 0
-    s.files = []
-    s.new_file_count = 0
-    s.found_files = []
 }

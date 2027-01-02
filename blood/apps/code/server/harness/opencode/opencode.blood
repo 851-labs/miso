@@ -19,8 +19,7 @@ pub struct Adapter {
     priv folder: str
     priv model: str
     priv effort: str
-    priv session: str
-    priv pending_fork: Option<SessionFork>
+    priv session: Session
     priv text: str
     /// The message only asks it to sum up the session.
     priv is_compaction: bool
@@ -28,10 +27,7 @@ pub struct Adapter {
     priv context_tokens: u64
     /// The body of the call that says it, as JSON.
     priv prompt: str
-    priv has_begun: bool = false
-    /// The session's name for the message, or empty for a turn without one, and how far that got.
-    priv message_id: str
-    priv progress: MessageProgress = .Sent
+    priv message: TurnMessage
     /// When the session began to run, by the clock of the server. Zero before.
     priv began_at_ms: u64 = 0
     /// The texts that were read from the session. They have what the next pieces say, as those were written before.
@@ -50,9 +46,45 @@ pub struct Adapter {
     priv script_calls: Vec<(str, miso_code.protocol.chats.ToolCall)> = []
     pub questions: miso_code.server.harness.io.OpenQuestions
 }
+/// Where the turn runs. It has begun once the prompt is sent, or when the agent began it by itself.
+priv enum Session {
+    New
+    /// The copy has to be there first. Until then only its source is known.
+    Forking(SessionFork)
+    /// The prompt goes into this one.
+    Resume(str)
+    /// The agent began by itself, and nobody has said yet in which session.
+    Listening
+    Active(str)
+}
+priv fn Session.of(id: str, has_begun: bool) -> Session {
+    if id.is_empty() { return if has_begun { .Listening } else { .New } }
+    if has_begun { .Active(id.clone()) } else { .Resume(id.clone()) }
+}
+/// Empty as long as there is none to write to.
+priv fn Session.id(s: Session) -> str {
+    match s { .Resume(id) | .Active(id) => id.clone(), .New | .Forking(_) | .Listening => "" }
+}
+priv fn Session.has_begun(s: Session) -> bool { s is .Listening | .Active(_) }
+/// What the turn says to the agent.
+enum TurnMessage {
+    /// Every run of the session is for the turn then.
+    Unnamed
+    /// The session's name for it, and how far that got.
+    Named { id: str, progress: MessageProgress }
+}
+priv fn TurnMessage.id(m: TurnMessage) -> str { if m is .Named { id, .. } { id.clone() } else { "" } }
+fn TurnMessage.is_named(m: TurnMessage, name: str) -> bool { m is .Named { id, .. } && id == name }
+fn TurnMessage.advance(mut m: TurnMessage, from: MessageProgress, to: MessageProgress) {
+    let .Named { id, progress } = m.clone() else { return }
+    if progress == from { m = .Named { id, progress: to } }
+}
+/// Whether the session now runs for this turn.
+fn TurnMessage.has_own_run(m: TurnMessage) -> bool { m is .Unnamed | .Named { progress: .Started | .Read, .. } }
+fn TurnMessage.was_read(m: TurnMessage) -> bool { m is .Unnamed | .Named { progress: .Read, .. } }
 /// How far OpenCode is with the message of the turn. What ends before it began with that is an earlier run of the
 /// session, which was stopped or which the agent had begun by itself.
-@derive(Copy, Eq) priv enum MessageProgress {
+@derive(Copy, Eq) enum MessageProgress {
     Sent
     /// It waits in the session. The next run is for it.
     Queued
@@ -65,12 +97,11 @@ pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter 
     let message_id = if digits.is_empty() || request.is_own_turn { "" } else { message_name(digits) }
     Adapter {
         folder: request.folder.clone(), model: request.model.clone(), effort: request.effort.clone()
-        session: if request.should_fork_session { "" } else { request.session.clone() }
-        pending_fork: if request.should_fork_session && !request.session.is_empty() {
-            .Some(SessionFork { source: request.session.clone(), after: request.session_position.clone() })
-        } else { .None }
-        text: request.prompt_text(), prompt: prompt_body(request, message_id, ""), message_id
-        has_begun: request.is_own_turn
+        session: if request.should_fork_session && !request.session.is_empty() {
+            .Forking(SessionFork { source: request.session.clone(), after: request.session_position.clone() })
+        } else { Session.of(request.session, request.is_own_turn) }
+        text: request.prompt_text(), prompt: prompt_body(request, message_id, "")
+        message: if message_id.is_empty() { .Unnamed } else { .Named { id: message_id, progress: .Sent } }
         is_compaction: miso_code.protocol.chats.is_compact_command(request.text)
         context_tokens: request.context_tokens
         questions: miso_code.server.harness.io.OpenQuestions.new(request)
@@ -79,7 +110,7 @@ pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter 
 pub fn Adapter.watch_background(
     mut t: Adapter, session: str, tasks: Vec<miso_code.protocol.chats.BackgroundTask>
 ) {
-    if t.pending_fork is .None { t.session = session.clone() }
+    if !(t.session is .Forking(_)) { t.session = Session.of(session, t.session.has_begun()) }
     t.background_tasks = tasks.clone()
 }
 pub fn Adapter.watch_subagents(mut t: Adapter, subagents: SubagentReader) {
@@ -115,19 +146,20 @@ priv fn prompt_body(request: miso_code.server.harness.io.TurnRequest, name: str,
     let last = if last_field.is_empty() { "" } else { ",$last_field" }
     "{\"text\":${std.json.encode(request.prompt_text())}$more$named$last}"
 }
-pub fn Adapter.has_begun(t: Adapter) -> bool { t.has_begun }
+pub fn Adapter.has_begun(t: Adapter) -> bool { t.session.has_begun() }
 pub fn Adapter.steer(
     t: Adapter, request: miso_code.server.harness.io.TurnRequest, name: str
     mut w: miso_code.server.harness.io.HarnessOutput
 ) {
-    w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/prompt", prompt_body(request, name, STEER_FIELD))
+    w.add_http_request("POST", "$SESSIONS_PATH/${t.session.id()}/prompt", prompt_body(request, name, STEER_FIELD))
 }
 /// Its name for a message. `id_seed` is 32 hexadecimal digits at least.
 pub fn message_name(id_seed: str) -> str { "msg_miso${id_seed[0..22]}" }
 /// The message that this line says it reads now, by its name, or empty.
 pub fn Adapter.accepted_message_name(t: Adapter, n: std.json.DocNode) -> str {
     if miso_code.server.harness.io.text_at(n, "type") != "session.inbox.delivered" { return "" }
-    if t.session.is_empty() || miso_code.server.harness.io.text_at(n, "data/sessionID") != t.session { return "" }
+    let session = t.session.id()
+    if session.is_empty() || miso_code.server.harness.io.text_at(n, "data/sessionID") != session { return "" }
     miso_code.server.harness.io.text_at(n, "data/inboxID")
 }
 
@@ -158,7 +190,7 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
         "form.created" => t.read_form(n, data, mut w)
         "form.replied" | "form.cancelled" => t.questions.remove(miso_code.server.harness.io.text_at(data, "id"), mut w)
         // `SubagentReader` hears what its subagents do.
-        _ => if session == t.session && t.has_begun {
+        _ => if t.session.has_begun() && session == t.session.id() {
             if what == "session.execution.started" && t.began_at_ms == 0 {
                 t.began_at_ms = miso_code.server.harness.io.number_at(n, "created") ?? 0
             }
@@ -168,7 +200,7 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
     w
 }
 fn Adapter.is_known_session(t: Adapter, session: str) -> bool {
-    !session.is_empty() && (session == t.session || t.subagent_sessions.contains(session))
+    !session.is_empty() && (session == t.session.id() || t.subagent_sessions.contains(session))
 }
 /// Something runs in the background now, or doesn't any more. A command that the agent waits for only says its end.
 priv fn Adapter.read_job(mut t: Adapter, data: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput) {
@@ -208,7 +240,7 @@ priv fn Adapter.read_jobs(mut t: Adapter, data: std.json.DocNode, mut w: miso_co
 /// What to ask the server for when nobody heard its events for a while.
 pub fn Adapter.missed_turn(t: Adapter, subagents: SubagentReader) -> MissedTurn {
     MissedTurn {
-        folder: t.folder.clone(), session: t.session.clone(), message_id: t.message_id.clone()
+        folder: t.folder.clone(), session: t.session.id(), message_id: t.message.id()
         began_at_ms: t.began_at_ms, working_subagents: subagents.working(), known_subagents: subagents.known()
     }
 }
@@ -231,10 +263,10 @@ pub fn Adapter.read_http_error(_t: Adapter, body: str) -> miso_code.server.harne
 }
 
 priv fn Adapter.open_session(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
-    if t.has_begun { return }
-    if t.pending_fork is .Some(fork) { return fork.request_messages("", mut w) }
+    if t.session.has_begun() { return }
+    if t.session is .Forking(fork) { return fork.request_messages("", mut w) }
     let model = t.model_param()
-    if t.session.is_empty() {
+    let .Resume(session) = t.session.clone() else {
         // With a title, no model is asked for one.
         let line = t.text.trim()
         let title = text.format.first_chars(line[0..line.find("\n") ?? line.len()], MAX_TITLE_BYTES)
@@ -246,8 +278,8 @@ priv fn Adapter.open_session(mut t: Adapter, mut w: miso_code.server.harness.io.
         )
         return
     }
-    if !model.is_empty() { w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/model", "{$model}") }
-    t.send_prompt(mut w)
+    if !model.is_empty() { w.add_http_request("POST", "$SESSIONS_PATH/$session/model", "{$model}") }
+    t.send_prompt(session, mut w)
 }
 /// OpenCode keeps slashes in this query value. Escape the percent sign first so a literal "%2F" stays text.
 fn directory_query(folder: str) -> str {
@@ -266,7 +298,7 @@ pub fn Adapter.read_http_response(
     let is_fork = request.path.ends_with("/fork")
     let doc = std.json.Doc.parse(body) ?? {
         // Only session creation and the pages leading to a fork need a reply before work can continue.
-        if is_fork || request.path == SESSIONS_PATH || request.method == "GET" && t.pending_fork is .Some(_) {
+        if is_fork || request.path == SESSIONS_PATH || request.method == "GET" && t.session is .Forking(_) {
             return Adapter.failed("OpenCode sent an unreadable response while opening the chat.")
         }
         return w
@@ -281,22 +313,22 @@ pub fn Adapter.read_http_response(
             w.session_position = miso_code.server.harness.io.text_at(n, "data/id")
         }
     } else if request.path == SESSIONS_PATH {
-        t.session = miso_code.server.harness.io.text_at(n, "data/id")
-        if t.session.is_empty() { return Adapter.failed("OpenCode didn’t begin a conversation.") }
-        w.session = t.session.clone()
-        t.send_prompt(mut w)
+        let id = miso_code.server.harness.io.text_at(n, "data/id")
+        if id.is_empty() { return Adapter.failed("OpenCode didn’t begin a conversation.") }
+        w.session = id.clone()
+        t.send_prompt(id, mut w)
     } else if is_fork {
         let id = miso_code.server.harness.io.text_at(n, "data/id")
-        if id.is_empty() || t.pending_fork is .Some(fork) && id == fork.source {
+        if id.is_empty() || t.session is .Forking(fork) && id == fork.source {
             return Adapter.failed("OpenCode didn’t create a copy of the chat.")
         }
-        t.session = id
-        t.pending_fork = .None
-        w.session = t.session.clone()
+        t.session = Session.of(id, t.session.has_begun())
+        w.session = id
         t.open_session(mut w)
-    } else if request.method == "GET" && move std.mem.replace(mut t.pending_fork, .None) is .Some(fork) {
+    } else if request.method == "GET" && t.session is .Forking(_) {
+        let .Forking(fork) = move std.mem.replace(mut t.session, .New) else { return w }
         fork.read_messages(n, mut w)
-        t.pending_fork = .Some(move fork)
+        t.session = .Forking(move fork)
     }
     w
 }
@@ -307,29 +339,30 @@ priv fn Adapter.failed(why: str) -> miso_code.server.harness.io.HarnessOutput {
 pub fn Adapter.take_back_messages(t: Adapter, names: [str], mut w: miso_code.server.harness.io.HarnessOutput) {
     for name in names {
         w.http_requests.push(miso_code.server.harness.io.HttpRequest {
-            method: "DELETE", path: "$SESSIONS_PATH/${t.session}/inbox/$name", is_optional: true
+            method: "DELETE", path: "$SESSIONS_PATH/${t.session.id()}/inbox/$name", is_optional: true
         })
     }
 }
 /// It writes down what it has so far. `unread` are the messages that were given on the way and not read yet.
 pub fn Adapter.interrupt(t: Adapter, unread: [str]) -> miso_code.server.harness.io.HarnessOutput {
     let w = miso_code.server.harness.io.HarnessOutput {}
-    if !t.session.is_empty() {
+    let session = t.session.id()
+    if !session.is_empty() {
         t.take_back_messages(unread, mut w)
-        w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/interrupt", "")
+        w.add_http_request("POST", "$SESSIONS_PATH/$session/interrupt", "")
     }
     w
 }
-priv fn Adapter.send_prompt(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
-    t.has_begun = true
-    t.request_prompt(mut w)
+priv fn Adapter.send_prompt(mut t: Adapter, session: str, mut w: miso_code.server.harness.io.HarnessOutput) {
+    t.session = .Active(session.clone())
+    t.request_prompt(session, mut w)
     t.request_mcp_servers(mut w)
 }
-priv fn Adapter.request_prompt(t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+priv fn Adapter.request_prompt(t: Adapter, session: str, mut w: miso_code.server.harness.io.HarnessOutput) {
     if t.is_compaction {
-        return w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/compact", "{\"id\":\"${t.message_id}\"}")
+        return w.add_http_request("POST", "$SESSIONS_PATH/$session/compact", "{\"id\":\"${t.message.id()}\"}")
     }
-    w.add_http_request("POST", "$SESSIONS_PATH/${t.session}/prompt", t.prompt)
+    w.add_http_request("POST", "$SESSIONS_PATH/$session/prompt", t.prompt)
 }
 /// It starts them for each folder when it first works there, and says then that they changed.
 priv const MCP_SERVERS_PATH: str = "/api/mcp"
