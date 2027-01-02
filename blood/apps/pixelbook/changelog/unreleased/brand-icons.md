@@ -1,0 +1,1 @@
+- Brand Icons pairs monochrome and color icons beside each name and shows selected rows. The starburst is labeled Claude Code and the pixel mascot is labeled Clawd.
