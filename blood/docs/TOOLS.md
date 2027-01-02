@@ -317,4 +317,13 @@ Use `--check-push` in place of `--warm` to time `./b check-push tools/measure/ma
 
 Each suite keeps separate baselines in `build/measure` for default and in-place runs. Compare the same commands and run count under similar load. An increase in a command’s median of more than **both 30% and 25 ms** makes `--compare` exit with status 1. Check the p95 as well if occasional long waits are the problem. Only `--save-baseline` replaces the saved times, after every command succeeds.
 
-`sh scripts/tool.sh measure 5` times two clean builds of Pixelbook and five runs of each incremental command in a private copy. Use `sh scripts/tool.sh measure --incremental 5` to skip the two clean builds. It first measures a build with no changes. Then it changes the gap in Pixelbook’s springs example or the press duration in `kit`, one value at a time. It reports the median and range for each command. Compare runs with a similar machine load.
+`sh scripts/tool.sh measure 5` times two clean builds of Pixelbook and five runs of each incremental command in a private copy. Use `--incremental` to skip the two clean builds. It first measures a build with no changes. Then it changes the gap in Pixelbook’s springs example or the press duration in `kit`, one value at a time. It reports the median and range for each command.
+
+To catch changes to build time, run the first command before editing and the second afterwards under similar load.
+
+```sh
+sh scripts/tool.sh measure --incremental 3 --save-baseline
+sh scripts/tool.sh measure --incremental 3 --compare
+```
+
+The incremental suite always builds in a temporary copy. It uses one local baseline in `build/measure/incremental.json` and the same slowdown thresholds as the warm commands. It rejects comparisons if the path, edited field, compiler arguments or run count changed.
