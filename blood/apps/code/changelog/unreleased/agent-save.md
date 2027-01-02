@@ -1,1 +1,1 @@
-- In Settings → Agents, if Add or Save is refused, the form reopens with the name, command and environment you typed.
+- In Settings → Agents, if Add or Save is refused or the connection breaks before confirmation, you get back what you typed after you finish any open form.
