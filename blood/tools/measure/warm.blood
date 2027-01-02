@@ -1,7 +1,10 @@
 /// End-to-end costs in the developer's checkout. The first invocation primes the caches.
 namespace tools.measure
 
-priv fn warm_commands() -> Vec<Command> {
+fn warm_commands(mode: Mode) -> Vec<Command> {
+    if mode == .CheckPush {
+        return [Command { name: "Check before push", words: ["check-push", "tools/measure/main.blood"] }]
+    }
     [
         Command { name: "Package dependencies", words: ["tree", "pkg/kit", "--deps"] }
         Command { name: "Service providers", words: ["tree", "pkg/settings", "--effects", "Settings.set"] }
@@ -11,43 +14,74 @@ priv fn warm_commands() -> Vec<Command> {
     ]
 }
 
-fn measure_warm_commands(runs: u64)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { MeasureError } {
-    let root = tools.common.root()
-    let here = !(std.sys.Env.var("MISO_IN_PLACE") ?? "").is_empty()
+fn measure_warm_commands(root: str, here: bool, o: Options, machine: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MeasureError } {
     let mode = if here { "in this checkout" } else { "including any wait for a test folder" }
-    print_line("Warm ./b commands $mode, $runs timed runs after one warm-up")?
-    for c in warm_commands() {
-        let times: Vec<u64> = []
-        for i in 0..=runs {
-            let begin = std.sys.Clock.now()
-            let result = tools.common.run("$root/b", c.words, root)
-            let elapsed = std.sys.Clock.now() - begin
-            if !result.is_success {
-                fail MeasureError { reason: "${c.name} failed\n${result.stdout}${result.stderr}" }
+    print_line("Warm ./b commands $mode, ${o.runs} timed runs after one warm-up")?
+    let file = baseline_file(o.mode, here)
+    let now = Report { machine: machine.clone(), in_place: here, samples: [] }
+    let previous: Vec<Sample> = []
+    if o.baseline == .Compare {
+        let saved = read_baseline("$root/$file", o, here)?
+        print_line("Baseline from $file, ${saved.machine}")?
+        previous = move saved.samples
+    }
+    let slower: Vec<str> = []
+    for c in warm_commands(o.mode) {
+        let sample = measure(root, c, o.runs)?
+        let line = warm_line(c.name, sample.times_ns)
+        if previous.get_cloned(now.samples.len()) is .Some(before) {
+            line.push("   was ${summary(before.times_ns)}")
+            if is_slower(sample.times_ns, before.times_ns) {
+                line.push("   slower")
+                slower.push(c.name.clone())
             }
-            if i > 0 { times.push(elapsed) }
         }
-        print_line(warm_line(c.name, times))?
+        print_line(line)?
+        now.samples.push(move sample)
+    }
+    if !slower.is_empty() {
+        fail MeasureError { reason: "Slower medians (over 30% and 25 ms): ${std.text.join(slower, ", ")}" }
+    }
+    if o.baseline == .Save {
+        save_baseline("$root/$file", now)?
+        print_line("Saved $file")?
     }
 }
 
+priv fn measure(root: str, c: Command, runs: u64) -> Sample
+    needs { std.sys.Clock, std.sys.Process } fails { MeasureError } {
+    let times: Vec<u64> = []
+    for i in 0..=runs {
+        let begin = std.sys.Clock.now()
+        let result = tools.common.run("$root/b", c.words, root)
+        let elapsed = std.sys.Clock.now() - begin
+        if !result.is_success {
+            fail MeasureError { reason: "${c.name} failed\n${result.stdout}${result.stderr}" }
+        }
+        if i > 0 { times.push(elapsed) }
+    }
+    times.sort()
+    Sample { command: c.clone(), times_ns: move times }
+}
+
 /// The nearest rank p95 is the slowest run with fewer than 20 samples.
-priv fn warm_line(name: str, times: Vec<u64>) -> str {
-    let sorted = times.clone()
-    sorted.sort()
+priv fn summary(sorted: Vec<u64>) -> str {
     let n = sorted.len()
     let median = median_ns(sorted)
     let p95 = sorted[n - 1 - n / 20]
+    "median ${millis(median)} ms, p95 ${millis(p95)} ms"
+}
+priv fn warm_line(name: str, sorted: Vec<u64>) -> str {
     let line = ""
     std.text.push_pad_end(mut line, name, 24, std.text.Char(' '))
-    line.push("median ${millis(median)} ms, p95 ${millis(p95)} ms")
+    line.push(summary(sorted))
     line
 }
 priv fn millis(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 1) }
 
 test "the warm report includes a slow run in the tail, outside the median" {
-    let times: Vec<u64> = [5_000_000, 1_000_000, 9_000_000, 3_000_000]
+    let times: Vec<u64> = [1_000_000, 3_000_000, 5_000_000, 9_000_000]
     assert warm_line("Test", times).ends_with("median 4.0 ms, p95 9.0 ms")
     let many = [i * 1_000_000 for i in 1..21]
     assert warm_line("Check", many).ends_with("median 10.5 ms, p95 19.0 ms")
