@@ -102,20 +102,14 @@ pub fn declined_message_name(n: std.json.DocNode) -> str {
 pub struct Adapter {
     /// The name of the message that it was given.
     priv message_uuid: str = ""
-    /// It has read that message.
-    priv has_message: bool = false
+    priv session_progress: SessionProgress = .BeforeSession
     /// There is none, see `miso_code.server.harness.io.TurnRequest.is_own_turn`.
     priv is_own_turn: bool = false
     /// The message that it writes, and the block of it.
     priv current_message_id: str = ""
     priv block_index: u64 = 0
-    /// The calls whose result is still to come.
-    priv running_calls: Vec<(str, miso_code.protocol.chats.ToolCall)> = []
-    /// What those of them that change the to-do list do to it, by the name of the call.
-    priv todo_changes: Vec<(str, miso_code.protocol.chats.TodoChange)> = []
-    priv compactions: u64 = 0
-    priv is_compacting: bool = false
-    priv has_session: bool = false
+    priv running_calls: Vec<RunningCall> = []
+    priv compaction: CompactionProgress = .Idle(0)
     /// Why it was refused, from the last message if Claude Code wrote it about that.
     priv refusal: Option<miso_code.protocol.chats.VersionRefusal> = .None
     /// The kind of error, from the last message if Claude Code wrote it about one.
@@ -129,6 +123,15 @@ pub struct Adapter {
     priv is_planning: bool = false
     pub questions: miso_code.server.harness.io.OpenQuestions
 }
+/// Reading the message also begins the session if Claude Code hasn't announced it yet.
+@derive(Copy) priv enum SessionProgress { BeforeSession, SessionStarted, MessageRead }
+priv struct RunningCall {
+    id: str
+    call: miso_code.protocol.chats.ToolCall
+    todo_change: Option<miso_code.protocol.chats.TodoChange>
+}
+/// Both counts include only attempts that have ended. The message can change while Claude Code makes room.
+priv enum CompactionProgress { Idle(u64), Running { previous: u64, message_id: str } }
 pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter {
     Adapter {
         message_uuid: request.message_uuid.clone(), is_own_turn: request.is_own_turn
@@ -144,7 +147,7 @@ pub fn Adapter.interrupt(mut t: Adapter, has_unread_messages: bool) -> miso_code
     let reply = control_request("stop:${t.message_uuid}", "{\"subtype\":\"interrupt\"$more}")
     miso_code.server.harness.io.HarnessOutput { reply }
 }
-pub fn Adapter.has_begun(t: Adapter) -> bool { t.has_session }
+pub fn Adapter.has_begun(t: Adapter) -> bool { t.session_progress is .SessionStarted | .MessageRead }
 
 /// A line of a subagent, for an adapter that has only that one.
 fn Adapter.read_subagent_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.server.harness.io.HarnessOutput {
@@ -186,18 +189,16 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
         "user" => {
             w.session_position = miso_code.server.harness.io.text_at(n, "uuid")
             if !t.message_uuid.is_empty() && w.session_position == t.message_uuid {
-                // It took the message into a turn that it had begun by itself.
-                t.has_message = true
-                t.has_session = true
+                t.session_progress = .MessageRead
             }
             t.read_tool_results(n, mut w)
         }
         "result" => {
             // One that can't go on from a place names a session that isn't there.
-            if t.has_session { w.session = miso_code.server.harness.io.text_at(n, "session_id") }
+            if t.has_begun() { w.session = miso_code.server.harness.io.text_at(n, "session_id") }
             // Before the message it may tell itself that a command of an earlier turn has ended. That turn is its own.
             let is_own = is_own_origin(miso_code.server.harness.io.text_at(n, "origin/kind"))
-            if is_own && !t.is_own_turn && !t.has_message { return w }
+            if is_own && !t.is_own_turn && !(t.session_progress is .MessageRead) { return w }
             t.context.read_result(n, mut w)
             let is_error = miso_code.server.harness.io.bool_at(n, "is_error")
             let is_failed = is_error || miso_code.server.harness.io.text_at(n, "subtype") != "success"
@@ -245,23 +246,25 @@ priv fn Adapter.read_system(mut t: Adapter, n: std.json.DocNode, mut w: miso_cod
         "init" => {
             w.begins_turn = true
             w.session = miso_code.server.harness.io.text_at(n, "session_id")
-            if !t.has_session { w.session_position = t.message_uuid.clone() }
-            t.has_session = true
+            if !t.has_begun() {
+                w.session_position = t.message_uuid.clone()
+                t.session_progress = .SessionStarted
+            }
             t.context.model = miso_code.server.harness.io.text_at(n, "model")
             if n.get("mcp_servers") is .Some(servers) { w.mcp_changes.push(.Replace(mcp_servers(servers))) }
         }
-        "status" => if miso_code.server.harness.io.text_at(n, "status") == "compacting" && !t.is_compacting {
-            t.is_compacting = true
-            t.compactions += 1
-            w.add_event(.Compaction { id: t.compaction_id(), now: .Running })
-        } else if miso_code.server.harness.io.text_at(n, "compact_result") == "failed" && t.is_compacting {
-            t.is_compacting = false
-            w.add_event(.Compaction { id: t.compaction_id(), now: .Dismissed })
+        "status" => match t.compaction {
+            .Idle(previous) => if miso_code.server.harness.io.text_at(n, "status") == "compacting" {
+                let id = compaction_id(t.current_message_id, previous)
+                t.compaction = .Running { previous, message_id: t.current_message_id.clone() }
+                w.add_event(.Compaction { id, now: .Running })
+            }
+            .Running { .. } => if miso_code.server.harness.io.text_at(n, "compact_result") == "failed" {
+                w.add_event(.Compaction { id: t.finish_compaction(), now: .Dismissed })
+            }
         }
         "compact_boundary" => {
-            if !t.is_compacting { t.compactions += 1 }
-            t.is_compacting = false
-            w.add_event(.Compaction { id: t.compaction_id(), now: .Completed })
+            w.add_event(.Compaction { id: t.finish_compaction(), now: .Completed })
             let left = miso_code.server.harness.io.number_at(n, "compact_metadata/post_tokens") ?? 0
             t.context.set_used_tokens(left, mut w)
         }
@@ -303,13 +306,21 @@ priv fn Adapter.read_forked_skill(
 ) {
     if miso_code.server.harness.io.text_at(n, "task_type") != "local_agent" { return }
     let id = miso_code.server.harness.io.text_at(n, "tool_use_id")
-    let i = t.running_calls.find_index({ c => c.0 == id && c.1.subagent.is_empty() }) ?? return
-    t.running_calls[i].1.subagent = id.clone()
-    t.running_calls[i].1.kind = .Subagent(miso_code.server.harness.io.text_at(n, "description"))
-    w.add_tool_call(id, t.running_calls[i].1.clone())
+    let i = t.running_calls.find_index({ c => c.id == id && c.call.subagent.is_empty() }) ?? return
+    t.running_calls[i].call.subagent = id.clone()
+    t.running_calls[i].call.kind = .Subagent(miso_code.server.harness.io.text_at(n, "description"))
+    w.add_tool_call(id, t.running_calls[i].call)
 }
-/// Another turn has others, so the last message is in it.
-priv fn Adapter.compaction_id(t: Adapter) -> str { "compaction ${t.current_message_id} ${t.compactions}" }
+priv fn compaction_id(message_id: str, previous: u64) -> str { "compaction $message_id ${previous + 1}" }
+priv fn Adapter.finish_compaction(mut t: Adapter) -> str {
+    let (previous, id) = match t.compaction {
+        // Sometimes the boundary is the first word of it.
+        .Idle(n) => (n, compaction_id(t.current_message_id, n))
+        .Running { previous, message_id } => (previous, compaction_id(message_id, previous))
+    }
+    t.compaction = .Idle(previous + 1)
+    id
+}
 
 priv fn Adapter.read_stream_event(
     mut t: Adapter, event: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
@@ -347,13 +358,12 @@ priv fn Adapter.read_message(mut t: Adapter, n: std.json.DocNode, mut w: miso_co
                 let (call_id, tool_name) = (
                     miso_code.server.harness.io.text_at(block, "id"), miso_code.server.harness.io.text_at(block, "name")
                 )
-                if todo_change(tool_name, input) is .Some(change) { t.todo_changes.push((call_id.clone(), change)) }
                 if is_question_tool(tool_name) { continue }
                 let known = tool_call(tool_name, input)
                 let subagent = if is_subagent_tool(tool_name) { call_id.clone() } else { "" }
                 let call = miso_code.protocol.chats.ToolCall { state: .Running, subagent, ..known }
                 w.add_tool_call(call_id, call)
-                t.running_calls.push((call_id, move call))
+                t.running_calls.push(.{ id: call_id, call: move call, todo_change: todo_change(tool_name, input) })
             }
             _ => {}
         }
@@ -369,9 +379,8 @@ priv fn Adapter.read_tool_results(
     while all.next(content) is .Some(block) {
         if miso_code.server.harness.io.text_at(block, "type") != "tool_result" { continue }
         let id = miso_code.server.harness.io.text_at(block, "tool_use_id")
-        let i = t.running_calls.find_index({ c => c.0 == id }) ?? continue
-        let (_, call) = t.running_calls.try_remove(i) ?? continue
-        let call = move call
+        let i = t.running_calls.find_index({ c => c.id == id }) ?? continue
+        let RunningCall { call, todo_change, .. } = t.running_calls.try_remove(i) ?? continue
         call.state = if miso_code.server.harness.io.bool_at(block, "is_error") { .Failed } else { .Completed }
         if n.get("tool_use_result") is .Some(result) { add_result_details(mut call, result) }
         // A file that it read is in the project, so the transcript has no need of it.
@@ -383,8 +392,7 @@ priv fn Adapter.read_tool_results(
         }
         w.add_tool_call(id, call)
         if !is_plain && block.get("content") is .Some(result) { w.add_result_images(id, result) }
-        let changed = t.todo_changes.find_index({ c => c.0 == id }) ?? continue
-        let (_, change) = t.todo_changes.try_remove(changed) ?? continue
+        let change = move todo_change ?? continue
         if call.state is .Completed && n.get("tool_use_result") is .Some(result) {
             if completed_todo_change(move change, result) is .Some(change) { w.add_event(.ChangeTodoList(change)) }
         }
