@@ -36,20 +36,11 @@ pub struct Client {
 pub fn Client.new(client_end: worker.ClientEnd<shell.sessions.Request, shell.sessions.ServerMessage>) -> Client {
     Client { client_end: client_end.clone() }
 }
-priv fn Client.send_request(mut c: Client, move body: shell.sessions.RequestBody) -> core.RequestId {
-    let request_id = c.request_ids.next()
-    // What has no answer and mustn't get lost waits until the queue has space.
-    if body is .Open { .. } | .Write { .. } {
-        c.client_end.send(
-            shell.sessions.Request { request_id, body: move body }, { late => refusal_update(late, BUSY_REASON) }
-        )
-    } else {
-        c.client_end.send_latest(shell.sessions.Request { request_id, body: move body }, { old => never_replaces(old) })
-    }
-    request_id
+/// A control message that has no answer waits for queue space. Only viewport updates replace earlier ones.
+priv fn Client.send_control(mut c: Client, move body: shell.sessions.RequestBody) {
+    let request = shell.sessions.Request { request_id: c.request_ids.next(), body: move body }
+    c.client_end.send_latest(move request, { _ => false })
 }
-/// Only a size replaces an earlier one.
-priv fn never_replaces(_old: shell.sessions.Request) -> bool { false }
 /// Waits until everything so far has arrived, but not after `deadline_ms`, in the clock's milliseconds.
 pub fn Client.flush(c: Client, deadline_ms: u64) -> bool needs { std.sys.Clock } {
     // It never had to start.
@@ -58,27 +49,29 @@ pub fn Client.flush(c: Client, deadline_ms: u64) -> bool needs { std.sys.Clock }
         deadline_ms, { flush_id => shell.sessions.Request { request_id: .new(0), body: .Flush(flush_id) } }
     )
 }
-priv const BUSY_REASON: str = "there is too much to do"
-/// The answer to a request that starts a program. `ReconnectState` reports typed text that got lost.
-priv fn refusal_update(request: shell.sessions.Request, reason: str) -> shell.sessions.ServerMessage {
-    match request.body {
-        .Open { group, .. } => .Refused { request_id: request.request_id, group: group.clone(), reason: reason.clone() }
-        .Write { id, text } => .ShellEvent { group: "", id, event: .InputDropped(text.len()) }
-        .SetViewport { id, .. } | .Claim(id) | .Clear(id) | .Close(id) | .QueryForeground(id) => {
-            .ShellEvent { group: "", id, event: .InputDropped(0) }
-        }
-        .Subscribe(_) | .Adopt { .. } | .CloseGroups(_) | .Flush(_) => .GroupShells { group: "", ids: [] }
-    }
-}
 
 pub layer RemoteSessions(
     client: view Mutex<Client>
 ): shell.sessions.Sessions, shell.sessions.SessionEvents {
     fn open(group: str, command: shell.Command, stdio: shell.sessions.Stdio) -> core.RequestId {
-        client.with { mut c => c.send_request(.Open { group: group.clone(), command: command.clone(), stdio }) }
+        client.with { mut c =>
+            let request_id = c.request_ids.next()
+            let body = shell.sessions.RequestBody.Open { group: group.clone(), command: command.clone(), stdio }
+            c.client_end.send(shell.sessions.Request { request_id, body: move body }) { _ =>
+                .Refused { request_id, group: group.clone(), reason: "there is too much to do" }
+            }
+            request_id
+        }
     }
-    fn write(id: shell.Id, text: str) {
-        let _ = client.with { mut c => c.send_request(.Write { id, text: text.clone() }) }
+    fn write(group: str, id: shell.Id, text: str) {
+        client.with { mut c =>
+            let request = shell.sessions.Request {
+                request_id: c.request_ids.next(), body: .Write { id, text: text.clone() }
+            }
+            c.client_end.send(move request) { _ =>
+                .ShellEvent { group: group.clone(), id, event: .InputDropped(text.len()) }
+            }
+        }
     }
     /// Only the last of these counts.
     fn set_viewport(id: shell.Id, viewport: shell.sessions.Viewport) {
@@ -90,15 +83,15 @@ pub layer RemoteSessions(
             })
         }
     }
-    fn claim(id: shell.Id) { let _ = client.with { mut c => c.send_request(.Claim(id)) } }
-    fn clear(id: shell.Id) { let _ = client.with { mut c => c.send_request(.Clear(id)) } }
-    fn close(id: shell.Id) { let _ = client.with { mut c => c.send_request(.Close(id)) } }
-    fn query_foreground(id: shell.Id) { let _ = client.with { mut c => c.send_request(.QueryForeground(id)) } }
-    fn subscribe(groups: Vec<str>) { let _ = client.with { mut c => c.send_request(.Subscribe(groups.clone())) } }
+    fn claim(id: shell.Id) { client.with { mut c => c.send_control(.Claim(id)) } }
+    fn clear(id: shell.Id) { client.with { mut c => c.send_control(.Clear(id)) } }
+    fn close(id: shell.Id) { client.with { mut c => c.send_control(.Close(id)) } }
+    fn query_foreground(id: shell.Id) { client.with { mut c => c.send_control(.QueryForeground(id)) } }
+    fn subscribe(groups: Vec<str>) { client.with { mut c => c.send_control(.Subscribe(groups.clone())) } }
     fn adopt(group: str, from: str) {
-        let _ = client.with { mut c => c.send_request(.Adopt { group: group.clone(), from: from.clone() }) }
+        client.with { mut c => c.send_control(.Adopt { group: group.clone(), from: from.clone() }) }
     }
-    fn close_groups(from: str) { let _ = client.with { mut c => c.send_request(.CloseGroups(from.clone())) } }
+    fn close_groups(from: str) { client.with { mut c => c.send_control(.CloseGroups(from.clone())) } }
     fn take_messages() -> Vec<shell.sessions.ServerMessage> { client.with { mut c => c.client_end.take_events() } }
 }
 
@@ -145,11 +138,13 @@ impl worker.ipc.ReconnectState<shell.sessions.Request, shell.sessions.ServerMess
         mut state: Self, request: shell.sessions.Request, reason: worker.ipc.RequestError
     ) -> Vec<shell.sessions.ServerMessage> {
         match request.body {
-            .Open { .. } => [refusal_update(request, match reason {
-                .Disconnected => "the program that runs shells is gone"
-                .VersionMismatch => "the program that runs shells is another version"
-                .TooLong => "there is too much in it"
-            })]
+            .Open { group, .. } => [shell.sessions.ServerMessage.Refused {
+                request_id: request.request_id, group: group.clone(), reason: match reason {
+                    .Disconnected => "the program that runs shells is gone"
+                    .VersionMismatch => "the program that runs shells is another version"
+                    .TooLong => "there is too much in it"
+                }
+            }]
             .Write { id, text } => [
                 shell.sessions.ServerMessage.ShellEvent { group: state.group(id), id, event: .InputDropped(text.len()) }
             ]

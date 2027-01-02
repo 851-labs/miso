@@ -1,0 +1,1 @@
+- Settings follows a symbolic link to its new destination when you replace the link while the app is open.

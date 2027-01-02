@@ -1,0 +1,1 @@
+- Stop can end an agent even when it stops reading partway through a long message.
