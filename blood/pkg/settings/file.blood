@@ -10,46 +10,51 @@ pub struct File {
     pub syntax_error: Option<SyntaxError> = .None
     /// Why the last change isn't in the file, or nothing. A person reads it.
     pub save_error: str = ""
-    /// While writes are pending, keep the newest disk text and the last valid entries separately.
-    priv disk_text: str = ""
-    priv confirmed_members: Vec<Member> = []
-    /// One id per unanswered change. A full queue can refuse the newest change before older writes finish.
-    priv pending_requests: Vec<core.RequestId> = []
-    priv latest_request: Option<core.RequestId> = .None
+    priv saving: Option<PendingWrites> = .None
+}
+priv struct PendingWrites {
+    /// A full queue can refuse the newest write before older ones finish. It still owns the error.
+    latest: core.RequestId
+    unanswered: Vec<core.RequestId>
+    /// The newest disk text can be broken, so keep the last valid entries separately.
+    disk_text: str
+    confirmed_members: Vec<Member>
 }
 pub fn File.new(location: Location) -> File { File { location: location.clone() } }
 
 /// Whether a change has no answer yet.
-pub fn File.is_saving(f: File) -> bool { !f.pending_requests.is_empty() }
+pub fn File.is_saving(f: File) -> bool { f.saving is .Some(_) }
 
 /// Whether the entries can have changed.
 pub fn File.on_update(mut f: File, update: Update) -> bool {
     if update.location != f.location { return false }
-    let was_saving = f.is_saving()
-    // Only the newest write owns the error.
-    if !was_saving || update.request_id == f.latest_request {
+    let owns_error = match f.saving {
+        .None => true
+        .Some(pending) => update.request_id == .Some(pending.latest)
+    }
+    if owns_error {
         f.save_error = match update.event {
             .Text(_) => ""
             .Failed(why) => why.message(f.location)
         }
     }
-    if update.request_id is .Some(id) { f.pending_requests.retain({ pending => pending != id }) }
-    if f.is_saving() {
-        if update.event is .Text(text) {
-            f.disk_text = text.clone()
-            let document = parse(text) ?? return false
-            f.confirmed_members = document.members
-        }
-        return false
-    }
-    if !was_saving {
+    let .Some(pending) = std.mem.replace(mut f.saving, .None) else {
         if update.event is .Text(text) { return f.set_text(text.clone()) }
         return false
     }
+    let pending = move pending
+    if update.request_id is .Some(id) { pending.unanswered.retain({ request => request != id }) }
+    if !pending.unanswered.is_empty() {
+        if update.event is .Text(text) {
+            pending.disk_text = text.clone()
+            if move (try parse(text)) is .Ok(document) { pending.confirmed_members = document.members }
+        }
+        f.saving = .Some(move pending)
+        return false
+    }
     // Restore valid entries before parsing. A broken external edit must never keep an unsaved choice active.
-    let optimistic = std.mem.replace(mut f.members, std.mem.take(mut f.confirmed_members))
-    let previous = std.mem.replace(mut f.disk_text, "")
-    let text = match update.event { .Text(latest) => latest.clone(), .Failed(_) => move previous }
+    let optimistic = std.mem.replace(mut f.members, pending.confirmed_members)
+    let text = match update.event { .Text(latest) => latest.clone(), .Failed(_) => pending.disk_text }
     let _ = f.set_text(move text)
     f.members != optimistic
 }
@@ -84,14 +89,15 @@ priv fn File.set_text(mut f: File, move text: str) -> bool {
 pub fn File.change(mut f: File, changes: Vec<Change>) needs { SettingsWriter } {
     if f.syntax_error is .Some(_) { return }
     let text = apply_changes(f.text, changes) ?? return
-    if !f.is_saving() {
-        f.disk_text = std.mem.replace(mut f.text, "")
-        f.confirmed_members = std.mem.take(mut f.members)
+    let saving = std.mem.replace(mut f.saving, .None)
+    let (unanswered, disk_text, confirmed_members): (Vec<core.RequestId>, str, Vec<Member>) = match move saving {
+        .Some(pending) => (pending.unanswered, pending.disk_text, pending.confirmed_members)
+        .None => ([], std.mem.replace(mut f.text, ""), std.mem.take(mut f.members))
     }
     let _ = f.set_text(move text)
     let id = SettingsWriter.change_values(f.location, changes)
-    f.pending_requests.push(id)
-    f.latest_request = .Some(id)
+    unanswered.push(id)
+    f.saving = .Some(PendingWrites { latest: id, unanswered, disk_text, confirmed_members })
 }
 /// The value of the last entry with this name.
 fn File.find(f: File, key: str) -> Option<Value> {
