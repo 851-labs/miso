@@ -38,15 +38,23 @@ struct RunSession { root: str, watch: std.sys.SignalWatcher, timing: bool }
 priv fn RunSession.run_plan(s: RunSession, plan: RunPlan) -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio
 } fails { std.sys.IoError } {
-    if plan.place == .Worktree { return s.run_in_worktree(plan.words)? }
-    let result = s.run_in_folder(plan)?
-    if s.timing && plan.local_file is .Some(file) && result != STOPPED_EXIT_CODE {
-        print_note("ordinary tests for this file locally (unfiltered): MISO_IN_PLACE=1 ./b test ${quote(file)}")
+    match plan {
+        .Worktree(words) => s.run_in_worktree(words)?
+        .Folder(run) => {
+            let result = s.run_in_folder(run)?
+            if s.timing && run.local_file is .Some(file) && result != STOPPED_EXIT_CODE {
+                print_note("ordinary tests for this file locally (unfiltered): MISO_IN_PLACE=1 ./b test ${quote(file)}")
+            }
+            result
+        }
+        .AllTests => {
+            let result = s.run_in_folder(FolderRun { words: ["test"], is_large: true })?
+            if result == STOPPED_EXIT_CODE { return result }
+            print_note("the live ones run in this worktree")
+            let live = s.run_in_worktree(["test", "--live"])?
+            if result == 0 { live } else { result }
+        }
     }
-    if plan.place == .Folder || result == STOPPED_EXIT_CODE { return result }
-    print_note("the live ones run in this worktree")
-    let live = s.run_in_worktree(plan.worktree_words)?
-    if result == 0 { live } else { result }
 }
 /// As `b` alone does it.
 priv fn RunSession.run_in_worktree(s: RunSession, words: Vec<str>) -> u8
@@ -59,18 +67,18 @@ priv fn RunSession.run_in_worktree(s: RunSession, words: Vec<str>) -> u8
     c.env = .Some(env)
     s.wait_for(c)?
 }
-priv fn RunSession.run_in_folder(s: RunSession, plan: RunPlan) -> u8 needs {
+priv fn RunSession.run_in_folder(s: RunSession, run: FolderRun) -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio
 } fails { std.sys.IoError } {
     let began_ms = now_ms()
     let commit = take_snapshot(s.root) catch {
         SnapshotError { reason: why } => {
             print_note("runs in this worktree, as there is no snapshot of it: $why")
-            return s.run_in_worktree(plan.words)?
+            return s.run_in_worktree(run.words)?
         }
         std.sys.IoError { kind, path } => {
             print_note("runs in this worktree, as there is no snapshot of it: $path: $kind")
-            return s.run_in_worktree(plan.words)?
+            return s.run_in_worktree(run.words)?
         }
     }
     if s.timing { print_note("snapshot ${now_ms() - began_ms} ms") }
@@ -96,14 +104,14 @@ priv fn RunSession.run_in_folder(s: RunSession, plan: RunPlan) -> u8 needs {
         let else_where = if machines.len() == 1 { "this runs in the worktree" } else if m.is_local() {
             "this runs on ${machines[1 - at].name()}"
         } else { "this runs here" }
-        let can_change = machines.len() > 1 && !plan.is_large
+        let can_change = machines.len() > 1 && !run.is_large
         let wait_ms = if tries < machines.len() { FIRST_WAIT_MS } else { MACHINE_WAIT_MS }
         tries += 1
-        let result = s.run_on(m, plan, commit, if can_change { .Some(wait_ms) } else { .None }) catch {
+        let result = s.run_on(m, run, commit, if can_change { .Some(wait_ms) } else { .None }) catch {
             MachineError { reason: why, unreachable } => {
-                if unreachable {
+                if unreachable && m.connection is .Ssh { host, .. } {
                     // Without a hint the next request tries SSH again.
-                    let _ = try std.sys.Fs.write_atomic(last_failure, std.bytes.of_str(m.host))
+                    let _ = try std.sys.Fs.write_atomic(last_failure, std.bytes.of_str(host))
                 }
                 print_note("${m.name()} can’t take it, so $else_where: $why")
                 machines.retain { other => other.name() != m.name() }
@@ -130,7 +138,7 @@ priv fn RunSession.run_in_folder(s: RunSession, plan: RunPlan) -> u8 needs {
             _ => return result
         }
     }
-    s.run_in_worktree(plan.words)?
+    s.run_in_worktree(run.words)?
 }
 /// Ignore stale hints, a changed destination and a clock that has moved backwards.
 fn recently_unreachable(path: str, host: str, now_ns: i64) -> bool needs { std.sys.Fs } {
@@ -142,21 +150,21 @@ fn recently_unreachable(path: str, host: str, now_ns: i64) -> bool needs { std.s
 /// When the connection fails, also in the middle.
 priv const SSH_EXIT_CODE: u8 = 255
 priv fn RunSession.run_on(
-    s: RunSession, m: Machine, plan: RunPlan, commit: str, max_wait_ms: Option<u64>
+    s: RunSession, m: Machine, run: FolderRun, commit: str, max_wait_ms: Option<u64>
 ) -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio
 } fails { MachineError, std.sys.IoError } {
-    if m.is_local() { return s.send_request(m, plan, commit, max_wait_ms)? }
+    if m.is_local() { return s.send_request(m, run, commit, max_wait_ms)? }
     // The default temporary folder on macOS leaves too little room for an SSH socket name.
-    let dir = std.r#test.TempDir.new_in("/tmp", "miso-ssh") ?? return s.send_request(m, plan, commit, max_wait_ms)?
+    let dir = std.r#test.TempDir.new_in("/tmp", "miso-ssh") ?? return s.send_request(m, run, commit, max_wait_ms)?
     defer std.r#test.TempDir.close_quiet(move dir)
     let shared = m.with_socket(dir.path())
     defer shared.close_connection()
-    s.send_request(shared, plan, commit, max_wait_ms)?
+    s.send_request(shared, run, commit, max_wait_ms)?
 }
 /// The reservation, an optional upload and the command itself can all use the same SSH connection.
 priv fn RunSession.send_request(
-    s: RunSession, m: Machine, plan: RunPlan, commit: str, max_wait_ms: Option<u64>
+    s: RunSession, m: Machine, run: FolderRun, commit: str, max_wait_ms: Option<u64>
 ) -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio
 } fails { MachineError, std.sys.IoError } {
@@ -177,8 +185,8 @@ priv fn RunSession.send_request(
     }
     let request = WorkRequest {
         commit: commit.clone(), ref_name, folder: m.folder.clone(), machine: m.name()
-        checkout: s.root.strip_suffix("/blood") ?? s.root, is_large: plan.is_large
-        max_wait_ms, variables: passed_variables(std.sys.Env.vars()), words: plan.words.clone()
+        checkout: s.root.strip_suffix("/blood") ?? s.root, is_large: run.is_large
+        max_wait_ms, variables: passed_variables(std.sys.Env.vars()), words: run.words.clone()
     }
     let given: Vec<str> = ["${m.folder}/bin/${std.path.file_name(program) ?? program}", "work"]
     given.append_move(move request.to_words())
