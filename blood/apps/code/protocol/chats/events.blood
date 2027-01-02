@@ -22,7 +22,7 @@ namespace miso_code.protocol.chats
     Question { id: str, question: Question }
     /// Whether Miso Code still reads the folder, for which the agent waits.
     ReadingFolder(bool)
-    /// What the turn waits for before it can begin, in words for the person. Empty once it goes on.
+    /// What the turn waits for, in words for the person. Empty once it goes on.
     WaitingFor(str)
     /// The files of the message that began the turn, as they are kept with the chat.
     FilesStored(Vec<Attachment>)
@@ -148,16 +148,13 @@ pub fn Conversation.apply_event(mut c: Conversation, move event: Event, now: u64
             c.mark_changed(c.entries.len())
             c.queue.return_to_queue(id)
         }
-        .ReadingFolder(is_reading) => if c.turn_start() is .Some(i) && c.entries[i].turn is .Some(t) {
-            c.mark_changed(i)
-            c.entries[i].turn = .Some(TurnRecord { is_reading_folder: is_reading, ..t.clone() })
-            c.revision += 1
+        .ReadingFolder(is_reading) => {
+            if is_reading { c.set_turn_wait(.ReadingFolder) }
+            else if c.turn_wait() is .ReadingFolder { c.clear_turn_wait() }
         }
-        .WaitingFor(what) => if c.turn_start() is .Some(i) && c.entries[i].turn is .Some(t) {
-            if t.waiting_for == what { return }
-            c.mark_changed(i)
-            c.entries[i].turn = .Some(TurnRecord { waiting_for: move what, ..t.clone() })
-            c.revision += 1
+        .WaitingFor(what) => {
+            if !what.is_empty() { c.set_turn_wait(.WaitingFor(move what)) }
+            else if c.turn_wait() is .WaitingFor(_) { c.clear_turn_wait() }
         }
         .Status(words) => { let _ = c.add_block(.Status(move words)) }
         .Answering => c.set_answering(true, now)
@@ -181,6 +178,21 @@ pub fn Conversation.stop_turn(mut c: Conversation, now: u64) {
     if !(c.phase is .Working) { return }
     let notice = c.add_block(.Status("Stopped"))
     c.finish_turn(.Stopped { notice_entry_id: notice }, now)
+}
+
+pub fn Conversation.turn_wait(c: Conversation) -> TurnWait {
+    if c.turn_start() is .Some(i) && c.entries[i].turn is .Some(t) { t.wait.clone() } else { .None }
+}
+/// On restart the new server will say for itself what the turn waits for.
+pub fn Conversation.clear_turn_wait(mut c: Conversation) { c.set_turn_wait(.None) }
+priv fn Conversation.set_turn_wait(mut c: Conversation, move wait: TurnWait) {
+    let start = c.turn_start() ?? return
+    let record = std.mem.take(mut c.entries[start].turn) ?? return
+    let changed = record.set_wait(move wait)
+    c.entries[start].turn = .Some(move record)
+    if !changed { return }
+    c.mark_changed(start)
+    c.revision += 1
 }
 
 priv fn Conversation.set_answering(mut c: Conversation, is_answer: bool, now: u64) {
@@ -209,8 +221,6 @@ priv fn Conversation.finish_turn(mut c: Conversation, move outcome: Outcome, now
     }
     let .Some(record) = c.entries[start].turn.clone() else { return }
     record.finish(move outcome, now)
-    record.is_reading_folder = false
-    record.waiting_for = ""
     c.entries[start].turn = .Some(move record)
 }
 
@@ -276,26 +286,49 @@ test "an answer keeps its images while it goes on" {
     c.apply_event(.ReplyImages { id: "gone", images: [image.clone()] }, 1)
     assert c.entries.len() == 2 && c.entries[1].files == [image]
 }
-test "a turn says what it waits for, until it goes on or is over" {
+test "a turn waits for the harness, the folder and later a connection" {
     let c = Conversation { id: .new("a") }
     c.begin_turn(Message { text: "Hi" }, 1)
-    c.apply_event(.WaitingFor("Waiting for something"), 1)
-    assert c.entries[0].turn is .Some(t) && t.waiting_for == "Waiting for something" && t.is_running()
+    c.apply_event(.WaitingFor("Updating"), 1)
+    assert c.turn_wait() == .WaitingFor("Updating")
     c.apply_event(.WaitingFor(""), 2)
-    assert c.entries[0].turn is .Some(t) && t.waiting_for.is_empty()
-    c.apply_event(.WaitingFor("Waiting for something"), 2)
-    c.stop_turn(3)
-    assert c.entries[0].turn is .Some(t) && t.waiting_for.is_empty() && !t.is_running()
+    assert c.turn_wait() is .None
+    c.apply_event(.ReadingFolder(true), 2)
+    assert c.turn_wait() is .ReadingFolder
+    c.apply_event(.ReadingFolder(false), 3)
+    assert c.turn_wait() is .None
+    c.apply_event(.Answering, 4)
+    c.apply_event(.WaitingFor("Reconnecting"), 5)
+    assert c.turn_wait() == .WaitingFor("Reconnecting")
+    c.apply_event(.WaitingFor(""), 6)
+    assert c.turn_wait() is .None && c.entries[0].turn is .Some(t) && t.outcome is .Answering
 }
-test "a turn says that the folder is read, until that or the turn is over" {
+test "a late end of one wait leaves the next one alone" {
     let c = Conversation { id: .new("a") }
     c.begin_turn(Message { text: "Hi" }, 1)
-    c.apply_event(.ReadingFolder(true), 1)
-    assert c.entries[0].turn is .Some(t) && t.is_reading_folder && t.is_running()
-    c.apply_event(.ReadingFolder(false), 2)
-    assert c.entries[0].turn is .Some(t) && !t.is_reading_folder
+    c.apply_event(.WaitingFor("Updating"), 1)
     c.apply_event(.ReadingFolder(true), 2)
-    c.stop_turn(3)
-    c.apply_event(.ReadingFolder(true), 4)
-    assert c.entries[0].turn is .Some(t) && !t.is_reading_folder && !t.is_running()
+    let _ = c.take_update()
+    c.apply_event(.ReadingFolder(true), 2)
+    c.apply_event(.WaitingFor(""), 2)
+    assert c.turn_wait() is .ReadingFolder && c.take_update() is .None
+    c.apply_event(.WaitingFor("Reconnecting"), 3)
+    let _ = c.take_update()
+    c.apply_event(.WaitingFor("Reconnecting"), 3)
+    c.apply_event(.ReadingFolder(false), 3)
+    assert c.turn_wait() == .WaitingFor("Reconnecting") && c.take_update() is .None
+}
+test "a turn that ends while it waits does not wait again" {
+    for wait in [Event.ReadingFolder(true), .WaitingFor("Updating")] {
+        for end in [Outcome.Completed, .Failed, .Stopped { notice_entry_id: "" }] {
+            let c = Conversation { id: .new("a") }
+            c.begin_turn(Message { text: "Hi" }, 1)
+            c.apply_event(wait.clone(), 2)
+            if end is .Stopped { .. } { c.stop_turn(3) }
+            else if end is .Failed { c.apply_event(.Failed("Failed"), 3) }
+            else { c.apply_event(.Finished, 3) }
+            c.apply_event(wait.clone(), 4)
+            assert c.entries[0].turn is .Some(t) && t.wait is .None && !t.is_running()
+        }
+    }
 }
