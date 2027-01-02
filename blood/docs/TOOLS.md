@@ -34,7 +34,7 @@ sh scripts/tool.sh measure --warm 5  # median and p95 time for common developmen
 ./b headers                  # write the headers that C and Metal share with Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
 ./b tree text                # what each package of an app is, or of all apps without a name
-./b check-push apps/text/client/breadcrumbs  # the types, the style and these tests in one go, as before a push
+./b check-push apps/text/client/editor/breadcrumbs  # check types, style and these tests together, as before a push
 ./b ship "Title"             # check your commits, and bring them to main as one pull request
 ./b style                    # the rules for our code and these documents: `tools/style/main.blood` lists them
 ```
