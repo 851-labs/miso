@@ -1,0 +1,1 @@
+- The terminal now raises an alert when a program stops accepting input during a paste.
