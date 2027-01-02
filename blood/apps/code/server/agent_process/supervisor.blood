@@ -58,14 +58,13 @@ const MAX_SERVER_STARTS: u64 = 5
 const SERVER_STAY_MS: u64 = 60_000
 
 /// Whether the program still has a server, and what to do without one.
-struct ServerWatch { checked_at_ms: u64, seen_at_ms: u64, gone_at_ms: u64, start_count: u64 = 0 }
+struct ServerWatch { seen_at_ms: u64, gone_at_ms: u64, start_count: u64 = 0 }
 @derive(Copy, Eq, Show) enum ServerWatchStep { Wait, StartServer, GiveUp }
-fn ServerWatch.new(now_ms: u64) -> ServerWatch {
-    ServerWatch { checked_at_ms: now_ms, seen_at_ms: now_ms, gone_at_ms: now_ms }
+fn ServerWatch.new(now_ms: u64) -> ServerWatch { ServerWatch { seen_at_ms: now_ms, gone_at_ms: now_ms } }
+fn ServerWatch.is_due(w: ServerWatch, now_ms: u64) -> bool {
+    now_ms - std.num.max(w.seen_at_ms, w.gone_at_ms) >= SERVER_CHECK_MS
 }
-fn ServerWatch.is_due(w: ServerWatch, now_ms: u64) -> bool { now_ms - w.checked_at_ms >= SERVER_CHECK_MS }
 fn ServerWatch.next_step(mut w: ServerWatch, has_server: bool, now_ms: u64) -> ServerWatchStep {
-    w.checked_at_ms = now_ms
     if has_server {
         w.seen_at_ms = now_ms
         if now_ms - w.gone_at_ms >= SERVER_STAY_MS { w.start_count = 0 }
@@ -124,21 +123,39 @@ pub fn supervise(folder: str, program: Program) needs {
 }
 @derive(Copy, Eq) priv enum ExitCause { Exited, Killed, Abandoned }
 
+/// The time to drain the pipe counts towards the child's exit deadline.
+@derive(Copy) priv enum ChildInputPhase { Accepting, Draining(u64), Closed(u64) }
 /// A child can stop reading halfway through a prompt. Keep its place while we listen for shutdown.
-priv struct ChildInput {
+struct ChildInput {
     messages: std.VecDeque<str> = std.VecDeque.new<str>()
     offset: u64 = 0
-    closed: bool = false
-    deadline_ms: Option<u64> = .None
+    phase: ChildInputPhase = .Accepting
 }
 /// Check for Stop between chunks even when the pipe never fills.
 priv const WRITE_BURST_BYTES: u64 = 1_048_576
-priv fn ChildInput.finish(mut input: ChildInput, now_ms: u64) {
-    if input.deadline_ms is .None { input.deadline_ms = .Some(now_ms + EXIT_TIMEOUT_MS) }
+fn ChildInput.enqueue(mut input: ChildInput, move text: str) {
+    if input.phase is .Accepting { input.messages.push_back(move text) }
+}
+fn ChildInput.finish(mut input: ChildInput, now_ms: u64) {
+    if input.phase is .Accepting { input.phase = .Draining(now_ms + EXIT_TIMEOUT_MS) }
+}
+fn ChildInput.finish_drain(mut input: ChildInput) -> bool {
+    let .Draining(deadline_ms) = input.phase else { return false }
+    input.phase = .Closed(deadline_ms)
+    true
+}
+fn ChildInput.has_expired(input: ChildInput, now_ms: u64) -> bool {
+    match input.phase {
+        .Accepting => false
+        .Draining(deadline_ms) | .Closed(deadline_ms) => now_ms >= deadline_ms
+    }
+}
+priv fn ChildInput.close_if_draining(mut input: ChildInput, mut child: std.sys.IoChild) needs { std.sys.Process } {
+    if input.finish_drain() { child.close_stdin() }
 }
 /// Drain in order without waiting for space. A program that closes its end gets time to report why.
-priv fn ChildInput.flush(mut input: ChildInput, mut child: std.sys.IoChild, now_ms: u64) needs { std.sys.Process } {
-    if input.closed { return }
+fn ChildInput.flush(mut input: ChildInput, mut child: std.sys.IoChild, now_ms: u64) needs { std.sys.Process } {
+    if input.phase is .Closed(_) { return }
     let remaining = WRITE_BURST_BYTES
     while move input.messages.pop_front() is .Some(text) {
         let bytes = std.bytes.of_str(text)
@@ -149,9 +166,7 @@ priv fn ChildInput.flush(mut input: ChildInput, mut child: std.sys.IoChild, now_
                 std.sys.IoError { kind: .WouldBlock, .. } => break
                 std.sys.IoError { .. } => {
                     input.finish(now_ms)
-                    input.closed = true
-                    child.close_stdin()
-                    return
+                    return input.close_if_draining(mut child)
                 }
             }
             if written == 0 { break }
@@ -164,10 +179,7 @@ priv fn ChildInput.flush(mut input: ChildInput, mut child: std.sys.IoChild, now_
         }
         input.offset = 0
     }
-    if input.deadline_ms is .Some(_) {
-        input.closed = true
-        child.close_stdin()
-    }
+    input.close_if_draining(mut child)
 }
 
 /// Does what the server asks for until the program is gone, or has to go.
@@ -184,7 +196,7 @@ priv fn follow_commands(
         for command in move std.mem.take(mut pending) {
             last = worker.now_ms()
             match move command {
-                .Send { text, .. } => if input.deadline_ms is .None { input.messages.push_back(move text) }
+                .Send { text, .. } => input.enqueue(move text)
                 .CloseInput => input.finish(last)
                 .Kill => return .Killed
                 .Abandon => return .Abandoned
@@ -206,7 +218,7 @@ priv fn follow_commands(
         }
         match try child.wait_within(poll_interval_ms(now - last) * 1_000_000) {
             .Ok(.Some(_)) => return .Exited
-            .Ok(.None) => if input.deadline_ms is .Some(t) && now >= t { return .Killed }
+            .Ok(.None) => if input.has_expired(now) { return .Killed }
             .Err(_) => return .Killed
         }
     }
