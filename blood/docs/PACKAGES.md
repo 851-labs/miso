@@ -40,11 +40,11 @@ To check the current graph, run `./b tree pkg/markdown/parser --impact` from the
 | [apps/code/client/connection/server_data](../apps/code/client/connection/server_data/package.blood) | Keep | Shares chat and harness data between views without importing the IPC adapter. |
 | [apps/code/client/feature_api](../apps/code/client/feature_api/package.blood) | Keep | Defines command, tab and settings contributions so features can be built independently of the window. |
 | [apps/code/client/info](../apps/code/client/info/package.blood) | Keep | Draws the facts of a chat beside it for the window and Pixelbook, and returns what to open, stop or compact. |
-| [apps/code/client/inspector/browser](../apps/code/client/inspector/browser/package.blood) | Keep | Exposes browser tab actions through web_view while WebKit stays at the app boundary. |
-| [apps/code/client/inspector/changes](../apps/code/client/inspector/changes/package.blood) | Keep | Owns changes, diff previews and undo requests independently of file browsing. |
-| [apps/code/client/inspector/tab_picker](../apps/code/client/inspector/tab_picker/package.blood) | Keep | Searches filenames and emits tab selections without importing the editor or terminal. |
-| [apps/code/client/inspector/tabs](../apps/code/client/inspector/tabs/package.blood) | Keep | The inspector restores and routes file, browser, changes and subagent tabs. The file tree is only one part of its work. |
-| [apps/code/client/inspector/terminal](../apps/code/client/inspector/terminal/package.blood) | Keep | Connects shell sessions and terminal views to inspector actions without process access. |
+| [apps/code/client/side_panel/browser](../apps/code/client/side_panel/browser/package.blood) | Keep | Exposes browser tab actions through web_view while WebKit stays at the app boundary. |
+| [apps/code/client/side_panel/changes](../apps/code/client/side_panel/changes/package.blood) | Keep | Owns changes, diff previews and undo requests independently of file browsing. |
+| [apps/code/client/side_panel/tab_picker](../apps/code/client/side_panel/tab_picker/package.blood) | Keep | Searches filenames and emits tab selections without importing the editor or terminal. |
+| [apps/code/client/side_panel/tabs](../apps/code/client/side_panel/tabs/package.blood) | Keep | The side panel restores and routes file, browser, changes and subagent tabs. The file tree is only one part of its work. |
+| [apps/code/client/side_panel/terminal](../apps/code/client/side_panel/terminal/package.blood) | Keep | Connects shell sessions and terminal views to side panel actions without process access. |
 | [apps/code/client/settings/agents](../apps/code/client/settings/agents/package.blood) | Keep | Owns the added agent form and translates edits into server requests without running programs. |
 | [apps/code/client/settings/harness_updates](../apps/code/client/settings/harness_updates/package.blood) | Keep | Renders version and update controls for the window and Pixelbook without installing software. |
 | [apps/code/client/sidebar](../apps/code/client/sidebar/package.blood) | Keep | Owns chat ordering and navigation actions without depending on the conversation view. |
@@ -56,7 +56,7 @@ To check the current graph, run `./b tree pkg/markdown/parser --impact` from the
 | Package | Decision | Why |
 |---|---|---|
 | [apps/code/protocol/chats](../apps/code/protocol/chats/package.blood) | Keep | The shared chat vocabulary lets clients, adapters and simulation exchange events without importing each other. |
-| [apps/code/protocol/files](../apps/code/protocol/files/package.blood) | Keep | Defines file requests and limits for the inspector, index and server without pulling in chat models. |
+| [apps/code/protocol/files](../apps/code/protocol/files/package.blood) | Keep | Defines file requests and limits for the side panel, index and server without pulling in chat models. |
 | [apps/code/simulation](../apps/code/simulation/package.blood) | Move examples | Code owns the simulated server and reusable scenarios. Pixelbook owns the examples that only its gallery displays. |
 
 ## Code server
