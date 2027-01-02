@@ -1,1 +1,1 @@
-- The sidebar groups Miso Code examples by topic. Under Composer, choose Writing, Controls, Files and Folders, or Queue.
+- The sidebar groups Miso Code examples by topic. Composer includes Writing, Controls, Files and Folders, and Queue. Inspector has a row for each part of the panel.
