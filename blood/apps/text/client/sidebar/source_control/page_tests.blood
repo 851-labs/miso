@@ -7,7 +7,7 @@ priv const MODIFIED: miso_text.protocol.source_control.ChangedFile = miso_text.p
 priv fn page_with(move files: Vec<miso_text.protocol.source_control.ChangedFile>) -> State {
     let s = State.new()
     s.page.root = "/Projects/all/lamp"
-    s.page.files = move files
+    s.page.repository = .Found(.{ files: move files })
     s.page.show_files(0)
     s
 }
@@ -95,10 +95,64 @@ test "a menu keeps its selection but skips files already staged while it was ope
     let menu = ui.Menu.new<Msg>()
     assert s.page.add_operations(mut menu, ["unstaged:a", "unstaged:b"])
     let cmd = menu.take(1) ?? fail std.NotFound {}
-    s.page.files = [file("b", .Modified), file("c", .Modified)]
+    s.page.repository = .Found(.{ files: [file("b", .Modified), file("c", .Modified)] })
     s.page.show_files(0)
     assert s.page.tree.select("unstaged:c", 0)
     let cmds = ui.Cmds.new<Msg>()
     let _ = s.on(false, move cmd, mut cmds)
     assert s.page.queued_writes == [.Stage { root: s.page.root.clone(), files: .Paths(["b"]) }]
+}
+
+test "a change made here is read at once, and nothing from before it ends that read" {
+    let world = std.sync.Mutex.new(miso_text.protocol.source_control.RepositoryState.new([]))
+    provide { miso_text.protocol.source_control.InMemoryRepository(world) } {
+        let s = State.new()
+        let cmds = ui.Cmds.new<Msg>()
+        let now = miso_text.client.feature_api.WindowInfo { root: "/p", icons: .Pierre }
+        s.update(now, false, mut cmds)
+        assert s.page.status_request is .None && s.page.refresh is .Stale
+        s.update(now, true, mut cmds)
+        let .Some(first) = s.page.status_request else { assert false; return }
+        let _ = s.on(false, .ShowProgress(first.id), mut cmds)
+        // One that another program caused waits for the answer.
+        s.mark_status_stale()
+        s.update(now, true, mut cmds)
+        assert s.page.status_request is .Some(r) && r.id == first.id && r.shows_progress && s.page.refresh is .Stale
+        s.page.has_timer = true
+        s.page.refresh = .Urgent
+        s.mark_status_stale()
+        s.update(now, true, mut cmds)
+        let .Some(second) = s.page.status_request else { assert false; return }
+        assert second.id != first.id && second.shows_progress && s.page.refresh is .Clean
+        let _ = s.on_repository_response(.{ request_id: first.id, event: .NoGit }, 1)
+        let _ = s.on(false, .PauseEnded, mut cmds)
+        assert s.page.repository is .Unknown && !s.page.has_timer
+        assert s.page.status_request is .Some(r) && r.id == second.id
+        s.mark_status_stale()
+        let _ = s.on_repository_response(.{ request_id: second.id, event: .Status(.{}) }, 2)
+        assert s.page.repository is .Found(_) && s.page.status_request is .None && s.page.refresh is .Stale
+    }
+    let _ = std.sync.Mutex.into_inner(move world)
+}
+priv fn hear_status(mut s: State, event: miso_text.protocol.source_control.Event) {
+    s.page.status_request = .Some(StatusRequest { id: .new(1), asked_ns: 0 })
+    let _ = s.on_repository_response(.{ request_id: .new(1), event: event.clone() }, 1)
+}
+test "a failed read keeps the last status, and a folder without a repository has none" {
+    let s = page_with([])
+    let status = miso_text.protocol.source_control.Status { files: [MODIFIED.clone()] }
+    hear_status(mut s, .Status(status.clone()))
+    assert s.page.has_files() && !s.page.is_merging() && s.page.last_commit() == ""
+    // The same files, after something else changed.
+    hear_status(mut s, .Status(.{ commit: .Some("1a"), is_merging: true, ..status.clone() }))
+    assert s.page.is_merging() && s.page.last_commit() == "1a" && s.page.tree.is_folder("staged")
+    hear_status(mut s, .Failed(.TimedOut))
+    assert s.page.has_files() && s.page.last_commit() == "1a" && !s.page.error.is_empty()
+    hear_status(mut s, .Status(.{ is_merging: true }))
+    assert !s.page.has_files() && s.page.is_merging() && s.page.error.is_empty()
+    for event in [miso_text.protocol.source_control.Event.NoRepository, .NoGit] {
+        hear_status(mut s, .Status(status.clone()))
+        hear_status(mut s, event)
+        assert !s.page.has_files() && s.page.last_commit() == "" && s.page.tree.ids().is_empty()
+    }
 }
