@@ -2,19 +2,19 @@
 # ./b test with a path runs the tests that are in it. For code with tests in the same file Blood adds those of all
 # that calls it, which --callers keeps. This prints what leaves them out: `-k` with each namespace of the paths.
 set -eu
+. scripts/test-names.sh
 # Absolute paths can include spaces and glob characters in the workspace name.
 # Keep the file list in find's line format through the namespace scan.
 IFS='
 '
 set -f
-paths= before=
+paths= value=no
 for argument in "$@"; do
-    case "$before" in --tag | --skip-tag | --engine | --timeout | --seed | --seeds | --fuzz | --trials | --shrink-probes | --slowest | --slot | --db) before=; continue ;; esac
-    before=$argument
+    if [ "$value" = yes ]; then value=no; continue; fi
     case "$argument" in
     # Whoever says which tests, or takes the last ones again, gets those.
     -k | --exact | --all-reaching | --last | --failed | --trace | --replay | --replay=*) exit 0 ;;
-    -*) continue ;;
+    -*) if test_option_takes_value "$argument"; then value=yes; fi; continue ;;
     esac
     # The name of a function or of a test.
     if [ ! -e "$argument" ]; then exit 0; fi

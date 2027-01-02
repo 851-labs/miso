@@ -119,7 +119,9 @@ In a checkout with several worktrees, `./b check`, `./b style`, `./b check-push`
 
 A run takes a snapshot of the worktree as it is, also with what isn’t committed but without what git ignores, and changes nothing in the worktree. Each invocation reserves its own Git reference on the runner. If the runner already has the exact snapshot and program, the reservation skips the transfer. Then it takes a free folder, the one that this worktree had last if it can, and gives it the files of the snapshot and no others. Output, paths and exit code are as if it ran in the worktree. The first line, on stderr, says where it runs. Control-C ends it there too.
 
-Use `MISO_TEST_TIMING=1 ./b test PATH` to see where the time goes. The runner prints milliseconds on stderr for the snapshot, preparing each machine and sending the snapshot, waiting for a folder on each attempt, setting up the checkout and compiler, and running the command. The command includes compilation and test execution. The total includes connection and retry time and starts when `tools/test_folders` runs. The same setting works with `./b check` and `./b style`.
+Use `MISO_TEST_TIMING=1 ./b test PATH` to see where the time goes. The runner prints milliseconds on stderr for the snapshot, machine preparation, snapshot transfer, each wait for a folder, checkout, compiler setup and command. The command includes compilation and test execution. The total starts when `tools/test_folders` runs and includes connections and retries. The same setting works with `./b check` and `./b style`.
+
+`snapshot already present` means the transfer was unnecessary. Blood reports reuse separately in its test summary. `executed=0 passed=1 cached=1` means one result came from the verdict cache. For a single ordinary test file the timing report also prints a local command. It runs the whole file from the current worktree, leaving out any name filter. Save the file first.
 
 A machine takes one run for every 5 cores and 12 GB of memory. The tests of everything, of `apps`, `pkg` or `tools` as a whole, with `--callers`, or of more than four apps and packages wait until they have it alone. When all folders are busy, a run waits: warm that is shorter than to begin with nothing in the worktree. The stores of the test folders take at most 80 GB.
 
@@ -149,7 +151,7 @@ The hook picks ordinary tests beside each changed file and in the adjacent `test
 
 `./b check-push --explain pkg/kit/controls/fields/find_bar.blood pkg/fs/private/private.blood` shows what each change selects and why, including any live tests. It accepts paths of deleted files too. It runs no checks. The hook combines those selections and runs each test once.
 
-When more than 40 Blood files change, run the affected ordinary tests yourself before shipping. The hook skips that step for large changes. The live tests in `scripts/live-before-push.txt` still run when those folders change.
+The hook checks both the old and new paths of a moved Blood file. Both count toward the limit of 40 changed paths. Above that limit the hook asks you to run the affected ordinary tests yourself before shipping. The live tests in `scripts/live-before-push.txt` still run when those folders change.
 
 Main can move on while you work. Don’t rebase and don’t test again for that: `./b ship` first merges main into your worktree, so that it checks what main will be. Only a change of the same lines stops it, and then it says at once what to do. When main moves on during the checks, `./b ship` checks the types of main again after the merge, because git can’t see everything, such as a call of a function that somebody renamed. Whoever sees that main is broken corrects it at once.
 
