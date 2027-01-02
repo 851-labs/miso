@@ -1,0 +1,1 @@
+- If an HTML file grows too large to preview and then returns to its old version, its preview comes back.
