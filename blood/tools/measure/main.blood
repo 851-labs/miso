@@ -1,7 +1,7 @@
 /// Times clean and incremental builds on fresh copies, or warm commands in the current checkout.
 /// sh scripts/tool.sh measure --help
 ///
-/// Each edit changes one number that Pixelbook draws with, in the same lines on every run.
+/// The profiled suites build real Pixelbook and Code targets without starting the apps.
 namespace tools.measure
 
 /// How often a clean build is timed. The number of runs is for the others.
@@ -17,15 +17,16 @@ struct Copy { compiler: str, code: str, env: Vec<str> }
 
 priv const HELP: str = """
 Usage: sh scripts/tool.sh measure [runs]
-       sh scripts/tool.sh measure (--incremental | --warm | --check-push) [runs] [--save-baseline | --compare]
+       sh scripts/tool.sh measure (--incremental | --kit | --code | --warm | --check-push) [runs] [--save-baseline | --compare]
 
 The default is two clean builds and three runs per edit. --incremental skips the clean builds.
+--kit profiles seven design edits in Pixelbook. --code profiles transcript, service and protocol edits.
 --warm measures common ./b commands. --check-push measures types, style and one file of tests.
 --save-baseline saves the results under build/measure. --compare fails on a slower median
 when the increase is over both 30% and 25 ms. Use the same number of runs and MISO_IN_PLACE setting.
 """
 
-@derive(Eq, Copy) enum Mode { Builds, Incremental, Warm, CheckPush }
+@derive(Eq, Copy) enum Mode { Builds, Incremental, Kit, Code, Warm, CheckPush }
 @derive(Eq, Copy) enum Baseline { None, Save, Compare }
 @derive(Copy) struct Options { mode: Mode = .Builds, runs: u64 = 3, baseline: Baseline = .None }
 
@@ -34,9 +35,12 @@ fn options(words: [str]) -> Option<Options> {
     let counted = false
     for word in words {
         match word {
-            "--incremental" | "--warm" | "--check-push" => {
+            "--incremental" | "--kit" | "--code" | "--warm" | "--check-push" => {
                 if o.mode != .Builds { return .None }
-                o.mode = match word { "--warm" => .Warm, "--check-push" => .CheckPush, _ => .Incremental }
+                o.mode = match word {
+                    "--warm" => .Warm, "--check-push" => .CheckPush, "--kit" => .Kit, "--code" => .Code
+                    _ => .Incremental
+                }
             }
             "--save-baseline" | "--compare" => {
                 if o.baseline != .None { return .None }
@@ -51,12 +55,16 @@ fn options(words: [str]) -> Option<Options> {
         }
     }
     if o.baseline != .None && o.mode == .Builds { return .None }
+    // The edit number must fit the four digits reserved in each decimal or RGB literal.
+    if o.mode is .Builds | .Incremental | .Kit | .Code {
+        if o.runs > 9999 / incremental_commands(o.mode).len() { return .None }
+    }
     .Some(o)
 }
 
 priv fn release() -> Vec<str> { ["build", "pixelbook.main", "-o", "gallery"] }
 /// What is timed after an edit.
-priv fn commands() -> Vec<Command> {
+fn gallery_commands() -> Vec<Command> {
     let image: Vec<str> = [
         "build", "pixelbook.hot_reload", "--dev", "--emit", "dylib"
         "--state-type", "pixelbook.WindowSession", "-o", "image.dylib"
@@ -121,7 +129,7 @@ priv fn incremental(o: Options, machine: str)
     let folder = new_folder()?
     // Here too the system clears what stays.
     defer { let _ = try std.r#test.TempDir.close(move folder) }
-    Copy.new(folder.path())?.incremental(o.runs, mut timings)?
+    Copy.new(folder.path())?.incremental(o, mut timings)?
     timings.finish()?
 }
 priv fn Copy.new(folder: str) -> Copy needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { MeasureError } {
@@ -137,16 +145,16 @@ priv fn Copy.new(folder: str) -> Copy needs { std.sys.Env, std.sys.Fs, std.sys.P
     env.push("BLOOD_TOOLCHAIN=local")
     env.push("BLOOD_CACHE_DIR=$folder/cache")
     let c = Copy { compiler, code: "$folder/code", env }
-    c.blood(["pkg", "fetch"])?
+    let _ = c.blood(["pkg", "fetch"])?
     c
 }
-priv fn Copy.blood(c: Copy, words: [str]) needs { std.sys.Process } fails { MeasureError } {
+priv fn Copy.blood(c: Copy, words: [str]) -> str needs { std.sys.Process } fails { MeasureError } {
     let cmd = std.sys.command(c.compiler)
     for w in words { cmd.args.push(w.clone()) }
     cmd.cwd = c.code.clone()
     cmd.env = .Some(c.env.clone())
     let o = std.sys.Process.run_status(cmd) catch { e => fail MeasureError { reason: "$e" } }
-    if o.status is .Code(0) { return }
+    if o.status is .Code(0) { return move o.stderr }
     let said = "${o.stdout}${o.stderr}"
     let from = said.floor_char_boundary(said.len().saturating_sub(MAX_OUTPUT_BYTES))
     fail MeasureError { reason: "${std.text.join([w.clone() for w in words], " ")} failed\n${said[from..]}" }
@@ -154,69 +162,57 @@ priv fn Copy.blood(c: Copy, words: [str]) needs { std.sys.Process } fails { Meas
 /// In nanoseconds.
 priv fn Copy.time(c: Copy, words: [str]) -> u64 needs { std.sys.Clock, std.sys.Process } fails { MeasureError } {
     let began = std.sys.Clock.now()
-    c.blood(words)?
+    let _ = c.blood(words)?
     std.sys.Clock.now() - began
 }
-/// Change a gap or a spring duration in the original text. If the example changed, timing an unchanged build
-/// here would make the results look much better than they are.
-priv fn edit_motion(source: str, field: str, number: u64) -> str fails { MeasureError } {
-    if source.count(field) != 1 { fail MeasureError { reason: "Expected one `$field` in the motion example" } }
-    let changed = field.clone()
-    std.text.push_u64_pad_start(mut changed, number, 4, std.text.Char('0'))
-    source.replace(field, changed)
-}
-priv fn motion_edits() -> Vec<(str, str, str)> {
-    [
-        ("pixelbook", "apps/pixelbook/sections/kit/foundations/motion.blood", "gap: 18.0")
-        ("kit", "pkg/kit/motion.blood", "duration: 0.12")
-    ]
-}
-priv fn unchanged_build() -> Command { Command { name: "Build, nothing changed", words: release() } }
-/// Include the source and the exact edit in the identity of a timed build.
-priv fn edited_build(what: str, file: str, field: str, c: Command) -> Command {
-    let words: Vec<str> = [file.clone(), field.clone()]
-    words.append_cloned(c.words)
-    Command { name: "Edit in $what, ${c.name}", words }
-}
-fn incremental_commands() -> Vec<Command> {
-    let out: Vec<Command> = [unchanged_build()]
-    for (what, file, field) in motion_edits() {
-        for c in commands() { out.push(edited_build(what, file, field, c)) }
-    }
-    move out
-}
+fn unchanged_build() -> Command { Command { name: "Build, nothing changed", words: release() } }
 
-priv fn Copy.incremental(c: Copy, runs: u64, mut timings: Measurements)
+priv fn Copy.incremental(c: Copy, o: Options, mut timings: Measurements)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MeasureError } {
-    let all = commands()
-    c.blood(release())?
-    let same: Vec<u64> = []
-    for _ in 0..runs { same.push(c.time(release())?) }
-    timings.record(unchanged_build(), move same)?
+    let edits = build_edits(o.mode)
+    // Fail before a long build if any of the sample lines has changed.
+    for edit in edits { let _ = edit.change(c.source(edit)?, 1)? }
+    if o.mode is .Builds | .Incremental {
+        let _ = c.blood(release())?
+        let same: Vec<u64> = []
+        for _ in 0..o.runs { same.push(c.time(release())?) }
+        timings.record(unchanged_build(), move same)?
+    }
     let number: u64 = 0
-    for (what, file, field) in motion_edits() {
-        let path = "${c.code}/$file"
-        let source = tools.common.read_text(path) ?? fail MeasureError { reason: "$file can’t be read" }
-        for command in all { c.blood(command.words)? }
-        for command in all {
+    for edit in edits {
+        let path = "${c.code}/${edit.file}"
+        let source = c.source(edit)?
+        let commands = edit.commands()
+        if edit.profile { print_line("Warming up for ${edit.name} in ${edit.file}")? }
+        for command in commands { let _ = c.blood(command.words)? }
+        for command in commands {
             let times: Vec<u64> = []
-            for _ in 0..runs {
+            let profiles = Profiles {}
+            for _ in 0..o.runs {
                 number += 1
-                let changed = edit_motion(source, field, number)?
+                let changed = edit.change(source, number)?
                 std.sys.write_text(path, changed) catch { e => fail MeasureError { reason: "$e" } }
-                times.push(c.time(command.words)?)
+                let began = std.sys.Clock.now()
+                let stderr = c.blood(command.words)?
+                times.push(std.sys.Clock.now() - began)
+                if edit.profile { profiles.add(stderr)? }
             }
-            timings.record(edited_build(what, file, field, command), move times)?
+            timings.record(edit.identity(command), move times)?
+            if edit.profile { print_line("  ${profiles.summary()}")? }
         }
-        // Restore the first file before measuring an edit to the second.
+        // The next warm-up must see the original sources.
         std.sys.write_text(path, source) catch { e => fail MeasureError { reason: "$e" } }
     }
+}
+
+priv fn Copy.source(c: Copy, edit: Edit) -> str needs { std.sys.Fs } fails { MeasureError } {
+    tools.common.read_text("${c.code}/${edit.file}") ?? fail MeasureError { reason: "Cannot read ${edit.file}" }
 }
 
 priv fn report(name: str, times: Vec<u64>) needs { std.sys.Stdio } fails { MeasureError } {
     print_line(times_text(name, times))?
 }
-fn median_ns(sorted: Vec<u64>) -> u64 {
+fn median(sorted: Vec<u64>) -> u64 {
     let n = sorted.len()
     let lower = sorted[(n - 1) / 2]
     lower + (sorted[n / 2] - lower) / 2
@@ -225,11 +221,12 @@ fn times_text(name: str, times: Vec<u64>) -> str {
     let sorted = times.clone()
     sorted.sort()
     let n = sorted.len()
-    let median = median_ns(sorted)
+    let middle = median(sorted)
     let line = ""
     std.text.push_pad_end(mut line, name, 36, std.text.Char(' '))
-    std.text.push_pad_start(mut line, seconds(median), 6, std.text.Char(' '))
-    line.push(" s   (${seconds(sorted[0])} to ${seconds(sorted[n - 1])}, $n runs)")
+    std.text.push_pad_start(mut line, seconds(middle), 6, std.text.Char(' '))
+    let count = if n == 1 { "1 run" } else { "$n runs" }
+    line.push(" s   (${seconds(sorted[0])} to ${seconds(sorted[n - 1])}, $count)")
     line
 }
 /// With two digits after the point.
@@ -238,14 +235,6 @@ fn seconds(ns: u64) -> str {
     let out = "${hundredths / 100}."
     std.text.push_u64_pad_start(mut out, hundredths % 100, 2, std.text.Char('0'))
     out
-}
-
-test "a sample changes one existing literal and refuses a missing or ambiguous edit" {
-    let field = "gap: 18.0"
-    assert edit_motion("ui.Box { gap: 18.0 }", field, 1)? == "ui.Box { gap: 18.00001 }"
-    assert edit_motion("ui.Box { gap: 18.0 }", field, 2)? == "ui.Box { gap: 18.00002 }"
-    assert (try edit_motion("ui.Box {}", field, 1)) is .Err(_)
-    assert (try edit_motion("$field $field", field, 1)) is .Err(_)
 }
 
 test "a line has the median, the fastest and the slowest run" {
