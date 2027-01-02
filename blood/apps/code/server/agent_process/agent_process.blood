@@ -110,6 +110,8 @@ priv fn cancel_unclaimed_start(folder: str) -> SupervisorStatus needs { std.sys.
     if std.sys.Fs.exists("$folder/out") ?? return .Unknown { return .Exited }
     if std.sys.Fs.exists("$folder/end") ?? return .Unknown { return .Exited }
     if std.sys.Fs.exists("$folder/cancelled") ?? return .Unknown { return .NeverStarted }
+    // Missing input is proof only with the keeper lock and no trace of a running or finished child.
+    if !(std.sys.Fs.exists("$folder/in") ?? return .Unknown) { return .NeverStarted }
     // Another chat opening the input for append can recreate it. Keep the cancellation visible either way.
     match try std.sys.Fs.rename("$folder/in", "$folder/cancelled") {
         .Ok(_) => .NeverStarted
@@ -119,9 +121,7 @@ priv fn cancel_unclaimed_start(folder: str) -> SupervisorStatus needs { std.sys.
 
 /// The program that an earlier server started in this folder.
 pub fn reattach(folder: str) -> AgentProcess needs { std.sys.Fs, std.sys.Clock } fails { ReattachError } {
-    if !file_exists("$folder/in") {
-        fail ReattachError { kind: if file_exists(folder) { .NeverStarted } else { .NotFound } }
-    }
+    if !file_exists(folder) { fail ReattachError { kind: .NotFound } }
     let started_at_ms = worker.now_ms()
     while !file_exists("$folder/out") && !file_exists("$folder/end") {
         match cancel_unclaimed_start(folder) {
@@ -194,8 +194,17 @@ pub fn AgentProcess.close(move h: AgentProcess) needs { std.sys.Fs } {
     std.sys.Fs.close(move input_file) ?? ()
     for t in move output { LogReader.close(move t) }
 }
+/// A failed append might have stopped just before the newline. Make even a complete JSON value unreadable.
+priv const CANCEL_RECORD: str = "!\n"
 priv fn AgentProcess.send_command(h: AgentProcess, command: ProcessCommand) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.write_all(h.input_file, std.bytes.of_str(command.to_json_line()))) is .Ok(_)
+    // A shutdown command must stand alone even if the disk was full during the previous cleanup.
+    let line = command.to_json_line()
+    let record = if command is .Send { .. } { line } else { "$CANCEL_RECORD$line" }
+    if (try std.sys.Fs.write_all(h.input_file, std.bytes.of_str(record))) is .Ok(_) { return true }
+    // Invalidate even a command missing only its newline. The next append must start on its own line.
+    // When the whole disk is full, Kill also has the option of removing the input.
+    std.sys.Fs.write_all(h.input_file, std.bytes.of_str(CANCEL_RECORD)) ?? ()
+    false
 }
 /// Says something to the program, unless this server or an earlier one has said it already: `key` is what it is. False
 /// if it can't be said.
@@ -210,12 +219,15 @@ pub fn AgentProcess.sent_keys(h: AgentProcess) -> Vec<str> { h.sent_keys.items()
 /// There is nothing more to say. It has a moment to end by itself.
 pub fn AgentProcess.close_input(mut h: AgentProcess) needs { std.sys.Fs } {
     if h.is_input_closed { return }
-    h.is_input_closed = true
-    // If this can't be written it goes on until somebody ends it.
-    let _ = h.send_command(.CloseInput)
+    h.is_input_closed = h.send_command(.CloseInput)
+    if !h.is_input_closed { h.kill() }
 }
 /// Ends it now, with everything that it started.
-pub fn AgentProcess.kill(h: AgentProcess) needs { std.sys.Fs } { let _ = h.send_command(.Kill) }
+pub fn AgentProcess.kill(h: AgentProcess) needs { std.sys.Fs } {
+    if h.send_command(.Kill) { return }
+    // The supervisor also notices a missing input. If the folder is gone, it already has that signal.
+    std.sys.Fs.remove("${h.folder}/in") ?? ()
+}
 
 /// Adds what it said to `into`. When there is nothing, it is `Ended` if the program is gone.
 pub fn AgentProcess.read(
@@ -285,7 +297,7 @@ pub fn remove_leftovers(all: str, known: [str]) -> Vec<str> needs { std.sys.Fs, 
                 std.sys.Fs.Lock.release(move lock)
             }
             .Ok(.None) | .Err(_) => if move (try AgentProcess.open(folder)) is .Ok(process) {
-                let _ = process.send_command(.Abandon)
+                if !process.send_command(.Abandon) { process.kill() }
                 AgentProcess.close(move process)
                 ending.push(one.name.clone())
             }
