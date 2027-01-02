@@ -4,15 +4,29 @@ namespace miso_code.client.inspector
 /// Which conversation was read, and as of when.
 @derive(Eq) struct ReadConversation { revision: u64, entry_count: u64, is_working: bool }
 
-pub struct State {
-    priv chat: Option<miso_code.protocol.chats.ChatId> = .None
+/// The chat that the panel was last brought up to date with.
+struct InspectedChat {
+    id: miso_code.protocol.chats.ChatId
     /// What its agent runs in, and its subagents too.
-    priv harness: Option<miso_code.protocol.chats.Harness> = .None
+    harness: miso_code.protocol.chats.Harness
+    is_working: bool
+}
+/// A background task, and how long it runs. Nothing where the harness doesn't say when it began.
+struct TaskRow {
+    id: str
+    kind: miso_code.protocol.chats.BackgroundTaskKind
+    title: str
+    subagent: str
+    can_stop_alone: bool
+    elapsed: Option<kit.RollingNumber>
+}
+fn TaskRow.elapsed_text(t: TaskRow) -> str { if t.elapsed is .Some(n) { n.text.clone() } else { "" } }
+
+pub struct State {
+    priv chat: Option<InspectedChat> = .None
     priv environment: Vec<EnvironmentRow> = []
     priv context_use: Option<miso_code.protocol.chats.ContextUse> = .None
-    priv can_compact: bool = false
-    priv is_working: bool = false
-    priv tasks: Vec<miso_code.protocol.chats.BackgroundTask> = []
+    priv tasks: Vec<TaskRow> = []
     priv mcp_servers: Vec<miso_code.protocol.chats.McpServer> = []
     priv contents: ConversationContents = ConversationContents {}
     priv read: Option<ReadConversation> = .None
@@ -25,8 +39,6 @@ pub struct State {
     priv unfolded: Vec<Section> = []
     priv percent: kit.RollingNumber = kit.RollingNumber.from_text("")
     priv tokens: kit.RollingNumber = kit.RollingNumber.from_text("")
-    /// How long each of `tasks` runs. Nothing where the harness doesn't say when it began.
-    priv task_times: Vec<Option<kit.RollingNumber>> = []
     /// When the next timer comes, in nanoseconds.
     priv timer_at: u64 = 0
     priv tooltips: kit.TooltipState = kit.TooltipState.new()
@@ -66,22 +78,19 @@ pub fn State.on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out
 /// Brings the panel up to date with the chat that shows. Call it after every message while the panel is open.
 pub fn State.refresh(mut s: State, input: InspectorInput) {
     let chat = input.chat
-    let is_other_chat = s.chat != .Some(chat.id.clone())
+    let is_other_chat = !(s.chat is .Some(old) && old.id == chat.id)
+    let was_working = s.chat is .Some(old) && old.is_working
     if is_other_chat {
-        s.chat = .Some(chat.id.clone())
         s.read = .None
         s.contents = ConversationContents {}
         s.unfolded.clear()
-        s.task_times.clear()
         s.tasks.clear()
     }
-    s.harness = .Some(chat.harness)
     let is_working = chat.status is .Working
     // A turn can switch the branch.
-    if s.is_working && !is_working { s.refresh_branches() }
-    s.is_working = is_working
+    if was_working && !is_working { s.refresh_branches() }
+    s.chat = .Some(InspectedChat { id: chat.id.clone(), harness: chat.harness, is_working })
     s.icons = input.icons
-    s.can_compact = chat.harness.can_compact()
     s.mcp_servers = chat.mcp_servers.clone()
     s.environment = environment_rows(input, if s.branches is .Some(known) { .Some(known) } else { .None })
     s.context_use = .None
@@ -105,21 +114,24 @@ priv fn State.refresh_numbers(
         set_number(mut s.percent, "${(use.fraction() * 100.0).round().to_u64()}%", is_other_chat)
         set_number(mut s.tokens, use.label(), is_other_chat)
     }
-    let times: Vec<Option<kit.RollingNumber>> = []
+    let rows: Vec<TaskRow> = []
     for task in chat.background_tasks {
-        if task.started_at == 0 {
-            times.push(.None)
-            continue
-        }
-        let text = miso_code.protocol.chats.duration(time.saturating_sub(task.started_at))
-        let number = if s.tasks.find_index({ t => t.id == task.id }) is .Some(i) && s.task_times[i] is .Some(n) {
-            n.clone()
-        } else { kit.RollingNumber.from_text(text) }
-        set_number(mut number, text, false)
-        times.push(.Some(number))
+        rows.push(TaskRow {
+            id: task.id.clone(), kind: task.kind, title: task.title.clone(), subagent: task.subagent.clone()
+            can_stop_alone: task.can_stop_alone, elapsed: s.elapsed(task, time)
+        })
     }
-    s.task_times = move times
-    s.tasks = chat.background_tasks.clone()
+    s.tasks = move rows
+}
+/// The number that shows for the task already rolls on.
+priv fn State.elapsed(s: State, task: miso_code.protocol.chats.BackgroundTask, time: u64) -> Option<kit.RollingNumber> {
+    if task.started_at == 0 { return .None }
+    let text = miso_code.protocol.chats.duration(time.saturating_sub(task.started_at))
+    let number = if s.tasks.find({ t => t.id == task.id }) is .Some(old) && old.elapsed is .Some(n) {
+        n.clone()
+    } else { kit.RollingNumber.from_text(text) }
+    set_number(mut number, text, false)
+    .Some(move number)
 }
 priv fn set_number(mut n: kit.RollingNumber, text: str, is_at_once: bool) {
     if is_at_once { n = kit.RollingNumber.from_text(text) } else if n.text != text { n.set_text(text, true) }
@@ -133,18 +145,20 @@ pub fn State.start_listing(mut s: State, folder: str) -> bool {
     s.listed_folder = folder.clone()
     true
 }
+/// Answers can overtake each other, so one about another folder than the last is dropped.
 pub fn State.set_branches(mut s: State, move known: miso_code.protocol.chats.ProjectBranches) {
+    if !s.listed_folder.is_empty() && known.folder != s.listed_folder { return }
     s.branches = .Some(move known)
 }
 
 /// What runs now, and the time that shows for one of them.
 pub fn State.task_count(s: State) -> u64 { s.tasks.len() }
-pub fn State.task_time(s: State, i: u64) -> str { if s.task_times[i] is .Some(n) { n.text.clone() } else { "" } }
+pub fn State.task_time(s: State, i: u64) -> str { s.tasks[i].elapsed_text() }
 
 priv const TIMER_NS: u64 = 1_000_000_000
 /// In how many nanoseconds a `Timer` is to come, while something runs whose time shows. One is on its way at a time.
 pub fn State.start_timer(mut s: State, now: u64) -> Option<u64> {
-    if !s.task_times.any({ one => one is .Some(_) }) || s.timer_at > now { return .None }
+    if !s.tasks.any({ t => t.elapsed is .Some(_) }) || s.timer_at > now { return .None }
     s.timer_at = now + TIMER_NS
     .Some(TIMER_NS)
 }
