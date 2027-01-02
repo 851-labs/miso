@@ -61,13 +61,13 @@ For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` fi
 
 `./b test` leaves out the tests with `@tag("live")`, which use real files, processes, windows or clocks, see “Live tests” in [STRUCTURE.md](STRUCTURE.md). `./b test pkg/fs/disk --live` runs only those, and `--all` both. The check before a push runs live tests only for the folders in `scripts/live-before-push.txt`, whose code deletes, moves or overwrites a person’s files. All of them run before a stable release, and those of the app before a snapshot. So run the ones of what you changed by hand.
 
-`./b test` runs all tests as groups side by side, see `tools/test_all`. Each group has a store of its own, so its first run compiles everything. After a change, test what you touched and leave this for the end.
+`./b test` runs all tests as groups side by side, see `tools/test_runner`. Each group has a store of its own, so its first run compiles everything. After a change, test what you touched and leave this for the end.
 
 `./b test pkg/fs/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
 
 `./b test pkg/fs/disk` limits the selection by namespace. With `-k`, `--exact` or a function name, Blood selects the tests itself. `./b test pkg/fs/disk --callers` asks Blood for every reaching test, including callers it can omit in local scope. On a shared package this can take minutes.
 
-Use `./b test tools/common --callers --list` to see the selection without running it. Blood shows each test’s depth and why it matched. A direct match has depth zero. `ForcedAll` marks a test included by requesting the full set of callers. Add `--json` for each test’s path and the count omitted.
+Use `./b test tools/source --callers --list` to see the selection without running it. Blood shows each test’s depth and why it matched. A direct match has depth zero. `ForcedAll` marks a test included by requesting the full set of callers. Add `--json` for each test’s path and the count omitted.
 
 A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Blood keeps the verdicts for the path of a checkout, so a new worktree has none. That is why tests run in test folders, see below. What does run in a worktree, such as live tests and builds of apps, is in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for each worktree, and at most 60 GB for all, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Commands that start the compiler there delete the stores of worktrees that are gone.
 
@@ -130,7 +130,7 @@ Main can move on while you work. Don’t rebase and don’t test again for that:
 
 ## Tools of the repository
 
-A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.sh NAME` builds it when this Mac has no program of the same code yet, and runs it. All checkouts with the same cache share the programs, so a test folder that gets the files of another worktree builds none again. `tools/common` has what they share.
+A tool is a package in `tools/`, in Blood, with `main.blood`. `sh scripts/tool.sh NAME` builds it when this Mac has no program of the same code yet, and runs it. All checkouts with the same cache share the programs, so a test folder that gets the files of another worktree builds none again. `tools/common` provides access to files, processes and the environment. Use `tools/source` to read source text and report problems without any system capabilities.
 
 ### A made-up model
 

@@ -64,12 +64,13 @@ For a change to the order of replies, start with the [model tests](../apps/code/
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/protocol/chats` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/protocol/files`, answered in `apps/code/server/file_requests` |
 | What a turn changed on the disk, and undoing it | `apps/code/server/changes`, with the only calls that write into a project in its `files.c`. `apps/code/server/turns/changes.blood` asks it around each turn, and `apps/code/server/file_requests/change_requests.blood` when a window does |
-| The branches of a project, and the worktrees that new chats work in | `apps/code/server/branches` runs git, asked by `apps/code/server/file_requests/git_requests.blood`. `checkout.blood` in `apps/code/protocol/chats` has the words for it, and `apps/code/client/chat/new_chat` the bar where one chooses |
+| The branches of a project, and the worktrees that new chats work in | `apps/code/server/branches` runs git, asked by `apps/code/server/chat_jobs/worker.blood`. `checkout.blood` in `apps/code/protocol/chats` has the words for it, and `apps/code/client/chat/new_chat` the bar where one chooses |
+| Checking custom agents, preparing projects and cleaning up after deleted chats | [state/chat_jobs.blood](../apps/code/server/state/chat_jobs.blood) queues work. The [chat workers](../apps/code/server/chat_jobs/) run it outside the server lock so that a slow fetch or agent check leaves file reads and watches free. |
 | What goes with a deleted chat | `apps/code/server/state/cleanups.blood` waits until its agent is gone and no other chat needs it. `apps/code/server/branches/remove_worktree.blood` deletes the worktree, and `apps/code/server/agent_sessions` what the harness keeps of the conversation |
 | Forks of a chat, going back in it, and turns that run again | `apps/code/server/chats/forks.blood`, and `forks.blood` in `apps/code/protocol/chats` says where one can |
 | What a harness is told and what its words mean, and how it is run | `apps/code/server/harness/claude`, `apps/code/server/harness/codex`, `apps/code/server/harness/opencode` and, for Antigravity, Grok and the Agent Client Protocol, `apps/code/server/harness/acp`, a package for each, with what they share in `apps/code/server/harness/io`. What Codex writes into its answers only for its own app is read in `apps/code/server/harness/codex/directives`. `apps/code/server/harness` chooses between them and is what the rest uses. A turn is in `apps/code/server/turns`: `run.blood` there begins and ends a turn, and `apps/code/server/turns/connection/agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness/discovery`, newer versions of it in `apps/code/server/harness/updater`, and what all of them know together is in `apps/code/server/state` |
 | A control, a color, a font size | [Kit](../pkg/kit/README.md) links each control group with its tests and Pixelbook examples. |
-| Markdown and blocks of code as they are drawn, selected and copied | [Markdown layout](../pkg/markdown/layout/), [drawing](../pkg/markdown/drawing/) and [selection](../pkg/markdown/selection/). `pkg/text` reads the source. |
+| Markdown and blocks of code as they are drawn, selected and copied | [Markdown layout](../pkg/markdown/layout/), [drawing](../pkg/markdown/drawing/) and [selection](../pkg/markdown/selection/). [The parser](../pkg/markdown/parser/) reads the source without loading UI or syntax highlighting. |
 | How a video is shown and controlled, and what plays it | `pkg/video` and its AVFoundation player in `pkg/video/avfoundation` |
 | A chart, a sparkline, or the strip of bars in the frame HUD | `pkg/charts` |
 | The code editor, and its Vim mode | [`editor.State`](../pkg/editor/state.blood), [editing](../pkg/editor/editing/), [search](../pkg/editor/search/), [layout](../pkg/editor/layout/) and [Vim](../pkg/editor/vim/) |
@@ -82,8 +83,9 @@ For a change to the order of replies, start with the [model tests](../apps/code/
 | File names, local links, parent folders and containment without reading the disk | `pkg/fs/paths`. When access depends on where a link points, resolve the real path on disk first. |
 | What Miso Text does when it is asked to quit while it saves | `apps/text/client/window/quitting`, asked by `apps/text/client/window/ending.blood` |
 | Files that only this user can read | `pkg/fs/private` |
-| What the screens of Miso Code draw alike | `apps/code/client/drawing` |
-| The files of a chat, as a tree and as tabs | `apps/code/client/inspector/tabs`. `apps/code/client/inspector/tabs/files/preview.blood` has the preview that can take the place of the source, and `page_preview.blood` beside it that of HTML |
+| Symbols for agents, integrations and work in a chat | `apps/code/client/agent_symbols` |
+| The tabs beside a conversation in Code | [The inspector](../apps/code/client/inspector/tabs/) keeps the order and selection of file, changes, subagent and feature tabs for each chat. [features.blood](../apps/code/client/inspector/features.blood) connects the browser and terminal pages. |
+| File tree and previews in Code | [The files folder](../apps/code/client/inspector/tabs/files/) contains the tree and viewers. `preview.blood` switches between source and preview. `page_preview.blood` handles HTML. |
 | How a transcript looks, and how it is read, selected and scrolled | `apps/code/client/chat/transcript`. It knows no conversation: `apps/code/client/chat/conversation` makes its rows |
 | The window as it was left, from one start to the next | `apps/code/client/window/saved_window/saved_window.blood` says what and when, `SavedTabs` in `apps/code/client/inspector/tabs/saved_tabs.blood` has the tabs, and `apps/code/client/window/saved_window/file` the file |
 | Unsent drafts in Miso Code | `apps/code/client/chat/messages/drafts/save_state.blood` decides when to save. `apps/code/client/chat/messages/saved_drafts/writes.blood` tracks pending writes and `apps/code/client/chat/messages/saved_drafts/disk` stores them. |
@@ -116,7 +118,7 @@ A folder is a package that does one thing. Its name says what, the first line of
 | Kind | What it is | May use, of its app |
 |---|---|---|
 | Words | The IDs, records and service contracts that the two ends share | words |
-| Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/code/client/drawing`. It may have a service of its own with its layers | words, tools |
+| Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/code/client/agent_symbols`. It may have a service of its own with its layers | words, tools |
 | Model | What is known and who may change it. A model can decide a chat transition or simulate a service in memory | words, tools, models |
 | Part | What a person sees and would name, such as `apps/code/client/sidebar` | words, tools, models, parts |
 | Subject | A server job that needs the system, such as watching files or waking a worker | words, tools, models, subjects |
@@ -379,7 +381,7 @@ A folder in a package uses only those after it in this table. `files` are those 
 | `apps/pixelbook` | files, `window`, `page`, `sections`, `parts` |
 | `pkg/charts` | files |
 | `pkg/dev_tools` | files, `window_loop`, `drive`, `bench`, `capture` |
-| `pkg/text` | `markdown`, files, `code` |
+| `pkg/text` | files, `code` |
 | `pkg/diff` | files |
 | `pkg/editor` | `vim`, files |
 | `pkg/markdown` | files |

@@ -6,7 +6,7 @@ Start with the change you want to make. For a list of packages with their own de
 
 | Change | Start here |
 | --- | --- |
-| Read Markdown or highlight source code | [text](text/) parses the source. [markdown](markdown/view.blood) handles [layout](markdown/layout/), [drawing](markdown/drawing/), [selection](markdown/selection/) and [links](markdown/links/). |
+| Read Markdown or highlight source code | [markdown.parser](markdown/parser/) reads a document without a window. [text](text/) highlights its code. [markdown](markdown/view.blood) handles [layout](markdown/layout/), [drawing](markdown/drawing/), [selection](markdown/selection/) and [links](markdown/links/). |
 | Edit a document | Start at [editor.State](editor/state.blood). Follow a command from [input](editor/input.blood) to [editing](editor/editing/) or [search](editor/search/). For a drawn row, see [layout](editor/layout/) and [view](editor/view.blood). [kit.cells](kit/cells/) measures the source lines the editor and diff share. |
 | Mark a changed line | [diff.compare](diff/compare/) finds changes. [editor](editor/changes.blood) puts marks beside lines. [diff](diff/) shows a patch and lets the reader pick lines. |
 | Format a label, count or date | [text.format](text/format/) formats values without loading the Markdown or syntax parsers. |

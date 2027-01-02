@@ -39,6 +39,14 @@ Start with what a person does. In a window, the feature owns what it shows and h
 | Investigate a slowdown | [Frame reports](docs/TOOLS.md#report), [app benchmarks](docs/TOOLS.md#speed-and-size) and [build times](docs/TOOLS.md#build-times) |
 | Upgrade Blood or release an app | [Engine changes](docs/ENGINE.md) and [releases](docs/RELEASES.md) |
 
+## Navigate from VS Code
+
+Open the repository root in VS Code and open a Blood file. Run **Tasks: Run Task** from the Command Palette and type **Blood**. The tasks use the saved files in this checkout.
+
+- **Trace services in this file** lists requirements, candidate providers and installation sites. To narrow the results, select a name such as `Settings.set` in [settings.blood](pkg/settings/settings.blood) and run **Trace selected function or service**. Command-click a source location in the terminal to open it.
+- **Show packages affected by this file** separates production callers from test-only callers.
+- **Explain push tests for this file** shows which tests the hook would choose. **Run ordinary tests in this file** runs the tests in the open file.
+
 ## Before changing a shared API
 
 From this folder, trace a dependency, find the callers that could be affected and see which tests a change selects.
