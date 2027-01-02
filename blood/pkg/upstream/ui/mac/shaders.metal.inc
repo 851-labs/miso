@@ -460,6 +460,18 @@ fragment QuadFOut quad_fs(
         return quad_over(out_col);
     }
 
+    // Stripes (kind 7), fixed to the top left corner: shadow = period, height, slant, start.
+    if (q.kind == 7u) {
+        float2 at = pt - q.rect.xy;
+        float period = max(float(q.shadow.x), 1e-3f);
+        float tall = float(q.shadow.y), slant = float(q.shadow.z);
+        float turn = (at.y + at.x * slant + float(q.shadow.w) - tall * 0.5f) / period;
+        float away = abs(turn - round(turn)) * period - tall * 0.5f;
+        float cov = clamp(0.5f - away / (sqrt(1.0f + slant * slant) * 2.0f * aa), 0.0f, 1.0f) * fill_cov * clip_cov;
+        if (cov <= 0.0005f) discard_fragment();
+        return quad_over(fill * cov);
+    }
+
     // 1. Wallace analytical Gaussian box shadow (exterior only; box covers its own shadow).
     float4 out_col = float4(0.0f);
     float blur = float(q.shadow.x);
