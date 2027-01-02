@@ -1,1 +1,0 @@
-- The plus, minus and arrows in “Source Control”, the arrows over the changes of a file, and the X of the terminal are bolder.

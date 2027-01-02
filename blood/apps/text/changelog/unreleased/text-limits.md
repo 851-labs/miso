@@ -1,1 +1,0 @@
-- Miso Text keeps your edits open and leaves the original file alone if saving would make it too large to reopen or add a null character.

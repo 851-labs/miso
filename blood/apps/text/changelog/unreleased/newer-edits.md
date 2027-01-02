@@ -1,1 +1,0 @@
-- If you type while Miso Text is asking about unsaved changes, it asks again before saving or discarding those new edits.

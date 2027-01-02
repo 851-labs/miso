@@ -1,1 +1,0 @@
-- Removed a half-second delay before the first project search and the first Source Control request.

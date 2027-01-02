@@ -1,1 +1,0 @@
-- A commit no longer leaves out edits that you haven’t saved without a word: “Commit” and “Stage” name such files first, and “Save and Commit” saves them and takes them along. If one can’t be saved, nothing is committed and the message stays.

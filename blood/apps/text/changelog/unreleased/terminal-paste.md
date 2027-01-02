@@ -1,1 +1,0 @@
-- The terminal now warns you when some of what you typed or pasted didn’t reach the program.
