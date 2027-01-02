@@ -21,6 +21,12 @@ For custom menus, start at [MenuState.on](overlays/menus/custom_menu.blood) for 
 
 [Control tests](controls/controls_tests.blood) exercise focus, VoiceOver and movement across controls. For a new control, start with one of its neighbors. Use the same rectangle for input and drawing. Take colors, type, spacing and motion from the kit. Keep per-frame layout free of heap allocations. Add a Pixelbook example that shows its states.
 
+## Tuning a control
+
+Ask the palette for the state you want. A pressed button uses `p.control_fill(.Pressed)`. Its spring comes from `p.motion_token(.Press)`. Tune those values in [control styles](controls/control_style.blood) and [motion](motion.blood). The palette applies the theme and accessibility settings.
+
+When a value changes often, [profile the edit](../../docs/TOOLS.md#profile-an-edit) before changing the API. In Blood 0.0.30 a change to a constant used by the program can force a full pass even if the constant is private. For control fills and motion, keeping the numbers in the function that selects the preset let Blood update one unit. Keep constants where they express a fixed rule or are needed at compile time.
+
 ## Choosing a dependency
 
 Use `kit` for the controls. Use [kit.cells](cells/) for source text geometry and highlighting. Keeping those in a child package lets a window use controls without pulling in the source parser. The upstream engine lives in [ui](../ui/). See [Design](../../docs/DESIGN.md) for the rendering rules and [Structure](../../docs/STRUCTURE.md) for dependencies between folders.
