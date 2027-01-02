@@ -1,0 +1,109 @@
+/// Hold replies from the project in memory so a save and a watch refresh can finish in either order.
+namespace miso_text.client.editor.document
+
+priv fn open_note() -> State needs {
+    miso_text.protocol.project.ProjectReader, miso_text.protocol.project.ProjectWriter,
+    miso_text.protocol.project.Inbox, settings.SettingsWriter
+} {
+    let _ = miso_text.protocol.project.ProjectReader.open("/notes")
+    let _ = miso_text.protocol.project.Inbox.take_messages()
+    let f = State.new("note.txt", false)
+    f.request_read()
+    assert f.receive_reply() is .Read
+    let cmds = ui.Cmds.new<editor.Msg>()
+    let _ = f.text.on(.Text("new "), mut cmds)
+    f
+}
+
+priv fn State.receive_reply(mut f: State) -> FileResult needs {
+    miso_text.protocol.project.ProjectReader, miso_text.protocol.project.ProjectWriter,
+    miso_text.protocol.project.Inbox, settings.SettingsWriter
+} {
+    let replies = miso_text.protocol.project.Inbox.take_messages()
+    assert replies.len() == 1
+    let .Some(id) = replies[0].request_id else { assert false; return .Nothing }
+    assert f.waits_for(id)
+    f.on_response("/notes", id, replies[0].event.clone())
+}
+
+test "a successful save retires an older read but a failed write leaves it available" {
+    for fails_write in [false, true] {
+        let world = miso_text.protocol.project.ProjectState.new("/notes", [("note.txt", .Text("text"))])
+        if fails_write { world.save_error = .Some(.DiskFull) }
+        let disk = std.sync.Mutex.new(move world)
+        let prefs = std.sync.Mutex.new(settings.SettingsWorld.new())
+        provide { miso_text.protocol.project.InMemoryProject(disk), settings.InMemorySettingsFiles(prefs) } {
+            let f = open_note()
+            f.request_read()
+            let delayed = miso_text.protocol.project.Inbox.take_messages()
+            let .Some(id) = delayed[0].request_id else { assert false; return }
+            assert delayed[0].event is .Read { contents, .. } && contents.text == "text"
+            f.save("/notes")
+            let result = f.receive_reply()
+            let accepts = f.waits_for(id)
+            if accepts { assert f.on_response("/notes", id, delayed[0].event.clone()) is .Read }
+            assert f.text.buffer.equals("new text")
+            if fails_write { assert result is .SaveFailed(.Some(.DiskFull)) && accepts && f.is_changed() }
+            else { assert result is .Saved { .. } && !accepts && !f.is_changed() }
+        }
+        let files = std.sync.Mutex.into_inner(move disk)
+        let _ = std.sync.Mutex.into_inner(move prefs)
+        assert files.text("note.txt") == .Some(if fails_write { "text" } else { "new text" })
+    }
+}
+
+test "a watch refresh during a save sees the external edit without losing later typing" {
+    for fails_write in [false, true] {
+        let world = miso_text.protocol.project.ProjectState.new("/notes", [("note.txt", .Text("text"))])
+        if fails_write { world.save_error = .Some(.DiskFull) }
+        let disk = std.sync.Mutex.new(move world)
+        let prefs = std.sync.Mutex.new(settings.SettingsWorld.new())
+        provide { miso_text.protocol.project.InMemoryProject(disk), settings.InMemorySettingsFiles(prefs) } {
+            let f = open_note()
+            f.save("/notes")
+            let saved = miso_text.protocol.project.Inbox.take_messages()
+            let .Some(id) = saved[0].request_id else { assert false; return }
+            let cmds = ui.Cmds.new<editor.Msg>()
+            let _ = f.text.on(.Text("local "), mut cmds)
+            disk.with { mut w => w.write("note.txt", "external") }
+            let _ = miso_text.protocol.project.Inbox.take_messages()
+            f.request_read()
+            f.request_read()
+            assert miso_text.protocol.project.Inbox.take_messages().is_empty()
+            let result = f.on_response("/notes", id, saved[0].event.clone())
+            if fails_write { assert result is .SaveFailed(.Some(.DiskFull)) } else { assert result is .Saved { .. } }
+            assert f.receive_reply() is .Read
+            assert f.disk is .Changed { contents, .. } && contents.text == "external"
+            assert f.is_changed() && f.text.buffer.equals("new local text")
+        }
+        let files = std.sync.Mutex.into_inner(move disk)
+        let _ = std.sync.Mutex.into_inner(move prefs)
+        assert files.text("note.txt") == .Some("external")
+    }
+}
+
+test "a second save keeps only the latest text and waits for its own acknowledgement" {
+    let world = miso_text.protocol.project.ProjectState.new("/notes", [("note.txt", .Text("text"))])
+    let disk = std.sync.Mutex.new(move world)
+    let prefs = std.sync.Mutex.new(settings.SettingsWorld.new())
+    provide { miso_text.protocol.project.InMemoryProject(disk), settings.InMemorySettingsFiles(prefs) } {
+        let f = open_note()
+        f.save("/notes")
+        let first = miso_text.protocol.project.Inbox.take_messages()
+        let .Some(id) = first[0].request_id else { assert false; return }
+        let cmds = ui.Cmds.new<editor.Msg>()
+        for word in ["A ", "B "] {
+            let _ = f.text.on(.Text(word.clone()), mut cmds)
+            f.save("/notes")
+        }
+        assert disk.with({ w => w.text("note.txt") }) == .Some("new text")
+        assert !f.is_saving_current_text()
+        assert f.on_response("/notes", id, first[0].event.clone()) is .Saved { .. }
+        assert !f.waits_for(id) && f.is_saving_current_text() && f.is_changed()
+        assert f.receive_reply() is .Saved { .. }
+        assert !f.is_changed() && !f.has_pending_save()
+    }
+    let files = std.sync.Mutex.into_inner(move disk)
+    let _ = std.sync.Mutex.into_inner(move prefs)
+    assert files.text("note.txt") == .Some("new A B text")
+}
