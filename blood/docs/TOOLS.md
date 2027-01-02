@@ -52,7 +52,9 @@ For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` fi
 
 `./b test pkg/fs/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
 
-`./b test pkg/fs/disk` runs only the tests in that folder, by their namespace. `./b test pkg/fs/disk --callers` adds those of the code that calls it, such as Miso Text, for minutes: Blood does that by itself for code with tests in the same file. With `-k`, `--exact` or the name of a function, `./b test` leaves everything as Blood has it.
+`./b test pkg/fs/disk` limits the selection by namespace. With `-k`, `--exact` or a function name, Blood selects the tests itself. `./b test pkg/fs/disk --callers` asks Blood for every reaching test, including callers it can omit in local scope. On a shared package this can take minutes.
+
+Use `./b test tools/common --callers --list` to see the selection without running it. Blood shows each test’s depth and why it matched. A direct match has depth zero. `ForcedAll` marks a test included by requesting the full set of callers. Add `--json` for each test’s path and the count omitted.
 
 A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Blood keeps the verdicts for the path of a checkout, so a new worktree has none. That is why tests run in test folders, see below. What does run in a worktree, such as live tests and builds of apps, is in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for each worktree, and at most 60 GB for all, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Any command of `./b` there deletes the stores of worktrees that are gone.
 
