@@ -1,0 +1,1 @@
+- In Menus, pressing a key cancels a pending submenu change. Left Arrow keeps Move To highlighted even if the pointer was about to open Other.
