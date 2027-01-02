@@ -1,1 +1,1 @@
-- After reconnecting to OpenCode, a reply no longer fails with “OpenCode doesn’t have your message any more” when OpenCode only can’t answer for a moment.
+- When OpenCode can’t answer for a moment after a reconnection, a reply no longer fails with “OpenCode doesn’t have your message any more”, and a question asked meanwhile still shows.
