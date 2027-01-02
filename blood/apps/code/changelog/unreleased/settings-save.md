@@ -1,1 +1,0 @@
-- If you change several settings quickly and the last change fails to save, Settings keeps the changes that were saved.

@@ -1,1 +1,0 @@
-- What an empty field says, such as “Ask anything…”, is as light as in Messages.

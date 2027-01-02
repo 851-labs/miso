@@ -1,1 +1,0 @@
-- Miso Code resumes interrupted chat cleanup on the next start without launching another Codex process during shutdown.

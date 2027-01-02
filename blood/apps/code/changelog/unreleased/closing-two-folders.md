@@ -1,1 +1,0 @@
-- Fixed: when you closed a folder while one inside it was still closing, the names of their files lay over each other for a moment.

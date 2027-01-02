@@ -1,1 +1,0 @@
-- Saving drafts in different chats at the same time in two windows keeps both drafts.

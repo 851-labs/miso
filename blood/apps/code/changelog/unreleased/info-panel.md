@@ -1,1 +1,0 @@
-- An info panel beside the conversation shows where a chat works, how full its context is, its to-do list, background tasks, changes, outputs and MCP servers. Background tasks no longer show over the message box. Open the panel with the new button in the toolbar or Option-Command-I

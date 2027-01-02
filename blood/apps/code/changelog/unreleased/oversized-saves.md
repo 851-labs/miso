@@ -1,1 +1,0 @@
-- Miso Code keeps the last readable sidebar, agent settings and recovery files when a new save is too large to reopen.

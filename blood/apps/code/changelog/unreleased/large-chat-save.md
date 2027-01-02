@@ -1,1 +1,0 @@
-- If a chat grows too large to reopen, Miso Code keeps its last readable save.

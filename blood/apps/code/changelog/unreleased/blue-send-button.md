@@ -1,1 +1,0 @@
-- The button that sends a message is blue when there is something to send.
