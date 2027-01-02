@@ -1,0 +1,1 @@
+- When you switch branches for a new chat, agents in other chats wait for the switch to finish before starting work in that folder.

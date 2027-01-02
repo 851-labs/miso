@@ -21,10 +21,13 @@ fn ServerState.change_acp_agents(
     mut r: ServerState, client_slot: u64, request_id: core.RequestId, how: miso_code.protocol.chats.AcpAgentChange
 ) -> RequestWake {
     match how {
-        .Save(agent) => r.catalog.added.save(agent)
+        .Save(agent) => {
+            r.catalog.added.save(agent)
+            r.all_chats.confirm_message(client_slot, request_id)
+        }
         .Remove(id) => r.catalog.added.remove(id)
         .Test(agent) => {
-            if !r.catalog.discovered {
+            if !r.catalog.is_discovered() {
                 r.all_chats.send_agent_state(client_slot, request_id, .Failed(STARTING_TEXT))
             } else if r.add_chat_job(client_slot, .TestAgent { request_id, agent: agent.clone() }) {
                 return .ChatJobs
@@ -37,7 +40,7 @@ fn ServerState.change_acp_agents(
     r.catalog.unsaved = true
     r.set_added_agents([])
     // Until the terminal environment is known, set_harnesses takes care of saves the first lookup missed.
-    if r.catalog.discovered && r.chat_jobs.find_added_agents() { .ChatJobsThenDispatch } else { .Dispatch }
+    if r.catalog.is_discovered() && r.chat_jobs.find_added_agents() { .ChatJobsThenDispatch } else { .Dispatch }
 }
 priv const STARTING_TEXT: str = "Miso Code is still looking for your agents. Try again in a moment."
 pub fn added_agents(
@@ -55,38 +58,39 @@ pub fn set_added_programs(
 priv fn ServerState.set_added_agents(
     mut r: ServerState, found: Vec<(miso_code.protocol.chats.AcpAgent, Option<str>)>
 ) {
-    let before = [f.clone() for f in r.catalog.installed if is_added(f.harness)]
-    r.catalog.installed.retain { f => !is_added(f.harness) }
+    let all = r.all_chats.installed_harnesses().to_owned()
+    let before = [f.clone() for f in all if is_added(f.harness)]
+    all.retain { f => !is_added(f.harness) }
     for a in r.catalog.added.agents {
         let program: Option<str> = .None
         for f in before {
             if f.agent is .Some(old) && old.id == a.id && old.program == a.program { program = f.program.clone() }
         }
         for f in found { if f.0 == a { program = f.1.clone() } }
-        r.catalog.installed.push(miso_code.protocol.chats.InstalledHarness {
+        all.push(miso_code.protocol.chats.InstalledHarness {
             harness: .Acp(a.id), program, agent: .Some(a.clone())
         })
     }
-    r.catalog.fill_in_models()
-    r.all_chats.set_harnesses(r.catalog.installed.clone())
+    r.set_harnesses_with_models(move all)
 }
 pub fn send_agent_state(
-    server: std.sync.Mutex<ServerState>, q: ChatJob, request_id: core.RequestId
+    server: std.sync.Mutex<ServerState>, client: JobClient, request_id: core.RequestId
     state: miso_code.protocol.chats.AcpAgentState
 ) needs { Signals } {
     let replied = server.with { mut r =>
         // Another window may have this place by now.
-        if !r.is_connected(q.client_slot, q.client_id) { return false }
-        r.all_chats.send_agent_state(q.client_slot, request_id, state)
+        if !r.is_connected(client.slot, client.id) { return false }
+        r.all_chats.send_agent_state(client.slot, request_id, state)
         true
     }
-    if replied { Signals.notify_client(q.client_slot) }
+    if replied { Signals.notify_client(client.slot) }
 }
 /// What an ACP agent needs to delete its session, if this is one.
-fn HarnessCatalog.acp_agent(
-    catalog: HarnessCatalog, harness: miso_code.protocol.chats.Harness
+fn ServerState.acp_agent(
+    r: ServerState, harness: miso_code.protocol.chats.Harness
 ) -> Option<miso_code.protocol.chats.AcpAgent> {
-    catalog.installed[catalog.installed.find_index({ f => f.harness == harness })?].agent.clone()
+    let installed = r.all_chats.installed_harnesses()
+    installed[installed.find_index({ f => f.harness == harness })?].agent.clone()
 }
 /// A session said which models there are.
 fn ServerState.note_models(
@@ -95,16 +99,36 @@ fn ServerState.note_models(
     let .Acp(id) = harness else { return }
     if !r.catalog.added.set_models(id, list) { return }
     r.catalog.unsaved = true
-    r.catalog.fill_in_models()
-    r.all_chats.set_harnesses(r.catalog.installed.clone())
+    r.set_harnesses_with_models(r.all_chats.installed_harnesses().to_owned())
 }
-/// What is known of the models of these agents.
-fn HarnessCatalog.fill_in_models(mut catalog: HarnessCatalog) {
-    for i in 0..catalog.installed.len() {
-        let .Acp(id) = catalog.installed[i].harness else { continue }
-        let list = catalog.added.models_of(id) ?? continue
-        catalog.installed[i].models = list.models
-        catalog.installed[i].default_model = list.default_model
-        catalog.installed[i].has_model_list = true
+/// Takes over the list, with what is known of the models of the agents in it.
+fn ServerState.set_harnesses_with_models(
+    mut r: ServerState, move all: Vec<miso_code.protocol.chats.InstalledHarness>
+) {
+    let all = move all
+    for f in mut all {
+        let .Acp(id) = f.harness else { continue }
+        let list = r.catalog.added.models_of(id) ?? continue
+        f.models = .Some(move list.models)
+        f.default_model = list.default_model
     }
+    r.all_chats.set_harnesses(move all)
+}
+
+test "a saved agent has its models before its program is found, and a new report replaces them" {
+    let r = ServerState {}
+    let agent = miso_code.protocol.chats.AcpAgent { id: .{ number: 100 }, title: "Example", program: "example" }
+    let saved = miso_code.server.harness.io.StoredAcpAgents { agents: [agent.clone()] }
+    let model = miso_code.protocol.chats.Model { id: "m", name: "Model", efforts: ["high"] }
+    assert saved.set_models(agent.id, .{ models: [model.clone()], default_model: model })
+    r.load_acp_agents(move saved)
+    r.set_added_agents([])
+    assert r.all_chats.installed_harnesses()[0].program is .None
+    assert r.all_chats.installed_harnesses()[0].efforts("m") == ["high"]
+    r.set_added_agents([(agent.clone(), .Some("/bin/example"))])
+    assert r.all_chats.installed_harnesses()[0].default_model_name() == .Some("Model")
+    assert r.all_chats.installed_harnesses()[0].efforts("") == ["high"]
+    r.note_models(.Acp(agent.id), .{ models: [.{ id: "next", name: "Next" }] })
+    let reported = r.all_chats.installed_harnesses()[0].clone()
+    assert reported.find_model("m") is .None && reported.find_model("next") is .Some(_)
 }
