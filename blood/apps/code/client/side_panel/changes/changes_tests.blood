@@ -79,9 +79,10 @@ test "while another turn loads the previous turn's files cannot open under its t
     }
     let _ = std.sync.Mutex.into_inner(move server)
 }
-struct Page { s: State }
+struct Page { s: State, is_hidden: bool = false }
 impl ui.App<Msg> for Page {
     fn draw(a: Page, mut v: ui.View<Msg>) {
+        if a.is_hidden { return }
         let p = kit.palette_of(v.look())
         a.s.draw_page(600.0, 400.0, 40.0, 0.0, p, mut v)
     }
@@ -113,22 +114,60 @@ test "the lines keep the keyboard while another turn loads" {
     }
     let _ = std.sync.Mutex.into_inner(move server)
 }
-test "lines that arrive after their stand-in got the keyboard know that they have it" {
+/// Selects all of the lines, and says whether they look as if they have the keyboard.
+priv fn has_active_selection(mut d: kit.testing.TestWindow<Page, Msg>) -> bool {
+    d.send_msg(.PageDiff(.SelectAll))
+    d.redraw()
+    let p = kit.palette_of(d.scene.slab.v.look())
+    assert p.is_key && p.text_selection != p.text_selection_inactive
+    let fills = [m.mark.fill for m in d.scene.slab.v.decl.paints]
+    let is_active = fills.any({ fill => fill == p.text_selection })
+    assert is_active != fills.any({ fill => fill == p.text_selection_inactive })
+    is_active
+}
+test "lines that arrive after their stand-in got the keyboard look as if they have it" {
     let server = empty_server()
     provide { miso_code.simulation.SimulatedChats(server) } {
         let (s, c) = (State.new(), two_turns())
         s.update_page(c)
         let d = kit.testing.TestWindow.open(600.0, 400.0, Page { s: move s }, kit.testing.FRAME_120HZ_NS)
-        assert d.tab_to("Changes") && d.page.s.page.has_focus
+        assert d.tab_to("Changes")
         d.page.s.on_change_answer(page_request(d.page.s), patch("a.txt"))
         d.redraw()
-        assert d.page.s.page.patch.visible() is .Some(p) && p.lines.is_focused()
+        assert has_active_selection(mut d)
         d.page.s.show_turn(c.id, "t2")
         d.page.s.update_page(c)
         d.redraw()
         d.page.s.on_change_answer(page_request(d.page.s), patch("b.txt"))
         d.redraw()
-        assert d.page.s.page.patch.visible() is .Some(p) && p.lines.is_focused()
+        assert has_active_selection(mut d)
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "lines don’t look as if they have the keyboard after the page was hidden while it had it" {
+    let server = empty_server()
+    provide { miso_code.simulation.SimulatedChats(server) } {
+        for loads_while_hidden in [false, true] {
+            let (s, c) = (State.new(), two_turns())
+            s.show_turn(c.id, "t1")
+            s.update_page(c)
+            s.on_change_answer(page_request(s), patch("a.txt"))
+            let d = kit.testing.TestWindow.open(600.0, 400.0, Page { s: move s }, kit.testing.FRAME_120HZ_NS)
+            d.click_at(300.0, 300.0)
+            assert has_active_selection(mut d)
+            d.page.is_hidden = true
+            d.redraw()
+            if loads_while_hidden {
+                d.page.s.show_turn(c.id, "t2")
+                d.page.s.update_page(c)
+                d.page.s.on_change_answer(page_request(d.page.s), patch("b.txt"))
+            }
+            d.page.is_hidden = false
+            d.redraw()
+            assert d.scene.focused().is_none() && !has_active_selection(mut d)
+            d.click_at(300.0, 300.0)
+            assert has_active_selection(mut d)
+        }
     }
     let _ = std.sync.Mutex.into_inner(move server)
 }
@@ -230,6 +269,24 @@ test "a failed refresh drops the files and asks again with Try Again or when the
     }
     let _ = std.sync.Mutex.into_inner(move server)
 }
+priv fn preview_request(s: State) -> core.RequestId {
+    waited_for(if s.undo.preview is .Some(preview) { .Some(preview.request_id) } else { .None })
+}
+/// What the dialog over the window says, or nothing.
+priv fn undo_title(s: State) -> str {
+    if s.undo.modal.is_open() { s.undo.prompts[0].dialog().title } else { "" }
+}
+priv fn skipped_file(path: str) -> miso_code.protocol.chats.SkippedFile {
+    miso_code.protocol.chats.SkippedFile { path: path.clone(), reason: "It was changed after the turn." }
+}
+/// Asks about a turn of chat `a`, confirms it, and says which request does it.
+priv fn confirm(mut s: State, turn: str, is_redo: bool, mut cmds: ui.Cmds<Msg>) -> core.RequestId
+    needs { miso_code.protocol.chats.ChatService } {
+    s.ask_undo(miso_code.protocol.chats.ChangeSelection { chat: .new("a"), turn: turn.clone() }, is_redo)
+    s.on_change_answer(preview_request(s), .Undone { done: ["$turn.txt"], skipped: [skipped_file("known.txt")] })
+    let _ = s.on(.UndoDialog(.Close(.Confirm)), mut cmds)
+    s.undo.running[s.undo.running.len() - 1].request_id
+}
 test "the question opens with the answer to the last request, and the page keeps its own" {
     let server = empty_server()
     provide { miso_code.simulation.SimulatedChats(server) } {
@@ -237,16 +294,17 @@ test "the question opens with the answer to the last request, and the page keeps
         s.show_turn(c.id, "t1")
         s.update_page(c)
         let _ = s.on(.Page(.Undo), mut cmds)
-        let first = waited_for(s.undo.check_request_id)
+        let first = preview_request(s)
         s.ask_undo(miso_code.protocol.chats.ChangeSelection { chat: c.id.clone(), turn: "t2" }, true)
         s.on_change_answer(first, .Undone { done: ["a.txt"], skipped: [] })
         assert !s.is_undo_dialog_open()
-        let second = waited_for(s.undo.check_request_id)
+        let second = preview_request(s)
         assert second != first
         s.on_change_answer(second, .Undone { done: ["b.txt"], skipped: [] })
-        assert s.is_undo_dialog_open() && s.undo.dialog.title == "Redo the changes in 1 file?"
+        assert s.is_undo_dialog_open() && undo_title(s) == "Redo the changes in 1 file?"
         s.on_change_answer(page_request(s), patch("a.txt"))
-        assert s.page_files() == ["a.txt"] && s.undo.dialog.selection.turn == "t2"
+        assert s.page_files() == ["a.txt"]
+        assert s.undo.prompts[0] is .Confirm { target, .. } && target.selection.turn == "t2"
     }
     let _ = std.sync.Mutex.into_inner(move server)
 }
@@ -267,7 +325,7 @@ test "Undo becomes Redo only when every file of the selected turn was undone" {
         s.update_page(c)
         assert s.page.action == .Some(.Redo)
         let _ = s.on(.Page(.Undo), mut cmds)
-        assert s.undo.dialog.is_redo && s.undo.dialog.selection.turn == "t1"
+        assert s.undo.preview is .Some(asked) && asked.target.is_redo && asked.target.selection.turn == "t1"
         let entries = std.mem.replace(mut c.entries, [])
         c.prefix.first = 1
         c.revision += 1
@@ -281,6 +339,59 @@ test "Undo becomes Redo only when every file of the selected turn was undone" {
         s.show_turn(c.id, "")
         s.update_page(c)
         assert s.page.action is .None && s.page.patch is .Empty("")
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "an undo that fails late says so about itself, and not in place of a newer question" {
+    let server = empty_server()
+    provide { miso_code.simulation.SimulatedChats(server) } {
+        let (s, cmds) = (State.new(), ui.Cmds.new<Msg>())
+        let undo = confirm(mut s, "t1", false, mut cmds)
+        s.ask_undo(miso_code.protocol.chats.ChangeSelection { chat: .new("a"), turn: "t2" }, true)
+        s.on_change_answer(preview_request(s), .Undone { done: ["b.txt"], skipped: [] })
+        s.on_change_answer(undo, .Failed("The folder is gone."))
+        assert undo_title(s) == "Redo the changes in 1 file?"
+        let _ = s.on(.UndoDialog(.Close(.Confirm)), mut cmds)
+        assert s.undo.running.len() == 1 && s.undo.running[0].target.selection.turn == "t2"
+        assert undo_title(s) == "Miso Code couldn’t undo this"
+        // Its OK does nothing more.
+        let _ = s.on(.UndoDialog(.Close(.Confirm)), mut cmds)
+        assert !s.is_undo_dialog_open() && s.undo.running.len() == 1
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "a question whose answer comes after that of an older undo waits behind it" {
+    let server = empty_server()
+    provide { miso_code.simulation.SimulatedChats(server) } {
+        let (s, cmds) = (State.new(), ui.Cmds.new<Msg>())
+        let undo = confirm(mut s, "t1", false, mut cmds)
+        s.ask_undo(miso_code.protocol.chats.ChangeSelection { chat: .new("a"), turn: "t2" }, true)
+        let preview = preview_request(s)
+        s.on_change_answer(undo, .Undone { done: [], skipped: [skipped_file("known.txt"), skipped_file("new.txt")] })
+        assert undo_title(s) == "1 file stayed as before"
+        assert s.undo.prompts[0] is .Notice { skipped, .. } && skipped[0].path == "new.txt"
+        s.on_change_answer(preview, .Undone { done: ["b.txt"], skipped: [] })
+        assert undo_title(s) == "1 file stayed as before"
+        let _ = s.on(.UndoDialog(.Close(.Cancel)), mut cmds)
+        assert undo_title(s) == "Redo the changes in 1 file?"
+        let _ = s.on(.UndoDialog(.Close(.Cancel)), mut cmds)
+        assert !s.is_undo_dialog_open() && s.undo.running.is_empty()
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "two undos on the way each get their own answer" {
+    let server = empty_server()
+    provide { miso_code.simulation.SimulatedChats(server) } {
+        let (s, cmds) = (State.new(), ui.Cmds.new<Msg>())
+        let first = confirm(mut s, "t1", false, mut cmds)
+        let second = confirm(mut s, "t2", true, mut cmds)
+        s.on_change_answer(second, .Undone { done: ["t2.txt"], skipped: [skipped_file("known.txt")] })
+        assert !s.is_undo_dialog_open()
+        s.on_change_answer(first, .Failed("The folder is gone."))
+        assert undo_title(s) == "Miso Code couldn’t undo this"
+        // A repeated answer is for nobody.
+        s.on_change_answer(first, .Failed("The folder is gone."))
+        assert s.undo.prompts.len() == 1
     }
     let _ = std.sync.Mutex.into_inner(move server)
 }

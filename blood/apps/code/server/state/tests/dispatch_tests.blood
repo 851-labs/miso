@@ -13,10 +13,10 @@ test "dispatch counts new work once, including checkouts while turns wait for di
     let before = r.schedule_jobs()
     assert before.turns == 0 && before.chat_jobs == 1 && before.client_slots == [4]
     assert r.turns.waiting.len() == 1 && r.jobs.ready.is_empty()
-    r.catalog.discovered = true
+    r.catalog.env = .Some([])
     let after = r.schedule_jobs()
     assert after.turns == 1 && after.chat_jobs == 0
-    assert r.jobs.ready.len() == 1 && r.jobs.ready[0].request.text == "First"
+    assert r.jobs.ready.len() == 1 && r.jobs.ready[0].launch.request.text == "First"
     let again = r.schedule_jobs()
     assert again.turns == 0 && again.chat_jobs == 0 && r.chat_jobs.pending.len() == 1
 }
@@ -26,13 +26,29 @@ test "Stop drops a fresh turn that waits for discovery" {
     let how = miso_code.protocol.chats.NewChat { harness: .Claude, folder: "/w", text: "First" }
     r.all_chats.start_new_chat(0, .new(1), how, 10)
     assert r.schedule_jobs().turns == 0 && r.turns.waiting.len() == 1
-    let chat = r.turns.waiting[0].0.clone()
-    let turn = r.turns.waiting[0].1.turn_id.clone()
+    let chat = miso_code.protocol.chats.ChatId.new(r.turns.waiting[0].launch.chat)
+    let turn = r.turns.waiting[0].turn_id.clone()
     assert r.all_chats.process(chat, turn) is .Some(_)
     r.all_chats.handle_request(0, .{ request_id: .new(2), body: .Stop(chat.clone()) }, 11)
-    r.catalog.discovered = true
+    r.catalog.env = .Some([])
     assert r.schedule_jobs().turns == 0 && r.turns.is_idle()
     assert r.all_chats.process(chat, turn) is .None
+}
+
+test "Stop leaves the waiting turn of another chat, which starts once" {
+    let r = ServerState {}
+    for text in ["First", "Second"] {
+        let how = miso_code.protocol.chats.NewChat { harness: .Claude, folder: "/w", text: text.clone() }
+        r.all_chats.start_new_chat(0, .new(1), how, 10)
+    }
+    assert r.schedule_jobs().turns == 0 && r.turns.waiting.len() == 2
+    let (stopped, kept) = (r.turns.waiting[0].launch.chat.clone(), r.turns.waiting[1].launch.chat.clone())
+    r.all_chats.handle_request(0, .{ request_id: .new(2), body: .Stop(.new(stopped)) }, 11)
+    assert r.schedule_jobs().turns == 0 && [turn.launch.chat.clone() for turn in r.turns.waiting] == [kept.clone()]
+    r.catalog.env = .Some([])
+    assert r.schedule_jobs().turns == 1 && r.jobs.ready.len() == 1 && r.turns.running.len() == 1
+    assert r.jobs.ready[0].launch.chat == kept && r.jobs.ready[0].launch.request.text == "Second"
+    assert r.turns.running[0].chat.text == kept
 }
 
 test "a resumed turn waits for the previous program and keeps its place even after Stop" {
@@ -63,7 +79,7 @@ test "a resumed turn waits for the previous program and keeps its place even aft
 }
 
 test "an open agent takes the person's turn once, without waking another worker" {
-    let r = ServerState { catalog: .{ discovered: true } }
+    let r = ServerState { catalog: .{ env: .Some([]) } }
     let how = miso_code.protocol.chats.NewChat { harness: .Claude, folder: "/w", text: "Use the open agent" }
     r.all_chats.start_new_chat(0, .new(1), how, 10)
     let id = r.all_chats.chats()[0].id.clone()
@@ -75,14 +91,14 @@ test "an open agent takes the person's turn once, without waking another worker"
     let key = open_agent_key("agent", id.text)
     provide { std.sys.Clock.Test, RecordedSignals(std.sync.Shared.new_mutex<Vec<u64>>([])) } {
         assert begin_own_turn(server, key, .Claude, "Background work finished") is .None
-        assert next_step(server, key) is .Run(turn) && turn.request.text == how.text
+        assert next_step(server, key) is .Run(turn) && turn.launch.request.text == how.text
         assert open_agent_count(server) == 0
         assert close_agent(server, key) is .None
     }
 }
 
 test "a prepared agent that exits before taking its turn gives it back under its original key" {
-    let r = ServerState { catalog: .{ discovered: true } }
+    let r = ServerState { catalog: .{ env: .Some([]) } }
     r.add_open_agent("agent", .Claude, .new(NEW_CHAT), "/w", 0)
     let how = miso_code.protocol.chats.NewChat { harness: .Claude, folder: "/w", text: "First" }
     r.all_chats.start_new_chat(0, .new(1), how, 10)
@@ -92,20 +108,23 @@ test "a prepared agent that exits before taking its turn gives it back under its
     defer close(move server)
     let key = open_agent_key("agent", NEW_CHAT)
     provide { std.sys.Clock.Test, RecordedSignals(std.sync.Shared.new_mutex<Vec<u64>>([])) } {
-        assert close_agent(server, key) is .Some(turn) && turn.chat == id.text && turn.request.text == how.text
+        assert close_agent(server, key) is .Some(turn) && turn.launch.chat == id.text
+            && turn.launch.request.text == how.text
         assert close_agent(server, key) is .None && take_agent_job(server) is .None
     }
 }
 
 test "a worker follows existing programs before user turns and prepares agents last" {
     let jobs = AgentJobs {}
-    jobs.prepare.push(TurnJob {
-        run_id: 0, chat: NEW_CHAT, turn_id: "", program: "/codex", env: []
+    jobs.prepare.push(AgentLaunch {
+        chat: NEW_CHAT, program: "/codex"
         request: miso_code.server.harness.io.TurnRequest { harness: .Codex, folder: "/f", text: "" }
     })
     jobs.ready.push(TurnJob {
-        run_id: 4, chat: "c", turn_id: "t", program: "/codex", env: []
-        request: miso_code.server.harness.io.TurnRequest { harness: .Codex, folder: "/f", text: "Go" }
+        run_id: 4, turn_id: "t", launch: AgentLaunch {
+            chat: "c", program: "/codex"
+            request: miso_code.server.harness.io.TurnRequest { harness: .Codex, folder: "/f", text: "Go" }
+        }
     })
     jobs.follow.push(FollowJob {
         chat: .new("b"), harness: .Codex, folder: "/w", process: .{ process_name: "worker", bytes_read: 0 }

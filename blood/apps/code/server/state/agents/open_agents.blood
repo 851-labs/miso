@@ -24,6 +24,8 @@ struct OpenAgent {
     /// When its last turn or its work in the background ended.
     idle_since_ms: u64
     has_worked_in_background: bool = false
+    /// It began by itself during a branch switch. It stays until it gets its turn.
+    has_held_back_turn: bool = false
     phase: OpenAgentPhase = .Waiting
 }
 fn OpenAgent.policy(agent: OpenAgent) -> miso_code.server.harness.io.ProcessPolicy {
@@ -46,7 +48,7 @@ pub struct FollowJob {
 pub enum AgentJob {
     Turn(TurnJob), Follow(FollowJob)
     /// Its program only starts. The turn itself comes later.
-    Prepare(TurnJob)
+    Prepare(AgentLaunch)
 }
 
 /// What the open agent of a chat is called here. One process may have several chats.
@@ -56,11 +58,11 @@ priv fn ServerState.open_agent_index(r: ServerState, key: str) -> Option<u64> {
 }
 /// The next turn of the chat goes to its open agent. Gives it back if there is none.
 fn ServerState.hand_to_open_agent(mut r: ServerState, move turn: TurnJob) -> Option<TurnJob> {
-    let i = match r.open_agents.find_index({ a => a.chat.text == turn.chat && a.phase is .Waiting }) {
+    let i = match r.open_agents.find_index({ a => a.chat.text == turn.launch.chat && a.phase is .Waiting }) {
         .Some(i) => i
         .None => {
             let i = r.prepared_agent_for(turn) ?? return .Some(move turn)
-            r.open_agents[i].chat = .new(turn.chat)
+            r.open_agents[i].chat = .new(turn.launch.chat)
             i
         }
     }
@@ -111,7 +113,8 @@ pub fn next_step(server: std.sync.Mutex<ServerState>, key: str) -> OpenAgentStep
         let chat = r.open_agents[i].chat.clone()
         let is_deleted = chat.text != NEW_CHAT && r.all_chats.folder(chat) is .None
         let is_busy = r.all_chats.has_background_tasks(r.open_agents[i].chat)
-        if !is_deleted && (is_busy || !r.is_idle_agent_done(i, now_ms)) { return .Wait }
+        let has_work = is_busy || r.open_agents[i].has_held_back_turn
+        if !is_deleted && (has_work || !r.is_idle_agent_done(i, now_ms)) { return .Wait }
         r.open_agents[i].phase = .Ending
         .End { is_deleted }
     }
@@ -185,7 +188,7 @@ pub fn apply_subagent_events(
 pub fn running_subagents(
     server: std.sync.Mutex<ServerState>, chat: miso_code.protocol.chats.ChatId
 ) -> Vec<(str, str)> { server.with { r => r.all_chats.running_subagents(chat) } }
-/// The agent began by itself. Gives its turn, or nothing if the person was quicker: then it is part of theirs.
+/// The agent began by itself. Its output is read again if the folder is busy or the person was quicker.
 pub fn begin_own_turn(
     server: std.sync.Mutex<ServerState>, key: str, harness: miso_code.protocol.chats.Harness, reason: str
 ) -> Option<TurnJob> needs { std.sys.Clock, Signals } {
@@ -193,15 +196,20 @@ pub fn begin_own_turn(
     let turn = server.with { mut r =>
         let i = r.open_agent_index(key) ?? return .None
         if !(r.open_agents[i].phase is .Waiting) { return .None }
+        if r.turns.is_switching_branch(r.open_agents[i].folder) {
+            r.open_agents[i].has_held_back_turn = true
+            return .None
+        }
         let turn_id = r.all_chats.begin_own_turn(r.open_agents[i].chat, reason, now) ?? return .None
         let agent = r.open_agents.try_remove(i) ?? return .None
         let run_id = r.turns.next_run_id()
         let turn = TurnJob {
-            run_id, chat: agent.chat.text.clone(), turn_id: turn_id.clone(), program: ""
-            env: r.catalog.env.clone()
-            request: miso_code.server.harness.io.TurnRequest {
-                harness, folder: agent.folder.clone(), text: "", is_own_turn: true
-                session_position: r.all_chats.session_start(agent.chat).position()
+            run_id, turn_id: turn_id.clone(), launch: AgentLaunch {
+                chat: agent.chat.text.clone(), env: r.catalog.launch_env()
+                request: miso_code.server.harness.io.TurnRequest {
+                    harness, folder: agent.folder.clone(), text: "", is_own_turn: true
+                    session_position: r.all_chats.session_start(agent.chat).position()
+                }
             }
         }
         r.add_running_turn(turn, false)

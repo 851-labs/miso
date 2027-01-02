@@ -107,3 +107,140 @@ test "a second save keeps only the latest text and waits for its own acknowledge
     let _ = std.sync.Mutex.into_inner(move prefs)
     assert files.text("note.txt") == .Some("new A B text")
 }
+
+test "an older read that answers before the save leaves only the save to wait for" {
+    for fails_write in [false, true] {
+        let world = miso_text.protocol.project.ProjectState.new("/notes", [("note.txt", .Text("text"))])
+        if fails_write { world.save_error = .Some(.DiskFull) }
+        let disk = std.sync.Mutex.new(move world)
+        let prefs = std.sync.Mutex.new(settings.SettingsWorld.new())
+        provide { miso_text.protocol.project.InMemoryProject(disk), settings.InMemorySettingsFiles(prefs) } {
+            let f = open_note()
+            f.request_read()
+            let read = miso_text.protocol.project.Inbox.take_messages()
+            f.save("/notes")
+            let saved = miso_text.protocol.project.Inbox.take_messages()
+            let .Some(read_id) = read[0].request_id else { assert false; return }
+            let .Some(save_id) = saved[0].request_id else { assert false; return }
+            assert f.waits_for(read_id) && f.waits_for(save_id)
+            assert f.on_response("/notes", read_id, read[0].event.clone()) is .Read
+            assert !f.waits_for(read_id) && f.waits_for(save_id) && f.text.buffer.equals("new text")
+            let _ = f.on_response("/notes", save_id, saved[0].event.clone())
+            assert !f.waits_for(save_id) && f.request is .Idle && f.is_changed() == fails_write
+        }
+        let _ = std.sync.Mutex.into_inner(move disk)
+        let _ = std.sync.Mutex.into_inner(move prefs)
+    }
+}
+
+test "a refresh that waits for a save goes on waiting for the one after it" {
+    let world = miso_text.protocol.project.ProjectState.new("/notes", [("note.txt", .Text("text"))])
+    let disk = std.sync.Mutex.new(move world)
+    let prefs = std.sync.Mutex.new(settings.SettingsWorld.new())
+    provide { miso_text.protocol.project.InMemoryProject(disk), settings.InMemorySettingsFiles(prefs) } {
+        let f = open_note()
+        f.save("/notes")
+        let first = miso_text.protocol.project.Inbox.take_messages()
+        let .Some(id) = first[0].request_id else { assert false; return }
+        f.request_read()
+        let cmds = ui.Cmds.new<editor.Msg>()
+        let _ = f.text.on(.Text("local "), mut cmds)
+        f.save("/notes")
+        assert f.on_response("/notes", id, first[0].event.clone()) is .Saved { .. }
+        // Only the second save is on its way, and the read comes after that.
+        assert f.receive_reply() is .Saved { .. }
+        assert f.receive_reply() is .Read
+        assert f.request is .Idle && f.disk is .Unchanged && !f.is_changed()
+    }
+    let files = std.sync.Mutex.into_inner(move disk)
+    let _ = std.sync.Mutex.into_inner(move prefs)
+    assert files.text("note.txt") == .Some("new local text")
+}
+
+test "an older read goes on beside Save a Copy until there is a copy" {
+    for fails_write in [false, true] {
+        let world = miso_text.protocol.project.ProjectState.new("/notes", [("note.txt", .Text("text"))])
+        if fails_write { world.save_error = .Some(.DiskFull) }
+        let disk = std.sync.Mutex.new(move world)
+        let prefs = std.sync.Mutex.new(settings.SettingsWorld.new())
+        provide { miso_text.protocol.project.InMemoryProject(disk), settings.InMemorySettingsFiles(prefs) } {
+            let f = open_note()
+            f.request_read()
+            let delayed = miso_text.protocol.project.Inbox.take_messages()
+            let .Some(older) = delayed[0].request_id else { assert false; return }
+            f.save_copy("/notes", 1)
+            let _ = f.receive_reply()
+            // Without a copy the older read is still about this file.
+            assert f.waits_for(older) == fails_write
+        }
+        let _ = std.sync.Mutex.into_inner(move disk)
+        let _ = std.sync.Mutex.into_inner(move prefs)
+    }
+}
+
+test "a refresh during Save a Copy reads the original again only if there is no copy" {
+    for fails_write in [false, true] {
+        let world = miso_text.protocol.project.ProjectState.new("/notes", [("note.txt", .Text("text"))])
+        if fails_write { world.save_error = .Some(.DiskFull) }
+        let disk = std.sync.Mutex.new(move world)
+        let prefs = std.sync.Mutex.new(settings.SettingsWorld.new())
+        provide { miso_text.protocol.project.InMemoryProject(disk), settings.InMemorySettingsFiles(prefs) } {
+            let f = open_note()
+            f.save_copy("/notes", 1)
+            f.request_read()
+            let result = f.receive_reply()
+            if fails_write {
+                assert result is .SaveFailed(.Some(.DiskFull)) && f.path == "note.txt" && f.request is .Reading(_)
+                assert f.text.options.name == "note.txt"
+            } else {
+                assert result is .Saved { old_path: .Some("note.txt") } && f.path == "note copy.txt"
+                assert f.name() == "note copy.txt" && f.text.options.name == "note copy.txt"
+                // The edits can still be undone.
+                let cmds = ui.Cmds.new<editor.Msg>()
+                let _ = f.text.on(.Key(.Char { ch: 'z' }, ui.Mods { cmd: true }), mut cmds)
+                assert f.text.buffer.equals("text") && f.is_changed()
+                assert f.request is .Idle
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move disk)
+        let _ = std.sync.Mutex.into_inner(move prefs)
+    }
+}
+
+test "a save of settings that fails keeps the edits, and the next one is sent" {
+    for (error, text_on_disk, reason) in [
+        (Option<settings.FileError>.None, "{}\n", Option<miso_text.protocol.project.FileError>.None)
+        (.Some(.CannotSave), "", .Some(.Other))
+    ] {
+        let disk = std.sync.Mutex.new(miso_text.protocol.project.ProjectState.new("/notes", []))
+        let prefs = std.sync.Mutex.new(settings.SettingsWorld.new())
+        provide { miso_text.protocol.project.InMemoryProject(disk), settings.InMemorySettingsFiles(prefs) } {
+            let f = State.new(settings_path(.User), false)
+            assert f.set_settings_text("")
+            let cmds = ui.Cmds.new<editor.Msg>()
+            let _ = f.text.on(.Text("{ }"), mut cmds)
+            prefs.with { mut w =>
+                w.error = error
+                w.edit(.User, text_on_disk)
+            }
+            f.save("/notes")
+            let failed = settings.SettingsFeed.take_updates()
+            // One about another save changes nothing.
+            let other = settings.Update { request_id: .Some(.new(99)), ..failed[0].clone() }
+            assert f.on_settings_message("/notes", other) is .None && f.has_pending_save()
+            assert f.on_settings_message("/notes", failed[0]) is .Some(.SaveFailed(why)) && why == reason
+            assert f.request is .Idle && f.is_changed() && f.text.buffer.equals("{ }")
+            prefs.with { mut w =>
+                w.error = .None
+                w.edit(.User, "")
+            }
+            f.save("/notes")
+            let saved = settings.SettingsFeed.take_updates()
+            assert f.on_settings_message("/notes", saved[0]) is .Some(.Saved { .. })
+            assert f.request is .Idle && !f.is_changed()
+        }
+        let _ = std.sync.Mutex.into_inner(move disk)
+        let files = std.sync.Mutex.into_inner(move prefs)
+        assert files.text(.User) == "{ }"
+    }
+}

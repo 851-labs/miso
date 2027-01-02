@@ -1,0 +1,1 @@
+- Answers you pick but don’t send stay with their question. They no longer show up in another chat that asks the same thing.

@@ -23,23 +23,23 @@ struct FileOperations {
     clipboard: FileClipboard = FileClipboard {}
     /// The operation on a file or folder that runs, and what waits for its end.
     running: Option<RunningOperation> = .None
-    deferred: DeferredFileWork = DeferredFileWork {}
     /// The operations that can be undone, the last one last.
     undo_stack: Vec<UndoStep> = []
 }
 /// The request whose reply releases the deferred work.
 struct RunningOperation {
-    request_id: core.RequestId, operation: FileOperation
+    request_id: core.RequestId, operation: FileOperation, deferred: DeferredFileWork = DeferredFileWork {}
 }
 /// What can be undone. The request id of its operation tells it from others, as more can be done while an Undo waits.
-/// Those with one `group` are undone together. 0 is none.
-struct UndoStep { request_id: core.RequestId, change: UndoableChange, group: u64 = 0 }
+struct UndoStep { request_id: core.RequestId, change: UndoableChange }
 enum UndoableChange {
     Renamed { from: str, to: str }
     /// The file or the copy, or the first folder that was made for it.
-    Created(str)
+    /// Copies with one `group` are undone together. 0 is none.
+    Created { path: str, group: u64 = 0 }
     Trashed(str)
 }
+priv fn UndoableChange.group(c: UndoableChange) -> u64 { if c is .Created { group, .. } { group } else { 0 } }
 
 /// Whether the tab of this path may close with it, so typing there is off: a file that is being moved to the Trash, and
 /// an old tab at a path that something else gets.
@@ -60,7 +60,7 @@ fn State.will_close_tab(s: State, f: editor.document.State) -> bool {
     s.leave_prompt.pending is .Some(l) && l.target is .Trash {
         path: top, ..
     } && miso_text.protocol.project.is_in(path, top)
-        && s.project.operations.deferred.messages.any({ m => m is .SaveAnswer(.Discard, _) })
+        && s.project.operations.running is .Some(d) && d.deferred.messages.any({ m => m is .SaveAnswer(.Discard, _) })
 }
 /// The parts of the window that have their own keys.
 fn State.key_contexts(s: State) -> Vec<str> {
@@ -183,7 +183,7 @@ fn State.create(
 fn State.trash(mut s: State, path: str, undo_of: Option<core.RequestId>) needs { miso_text.protocol.project.Trash } {
     if s.project.operations.running is .Some(_) {
         // It waited for a save, and something else began meanwhile.
-        s.project.operations.deferred.messages.push(Msg.for_path(path, .Trash { undo_of }))
+        s.project.operations.defer_message(Msg.for_path(path, .Trash { undo_of }))
         return
     }
     let request_id = miso_text.protocol.project.Trash.trash(s.project.root, path)
@@ -213,7 +213,7 @@ fn State.undo_file_operation(mut s: State, mut cmds: ui.Cmds<Msg>) needs {
             )
         }
         // It may have been written since, so it isn't removed for good.
-        .Created(path) => s.leave(.Trash { path: path.clone(), undo_of: .Some(last.request_id) }, mut cmds)
+        .Created { path, .. } => s.leave(.Trash { path: path.clone(), undo_of: .Some(last.request_id) }, mut cmds)
         .Trashed(path) => {
             let request_id = miso_text.protocol.project.ProjectWriter.restore(s.project.root, last.request_id)
             s.start_operation(request_id, .Restore { path: path.clone(), undo_of: last.request_id })
@@ -221,8 +221,8 @@ fn State.undo_file_operation(mut s: State, mut cmds: ui.Cmds<Msg>) needs {
     }
 }
 
-fn State.push_undo(mut s: State, request_id: core.RequestId, move step: UndoableChange, group: u64 = 0) {
-    s.project.operations.undo_stack.push(UndoStep { request_id, change: move step, group })
+fn State.push_undo(mut s: State, request_id: core.RequestId, move step: UndoableChange) {
+    s.project.operations.undo_stack.push(UndoStep { request_id, change: move step })
 }
 
 /// The response to the operation that runs.
@@ -234,12 +234,12 @@ fn State.finish_operation(
 } {
     let .Some(d) = std.mem.replace(mut s.project.operations.running, .None) else { return }
     s.mark_changes_stale()
-    let after = s.project.operations.take_deferred(event)
+    let after = d.deferred.take(event)
     let undo_of = d.operation.undo_of()
     let back = undo_of is .Some(_)
     let group = 0
     if undo_of is .Some(step) {
-        for e in s.project.operations.undo_stack { if e.request_id == step { group = e.group } }
+        for e in s.project.operations.undo_stack { if e.request_id == step { group = e.change.group() } }
     }
     let has_failed = event is .Failed { .. }
     // It worked, or it can't work any more.
@@ -261,7 +261,7 @@ fn State.finish_operation(
             s.project.explorer.reveal_new(path, top, cmds.now())
             s.project.tabs.reload({ one => one == path })
             if what is .File { s.show(path, true, mut cmds) }
-            s.push_undo(d.request_id, .Created(top))
+            s.push_undo(d.request_id, .Created { path: top })
         }
         .Trashed { path } => {
             s.project.tabs.close_deleted(path)
@@ -287,12 +287,15 @@ fn State.finish_operation(
     for m in move after.messages { s.handle(move m, mut cmds) }
     let steps: view Vec<UndoStep> = s.project.operations.undo_stack
     if group != 0 && !has_failed && s.project.operations.running is .None
-        && !steps.is_empty() && steps[steps.len() - 1].group == group { s.undo_file_operation(mut cmds) }
+        && !steps.is_empty() && steps[steps.len() - 1].change.group() == group { s.undo_file_operation(mut cmds) }
 }
 /// Everything that names a path below `from` names it below `to`.
 priv fn State.rename_paths(mut s: State, from: str, to: str) needs { miso_text.protocol.project.ProjectReader } {
     s.project.tabs.rename_paths(from, to)
-    s.project.history.rename_paths { path => .Some(path_after_rename(path, from, to)) }
+    // Tabs with changes have paths of their own.
+    s.project.history.rename_paths { path =>
+        .Some(editor.document.tab_path_after_rename(path, from, to) ?? path.clone())
+    }
     s.leave_prompt.rename_paths(from, to)
     s.project.explorer.rename_paths(from, to)
     if s.project.operations.clipboard.cut is .Some((path, change_count)) {

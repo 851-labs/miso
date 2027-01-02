@@ -4,12 +4,13 @@
 namespace miso_code.client.chat.messages.pending_messages
 
 /// A queue edit can race the original save. If the send was lost, refusing the edit must restore the text.
-@derive(Copy)
+/// A `queue_id` is local to the chat. `draft_id` is the draft that keeps a copy until the message is saved: only the
+/// composer needs one, and the chat that just began may have no file yet.
 priv enum Awaiting {
-    Save(core.RequestId)
-    SaveAndEdit { send: core.RequestId, edit: core.RequestId }
-    EditSaved(core.RequestId)
-    EditAfterLoss(core.RequestId)
+    Save { send: core.RequestId, queue_id: Option<u64>, draft_id: Option<str> }
+    SaveAndEdit { send: core.RequestId, edit: core.RequestId, queue_id: u64, draft_id: Option<str> }
+    EditSaved { edit: core.RequestId, queue_id: u64 }
+    EditAfterLoss { edit: core.RequestId, queue_id: u64, draft_id: Option<str> }
 }
 
 @sealed
@@ -17,21 +18,33 @@ pub struct PendingMessage {
     pub chat: miso_code.protocol.chats.ChatId
     pub message: miso_code.protocol.chats.Message
     priv awaiting: Awaiting
-    // Only the composer needs a backup. The chat that just began may have no file yet.
-    priv draft_id: Option<str> = .None
-    /// Queue numbers are local to the chat.
-    priv queue_id: Option<u64> = .None
 }
 priv fn PendingMessage.send_id(m: PendingMessage) -> Option<core.RequestId> {
     match m.awaiting {
-        .Save(id) | .SaveAndEdit { send: id, .. } => .Some(id)
-        .EditSaved(_) | .EditAfterLoss(_) => .None
+        .Save { send: id, .. } | .SaveAndEdit { send: id, .. } => .Some(id)
+        .EditSaved { .. } | .EditAfterLoss { .. } => .None
     }
 }
 priv fn PendingMessage.edit_id(m: PendingMessage) -> Option<core.RequestId> {
     match m.awaiting {
-        .Save(_) => .None
-        .SaveAndEdit { edit: id, .. } | .EditSaved(id) | .EditAfterLoss(id) => .Some(id)
+        .Save { .. } => .None
+        .SaveAndEdit { edit: id, .. } | .EditSaved { edit: id, .. } | .EditAfterLoss { edit: id, .. } => .Some(id)
+    }
+}
+priv fn PendingMessage.queue_id(m: PendingMessage) -> Option<u64> {
+    match m.awaiting {
+        .Save { queue_id, .. } => queue_id
+        .SaveAndEdit { queue_id: id, .. } | .EditSaved { queue_id: id, .. } | .EditAfterLoss { queue_id: id, .. } => {
+            .Some(id)
+        }
+    }
+}
+priv fn PendingMessage.is_in_draft(m: PendingMessage, id: str) -> bool {
+    match m.awaiting {
+        .Save { draft_id, .. } | .SaveAndEdit { draft_id, .. } | .EditAfterLoss { draft_id, .. } => {
+            draft_id is .Some(own) && own == id
+        }
+        .EditSaved { .. } => false
     }
 }
 /// The person was waiting to edit the message, so the keyboard should follow it back to the composer.
@@ -57,42 +70,44 @@ pub fn PendingMessages.add_sent(
     move message: miso_code.protocol.chats.Message, draft_id: Option<str> = .None
 ) {
     p.messages.push(PendingMessage {
-        chat: chat.clone(), message, awaiting: .Save(request_id), draft_id: draft_id.clone()
+        chat: chat.clone(), message, awaiting: .Save { send: request_id, queue_id: .None, draft_id: draft_id.clone() }
     })
 }
 pub fn PendingMessages.on_queued(mut p: PendingMessages, request_id: core.RequestId, queue_id: u64) {
     let i = p.index_of_send(request_id) ?? return
-    p.messages[i].queue_id = .Some(queue_id)
+    if p.messages[i].awaiting is .Save { send, draft_id, .. } {
+        p.messages[i].awaiting = .Save { send, queue_id: .Some(queue_id), draft_id: draft_id.clone() }
+    }
 }
 pub fn PendingMessages.is_edit_requested(
     p: PendingMessages, chat: miso_code.protocol.chats.ChatId, queue_id: u64
 ) -> bool {
-    p.messages.any({ m => m.is_edited() && m.chat == chat && m.queue_id == .Some(queue_id) })
+    p.messages.any({ m => m.is_edited() && m.chat == chat && m.queue_id() == .Some(queue_id) })
 }
 /// The person takes `message` out of the queue. One that isn't saved yet is the same message as the one that was sent.
 pub fn PendingMessages.on_edit_requested(
     mut p: PendingMessages, request_id: core.RequestId, chat: miso_code.protocol.chats.ChatId, queue_id: u64
     message: miso_code.protocol.chats.Message
 ) {
-    if p.messages.find_index({ m => m.chat == chat && m.queue_id == .Some(queue_id) }) is .Some(i) {
+    if p.messages.find_index({ m => m.chat == chat && m.queue_id() == .Some(queue_id) }) is .Some(i) {
         // A second request must not take the first one's reply.
-        let .Save(send) = p.messages[i].awaiting else { return }
-        p.messages[i].awaiting = .SaveAndEdit { send, edit: request_id }
+        if p.messages[i].awaiting is .Save { send, draft_id, .. } {
+            p.messages[i].awaiting = .SaveAndEdit { send, edit: request_id, queue_id, draft_id: draft_id.clone() }
+        }
         return
     }
     let edited = PendingMessage {
-        chat: chat.clone(), message: message.clone(), awaiting: .EditSaved(request_id), queue_id: .Some(queue_id)
+        chat: chat.clone(), message: message.clone(), awaiting: .EditSaved { edit: request_id, queue_id }
     }
     // It was sent before those that came into the queue after it, or that aren’t known to be there yet.
-    let next = p.messages.find_index({ m => m.chat == chat && (m.queue_id ?? std.u64.MAX) > queue_id })
+    let next = p.messages.find_index({ m => m.chat == chat && (m.queue_id() ?? std.u64.MAX) > queue_id })
     p.messages.insert(next ?? p.messages.len(), edited) ?? {}
 }
 /// Its chat is on the disk with it.
 pub fn PendingMessages.on_saved(mut p: PendingMessages, request_id: core.RequestId) {
     let i = p.index_of_send(request_id) ?? return
-    if p.messages[i].awaiting is .SaveAndEdit { edit, .. } {
-        p.messages[i].draft_id = .None
-        p.messages[i].awaiting = .EditSaved(edit)
+    if p.messages[i].awaiting is .SaveAndEdit { edit, queue_id, .. } {
+        p.messages[i].awaiting = .EditSaved { edit, queue_id }
     } else { let _ = p.messages.try_remove(i) }
 }
 /// Only a pending edit can return a message. Loss or deletion may have restored it already.
@@ -107,19 +122,19 @@ pub fn PendingMessages.on_refused(mut p: PendingMessages, request_id: core.Reque
         return if p.messages.try_remove(i) is .Some(m) { .Send(m) } else { .None }
     }
     let i = p.messages.find_index({ m => m.edit_id() == .Some(request_id) }) ?? return .None
-    if p.messages[i].awaiting is .SaveAndEdit { send, .. } {
-        p.messages[i].awaiting = .Save(send)
+    if p.messages[i].awaiting is .SaveAndEdit { send, queue_id, draft_id, .. } {
+        p.messages[i].awaiting = .Save { send, queue_id: .Some(queue_id), draft_id: draft_id.clone() }
         return .Edit(p.messages[i].chat.clone())
     }
     let m = p.messages.try_remove(i) ?? return .None
-    if m.awaiting is .EditAfterLoss(_) { .Lost(m) } else { .Edit(m.chat.clone()) }
+    if m.awaiting is .EditAfterLoss { .. } { .Lost(m) } else { .Edit(m.chat.clone()) }
 }
 /// An edit can be on its way to the next server while the previous one loses the send. Wait for that edit.
 /// Losing the edit itself returns the message, even if its original save is acknowledged later.
 pub fn PendingMessages.on_lost(mut p: PendingMessages, request_ids: [core.RequestId]) -> Vec<PendingMessage> {
     for m in mut p.messages {
-        if m.awaiting is .SaveAndEdit { send, edit } && request_ids.any({ id => id == send }) {
-            m.awaiting = .EditAfterLoss(edit)
+        if m.awaiting is .SaveAndEdit { send, edit, queue_id, draft_id } && request_ids.any({ id => id == send }) {
+            m.awaiting = .EditAfterLoss { edit, queue_id, draft_id: draft_id.clone() }
         }
     }
     p.take_where { m =>
@@ -144,11 +159,11 @@ priv fn PendingMessages.index_of_send(p: PendingMessages, request_id: core.Reque
 /// Read without cloning the text or files on every frame.
 pub fn PendingMessages.draft_count(p: PendingMessages, draft_id: str) -> u64 {
     let n: u64 = 0
-    for m in p.messages { if m.draft_id is .Some(id) && id == draft_id { n += 1 } }
+    for m in p.messages { if m.is_in_draft(draft_id) { n += 1 } }
     n
 }
 pub fn PendingMessages.draft_messages(
     p: PendingMessages, draft_id: str
 ) -> Vec<miso_code.protocol.chats.Message> {
-    [m.message.clone() for m in p.messages if m.draft_id is .Some(id) && id == draft_id]
+    [m.message.clone() for m in p.messages if m.is_in_draft(draft_id)]
 }

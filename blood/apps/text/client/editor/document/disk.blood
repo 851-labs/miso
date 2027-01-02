@@ -1,8 +1,12 @@
 /// What a file has to do with the disk: it is read and saved, and other programs change it too.
 namespace miso_text.client.editor.document
 
-/// A watch notification during a write waits for the result so it reads the version left on disk.
-@derive(Copy, Eq) enum FileRead { Idle, Waiting(core.RequestId), AfterSave }
+/// What the project or settings service does for it now.
+enum FileRequest { Idle, Reading(core.RequestId), Saving(PendingSave) }
+
+/// A read beside a save: one that began before it, or one that waits for its result. A watch notification during a
+/// write does that, so it reads the version left on disk.
+@derive(Copy, Eq) enum ReadDuringSave { None, Older(core.RequestId), AfterSave }
 
 /// Requests during a write share one follow-up. Its cleanup rules depend on how it was requested.
 @derive(Copy, Eq) enum NextSave { None, Manual, Automatic }
@@ -10,6 +14,7 @@ namespace miso_text.client.editor.document
 /// `text` and `version` identify the snapshot sent to disk. A nonzero `copy` names a Save a Copy destination.
 struct PendingSave {
     request_id: core.RequestId, text: str, version: editor.Version, copy: u64 = 0, next: NextSave = .None
+    read: ReadDuringSave = .None
 }
 
 pub enum FileResult {
@@ -26,10 +31,32 @@ pub enum FileResult {
 }
 /// Whether a response with this request id is about it. The settings service responds for settings files.
 pub fn State.waits_for(f: State, request_id: core.RequestId) -> bool {
-    f.settings_file is .None && (f.read == .Waiting(request_id) || f.is_saved_by(request_id))
+    f.settings_file is .None && (f.is_read_by(request_id) || f.is_saved_by(request_id))
 }
 fn State.is_saved_by(f: State, request_id: core.RequestId) -> bool {
-    match f.pending_save { .Some(w) => w.request_id == request_id, .None => false }
+    f.request is .Saving(s) && s.request_id == request_id
+}
+priv fn State.is_read_by(f: State, request_id: core.RequestId) -> bool {
+    match f.request {
+        .Idle => false, .Reading(own) => own == request_id, .Saving(s) => s.read == .Older(request_id)
+    }
+}
+/// The read is over, or of no use any more.
+priv fn State.end_read(mut f: State) {
+    f.request = match move f.request {
+        .Idle | .Reading(_) => .Idle, .Saving(s) => .Saving(PendingSave { read: .None, ..move s })
+    }
+}
+/// The save is over. A read from before it goes on.
+fn State.end_save(mut f: State) -> Option<PendingSave> {
+    if !f.has_pending_save() { return .None }
+    let .Saving(s) = std.mem.replace(mut f.request, .Idle) else { return .None }
+    if s.read is .Older(request_id) { f.request = .Reading(request_id) }
+    .Some(move s)
+}
+/// A save that begins now takes the read that is running along.
+priv fn State.older_read(f: State) -> ReadDuringSave {
+    if f.request is .Reading(request_id) { .Older(request_id) } else { .None }
 }
 /// Takes a response of the project service.
 pub fn State.on_response(
@@ -46,24 +73,24 @@ pub fn State.on_response(
             .Nothing
         }
         .Saved { fingerprint, .. } => {
-            let copy = f.copy_number()
-            let was: Option<str> = if copy > 0 { .Some(f.path.clone()) } else { .None }
-            if copy > 0 { f.switch_to_copy(copy) }
-            // An older read can no longer describe this file. A newer notification still needs a read.
-            let refresh = std.mem.replace(mut f.read, .Idle) is .AfterSave
-            f.saved(root, fingerprint)
-            if refresh { f.request_read() }
+            let .Some(s) = move f.end_save() else { return .Nothing }
+            // An older read can no longer describe this file. A newer notification still needs a read, unless it was
+            // about the original of a copy.
+            f.end_read()
+            let was: Option<str> = if s.copy > 0 { .Some(f.path.clone()) } else { .None }
+            if s.copy > 0 { f.switch_to_copy(s.copy) }
+            f.saved(root, s, fingerprint)
+            if s.copy == 0 && s.read is .AfterSave { f.request_read() }
             .Saved { old_path: was }
         }
-        .Failed { reason, .. } => if f.read == .Waiting(request_id) {
+        .Failed { reason, .. } => if f.is_read_by(request_id) {
             f.set_read_error(reason)
             .Nothing
         } else {
-            let copy = f.copy_number()
-            f.pending_save = .None
+            let .Some(PendingSave { copy, read, .. }) = move f.end_save() else { return .Nothing }
             // The banner asks what to do then.
             let news = copy == 0 && (reason is .Changed || reason is .Missing && f.disk is .Unchanged)
-            if news || f.read is .AfterSave { f.request_read() }
+            if news || read is .AfterSave { f.request_read() }
             if reason is .Changed && copy > 0 && copy < MAX_COPIES { return .CopyExists(copy) }
             .SaveFailed(if news { .None } else { .Some(reason) })
         }
@@ -73,16 +100,17 @@ pub fn State.on_response(
         | .RevealFailed { .. } | .ProjectReopened => .Nothing
     }
 }
-/// The number of the copy that is being saved, or 0.
-priv fn State.copy_number(f: State) -> u64 { match f.pending_save { .Some(w) => w.copy, .None => 0 } }
 /// The tab shows the copy from now on.
 priv fn State.switch_to_copy(mut f: State, number: u64) needs { miso_text.protocol.project.ProjectReader } {
     let copy = copy_path(f.path, number)
     miso_text.protocol.project.ProjectReader.unwatch(f.path)
-    f.name = fs.paths.file_name(copy)
-    f.path = move copy
-    f.read = .Idle
+    f.set_path(move copy)
+}
+/// The text, its edits and the carets stay.
+priv fn State.set_path(mut f: State, move path: str) {
+    f.path = move path
     f.mark_head_text_stale()
+    if f.body is .Text { f.text.renamed(f.name(), text.Language.of_file(f.path).name()) }
 }
 /// More copies of one file aren't expected.
 priv const MAX_COPIES: u64 = 50
@@ -91,8 +119,10 @@ priv const MAX_COPIES: u64 = 50
 pub fn State.request_read(mut f: State) needs { miso_text.protocol.project.ProjectReader } {
     if f.body is .Changes { return f.changes.mark_stale() }
     if f.settings_file is .Some(_) { return }
-    f.read = if f.has_pending_save() { .AfterSave }
-    else { .Waiting(miso_text.protocol.project.ProjectReader.read(f.path)) }
+    f.request = match move f.request {
+        .Idle | .Reading(_) => .Reading(miso_text.protocol.project.ProjectReader.read(f.path))
+        .Saving(s) => .Saving(PendingSave { read: .AfterSave, ..move s })
+    }
 }
 
 /// Takes the response to `request_read`. Edits of the person's own stay until they decide.
@@ -100,10 +130,10 @@ pub fn State.set_contents(
     mut f: State, move contents: miso_text.protocol.project.FileContents
     fingerprint: miso_text.protocol.project.Fingerprint
 ) {
-    f.read = .Idle
+    f.end_read()
     if f.body is .Text {
         // Its own save, whose response comes in a moment.
-        if f.pending_save is .Some(s) && s.text == contents.text { return }
+        if f.request is .Saving(s) && s.text == contents.text { return }
         if f.fingerprint == .Some(fingerprint) {
             f.disk = .Unchanged
             return
@@ -115,10 +145,9 @@ pub fn State.set_contents(
         f.text.reload(contents.text)
         f.has_kept_edits = false
     } else {
-        f.file_preview.mark_stale()
         f.body = .Text
         f.text = editor.State.open(contents.text, editor.Options {
-            language: text.Language.of_file(f.path).name(), name: f.name.clone()
+            language: text.Language.of_file(f.path).name(), name: f.name()
         })
         f.mark_head_text_stale()
     }
@@ -128,7 +157,7 @@ pub fn State.set_contents(
 }
 /// It couldn't be read. Text that is there stays.
 pub fn State.set_read_error(mut f: State, reason: miso_text.protocol.project.FileError) {
-    f.read = .Idle
+    f.end_read()
     if f.body is .Text {
         f.disk = .Unreadable(reason)
     } else {
@@ -137,7 +166,7 @@ pub fn State.set_read_error(mut f: State, reason: miso_text.protocol.project.Fil
 }
 /// It is an image. A new one at the same place keeps the zoom only if it is as large.
 priv fn State.set_image(mut f: State, width: u32, height: u32, fingerprint: miso_text.protocol.project.Fingerprint) {
-    f.read = .Idle
+    f.end_read()
     if f.body is .Text {
         f.disk = .Unreadable(.WrongKind)
         return
@@ -175,9 +204,9 @@ pub fn State.save(mut f: State, root: str, auto: bool = false) needs {
     miso_text.protocol.project.ProjectWriter, settings.SettingsWriter
 } {
     if !f.can_save() || f.is_saving_current_text() { return }
-    if std.mem.replace(mut f.pending_save, .None) is .Some(s) {
+    if f.has_pending_save() {
         let next: NextSave = if auto { .Automatic } else { .Manual }
-        f.pending_save = .Some(PendingSave { next, ..move s })
+        if std.mem.replace(mut f.request, .Idle) is .Saving(s) { f.request = .Saving(PendingSave { next, ..move s }) }
         return
     }
     let .Some(fingerprint) = f.fingerprint else { return }
@@ -191,11 +220,11 @@ pub fn State.save(mut f: State, root: str, auto: bool = false) needs {
     } else if f.disk is .Unchanged {
         miso_text.protocol.project.ProjectWriter.save(root, f.path, contents, fingerprint)
     } else { miso_text.protocol.project.ProjectWriter.create(root, f.path, contents) }
-    f.pending_save = .Some(PendingSave { request_id, text: move text, version })
+    f.request = .Saving(PendingSave { request_id, text: move text, version, read: f.older_read() })
 }
 /// Its text goes to a new file. The response is `Changed` if there is one already.
 pub fn State.save_copy(mut f: State, root: str, number: u64) needs { miso_text.protocol.project.ProjectWriter } {
-    if f.pending_save is .Some(_) { return }
+    if f.has_pending_save() { return }
     f.pin_tab()
     let (text, version) = f.text.text_to_save()
     let request_id = miso_text.protocol.project.ProjectWriter.create(
@@ -203,7 +232,9 @@ pub fn State.save_copy(mut f: State, root: str, number: u64) needs { miso_text.p
             text: text.clone(), encoding: f.encoding
         }
     )
-    f.pending_save = .Some(PendingSave { request_id, text: move text, version, copy: number })
+    f.request = .Saving(PendingSave {
+        request_id, text: move text, version, copy: number, read: f.older_read()
+    })
 }
 /// "src/a.rs" as "src/a copy.rs", "src/a copy 2.rs" and so on.
 pub fn copy_path(path: str, number: u64) -> str {
@@ -213,9 +244,8 @@ pub fn copy_path(path: str, number: u64) -> str {
     miso_text.protocol.project.join(fs.paths.parent_folder(path), "${name[0..end]} $mark${name[end..name.len()]}")
 }
 fn State.saved(
-    mut f: State, root: str, fingerprint: miso_text.protocol.project.Fingerprint
+    mut f: State, root: str, s: PendingSave, fingerprint: miso_text.protocol.project.Fingerprint
 ) needs { miso_text.protocol.project.ProjectWriter, settings.SettingsWriter } {
-    let .Some(s) = std.mem.replace(mut f.pending_save, .None) else { return }
     f.fingerprint = .Some(fingerprint)
     f.disk = .Unchanged
     f.text.mark_saved(s.version)
@@ -224,14 +254,12 @@ fn State.saved(
     if s.next != .None { f.save(root, s.next == .Automatic) }
 }
 
-/// It has another path now. The text, its edits and the carets stay.
+/// What is at `from` in the project is at `to` now.
 pub fn State.rename(mut f: State, from: str, to: str) needs { miso_text.protocol.project.ProjectReader } {
     let .Some(path) = tab_path_after_rename(f.path, from, to) else { return }
     if changes_at(path) is .Some((file, _)) { f.changes.rename(file) }
-    f.name = fs.paths.file_name(path)
-    f.path = move path
-    f.mark_head_text_stale()
-    if f.body is .Text { f.text.renamed(f.name, text.Language.of_file(f.path).name()) }
+    f.set_path(move path)
     // A response about the old path is of no use, and another extension can change how it is shown.
-    if f.read != .Idle || !(f.body is .Text) { f.request_read() }
+    let is_read = match f.request { .Idle => false, .Reading(_) => true, .Saving(s) => s.read != .None }
+    if is_read || !(f.body is .Text) { f.request_read() }
 }

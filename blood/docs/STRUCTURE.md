@@ -34,7 +34,7 @@ Keep product decisions in the app. Text owns when a project's shell ends. Code o
 
 When you press Send, two things can be true at once. The message can appear in the queue while the window still needs a copy for recovery.
 
-1. [Send](../apps/code/client/chat/send.blood) reads the draft and chooses whether to start a chat, send a message or steer a running turn. [SendState](../apps/code/client/chat/messages/sending.blood) keeps the starting chat separate from messages in existing chats. An animation needs only the text and where it came from.
+1. [Send](../apps/code/client/chat/send.blood) reads the draft and chooses whether to start a chat, send a message or steer a running turn. [The drafts](../apps/code/client/chat/messages/drafts/returned_messages.blood) keep the message that a new chat begins with until that chat is there, and [SendState](../apps/code/client/chat/messages/sending.blood) keeps the messages in existing chats. An animation needs only the text and where it came from.
 2. [ChatService](../apps/code/protocol/chats/service.blood) returns a request ID. The [connection](../apps/code/client/connection/chat_client.blood) sends the request. The [pending messages model](../apps/code/client/chat/messages/pending_messages/) keeps the message with its attachments.
 3. [The server](../apps/code/server/chats/received_messages.blood) decides whether to queue the message or start a turn. A queue ID identifies a waiting message within one chat. The request ID ties replies to the window that sent it.
 4. [The window](../apps/code/client/server_updates.blood) routes each reply. A queue notification lets the person edit the waiting message. A save confirmation releases the recovery copy unless an edit still needs it. [Recovery](../apps/code/client/chat/messages/recovery.blood) puts the text back in the right draft on failure, even after a switch to another chat.
@@ -309,7 +309,7 @@ Follow the [settings example in Services](SERVICES.md#choose-the-boundary-by-cal
 
 1. What an agent does is an `Event` in `apps/code/protocol/chats/events.blood`, and what is kept of it a `Block` in `conversation.blood` beside it. `apps/code/client/chat/conversation/row_tree.blood` decides where the block goes in its turn.
 2. `row_of` in `apps/code/client/chat/conversation/rows.blood` turns it into a `Row` of `apps/code/client/chat/transcript`. Use one of the kinds there are, if one fits.
-3. A new look is a `RowKind` with a constructor in `apps/code/client/chat/transcript/rows/rows.blood`. The compiler then asks for its text in `Row.parse_doc`, its height in `layout.blood` and its drawing in `view.blood`.
+3. A new look is a case of `RowContent` with a constructor in `apps/code/client/chat/transcript/rows/rows.blood`. The compiler then asks for its `RowKind` in `Row.shape`, its text in `Row.parse_doc`, its height in `layout.blood` and its drawing in `view.blood`.
 
 ### A host function
 

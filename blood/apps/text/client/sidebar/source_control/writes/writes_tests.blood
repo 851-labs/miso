@@ -12,3 +12,105 @@ test "the question says how many lines, what goes to the Trash and what stays in
     assert question_about(.None, .Some("b"), .None).2 == "Move to Trash"
     assert question_about(.Some("a\nb"), .None, .Some("a")).1.starts_with("The file comes back with the lines.")
 }
+
+priv fn new_commit(message: str) -> miso_text.protocol.source_control.NewCommit { .{ message: message.clone() } }
+/// A commit and a stage that run in “/p”, and a push that follows the commit.
+priv fn page_with_running_commit() -> ChangesPage {
+    let page = ChangesPage { root: "/p" }
+    page.running_writes = [
+        RunningWrite { request_id: .new(1), body: .Commit { root: "/p", commit: new_commit("Lamp") } }
+        RunningWrite { request_id: .new(2), body: .Stage { root: "/p", files: .All } }
+    ]
+    page.pushes_after_commit = [push_in("/p"), push_in("/q")]
+    page
+}
+priv fn push_in(root: str) -> miso_text.protocol.source_control.RequestBody {
+    .Push { root: root.clone(), branch: "main", target: .Publish }
+}
+test "a commit is stopped only once it offers that, once, and nothing is pushed after it" {
+    let page = page_with_running_commit()
+    page.stop_write()
+    assert page.stoppable_write() is .None && page.writes_to_stop.is_empty() && page.pushes_after_commit.len() == 2
+    page.offer_stop(.new(1))
+    assert page.stoppable_write() == .Some(0) && page.running_writes[1].stop is .Hidden
+    page.stop_write()
+    page.stop_write()
+    // The timer of a commit that is being stopped already.
+    page.offer_stop(.new(1))
+    assert page.running_writes[0].stop is .Stopping && page.commit_title() == "Stopping…"
+    assert page.writes_to_stop == [.new(1)] && page.pushes_after_commit == [push_in("/q")]
+}
+test "a timer that outlives its commit offers nothing" {
+    let s = State.new()
+    s.page = page_with_running_commit()
+    let _ = s.on_write_response(.{ request_id: .new(1), event: .WriteDone })
+    s.page.offer_stop(.new(1))
+    assert s.page.stoppable_write() is .None && s.page.running_writes.len() == 1
+}
+test "the commit of another project can’t be stopped from here" {
+    let page = page_with_running_commit()
+    page.offer_stop(.new(1))
+    page.root = "/q"
+    page.stop_write()
+    assert page.stoppable_write() is .None && page.writes_to_stop.is_empty()
+    page.root = "/p"
+    assert page.stoppable_write() == .Some(0) && page.running_writes[0].stop is .Offered
+}
+
+priv fn state_with_unsaved_files() -> State {
+    let s = State.new()
+    s.page.root = "/p"
+    s.page.unsaved_paths = ["a", "b"]
+    s.page.form.message = ui.TextArea.of("Lamp")
+    s.page.repository = .Found(.{ files: [
+        .{ path: "a", changes: .Changes { staged: .Some(.Modified), unstaged: .None } }
+    ] })
+    s
+}
+priv fn answer_unsaved(
+    mut s: State, paths: Vec<str>, writes: WritesAfterSave
+) -> Option<miso_text.client.feature_api.HostRequest> {
+    let cmds = ui.Cmds.new<Msg>()
+    s.on(false, .UnsavedAnswered { paths: paths.clone(), writes: writes.clone() }, mut cmds)
+}
+test "Save and Stage waits for the files, and then stages each set in its order" {
+    let s = state_with_unsaved_files()
+    let writes = WritesAfterSave.Stage { root: "/p", sets: [.All, .Paths(["b"])] }
+    assert answer_unsaved(mut s, ["a", "gone"], writes) is .Some(.SaveFiles(left)) && left == ["a"]
+    assert s.page.queued_writes.is_empty() && !s.page.is_committing()
+    s.on_files_saved(true)
+    assert s.page.queued_writes == [.Stage { root: "/p", files: .All }, .Stage { root: "/p", files: .Paths(["b"]) }]
+    assert s.page.writes_after_save.is_empty() && s.page.pushes_after_commit.is_empty()
+}
+test "Save and Commit keeps the push for after the commit, and no second commit begins meanwhile" {
+    let s = state_with_unsaved_files()
+    let writes = WritesAfterSave.Commit { root: "/p", commit: new_commit("Lamp"), push: .Some(("main", .Publish)) }
+    assert s.page.can_commit()
+    assert answer_unsaved(mut s, ["a"], writes) is .Some(.SaveFiles(_)) && s.page.queued_writes.is_empty()
+    assert !s.page.can_commit()
+    assert s.page.is_committing() && !s.page.is_pushing() && s.page.commit_title() == "Committing…"
+    assert answer_unsaved(mut s, [], writes) is .None && s.page.queued_writes.is_empty()
+    s.on_files_saved(true)
+    assert s.page.queued_writes == [.Commit { root: "/p", commit: new_commit("Lamp") }]
+    assert s.page.pushes_after_commit == [push_in("/p")]
+}
+test "a failed save drops the commit and its push" {
+    let s = state_with_unsaved_files()
+    let writes = WritesAfterSave.Commit { root: "/p", commit: new_commit("Lamp"), push: .Some(("main", .Publish)) }
+    let _ = answer_unsaved(mut s, ["a"], writes)
+    assert !s.page.can_commit()
+    s.on_files_saved(false)
+    assert s.page.can_commit()
+    assert s.page.queued_writes.is_empty() && s.page.pushes_after_commit.is_empty() && !s.page.is_committing()
+}
+test "Commit Anyway and files that Auto Save was faster with commit at once, without the push of an older commit" {
+    let answers: Vec<Vec<str>> = [[], ["saved"]]
+    for paths in answers {
+        let s = state_with_unsaved_files()
+        s.page.pushes_after_commit = [push_in("/p"), push_in("/q")]
+        let writes = WritesAfterSave.Commit { root: "/p", commit: new_commit("Lamp"), push: .None }
+        assert answer_unsaved(mut s, paths, writes) is .None && s.page.writes_after_save.is_empty()
+        assert s.page.queued_writes == [.Commit { root: "/p", commit: new_commit("Lamp") }]
+        assert s.page.pushes_after_commit == [push_in("/q")]
+    }
+}

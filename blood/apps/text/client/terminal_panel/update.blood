@@ -14,19 +14,28 @@ pub fn State.on(
             let question: Option<ui.Alert<Msg>> = .None
             let lost_input = false
             for heard in move all {
-                if c.status != .Running(heard.id) { continue }
-                if heard.event is .InputDropped(bytes) && bytes > 0 {
-                    lost_input = true
-                    continue
-                }
-                if heard.event is .Foreground(f) {
-                    if move c.go_to_pending_folder(f) is .Some(asks) { question = .Some(move asks) }
-                    continue
-                }
-                if c.hear(move heard, mut cmds) {
-                    // The shell of the question has ended.
-                    question = .None
-                    out = .Some(.FocusEditor)
+                let .Running { id, size, pending_folder } = c.status else { break }
+                if heard.id != id { continue }
+                match move heard.event {
+                    .Output(bytes) => c.on_output(id, bytes.view_of(), mut cmds)
+                    .InputDropped(bytes) => if bytes > 0 { lost_input = true }
+                    .Foreground(f) => if !pending_folder.is_empty() {
+                        let folder = pending_folder.clone()
+                        c.status = .Running { id, size }
+                        if move c.go_to_folder(folder, f) is .Some(asks) { question = .Some(move asks) }
+                    }
+                    .Ended(_) => {
+                        if c.is_focused() { out = .Some(.FocusEditor) }
+                        // A question that is on screen already can still be answered.
+                        let asked_folder = if question is .None { c.asked_folder.clone() } else { Option<str>.None }
+                        question = .None
+                        c.reset(.NotStarted(""))
+                        c.asked_folder = move asked_folder
+                    }
+                    .Failed(reason) => c.fail(size, "The shell couldn’t start: $reason", cmds.now())
+                    .ServerLost => {
+                        c.fail(size, "The shell is gone, because the program that ran it has ended.", cmds.now())
+                    }
                 }
             }
             if move question is .Some(alert) { cmds.alert(move alert) }
@@ -50,16 +59,14 @@ pub fn State.on(
         }
         .Restart(folder) => {
             if c.asked_folder != .Some(folder.clone()) { return .None }
-            c.asked_folder = .None
-            let old: Option<shell.Id> = if c.status is .Running(id) { .Some(id) } else { .None }
-            let had_keyboard = c.is_focused()
-            c.reset()
-            c.closing = old
-            c.open_folder(folder)
-            // Its place on screen stays, so nothing tells the new one.
-            for t in mut c.screens { t.is_focused = had_keyboard }
-            // The room is the same, so nothing would say so again.
-            if c.size is .Some(size) { c.status = .Starting(size) }
+            let status: ShellStatus = match c.status {
+                .Running { id, size, .. } => .Starting { folder: move folder, size, closing: .Some(id) }
+                .Failed(size) => .Starting { folder: move folder, size }
+                // It has no size before the panel is drawn.
+                .NotStarted(_) => .NotStarted(move folder)
+                .Starting { .. } => return .None
+            }
+            c.replace_screen(move status)
             return .Some(.FocusPanel(PANEL_ID))
         }
         .Divider(m) => match c.grip.on(m) {
@@ -73,9 +80,16 @@ pub fn State.on(
 }
 priv fn State.on_term(mut c: State, move m: terminal.view.Msg, mut cmds: ui.Cmds<Msg>) {
     if c.screens.is_empty() { return }
+    // Hiding already told the program.
+    if !c.open && m is .Focus(false) { return }
     if m is .Sized { cols, rows, .. } {
-        c.size = .Some(shell.Size { cols, rows })
-        if c.status is .NotStarted { c.status = .Starting(shell.Size { cols, rows }) }
+        let size = shell.Size { cols, rows }
+        c.status = match move std.mem.replace(mut c.status, .NotStarted("")) {
+            .NotStarted(folder) => .Starting { folder, size }
+            .Starting { folder, closing, .. } => .Starting { folder, size, closing }
+            .Running { id, pending_folder, .. } => .Running { id, size, pending_folder }
+            .Failed(_) => .Failed(size)
+        }
     }
     let out = cmds.scope({ (move m: terminal.view.Msg) -> Msg => .Terminal(move m) }) { mut inner =>
         c.screens[0].on(move m, mut inner)
@@ -83,7 +97,7 @@ priv fn State.on_term(mut c: State, move m: terminal.view.Msg, mut cmds: ui.Cmds
     match move out {
         .Some(.Send(bytes)) => c.queued_commands.push(.Write(move bytes))
         // One that only starts now gets its size with that.
-        .Some(.Resize { cols, rows }) => if c.status is .Running(_) {
+        .Some(.Resize { cols, rows }) => if c.status is .Running { .. } {
             c.queued_commands.push(.Resize(shell.Size { cols, rows }))
         }
         // A program can write any link. Those of the web go to the browser, and no others.
@@ -98,54 +112,35 @@ pub fn take_message() -> Option<Msg> needs { shell.ShellEvents } {
     let all = shell.ShellEvents.take_events()
     if all.is_empty() { .None } else { .Some(.Heard(move all)) }
 }
-/// Returns whether the panel went away with the keyboard.
-priv fn State.hear(mut c: State, move heard: shell.ShellEvent, mut cmds: ui.Cmds<Msg>) -> bool {
-    let now = cmds.now()
-    if c.screens.is_empty() { return false }
-    match move heard.event {
-        .Output(bytes) => {
-            if c.pending_output != .Some(heard.id) {
-                c.pending_output = .Some(heard.id)
-                cmds.after(std.time.millis(OUTPUT_DELAY_MS), .OutputSettled(heard.id))
-            }
-            let answer = c.screens[0].feed(bytes, now)
-            if !answer.is_empty() { c.queued_commands.push(.Write(move answer)) }
-            // Titles and bells aren't shown here.
-            let _ = c.screens[0].take_events()
-        }
-        .InputDropped(_) | .Foreground(_) => {}
-        .Ended(_) => {
-            let had = c.is_focused()
-            c = State { root: c.root, height: c.height, pending_output: c.pending_output }
-            return had
-        }
-        .Failed(reason) => c.fail("The shell couldn’t start: $reason", now)
-        .ServerLost => c.fail("The shell is gone, because the program that ran it has ended.", now)
+priv fn State.on_output(mut c: State, id: shell.Id, bytes: [u8], mut cmds: ui.Cmds<Msg>) {
+    if c.pending_output != .Some(id) {
+        c.pending_output = .Some(id)
+        cmds.after(std.time.millis(OUTPUT_DELAY_MS), .OutputSettled(id))
     }
-    false
+    let answer = c.screens[0].feed(bytes, cmds.now())
+    if !answer.is_empty() { c.queued_commands.push(.Write(move answer)) }
+    // Titles and bells aren't shown here.
+    let _ = c.screens[0].take_events()
 }
-priv fn State.fail(mut c: State, words: str, now: u64) {
-    c.status = .Failed
+priv fn State.fail(mut c: State, size: shell.Size, words: str, now: u64) {
+    c.status = .Failed(size)
     let _ = c.screens[0].feed(std.bytes.of_str("\r\n$words\r\n").view_of(), now)
 }
 /// Sends the queued commands to the shell.
 /// `root` is the project now, and `command` the person's shell.
 pub fn State.send_to_shell(mut c: State, root: str, command: shell.Command) needs { shell.Shell } {
-    if std.mem.replace(mut c.closing, .None) is .Some(old) { shell.Shell.close(old) }
+    if c.status is .Starting { closing: .Some(old), .. } { shell.Shell.close(old) }
     if c.root != root {
-        if c.status is .Running(id) { shell.Shell.close(id) }
+        if c.status is .Running { id, .. } { shell.Shell.close(id) }
         c = State { root: root.clone(), height: c.height }
     }
-    if c.status is .Starting(size) {
-        c.status = .Running(shell.Shell.open(
-            shell.Command {
-                folder: if c.start_folder.is_empty() { root.clone() } else { c.start_folder.clone() }
-                ..command.clone()
-            }, size
-        ))
+    if c.status is .Starting { folder, size, .. } {
+        let start = if folder.is_empty() { root.clone() } else { folder.clone() }
+        let id = shell.Shell.open(shell.Command { folder: move start, ..command.clone() }, size)
+        c.status = .Running { id, size }
     }
     for order in std.mem.replace(mut c.queued_commands, []) {
-        let .Running(id) = c.status else { continue }
+        let .Running { id, .. } = c.status else { continue }
         match order {
             .QueryForeground => shell.Shell.query_foreground(id)
             .Write(text) => shell.Shell.write(id, text)
@@ -167,9 +162,8 @@ priv fn can_be_typed(folder: str) -> bool {
     !bytes.any({ b => b < ' ' || b == 0x7f })
 }
 /// The shell said what runs in it. Returns the question to ask if it can't go to the folder by itself.
-priv fn State.go_to_pending_folder(mut c: State, f: shell.Foreground) -> Option<ui.Alert<Msg>> {
-    let folder = std.mem.replace(mut c.pending_folder, "")
-    if folder.is_empty() || !f.is_busy && f.folder == folder { return .None }
+priv fn State.go_to_folder(mut c: State, folder: str, f: shell.Foreground) -> Option<ui.Alert<Msg>> {
+    if !f.is_busy && f.folder == folder { return .None }
     if !f.is_busy && can_be_typed(folder) {
         c.queued_commands.push(.Write(cd_line(folder)))
         return .None

@@ -16,14 +16,13 @@ priv fn CommitDraft.is_empty(d: CommitDraft) -> bool {
 }
 struct CommitForm {
     message: ui.TextArea = ui.TextArea.of("")
-    /// As in `CommitDraft`.
-    amended_commit: str = ""
-    message_before_amend: str = ""
-    pending_amend: Option<PendingAmend> = .None
-    /// The person knows that the commit to amend is pushed.
-    can_amend_pushed: bool = false
+    amend: Amend = .None
 }
-fn CommitForm.is_amend(f: CommitForm) -> bool { !f.amended_commit.is_empty() }
+fn CommitForm.is_amend(f: CommitForm) -> bool { f.amend is .Active { .. } }
+/// The id of the commit that this is to take the place of, or "".
+fn CommitForm.amended_commit(f: CommitForm) -> str {
+    if f.amend is .Active { commit, .. } { commit.clone() } else { "" }
+}
 /// Puts another text in the field. Undo brings the one before back.
 fn CommitForm.replace_message(mut f: CommitForm, text: str) {
     if f.message.text == text { return }
@@ -37,9 +36,8 @@ fn CommitForm.replace_message(mut f: CommitForm, text: str) {
     let _ = f.message.on(ui.AreaMsg { act }, mut cmds)
 }
 fn CommitForm.end_amend(mut f: CommitForm) {
-    f.amended_commit = ""
-    f.can_amend_pushed = false
-    f.replace_message(std.mem.replace(mut f.message_before_amend, ""))
+    let .Active { message_before, .. } = std.mem.replace(mut f.amend, .None) else { return }
+    f.replace_message(message_before)
 }
 
 /// Many letters are typed before the drafts are written once.
@@ -50,8 +48,8 @@ pub fn State.commit_drafts(s: State) -> Vec<CommitDraft> {
     let out = [d.clone() for d in s.drafts if d.root != s.page.root]
     let form = s.page.form
     let draft = CommitDraft {
-        root: s.page.root.clone(), message: form.message.text.clone(), amended_commit: form.amended_commit.clone()
-        message_before_amend: form.message_before_amend.clone()
+        root: s.page.root.clone(), message: form.message.text.clone(), amended_commit: form.amended_commit()
+        message_before_amend: if form.amend is .Active { message_before, .. } { message_before.clone() } else { "" }
     }
     if !draft.root.is_empty() && !draft.is_empty() { out.push(move draft) }
     out
@@ -70,8 +68,13 @@ fn State.show_draft(mut s: State, root: str) {
     let i = s.drafts.find_index({ d => d.root == root }) ?? return
     let draft = s.drafts.remove(i) ?? return
     s.page.form = CommitForm {
-        message: ui.TextArea.of(draft.message), amended_commit: draft.amended_commit.clone()
-        message_before_amend: draft.message_before_amend.clone()
+        message: ui.TextArea.of(draft.message)
+        amend: if draft.amended_commit.is_empty() { .None } else {
+            .Active {
+                commit: draft.amended_commit.clone(), message_before: draft.message_before_amend.clone()
+                can_amend_pushed: false
+            }
+        }
     }
 }
 
@@ -81,7 +84,7 @@ fn ChangesPage.on_message(mut page: ChangesPage, move m: ui.AreaMsg, mut cmds: u
     }
     if !is_edited { return }
     // A late read must never replace what was typed meanwhile.
-    page.form.pending_amend = .None
+    if page.form.amend is .Pending(_) { page.form.amend = .None }
     if page.has_draft_timer { return }
     page.has_draft_timer = true
     cmds.after(std.time.millis(DRAFT_DELAY_MS), .DraftPauseEnded)
@@ -90,7 +93,7 @@ fn ChangesPage.on_message(mut page: ChangesPage, move m: ui.AreaMsg, mut cmds: u
 /// What the button does in place of a commit, once there is nothing to commit: its title, or "".
 fn State.push_title(s: State) -> str {
     let page = s.page
-    if !page.files.is_empty() || page.is_merging || page.form.is_amend() || page.has_message() { return "" }
+    if page.has_files() || page.is_merging() || page.form.is_amend() || page.has_message() { return "" }
     if s.can_publish() { return "Publish Branch" }
     let to = s.branch_to_push() ?? return ""
     // For a fork its name matters more than the count.
@@ -100,40 +103,41 @@ fn State.push_title(s: State) -> str {
 }
 /// What the button does, which its title says.
 fn ChangesPage.commit_title(page: ChangesPage) -> str {
-    if page.stoppable_write() is .Some(i) && page.running_writes[i].is_stopping { return "Stopping…" }
+    if page.stoppable_write() is .Some(i) && page.running_writes[i].stop is .Stopping { return "Stopping…" }
     if page.is_writing({ body => body is .Commit { .. } }) { return "Committing…" }
     if page.is_pushing() { return "Pushing…" }
     if page.form.is_amend() { return "Amend" }
-    if page.is_merging { "Commit Merge" } else if page.takes_all() { "Commit All" } else { "Commit" }
+    if page.is_merging() { "Commit Merge" } else if page.takes_all() { "Commit All" } else { "Commit" }
 }
 /// Whether the next commit has all changes, as nothing is staged. A merge has only what belongs to it.
 fn ChangesPage.takes_all(page: ChangesPage) -> bool {
-    !page.form.is_amend() && !page.is_merging && !page.files.is_empty()
-        && !page.files.any({ f => f.change_on(.Staged) is .Some(_) })
+    !page.form.is_amend() && page.status() is .Some(status) && !status.is_merging && !status.files.is_empty()
+        && !status.files.any({ f => f.change_on(.Staged) is .Some(_) })
 }
 fn ChangesPage.is_writing(
     page: ChangesPage, is_meant: (miso_text.protocol.source_control.RequestBody) -> bool
 ) -> bool { page.queued_writes.any({ body => body.root() == page.root && is_meant(body) })
     || page.running_writes.any({ w => w.body.root() == page.root && is_meant(w.body) })
-    || page.writes_after_save.any({ after => after.writes.any({ body => is_meant(body) }) }) }
+    || page.writes_after_save.any({ after => after.requests().any({ body => is_meant(body) }) }) }
 fn ChangesPage.is_pushing(page: ChangesPage) -> bool { page.is_writing({ body => body is .Push { .. } }) }
 fn ChangesPage.is_committing(page: ChangesPage) -> bool {
     page.is_writing({ body => body is .Commit { .. } | .Push { .. } })
 }
 priv fn ChangesPage.has_message(page: ChangesPage) -> bool { !std.text.trim(page.form.message.text).is_empty() }
 fn ChangesPage.can_commit(page: ChangesPage) -> bool {
-    page.form.pending_amend is .None && page.has_message()
-        && (page.form.is_amend() || page.is_merging || !page.files.is_empty()) && !page.is_committing()
+    !(page.form.amend is .Pending(_)) && page.has_message()
+        && (page.form.is_amend() || page.is_merging() || page.has_files()) && !page.is_committing()
 }
 /// Commits, and sends the `push` then. Without a message the keyboard goes to its `field`.
 fn State.commit(
-    mut s: State, field: ui.Id, push: Option<miso_text.protocol.source_control.RequestBody>, mut cmds: ui.Cmds<Msg>
+    mut s: State, field: ui.Id, push: Option<(str, miso_text.protocol.source_control.PushTarget)>
+    mut cmds: ui.Cmds<Msg>
 ) -> Option<miso_text.client.feature_api.HostRequest> {
     let upstream = s.pushed_to()
-    if !(s.page.repository is .Found) { return .None }
+    if !(s.page.repository is .Found(_)) { return .None }
     if !s.page.has_message() { return .Some(.Focus(field)) }
     if !s.page.can_commit() { return .None }
-    if s.page.form.is_amend() && s.page.form.amended_commit != s.page.last_commit {
+    if s.page.form.amend is .Active { commit, .. } && commit != s.page.last_commit() {
         s.page.form.end_amend()
         s.page.are_drafts_due = true
         return .Some(.ReportFailure {
@@ -142,16 +146,16 @@ fn State.commit(
         })
     }
     // It may have been pushed since the person chose to amend it.
-    if s.page.form.is_amend() && !upstream.is_empty() && !s.page.form.can_amend_pushed {
+    if s.page.form.amend is .Active { commit, can_amend_pushed: false, .. } && !upstream.is_empty() {
         cmds.alert(pushed_alert(upstream, .AmendPushedConfirmed {
-            root: s.page.root.clone(), commit: s.page.form.amended_commit.clone(), field
+            root: s.page.root.clone(), commit: commit.clone(), field
             message: s.page.form.message.text.clone()
         }))
         return .None
     }
     let commit = miso_text.protocol.source_control.NewCommit {
         message: s.page.form.message.text.clone(), is_amend: s.page.form.is_amend()
-        amended_commit: s.page.form.amended_commit.clone()
+        amended_commit: s.page.form.amended_commit()
         takes_all_if_none_staged: s.page.takes_all()
     }
     s.page.commit_saved(commit, push, mut cmds)
@@ -175,10 +179,9 @@ fn State.on_commit_response(
 priv fn CommitForm.finish_commit(mut f: CommitForm, commit: miso_text.protocol.source_control.NewCommit) {
     // The person may have typed on meanwhile, for the next one.
     if f.message.text == commit.message { f.replace_message("") }
-    if commit.is_amend {
-        f.amended_commit = ""
-        f.can_amend_pushed = false
-        let before = std.mem.replace(mut f.message_before_amend, "")
+    if commit.is_amend && f.amend is .Active { message_before, .. } {
+        let before = message_before.clone()
+        f.amend = .None
         if f.message.text.is_empty() { f.replace_message(before) }
     }
 }
@@ -214,8 +217,8 @@ fn State.commit_menu(s: State, field: ui.Id) -> ui.Menu<Msg> {
     m.enabled(s.can_fetch())
     m.line()
     m.item("Amend Last Commit", .ToggleAmend(field))
-    m.checked(is_amend || s.page.form.pending_amend is .Some(_))
-    m.enabled(!s.page.is_committing() && !s.page.is_merging && !s.page.last_commit.is_empty())
+    m.checked(!(s.page.form.amend is .None))
+    m.enabled(!s.page.is_committing() && !s.page.is_merging() && !s.page.last_commit().is_empty())
     m.line()
     m.item("Stash Changes…", .OpenStashPrompt)
     m.enabled(s.page.can_stash())

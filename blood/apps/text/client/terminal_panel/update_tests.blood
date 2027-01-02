@@ -19,8 +19,7 @@ priv fn PanelTest.running() -> PanelTest {
     let t = PanelTest {}
     t.update()
     t.panel.show()
-    t.panel.status = .Starting(shell.Size { cols: 80, rows: 24 })
-    t.update()
+    let _ = t.send(.Terminal(.Sized { cols: 80, rows: 24, h: 400.0 }))
     let _ = t.shells.take_requests()
     t
 }
@@ -33,7 +32,7 @@ priv fn PanelTest.send(mut t: PanelTest, move m: Msg) -> Option<miso_text.client
 priv fn PanelTest.hear(
     mut t: PanelTest, move event: shell.Event
 ) -> Option<miso_text.client.feature_api.HostRequest> {
-    let .Running(id) = t.panel.status() else { return .None }
+    let .Running { id, .. } = t.panel.status() else { return .None }
     t.send(.Heard([shell.ShellEvent { id, event: move event }]))
 }
 /// What was typed into the shell since the last call.
@@ -48,13 +47,23 @@ test "a command shows the panel with the keyboard, in the folder that it is abou
     t.update()
     let about = miso_text.client.feature_api.CommandContext { folder: "src", full_folder: "/p/src" }
     assert t.panel.run(.OpenInTerminal, about) is .Some(.FocusPanel(id)) && id == PANEL_ID && t.panel.is_open()
-    t.panel.status = .Starting(shell.Size { cols: 80, rows: 24 })
-    t.update()
+    let _ = t.send(.Terminal(.Sized { cols: 80, rows: 24, h: 400.0 }))
     let asked = t.shells.take_requests()
     assert asked.len() == 1 && asked[0] is .Open { command, .. } && command.folder == "/p/src"
-    for s in mut t.panel.screens { s.is_focused = true }
+    let _ = t.send(.Terminal(.Focus(true)))
     assert t.panel.run(.ToggleTerminal, about) is .Some(.FocusEditor) && !t.panel.is_open()
     assert t.panel.run(.ToggleTerminal, about) is .Some(.FocusPanel(_))
+}
+test "hiding ends composition and reports the blur before the window sends it" {
+    let t = PanelTest.running()
+    let _ = t.send(.Terminal(.Focus(true)))
+    let _ = t.hear(.Output(b"\x1b[?1004h".to_vec()))
+    let _ = t.send(.Terminal(.Compose("に")))
+    assert t.send(.Hide) is .Some(.FocusEditor)
+    assert t.panel.terminal()[0].composing_text.is_empty() && t.panel.terminal()[0].input_epoch == 1
+    assert t.typed() == ["\x1b[O"]
+    let _ = t.send(.Terminal(.Focus(false)))
+    assert t.typed().is_empty() && t.panel.terminal()[0].input_epoch == 1
 }
 test "the name of a folder is never a command" {
     let t = PanelTest.running()
@@ -69,41 +78,97 @@ test "the name of a folder is never a command" {
 }
 test "after output the window looks at git again, but not once the project is closed" {
     let t = PanelTest.running()
-    let .Running(id) = t.panel.status() else { assert false; return }
+    let .Running { id, .. } = t.panel.status() else { assert false; return }
     assert t.hear(.Output(b"done".to_vec())) is .None
     assert t.send(.OutputSettled(id)) is .Some(.RefreshRepository)
     t.root = ""
     t.update()
     assert t.send(.OutputSettled(id)) is .None
 }
+priv fn PanelTest.ask_to_restart(mut t: PanelTest) {
+    t.panel.open_folder("/p/src")
+    t.update()
+    let _ = t.hear(.Foreground(shell.Foreground { is_busy: true, program: "vim" }))
+    let _ = t.shells.take_requests()
+}
+test "a restart keeps the latest size and the keyboard" {
+    let t = PanelTest.running()
+    let _ = t.send(.Terminal(.Focus(true)))
+    t.panel.open_folder("/p/src")
+    t.update()
+    let _ = t.send(.Terminal(.Sized { cols: 100, rows: 30, h: 500.0 }))
+    let _ = t.hear(.Foreground(shell.Foreground { is_busy: true, program: "vim" }))
+    assert t.send(.Restart("/p/src")) is .Some(.FocusPanel(_)) && t.panel.is_focused()
+    let asked = t.shells.take_requests()
+    assert asked.len() == 4 && asked[0] is .QueryForeground(_) && asked[1] is .Resize { .. }
+    assert asked[2] is .Close(_) && asked[3] is .Open { size, command, .. }
+        && size.cols == 100 && size.rows == 30 && command.folder == "/p/src"
+}
+test "a failure while waiting for the foreground leaves the next shell to start at its own size" {
+    let t = PanelTest.running()
+    let .Running { id, .. } = t.panel.status() else { assert false; return }
+    t.panel.open_folder("/p/src")
+    t.update()
+    assert t.shells.take_requests() == [.QueryForeground(id)]
+    let _ = t.hear(.ServerLost)
+    t.panel.open_folder("/p/assets")
+    t.update()
+    assert t.shells.take_requests().is_empty()
+    let _ = t.send(.Terminal(.Sized { cols: 90, rows: 32, h: 500.0 }))
+    let asked = t.shells.take_requests()
+    assert asked.len() == 1 && asked[0] is .Open { command, size, .. }
+        && command.folder == "/p/assets" && size.cols == 90 && size.rows == 32
+    let _ = t.send(.Heard([shell.ShellEvent { id, event: .Foreground(shell.Foreground {}) }]))
+    assert t.shells.take_requests().is_empty()
+}
+test "an answer after failure reuses the room without closing the shell again" {
+    let t = PanelTest.running()
+    t.ask_to_restart()
+    let _ = t.hear(.ServerLost)
+    let _ = t.send(.Restart("/p/src"))
+    let asked = t.shells.take_requests()
+    assert asked.len() == 1 && asked[0] is .Open { size, command, .. }
+        && size.cols == 80 && size.rows == 24 && command.folder == "/p/src"
+}
+test "an answer after the shell ended by itself opens a new one in the folder, once" {
+    let t = PanelTest.running()
+    t.ask_to_restart()
+    let _ = t.hear(.Ended(.Code(0)))
+    assert !t.panel.is_open()
+    assert t.send(.Restart("/p/src")) is .Some(.FocusPanel(_)) && t.panel.is_open()
+    assert t.send(.Restart("/p/src")) is .None
+    let _ = t.send(.Terminal(.Sized { cols: 90, rows: 32, h: 500.0 }))
+    let asked = t.shells.take_requests()
+    assert asked.len() == 1 && asked[0] is .Open { command, size, .. }
+        && command.folder == "/p/src" && size.cols == 90 && size.rows == 32
+}
 test "a project switch still closes the shell that was about to restart" {
     let t = PanelTest.running()
-    let .Running(id) = t.panel.status() else { assert false; return }
-    t.panel.asked_folder = .Some("/p/src")
+    let .Running { id, .. } = t.panel.status() else { assert false; return }
+    t.ask_to_restart()
     t.root = "/other"
     let _ = t.send(.Restart("/p/src"))
     t.update()
     let asked = t.shells.take_requests()
     assert asked.len() == 1 && asked[0] is .Close(old) && old == id
-    assert t.panel.status() is .NotStarted
+    assert t.panel.status() is .NotStarted(_)
 }
 test "an old output timer leaves the new project's refresh alone" {
     let t = PanelTest.running()
-    let .Running(id) = t.panel.status() else { assert false; return }
+    let .Running { id, .. } = t.panel.status() else { assert false; return }
     let _ = t.hear(.Output(b"done".to_vec()))
     t.root = "/other"
     t.update()
     t.panel.show()
-    t.panel.status = .Starting(shell.Size { cols: 80, rows: 24 })
-    t.update()
+    let _ = t.send(.Terminal(.Sized { cols: 80, rows: 24, h: 400.0 }))
     let _ = t.hear(.Output(b"still going".to_vec()))
     assert t.send(.OutputSettled(id)) is .None
-    let .Running(current) = t.panel.status() else { assert false; return }
+    let .Running { id: current, .. } = t.panel.status() else { assert false; return }
     assert t.send(.OutputSettled(current)) is .Some(.RefreshRepository)
 }
 test "the last output still refreshes the project after the shell exits" {
     let t = PanelTest.running()
-    let .Running(id) = t.panel.status() else { assert false; return }
+    let .Running { id, .. } = t.panel.status() else { assert false; return }
     let _ = t.hear(.Output(b"done".to_vec()))
     let _ = t.hear(.Ended(.Code(0)))
     assert t.send(.OutputSettled(id)) is .Some(.RefreshRepository)
@@ -112,10 +177,10 @@ test "the last output still refreshes the project after the shell exits" {
 
 test "only the running terminal warns about lost input and nothing is typed twice" {
     let t = PanelTest.running()
-    let .Running(id) = t.panel.status() else { assert false; return }
+    let .Running { id, .. } = t.panel.status() else { assert false; return }
     assert t.send(.Heard([shell.ShellEvent { id: .new(id.raw() + 1), event: .InputDropped(3) }])) is .None
     assert t.send(.Heard([
         shell.ShellEvent { id, event: .InputDropped(3) }, shell.ShellEvent { id, event: .InputDropped(8) }
     ])) is .Some(.ReportFailure { title, .. }) && title == "The terminal missed some input"
-    assert t.typed().is_empty() && t.panel.status() == .Running(id)
+    assert t.typed().is_empty() && t.panel.status() is .Running { id: current, .. } && current == id
 }
