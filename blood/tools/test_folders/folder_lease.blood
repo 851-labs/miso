@@ -27,16 +27,17 @@ struct LeaseRequest { folder: str, count: u64, user: str, is_large: bool, max_wa
 /// Waits for a folder. All wait in one queue, so that a large run gets its turn although small ones keep coming.
 fn LeaseRequest.take(r: LeaseRequest, mut caller: Caller) -> FolderLease
     needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { LeaseError } {
-    let max_queue_wait_ms: Option<u64> = if r.max_wait_ms is .Some(max) {
-        .Some(std.num.min(max, MAX_QUEUE_WAIT_MS))
-    } else { .None }
-    let wait = Wait { began_ms: now_ms(), max_wait_ms: max_queue_wait_ms }
+    let mode: WaitMode = match r.max_wait_ms {
+        .Some(max) => .Limited(std.num.min(max, MAX_QUEUE_WAIT_MS))
+        .None => .Quiet
+    }
+    let wait = Wait { began_ms: now_ms(), mode }
     let queue = wait.lock_first(["${r.folder}/queue"], .Exclusive, mut caller)?.1
     defer std.sys.Fs.Lock.release(move queue)
     let kind: std.sys.Fs.Lock.Kind = if r.is_large { .Exclusive } else { .Shared }
     let machine = wait.lock_first(["${r.folder}/machine"], kind, mut caller)?.1
     errdefer std.sys.Fs.Lock.release(move machine)
-    wait.max_wait_ms = r.max_wait_ms
+    if r.max_wait_ms is .Some(max) { wait.mode = .Limited(max) }
     let order = folder_order(r.count, r.read_uses(), r.user)
     let (at, folder) = wait.lock_first([r.path(number) for number in order], .Exclusive, mut caller)?
     // Without it the next one may get a colder folder.
@@ -57,7 +58,22 @@ priv fn LeaseRequest.read_uses(r: LeaseRequest) -> Vec<FolderUse> needs { std.sy
     out
 }
 
-struct Wait { began_ms: u64, max_wait_ms: Option<u64>, has_told: bool = false }
+/// From the first lock to the last.
+struct Wait { began_ms: u64, mode: WaitMode }
+@derive(Copy, Eq) enum WaitMode {
+    /// It gives up after so many milliseconds. Who waits only for a while says so itself.
+    Limited(u64)
+    /// It waits as long as it takes, and says so once if that is long.
+    Quiet, Announced
+}
+/// How it goes on when nothing was free after this time, or nothing if it gives up.
+fn WaitMode.next(m: WaitMode, waited_ms: u64) -> Option<WaitMode> {
+    match m {
+        .Limited(max) => if waited_ms > max { .None } else { .Some(m) }
+        .Quiet => .Some(if waited_ms > WAIT_NOTICE_MS { .Announced } else { .Quiet })
+        .Announced => .Some(.Announced)
+    }
+}
 fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 /// The first of these that is free, with its place in the list.
 priv fn Wait.lock_first(mut w: Wait, paths: Vec<str>, kind: std.sys.Fs.Lock.Kind, mut caller: Caller)
@@ -72,13 +88,9 @@ priv fn Wait.lock_first(mut w: Wait, paths: Vec<str>, kind: std.sys.Fs.Lock.Kind
             }
         }
         if caller.is_gone() { fail LeaseError { reason: .Stopped } }
-        let waited_ms = now_ms() - w.began_ms
-        if w.max_wait_ms is .Some(max) && waited_ms > max { fail LeaseError { reason: .Busy } }
-        // Who waits here only for a while says so itself.
-        if w.max_wait_ms is .None && !w.has_told && waited_ms > WAIT_NOTICE_MS {
-            print_note("waits for a free test folder")
-            w.has_told = true
-        }
+        let next = w.mode.next(now_ms() - w.began_ms) ?? fail LeaseError { reason: .Busy }
+        if next != w.mode { print_note("waits for a free test folder") }
+        w.mode = next
         std.sys.Clock.sleep(std.time.millis(LOCK_POLL_MS))
     }
 }
