@@ -8,18 +8,33 @@ pub enum Msg {
     TryAgain
     Tooltip(kit.TooltipMsg)
 }
-pub struct State {
+/// Whether the card is there, and what it says.
+enum CardDisplay {
+    /// It was never there.
+    Empty
+    Open(CardStep)
     /// While it closes it still says what it said last.
-    priv content: Option<Content> = .None
-    /// What it said before that. It fades while the other comes, and both ride with the card.
-    priv previous: Option<Content> = .None
-    /// How many steps there were. Each has its own place in the tree.
-    priv step_number: u64 = 0
-    priv is_open: bool = false
+    Closed(CardStep)
+}
+fn CardDisplay.step(d: CardDisplay) -> Option<view CardStep> from { d } {
+    match d { .Empty => .None, .Open(step) => .Some(step), .Closed(step) => .Some(step) }
+}
+struct CardStep {
+    content: Content
+    /// The number of the step before, and what it said. It fades while the other comes, and both ride with the card.
+    previous: Option<(u64, Content)>
+}
+/// Which step it is, from 1. Each has its own place in the tree.
+fn CardStep.number(step: CardStep) -> u64 { if step.previous is .Some((number, _)) { number + 1 } else { 1 } }
+
+pub struct State {
+    priv display: CardDisplay = .Empty
     priv received: kit.RollingNumber = kit.RollingNumber.from_text("")
     priv percent: kit.RollingNumber = kit.RollingNumber.from_text("")
     /// When they last changed.
     priv counted_ns: u64 = 0
+    /// When the timer comes that lets them catch up.
+    priv timer_ns: u64 = 0
     /// What it takes at the end of the sidebar when it is open, as it was last drawn.
     priv height: f32 = FIRST_HEIGHT
 }
@@ -41,28 +56,33 @@ priv const FIRST_HEIGHT: f32 = 60.0
 /// Takes over what the app says now. Gives what VoiceOver should say, if that is something else than before.
 pub fn State.refresh(mut s: State, app: updates.notice.State, now_ns: u64) -> Option<str> {
     let card = app.card() ?? {
-        s.is_open = false
+        s.close()
         return .None
     }
     let next = Content.new(card, app)
-    if s.is_open && s.content is .Some(now) && now == next { return .None }
-    let is_same_step = s.is_open && s.content is .Some(before) && before.title == next.title
+    let is_same_step = s.display is .Open(now) && now.content.title == next.title
     if card is .Working(.Downloading(d)) { s.count(d, is_same_step, now_ns) }
+    if s.display is .Open(now) && now.content == next { return .None }
     let words = if next.detail.is_empty() { next.title.clone() } else { "${next.title}. ${next.detail}" }
-    if !is_same_step {
-        s.previous = s.content.take()
-        s.step_number += 1
+    let previous: Option<(u64, Content)> = match std.mem.replace(mut s.display, .Empty) {
+        .Empty => .None
+        .Open(last) | .Closed(last) => if is_same_step { last.previous } else { .Some((last.number(), last.content)) }
     }
-    s.content = .Some(move next)
-    s.is_open = true
+    s.display = .Open(CardStep { content: move next, previous: move previous })
     if is_same_step { .None } else { .Some(move words) }
+}
+priv fn State.close(mut s: State) {
+    match std.mem.replace(mut s.display, .Empty) {
+        .Empty => {}
+        .Open(last) | .Closed(last) => s.display = .Closed(move last)
+    }
 }
 /// The numbers roll on within a download, and stand at once in a new one.
 priv fn State.count(mut s: State, d: updates.Download, is_same_step: bool, now_ns: u64) {
     if is_same_step && now_ns < s.counted_ns + COUNT_INTERVAL_NS { return }
+    let (received, percent) = numbers(d)
+    if is_same_step && s.received.text == received && s.percent.text == percent { return }
     s.counted_ns = now_ns
-    let received = megabytes(d.received_bytes, d.total_bytes)
-    let percent = "${(d.fraction() * 100.0).to_u64()}%"
     if is_same_step {
         s.received.set_text(received, true)
         s.percent.set_text(percent, true)
@@ -70,6 +90,21 @@ priv fn State.count(mut s: State, d: updates.Download, is_same_step: bool, now_n
         s.received = kit.RollingNumber.from_text(received)
         s.percent = kit.RollingNumber.from_text(percent)
     }
+}
+/// In how many nanoseconds to call `refresh` again, as the numbers are behind and nothing else may come. One timer is
+/// on its way at a time.
+pub fn State.start_count_timer(mut s: State, now_ns: u64) -> Option<u64> {
+    let .Open(now) = s.display else { return .None }
+    let .Working(.Downloading(d)) = now.content.card else { return .None }
+    if s.timer_ns > now_ns { return .None }
+    let (received, percent) = numbers(d)
+    if s.received.text == received && s.percent.text == percent { return .None }
+    s.timer_ns = s.counted_ns + COUNT_INTERVAL_NS
+    .Some(s.timer_ns.saturating_sub(now_ns))
+}
+/// What was received, and the share of all of it.
+priv fn numbers(d: updates.Download) -> (str, str) {
+    (megabytes(d.received_bytes, d.total_bytes), "${(d.fraction() * 100.0).to_u64()}%")
 }
 priv const BYTES_PER_MEGABYTE: u64 = 1_000_000
 /// Whole ones, or tenths when all of it is less than ten.
@@ -96,7 +131,7 @@ priv fn Content.new(card: updates.notice.Card, app: updates.notice.State) -> Con
 }
 
 /// What the list with the chats leaves free at its end.
-pub fn State.footer_height(s: State) -> f32 { if s.is_open { s.height } else { 0.0 } }
+pub fn State.footer_height(s: State) -> f32 { if s.display is .Open(_) { s.height } else { 0.0 } }
 pub fn State.set_footer_height(mut s: State, h: f32) { s.height = h }
 
 /// What a press means for the update. Tooltips are for the window.
@@ -105,4 +140,58 @@ pub fn Msg.update_msg(m: Msg) -> Option<updates.notice.Msg> {
         .Restart => .Some(.Restart), .Close => .Some(.CloseCard), .TryAgain => .Some(.CheckOrRestart)
         .Tooltip(_) => .None
     }
+}
+
+/// The card after the app heard `response`.
+priv fn respond(mut s: State, mut app: updates.notice.State, response: updates.Response, now_ns: u64) -> Option<str> {
+    let ignored = ui.Cmds.new<updates.notice.Msg>()
+    app.on_response(response, mut ignored, { m => m })
+    s.refresh(app, now_ns)
+}
+priv fn loading(received_bytes: u64) -> updates.Response {
+    .Working(.Downloading(updates.Download {
+        version: updates.Version { major: 9, minor: 0, patch: 0 }, received_bytes, total_bytes: 50_000_000
+    }))
+}
+priv fn checking() -> updates.notice.State {
+    let app = updates.notice.State.with_card("Miso Code", "0.8.0")
+    app.set_card_visible(true)
+    let _ = app.on(.CheckOrRestart)
+    app
+}
+/// The number of the step that shows, and the title and the number of what fades under it.
+priv fn steps(s: State) -> (u64, str, u64) {
+    let step: view CardStep = s.display.step() ?? return (0, "", 0)
+    let (number, title) = if step.previous is .Some((n, old)) { (n, old.title.clone()) } else { (0, "") }
+    (step.number(), title, number)
+}
+
+test "each title is a step of its own, which a closed card keeps until it opens again" {
+    let s = State.new()
+    let app = updates.notice.State.with_card("Miso Code", "0.8.0")
+    assert s.refresh(app, 0) is .None && s.display is .Empty && s.footer_height() == 0.0
+    app = checking()
+    assert respond(mut s, mut app, .Working(.Checking), 0) is .Some(_) && steps(s) == (1, "", 0)
+    assert s.refresh(app, 0) is .None && steps(s) == (1, "", 0) && s.footer_height() == FIRST_HEIGHT
+    assert respond(mut s, mut app, loading(1_000_000), 0) is .Some(_) && steps(s) == (2, "Checking for Updates…", 1)
+    assert respond(mut s, mut app, loading(9_000_000), 0) is .None && steps(s) == (2, "Checking for Updates…", 1)
+    for _ in 0..2 {
+        assert s.refresh(updates.notice.State.with_card("Miso Code", "0.8.0"), 0) is .None
+        assert s.display is .Closed(_) && steps(s) == (2, "Checking for Updates…", 1) && s.footer_height() == 0.0
+    }
+    assert s.refresh(app, 0) is .Some(_) && s.display is .Open(_) && steps(s) == (3, "Downloading Update…", 2)
+}
+test "numbers that are behind catch up, with one timer on its way" {
+    let (s, app) = (State.new(), checking())
+    let _ = respond(mut s, mut app, loading(30_000_000), 0)
+    assert s.start_count_timer(0) is .None
+    let _ = respond(mut s, mut app, loading(35_000_000), 100)
+    assert s.percent.text == "60%" && s.start_count_timer(100) == .Some(COUNT_INTERVAL_NS - 100)
+    assert s.refresh(app, 200) is .None && s.percent.text == "60%" && s.start_count_timer(200) is .None
+    assert s.refresh(app, COUNT_INTERVAL_NS) is .None && s.percent.text == "70%" && s.received.text == "35"
+    assert s.start_count_timer(COUNT_INTERVAL_NS) is .None
+    // Nothing has changed since, so that doesn’t hold up the next one.
+    let _ = s.refresh(app, COUNT_INTERVAL_NS * 2 - 1)
+    let _ = respond(mut s, mut app, loading(40_000_000), COUNT_INTERVAL_NS * 2)
+    assert s.percent.text == "80%"
 }
