@@ -29,7 +29,8 @@ live=$(
         if [ -n "$(git diff --name-only "$base" HEAD -- "$folder")" ]; then echo "$folder"; fi
     done
 )
-changed=$(git diff --name-only --relative "$base" HEAD -- 'apps/*.blood' 'pkg/*.blood' 'tools/*.blood')
+# Include both ends of a move. Each can have its own tests, and a deletion can change the old package.
+changed=$(git diff --no-renames --name-only --relative "$base" HEAD -- 'apps/*.blood' 'pkg/*.blood' 'tools/*.blood')
 if [ -z "$changed$live" ]; then run ./b check-push; echo "ok: types and style"; exit 0; fi
 # No path of ours has a space.
 tests=

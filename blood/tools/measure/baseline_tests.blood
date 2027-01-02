@@ -20,12 +20,16 @@ test "comparison needs one repeatable suite and a positive run count" {
 test "each profiled suite compares only the same edits and compiler arguments" {
     provide { std.sys.MemFs } {
         assert baseline_file(.Kit, false) != baseline_file(.Code, false)
+        let profile = std.json.decode<CompilerProfile>(r#"{"profile":1,"emit":{"compiled":0}}"#)?
         for mode in [Mode.Kit, Mode.Code] {
             let file = "/${baseline_file(mode, false)}"
             let options = Options { mode, runs: 1, baseline: .Compare }
             let saved = Report {
-                machine: "test", in_place: false
-                samples: [Sample { command: c.clone(), times_ns: [10] } for c in incremental_commands(mode)]
+                machine: "test", mode: "$mode", in_place: false
+                samples: [
+                    Sample { command: c.clone(), times_ns: [10], profiles: [profile.clone()] }
+                    for c in options.incremental_commands()
+                ]
             }
             save_baseline(file, saved)?
             assert read_baseline(file, options, false)? == saved
@@ -47,14 +51,14 @@ test "a regression exceeds both limits and one outlier cannot move the median" {
 
 test "a baseline for incremental builds distinguishes the edits and rejects a changed input" {
     provide { std.sys.MemFs } {
-        let commands = incremental_commands(.Incremental)
+        let commands = Options { mode: .Incremental }.incremental_commands()
         assert commands.len() == 9
         assert commands[4].name == "Edit in pixelbook, hot image" && commands[8].name == "Edit in kit, hot image"
         assert commands[4].words != commands[8].words
         let file = "/${baseline_file(.Incremental, false)}"
         let o = Options { mode: .Incremental, runs: 1, baseline: .Compare }
         let saved = Report {
-            machine: "test", in_place: false
+            machine: "test", mode: "${o.mode}", in_place: false
             samples: [Sample { command: c.clone(), times_ns: [1_000_000] } for c in commands]
         }
         save_baseline(file, saved)?
@@ -70,7 +74,7 @@ test "a saved baseline must match the runner setting, commands and number of run
         let file = "/${baseline_file(.CheckPush, true)}"
         let o = Options { mode: .CheckPush, runs: 2, baseline: .Compare }
         let saved = Report {
-            in_place: true, machine: "test"
+            in_place: true, machine: "test", mode: "${o.mode}"
             samples: [Sample { command: warm_commands(.CheckPush)[0].clone(), times_ns: [100, 200] }]
         }
         assert (try read_baseline(file, o, true)) is .Err(_)
@@ -94,12 +98,12 @@ test "a saved baseline must match the runner setting, commands and number of run
         let file = "$root/${baseline_file(.Incremental, false)}"
         let saving = Options { mode: .Incremental, runs: 1, baseline: .Save }
         let before = Measurements.start(root, false, saving, "test")?
-        for c in incremental_commands(.Incremental) { before.record(c, [100_000_000])? }
+        for c in saving.incremental_commands() { before.record(c, [100_000_000])? }
         before.finish()?
         let saved = std.sys.Fs.read_text(file)?
-        let comparing = Options { baseline: .Compare, ..saving }
+        let comparing = Options { baseline: .Compare, ..saving.clone() }
         let after = Measurements.start(root, false, comparing, "test")?
-        for c in incremental_commands(.Incremental) {
+        for c in saving.incremental_commands() {
             let time: u64 = if c.name == "Edit in kit, hot image" { 200_000_000 } else { 100_000_000 }
             after.record(c, [time])?
         }
@@ -124,5 +128,55 @@ test "a saved baseline must match the runner setting, commands and number of run
         std.sys.write_text("$root/fail", "")?
         assert (try measure_warm_commands(root, true, o, "test")) is .Err(_)
         assert read_baseline(file, o, true)? == saved
+    }
+}
+
+test "a focused measurement includes only the requested edit and build" {
+    let .Some(o) = options(["--code", "--case", "signal capacity", "--target", "server dev", "1", "--json"]) else { assert false }
+    let commands = o.incremental_commands()
+    assert commands.len() == 1 && commands[0].name == "Edit in signal capacity, server dev" && o.json
+    let invalid: Vec<Vec<str>> = [
+        ["--kit", "--case", "missing"], ["--kit", "--case", "button", "--target", "server dev"]
+        ["--case", "button"], ["--code", "--case"], ["--kit", "--target", "build"]
+        ["--kit", "--list", "--compare"], ["--kit", "--case", "button", "--case", "button"]
+    ]
+    for bad in invalid { assert options(bad) is .None }
+}
+
+test "the compiler report keeps object counts aligned with unsorted times" {
+    provide { std.sys.MemFs } {
+        let .Some(o) = options(["--kit", "--case", "button", "--target", "dev build", "2"]) else { assert false }
+        let p = Profiles {}
+        p.add(r#"{"profile":1,"emit":{"compiled":0}}"#)?
+        assert p.summary() == "compiled objects 0"
+        p.add(r#"{"profile":1}"#)?
+        assert p.summary() == "No compiler counters available"
+        let file = "/saved.json"
+        let report = Report {
+            machine: "test", mode: "${o.mode}", in_place: false
+            samples: [Sample { command: o.incremental_commands()[0].clone(), times_ns: [50, 10], profiles: p.samples }]
+        }
+        save_baseline(file, report)?
+        assert read_baseline(file, o, false)? == report
+        assert (try read_baseline(file, Options { architecture: "x86", ..o.clone() }, false)) is .Err(_)
+        assert (try read_baseline(file, Options { toolchain: "9", ..o.clone() }, false)) is .Err(_)
+        report.samples[0].profiles = []
+        save_baseline(file, report)?
+        assert (try read_baseline(file, o, false)) is .Err(_)
+    }
+}
+test "the output probe fails for missing and empty files and recognizes changed bytes" {
+    provide { std.sys.MemFs } {
+        let c = Copy { compiler: "blood", code: "/copy", env: [] }
+        let command = gallery_commands()[1]
+        std.sys.Fs.make_dir_all("/copy")?
+        assert c.output_hash(gallery_commands()[0])? is .None
+        assert (try c.output_hash(command)) is .Err(_)
+        std.sys.write_text("/copy/gallery", "")?
+        assert (try c.output_hash(command)) is .Err(_)
+        std.sys.write_text("/copy/gallery", "before")?
+        let original = c.output_hash(command)?
+        std.sys.write_text("/copy/gallery", "after")?
+        assert original != c.output_hash(command)?
     }
 }

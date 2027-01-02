@@ -119,7 +119,9 @@ In a checkout with several worktrees, `./b check`, `./b style`, `./b check-push`
 
 A run takes a snapshot of the worktree as it is, also with what isn’t committed but without what git ignores, and changes nothing in the worktree. Each invocation reserves its own Git reference on the runner. If the runner already has the exact snapshot and program, the reservation skips the transfer. Then it takes a free folder, the one that this worktree had last if it can, and gives it the files of the snapshot and no others. Output, paths and exit code are as if it ran in the worktree. The first line, on stderr, says where it runs. Control-C ends it there too.
 
-Use `MISO_TEST_TIMING=1 ./b test PATH` to see where the time goes. The runner prints milliseconds on stderr for the snapshot, preparing each machine and sending the snapshot, waiting for a folder on each attempt, setting up the checkout and compiler, and running the command. The command includes compilation and test execution. The total includes connection and retry time and starts when `tools/test_folders` runs. The same setting works with `./b check` and `./b style`.
+Use `MISO_TEST_TIMING=1 ./b test PATH` to see where the time goes. The runner prints milliseconds on stderr for the snapshot, machine preparation, snapshot transfer, each wait for a folder, checkout, compiler setup and command. The command includes compilation and test execution. The total starts when `tools/test_folders` runs and includes connections and retries. The same setting works with `./b check` and `./b style`.
+
+`snapshot already present` means the transfer was unnecessary. Blood reports reuse separately in its test summary. `executed=0 passed=1 cached=1` means one result came from the verdict cache. For a single ordinary test file the timing report also prints a local command. It runs the whole file from the current worktree, leaving out any name filter. Save the file first.
 
 A machine takes one run for every 5 cores and 12 GB of memory. The tests of everything, of `apps`, `pkg` or `tools` as a whole, with `--callers`, or of more than four apps and packages wait until they have it alone. When all folders are busy, a run waits: warm that is shorter than to begin with nothing in the worktree. The stores of the test folders take at most 80 GB.
 
@@ -149,7 +151,7 @@ The hook picks ordinary tests beside each changed file and in the adjacent `test
 
 `./b check-push --explain pkg/kit/controls/fields/find_bar.blood pkg/fs/private/private.blood` shows what each change selects and why, including any live tests. It accepts paths of deleted files too. It runs no checks. The hook combines those selections and runs each test once.
 
-When more than 40 Blood files change, run the affected ordinary tests yourself before shipping. The hook skips that step for large changes. The live tests in `scripts/live-before-push.txt` still run when those folders change.
+The hook checks both the old and new paths of a moved Blood file. Both count toward the limit of 40 changed paths. Above that limit the hook asks you to run the affected ordinary tests yourself before shipping. The live tests in `scripts/live-before-push.txt` still run when those folders change.
 
 Main can move on while you work. Don’t rebase and don’t test again for that: `./b ship` first merges main into your worktree, so that it checks what main will be. Only a change of the same lines stops it, and then it says at once what to do. When main moves on during the checks, `./b ship` checks the types of main again after the merge, because git can’t see everything, such as a call of a function that somebody renamed. Whoever sees that main is broken corrects it at once.
 
@@ -348,16 +350,22 @@ Use one of these suites to see where Blood spends time after a change. Each warm
 ```sh
 sh scripts/tool.sh measure --kit 1
 sh scripts/tool.sh measure --code 1
+sh scripts/tool.sh measure --text 1
+sh scripts/tool.sh measure --code --list
+sh scripts/tool.sh measure --code --case "signal capacity" --target "server dev" 3 --json
 ```
 
 | Suite | What changes | What runs |
 | --- | --- | --- |
 | `--kit` | Press duration, control fill, body font size, spacing, row radius, Grid window color and the mini button height | Check, regular and development builds of Pixelbook, then its hot reload library |
 | `--code` | Gap before a prompt, capacity of a server notification channel and the first user-defined agent ID in the protocol | Regular and development builds of the client for the gap, the server for the channel, and both for the protocol |
+| `--text` | Document banner height, search delay and project protocol version | Regular and development builds of the client for the first two, and both client and server for the protocol |
 
-One run helps identify expensive edits. Use three or more runs with `--save-baseline` before a change and `--compare` afterwards to compare medians. These suites use `build/measure/kit.json` and `build/measure/code.json` separately. Profiling adds overhead. Compare only within a suite.
+One run helps identify expensive edits. Use three or more runs with `--save-baseline` before a change and `--compare` afterwards to compare medians. These suites use `build/measure/kit.json`, `build/measure/code.json` and `build/measure/text.json` separately. Profiling adds overhead. Compare only within a suite.
 
-Below each time are medians from Blood's `--self-profile-json` output. Peak RSS measures the compiler process. The compiler reports how many items it rechecked and, for builds, how it prepared the program for linking. A `delta` reuses the previous plan with changes. A `full` pass considers the entire selection and gives a reason when available. Dirty units count work in that pass. Close reads count logical queries during a full pass. Neither count tells you how many object files were compiled. The tool omits unavailable counters and prints each distinct route it saw. Only elapsed times enter the saved comparison.
+Below each time are medians from Blood's `--self-profile-json` output. Peak RSS measures the compiler process. The compiler reports how many items it rechecked and, for builds, how it prepared the program for linking. A `delta` reuses the previous plan with changes. A `full` pass considers the entire selection and gives a reason when available. Dirty units count work in that pass. Close reads count logical queries during a full pass. Neither count tells you how many object files were compiled. The tool omits unavailable counters and prints each distinct route it saw. Compiled objects come from the emit stage when available.
+
+Use the exact case and target names from `--list`. Omit `--target` for every command in the case. Each selection gets a separate baseline. `--json` writes a single report to standard output. The times and compiler profiles are in run order, so `times_ns[i]` belongs to `profiles[i]`. A missing counter differs from a measured zero. Comparisons require the same suite, target, edit, arguments, run count, architecture and Blood version. Only elapsed times enter the slowdown check. Source restoration and checks for changed binary output run outside the timer.
 
 ### Why a constant can cost a full pass
 
