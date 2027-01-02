@@ -1,0 +1,1 @@
+- Background Tasks in the inspector lists only what runs now, without how many have finished or failed.

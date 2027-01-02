@@ -16,6 +16,14 @@ The [upstream folder](../pkg/upstream/) marks where these copies live. Package n
 
 A file that only we have shows as `only ours`. Upstream can't conflict with it, so put new things in files of our own where you can, and list them below. `./b style` compares the tables with the folders.
 
+## Check standard library replacements
+
+In the Blood clone, review `git diff vOLD vNEW -- std` for helpers that can replace local code. Try one replacement at a time. Keep the Miso behavior tests and run the same selection twice on each side to compare test reuse.
+
+- [Markdown links](../pkg/fs/paths/links.blood) keep malformed escapes and literal plus signs. On Blood 0.0.30, `std.enc.push_percent_decode_lossy` matched the output but lost all 48 cached results on a second `./b test pkg/fs/paths/links.blood -k markdown --all-reaching`. Keep the local loop with `std.enc.hex_nibble` until the full decoder preserves reuse.
+- [Private files](../pkg/fs/private/private.blood) need restrictive permissions before the first write. Check that a replacement also protects active writers while clearing abandoned temporary files.
+- [Git restores](../apps/text/server/source_control/discard.blood) must reject symlinks in parent folders. Check missing parents and symlinked temporary roots on macOS. A path check alone cannot prevent a concurrent rename.
+
 ## Tests
 
 `./b test pkg/upstream/ui pkg/upstream/abi --all` runs upstream's tests with ours. Those that use files, programs or windows of macOS have our `@tag("live")`; after a merge `./b style` names the new ones without it. Some build small Mac programs with Apple's compiler; `b` starts them with `MISO_BACKGROUND=1`, so they open behind everything and never take the keyboard. `pkg/upstream/ui/mac/smoke_mac.m` draws into a texture and reads its pixels.
@@ -262,6 +270,7 @@ These are the edits in `shell_mac.m`, `metal_mac.m` and `a11y_mac.m` themselves,
 | Quitting asks the app, and answers yes or no | a logout must stop when a person cancels | has another way: it always answers that the app quits, so keep ours |
 | Display P3 in images and icons | photos look as in other Mac apps | no |
 | Encoded sRGB targets, CoreGraphics' weight of text, whole ascents | text and colors as in other Mac apps | no |
+| `RUN_TRIM_CAP` has the rows of pixels of the capitals in the middle (`single_line_origin`), and not their exact height. Across, the text is centered by its width, as all other text, and not by its ink | the room above and below a label is equal, or the lower one is a pixel less, and a digit doesn’t move aside when another takes its place | no |
 | Glass, edges and pictures in the middle of a frame | see "Drawing" above | no |
 | Frames that nobody sees are left out, and drawables given back | battery and memory | no |
 | The person's key bindings, secure input, places of letters | typing as in other Mac apps | no |

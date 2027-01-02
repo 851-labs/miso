@@ -1,0 +1,1 @@
+- Project and Worktree in the inspector only say what they are. A click no longer opens the folder in the Finder.
