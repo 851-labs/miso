@@ -1,0 +1,1 @@
+- When the folder of a project was renamed or moved while an agent worked in the background, the end of that work is told once, and no longer fails again and again.
