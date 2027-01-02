@@ -1,1 +1,1 @@
-- Background Tasks in the inspector lists only what runs now, without how many have finished or failed.
+- Background Tasks in the inspector lists only running tasks, without counts of finished or failed tasks. Stopped OpenCode jobs no longer reappear when a new job starts.

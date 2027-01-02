@@ -16,6 +16,11 @@ namespace kit.viewer
 /// Whether content smaller than its room grows to fill it.
 @derive(Copy, Eq, Show) pub enum ScaleUp { Never, ToFit }
 
+@derive(Copy) priv enum ZoomMotion {
+    Reduced, Instant
+    Animated { from: ZoomTransform, start_ns: u64 }
+}
+
 @derive(Copy) pub struct ZoomState {
     pub scale_up: ScaleUp = .Never
     /// The largest scale.
@@ -23,10 +28,7 @@ namespace kit.viewer
     priv viewport: ui.Size = ui.Size { w: 0.0, h: 0.0 }
     priv content: ui.Size = ui.Size { w: 0.0, h: 0.0 }
     priv target: ZoomTransform = ZoomTransform {}
-    /// Where it moves from, and since when.
-    priv start: ZoomTransform = ZoomTransform {}
-    priv start_ns: u64 = 0
-    priv is_animated: bool = false
+    priv motion: ZoomMotion = .Instant
     /// Someone chose what shows.
     priv is_user_set: bool = false
     priv pan: Option<PanDrag> = .None
@@ -34,7 +36,6 @@ namespace kit.viewer
     priv overscroll_x: Overscroll = Overscroll {}
     priv overscroll_y: Overscroll = Overscroll {}
     priv bottom_inset: f32 = 0.0
-    priv is_motion_reduced: bool = false
 }
 /// Where a drag is.
 @derive(Copy) priv struct PanDrag {
@@ -131,39 +132,41 @@ priv fn ZoomState.spans(z: ZoomState) -> (PanRange, PanRange) {
     let across = pan_span(z.content.w * scale, z.content.w * fit, z.viewport.w, 0.0, z.target.x)
     (across, pan_span(z.content.h * scale, z.content.h * fit, z.viewport.h, z.bottom_inset, z.target.y))
 }
+/// Where the zoom began and when, while it is still moving.
+@budget(max_heap_allocs: 0)
+priv fn ZoomState.animation_at(z: ZoomState, now: u64) -> Option<(ZoomTransform, u64)> {
+    let .Animated { from, start_ns } = z.motion else { return .None }
+    if now < start_ns + ZOOM_DURATION_NS { .Some((from, start_ns)) } else { .None }
+}
 /// Where it is in this frame. Going straight between two places keeps the point still that the zoom is about.
 @budget(max_heap_allocs: 0)
 priv fn ZoomState.at(z: ZoomState, now: u64) -> ZoomTransform {
-    if !z.is_moving(now) { return z.target }
-    let t = now.saturating_sub(z.start_ns).to_f32() / ZOOM_DURATION_NS.to_f32()
+    let (from, start_ns) = z.animation_at(now) ?? return z.target
+    let t = now.saturating_sub(start_ns).to_f32() / ZOOM_DURATION_NS.to_f32()
     let left = (1.0 - t) * (1.0 - t) * (1.0 - t)
     ZoomTransform {
-        scale: z.target.scale + (z.start.scale - z.target.scale) * left
-        x: z.target.x + (z.start.x - z.target.x) * left
-        y: z.target.y + (z.start.y - z.target.y) * left
+        scale: z.target.scale + (from.scale - z.target.scale) * left
+        x: z.target.x + (from.x - z.target.x) * left
+        y: z.target.y + (from.y - z.target.y) * left
     }
 }
 @budget(max_heap_allocs: 0)
-priv fn ZoomState.is_moving(z: ZoomState, now: u64) -> bool { z.is_animated && now < z.start_ns + ZOOM_DURATION_NS }
 priv fn ZoomState.is_busy(z: ZoomState, now: u64) -> bool {
-    z.is_moving(now) || z.overscroll_x.roll.busy(now) || z.overscroll_y.roll.busy(now)
+    z.animation_at(now) is .Some(_) || z.overscroll_x.roll.busy(now) || z.overscroll_y.roll.busy(now)
 }
 
-@derive(Copy, Eq) enum ZoomAnimation { Instant, Animated }
-priv fn ZoomState.move_to(mut z: ZoomState, at: ZoomTransform, how: ZoomAnimation, now: u64) {
-    z.start = z.at(now)
-    z.target = z.clamped(at)
-    z.start_ns = now
-    z.is_animated = how == .Animated && !z.is_motion_reduced
-}
 /// Moves it, also while it is animated. Gives how far it would have gone past its ends.
 @budget(max_heap_allocs: 0)
 priv fn ZoomState.pan_by(mut z: ZoomState, x: f32, y: f32) -> (f32, f32) {
     let (across, down) = z.spans()
     let (to_x, to_y) = (z.target.x + x, z.target.y + y)
     let (end_x, end_y) = (across.clamp(to_x), down.clamp(to_y))
-    z.start.x += end_x - z.target.x
-    z.start.y += end_y - z.target.y
+    if z.motion is .Animated { from: origin, start_ns } {
+        let from = origin
+        from.x += end_x - z.target.x
+        from.y += end_y - z.target.y
+        z.motion = .Animated { from, start_ns }
+    }
     z.target = ZoomTransform { x: end_x, y: end_y, ..z.target }
     // What has no room to move in one direction stays still there.
     (
@@ -225,15 +228,19 @@ priv fn ZoomState.swipe(
     }
     if phase is .Ended | .Cancelled { z.release_pan(at_ns, now) }
 }
+/// Quick presses add up from the target, but the motion starts where the content is now.
+priv fn ZoomState.animate_to(mut z: ZoomState, scale: f32, x: f32, y: f32, now: u64) {
+    let was = z.target
+    if !(z.motion is .Reduced) { z.motion = .Animated { from: z.at(now), start_ns: now } }
+    z.zoom_to(scale, x, y, was)
+}
 /// Zooms to `scale` with the point at `x` and `y` of the room staying where it is.
-priv fn ZoomState.zoom_to(mut z: ZoomState, scale: f32, x: f32, y: f32, how: ZoomAnimation, now: u64) {
-    // An animation goes on from where it was going, so quick presses add up.
-    let was = if how == .Animated { z.target } else { z.at(now) }
+priv fn ZoomState.zoom_to(mut z: ZoomState, scale: f32, x: f32, y: f32, was: ZoomTransform) {
     let next = z.clamped(ZoomTransform { scale, ..was }).scale
     let by = next / std.num.max(was.scale, 0.0001)
     let (ax, ay) = (x - z.viewport.w / 2.0, y - z.viewport.h / 2.0)
     z.is_user_set = true
-    z.move_to(ZoomTransform { scale: next, x: ax - (ax - was.x) * by, y: ay - (ay - was.y) * by }, how, now)
+    z.target = z.clamped(ZoomTransform { scale: next, x: ax - (ax - was.x) * by, y: ay - (ay - was.y) * by })
     if z.is_fit() { z.is_user_set = false }
 }
 
@@ -246,11 +253,15 @@ pub fn ZoomState.on(mut z: ZoomState, m: ZoomMsg, now: u64) {
             z.viewport = room
             z.content = content
             z.bottom_inset = foot
-            z.is_motion_reduced = calm
+            z.motion = if calm { .Reduced } else { .Instant }
             if !same { z.is_user_set = false }
-            z.move_to(if z.is_user_set { z.target } else { ZoomTransform { scale: z.fit() } }, .Instant, now)
+            z.target = z.clamped(if z.is_user_set { z.target } else { ZoomTransform { scale: z.fit() } })
         }
-        .ZoomBy { factor, x, y } => z.zoom_to(z.at(now).scale * factor, x, y, .Instant, now)
+        .ZoomBy { factor, x, y } => {
+            let was = z.at(now)
+            if z.motion is .Animated { .. } { z.motion = .Instant }
+            z.zoom_to(was.scale * factor, x, y, was)
+        }
         .Pan { x, y } => { let _ = z.pan_by(0.0 - x, 0.0 - y) }
         .Swipe { x, y, phase, momentum, at_ns } => z.swipe(0.0 - x, 0.0 - y, phase, momentum, at_ns, now)
         .Down { x, y } => {
@@ -275,12 +286,12 @@ pub fn ZoomState.on(mut z: ZoomState, m: ZoomMsg, now: u64) {
             z.pan = .None
             // Its actual size, unless that looks the same.
             let detail = if z.fit() < 0.67 { 1.0 } else { z.fit() * 2.0 }
-            z.zoom_to(if z.is_fit() { detail } else { z.fit() }, x, y, .Animated, now)
+            z.animate_to(if z.is_fit() { detail } else { z.fit() }, x, y, now)
         }
-        .In => z.zoom_to(z.target.scale * ZOOM_STEP_FACTOR, mx, my, .Animated, now)
-        .Out => z.zoom_to(z.target.scale / ZOOM_STEP_FACTOR, mx, my, .Animated, now)
-        .Fit => z.zoom_to(z.fit(), mx, my, .Animated, now)
-        .Actual => z.zoom_to(1.0, mx, my, .Animated, now)
+        .In => z.animate_to(z.target.scale * ZOOM_STEP_FACTOR, mx, my, now)
+        .Out => z.animate_to(z.target.scale / ZOOM_STEP_FACTOR, mx, my, now)
+        .Fit => z.animate_to(z.fit(), mx, my, now)
+        .Actual => z.animate_to(1.0, mx, my, now)
     }
 }
 
@@ -353,7 +364,7 @@ fn ZoomArea.box(s: ZoomArea) -> ui.Size {
 
 priv fn ZoomState.is_sized_for(z: ZoomState, spot: ZoomArea, p: kit.Palette) -> bool {
     z.viewport == spot.viewport && z.content == spot.content && z.bottom_inset == spot.bottom_inset
-        && z.is_motion_reduced == p.reduce_motion
+        && (z.motion is .Reduced) == p.reduce_motion
 }
 /// What to draw. A size that `on` hasn't heard of yet shows right in this frame.
 fn ZoomState.sized(z: ZoomState, spot: ZoomArea, p: kit.Palette, now: u64) -> ZoomState {

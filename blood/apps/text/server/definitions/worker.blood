@@ -30,13 +30,14 @@ pub fn run_worker(
         let reading = fork { run_scans(watch, state, git, scan_signal, search_signal, responses) }
         let searching = fork { run_searches(state, search_signal, responses) }
         while jobs.next() is .Some(request) {
-            match request.body {
+            let request_id = request.request_id
+            match move request.body {
                 .OpenProject(root) => {
                     // A folder that isn't there has no names. That it is gone is for the project's own service to say,
                     // which opens the same folder.
                     let real = if root.is_empty() { "" } else { std.sys.Fs.resolve(root) ?? "" }
                     watch.close()
-                    state.with { mut r => r = ServerState.new(real, r.generation + 1) }
+                    state.with { mut r => r.open_project(real) }
                     if real.is_empty() { continue }
                     // Before anything is read, so that no change is missed. Without it the names are those of now.
                     let _ = watch.open([real])
@@ -51,25 +52,22 @@ pub fn run_worker(
                     // It schedules another scan if the file can't be read.
                     let _ = scan_signal.try_send(())
                 }
-                .FindDefinition(_) => {
+                .FindDefinition(at) => {
+                    let request = DefinitionRequest { request_id, at }
                     let generation = state.with { r => r.generation }
                     let event = find_definition(state, request, generation) ?? continue
-                    let response = miso_text.protocol.definitions.Response {
-                        request_id: request.request_id, event: move event
-                    }
+                    let response = miso_text.protocol.definitions.Response { request_id, event: move event }
                     worker.shared_lock(responses).with { l => l.post(response) }
                 }
-                .FindReferences { .. } => {
-                    state.with { mut r =>
-                        r.latest_search_id = request.request_id
-                        r.pending_search = .Some(request)
-                    }
+                .FindReferences { word, definition } => {
+                    let search = ReferenceRequest { request_id, word, definition }
+                    state.with { mut r => r.request_references(move search) }
                     let _ = search_signal.try_send(())
                 }
             }
         }
         watch.stop()
-        state.with { mut r => r = ServerState.new("", r.generation + 1) }
+        state.with { mut r => r.open_project("") }
         std.sync.Channel.close(scan_signal)
         std.sync.Channel.close(search_signal)
         std.tasks.Task.join_ok(move watching)
@@ -90,7 +88,7 @@ priv fn watch_changes(
 ) needs { fs.disk.WatchCalls } {
     while watch.next_change() is .Some(change) {
         let is_news = state.with { mut r =>
-            if r.root.is_empty() || change is .Folders(all) && !r.has_code_in(all) { return false }
+            if r.root().is_empty() || change is .Folders(all) && !r.has_code_in(all) { return false }
             r.schedule_scan(.Some(change))
             true
         }
@@ -110,7 +108,7 @@ priv fn wait_for_scan(state: std.sync.Mutex<ServerState>, scan_signal: std.sync.
         .Ok(_) => true
         .Err(.Closed) => false
         .Err(.Timeout) => {
-            state.with { mut r => if !r.root.is_empty() { r.schedule_scan(.None) } }
+            state.with { mut r => if !r.root().is_empty() { r.schedule_scan(.None) } }
             true
         }
     }
@@ -127,8 +125,9 @@ priv fn run_scans(
         let task = state.with({ mut r => std.mem.replace(mut r.next_scan, .None) }) ?? continue
         if task.generation != generation { tries = 0 }
         generation = task.generation
-        tries = if scan_project(state, task, git) { 0 } else { tries + 1 }
-        for request in state.with({ mut r => r.take_waiting_requests(task.generation) }) {
+        let (is_whole, waiting) = scan_project(state, task, git)
+        tries = if is_whole { 0 } else { tries + 1 }
+        for request in waiting {
             let event = find_definition(state, request, task.generation) ?? continue
             let response = miso_text.protocol.definitions.Response {
                 request_id: request.request_id, event: move event
@@ -145,28 +144,20 @@ priv fn run_scans(
         if folders is .Some(all) { watch.watch_paths(all) }
     }
 }
-/// Everything has been read. Gives the requests that waited for it.
-priv fn ServerState.take_waiting_requests(
-    mut r: ServerState, generation: u64
-) -> Vec<miso_text.protocol.definitions.Request> {
-    if r.generation != generation { return [] }
-    r.is_reading = false
-    std.mem.replace(mut r.waiting_requests, [])
-}
-/// Reads the files that aren't as they were. The names of the rest stay, also of those that can't be read. False when
-/// there were such and it is worth another try.
+/// Reads the files that changed and gives the requests that can be answered now. False when a file couldn't be
+/// read and it is worth another try. Its names stay meanwhile.
 priv fn scan_project(
     state: std.sync.Mutex<ServerState>, task: ScanTask, git: git.GitProgram
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let root = state.with({ r => if r.generation == task.generation { r.root.clone() } else { "" } })
-    if root.is_empty() { return true }
+) -> (bool, Vec<DefinitionRequest>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let root = state.with({ r => if r.generation == task.generation { r.root().to_owned() } else { "" } })
+    if root.is_empty() { return (true, []) }
     // A build writes thousands of files that are nobody's code. Each of its folders costs one call of git.
     let strange = state.with({ r => r.unknown_folders(task) })
     let ignored = if strange.is_empty() { [] } else {
         fs.names.scan.git_ignored(root, git, strange)
     }
     if !state.with({ mut r => r.set_ignored_folders(task, ignored) }) {
-        return state.with({ r => r.omission != .Unreadable })
+        return (state.with({ r => r.omission != .Unreadable }), [])
     }
     // Git says nothing of a folder that it can't look into, if it doesn't know any file in there. So the first time a
     // project is opened, such a folder is left out without a notice.
@@ -225,7 +216,7 @@ priv fn scan_project(
             }
             true
         }
-        if !is_ours { return true }
+        if !is_ours { return (true, []) }
     }
     let gone: Vec<str> = []
     for path in missed {
@@ -244,7 +235,7 @@ priv fn scan_project(
             r.index.remove_file(path)
         }
     }
-    is_whole
+    (is_whole, state.with({ mut r => r.finish_initial_read(task.generation) }))
 }
 /// Notes where the project has files, and gives those that it knows and that aren't among them.
 priv fn ServerState.set_files(
@@ -276,7 +267,7 @@ priv fn run_searches(
     responses: std.sync.Mutex<worker.SharedState<(), miso_text.protocol.definitions.Response>>
 ) needs { std.sys.Fs, worker.Wake } {
     while (try search_signal.recv()) is .Ok(_) {
-        let request = state.with({ mut r => std.mem.replace(mut r.pending_search, .None) }) ?? continue
+        let request = state.with({ mut r => r.take_reference_search() }) ?? continue
         let event = find_references(state, request) ?? continue
         let response = miso_text.protocol.definitions.Response {
             request_id: request.request_id, event: move event
@@ -284,14 +275,12 @@ priv fn run_searches(
         worker.shared_lock(responses).with { l => l.post(response) }
     }
 }
-/// Nothing when another request came meanwhile, or when it has to wait: the files that aren't read yet have references
-/// too.
+/// Nothing when another request came meanwhile.
 priv fn find_references(
-    state: std.sync.Mutex<ServerState>, request: miso_text.protocol.definitions.Request
+    state: std.sync.Mutex<ServerState>, request: ReferenceRequest
 ) -> Option<miso_text.protocol.definitions.Event> needs { std.sys.Fs } {
-    let .FindReferences { definition, .. } = request.body else { return .None }
-    if state.with({ mut r => r.must_wait(request, definition) }) { return .None }
-    let (root, paths, gaps) = state.with { r => (r.root.clone(), r.index.paths(), r.omission) }
+    let (root, paths, gaps) = state.with { r => (r.root().to_owned(), r.index.paths(), r.omission) }
+    let definition: view miso_text.protocol.definitions.Location = request.definition
     // Those of the file itself come first.
     let is_local = definition.kind == .Local
     let rest = if is_local { [] } else { [p.clone() for p in paths if p != definition.path] }
@@ -320,21 +309,4 @@ priv fn find_references(
         }
     }
     .Some(.References { locations: move places, omission: missing })
-}
-/// Puts the request back until the project has been read, unless there is a newer one. A local has all its references
-/// in its own file.
-fn ServerState.must_wait(
-    mut r: ServerState, request: miso_text.protocol.definitions.Request
-    definition: miso_text.protocol.definitions.Location
-) -> bool {
-    if !r.is_reading || definition.kind == .Local { return false }
-    if r.latest_search_id == request.request_id { r.pending_search = .Some(request.clone()) }
-    true
-}
-priv fn ServerState.references_in(
-    r: ServerState, request: miso_text.protocol.definitions.Request, path: str, words: str
-) -> Option<Vec<miso_text.protocol.definitions.Location>> {
-    let .FindReferences { word, definition } = request.body else { return .None }
-    if r.latest_search_id != request.request_id { return .None }
-    .Some(r.index.references_in(path, word, definition, words.clone()))
 }

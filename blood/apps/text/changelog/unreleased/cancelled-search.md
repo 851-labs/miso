@@ -1,0 +1,1 @@
+- Search no longer misses files when you switch projects and quickly return to the first one.

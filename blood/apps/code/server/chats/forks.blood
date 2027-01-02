@@ -10,7 +10,7 @@ pub fn Chats.set_session_point(
     let .Some(record) = b.records[i].conversation.entries[e].turn.clone() else { return }
     let point: Option<miso_code.protocol.chats.SessionPoint> = .Some(
         miso_code.protocol.chats.SessionPoint {
-            session: b.records[i].session.clone(), position: session_position.clone()
+            session: b.records[i].session_start.name(), position: session_position.clone()
         }
     )
     if record.session_point == point { return }
@@ -31,17 +31,23 @@ fn BranchError.message(s: BranchError) -> str {
     }
 }
 
-/// A chat that has the first `n` entries of record `i`, and goes on from `from`.
+/// Some harnesses can fork without a position, but all need the name.
+priv fn SessionStart.fork(move point: miso_code.protocol.chats.SessionPoint) -> Option<SessionStart> {
+    if point.session.is_empty() { .None } else { .Some(.Fork(move point)) }
+}
+priv fn session_before(c: miso_code.protocol.chats.Conversation, entry: u64) -> Option<SessionStart> {
+    let point = c.point_before(entry)?
+    // A point without a name still lets us rewind, but the next turn needs a new session.
+    .Some(SessionStart.fork(move point) ?? .New)
+}
+/// A chat that has the first `n` entries of record `i`.
 priv fn Chats.copy_chat(
-    mut b: Chats, i: u64, n: u64, from: miso_code.protocol.chats.SessionPoint, should_fork_session: bool
-    title: str
-    now: u64
+    mut b: Chats, i: u64, n: u64, move session_start: SessionStart, title: str, now: u64
 ) -> miso_code.protocol.chats.ChatId {
     b.last_id_number += 1
     let id = miso_code.protocol.chats.ChatId.new("$now-${b.last_id_number}")
-    let chat = miso_code.protocol.chats.Chat {
-        id: id.clone(), title: title.clone(), status: .Idle, changed_at: now, is_unread: false, background_tasks: []
-        waits_for_answer: false
+    let chat = ChatDetails {
+        id: id.clone(), title: title.clone(), changed_at: now, is_unread: false, background_tasks: []
         ..b.records[i].chat.clone()
     }
     let conversation = miso_code.protocol.chats.Conversation {
@@ -49,10 +55,7 @@ priv fn Chats.copy_chat(
     }
     // Whatever still works goes on in the other chat.
     let subagents = load_subagents(id, b.records[i].subagents_of(conversation.entries.view_of()), false, now)
-    b.records.push(ChatRecord {
-        subagents
-        chat, session: from.session.clone(), session_position: from.position.clone(), should_fork_session, conversation
-    })
+    b.records.push(ChatRecord { chat, session_start, conversation, subagents })
     b.mark_unsaved(id)
     b.mark_list_changed()
     id
@@ -64,10 +67,11 @@ fn Chats.fork_after(
     let conversation = b.records[i].conversation
     let from = conversation.prompt_index(turn) ?? return .Err(.NoMessage)
     let point = conversation.point_after(from) ?? return .Err(.NoSessionPoint)
+    let start = SessionStart.fork(move point) ?? return .Err(.NoSessionPoint)
     let end = from + 1
     while end < conversation.entries.len() && !conversation.entries[end].starts_turn() { end += 1 }
     let title = "${b.records[i].chat.title} (Fork)"
-    .Ok(b.copy_chat(i, end, point, true, title, now))
+    .Ok(b.copy_chat(i, end, move start, title, now))
 }
 /// Gives the message, and the chat that has everything as it was.
 fn Chats.rewind(
@@ -76,15 +80,11 @@ fn Chats.rewind(
     let i = b.index_of(chat) ?? return .Err(.NoChat)
     if b.records[i].conversation.phase is .Working { return .Err(.AgentBusy) }
     let from = b.records[i].conversation.prompt_index(turn) ?? return .Err(.NoMessage)
-    let point = b.records[i].conversation.point_before(from) ?? return .Err(.NoSessionPoint)
+    let start = session_before(b.records[i].conversation, from) ?? return .Err(.NoSessionPoint)
     let message = b.records[i].conversation.message_at(from)
-    let current_point = miso_code.protocol.chats.SessionPoint {
-        session: b.records[i].session.clone(), position: b.records[i].session_position.clone()
-    }
     let (n, title) = (b.records[i].conversation.entries.len(), "${b.records[i].chat.title} (Before Rewind)")
-    let backup_chat = b.copy_chat(i, n, current_point, b.records[i].should_fork_session, title, now)
-    b.rewind_to(i, from, point)
-    b.records[i].chat.status = .Idle
+    let backup_chat = b.copy_chat(i, n, b.records[i].session_start.clone(), title, now)
+    b.rewind_to(i, from, move start)
     // What waits was meant for the chat as it was, so the person says whether it still goes out.
     if !b.records[i].conversation.queue.is_empty() {
         b.records[i].conversation.mark_queue_changed()
@@ -94,14 +94,11 @@ fn Chats.rewind(
     b.records[i].chat.changed_at = now + 1
     .Ok((message, backup_chat))
 }
-priv fn Chats.rewind_to(mut b: Chats, i: u64, entry: u64, point: miso_code.protocol.chats.SessionPoint) {
+priv fn Chats.rewind_to(mut b: Chats, i: u64, entry: u64, move start: SessionStart) {
     b.records[i].conversation.truncate(entry)
     let kept = b.records[i].subagents_of(b.records[i].conversation.entries.view_of())
     b.records[i].subagents.retain { s => kept.any({ k => k.id == s.id }) }
-    b.records[i].should_fork_session = !point.session.is_empty()
-    b.records[i].leave_session()
-    b.records[i].session = point.session.clone()
-    b.records[i].session_position = point.position.clone()
+    b.records[i].change_session(move start)
     b.mark_unsaved(b.records[i].chat.id)
 }
 fn Chats.retry(mut b: Chats, i: u64, now: u64) {
@@ -112,7 +109,7 @@ fn Chats.retry(mut b: Chats, i: u64, now: u64) {
     let all = b.records[i].conversation.entries.view_of()
     let did = all[from..].any({ e => e.block is .Reply(_) | .Call(_) | .Steer(_) | .Question(_) })
     // What the agent did stays, and it goes on from there.
-    if !did && b.records[i].conversation.point_before(from) is .Some(point) { b.rewind_to(i, from, point) }
+    if !did && session_before(b.records[i].conversation, from) is .Some(start) { b.rewind_to(i, from, start) }
     b.start_turn(i, message, now)
 }
 /// The harness has lost the session, and all that came before in it. The chat keeps it.
@@ -121,7 +118,7 @@ fn Chats.retry_in_new_session(mut b: Chats, i: u64, now: u64) {
     let from = b.records[i].conversation.turn_start() ?? return
     if !(b.records[i].conversation.entries[from].block is .Prompt(_)) { return }
     let message = b.records[i].conversation.message_at(from)
-    b.rewind_to(i, from, miso_code.protocol.chats.SessionPoint { session: "", position: "" })
+    b.rewind_to(i, from, .New)
     b.start_turn(i, message, now)
 }
 /// Those of them that no chat has.

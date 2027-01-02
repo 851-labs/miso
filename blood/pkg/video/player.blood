@@ -23,7 +23,10 @@ priv const SEEK_FRAME_ROUNDS: u64 = 40
     pub poster: str = ""
 }
 
-@derive(Copy, Eq, Show) pub enum Phase { Loading, Paused, Playing, Ended, Failed }
+@derive(Copy, Eq, Show) pub enum Phase { Loading, Paused, Playing, Ended, Failed { is_missing: bool } }
+
+/// What to do when the person lets go of the thumb.
+@derive(Copy, Eq) priv enum Scrub { Idle, StayPaused, Resume }
 
 /// What the person does with a video.
 @derive(Eq, Show) pub enum PlayerMsg {
@@ -59,12 +62,10 @@ pub struct Player {
     priv duration: f64 = 0.0
     priv is_muted: bool = false
     priv has_frame: bool = false
-    /// It failed because there is no file.
-    priv is_missing: bool = false
     /// The size of its picture as the Mac has it, 0 until it knows.
     priv film_size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
-    /// The newest place that was asked for, and how many that were so far.
-    priv seek: Option<(u64, f64)> = .None
+    /// The last place requested. The count continues across videos.
+    priv seek_seconds: Option<f64> = .None
     priv seek_count: u64 = 0
     /// Asked for before the video said how long it is.
     priv early_seek: Option<f32> = .None
@@ -72,9 +73,7 @@ pub struct Player {
     priv is_seeking: bool = false
     /// The window looks for the frame of a new place for so many rounds more.
     priv frame_rounds: u64 = 0
-    /// A thumb is held, and whether it played before.
-    priv is_scrubbing: bool = false
-    priv plays_after_scrub: bool = false
+    priv scrub: Scrub = .Idle
     /// When the pointer moved for the last time, and how often the controls were shown.
     priv moved_ns: u64 = 0
     priv wake_count: u64 = 0
@@ -106,13 +105,14 @@ pub struct Player {
 pub fn Player.new() -> Player { Player {} }
 /// A player that could not play the video at `path`, or that found no file there.
 pub fn Player.with_failure(path: str, is_missing: bool = false) -> Player {
-    Player { path: path.clone(), phase: .Failed, is_missing }
+    Player { path: path.clone(), phase: .Failed { is_missing } }
 }
 /// A player with the video at `path`, standing so until somebody does something.
 pub fn Player.sample(path: str, s: PlayerSample) -> Player {
     Player {
         path: path.clone(), phase: s.phase, seconds: s.seconds, duration: s.duration, is_muted: s.is_muted
-        is_scrubbing: s.is_scrubbing, keeps_controls: s.keeps_controls, film_size: s.film_size
+        scrub: if s.is_scrubbing { .StayPaused } else { .Idle }
+        keeps_controls: s.keeps_controls, film_size: s.film_size
     }
 }
 /// The source the native player should keep open. The view remembers a failed file for Try Again.
@@ -122,10 +122,12 @@ pub fn Player.is_open(s: Player, path: str) -> bool { !s.path.is_empty() && s.pa
 /// How far the video at `path` is.
 pub fn Player.phase_of(s: Player, path: str) -> Phase { if s.is_open(path) { s.phase } else { .Paused } }
 pub fn Player.is_muted(s: Player) -> bool { s.is_muted }
-fn Player.is_missing(s: Player) -> bool { s.is_missing }
+fn Player.is_scrubbing(s: Player) -> bool { s.scrub != .Idle }
 fn Player.has_frame(s: Player) -> bool { s.has_frame }
 pub fn Player.should_play(s: Player) -> bool { s.phase is .Playing | .Loading }
-pub fn Player.requested_seek(s: Player) -> Option<(u64, f64)> { s.seek }
+pub fn Player.requested_seek(s: Player) -> Option<(u64, f64)> {
+    s.seek_seconds.map({ move seconds => (s.seek_count, seconds) })
+}
 /// Whether the window has to look again soon: while it plays, loads or goes to another place. A paused video costs
 /// nothing.
 pub fn Player.is_busy(s: Player) -> bool {
@@ -188,17 +190,17 @@ pub fn Player.on<Msg>(mut s: Player, msg: PlayerMsg, mut c: ui.Cmds<Msg>, send: 
         }
         .Seek(to) => s.seek_to_part(to)
         .Scrub(to) => {
-            if !s.is_scrubbing {
-                s.is_scrubbing = true
-                s.plays_after_scrub = s.phase is .Playing
-                if s.phase is .Playing { s.phase = .Paused }
+            if s.scrub is .Idle {
+                if s.phase is .Playing {
+                    s.scrub = .Resume
+                    s.phase = .Paused
+                } else { s.scrub = .StayPaused }
             }
             s.seek_to_part(to)
         }
         .EndScrub => {
-            if !s.is_scrubbing { return }
-            s.is_scrubbing = false
-            if s.plays_after_scrub && s.phase is .Paused { s.phase = .Playing }
+            let scrub = std.mem.replace(mut s.scrub, .Idle)
+            if scrub is .Resume && s.phase is .Paused { s.phase = .Playing }
         }
         .Skip(seconds) => if s.duration > 0.0 { s.seek_to(s.seconds + seconds) }
         .ToggleSound => { s.is_muted = !s.is_muted }
@@ -213,7 +215,7 @@ priv fn Player.seek_to_part(mut s: Player, to: f32) {
 priv fn Player.seek_to(mut s: Player, seconds: f64) {
     let to = std.num.clamp(seconds, 0.0, s.duration)
     s.seek_count += 1
-    s.seek = .Some((s.seek_count, to))
+    s.seek_seconds = .Some(to)
     // A frame may arrive before the next round sends an early seek to the player.
     s.is_seeking = true
     s.seconds = to
@@ -225,8 +227,7 @@ priv fn Player.seek_to(mut s: Player, seconds: f64) {
 pub fn Player.receive_status(mut s: Player, t: PlayerStatus) -> bool {
     if s.path.is_empty() || s.phase is .Failed { return false }
     if t.has_failed {
-        s.fail()
-        s.is_missing = t.is_missing
+        s.fail(is_missing: t.is_missing)
         return true
     }
     if !t.is_ready { return false }
@@ -241,7 +242,7 @@ pub fn Player.receive_status(mut s: Player, t: PlayerStatus) -> bool {
     } else if !t.is_seeking {
         if s.frame_rounds > 0 { s.frame_rounds -= 1 }
         // While a thumb is held, it stays where the person put it.
-        if !s.is_scrubbing { s.seconds = std.num.clamp(t.seconds, 0.0, s.duration) }
+        if !s.is_scrubbing() { s.seconds = std.num.clamp(t.seconds, 0.0, s.duration) }
         if s.phase is .Playing && s.duration > 0.0 && s.seconds >= s.duration - END_SECONDS {
             s.phase = .Ended
             s.seconds = s.duration
@@ -256,11 +257,12 @@ pub fn Player.receive_frame(mut s: Player) {
     s.has_frame = true
     if !s.is_seeking { s.frame_rounds = 0 }
 }
+@derive(Copy) pub struct FailureOptions { pub is_missing: bool = false }
 /// It can't be played.
-pub fn Player.fail(mut s: Player) {
-    s.phase = .Failed
+pub fn Player.fail(mut s: Player, options: FailureOptions = FailureOptions {}) {
+    s.phase = .Failed { is_missing: options.is_missing }
     s.early_seek = .None
-    s.seek = .None
+    s.seek_seconds = .None
     s.has_frame = false
     s.is_seeking = false
     s.frame_rounds = 0
