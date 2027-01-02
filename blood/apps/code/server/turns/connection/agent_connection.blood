@@ -37,10 +37,7 @@ priv linear struct AgentConnection {
     has_caught_up: bool
     /// When it last said something.
     last_output_ms: u64
-    /// The turn has its end, and the program has until then to be gone too.
-    is_over: bool = false
-    has_failed: bool = false
-    exit_deadline_ms: u64 = 0
+    progress: TurnProgress = .Running
     interrupt: TurnInterrupt = .None
     /// What it writes now, for the images in that.
     reply_images: miso_code.server.images.ReplyImages
@@ -92,8 +89,14 @@ fn follow_agent(
     let cause: StopCause = loop {
         // A busy program may never reach the cancellable wait for output.
         if std.tasks.scope_cancelled() { break .Detached }
+        if c.progress is .Finished | .Failed {
+            if c.can_stay(server, turn) { break .TurnEnded }
+            if !c.start_exit() { break .Forced }
+        }
+        if c.agent.output.len() > MAX_LINE_BYTES { break .Forced }
         if c.check_stop(server, turn) is .Some(cause) { break cause }
         c.send_waiting_messages(server, writer, turn)
+        if c.progress is .Finished | .Failed { continue }
         c.agent.stop_tasks(server)
         c.agent.read_missed_events(c.adapter)
         match c.agent.read_output() {
@@ -103,8 +106,7 @@ fn follow_agent(
                 c.has_caught_up = true
                 if c.end_after_quiet() is .Some(end) {
                     c.report_output(server, turn, data, [end].to_vec())
-                    if c.can_stay(server, turn) { break .TurnEnded }
-                    if !c.start_exit() { break .Forced }
+                    continue
                 }
                 c.agent.wait_for_output(c.last_output_ms) ?? break .Detached
                 continue
@@ -120,10 +122,7 @@ fn follow_agent(
                 outputs[i].events = [.Failed(OPEN_IN_EARLIER_TEXT)]
             }
         }
-        if outputs.any(ends_turn) { c.is_over = true }
         c.report_output(server, turn, data, move outputs)
-        if c.is_over && c.can_stay(server, turn) { break .TurnEnded }
-        if !c.start_exit() || c.agent.output.len() > MAX_LINE_BYTES { break .Forced }
     }
     if cause is .TurnEnded { return .Open(AgentConnection.into_agent(move c)) }
     if cause is .Detached {
@@ -150,9 +149,9 @@ priv fn AgentConnection.can_stay(
 ) -> bool {
     if c.agent.is_shared() { return true }
     // It would go on with what it hasn't read yet.
-    if c.exit_deadline_ms > 0 || c.adapter.has_unconfirmed_messages() { return false }
+    if c.adapter.has_unconfirmed_messages() { return false }
     // The end of a turn that was stopped is no failure.
-    let has_failed = c.has_failed && miso_code.server.state.is_wanted(server, turn.run_id)
+    let has_failed = c.progress is .Failed && miso_code.server.state.is_wanted(server, turn.run_id)
     c.agent.has_background_tasks || c.agent.launch is .Some(_) && !c.agent.session.is_empty() && !has_failed
 }
 
@@ -165,9 +164,9 @@ priv fn AgentConnection.check_stop(
 ) -> Option<StopCause> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let now = worker.now_ms()
     // One that was over for the earlier server is so for this one, and still writes down its session.
-    let may_stop = c.has_caught_up && !(c.interrupt is .Sent { .. }) && !(c.is_over && turn.is_over)
+    let may_stop = c.has_caught_up && !(c.interrupt is .Sent { .. }) && !(c.progress is .Closing { .. } && turn.is_over)
     if may_stop && !miso_code.server.state.is_wanted(server, turn.run_id) {
-        if c.is_over { return .Some(.Forced) }
+        if c.progress is .Closing { .. } { return .Some(.Forced) }
         let last = c.adapter.interrupt()
         let is_shared = c.agent.is_shared()
         if last.reply.is_empty() && last.http_requests.is_empty() {
@@ -181,7 +180,7 @@ priv fn AgentConnection.check_stop(
         if !c.agent.process.send("stop:${c.message_uuid}", last.reply) { return .Some(.Forced) }
         c.interrupt = TurnInterrupt.sent(now, turn.request.harness, is_busy, is_confirmed)
     }
-    if c.is_over && now > c.exit_deadline_ms { return .Some(.Forced) }
+    if c.progress is .Closing { deadline_ms } && now > deadline_ms { return .Some(.Forced) }
     c.interrupt.on_timeout(now)
 }
 /// Gives it what the person wrote for the turn that runs.
@@ -193,8 +192,12 @@ priv fn AgentConnection.send_waiting_messages(
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, miso_code.server.state.Signals
     miso_code.server.images.ImageCalls
 } {
-    if !c.has_caught_up || c.is_over || !c.adapter.can_steer() { return }
+    if !c.has_caught_up || !(c.progress is .Running) || !c.adapter.can_steer() { return }
     for one in miso_code.server.state.take_steer_messages(server, turn.run_id) {
+        if !(c.progress is .Running) {
+            miso_code.server.state.apply_output(server, turn.run_id, [c.adapter.mark_declined(one.id)])
+            continue
+        }
         let output = match prepare_steer(server, writer, turn, one) {
             .None => c.adapter.mark_declined(one.id)
             .Some(message) => c.adapter.steer(one.id, message, message_id_seed(c.message_uuid, one.id))
@@ -216,6 +219,7 @@ priv fn AgentConnection.send_waiting_messages(
             }
             outputs.append_move(results.outputs)
         }
+        for w in outputs { c.progress.observe(w) }
         miso_code.server.state.apply_output(server, turn.run_id, outputs)
     }
 }
@@ -224,13 +228,12 @@ priv fn AgentConnection.end_after_quiet(
     mut c: AgentConnection
 ) -> Option<miso_code.server.harness.io.HarnessOutput> needs { std.sys.Clock, std.sys.Fs } {
     let timeout_ms = c.adapter.quiet_timeout_ms()
-    if c.is_over || timeout_ms == 0 || worker.now_ms() < c.last_output_ms + timeout_ms { return .None }
+    if !(c.progress is .Running) || timeout_ms == 0 || worker.now_ms() < c.last_output_ms + timeout_ms { return .None }
     let w = c.adapter.end_after_quiet()
     c.agent.note_output(w)
-    if w.events.any({ e => e.is_failure() }) { c.has_failed = true }
+    c.progress.observe(w)
     // If it doesn't listen any more, it is about to end, and that is noticed.
     let _ = c.agent.process.send("quiet:${c.agent.bytes_read}", w.reply)
-    c.is_over = true
     .Some(w)
 }
 /// Hears the whole lines in `output`, and answers them. Gives what they come to, without what an earlier server knew.
@@ -245,7 +248,10 @@ priv fn AgentConnection.handle_lines(
         if c.transport is .Http && c.agent.opencode_server is .None {
             let port = miso_code.server.harness.opencode.http.parse_server_port(all) ?? continue
             if (try c.agent.open_event_stream(port)) is .Err(e) {
-                outputs.push(miso_code.server.harness.io.HarnessOutput { events: [.Failed(e.message(c.title))] })
+                let failed = miso_code.server.harness.io.HarnessOutput { events: [.Failed(e.message(c.title))] }
+                c.progress.observe(failed)
+                outputs.push(move failed)
+                break
             }
             continue
         }
@@ -253,16 +259,15 @@ priv fn AgentConnection.handle_lines(
             miso_code.server.harness.opencode.http.event_json(all) ?? continue
         }
         let w = c.agent.read_line(mut c.adapter, line)
-        if w.events.any({ e => e.is_failure() }) { c.has_failed = true }
         // If it doesn't listen any more, it is about to end, and that is noticed.
         let _ = c.agent.process.send("line:${c.agent.bytes_read}", w.reply)
         let calls = w.http_requests.clone()
         // Also an end that an earlier server knew is one.
-        if ends_turn(w) { c.is_over = true }
+        c.progress.observe(w)
         if c.agent.bytes_read > c.bytes_saved || c.transport is .Http { outputs.push(move w) }
         outputs.append_move(c.send_http_requests(calls))
         // What comes after the end belongs to what the program does next.
-        if c.is_over && c.exit_deadline_ms == 0 {
+        if c.progress is .Finished | .Failed {
             c.agent.read_again(lines, i + 1, c.agent.bytes_read)
             break
         }
@@ -281,11 +286,11 @@ priv fn AgentConnection.send_http_requests(
         .None => {}, .Some(.Refused(why)) => outputs.push(c.adapter.read_http_error(why))
         .Some(.NoResponse) => outputs.push(miso_code.server.harness.opencode.http.unreachable_error(c.title))
     }
-    for w in outputs { c.agent.note_output(w) }
+    for w in outputs {
+        c.agent.note_output(w)
+        c.progress.observe(w)
+    }
     outputs
-}
-priv fn ends_turn(w: miso_code.server.harness.io.HarnessOutput) -> bool {
-    w.events.any({ e => e.ends_turn() })
 }
 /// Reports it to the chat, with the place up to which it now has everything.
 priv fn AgentConnection.report_output(
@@ -298,7 +303,7 @@ priv fn AgentConnection.report_output(
     if outputs.is_empty() { return }
     let outputs = move outputs
     // The next turn of the chat may have begun already, and nothing late belongs to that.
-    if c.exit_deadline_ms > 0 { for i in 0..outputs.len() { outputs[i].events.clear() } }
+    if c.progress is .Closing { .. } { for i in 0..outputs.len() { outputs[i].events.clear() } }
     miso_code.server.images.save_tool_images(data, turn.chat, c.agent.folder, mut outputs)
     c.reply_images.save(data, turn.chat, mut outputs)
     miso_code.server.state.apply_output(
@@ -307,8 +312,7 @@ priv fn AgentConnection.report_output(
 }
 /// Once the turn has its end, lets the program end by itself. False if it has to be ended.
 priv fn AgentConnection.start_exit(mut c: AgentConnection) -> bool needs { std.sys.Clock, std.sys.Fs } {
-    if !c.is_over || c.exit_deadline_ms > 0 { return true }
-    c.exit_deadline_ms = worker.now_ms() + EXIT_TIMEOUT_MS
+    c.progress = .Closing { deadline_ms: worker.now_ms() + EXIT_TIMEOUT_MS }
     // It would go on with what it hasn't read yet.
     if c.adapter.has_unconfirmed_messages() { return false }
     c.agent.process.close_input()
@@ -316,7 +320,7 @@ priv fn AgentConnection.start_exit(mut c: AgentConnection) -> bool needs { std.s
 }
 /// Why the turn has no proper end, or nothing.
 priv fn AgentConnection.exit_error(mut c: AgentConnection) -> str needs { std.sys.Clock, std.sys.Fs } {
-    if c.is_over { return "" }
+    if !(c.progress is .Running) { return "" }
     let start_error = c.agent.process.start_error()
     if !start_error.is_empty() { return "${c.title} can’t be started: $start_error" }
     if c.agent.stream_state is .Lost { .. } && !c.agent.process.has_exited() {

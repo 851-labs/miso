@@ -13,7 +13,6 @@ enum {
     STATUS_CAN_GO_BACK = 2,
     STATUS_CAN_GO_FORWARD = 4,
     STATUS_FAILED = 8,
-    STATUS_HAS_SNAPSHOT = 16,
 };
 // What web_view_text reads.
 enum { TEXT_TITLE = 0, TEXT_URL = 1, TEXT_OPENED = 2 };
@@ -236,19 +235,15 @@ void web_view_stop(uint64_t page) { [web_view_page_at(page)->view stopLoading]; 
 /// Counts what changed. Another number than the last time means that the rest is to be read again.
 uint64_t web_view_changes(uint64_t page) { return web_view_page_at(page)->changes; }
 
-/// The bits of STATUS_*, with the progress from 0 to 1, the code of the failure, and the width and the height of its
-/// newest picture in points in `out`.
+/// The bits of STATUS_*, with the progress from 0 to 1 and the code of the failure in `out`.
 uint64_t web_view_status(uint64_t page, double *out, uint64_t room) {
     MisoWebPage *p = web_view_page_at(page);
-    if (room >= 4) {
+    if (room >= 2) {
         out[0] = p->view.estimatedProgress;
         out[1] = (double)p->failure_code;
-        out[2] = p->snapshot_size.width;
-        out[3] = p->snapshot_size.height;
     }
     return (p->view.loading ? STATUS_LOADING : 0) | (p->view.canGoBack ? STATUS_CAN_GO_BACK : 0)
-        | (p->view.canGoForward ? STATUS_CAN_GO_FORWARD : 0) | (p->has_failed ? STATUS_FAILED : 0)
-        | (p->has_snapshot ? STATUS_HAS_SNAPSHOT : 0);
+        | (p->view.canGoForward ? STATUS_CAN_GO_FORWARD : 0) | (p->has_failed ? STATUS_FAILED : 0);
 }
 
 /// Copies a text of TEXT_* into `out` and gives its whole length in bytes, which may be more than fits. TEXT_OPENED
@@ -288,7 +283,10 @@ static CVPixelBufferRef pixel_buffer_of(CGImageRef image) {
                             &buffer) != kCVReturnSuccess) {
         return NULL;
     }
-    CVPixelBufferLockBaseAddress(buffer, 0);
+    if (CVPixelBufferLockBaseAddress(buffer, 0) != kCVReturnSuccess) {
+        CVPixelBufferRelease(buffer);
+        return NULL;
+    }
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef context = CGBitmapContextCreate(CVPixelBufferGetBaseAddress(buffer), w, h, 8,
         CVPixelBufferGetBytesPerRow(buffer), space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
@@ -332,7 +330,6 @@ void web_view_snapshot(uint64_t page) {
                 if (q->snapshot) CVPixelBufferRelease(q->snapshot);
                 q->snapshot = buffer;
                 q->snapshot_size = size;
-                q->has_snapshot = true;
                 [q changed];
             });
         });
@@ -340,8 +337,11 @@ void web_view_snapshot(uint64_t page) {
 }
 
 /// The picture that came since the last call, a CVPixelBufferRef that the caller releases, or 0.
-uint64_t web_view_take_snapshot(uint64_t page) {
+uint64_t web_view_take_snapshot(uint64_t page, double *size, uint64_t room) {
     MisoWebPage *p = web_view_page_at(page);
+    if (!p->snapshot || room < 2) return 0;
+    size[0] = p->snapshot_size.width;
+    size[1] = p->snapshot_size.height;
     CVPixelBufferRef buffer = p->snapshot;
     p->snapshot = NULL;
     return (uint64_t)(uintptr_t)buffer;
