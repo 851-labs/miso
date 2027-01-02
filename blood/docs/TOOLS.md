@@ -45,6 +45,17 @@ For one package, `./b tree pkg/editor --impact` lists all local callers. For ind
 
 A production path takes priority even if a test takes a shortcut. Try `./b tree pkg/editor --why kit.testing` for a path used only by the editor’s tests. An app that imports the editor does not inherit its test helpers. These commands trace manifest imports. Use `./b show` for callers of a particular function.
 
+For agent use, append `--json` to any of these queries. Start with one file.
+
+```sh
+./b tree pkg/settings/edit.blood --deps --json
+./b tree pkg/settings/edit.blood --users --json
+./b tree pkg/settings/edit.blood --impact --json
+./b tree pkg/editor --why kit.testing --json
+```
+
+Each package link includes its name and workspace-relative manifest path. A direct dependency with no local manifest has an empty path. For direct queries, each entry in `packages` has an `owner` and separate `production` and `tests` lists. Impact reports give the owner and the same two lists of callers, including `direct` and `first_import`. A shortest path has `source`, `target`, `tests_only` and an ordered `path`. An empty path means unreachable. Duplicate names fail with both manifest paths.
+
 Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows the declared services, the workspace layers that implement them and the `provide` sites for each layer. Each result includes a path and line number. To find functions and layers that need a service, use its name, as in `./b tree text --effects SettingsWriter`.
 
 To see the services a layer provides and the ones it needs itself, run `./b tree pkg/settings --effects NativeSettingsFiles`. You can also ask about a bundle with `./b tree text --effects WindowServices`.
@@ -53,7 +64,7 @@ For a chain of layers, try `./b tree apps/text/server/project --effects MacFinde
 
 Each `provide` line marks the installation site. `[test]` means a test body, a file such as `settings_tests.blood`, a `tests` folder or a package under `pkg/testing`. `[source]` covers the rest, including simulations. The same layer can appear in both.
 
-For editor navigation, pass an absolute path inside the workspace or a path relative to `blood`. Add `--json` after `--effects` or its name, as in `./b tree pkg/settings --effects Settings.set --json`. Each entry in `nodes` has a kind, role, qualified name, path, one-based line, test flag, declared needs, provided services and installation sites. Paths are relative to `blood`. A service outside the index has an empty path and line zero. No match gives an empty list.
+For source navigation, pass an absolute path inside the workspace or a path relative to `blood`. Add `--json` after `--effects` or its name, as in `./b tree pkg/settings --effects Settings.set --json`. Each entry in `nodes` has a kind, role, qualified name, path, one-based line, test flag, declared needs, provided services and installation sites. Paths are relative to `blood`. A service outside the index has an empty path and line zero. No match gives an empty list.
 
 For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` finds `MacProcessStarter` and shows where it is installed. The path limits which functions and layers are searched for requirements. Providers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
@@ -74,9 +85,15 @@ For a running app, use `--observe-app code` or `--observe-app text`.
 ./b tree pkg/settings --effects Settings.set --observe-app text --json
 ```
 
-The tool builds a temporary development copy of that app, starts it with `--samples --headless` in an isolated home, waits for the sample window to settle and quits. The fresh build can take a minute or more. The app gets no project, data folder or custom script. This traces sample startup through shutdown and never attaches to an existing session.
+To send a message in Miso Code’s simulation, append `--scenario send`. It first runs a startup control, then opens a sample chat, types a fixed message, presses Return and quits. The same instrumented binary runs twice. The report requires a call to the simulated send method during the script and none in the control. Each run has a 30-second deadline.
 
-In the JSON report, `installed` lists candidate layers whose `provide` bodies were entered in the app’s `main.blood`. The `observed` list records distinct operations that ran on candidate layers anywhere in the process. An installed layer can receive no calls. For example, opening a sample can install the settings writer without writing any settings.
+```sh
+./b tree apps/code/simulation --effects SimulatedChats --observe-app code --scenario send --json
+```
+
+The tool builds a temporary development copy of that app, starts it with `--samples --headless` in an isolated home, waits for the sample window to settle and quits. The fresh build can take a minute or more. The app gets no project, data folder or custom script. It traces the whole run and never attaches to an existing session.
+
+In the JSON report, `installed` lists candidate layers whose `provide` bodies were entered in the app’s `main.blood`. The `observed` list records distinct operations that ran on candidate layers anywhere in the process. For a send, compare the `observed` operations with `startup_control`. An operation seen only during the script may still have another caller. The `not_observed` list gives instrumented operations with no marker. The `without_probes` list names layers where the tool found no operations to mark. An installed layer can receive no calls. For example, opening a sample can install the settings writer without writing any settings.
 
 `./b test pkg/fs/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `fs.disk.MacWatchCalls(.Polling)`, which looks by itself.
 
