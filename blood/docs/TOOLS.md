@@ -45,6 +45,17 @@ For one package, `./b tree pkg/editor --impact` lists all local callers. For ind
 
 A production path takes priority even if a test takes a shortcut. Try `./b tree pkg/editor --why kit.testing` for a path used only by the editor’s tests. An app that imports the editor does not inherit its test helpers. These commands trace manifest imports. Use `./b show` for callers of a particular function.
 
+For agent use, append `--json` to any of these queries. Start with one file.
+
+```sh
+./b tree pkg/settings/edit.blood --deps --json
+./b tree pkg/settings/edit.blood --users --json
+./b tree pkg/settings/edit.blood --impact --json
+./b tree pkg/editor --why kit.testing --json
+```
+
+Each package link includes its name and workspace-relative manifest path. A direct dependency with no local manifest has an empty path. For direct queries, each entry in `packages` has an `owner` and separate `production` and `tests` lists. Impact reports give the owner and the same two lists of callers, including `direct` and `first_import`. A shortest path has `source`, `target`, `tests_only` and an ordered `path`. An empty path means unreachable. Duplicate names fail with both manifest paths.
+
 Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows the declared services, the workspace layers that implement them and the `provide` sites for each layer. Each result includes a path and line number. To find functions and layers that need a service, use its name, as in `./b tree text --effects SettingsWriter`.
 
 To see the services a layer provides and the ones it needs itself, run `./b tree pkg/settings --effects NativeSettingsFiles`. You can also ask about a bundle with `./b tree text --effects WindowServices`.
@@ -53,7 +64,7 @@ For a chain of layers, try `./b tree apps/text/server/project --effects MacFinde
 
 Each `provide` line marks the installation site. `[test]` means a test body, a file such as `settings_tests.blood`, a `tests` folder or a package under `pkg/testing`. `[source]` covers the rest, including simulations. The same layer can appear in both.
 
-For editor navigation, pass an absolute path inside the workspace or a path relative to `blood`. Add `--json` after `--effects` or its name, as in `./b tree pkg/settings --effects Settings.set --json`. Each entry in `nodes` has a kind, role, qualified name, path, one-based line, test flag, declared needs, provided services and installation sites. Paths are relative to `blood`. A service outside the index has an empty path and line zero. No match gives an empty list.
+For source navigation, pass an absolute path inside the workspace or a path relative to `blood`. Add `--json` after `--effects` or its name, as in `./b tree pkg/settings --effects Settings.set --json`. Each entry in `nodes` has a kind, role, qualified name, path, one-based line, test flag, declared needs, provided services and installation sites. Paths are relative to `blood`. A service outside the index has an empty path and line zero. No match gives an empty list.
 
 For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` finds `MacProcessStarter` and shows where it is installed. The path limits which functions and layers are searched for requirements. Providers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
@@ -74,9 +85,15 @@ For a running app, use `--observe-app code` or `--observe-app text`.
 ./b tree pkg/settings --effects Settings.set --observe-app text --json
 ```
 
-The tool builds a temporary development copy of that app, starts it with `--samples --headless` in an isolated home, waits for the sample window to settle and quits. The fresh build can take a minute or more. The app gets no project, data folder or custom script. This traces sample startup through shutdown and never attaches to an existing session.
+To send a message in Miso Code’s simulation, append `--scenario send`. It first runs a startup control, then opens a sample chat, types a fixed message, presses Return and quits. The same instrumented binary runs twice. The report requires a call to the simulated send method during the script and none in the control. Each run has a 30-second deadline.
 
-In the JSON report, `installed` lists candidate layers whose `provide` bodies were entered in the app’s `main.blood`. The `observed` list records distinct operations that ran on candidate layers anywhere in the process. An installed layer can receive no calls. For example, opening a sample can install the settings writer without writing any settings.
+```sh
+./b tree apps/code/simulation --effects SimulatedChats --observe-app code --scenario send --json
+```
+
+The tool builds a temporary development copy of that app, starts it with `--samples --headless` in an isolated home, waits for the sample window to settle and quits. The fresh build can take a minute or more. The app gets no project, data folder or custom script. It traces the whole run and never attaches to an existing session.
+
+In the JSON report, `installed` lists candidate layers whose `provide` bodies were entered in the app’s `main.blood`. The `observed` list records distinct operations that ran on candidate layers anywhere in the process. For a send, compare the `observed` operations with `startup_control`. An operation seen only during the script may still have another caller. The `not_observed` list gives instrumented operations with no marker. The `without_probes` list names layers where the tool found no operations to mark. An installed layer can receive no calls. For example, opening a sample can install the settings writer without writing any settings.
 
 `./b test pkg/fs/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `fs.disk.MacWatchCalls(.Polling)`, which looks by itself.
 
@@ -96,7 +113,7 @@ A random test that fails prints `MISO_REPLAY=` and a token. Put that before `./b
 
 `./b sanitize` runs the tests of each folder with C in it under each sanitizer, one after the other. Of the engine it runs the test files that build small Mac programs, and checks those programs. Run it with the folder or the test file after a change to its C, and as a whole before a release. A failure leaves its whole output in `build`. Tests on virtual time can’t run this way, and it says how many.
 
-`./b style` checks the rules at the start of `tools/style/main.blood`: long lines, open names, who uses whom, whether what these documents name exists, and more. `--text` leaves out the few that need the compiler, and takes a second. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. It keeps what the compiler said in `build/compiler-answers` until some code changes, so a second run takes a second or two. `./b test tools/style` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example in `tools/style/bad_tests.blood`, and something close to it that is fine in `tools/style/good_tests.blood`. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
+`./b style` checks the rules at the start of `tools/style/main.blood`: long lines, open names, who uses whom, whether what these documents name exists, and more. `--text` leaves out the few that need the compiler, and takes a second. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. It keeps what the compiler said in `build/compiler-answers` until some code changes, so a second run takes a second or two. `./b test tools/style` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example in `tools/style/bad_tests.blood`, and something close to it that is fine in `tools/style/good_tests.blood`. The engine in `pkg/upstream/ui` and `pkg/upstream/abi` follows upstream, so most rules leave it out.
 
 ## While you work on a part
 
@@ -119,7 +136,9 @@ In a checkout with several worktrees, `./b check`, `./b style`, `./b check-push`
 
 A run takes a snapshot of the worktree as it is, also with what isn’t committed but without what git ignores, and changes nothing in the worktree. Each invocation reserves its own Git reference on the runner. If the runner already has the exact snapshot and program, the reservation skips the transfer. Then it takes a free folder, the one that this worktree had last if it can, and gives it the files of the snapshot and no others. Output, paths and exit code are as if it ran in the worktree. The first line, on stderr, says where it runs. Control-C ends it there too.
 
-Use `MISO_TEST_TIMING=1 ./b test PATH` to see where the time goes. The runner prints milliseconds on stderr for the snapshot, preparing each machine and sending the snapshot, waiting for a folder on each attempt, setting up the checkout and compiler, and running the command. The command includes compilation and test execution. The total includes connection and retry time and starts when `tools/test_folders` runs. The same setting works with `./b check` and `./b style`.
+Use `MISO_TEST_TIMING=1 ./b test PATH` to see where the time goes. The runner prints milliseconds on stderr for the snapshot, machine preparation, snapshot transfer, each wait for a folder, checkout, compiler setup and command. The command includes compilation and test execution. The total starts when `tools/test_folders` runs and includes connections and retries. The same setting works with `./b check` and `./b style`.
+
+`snapshot already present` means the transfer was unnecessary. Blood reports reuse separately in its test summary. `executed=0 passed=1 cached=1` means one result came from the verdict cache. For a single ordinary test file the timing report also prints a local command. It runs the whole file from the current worktree, leaving out any name filter. Save the file first.
 
 A machine takes one run for every 5 cores and 12 GB of memory. The tests of everything, of `apps`, `pkg` or `tools` as a whole, with `--callers`, or of more than four apps and packages wait until they have it alone. When all folders are busy, a run waits: warm that is shorter than to begin with nothing in the worktree. The stores of the test folders take at most 80 GB.
 
@@ -149,7 +168,7 @@ The hook picks ordinary tests beside each changed file and in the adjacent `test
 
 `./b check-push --explain pkg/kit/controls/fields/find_bar.blood pkg/fs/private/private.blood` shows what each change selects and why, including any live tests. It accepts paths of deleted files too. It runs no checks. The hook combines those selections and runs each test once.
 
-When more than 40 Blood files change, run the affected ordinary tests yourself before shipping. The hook skips that step for large changes. The live tests in `scripts/live-before-push.txt` still run when those folders change.
+The hook checks both the old and new paths of a moved Blood file. Both count toward the limit of 40 changed paths. Above that limit the hook asks you to run the affected ordinary tests yourself before shipping. The live tests in `scripts/live-before-push.txt` still run when those folders change.
 
 Main can move on while you work. Don’t rebase and don’t test again for that: `./b ship` first merges main into your worktree, so that it checks what main will be. Only a change of the same lines stops it, and then it says at once what to do. When main moves on during the checks, `./b ship` checks the types of main again after the merge, because git can’t see everything, such as a call of a function that somebody renamed. Whoever sees that main is broken corrects it at once.
 
@@ -348,16 +367,22 @@ Use one of these suites to see where Blood spends time after a change. Each warm
 ```sh
 sh scripts/tool.sh measure --kit 1
 sh scripts/tool.sh measure --code 1
+sh scripts/tool.sh measure --text 1
+sh scripts/tool.sh measure --code --list
+sh scripts/tool.sh measure --code --case "signal capacity" --target "server dev" 3 --json
 ```
 
 | Suite | What changes | What runs |
 | --- | --- | --- |
 | `--kit` | Press duration, control fill, body font size, spacing, row radius, Grid window color and the mini button height | Check, regular and development builds of Pixelbook, then its hot reload library |
 | `--code` | Gap before a prompt, capacity of a server notification channel and the first user-defined agent ID in the protocol | Regular and development builds of the client for the gap, the server for the channel, and both for the protocol |
+| `--text` | Document banner height, search delay and project protocol version | Regular and development builds of the client for the first two, and both client and server for the protocol |
 
-One run helps identify expensive edits. Use three or more runs with `--save-baseline` before a change and `--compare` afterwards to compare medians. These suites use `build/measure/kit.json` and `build/measure/code.json` separately. Profiling adds overhead. Compare only within a suite.
+One run helps identify expensive edits. Use three or more runs with `--save-baseline` before a change and `--compare` afterwards to compare medians. These suites use `build/measure/kit.json`, `build/measure/code.json` and `build/measure/text.json` separately. Profiling adds overhead. Compare only within a suite.
 
-Below each time are medians from Blood's `--self-profile-json` output. Peak RSS measures the compiler process. The compiler reports how many items it rechecked and, for builds, how it prepared the program for linking. A `delta` reuses the previous plan with changes. A `full` pass considers the entire selection and gives a reason when available. Dirty units count work in that pass. Close reads count logical queries during a full pass. Neither count tells you how many object files were compiled. The tool omits unavailable counters and prints each distinct route it saw. Only elapsed times enter the saved comparison.
+Below each time are medians from Blood's `--self-profile-json` output. Peak RSS measures the compiler process. The compiler reports how many items it rechecked and, for builds, how it prepared the program for linking. A `delta` reuses the previous plan with changes. A `full` pass considers the entire selection and gives a reason when available. Dirty units count work in that pass. Close reads count logical queries during a full pass. Neither count tells you how many object files were compiled. The tool omits unavailable counters and prints each distinct route it saw. Compiled objects come from the emit stage when available.
+
+Use the exact case and target names from `--list`. Omit `--target` for every command in the case. Each selection gets a separate baseline. `--json` writes a single report to standard output. The times and compiler profiles are in run order, so `times_ns[i]` belongs to `profiles[i]`. A missing counter differs from a measured zero. Comparisons require the same suite, target, edit, arguments, run count, architecture and Blood version. Only elapsed times enter the slowdown check. Source restoration and checks for changed binary output run outside the timer.
 
 ### Why a constant can cost a full pass
 

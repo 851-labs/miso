@@ -5,11 +5,16 @@ Start with the name on the control. Its drawing, input handling and component te
 | Change | Open here | See it in Pixelbook |
 | --- | --- | --- |
 | Press, release or disable a button | [Buttons](controls/buttons/) | [Buttons](../../apps/pixelbook/sections/kit/controls/buttons.blood) |
+| Toggle a switch or change the mark of a checkbox | [Toggles](controls/toggles.blood), [interaction and focus](controls/control_style.blood) | [Toggles](../../apps/pixelbook/sections/kit/controls/toggles.blood) |
+| Fit a label, detail and control on a form row | [Form layout](controls/fields/form.blood) | [Forms](../../apps/pixelbook/sections/kit/text_input/forms.blood) |
+| Align actions and menu arrows in a toolbar | [Action placement](toolbar/groups.blood) | [Toolbar](../../apps/pixelbook/sections/kit/window/toolbar.blood) |
+| Route wheel input between nested views | [Scrolling](scroll/scroll.blood), [wheel tests](scroll/wheel_tests.blood) | [Scrolling](../../apps/pixelbook/sections/kit/window/scrolling.blood) |
+| Keep a popover beside its anchor | [Placement](overlays/placement.blood), [popover input](overlays/popover.blood) | [Popovers](../../apps/pixelbook/sections/kit/menus_and_overlays/popovers.blood) |
 | Drag a thumb or limit the distance between two thumbs | [Sliders](controls/sliders/) | [Sliders](../../apps/pixelbook/sections/kit/controls/sliders.blood) |
 | Change keyboard or pointer behavior across segments and tabs | [Segments](controls/segments/) | [Segmented controls](../../apps/pixelbook/sections/kit/controls/segmented.blood) |
 | Edit a field or clear a search | [Fields](controls/fields/) | [Text fields](../../apps/pixelbook/sections/kit/text_input/fields.blood) |
 | Pick a date or change the calendar | [Date picker](pickers/date_picker.blood), [Mac calendar](pickers/mac_calendar.blood) | [Dates](../../apps/pixelbook/sections/kit/controls/dates.blood) |
-| Select a range of rows | [List selection](list/selection.blood) | [Lists](../../apps/pixelbook/sections/kit/lists_and_boxes/lists.blood) |
+| Select and highlight a range of rows | [List selection](list/selection.blood), [row backgrounds](list/view.blood) | [Lists](../../apps/pixelbook/sections/kit/lists_and_boxes/lists.blood) |
 | Open folders and select files | [Tree state](tree/state.blood), [keyboard and pointer input](tree/input.blood) | [Trees](../../apps/pixelbook/sections/kit/lists_and_boxes/trees.blood) |
 | Rename a file or add a child | [Name field](tree/name_field.blood), [new items](tree/new_item.blood) | [Trees](../../apps/pixelbook/sections/kit/lists_and_boxes/trees.blood) |
 | Resize a pane or fit tabs in a window | [Dividers](panes/divider.blood), [tab layout](tab_bar/layout.blood) | [Panes](../../apps/pixelbook/sections/kit/window/panes.blood), [tab bars](../../apps/pixelbook/sections/kit/window/tab_bars.blood) |
@@ -29,13 +34,14 @@ When a value changes often, [profile the edit](../../docs/TOOLS.md#profile-an-ed
 
 ## Choosing a dependency
 
-Use `kit` for the controls. Use [kit.cells](cells/) for source text geometry and highlighting. Keeping those in a child package lets a window use controls without pulling in the source parser. The upstream engine lives in [ui](../ui/). See [Design](../../docs/DESIGN.md) for the rendering rules and [Structure](../../docs/STRUCTURE.md) for dependencies between folders.
+Use `kit` for the controls. Use [kit.cells](cells/) for source text geometry and highlighting. Keeping those in a child package lets a window use controls without pulling in the source parser. The upstream engine lives in [ui](../upstream/ui/). See [Design](../../docs/DESIGN.md) for the rendering rules and [Structure](../../docs/STRUCTURE.md) for dependencies between folders.
 
 Run these commands from the Blood workspace. The menu suite includes a live comparison against a native Mac menu. Pixelbook opens the gallery in a window.
 
 ```sh
 ./b test pkg/kit/controls/sliders pkg/kit/controls/controls_tests.blood
 ./b test pkg/kit/overlays/menus --all
+./b pictures choices forms toolbar lists trees
 ./b tree pkg/kit --users
 ./b pixelbook
 ```

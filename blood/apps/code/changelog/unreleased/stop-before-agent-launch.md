@@ -1,0 +1,1 @@
+- Stopping an agent before its supervisor starts now prevents the agent from launching.

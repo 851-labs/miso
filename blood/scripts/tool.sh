@@ -18,6 +18,7 @@ folders=$(cd "$root" && awk -v first="tools/$name" '
                 word = substr(line, RSTART + 7, RLENGTH - 8)
                 line = substr(line, RSTART + RLENGTH)
                 gsub(/\./, "/", word)
+                if (word ~ /^(ui|abi)(\/|$)/) word = "upstream/" word
                 add(word ~ /^tools\// ? word : "pkg/" word)
             }
         }

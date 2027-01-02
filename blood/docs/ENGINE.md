@@ -1,22 +1,24 @@
 # The engine and Blood upstream
 
-`pkg/ui` is a changed copy of the package of the same name in [Blood](https://github.com/anomalyco/blood), and `pkg/abi` one that is unchanged but for the `@tag("live")` of its tests, without its `export_tests`. Upgrade both together. The first line of [the upstream file list](../scripts/upstream-files.txt) records their release. `./b style` checks it against the compiler version in `workspace.blood`.
+[UI](../pkg/upstream/ui/) and [ABI](../pkg/upstream/abi/) come from [Blood](https://github.com/anomalyco/blood). We adapt UI for Miso. In ABI we tag live tests and omit `export_tests`. We adapt manifest descriptions for the local package tree. Upgrade both packages together. The first line of [the upstream file list](../scripts/upstream-files.txt) records their release. `./b style` checks it against the compiler version in `workspace.blood`.
+
+The [upstream folder](../pkg/upstream/) marks where these copies live. Package names and imports stay the same. The merge report and release inventory use Blood's original paths. For example, a report about [pkg/ui/mac](https://github.com/anomalyco/blood/tree/HEAD/pkg/ui/mac) refers to our `pkg/upstream/ui/mac`. The tool translates paths when reading and writing our files, including renames.
 
 ## Merge a newer release
 
 1. Clone Blood somewhere outside this repository, with the tags of both releases.
 2. `sh scripts/tool.sh merge_upstream CLONE vOLD vNEW` reports which files merge, conflict, are new, moved or are gone. A file that upstream moved is merged at its new place. Add `--write` to write them, with diff3 conflict markers, and to renew `scripts/upstream-files.txt`. Before writing anything the tool checks that `vOLD` matches the recorded release.
 3. Resolve the conflicts. "What we do differently" below says which side wins. For a file that is `gone upstream`, `git log --diff-filter=D -- FILE` in the clone says where its contents went.
-4. Look at each `new upstream` file: take it with its test, or add it to the list of what we left out.
-5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Refresh `package.lock` with `./b pkg update`. Preview `./b rewrite --from OLD --to NEW` and read the manual notes before applying changes. Check FFI manifests with `./b rewrite --pass ffi-links`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
-6. Run `./b check`, `./b style`, `./b test pkg/ui pkg/abi --all`, then the other packages. Compare the Pixelbook's pictures and `--bench` with those from before.
+4. Review each `new upstream` file. Take it with its test or record why we left it out. Adjust workspace paths in tests and build scripts for the extra folder. Keep the relative path to the license notices in `mac/glass_mac.inc` in sync.
+5. Put the new version in `workspace.blood`, where `b` and the scripts read it, and the archive's checksum in `scripts/toolchain.sh`. Refresh `package.lock` with `./b pkg update`. Preview `./b rewrite --from OLD --to NEW` and read the manual notes before applying changes. Check FFI manifests with `./b rewrite --pass ffi-links`. Generated files come from their scripts: `./b headers` for the headers, then `pkg/upstream/ui/mac/build-metallib.sh` for the shaders. The tests name the others.
+6. Run `./b check`, `./b style`, `./b test pkg/upstream/ui pkg/upstream/abi --all`, then the other packages. Compare the Pixelbook's pictures and `--bench` with those from before.
 7. Review the differences below and describe the changes we keep.
 
 A file that only we have shows as `only ours`. Upstream can't conflict with it, so put new things in files of our own where you can, and list them below. `./b style` compares the tables with the folders.
 
 ## Tests
 
-`./b test pkg/ui pkg/abi --all` runs upstream's tests with ours. Those that use files, programs or windows of macOS have our `@tag("live")`; after a merge `./b style` names the new ones without it. Some build small Mac programs with Apple's compiler; `b` starts them with `MISO_BACKGROUND=1`, so they open behind everything and never take the keyboard. `pkg/ui/mac/smoke_mac.m` draws into a texture and reads its pixels.
+`./b test pkg/upstream/ui pkg/upstream/abi --all` runs upstream's tests with ours. Those that use files, programs or windows of macOS have our `@tag("live")`; after a merge `./b style` names the new ones without it. Some build small Mac programs with Apple's compiler; `b` starts them with `MISO_BACKGROUND=1`, so they open behind everything and never take the keyboard. `pkg/upstream/ui/mac/smoke_mac.m` draws into a texture and reads its pixels.
 
 Where we differ on purpose, the test checks what we do and says why. When one fails after a merge, first ask whether upstream found a bug of ours.
 
@@ -28,7 +30,7 @@ What we left out of the recorded release:
 - Glyphs that go straight into an atlas in shared memory, and atlases that start at 256 KiB: `uploads_mac.inc` has our way.
 - Alerts of macOS as an event with a number (`Window.show_alert`, `EV_ALERT`), and what the shell does while one is open: `menu_host.blood` has ours.
 - What measures the letters of fields that nobody measured, and keeps that (`FieldStopCache`): declaring a field measures it here.
-- The table of Kitty's placeholders in `pkg/ui/tokens`, for images in upstream's terminal.
+- The table of Kitty's placeholders in `pkg/upstream/ui/tokens`, for images in upstream's terminal.
 - `TextField.layout` with its tests: a field is measured where it is declared (see “Input” below). `TextField.pointer_event` and `TextField.describe` are gone too, and `TextField.preedit` has no `start` and `end`: the clause that is being converted is drawn from the ephemera (`slab/field.blood`).
 - The materials of a style behind the window (`Style.vibrancy`), and the width of a native sidebar that upstream sends with each frame.
 - `Scene.shift_list`, upstream's `FlingState` (`motion/roll.blood` has ours), and what a window does when its system says that it is hidden (`EV_HIDDEN`), which the Mac shell never sends.
@@ -39,9 +41,9 @@ What we left out of the recorded release:
 
 ## Files that only we have
 
-Upstream has none of these, so a merge never touches them. Tests beside them, and the programs in `mac_tests` that they build, are left out here. A bare Blood filename refers to `pkg/ui` and a bare native filename to `pkg/ui/mac`. For other locations, include the full path from `pkg/`.
+Upstream has none of these, so a merge never touches them. Tests beside them, and the programs in `mac_tests` that they build, are left out here. A bare Blood filename refers to `pkg/upstream/ui` and a bare native filename to `pkg/upstream/ui/mac`. For other locations, include the full path from `pkg/`.
 
-Blood, in `pkg/ui`:
+Blood, in `pkg/upstream/ui`:
 
 | File | What it does |
 | --- | --- |
@@ -79,7 +81,7 @@ Blood, in `pkg/ui`:
 | `window/probe.blood` | times every frame, for the HUD, benches and replays |
 | `window/runner.blood` | the loop over all windows of the app |
 
-C, in `pkg/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_mac.m` or another file, which includes it:
+C, in `pkg/upstream/ui/mac`. An `.inc` is a part of `shell_mac.m`, `metal_mac.m`, `a11y_mac.m` or another file, which includes it:
 
 | File | What it does |
 | --- | --- |
@@ -235,7 +237,7 @@ Small additions in upstream's files, which apps or our own files use:
 - `View.describe_role`, `describe_name`, `describe_help`, `describe_place` and `describe_stop` tell a screen reader what a node is, and `View.describe_heading` how deep a heading is.
 - A field that nobody measured shows its text without a caret, and `Scene.step` fails for it in tests. It also fails for something that is painted too late to show (`lost_paints`). `Scene.show` steps like a window, and `Scene.spoken` reads what a screen reader finds.
 - Tab passes a control by with `View.skip_tab`, and stops at one with `View.always_tab` also without Keyboard Navigation.
-- `View.vw` and `vh` can only be read in `pkg/ui`. An app asks with `View.width` and `View.height`, which have it drawn again when the window has another size. Upstream lets it read the fields, and a resize then only lays out again what was declared for the old size.
+- `View.vw` and `vh` can only be read in `pkg/upstream/ui`. An app asks with `View.width` and `View.height`, which have it drawn again when the window has another size. Upstream lets it read the fields, and a resize then only lays out again what was declared for the old size.
 - A draw can tell the app something that has to be answered before the frame shows (`View.tell_first`). The step then starts over, at most `MOST_FIRST` times a frame.
 - A binding can hear a key before what has the keyboard (`View.key_first`, `View.any_key`), or keep every key in the window (`View.hold_keys`). `KeyTurn` says which.
 - A window can be one without minimizing and tabs, as for Settings (`WINDOW_AUXILIARY`).

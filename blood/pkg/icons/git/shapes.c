@@ -1,6 +1,6 @@
 // Git icons, as symbols that the engine draws. Made by tools/icons from GitHub's Octicons 19.44.0. Don't edit it.
 // THIRD_PARTY_NOTICES.md has their license.
-#include "../../ui/mac/ui_outlines.h"
+#include "../../upstream/ui/mac/ui_outlines.h"
 
 static const UiOutline shapes[] = {
     { "octicons.git-branch", { 0, 0, 16, 16 }, 0, false, "MCCCLCLCLCCCCLCCCCLCLCLCZMCCCCZMCCCCZMCCCCZ",
