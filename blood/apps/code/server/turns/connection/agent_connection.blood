@@ -81,13 +81,14 @@ fn follow_agent(
     c.adapter.watch_subagents(c.agent.subagents)
     let data = writer.with { p => p.data_folder() }
     // Otherwise the turn begins with the first event.
-    if !c.agent.event_streams.is_empty() && !request.is_own_turn {
+    if !c.agent.input_failed && !c.agent.event_streams.is_empty() && !request.is_own_turn {
         let w = c.adapter.open_session()
         let outputs = c.send_http_requests(w.http_requests)
         c.report_output(server, turn, data, move outputs)
     }
     let cause: StopCause = loop {
         // A busy program may never reach the cancellable wait for output.
+        if c.agent.input_failed { break .InputFailed }
         if std.tasks.scope_cancelled() { break .Detached }
         if c.progress is .Finished | .Failed {
             if c.can_stay(server, turn) { break .TurnEnded }
@@ -98,6 +99,7 @@ fn follow_agent(
         c.send_waiting_messages(server, writer, turn)
         if c.progress is .Finished | .Failed { continue }
         c.agent.stop_tasks(server)
+        if c.agent.input_failed { break .InputFailed }
         c.agent.read_missed_events(c.adapter)
         match c.agent.read_output() {
             .Ended => break .Exited
@@ -108,6 +110,7 @@ fn follow_agent(
                     c.report_output(server, turn, data, [end].to_vec())
                     continue
                 }
+                if c.agent.input_failed { break .InputFailed }
                 c.agent.wait_for_output(c.last_output_ms) ?? break .Detached
                 continue
             }
@@ -129,17 +132,15 @@ fn follow_agent(
         AgentConnection.close(move c)
         return .Detached
     }
-    if c.agent.is_shared() {
-        if cause is .Forced && !miso_code.server.state.has_other_chats(server, c.agent.name, turn.chat) {
-            kill_and_wait(mut c.agent.process)
-        }
-        // One that was stopped is no failure.
-        let reason = if cause is .Forced { "" } else { c.exit_error() }
-        return .Left((AgentConnection.into_agent(move c), reason))
-    }
-    // With everything that it started, if it doesn't go by itself.
-    if cause is .Forced { kill_and_wait(mut c.agent.process) }
-    let reason = c.exit_error()
+    let shared = c.agent.is_shared()
+    // Shared agents with broken input retire when their last chat leaves.
+    let must_kill = if shared {
+        cause is .Forced && !miso_code.server.state.has_other_chats(server, c.agent.name, turn.chat)
+    } else { cause is .Forced | .InputFailed }
+    if must_kill { kill_and_wait(mut c.agent.process) }
+    let reason = if cause is .InputFailed { "Miso Code couldn’t write to ${c.title}’s input file." }
+        else if shared && cause is .Forced { "" } else { c.exit_error() }
+    if shared { return .Left((AgentConnection.into_agent(move c), reason)) }
     AgentConnection.close(move c)
     .Ended(reason)
 }
@@ -231,9 +232,9 @@ priv fn AgentConnection.end_after_quiet(
     if !(c.progress is .Running) || timeout_ms == 0 || worker.now_ms() < c.last_output_ms + timeout_ms { return .None }
     let w = c.adapter.end_after_quiet()
     c.agent.note_output(w)
+    c.agent.send_required("quiet:${c.agent.bytes_read}", w.reply)
+    if c.agent.input_failed { return .None }
     c.progress.observe(w)
-    // If it doesn't listen any more, it is about to end, and that is noticed.
-    let _ = c.agent.process.send("quiet:${c.agent.bytes_read}", w.reply)
     .Some(w)
 }
 /// Hears the whole lines in `output`, and answers them. Gives what they come to, without what an earlier server knew.
@@ -259,8 +260,8 @@ priv fn AgentConnection.handle_lines(
             miso_code.server.harness.opencode.http.event_json(all) ?? continue
         }
         let w = c.agent.read_line(mut c.adapter, line)
-        // If it doesn't listen any more, it is about to end, and that is noticed.
-        let _ = c.agent.process.send("line:${c.agent.bytes_read}", w.reply)
+        c.agent.send_required("line:${c.agent.bytes_read}", w.reply)
+        if c.agent.input_failed { break }
         let calls = w.http_requests.clone()
         // Also an end that an earlier server knew is one.
         c.progress.observe(w)

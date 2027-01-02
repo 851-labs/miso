@@ -26,6 +26,9 @@ while read -r line; do
   begin
   case "$$line" in
   *'"Long"'*) continue;;
+  *'"Ask"'*)
+    say '{"type":"control_request","request_id":"h","request":{"subtype":"hook_callback"}}'
+    continue;;
   *'"Crash"'*) exit 1;;
   *'"Serve"'*)
     say '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t1","task_type":"local_bash","description":"Serve","start_time":5000}]}'
@@ -54,6 +57,57 @@ priv fn create_staying_turn(root: str) -> TestTurn needs { std.sys.Fs } fails { 
 }
 fn line_count(path: str) -> u64 needs { std.sys.Fs } {
     std.text.lines(std.sys.Fs.read_text(path) ?? "").len()
+}
+/// Interrupt one kind of command partway through an append. The process is still alive and waiting.
+priv layer InterruptAppend(key: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let prefix = "{\"Say\":{\"key\":\"$key:"
+        if bytes.len() >= prefix.len() && std.text.from_utf8_lossy(bytes[0..prefix.len()]) == prefix {
+            std.sys.Fs.write_all(fd, bytes[0..bytes.len() / 2])?
+            fail std.sys.io(.Denied, "agent input")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+@tag("live") test "a failed prompt or protocol reply releases the turn and a fresh agent can continue" {
+    for (key, message) in [("turn", "Lost"), ("line", "Ask")] {
+        provide {
+            std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels
+            miso_code.server.images.ImageCalls, miso_code.server.agent_process.TestLauncher, InterruptAppend(key)
+        } {
+            let dir = std.r#test.TempDir.with_prefix("miso-code")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.sys.Fs.resolve(dir.path())?
+            let test_turn = create_staying_turn(root)?
+            let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+            defer miso_code.server.state.close(move server)
+            let writer = std.sync.Mutex.new(ChatWriter.new(root))
+            defer close_writer(move writer)
+            scope {
+                let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+                defer std.tasks.Task.cancel(move supervisors)
+                defer end_programs(root)
+                let running = fork { run_turns(server, writer, "/nobody") }
+                defer std.tasks.Task.cancel(move running)
+                miso_code.server.state.set_harnesses(server, test_turn.installed_harnesses(), test_turn.env)
+                miso_code.server.state.add_client(server, 0)
+                miso_code.server.state.handle_request(server, 0, asked(1, .Start(test_turn.new_chat)))
+                assert wait_for_story(server, 2)? == ["> Hi", "Answer 1."]
+                let chat = kept_of(server)?.chat.clone()
+                miso_code.server.state.handle_request(server, 0, more(chat, message))
+                let _ = hear(server, { c => c.status is .Failed })?
+                let failed = kept_of(server)?
+                assert failed.failure is .Some(phase) && phase.failure_text().contains("Claude Code")
+                assert failed.processes.is_empty()
+                miso_code.server.state.handle_request(server, 0, more(chat, "Again"))
+                let after = wait_for_story(server, 5)?
+                assert after[after.len() - 1] == "Answer 1." && line_count("$root/starts") == 2
+                assert !std.sys.Fs.read_text("$root/asked")?.contains("Lost")
+            }
+        }
+    }
 }
 /// Until the chat has `count` entries and no turn runs. Gives what they say.
 priv fn wait_for_story(
