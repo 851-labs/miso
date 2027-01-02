@@ -1,1 +1,1 @@
-- In a side-by-side diff with only deleted lines, Select All now selects the whole left side.
+- In a side-by-side diff with only deleted lines, the arrow keys and `j` and `k` now select lines on the left, and Select All selects the whole left side.

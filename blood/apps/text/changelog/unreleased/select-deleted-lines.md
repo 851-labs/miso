@@ -1,1 +1,1 @@
-- In a side-by-side diff with only deleted lines, Select All now selects the whole left side.
+- In a side-by-side diff with only deleted lines, the arrow keys and `j` and `k` now select lines on the left. Select All includes the last line even when it’s blank, so Stage Selected Lines can stage the whole deletion.
