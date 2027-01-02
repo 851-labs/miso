@@ -1,0 +1,1 @@
+- After a hot reload, Pixelbook keeps code examples open and updates the code you see and copy.
