@@ -1,0 +1,1 @@
+- A chat too large to show in full stays open with a notice instead of disappearing from your tabs.
