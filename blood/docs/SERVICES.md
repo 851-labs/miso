@@ -39,7 +39,7 @@ Start with a file beside the contract. Add a package when a caller can then avoi
 | An implementation that remembers changes | [`pkg/settings/memory.blood`](../pkg/settings/memory.blood) |
 | A caller that supplies the answers itself | [`shell.ScriptedShell`](../pkg/shell/scripted_shell.blood) records requests and lets the caller push events |
 | A platform or process dependency | [`shell/processes`](../pkg/shell/processes/) starts local programs, [`web_view/webkit`](../pkg/web_view/webkit/) hosts web views |
-| A connection to another program | [`apps/text/client/connection`](../apps/text/client/connection/) talks to [`apps/text/server`](../apps/text/server/) |
+| A connection to another program | [Text’s project connection](../apps/text/client/connection/project/) talks to [the file server](../apps/text/server/project/) |
 | Examples that need a believable world | [`apps/code/simulation`](../apps/code/simulation/) lets a gallery advance time and play out a chat |
 
 Name implementations for what they do. Add a second one when a caller needs it. A fake used by one test belongs in the same file as that test. Keep scripted scenarios in the app’s `simulation` folder. Install native layers where an app or worker starts and substitutes where a test or sample starts. Keep the choice out of the feature.
