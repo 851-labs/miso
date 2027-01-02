@@ -1,0 +1,1 @@
+- In Toggles, clicking a preview leaves the other examples alone. The slider previews now follow the volume you choose.
