@@ -1,0 +1,1 @@
+- A file that you only look at takes the place of the last one also beside a file that you opened again.
