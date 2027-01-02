@@ -1,1 +1,0 @@
-- Find in Project keeps updating when you open the same folder through another path.

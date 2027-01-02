@@ -1,0 +1,157 @@
+/// Trace actual calls during one ordinary test. Only a temporary workspace gets markers.
+/// Each dbg receives one literal identifier, never a value from the application.
+namespace tools.tree
+
+struct ObserveError { reason: str }
+
+@derive(std.Json, Eq) struct Operation { layer: str, operation: str, path: str, line: u64 }
+@derive(std.Json) struct ObservedReport { nodes: Vec<EffectNode>, target: str, observed: Vec<Operation> }
+struct Probes { token: str, operations: Vec<Operation> = [] }
+
+/// Skip a layer's constructor parameters and the rows in either kind of signature.
+priv fn body_start(code: str, start: u64) -> Option<u64> {
+    let at = start
+    if code[start..].starts_with("(") { at = after_brackets(code, start) }
+    while at < code.len() {
+        let brace = code.find_from("{", at) ?? return .None
+        let before = std.text.trim_end_view(code[at..brace])
+        if !before.ends_with("needs") && !before.ends_with("fails") && !before.ends_with("from") {
+            return .Some(brace)
+        }
+        at = after_brackets(code, brace)
+    }
+    .None
+}
+
+/// Insert in source order. The scanner removes words inside strings, so use its column only if the
+/// original signature line agrees through the opening brace. Keep line numbers unchanged.
+fn Probes.instrument(mut probes: Probes, path: str, text: str, nodes: Vec<EffectNode>) -> str fails { ObserveError } {
+    let code = tools.source.split_source(text).code
+    let lines = text.split("\n")
+    let offsets: Vec<u64> = []
+    let offset: u64 = 0
+    for line in lines { offsets.push(offset); offset += line.len() + 1 }
+    let out = ""
+    let last: u64 = 0
+    let method = tools.regex.Regex.new(r"\bfn\s+((?:r#)?\w+)\s*\(")
+    let p = Patterns {}
+    for item in p.declaration.find_all(code) {
+        if item.group(code, 1) != "layer" { continue }
+        let line = tools.regex.line_number(code, item.start)
+        let name = nodes.find({ n => n.kind == "layer" && n.path == path && n.line == line }) ?? continue
+        let open = body_start(code, item.end) ?? continue
+        let end = after_brackets(code, open)
+        let at = open + 1
+        while at < end {
+            let found = method.find(code[at..end]) ?? break
+            let op = found.group(code[at..end], 1).to_owned()
+            let brace = body_start(code, at + found.end - 1) ?? break
+            if brace >= end { break }
+            let row = tools.regex.line_number(code, brace)
+            let start = if (try code[..brace].rfind("\n")) is .Ok(i) { i + 1 } else { 0 }
+            let prefix = code[start..brace + 1]
+            if !lines[row - 1].starts_with(prefix) {
+                fail ObserveError { reason: "cannot mark $path:$row safely" }
+            }
+            let insert = offsets[row - 1] + prefix.len()
+            out.push(text[last..insert])
+            out.push(" let _ = dbg(\"${probes.token}-${probes.operations.len()}\"); ")
+            last = insert
+            probes.operations.push(Operation { layer: name.name.clone(), operation: op, path: path.clone(), line: row })
+            at = after_brackets(code, brace)
+        }
+    }
+    out.push(text[last..])
+    move out
+}
+
+/// Ignore arbitrary test output, including fragments of a diagnostic that quotes an injected call.
+fn Probes.observed(probes: Probes, output: str) -> Vec<Operation> {
+    let lines = Set.new<str>()
+    for line in output.lines() { if line.contains(probes.token) { let _ = lines.insert(line.clone()) } }
+    let seen: Vec<Operation> = []
+    for i in 0..probes.operations.len() {
+        let op = probes.operations[i]
+        if lines.contains("${op.path}:${op.line}: ${probes.token}-$i") { seen.push(op.clone()) }
+    }
+    move seen
+}
+
+@derive(std.Json) struct RunResult { choices: Vec<TestChoice>, executed: u64, passed: u64 }
+@derive(std.Json) struct TestChoice { name: str, observation: Option<Execution> }
+@derive(std.Json) struct Execution { stderr: str }
+
+fn test_output(target: str, json: str) -> Option<str> {
+    let r = std.json.decode<RunResult>(json) ?? return .None
+    if r.executed != 1 || r.passed != 1 || r.choices.len() != 1 || r.choices[0].name != target { return .None }
+    let o = r.choices[0].observation ?? return .None
+    .Some(o.stderr.clone())
+}
+
+/// Keep compiler state, package files and test output out of the developer's working tree.
+priv fn run_test(root: str, directory: str, target: str) -> str needs { std.sys.Process, std.sys.Env }
+    fails { ObserveError } {
+    let tool = tools.common.run("sh", ["scripts/toolchain.sh"], root)
+    if !tool.is_success { fail ObserveError { reason: "could not prepare the pinned compiler" } }
+    let c = std.sys.command(tool.stdout.trim())
+    c.cwd = "$directory/code"
+    // Reuse the locked packages from scripts/compiler-env.sh. Compiled code and verdicts stay private to this run.
+    let home = std.sys.Env.var("HOME") ?? fail ObserveError { reason: "missing HOME" }
+    let cache = std.sys.Env.var("BLOOD_CACHE_DIR") ?? "$home/Library/Caches/miso-blood"
+    let packages = std.sys.Env.var("BLOOD_PKG_CACHE") ?? "$cache/v1/pkgs"
+    let env = ["$key=$value" for (key, value) in std.sys.Env.vars()
+        if key is "PATH" | "SDKROOT" | "DEVELOPER_DIR" | "BLOOD_JOBS"]
+    env.append_cloned(["HOME=$directory/home", "BLOOD_CACHE_DIR=$directory/cache", "BLOOD_TOOLCHAIN=local",
+        "BLOOD_PKG_CACHE=$packages", "BLOOD_NO_VERDICT_CACHE=1", "TMPDIR=$directory/tmp/"])
+    c.env = .Some(move env)
+    c.args = ["pkg", "fetch"]
+    let failed = ObserveError { reason: "could not prepare the test workspace" }
+    let fetch = std.sys.Process.run_status(c) ?? fail failed
+    if !(fetch.status is .Code(0)) { fail failed }
+    c.args = ["test", target.clone(), "-k", target.clone(), "--exact", "--show-output", "--engine", "native",
+        "--skip-tag", "live", "--skip-tag", "real-watch", "--json"]
+    let error = ObserveError {
+        reason: "expected one passing ordinary test. Check its full name with ./b test PATH --list and run it directly."
+    }
+    let ran = std.sys.Process.run_status(c) ?? fail error
+    if !(ran.status is .Code(0)) { fail error }
+    test_output(target, ran.stdout) ?? fail error
+}
+
+/// Copy regular files without following links. Only files discovered inside this copy can get markers.
+fn copy_sources(root: str, copy: str) needs { std.sys.Process } fails { ObserveError } {
+    let copied = tools.common.run("rsync", ["-r", "workspace.blood", "package.lock", "apps", "pkg", "tools", "$copy/"], root)
+    if !copied.is_success { fail ObserveError { reason: "could not copy workspace sources" } }
+}
+
+fn observe(root: str, folder: str, wanted: str, target: str, json: bool) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.tasks.Tasks }
+    fails { ObserveError, std.sys.IoError, std.Malformed } {
+    let temp = std.r#test.TempDir.with_prefix("miso-effects")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let directory = std.sys.Fs.resolve(temp.path())?
+    std.sys.Fs.make_dir_all("$directory/home")?
+    std.sys.Fs.make_dir_all("$directory/tmp")?
+    let copy = "$directory/code"
+    copy_sources(root, copy)?
+    let report = effect_report(copy, folder, wanted)?
+    let probes = Probes { token: std.path.file_name(directory) ?? "miso-effects" }
+    let paths = Set.new<str>()
+    for n in report.nodes {
+        if n.kind != "layer" || !paths.insert(n.path.clone()) { continue }
+        let path = "$copy/${n.path}"
+        let marked = probes.instrument(n.path, std.sys.Fs.read_text(path)?, report.nodes)?
+        std.sys.write_text(path, marked)?
+    }
+    if probes.operations.is_empty() { fail ObserveError { reason: "no workspace layer operations to observe" } }
+    let seen = probes.observed(run_test(root, directory, target)?)
+    if json {
+        let result = ObservedReport { nodes: move report.nodes, target: target.clone(), observed: move seen }
+        return "${std.json.encode(result)}\n"
+    }
+    let out = report.describe(folder, wanted)
+    out.push("\nLayer operations observed across the entire test\n  $target\n")
+    for op in seen { out.push("  ${op.layer}.${op.operation}  ${op.path}:${op.line}\n") }
+    if seen.is_empty() { out.push("  No calls observed among the workspace candidates.\n") }
+    move out
+}

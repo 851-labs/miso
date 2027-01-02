@@ -57,6 +57,16 @@ For editor navigation, pass an absolute path inside the workspace or a path rela
 
 For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` finds `MacProcessStarter` and shows where it is installed. The path limits which functions and layers are searched for requirements. Providers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
+To see which candidate layers actually handled calls in a test, pass its full name from `./b test pkg/settings --list`.
+
+```sh
+./b tree pkg/settings --effects Settings.set --observe 'settings.settings in memory keep the file contract'
+```
+
+The example lists both settings implementations and observes four operations on `InMemorySettingsFiles`. The observation covers the entire test, including setup and other services on the same layers. It cannot tell which call came from `Settings.set`. Add `--json` for the test name in `target` and distinct calls in `observed`, each with a layer, operation, path and line.
+
+This runs one ordinary test afresh on the native engine. It skips live and real-watch tests. The tool inserts literal markers in a temporary source copy and discards the copy and test output after reading the markers. No call arguments or return values are recorded. A missing marker is inconclusive, for instance if the test output was truncated. The extra compilation and markers make this unsuitable for timing tests.
+
 `./b test pkg/fs/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `fs.disk.MacWatchCalls(.Polling)`, which looks by itself.
 
 `./b test` leaves out the tests with `@tag("live")`, which use real files, processes, windows or clocks, see “Live tests” in [STRUCTURE.md](STRUCTURE.md). `./b test pkg/fs/disk --live` runs only those, and `--all` both. The check before a push runs live tests only for the folders in `scripts/live-before-push.txt`, whose code deletes, moves or overwrites a person’s files. All of them run before a stable release, and those of the app before a snapshot. So run the ones of what you changed by hand.
@@ -78,6 +88,10 @@ A random test that fails prints `MISO_REPLAY=` and a token. Put that before `./b
 `./b style` checks the rules at the start of `tools/style/main.blood`: long lines, open names, who uses whom, whether what these documents name exists, and more. `--text` leaves out the few that need the compiler, and takes a second. It fails when a package breaks one more often than `scripts/style-allowance.json` lets it. After a cleanup, `./b style --shrink` lowers the allowance. Never raise it by hand. It keeps what the compiler said in `build/compiler-answers` until some code changes, so a second run takes a second or two. `./b test tools/style` checks the checker, on a small workspace with one offence for each rule. A new rule gets its example in `tools/style/bad_tests.blood`, and something close to it that is fine in `tools/style/good_tests.blood`. The engine in `pkg/ui` and `pkg/abi` follows upstream, so most rules leave it out.
 
 ## While you work on a part
+
+`./b check PATH` uses a dedicated compiler slot for a single file or folder. Switch between packages freely. With explicit compiler options, the compiler chooses its usual slot unless you supply one. The full `./b check` still checks the workspace with and without tests.
+
+For repeated edits in one checkout, use `MISO_IN_PLACE=1 ./b check pkg/settings` or `MISO_IN_PLACE=1 ./b test pkg/settings` to avoid the trip to a shared test folder. The first run may have to build dependencies. Leave the variable unset for the usual shared caches.
 
 ```sh
 ./b check                                          # after each change
@@ -112,7 +126,7 @@ git config --local miso.testHost NAME
 
 Each run uses a private SSH connection for preparation, any upload and the command. The runner closes it when the command ends. If interrupted, the connection expires after ten idle seconds. When a private socket is unavailable the commands use separate connections.
 
-When it doesn’t answer within a few seconds or breaks off, a line says so and the run is here. When all its folders are busy, the run takes a free one on this Mac, or waits for the first on either. A run that needs the machine alone waits for the other Mac. Whatever stays in the worktree also stays on this Mac.
+When it doesn’t answer within a few seconds or breaks off, a line says so and the run is here. If the initial SSH connection fails, subsequent runs use this Mac for 30 seconds before trying that host again. Changing the host takes effect immediately. When all its folders are busy, the run takes a free one on this Mac, or waits for the first on either. A run that needs the machine alone waits for the other Mac. Whatever stays in the worktree also stays on this Mac.
 
 ## Bringing work to main
 
@@ -148,7 +162,9 @@ Anything. MODEL: [{"call":"Bash","input":{"command":"ls"}},{"wait_ms":3000,"text
 
 `./b dev code`, `./b dev text FOLDER` and `./b dev blocks` build the app of this worktree, start it, and after every saved change build it again and restart it with all its servers. Its terminals and agents end with that, and nobody is asked. Only Miso Text still asks about text that isn’t saved, and then the restart waits. When a build fails, the last version goes on and the error is in the terminal. Control-C ends the app and what it started, and so does quitting it.
 
-The watcher scans the chosen app and `pkg`, plus `workspace.blood` and `package.lock`. Changes in other apps, tests and documentation leave the copy running.
+The watcher scans the chosen app and `pkg`, plus `workspace.blood` and `package.lock`. It builds with `--dev` and follows production dependencies to decide which programs need a new build. A Kit edit rebuilds the window program alone. A protocol change can rebuild the window and its server. When program contents stay the same, the app keeps running.
+
+Manifest changes, native files and unknown dependencies trigger a build of every program in the copy. Changes in other apps, tests and documentation leave the copy running.
 
 Each worktree has a copy of its own: “Miso Code (NAME)” in the Dock and the menu bar, with a band on the icon in a color of the worktree. Copies run side by side with each other and with the installed app, and don’t see each other’s chats, settings, tabs and shells. Files, repositories, and what the agents keep in the home are the real ones. A copy looks for no new version of itself.
 

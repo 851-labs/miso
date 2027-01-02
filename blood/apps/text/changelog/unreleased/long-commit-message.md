@@ -1,1 +1,0 @@
-- Fixed: if Miso Text ended unexpectedly while it began a commit with a very long message, the commit could have only the first part of it.
