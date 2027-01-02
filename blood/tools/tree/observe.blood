@@ -6,7 +6,10 @@ struct ObserveError { reason: str }
 
 @derive(std.Json, Eq) struct Operation { layer: str, operation: str, path: str, line: u64 }
 @derive(std.Json) struct ObservedReport { nodes: Vec<EffectNode>, target: str, observed: Vec<Operation> }
-struct Probes { token: str, operations: Vec<Operation> = [], entries: Vec<Entry> = [] }
+struct Probes {
+    token: str, operations: Vec<Operation> = [], entries: Vec<Entry> = [], send_marker: str = ""
+}
+const CHAT_LAYER: str = "apps/code/simulation/chat_service.blood"
 
 /// Skip a layer's constructor parameters and the rows in either kind of signature.
 priv fn body_start(code: str, start: u64) -> Option<u64> {
@@ -50,7 +53,9 @@ fn insert_markers(path: str, text: str, code: str, markers: Vec<Marker>) -> str 
     move out
 }
 
-fn Probes.instrument(mut probes: Probes, path: str, text: str, nodes: Vec<EffectNode>) -> str fails { ObserveError } {
+fn Probes.instrument(
+    mut probes: Probes, path: str, text: str, nodes: Vec<EffectNode>, check_send: bool = false
+) -> str fails { ObserveError } {
     let code = tools.source.split_source(text).code
     let markers: Vec<Marker> = []
     let method = tools.regex.Regex.new(r"\bfn\s+((?:r#)?\w+)\s*\(")
@@ -58,7 +63,9 @@ fn Probes.instrument(mut probes: Probes, path: str, text: str, nodes: Vec<Effect
     for item in p.declaration.find_all(code) {
         if item.group(code, 1) != "layer" { continue }
         let line = tools.regex.line_number(code, item.start)
-        let name = nodes.find({ n => n.kind == "layer" && n.path == path && n.line == line }) ?? continue
+        let layer = nodes.find({ n => n.kind == "layer" && n.path == path && n.line == line })
+        let scripted = check_send && path == CHAT_LAYER && item.group(code, 2) == "SimulatedChats"
+        if !scripted && layer is .None { continue }
         let open = body_start(code, item.end) ?? continue
         let end = after_brackets(code, open)
         let at = open + 1
@@ -68,8 +75,17 @@ fn Probes.instrument(mut probes: Probes, path: str, text: str, nodes: Vec<Effect
             let brace = body_start(code, at + found.end - 1) ?? break
             if brace >= end { break }
             let row = tools.regex.line_number(code, brace)
-            markers.push(Marker { brace, line: row, label: "${probes.token}-${probes.operations.len()}" })
-            probes.operations.push(Operation { layer: name.name.clone(), operation: op, path: path.clone(), line: row })
+            let label = "${probes.token}-${probes.operations.len()}"
+            if layer is .Some(n) {
+                probes.operations.push(Operation {
+                    layer: n.name.clone(), operation: op.clone(), path: path.clone(), line: row
+                })
+            } else {
+                label = "${probes.token}-send"
+            }
+            // A trigger outside the requested layers must be verified without adding it to their report.
+            if scripted && op == "send" { probes.send_marker = "$path:$row: $label" }
+            if layer is .Some(_) || scripted && op == "send" { markers.push(Marker { brace, line: row, label }) }
             at = after_brackets(code, brace)
         }
     }
@@ -152,13 +168,15 @@ fn observe(root: str, folder: str, wanted: str, scope: Observation, json: bool) 
     let report = effect_report(copy, folder, wanted)?
     let probes = Probes { token: std.path.file_name(directory) ?? "miso-effects" }
     let paths = Set.new<str>()
-    for n in report.nodes {
-        if n.kind != "layer" || !paths.insert(n.path.clone()) { continue }
-        let path = "$copy/${n.path}"
-        let marked = probes.instrument(n.path, std.sys.Fs.read_text(path)?, report.nodes)?
+    let send = scope is .Samples(_, .Send)
+    if send { let _ = paths.insert(CHAT_LAYER.clone()) }
+    for n in report.nodes { if n.kind == "layer" { let _ = paths.insert(n.path.clone()) } }
+    for file in paths.items_view() {
+        let path = "$copy/$file"
+        let marked = probes.instrument(file, std.sys.Fs.read_text(path)?, report.nodes, send)?
         std.sys.write_text(path, marked)?
     }
-    if scope is .Samples(app) {
+    if scope is .Samples(app, _) {
         let main = "apps/$app/main.blood"
         let marked = probes.mark_installations(main, std.sys.Fs.read_text("$copy/$main")?, report.nodes)?
         std.sys.write_text("$copy/$main", marked)?
@@ -168,9 +186,18 @@ fn observe(root: str, folder: str, wanted: str, scope: Observation, json: bool) 
     }
     let c = compiler(root, directory)?
     let target = match scope {
-        .Samples(app) => {
-            let output = run_samples(move c, directory, app)?
-            return probes.app_report(move report, folder, wanted, app, output, json)
+        .Samples(app, scenario) => {
+            build_samples(move c, directory, app)?
+            let control = if scenario == .Send { run_samples(directory, app, .Startup)? } else { "" }
+            if probes.sent(control) {
+                fail ObserveError { reason: "the startup control called SimulatedChats.send" }
+            }
+            let output = run_samples(directory, app, scenario)?
+            if scenario == .Send && !probes.sent(output) {
+                fail ObserveError { reason: "the sample never confirmed a call to SimulatedChats.send" }
+            }
+            let run = SampleRun { app: app.clone(), trigger: scenario, output: move output, control: move control }
+            return probes.app_report(move report, folder, wanted, run, json)
         }
         .Test(name) => name.clone()
     }
