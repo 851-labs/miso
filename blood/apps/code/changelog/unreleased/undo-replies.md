@@ -1,0 +1,1 @@
+- If an Undo or Redo finishes late, its message names what you asked for and waits until you answer a newer question.
