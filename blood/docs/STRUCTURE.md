@@ -70,7 +70,7 @@ For a change to the order of replies, start with the [model tests](../apps/code/
 | Forks of a chat, going back in it, and turns that run again | `apps/code/server/chats/forks.blood`, and `forks.blood` in `apps/code/protocol/chats` says where one can |
 | What a harness is told and what its words mean, and how it is run | `apps/code/server/harness/claude`, `apps/code/server/harness/codex`, `apps/code/server/harness/opencode` and, for Antigravity, Grok and the Agent Client Protocol, `apps/code/server/harness/acp`, a package for each, with what they share in `apps/code/server/harness/io`. What Codex writes into its answers only for its own app is read in `apps/code/server/harness/codex/directives`. `apps/code/server/harness` chooses between them and is what the rest uses. A turn is in `apps/code/server/turns`: `run.blood` there begins and ends a turn, and `apps/code/server/turns/connection/agent_connection.blood` hears the program and answers it. What is installed is found in `apps/code/server/harness/discovery`, newer versions of it in `apps/code/server/harness/updater`, and what all of them know together is in `apps/code/server/state` |
 | A control, a color, a font size | [Kit](../pkg/kit/README.md) links each control group with its tests and Pixelbook examples. |
-| Markdown and blocks of code as they are drawn, selected and copied | [Markdown layout](../pkg/markdown/layout/), [drawing](../pkg/markdown/drawing/) and [selection](../pkg/markdown/selection/). `pkg/text` reads the source. |
+| Markdown and blocks of code as they are drawn, selected and copied | [Markdown layout](../pkg/markdown/layout/), [drawing](../pkg/markdown/drawing/) and [selection](../pkg/markdown/selection/). [The parser](../pkg/markdown/parser/) reads the source without loading UI or syntax highlighting. |
 | How a video is shown and controlled, and what plays it | `pkg/video` and its AVFoundation player in `pkg/video/avfoundation` |
 | A chart, a sparkline, or the strip of bars in the frame HUD | `pkg/charts` |
 | The code editor, and its Vim mode | [`editor.State`](../pkg/editor/state.blood), [editing](../pkg/editor/editing/), [search](../pkg/editor/search/), [layout](../pkg/editor/layout/) and [Vim](../pkg/editor/vim/) |
@@ -381,7 +381,7 @@ A folder in a package uses only those after it in this table. `files` are those 
 | `apps/pixelbook` | files, `window`, `page`, `sections`, `parts` |
 | `pkg/charts` | files |
 | `pkg/dev_tools` | files, `window_loop`, `drive`, `bench`, `capture` |
-| `pkg/text` | `markdown`, files, `code` |
+| `pkg/text` | files, `code` |
 | `pkg/diff` | files |
 | `pkg/editor` | `vim`, files |
 | `pkg/markdown` | files |
