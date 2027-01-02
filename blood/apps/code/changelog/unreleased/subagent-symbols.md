@@ -1,0 +1,1 @@
+- Subagents have the symbol of their harness, such as Claude Code or Codex, in place of a person.
