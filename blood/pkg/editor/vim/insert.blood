@@ -4,10 +4,44 @@ namespace editor.vim
 /// Where the only caret goes after typing on every line of a block: where the block was, or after what was typed.
 @derive(Copy) enum BlockInsertEnd { At(u64), After }
 
-fn State.press_insert(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key, mut step: KeyResult) {
-    if !s.is_repeating_insert { s.command_keys.push(key) }
-    if s.waits_register {
-        s.waits_register = false
+fn TypingMode.waits_register(mode: TypingMode) -> bool {
+    mode is .Insert(insert) && insert.waits_register
+}
+
+fn State.press_typing(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key, t: Typing, move mode: TypingMode
+    mut step: KeyResult
+) {
+    if t.pass is .First(_) { s.command_keys.push(key) }
+    if !mode.waits_register() {
+        if key is .Escape | .Ctrl('[') | .Ctrl('c') { return s.end_typing(b, mut m, t, move mode, mut step) }
+        if key == .Ctrl('o') && mode is .Insert(_) {
+            let _ = s.command_keys.try_pop()
+            m.last_insert = s.typed_keys(t)
+            s.command_keys.push(.Escape)
+            s.save_dot_repeat(mut m)
+            s.input = .Command { mode: .Normal, resume_insert: true }
+            step.effects.push(.EndUndoGroup)
+            return
+        }
+    }
+    s.input = match move mode {
+        .Insert(insert) => {
+            s.press_insert(b, ctx, mut m, key, mut insert, mut step)
+            .Typing(t, .Insert(insert))
+        }
+        .Replace(stacks) => {
+            s.press_replace(b, key, mut stacks, mut step)
+            .Typing(t, .Replace(move stacks))
+        }
+    }
+}
+
+priv fn State.press_insert(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key, mut insert: InsertState
+    mut step: KeyResult
+) {
+    if std.mem.replace(mut insert.waits_register, false) {
         if key is .Char(c) && m.get(c) is .Some(r) {
             // As typed, but without the brackets and the indentation that typing adds.
             let words = r.text()
@@ -16,20 +50,6 @@ fn State.press_insert(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: G
         return
     }
     match key {
-        .Escape | .Ctrl('[') | .Ctrl('c') => return s.end_typing(b, mut m, mut step)
-        .Ctrl('o') => {
-            // One command, and then more typing.
-            let _ = s.command_keys.try_pop()
-            m.last_insert = s.typed_keys()
-            s.command_keys.push(.Escape)
-            s.save_dot_repeat(mut m)
-            s.mode = .Normal
-            s.is_insert_normal = true
-            s.insert_count = 1
-            s.block = .None
-            step.effects.push(.EndUndoGroup)
-            return
-        }
         .Ctrl('w') | .Ctrl('u') => {
             let edits: Vec<text.Edit> = []
             for c in s.cursors {
@@ -75,7 +95,7 @@ fn State.press_insert(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: G
             s.apply_typed(move edits, mut step)
         }
         .Ctrl('r') => {
-            s.waits_register = true
+            insert.waits_register = true
             return
         }
         .Ctrl('e') | .Ctrl('y') => {
@@ -106,7 +126,7 @@ fn State.press_insert(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: G
         .Ctrl(_) | .Insert => return
         _ => step.effects.push(.Type(key))
     }
-    s.is_auto_indented = key == .Enter
+    insert.auto_indented = key == .Enter
 }
 /// Where the word before the caret starts, with the blanks after it.
 priv fn word_before(w: TextCursor) -> u64 {
@@ -117,7 +137,7 @@ priv fn word_before(w: TextCursor) -> u64 {
     while at > 0 && class_of(letter_at(w.words, before(w.words, at)), false) == class { at = before(w.words, at) }
     at
 }
-priv fn State.typed_keys(s: State) -> Vec<Key> { [s.command_keys[i] for i in s.typed_from..s.command_keys.len()] }
+priv fn State.typed_keys(s: State, t: Typing) -> Vec<Key> { [s.command_keys[i] for i in t.from..s.command_keys.len()] }
 
 /// Types a text at each caret.
 priv fn State.insert(mut s: State, texts: Vec<str>, mut step: KeyResult) {
@@ -141,28 +161,27 @@ priv fn State.apply_typed(mut s: State, move edits: Vec<text.Edit>, mut step: Ke
     step.edits = move edits
 }
 
-priv fn State.end_typing(mut s: State, b: text.Buffer, mut m: Globals, mut step: KeyResult) {
-    if s.insert_count > 1 {
+priv fn State.end_typing(
+    mut s: State, b: text.Buffer, mut m: Globals, t: Typing, move mode: TypingMode, mut step: KeyResult
+) {
+    let typed = s.typed_keys(t)
+    let _ = typed.try_pop()
+    if t.pass is .First(count) && count > 1 {
         // What was typed goes in as often as the count said, and then this key comes again.
-        let typed = s.typed_keys()
-        let _ = typed.try_pop()
+        let opens_line = mode is .Insert(insert) && insert.opened_line
         let all: Vec<Key> = []
-        for _ in 0..std.num.min(s.insert_count - 1, MAX_COUNT / (typed.len() + 1)) {
-            if s.has_opened_line { all.push(.Enter) }
+        for _ in 0..std.num.min(count - 1, MAX_COUNT / (typed.len() + 1)) {
+            if opens_line { all.push(.Enter) }
             all.append_cloned(typed)
         }
         all.push(.Escape)
-        s.insert_count = 1
-        s.is_repeating_insert = true
+        s.input = .Typing(Typing { pass: .Replay, ..t }, move mode)
         s.queue_keys(all)
         return
     }
-    s.is_repeating_insert = false
-    let typed = s.typed_keys()
-    let _ = typed.try_pop()
     if !typed.is_empty() || !s.is_dot_repeat { m.last_insert = move typed }
     let edits: Vec<text.Edit> = []
-    if s.is_auto_indented {
+    if mode is .Insert(insert) && insert.auto_indented {
         // Nothing was typed on the new line, so its indentation goes.
         for c in s.cursors {
             let w = TextCursor.of(b, c.offset)
@@ -173,35 +192,28 @@ priv fn State.end_typing(mut s: State, b: text.Buffer, mut m: Globals, mut step:
         s.shift_carets(edits)
     }
     s.set_mark('^', s.cursors[s.main].offset)
-    if s.block is .Some(end) {
+    let block: Option<BlockInsertEnd> = if mode is .Insert(insert) { insert.block } else { .None }
+    let keeps_place = block is .Some(.At(_))
+    if block is .Some(end) {
         let at = match end {
             .At(at) => at
             .After => s.cursors[0].offset
         }
         s.cursors = [Cursor.new(at)]
         s.main = 0
-        if end is .At(_) { s.keeps_place = true }
     }
-    if edits.is_empty() && !s.keeps_place {
+    if edits.is_empty() && !keeps_place {
         for i in 0..s.cursors.len() {
             let w = TextCursor.of(b, s.cursors[i].offset)
             if w.line_offset > 0 { s.cursors[i] = Cursor.new(w.start + before(w.words, w.line_offset)) }
         }
     }
-    s.keeps_place = false
-    s.block = .None
-    s.has_opened_line = false
-    s.is_auto_indented = false
-    s.mode = .Normal
-    s.replaced_text.clear()
     step.edits = move edits
     s.save_dot_repeat(mut m)
 }
 
-fn State.press_replace(mut s: State, b: text.Buffer, mut m: Globals, key: Key, mut step: KeyResult) {
-    if !s.is_repeating_insert { s.command_keys.push(key) }
+priv fn State.press_replace(mut s: State, b: text.Buffer, key: Key, mut stacks: Vec<Vec<str>>, mut step: KeyResult) {
     match key {
-        .Escape | .Ctrl('[') | .Ctrl('c') => s.end_typing(b, mut m, mut step)
         .Char(_) | .Enter | .Tab => {
             let with = match key {
                 .Char(c) => std.text.from_scalar(c)
@@ -215,7 +227,7 @@ fn State.press_replace(mut s: State, b: text.Buffer, mut m: Globals, key: Key, m
                 let w = TextCursor.of(b, s.cursors[i].offset)
                 // A new line is put in, and everything else takes the place of a letter.
                 let hi = if key == .Enter || w.is_end() { w.line_offset } else { after(w.words, w.line_offset) }
-                s.replaced_text[i].push(w.words[w.line_offset..hi].clone())
+                stacks[i].push(w.words[w.line_offset..hi].clone())
                 edits.push(text.Edit { lo: w.offset(), hi: w.start + hi, with: with.clone() })
                 added += with.len()
                 s.cursors[i] = Cursor.new(w.offset() + added - removed)
@@ -234,17 +246,14 @@ fn State.press_replace(mut s: State, b: text.Buffer, mut m: Globals, key: Key, m
                 let was = s.cursors[i].offset
                 s.cursors[i] = Cursor.new(at + added - removed)
                 // Before where it started there is nothing to bring back, so it only moves.
-                let .Some(old) = s.replaced_text[i].try_pop() else { continue }
+                let .Some(old) = stacks[i].try_pop() else { continue }
                 added += old.len()
                 removed += was - at
                 edits.push(text.Edit { lo: at, hi: was, with: move old })
             }
             step.edits = move edits
         }
-        .Left | .Right | .Up | .Down | .Home | .End => {
-            step.effects.push(.Type(key))
-            s.replaced_text = [[] for _ in s.cursors]
-        }
+        .Left | .Right | .Up | .Down | .Home | .End => step.effects.push(.Type(key))
         _ => {}
     }
 }
