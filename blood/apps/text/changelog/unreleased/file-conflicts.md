@@ -1,0 +1,1 @@
+- “Read Again” and “Keep Mine” now leave a newer edit alone if a file moves while you decide.
