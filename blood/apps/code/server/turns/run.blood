@@ -22,7 +22,7 @@ pub fn run_turns(
         let .Some(job) = move miso_code.server.state.take_agent_job(server) else { continue }
         let agent = match job {
             .Turn(turn) => run_turn(server, writer, turn, home)
-            .Prepare(turn) => prepare_agent(server, writer, turn, home)
+            .Prepare(launch) => prepare_agent(server, writer, launch, home)
             .Follow(follow) => reattach_open_agent(server, writer, follow, home)
         }
         loop {
@@ -65,16 +65,16 @@ fn run_turn(
     // It may have been stopped before it began.
     if !miso_code.server.state.is_wanted(server, turn.run_id) { return end_turn(server, writer, turn, "", "") }
     if !turn.too_old_reason.is_empty() {
-        let request = turn.request
+        let request = turn.launch.request
         if miso_code.server.harness.updater.is_program_too_old(
-            request.harness, turn.program, request.folder, turn.env
+            request.harness, turn.launch.program, request.folder, turn.launch.env
         ) {
             return end_turn(server, writer, turn, turn.too_old_reason, "")
         }
         miso_code.server.state.request_harness_check(server)
     }
-    if miso_code.server.harness.io.process_policy(turn.request.harness).is_shared {
-        return match move join_shared_agent(server, writer, turn) {
+    if miso_code.server.harness.io.process_policy(turn.launch.request.harness).is_shared {
+        return match move join_shared_agent(server, writer, turn.launch, .Some(turn.run_id)) {
             .Detached => .Detached, .Stopped => end_turn(server, writer, turn, "", "")
             .Failed(reason) => end_turn(server, writer, turn, reason, "")
             .Joined(agent) => run_turn_in(server, writer, turn, move agent, home)
@@ -105,7 +105,7 @@ fn run_turn_in(
     let data = writer.with { p => p.data_folder() }
     let name = agent.name.clone()
     // The last turn has to be on the disk before `ResumeInfo` is about this one.
-    if save_chat(server, writer, turn.chat) is .Some(reason) {
+    if save_chat(server, writer, turn.launch.chat) is .Some(reason) {
         return fail_turn_in(server, writer, turn, move agent, "The chat can’t be saved: $reason")
     }
     let before = snapshot_before_turn(server, turn, data, home)
@@ -114,7 +114,7 @@ fn run_turn_in(
         return .Detached
     }
     // It may have been stopped before it began.
-    if !turn.request.is_own_turn && !miso_code.server.state.is_wanted(server, turn.run_id) {
+    if !turn.launch.request.is_own_turn && !miso_code.server.state.is_wanted(server, turn.run_id) {
         return keep_agent(server, writer, turn, move agent)
     }
     let request = match prepare_request(server, writer, turn) {
@@ -124,21 +124,21 @@ fn run_turn_in(
     if request.message_uuid.is_empty() {
         return fail_turn_in(server, writer, turn, move agent, "The turn can’t be given a name.")
     }
-    let problem = write_resume_info(data, name, turn.chat, request, before, agent.last_request)
+    let problem = write_resume_info(data, name, turn.launch.chat, request, before, agent.last_request)
     if !problem.is_empty() {
         return fail_turn_in(server, writer, turn, move agent, "The turn can’t be saved: $problem")
     }
     // It never got the message, so another one can have it.
     let is_new = agent.is_shared() && agent.is_unused
-    if !turn.request.is_own_turn && !is_new && agent.process.has_exited() {
+    if !turn.launch.request.is_own_turn && !is_new && agent.process.has_exited() {
         if agent.is_shared() { leave_broken_agent(server, writer, move agent) } else { OpenAgent.close(move agent) }
-        miso_code.server.state.forget_background(server, turn.chat)
-        remove_turn_files(server, writer, turn.chat, name, turn.request.harness)
+        miso_code.server.state.forget_background(server, turn.launch.chat)
+        remove_turn_files(server, writer, turn.launch.chat, name, turn.launch.request.harness)
         return run_turn(server, writer, turn, home)
     }
     agent.seek(agent.bytes_read)
     miso_code.server.state.set_process_name(server, turn, name, agent.bytes_read)
-    if save_chat(server, writer, turn.chat) is .Some(reason) {
+    if save_chat(server, writer, turn.launch.chat) is .Some(reason) {
         return fail_turn_in(server, writer, turn, move agent, "The chat can’t be saved: $reason")
     }
     agent.send_turn_input(request)
@@ -181,7 +181,7 @@ priv fn leave_after_turn(
     miso_code.server.state.Signals, miso_code.server.images.ImageCalls
 } {
     miso_code.server.state.finish_turn(server, turn.run_id, reason)
-    remove_turn_files(server, writer, turn.chat, agent.name, agent.harness)
+    remove_turn_files(server, writer, turn.launch.chat, agent.name, agent.harness)
     leave_shared_agent(server, move agent, is_broken)
 }
 /// The turn has no program any more. `name` is what that had.
@@ -192,7 +192,7 @@ priv fn end_turn(
     std.sys.Clock, std.sys.Fs, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
 } {
     miso_code.server.state.finish_turn(server, turn.run_id, reason)
-    remove_turn_files(server, writer, turn.chat, name, turn.request.harness)
+    remove_turn_files(server, writer, turn.launch.chat, name, turn.launch.request.harness)
     .Gone
 }
 /// The turn is over: what it changed is found out, and the next one can begin.
@@ -245,13 +245,14 @@ priv fn prepare_request(
 ) -> Result<miso_code.server.harness.io.TurnRequest, RequestError> needs {
     std.sys.Clock, std.sys.Fs, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
 } {
-    let is_there = if (try std.sys.Fs.stat(turn.request.folder)) is .Ok(s) { s.kind is .Dir | .Symlink } else { false }
-    if !is_there { return .Err(.NoFolder(turn.request.folder.clone())) }
-    let request = turn.request.clone()
+    let request = turn.launch.request.clone()
+    let is_there = if (try std.sys.Fs.stat(request.folder)) is .Ok(s) { s.kind is .Dir | .Symlink } else { false }
+    if !is_there { return .Err(.NoFolder(request.folder.clone())) }
     if turn.files.is_empty() { return .Ok(request) }
     let data = writer.with { p => p.data_folder() }
+    let needs_inline_images = miso_code.server.harness.io.process_policy(request.harness).needs_inline_images
     let (stored_files, attachments) = match try miso_code.server.images.prepare_attachments(
-        data, turn.chat, turn.files, miso_code.server.harness.io.process_policy(request.harness).needs_inline_images
+        data, turn.launch.chat, turn.files, needs_inline_images
     ) {
         .Ok(both) => both, .Err(e) => return .Err(.NoImage("$e"))
     }
@@ -270,8 +271,8 @@ priv fn start_agent(
     std.sys.Clock, std.sys.Fs, std.sys.Random, miso_code.server.state.Signals, miso_code.server.images.ImageCalls
     miso_code.server.agent_process.SupervisorLauncher
 } fails { StartError } {
-    let title = turn.request.title()
-    if turn.program.is_empty() { fail StartError { reason: "$title isn’t installed on this Mac.", name: "" } }
+    let title = turn.launch.request.title()
+    if turn.launch.program.is_empty() { fail StartError { reason: "$title isn’t installed on this Mac.", name: "" } }
     let request = match prepare_request(server, writer, turn) {
         .Ok(request) => request.clone(), .Err(e) => fail StartError { reason: e.message(), name: "" }
     }
@@ -279,28 +280,28 @@ priv fn start_agent(
     let name = new_uuid()
     if name.is_empty() { fail StartError { reason: "$title can’t be given a name.", name: "" } }
     request.message_uuid = name.clone()
-    let problem = write_resume_info(data, name, turn.chat, request, before)
+    let problem = write_resume_info(data, name, turn.launch.chat, request, before)
     if !problem.is_empty() {
         fail StartError { reason: "The turn can’t be saved: $problem", name }
     }
     miso_code.server.state.set_process_name(server, turn, name, 0)
     // Its message must not wait any more when the agent gets it, also if this program ends a moment later.
-    if save_chat(server, writer, turn.chat) is .Some(reason) {
+    if save_chat(server, writer, turn.launch.chat) is .Some(reason) {
         fail StartError { reason: "The chat can’t be saved: $reason", name }
     }
     // Whoever deleted the chat meanwhile has the message back.
     if !miso_code.server.state.is_wanted(server, turn.run_id) { fail StartError { reason: "", name } }
     let launch = miso_code.server.harness.launch(request)
     let program = miso_code.server.agent_process.Program {
-        path: turn.program.clone(), args: launch.args.clone(), env: .Some(launch.add_to_env(turn.env))
-        folder: turn.request.folder.clone()
+        path: turn.launch.program.clone(), args: launch.args.clone(), env: .Some(launch.add_to_env(turn.launch.env))
+        folder: turn.launch.request.folder.clone()
     }
     let first_input = "${launch.setup_input}${launch.first_input}"
-    let identity = launch_identity(turn)
+    let identity = launch_identity(turn.launch)
     match move (try miso_code.server.agent_process.start(turn_folder(data, name), first_input, program)) {
         .Ok(process) => {
             let agent = OpenAgent {
-                name, process: move process, harness: request.harness, chat: turn.chat.clone()
+                name, process: move process, harness: request.harness, chat: turn.launch.chat.clone()
                 folder: request.folder.clone(), launch: identity
                 last_request: .Some(miso_code.server.harness.io.TurnRequest { files: [], ..request.clone() })
             }
@@ -322,32 +323,32 @@ priv fn resume_turn(
     let name = resumed.process_name.clone()
     let data = writer.with { p => p.data_folder() }
     let interrupted = miso_code.server.chats.INTERRUPTED_TEXT
-    let harness = turn.request.harness
+    let harness = turn.launch.request.harness
     let is_shared = miso_code.server.harness.io.process_policy(harness).is_shared
-    if is_shared { miso_code.server.state.adopt_shared_agent(server, name, harness, turn.chat) }
-    let info = read_resume_info(data, name, resume_file(harness, turn.chat)) ?? {
-        if is_shared { leave_missing_agent(server, data, name, turn.chat) }
+    if is_shared { miso_code.server.state.adopt_shared_agent(server, name, harness, turn.launch.chat) }
+    let info = read_resume_info(data, name, resume_file(harness, turn.launch.chat)) ?? {
+        if is_shared { leave_missing_agent(server, data, name, turn.launch.chat) }
         return end_turn(server, writer, turn, interrupted, name)
     }
     let process = match move (try miso_code.server.agent_process.reattach(turn_folder(data, name))) {
         .Ok(process) => move process
         .Err(e) => {
-            if is_shared { leave_missing_agent(server, data, name, turn.chat) }
+            if is_shared { leave_missing_agent(server, data, name, turn.launch.chat) }
             if !(e.kind is .NeverStarted) { return end_turn(server, writer, turn, interrupted, name) }
             miso_code.server.state.restart_turn(server, turn)
-            remove_turn_files(server, writer, turn.chat, name, harness)
+            remove_turn_files(server, writer, turn.launch.chat, name, harness)
             return .Gone
         }
     }
-    let chat = miso_code.protocol.chats.ChatId.new(turn.chat)
+    let chat = miso_code.protocol.chats.ChatId.new(turn.launch.chat)
     let agent = OpenAgent {
-        name: name.clone(), process: move process, harness: turn.request.harness, chat: turn.chat.clone()
-        folder: turn.request.folder.clone()
+        name: name.clone(), process: move process, harness: turn.launch.request.harness, chat: turn.launch.chat.clone()
+        folder: turn.launch.request.folder.clone()
         session: miso_code.server.state.session_of(server, chat)
         tasks: miso_code.server.state.background_tasks(server, chat), last_request: info.last_request.clone()
     }
     // Nobody knows what it said meanwhile.
-    if !miso_code.server.harness.io.process_policy(turn.request.harness).transport.can_resume() {
+    if !miso_code.server.harness.io.process_policy(turn.launch.request.harness).transport.can_resume() {
         kill_and_wait(mut agent.process)
         let left: FollowResult = .Left((move agent, interrupted))
         return finish_followed(server, writer, turn, restore_snapshot(server, info, data, home), name, move left)
