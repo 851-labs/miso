@@ -1,0 +1,1 @@
+- In a diff, a bar at the edge marks the lines that changed, solid for added and ribbed for removed ones, in place of plus and minus. The settings can bring these back.

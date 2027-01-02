@@ -1,0 +1,1 @@
+- The button for one column or side by side in a diff is remembered after a restart.

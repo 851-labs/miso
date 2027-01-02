@@ -1,0 +1,1 @@
+- Gemini CLI now uses its terminal icon. Antigravity and OpenCode show their brand colors in the sidebar and Settings.
