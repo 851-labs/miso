@@ -1,0 +1,1 @@
+- With Command held, a name no longer stays underlined when you move the pointer over the line numbers.
