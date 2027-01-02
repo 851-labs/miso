@@ -358,3 +358,16 @@ sh scripts/tool.sh measure --code 1
 One run helps identify expensive edits. Use three or more runs with `--save-baseline` before a change and `--compare` afterwards to compare medians. These suites use `build/measure/kit.json` and `build/measure/code.json` separately. Profiling adds overhead. Compare only within a suite.
 
 Below each time are medians from Blood's `--self-profile-json` output. Peak RSS measures the compiler process. The compiler reports how many items it rechecked and, for builds, how it prepared the program for linking. A `delta` reuses the previous plan with changes. A `full` pass considers the entire selection and gives a reason when available. Dirty units count work in that pass. Close reads count logical queries during a full pass. Neither count tells you how many object files were compiled. The tool omits unavailable counters and prints each distinct route it saw. Only elapsed times enter the saved comparison.
+
+### Why a constant can cost a full pass
+
+Blood 0.0.30 [checks the compiled values that the previous plan used](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/query/session/delta.blood#L235-L249). When one changes, the profile can say `full (bake_changed)`. The [close read count](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/query/session/close.blood#L764-L766) can then grow even if only one function needs new machine code.
+
+To isolate this behavior, build a small program that calls the following function from a second package. Build once with `--dev --self-profile-json`, change 12 to 13 and repeat the command in the same checkout. Inspect `query.close` and `query.close_reads` in the JSON on standard error.
+
+```blood
+priv const PRESS_MS: u8 = 12
+pub fn press_ms() -> u8 { PRESS_MS }
+```
+
+Now replace both lines with `pub fn press_ms() -> u8 { 12 }`. Warm this version once before repeating the edit. On 0.0.30 the private constant caused a full pass and the literal in the function body gave a delta. The public signature stayed the same. Verify that the program observes the edited value in both cases. Run the experiment again after a compiler upgrade before generalizing from this result.
