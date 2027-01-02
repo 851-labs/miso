@@ -1,0 +1,1 @@
+- If an update is interrupted while it replaces Miso Text, the app stays in place.
