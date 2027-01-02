@@ -2,39 +2,42 @@
 namespace tools.dev
 
 /// A file or a folder. The time of a folder changes with the names in it.
-@derive(Eq) struct SourceFile { path: str, is_folder: bool, bytes: u64, modified_ns: i64 }
-/// Sorted by the path. Paths begin at blood.
+@derive(Copy, Eq) struct SourceStamp { is_folder: bool, bytes: u64, modified_ns: i64 }
+/// Keep the absolute path so an idle poll never has to assemble or copy it.
+struct SourceFile { path: str, stamp: SourceStamp }
+/// Sorted by the path.
 struct SourceSnapshot { root: str, files: Vec<SourceFile> }
 
 /// Tests and docs are in no program.
 priv fn is_in_programs(path: str) -> bool {
     !(path.ends_with("_tests.blood") || path.ends_with(".md") || path.contains("/tests/") || path.ends_with("/.DS_Store"))
 }
-priv fn source_file(root: str, path: str) -> Option<SourceFile> needs { std.sys.Fs } {
-    let found: Option<std.sys.Stat> = try std.sys.Fs.stat("$root/$path")
+priv fn stamp(path: str) -> Option<SourceStamp> needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
     let s = found?
-    .Some(SourceFile {
-        path: path.clone(), is_folder: s.kind is .Dir, bytes: if s.kind is .Dir { 0 } else { s.len }
-        modified_ns: s.modified.ns
+    .Some(SourceStamp {
+        is_folder: s.kind is .Dir, bytes: if s.kind is .Dir { 0 } else { s.len }, modified_ns: s.modified.ns
     })
 }
-fn take_snapshot(root: str) -> SourceSnapshot needs { std.sys.Fs } {
+fn take_snapshot(root: str, app: str) -> SourceSnapshot needs { std.sys.Fs } {
     let files: Vec<SourceFile> = []
-    let paths: Vec<str> = ["workspace.blood"]
-    for top in ["apps", "pkg"] {
+    let paths: Vec<str> = ["$root/workspace.blood", "$root/package.lock"]
+    for top in ["$root/apps/$app", "$root/pkg"] {
         paths.push(top.clone())
-        for e in std.fs_ops.walk_dir("$root/$top") ?? [] { paths.push(e.path[root.len() + 1..].clone()) }
+        for e in std.fs_ops.walk_dir(top) ?? [] {
+            if is_in_programs(e.path[root.len() + 1..]) { paths.push(e.path.clone()) }
+        }
     }
     for path in paths {
         // One that is gone since then has changed something, and the next look sees it.
-        if is_in_programs(path) && source_file(root, path) is .Some(f) { files.push(f) }
+        if stamp(path) is .Some(info) { files.push(SourceFile { path: path.clone(), stamp: info }) }
     }
     files.sort_by { a, b => a.path.cmp(b.path) }
     SourceSnapshot { root: root.clone(), files }
 }
 /// Quick enough to ask again and again: it lists no folder.
 fn SourceSnapshot.is_outdated(s: SourceSnapshot) -> bool needs { std.sys.Fs } {
-    s.files.any { f => source_file(s.root, f.path) != .Some(f.clone()) }
+    s.files.any { f => stamp(f.path) != .Some(f.stamp) }
 }
 /// The files that are new, gone or different.
 fn SourceSnapshot.changed_paths(s: SourceSnapshot, newer: SourceSnapshot) -> Vec<str> {
@@ -44,8 +47,14 @@ fn SourceSnapshot.changed_paths(s: SourceSnapshot, newer: SourceSnapshot) -> Vec
     while i < s.files.len() || k < newer.files.len() {
         let is_old = i < s.files.len() && (k >= newer.files.len() || s.files[i].path <= newer.files[k].path)
         let is_new = k < newer.files.len() && (i >= s.files.len() || newer.files[k].path <= s.files[i].path)
-        let file = if is_old { s.files[i].clone() } else { newer.files[k].clone() }
-        if !file.is_folder && !(is_old && is_new && s.files[i] == newer.files[k]) { out.push(file.path) }
+        let same = is_old && is_new && s.files[i].stamp == newer.files[k].stamp
+        if !same {
+            if is_old && !s.files[i].stamp.is_folder {
+                out.push(s.files[i].path[s.root.len() + 1..].clone())
+            } else if is_new && !newer.files[k].stamp.is_folder {
+                out.push(newer.files[k].path[newer.root.len() + 1..].clone())
+            }
+        }
         if is_old { i += 1 }
         if is_new { k += 1 }
     }
@@ -85,6 +94,23 @@ test "a change is only for the programs that can have it" {
     assert programs_with(code, ["apps/blocks/main.blood"]).is_empty() && programs_with(code, []).is_empty()
     assert programs_with(["miso_blocks"], ["apps/blocks/main.blood"]) == ["miso_blocks"]
 }
+test "a poll covers the current app, shared packages and locked dependencies" {
+    provide { std.sys.MemFs } {
+        for folder in ["apps/code", "apps/text", "pkg"] { std.sys.Fs.make_dir_all("/w/$folder")? }
+        for path in ["apps/code/main.blood", "apps/text/main.blood", "pkg/tool.blood", "package.lock"] {
+            std.sys.write_text("/w/$path", "a")?
+        }
+        let s = take_snapshot("/w", "text")
+        std.sys.write_text("/w/apps/code/main.blood", "other")?
+        assert !s.is_outdated() && s.changed_paths(take_snapshot("/w", "text")).is_empty()
+        std.sys.write_text("/w/package.lock", "v2")?
+        assert s.is_outdated()
+        std.sys.write_text("/w/pkg/tool.blood", "tool")?
+        std.sys.write_text("/w/apps/text/main.blood", "text")?
+        let changed = s.changed_paths(take_snapshot("/w", "text"))
+        assert changed == ["apps/text/main.blood", "package.lock", "pkg/tool.blood"]
+    }
+}
 @tag("live") test "a new, a changed and a removed file are found, and tests and docs aren't looked at" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("miso-dev-sources")?
@@ -95,16 +121,16 @@ test "a change is only for the programs that can have it" {
         for name in ["workspace.blood", "apps/code/main.blood", "apps/code/client/a.blood", "pkg/a_tests.blood"] {
             std.sys.write_text("$root/$name", "a")?
         }
-        let first = take_snapshot(root)
-        assert !first.is_outdated() && first.changed_paths(take_snapshot(root)).is_empty()
+        let first = take_snapshot(root, "code")
+        assert !first.is_outdated() && first.changed_paths(take_snapshot(root, "code")).is_empty()
         std.sys.write_text("$root/pkg/a_tests.blood", "ab")?
-        assert first.changed_paths(take_snapshot(root)).is_empty()
+        assert first.changed_paths(take_snapshot(root, "code")).is_empty()
         std.sys.write_text("$root/apps/code/main.blood", "ab")?
-        assert first.is_outdated() && first.changed_paths(take_snapshot(root)) == ["apps/code/main.blood"]
-        let second = take_snapshot(root)
-        std.sys.write_text("$root/apps/b.blood", "b")?
+        assert first.is_outdated() && first.changed_paths(take_snapshot(root, "code")) == ["apps/code/main.blood"]
+        let second = take_snapshot(root, "code")
+        std.sys.write_text("$root/apps/code/b.blood", "b")?
         std.sys.Fs.remove_tree("$root/apps/code/client")?
         assert second.is_outdated()
-        assert second.changed_paths(take_snapshot(root)) == ["apps/b.blood", "apps/code/client/a.blood"]
+        assert second.changed_paths(take_snapshot(root, "code")) == ["apps/code/b.blood", "apps/code/client/a.blood"]
     }
 }
