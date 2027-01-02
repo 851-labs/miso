@@ -1,0 +1,1 @@
+- Moving the cursor and selecting text keep letters with long runs of combining marks together.
