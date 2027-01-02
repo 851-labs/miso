@@ -54,15 +54,15 @@ test "a snapshot that waits is dropped on the way back to stable, also when it c
 }
 test "on stable a snapshot says that it stays" {
     let s = State.new("Miso Test", "1.0.1-snapshot.5")
-    assert s.alert_text(.UpToDate).1 == "1.0.1-snapshot.5 stays until a newer stable version is out."
+    assert s.answer_text(.UpToDate).1 == "1.0.1-snapshot.5 stays until a newer stable version is out."
     s.set_channel(.Snapshot)
-    assert s.alert_text(.UpToDate).1 == "1.0.1-snapshot.5 is the newest version."
+    assert s.answer_text(.UpToDate).1 == "1.0.1-snapshot.5 is the newest version."
 }
 test "what is asked in the settings is answered there" {
     let s = State.new("Miso Test", "1.0.0")
     assert s.settings_button_title() == "Check for Updates" && s.settings_note().is_empty()
     let cmds = ui.Cmds.new<Msg>()
-    assert !s.on(.CheckOrRestartInSettings) && s.settings_note() == "Checking for updates…"
+    assert !s.on(.CheckOrRestartInSettings) && s.settings_note() == "Checking for Updates…"
     s.on_response(updates.Response { status: .UpToDate, was_requested: true }, mut cmds, { m => m })
     assert s.can_check() && s.settings_note() == "Miso Test is up to date"
     assert !s.on(.CheckOrRestartInSettings)
@@ -71,4 +71,116 @@ test "what is asked in the settings is answered there" {
     receive(mut s, .Ready(at("1.1.0")), false)
     assert s.settings_note() == "1.1.0 is ready" && s.settings_button_title() == "Relaunch to Update"
     assert s.on(.CheckOrRestartInSettings) && s.should_reopen()
+}
+
+priv fn loading(received_bytes: u64) -> updates.UpdateStep {
+    .Downloading(updates.Download { version: at("1.1.0"), received_bytes, total_bytes: 200 })
+}
+priv fn with_card() -> State {
+    let s = State.with_card("Miso Test", "1.0.0")
+    s.set_card_visible(true)
+    s
+}
+/// How many alerts and timers an answer asks for.
+priv fn effects_of(mut s: State, status: updates.UpdateStatus) -> (u64, u64) {
+    let cmds = ui.Cmds.new<Msg>()
+    s.on_response(updates.Response { status, was_requested: true }, mut cmds, { m => m })
+    let timers: u64 = 0
+    cmds.drain { move effect => if effect is .After { .. } { timers += 1 } }
+    (if cmds.is_empty() { 0 } else { 1 }, timers)
+}
+
+test "the card follows a check from step to step, and then says what is ready" {
+    let s = with_card()
+    assert s.card() is .None
+    assert !s.on(.CheckOrRestart) && s.card() == .Some(.Working(.Checking)) && !s.can_check()
+    for step in [updates.UpdateStep.Checking, loading(0), loading(150), .Verifying(at("1.1.0"))] {
+        receive(mut s, .Working(step), false)
+        assert s.card() == .Some(.Working(step))
+    }
+    assert effects_of(mut s, .Ready(at("1.1.0"))) == (0, 0)
+    assert s.card() == .Some(.Ready(at("1.1.0"))) && s.title() == "Restart to Update"
+    assert s.on(.Restart) && s.should_reopen()
+}
+test "a check in the background is silent, and whoever asks meanwhile sees its step" {
+    let s = with_card()
+    receive(mut s, .Working(loading(100)), false)
+    assert s.card() is .None && s.title() == "Check for Updates…" && s.settings_note().is_empty()
+    assert !s.on(.CheckOrRestart) && s.card() == .Some(.Working(loading(100)))
+    // It fails for the background alone, and the check that the person asked for begins.
+    receive(mut s, .Failed(.DownloadFailed), false)
+    assert s.card() == .Some(.Working(.Checking))
+    assert effects_of(mut s, .Failed(.Unreachable)) == (0, 0) && s.card() == .Some(.Failed(.Unreachable))
+    // It stays until somebody tries again or closes it.
+    assert !s.on(.CheckOrRestart) && s.card() == .Some(.Working(.Checking))
+}
+test "Later hides a version and not the next one, and the command still starts it" {
+    let s = with_card()
+    receive(mut s, .Ready(at("1.1.0")), false)
+    assert s.card() is .Some(_) && !s.on(.CloseCard) && s.card() is .None
+    receive(mut s, .Ready(at("1.1.0")), false)
+    assert s.card() is .None && s.title() == "Restart to Update" && s.ready_version() is .Some(_)
+    receive(mut s, .Working(loading(10)), false)
+    receive(mut s, .Ready(at("1.2.0")), false)
+    assert s.card() == .Some(.Ready(at("1.2.0")))
+    assert !s.on(.CloseCard) && s.on(.CheckOrRestart) && s.should_reopen()
+}
+test "closing the card of a check lets it go on, and the command brings it back" {
+    let s = with_card()
+    let _ = s.on(.CheckOrRestart)
+    receive(mut s, .Working(loading(50)), false)
+    assert !s.on(.CloseCard) && s.card() is .None && s.can_check()
+    assert !s.on(.CheckOrRestart) && s.take_requests() == [updates.Request.CheckNow]
+    assert s.card() == .Some(.Working(loading(50)))
+    let _ = s.on(.CloseCard)
+    // Nobody waits for a failure any more, but for a new version.
+    assert effects_of(mut s, .Failed(.DownloadFailed)) == (0, 0) && s.card() is .None
+    receive(mut s, .Ready(at("1.1.0")), false)
+    assert s.card() is .Some(.Ready(_))
+}
+test "nothing new leaves by itself, unless the card says something else by then" {
+    let s = with_card()
+    let _ = s.on(.CheckOrRestart)
+    assert effects_of(mut s, .UpToDate) == (0, 1) && s.card() == .Some(.UpToDate)
+    let _ = s.on(.ExpireCard(1))
+    assert s.card() is .None
+    for _ in 0..2 {
+        let _ = s.on(.CheckOrRestart)
+        receive(mut s, .UpToDate, true)
+    }
+    let _ = s.on(.ExpireCard(2))
+    assert s.card() == .Some(.UpToDate)
+}
+test "without the sidebar an alert answers" {
+    let s = with_card()
+    s.set_card_visible(false)
+    for status in [updates.UpdateStatus.UpToDate, .Failed(.Invalid), .Ready(at("1.1.0"))] {
+        let _ = s.on(.CheckOrRestart)
+        receive(mut s, .Working(loading(100)), false)
+        assert effects_of(mut s, status) == (1, 0)
+    }
+    // The button that waits is there when the sidebar comes back.
+    assert s.card() == .Some(.Ready(at("1.1.0")))
+}
+test "the settings name the same steps, and the card stays out of it" {
+    let s = with_card()
+    let _ = s.on(.CheckOrRestartInSettings)
+    assert s.settings_note() == "Checking for Updates…" && s.card() is .None
+    receive(mut s, .Working(loading(86)), false)
+    assert s.settings_note() == "Downloading Update… 43%"
+    receive(mut s, .Working(.Verifying(at("1.1.0"))), false)
+    assert s.settings_note() == "Verifying Update…"
+    assert effects_of(mut s, .Failed(.CannotSave)) == (0, 0) && s.card() is .None
+    assert s.settings_note() == "The new version of Miso Test couldn’t be saved. The disk may be full."
+}
+test "another channel takes away the version that waits, and what the card said" {
+    let s = with_card()
+    s.set_channel(.Snapshot)
+    receive(mut s, .Ready(at("1.0.1-snapshot.5")), false)
+    s.set_channel(.Stable)
+    assert s.card() is .None
+    let _ = s.on(.CheckOrRestart)
+    receive(mut s, .UpToDate, true)
+    s.set_channel(.Snapshot)
+    assert s.card() is .None
 }

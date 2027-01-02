@@ -1,6 +1,10 @@
-/// What an app says about its new versions. It has no window of its own: the app draws the button where it has room,
-/// and quits when `State.on` says so. `main` brings the responses and takes the requests, see `updates.macos`.
+/// What an app says about its new versions. It has no window of its own: the app draws a button or the `Card` where it
+/// has room, and quits when `State.on` says so. `main` brings the responses and takes the requests, see
+/// `updates.macos`.
 namespace updates.notice
+
+/// So long the card says that there is nothing new.
+priv const UP_TO_DATE_MS: i64 = 4_000
 
 @derive(Copy, Eq) pub enum Msg {
     /// The command in the menu, and the button: it checks, or starts the version that waits.
@@ -8,6 +12,17 @@ namespace updates.notice
     /// The same from the page with the settings, which shows the answer itself.
     CheckOrRestartInSettings
     Restart
+    /// Later, or not interested. A download goes on, and what is ready is installed when the app ends.
+    CloseCard
+    /// The card with this number has said long enough that there is nothing new.
+    ExpireCard(u64)
+}
+/// What the card says now. Only an app that was made with `State.with_card` has one.
+@derive(Copy, Eq, Show) pub enum Card {
+    Working(updates.UpdateStep)
+    UpToDate
+    Ready(updates.Version)
+    Failed(updates.UpdateError)
 }
 pub struct State {
     /// As in "Miso Code".
@@ -23,8 +38,33 @@ pub struct State {
     priv automatic: Option<bool> = .None
     priv channel: updates.Channel = .Stable
     priv should_reopen: bool = false
+    /// What the updater does now, also when nobody asked.
+    priv step: Option<updates.UpdateStep> = .None
+    /// The app shows a card, and an alert only while nobody can see the card.
+    priv has_card: bool = false
+    priv is_card_visible: bool = false
+    /// The person closed it while it told of the check that still goes on.
+    priv is_check_hidden: bool = false
+    /// How the last check ended, until the person closes it.
+    priv card_answer: Option<Card> = .None
+    /// The version that the person wants later.
+    priv postponed_version: Option<updates.Version> = .None
+    priv card_number: u64 = 0
 }
 pub fn State.new(app: str, version: str) -> State { State { app: app.clone(), version: version.clone() } }
+/// For an app that draws `card`.
+pub fn State.with_card(app: str, version: str) -> State { State { has_card: true, ..State.new(app, version) } }
+/// Whether the place of the card is in sight, such as the sidebar. If not, an alert answers.
+pub fn State.set_card_visible(mut s: State, is_visible: bool) { s.is_card_visible = is_visible }
+pub fn State.card(s: State) -> Option<Card> {
+    if !s.has_card { return .None }
+    if s.ready_version is .Some(v) { return if s.postponed_version == .Some(v) { .None } else { .Some(.Ready(v)) } }
+    if s.card_answer is .Some(answer) { return .Some(answer) }
+    if !s.is_checking || s.answers_in_settings || s.is_check_hidden { return .None }
+    .Some(.Working(s.step ?? .Checking))
+}
+/// As in "Miso Code".
+pub fn State.name(s: State) -> str { s.app.clone() }
 /// The version that runs, as the settings show it.
 pub fn State.version(s: State) -> str { s.version.clone() }
 
@@ -39,6 +79,7 @@ pub fn State.set_channel(mut s: State, channel: updates.Channel) {
     if s.channel == channel { return }
     s.channel = channel
     s.settings_answer = ""
+    s.card_answer = .None
     s.requests.push(.SetChannel(channel))
     if s.ready_version is .Some(v) && !channel.includes(v) {
         s.ready_version = .None
@@ -58,25 +99,50 @@ pub fn State.cancel_restart(mut s: State) { s.should_reopen = false }
 
 /// The title of the command in the menu.
 pub fn State.title(s: State) -> str {
-    if s.is_ready() { "Relaunch to Update" } else if s.is_checking {
-        "Checking for Updates…"
-    } else { "Check for Updates…" }
+    if s.is_ready() { return s.restart_title() }
+    if s.is_checking { "Checking for Updates…" } else { "Check for Updates…" }
+}
+priv fn State.restart_title(s: State) -> str { if s.has_card { "Restart to Update" } else { "Relaunch to Update" } }
+/// What a step is called, in the card and in the settings.
+pub fn step_title(step: updates.UpdateStep) -> str {
+    match step {
+        .Checking => "Checking for Updates…", .Downloading(_) => "Downloading Update…", .Verifying(_) => "Verifying Update…"
+    }
 }
 /// Which version waits, for the tooltip of a button that starts it, or empty.
 pub fn State.ready_title(s: State) -> str {
     if s.ready_version is .Some(v) { "${s.app} ${v.text()} is ready" } else { "" }
 }
 /// The title of the button in the settings.
-pub fn State.settings_button_title(s: State) -> str { if s.is_ready() { "Relaunch to Update" } else { "Check for Updates" } }
+pub fn State.settings_button_title(s: State) -> str {
+    if s.is_ready() { s.restart_title() } else { "Check for Updates" }
+}
 /// What the settings say under the version, or empty.
 pub fn State.settings_note(s: State) -> str {
     if s.ready_version is .Some(v) { return "${v.text()} is ready" }
-    if s.is_checking { "Checking for updates…" } else { s.settings_answer.clone() }
+    if !s.is_checking { return s.settings_answer.clone() }
+    let step = s.step ?? .Checking
+    if step is .Downloading(d) { "${step_title(step)} ${(d.fraction() * 100.0).to_u64()}%" } else { step_title(step) }
 }
-pub fn State.can_check(s: State) -> bool { !s.is_checking }
+pub fn State.is_checking(s: State) -> bool { s.is_checking }
+/// Whether the command does anything. During a check it brings back a card that was closed.
+pub fn State.can_check(s: State) -> bool { !s.is_checking || s.has_card && s.card() is .None }
 
 /// True if the app should quit now, as if the person had said so.
 pub fn State.on(mut s: State, msg: Msg) -> bool {
+    match msg {
+        .CloseCard => {
+            s.postponed_version = s.ready_version
+            s.card_answer = .None
+            s.is_check_hidden = s.is_checking
+            return false
+        }
+        .ExpireCard(number) => {
+            if number == s.card_number && s.card_answer is .Some(.UpToDate) { s.card_answer = .None }
+            return false
+        }
+        .CheckOrRestart | .CheckOrRestartInSettings | .Restart => ()
+    }
     if !s.is_ready() {
         // An alert may still be open after a channel change dropped its update.
         if msg is .Restart { return false }
@@ -84,6 +150,8 @@ pub fn State.on(mut s: State, msg: Msg) -> bool {
         // Whoever asked last waits for the answer.
         s.answers_in_settings = msg is .CheckOrRestartInSettings
         s.settings_answer = ""
+        s.card_answer = .None
+        s.is_check_hidden = false
         s.is_checking = true
         return false
     }
@@ -91,6 +159,11 @@ pub fn State.on(mut s: State, msg: Msg) -> bool {
     true
 }
 pub fn State.on_response<M>(mut s: State, response: updates.Response, mut cmds: ui.Cmds<M>, send: Msg -> M) {
+    if response.status is .Working(step) {
+        s.step = .Some(step)
+        return
+    }
+    s.step = .None
     if response.status is .Ready(v) {
         if !s.channel.includes(v) {
             // The person changed the channel meanwhile, so whoever waits for an answer gets one about the new one.
@@ -101,22 +174,42 @@ pub fn State.on_response<M>(mut s: State, response: updates.Response, mut cmds: 
     }
     if !response.was_requested { return }
     s.is_checking = false
-    let (title, text) = s.alert_text(response.status)
+    let (title, text) = s.answer_text(response.status)
     if s.answers_in_settings {
         // A failure also says what the person can do.
         s.settings_answer = if response.status is .Failed(_) { "$title. $text" } else { title }
         return
     }
+    // Whoever closed the card doesn't wait any more.
+    if s.is_check_hidden { return }
+    if s.has_card && s.is_card_visible {
+        match response.status {
+            .Failed(error) => s.card_answer = .Some(.Failed(error))
+            .UpToDate => {
+                s.card_answer = .Some(.UpToDate)
+                s.card_number += 1
+                cmds.after(std.time.millis(UP_TO_DATE_MS), send(.ExpireCard(s.card_number)))
+            }
+            .Ready(_) | .Working(_) => ()
+        }
+        return
+    }
     // Answered late: "once a version waits, the command starts it"
     let a = ui.Alert.new<M>(title, text)
     if response.status is .Ready(_) {
-        a.button("Relaunch Now", .Normal, send(.Restart))
-        a.cancel("Later")
+        a.button(if s.has_card { "Restart Now" } else { "Relaunch Now" }, .Normal, send(.Restart))
+        a.button("Later", .Cancel, send(.CloseCard))
     } else { a.cancel("OK") }
     cmds.alert(move a)
 }
-fn State.alert_text(s: State, status: updates.UpdateStatus) -> (str, str) {
+/// Whether another try can go better, without the person doing something first.
+pub fn can_retry(error: updates.UpdateError) -> bool {
+    match error { .Unreachable | .DownloadFailed | .Invalid | .CannotSave => true, .NotOurs | .NotAllowed => false }
+}
+/// A title and a sentence about how a check ended.
+pub fn State.answer_text(s: State, status: updates.UpdateStatus) -> (str, str) {
     match status {
+        .Working(step) => (step_title(step), "")
         .UpToDate => {
             let is_kept = updates.Version.parse(s.version) is .Some(v) && !s.channel.includes(v)
             let text = if is_kept { "${s.version} stays until a newer stable version is out." } else {
@@ -131,6 +224,9 @@ fn State.alert_text(s: State, status: updates.UpdateStatus) -> (str, str) {
                 "Only one from our releases does. You can download it from GitHub."
             )
             .Unreachable => ("${s.app} couldn’t check for updates", "GitHub can’t be reached now. Try again later.")
+            .DownloadFailed => (
+                "The new version of ${s.app} couldn’t be downloaded", "GitHub can’t be reached now. Try again later."
+            )
             .Invalid => (
                 "The new version of ${s.app} can’t be used", "What was downloaded isn’t what we released, so it is deleted."
             )

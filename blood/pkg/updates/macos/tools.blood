@@ -7,8 +7,8 @@ namespace updates.macos
 pub shareable service UpdateTools {
     /// What a page says, if it is no longer than `max_bytes`.
     fn fetch_text(url: str, max_bytes: u64) -> Option<str>
-    /// Loads a file of `size` bytes.
-    fn download(url: str, to: str, size: u64) -> bool
+    /// Loads a file of `size` bytes, and says from time to time how many are there.
+    fn download(url: str, to: str, size: u64, on_progress: u64 -> ()) -> bool
     fn unpack(file: str, into: str) -> bool
     /// Whether the bundle is this app, made by us for others, and whole. Apple has looked at such a one.
     fn is_signed_by_us(bundle: str, app: updates.App) -> bool
@@ -25,20 +25,30 @@ priv const DOWNLOAD_TIMEOUT_MS: u64 = 1_800_000
 priv const VERIFY_TIMEOUT_MS: u64 = 300_000
 /// How often a running tool is checked for a cancelled task.
 priv const CANCEL_POLL_MS: u64 = 200
+/// How often a download says how far it is.
+priv const PROGRESS_INTERVAL_MS: u64 = 100
 /// Waits until the process with the first number is gone, and opens the app.
 priv const REOPEN_SCRIPT: str =
     "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.1; done; exec /usr/bin/open \"$2\""
 
-pub layer NativeUpdateTools: UpdateTools needs { std.sys.Process, std.sys.Clock } {
+pub layer NativeUpdateTools: UpdateTools needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     fn fetch_text(url: str, max_bytes: u64) -> Option<str> {
         let args = curl_args(REQUEST_TIMEOUT_MS)
         args.append_cloned(["--max-filesize", "$max_bytes", "--", url.clone()])
         run_tool("/usr/bin/curl", move args, REQUEST_TIMEOUT_MS, max_bytes)
     }
-    fn download(url: str, to: str, size: u64) -> bool {
+    fn download(url: str, to: str, size: u64, on_progress: u64 -> ()) -> bool {
         let args = curl_args(DOWNLOAD_TIMEOUT_MS)
         args.append_cloned(["--max-filesize", "$size", "--output", to.clone(), "--", url.clone()])
-        run_tool("/usr/bin/curl", move args, DOWNLOAD_TIMEOUT_MS, 0) is .Some(_)
+        // `curl` writes what comes to the file, so its size is the progress.
+        let last: u64 = 0
+        let loaded = run_tool_watched("/usr/bin/curl", move args, DOWNLOAD_TIMEOUT_MS, 0, PROGRESS_INTERVAL_MS) {
+            let file = (try std.sys.Fs.stat(to)).ok() ?? return
+            let received = file.len
+            if received != last { on_progress(received) }
+            last = received
+        }
+        loaded is .Some(_)
     }
     fn unpack(file: str, into: str) -> bool {
         run_tool("/usr/bin/ditto", ["-x", "-k", file.clone(), into.clone()], VERIFY_TIMEOUT_MS, 0) is .Some(_)
@@ -94,6 +104,12 @@ priv fn curl_args(timeout_ms: u64) -> Vec<str> {
 priv fn run_tool(
     program: str, move args: Vec<str>, timeout_ms: u64, max_bytes: u64
 ) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    run_tool_watched(program, move args, timeout_ms, max_bytes, CANCEL_POLL_MS, { => () })
+}
+/// The same, with `on_poll` every `poll_ms` while it prints nothing.
+priv fn run_tool_watched(
+    program: str, move args: Vec<str>, timeout_ms: u64, max_bytes: u64, poll_ms: u64, on_poll: () -> ()
+) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
     let cmd = std.sys.command(program)
     cmd.args = move args
     cmd.cwd = "/"
@@ -110,11 +126,11 @@ priv fn run_tool(
         if std.tasks.scope_cancelled() || output.len() > max_bytes { break false }
         let remaining_ms = deadline_ms.saturating_sub(worker.now_ms())
         if remaining_ms == 0 { break false }
-        let poll_ns = std.num.min(CANCEL_POLL_MS, remaining_ms) * 1_000_000
+        let poll_ns = std.num.min(poll_ms, remaining_ms) * 1_000_000
         if reading {
             match try child.read_stdout_within(mut output, poll_ns) {
                 .Ok(n) => reading = n != 0
-                .Err(e) => if e.kind != .TimedOut { break false }
+                .Err(e) => if e.kind is .TimedOut { on_poll() } else { break false }
             }
         } else {
             match try child.wait_within(poll_ns) {

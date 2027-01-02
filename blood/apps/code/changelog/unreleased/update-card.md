@@ -1,0 +1,1 @@
+- Updates now have a small card at the bottom of the sidebar instead of a wide button. “Check for Updates…” shows each step in it, with the progress of the download, and then “Restart” and “Later”.

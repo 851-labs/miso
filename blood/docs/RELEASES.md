@@ -54,6 +54,6 @@ The job “Sign and notarize” uses the Developer ID of our team from the envir
 - that it is this app, with that version,
 - that our team signed it with its Developer ID, and that Apple has looked at it.
 
-Then it says so with a button. The new app takes the place of the old one when that ends, and not before. If this fails, the old one stays. The agents and terminals go on meanwhile.
+Then it says so: Miso Text with a button, and Miso Code with a card at the end of the sidebar, which also follows a check that a person asked for. The new app takes the place of the old one when that ends, and not before. If this fails, the old one stays. The agents and terminals go on meanwhile.
 
 A build from this repository never does any of this, because it isn't signed for others. Neither does a window with `--data`.

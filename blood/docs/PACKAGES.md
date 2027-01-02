@@ -48,6 +48,7 @@ To check the current graph, run `./b tree pkg/markdown/parser --impact` from the
 | [apps/code/client/settings/agents](../apps/code/client/settings/agents/package.blood) | Keep | Owns the added agent form and translates edits into server requests without running programs. |
 | [apps/code/client/settings/harness_updates](../apps/code/client/settings/harness_updates/package.blood) | Keep | Renders version and update controls for the window and Pixelbook without installing software. |
 | [apps/code/client/sidebar](../apps/code/client/sidebar/package.blood) | Keep | Owns chat ordering and navigation actions without depending on the conversation view. |
+| [apps/code/client/update_card](../apps/code/client/update_card/package.blood) | Keep | Draws the steps of an update for the window and Pixelbook, and returns what was pressed without knowing the updater. |
 | [apps/code/client/window/panes](../apps/code/client/window/panes/package.blood) | Keep | Defines resize and visibility decisions against UI and Kit alone. |
 | [apps/code/client/window/saved_window/file](../apps/code/client/window/saved_window/file/package.blood) | Keep | Contains private file access and the save worker so the client can restore plain window values. |
 
