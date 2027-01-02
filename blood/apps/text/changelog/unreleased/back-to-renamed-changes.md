@@ -1,0 +1,1 @@
+- Back and Forward find the changes of a file again after the file is renamed.
