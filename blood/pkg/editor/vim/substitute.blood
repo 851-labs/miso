@@ -3,10 +3,12 @@ namespace editor.vim
 
 /// The last `:s`, for `&` and a `:s` without words.
 struct LastSubstitute { pattern: str, replacement: str, flags: str }
-/// Matches that wait for an answer, each with its line, the next one last. `moved` is how much longer the text before
-/// them is by now.
+/// The match that waits for an answer and the rest, each with its line, the next one last.
 struct ConfirmSubstitute {
-    remaining: Vec<(text.Edit, u64)>, moved: i64 = 0
+    current: (text.Edit, u64)
+    remaining: Vec<(text.Edit, u64)>
+    /// How much longer the text before the match is by now.
+    moved: i64 = 0
     done: u64 = 0, lines: u64 = 0, last: Option<u64> = .None
 }
 
@@ -134,9 +136,10 @@ fn State.substitute(
     s.main = 0
     if asks {
         s.cursors = [Cursor.new(edits[0].lo)]
-        let left = [(e.clone(), b.line_of(e.lo)) for e in edits]
+        let current = (edits[0].clone(), b.line_of(edits[0].lo))
+        let left = [(edits[i].clone(), b.line_of(edits[i].lo)) for i in 1..edits.len()]
         left.reverse()
-        s.substitute_prompt = .Some(ConfirmSubstitute { remaining: move left })
+        s.command_line.prompt = .Confirm(ConfirmSubstitute { current: move current, remaining: move left })
         return
     }
     s.cursors = [Cursor { placement: .FirstNonblank, ..Cursor.new(end_of(edits)) }]
@@ -236,52 +239,45 @@ priv fn filled(b: text.Buffer, with: str, groups: Vec<Option<(u64, u64)>>) -> st
 }
 
 /// The match that waits for an answer.
-fn State.prompted_match(s: State) -> Option<text.Match> {
-    let .Some(d) = s.substitute_prompt else { return .None }
-    if d.remaining.is_empty() { return .None }
-    let e: view text.Edit = d.remaining[d.remaining.len() - 1].0
-    .Some(text.Match { lo: (e.lo.to_i64() + d.moved).to_u64(), hi: (e.hi.to_i64() + d.moved).to_u64() })
+fn ConfirmSubstitute.current_match(d: ConfirmSubstitute) -> text.Match {
+    let e: view text.Edit = d.current.0
+    text.Match { lo: (e.lo.to_i64() + d.moved).to_u64(), hi: (e.hi.to_i64() + d.moved).to_u64() }
 }
 /// What it asks.
-fn State.question(s: State) -> str {
-    let .Some(d) = s.substitute_prompt else { return "" }
-    if d.remaining.is_empty() { return "" }
-    let with = d.remaining[d.remaining.len() - 1].0.with.replace("\n", "↩")
+fn ConfirmSubstitute.question(d: ConfirmSubstitute) -> str {
+    let with = d.current.0.with.replace("\n", "↩")
     let to = with.floor_char_boundary(std.num.min(with.len(), 40))
     "Replace with “${with[0..to]}${if to < with.len() { "…" } else { "" }}”?  y yes, n no, a all, l last, q stop"
 }
-fn State.press_substitute_prompt(mut s: State, b: text.Buffer, mut m: Globals, key: Key, mut step: KeyResult) {
-    let .Some(d) = std.mem.take(mut s.substitute_prompt) else { return }
-    let ends = key is .Char('q') | .Char('l') | .Char('a') | .Escape || key == .Ctrl('c') || key == .Ctrl('[')
-    let takes: u64 = match key {
-        .Char('y') | .Char('l') => 1
-        .Char('a') => d.remaining.len()
-        _ => 0
+fn State.press_substitute_prompt(mut s: State, mut m: Globals, key: Key, mut step: KeyResult) {
+    let .Confirm(d) = std.mem.replace(mut s.command_line.prompt, .Closed) else { return }
+    match key {
+        .Char('y') | .Char('l') | .Char('a') => loop {
+            let hit = d.current_match()
+            let line = d.current.1
+            if d.last != .Some(line) { d.lines += 1 }
+            d.last = .Some(line)
+            d.done += 1
+            let with = std.mem.take(mut d.current.0.with)
+            // All the edits of one answer refer to the same text.
+            if key == .Char('y') { d.moved += with.len().to_i64() - (hit.hi - hit.lo).to_i64() }
+            step.edits.push(text.Edit { lo: hit.lo, hi: hit.hi, with: move with })
+            if key != .Char('a') { break }
+            d.current = d.remaining.try_pop() ?? break
+        }
+        .Char('n') | .Char('q') | .Escape | .Ctrl('c') | .Ctrl('[') => {}
+        _ => return s.command_line.prompt = .Confirm(move d)
     }
-    if !ends && takes == 0 && key != .Char('n') {
-        s.substitute_prompt = .Some(move d)
-        return
-    }
-    if key == .Char('n') { let _ = d.remaining.try_pop() }
-    let added = d.moved
-    for _ in 0..takes {
-        let .Some((e, line)) = d.remaining.try_pop() else { break }
-        let (lo, hi) = ((e.lo.to_i64() + d.moved).to_u64(), (e.hi.to_i64() + d.moved).to_u64())
-        if d.last != .Some(line) { d.lines += 1 }
-        d.last = .Some(line)
-        d.done += 1
-        added += e.with.len().to_i64() - (hi - lo).to_i64()
-        step.edits.push(text.Edit { lo, hi, with: e.with })
+    if key is .Char('y') | .Char('n') {
+        if d.remaining.try_pop() is .Some(next) {
+            d.current = move next
+            s.cursors = [Cursor.new(d.current_match().lo)]
+            return s.command_line.prompt = .Confirm(move d)
+        }
     }
     let at = s.cursors[s.main].offset
     if !step.edits.is_empty() { at = end_of(step.edits) }
-    d.moved = added
-    if ends || d.remaining.is_empty() {
-        s.cursors = [Cursor { placement: .FirstNonblank, ..Cursor.new(at) }]
-        if d.done > 0 { step.effects.push(.ShowMessage(told(d.done, d.lines, "replaced", "replaced"))) }
-        return s.finish_command(mut m, false)
-    }
-    let next = d.remaining[d.remaining.len() - 1].0.lo.to_i64() + d.moved
-    s.cursors = [Cursor.new(next.to_u64())]
-    s.substitute_prompt = .Some(move d)
+    s.cursors = [Cursor { placement: .FirstNonblank, ..Cursor.new(at) }]
+    if d.done > 0 { step.effects.push(.ShowMessage(told(d.done, d.lines, "replaced", "replaced"))) }
+    s.finish_command(mut m, false)
 }
