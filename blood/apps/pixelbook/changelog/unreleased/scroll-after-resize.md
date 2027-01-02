@@ -1,0 +1,1 @@
+- In Editor, widening the example while the scrollbar fades no longer leaves a gap past the longest line.
