@@ -1,0 +1,1 @@
+- In the sample project, Source Control now shows the current branch name on the latest commit after you rename or switch branches.
