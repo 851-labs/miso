@@ -7,8 +7,9 @@ struct Commands {
     strokes: kit.commands.KeySequenceState = kit.commands.KeySequenceState.new()
     palette: kit.CommandPalette = kit.CommandPalette.new()
     actions: Vec<kit.CommandPaletteItem> = []
-    /// What the menu bar shows.
-    last_menu_bar: str = ""
+    /// Contributions are fixed for the lifetime of the window. Only availability changes.
+    features: Vec<(FeatureCommand, feature_api.Command)> = feature_commands()
+    last_menu_bar: Option<MenuState> = .None
 }
 @derive(Copy, Eq, std.Variants) enum WindowCommand {
     NewChat, ChooseFolder, Rename, Pin, Archive, Delete, NewSection, Steer, Stop, Retry, ShowChanges, Undo, Fork, Rewind
@@ -17,8 +18,8 @@ struct Commands {
     PreviousTab, CloseTab, ReopenTab, Close
     Find, FindNext, FindPrevious, Settings, Update, Quit
 }
-fn WindowCommand.command(a: WindowCommand) -> kit.commands.Command {
-    let (id, title, keys) = match a {
+priv fn WindowCommand.defaults(a: WindowCommand) -> (str, str, str) {
+    match a {
         .NewChat => ("chat-new", "New Chat", "cmd+n"), .ChooseFolder => ("folder", "Choose Folder…", "cmd+o")
         .Rename => ("chat-rename", "Rename Chat", ""), .Pin => ("chat-pin", "Pin Chat", "")
         .Archive => ("chat-archive", "Archive Chat", "ctrl+cmd+a"), .Delete => ("chat-delete", "Delete Chat…", "")
@@ -50,28 +51,36 @@ fn WindowCommand.command(a: WindowCommand) -> kit.commands.Command {
         .Settings => ("settings", "Settings…", "cmd+,"), .Update => ("update", "Check for Updates…", "")
         .Quit => ("window-quit", "Quit Miso Code", "cmd+q")
     }
+}
+fn WindowCommand.command(a: WindowCommand) -> kit.commands.Command {
+    let (id, title, keys) = a.defaults()
     let c = kit.commands.Command.new(id, title)
     for key in keys.split(", ") { if !key.is_empty() { c = c.keys(key) } }
     c
 }
-fn WindowCommand.id(a: WindowCommand) -> str { a.command().id }
+@budget(max_heap_allocs: 0)
+fn WindowCommand.id(a: WindowCommand) -> str { a.defaults().0 }
 /// Those of the window and of its features, in the order of the palette and the settings. What features have is about
 /// the inspector, so it comes after what else opens something there.
 fn all_commands() -> Vec<kit.commands.Command> {
-    let all: Vec<kit.commands.Command> = []
-    for a in WindowCommand.values() {
-        all.push(a.command())
-        if a is .BrowseChanges { for (_, offer) in feature_commands() { all.push(offer.command.clone()) } }
-    }
-    all
+    command_list(feature_commands(), { a => .Some(a.command()) }, { _ => true })
 }
 priv fn State.commands_for_palette(s: State) -> Vec<kit.commands.Command> {
+    command_list(s.commands.features, { a =>
+        if a == .GoToChat || a == .ShowPalette || !s.can_run(a) { .None } else { .Some(s.command(a)) }
+    }, { command => s.can_run_feature(command) })
+}
+/// Keep commands typed until presentation, so building the palette never looks up a command by its own id.
+priv fn command_list(
+    features: Vec<(FeatureCommand, feature_api.Command)>
+    window: WindowCommand -> Option<kit.commands.Command>, includes: FeatureCommand -> bool
+) -> Vec<kit.commands.Command> {
     let all: Vec<kit.commands.Command> = []
-    for c in all_commands() {
-        if window_command_named(c.id) is .Some(a) {
-            // These two mean nothing in the palette.
-            if a != .GoToChat && a != .ShowPalette && s.can_run(a) { all.push(s.command(a)) }
-        } else if feature_command_named(c.id) is .Some(a) && s.can_run_feature(a) { all.push(c.clone()) }
+    for a in WindowCommand.values() {
+        if move window(a) is .Some(command) { all.push(move command) }
+        if a is .BrowseChanges {
+            for (command, offer) in features { if includes(command) { all.push(offer.command.clone()) } }
+        }
     }
     all
 }
@@ -86,7 +95,7 @@ fn State.on_key_sequence(mut s: State, m: kit.commands.KeySequenceMsg, mut cmds:
 fn State.run_command(mut s: State, id: str, nth: u64, mut cmds: ui.Cmds<Msg>)
     needs { miso_code.protocol.chats.ChatService, miso_code.protocol.files.FileService } {
     if window_command_named(id) is .Some(a) { return s.run(a, nth, mut cmds) }
-    if feature_command_named(id) is .Some(command) { s.run_feature(command, mut cmds) }
+    if s.commands.feature_named(id) is .Some(command) { s.run_feature(command, mut cmds) }
 }
 /// The keys that open a palette. They count in an open one too.
 fn State.palette_keys(s: State) -> Vec<kit.Chord> {
@@ -99,14 +108,21 @@ fn State.palette_keys(s: State) -> Vec<kit.Chord> {
 /// The command as the menus say it now. The same one brings a chat back.
 fn State.command(s: State, a: WindowCommand) -> kit.commands.Command {
     let c = a.command()
-    if a is .Update { c.title = s.updates.title() }
-    if a is .ExpandInspector && s.panes.is_expanded() { c.title = "Show Conversation Again" }
-    if a is .TogglePreview && s.preview_state() == .Some(true) { c.title = "Show Source" }
-    if s.open_chat is .Some(chat) {
-        if a is .Archive && s.sidebar.order().is_archived(chat) { c.title = "Unarchive Chat" }
-        if a is .Pin && s.sidebar.order().is_pinned(chat) { c.title = "Unpin Chat" }
-    }
+    if s.alternate_title(a) is .Some(title) { c.title = title }
     c
+}
+/// Toolbar labels do not need the menu's parsed key bindings.
+fn State.command_title(s: State, a: WindowCommand) -> str { s.alternate_title(a) ?? a.defaults().1 }
+/// Static titles and shortcuts are already in the menu. Only these depend on the current selection.
+fn State.alternate_title(s: State, a: WindowCommand) -> Option<str> {
+    if a is .Update { return .Some(s.updates.title()) }
+    if a is .ExpandInspector && s.panes.is_expanded() { return .Some("Show Conversation Again") }
+    if a is .TogglePreview && s.preview_state() == .Some(true) { return .Some("Show Source") }
+    if s.open_chat is .Some(chat) {
+        if a is .Archive && s.sidebar.order().is_archived(chat) { return .Some("Unarchive Chat") }
+        if a is .Pin && s.sidebar.order().is_pinned(chat) { return .Some("Unpin Chat") }
+    }
+    .None
 }
 /// Whether the file in sight shows its preview, or nothing where there is none.
 priv fn State.preview_state(s: State) -> Option<bool> {
