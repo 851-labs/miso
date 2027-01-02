@@ -1,0 +1,1 @@
+- The settings have a page for diffs: one column or side by side, bars or plus and minus beside changed lines, what is marked in an edited line, backgrounds, wrapping and line numbers. Diffs have their own Wrap Lines now, apart from the one of the editor.
