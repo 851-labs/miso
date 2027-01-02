@@ -40,6 +40,17 @@ Start with what a person does. In a window, the feature owns what it shows and h
 | Investigate a slowdown | [Frame reports](docs/TOOLS.md#report), [app benchmarks](docs/TOOLS.md#speed-and-size) and [build times](docs/TOOLS.md#build-times) |
 | Upgrade Blood or release an app | [Engine changes](docs/ENGINE.md) and [releases](docs/RELEASES.md) |
 
+## Start with one ordinary test
+
+Use the words from the request to find the behavior. These commands run with made-up data from the `blood` folder. For actions such as Toggle Sidebar, [follow the command in both apps](docs/STRUCTURE.md#follow-a-command-in-both-apps).
+
+| Request | Owner and test setup | Focused command |
+|---|---|---|
+| Flip a switch with Space | [Switch input](pkg/kit/controls/toggles.blood) in a [Kit test window](pkg/kit/testing/test_window.blood) | `./b test pkg/kit/controls/controls_tests.blood -k "a switch flips"` |
+| Watch settings when switching projects | [Settings feed](pkg/settings/memory.blood) with `InMemorySettingsFiles` | `./b test pkg/settings/contract_tests.blood -k "switching projects"` |
+| Restore a message after a failed send | [Message recovery](apps/code/client/chat/messages/recovery.blood) in a [simulated chat window](apps/code/client/tests/window_tests.blood) | `./b test apps/code/client/chat/messages/tests/returned_messages_tests.blood -k "with its files and the reason"` |
+| Preserve line endings when saving a file | [Text document state](apps/text/client/editor/document/state.blood) with an in-memory document | `./b test apps/text/client/editor/document/document_tests.blood -k "same line endings"` |
+
 ## Before changing a shared API
 
 From this folder, trace a dependency, find the callers that could be affected and see which tests a change selects.
