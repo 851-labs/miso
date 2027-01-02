@@ -1,0 +1,1 @@
+- The branch of a folder no longer changes under a message that still waits for an update of its agent.
