@@ -1,1 +1,1 @@
-- A pane or a scrollbar that goes away during a drag no longer follows the pointer once it is back.
+- A terminal, a pane or a scrollbar that goes away during a drag no longer follows the pointer once it is back.
