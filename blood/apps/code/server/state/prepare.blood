@@ -3,44 +3,48 @@ namespace miso_code.server.state
 
 /// So many folders wait to be read ahead. The one that was asked for first goes when there are more.
 priv const MAX_PREPARED_FOLDERS: u64 = 16
-/// Somebody is about to give an agent work in this folder. One where an agent works is looked at after that anyway.
-fn ServerState.request_prepare(mut r: ServerState, folder: str) {
-    if folder.is_empty() || r.has_running_agent(folder) { return }
-    r.folders_to_prepare.retain { f => f != folder }
-    r.folders_to_prepare.push(folder.clone())
-    r.has_new_folder_to_prepare = true
-    if r.folders_to_prepare.len() > MAX_PREPARED_FOLDERS { let _ = r.folders_to_prepare.try_remove(0) }
+struct FolderQueue {
+    pending: Vec<str> = []
+    /// Somebody asked for a folder after the last one was taken.
+    interrupted: bool = false
 }
-fn ServerState.has_running_agent(r: ServerState, folder: str) -> bool {
-    r.running.any({ x => overlaps(x.folder, folder) })
+fn FolderQueue.request(mut folders: FolderQueue, folder: str) {
+    folders.pending.retain { f => f != folder }
+    folders.pending.push(folder.clone())
+    folders.interrupted = true
+    if folders.pending.len() > MAX_PREPARED_FOLDERS { let _ = folders.pending.try_remove(0) }
 }
-/// The last one first, as that is where the person is. Without the environment git may leave out other files.
-priv fn ServerState.next_folder_to_prepare(mut r: ServerState) -> Option<(str, Vec<str>)> {
-    if r.env.is_empty() || r.folders_to_prepare.is_empty() { return .None }
-    let folder = r.folders_to_prepare.try_pop()?
-    r.has_new_folder_to_prepare = false
-    .Some((folder, r.env.clone()))
+fn FolderQueue.next(mut folders: FolderQueue) -> Option<str> {
+    let folder = folders.pending.try_pop()?
+    folders.interrupted = false
+    .Some(move folder)
 }
-/// The next folder, with the environment for git. Nothing if none waits, or no environment is known yet.
-pub fn next_folder_to_prepare(server: std.sync.Mutex<ServerState>) -> Option<(str, Vec<str>)> {
-    server.with { mut r => r.next_folder_to_prepare() }
-}
-/// Whether reading this folder ahead holds up nothing: no agent works there, and nobody asked for a folder since it was
-/// taken. Those that waited before then go on waiting. If they stopped it, two folders would stop each other for ever.
-pub fn can_keep_preparing(server: std.sync.Mutex<ServerState>, folder: str) -> bool {
-    server.with { r => !r.has_new_folder_to_prepare && !r.has_running_agent(folder) }
-}
-/// It stopped halfway. If it stopped for another folder it goes on after that, and a turn there looks itself.
-pub fn requeue_folder(server: std.sync.Mutex<ServerState>, folder: str) {
-    server.with { mut r =>
-        if !r.has_new_folder_to_prepare || r.has_running_agent(folder) || r.folders_to_prepare.contains(folder) {
-            return
-        }
-        if r.folders_to_prepare.len() < MAX_PREPARED_FOLDERS {
-            let later = std.mem.replace(mut r.folders_to_prepare, [folder.clone()])
-            r.folders_to_prepare.append_move(move later)
-        }
+/// Older requests cannot interrupt newer ones. An interrupted request goes to the back.
+fn FolderQueue.requeue(mut folders: FolderQueue, folder: str) {
+    if !folders.interrupted || folders.pending.contains(folder) || folders.pending.len() >= MAX_PREPARED_FOLDERS {
+        return
     }
+    let later = std.mem.replace(mut folders.pending, [folder.clone()])
+    folders.pending.append_move(move later)
+}
+fn ServerState.request_prepare(mut r: ServerState, folder: str) -> RequestWake {
+    if folder.is_empty() || r.turns.has_running_agent(folder) { return .None }
+    r.folders.request(folder)
+    .Preparation
+}
+/// Until the terminal environment is known, git may leave out files.
+pub fn next_folder_to_prepare(server: std.sync.Mutex<ServerState>) -> Option<(str, Vec<str>)> {
+    server.with { mut r =>
+        if r.env.is_empty() { return .None }
+        let folder = r.folders.next() ?? return .None
+        .Some((move folder, r.env.clone()))
+    }
+}
+pub fn can_keep_preparing(server: std.sync.Mutex<ServerState>, folder: str) -> bool {
+    server.with { r => !r.folders.interrupted && !r.turns.has_running_agent(folder) }
+}
+pub fn requeue_folder(server: std.sync.Mutex<ServerState>, folder: str) {
+    server.with { mut r => if !r.turns.has_running_agent(folder) { r.folders.requeue(folder) } }
 }
 
 /// Stands for the chat of a program that starts before there is one.
@@ -52,9 +56,9 @@ const NEW_CHAT: str = "new"
 /// Makes jobs of what the windows asked for.
 fn ServerState.prepare_agents(mut r: ServerState) {
     if !r.is_discovery_done { return }
-    for agent in move std.mem.take(mut r.agents_to_prepare) {
+    for agent in move std.mem.take(mut r.jobs.requested) {
         let turn = r.preparation(agent) ?? continue
-        r.prepare_jobs.push(move turn)
+        r.jobs.prepare.push(move turn)
     }
 }
 /// How the program starts, or nothing if there is no reason to start one.
@@ -97,8 +101,8 @@ priv fn ServerState.needs_preparation(
     if chat == NEW_CHAT {
         return !r.open_agents.any({ a => a.chat.text == chat && a.folder == folder && a.harness == harness })
     }
-    !r.open_agents.any({ a => a.chat.text == chat }) && !r.running.any({ x => x.chat.text == chat })
-        && !r.waiting_turns.any({ w => w.0.text == chat })
+    !r.open_agents.any({ a => a.chat.text == chat }) && !r.turns.running.any({ x => x.chat.text == chat })
+        && !r.turns.waiting.any({ w => w.0.text == chat })
 }
 /// The program that started for a new chat, if this is the first turn of one there.
 fn ServerState.prepared_agent_for(r: ServerState, turn: TurnJob) -> Option<u64> {
