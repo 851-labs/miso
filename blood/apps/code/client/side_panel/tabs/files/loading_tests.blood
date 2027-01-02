@@ -1,0 +1,143 @@
+/// Files that are read by a server that takes its time: which answer counts, what is read again, and what shows.
+namespace miso_code.client.side_panel.tabs
+
+/// The files that were asked for. The id of a request is its place in the list, from 1.
+priv struct SlowServer { request_ids: core.RequestIds = core.RequestIds.new(), read_paths: Vec<str> = [] }
+priv layer SlowFileService(held: view Mutex<SlowServer>): miso_code.protocol.files.FileService {
+    fn list(_folder: str) -> core.RequestId { held.with { mut w => w.request_ids.next() } }
+    fn read(path: str) -> core.RequestId {
+        held.with { mut w =>
+            w.read_paths.push(path.clone())
+            w.request_ids.next()
+        }
+    }
+    fn watch(_shown: miso_code.protocol.files.WatchedPaths) {}
+    fn index_files(_folder: str) -> core.RequestId { held.with { mut w => w.request_ids.next() } }
+    fn search(_what: miso_code.protocol.files.FileSearch) -> core.RequestId {
+        held.with { mut w => w.request_ids.next() }
+    }
+}
+priv fn read_count(server: std.sync.Mutex<SlowServer>) -> u64 { server.with({ w => w.read_paths.len() }) }
+priv fn text_of(path: str, text: str, version: u64) -> miso_code.protocol.files.FileResponse {
+    .Text { path: path.clone(), text: text.clone(), version }
+}
+priv fn image(place: str, width: u32, version: u64) -> miso_code.protocol.files.FileResponse {
+    .Image { path: place.clone(), width, height: 10, version }
+}
+/// Gives the answer to a request. False if nobody waited for it.
+priv fn answer(mut s: State, request_id: u64, response: miso_code.protocol.files.FileResponse) -> bool
+    needs { miso_code.protocol.files.FileService } {
+    let cmds = ui.Cmds.new<Msg>()
+    s.on_answer(core.RequestId.new(request_id), response, mut cmds)
+}
+priv fn tabs() -> State { State.new("/w", "Chat", .None) }
+
+test "a file that changes while it is read is read once more, however often it changed" {
+    let server = std.sync.Mutex.new(SlowServer {})
+    provide { SlowFileService(server) } {
+        let s = tabs()
+        s.open("/w/a.txt", true, 0)
+        for _ in 0..3 { s.reload_changed([], ["/w/a.txt"]) }
+        assert read_count(server) == 1
+        assert answer(mut s, 1, text_of("/w/a.txt", "old", 1)) && read_count(server) == 2
+        assert answer(mut s, 2, text_of("/w/a.txt", "new", 2)) && read_count(server) == 2
+        assert s.files[0].read is .None && s.files[0].editor.buffer.file_text() == "new"
+        s.reload_changed([], ["/w/a.txt"])
+        assert read_count(server) == 3
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "a later read takes the place of one that is on the way, with the changes until then" {
+    let server = std.sync.Mutex.new(SlowServer {})
+    provide { SlowFileService(server) } {
+        let s = tabs()
+        s.open("/w/a.txt", true, 0)
+        s.reload_changed([], ["/w/a.txt"])
+        s.refresh()
+        assert read_count(server) == 2
+        assert !answer(mut s, 1, text_of("/w/a.txt", "old", 1)) && s.files[0].content is .Loading
+        assert answer(mut s, 2, text_of("/w/a.txt", "new", 2)) && read_count(server) == 2
+        // What is there stays when the server has no time.
+        s.refresh()
+        assert answer(mut s, 3, .Failed { path: "/w/a.txt", error: .Busy })
+        assert s.files[0].read is .None && s.files[0].editor.buffer.file_text() == "new"
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "a restored file is read once its tab is selected" {
+    let server = std.sync.Mutex.new(SlowServer {})
+    provide { SlowFileService(server) } {
+        let s = tabs()
+        s.restore(SavedTabs {
+            tabs: [
+                .Own(.File { path: "/w/a.md", is_preview: false, shows_preview: true })
+                .Own(.File { path: "/w/b.txt", is_preview: false })
+            ], selected: .Some(1)
+        }) { _ => .None }
+        assert server.with({ w => w.read_paths.clone() }) == ["/w/b.txt"]
+        assert s.files[0].read is .None && s.files[0].preview_mode is .Preview && s.files[1].preview_mode is .Source
+        let _ = s.select_and_focus("/w/a.md")
+        assert s.files[0].read is .Some(_)
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "a link asks for the preview only until something else is chosen, or the text is too large" {
+    let large = std.text.repeat("Some words.\n\n", 30_000)
+    let server = std.sync.Mutex.new(SlowServer {})
+    provide { SlowFileService(server) } {
+        // A link to a line comes before the text.
+        let s = tabs()
+        s.open("/w/a.md", true, 0, .None, .Preview)
+        assert s.preview_state() == .Some(true)
+        s.open("/w/a.md", true, 0, .Some(2), .Preview)
+        assert s.files[0].preview_mode is .Source
+        assert answer(mut s, 2, text_of("/w/a.md", "a\nb", 1)) && s.files[0].preview_mode is .Source
+
+        let s = tabs()
+        s.open("/w/b.md", true, 0, .None, .Preview)
+        assert answer(mut s, 3, text_of("/w/b.md", large, 1)) && s.files[0].preview_mode is .Source
+        // It is known by now.
+        s.open("/w/b.md", true, 0, .None, .Preview)
+        assert s.files[0].preview_mode is .Source
+
+        // Who asks for the preview gets it, whatever the size.
+        let s = tabs()
+        s.open("/w/c.md", true, 0, .None, .Preview)
+        s.show_preview(true)
+        assert answer(mut s, 5, text_of("/w/c.md", large, 1)) && s.files[0].preview_mode is .Preview
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "a link to a line lets go of the page at once, and not only when the file is read" {
+    let server = std.sync.Mutex.new(SlowServer {})
+    provide { SlowFileService(server) } {
+        let s = tabs()
+        s.open("/w/a.html", true, 0, .None, .Preview)
+        assert answer(mut s, 1, text_of("/w/a.html", "<p>A", 1)) && s.needs_page()
+        s.make_page(1)
+        assert s.take_page_orders().len() == 1
+        s.open("/w/a.html", true, 0)
+        assert s.take_page_orders().len() == 1
+        s.open("/w/a.html", true, 0, .Some(1))
+        assert s.take_page_orders().is_empty() && s.files[0].read is .Some(_)
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "a picture keeps its place and its zoom together, and goes with the file" {
+    let f = File.new("/w/a.png", false)
+    let options = ViewerOptions {}
+    f.on_answer(image("/real/a.png", 20, 1), options, 0)
+    let .Image { image: shown, .. } = f.content else { return assert false }
+    let zoomed = shown
+    zoomed.zoom = kit.viewer.ZoomState.new(.ToFit)
+    f.content = .Image { place: "/real/a.png", image: zoomed }
+    // The same picture at another place.
+    f.on_answer(image("/other/a.png", 20, 1), options, 0)
+    assert f.content is .Image { place, image } && place == "/other/a.png" && image.reload_count == 0
+    f.on_answer(.Failed { path: "/w/a.png", error: .Busy }, options, 0)
+    assert f.content is .Image { place, .. } && place == "/other/a.png"
+    f.on_answer(image("/other/a.png", 20, 2), options, 0)
+    assert f.content is .Image { image, .. } && image.reload_count == 1 && image.zoom.scale_up is .ToFit
+    f.on_answer(.Failed { path: "/w/a.png", error: .Missing }, options, 0)
+    assert f.content is .Error(.Missing)
+}
