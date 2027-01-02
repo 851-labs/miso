@@ -16,18 +16,18 @@ struct Copy { compiler: str, code: str, env: Vec<str> }
 @derive(Eq, std.Json) struct Command { name: str, words: Vec<str> }
 
 priv const HELP: str = """
-Usage: sh scripts/tool.sh measure [--incremental] [runs]
-       sh scripts/tool.sh measure (--warm | --check-push) [runs] [--save-baseline | --compare]
+Usage: sh scripts/tool.sh measure [runs]
+       sh scripts/tool.sh measure (--incremental | --warm | --check-push) [runs] [--save-baseline | --compare]
 
 The default is two clean builds and three runs per edit. --incremental skips the clean builds.
 --warm measures common ./b commands. --check-push measures types, style and one file of tests.
---save-baseline saves the warm results under build/measure. --compare fails on a slower median
+--save-baseline saves the results under build/measure. --compare fails on a slower median
 when the increase is over both 30% and 25 ms. Use the same number of runs and MISO_IN_PLACE setting.
 """
 
 @derive(Eq, Copy) enum Mode { Builds, Incremental, Warm, CheckPush }
 @derive(Eq, Copy) enum Baseline { None, Save, Compare }
-struct Options { mode: Mode = .Builds, runs: u64 = 3, baseline: Baseline = .None }
+@derive(Copy) struct Options { mode: Mode = .Builds, runs: u64 = 3, baseline: Baseline = .None }
 
 fn options(words: [str]) -> Option<Options> {
     let o = Options {}
@@ -50,7 +50,7 @@ fn options(words: [str]) -> Option<Options> {
             }
         }
     }
-    if o.baseline != .None && (o.mode is .Builds | .Incremental) { return .None }
+    if o.baseline != .None && o.mode == .Builds { return .None }
     .Some(o)
 }
 
@@ -89,7 +89,7 @@ pub fn main() -> u8 {
                     for _ in 0..CLEAN_RUNS { clean.push(clean_build()?) }
                     report("Clean build", clean)?
                 }
-                incremental(o.runs)?
+                incremental(o, machine)?
             }
         }
         if result is .Err(e) { return tools.common.print_error(e.reason) }
@@ -115,12 +115,14 @@ priv fn clean_build() -> u64 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std
     defer { let _ = try std.r#test.TempDir.close(move folder) }
     Copy.new(folder.path())?.time(release())?
 }
-priv fn incremental(runs: u64)
+priv fn incremental(o: Options, machine: str)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MeasureError } {
+    let timings = Measurements.start(tools.common.root(), false, o, machine)?
     let folder = new_folder()?
     // Here too the system clears what stays.
     defer { let _ = try std.r#test.TempDir.close(move folder) }
-    Copy.new(folder.path())?.incremental(runs)?
+    Copy.new(folder.path())?.incremental(o.runs, mut timings)?
+    timings.finish()?
 }
 priv fn Copy.new(folder: str) -> Copy needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { MeasureError } {
     let root = tools.common.root()
@@ -163,18 +165,36 @@ priv fn edit_motion(source: str, field: str, number: u64) -> str fails { Measure
     std.text.push_u64_pad_start(mut changed, number, 4, std.text.Char('0'))
     source.replace(field, changed)
 }
-priv fn Copy.incremental(c: Copy, runs: u64)
+priv fn motion_edits() -> Vec<(str, str, str)> {
+    [
+        ("pixelbook", "apps/pixelbook/sections/kit/foundations/motion.blood", "gap: 18.0")
+        ("kit", "pkg/kit/motion.blood", "duration: 0.12")
+    ]
+}
+priv fn unchanged_build() -> Command { Command { name: "Build, nothing changed", words: release() } }
+/// Include the source and the exact edit in the identity of a timed build.
+priv fn edited_build(what: str, file: str, field: str, c: Command) -> Command {
+    let words: Vec<str> = [file.clone(), field.clone()]
+    words.append_cloned(c.words)
+    Command { name: "Edit in $what, ${c.name}", words }
+}
+fn incremental_commands() -> Vec<Command> {
+    let out: Vec<Command> = [unchanged_build()]
+    for (what, file, field) in motion_edits() {
+        for c in commands() { out.push(edited_build(what, file, field, c)) }
+    }
+    move out
+}
+
+priv fn Copy.incremental(c: Copy, runs: u64, mut timings: Measurements)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MeasureError } {
     let all = commands()
     c.blood(release())?
     let same: Vec<u64> = []
     for _ in 0..runs { same.push(c.time(release())?) }
-    report("Build, nothing changed", same)?
+    timings.record(unchanged_build(), move same)?
     let number: u64 = 0
-    for (what, file, field) in [
-        ("pixelbook", "apps/pixelbook/sections/kit/foundations/motion.blood", "gap: 18.0")
-        ("kit", "pkg/kit/motion.blood", "duration: 0.12")
-    ] {
+    for (what, file, field) in motion_edits() {
         let path = "${c.code}/$file"
         let source = tools.common.read_text(path) ?? fail MeasureError { reason: "$file can’t be read" }
         for command in all { c.blood(command.words)? }
@@ -186,7 +206,7 @@ priv fn Copy.incremental(c: Copy, runs: u64)
                 std.sys.write_text(path, changed) catch { e => fail MeasureError { reason: "$e" } }
                 times.push(c.time(command.words)?)
             }
-            report("Edit in $what, ${command.name}", times)?
+            timings.record(edited_build(what, file, field, command), move times)?
         }
         // Restore the first file before measuring an edit to the second.
         std.sys.write_text(path, source) catch { e => fail MeasureError { reason: "$e" } }
@@ -201,7 +221,7 @@ fn median_ns(sorted: Vec<u64>) -> u64 {
     let lower = sorted[(n - 1) / 2]
     lower + (sorted[n / 2] - lower) / 2
 }
-priv fn times_text(name: str, times: Vec<u64>) -> str {
+fn times_text(name: str, times: Vec<u64>) -> str {
     let sorted = times.clone()
     sorted.sort()
     let n = sorted.len()
@@ -213,7 +233,7 @@ priv fn times_text(name: str, times: Vec<u64>) -> str {
     line
 }
 /// With two digits after the point.
-priv fn seconds(ns: u64) -> str {
+fn seconds(ns: u64) -> str {
     let hundredths = (ns + 5_000_000) / 10_000_000
     let out = "${hundredths / 100}."
     std.text.push_u64_pad_start(mut out, hundredths % 100, 2, std.text.Char('0'))
