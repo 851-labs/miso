@@ -1,0 +1,1 @@
+- If the window can’t be saved while you work, such as on a full disk, Miso Code tries again when you quit.
