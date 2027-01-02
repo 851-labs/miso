@@ -7,6 +7,8 @@
 ./b tree pkg                   # shared packages, by family
 ./b tree pkg/editor --deps     # local dependencies, with test imports separate
 ./b tree pkg/kit --users       # direct callers in the workspace, including tests
+./b tree code --why editor      # one shortest import path from Miso Code to the editor
+./b tree pkg/editor --impact    # direct and indirect callers, with test-only callers listed separately
 ./b tree pkg/settings --effects Settings.set  # the services a function needs and where layers provide them
 ./b tree text --effects SettingsWriter        # Text functions that ask for the writer
 ./b test pkg/fs/disk            # the tests of a package, a folder or a file; without a path all of them. --live, --all: see below
@@ -37,6 +39,10 @@ sh scripts/tool.sh measure   # time clean and incremental builds of Pixelbook
 ```
 
 Pass a filename or a folder to `./b tree`. A source file shows the package that owns it. For example, `./b tree apps/code/client/settings/window.blood --deps` shows the dependencies of the client. A folder also lists any nested packages.
+
+For one package, `./b tree pkg/editor --impact` lists all local callers. For indirect callers, `via` names the first import on a shortest path. Follow that path with `./b tree code --why pkg/editor`. Each line names the package and its manifest. The target can also be a package name or a source file. Both commands use the nearest owning package and leave nested packages separate.
+
+A production path takes priority even if a test takes a shortcut. Try `./b tree pkg/editor --why kit.testing` for a path used only by the editor’s tests. An app that imports the editor does not inherit its test helpers. These commands trace manifest imports. Use `./b show` for callers of a particular function.
 
 Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows the declared services, the workspace layers that implement them and the `provide` sites for each layer. Each result includes a path and line number. To find functions and layers that need a service, use its name, as in `./b tree text --effects SettingsWriter`.
 

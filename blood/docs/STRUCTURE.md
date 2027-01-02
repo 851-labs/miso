@@ -106,13 +106,15 @@ A folder is a package that does one thing. Its name says what, the first line of
 |---|---|---|
 | Words | The IDs, records and service contracts that the two ends share | words |
 | Tool | Does one thing for whoever calls it, and knows nothing of who that is, such as `apps/code/client/drawing`. It may have a service of its own with its layers | words, tools |
-| Model | What is known now, and who may change it: the answers of a service, or the state that a server guards | words, tools, models |
+| Model | What is known and who may change it. A model can decide a chat transition or simulate a service in memory | words, tools, models |
 | Part | What a person sees and would name, such as `apps/code/client/sidebar` | words, tools, models, parts |
-| Subject | One job of a server | words, tools, models, subjects |
+| Subject | A server job that needs the system, such as watching files or waking a worker | words, tools, models, subjects |
 | Adapter | The layer behind a service: a connection, the disk, the clipboard | words, tools, models |
 | Composition | Puts the others together: a window, or a `main` | all, and only a composition uses a composition |
 
 Packages in `pkg` are for all of them. Tests may use any package of their own app.
+
+On the server, `./b style` keeps tools and models free of system access and dependencies on live packages. For example, [OpenCode](../apps/code/server/harness/opencode/) parses replies in a tool. Its [HTTP client](../apps/code/server/harness/opencode/http/) is a subject. Give the parser a reply in an ordinary test and exercise the transport separately in a live test.
 
 1. **What must be kept is a package.** Only that seals `priv` fields, makes `deps` say what is used, and refuses circles. A folder inside a package only sorts files. It is for packages with more than 10 files, and for folders that callers name as a namespace, such as `kit.list`. The first line of its main file says what is in it.
 2. **A part never names a composition.** It is given what it needs, asks services through `needs`, and says with `Out` what others should do. To change another part it has that one in `deps` and takes it as a `mut` argument.
