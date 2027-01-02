@@ -6,8 +6,6 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-# Above this many files a change is about the whole repository, and its tests are most of them.
-MAX_TESTED_FILES=40
 # As MAX_SMALL_AREAS in tools/test_folders/run_plan.blood.
 MAX_SHARED_AREAS=4
 if [ -n "$(git status --porcelain)" ]; then
@@ -33,11 +31,6 @@ live=$(
 )
 changed=$(git diff --name-only --relative "$base" HEAD -- 'apps/*.blood' 'pkg/*.blood' 'tools/*.blood')
 if [ -z "$changed$live" ]; then run ./b check-push; echo "ok: types and style"; exit 0; fi
-count=$(echo "$changed" | grep -c . || true)
-if [ "$count" -gt "$MAX_TESTED_FILES" ]; then
-    echo "$count files changed, so ordinary tests don't run here: run those of the packages that matter" >&2
-    changed=
-fi
 # No path of ours has a space.
 tests=
 if [ -n "$changed" ]; then tests=$(sh scripts/tool.sh test_all --select $changed); fi
