@@ -1,0 +1,1 @@
+- Go to Definition no longer gets stuck when a Blood expression ends in `move`, `mut`, `try` or `view`.
