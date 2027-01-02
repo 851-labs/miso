@@ -1,0 +1,1 @@
+- The sidebar shows full package names such as pkg/icons/pierre. Searching temporarily expands matching packages and hides their fold buttons.
