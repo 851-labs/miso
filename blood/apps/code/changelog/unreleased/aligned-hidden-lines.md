@@ -1,0 +1,1 @@
+- In a diff, the words about lines that are not shown begin where the code does.
