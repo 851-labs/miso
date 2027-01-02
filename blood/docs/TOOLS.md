@@ -7,6 +7,8 @@
 ./b tree pkg                   # shared packages, by family
 ./b tree pkg/editor --deps     # local dependencies, with test imports separate
 ./b tree pkg/kit --users       # direct callers in the workspace, including tests
+./b tree code --why editor      # one shortest import path from Miso Code to the editor
+./b tree pkg/editor --impact    # direct and indirect callers, with test-only callers listed separately
 ./b tree pkg/settings --effects Settings.set  # the services a function needs and where layers provide them
 ./b tree text --effects SettingsWriter        # Text functions that ask for the writer
 ./b test pkg/fs/disk            # the tests of a package, a folder or a file; without a path all of them. --live, --all: see below
@@ -38,6 +40,10 @@ sh scripts/tool.sh measure   # time clean and incremental builds of Pixelbook
 
 Pass a filename or a folder to `./b tree`. A source file shows the package that owns it. For example, `./b tree apps/code/client/settings/window.blood --deps` shows the dependencies of the client. A folder also lists any nested packages.
 
+For one package, `./b tree pkg/editor --impact` lists all local callers. For indirect callers, `via` names the first import on a shortest path. Follow that path with `./b tree code --why pkg/editor`. Each line names the package and its manifest. The target can also be a package name or a source file. Both commands use the nearest owning package and leave nested packages separate.
+
+A production path takes priority even if a test takes a shortcut. Try `./b tree pkg/editor --why kit.testing` for a path used only by the editor’s tests. An app that imports the editor does not inherit its test helpers. These commands trace manifest imports. Use `./b show` for callers of a particular function.
+
 Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows the declared services, the workspace layers that implement them and the `provide` sites for each layer. Each result includes a path and line number. To find functions and layers that need a service, use its name, as in `./b tree text --effects SettingsWriter`.
 
 To see the services a layer provides and the ones it needs itself, run `./b tree pkg/settings --effects NativeSettingsFiles`. You can also ask about a bundle with `./b tree text --effects WindowServices`.
@@ -54,7 +60,7 @@ For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` fi
 
 `./b test pkg/fs/disk` runs only the tests in that folder, by their namespace. `./b test pkg/fs/disk --callers` adds those of the code that calls it, such as Miso Text, for minutes: Blood does that by itself for code with tests in the same file. With `-k`, `--exact` or the name of a function, `./b test` leaves everything as Blood has it.
 
-A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Blood keeps the verdicts for the path of a checkout, so a new worktree has none. That is why tests run in test folders, see below. What does run in a worktree, such as live tests and builds of apps, is in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for each worktree, and at most 60 GB for all, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Any command of `./b` there deletes the stores of worktrees that are gone.
+A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Blood keeps the verdicts for the path of a checkout, so a new worktree has none. That is why tests run in test folders, see below. What does run in a worktree, such as live tests and builds of apps, is in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for each worktree, and at most 60 GB for all, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Commands that start the compiler there delete the stores of worktrees that are gone.
 
 A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` and the file of the test, that takes the same few steps again: see “Random steps” in [STRUCTURE.md](STRUCTURE.md).
 
@@ -128,6 +134,8 @@ Anything. MODEL: [{"call":"Bash","input":{"command":"ls"}},{"wait_ms":3000,"text
 ## An app that follows the code
 
 `./b dev code`, `./b dev text FOLDER` and `./b dev blocks` build the app of this worktree, start it, and after every saved change build it again and restart it with all its servers. Its terminals and agents end with that, and nobody is asked. Only Miso Text still asks about text that isn’t saved, and then the restart waits. When a build fails, the last version goes on and the error is in the terminal. Control-C ends the app and what it started, and so does quitting it.
+
+The watcher scans the chosen app and `pkg`, plus `workspace.blood` and `package.lock`. Changes in other apps, tests and documentation leave the copy running.
 
 Each worktree has a copy of its own: “Miso Code (NAME)” in the Dock and the menu bar, with a band on the icon in a color of the worktree. Copies run side by side with each other and with the installed app, and don’t see each other’s chats, settings, tabs and shells. Files, repositories, and what the agents keep in the home are the real ones. A copy looks for no new version of itself.
 
