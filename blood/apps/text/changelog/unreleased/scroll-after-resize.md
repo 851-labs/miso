@@ -1,0 +1,1 @@
+- Enlarging the window while the scrollbar fades no longer leaves a gap past the end of a file.

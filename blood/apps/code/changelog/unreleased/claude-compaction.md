@@ -1,0 +1,1 @@
+- When Claude Code starts a new message while compacting context, the chat updates the original “Compacting context” step instead of leaving it running.
