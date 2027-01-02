@@ -1,0 +1,1 @@
+- With Vim, the matches of a search are highlighted in a fold that you open.
