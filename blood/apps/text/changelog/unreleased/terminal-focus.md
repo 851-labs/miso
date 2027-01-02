@@ -1,0 +1,1 @@
+- Hiding Terminal clears unfinished input and tells the running program it lost focus. Open in Terminal no longer asks to restart a shell that just exited while you were editing.

@@ -1,0 +1,1 @@
+- In Vim mode, Backspace in Replace no longer overwrites unrelated text after a click or reload. Control-O returns to Insert once, without replacing a selection left by undo or a fold command. The period repeats the new typing without the previous count.
