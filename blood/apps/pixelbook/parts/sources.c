@@ -11,6 +11,8 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/inspector_examples.blood"
 , 0,
+#embed "../sections/update_card_examples.blood"
+, 0,
 #embed "../sections/composer/composer_examples.blood"
 , 0,
 #embed "../sections/kit/status_and_labels/avatars.blood"
