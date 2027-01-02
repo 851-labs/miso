@@ -33,13 +33,19 @@ fn PaneLayout.pane_at(f: PaneLayout, x: f32, y: f32) -> Option<PaneId> {
 /// The smallest length of a node along an axis: its parts one after the other, or the largest of them.
 @budget(max_heap_allocs: 0)
 priv fn Node.min_len(n: Node, along: Axis, gap: f32) -> f32 {
-    if n.is_pane() { return if along is .Row { n.min_size.w } else { n.min_size.h } }
-    let out: f32 = 0.0
-    if n.axis == along {
-        for part in n.parts { out += part.min_len(along, gap) }
-        return out + gap * (n.parts.len() - 1).to_f32()
+    match n.kind {
+        .Pane(least) => if along is .Row { least.w } else { least.h }
+        .Split(s) => s.min_len(along, gap)
     }
-    for part in n.parts { out = std.num.max(out, part.min_len(along, gap)) }
+}
+@budget(max_heap_allocs: 0)
+priv fn Split.min_len(s: Split, along: Axis, gap: f32) -> f32 {
+    let out: f32 = 0.0
+    if s.axis == along {
+        for part in s.parts { out += part.min_len(along, gap) }
+        return out + gap * (s.parts.len() - 1).to_f32()
+    }
+    for part in s.parts { out = std.num.max(out, part.min_len(along, gap)) }
     out
 }
 /// The smallest window in which no pane gets less than its smallest size.
@@ -57,12 +63,12 @@ fn Tree.layout(t: Tree, area: DockArea) -> PaneLayout {
 
 /// The gap in a split. One with less room than its gaps has nothing but those.
 @budget(max_heap_allocs: 0)
-priv fn Node.gap(n: Node, area: ui.Rect, gap: f32) -> f32 {
-    std.num.min(gap, (if n.axis is .Row { area.w } else { area.h }) / (n.parts.len() - 1).to_f32())
+priv fn Split.gap(s: Split, area: ui.Rect, gap: f32) -> f32 {
+    std.num.min(gap, (if s.axis is .Row { area.w } else { area.h }) / (s.parts.len() - 1).to_f32())
 }
-priv fn Node.lengths(n: Node, area: ui.Rect, gap: f32) -> Vec<f32> {
-    let whole = if n.axis is .Row { area.w } else { area.h }
-    solve_lengths([SizeRequest { size: part.size, min: part.min_len(n.axis, gap) } for part in n.parts], whole, gap)
+priv fn Split.lengths(s: Split, area: ui.Rect, gap: f32) -> Vec<f32> {
+    let whole = if s.axis is .Row { area.w } else { area.h }
+    solve_lengths([SizeRequest { size: part.size, min: part.min_len(s.axis, gap) } for part in s.parts], whole, gap)
 }
 /// The part of `rect` from `from` on, `lengths` points of it.
 @budget(max_heap_allocs: 0)
@@ -71,22 +77,22 @@ priv fn Axis.slice(a: Axis, area: ui.Rect, from: f32, long: f32) -> ui.Rect {
 }
 
 priv fn Node.layout(n: Node, area: ui.Rect, gap: f32, mut out: PaneLayout) {
-    if n.is_pane() {
+    let .Split(s) = n.kind else {
         out.panes.push(PaneFrame { pane: PaneId { n: n.id }, rect: area })
         return
     }
-    let gap = n.gap(area, gap)
-    let lengths = n.lengths(area, gap)
+    let gap = s.gap(area, gap)
+    let lengths = s.lengths(area, gap)
     let from: f32 = 0.0
-    for i in 0..n.parts.len() {
-        n.parts[i].layout(n.axis.slice(area, from, lengths[i]), gap, mut out)
+    for i in 0..s.parts.len() {
+        s.parts[i].layout(s.axis.slice(area, from, lengths[i]), gap, mut out)
         from += lengths[i]
-        if i + 1 == n.parts.len() { break }
-        let (min, max) = n.limits(i, lengths, gap)
+        if i + 1 == s.parts.len() { break }
+        let (min, max) = s.limits(i, lengths, gap)
         out.dividers.push(DividerFrame {
             divider: DividerId {
                 split: n.id, index: i
-            }, axis: n.axis, rect: n.axis.slice(area, from, gap), before_len: lengths[i], min
+            }, axis: s.axis, rect: s.axis.slice(area, from, gap), before_len: lengths[i], min
             max: max
         })
         from += gap
@@ -94,9 +100,9 @@ priv fn Node.layout(n: Node, area: ui.Rect, gap: f32, mut out: PaneLayout) {
 }
 /// How short and long part `i` can get when only the one after it gives way.
 @budget(max_heap_allocs: 0)
-priv fn Node.limits(n: Node, i: u64, lengths: [f32], gap: f32) -> (f32, f32) {
-    let min = n.parts[i].min_len(n.axis, gap)
-    let max = lengths[i] + lengths[i + 1] - n.parts[i + 1].min_len(n.axis, gap)
+priv fn Split.limits(s: Split, i: u64, lengths: [f32], gap: f32) -> (f32, f32) {
+    let min = s.parts[i].min_len(s.axis, gap)
+    let max = lengths[i] + lengths[i + 1] - s.parts[i + 1].min_len(s.axis, gap)
     // Where the smallest sizes don't fit, the divider stays.
     if max < min { (lengths[i], lengths[i]) } else { (min, max) }
 }
@@ -104,28 +110,33 @@ priv fn Node.limits(n: Node, i: u64, lengths: [f32], gap: f32) -> (f32, f32) {
 /// Moves a divider until the part before it is `to` long, or as far as the two parts beside it allow.
 fn Tree.resize(mut t: Tree, g: DividerId, to: f32, area: DockArea) -> bool { t.root.resize(g, to, area.rect, area.gap) }
 priv fn Node.resize(mut n: Node, g: DividerId, to: f32, area: ui.Rect, gap: f32) -> bool {
-    if n.is_pane() { return false }
-    let gap = n.gap(area, gap)
-    let lengths = n.lengths(area, gap)
-    if n.id != g.split {
+    let s = n.take_split() ?? return false
+    let changed = s.resize(n.id, g, to, area, gap)
+    n.kind = .Split(move s)
+    changed
+}
+priv fn Split.resize(mut s: Split, id: u64, g: DividerId, to: f32, area: ui.Rect, gap: f32) -> bool {
+    let gap = s.gap(area, gap)
+    let lengths = s.lengths(area, gap)
+    if id != g.split {
         let from: f32 = 0.0
-        for i in 0..n.parts.len() {
-            if n.parts[i].resize(g, to, n.axis.slice(area, from, lengths[i]), gap) { return true }
+        for i in 0..s.parts.len() {
+            if s.parts[i].resize(g, to, s.axis.slice(area, from, lengths[i]), gap) { return true }
             from += lengths[i] + gap
         }
         return false
     }
     let i = g.index
-    if i + 1 >= n.parts.len() { return false }
-    let (min, max) = n.limits(i, lengths, gap)
+    if i + 1 >= s.parts.len() { return false }
+    let (min, max) = s.limits(i, lengths, gap)
     let both = lengths[i] + lengths[i + 1]
     lengths[i] = std.num.clamp(to, min, max)
     lengths[i + 1] = both - lengths[i]
     // All shares are written down as they show, so only the two beside the divider change. A share counts its gap.
     let all: f32 = 0.0
-    for k in 0..lengths.len() { if n.parts[k].size.is_share() { all += std.num.max(lengths[k] + gap, MIN_SHARE) } }
+    for k in 0..lengths.len() { if s.parts[k].size.is_share() { all += std.num.max(lengths[k] + gap, MIN_SHARE) } }
     for k in 0..lengths.len() {
-        n.parts[k].size = match n.parts[k].size {
+        s.parts[k].size = match s.parts[k].size {
             .Share(_) => .Share(std.num.max(lengths[k] + gap, MIN_SHARE) / all)
             .Points { now, default: usual } => .Points {
                 now: if k == i || k == i + 1 { lengths[k] } else { now }, default: usual
@@ -182,10 +193,11 @@ fn Tree.move_divider(mut t: Tree, id: PaneId, side: Side, by: f32, area: DockAre
     false
 }
 /// The closest divider to the pane at `path` along an axis.
+@budget(max_heap_allocs: 0)
 priv fn Node.divider_of(n: Node, path: [u64], depth: u64, along: Axis) -> Option<DividerId> {
-    if depth == path.len() { return .None }
+    let .Split(s) = n.kind else { return .None }
     let i = path[depth]
-    let inner = n.parts[i].divider_of(path, depth + 1, along)
-    if inner is .Some(_) || n.axis != along { return inner }
-    .Some(DividerId { split: n.id, index: if i + 1 < n.parts.len() { i } else { i - 1 } })
+    let inner = s.parts[i].divider_of(path, depth + 1, along)
+    if inner is .Some(_) || s.axis != along { return inner }
+    .Some(DividerId { split: n.id, index: if i + 1 < s.parts.len() { i } else { i - 1 } })
 }
