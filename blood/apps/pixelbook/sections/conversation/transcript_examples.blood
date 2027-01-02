@@ -20,20 +20,22 @@ struct Example {
     elapsed_ns: u64
     /// The reply that comes word by word, whole.
     streamed_reply: Option<str> = .None
-    /// It has a small window of its own, for what covers the chat.
-    has_window: bool = false
-    /// Its video, if that has a state to show, and whether it covers the chat.
-    film: Option<video.Video> = .None
-    is_film_open: bool = false
-    /// Plays nothing and only stands there. It goes once somebody plays the video, which the window does.
-    sample_player: Option<video.Player> = .None
+    /// Where its rows, its sheet and its video show.
+    presentation: Presentation
     max_width: f32 = pixelbook.MAX_EXAMPLE_WIDTH
 }
 struct Group { title: str, examples: Vec<Example> }
+/// The clock of the turns that run on a page.
+@derive(Copy, Eq) enum TurnClock {
+    /// None of them was in sight yet.
+    Unstarted
+    WaitingForTick
+    /// The next frame with such a turn in sight asks for another tick.
+    BetweenTicks
+}
 struct Page {
     id: str, groups: Vec<Group>
-    /// Whether a turn runs in one of them, whether its clock has begun, and whether the next tick is on its way.
-    has_running_turn: bool, has_started: bool = false, is_ticking: bool = false
+    clock: TurnClock = .Unstarted
 }
 pub struct State {
     pages: Vec<Page>
@@ -65,8 +67,7 @@ pub fn start(sections: [pixelbook.TranscriptPage]) -> State {
             }
             groups.push(Group { title: group.title, examples })
         }
-        let has_running_turn = groups.any({ g => g.examples.any({ e => e.is_running() }) })
-        pages.push(Page { id: page.id.clone(), groups, has_running_turn })
+        pages.push(Page { id: page.id.clone(), groups })
     }
     State { pages }
 }
@@ -94,16 +95,15 @@ priv fn example_of(
     for message in one.sent_messages { conversation.queue_message(message.clone(), true) }
     if !one.picked_options.is_empty() { view.pick_options(conversation, one.picked_options) }
     view.set_failure_card(failure_card(view, one))
+    view.update(conversation, 0)
+    let presentation = open_media(mut view, one.media)
     let made = Example {
-        label: one.label.clone(), conversation, view, elapsed_ns: one.elapsed_seconds * NS_PER_S
+        label: one.label.clone(), conversation, view, presentation, elapsed_ns: one.elapsed_seconds * NS_PER_S
         max_width: one.max_width ?? pixelbook.MAX_EXAMPLE_WIDTH
     }
     if one.streams_reply && one.entries[one.entries.len() - 1].block is .Reply(text) {
         made.streamed_reply = .Some(text.clone())
     }
-    made.view.update(made.conversation, 0)
-    if one.video is .Some(sample) { made.show_video(sample) }
-    made.open_sheet(one.sheet)
     match one.folds {
         .Default => {}
         .AllOpen => made.view.set_all_expanded(true)
@@ -138,18 +138,18 @@ pub fn draw(
 ) {
     let at = s.pages.find_index({ page => page.id == r.section }) ?? return
     let page: view Page = s.pages[at]
-    let waits_for_tick = page.has_running_turn && !page.is_ticking && !s.is_paused
+    let can_watch = page.clock != .WaitingForTick && !s.is_paused
     for g in 0..page.groups.len() {
         pixelbook.wide_group(mut v, page.groups[g].title, "", r, p) { mut v =>
             let first = ExampleId { page: at, group: g, index: 0 }
-            draw_examples(page.groups[g].examples, first, waits_for_tick, r, player, p, mut v)
+            draw_examples(page.groups[g].examples, first, can_watch, r, player, p, mut v)
         }
     }
 }
 /// The examples of a group under one another, each beside its label. Time goes on only while a turn that runs is in
 /// sight, so the rest of a long page lets the window sleep.
 priv fn draw_examples(
-    examples: Vec<Example>, first: ExampleId, waits_for_tick: bool, r: pixelbook.SectionContext, player: video.Player
+    examples: Vec<Example>, first: ExampleId, can_watch: bool, r: pixelbook.SectionContext, player: video.Player
     p: kit.Palette, mut v: ui.View<Msg>
 ) {
     v.col("examples", ui.Box { gap: kit.SPACE_M }) { mut v =>
@@ -157,13 +157,14 @@ priv fn draw_examples(
             let one: view Example = examples[i]
             pixelbook.labeled_example(mut v, i, one.label, r, p) { mut v, w =>
                 let id = ExampleId { index: i, ..first }
-                if waits_for_tick && one.is_running() && v.place_of(v.scope_id()) is .Some(place) && place.is_seen() {
+                if can_watch && one.is_running() && v.place_of(v.scope_id()) is .Some(place) && place.is_seen() {
                     v.tell(.Watch(first.page))
                 }
                 let w = std.num.min(w, one.max_width)
-                if one.has_window { draw_window(one, id, w, player, p, mut v) } else {
+                let active: view video.Player = one.presentation.player(player)
+                if one.presentation.has_window() { draw_window(one, id, w, active, p, mut v) } else {
                     let min_h = if one.streamed_reply is .Some(_) { STREAM_MIN_HEIGHT } else { 0.0 }
-                    v.stack("rows", ui.Box { w: .Fixed(w), min_h }) { mut v => one.draw_rows(id, w, player, p, mut v) }
+                    v.stack("rows", ui.Box { w: .Fixed(w), min_h }) { mut v => one.draw_rows(id, w, active, p, mut v) }
                 }
             }
         }
@@ -172,8 +173,6 @@ priv fn draw_examples(
 
 /// The rows at the top left of the open stack.
 fn Example.draw_rows(one: Example, id: ExampleId, w: f32, player: video.Player, p: kit.Palette, mut v: ui.View<Msg>) {
-    let of_window: view video.Player = player
-    let player: view video.Player = if one.sample_player is .Some(sample) { sample } else { of_window }
     v.scope("view", { (move msg: miso_code.client.chat.conversation.Msg) -> Msg =>
         .Example { id, msg: move msg }
     }) { mut v =>
@@ -185,11 +184,12 @@ pub fn draw_overlays(s: State, p: kit.Palette, mut v: ui.View<Msg>) {
     let id = s.last_used ?? return
     // What is open in the window of an example stays there.
     let one: view Example = s.pages[id.page].groups[id.group].examples[id.index]
-    if one.has_window && (one.view.sheet() is .Some(_) || one.is_film_open) { return }
+    if one.presentation.covering_film() is .Some(_) { return }
+    if one.presentation.has_window() && one.view.sheet() is .Some(_) { return }
     v.scope("view", { (move msg: miso_code.client.chat.conversation.Msg) -> Msg =>
         .Example { id, msg: move msg }
     }) { mut v =>
-        s.pages[id.page].groups[id.group].examples[id.index].view.draw_overlays(p, mut v)
+        one.view.draw_overlays(p, mut v)
     }
 }
 
@@ -212,7 +212,9 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<FilmReq
                 s.pages[id.page].groups[id.group].examples[id.index].view.on(move msg, mut c)
             }
             if out is .Video { film, action } {
-                return s.pages[id.page].groups[id.group].examples[id.index].on_video(film, action.clone(), id, mut cmds)
+                return s.pages[id.page].groups[id.group].examples[id.index].on_video(
+                    .Some(film), action.clone(), id, mut cmds
+                )
             }
             if move out is .Answer { question, text } {
                 s.pages[id.page].groups[id.group].examples[id.index].answer(move question, text, now)
@@ -220,25 +222,23 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Option<FilmReq
         }
         .Video { id, action } => {
             s.last_used = .Some(id)
-            let film = s.pages[id.page].groups[id.group].examples[id.index].film.clone() ?? return .None
-            return s.pages[id.page].groups[id.group].examples[id.index].on_video(film, move action, id, mut cmds)
+            return s.pages[id.page].groups[id.group].examples[id.index].on_video(.None, move action, id, mut cmds)
         }
-        .Watch(at) => if !s.pages[at].is_ticking {
+        .Watch(at) => if s.pages[at].clock != .WaitingForTick {
             s.pages[at].update_running(now)
-            s.pages[at].is_ticking = true
+            s.pages[at].clock = .WaitingForTick
             cmds.after(std.time.millis(TICK_MS), .Tick(at))
         }
         // While the page is in sight, the next frame asks for another one.
-        .Tick(at) => s.pages[at].is_ticking = false
+        .Tick(at) => if s.pages[at].clock == .WaitingForTick { s.pages[at].clock = .BetweenTicks }
     }
     .None
 }
 /// Brings the lines under the turns that run up to date.
 priv fn Page.update_running(mut page: Page, now: u64) {
     for group in mut page.groups {
-        for one in mut group.examples { if one.is_running() { one.update_turn(!page.has_started, now) } }
+        for one in mut group.examples { if one.is_running() { one.update_turn(page.clock == .Unstarted, now) } }
     }
-    page.has_started = true
 }
 priv fn Example.update_turn(mut one: Example, is_first: bool, now: u64) {
     // It began so long ago, by the clock of the window.
