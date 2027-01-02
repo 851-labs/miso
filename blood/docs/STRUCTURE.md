@@ -309,7 +309,7 @@ Follow the [settings example in Services](SERVICES.md#choose-the-boundary-by-cal
 
 1. What an agent does is an `Event` in `apps/code/protocol/chats/events.blood`, and what is kept of it a `Block` in `conversation.blood` beside it. `apps/code/client/chat/conversation/row_tree.blood` decides where the block goes in its turn.
 2. `row_of` in `apps/code/client/chat/conversation/rows.blood` turns it into a `Row` of `apps/code/client/chat/transcript`. Use one of the kinds there are, if one fits.
-3. A new look is a `RowKind` with a constructor in `apps/code/client/chat/transcript/rows/rows.blood`. The compiler then asks for its text in `Row.parse_doc`, its height in `layout.blood` and its drawing in `view.blood`.
+3. A new look is a case of `RowContent` with a constructor in `apps/code/client/chat/transcript/rows/rows.blood`. The compiler then asks for its `RowKind` in `Row.shape`, its text in `Row.parse_doc`, its height in `layout.blood` and its drawing in `view.blood`.
 
 ### A host function
 
