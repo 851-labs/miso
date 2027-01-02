@@ -1,1 +1,0 @@
-- When you quit, Text gives settings time to finish saving even if project files take too long.

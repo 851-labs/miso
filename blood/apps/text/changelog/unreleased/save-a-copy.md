@@ -1,1 +1,0 @@
-- Save a Copy keeps one tab for the new file, even if you open it while it’s being saved. Closing the tab waits for the copy and asks about any newer edits.

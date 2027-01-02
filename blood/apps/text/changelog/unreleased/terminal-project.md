@@ -1,1 +1,0 @@
-- Switching projects while restarting the terminal now closes the previous shell and keeps its output from refreshing the new project.

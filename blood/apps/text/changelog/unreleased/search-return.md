@@ -1,1 +1,0 @@
-- In Find in Project, Return searches immediately even after an edit. Pressing Escape or switching panes cancels the jump to the first result.

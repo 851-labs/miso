@@ -1,1 +1,0 @@
-- Push commits with the count “↑” in the status bar, and publish a branch that the remote doesn’t have yet. Once everything is committed, the button in “Source Control” does the same. “Push Commits” is also in the menu File.

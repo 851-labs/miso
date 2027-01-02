@@ -1,1 +1,0 @@
-- The changes of an image show both versions with their sizes in pixels and bytes, one over the other or side by side.

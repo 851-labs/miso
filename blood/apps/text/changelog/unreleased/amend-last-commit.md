@@ -1,1 +1,0 @@
-- Amend Last Commit keeps your draft if you type while Git is reading or another commit arrives. A confirmation applies only to the commit you chose.

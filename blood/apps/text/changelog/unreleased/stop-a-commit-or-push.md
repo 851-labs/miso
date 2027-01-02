@@ -1,1 +1,0 @@
-- A commit or push that takes long, such as one with a hook that runs tests, has the button “Stop” beside it. It ends git and its hooks, and the message stays.

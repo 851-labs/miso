@@ -1,1 +1,0 @@
-- Find works in the changes of a file too: Command-F looks through old and new lines, and Command-G goes to the next place, also in lines that are folded.
