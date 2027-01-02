@@ -1,0 +1,1 @@
+- The terminal, a pane or a scrollbar that you hide during a drag no longer follows the pointer once it is back.
