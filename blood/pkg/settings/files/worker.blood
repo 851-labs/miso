@@ -3,7 +3,11 @@
 namespace settings.files
 
 /// What the app was told last about each file, so that it hears about its own changes only once.
-priv struct SentState { folder: str, sent_events: Vec<(settings.Location, settings.Event)> = [] }
+priv struct SentState {
+    folder: str
+    watched_folders: Vec<str> = []
+    sent_events: Vec<(settings.Location, settings.Event)> = []
+}
 
 /// Handles requests in their order until the channel is closed. `folder` is the app's own.
 pub fn run_worker(
@@ -19,10 +23,7 @@ pub fn run_worker(
         let watching = fork { watch_changes(watch, state) }
         while jobs.next() is .Some(request) {
             if request.body is .Flush { flush_id } { jobs.mark_flushed(flush_id) }
-            // The watch begins first, so that no change is missed. Without one the app shows what it read last, and
-            // nothing is lost: each change reads the file again before it writes.
-            if request.body is .WatchProject(project) { let _ = watch.open(watched_folders(folder, project)) }
-            do_job(state, request)
+            do_job(watch, state, request)
         }
         watch.stop()
         std.tasks.Task.join_ok(move watching)
@@ -32,12 +33,12 @@ pub fn run_worker(
     worker.JobReceiver.release<Request, settings.Update>(move jobs)
 }
 priv fn do_job(
-    state: std.sync.Mutex<worker.SharedState<SentState, settings.Update>>, request: Request
-) needs { std.sys.Fs, worker.Wake } {
+    watch: fs.disk.Watch, state: std.sync.Mutex<worker.SharedState<SentState, settings.Update>>, request: Request
+) needs { std.sys.Fs, fs.disk.WatchCalls, worker.Wake } {
     worker.shared_lock(state).with { mut shared =>
         match request.body {
             .Flush { .. } => ()
-            .WatchProject(project) => for update in move shared.state.read_all_files(project) {
+            .WatchProject(project) => for update in move shared.state.read_all_files(watch, project) {
                 shared.post(move update)
             }
             .Write(location, edit) => {
@@ -52,19 +53,21 @@ priv fn do_job(
 /// What the person's files have now, for an app that doesn't want to show the defaults first. It waits for the
 /// disk, so it is for the start.
 pub fn read_user_files(folder: str) -> Vec<settings.Update> needs { std.sys.Fs } {
-    let places = [settings.Location.User, .Keys]
+    let places = settings.watched_locations(.None)
     [settings.Update { event: read_file(folder, location), location: location.clone() } for location in places]
 }
 priv fn watch_changes(
     watch: fs.disk.Watch, state: std.sync.Mutex<worker.SharedState<SentState, settings.Update>>
 ) needs { std.sys.Fs, fs.disk.WatchCalls, worker.Wake } {
-    while watch.next_change() is .Some(_) { send_new_texts(state) }
+    while watch.next_change() is .Some(_) { send_new_texts(watch, state) }
 }
 /// Tells what is new in the files.
 priv fn send_new_texts(
-    state: std.sync.Mutex<worker.SharedState<SentState, settings.Update>>
-) needs { std.sys.Fs, worker.Wake } {
+    watch: fs.disk.Watch, state: std.sync.Mutex<worker.SharedState<SentState, settings.Update>>
+) needs { std.sys.Fs, fs.disk.WatchCalls, worker.Wake } {
     worker.shared_lock(state).with { mut shared =>
+        let places = [pair.0.clone() for pair in shared.state.sent_events]
+        shared.state.refresh_watch(watch, places)
         for update in move shared.state.changed_files() {
             // The newest text of a file is all there is to know about it.
             shared.post_merged(move update, { old, new => old.request_id is .None && old.location == new.location })
@@ -72,24 +75,36 @@ priv fn send_new_texts(
     }
 }
 
-/// The folders to listen to. One that has no real path yet is heard of once it comes. Somebody
-/// who keeps their settings elsewhere has a link in the app's folder.
-priv fn watched_folders(folder: str, project: Option<str>) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = [std.sys.Fs.resolve(folder) ?? folder.clone()]
-    for location in [settings.Location.User, settings.Location.Keys] {
-        // The app's own folder is listened to anyway.
-        let real = std.sys.Fs.resolve(file_path(folder, location)) ?? continue
+/// Watch links and their destinations before reading, even when the new target has the same text.
+/// Project settings can point at a file in the project root. Watch that file without scanning the whole project.
+priv fn SentState.refresh_watch(
+    mut k: SentState, watch: fs.disk.Watch, places: [settings.Location]
+) needs { std.sys.Fs, fs.disk.WatchCalls } {
+    // The app folder may not exist yet. The watch also reports when a missing folder appears.
+    let folders: Vec<str> = [std.sys.Fs.resolve(k.folder) ?? k.folder.clone()]
+    let paths: Vec<str> = []
+    for location in places {
+        if location is .Project(root) { folders.push("$root/.miso") }
+        // read_file reports a broken link or a path outside this project.
+        let real = resolved_path(k.folder, location) ?? continue
         let up = std.path.parent(real) ?? continue
-        if !out.contains(up) { out.push(up) }
+        if !folders.contains(up) {
+            if location is .Project(_) { paths.push(up) } else { folders.push(up) }
+        }
+        paths.push(real)
     }
-    if project is .Some(root) { out.push("$root/.miso") }
-    out
+    if folders != k.watched_folders {
+        k.watched_folders = if watch.open(folders) { move folders } else { [] }
+    }
+    watch.watch_paths(paths)
 }
 
 /// Reads every file again and says what it has, for an app that begins with a project or goes on to another.
-priv fn SentState.read_all_files(mut k: SentState, project: Option<str>) -> Vec<settings.Update> needs { std.sys.Fs } {
-    let places: Vec<settings.Location> = [.User, .Keys]
-    if project is .Some(root) { places.push(.Project(root.clone())) }
+priv fn SentState.read_all_files(
+    mut k: SentState, watch: fs.disk.Watch, project: Option<str>
+) -> Vec<settings.Update> needs { std.sys.Fs, fs.disk.WatchCalls } {
+    let places = settings.watched_locations(project)
+    k.refresh_watch(watch, places)
     k.sent_events = [(location.clone(), read_file(k.folder, location)) for location in places]
     [settings.Update { location: t.0.clone(), event: t.1.clone() } for t in k.sent_events]
 }
