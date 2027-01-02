@@ -1,0 +1,1 @@
+- You can start chats with an installed agent you add while Miso Code is starting up, without saving it again.
