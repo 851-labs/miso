@@ -363,11 +363,6 @@ Below each time are medians from Blood's `--self-profile-json` output. Peak RSS 
 
 Blood 0.0.30 [checks the compiled values that the previous plan used](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/query/session/delta.blood#L235-L249). When one changes, the profile can say `full (bake_changed)`. The [close read count](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/query/session/close.blood#L764-L766) can then grow even if only one function needs new machine code.
 
-To isolate this behavior, build a small program that calls the following function from a second package. Build once with `--dev --self-profile-json`, change 12 to 13 and repeat the command in the same checkout. Inspect `query.close` and `query.close_reads` in the JSON on standard error.
+Compare the press duration in [Kit motion](../pkg/kit/motion.blood) with the body font size in [Kit tokens](../pkg/kit/tokens.blood) using the Kit suite. The former changes a function body. The latter changes a constant. The [profile reader](../tools/measure/profile.blood) extracts the close route, reason and counters from the compiler's JSON.
 
-```blood
-priv const PRESS_MS: u8 = 12
-pub fn press_ms() -> u8 { PRESS_MS }
-```
-
-Now replace both lines with `pub fn press_ms() -> u8 { 12 }`. Warm this version once before repeating the edit. On 0.0.30 the private constant caused a full pass and the literal in the function body gave a delta. The public signature stayed the same. Verify that the program observes the edited value in both cases. Run the experiment again after a compiler upgrade before generalizing from this result.
+To isolate visibility, build a two-package example. Have the app return the result of a public function in the second package. Have that function return a private constant with value 12. Build with `--dev --self-profile-json`, change 12 to 13 and repeat the command in the same checkout. Check the program's exit code and the profile on standard error. Then put 12 directly in the function body and remove the constant. Warm that version once before repeating the edit. On 0.0.30 the private constant caused a full pass and the literal gave a delta. The public signature stayed the same. Repeat after a compiler upgrade before generalizing from this result.
