@@ -1,0 +1,1 @@
+- Back and Forward follow a file renamed while its tab is still loading.
