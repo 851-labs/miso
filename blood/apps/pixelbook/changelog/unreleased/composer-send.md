@@ -1,0 +1,1 @@
+- In the composer examples, Return no longer sends a message while the Send button is off.
