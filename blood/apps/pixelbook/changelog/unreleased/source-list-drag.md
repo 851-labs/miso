@@ -1,0 +1,1 @@
+- In Source list, dragging straight from one end of the list to the other starts scrolling again.

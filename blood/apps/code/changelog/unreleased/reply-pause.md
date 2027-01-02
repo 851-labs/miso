@@ -1,0 +1,1 @@
+- When you switch chats while an agent is writing, the line under the reply now waits for a pause in that chat before it appears or takes up space.
