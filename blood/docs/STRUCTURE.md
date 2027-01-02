@@ -11,6 +11,7 @@ What belongs to one app is in that app’s folder. What several apps share, or w
 | `apps/blocks` | Miso Blocks, a small window that says hello |
 | `apps/pixelbook` | The gallery of the kit, and of what a chat of Miso Code can show |
 | [`pkg`](../pkg/README.md) | Shared packages, with a guide by task |
+| [`pkg/upstream`](../pkg/upstream/) | Copies of packages from Blood that we upgrade together |
 | `tools` | The programs that work on this repository, which `scripts/tool.sh` builds and runs |
 
 A package in the folder of an app is for that app alone. When a second one needs it, move it to `pkg`, or only its general part. `./b style` checks both. The few exceptions are in `tools/style/exceptions.blood`. Only the gallery may use the packages of an app, to show its parts.
@@ -99,8 +100,8 @@ The server keeps the complete conversation. A window follows the [most recent co
 | The messages that wait over the composer | `apps/code/client/chat/messages/queue`, and `apps/code/client/chat/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/chat/messages/composer` |
 | A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order. What a chat of Miso Code can show is in `apps/pixelbook/sections/conversation`, with its examples in `apps/pixelbook/sections/chat_examples` |
-| Layout, text, input, Metal, the Mac's window | `pkg/ui` |
-| A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, `pkg/web_view/webkit`, and `pkg/ui/window/surface_views.blood` for where the shell puts them. `web_view.Document` is an untrusted file as a page |
+| Layout, text, input, Metal, the Mac's window | `pkg/upstream/ui` |
+| A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, `pkg/web_view/webkit`, and `pkg/upstream/ui/window/surface_views.blood` for where the shell puts them. `web_view.Document` is an untrusted file as a page |
 
 An app that works with files, programs or the network has two ends, and a folder for each:
 
@@ -240,7 +241,7 @@ A name is the word that a developer would search for: no metaphors, a noun for a
 - **Something new in Miso Text or Miso Code:** “Features” above says whether it is a feature. If so, see below.
 - **Another part of a window or job of a server:** a package in `client`, `server` or `protocol` of its app, of one of the kinds above. A folder with packages in it needs a line in `workspace.blood`. [SERVICES.md](SERVICES.md) has the pattern.
 - **A flag, a replay step or a number in the report:** `pkg/dev_tools`.
-- **What every app needs** of layout, text, input or rendering: `pkg/ui`. It follows upstream, so keep changes there small.
+- **What every app needs** of layout, text, input or rendering: `pkg/upstream/ui`. It follows upstream, so keep changes there small.
 
 ### An app
 
@@ -299,8 +300,8 @@ Follow the [settings example in Services](SERVICES.md#choose-the-boundary-by-cal
 
 ### A host function
 
-1. Declare it in `WindowHost` in `pkg/ui/host/abi.blood`, with its C name, and write it in `pkg/ui/mac/shell_mac.m` or an `.inc` beside it.
-2. Run `./b headers`, and add the C name to `all_blood_ui_syms` in `pkg/ui/window_host_tests.blood`, in the order of `WindowHost`.
+1. Declare it in `WindowHost` in `pkg/upstream/ui/host/abi.blood`, with its C name, and write it in `pkg/upstream/ui/mac/shell_mac.m` or an `.inc` beside it.
+2. Run `./b headers`, and add the C name to `all_blood_ui_syms` in `pkg/upstream/ui/window_host_tests.blood`, in the order of `WindowHost`.
 3. What only one package needs is no host function: that package has a `.m` file and an `extern service` of its own. Each function in it has an `@autoreleasepool` around its body, because Blood's threads never empty one. `fs.disk.leaves_pool_empty` tests that.
 4. Several values together are a struct with `@repr(C, nopad) @derive(abi.C, Copy, Eq)`. The package's `records_c_header` lists its structs, `scripts/headers.sh` writes them to `records_gen.h`, and a live test compares the two.
 

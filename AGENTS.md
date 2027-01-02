@@ -28,6 +28,6 @@ Follow the [Blood style guide](https://github.com/anomalyco/blood/blob/HEAD/docs
 - **Design:** colors, spacing, radii, type and shared controls come from `pkg/kit`. See `docs/DESIGN.md`.
 - **ABI:** `@repr(C, nopad)` with `@derive(abi.C, abi.Metal)`, never manual byte packing.
 - **Hot paths:** put `@budget(max_heap_allocs: 0)` on code for colors, quads and layout that runs in every frame.
-- **Upstream code:** `pkg/ui` and `pkg/abi` follow Blood. Keep changes there small, and list them in `docs/ENGINE.md`. `pkg/ui` has its own [AGENTS.md](blood/pkg/ui/AGENTS.md).
+- **Upstream code:** `pkg/upstream/ui` and `pkg/upstream/abi` follow Blood. Keep changes there small, and list them in `docs/ENGINE.md`. `pkg/upstream/ui` has its own [AGENTS.md](blood/pkg/upstream/ui/AGENTS.md).
 
 `./b style` checks some of this, and more: see `tools/style/main.blood`.

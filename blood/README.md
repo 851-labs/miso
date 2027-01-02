@@ -52,4 +52,4 @@ From this folder, trace a dependency, find the callers that could be affected an
 ./b test pkg/settings/edit_tests.blood
 ```
 
-The compiler lives in `.toolchain` and its cache in `~/Library/Caches/miso-blood`. The [UI engine](pkg/ui/) and [ABI](pkg/abi/) follow Blood 0.0.30 under its MIT license.
+The compiler lives in `.toolchain` and its cache in `~/Library/Caches/miso-blood`. The [UI engine](pkg/upstream/ui/) and [ABI](pkg/upstream/abi/) follow Blood 0.0.30 under its MIT license.

@@ -2,7 +2,7 @@
 // at any size, so nothing has to be bundled. `SampleImages.swift` draws the same ones.
 #import <AppKit/AppKit.h>
 #include <string.h>
-#include "../../ui/mac/ui_pictures.h"
+#include "../../upstream/ui/mac/ui_pictures.h"
 
 static const int lake_widths[] = { 560, 890, 420, 610, 270, 540, 680, 430 };
 static const CGFloat study_height = 420;
