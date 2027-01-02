@@ -1,0 +1,1 @@
+- Miso Code keeps unconfirmed messages as drafts if both the window and server quit unexpectedly. Check the chat before sending a recovered draft again.
