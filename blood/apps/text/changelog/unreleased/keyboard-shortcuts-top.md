@@ -1,0 +1,1 @@
+- Keyboard Shortcuts opens at its top when Settings is already open and scrolled down.
