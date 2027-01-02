@@ -1,0 +1,1 @@
+- Git Icons now shows just the Octicons grid, without the Point Sizes section.
