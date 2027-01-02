@@ -1,0 +1,1 @@
+- VoiceOver reads the new name of a renamed file in the tab with its changes.
