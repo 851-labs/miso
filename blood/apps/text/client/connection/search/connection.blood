@@ -47,16 +47,15 @@ priv fn handshake() -> worker.ipc.Hello {
 }
 /// The last search, and whether it still runs. Nothing is searched again by itself: a file that ends the server would
 /// end the next one too.
-priv struct SearchReconnectState { request_id: core.RequestId = core.RequestId.new(0), is_running: bool = false }
+@derive(Copy, Eq) priv enum SearchReconnectState { Idle, Running(core.RequestId), Finished(core.RequestId) }
 impl worker.ipc.ReconnectState<
     miso_text.protocol.search.Request, miso_text.protocol.search.Response
 > for SearchReconnectState {
     fn on_sent(mut b: Self, job: miso_text.protocol.search.Request) {
-        b.is_running = job.body is .Search(_)
-        b.request_id = if b.is_running { job.request_id } else { .new(0) }
+        b = match job.body { .Search(_) => .Running(job.request_id), .Stop => .Idle }
     }
     fn on_event(mut b: Self, event: miso_text.protocol.search.Response) {
-        if event.request_id == b.request_id && event.event is .Finished(_) { b.is_running = false }
+        if b == .Running(event.request_id) && event.event is .Finished(_) { b = .Finished(event.request_id) }
     }
     fn reject_unsent(
         mut b: Self, job: miso_text.protocol.search.Request, reason: worker.ipc.RequestError
@@ -66,12 +65,12 @@ impl worker.ipc.ReconnectState<
         } else { [] }
     }
     fn fail_all(mut b: Self, reason: worker.ipc.RequestError) -> Vec<miso_text.protocol.search.Response> {
-        if b.request_id == core.RequestId.new(0) { return [] }
-        let request_id = b.request_id
-        // Nobody notices changes any more, so what was found counts as old.
-        let event: miso_text.protocol.search.Event = if b.is_running { .Failed } else { .Changed }
-        b = SearchReconnectState {}
-        [miso_text.protocol.search.Response { request_id, event: move event }]
+        match std.mem.replace(mut b, .Idle) {
+            .Idle => []
+            .Running(request_id) => [miso_text.protocol.search.Response { request_id, event: .Failed }]
+            // Nobody notices changes any more, so what was found counts as old.
+            .Finished(request_id) => [miso_text.protocol.search.Response { request_id, event: .Changed }]
+        }
     }
     fn jobs_after_reconnect(b: Self) -> Vec<miso_text.protocol.search.Request> { [] }
 }
@@ -83,21 +82,31 @@ pub fn run_proxy(
     >
     program: worker.ipc.Program, first: std.sync.Channel<worker.ipc.Connection>
 ) needs { worker.ipc.ProcessStarter, std.sys.Net, std.sys.Clock, std.tasks.Tasks, worker.Wake } {
-    worker.ipc.run_proxy_worker(worker_end, program, handshake(), first, SearchReconnectState {})
+    worker.ipc.run_proxy_worker(worker_end, program, handshake(), first, SearchReconnectState.Idle)
 }
 
 test "a lost server ends the search that runs, and makes old what was found" {
-    let b = SearchReconnectState {}
+    let b = SearchReconnectState.Idle
     assert b.fail_all(.Disconnected).is_empty()
     let search = miso_text.protocol.search.Request {
         request_id: .new(1), body: .Search(miso_text.protocol.search.SearchRequest { root: "/p", text: "a" })
     }
+    let second = miso_text.protocol.search.Request { request_id: .new(2), ..search.clone() }
+    let finished = miso_text.protocol.search.Response { request_id: search.request_id, event: .Finished(.Nothing) }
     b.on_sent(search)
-    assert b.fail_all(.Disconnected)[0].event is .Failed && b.fail_all(.Disconnected).is_empty()
+    b.on_sent(second)
+    b.on_event(finished)
+    assert b.fail_all(.Disconnected) == [
+        miso_text.protocol.search.Response { request_id: second.request_id, event: .Failed }
+    ]
+    assert b.fail_all(.Disconnected).is_empty()
     b.on_sent(search)
-    b.on_event(miso_text.protocol.search.Response { request_id: .new(1), event: .Finished(.Nothing) })
-    assert b.fail_all(.Disconnected)[0].event is .Changed && b.jobs_after_reconnect().is_empty()
+    b.on_event(finished)
+    assert b.fail_all(.Disconnected) == [
+        miso_text.protocol.search.Response { request_id: search.request_id, event: .Changed }
+    ]
+    assert b.jobs_after_reconnect().is_empty()
     b.on_sent(search)
-    b.on_sent(miso_text.protocol.search.Request { request_id: .new(2), body: .Stop })
+    b.on_sent(miso_text.protocol.search.Request { request_id: .new(3), body: .Stop })
     assert b.fail_all(.Disconnected).is_empty() && b.reject_unsent(search, .Disconnected)[0].event is .Failed
 }
