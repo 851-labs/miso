@@ -59,7 +59,7 @@ For a change to the order of replies, start with the [model tests](../apps/code/
 | The pages of the sidebar of Miso Text | `apps/text/client/sidebar/sidebar.blood` |
 | An open file of Miso Text: its text, its image, saving it | `apps/text/client/editor/document`. Its preview is `apps/text/client/editor/file_preview`, drawn with `pkg/markdown` or, for HTML, `pkg/web_view`. `apps/text/client/editor/tabs` has all that are open |
 | What is in a folder of a project in Miso Text, as rows | `apps/text/client/sidebar/folder_listing`, for the explorer and for the menus of the path |
-| Made-up data for galleries and tests | `apps/code/simulation/scenarios` holds initial chats and scripted turns. `apps/code/simulation/examples` holds the gallery examples. |
+| Made-up data for galleries and tests | `apps/code/simulation/scenarios` holds initial chats and scripted turns. `apps/pixelbook/sections/chat_examples` holds gallery examples. Both build messages with `apps/code/simulation/entries`. |
 | The settings of Miso Code: what each of them does, every page and their window | `apps/code/client/settings` |
 | The chats with agents, and everything about them that needs no program and no disk | `apps/code/server/chats` has all of them, and `apps/code/protocol/chats` the words for one |
 | What a window sees of the files on the Mac of the agents | `apps/code/protocol/files`, answered in `apps/code/server/file_requests` |
@@ -89,7 +89,7 @@ For a change to the order of replies, start with the [model tests](../apps/code/
 | Unsent drafts in Miso Code | `apps/code/client/chat/messages/drafts/save_state.blood` decides when to save. `apps/code/client/chat/messages/saved_drafts/writes.blood` tracks pending writes and `apps/code/client/chat/messages/saved_drafts/disk` stores them. |
 | The messages that wait over the composer | `apps/code/client/chat/messages/queue`, and `apps/code/client/chat/send.blood` for what happens with them |
 | How the composer looks, and its text, files and pickers | `apps/code/client/chat/messages/composer` |
-| A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order. What a chat of Miso Code can show is in `apps/pixelbook/sections/conversation`, with its examples in `apps/code/simulation/examples` |
+| A page of the gallery | `apps/pixelbook/sections/kit`, in the folder of its group, for the kit, and `apps/pixelbook/sections` for the other packages. A list beside each folder, such as `apps/pixelbook/sections/kit/controls.blood`, and the one in `apps/pixelbook/sections/catalog.blood` say what a page is called and which package it is about, and the sidebar shows them in that order. What a chat of Miso Code can show is in `apps/pixelbook/sections/conversation`, with its examples in `apps/pixelbook/sections/chat_examples` |
 | Layout, text, input, Metal, the Mac's window | `pkg/ui` |
 | A page of the web in a window, and the native views that lie over the Metal layer | `pkg/web_view`, `pkg/web_view/webkit`, and `pkg/ui/window/surface_views.blood` for where the shell puts them. `web_view.Document` is an untrusted file as a page |
 
