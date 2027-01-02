@@ -7,6 +7,28 @@ namespace miso_code.client.chat.messages.drafts
 struct ReturnedText { draft_id: str, text: str }
 /// A message that waits until it is known whether a new chat begins.
 struct HeldMessage { text: str, files: Vec<DraftFile> }
+/// The new chat that was asked for last. What is typed meanwhile stays in the editor.
+pub enum ChatStart {
+    Idle
+    Starting(StartingChat)
+    /// Why it can’t begin. That belongs to New Chat, so it waits until that shows.
+    Refused(str)
+}
+pub struct StartingChat {
+    priv request_id: core.RequestId
+    /// The message that the chat begins with.
+    priv first: HeldMessage
+    /// What came back to New Chat meanwhile. It isn’t for the chat that begins.
+    priv returned: Vec<HeldMessage> = []
+    pub progress: miso_code.client.chat.new_chat.CheckoutProgress
+    /// Where the message was typed, to move it from there.
+    priv typed_position: Option<miso_code.client.chat.transcript.TypedPosition>
+}
+/// The message that a chat began with, and where it was typed.
+pub struct StartedMessage {
+    pub message: miso_code.protocol.chats.Message
+    pub typed_position: Option<miso_code.client.chat.transcript.TypedPosition>
+}
 priv const PARAGRAPH_BREAK: str = "\n\n"
 
 /// A message that was sent goes back to where it was typed, before what is typed there now: after those that came back
@@ -17,10 +39,12 @@ pub fn State.return_message(
 fn State.return_to_draft(
     mut s: State, draft_id: str, text: str, move files: Vec<DraftFile>, is_first: bool = false
 ) -> bool {
-    if draft_id.is_empty() && !s.starting_messages.is_empty() {
+    if draft_id.is_empty() && s.start is .Starting(_) {
+        let .Starting(start) = std.mem.replace(mut s.start, .Idle) else { return false }
         // What is in New Chat now is for the chat that begins, and this isn't.
-        let at = if is_first { 1 } else { s.starting_messages.len() }
-        s.starting_messages.insert(at, HeldMessage { text: text.clone(), files: move files }) ?? {}
+        let at = if is_first { 0 } else { start.returned.len() }
+        start.returned.insert(at, HeldMessage { text: text.clone(), files: move files }) ?? {}
+        s.start = .Starting(move start)
         s.save_now("")
         return false
     }
@@ -42,22 +66,35 @@ fn State.take_returned(mut s: State, draft_id: str) -> Option<ReturnedText> {
     s.returned_texts.try_remove(i)
 }
 
+pub fn State.start(s: State) -> view ChatStart { s.start }
 /// A new chat was asked for with what shows, which leaves the composer at once, as with every message. What is typed
 /// from here on is for that chat, and what comes back from others waits beside it.
-pub fn State.on_start_requested(mut s: State) {
+pub fn State.on_start_requested(
+    mut s: State, request_id: core.RequestId, progress: miso_code.client.chat.new_chat.CheckoutProgress = .AsIs
+    typed_position: Option<miso_code.client.chat.transcript.TypedPosition> = .None
+) {
     let _ = s.take_returned("")
-    s.starting_messages = [HeldMessage { text: s.composer.editor.text.clone(), files: std.mem.take(mut s.attachments) }]
+    let first = HeldMessage { text: s.composer.editor.text.clone(), files: std.mem.take(mut s.attachments) }
+    s.start = .Starting(StartingChat { request_id, first, progress: progress.clone(), typed_position })
     s.composer.editor.reset("")
     s.save_now("")
 }
 /// The first line of the message that a new chat is about to begin with.
 fn State.starting_text(s: State) -> str {
-    if s.starting_messages.is_empty() { return "" }
-    let lines = std.text.lines(s.starting_messages[0].text.trim())
+    let .Starting(start) = s.start else { return "" }
+    let lines = std.text.lines(start.first.text.trim())
     if lines.is_empty() { "" } else { lines[0].clone() }
 }
-/// There is no new chat, so its message is in New Chat again, before what came and was typed since.
-pub fn State.on_start_refused(mut s: State) {
+/// A late success or refusal cannot complete another request.
+priv fn State.finish_start(mut s: State, request_id: core.RequestId) -> Option<StartingChat> {
+    if !(s.start is .Starting(start) && start.request_id == request_id) { return .None }
+    let .Starting(start) = std.mem.replace(mut s.start, .Idle) else { return .None }
+    .Some(move start)
+}
+/// There is no new chat, so its message is in New Chat again, before what came and was typed since. Answers whether
+/// this was the request for it. The reason waits for `take_start_error`.
+pub fn State.on_start_refused(mut s: State, request_id: core.RequestId, reason: str) -> bool {
+    let StartingChat { first, returned, .. } = s.finish_start(request_id) ?? return false
     // Keep what was added since the request behind the files of all the messages that came back.
     let added_files: Vec<DraftFile> = []
     if s.draft_id.is_empty() {
@@ -65,17 +102,36 @@ pub fn State.on_start_refused(mut s: State) {
     } else if s.other_drafts.index_of_opt("") is .Some(i) {
         s.other_drafts.with_value_mut(i) { mut draft => added_files = std.mem.take(mut draft.files) }
     }
-    for m in move std.mem.take(mut s.starting_messages) { let _ = s.return_to_draft("", m.text, m.files.clone()) }
+    let _ = s.return_to_draft("", first.text, first.files.clone())
+    for m in move returned { let _ = s.return_to_draft("", m.text, m.files.clone()) }
     let _ = s.set_draft("", s.text_of(""), move added_files)
+    s.start = .Refused(reason.clone())
+    true
 }
-/// Whoever still writes in New Chat goes on in the chat that began.
-pub fn State.on_chat_started(mut s: State, chat_id: str, mut cmds: ui.Cmds<Msg>) {
-    if s.draft_id.is_empty() {
+/// Why the last chat couldn’t begin, once, for when New Chat shows.
+pub fn State.take_start_error(mut s: State) -> Option<str> {
+    if !(s.start is .Refused(_)) { return .None }
+    let .Refused(reason) = std.mem.replace(mut s.start, .Idle) else { return .None }
+    .Some(move reason)
+}
+/// Whoever still writes in New Chat goes on in the chat that began. Answers with its message if this was the request
+/// for it.
+pub fn State.on_chat_started(
+    mut s: State, request_id: core.RequestId, chat_id: str, mut cmds: ui.Cmds<Msg>
+) -> Option<StartedMessage> {
+    let StartingChat { first, returned, typed_position, .. } = s.finish_start(request_id) ?? return .None
+    let is_shown = s.draft_id.is_empty()
+    // What was typed and isn't saved yet moves to the new chat if it shows, so it is no edit of New Chat any more.
+    let is_edited = s.save_state.has_edit("") && (s.save_state.is_due || !is_shown)
+    if is_shown {
         s.draft_id = chat_id.clone()
         if !s.is_empty() { s.save_now(chat_id) }
     }
-    s.save_now("")
-    let messages = std.mem.take(mut s.starting_messages)
-    if messages.try_remove(0) is .Some(sent) { release_files(sent.files.clone(), mut cmds) }
-    for m in messages { let _ = s.return_to_draft("", m.text, m.files.clone()) }
+    let message = miso_code.protocol.chats.Message {
+        text: first.text.clone(), files: [f.attachment() for f in first.files]
+    }
+    release_files(first.files.clone(), mut cmds)
+    for m in move returned { let _ = s.return_to_draft("", m.text, m.files.clone()) }
+    if is_edited { s.save_now("") } else { s.save_after_reply("") }
+    .Some(StartedMessage { message, typed_position })
 }
