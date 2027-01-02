@@ -1,0 +1,1 @@
+- Settings leaves the original file intact if a change would make it too large to reopen.
