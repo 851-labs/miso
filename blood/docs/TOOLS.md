@@ -151,7 +151,7 @@ The hook picks ordinary tests beside each changed file and in the adjacent `test
 
 `./b check-push --explain pkg/kit/controls/fields/find_bar.blood pkg/fs/private/private.blood` shows what each change selects and why, including any live tests. It accepts paths of deleted files too. It runs no checks. The hook combines those selections and runs each test once.
 
-When more than 40 Blood files change, run the affected ordinary tests yourself before shipping. The hook skips that step for large changes. The live tests in `scripts/live-before-push.txt` still run when those folders change.
+The hook checks both the old and new paths of a moved Blood file. Both count toward the limit of 40 changed paths. Above that limit the hook asks you to run the affected ordinary tests yourself before shipping. The live tests in `scripts/live-before-push.txt` still run when those folders change.
 
 Main can move on while you work. Don’t rebase and don’t test again for that: `./b ship` first merges main into your worktree, so that it checks what main will be. Only a change of the same lines stops it, and then it says at once what to do. When main moves on during the checks, `./b ship` checks the types of main again after the merge, because git can’t see everything, such as a call of a function that somebody renamed. Whoever sees that main is broken corrects it at once.
 
