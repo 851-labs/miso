@@ -54,6 +54,6 @@ The job “Sign and notarize” uses the Developer ID of our team from the envir
 - that it is this app, with that version,
 - that our team signed it with its Developer ID, and that Apple has looked at it.
 
-Then it says so with a button. The new app takes the place of the old one when that ends, and not before. If this fails, the old one stays. The agents and terminals go on meanwhile.
+A button announces the update. When the app quits it installs the new version. The staging folder must be on the same volume as the app. macOS exchanges the two bundles in one operation. If that fails, the old one stays. If the app stops before cleanup, the next launch clears the old bundle from staging. The agents and terminals go on meanwhile.
 
 A build from this repository never does any of this, because it isn't signed for others. Neither does a window with `--data`.

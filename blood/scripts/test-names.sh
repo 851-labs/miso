@@ -1,15 +1,20 @@
-#!/bin/sh
-# ./b test with a bare word runs what reaches any function of that name: `disk` is one of the file browser's, and
-# pkg/fs/disk isn't tested at all. So a word that is a package's folder is refused, with the path to write instead.
-wrong=0 before=
-for argument in "$@"; do
-    case "$before" in -k | --tag | --skip-tag | --trace | --replay | --engine | --timeout | --seed | --seeds | --fuzz) before=; continue ;; esac
-    before=$argument
-    case "$argument" in "" | -* | */* | *.* | *" "*) continue ;; esac
-    folder=$(echo "$argument" | tr _ -)
-    for manifest in $(find apps pkg \( -path "*/$argument/package.blood" -o -path "*/$folder/package.blood" \)); do
-        echo "test: \"$argument\" can be any function. For the package: ./b test $(dirname "$manifest")" >&2
+# Shared by b and own-tests.sh. A value can be the name of a package or look like a switch.
+test_option_takes_value() {
+    case "$1" in
+    -k | --tag | --skip-tag | --replay | --engine | --timeout | --seed | --seeds | --fuzz | --trials | \
+    --shrink-probes | --slowest | --slot | --db | --color | --self-profile-trace) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+# A bare word asks Blood for callers of a function. If it is a package name, show the path instead.
+check_test_name() {
+    case "$1" in "" | -* | */* | *.* | *" "*) return 0 ;; esac
+    wrong=0
+    folder=$(echo "$1" | tr _ -)
+    for manifest in $(find apps pkg \( -path "*/$1/package.blood" -o -path "*/$folder/package.blood" \)); do
+        echo "test: \"$1\" can be any function. For the package: ./b test $(dirname "$manifest")" >&2
         wrong=2
     done
-done
-exit $wrong
+    return "$wrong"
+}

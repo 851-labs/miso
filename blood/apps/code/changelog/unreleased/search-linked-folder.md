@@ -1,0 +1,1 @@
+- File search skips tracked folders replaced by symbolic links.

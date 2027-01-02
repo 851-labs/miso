@@ -1,0 +1,1 @@
+- If a new chat fails to start while you’re in another chat, the error appears with your draft when you return to New Chat.

@@ -1,0 +1,1 @@
+- Go to Definition ignores files that disappeared during a lookup and stops accepting keystrokes after the list closes.
