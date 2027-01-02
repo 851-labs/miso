@@ -1,0 +1,1 @@
+- Start Again opens a terminal in the folder also when the last shell ended while the question was on screen.

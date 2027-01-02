@@ -1,0 +1,1 @@
+- In a window too narrow for the sidebar, Toggle Sidebar no longer closes the inspector for good. It comes back with the room.

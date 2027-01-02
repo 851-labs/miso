@@ -1,0 +1,1 @@
+- Find in changes scrolls to matches in very long lines with tabs or wide letters.
