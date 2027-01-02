@@ -1,0 +1,1 @@
+- Each chat remembers on its own whether its side panel is open, closed or expanded. It is there at once when you switch chats.
