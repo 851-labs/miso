@@ -1,0 +1,1 @@
+- The line under a running turn no longer says that a command has run for days. If Miso Code didn’t see when it began, it shows no time.

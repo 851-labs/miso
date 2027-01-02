@@ -1,0 +1,1 @@
+- The changes of a file go on under the bars as you scroll, and the bars turn blurred over them, as over any other file.

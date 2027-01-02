@@ -153,6 +153,7 @@ What macOS does decides. We keep our side of a conflict in these places.
 - System colors come from `Look`: labels, selection, and a 3 point focus ring directly around the control (`FOCUS_OUTSET`). `ui.Theme` has our colors.
 - The hint of an empty field can have a color of its own (`Style.hint_color`). Upstream gives it `Style.color`, and then also the text that an input method is composing in that field.
 - There are raised rows with a shadow, and dotted surfaces.
+- `PaintRect.stripes` draws a hatched or ribbed surface as one quad (`QUAD_STRIPES`), fixed to the top left corner of its rect.
 - A shadow is drawn as far as it can be seen (`shadow_reach`), and has no line where a round corner begins. The noise against banding is half a step of the encoded color.
 - What clips a line of text leaves half a point under it and goes to whole pixels, because descents are rounded and lines rest on whole pixels. Upstream cuts at the box of the line, which takes the bottom off a “g”.
 - Wrapped text gets a point more of height (`UI_FRAME_SLACK`), because Core Text drops a last line that misses its box by a rounding error.
@@ -270,6 +271,7 @@ These are the edits in `shell_mac.m`, `metal_mac.m` and `a11y_mac.m` themselves,
 | Quitting asks the app, and answers yes or no | a logout must stop when a person cancels | has another way: it always answers that the app quits, so keep ours |
 | Display P3 in images and icons | photos look as in other Mac apps | no |
 | Encoded sRGB targets, CoreGraphics' weight of text, whole ascents | text and colors as in other Mac apps | no |
+| `RUN_TRIM_CAP` has the rows of pixels of the capitals in the middle (`single_line_origin`), and not their exact height. Across, the text is centered by its width, as all other text, and not by its ink | the room above and below a label is equal, or the lower one is a pixel less, and a digit doesn’t move aside when another takes its place | no |
 | Glass, edges and pictures in the middle of a frame | see "Drawing" above | no |
 | Frames that nobody sees are left out, and drawables given back | battery and memory | no |
 | The person's key bindings, secure input, places of letters | typing as in other Mac apps | no |
