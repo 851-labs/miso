@@ -1,0 +1,1 @@
+- Deleting a chat keeps the worktree if another chat uses a different folder in it or if some chats couldn’t be loaded.
