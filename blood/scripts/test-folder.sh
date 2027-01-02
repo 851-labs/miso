@@ -9,7 +9,8 @@ if [ -z "$(ls "$git_folder/worktrees" 2>/dev/null)" ]; then MISO_IN_PLACE=1 exec
 folder=${MISO_TESTS_FOLDER:-$HOME/Library/Caches/miso-tests}
 # All worktrees have the same program as long as its code is the same, so only one of them builds it.
 code=$(cd "$root" && ls tools/test_folders/*.blood tools/common/*.blood workspace.blood | grep -v _tests)
-name=$(cd "$root" && cat $code | shasum | cut -c1-16)
+name=$(cd "$root" && cat $code | /usr/bin/openssl dgst -sha1 -r | cut -c1-16)
+test -n "$name" || { echo "Cannot identify the test folder program" >&2; exit 1; }
 program=$folder/bin/$name
 if [ ! -x "$program" ]; then
     mkdir -p "$folder/bin"

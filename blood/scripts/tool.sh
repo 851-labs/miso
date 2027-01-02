@@ -25,12 +25,14 @@ folders=$(cd "$root" && awk -v first="tools/$name" '
     }
     BEGIN { add(first); for (folder in is_ours) print folder }')
 # What a program is made of. The times of the files say nothing where one worktree after the other brings its own, as in
-# the test folders. A build loads no tests.
+# the test folders. A build loads no tests. Use the system digest program to avoid two Perl startups on every
+# cache hit. Match the two spaces before each path in shasum's output so existing builds stay warm.
 code=$(cd "$root" && {
     grep '^ *toolchain:' workspace.blood
     # No path of ours has a space.
-    find package.lock $folders -type f ! -name '*_tests.blood' | sort -u | xargs shasum
-} | shasum | cut -c1-16)
+    find package.lock $folders -type f ! -name '*_tests.blood' | sort -u | xargs /usr/bin/openssl dgst -sha1 -r | sed 's/ \*/  /'
+} | /usr/bin/openssl dgst -sha1 -r | cut -c1-16)
+test -n "$code" || { echo "Cannot identify the sources for $name" >&2; exit 1; }
 made=$root/build/tools/$name
 # A worktree from before this file wrote the code puts its program here without a word, and then that is the newer one.
 if [ ! -x "$made" ] || [ "$made" -nt "$made.code" ] || [ "$(cat "$made.code" 2>/dev/null)" != "$code" ]; then
