@@ -1,0 +1,1 @@
+- In Text Fields, typing in the empty field keeps its own text. The required field now marks an error with a red border and tells VoiceOver why.
