@@ -253,6 +253,19 @@ A folder in `apps` with a `main.blood` that uses `pkg/dev_tools` is an app: `./b
 4. On this page: a row in the first table.
 5. `./b check` and `./b style` say what is still missing.
 
+### Follow a command in both apps
+
+Search for the label in the window's command list. **Toggle Sidebar** has the same identifier (`sidebar`) and shortcut (Command-B) in both apps. An agent can start with `rg 'Toggle Sidebar' apps/*/client/window/commands.blood`.
+
+| Follow | Miso Code | Miso Text |
+| --- | --- | --- |
+| Register the label and keys, check availability | [WindowCommand](../apps/code/client/window/commands.blood) also offers Control-Command-S | [Command](../apps/text/client/window/commands.blood) requires an open project for this action |
+| Put it in the menu | [Code menus](../apps/code/client/window/menus.blood) | [Text menus](../apps/text/client/window/menus.blood) |
+| Follow the action from the toolbar or keyboard | [Toolbar](../apps/code/client/window/toolbar.blood) and the keys reach the window command, which toggles [pane layout](../apps/code/client/window/panes/panes.blood) | [Sidebar](../apps/text/client/sidebar/sidebar.blood) draws the button and owns the transition. [Update](../apps/text/client/update.blood) routes the command there |
+| Try a focused test | [Saved window](../apps/code/client/window/tests/saved_window_tests.blood) | [Window](../apps/text/client/tests/window_tests.blood) |
+
+Toggling a pane needs no service. To follow a command that writes a file, start at **Appearance** in either menu. Follow `SetAppearance` in [Code](../apps/code/client/update.blood) or [Text](../apps/text/client/update.blood) into the shared [settings services](../pkg/settings/service.blood). Each app chooses the disk worker or in-memory files at startup in [Code main](../apps/code/main.blood) and [Text main](../apps/text/main.blood). Start with the [Code settings tests](../apps/code/client/settings/tests/settings_tests.blood) or [Text settings tests](../apps/text/client/tests/settings_window_tests.blood).
+
 ### A feature
 
 Follow Find in Project in Miso Text from the [panel](../apps/text/client/sidebar/search/) to the [service](../apps/text/protocol/search/service.blood), [connection](../apps/text/client/connection/search/) and [server](../apps/text/server/search/). A feature with a server of its own needs steps 1, 3 and 5. A feature that only draws existing state can start at step 2. Test it independently before connecting it to the window in step 4. `workspace.blood` discovers packages in these folders.
