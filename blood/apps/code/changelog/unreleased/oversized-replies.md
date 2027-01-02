@@ -1,0 +1,1 @@
+- When an agent test or a chat rewind returns too much to show, Miso Code explains what happened instead of leaving you waiting.

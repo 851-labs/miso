@@ -18,7 +18,7 @@ pub extern service Native {
     fn status(page: u64, mut out: [f64]) -> u64 = "web_view_status"
     fn text(page: u64, which: u64, mut out: [u8]) -> u64 = "web_view_text"
     fn snapshot(page: u64) = "web_view_snapshot"
-    fn take_snapshot(page: u64) -> u64 = "web_view_take_snapshot"
+    fn take_snapshot(page: u64, mut size: [f64]) -> u64 = "web_view_take_snapshot"
     fn release_snapshot(buffer: u64) = "web_view_release_snapshot"
     fn run_loop(ms: u64) = "web_view_run_loop"
 }
@@ -28,7 +28,6 @@ priv const STATUS_LOADING: u64 = 1
 priv const STATUS_CAN_GO_BACK: u64 = 2
 priv const STATUS_CAN_GO_FORWARD: u64 = 4
 priv const STATUS_FAILED: u64 = 8
-priv const STATUS_HAS_SNAPSHOT: u64 = 16
 /// What `Native.text` reads.
 priv const TEXT_TITLE: u64 = 0
 priv const TEXT_URL: u64 = 1
@@ -37,13 +36,14 @@ priv const TEXT_OPENED: u64 = 2
 const SNAPSHOT_INTERVAL_MS: u64 = 1500
 /// The external slots of `ui.Window.bind_external` for the pictures of pages, the last ones of the window.
 priv const FIRST_SNAPSHOT_SLOT: u32 = 41
-priv const LAST_SNAPSHOT_SLOT: u32 = 64
+/// Only the window can say whether the renderer accepted a picture. Keep its size with it.
+@derive(Copy) struct Snapshot { slot: ui.ExternalSlot, size: ui.Size }
 
 /// The picture of the page with this number, which `View.image` draws under its surface.
 fn PageViews.snapshot_image(v: PageViews, id: u64) -> Option<ui.ImageId> {
     let i = v.views.find_index({ one => one.id == id })?
-    let slot = v.views[i].image_slot?
-    .Some(ui.ImageId.external(slot))
+    let picture = v.views[i].snapshot?
+    .Some(ui.ImageId.external(picture.slot))
 }
 
 /// The pages of one window that WebKit has.
@@ -56,7 +56,7 @@ priv struct PageView {
     id: u64
     handle: u64
     slot: u32
-    image_slot: Option<ui.ExternalSlot> = .None
+    snapshot: Option<Snapshot> = .None
     /// What `Native.changes` said the last time, and the news that it was.
     changes: u64 = 0xffff_ffff_ffff_ffff
     /// Only what is still true when a click later gives this page the keyboard.
@@ -92,7 +92,7 @@ pub fn PageViews.update<Msg>(
         let changes = Native.changes(page)
         if changes != v.views[i].changes || bound || took {
             v.views[i].changes = changes
-            let news = read_news(order.id, page, v.views[i].image_slot)
+            let news = read_news(order.id, page, v.views[i].snapshot)
             news.took_keyboard = took
             collect_news(mut v.views[i].last_status, move news, mut out)
         }
@@ -137,13 +137,14 @@ priv fn PageViews.open<Msg>(
         return .None
     }
     if url != web_view.BLANK_PAGE { Native.load(handle, std.bytes.of_str(url)) }
-    v.views.push(PageView { id, handle, slot, image_slot: v.free_image_slot() })
+    v.views.push(PageView { id, handle, slot })
     .Some(())
 }
-priv fn PageViews.free_image_slot(v: PageViews) -> Option<ui.ExternalSlot> {
-    for n in FIRST_SNAPSHOT_SLOT..LAST_SNAPSHOT_SLOT + 1 {
+fn PageViews.image_slot(v: PageViews, i: u64) -> Option<ui.ExternalSlot> {
+    if v.views[i].snapshot is .Some(picture) { return .Some(picture.slot) }
+    for n in FIRST_SNAPSHOT_SLOT..ui.MAX_EXTERNAL + 1 {
         let slot = ui.ExternalSlot.new(n) ?? continue
-        if !v.views.any({ one => one.image_slot == .Some(slot) }) { return .Some(slot) }
+        if !v.views.any({ one => one.snapshot is .Some(p) && p.slot == slot }) { return .Some(slot) }
     }
     .None
 }
@@ -183,32 +184,35 @@ fn SnapshotSchedule.advance(mut s: SnapshotSchedule, shown: bool, now_ms: u64) -
 /// A capture is asynchronous. Pick up a finished picture even if the page is now covered.
 priv fn PageViews.update_snapshot(mut v: PageViews, i: u64, mut sh: ui.Window, shown: bool, now_ms: u64) -> bool
     needs { Native, ui.WindowHost, ui.MacUnsafeHost } {
-    let slot = v.views[i].image_slot ?? return false
     let page = v.views[i].handle
-    if v.views[i].snapshots.advance(shown, now_ms) { Native.snapshot(page) }
-    let buffer = Native.take_snapshot(page)
+    if v.views[i].snapshots.advance(shown, now_ms) && v.image_slot(i) is .Some(_) { Native.snapshot(page) }
+    let size: [f64; 2] = [0.0; 2]
+    let buffer = Native.take_snapshot(page, mut size)
     if buffer == 0 { return false }
     defer Native.release_snapshot(buffer)
-    // The window holds its own reference for as long as it draws the picture.
-    sh.bind_external(slot, .PixelBuffer, buffer, true)
+    // A different page may have taken the last slot while WebKit made the picture.
+    let slot = v.image_slot(i) ?? return false
+    if !sh.bind_external(slot, .PixelBuffer, buffer, true) { return false }
+    v.views[i].snapshot = .Some(Snapshot { slot, size: ui.Size { w: size[0].to_f32(), h: size[1].to_f32() } })
+    true
 }
 priv fn PageViews.close_others(mut v: PageViews, mut sh: ui.Window, orders: Vec<web_view.PageOrder>)
     needs { Native, ui.WindowHost, ui.MacViewHost } {
     for one in v.views {
         if orders.any({ o => o.id == one.id }) { continue }
         sh.detach_view(one.slot)
-        if one.image_slot is .Some(slot) { sh.clear_external(slot) }
+        if one.snapshot is .Some(p) { sh.clear_external(p.slot) }
         Native.close(one.handle)
     }
     v.views.retain { one => orders.any({ o => o.id == one.id }) }
 }
-/// Lets go of all of them, as when the window goes.
-pub fn PageViews.close(mut v: PageViews, mut sh: ui.Window) needs { Native, ui.WindowHost, ui.MacViewHost } {
-    v.close_others(mut sh, [])
+/// After the window has released its surfaces and textures, the pages still own their WebKit handles.
+pub fn PageViews.close(move v: PageViews) needs { Native } {
+    for one in v.views { Native.close(one.handle) }
 }
 
-priv fn read_news(id: u64, page: u64, image_slot: Option<ui.ExternalSlot>) -> web_view.PageNews needs { Native } {
-    let numbers: [f64; 4] = [0.0; 4]
+priv fn read_news(id: u64, page: u64, snapshot: Option<Snapshot>) -> web_view.PageNews needs { Native } {
+    let numbers: [f64; 2] = [0.0; 2]
     let status = Native.status(page, mut numbers)
     let opened: Vec<str> = []
     loop {
@@ -222,10 +226,8 @@ priv fn read_news(id: u64, page: u64, image_slot: Option<ui.ExternalSlot>) -> we
         progress: numbers[0].to_f32(), is_loading: status & STATUS_LOADING != 0
         can_go_back: status & STATUS_CAN_GO_BACK != 0, can_go_forward: status & STATUS_CAN_GO_FORWARD != 0
         failure: if failed { .Some(web_view.PageFailure { code: numbers[1].to_i64() }) } else { .None }
-        snapshot: if status & STATUS_HAS_SNAPSHOT != 0 && image_slot is .Some(slot) {
-            .Some(ui.ImageId.external(slot))
-        } else { .None }
-        snapshot_size: ui.Size { w: numbers[2].to_f32(), h: numbers[3].to_f32() }
+        snapshot: if snapshot is .Some(p) { .Some(ui.ImageId.external(p.slot)) } else { .None }
+        snapshot_size: if snapshot is .Some(p) { p.size } else { ui.Size { w: 0.0, h: 0.0 } }
         opened: move opened
     }
 }
