@@ -1,7 +1,9 @@
 /// An agent of Miso Code, whose server ends again and again while it works, and then the app too.
 namespace tools.crash_trials
 
-/// In place of Claude Code. It works for about ten seconds, and writes down what it hears.
+priv const REPLY_COUNTS: [u64; 4] = [25, 50, 75, 100]
+
+/// In place of Claude Code. Each group of replies waits for the trial to stop a process.
 priv const CLAUDE: str = r#"#!/bin/sh
 case " $* " in *" --replay-user-messages "*) ;; *) exit 1 ;; esac
 say() { printf '%s\n' "$1"; }
@@ -15,11 +17,19 @@ text() { say "{\"type\":\"assistant\",\"message\":{\"id\":\"$1\",\"content\":[{\
 n=0
 while [ $n -lt 100 ]; do
     text "m$n" "Step $n."
-    sleep 0.1
     n=$((n + 1))
+    if [ $((n % 25)) -eq 0 ]; then
+        tries=0
+        until [ -e "continue-$n" ]; do
+            [ $tries -lt 600 ] || exit 1
+            sleep 0.05
+            tries=$((tries + 1))
+        done
+    fi
 done
 text n "All done."
 say '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}'
+say done >sent
 while IFS= read -r line; do say "$line" >>asked; done
 say end >>ends
 "#
@@ -28,7 +38,7 @@ fn Trial.agents(mut t: Trial) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError } {
     let d = t.new_folders("Claude")?
-    t.agent_goes_on(d)
+    t.agent_goes_on(d)?
 }
 fn CodeFolders.install_programs(d: CodeFolders, with_agent: bool) needs {
     std.sys.Fs, std.sys.Process
@@ -66,29 +76,33 @@ priv fn lines(path: str) -> Vec<str> needs { std.sys.Fs } {
 }
 priv fn Trial.agent_goes_on(mut t: Trial, d: CodeFolders) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
-} {
+} fails { std.sys.IoError } {
     let (asked, agents, ends) = ("${d.folder}/asked", "${d.folder}/agents", "${d.folder}/ends")
     let app = t.open_code(d)
     let _ = t.check("the chat of the agent is there", app.wait_for_text("Lamp work"), { => app.start_output.clone() })
     app.run_steps(["press Lamp work, Claude Code", "type Hello lamp", "key enter"])
     if !t.check("the agent works", wait_until({ => !lines(agents).is_empty() }), { => app.tree() }) { return }
     let agent = std.num.parse_u64(lines(agents)[0]) ?? 0
-    let is_so = wait_until({ => answers(d.chat()).any({ a => a == "Step 3." }) })
-    let _ = t.check("what it says is written down", is_so, { => std.text.join(answers(d.chat()), " ") })
-    // After four quick ends the app would wait for the person.
-    for wait in [0i64, 50, 900] {
-        std.sys.Clock.sleep(std.time.millis(wait))
-        t.lose_chats(d, app)
+    // After four quick ends the app would wait for the person. The fourth time, end the window too.
+    for count in REPLY_COUNTS {
+        let expected = ["Step $n." for n in 0..count]
+        let persisted = wait_until({ => answers(d.chat()) == expected })
+        let _ = t.check("the first $count replies are on disk in order", persisted, { =>
+            std.text.join(answers(d.chat()), " ")
+        })
+        if count < 100 {
+            t.lose_chats(d, app)
+        } else {
+            t.kill(app.pid)
+            app.stop()
+            t.kill(d.chats())
+        }
+        let alive = tools.processes.is_running(agent) && lines(ends).is_empty()
+        let _ = t.check("the same agent survives the crash", alive, no_details)
+        std.sys.write_text("${d.folder}/continue-$count", "")?
     }
-    let _ = t.check("the agent goes on", tools.processes.is_running(agent) && lines(ends).is_empty(), no_details)
-    t.kill(app.pid)
-    let _ = wait_until({ => !tools.processes.is_running(app.pid) })
-    app.stop()
-    t.kill(d.chats())
-    let is_so = tools.processes.wait_until(1, 50, { => !lines(ends).is_empty() })
-        || tools.processes.is_running(agent)
-    let _ = t.check("it goes on when nothing of Miso Code is there", is_so, no_details)
-    std.sys.Clock.sleep(std.time.seconds(1))
+    let sent = wait_until({ => is_file("${d.folder}/sent") })
+    let _ = t.check("the agent sends its result without the window or chat server", sent, no_details)
     let app = t.open_code(d)
     let selected = app.wait_for_text("Lamp work, Claude Code\" (selected)")
     let _ = t.check("the next window restores the selected chat", selected, { => app.tree() })
@@ -119,7 +133,8 @@ test "the answers of a chat are found among everything else" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("miso-agent")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        std.sys.write_text("${dir.path()}/claude", CLAUDE.replace("sleep 0.1", ":"))?
+        std.sys.write_text("${dir.path()}/claude", CLAUDE)?
+        for count in REPLY_COUNTS { std.sys.write_text("${dir.path()}/continue-$count", "")? }
         let pipe = "printf 'setup\\na\\\\n\\nb\\n' | sh claude --replay-user-messages"
         let ran = tools.common.run("/bin/sh", ["-c", pipe], dir.path())
         let said = [std.json.Value.parse(l)? for l in ran.stdout.lines()]
