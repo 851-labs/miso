@@ -1,0 +1,90 @@
+namespace miso_code.protocol.chats
+
+test "a thousand turns fit the same live window after a subscription and after incremental updates" {
+    let c = Conversation { id: .new("long") }
+    let live = Conversation { id: c.id.clone() }
+    let prompt = "P".repeat(1024)
+    let reply = "R".repeat(12288)
+    for i in 0..1000 {
+        let _ = c.add_block(.Prompt(prompt.clone()))
+        let _ = c.add_block(.Reply(reply.clone()))
+        let .Some(update) = c.take_update() else { assert false; return }
+        live.apply_update(move update)
+        assert live.prefix.first + live.entries.len() == c.entries.len()
+        assert live.entries.len() <= HISTORY_ENTRIES && live.entries[0].starts_turn()
+    }
+    let recent = c.full_update()
+    let whole = c.entries.fold(0, { sum, e => sum + e.approximate_bytes() })
+    assert whole == 13_712_000 && recent.approximate_bytes() == 1_755_136
+    assert recent.approximate_bytes() <= HISTORY_BYTES
+    assert recent is .Recent { prefix, entries, .. } && prefix == live.prefix && entries == live.entries
+    let before = live.prefix.first
+    while before > 0 {
+        let .History { entries, .. } = c.history_before(.new(1), before) else { assert false; return }
+        assert !entries.is_empty() && entries.len() <= HISTORY_ENTRIES
+        let start = before - entries.len()
+        assert entries == c.entries.slice(start, before)
+        before = start
+    }
+    assert c.entries.len() == 2000 && live.entries.len() == 256
+}
+
+test "the byte budget preserves context and the session point before a turn" {
+    let use = ContextUse { used_tokens: 12, limit_tokens: 200 }
+    let point = SessionPoint { session: "s", position: "after" }
+    let c = Conversation { id: .new("long") }
+    c.begin_turn(Message { text: "One" }, 0)
+    let _ = c.add_block(.Reply("x".repeat(HISTORY_BYTES)))
+    c.entries[1].context_use = .Some(use)
+    c.entries[0].turn = .Some(TurnRecord { outcome: .Completed, session_point: .Some(point.clone()) })
+    let live = Conversation { id: c.id.clone() }
+    live.apply_update(c.full_update())
+    assert live.entries.len() == 2
+    let _ = c.take_update()
+    live.apply_update(.TooLarge { is_working: true })
+    c.begin_turn(Message { text: "Two" }, 1)
+    let .Some(update) = c.take_update() else { assert false; return }
+    live.apply_update(move update)
+    assert !live.needs_snapshot && live.prefix.first == 2 && live.entries.len() == 1
+    assert live.context_use() == .Some(use) && live.point_before(0) == .Some(point)
+    let _ = c.queue_message(Message { text: "later" })
+    c.apply_event(.Delta { id: "a", more: "words" }, 2)
+    if c.take_update() is .Some(update) { live.apply_update(move update) }
+    c.apply_event(.Delta { id: "a", more: " and more" }, 3)
+    if c.take_update() is .Some(update) { live.apply_update(move update) }
+    assert live.queue == c.queue && live.entries == c.entries.slice(2, c.entries.len())
+    c.truncate(2)
+    if c.take_update() is .Some(update) { live.apply_update(move update) }
+    assert live.entries == c.entries && live.prefix.first == 0
+}
+
+test "a long archived turn is readable across several pages and invalid positions return no entries" {
+    let c = Conversation { id: .new("long") }
+    let _ = c.add_block(.Prompt("First"))
+    for _ in 0..HISTORY_ENTRIES { let _ = c.add_block(.Status("Reading")) }
+    let end = c.entries.len()
+    let _ = c.add_block(.Prompt("Next"))
+    assert c.history_before(.new(1), end) is .History { entries, .. } && entries.len() == HISTORY_ENTRIES
+    assert c.history_before(.new(2), 1) is .History { entries, .. } && entries == [c.entries[0].clone()]
+    for bad in [0u64, end + 1, end + 2] {
+        assert c.history_before(.new(3), bad) is .History { entries, .. } && entries.is_empty()
+    }
+}
+
+test "a streaming reply pushes out an older turn as soon as it crosses the byte budget" {
+    let c = Conversation { id: .new("long") }
+    let _ = c.add_block(.Prompt("Old"))
+    let _ = c.add_block(.Reply("x".repeat(HISTORY_BYTES - 1000)))
+    let _ = c.add_block(.Prompt("New"))
+    let _ = c.add_block(.Reply("Start"))
+    let live = Conversation { id: c.id.clone() }
+    live.apply_update(c.full_update())
+    let revision = live.revision
+    live.apply_update(.Appended(" writing"))
+    assert live.prefix.first == 0 && live.revision == revision
+    live.apply_update(.Appended("!".repeat(200)))
+    assert live.prefix.first == 2 && live.entries.len() == 2 && live.revision > revision
+    assert live.entries[1].block is .Reply(text) && text.starts_with("Start writing!")
+    live.apply_update(.Appended(" Done"))
+    assert live.entries[1].block is .Reply(text) && text.ends_with(" Done")
+}

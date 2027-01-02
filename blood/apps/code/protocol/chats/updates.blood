@@ -1,10 +1,14 @@
-/// What a window has to hear about a conversation, so that it knows it as the server does. It hears all of it once, and
-/// then only what is new.
+/// What a window has to hear about a conversation, so that it knows it as the server does. It follows the live tail
+/// and can ask for earlier turns independently.
 namespace miso_code.protocol.chats
 
 @derive(Eq, bind.Pack) pub enum ConversationUpdate {
     /// Everything.
     Full { entries: Vec<Entry>, phase: TurnPhase, queue: Queue }
+    /// A snapshot that begins at this absolute position.
+    Recent { prefix: HistoryPrefix, entries: Vec<Entry>, phase: TurnPhase, queue: Queue }
+    /// Read-only scrollback. Empty when the requested position is gone or the page could not be sent.
+    History { request_id: core.RequestId, before: u64, entries: Vec<Entry> }
     /// It reads like this from its entry number `from` on. What stands before that stays.
     From { from: u64, entries: Vec<Entry>, phase: TurnPhase, queue: Queue }
     /// The last text goes on with this.
@@ -16,7 +20,7 @@ namespace miso_code.protocol.chats
     /// A large Full or From travels in consecutive pages. Offset counts entries in this transfer.
     Page { offset: u64, entries: Vec<Entry> }
     /// Publish the pages together, replacing everything from this position in the transcript.
-    FinishPages { from: u64, count: u64, phase: TurnPhase, queue: Queue }
+    FinishPages { prefix: HistoryPrefix, from: u64, count: u64, phase: TurnPhase, queue: Queue }
 }
 
 /// What changed since the last update: nothing, only the last text, which had this many bytes, or all from an entry on.
@@ -37,9 +41,9 @@ fn Conversation.mark_last_text_growing(mut c: Conversation, len: u64) {
 pub fn ConversationUpdate.approximate_bytes(n: ConversationUpdate) -> u64 {
     match n {
         .Appended(more) => more.len(), .Deleted | .TooLarge { .. } => 0
-        .Page { entries, .. } => entries.fold(0, { sum, e => sum + e.approximate_bytes() })
+        .Page { entries, .. } | .History { entries, .. } => entries.fold(0, { sum, e => sum + e.approximate_bytes() })
         .FinishPages { queue, .. } => queue.approximate_bytes()
-        .Full { entries, queue, .. } | .From { entries, queue, .. } => {
+        .Recent { entries, queue, .. } | .Full { entries, queue, .. } | .From { entries, queue, .. } => {
             entries.fold(0, { sum, e => sum + e.approximate_bytes() }) + queue.approximate_bytes()
         }
     }
@@ -66,7 +70,12 @@ pub fn Entry.approximate_bytes(e: Entry) -> u64 {
     }
 }
 pub fn Conversation.full_update(c: Conversation) -> ConversationUpdate {
-    .Full { entries: c.entries.clone(), phase: c.phase.clone(), queue: c.queue.clone() }
+    let first = c.history_start(c.entries.len())
+    if first == 0 { return .Full { entries: c.entries.clone(), phase: c.phase.clone(), queue: c.queue.clone() } }
+    .Recent {
+        prefix: c.prefix_before(first), entries: c.entries.slice(first, c.entries.len())
+        phase: c.phase.clone(), queue: c.queue.clone()
+    }
 }
 /// What is new since the last call, for everyone who knows it as it was then.
 pub fn Conversation.take_update(mut c: Conversation) -> Option<ConversationUpdate> {
@@ -78,9 +87,16 @@ pub fn Conversation.take_update(mut c: Conversation) -> Option<ConversationUpdat
             let .Reply(text) = c.entries[c.entries.len() - 1].block else { return .Some(c.full_update()) }
             .Some(.Appended(text[len..].clone()))
         }
-        .From(from) => .Some(.From {
-            from, entries: c.entries.slice(from, c.entries.len()), phase: c.phase.clone(), queue: c.queue.clone()
-        })
+        .From(from) => {
+            // An edit to an earlier turn can change what fits in the live window.
+            if from < c.entries.len() {
+                let first = c.history_start(c.entries.len())
+                if first > 0 && from <= first { return .Some(c.full_update()) }
+            }
+            .Some(.From {
+                from, entries: c.entries.slice(from, c.entries.len()), phase: c.phase.clone(), queue: c.queue.clone()
+            })
+        }
     }
 }
 
@@ -101,16 +117,24 @@ priv fn Conversation.mark_missing(mut c: Conversation) {
 
 /// The queue and phase are complete even if part of the transcript is missing.
 priv fn Conversation.replace_entries(
-    mut c: Conversation, from: u64, move entries: Vec<Entry>, move phase: TurnPhase, move queue: Queue
+    mut c: Conversation, prefix: HistoryPrefix, from: u64, move entries: Vec<Entry>
+    move phase: TurnPhase, move queue: Queue
 ) {
     if from == 0 {
         c.needs_snapshot = false
+        c.prefix = prefix.clone()
+        c.snapshot_revision += 1
         c.entries = move entries
     } else if !c.needs_snapshot {
-        if from > c.entries.len() { return }
-        c.entries.truncate(from)
-        c.entries.append_move(entries)
+        if from < c.prefix.first || from - c.prefix.first > c.entries.len() {
+            c.mark_missing()
+        } else {
+            c.entries.truncate(from - c.prefix.first)
+            c.entries.append_move(entries)
+            c.trim_history()
+        }
     }
+    c.measure_reply_room()
     c.phase = move phase
     c.queue = move queue
     c.revision += 1
@@ -118,6 +142,7 @@ priv fn Conversation.replace_entries(
 
 /// At the other end. Updates that don't fit what is there are left out: all of it comes again after a break.
 pub fn Conversation.apply_update(mut c: Conversation, move update: ConversationUpdate) {
+    if update is .History { .. } { return }
     if !c.incoming.entries.is_empty() && !(update is .Page { .. } | .FinishPages { .. }) {
         c.discard_pages()
         if update is .Appended(_) || update is .From { from, .. } && from > 0 {
@@ -130,20 +155,22 @@ pub fn Conversation.apply_update(mut c: Conversation, move update: ConversationU
             if offset == 0 || offset != c.incoming.entries.len() { c.discard_pages() }
             if offset == c.incoming.entries.len() { c.incoming.entries.append_move(entries) }
         }
-        .FinishPages { from, count, phase, queue } => {
+        .FinishPages { prefix, from, count, phase, queue } => {
             let entries = std.mem.take(mut c.incoming.entries)
-            if entries.len() != count || count == 0 || from > c.entries.len() {
+            if entries.len() != count || count == 0 || from > c.prefix.first + c.entries.len() {
                 c.mark_missing()
                 c.phase = move phase
                 c.queue = move queue
                 c.revision += 1
                 return
             }
-            c.replace_entries(from, move entries, move phase, move queue)
+            c.replace_entries(prefix, from, move entries, move phase, move queue)
         }
-        .Full { entries, phase, queue } => c.replace_entries(0, move entries, move phase, move queue)
+        .History { .. } => {}
+        .Recent { prefix, entries, phase, queue } => c.replace_entries(prefix, 0, move entries, move phase, move queue)
+        .Full { entries, phase, queue } => c.replace_entries(HistoryPrefix {}, 0, move entries, move phase, move queue)
         .From { from, entries, phase, queue } => {
-            c.replace_entries(from, move entries, move phase, move queue)
+            c.replace_entries(HistoryPrefix {}, from, move entries, move phase, move queue)
         }
         .Appended(more) => {
             if c.needs_snapshot || c.entries.is_empty() { return }
@@ -152,6 +179,7 @@ pub fn Conversation.apply_update(mut c: Conversation, move update: ConversationU
             if move std.mem.replace(mut c.entries[last].block, Block.Reply("")) is .Reply(text) {
                 text.push(more)
                 c.entries[last].block = .Reply(move text)
+                c.account_for_reply(more.len())
             }
         }
         .TooLarge { is_working } => {
@@ -161,6 +189,7 @@ pub fn Conversation.apply_update(mut c: Conversation, move update: ConversationU
         }
         .Deleted => {
             c.needs_snapshot = false
+            c.prefix = HistoryPrefix {}
             c.entries = []
             c.phase = .Idle
             c.revision += 1
@@ -227,12 +256,13 @@ test "a gap in a transfer never replaces the previous transcript or accepts a de
     let c = Conversation { id: .new("a"), entries: [keep.clone()] }
     c.apply_update(.Page { offset: 0, entries: [entry.clone()] })
     c.apply_update(.Page { offset: 2, entries: [entry.clone()] })
-    c.apply_update(.FinishPages { from: 0, count: 3, phase: .Failed("Stopped"), queue: Queue { is_paused: true } })
+    c.apply_update(.FinishPages { prefix: HistoryPrefix {}, from: 0, count: 3
+        phase: .Failed("Stopped"), queue: Queue { is_paused: true } })
     c.apply_update(.Appended("Ignored"))
     assert c.needs_snapshot && c.phase == .Failed("Stopped") && c.queue.is_paused
     assert c.entries.len() == 2 && c.entries[0] == keep && c.entries[1].block is .Status(_)
     c.apply_update(.Page { offset: 0, entries: [entry.clone()] })
-    c.apply_update(.FinishPages { from: 0, count: 1, phase: .Idle, queue: Queue {} })
+    c.apply_update(.FinishPages { prefix: HistoryPrefix {}, from: 0, count: 1, phase: .Idle, queue: Queue {} })
     assert !c.needs_snapshot && c.entries == [entry] && c.phase is .Idle
 }
 
