@@ -1,0 +1,1 @@
+- Large attachments now count toward the size of the chat history kept on screen. Earlier messages stay available above the latest turn.

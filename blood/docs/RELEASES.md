@@ -2,6 +2,21 @@
 
 Miso Code and Miso Text come from [GitHub Releases](https://github.com/851-labs/miso/releases). Both look there for a new version, so publishing one is all it takes to bring it to everybody.
 
+## Check a release plan locally
+
+Run these from `blood` in a checkout with the release tags. They check both apps' version numbers and print the planned asset names. Snapshot numbering uses the commit count, so use the full history.
+
+```sh
+for app in code text; do
+    sh scripts/release/plan.sh "$app" stable --dry-run
+    sh scripts/release/plan.sh "$app" snapshot --dry-run
+done
+```
+
+These local checks leave the working tree alone. They allow an existing release tag and pending changelog entries. A snapshot dry run always reports that a build is needed. To inspect which files would trigger a snapshot, run `sh scripts/release/changed.sh code COMMIT` or the same command for Text. The license notices count because each app includes them.
+
+The **Release** workflow on GitHub still signs the app and submits it to Apple even with publishing off. Use the local commands above for a rehearsal without signing.
+
 ## Make one
 
 1. Raise the number in `apps/APP/VERSION`, and `VERSION` in the code, which `scripts/release/plan.sh` names.
@@ -54,6 +69,6 @@ The job “Sign and notarize” uses the Developer ID of our team from the envir
 - that it is this app, with that version,
 - that our team signed it with its Developer ID, and that Apple has looked at it.
 
-Then it says so with a button. The new app takes the place of the old one when that ends, and not before. If this fails, the old one stays. The agents and terminals go on meanwhile.
+A button announces the update. When the app quits it installs the new version. The staging folder must be on the same volume as the app. macOS exchanges the two bundles in one operation. If that fails, the old one stays. If the app stops before cleanup, the next launch clears the old bundle from staging. The agents and terminals go on meanwhile.
 
 A build from this repository never does any of this, because it isn't signed for others. Neither does a window with `--data`.

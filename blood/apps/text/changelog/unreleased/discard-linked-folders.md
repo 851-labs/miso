@@ -1,0 +1,1 @@
+- Discarding selected changes to a deleted file no longer creates folders outside the repository through a symbolic link.

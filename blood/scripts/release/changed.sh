@@ -1,6 +1,6 @@
 #!/bin/sh
 # Prints the files that go into an app and differ from COMMIT, for scripts/release/plan.sh. It follows the
-# packages from the programs of the app on, and needs no compiler. Tests, pictures and documents go into no app.
+# packages from the programs of the app on, and needs no compiler. The license notices go into every app.
 # Usage: scripts/release/changed.sh code | text COMMIT
 set -eu
 [ $# -eq 2 ] || { echo "Usage: scripts/release/changed.sh code | text COMMIT" >&2; exit 2; }
@@ -39,6 +39,8 @@ awk -v programs="$programs" '
             for (j = 1; j <= n; j++) if (more[j] in folder) todo[++count] = more[j]
         }
     }
+    # bundle.sh copies the notices into Resources and the renderer embeds them in every program.
+    $0 == "THIRD_PARTY_NOTICES.md" { print; next }
     /_tests\.blood$/ || /\.md$/ || /\/(tests|pictures|speed)\// { next }
     # What an app is built with, for all of them.
     /^(b|workspace\.blood|package\.lock)$/ || /^scripts\/(app-icon\.swift|bundle\.sh|compiler-env\.sh|sign-app\.sh|toolchain\.sh)$/ { print; next }
