@@ -1,6 +1,65 @@
 /// A script delivers input to the main window and the window beside it.
 namespace dev_tools.tools
 
+enum Replay {
+    Idle
+    Queued(Vec<dev_tools.script.Step>)
+    /// After the last step a bench still measures the window, and drive still owes a reply.
+    Playing(Playback)
+}
+
+priv struct Playback {
+    steps: Vec<dev_tools.script.Step>
+    start_ns: u64
+    next: u64 = 0
+    settle_start_ns: Option<u64> = .None
+}
+
+fn Replay.is_done(r: Replay) -> bool {
+    match r {
+        .Idle => true
+        .Queued(_) => false
+        .Playing(p) => p.next >= p.steps.len()
+    }
+}
+
+/// Only a queued script gets time for the window to appear. A bench starts at the same instant.
+fn Replay.warm_up(mut r: Replay, now: u64) -> Option<u64> {
+    if !(r is .Queued(_)) { return .None }
+    let .Queued(steps) = move std.mem.replace(mut r, .Idle) else { return .None }
+    let start_ns = now + WARM_UP_NS
+    r = .Playing(Playback { steps: move steps, start_ns })
+    .Some(start_ns)
+}
+
+fn Replay.cut_off(mut r: Replay) {
+    let .Some(p) = r.take_playback() else { return }
+    p.next = p.steps.len()
+    p.settle_start_ns = .None
+    r = .Playing(move p)
+}
+
+fn Replay.take_playback(mut r: Replay) -> Option<Playback> {
+    if !(r is .Playing(_)) { return .None }
+    let .Playing(p) = move std.mem.replace(mut r, .Idle) else { return .None }
+    .Some(move p)
+}
+
+fn Playback.advance_step(mut p: Playback) { p.next += 1 }
+
+fn Playback.delay_steps(mut p: Playback, elapsed_ns: u64) { p.start_ns += elapsed_ns }
+
+fn Playback.settle(mut p: Playback, mut k: DevTools, now: u64) -> bool {
+    let since = p.settle_start_ns ?? now
+    if !can_finish_wait(mut k, now, since) {
+        p.settle_start_ns = .Some(since)
+        return false
+    }
+    p.settle_start_ns = .None
+    p.delay_steps(now - since)
+    true
+}
+
 /// A second window as a script sees it: its host, whether it moves, what macOS would show over it, and where the
 /// control is that the next step wants in it, or why there is none.
 pub struct SideWindow {
@@ -22,15 +81,22 @@ pub fn DevTools.run_side_window<Msg>(mut k: DevTools, sh: ui.Window, mut w: ui.S
     if move std.mem.replace(mut k.side_answer, .None) is .Some((choice, paths)) {
         w.answer_native(host, choice, move paths)
     }
-    let at: Option<Result<ui.Rect, dev_tools.tree.ControlError>> = .None
-    if k.is_running && k.next_step < k.steps.len() && k.steps[
-        k.next_step
-    ].is_side_window && k.steps[k.next_step].action is .PressLabel {
-        label, ..
-    } {
-        at = .Some(k.locate(w, label))
-    }
+    let at = k.side_target(w)
     k.side_window = .Some(SideWindow { host, is_moving: w.wants_frame_now(), native: w.native(), target: move at })
+}
+
+priv fn DevTools.side_target<Msg>(
+    mut k: DevTools, w: ui.Scene<Msg>
+) -> Option<Result<ui.Rect, dev_tools.tree.ControlError>> {
+    let (steps, i): ([dev_tools.script.Step], u64) = match k.replay {
+        .Idle => return .None
+        .Queued(steps) => (steps.view_of(), 0)
+        .Playing(p) => (p.steps.view_of(), p.next)
+    }
+    if i < steps.len() && steps[i].is_side_window && steps[i].action is .PressLabel { label, .. } {
+        return .Some(k.locate(w, label))
+    }
+    .None
 }
 
 /// Where `press` finds what somebody calls `label`.
@@ -56,21 +122,23 @@ priv fn DevTools.locate<Msg>(
 pub struct ScriptOptions { pub bench: str = "" }
 
 /// Checks the steps and runs them from the next turn on. Gives what is wrong with them, if anything is.
-pub fn DevTools.start_script(mut k: DevTools, move options: ScriptOptions = ScriptOptions {}) -> Option<str> {
-    let n = k.steps.len()
+pub fn DevTools.start_script(
+    mut k: DevTools, move steps: Vec<dev_tools.script.Step>, move options: ScriptOptions = ScriptOptions {}
+) -> Option<str> {
+    let n = steps.len()
     if n == 0 { return .Some("the script has no steps") }
     if !options.bench.is_empty() {
-        if k.steps[n - 1].at_ms > MAX_BENCH_MS {
+        if steps[n - 1].at_ms > MAX_BENCH_MS {
             return .Some("a bench may take ${MAX_BENCH_MS / 1000} seconds at most")
         }
         k.prepare_benchmark(move options.bench)
     } else {
         k.benchmark = .None
-        if k.steps[n - 1].action != dev_tools.script.Action.Quit {
-            k.steps.push(dev_tools.script.Step { at_ms: k.steps[n - 1].at_ms + 500, action: .Quit })
+        if steps[n - 1].action != dev_tools.script.Action.Quit {
+            steps.push(dev_tools.script.Step { at_ms: steps[n - 1].at_ms + 500, action: .Quit })
         }
     }
-    k.is_running = true
+    k.replay = .Queued(move steps)
     .None
 }
 
@@ -121,26 +189,28 @@ priv fn post(host: u64, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowH
 /// Sends every event that is due. Gives how many milliseconds the next one is away.
 fn run_due_steps<Msg>(mut k: DevTools, mut sh: ui.Window, mut w: ui.Scene<Msg>) -> u64
     needs { ui.WindowHost, ui.ProbeHost, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(p) = k.replay.take_playback() else { return SLEEP_MS }
+    defer { k.replay = .Playing(move p) }
     let posted = false
-    while k.next_step < k.steps.len() {
+    while p.next < p.steps.len() {
         let now = ui.ProbeHost.clock()
-        let due = k.start_ns + k.steps[k.next_step].at_ms * NS_PER_MS
+        let due = p.start_ns + p.steps[p.next].at_ms * NS_PER_MS
         if now < due { return if posted { 0 } else { (due - now) / NS_PER_MS } }
-        let side = k.steps[k.next_step].is_side_window
+        let side = p.steps[p.next].is_side_window
         // A window that an earlier step opened comes with the next turn.
         if side && posted { return 0 }
         if side && k.side_window is .None {
             k.report_error("there is no window beside the main one")
-            k.next_step += 1
+            p.advance_step()
             continue
         }
         let host = if side && k.side_window is .Some(o) { o.host } else { sh.host_handle() }
-        let act = k.steps[k.next_step].action
+        let act = p.steps[p.next].action
         let native: Option<ui.Native> = if side && k.side_window is .Some(o) { o.native.clone() } else { w.native() }
         // What an earlier step opened, and what is open, come with the next turn.
         if k.headless.is_on && posted && act is .PickMenuItem { .. } | .ChooseFile { .. } { return 0 }
         if k.is_blocked(act, native) {
-            k.next_step += 1
+            p.advance_step()
             continue
         }
         match act {
@@ -198,11 +268,9 @@ fn run_due_steps<Msg>(mut k: DevTools, mut sh: ui.Window, mut w: ui.Scene<Msg>) 
             }
             .Settle => {
                 if posted { return 0 }
-                if !can_finish_wait(mut k, now) { return 20 }
+                if !p.settle(mut k, now) { return 20 }
                 let n = k.parts.len()
                 if n > 0 && !k.is_settled { k.parts[n - 1].is_settled = false }
-                k.start_ns += now - k.settle_start_ns
-                k.settle_start_ns = 0
             }
             .Screenshot { name } => {
                 if posted { return 0 }
@@ -210,8 +278,8 @@ fn run_due_steps<Msg>(mut k: DevTools, mut sh: ui.Window, mut w: ui.Scene<Msg>) 
                 if k.pictures.is_on {
                     k.pictures.check_picture(sh, w.rect_of(k.picture_part), file, w.slab.v.look.dark)
                 } else if k.headless.is_on {
-                    capture_headless(mut k, host, file, w.slab.v.look.dark)
-                } else { capture_window(mut k, host, file) }
+                    p.delay_steps(capture_headless(mut k, host, file, w.slab.v.look.dark))
+                } else { p.delay_steps(capture_window(mut k, host, file)) }
             }
             .Mark { name } => {
                 if posted { return 0 }
@@ -239,16 +307,22 @@ fn run_due_steps<Msg>(mut k: DevTools, mut sh: ui.Window, mut w: ui.Scene<Msg>) 
                 posted = true
             }
         }
-        k.next_step += 1
+        p.advance_step()
     }
     if posted { 0 } else { SLEEP_MS }
 }
 
-fn DevTools.start_steps(mut k: DevTools, move steps: Vec<dev_tools.script.Step>, now_ns: u64) {
-    k.steps = move steps
-    k.next_step = 0
-    k.start_ns = now_ns
-    k.settle_start_ns = 0
+/// The first picture waits for the window. The next ones and drive requests start at once.
+@inline
+fn DevTools.start_picture(mut k: DevTools, name: str, clock: () -> u64) {
+    let start: Option<u64> = if k.replay is .Playing(_) { .Some(clock()) } else { .None }
+    k.start_steps(dev_tools.script.picture_steps(name), start)
+}
+
+fn DevTools.start_steps(mut k: DevTools, move steps: Vec<dev_tools.script.Step>, start: Option<u64>) {
+    k.replay = match start {
+        .None => .Queued(move steps)
+        .Some(start_ns) => .Playing(Playback { steps: move steps, start_ns })
+    }
     k.last_change_ns = 0
-    k.is_running = true
 }

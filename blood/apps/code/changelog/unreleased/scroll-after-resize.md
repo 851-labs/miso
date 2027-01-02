@@ -1,0 +1,1 @@
+- Enlarging a file preview while the scrollbar fades no longer leaves a gap past the end of the file.
