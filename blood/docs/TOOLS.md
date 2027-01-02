@@ -49,7 +49,11 @@ Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows
 
 To see the services a layer provides and the ones it needs itself, run `./b tree pkg/settings --effects NativeSettingsFiles`. You can also ask about a bundle with `./b tree text --effects WindowServices`.
 
-For a chain of layers, try `./b tree apps/text/server/project --effects MacFinder`. Under `Layer dependencies`, follow `MacFiles` through `NativeMacFiles` to `MacFilesCalls`. This lists each required workspace service once, with its possible implementations. Ask about one of those layers by name in its own folder to see its installation sites.
+For a chain of layers, try `./b tree apps/text/server/project --effects MacFinder`. Under `Layer dependencies`, follow `MacFiles` through `NativeMacFiles` to `MacFilesCalls`. A named query follows the requirements of each possible implementation, showing each service once. Asking for a layer by name limits the first step to that implementation.
+
+Each `provide` line marks the installation site. `[test]` means a test body, a file such as `settings_tests.blood`, a `tests` folder or a package under `pkg/testing`. `[source]` covers the rest, including simulations. The same layer can appear in both.
+
+For editor navigation, pass an absolute path inside the workspace or a path relative to `blood`. Add `--json` after `--effects` or its name, as in `./b tree pkg/settings --effects Settings.set --json`. Each entry in `nodes` has a kind, role, qualified name, path, one-based line, test flag, declared needs, provided services and installation sites. Paths are relative to `blood`. A service outside the index has an empty path and line zero. No match gives an empty list.
 
 For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` finds `MacProcessStarter` and shows where it is installed. The path limits which functions and layers are searched for requirements. Providers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
@@ -105,6 +109,8 @@ Live tests, `--tag`, `--update`, `./b style --shrink` and unrecognized Blood opt
 ```sh
 git config --local miso.testHost NAME
 ```
+
+Each run uses a private SSH connection for preparation, any upload and the command. The runner closes it when the command ends. If interrupted, the connection expires after ten idle seconds. When a private socket is unavailable the commands use separate connections.
 
 When it doesn’t answer within a few seconds or breaks off, a line says so and the run is here. When all its folders are busy, the run takes a free one on this Mac, or waits for the first on either. A run that needs the machine alone waits for the other Mac. Whatever stays in the worktree also stays on this Mac.
 
