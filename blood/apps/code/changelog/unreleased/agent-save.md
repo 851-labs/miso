@@ -1,0 +1,1 @@
+- In Settings → Agents, if Add or Save is refused, the form reopens with the name, command and environment you typed.
