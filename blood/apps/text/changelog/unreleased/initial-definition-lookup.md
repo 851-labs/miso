@@ -1,0 +1,1 @@
+- Go to Definition no longer misses definitions or uses when an ignored folder changes as a project opens.

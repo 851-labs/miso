@@ -191,23 +191,15 @@ priv layer ScansMeanwhile(move state: std.sync.Shared<std.sync.Mutex<ServerState
 test "the state isn’t locked while a file is read, and a change that comes meanwhile isn’t lost" {
     let shared = std.sync.Shared.new_mutex<ServerState>(ServerState.new("/p", 1))
     std.sync.Shared.with_mutex(shared) { mut r =>
-        r.is_reading = false
+        let _ = r.finish_initial_read(1)
         r.index.set_file(
             miso_text.server.definitions.symbols.read_symbols("a.blood", "namespace a\nfn bb() {}")
         )
         r.index.set_text("main.blood", 1, "namespace m\nfn f() {}")
     }
-    let asked = miso_text.protocol.definitions.Request {
-        request_id: .new(1), body: .FindDefinition(
-            miso_text.protocol.definitions.TextOffset { path: "other.blood", offset: 23 }
-        )
-    }
+    let asked = DefinitionRequest { request_id: .new(1), at: .{ path: "other.blood", offset: 23 } }
     let newer = FileStat { inode: 1, size: 9, modified: 9 }
-    let find = miso_text.protocol.definitions.Request {
-        request_id: .new(2), body: .FindDefinition(
-            miso_text.protocol.definitions.TextOffset { path: "a.blood", offset: 2 }
-        )
-    }
+    let find = DefinitionRequest { request_id: .new(2), at: .{ path: "a.blood", offset: 2 } }
     provide { std.sys.MemFs } {
         put("/p/a.blood", "namespace a\nfn bb() {}")
         put("/p/other.blood", "namespace m\nfn f() { a.bb() }")
@@ -299,20 +291,45 @@ priv layer Counted: worker.Wake, Rings {
     }
 }
 
+@tag("live") test "a change in an ignored folder cannot finish the first read of a project" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("miso-names")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let runner = git.GitProgram.new([])
+        let _ = runner.change(root, ["init", "-q"], timeout_ns: 10_000_000_000)?
+        put("$root/.gitignore", "out/\n")
+        put("$root/out/a.rs", "fn one() {}")
+        put("$root/a.rs", "fn one() {}")
+        put("$root/b.rs", "fn two() { one() }")
+        let room = std.sync.Mutex.new(ServerState.new(root, 1))
+        let build = ScanTask { generation: 1, changes: .Some(.Folders(["$root/out"])) }
+        let request = DefinitionRequest { request_id: .new(1), at: .{ path: "b.rs", offset: 11 } }
+        assert find_definition(room, request, 1) is .None
+        let (_, early) = scan_project(room, build, runner)
+        let (_, waiting) = scan_project(room, ScanTask { generation: 1 }, runner)
+        let answer = find_definition(room, request, 1)
+        let _ = std.sync.Mutex.into_inner(move room)
+        assert early.is_empty() && waiting == [request]
+        assert answer is .Some(.Definition(a)) && a.locations.len() == 1 && a.locations[0].path == "a.rs"
+    }
+}
+
 /// How many files have names, whether the reading was whole, and what the references to `one` say.
 priv fn scan_and_report(
     state: std.sync.Mutex<ServerState>
 ) -> (Vec<str>, bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let is_whole = scan_project(state, ScanTask { generation: 1 }, git.GitProgram.new([]))
+    let (is_whole, _) = scan_project(state, ScanTask { generation: 1 }, git.GitProgram.new([]))
     let definition = miso_text.protocol.definitions.Location {
         path: "b.rs", span: miso_text.protocol.definitions.Span {
             line: 0, start: 3, end: 6
         }, kind: .Function, text: ""
     }
-    let request = miso_text.protocol.definitions.Request {
-        request_id: .new(1), body: .FindReferences { word: "one", definition }
+    let asked = state.with { mut r =>
+        r.request_references(ReferenceRequest { request_id: .new(1), word: "one", definition })
+        r.take_reference_search()
     }
-    state.with { mut r => r.latest_search_id = request.request_id }
+    let request = asked ?? return ([], false, "waiting")
     let said = match find_references(state, request) {
         .Some(.References { locations: places, omission: missing }) => {
             let rest = match missing { .Nothing => "all", .More => "more", .Unreadable => "unread" }
@@ -331,7 +348,6 @@ priv fn scan_and_report(
         put("$top/sub/a.rs", "fn two() { one() }")
         put("$top/sub/c.rs", "fn three() {}")
         let room = std.sync.Mutex.new(ServerState.new(top, 1))
-        room.with { mut r => r.is_reading = false }
         let all: Vec<str> = ["b.rs", "sub/a.rs", "sub/c.rs"]
         let before = scan_and_report(room)
         set_mode("$top/sub", "000")
@@ -378,29 +394,30 @@ test "what couldn't be read is tried again after a while, but not forever" {
     assert is_again && is_planned && !is_open
 }
 
-test "a request for references waits until the project has been read" {
+test "only the newest request for references runs after the first scan" {
     let r = ServerState.new("/p", 1)
     let home = miso_text.protocol.definitions.Location {
         path: "b.rs", span: miso_text.protocol.definitions.Span {
             line: 0, start: 3, end: 6
         }, kind: .Function, text: ""
     }
-    let asked = miso_text.protocol.definitions.Request {
-        request_id: .new(1), body: .FindReferences { word: "one", definition: home.clone() }
-    }
-    r.latest_search_id = asked.request_id
-    assert !r.must_wait(asked, miso_text.protocol.definitions.Location { kind: .Local, ..home.clone() })
-        && r.pending_search is .None
-    assert r.must_wait(asked, home) && r.pending_search is .Some(a) && a.request_id == asked.request_id
-    // A newer request isn't replaced by the one that waited.
-    let newer = miso_text.protocol.definitions.Request {
-        request_id: .new(2), body: .FindReferences { word: "two", definition: home.clone() }
-    }
-    r.latest_search_id = newer.request_id
-    r.pending_search = .Some(newer.clone())
-    assert r.must_wait(asked, home) && r.pending_search is .Some(a) && a.request_id == newer.request_id
-    r.is_reading = false
-    assert !r.must_wait(newer, home)
+    let local = miso_text.protocol.definitions.Location { kind: .Local, ..home.clone() }
+    r.request_references(ReferenceRequest { request_id: .new(1), word: "a", definition: local })
+    assert r.take_reference_search() is .Some(a) && a.request_id == .new(1)
+    r.request_references(ReferenceRequest { request_id: .new(2), word: "one", definition: home.clone() })
+    assert r.take_reference_search() is .None
+    r.request_references(ReferenceRequest { request_id: .new(3), word: "two", definition: home.clone() })
+    assert r.take_reference_search() is .None
+    assert r.finish_initial_read(1).is_empty()
+    let .Some(asked) = r.take_reference_search() else { assert false; return }
+    assert asked.request_id == .new(3) && asked.word == "two"
+    assert r.take_reference_search() is .None
+    assert r.references_in(asked, "b.rs", "fn two() {}") is .Some(_)
+    r.request_references(ReferenceRequest { request_id: .new(4), word: "one", definition: home })
+    assert r.references_in(asked, "c.rs", "fn f() { two() }") is .None
+    r.open_project("/q")
+    let _ = r.finish_initial_read(2)
+    assert r.take_reference_search() is .None
 }
 @tag("live") test "references asked for right after opening are all there" {
     provide {
