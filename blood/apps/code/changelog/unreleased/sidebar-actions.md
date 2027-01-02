@@ -1,0 +1,1 @@
+- The sidebar ignores late clicks on actions that are no longer available for a chat.
