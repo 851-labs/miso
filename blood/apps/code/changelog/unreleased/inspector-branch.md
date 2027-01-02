@@ -1,0 +1,1 @@
+- The inspector no longer loses the branch of a chat when you switch chats while it still looks up the branch of the one before.
