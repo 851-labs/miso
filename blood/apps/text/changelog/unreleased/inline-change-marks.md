@@ -1,0 +1,1 @@
+- In a diff, changed words with one character between them, such as `old.width`, are marked as one.
