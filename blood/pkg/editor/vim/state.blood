@@ -77,37 +77,50 @@ fn KeyResult.refuse(mut s: KeyResult, keys: str) {
 @derive(Copy, Eq) enum PendingKey {
     None, Register, G, Z, Find { forward: bool, till: bool }, Letter, Mark, Jump { exact: bool }
     Object { around: bool }
-    Record, Play, Bracket { forward: bool }, Typed
+    Record, Play, Bracket { forward: bool }
     /// `ZZ` and `ZQ`.
     Leave
-    /// What `ds` and `cs` take away, and what comes around a text.
-    Unwrap { changes: bool }, Around
 }
 @derive(Copy, Eq, Show) enum Operator {
-    None, Delete, Change, Yank, Right, Left, Reindent, Upper, Lower, Toggle, Comment, Surround
+    Delete, Change, Yank, Right, Left, Reindent, Upper, Lower, Toggle, Comment, Surround { apart: bool }
+}
+@derive(Copy) struct PendingMotion {
+    op: Operator
+    before: u64
+    /// `v`, `V` or Control-V between the operator and its motion.
+    force: Option<Mode> = .None
+    next: PendingKey = .None
+}
+enum PendingAction {
+    Key(PendingKey), Motion(PendingMotion)
+    /// `ds` takes the surroundings away and `cs` asks for new ones.
+    Unwrap { changes: bool }, Around(SurroundTargets), Tag(SurroundTargets)
 }
 /// The keys of a command that isn't whole yet.
 struct Pending {
-    /// The number that is being typed, and the one before the operator.
+    action: PendingAction = .Key(.None)
     count: u64 = 0
-    before: u64 = 0
     register: u32 = 0
-    operator: Operator = .None
-    /// `v`, `V` or Control-V between an operator and its motion.
-    force: Option<Mode> = .None
-    next_key: PendingKey = .None
-    /// What `ys` and `cs` go around, and the tag that is being typed for it.
-    surroundings: Vec<Surrounding> = []
-    tag: Option<str> = .None
-    /// What comes around gets lines of its own, as after `yS`.
-    apart: bool = false
-    /// These are the lines of a block, which has one caret.
-    as_one: bool = false
+    tag: str = ""
     shown: str = ""
 }
+fn Pending.start_operator(mut p: Pending, op: Operator) {
+    p.action = .Motion(PendingMotion { op, before: std.mem.replace(mut p.count, 0) })
+}
+fn Pending.wait_for(mut p: Pending, next: PendingKey) {
+    if p.action is .Motion(m) { p.action = .Motion(PendingMotion { next, ..m }) } else { p.action = .Key(next) }
+}
+fn Pending.operator(p: Pending) -> Option<Operator> {
+    if p.action is .Motion(m) { .Some(m.op) } else { .None }
+}
+fn Pending.await_surround(mut p: Pending, move action: PendingAction) {
+    p.count = p.times() ?? 0
+    p.action = move action
+}
 fn Pending.times(p: Pending) -> Option<u64> {
-    if p.count == 0 && p.before == 0 { return .None }
-    .Some(std.num.min(std.num.max(p.count, 1) * std.num.max(p.before, 1), MAX_COUNT))
+    let before = if p.action is .Motion(m) { m.before } else { 0 }
+    if p.count == 0 && before == 0 { return .None }
+    .Some(std.num.min(std.num.max(p.count, 1) * std.num.max(before, 1), MAX_COUNT))
 }
 fn Pending.n(p: Pending) -> u64 { p.times() ?? 1 }
 const MAX_COUNT: u64 = 1_000_000
@@ -133,10 +146,6 @@ pub struct State {
     priv register: u32 = 0
     /// The period is at work, so what it does isn't remembered again.
     priv is_dot_repeat: bool = false
-    /// The next key comes from a macro, a period or a count.
-    priv is_next_played: bool = false
-    /// So does this one.
-    priv is_played: bool = false
     /// What the command was about, for the period.
     priv repeat_selection: Option<SelectionSize> = .None
     /// Many carets type for a block, and only the first one stays: the place where it was.
@@ -162,39 +171,34 @@ pub struct State {
     priv change_index: u64 = 0
     /// What `gv` selects again.
     priv last_visual: Option<(Mode, Cursor)> = .None
-    /// What `/`, `?` or `:` opened.
-    priv command_line: Option<CommandLine> = .None
-    /// `:s` with a `c` asks about each match.
-    priv substitute_prompt: Option<ConfirmSubstitute> = .None
+    priv command_line: CommandLine = CommandLine {}
 }
 pub fn State.new() -> State { State {} }
 
 /// The next key of a macro, a period or a count. The owner presses them until there are none.
-fn State.next(mut s: State) -> Option<Key> {
-    let .Some(key) = s.queue.try_pop() else { return .None }
-    s.is_next_played = true
-    .Some(key)
+fn State.next(mut s: State) -> Option<KeyPress> {
+    let key = s.queue.try_pop() ?? return .None
+    .Some(.Played(key))
 }
 /// No command has begun, so what comes next is undone apart.
 fn State.is_done(s: State) -> bool {
-    s.queue.is_empty() && !s.mode.types() && !s.is_insert_normal && s.substitute_prompt is .None
+    s.queue.is_empty() && !s.mode.types() && !s.is_insert_normal && !(s.command_line.prompt is .Confirm(_))
 }
 /// Whether this key takes what is on the clipboard, so that it has to be read before.
 fn State.needs_clipboard(s: State, key: Key) -> bool {
     let .Char(c) = key else { return false }
     let names = c == '+' || c == '*'
-    if s.command_line is .Some(l) { return names && l.waits_register }
+    if s.has_command_line() { return names && s.command_line.waits_register }
     if s.mode.types() { return names && s.waits_register }
-    if s.pending.next_key == .Play { return names }
-    let puts = s.pending.next_key == .None || s.pending.next_key is .G | .Bracket { .. }
-    puts && (c == 'p' || c == 'P') && s.pending.operator == .None && (
-        s.pending.register == '+' || s.pending.register == '*'
-    )
+    let .Key(next) = s.pending.action else { return false }
+    if next == .Play { return names }
+    let puts = next is .None | .G | .Bracket { .. }
+    puts && (c == 'p' || c == 'P') && (s.pending.register == '+' || s.pending.register == '*')
 }
 /// The keys of a command that isn't whole yet, for the status bar.
 fn State.pending(s: State) -> str { s.pending.shown.clone() }
 /// Whether an operator or a letter is still to come.
-fn State.is_waiting(s: State) -> bool { s.pending.operator != .None || s.pending.next_key != .None }
+fn State.is_waiting(s: State) -> bool { !(s.pending.action is .Key(.None)) }
 /// Stops a macro, after something went wrong in it.
 fn State.stop_macro(mut s: State) { s.queue.clear() }
 fn State.queue_keys(mut s: State, keys: Vec<Key>) {
@@ -261,8 +265,7 @@ fn State.fit(s: State, b: text.Buffer, at: u64) -> u64 {
 /// selection starts, as an editor has them.
 fn State.set_carets(mut s: State, b: text.Buffer, carets: Vec<text.Caret>, main: u64) {
     let selects = carets.any({ c => !c.is_empty() })
-    s.command_line = .None
-    s.substitute_prompt = .None
+    s.command_line = CommandLine {}
     if !s.mode.types() {
         s.pending = Pending {}
         s.command_keys.clear()

@@ -1,9 +1,10 @@
 /// The line that `/`, `?` and `:` open under the text, and what was typed there before.
 namespace editor.vim
 
+/// A line opened by `/`, `?` or `:`, or a question from `:s` with a `c`.
+enum Prompt { Closed, Line(u32), Confirm(ConfirmSubstitute) }
 struct CommandLine {
-    /// The key that opened it.
-    kind: u32
+    prompt: Prompt = .Closed
     text: str = ""
     /// The caret, as a byte of `text`.
     offset: u64 = 0
@@ -12,7 +13,9 @@ struct CommandLine {
     priv typed_text: str = ""
     priv waits_register: bool = false
 }
-fn CommandLine.is_search(l: CommandLine) -> bool { l.kind != ':' }
+fn CommandLine.search_sign(l: CommandLine) -> Option<u32> {
+    if l.prompt is .Line(k) && k != ':' { .Some(k) } else { .None }
+}
 priv fn CommandLine.put(mut l: CommandLine, words: str) {
     l.text = "${l.text[0..l.offset]}$words${l.text[l.offset..l.text.len()]}"
     l.offset += words.len()
@@ -23,49 +26,52 @@ priv fn CommandLine.cut(mut l: CommandLine, lo: u64, hi: u64) {
 }
 priv const MAX_VISIBLE_CHARS: u64 = 60
 /// As the row under the text shows it, with the caret.
-fn CommandLine.shown(l: CommandLine) -> str {
+fn CommandLine.shown(l: CommandLine, kind: u32) -> str {
     // The part around the caret, if it is long: a row that is too narrow would show nothing.
     let from = l.text.floor_char_boundary(l.offset.saturating_sub(MAX_VISIBLE_CHARS))
     let to = l.text.floor_char_boundary(std.num.min(l.offset + MAX_VISIBLE_CHARS / 2, l.text.len()))
     let lead = if from > 0 { "…" } else { "" }
     let words = "$lead${l.text[from..l.offset]}▏${l.text[l.offset..to]}"
-    "${std.text.from_scalar(l.kind)}${words.replace("\n", "↩").replace("\t", "⇥")}"
+    "${std.text.from_scalar(kind)}${words.replace("\n", "↩").replace("\t", "⇥")}"
 }
 
 fn State.open_command_line(mut s: State, kind: u32, words: str) {
-    s.command_line = .Some(CommandLine { kind, text: words.clone(), offset: words.len() })
+    s.command_line = CommandLine { prompt: .Line(kind), text: words.clone(), offset: words.len() }
 }
-fn State.has_command_line(s: State) -> bool { s.command_line is .Some(_) }
+fn State.has_command_line(s: State) -> bool { s.command_line.prompt is .Line(_) }
 /// Puts text into the line that is open, as pasting does. It is one line, whatever comes.
 fn State.paste_into_command_line(mut s: State, words: str) {
-    let .Some(l) = std.mem.take(mut s.command_line) else { return }
     let all = words.lines()
-    if !all.is_empty() { l.put(all[0]) }
-    s.command_line = .Some(move l)
+    if !all.is_empty() { s.command_line.put(all[0]) }
 }
 
 fn State.press_command_line(
     mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key, mut step: KeyResult
 ) {
     if !s.is_repeating_insert { s.command_keys.push(key) }
-    let .Some(l) = std.mem.take(mut s.command_line) else { return }
-    if std.mem.replace(mut l.waits_register, false) {
-        if key == .Ctrl('w') { l.put(word_under(b, s.cursors[s.main].offset) ?? "") } else {
-            if key is .Char(c) && m.get(c) is .Some(r) { l.put(r.text().trim_end().replace("\n", " ")) }
+    if std.mem.replace(mut s.command_line.waits_register, false) {
+        if key == .Ctrl('w') {
+            s.command_line.put(word_under(b, s.cursors[s.main].offset) ?? "")
+        } else if key is .Char(c) && m.get(c) is .Some(r) {
+            s.command_line.put(r.text().trim_end().replace("\n", " "))
         }
-        s.command_line = .Some(move l)
         return
     }
     match key {
         .Enter | .Ctrl('m') | .Ctrl('j') => {
+            let l = std.mem.replace(mut s.command_line, CommandLine {})
             m.add_to_history(l)
-            if l.is_search() { return s.search(b, ctx, mut m, l, mut step) }
+            if l.search_sign() is .Some(sign) { return s.search(b, ctx, mut m, l.text, sign, mut step) }
             return s.command(b, ctx, mut m, l.text, mut step)
         }
-        .Escape | .Ctrl('c') | .Ctrl('[') => return s.close_command_line()
+        .Escape | .Ctrl('c') | .Ctrl('[') => s.close_command_line()
+        .Backspace | .Ctrl('h') if s.command_line.text.is_empty() => s.close_command_line()
+        _ => s.command_line.edit(m, key)
+    }
+}
+priv fn CommandLine.edit(mut l: CommandLine, m: Globals, key: Key) {
+    match key {
         .Backspace | .Ctrl('h') => {
-            // Nothing left to erase closes it.
-            if l.text.is_empty() { return s.close_command_line() }
             if l.offset > 0 { l.cut(before(l.text, l.offset), l.offset) }
         }
         .Delete => if l.offset < l.text.len() { l.cut(l.offset, after(l.text, l.offset)) }
@@ -90,16 +96,16 @@ fn State.press_command_line(
         .Tab => l.put("\t")
         _ => {}
     }
-    s.command_line = .Some(move l)
 }
 priv fn State.close_command_line(mut s: State) {
+    s.command_line = CommandLine {}
     s.pending = Pending {}
     s.command_keys.clear()
 }
 
 /// Shows an older line, or a newer one, that starts with what was typed.
 priv fn CommandLine.look_back(mut l: CommandLine, m: Globals, older: bool) {
-    let all: view Vec<str> = if l.is_search() { m.searches } else { m.commands }
+    let all: view Vec<str> = if l.search_sign() is .Some(_) { m.searches } else { m.commands }
     if l.history_index is .None { l.typed_text = l.text.clone() }
     let at = l.history_index ?? all.len()
     loop {
@@ -121,9 +127,10 @@ priv fn CommandLine.look_back(mut l: CommandLine, m: Globals, older: bool) {
 priv const MAX_HISTORY: u64 = 100
 priv fn Globals.add_to_history(mut m: Globals, l: CommandLine) {
     if l.text.is_empty() { return }
-    let all = if l.is_search() { std.mem.take(mut m.searches) } else { std.mem.take(mut m.commands) }
+    let search = l.search_sign() is .Some(_)
+    let all = if search { std.mem.take(mut m.searches) } else { std.mem.take(mut m.commands) }
     let next = [x.clone() for x in all if x != l.text]
     next.push(l.text.clone())
     if next.len() > MAX_HISTORY { next.drop_front(next.len() - MAX_HISTORY) }
-    if l.is_search() { m.searches = move next } else { m.commands = move next }
+    if search { m.searches = move next } else { m.commands = move next }
 }
