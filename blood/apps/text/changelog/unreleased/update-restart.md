@@ -1,0 +1,1 @@
+- After you cancel “Update Now”, closing the window with Command-W or Vim’s `:qa` no longer opens the app again.
