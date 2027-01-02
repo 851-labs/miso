@@ -21,20 +21,39 @@ Usage: sh scripts/tool.sh measure [runs]
 
 The default is two clean builds and three runs per edit. --incremental skips the clean builds.
 --kit profiles seven design edits in Pixelbook. --code profiles transcript, service and protocol edits.
+Use --case NAME and optionally --target NAME to isolate a profiled edit and command.
+Example: sh scripts/tool.sh measure --code --case "signal capacity" --target "server dev" 1 --json
+--json prints a single report with samples in run order. --list shows the available cases and targets.
 --warm measures common ./b commands. --check-push measures types, style and one file of tests.
 --save-baseline saves the results under build/measure. --compare fails on a slower median
 when the increase is over both 30% and 25 ms. Use the same number of runs and MISO_IN_PLACE setting.
 """
 
-@derive(Eq, Copy) enum Mode { Builds, Incremental, Kit, Code, Warm, CheckPush }
+@derive(Eq, Copy, Show) enum Mode { Builds, Incremental, Kit, Code, Warm, CheckPush }
 @derive(Eq, Copy) enum Baseline { None, Save, Compare }
-@derive(Copy) struct Options { mode: Mode = .Builds, runs: u64 = 3, baseline: Baseline = .None }
+struct Options {
+    mode: Mode = .Builds, runs: u64 = 3, baseline: Baseline = .None
+    edit: str = "", target: str = "", json: bool = false, list: bool = false
+    toolchain: str = "", architecture: str = ""
+}
 
 fn options(words: [str]) -> Option<Options> {
     let o = Options {}
     let counted = false
-    for word in words {
+    let i = 0
+    while i < words.len() {
+        let word = words[i]
+        i += 1
         match word {
+            "--case" | "--target" => {
+                if i == words.len() || words[i].is_empty() { return .None }
+                if word == "--case" && o.edit.is_empty() { o.edit = words[i].clone() }
+                else if word == "--target" && o.target.is_empty() { o.target = words[i].clone() }
+                else { return .None }
+                i += 1
+            }
+            "--json" => o.json = true
+            "--list" => o.list = true
             "--incremental" | "--kit" | "--code" | "--warm" | "--check-push" => {
                 if o.mode != .Builds { return .None }
                 o.mode = match word {
@@ -54,10 +73,16 @@ fn options(words: [str]) -> Option<Options> {
             }
         }
     }
-    if o.baseline != .None && o.mode == .Builds { return .None }
+    if (o.baseline != .None || o.json) && o.mode == .Builds { return .None }
+    if o.list && (o.json || o.baseline != .None) { return .None }
+    if o.list || !o.edit.is_empty() || !o.target.is_empty() {
+        if o.mode is .Builds | .Incremental | .Warm | .CheckPush { return .None }
+        if o.edit.is_empty() && !o.target.is_empty() { return .None }
+        if o.selected_edits().is_empty() { return .None }
+    }
     // The edit number must fit the four digits reserved in each decimal or RGB literal.
     if o.mode is .Builds | .Incremental | .Kit | .Code {
-        if o.runs > 9999 / incremental_commands(o.mode).len() { return .None }
+        if o.runs > 9999 / o.incremental_commands().len() { return .None }
     }
     .Some(o)
 }
@@ -82,12 +107,23 @@ pub fn main() -> u8 {
         let words = tools.common.args()
         if words.any({ w => w is "--help" | "-h" }) { std.sys.Stdio.eprintln(HELP); return 0 }
         let o = options(words) ?? { std.sys.Stdio.eprintln(HELP); return 2 }
+        if o.list {
+            for e in o.selected_edits() {
+                let targets = [c.name.clone() for c in e.commands(o.target)]
+                if (try print_line("${e.name}   ${std.text.join(targets, ", ")}")) is .Err(_) { return 1 }
+            }
+            return 0
+        }
         let result = try {
+            let workspace = tools.common.read_text("${tools.common.root()}/workspace.blood") ?? ""
+            o.toolchain = (workspace.split("toolchain: \"").get_cloned(1) ?? "").split("\"")[0].clone()
+            if o.toolchain.is_empty() { fail MeasureError { reason: "Missing workspace toolchain" } }
+            o.architecture = words_of("uname", ["-m"])?
             let load = words_of("sysctl", ["-n", "vm.loadavg"])?.split(" ").get_cloned(1) ?? ""
             let whole = ((std.num.parse_f64(load) ?? 0.0) + 0.5).to_u64()
             let cores = words_of("sysctl", ["-n", "hw.ncpu"])?
             let machine = "load average $whole on $cores cores"
-            print_line(machine)?
+            if !o.json { print_line(machine)? }
             if o.mode is .Warm | .CheckPush {
                 let here = !(std.sys.Env.var("MISO_IN_PLACE") ?? "").is_empty()
                 measure_warm_commands(tools.common.root(), here, o, machine)?
@@ -169,7 +205,7 @@ fn unchanged_build() -> Command { Command { name: "Build, nothing changed", word
 
 priv fn Copy.incremental(c: Copy, o: Options, mut timings: Measurements)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MeasureError } {
-    let edits = build_edits(o.mode)
+    let edits = o.selected_edits()
     // Fail before a long build if any of the sample lines has changed.
     for edit in edits { let _ = edit.change(c.source(edit)?, 1)? }
     if o.mode is .Builds | .Incremental {
@@ -182,12 +218,13 @@ priv fn Copy.incremental(c: Copy, o: Options, mut timings: Measurements)
     for edit in edits {
         let path = "${c.code}/${edit.file}"
         let source = c.source(edit)?
-        let commands = edit.commands()
-        if edit.profile { print_line("Warming up for ${edit.name} in ${edit.file}")? }
+        let commands = edit.commands(o.target)
+        if edit.profile && !o.json { print_line("Warming up for ${edit.name} in ${edit.file}")? }
         for command in commands { let _ = c.blood(command.words)? }
         for command in commands {
             let times: Vec<u64> = []
             let profiles = Profiles {}
+            let before: Option<[u8; 32]> = if edit.profile { c.output_hash(command)? } else { .None }
             for _ in 0..o.runs {
                 number += 1
                 let changed = edit.change(source, number)?
@@ -197,12 +234,27 @@ priv fn Copy.incremental(c: Copy, o: Options, mut timings: Measurements)
                 times.push(std.sys.Clock.now() - began)
                 if edit.profile { profiles.add(stderr)? }
             }
-            timings.record(edit.identity(command), move times)?
-            if edit.profile { print_line("  ${profiles.summary()}")? }
+            if before is .Some(_) && before == c.output_hash(command)? {
+                fail MeasureError { reason: "${edit.name} left the ${command.name} binary unchanged" }
+            }
+            timings.record(edit.identity(command), move times, profiles.samples)?
+            if edit.profile && !o.json { print_line("  ${profiles.summary()}")? }
         }
         // The next warm-up must see the original sources.
         std.sys.write_text(path, source) catch { e => fail MeasureError { reason: "$e" } }
+        if c.source(edit)? != source { fail MeasureError { reason: "Failed to restore ${edit.file}" } }
     }
+}
+
+/// Compare against the warm build outside the timed section. A check produces no binary.
+fn Copy.output_hash(c: Copy, command: Command) -> Option<[u8; 32]> needs { std.sys.Fs } fails { MeasureError } {
+    if command.words[0] == "check" { return .None }
+    let bad = MeasureError { reason: "Missing output of ${command.name}" }
+    let at = command.words.find_index { word => word == "-o" } ?? fail bad
+    let name = command.words.get_cloned(at + 1) ?? fail bad
+    let bytes = std.sys.Fs.read("${c.code}/$name") ?? fail bad
+    if bytes.is_empty() { fail bad }
+    .Some(std.crypto.sha256(bytes))
 }
 
 priv fn Copy.source(c: Copy, edit: Edit) -> str needs { std.sys.Fs } fails { MeasureError } {

@@ -348,6 +348,8 @@ Use one of these suites to see where Blood spends time after a change. Each warm
 ```sh
 sh scripts/tool.sh measure --kit 1
 sh scripts/tool.sh measure --code 1
+sh scripts/tool.sh measure --code --list
+sh scripts/tool.sh measure --code --case "signal capacity" --target "server dev" 3 --json
 ```
 
 | Suite | What changes | What runs |
@@ -357,7 +359,9 @@ sh scripts/tool.sh measure --code 1
 
 One run helps identify expensive edits. Use three or more runs with `--save-baseline` before a change and `--compare` afterwards to compare medians. These suites use `build/measure/kit.json` and `build/measure/code.json` separately. Profiling adds overhead. Compare only within a suite.
 
-Below each time are medians from Blood's `--self-profile-json` output. Peak RSS measures the compiler process. The compiler reports how many items it rechecked and, for builds, how it prepared the program for linking. A `delta` reuses the previous plan with changes. A `full` pass considers the entire selection and gives a reason when available. Dirty units count work in that pass. Close reads count logical queries during a full pass. Neither count tells you how many object files were compiled. The tool omits unavailable counters and prints each distinct route it saw. Only elapsed times enter the saved comparison.
+Below each time are medians from Blood's `--self-profile-json` output. Peak RSS measures the compiler process. The compiler reports how many items it rechecked and, for builds, how it prepared the program for linking. A `delta` reuses the previous plan with changes. A `full` pass considers the entire selection and gives a reason when available. Dirty units count work in that pass. Close reads count logical queries during a full pass. Neither count tells you how many object files were compiled. The tool omits unavailable counters and prints each distinct route it saw. Compiled objects come from the emit stage when available.
+
+Use the exact case and target names from `--list`. Omit `--target` for every command in the case. Each selection gets a separate baseline. `--json` writes a single report to standard output. The times and compiler profiles are in run order, so `times_ns[i]` belongs to `profiles[i]`. A missing counter differs from a measured zero. Comparisons require the same suite, target, edit, arguments, run count, architecture and Blood version. Only elapsed times enter the slowdown check. Source restoration and checks for changed binary output run outside the timer.
 
 ### Why a constant can cost a full pass
 
