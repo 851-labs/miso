@@ -1,0 +1,167 @@
+/// What the panel says of a chat. A list with nothing in it has no section.
+namespace miso_code.client.info
+
+/// What the window knows of the chat that shows.
+pub struct ChatInfoInput {
+    pub chat: view miso_code.protocol.chats.Chat
+    /// Nothing until the server has sent it.
+    pub conversation: Option<view miso_code.protocol.chats.Conversation>
+    pub harness_title: str
+    /// Empty if nobody knows it.
+    pub harness_version: str = ""
+    pub model_title: str
+    pub icons: icons.files.IconSet = .Pierre
+    /// In seconds since 1970.
+    pub time: u64
+}
+
+@derive(Copy, Eq, Show) pub enum Section {
+    Environment, Context, TodoList, BackgroundTasks, Changes, Outputs, McpServers
+}
+fn Section.title(s: Section) -> str {
+    match s {
+        .Environment => "Environment", .Context => "Context", .TodoList => "To-Do List"
+        .BackgroundTasks => "Background Tasks", .Changes => "Changes", .Outputs => "Outputs", .McpServers => "MCP Servers"
+    }
+}
+
+/// A name and its value.
+@derive(Eq) struct EnvironmentRow {
+    title: str, value: str
+    /// The folder that a click shows in the Finder, or empty.
+    folder: str = ""
+}
+/// A file that the agent gave the person.
+@derive(Eq) struct OutputFile { path: str, name: str, is_missing: bool = false }
+/// A file with the lines that all turns added to it and removed. An image has none.
+@derive(Eq) struct ChangedFile { path: str, added_lines: u64 = 0, removed_lines: u64 = 0 }
+
+/// What comes from the conversation, which can be long, so it is only read again when that is another one.
+struct ConversationContents {
+    /// Nothing once all of it is done.
+    todo_items: Vec<miso_code.protocol.chats.TodoItem> = []
+    /// The newest first.
+    outputs: Vec<OutputFile> = []
+    /// The last changed first.
+    changes: Vec<ChangedFile> = []
+}
+
+fn environment_rows(
+    input: ChatInfoInput, branches: Option<view miso_code.protocol.chats.ProjectBranches>
+) -> Vec<EnvironmentRow> {
+    let chat = input.chat
+    let project = chat.project_folder()
+    let rows: Vec<EnvironmentRow> = [
+        EnvironmentRow { title: "Host", value: "This Mac" }
+        EnvironmentRow { title: "Project", value: fs.paths.file_name(project), folder: project }
+    ]
+    if !chat.project.is_empty() {
+        rows.push(EnvironmentRow {
+            title: "Worktree", value: fs.paths.file_name(chat.folder), folder: chat.folder.clone()
+        })
+    }
+    if branches is .Some(known) && known.folder == chat.folder && !known.current.is_empty() {
+        rows.push(EnvironmentRow {
+            title: if known.is_detached { "Commit" } else { "Branch" }, value: known.current.clone()
+        })
+    }
+    let version = if input.harness_version.is_empty() { "" } else { " ${input.harness_version}" }
+    rows.push(EnvironmentRow { title: "Harness", value: "${input.harness_title}$version" })
+    rows.push(EnvironmentRow { title: "Model", value: input.model_title.clone() })
+    if !chat.effort.is_empty() {
+        rows.push(EnvironmentRow { title: "Effort", value: miso_code.protocol.chats.effort_title(chat.effort) })
+    }
+    rows
+}
+
+fn conversation_contents(c: miso_code.protocol.chats.Conversation) -> ConversationContents {
+    ConversationContents { todo_items: open_todo_items(c), outputs: output_files(c), changes: changed_files(c) }
+}
+/// The list of the last turn, while something in it is left to do.
+priv fn open_todo_items(
+    c: miso_code.protocol.chats.Conversation
+) -> Vec<miso_code.protocol.chats.TodoItem> {
+    let start = c.turn_start() ?? return []
+    for i in start..c.entries.len() {
+        let .TodoList(list) = c.entries[i].block else { continue }
+        if list.is_done() { return [] }
+        let items = list.items.clone()
+        // Nobody is at it once the turn has ended.
+        if !(c.phase is .Working) { for item in mut items { if item.state is .InProgress { item.state = .Pending } } }
+        return items
+    }
+    []
+}
+/// The item that its agent is at, or else the first one that is still to do.
+fn next_todo_item(items: Vec<miso_code.protocol.chats.TodoItem>) -> u64 {
+    items.find_index({ item => item.state is .InProgress }) ?? items.find_index({ item => item.state is .Pending }) ?? 0
+}
+/// What it sent, and the images in its answers. One that it gave again is there once.
+priv fn output_files(c: miso_code.protocol.chats.Conversation) -> Vec<OutputFile> {
+    let out: Vec<OutputFile> = []
+    let seen = std.BTreeSet.new<str>()
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        let entry: view miso_code.protocol.chats.Entry = c.entries[i]
+        match entry.block {
+            .Call(call) => if call.kind is .SentFiles(sent) {
+                for f in sent.files {
+                    if !seen.insert(f.path.clone()) { continue }
+                    out.push(OutputFile {
+                        path: f.path.clone(), name: fs.paths.file_name(f.path), is_missing: f.is_missing
+                    })
+                }
+            }
+            .Reply(_) => for f in entry.files {
+                if f.path.is_empty() || !seen.insert(f.path.clone()) { continue }
+                out.push(OutputFile { path: f.path.clone(), name: fs.paths.file_name(f.path) })
+            }
+            .Prompt(_) | .Status(_) | .Compaction(_) | .Steer(_) | .Question(_) | .Thought(_) | .TodoList(_) => {}
+        }
+    }
+    out
+}
+/// A file that several turns changed has the lines of all of them. What was undone isn't in it.
+priv fn changed_files(c: miso_code.protocol.chats.Conversation) -> Vec<ChangedFile> {
+    let out: Vec<ChangedFile> = []
+    let places = std.BTreeMap.new<str, u64>()
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        let .Some(record) = c.entries[i].turn else { continue }
+        let .Some(changes) = record.changes else { continue }
+        for f in changes.files {
+            if f.is_undone { continue }
+            let at = places.get_cloned(f.path) ?? {
+                out.push(ChangedFile { path: f.path.clone() })
+                out.len() - 1
+            }
+            places.insert(f.path.clone(), at)
+            // Earlier turns know it by the name that it had then.
+            if !f.old_path.is_empty() { places.insert(f.old_path.clone(), at) }
+            out[at].added_lines += f.added_lines ?? 0
+            out[at].removed_lines += f.removed_lines ?? 0
+        }
+    }
+    out
+}
+/// The lines of all files together.
+fn total_lines(files: [ChangedFile]) -> (u64, u64) {
+    let (added, removed) = (0u64, 0u64)
+    for f in files {
+        added += f.added_lines
+        removed += f.removed_lines
+    }
+    (added, removed)
+}
+
+/// So many rows of a list show until the person wants all of them.
+const MAX_FOLDED_ROWS: u64 = 5
+/// The rows of a list of `count` that show, from the first to before the last. A single row more shows at once, as the
+/// one that unfolds the list would be as tall. Around `focus`, which is the row that matters most.
+fn visible_rows(count: u64, is_unfolded: bool, focus: u64 = 0) -> (u64, u64) {
+    if is_unfolded || count <= MAX_FOLDED_ROWS + 1 { return (0, count) }
+    let first = std.num.min(focus.saturating_sub(1), count - MAX_FOLDED_ROWS)
+    (first, first + MAX_FOLDED_ROWS)
+}

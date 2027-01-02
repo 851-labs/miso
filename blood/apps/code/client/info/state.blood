@@ -1,0 +1,156 @@
+/// What the panel remembers: what it read of the chat, which lists are unfolded, and the numbers that roll.
+namespace miso_code.client.info
+
+/// Which conversation was read, and as of when.
+@derive(Eq) struct ReadConversation { revision: u64, entry_count: u64, is_working: bool }
+
+pub struct State {
+    priv chat: Option<miso_code.protocol.chats.ChatId> = .None
+    priv environment: Vec<EnvironmentRow> = []
+    priv context_use: Option<miso_code.protocol.chats.ContextUse> = .None
+    priv can_compact: bool = false
+    priv is_working: bool = false
+    priv tasks: Vec<miso_code.protocol.chats.BackgroundTask> = []
+    priv finished_task_count: u64 = 0
+    priv failed_task_count: u64 = 0
+    priv mcp_servers: Vec<miso_code.protocol.chats.McpServer> = []
+    priv contents: ConversationContents = ConversationContents {}
+    priv read: Option<ReadConversation> = .None
+    priv icons: icons.files.IconSet = .Pierre
+
+    /// What the server said of the branches, and the folder it was asked for last.
+    priv branches: Option<miso_code.protocol.chats.ProjectBranches> = .None
+    priv listed_folder: str = ""
+
+    priv unfolded: Vec<Section> = []
+    priv percent: kit.RollingNumber = kit.RollingNumber.from_text("")
+    priv tokens: kit.RollingNumber = kit.RollingNumber.from_text("")
+    priv finished: kit.RollingNumber = kit.RollingNumber.from_text("")
+    priv failed: kit.RollingNumber = kit.RollingNumber.from_text("")
+    /// How long each of `tasks` runs. Nothing where the harness doesn't say when it began.
+    priv task_times: Vec<Option<kit.RollingNumber>> = []
+    /// When the next timer comes, in nanoseconds.
+    priv timer_at: u64 = 0
+    priv tooltips: kit.TooltipState = kit.TooltipState.new()
+}
+pub enum Msg {
+    ShowInFinder(str), OpenFile(str), ShowChanges, StopTask(str), OpenSubagent { id: str, title: str }, Compact
+    ToggleSection(Section)
+    Tooltip(kit.TooltipMsg)
+    /// The times of what runs are others now.
+    Timer
+}
+/// What the owner has to do.
+@derive(Eq, Show) pub enum Out {
+    ShowInFinder(str), OpenFile(str), ShowChanges, StopTask(str), OpenSubagent { id: str, title: str }, Compact
+}
+
+pub fn State.new() -> State { State {} }
+fn State.is_unfolded(s: State, section: Section) -> bool { s.unfolded.contains(section) }
+
+pub fn State.on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
+    match move m {
+        .ShowInFinder(path) => return .Some(.ShowInFinder(path))
+        .OpenFile(path) => return .Some(.OpenFile(path))
+        .ShowChanges => return .Some(.ShowChanges)
+        .StopTask(task) => return .Some(.StopTask(task))
+        .OpenSubagent { id, title } => return .Some(.OpenSubagent { id, title })
+        .Compact => return .Some(.Compact)
+        .ToggleSection(section) => if s.is_unfolded(section) { s.unfolded.retain { one => one != section } } else {
+            s.unfolded.push(section)
+        }
+        .Tooltip(m) => s.tooltips.on(move m, mut cmds) { move m => .Tooltip(move m) }
+        // The window brings the panel up to date after every message.
+        .Timer => {}
+    }
+    .None
+}
+
+/// Brings the panel up to date with the chat that shows. Call it after every message while the panel is open.
+pub fn State.refresh(mut s: State, input: ChatInfoInput) {
+    let chat = input.chat
+    let is_other_chat = s.chat != .Some(chat.id.clone())
+    if is_other_chat {
+        s.chat = .Some(chat.id.clone())
+        s.read = .None
+        s.contents = ConversationContents {}
+        s.unfolded.clear()
+        s.task_times.clear()
+        s.tasks.clear()
+    }
+    let is_working = chat.status is .Working
+    // A turn can switch the branch.
+    if s.is_working && !is_working { s.refresh_branches() }
+    s.is_working = is_working
+    s.icons = input.icons
+    s.can_compact = chat.harness.can_compact()
+    s.mcp_servers = chat.mcp_servers.clone()
+    s.environment = environment_rows(input, if s.branches is .Some(known) { .Some(known) } else { .None })
+    s.context_use = .None
+    if input.conversation is .Some(c) {
+        s.context_use = c.context_use()
+        let now = ReadConversation {
+            revision: c.revision, entry_count: c.entries.len(), is_working: c.phase is .Working
+        }
+        if s.read != .Some(now.clone()) {
+            s.contents = conversation_contents(c)
+            s.read = .Some(now)
+        }
+    }
+    s.refresh_numbers(chat, input.time, is_other_chat)
+}
+/// The numbers of another chat are there at once. Those of the same one roll.
+priv fn State.refresh_numbers(
+    mut s: State, chat: miso_code.protocol.chats.Chat, time: u64, is_other_chat: bool
+) {
+    if s.context_use is .Some(use) {
+        set_number(mut s.percent, "${(use.fraction() * 100.0).round().to_u64()}%", is_other_chat)
+        set_number(mut s.tokens, use.label(), is_other_chat)
+    }
+    let times: Vec<Option<kit.RollingNumber>> = []
+    for task in chat.background_tasks {
+        if task.started_at == 0 {
+            times.push(.None)
+            continue
+        }
+        let text = miso_code.protocol.chats.duration(time.saturating_sub(task.started_at))
+        let number = if s.tasks.find_index({ t => t.id == task.id }) is .Some(i) && s.task_times[i] is .Some(n) {
+            n.clone()
+        } else { kit.RollingNumber.from_text(text) }
+        set_number(mut number, text, false)
+        times.push(.Some(number))
+    }
+    s.task_times = move times
+    s.tasks = chat.background_tasks.clone()
+    set_number(mut s.finished, kit.format_thousands(chat.finished_task_count.to_i64()), is_other_chat)
+    set_number(mut s.failed, kit.format_thousands(chat.failed_task_count.to_i64()), is_other_chat)
+    s.finished_task_count = chat.finished_task_count
+    s.failed_task_count = chat.failed_task_count
+}
+priv fn set_number(mut n: kit.RollingNumber, text: str, is_at_once: bool) {
+    if is_at_once { n = kit.RollingNumber.from_text(text) } else if n.text != text { n.set_text(text, true) }
+}
+
+/// The server is to be asked for the branch again, as something else may have switched it.
+pub fn State.refresh_branches(mut s: State) { s.listed_folder = "" }
+/// Whether the server is to be asked for the branches of `folder` now.
+pub fn State.start_listing(mut s: State, folder: str) -> bool {
+    if s.listed_folder == folder { return false }
+    s.listed_folder = folder.clone()
+    true
+}
+pub fn State.set_branches(mut s: State, move known: miso_code.protocol.chats.ProjectBranches) {
+    s.branches = .Some(move known)
+}
+
+/// What runs now, and the time that shows for one of them.
+pub fn State.task_count(s: State) -> u64 { s.tasks.len() }
+pub fn State.task_time(s: State, i: u64) -> str { if s.task_times[i] is .Some(n) { n.text.clone() } else { "" } }
+
+priv const TIMER_NS: u64 = 1_000_000_000
+/// In how many nanoseconds a `Timer` is to come, while something runs whose time shows. One is on its way at a time.
+pub fn State.start_timer(mut s: State, now: u64) -> Option<u64> {
+    if !s.task_times.any({ one => one is .Some(_) }) || s.timer_at > now { return .None }
+    s.timer_at = now + TIMER_NS
+    .Some(TIMER_NS)
+}

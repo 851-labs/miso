@@ -14,6 +14,8 @@ priv const CONNECTED: str = "{\"type\":\"server.connected\",\"data\":{\"stream\"
 priv fn own(what: str, more: str) -> str { "{\"type\":\"session.$what\",\"data\":{\"sessionID\":\"S\"$more}}" }
 /// The answer to a request for a session.
 priv const CREATED: str = "{\"data\":{\"id\":\"S\"}}"
+/// What it asks for its MCP servers with, after each prompt.
+priv const MCP_PATH: str = "/api/mcp?location%5Bdirectory%5D=/w"
 priv fn begun() -> miso_code.server.harness.Adapter {
     let t = miso_code.server.harness.Adapter.new(request(.OpenCode))
     let first = t.read_line(CONNECTED)
@@ -38,14 +40,16 @@ test "a new chat of OpenCode: a session that may do everything, and then the pro
     assert second.session == "S"
     assert second.http_requests == [miso_code.server.harness.io.HttpRequest {
         method: "POST", path: "/api/session/S/prompt", body: "{\"text\":\"Say \\\"hi\\\"\\nnow\"}"
-    }]
+    }, miso_code.server.harness.io.HttpRequest { method: "GET", path: MCP_PATH, is_optional: true }]
 }
 test "OpenCode goes on with its session, with another model" {
     let t = miso_code.server.harness.Adapter.new(
         miso_code.server.harness.io.TurnRequest { session: "S", model: "a/b", ..request(.OpenCode) }
     )
     let w = t.read_line(CONNECTED)
-    assert [c.path.clone() for c in w.http_requests] == ["/api/session/S/model", "/api/session/S/prompt"]
+    assert [c.path.clone() for c in w.http_requests] == [
+        "/api/session/S/model", "/api/session/S/prompt", MCP_PATH
+    ]
     assert w.http_requests[0].body == "{\"model\":{\"providerID\":\"a\",\"id\":\"b\"}}"
 }
 test "OpenCode gets a picture as the address of its file" {
@@ -53,7 +57,7 @@ test "OpenCode gets a picture as the address of its file" {
         miso_code.server.harness.io.TurnRequest { session: "S", ..with_files(.OpenCode) }
     )
     let w = t.read_line(CONNECTED)
-    let body = w.http_requests[w.http_requests.len() - 1].body
+    let body = w.http_requests[0].body
     assert body.contains(miso_code.server.harness.LISTED) && body.ends_with(
         "\"files\":[{\"uri\":\"file:///w/a%20b.png\",\"name\":\"a b.png\"}]}"
     )
@@ -106,23 +110,24 @@ test "OpenCode shortens the conversation twice, which is two lines" {
         shortens("e1", "started"), shortens("e2", "ended"), shortens("e3", "started"), shortens("e4", "failed")
     ])
     let ids = [text.format.first_chars(line, 2) for line in output]
-    assert ids == ["e1", "e1", "e3", "e3"]
+    assert ids == ["e1", "e1", "co", "e3", "e3"] && output[2] == "context 0/0"
 }
-test "OpenCode sums up its session when the person asks for it" {
+test "OpenCode says after each step how full the context is, and sums up when the person asks for it" {
     let t = miso_code.server.harness.Adapter.new(miso_code.server.harness.io.TurnRequest {
-        text: "/compact", message_uuid: "01234567-89ab-4cde-8f01-23456789abcd"
+        text: "/compact", context_tokens: 200, message_uuid: "01234567-89ab-4cde-8f01-23456789abcd"
         ..request(.OpenCode)
     })
     let first = t.read_line(CONNECTED)
     let asked = t.read_http_response(first.http_requests[0], CREATED).http_requests
-    assert asked.len() == 1 && asked[0].path == "/api/session/S/compact"
+    assert asked.len() == 2 && asked[0].path == "/api/session/S/compact"
     assert asked[0].body == "{\"id\":\"msg_miso0123456789ab4cde8f0123\"}"
+    let used = "\"input\":5,\"output\":4,\"reasoning\":1,\"cache\":{\"read\":80,\"write\":10}"
     let output = t.told([
-        own("compaction.started", "")
+        own("step.ended", ",\"tokens\":{$used}"), own("compaction.started", "")
         own("compaction.failed", ",\"error\":{\"message\":\"Nothing to compact yet\"}")
     ])
-    assert output.len() == 3
-    assert output[2] == "Couldn’t compact the context: Nothing to compact yet"
+    assert output.len() == 4 && output[0] == "context 100/200"
+    assert output[3] == "Couldn’t compact the context: Nothing to compact yet"
 }
 test "what a rule of the person asks about is allowed, and the chat shows no call for a question" {
     let t = begun()
@@ -153,6 +158,11 @@ test "OpenCode says what runs in the background of a session and of its subagent
     assert t.read_line(job("H", "c", "shell", "running")).background_tasks is .Some(all) && all.len() == 2
     assert t.read_line(job("H", "c", "shell", "completed")).background_tasks == .Some([subagent])
     assert t.read_line(job("S", "H", "subagent", "cancelled")).background_tasks == .Some([])
+    for (status, result) in [("completed", "f false"), ("error", "f true"), ("cancelled", "")] {
+        let _ = t.read_line(job("S", "f", "shell", "running"))
+        let w = t.read_line(job("S", "f", "shell", status))
+        assert std.text.join(["${r.task} ${r.has_failed}" for r in w.task_results], ", ") == result
+    }
     // A subagent of an earlier turn isn't created again, but its job names it.
     let again = ",\"status\":\"running\",\"childSessionID\":\"E\"}}}"
     let asked = "{\"type\":\"experimental.job.updated\",\"data\":{\"info\":{\"id\":\"E\",\"sessionID\":\"S\"$again"
@@ -160,6 +170,23 @@ test "OpenCode says what runs in the background of a session and of its subagent
     assert t.read_line(job("E", "d", "shell", "running")).background_tasks is .Some(all) && all.len() == 2
     let stop = stop_task_request("sh_1/2")
     assert stop.path == "/api/experimental/job/sh_1%2F2/cancel?quiet=true" && stop.is_optional
+}
+test "OpenCode is asked for its MCP servers after the prompt, and whenever they change in the folder" {
+    let t = begun()
+    let changed = t.read_line(
+        "{\"type\":\"mcp.status.changed\",\"location\":{\"directory\":\"/w\"},\"data\":{\"server\":\"docs\"}}"
+    )
+    assert changed.http_requests.len() == 1 && changed.http_requests[0].path == MCP_PATH
+    let other = t.read_line(
+        "{\"type\":\"mcp.status.changed\",\"location\":{\"directory\":\"/other\"},\"data\":{\"server\":\"docs\"}}"
+    )
+    assert other.http_requests.is_empty()
+    let servers = ["connected", "pending", "disabled", "failed", "needs_auth", "new word"]
+    let list = ["{\"name\":\"$s\",\"status\":{\"status\":\"$s\"}}" for s in servers]
+    let answer = t.read_http_response(changed.http_requests[0], "{\"data\":[${std.text.join(list, ",")}]}")
+    assert answer.mcp_changes.len() == 1 && answer.mcp_changes[0] is .Replace(all) && [s.state for s in all] == [
+        miso_code.protocol.chats.McpServerState.Connected, .Connecting, .Disabled, .Failed, .NeedsSignIn
+    ]
 }
 /// What its session says of a run, and of the message that `message_uuid` of the next test names.
 priv fn run_line(word: str) -> str {
@@ -281,7 +308,9 @@ test "OpenCode forks before the message that came after the turn, however far th
     // The new one is told as an event too, and that isn't a second beginning.
     assert t.read_line("{\"type\":\"session.created\",\"data\":{\"sessionID\":\"F\"}}").http_requests.is_empty()
     let say = t.read_http_response(fork.http_requests[0], "{\"data\":{\"id\":\"F\"}}")
-    assert say.session == "F" && [c.path.clone() for c in say.http_requests] == ["/api/session/F/prompt"]
+    assert say.session == "F" && [c.path.clone() for c in say.http_requests] == [
+        "/api/session/F/prompt", MCP_PATH
+    ]
     assert t.read_http_response(say.http_requests[0], "{\"data\":{\"id\":\"m9\"}}").session_position == "m9"
     assert t.interrupt().http_requests[0].path == "/api/session/F/interrupt"
 }

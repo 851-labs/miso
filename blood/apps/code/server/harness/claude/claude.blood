@@ -124,6 +124,7 @@ pub struct Adapter {
     priv reached_limit: Option<u64> = .None
     /// The chat says so.
     priv is_retrying: bool = false
+    priv context: ContextReader = ContextReader {}
     /// It looks around and writes a plan, and changes nothing until the person agrees with that.
     priv is_planning: bool = false
     pub questions: miso_code.server.harness.io.OpenQuestions
@@ -170,7 +171,10 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
         "rate_limit_event" => t.read_limit(n)
         "control_request" => t.read_control_request(n, mut w)
         "control_cancel_request" => t.questions.remove(miso_code.server.harness.io.text_at(n, "request_id"), mut w)
-        "stream_event" => if n.get("event") is .Some(event) { t.read_stream_event(event, mut w) }
+        "stream_event" => if n.get("event") is .Some(event) {
+            t.read_stream_event(event, mut w)
+            t.context.read_stream_event(event, mut w)
+        }
         "assistant" => {
             w.session_position = miso_code.server.harness.io.text_at(n, "uuid")
             t.refusal = message_refusal(n)
@@ -194,6 +198,7 @@ pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.serve
             // Before the message it may tell itself that a command of an earlier turn has ended. That turn is its own.
             let is_own = is_own_origin(miso_code.server.harness.io.text_at(n, "origin/kind"))
             if is_own && !t.is_own_turn && !t.has_message { return w }
+            t.context.read_result(n, mut w)
             let is_error = miso_code.server.harness.io.bool_at(n, "is_error")
             let is_failed = is_error || miso_code.server.harness.io.text_at(n, "subtype") != "success"
             let text = if is_failed { error_reason(n) } else { "" }
@@ -242,6 +247,8 @@ priv fn Adapter.read_system(mut t: Adapter, n: std.json.DocNode, mut w: miso_cod
             w.session = miso_code.server.harness.io.text_at(n, "session_id")
             if !t.has_session { w.session_position = t.message_uuid.clone() }
             t.has_session = true
+            t.context.model = miso_code.server.harness.io.text_at(n, "model")
+            if n.get("mcp_servers") is .Some(servers) { w.mcp_changes.push(.Replace(mcp_servers(servers))) }
         }
         "status" => if miso_code.server.harness.io.text_at(n, "status") == "compacting" && !t.is_compacting {
             t.is_compacting = true
@@ -255,6 +262,8 @@ priv fn Adapter.read_system(mut t: Adapter, n: std.json.DocNode, mut w: miso_cod
             if !t.is_compacting { t.compactions += 1 }
             t.is_compacting = false
             w.add_event(.Compaction { id: t.compaction_id(), now: .Completed })
+            let left = miso_code.server.harness.io.number_at(n, "compact_metadata/post_tokens") ?? 0
+            t.context.set_used_tokens(left, mut w)
         }
         "api_retry" => {
             t.is_retrying = true
@@ -263,12 +272,24 @@ priv fn Adapter.read_system(mut t: Adapter, n: std.json.DocNode, mut w: miso_cod
         "informational" => if blocked_by_hook_text(n) is .Some(text) { w.add_event(.Status(text)) }
         "task_started" => t.read_forked_skill(n, mut w)
         "background_tasks_changed" => w.background_tasks = .Some(background_tasks(n))
-        "task_notification" => w.background_result = match miso_code.server.harness.io.text_at(n, "status") {
-            "completed" => "Background work finished", "stopped" => "Background work stopped"
-            _ => "Background work failed"
-        }
+        "task_notification" => read_task_result(n, mut w)
         _ => {}
     }
+}
+priv fn mcp_servers(servers: std.json.DocNode) -> Vec<miso_code.protocol.chats.McpServer> {
+    let out: Vec<miso_code.protocol.chats.McpServer> = []
+    let all = servers.elems()
+    while all.next(servers) is .Some(server) {
+        let state: miso_code.protocol.chats.McpServerState =
+            match miso_code.server.harness.io.text_at(server, "status") {
+                "connected" => .Connected, "pending" => .Connecting, "needs-auth" => .NeedsSignIn
+                "disabled" => .Disabled, "failed" => .Failed
+                // A state that Miso Code doesn't know is none that it could name.
+                _ => continue
+            }
+        out.push(.{ name: miso_code.server.harness.io.text_at(server, "name"), state })
+    }
+    out
 }
 /// What the person reads if a hook of theirs kept a message from the model. Nothing else would say it.
 priv fn blocked_by_hook_text(n: std.json.DocNode) -> Option<str> {
@@ -286,25 +307,6 @@ priv fn Adapter.read_forked_skill(
     t.running_calls[i].1.subagent = id.clone()
     t.running_calls[i].1.kind = .Subagent(miso_code.server.harness.io.text_at(n, "description"))
     w.add_tool_call(id, t.running_calls[i].1.clone())
-}
-priv fn background_tasks(n: std.json.DocNode) -> Vec<miso_code.protocol.chats.BackgroundTask> {
-    let out: Vec<miso_code.protocol.chats.BackgroundTask> = []
-    let .Some(tasks) = n.get("tasks") else { return out }
-    let all = tasks.elems()
-    while all.next(tasks) is .Some(task) {
-        // Something that it does for itself, which may never end.
-        if miso_code.server.harness.io.bool_at(task, "ambient") { continue }
-        let task_type = miso_code.server.harness.io.text_at(task, "task_type")
-        let kind: miso_code.protocol.chats.BackgroundTaskKind = match task_type {
-            "local_bash" => .Command, "local_agent" => .Agent, _ => .Other
-        }
-        out.push(miso_code.protocol.chats.BackgroundTask {
-            id: miso_code.server.harness.io.text_at(task, "task_id"), kind
-            title: miso_code.server.harness.io.text_at(task, "description")
-            started_at: (miso_code.server.harness.io.number_at(task, "start_time") ?? 0) / 1_000
-        })
-    }
-    out
 }
 /// Another turn has others, so the last message is in it.
 priv fn Adapter.compaction_id(t: Adapter) -> str { "compaction ${t.current_message_id} ${t.compactions}" }
