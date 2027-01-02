@@ -1,0 +1,82 @@
+/// Leaving a file, a project or the app without losing text: whatever has edits is asked about first.
+namespace miso_text.client
+
+@derive(Eq) enum LeaveTarget {
+    Tab(str), Open(str), Folder
+    /// With `anyway` the person quits although some settings aren't saved. It holds for this try only.
+    App { anyway: bool = false }
+    /// The file or folder goes to the Trash. `undo_of` is the operation that made it, if that is undone.
+    Trash { path: str, undo_of: Option<core.RequestId> }
+}
+/// What is being left, and how often the alert was shown.
+pub struct LeavePrompt { priv pending: Option<PendingLeave> = .None, pub prompt_count: u64 = 0 }
+/// Whether the person has to say first what happens to their edits.
+pub fn State.is_asking_to_quit(s: State) -> bool {
+    s.leave_prompt.pending is .Some(l) && l.target is .App { .. }
+}
+
+/// The alert authorizes discarding only the edits visible when it appeared. A path alone can still
+/// refer to the same tab after more typing, and a rename can change the path while the alert is up.
+struct AskedFile { path: str, edit_count: u64 }
+struct PendingLeave { target: LeaveTarget, prompt_id: u64, step: LeaveStep, asked_files: Vec<AskedFile> }
+@derive(Copy, Eq) enum LeaveStep { Asking, Saving, Discarding }
+
+fn LeaveTarget.includes(what: LeaveTarget, path: str) -> bool {
+    match what {
+        .Tab(file) => file == path
+        .Trash { path: folder, .. } => miso_text.protocol.project.is_in(path, folder)
+        .Open(_) | .Folder | .App { .. } => true
+    }
+}
+fn LeavePrompt.begin(mut p: LeavePrompt, move target: LeaveTarget, move asked: Vec<AskedFile>, step: LeaveStep) {
+    p.prompt_count += 1
+    p.pending = .Some(PendingLeave { target: move target, prompt_id: p.prompt_count, step, asked_files: move asked })
+}
+fn LeavePrompt.accepts(p: LeavePrompt, round: u64) -> bool {
+    p.pending is .Some(l) && l.prompt_id == round && l.step is .Asking
+}
+fn PendingLeave.waits_for_saves(l: PendingLeave) -> bool { l.step is .Saving | .Discarding }
+fn LeavePrompt.waits_for_saves(p: LeavePrompt) -> bool { p.pending is .Some(l) && l.waits_for_saves() }
+fn PendingLeave.asked_about(l: PendingLeave, f: editor.document.State) -> bool {
+    l.asked_files.any({ asked => asked.path == f.path() && asked.edit_count == f.text().edit_count() })
+}
+
+fn PendingLeave.discards(l: PendingLeave, f: editor.document.State) -> bool {
+    l.step is .Discarding && l.asked_about(f)
+}
+
+@derive(Eq) enum LeaveDecision { Wait, AskAgain, Finish }
+/// A save can fail or complete after more typing. Check all affected tabs before leaving.
+fn PendingLeave.after_save(l: PendingLeave, files: [editor.document.State]) -> LeaveDecision {
+    let left = false
+    for f in files {
+        if !f.is_changed() || !l.target.includes(f.path()) { continue }
+        if l.discards(f) { continue }
+        if f.has_pending_save() { return .Wait }
+        left = true
+    }
+    if left { .AskAgain } else { .Finish }
+}
+
+fn LeavePrompt.rename_paths(mut p: LeavePrompt, from: str, to: str) {
+    let .Some(l) = std.mem.replace(mut p.pending, .None) else { return }
+    let l = move l
+    l.target = match l.target {
+        .Tab(path) => .Tab(path_after_rename(path, from, to))
+        .Trash { path, undo_of } => .Trash { path: path_after_rename(path, from, to), undo_of }
+        .Open(root) => .Open(root), .Folder => .Folder, .App { anyway } => .App { anyway }
+    }
+    for file in mut l.asked_files { file.path = path_after_rename(file.path, from, to) }
+    p.pending = .Some(move l)
+}
+
+test "discard follows edits through a rename and ignores a tab outside the target" {
+    let p = LeavePrompt {}
+    let asked = AskedFile { path: "old/file", edit_count: 0 }
+    p.begin(.Trash { path: "old", undo_of: .None }, [asked], .Discarding)
+    p.rename_paths("old", "new")
+    let .Some(l) = p.pending else { assert false; return }
+    let tabs = [editor.document.State.unsaved("new/file"), editor.document.State.unsaved("other")]
+    assert l.after_save(tabs) == .Finish
+    assert l.after_save([editor.document.State.unsaved("new/second")]) == .AskAgain
+}

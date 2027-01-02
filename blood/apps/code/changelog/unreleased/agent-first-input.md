@@ -1,0 +1,1 @@
+- Miso Code reports when it can’t save the first message for an agent instead of waiting for a reply.
