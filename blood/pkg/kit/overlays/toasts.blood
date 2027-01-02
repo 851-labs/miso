@@ -51,9 +51,23 @@ pub enum ToastMsg {
     EndSwipe
 }
 
-/// `timer_generation` counts its clocks. 0 is one whose clock stands still. One that `is_leaving` is only there to move
-/// out.
-struct ToastEntry { id: u64, toast: Toast, timer_generation: u64 = 0, is_leaving: bool = false }
+@derive(Copy, Eq)
+enum ToastStage {
+    Untimed
+    /// Only the expiry from this turn of the clock counts.
+    Timed(u64)
+    /// Stays just long enough to move out.
+    Leaving
+}
+
+struct ToastEntry { id: u64, toast: Toast, stage: ToastStage = .Untimed }
+
+@budget(max_heap_allocs: 0)
+fn ToastEntry.is_leaving(o: ToastEntry) -> bool { o.stage is .Leaving }
+
+priv fn ToastEntry.stop_timer(mut o: ToastEntry) {
+    if o.stage is .Timed(_) { o.stage = .Untimed }
+}
 
 pub struct ToastState {
     /// The oldest first.
@@ -82,28 +96,30 @@ pub fn ToastState.show<Msg>(mut s: ToastState, move t: Toast, mut c: ui.Cmds<Msg
     if t.detail.is_empty() { c.announce(t.text) } else { c.announce("${t.text}. ${t.detail}") }
     // News that repeats, such as an error at every try, shows once.
     let at = s.entries.find_index { o =>
-        !o.is_leaving && o.toast.id == t.id && (!t.id.is_empty() || o.toast.is_same(t))
+        !o.is_leaving() && o.toast.id == t.id && (!t.id.is_empty() || o.toast.is_same(t))
     }
     if at is .Some(i) {
         // It stays where it is, with its whole time again.
         s.entries[i].toast = move t
-        s.entries[i].timer_generation = 0
+        s.entries[i].stage = .Untimed
     } else {
         s.last_id += 1
         s.entries.push(ToastEntry { id: s.last_id, toast: move t })
     }
-    if s.count() > MAX_TOASTS {
-        // The oldest goes, but one that waits for the person only if all of them do.
-        let lost = s.entries.find_index { o => !o.is_leaving && !o.toast.is_persistent } ?? 0
-        let post = s.entries[lost].id
-        s.entries.retain { o => o.id != post }
-    }
+    if s.count() > MAX_TOASTS { s.evict_oldest() }
     s.restart_timers(mut c, send)
+}
+
+/// The oldest goes, but one that waits for the person only if all of them do.
+priv fn ToastState.evict_oldest(mut s: ToastState) {
+    let transient = s.entries.find_index { o => !o.is_leaving() && !o.toast.is_persistent }
+    let lost = transient ?? s.entries.find_index({ o => !o.is_leaving() }) ?? return
+    let _ = s.entries.remove(lost) catch { std.NotFound {} => return }
 }
 
 /// Takes the one with this id away.
 fn ToastState.dismiss<Msg>(mut s: ToastState, id: str, mut c: ui.Cmds<Msg>, send: ToastMsg -> Msg) {
-    for o in mut s.entries { if o.toast.id == id { o.is_leaving = true } }
+    for o in mut s.entries { if o.toast.id == id { o.stage = .Leaving } }
     s.restart_timers(mut c, send)
 }
 
@@ -112,30 +128,29 @@ pub fn ToastState.on<Msg>(mut s: ToastState, m: ToastMsg, mut c: ui.Cmds<Msg>, s
     let pressed: Option<str> = .None
     match m {
         .Expired { post, turn } => {
+            // A covered toast can still be swiped while it fades. Leave that swipe alone.
             if s.is_paused { return .None }
-            for o in mut s.entries { if o.id == post && o.timer_generation == turn { o.is_leaving = true } }
+            for o in mut s.entries { if o.id == post && o.stage == .Timed(turn) { o.stage = .Leaving } }
         }
-        .Close(post) => s.start_leaving(post)
-        .PressAction(post) => {
-            // It can't be pressed twice while it leaves.
-            for o in s.entries { if o.id == post && !o.is_leaving { pressed = .Some(o.toast.id.clone()) } }
-            s.start_leaving(post)
+        .Close(post) | .PressAction(post) => {
+            for o in mut s.entries {
+                if o.id != post || o.is_leaving() { continue }
+                if m is .PressAction(_) { pressed = .Some(o.toast.id.clone()) }
+                o.stage = .Leaving
+            }
         }
         .Pause(on) => {
             s.is_paused = on
             // All of them get their whole time again.
-            for o in mut s.entries { o.timer_generation = 0 }
+            for o in mut s.entries { o.stop_timer() }
         }
         .Appeared(post) => { s.last_appeared = std.num.max(s.last_appeared, post); return .None }
-        .Removed(post) => { s.entries.retain { o => o.id != post || !o.is_leaving }; return .None }
+        .Removed(post) => { s.entries.retain { o => o.id != post || !o.is_leaving() }; return .None }
         .Swipe { post, x } => { s.swiped = .Some((post, x)); return .None }
         .EndSwipe => { s.swiped = .None; return .None }
     }
     s.restart_timers(mut c, send)
     pressed
-}
-priv fn ToastState.start_leaving(mut s: ToastState, post: u64) {
-    for o in mut s.entries { if o.id == post { o.is_leaving = true } }
 }
 
 /// How far right of its place a swipe has this one.
@@ -145,14 +160,15 @@ fn ToastState.swipe_offset(s: ToastState, post: u64) -> Option<f32> {
 }
 
 /// How many there are, with those that wait and without those that leave.
-fn ToastState.count(s: ToastState) -> u64 { s.entries.count({ o => !o.is_leaving }) }
+fn ToastState.count(s: ToastState) -> u64 { s.entries.count({ o => !o.is_leaving() }) }
 /// The ones that show are among the newest. Says for each whether it does.
 fn ToastState.visible(s: ToastState) -> Vec<bool> {
     let newer = s.count()
     let out: Vec<bool> = []
     for o in s.entries {
-        if !o.is_leaving { newer -= 1 }
-        out.push(!o.is_leaving && newer < MAX_VISIBLE_TOASTS)
+        let live = !o.is_leaving()
+        if live { newer -= 1 }
+        out.push(live && newer < MAX_VISIBLE_TOASTS)
     }
     out
 }
@@ -166,16 +182,19 @@ fn ToastState.is_visible(s: ToastState, id: str) -> bool {
 /// Starts the clocks of those that came on screen, and stops those of the ones that were pushed off it.
 priv fn ToastState.restart_timers<Msg>(mut s: ToastState, mut c: ui.Cmds<Msg>, send: ToastMsg -> Msg) {
     let shows = s.visible()
-    // One that left or was pushed off the screen is in no hand.
-    for i in 0..s.entries.len() { if !shows[i] && s.swipe_offset(s.entries[i].id) is .Some(_) { s.swiped = .None } }
+    // Release a swipe when its toast leaves, is covered or is evicted.
+    if s.swiped is .Some((post, _)) {
+        let at = s.entries.find_index { o => o.id == post }
+        if !(at is .Some(i) && shows[i]) { s.swiped = .None }
+    }
     // The last one can close under the pointer, and nobody says that it left then.
     if s.count() == 0 { s.is_paused = false }
     if s.is_paused { return }
     for i in 0..s.entries.len() {
-        if !shows[i] { s.entries[i].timer_generation = 0 }
-        if !shows[i] || s.entries[i].timer_generation != 0 || s.entries[i].toast.is_persistent { continue }
+        if !shows[i] { s.entries[i].stop_timer(); continue }
+        if s.entries[i].stage != .Untimed || s.entries[i].toast.is_persistent { continue }
         s.last_generation += 1
-        s.entries[i].timer_generation = s.last_generation
+        s.entries[i].stage = .Timed(s.last_generation)
         let long = !s.entries[i].toast.action.is_empty() || s.entries[i].toast.kind is .Warning | .Error
         let ms = if long { LONG_TOAST_DURATION_MS } else { TOAST_DURATION_MS }
         c.after(std.time.millis(ms), send(.Expired { post: s.entries[i].id, turn: s.last_generation }))

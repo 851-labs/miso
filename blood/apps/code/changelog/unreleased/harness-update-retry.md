@@ -1,0 +1,1 @@
+- If a harness won’t start after an update and “Try Again” can’t read its version, queued messages keep waiting until the harness starts again.

@@ -1,0 +1,1 @@
+- When you edit or remove a queued answer, the sidebar shows the question mark again if the agent is still waiting for your answer.
