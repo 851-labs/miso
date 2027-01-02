@@ -21,6 +21,8 @@ static const unsigned char all[] = {
 , 0,
 #embed "../sections/brand_icon_grid.blood"
 , 0,
+#embed "../sections/git_icon_grid.blood"
+, 0,
 #embed "../sections/kit/controls/buttons.blood"
 , 0,
 #embed "../sections/kit/status_and_labels/callouts.blood"

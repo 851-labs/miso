@@ -156,6 +156,7 @@ To check the current graph, run `./b tree pkg/markdown/parser --impact` from the
 | [pkg/git](../pkg/git/package.blood) | Keep | Both servers use one policy for read-only Git calls, explicit changes and child lifetimes. |
 | [pkg/icons/brands](../pkg/icons/brands/package.blood) | Keep | Brand artwork links its own generated shapes and can be used without either file icon theme. |
 | [pkg/icons/files](../pkg/icons/files/package.blood) | Keep | The shared theme selector maps settings to tree providers and owns the Blood fallback. Neither theme needs to import the other. |
+| [pkg/icons/git](../pkg/icons/git/package.blood) | Keep | Code and Text can show the same Git icons without linking a theme for files or the brand artwork. |
 | [pkg/icons/material](../pkg/icons/material/package.blood) | Keep | The Material theme has separate generated shapes and folder animations, with its own checks against source data. |
 | [pkg/icons/pierre](../pkg/icons/pierre/package.blood) | Keep | Pierre symbols and their generated shapes can be consumed directly, including by the Material fallback in icons.files. |
 | [pkg/kit](../pkg/kit/package.blood) | Keep | Shared controls, theme and layout own one public API. Plain folders group controls while text parsing and test drivers stay outside this dependency. |
