@@ -79,7 +79,7 @@ priv const MAX_UNREAD_BYTES: u64 = 4_000_000
 /// How much one program may write before it is the next one's turn.
 priv const MAX_READ_BYTES: u64 = 256_000
 /// How long a program has to end after its terminal closed.
-priv const EXIT_TIMEOUT_NS: u64 = 2_000_000_000
+const EXIT_TIMEOUT_NS: u64 = 2_000_000_000
 /// How often to check whether it did. The poller doesn't report it.
 priv const EXIT_POLL_NS: u64 = 10_000_000
 
@@ -91,10 +91,40 @@ priv linear struct RunningProgram {
     pending_input: PendingInput = PendingInput {}
     /// What the poller watches it for.
     watched_interest: std.sys.Interest = std.sys.Interest.empty()
-    /// The app closed it.
-    is_closed: bool = false
-    /// It has to end by then, since its terminal is closed on either side.
-    kill_deadline_ns: Option<u64> = .None
+    phase: ProgramPhase = .Running
+}
+
+@derive(Copy) enum ProgramPhase {
+    Running
+    /// After EOF or a read or poll failure, the app still gets the last output.
+    WaitingForExit(u64)
+    /// The app closed it. Drain the terminal without sending more output to the app.
+    HungUp(u64)
+}
+
+fn ProgramPhase.kill_deadline_ns(p: ProgramPhase) -> Option<u64> {
+    match p {
+        .Running => .None
+        .WaitingForExit(deadline) | .HungUp(deadline) => .Some(deadline)
+    }
+}
+
+fn ProgramPhase.begin_exit_wait(mut p: ProgramPhase, timeout_ns: u64) needs { std.sys.Clock } {
+    if p is .Running { p = .WaitingForExit(std.sys.Clock.now() + timeout_ns) }
+}
+
+fn ProgramPhase.is_hung_up(p: ProgramPhase) -> bool { p is .HungUp(_) }
+
+/// Only the first hangup starts a new deadline and calls for a signal.
+fn ProgramPhase.begin_hang_up(mut p: ProgramPhase, mut input: PendingInput) -> bool needs { std.sys.Clock } {
+    if p.is_hung_up() { return false }
+    input = PendingInput {}
+    p = .HungUp(std.sys.Clock.now() + EXIT_TIMEOUT_NS)
+    true
+}
+
+fn ProgramPhase.should_read(p: ProgramPhase, is_paused: bool) -> bool {
+    !is_paused || p.is_hung_up()
 }
 
 /// Runs what is asked for until `ShellHost.stop`. It needs a thread to itself. When its task is cancelled, it ends the
@@ -119,19 +149,18 @@ pub fn run_programs(
         let i: u64 = 0
         while i < all.len() {
             host.write_input(mut all[i])
-            let is_paused = paused_ids.contains(all[i].id)
-            // Someone who closed it reads nothing any more, so it has to go on for it to end.
-            if !is_paused || all[i].is_closed { host.read_output(mut all[i]) }
+            let should_read = all[i].phase.should_read(paused_ids.contains(all[i].id))
+            if should_read { host.read_output(mut all[i]) }
             if all[i].exit_status() is .Some(exit) {
                 let ended = all.swap_remove(i) ?? break
                 host.reap(mut poller, move ended, exit)
             } else {
-                all[i].update_interest(mut poller, is_paused)
+                all[i].update_interest(mut poller, should_read)
                 i += 1
             }
         }
         if is_stopping && all.is_empty() { break }
-        let ending = all.any({ r => r.kill_deadline_ns is .Some(_) })
+        let ending = all.any({ r => r.phase.kill_deadline_ns() is .Some(_) })
         // Without the poller nothing says when to go on, so it checks now and then.
         if (try std.sys.Poll.wait(mut poller, mut ready, if ending { .Some(EXIT_POLL_NS) } else { .None })) is .Err(_) {
             std.tasks.sleep(std.time.nanos(EXIT_POLL_NS)) ?? ()
@@ -154,7 +183,7 @@ priv fn ShellHost.handle_request(
             .Ok(r) => all.push(move r)
             .Err(e) => h.post_event(id, .Failed("$e"))
         }
-        .Write { id, text } => if index_of(all, id) is .Some(i) && !all[i].is_closed
+        .Write { id, text } => if index_of(all, id) is .Some(i) && !all[i].phase.is_hung_up()
             && !all[i].pending_input.append(text) {
             h.post_event(id, .InputDropped(text.len()))
         }
@@ -213,10 +242,7 @@ priv fn until_zero(bytes: [u8]) -> str {
 }
 
 priv fn RunningProgram.hang_up(mut r: RunningProgram) needs { std.sys.Clock, pty.PtySys } {
-    if r.is_closed { return }
-    r.is_closed = true
-    r.pending_input = PendingInput {}
-    r.kill_deadline_ns = .Some(std.sys.Clock.now() + EXIT_TIMEOUT_NS)
+    if !r.phase.begin_hang_up(mut r.pending_input) { return }
     // If it is gone already, `exit_status` finds out.
     r.pty.signal(.Hangup) ?? ()
 }
@@ -250,21 +276,17 @@ priv fn ShellHost.read_output(
     while !r.pty.is_eof() && bytes.len() < MAX_READ_BYTES {
         if (try r.pty.read_some(mut bytes)) is .Err(e) {
             // Any other failure is for good, as the end is.
-            if !(e.kind is .WouldBlock) && r.kill_deadline_ns is .None {
-                r.kill_deadline_ns = .Some(std.sys.Clock.now())
-            }
+            if !(e.kind is .WouldBlock) { r.phase.begin_exit_wait(0) }
             break
         }
     }
-    if r.pty.is_eof() && r.kill_deadline_ns is .None {
-        r.kill_deadline_ns = .Some(std.sys.Clock.now() + EXIT_TIMEOUT_NS)
-    }
-    if !bytes.is_empty() && !r.is_closed { h.post_event(r.id, .Output(bytes.view_of().to_vec())) }
+    if r.pty.is_eof() { r.phase.begin_exit_wait(EXIT_TIMEOUT_NS) }
+    if !bytes.is_empty() && !r.phase.is_hung_up() { h.post_event(r.id, .Output(bytes.view_of().to_vec())) }
 }
 
 /// How it ended, if it did.
 priv fn RunningProgram.exit_status(mut r: RunningProgram) -> Option<shell.Exit> needs { std.sys.Clock, pty.PtySys } {
-    let .Some(deadline_ns) = r.kill_deadline_ns else { return .None }
+    let deadline_ns = r.phase.kill_deadline_ns() ?? return .None
     if r.pty.try_wait() is .Some(status) { return .Some(exit_of(status)) }
     if std.sys.Clock.now() < deadline_ns { .None } else { .Some(.Unknown) }
 }
@@ -284,10 +306,10 @@ priv fn ShellHost.reap(
 }
 
 priv fn RunningProgram.update_interest(
-    mut r: RunningProgram, mut poller: std.sys.Poller, is_paused: bool
+    mut r: RunningProgram, mut poller: std.sys.Poller, should_read: bool
 ) needs { std.sys.Clock, std.sys.Poll } {
     let wanted = std.sys.Interest.empty()
-    if !r.pty.is_eof() && (!is_paused || r.is_closed) { wanted = wanted.with(.Readable) }
+    if !r.pty.is_eof() && should_read { wanted = wanted.with(.Readable) }
     if !r.pending_input.is_empty() { wanted = wanted.with(.Writable) }
     if wanted == r.watched_interest { return }
     let token = std.sys.Token { raw: r.id.raw() }
@@ -299,6 +321,6 @@ priv fn RunningProgram.update_interest(
         try std.sys.Poll.modify(mut poller, r.fd, token, wanted)
     }
     // Unwatched it would never be heard of again.
-    if done is .Err(_) && r.kill_deadline_ns is .None { r.kill_deadline_ns = .Some(std.sys.Clock.now()) }
+    if done is .Err(_) { r.phase.begin_exit_wait(0) }
     r.watched_interest = wanted
 }
