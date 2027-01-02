@@ -11,7 +11,6 @@ pub struct ServerLog {
     /// The bodies of what the model was asked, in their order.
     pub bodies: Vec<str> = []
     priv errors: Map<str, u64> = Map.new<str, u64>()
-    priv answer_count: u64 = 0
 }
 pub fn ServerLog.new() -> ServerLog { ServerLog {} }
 
@@ -35,16 +34,15 @@ priv fn answer(
     log.with { mut l => l.requests.push("${request.method} ${request.path}") }
     if request.path.contains("count_tokens") { return send_whole(fd, 200, "{\"input_tokens\":100}") }
     let asked = parse_request(request.path, request.body) ?? return send_whole(fd, 200, "{\"data\":[],\"models\":[]}")
-    let (step, id) = log.with { mut l =>
-        l.bodies.push(request.body.clone())
-        l.answer_count += 1
-        (l.next_step(asked), "${l.answer_count}")
+    let (step, id) = log.with { mut l => l.record_model_request(asked, request.body) }
+    let reply = match step.action {
+        .Error { status, kind, reason, .. } => {
+            std.tasks.sleep(std.time.millis(step.wait_ms.to_i64())) ?? return
+            return send_whole(fd, status, write_error(asked.api, status, kind, reason))
+        }
+        .Reply(reply) => reply.clone()
     }
-    if step.error > 0 {
-        std.tasks.sleep(std.time.millis(step.wait_ms.to_i64())) ?? return
-        return send_whole(fd, step.error, write_error(asked.api, step))
-    }
-    let said = write_answer(asked, step, id)
+    let said = write_answer(asked, reply, id)
     if !asked.is_stream {
         std.tasks.sleep(std.time.millis(step.wait_ms.to_i64())) ?? return
         return send_whole(fd, 200, said.rest)
@@ -55,33 +53,60 @@ priv fn answer(
     // A harness that was stopped doesn’t listen any more.
     let _ = try std.sys.Net.send(fd, std.bytes.of_str(said.rest))
 }
+/// Returns what the model says now, and an id that no other answer has.
+priv fn ServerLog.record_model_request(mut l: ServerLog, asked: ModelRequest, body: str) -> (Step, str) {
+    l.bodies.push(body.clone())
+    (l.next_step(asked), "${l.bodies.len()}")
+}
+priv fn text_step(text: str) -> Step { Step { action: .Reply(.Text(text.clone())) } }
 /// What the model says now.
 priv fn ServerLog.next_step(mut l: ServerLog, asked: ModelRequest) -> Step {
     // A title, or whatever a harness wants to know beside the conversation.
-    if !asked.has_tools { return Step { text: "Made-up title" } }
+    if !asked.has_tools { return text_step("Made-up title") }
     let position = find_position(asked.conversation)
     let at = position.index
     // Those that came often enough count no more.
     for i in 0..position.steps.len() {
-        let step = position.steps[i]
-        if step.error == 0 || step.times == 0 || i > at { continue }
-        let key = "$i ${step.error} ${step.text} ${position.steps.len()}"
+        let .Error { status, reason, times, .. } = position.steps[i].action else { continue }
+        if times == 0 || i > at { continue }
+        let key = "$i $status $reason ${position.steps.len()}"
         let count = l.errors.get(key) ?? 0
-        if count >= step.times { at += 1 } else if i == at { let _ = l.errors.insert(key, count + 1) }
+        if count >= times { at += 1 } else if i == at { let _ = l.errors.insert(key, count + 1) }
     }
-    if at < position.steps.len() { position.steps[at].clone() } else { Step { text: "Nothing more to say." } }
+    if at < position.steps.len() { position.steps[at].clone() } else { text_step("Nothing more to say.") }
 }
 
 test "an error that comes only so often makes way for the next step" {
     let conversation: Vec<Said> = [.Person("MODEL: [{\"error\":529,\"times\":2},{\"text\":\"A\"},{\"text\":\"B\"}]")]
     let log = ServerLog.new()
     let asked = ModelRequest { api: .Messages, model: "m", has_tools: true, is_stream: true, conversation }
-    assert log.next_step(asked).error == 529 && log.next_step(asked).error == 529
-    assert log.next_step(asked).text == "A"
+    for _ in 0..2u64 { assert log.next_step(asked).action is .Error { status: 529, .. } }
+    assert log.next_step(asked).action == .Reply(.Text("A"))
     asked.conversation.push(.Model)
-    assert log.next_step(asked).text == "B"
+    assert log.next_step(asked).action == .Reply(.Text("B"))
     asked.conversation.push(.Model)
-    assert log.next_step(asked).text == "Nothing more to say."
+    assert log.next_step(asked).action == .Reply(.Text("Nothing more to say."))
+}
+test "an error without a limit comes each time" {
+    let log = ServerLog.new()
+    let asked = ModelRequest {
+        api: .Gemini, model: "m", has_tools: true, is_stream: true
+        conversation: [.Person("MODEL: [{\"error\":503},{\"text\":\"A\"}]")]
+    }
+    for _ in 0..3u64 { assert log.next_step(asked).action == .Error { status: 503 } }
+}
+test "each request of the model is kept and has an id of its own, also a title and an error" {
+    let log = ServerLog.new()
+    let asked = ModelRequest {
+        api: .Messages, model: "m", has_tools: true, is_stream: true
+        conversation: [.Person("MODEL: [{\"error\":529,\"times\":1},{\"text\":\"A\"}]")]
+    }
+    let (step, id) = log.record_model_request(asked, "first")
+    assert step.action is .Error { .. } && id == "1"
+    let (step, id) = log.record_model_request(ModelRequest { has_tools: false, ..asked.clone() }, "title")
+    assert step.action == .Reply(.Text("Made-up title")) && id == "2"
+    let (step, id) = log.record_model_request(asked, "again")
+    assert step.action == .Reply(.Text("A")) && id == "3" && log.bodies == ["first", "title", "again"]
 }
 
 @tag("live") @timeout(ms: 10000) test "a refused request releases the worker and stopping cancels its next accept" {
