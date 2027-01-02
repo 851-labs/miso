@@ -40,6 +40,12 @@ When you press Send, two things can be true at once. The message can appear in t
 
 For a change to the order of replies, start with the [model tests](../apps/code/client/chat/messages/pending_messages/pending_messages_tests.blood). For a change to focus, attachments or the draft someone sees, start with the [window tests](../apps/code/client/chat/messages/tests/returned_messages_tests.blood).
 
+### Reading long chats
+
+The server keeps the complete conversation. A window follows the [most recent complete turns](../apps/code/protocol/chats/turns/history.blood), up to 256 entries or about 2,000,000 bytes. The last turn stays together even when it exceeds either limit. These are estimates for transcript entries. They exclude attachments loaded separately, the queue, rendered views and transport buffers. The [1,000-turn regression](../apps/code/protocol/chats/turns/history_tests.blood) compares a fresh subscription with a window that has followed every update.
+
+[Earlier messages](../apps/code/client/chat/conversation/history.blood) keeps one additional read-only page and a stack of entry positions. It can split a large turn between entries. An entry too large for the connection gets a notice in its place. Latest returns to the current subscription. A pending page can never replace the live queue, interrupt a reply or reopen a chat after the reader leaves.
+
 ## Find it
 
 | You look for | It is in |

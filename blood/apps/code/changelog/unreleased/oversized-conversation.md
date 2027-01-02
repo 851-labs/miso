@@ -1,1 +1,1 @@
-- Long chats now load in smaller pieces. If a single item is too large, your tab and draft stay open with a notice.
+- Long chats open with recent messages. Choose Earlier messages to read back and Latest to return. If an item is too large, a notice appears and your tab and draft stay open.
