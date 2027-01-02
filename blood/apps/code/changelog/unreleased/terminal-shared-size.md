@@ -1,0 +1,1 @@
+- Shared terminals now wrap text at the same width in every window, and leaving a chat gives up control of its terminal size.
