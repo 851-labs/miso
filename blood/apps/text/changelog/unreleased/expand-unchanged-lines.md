@@ -1,1 +1,1 @@
-- Hidden lines in a diff have a chevron in the line number column. Click the row to show all hidden lines, or use the arrows at the end to show 20 more. Tab shows a full focus ring around the row.
+- Hidden lines in a diff have a chevron in the line number column. Click the row to show all hidden lines, or use the arrows at the end to show 20 more. Tab shows a full focus ring around the row. Jumping to a Find match while lines are opening no longer leaves them partly hidden.

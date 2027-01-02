@@ -116,6 +116,118 @@ priv fn run_fake_server(
 }
 
 priv const STREAM_HEAD: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+priv layer SimulatedAgent = {
+    std.sys.MemFs, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv
+}
+priv const EVENT_PORT: u16 = 8080
+priv fn event_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(EVENT_PORT), std.sys.ListenOptions {})?
+}
+/// The simulated server answers in the same step as the request, then hangs up.
+priv layer EventReply(move listener: std.os.Fd, response: str): std.sys.Net needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move listener)
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Net.send(fd, bytes)?
+        let _ = answer(listener, response)?
+    }
+    ..
+}
+priv fn simulated_agent(harness: miso_code.protocol.chats.Harness) -> OpenAgent needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, miso_code.server.agent_process.StartError } {
+    std.sys.Fs.make_dir_all("/turn")?
+    std.sys.write_text("/turn/in", "")?
+    OpenAgent {
+        name: "test", process: miso_code.server.agent_process.join("/turn")?, harness
+        chat: "chat", folder: "/turn", events: AgentEvents.for_harness(harness, "test")
+    }
+}
+test "a refused event stream leaves no connection behind" {
+    provide { SimulatedAgent } {
+        let agent = simulated_agent(.OpenCode)?
+        defer OpenAgent.close(move agent)
+        provide { EventReply(event_listener()?, UNAVAILABLE) } {
+            assert (try agent.open_event_stream(EVENT_PORT)) is .Err(.Refused { status: 503 })
+        }
+        assert agent.events is .None
+        assert std.sim.NetCtrl.open_socket_count() == 0 && std.sim.NetCtrl.live_pollers().is_empty()
+    }
+}
+test "OpenCode hands buffered lines to the next turn before reconnecting and closes at each step" {
+    provide { SimulatedAgent } {
+        for step in 0..3 {
+            let agent = simulated_agent(.OpenCode)?
+            defer OpenAgent.close(move agent)
+            let first = event("first", "")
+            let next = event("next", "")
+            provide { EventReply(event_listener()?, "$STREAM_HEAD$first$next") } {
+                agent.open_event_stream(EVENT_PORT)?
+                assert agent.read_output() == .Data
+                let lines = miso_code.server.harness.io.take_lines(mut agent.output)
+                assert (agent.output_line(lines[0]) ?? "").contains("first") && agent.bytes_read == 0
+                if step > 0 {
+                    assert agent.read_output() == .Empty
+                    assert agent.events.current() is .Some(events) && events.state is .Lost { .. }
+                }
+                agent.read_again(lines, 2, 0)
+                agent.seek(0)
+                if step == 2 {
+                    assert agent.read_output() == .Data && agent.output.to_str()?.contains("next")
+                    agent.output.clear()
+                    assert agent.read_output() == .Empty
+                    assert agent.events.current() is .Some(events) && events.state is .Reconnected { .. }
+                }
+            }
+            agent.close_event_stream()
+            assert std.sim.NetCtrl.open_socket_count() == 0 && std.sim.NetCtrl.live_pollers().is_empty()
+            assert agent.read_output() == .Empty
+        }
+    }
+}
+test "a failed history request retries from the same loss and puts history before new events" {
+    provide { SimulatedAgent } {
+        let agent = simulated_agent(.OpenCode)?
+        defer OpenAgent.close(move agent)
+        let adapter = miso_code.server.harness.Adapter.new(miso_code.server.harness.io.TurnRequest {
+            harness: .OpenCode, folder: "/turn", text: ""
+        })
+        provide { EventReply(event_listener()?, STREAM_HEAD) } {
+            agent.open_event_stream(EVENT_PORT)?
+            assert agent.read_output() == .Empty
+            assert agent.read_output() == .Empty
+        }
+        let open = agent.events.current() ?? fail std.NotFound {}
+        let .Reconnected { since_ms } = open.state else { fail std.NotFound {} }
+        std.sys.Clock.sleep(std.time.millis(10))
+        provide { EventReply(event_listener()?, "") } { agent.read_missed_events(adapter) }
+        let lost = agent.events.current() ?? fail std.NotFound {}
+        assert lost.state is .Lost { since_ms: first, .. } && first == since_ms
+        let next = event("next", "")
+        provide { EventReply(event_listener()?, "$STREAM_HEAD$next") } {
+            assert agent.read_output() == .Empty && agent.output.len() == 0
+            std.sys.Clock.sleep(std.time.millis(RECONNECT_INTERVAL_MS.to_i64()))
+            assert agent.read_output() == .Empty
+        }
+        provide { EventReply(event_listener()?, http_ok("{\"data\":[]}")) } { agent.read_missed_events(adapter) }
+        assert agent.read_output() == .Data
+        let lines = miso_code.server.harness.io.take_lines(mut agent.output)
+        assert lines[0].0.contains("miso.jobs.stored") && lines[1].0.contains("next")
+    }
+}
+test "putting process lines back seeks to their byte position" {
+    provide { SimulatedAgent } {
+        let agent = simulated_agent(.Codex)?
+        defer OpenAgent.close(move agent)
+        std.sys.write_text("/turn/out", "one\ntwo\npart")?
+        assert agent.read_output() == .Data
+        let lines = miso_code.server.harness.io.take_lines(mut agent.output)
+        assert agent.output_line(lines[0]) == .Some("one")
+        agent.read_again(lines, 1, agent.bytes_read)
+        assert agent.bytes_read == 4 && agent.output.len() == 0
+        assert agent.read_output() == .Data && agent.output.to_str()? == "two\npart"
+    }
+}
+
 /// Gets a message and breaks off in the middle of the answer. Gives the name of the message.
 priv fn begin_answer(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
     let events = std.sys.Net.accept(listener)?
