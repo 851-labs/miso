@@ -2,6 +2,8 @@
 namespace updates.macos
 
 /// Everything here takes a while, and ends early when its task is cancelled.
+/// Only this package supplies the signature check that permits replacing an app.
+@sealed
 pub shareable service UpdateTools {
     /// What a page says, if it is no longer than `max_bytes`.
     fn fetch_text(url: str, max_bytes: u64) -> Option<str>
@@ -22,21 +24,21 @@ priv const REQUEST_TIMEOUT_MS: u64 = 60_000
 priv const DOWNLOAD_TIMEOUT_MS: u64 = 1_800_000
 priv const VERIFY_TIMEOUT_MS: u64 = 300_000
 /// How often a running tool is checked for a cancelled task.
-priv const CANCEL_POLL_NS: u64 = 200_000_000
+priv const CANCEL_POLL_MS: u64 = 200
 /// Waits until the process with the first number is gone, and opens the app.
 priv const REOPEN_SCRIPT: str =
     "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.1; done; exec /usr/bin/open \"$2\""
 
-pub layer NativeUpdateTools: UpdateTools needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub layer NativeUpdateTools: UpdateTools needs { std.sys.Process, std.sys.Clock } {
     fn fetch_text(url: str, max_bytes: u64) -> Option<str> {
-        let args = curl_args("60")
+        let args = curl_args(REQUEST_TIMEOUT_MS)
         args.append_cloned(["--max-filesize", "$max_bytes", "--", url.clone()])
-        run_tool("/usr/bin/curl", args, REQUEST_TIMEOUT_MS, max_bytes)
+        run_tool("/usr/bin/curl", move args, REQUEST_TIMEOUT_MS, max_bytes)
     }
     fn download(url: str, to: str, size: u64) -> bool {
-        let args = curl_args("1800")
+        let args = curl_args(DOWNLOAD_TIMEOUT_MS)
         args.append_cloned(["--max-filesize", "$size", "--output", to.clone(), "--", url.clone()])
-        run_tool("/usr/bin/curl", args, DOWNLOAD_TIMEOUT_MS, 0) is .Some(_)
+        run_tool("/usr/bin/curl", move args, DOWNLOAD_TIMEOUT_MS, 0) is .Some(_)
     }
     fn unpack(file: str, into: str) -> bool {
         run_tool("/usr/bin/ditto", ["-x", "-k", file.clone(), into.clone()], VERIFY_TIMEOUT_MS, 0) is .Some(_)
@@ -44,7 +46,7 @@ pub layer NativeUpdateTools: UpdateTools needs { std.sys.Process, std.sys.Clock,
     fn is_signed_by_us(bundle: str, app: updates.App) -> bool {
         let rule = "-R=${signing_requirement(app)}"
         let args: Vec<str> = ["--verify", "--deep", "--strict", rule, bundle.clone()]
-        if run_tool("/usr/bin/codesign", args, VERIFY_TIMEOUT_MS, 0) is .None { return false }
+        if run_tool("/usr/bin/codesign", move args, VERIFY_TIMEOUT_MS, 0) is .None { return false }
         run_tool("/usr/sbin/spctl", ["--assess", "--type", "execute", bundle.clone()], VERIFY_TIMEOUT_MS, 0) is .Some(_)
     }
     fn can_replace(bundle: str) -> bool {
@@ -57,7 +59,7 @@ pub layer NativeUpdateTools: UpdateTools needs { std.sys.Process, std.sys.Clock,
         let args: Vec<str> = [
             "-extract", "CFBundleShortVersionString", "raw", "-o", "-", "$bundle/Contents/Info.plist"
         ]
-        let output = run_tool("/usr/bin/plutil", args, REQUEST_TIMEOUT_MS, 100)?
+        let output = run_tool("/usr/bin/plutil", move args, REQUEST_TIMEOUT_MS, 100)?
         updates.Version.parse(output.trim())
     }
     fn reopen_after_exit(bundle: str) {
@@ -82,18 +84,18 @@ priv fn signing_requirement(app: updates.App) -> str {
     "anchor apple generic and identifier \"${app.id}\" and $made_for_others and $who"
 }
 /// The person's own file for `curl` could send it anywhere, so it isn't read. It has to be the first word.
-priv fn curl_args(seconds: str) -> Vec<str> {
+priv fn curl_args(timeout_ms: u64) -> Vec<str> {
     [
         "-q", "--proto", "=https", "--proto-redir", "=https", "--fail", "--silent", "--location", "--max-redirs", "5"
-        "--connect-timeout", "20", "--max-time", seconds.clone()
+        "--connect-timeout", "20", "--max-time", "${timeout_ms / 1000}"
     ]
 }
 /// What the tool prints, if it ends well in time and says no more than `max_bytes`.
 priv fn run_tool(
-    program: str, args: Vec<str>, timeout_ms: u64, max_bytes: u64
-) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    program: str, move args: Vec<str>, timeout_ms: u64, max_bytes: u64
+) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
     let cmd = std.sys.command(program)
-    cmd.args = args.clone()
+    cmd.args = move args
     cmd.cwd = "/"
     let how = std.sys.SpawnOptions {
         stdin: .Null, stderr: .Null, own_group: true, ..std.sys.SpawnOptions.piped()
@@ -102,20 +104,30 @@ priv fn run_tool(
     let child = move child
     let output = std.bytes.Bytes.new()
     let deadline_ms = worker.now_ms() + timeout_ms
-    let ended = false
-    while !ended && output.len() <= max_bytes && worker.now_ms() < deadline_ms {
-        // It fails once the task is cancelled.
-        std.tasks.sleep(std.time.millis(1)) ?? break
-        match try child.read_stdout_within(mut output, CANCEL_POLL_NS) {
-            .Ok(n) => ended = n == 0
-            .Err(e) => if e.kind != .TimedOut { break }
+    // A tool can finish writing well before it exits. Keep the same deadline and cancellation checks for both.
+    let reading = true
+    let finished = loop {
+        if std.tasks.scope_cancelled() || output.len() > max_bytes { break false }
+        let remaining_ms = deadline_ms.saturating_sub(worker.now_ms())
+        if remaining_ms == 0 { break false }
+        let poll_ns = std.num.min(CANCEL_POLL_MS, remaining_ms) * 1_000_000
+        if reading {
+            match try child.read_stdout_within(mut output, poll_ns) {
+                .Ok(n) => reading = n != 0
+                .Err(e) => if e.kind != .TimedOut { break false }
+            }
+        } else {
+            match try child.wait_within(poll_ns) {
+                .Ok(.Some(_)) => break true
+                .Ok(.None) => ()
+                .Err(_) => break false
+            }
         }
     }
-    if !ended || output.len() > max_bytes {
+    if !finished {
         std.sys.IoChild.abort(move child)
         return .None
     }
-    // It has closed its output, so this is only a moment.
     let exit = (try std.sys.IoChild.close_exit(move child)).ok()?
     if !(exit is .Code { code: 0 }) { return .None }
     (try std.text.from_utf8(output.view_of().to_vec())).ok()
