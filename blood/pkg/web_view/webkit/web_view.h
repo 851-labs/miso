@@ -21,7 +21,6 @@
     // How large the page was in it, in points. The page may have another size by now.
     NSSize snapshot_size;
     bool is_snapshotting;
-    bool has_snapshot;
     // What a page of document.m shows. Nil for a page of the web.
     MisoDocument *document;
 }

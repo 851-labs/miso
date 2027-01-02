@@ -49,6 +49,8 @@ Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows
 
 To see the services a layer provides and the ones it needs itself, run `./b tree pkg/settings --effects NativeSettingsFiles`. You can also ask about a bundle with `./b tree text --effects WindowServices`.
 
+For a chain of layers, try `./b tree apps/text/server/project --effects MacFinder`. Under `Layer dependencies`, follow `MacFiles` through `NativeMacFiles` to `MacFilesCalls`. This lists each required workspace service once, with its possible implementations. Ask about one of those layers by name in its own folder to see its installation sites.
+
 For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` finds `MacProcessStarter` and shows where it is installed. The path limits which functions and layers are searched for requirements. Providers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
 `./b test pkg/fs/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `fs.disk.MacWatchCalls(.Polling)`, which looks by itself.
@@ -112,7 +114,9 @@ Main takes only pull requests. `./b ship` makes one of the commits of your workt
 
 Before each push, `.githooks/pre-push` runs the checks locally. Any command of `./b` tells Git where the hook is. The hook runs `./b style --text`, `./b check`, then `./b style` alongside the selected tests. They share a test folder and stop at the first failure.
 
-The hook picks ordinary tests beside each changed file and in the adjacent `tests` folder. In `apps` and `tools`, if neither has ordinary tests, it tries each parent until it finds some. Under `pkg` it includes all those parents. Both searches stop at the first `package.blood` after including its folder. To preview that selection, try `sh scripts/tool.sh test_all --select pkg/kit/controls/fields/find_bar.blood`.
+The hook picks ordinary tests beside each changed file and in the adjacent `tests` folder. In `apps` and `tools`, if neither has ordinary tests, it tries each parent until it finds some. Under `pkg` it includes all those parents. Both searches stop at the first `package.blood` after including its folder.
+
+`./b check-push --explain pkg/kit/controls/fields/find_bar.blood pkg/fs/private/private.blood` shows what each change selects and why, including any live tests. It accepts paths of deleted files too. It runs no checks. The hook combines those selections and runs each test once.
 
 When more than 40 Blood files change, run the affected ordinary tests yourself before shipping. The hook skips that step for large changes. The live tests in `scripts/live-before-push.txt` still run when those folders change.
 
