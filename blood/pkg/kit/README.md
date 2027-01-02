@@ -29,7 +29,7 @@ When a value changes often, [profile the edit](../../docs/TOOLS.md#profile-an-ed
 
 ## Choosing a dependency
 
-Use `kit` for the controls. Use [kit.cells](cells/) for source text geometry and highlighting. Keeping those in a child package lets a window use controls without pulling in the source parser. The upstream engine lives in [ui](../ui/). See [Design](../../docs/DESIGN.md) for the rendering rules and [Structure](../../docs/STRUCTURE.md) for dependencies between folders.
+Use `kit` for the controls. Use [kit.cells](cells/) for source text geometry and highlighting. Keeping those in a child package lets a window use controls without pulling in the source parser. The upstream engine lives in [ui](../upstream/ui/). See [Design](../../docs/DESIGN.md) for the rendering rules and [Structure](../../docs/STRUCTURE.md) for dependencies between folders.
 
 Run these commands from the Blood workspace. The menu suite includes a live comparison against a native Mac menu. Pixelbook opens the gallery in a window.
 

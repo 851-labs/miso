@@ -23,7 +23,7 @@ Start with the change you want to make. For a list of packages with their own de
 | Embed a web page or play a video | [web_view](web_view/) and [video](video/) describe what a window shows. The window loop uses [WebKit](web_view/webkit/) and [AVFoundation](video/avfoundation/). |
 | Tell the user about a new release | [updates](updates/) decides when to check. [macos](updates/macos/) downloads and verifies releases. [notice](updates/notice/) draws the prompt. |
 | Inspect a running app | [dev_tools](dev_tools/) provides the frame display, pictures and scripted input. Repository commands live in [tools](../tools/). |
-| Change the engine or a native type layout | [ui](ui/) and [abi](abi/) follow Blood. Read the [engine notes](../docs/ENGINE.md) before editing either. |
+| Change the engine or a native type layout | [ui](upstream/ui/) and [abi](upstream/abi/) follow Blood. Read the [engine notes](../docs/ENGINE.md) before editing either. |
 
 ## Processes and tests
 

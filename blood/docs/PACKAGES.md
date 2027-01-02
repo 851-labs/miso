@@ -139,7 +139,6 @@ To check the current graph, run `./b tree pkg/markdown/parser --impact` from the
 
 | Package | Decision | Why |
 |---|---|---|
-| [pkg/abi](../pkg/abi/package.blood) | Keep | Upstream layout derivation shared by Kit and the renderer. Clang verification needs process access only in tests. |
 | [pkg/charts](../pkg/charts/package.blood) | Keep | Chart axes, thinning and animation build on Kit. Keeping them separate leaves general controls independent of the chart algorithms. |
 | [pkg/core](../pkg/core/package.blood) | Keep | Protocol and UI models share request IDs and shutdown deadlines without importing a worker or a platform API. |
 | [pkg/dev_tools](../pkg/dev_tools/package.blood) | Keep | Apps share one window loop for headless scripts, galleries and measurements. Capture and drive code belong in its existing subfolders. |
@@ -180,15 +179,16 @@ To check the current graph, run `./b tree pkg/markdown/parser --impact` from the
 | [pkg/testing/wire](../pkg/testing/wire/package.blood) | Keep | Chat, shell and project protocols share serialization checks without test-only file or process access. |
 | [pkg/text](../pkg/text/package.blood) | Split | Editor buffers, diff and search can share code analysis without depending on Markdown rendering or parsing. |
 | [pkg/text/format](../pkg/text/format/package.blood) | Keep | Chat, update and source control labels need counts and relative dates without syntax highlighting. |
-| [pkg/ui](../pkg/ui/package.blood) | Keep | The pinned upstream renderer and native host provide one FFI boundary above pure document, routing and layout packages. |
-| [pkg/ui/authority](../pkg/ui/authority/package.blood) | Keep | The upstream routing and lifetime rules have no host dependency and can be exercised independently of the renderer. |
-| [pkg/ui/doc](../pkg/ui/doc/package.blood) | Keep | Editor sessions and Kit tests share the upstream UTF-8 document implementation without importing window operations. |
-| [pkg/ui/handoff](../pkg/ui/handoff/package.blood) | Keep | The upstream versioned records and motion samples stay independent of host and graphics APIs. |
-| [pkg/ui/render_plan](../pkg/ui/render_plan/package.blood) | Keep | The upstream texture lease and render ordering code alone depends on GPU types and stays free of native host bindings. |
-| [pkg/ui/tokens](../pkg/ui/tokens/package.blood) | Keep | Keyboard constants, text wrapping and cell geometry serve terminal and UI clients without linking the native engine. |
 | [pkg/updates](../pkg/updates/package.blood) | Keep | Release ordering and schedules run without a window or process, including agent updater use. |
 | [pkg/updates/macos](../pkg/updates/macos/package.blood) | Keep | Only app hosts need the download, verification and installation worker. |
 | [pkg/updates/notice](../pkg/updates/notice/package.blood) | Keep | Clients share the update prompt and menu state without native installation access. |
+| [pkg/upstream/abi](../pkg/upstream/abi/package.blood) | Keep | Upstream layout derivation shared by Kit and the renderer. Clang verification needs process access only in tests. |
+| [pkg/upstream/ui](../pkg/upstream/ui/package.blood) | Keep | The pinned upstream renderer and native host provide one FFI boundary above pure document, routing and layout packages. |
+| [pkg/upstream/ui/authority](../pkg/upstream/ui/authority/package.blood) | Keep | The upstream routing and lifetime rules have no host dependency and can be exercised independently of the renderer. |
+| [pkg/upstream/ui/doc](../pkg/upstream/ui/doc/package.blood) | Keep | Editor sessions and Kit tests share the upstream UTF-8 document implementation without importing window operations. |
+| [pkg/upstream/ui/handoff](../pkg/upstream/ui/handoff/package.blood) | Keep | The upstream versioned records and motion samples stay independent of host and graphics APIs. |
+| [pkg/upstream/ui/render_plan](../pkg/upstream/ui/render_plan/package.blood) | Keep | The upstream texture lease and render ordering code alone depends on GPU types and stays free of native host bindings. |
+| [pkg/upstream/ui/tokens](../pkg/upstream/ui/tokens/package.blood) | Keep | Keyboard constants, text wrapping and cell geometry serve terminal and UI clients without linking the native engine. |
 | [pkg/video](../pkg/video/package.blood) | Keep | The player model and controls can be tested with media events independently of native playback. |
 | [pkg/video/avfoundation](../pkg/video/avfoundation/package.blood) | Keep | Native decoding, poster extraction and the lifetime of external frame handles belong together. |
 | [pkg/web_view](../pkg/web_view/package.blood) | Keep | Navigation requests, address interpretation and navigation state can be exercised without WebKit. |

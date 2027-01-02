@@ -49,9 +49,9 @@ put() {
     cp "$1" "$root/$2"
     echo "wrote $2"
 }
-put ui_host_abi_gen.h pkg/ui/ui_host_abi_gen.h
-put ui_types.h pkg/ui/mac/ui_types.h
-put ui_types.metal.inc pkg/ui/mac/ui_types.metal.inc
+put ui_host_abi_gen.h pkg/upstream/ui/ui_host_abi_gen.h
+put ui_types.h pkg/upstream/ui/mac/ui_types.h
+put ui_types.metal.inc pkg/upstream/ui/mac/ui_types.metal.inc
 put kit.h pkg/kit/pickers/records_gen.h
 put changes.h apps/code/server/changes/records_gen.h
 put disk.h pkg/fs/disk/records_gen.h
