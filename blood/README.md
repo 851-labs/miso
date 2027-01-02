@@ -47,7 +47,8 @@ Open the repository root in VS Code and open a Blood file. Run **Tasks: Run Task
 - **Trace services in this file** lists requirements, candidate providers and installation sites. To narrow the results, select a name such as `Settings.set` in [settings.blood](pkg/settings/settings.blood) and run **Trace selected function or service**. Command-click a source location in the terminal to open it.
 - **Show packages affected by this file** separates production callers from test-only callers.
 - **Check this file locally** checks the saved file in the open checkout. It can reuse the previous check without waiting for a shared test folder.
-- **Explain push tests for this file** shows which tests the hook would choose. **Run ordinary tests in this file** runs the tests in the open file.
+- **Explain push tests for this file** shows which tests the hook would choose.
+- **Run ordinary tests in this file** uses the shared test folders. Choose **Run ordinary tests in this file locally** for repeated edits or when a shared folder is busy. Both skip live tests.
 
 ## Before changing a shared API
 
