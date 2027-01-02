@@ -48,6 +48,8 @@ Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows
 
 To see the services a layer provides and the ones it needs itself, run `./b tree pkg/settings --effects NativeSettingsFiles`. You can also ask about a bundle with `./b tree text --effects WindowServices`.
 
+For a chain of layers, try `./b tree apps/text/server/project --effects MacFinder`. Under `Layer dependencies`, follow `MacFiles` through `NativeMacFiles` to `MacFilesCalls`. This lists each required workspace service once, with its possible implementations. Ask about one of those layers by name in its own folder to see its installation sites.
+
 For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` finds `MacProcessStarter` and shows where it is installed. The path limits which functions and layers are searched for requirements. Providers and installation sites come from the whole workspace, including tests. Names match in full or by dotted suffix. This index reads source and expands local bundles, so it works during a rename. It cannot select the active layer for a running program or resolve providers from external libraries.
 
 `./b test pkg/fs/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `fs.disk.MacWatchCalls(.Polling)`, which looks by itself.
