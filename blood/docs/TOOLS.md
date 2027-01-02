@@ -58,7 +58,9 @@ For example, `./b tree pkg/worker/ipc/connection.blood --effects std.os.Libc` fi
 
 `./b test pkg/fs/disk` tests a package, a folder or a file by its path. A bare word such as `disk` would mean any function with that name, so `./b test` refuses one that is a package’s folder.
 
-`./b test pkg/fs/disk` runs only the tests in that folder, by their namespace. `./b test pkg/fs/disk --callers` adds those of the code that calls it, such as Miso Text, for minutes: Blood does that by itself for code with tests in the same file. With `-k`, `--exact` or the name of a function, `./b test` leaves everything as Blood has it.
+`./b test pkg/fs/disk` limits the selection by namespace. With `-k`, `--exact` or a function name, Blood selects the tests itself. `./b test pkg/fs/disk --callers` asks Blood for every reaching test, including callers it can omit in local scope. On a shared package this can take minutes.
+
+Use `./b test tools/common --callers --list` to see the selection without running it. Blood shows each test’s depth and why it matched. A direct match has depth zero. `ForcedAll` marks a test included by requesting the full set of callers. Add `--json` for each test’s path and the count omitted.
 
 A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Blood keeps the verdicts for the path of a checkout, so a new worktree has none. That is why tests run in test folders, see below. What does run in a worktree, such as live tests and builds of apps, is in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for each worktree, and at most 60 GB for all, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Commands that start the compiler there delete the stores of worktrees that are gone.
 
@@ -253,11 +255,15 @@ Everything is in milliseconds. `with_a_gap` in `frames` says how many frames had
 | --- | --- |
 | `first_frame_ms` | from the start of the program to its first frame |
 | `frame_p50_ms`, `frame_p95_ms` | CPU time of a frame over the whole script |
+| `draw_p95_ms`, `layout_p95_ms`, `present_p95_ms` | 95th percentile of CPU time in each frame phase |
+| `idle_frames` | median number of frames drawn in the 1.5 seconds after the script settles |
 | `open_ms`, `open_cpu_ms` | opening the large file or the long chat: until nothing moves, and the CPU time of its frames |
 | `type_`, `scroll_`, `stream_` | the same for the frames of these parts of the script |
 | `open_minstr`, `scroll_frame_minstr` | millions of instructions that the app ran for a part, or for each frame of it. They hardly change on a busy Mac |
 | `memory_mb`, `memory_open_mb` | the app with its servers, at rest after its start, and with that open |
 | `size_mb` | the programs that `scripts/bundle.sh` packs, before they are signed |
+
+Each measured run must reach every mark in order, draw at least one frame for each interaction and settle. An incomplete run fails before it can become a baseline. Idle frames catch repeated redraws after the interaction. The comparison allows up to three extra frames or a 50% increase, whichever is larger.
 
 It refuses to measure while other programs keep the Mac busy. `--busy` goes on anyway, and then compares only instructions, memory and size. While it measures, it keeps three cores busy itself, because the cores of an idle Mac run slowly. It only compares numbers from Macs with the same chip. `tools/speed/metrics.blood` has the limits and how they were found.
 
