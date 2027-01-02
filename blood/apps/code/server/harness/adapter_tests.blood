@@ -12,3 +12,50 @@ test "choosing a protocol leaves the prompt and files to that protocol alone" {
     assert std.perf.heap_bytes() - before < prompt.len()
     assert !t.has_unconfirmed_messages()
 }
+
+/// After takeover the supervisor can replay the whole log, including unrelated events and duplicates.
+priv fn check_delivery(mut t: Adapter, unrelated: [str], receipt: str, expected: miso_code.protocol.chats.Event) {
+    t.mark_sent(4, "0123456789abcdef0123456789abcdef")
+    assert t.read_line("not json").events.is_empty()
+    for line in unrelated { assert t.read_line(line).events.is_empty() }
+    assert t.has_unconfirmed_messages()
+    assert t.read_line(receipt).events == [expected.clone()]
+    assert !t.has_unconfirmed_messages()
+    assert t.read_line(receipt).events.is_empty()
+}
+
+test "a shared program confirms delivery once and only for the session that sent the message" {
+    let codex = Adapter.new(request(.Codex))
+    let _ = codex.read_line(r#"{"id":":2","result":{"thread":{"id":"T"}}}"#)
+    let _ = codex.read_line(r#"{"id":":3","result":{"turn":{"id":"U"}}}"#)
+    let started = r#"{"method":"item/started","params":{"threadId":"T","turnId":"U","item":{"type":"userMessage","clientId":"miso-0123456789abcdef01234567"}}}"#
+    let others = [started.replace("\"T\"", "\"other\""), started.replace("\"U\"", "\"old\"")]
+    check_delivery(mut codex, others, started, .SteerAccepted(4))
+
+    let open = Adapter.new(io.TurnRequest { session: "S", ..request(.OpenCode) })
+    let _ = open.open_session()
+    let delivered = r#"{"type":"session.inbox.delivered","data":{"sessionID":"S","inboxID":"msg_miso0123456789abcdef012345"}}"#
+    check_delivery(mut open, [delivered.replace("\"S\"", "\"other\"")], delivered, .SteerAccepted(4))
+}
+
+test "a replayed message in a private program settles only once" {
+    let claude = Adapter.new(request(.Claude))
+    let command = r#"{"type":"command_lifecycle","command_uuid":"01234567-89ab-4def-8123-456789abcdef","state":"completed"}"#
+    check_delivery(mut claude, [command.replace("completed", "started")], command, .SteerAccepted(4))
+
+    let grok = Adapter.new(io.TurnRequest { session: "S", ..request(.Grok) })
+    let settled = r#"{"method":"_x.ai/session/steer_settled","params":{"sessionId":"S","interjectionId":"68","state":"delivered"}}"#
+    check_delivery(mut grok, [settled.replace("\"S\"", "\"other\"")], settled, .SteerAccepted(4))
+
+    let agy = Adapter.new(io.TurnRequest { session: "S", ..request(.Antigravity) })
+    let refusal = r#"{"id":68,"error":{"code":-32603,"message":"Can't add this prompt"}}"#
+    check_delivery(mut agy, [refusal.replace("68", "69"), refusal.replace("68", "1092")], refusal, .SteerDeclined(4))
+    assert agy.told([r#"{"id":6,"result":{"stopReason":"end_turn"}}"#]) == ["finished"]
+}
+
+test "generic ACP answers only its pending prompt, even when the server repeats a response" {
+    let t = Adapter.new(request(.Acp(miso_code.protocol.chats.KIMI_CODE)))
+    let done = r#"{"id":6,"result":{"stopReason":"end_turn"}}"#
+    assert t.told([done.replace(":6", ":68")]).is_empty()
+    assert t.told([done.clone(), done]) == ["finished"]
+}

@@ -34,8 +34,8 @@ pub struct Adapter {
     /// The mode, the model and the effort were asked for.
     priv has_set_mode: bool = false, priv has_set_model: bool = false, priv has_set_effort: bool = false
     priv options: SessionOptions = SessionOptions {}
-    /// Prompts without an answer. Only the last answer is the end.
-    priv open_prompts: u64
+    /// Unanswered request numbers, relative to first_id. A repeated answer cannot end another prompt.
+    priv open_prompts: Vec<u64>
     /// It did something for this turn.
     priv has_begun: bool = false
     priv is_cancelled: bool = false
@@ -66,7 +66,7 @@ pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter 
         profile: profile(request.harness), request: request.clone(), first_id: first_request_id(request.message_uuid)
         session: if request.should_fork_session { "" } else { request.session.clone() }
         session_to_open: request.session.clone()
-        open_prompts: if request.is_own_turn { 0 } else { 1 }
+        open_prompts: if request.is_own_turn { [] } else { [PROMPT_REQUEST] }
         questions: miso_code.server.harness.io.OpenQuestions.new(request)
     }
 }
@@ -135,7 +135,10 @@ priv fn Adapter.read_response(
     let number = id - t.first_id
     if number == POSITION_REQUEST { return t.read_grok_position(result, mut w) }
     if number >= FIRST_STEER_REQUEST && t.profile.steering is .Interjection { return }
-    if number == PROMPT_REQUEST || number >= FIRST_STEER_REQUEST { return t.read_prompt_answer(result, mut w) }
+    if number == PROMPT_REQUEST || number >= FIRST_STEER_REQUEST {
+        if t.take_prompt(number) { t.read_prompt_answer(result, mut w) }
+        return
+    }
     if number < OPEN_REQUEST || number > MODE_REQUEST { return }
     // It was stopped before it had the message.
     if t.is_cancelled { return t.end_turn(.Finished, mut w) }
@@ -194,7 +197,7 @@ priv fn Adapter.read_error(
     if t.profile.dialect is .Grok && t.read_grok_error(id, error, mut w) { return }
     let is_own = id == INITIALIZE_REQUEST || id == AUTHENTICATE_REQUEST
         || id >= t.first_id && id < t.first_id + REQUESTS_PER_TURN
-    if !is_own || t.request.is_own_turn && t.open_prompts == 0 { return }
+    if !is_own || t.request.is_own_turn && t.open_prompts.is_empty() { return }
     let (number, why) = (if id < OPEN_REQUEST { id } else { id - t.first_id }, error_text(error))
     if number == MODE_REQUEST && !t.is_cancelled {
         // It asks then, and gets an answer each time.
@@ -214,11 +217,11 @@ priv fn Adapter.read_error(
         }
     }
     if number == PROMPT_REQUEST || number >= FIRST_STEER_REQUEST {
+        if !t.take_prompt(number) { return }
         // A later prompt goes on, and this one was refused or is over. It isn’t in the conversation then.
         for s in t.steers { if s.request == number { t.declined_steers.push(s.id) } }
         t.steers.retain({ s => s.request != number })
-        t.open_prompts = t.open_prompts.saturating_sub(1)
-        if t.open_prompts > 0 { return }
+        if !t.open_prompts.is_empty() { return }
     }
     t.failure = ""
     t.end_prompt(if t.is_cancelled { .Finished } else { move end }, mut w)
@@ -231,11 +234,14 @@ fn Adapter.end_prompt(
     let _ = t.questions.take_all()
     if t.profile.dialect is .Grok { t.end_grok_prompt(move end, mut w) } else { t.end_turn(move end, mut w) }
 }
+priv fn Adapter.take_prompt(mut t: Adapter, number: u64) -> bool {
+    let i = t.open_prompts.find_index({ n => n == number }) ?? return false
+    t.open_prompts.try_remove(i) is .Some(_)
+}
 priv fn Adapter.read_prompt_answer(
     mut t: Adapter, result: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
 ) {
-    t.open_prompts = t.open_prompts.saturating_sub(1)
-    if t.open_prompts > 0 {
+    if !t.open_prompts.is_empty() {
         // The next prompt took its place, and this only says that it came.
         t.received_steers += 1
         return
@@ -307,7 +313,7 @@ pub fn Adapter.quiet_timeout_ms(t: Adapter) -> u64 {
     // The person may take as long as they like.
     if !t.questions.is_empty() { return 0 }
     if t.profile.dialect is .Grok { return t.grok_quiet_timeout_ms() }
-    if t.open_prompts > 0 { return if t.failure.is_empty() { 0 } else { MISSING_ANSWER_MS } }
+    if !t.open_prompts.is_empty() { return if t.failure.is_empty() { 0 } else { MISSING_ANSWER_MS } }
     if t.is_cancelled { return STOPPED_QUIET_MS }
     if t.calls.any({ c => !c.is_done() && !c.is_daemon }) { 0 } else { OWN_TURN_QUIET_MS }
 }
@@ -319,8 +325,8 @@ pub fn Adapter.end_after_quiet(mut t: Adapter) -> miso_code.server.harness.io.Ha
         return w
     }
     // It would wait for its model for ever, and take no other message.
-    if t.open_prompts > 0 { w.reply = cancel_input(t.session) }
-    t.open_prompts = 0
+    if !t.open_prompts.is_empty() { w.reply = cancel_input(t.session) }
+    t.open_prompts.clear()
     t.end_turn(.Finished, mut w)
     w
 }
@@ -351,11 +357,12 @@ pub fn Adapter.steer(
 }
 /// An earlier `Adapter` gave it this message.
 pub fn Adapter.mark_sent(mut t: Adapter, id: u64) {
-    t.steers.push(Steer { id, request: steer_request(id) })
+    let request = steer_request(id)
+    t.steers.push(Steer { id, request })
     if t.profile.steering is .Interjection { return }
-    t.open_prompts += 1
+    t.open_prompts.push(request)
     // The turn that it began by itself has no prompt, so there is none that this one takes the place of.
-    if t.open_prompts == 1 { t.received_steers += 1 }
+    if t.open_prompts.len() == 1 { t.received_steers += 1 }
 }
 /// The messages that it read since this was asked last.
 pub fn Adapter.take_accepted_messages(mut t: Adapter) -> Vec<u64> { std.mem.take(mut t.accepted_steers) }
