@@ -1,0 +1,1 @@
+- Changing a setting now leaves a read-only settings file untouched and tells you the change could not be saved.
