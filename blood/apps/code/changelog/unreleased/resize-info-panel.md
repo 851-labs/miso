@@ -1,1 +1,0 @@
-- Drag the left edge of the info panel to make it wider or narrower. A double-click brings its usual width back.

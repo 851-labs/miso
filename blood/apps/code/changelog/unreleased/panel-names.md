@@ -1,0 +1,1 @@
+- The panel with the facts of a chat is called inspector now, and the one with files, changes and terminals is the side panel. Their shortcuts are the same.
