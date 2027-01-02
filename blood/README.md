@@ -24,4 +24,31 @@ It needs Apple silicon, macOS 15 or later and Xcode's command line tools with Ap
 
 Pixelbook, the gallery, shows every control of the kit with all its states, and how glass, rows and cards move.
 
-[docs/STRUCTURE.md](docs/STRUCTURE.md) lists the packages, how the code is laid out and where new code goes. [docs/SERVICES.md](docs/SERVICES.md) explains how a screen gets its data, [docs/DESIGN.md](docs/DESIGN.md) how everything is drawn, the rules of the design and the known limits, and [docs/TOOLS.md](docs/TOOLS.md) tests, captures, replays, the frame HUD and benchmarks. [docs/RELEASES.md](docs/RELEASES.md) is about giving the apps to others. The compiler is in `.toolchain`, and its cache in `~/Library/Caches/miso-blood`, because Blood wants that outside the checkout. `pkg/ui` and `pkg/abi` are changed copies of Blood 0.0.30's packages, under its MIT license.
+## Find your way around
+
+Start with what a person does. In a window, the feature owns what it shows and how it responds. The window routes messages between features. A service describes what the feature can ask for. The app chooses which layer answers.
+
+| I want to | Start here |
+|---|---|
+| Follow a complete action | [Send a message in Miso Code](docs/STRUCTURE.md#follow-a-message-in-miso-code), from the draft to the server and back |
+| Add a feature | [Find in Project in Miso Text](docs/STRUCTURE.md#a-feature), including the panel, service, connection and worker |
+| Reuse code across apps | [Shared packages by task](pkg/README.md) and [when to add a package](docs/STRUCTURE.md#shared-packages) |
+| Choose a service boundary | [Services and layers](docs/SERVICES.md), with settings on disk and in memory |
+| Draw a control | [Kit controls and their Pixelbook examples](pkg/kit/README.md) and [design rules](docs/DESIGN.md) |
+| Test an interaction | [Selecting tests](docs/TOOLS.md#while-you-work-on-a-part), [running without a window](docs/TOOLS.md#without-a-window) and [comparing pictures](docs/TOOLS.md#pictures) |
+| Investigate a slowdown | [Frame reports](docs/TOOLS.md#report), [app benchmarks](docs/TOOLS.md#speed-and-size) and [build times](docs/TOOLS.md#build-times) |
+| Upgrade Blood or release an app | [Engine changes](docs/ENGINE.md) and [releases](docs/RELEASES.md) |
+
+## Before changing a shared API
+
+From this folder, trace a dependency, find the callers that could be affected and see which tests a change selects.
+
+```sh
+./b tree code --why editor
+./b tree pkg/editor --impact
+./b tree pkg/settings --effects Settings.set
+./b check-push --explain pkg/settings/edit.blood
+./b test pkg/settings/edit_tests.blood
+```
+
+The compiler lives in `.toolchain` and its cache in `~/Library/Caches/miso-blood`. The [UI engine](pkg/ui/) and [ABI](pkg/abi/) follow Blood 0.0.30 under its MIT license.

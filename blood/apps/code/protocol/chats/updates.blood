@@ -11,6 +11,8 @@ namespace miso_code.protocol.chats
     Appended(str)
     /// It was deleted.
     Deleted
+    /// The chat still exists, but this update did not fit the stream.
+    TooLarge { is_working: bool }
 }
 
 /// What changed since the last update: nothing, only the last text, which had this many bytes, or all from an entry on.
@@ -30,7 +32,7 @@ fn Conversation.mark_last_text_growing(mut c: Conversation, len: u64) {
 /// About how many bytes it takes.
 pub fn ConversationUpdate.approximate_bytes(n: ConversationUpdate) -> u64 {
     match n {
-        .Appended(more) => more.len(), .Deleted => 0
+        .Appended(more) => more.len(), .Deleted | .TooLarge { .. } => 0
         .Full { entries, queue, .. } | .From { entries, queue, .. } => {
             entries.fold(0, { sum, e => sum + e.approximate_bytes() }) + queue.approximate_bytes()
         }
@@ -80,13 +82,22 @@ pub fn Conversation.take_update(mut c: Conversation) -> Option<ConversationUpdat
 pub fn Conversation.apply_update(mut c: Conversation, move update: ConversationUpdate) {
     match move update {
         .Full { entries, phase, queue } => {
+            c.needs_snapshot = false
             c.entries = move entries
             c.phase = move phase
             c.queue = move queue
             c.revision += 1
         }
         .From { from, entries, phase, queue } => {
+            if c.needs_snapshot && from > 0 {
+                // The queue and phase are complete even when the transcript is missing.
+                c.phase = move phase
+                c.queue = move queue
+                c.revision += 1
+                return
+            }
             if from > c.entries.len() { return }
+            c.needs_snapshot = false
             c.entries.truncate(from)
             c.entries.append_move(entries)
             c.phase = move phase
@@ -94,14 +105,25 @@ pub fn Conversation.apply_update(mut c: Conversation, move update: ConversationU
             c.revision += 1
         }
         .Appended(more) => {
-            if c.entries.is_empty() { return }
+            if c.needs_snapshot || c.entries.is_empty() { return }
             let last = c.entries.len() - 1
             if move std.mem.replace(mut c.entries[last].block, Block.Reply("")) is .Reply(text) {
                 text.push(more)
                 c.entries[last].block = .Reply(move text)
             }
         }
+        .TooLarge { is_working } => {
+            if !c.needs_snapshot {
+                c.entries.push(Entry {
+                    id: "size-limit", block: .Status("This conversation is too large to show in full.")
+                })
+            }
+            c.needs_snapshot = true
+            c.phase = if is_working { .Working } else { .Idle }
+            c.revision += 1
+        }
         .Deleted => {
+            c.needs_snapshot = false
             c.entries = []
             c.phase = .Idle
             c.revision += 1
@@ -143,4 +165,21 @@ test "words that only grow are sent alone, and are no new revision" {
     assert there.take_update() is .Some(update) && update == ConversationUpdate.Appended(" et là")
     here.apply_update(.Appended(" et là"))
     assert here.entries == there.entries && here.revision == was
+}
+
+test "a missing update preserves the chat until a complete transcript arrives" {
+    let c = Conversation { id: .new("c") }
+    let original = Entry { id: "1", block: .Prompt("Hello") }
+    c.apply_update(.Full { entries: [original.clone()], phase: .Idle, queue: Queue {} })
+    for _ in 0..2 { c.apply_update(.TooLarge { is_working: true }) }
+    assert c.phase is .Working && c.entries.len() == 2 && c.entries[0] == original
+    c.apply_update(.Appended("late text"))
+    c.apply_update(.From { from: 1, entries: [], phase: .Idle, queue: Queue { is_paused: true } })
+    assert c.entries.len() == 2 && c.entries[1].block is .Status(_)
+    assert c.phase is .Idle && c.queue.is_paused
+    c.apply_update(.From { from: 0, entries: [original.clone()], phase: .Idle, queue: Queue {} })
+    assert c.entries == [original.clone()] && !c.needs_snapshot
+    c.apply_update(.TooLarge { is_working: false })
+    c.apply_update(.Full { entries: [original.clone()], phase: .Idle, queue: Queue {} })
+    assert c.entries == [original] && !c.needs_snapshot
 }
