@@ -8,13 +8,23 @@ priv fn OpenCodeServer.get(
     // What it refuses to say is as good as nothing.
     if response.status < 400 { response.body } else { "" }
 }
+/// For what decides about the turn. A server in trouble doesn't say that there is nothing, so it is asked again later.
+priv fn OpenCodeServer.get_required(
+    s: OpenCodeServer, path: str
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let response = s.send(miso_code.server.harness.io.HttpRequest { method: "GET", path: path.clone() })?
+    if response.status >= 500 { fail std.sys.io(.Invalid, "OpenCode answered with HTTP ${response.status}.") }
+    if response.status < 400 { response.body } else { "" }
+}
+/// Without a page of its own messages, a turn would look as if it had none. What a subagent said can be missing.
 priv fn OpenCodeServer.read_messages(
     s: OpenCodeServer, mut messages: miso_code.server.harness.opencode.StoredMessages
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let cursor = ""
     let seen = std.Set.new<str>()
     loop {
-        cursor = messages.add_page(s.get(messages.path(cursor))?)
+        let path = messages.path(cursor)
+        cursor = messages.add_page(if messages.is_of_turn() { s.get_required(path)? } else { s.get(path)? })
         if cursor.is_empty() { return }
         // A page loop must release the worker so that reconnection can time out or be cancelled.
         if !seen.insert(cursor.clone()) { fail std.sys.io(.Invalid, "OpenCode repeated a message page.") }
@@ -31,11 +41,11 @@ pub fn OpenCodeServer.read_missed_lines(
     out.append_move(turn.question_lines(s.get(turn.questions_path())?, s.get(turn.permissions_path())?))
     // In this order, as a message only ever goes from the inbox into the session, and then the session runs.
     let is_active = miso_code.server.harness.opencode.is_active(
-        s.get(miso_code.server.harness.opencode.ACTIVE_SESSIONS_PATH)?, turn.session
+        s.get_required(miso_code.server.harness.opencode.ACTIVE_SESSIONS_PATH)?, turn.session
     )
     let own = miso_code.server.harness.opencode.StoredMessages.of_turn(turn)
     let last: Vec<str> = []
-    if !turn.message_id.is_empty() && turn.is_waiting(s.get(turn.inbox_path())?) {
+    if !turn.message_id.is_empty() && turn.is_waiting(s.get_required(turn.inbox_path())?) {
         last = turn.waiting_lines(if is_active { .None } else { .Some(s.get(turn.last_end_path())?) })
     } else if turn.has_begun() || is_active {
         s.read_messages(mut own)?
@@ -69,8 +79,9 @@ pub fn OpenCodeServer.read_missed_lines(
     out
 }
 
-/// The session still has an earlier turn that asked H for help. W is working independently.
-priv layer HistoryReply(move listener: std.os.Fd): std.sys.Net needs { std.sys.Net } {
+/// The session still has an earlier turn that asked H for help. W is working independently. What begins with `refused`
+/// can't be read just now.
+priv layer HistoryReply(move listener: std.os.Fd, refused: str): std.sys.Net needs { std.sys.Net } {
     defer std.sys.Net.close_quiet(move listener)
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
         std.sys.Net.send(fd, bytes)?
@@ -85,7 +96,8 @@ priv layer HistoryReply(move listener: std.os.Fd): std.sys.Net needs { std.sys.N
         } else if request.starts_with("GET /api/session/W/message?") {
             r#"{"data":[{"type":"user","id":"msg_w"}]}"#
         } else { "{}" }
-        let reply = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        let status = if request.starts_with("GET $refused") { "503 Service Unavailable" } else { "200 OK" }
+        let reply = "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\n\r\n$body"
         std.sys.Net.send(peer, std.bytes.of_str(reply))?
     }
     ..
@@ -102,6 +114,26 @@ test "a missing OpenCode message recovers working subagents but none from earlie
             r#"{"id":"","type":"session.inbox.delivered","data":{"sessionID":"W","inboxID":"msg_w"}}"#
         ]
         expected.append_move(turn.lost_lines())
-        provide { HistoryReply(move listener) } { assert server.read_missed_lines(turn)? == expected }
+        provide { HistoryReply(move listener, "/none") } { assert server.read_missed_lines(turn)? == expected }
+    }
+}
+test "a server that can't answer just now doesn't make the message of a turn missing" {
+    for (refused, can_go_on) in [
+        ("/api/session/active", false), ("/api/session/S/inbox", false), ("/api/session/S/message?", false)
+        ("/api/experimental/job", true), ("/api/session/W/message?", true)
+    ] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+            let server = OpenCodeServer { port: 8080, password: "" }
+            let listener = std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(server.port), std.sys.ListenOptions {}
+            )?
+            let turn = miso_code.server.harness.opencode.MissedTurn {
+                folder: "/w", session: "S", message_id: "msg_missing", began_at_ms: 6
+                working_subagents: ["W"], known_subagents: ["W"]
+            }
+            provide { HistoryReply(move listener, refused) } {
+                assert (try server.read_missed_lines(turn)) is .Ok(_) == can_go_on
+            }
+        }
     }
 }
