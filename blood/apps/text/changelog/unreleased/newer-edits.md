@@ -1,1 +1,1 @@
-- If you keep typing after Miso Text asks about unsaved changes, “Don’t Save” and “Move to Trash” ask again before discarding the newer edits.
+- If you type while Miso Text is asking about unsaved changes, it asks again before saving or discarding those new edits.
