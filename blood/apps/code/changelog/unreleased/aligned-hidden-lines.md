@@ -1,1 +1,1 @@
-- In a diff, the words about lines that are not shown begin where the code does.
+- In a diff, the label for hidden lines aligns with the code. Tab shows a full focus ring around the row.
