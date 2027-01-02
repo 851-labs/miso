@@ -1,0 +1,1 @@
+- In the explorer, a link to somewhere outside of the project stays faint after a folder around it is renamed.
