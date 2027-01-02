@@ -1,0 +1,1 @@
+- Code no longer sends files with incomplete or malformed PNG and GIF signatures to agents as inline images.
