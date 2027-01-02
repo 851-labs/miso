@@ -262,6 +262,7 @@ These are the edits in `shell_mac.m`, `metal_mac.m` and `a11y_mac.m` themselves,
 | Quitting asks the app, and answers yes or no | a logout must stop when a person cancels | has another way: it always answers that the app quits, so keep ours |
 | Display P3 in images and icons | photos look as in other Mac apps | no |
 | Encoded sRGB targets, CoreGraphics' weight of text, whole ascents | text and colors as in other Mac apps | no |
+| `RUN_TRIM_CAP` has the rows of pixels of the capitals in the middle (`single_line_origin`), and not their exact height. Across, the text is centered by its width, as all other text, and not by its ink | the room above and below a label is equal, or the lower one is a pixel less, and a digit doesn’t move aside when another takes its place | no |
 | Glass, edges and pictures in the middle of a frame | see "Drawing" above | no |
 | Frames that nobody sees are left out, and drawables given back | battery and memory | no |
 | The person's key bindings, secure input, places of letters | typing as in other Mac apps | no |
