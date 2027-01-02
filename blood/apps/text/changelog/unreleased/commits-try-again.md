@@ -1,0 +1,1 @@
+- In Source Control, Try Again under the commits reads older commits again, and goes away once the commits are read.
