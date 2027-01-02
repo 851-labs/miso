@@ -2,50 +2,16 @@
 /// begins a new chat.
 namespace miso_code.client
 
-/// A message that is being sent: what was typed, and where.
-struct OutgoingMessage {
-    request_id: core.RequestId, message: miso_code.protocol.chats.Message
-    typed_position: Option<chat.transcript.TypedPosition>
-}
-struct SendState {
-    /// What was sent and isn’t saved yet, and what is being taken back.
-    pending: chat.messages.pending_messages.PendingMessages = chat.messages.pending_messages.PendingMessages.new()
-    /// The new chat that was asked for.
-    new_chat_message: Option<OutgoingMessage> = .None
-    /// What goes on until it begins, if that takes a while.
-    checkout_progress: chat.new_chat.CheckoutProgress = chat.new_chat.CheckoutProgress {}
-    /// A message that moves to its row once that is there.
-    animated_message: Option<OutgoingMessage> = .None
-    /// Where the text in the composer is now.
-    typed: Option<chat.transcript.TypedPosition> = .None
-    /// The id of the request for a fork or a rewind.
-    fork_request_id: Option<core.RequestId> = .None
-    /// Why a chat didn't start, or another thing to know once. It is over the message box.
-    notice: str = ""
-    /// That is only good to know, and no fault.
-    is_info_notice: bool = false
-}
-
 /// Whether nothing can be sent now: a chat begins, or what git says of its folder is still to come.
 priv fn State.is_starting(s: State) -> bool {
-    s.sending.new_chat_message is .Some(_) || s.open_chat is .None && !s.new_chat.is_checkout_known(s.folder())
+    s.sending.starting is .Some(_) || s.open_chat is .None && !s.new_chat.is_checkout_known(s.folder())
 }
 /// What a message waits for while `is_starting`.
 priv fn State.wait_reason(s: State) -> str {
     if !s.is_starting() { return "" }
-    if s.sending.new_chat_message is .None { return chat.new_chat.WAITS_FOR_BRANCH }
-    let reason = s.sending.checkout_progress.wait_reason.clone()
+    let .Some(start) = s.sending.starting else { return chat.new_chat.WAITS_FOR_BRANCH }
+    let reason = start.progress.wait_reason.clone()
     if reason.is_empty() { "Starting the new chat" } else { reason }
-}
-/// Says why something didn't go.
-fn State.show_error(mut s: State, move reason: str) {
-    s.sending.notice = reason
-    s.sending.is_info_notice = false
-}
-/// Says what is good to know and no fault.
-fn State.show_info(mut s: State, move info: str) {
-    s.sending.notice = info
-    s.sending.is_info_notice = true
 }
 fn State.composer_options(s: State) -> chat.messages.composer.ComposerOptions {
     s.drafts.composer_options(chat.messages.drafts.ComposerInput {
@@ -55,9 +21,10 @@ fn State.composer_options(s: State) -> chat.messages.composer.ComposerOptions {
         }
         is_new: s.open_chat is .None, is_working: s.is_working(), is_starting: s.is_starting()
         answers_question: s.question_answered_by("Words") is .Some(_)
-        progress: if s.open_chat is .None { s.sending.checkout_progress.title.clone() } else { "" }
-        wait_reason: s.wait_reason(), error: s.sending.notice.clone()
-        is_info: s.sending.is_info_notice, icons: s.icons()
+        progress: if s.open_chat is .None && s.sending.starting is .Some(start) {
+            start.progress.title.clone()
+        } else { "" }
+        wait_reason: s.wait_reason(), feedback: s.sending.notice.clone(), icons: s.icons()
         sends_with_command: s.sends_with_command()
         stop_shortcut: s.commands.keymap.label(WindowCommand.Stop.id())
         stop_ends_background: s.background_tasks().any({ task => !task.can_stop_alone })
@@ -84,7 +51,7 @@ fn State.on_drafts(mut s: State, move m: chat.messages.drafts.Msg, mut cmds: ui.
     let .Some(out) = move out else { return }
     if out is .Edited | .FilesAdded(_) { s.window_saving.has_untouched_draft = false }
     match move out {
-        .Edited => s.sending.notice = ""
+        .Edited => s.sending.notice = .None
         .Send => s.send(mut cmds)
         .Stop => s.stop()
         .OptionSelected(what) => {
@@ -108,7 +75,7 @@ fn State.on_drafts(mut s: State, move m: chat.messages.drafts.Msg, mut cmds: ui.
             s.next_focus = .Some(.Composer)
         }
         .FilesAdded(why) => {
-            s.show_error(why)
+            s.sending.show_error(why)
             s.next_focus = .Some(.Composer)
         }
     }
@@ -130,24 +97,23 @@ fn State.stop(s: State) needs { miso_code.protocol.chats.ChatService } {
 fn State.compact(mut s: State) needs { miso_code.protocol.chats.ChatService } {
     let chat = s.open_chat ?? return
     if s.is_working() { return }
-    s.sending.notice = ""
+    s.sending.notice = .None
     let message = miso_code.protocol.chats.Message { text: miso_code.protocol.chats.COMPACT_COMMAND }
-    s.send_message(chat, message)
+    s.send_message(chat, move message)
 }
 priv fn State.send(mut s: State, mut cmds: ui.Cmds<Msg>) needs { miso_code.protocol.chats.ChatService } {
     if !s.can_submit() || !s.drafts.has_message_to_send() { return }
     let message = s.drafts.message()
     let typed_position = s.sending.typed
-    s.sending.notice = ""
+    s.sending.notice = .None
     if s.open_chat is .Some(id) {
         let is_queued = s.is_working()
         message.question = s.question_answered_by(message.text)
-        // The agent waits for an answer, so that goes to the turn that runs.
-        s.send_message(id, message, is_queued && message.question is .Some(_))
         // One that waits has no row to move to.
-        if !is_queued {
-            s.sending.animated_message = .Some(OutgoingMessage { request_id: .new(0), message, typed_position })
-        }
+        if !is_queued { s.sending.animate(message.text, typed_position) }
+        // The agent waits for an answer, so that goes to the turn that runs.
+        let is_steer = is_queued && message.question is .Some(_)
+        s.send_message(id, move message, is_steer)
         return s.clear_composer(mut cmds)
     }
     let folder = s.folder()
@@ -159,8 +125,9 @@ priv fn State.send(mut s: State, mut cmds: ui.Cmds<Msg>) needs { miso_code.proto
         text: message.text.clone(), files: message.files.clone(), checkout: s.new_chat.checkout(folder)
     })
     s.drafts.on_start_requested()
-    s.sending.checkout_progress = s.new_chat.checkout_progress(folder)
-    s.sending.new_chat_message = .Some(OutgoingMessage { request_id, message, typed_position })
+    s.sending.starting = .Some(ChatStart {
+        request_id, message, typed_position, progress: s.new_chat.checkout_progress(folder)
+    })
 }
 /// The question that these words answer once they are sent. The message box says so before.
 priv fn State.question_answered_by(s: State, text: str) -> Option<miso_code.protocol.chats.AnsweredQuestion> {
@@ -172,18 +139,18 @@ fn State.answer_question(
 ) needs { miso_code.protocol.chats.ChatService } {
     let id = s.open_chat ?? return
     let message = miso_code.protocol.chats.Message { text: text.clone(), question: .Some(question.clone()) }
-    s.sending.notice = ""
-    s.send_message(id, message, s.is_working())
+    s.sending.notice = .None
+    s.send_message(id, move message, s.is_working())
 }
 /// Sends it to a chat and keeps it until the server has it for good.
 fn State.send_message(
-    mut s: State, chat: miso_code.protocol.chats.ChatId, message: miso_code.protocol.chats.Message
+    mut s: State, chat: miso_code.protocol.chats.ChatId, move message: miso_code.protocol.chats.Message
     is_steer: bool = false
 ) needs { miso_code.protocol.chats.ChatService } {
     let request_id = if is_steer { miso_code.protocol.chats.ChatService.steer(chat, message) } else {
         miso_code.protocol.chats.ChatService.send(chat, message)
     }
-    s.sending.pending.add_sent(request_id, chat, message)
+    s.sending.pending.add_sent(request_id, chat, move message)
 }
 fn State.choose_folder(s: State, mut cmds: ui.Cmds<Msg>) {
     let message = "Choose the folder that the agent works in. It can change everything there."
@@ -200,12 +167,12 @@ fn State.on_new_chat(mut s: State, move m: chat.new_chat.Msg, mut cmds: ui.Cmds<
         .Some(.FolderChosen) => s.next_focus = .Some(.Composer)
         .Some(.BranchesOpened) => s.new_chat.refresh_branches()
         .Some(.BranchChosen) => {
-            s.sending.notice = ""
+            s.sending.notice = .None
             s.next_focus = .Some(.Composer)
         }
-        .Some(.BranchInUse) => s.show_error("Another worktree has this branch. Choose another one, or use a worktree.")
+        .Some(.BranchInUse) => s.sending.show_error("Another worktree has this branch. Choose another one, or use a worktree.")
         .Some(.WorktreeSet(is_on)) => {
-            s.sending.notice = ""
+            s.sending.notice = .None
             miso_code.protocol.chats.ChatService.change_sidebar(.SetWorktree { folder: s.folder(), is_on })
         }
         .None => {}
@@ -219,7 +186,7 @@ fn State.on_queue(mut s: State, move m: chat.messages.queue.Msg, mut cmds: ui.Cm
     let shown: view miso_code.protocol.chats.Conversation = if s.open_chat is .Some(id)
         && s.server_data.conversation(id) is .Some(c) { c } else { none }
     let action = cmds.scope({ (move m: chat.messages.queue.Msg) -> Msg => .Queue(move m) }) { mut c =>
-        s.queue.on(shown.id, shown.queue, move m, mut c)
+        s.sending.queue.on(shown.id, shown.queue, move m, mut c)
     }
     let .Some(id) = s.open_chat else { return }
     match action {
@@ -233,7 +200,7 @@ fn State.on_queue(mut s: State, move m: chat.messages.queue.Msg, mut cmds: ui.Cm
                 return
             }
             let request_id = miso_code.protocol.chats.ChatService.edit_queue(id, action)
-            if action is .Move { .. } || action is .Remove(_) { s.queue.on_request_sent(request_id, id) }
+            if action is .Move { .. } || action is .Remove(_) { s.sending.queue.on_request_sent(request_id, id) }
         }
         .Some(.StopTask(task)) => miso_code.protocol.chats.ChatService.stop_background_task(id, task)
         .Some(.OpenSubagent { id: subagent, title }) => s.show_subagent(
@@ -266,7 +233,7 @@ fn State.steer(mut s: State, mut cmds: ui.Cmds<Msg>) needs { miso_code.protocol.
     let message = s.drafts.message()
     message.question = s.question_answered_by(message.text)
     s.send_message(id, message, true)
-    s.sending.notice = ""
+    s.sending.notice = .None
     s.clear_composer(mut cmds)
 }
 /// What was typed for a chat is sent.

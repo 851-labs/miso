@@ -1,0 +1,1 @@
+- If a save fails when you close the last window or upgrade Miso Code, the server keeps your changes in memory and retries.

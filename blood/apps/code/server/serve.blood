@@ -94,6 +94,21 @@ priv fn save_all(
     if turns.save_changed_acp_agents(server, writer) is .Some(reason) { failed.push(reason) }
     std.text.join(failed, ", ")
 }
+/// Let an idle server retry a failed write every ten seconds. A new window or turn needs the usual cadence.
+priv const IDLE_RETRY_ROUNDS: u64 = 20
+priv struct IdleSaves { successful_rounds: u64 = 0, skipped_rounds_left: u64 = 0 }
+priv fn IdleSaves.should_save(mut saves: IdleSaves, is_idle: bool) -> bool {
+    if !is_idle || saves.skipped_rounds_left == 0 { return true }
+    saves.skipped_rounds_left -= 1
+    false
+}
+/// Failed saves keep the only up-to-date copy in memory. Start counting again once it reaches disk.
+priv fn IdleSaves.can_exit(mut saves: IdleSaves, is_idle: bool, saved: bool, replacing: bool = false) -> bool {
+    saves.skipped_rounds_left = if is_idle && !saved { IDLE_RETRY_ROUNDS - 1 } else { 0 }
+    saves.successful_rounds = if is_idle && saved { saves.successful_rounds + 1 } else { 0 }
+    saved && (replacing || saves.successful_rounds >= IDLE_ROUNDS_BEFORE_EXIT)
+}
+
 /// Writes down the chats, until nobody needs this server any more.
 priv fn save_until_idle(
     server: std.sync.Mutex<state.ServerState>
@@ -101,18 +116,21 @@ priv fn save_until_idle(
 ) needs {
     std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, state.Signals, images.ImageCalls
 } {
-    let idle: u64 = 0
+    let saves = IdleSaves {}
     let last = ""
-    while idle < IDLE_ROUNDS_BEFORE_EXIT && !is_outdated.load(.SeqCst) {
+    loop {
         std.tasks.sleep(std.time.millis(SAVE_INTERVAL_MS)) ?? return
         let was_idle = state.is_idle(server)
+        if !saves.should_save(was_idle) { continue }
         let reason = save_all(server, writer)
         // It is tried again and again, and said once.
         if !reason.is_empty() && reason != last { std.sys.Stdio.eprintln("miso_code.server: not written: $reason") }
         last = reason
-        idle = if was_idle { idle + 1 } else { 0 }
+        let replacing = is_outdated.load(.SeqCst)
+        if !saves.can_exit(was_idle, last.is_empty(), replacing) { continue }
+        // A concurrent writer may have taken a newer snapshot since our successful save.
+        if writer.with({ _ => state.can_exit_after_save(server, replacing) }) { return }
     }
-    let _ = save_all(server, writer)
 }
 /// Serves one window after the other.
 priv fn accept_clients(
@@ -142,7 +160,7 @@ priv fn accept_clients(
         } }
     )
 }
-/// Instead of a conversation that is too long for the stream.
+/// A shorter reply still has to settle its request. Claiming a new connection would leave the window waiting.
 priv fn too_large_message(
     h: miso_code.protocol.chats.ServerMessage
 ) -> miso_code.protocol.chats.ServerMessage {
@@ -156,9 +174,64 @@ priv fn too_large_message(
         }
         // The window has the message too.
         .MessageReturned { request_id, .. } => .RequestsLost([request_id])
-        .Chats(_) | .Sidebar(_) | .Harnesses(_) | .HarnessUpdates(_) | .Started { .. }
-        | .Rewound { .. } | .Refused { .. }
-        | .QueueChanged(_) | .MessageSaved(_) | .MessageQueued { .. } | .RequestsLost(_) | .FileUpdate(_)
-        | .Branches(_) | .ConnectionChanged(_) | .AcpAgentTested { .. } => .ConnectionChanged(.Connected)
+        .Rewound { request_id, .. } => .Refused {
+            request_id, reason: "The chat went back, but the message was too large to return. It is in the backup chat."
+        }
+        .Started { request_id, .. } | .Refused { request_id, .. } => .Refused {
+            request_id, reason: "The reply is too large to show. Check the chat list before trying again."
+        }
+        .AcpAgentTested { request_id, .. } => .AcpAgentTested {
+            request_id, state: .Failed("This agent’s reply is too large to show.")
+        }
+        .Chats(_) | .Sidebar(_) | .Harnesses(_) | .HarnessUpdates(_) | .QueueChanged(_) | .MessageSaved(_)
+        | .MessageQueued { .. } | .RequestsLost(_) | .FileUpdate(_) | .Branches(_) | .ConnectionChanged(_) =>
+            .ConnectionChanged(.Connected)
     }
+}
+
+test "a shortened reply keeps the request number so its window can stop waiting" {
+    let message = miso_code.protocol.chats.Message { text: "Hello" }
+    let rewind = too_large_message(.Rewound {
+        request_id: .new(1), chat: .new("c"), message: message.clone(), backup_chat: .new("b")
+    })
+    assert rewind is .Refused { request_id, reason } && request_id == .new(1) && reason.contains("backup")
+    let agent = too_large_message(.AcpAgentTested {
+        request_id: .new(2), state: .Works { name: "Example", can_continue: true }
+    })
+    assert agent is .AcpAgentTested { request_id, state: .Failed(_) } && request_id == .new(2)
+    let edit = too_large_message(.MessageReturned { request_id: .new(3), chat: .new("c"), message })
+    assert edit == .RequestsLost([.new(3)])
+    let refused = too_large_message(.Refused { request_id: .new(4), reason: "Too much output" })
+    assert refused is .Refused { request_id, .. } && request_id == .new(4)
+}
+
+test "an idle server retains failed saves, retries slowly and exits only after recovery" {
+    let saves = IdleSaves {}
+    for _ in 1..IDLE_ROUNDS_BEFORE_EXIT { assert !saves.can_exit(true, true) }
+    for _ in 0..2 {
+        assert !saves.can_exit(true, false)
+        for _ in 1..IDLE_RETRY_ROUNDS { assert !saves.should_save(true) }
+        assert saves.should_save(true)
+    }
+    for _ in 1..IDLE_ROUNDS_BEFORE_EXIT { assert !saves.can_exit(true, true) }
+    assert saves.can_exit(true, true)
+}
+
+test "a new connection cancels the idle retry delay" {
+    let saves = IdleSaves {}
+    assert !saves.can_exit(true, false)
+    assert !saves.should_save(true)
+    assert saves.should_save(false)
+    assert !saves.can_exit(false, true)
+    assert saves.should_save(true)
+}
+
+test "an upgrade waits through failed saves but can replace a resumable server immediately on success" {
+    let saves = IdleSaves {}
+    assert !saves.can_exit(true, false, true)
+    for _ in 1..IDLE_RETRY_ROUNDS { assert !saves.should_save(true) }
+    assert saves.should_save(true)
+    assert saves.can_exit(true, true, true)
+    assert !saves.can_exit(false, false, true)
+    assert saves.should_save(false) && saves.can_exit(false, true, true)
 }

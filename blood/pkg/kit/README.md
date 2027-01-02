@@ -10,7 +10,8 @@ Start with the name on the control. Its drawing, input handling and component te
 | Edit a field or clear a search | [Fields](controls/fields/) | [Text fields](../../apps/pixelbook/sections/kit/text_input/fields.blood) |
 | Pick a date or change the calendar | [Date picker](pickers/date_picker.blood), [Mac calendar](pickers/mac_calendar.blood) | [Dates](../../apps/pixelbook/sections/kit/controls/dates.blood) |
 | Select a range of rows | [List selection](list/selection.blood) | [Lists](../../apps/pixelbook/sections/kit/lists_and_boxes/lists.blood) |
-| Expand a folder or add a child | [Tree state](tree/state.blood), [new items](tree/new_item.blood) | [Trees](../../apps/pixelbook/sections/kit/lists_and_boxes/trees.blood) |
+| Open folders and select files | [Tree state](tree/state.blood), [keyboard and pointer input](tree/input.blood) | [Trees](../../apps/pixelbook/sections/kit/lists_and_boxes/trees.blood) |
+| Rename a file or add a child | [Name field](tree/name_field.blood), [new items](tree/new_item.blood) | [Trees](../../apps/pixelbook/sections/kit/lists_and_boxes/trees.blood) |
 | Resize a pane or fit tabs in a window | [Dividers](panes/divider.blood), [tab layout](tab_bar/layout.blood) | [Panes](../../apps/pixelbook/sections/kit/window/panes.blood), [tab bars](../../apps/pixelbook/sections/kit/window/tab_bars.blood) |
 | Zoom or pan an image | [Zoom](viewer/zoom.blood) | [Viewer](../../apps/pixelbook/sections/kit/media/viewer.blood) |
 | Bind a command to a sequence of keys | [Keymap](commands/keymap.blood), [key sequences](commands/key_sequences.blood) | [Commands](../../apps/pixelbook/sections/kit/menus_and_overlays/commands.blood) |
