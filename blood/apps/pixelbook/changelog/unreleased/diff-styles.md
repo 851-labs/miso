@@ -1,1 +1,1 @@
-- The Diff section has examples of bars and of plus and minus as indicators, inline changes by character, backgrounds and line numbers off, line wrapping, and the stripes beside added and removed lines.
+- The Diff section has examples of bars and of plus and minus as indicators, inline changes by character, backgrounds and line numbers off, line wrapping, and the stripes beside added and removed lines. Tab shows a full focus ring around rows of hidden lines.
