@@ -16,6 +16,14 @@ The [upstream folder](../pkg/upstream/) marks where these copies live. Package n
 
 A file that only we have shows as `only ours`. Upstream can't conflict with it, so put new things in files of our own where you can, and list them below. `./b style` compares the tables with the folders.
 
+## Check standard library replacements
+
+In the Blood clone, review `git diff vOLD vNEW -- std` for helpers that can replace local code. Try one replacement at a time. Keep the Miso behavior tests and run the same selection twice on each side to compare test reuse.
+
+- [Markdown links](../pkg/fs/paths/links.blood) keep malformed escapes and literal plus signs. On Blood 0.0.30, `std.enc.push_percent_decode_lossy` matched the output but lost all 48 cached results on a second `./b test pkg/fs/paths/links.blood -k markdown --all-reaching`. Keep the local loop with `std.enc.hex_nibble` until the full decoder preserves reuse.
+- [Private files](../pkg/fs/private/private.blood) need restrictive permissions before the first write. Check that a replacement also protects active writers while clearing abandoned temporary files.
+- [Git restores](../apps/text/server/source_control/discard.blood) must reject symlinks in parent folders. Check missing parents and symlinked temporary roots on macOS. A path check alone cannot prevent a concurrent rename.
+
 ## Tests
 
 `./b test pkg/upstream/ui pkg/upstream/abi --all` runs upstream's tests with ours. Those that use files, programs or windows of macOS have our `@tag("live")`; after a merge `./b style` names the new ones without it. Some build small Mac programs with Apple's compiler; `b` starts them with `MISO_BACKGROUND=1`, so they open behind everything and never take the keyboard. `pkg/upstream/ui/mac/smoke_mac.m` draws into a texture and reads its pixels.
