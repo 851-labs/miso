@@ -12,18 +12,59 @@ test "what is kept comes back, and a turn that was cut off says so" {
     restarted.load([stored], 99)
     let .Some(now) = restarted.stored_chat(id) else { fail NotFound {} }
     assert now.session == "s-1" && now.entries.len() == 2 && now.chat.status is .Failed && !restarted.is_busy()
+    assert restarted.take_commands().is_empty()
     assert restarted.take_unsaved() == [id]
 }
 /// The chats of the next server.
 priv fn after_restart(b: Chats, id: miso_code.protocol.chats.ChatId) -> Chats fails { NotFound } {
     let restarted = chats_with_codex()
     restarted.load([b.stored_chat(id) ?? fail NotFound {}], 99)
+    if restarted.is_working(id) {
+        assert restarted.commands.any({ command =>
+            match command {
+                .Start { chat, turn, .. } | .Resume { chat, turn, is_over: false, .. } =>
+                    chat == id && restarted.is_open_turn(id, turn)
+                _ => false
+            }
+        })
+    }
     restarted
+}
+test "a program can still be ending when the chat has no open turn" {
+    let b = chats_with_codex()
+    let id = start(mut b, "One")
+    b.update_process(id, "entry-1") { mut r => r.process_name = "agent" }
+    b.apply_event(id, .Finished, 12)
+    let next = after_restart(b, id)?
+    let commands = next.take_commands()
+    assert !next.is_working(id) && commands.len() == 1 && commands[0] is .Resume { is_over: true, .. }
+}
+test "a turn the agent began by itself can only go on with its program" {
+    let b = chats_with_codex()
+    let id = start(mut b, "One")
+    b.apply_event(id, .Finished, 12)
+    b.remove_process(id, "entry-1")
+    let own = b.begin_own_turn(id, "Task ended", 13) ?? fail NotFound {}
+    send(mut b, id, "Waiting", true)
+    let next = after_restart(b, id)?
+    let saved = next.stored_chat(id) ?? fail NotFound {}
+    assert saved.failure == .Some(.Failed(INTERRUPTED_TEXT)) && saved.processes.is_empty()
+    assert saved.queue.is_paused && saved.queue.messages[0].delivery is .Queued
+    assert next.take_commands().is_empty() && next.take_unsaved() == [id.clone()]
+    send(mut next, id, "Two")
+    assert started_turns(mut next) == ["Two"]
+
+    b.update_process(id, own) { mut r => r.process_name = "agent" }
+    let resumed = after_restart(b, id)?
+    let commands = resumed.take_commands()
+    assert resumed.is_open_turn(id, own) && commands.len() == 1
+    assert commands[0] is .Resume { turn, is_over: false, .. } && turn == own
 }
 test "a turn whose program began goes on with it, and one that never did begins" {
     let b = chats_with_codex()
     let id = start(mut b, "One")
     let restarted = after_restart(b, id)?
+    assert restarted.is_working(id)
     let commands = restarted.take_commands()
     assert commands.len() == 1 && commands[0] is .Start {
         turn, message, ..
@@ -55,12 +96,12 @@ test "a turn begins while the program of the last one still ends, and the next s
     b.update_process(id, "entry-1") { mut r => r.process_name = "n" }
     send(mut b, id, "Two")
     b.apply_event(id, .Finished, 12)
+    b.set_background_process(id, .Some(BackgroundProcess { process_name: "other", bytes_read: 27 }))
     let restarted = after_restart(b, id)?
     let commands = restarted.take_commands()
-    assert commands.len() == 2 && commands[0] is .Resume {
-        is_over, ..
-    } && is_over && commands[1] is .Start { message, .. }
-        && message.text == "Two"
+    assert restarted.is_working(id) && commands.len() == 3
+    assert commands[0] is .Resume { is_over: true, .. } && commands[1] is .Follow { .. }
+    assert commands[2] is .Start { message, .. } && message.text == "Two"
     // A server that ends again and again because of it doesn't do so for ever.
     let last = b.stored_chat(id) ?? fail NotFound {}
     for _ in 0..30 {
@@ -106,7 +147,6 @@ test "a turn that never started cannot keep background tasks alive" {
         }
         let restored = restore_chat(move stored, 42)
         assert restored.record.conversation.phase is .Working && restored.should_save
-        assert restored.should_start == name.is_empty()
         assert restored.record.chat.background_tasks.is_empty() == name.is_empty()
     }
 }
