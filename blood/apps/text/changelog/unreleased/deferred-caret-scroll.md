@@ -1,0 +1,1 @@
+- With Sticky Headers on, the view no longer jumps back to the caret after you scroll through a long file.
