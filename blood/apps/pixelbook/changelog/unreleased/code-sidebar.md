@@ -1,0 +1,1 @@
+- The sidebar groups Miso Code examples by topic. Under Composer, choose Writing, Controls, or Files and Folders.
