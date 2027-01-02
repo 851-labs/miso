@@ -340,3 +340,21 @@ sh scripts/tool.sh measure --incremental 3 --compare
 ```
 
 The incremental suite always builds in a temporary copy. It uses one local baseline in `build/measure/incremental.json` and the same slowdown thresholds as the warm commands. It rejects comparisons if the path, edited field, compiler arguments or run count changed.
+
+### Profile an edit
+
+Use one of these suites to see where Blood spends time after a change. Each warms the compiler in a temporary copy, changes one value per run and restores the source before the next example. It builds the programs without starting them. Allow several minutes for the first builds and run one suite at a time on an idle Mac.
+
+```sh
+sh scripts/tool.sh measure --kit 1
+sh scripts/tool.sh measure --code 1
+```
+
+| Suite | What changes | What runs |
+| --- | --- | --- |
+| `--kit` | Press duration, control fill, body font size, spacing, row radius, Grid window color and the mini button height | Check, regular and development builds of Pixelbook, then its hot reload library |
+| `--code` | Gap before a prompt, capacity of a server notification channel and the first user-defined agent ID in the protocol | Regular and development builds of the client for the gap, the server for the channel, and both for the protocol |
+
+One run helps identify expensive edits. Use three or more runs with `--save-baseline` before a change and `--compare` afterwards to compare medians. These suites use `build/measure/kit.json` and `build/measure/code.json` separately. Profiling adds overhead. Compare only within a suite.
+
+Below each time are medians from Blood's `--self-profile-json` output. Peak RSS measures the compiler process. The compiler reports how many items it rechecked and, for builds, how it prepared the program for linking. A `delta` reuses the previous plan with changes. A `full` pass considers the entire selection and gives a reason when available. Dirty units count work in that pass. Close reads count logical queries during a full pass. Neither count tells you how many object files were compiled. The tool omits unavailable counters and prints each distinct route it saw. Only elapsed times enter the saved comparison.
