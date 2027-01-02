@@ -22,6 +22,48 @@ test "an older scan cannot replace the latest rows or queue a retry" {
     let _ = std.sync.Mutex.into_inner(move world)
 }
 
+test "a fresh scan replaces a retry waiting for room" {
+    let world = std.sync.Mutex.new(miso_text.protocol.project.ProjectState.new("/p", []))
+    provide { miso_text.protocol.project.InMemoryProject(world) } {
+        let e = State.new()
+        e.refresh()
+        let first = miso_text.protocol.project.Inbox.take_messages()[0].request_id ?? .new(0)
+        assert e.on_response(first, .Failed { path: "", reason: .Busy }, 1)
+        assert e.deferred() == [""]
+        e.refresh_folders([""])
+        let scans = miso_text.protocol.project.Inbox.take_messages()
+        assert scans.len() == 1 && e.deferred().is_empty()
+        e.list_deferred()
+        assert miso_text.protocol.project.Inbox.take_messages().is_empty()
+        assert e.on_response(scans[0].request_id ?? .new(0), root_listing("new"), 2)
+        assert e.tree.name_of("new") is .Some(_)
+    }
+    let _ = std.sync.Mutex.into_inner(move world)
+}
+
+test "folders retry one at a time in the order the failures arrived" {
+    let world = std.sync.Mutex.new(miso_text.protocol.project.ProjectState.new("/p", [("a", .Folder), ("b", .Folder)]))
+    provide { miso_text.protocol.project.InMemoryProject(world) } {
+        let _ = miso_text.protocol.project.ProjectReader.open("/p")
+        let _ = miso_text.protocol.project.Inbox.take_messages()
+        let e = State { listed: ["", "a", "b"] }
+        e.refresh()
+        let scans = miso_text.protocol.project.Inbox.take_messages()
+        assert e.on_response(scans[2].request_id ?? .new(0), .Failed { path: "b", reason: .ServerLost }, 1)
+        assert e.on_response(scans[1].request_id ?? .new(0), .Failed { path: "a", reason: .Busy }, 2)
+        assert e.deferred() == ["b", "a"]
+        e.list_deferred()
+        let first = miso_text.protocol.project.Inbox.take_messages()
+        assert first.len() == 1 && first[0].event is .Listed { folder: "b", .. }
+        assert e.deferred() == ["a"]
+        e.list_deferred()
+        let second = miso_text.protocol.project.Inbox.take_messages()
+        assert second.len() == 1 && second[0].event is .Listed { folder: "a", .. }
+        assert e.deferred().is_empty()
+    }
+    let _ = std.sync.Mutex.into_inner(move world)
+}
+
 test "a missing root clears the old rows and a reopened project can list them again" {
     let world = std.sync.Mutex.new(miso_text.protocol.project.ProjectState.new("/p", []))
     provide { miso_text.protocol.project.InMemoryProject(world) } {
@@ -53,8 +95,109 @@ test "renaming a folder redirects only its scans and removal retires them" {
         let busy = miso_text.protocol.project.Event.Failed { path: "src", reason: .Busy }
         assert !e.on_response(before[1].request_id ?? .new(0), busy, 1)
         e.remove("app")
-        assert [p.0.clone() for p in e.pending_lists] == ["", "src2"]
+        assert [l.path.clone() for l in e.listings if l.state is .Reading(_)] == ["", "src2"]
         assert e.deferred().is_empty()
+    }
+    let _ = std.sync.Mutex.into_inner(move world)
+}
+
+test "a folder opened while a hidden folder gets its old name back keeps its listing" {
+    let world = std.sync.Mutex.new(miso_text.protocol.project.ProjectState.new("/p", [(".src/main", .Text(""))]))
+    provide { miso_text.protocol.project.InMemoryProject(world) } {
+        let _ = miso_text.protocol.project.ProjectReader.open("/p")
+        let _ = miso_text.protocol.project.Inbox.take_messages()
+        let e = State.new()
+        e.tree.set_children(.None, [kit.tree.Node.folder("src", "src")])
+        assert e.tree.select("src", 1)
+        let by = miso_text.protocol.project.Rename { from: ".src", to: "src" }
+        let _ = miso_text.protocol.project.ProjectWriter.rename("/p", by)
+        let cmds = ui.Cmds.new<Msg>()
+        let _ = e.on(false, .Tree(.Rows(.Key { key: .Right, mods: ui.Mods {} })), mut cmds)
+        let replies = miso_text.protocol.project.Inbox.take_messages()
+        assert replies.len() == 2 && replies[0].event is .Moved { .. } && e.tree.is_open("src")
+        e.rename_paths(by.from, by.to)
+        assert e.on_response(replies[1].request_id ?? .new(0), replies[1].event, 2)
+        assert e.tree.name_of("src/main") == .Some("main") && e.open_folders() == ["src"]
+        let _ = miso_text.protocol.project.Inbox.take_messages()
+        e.refresh_folders(["src"])
+        let scans = miso_text.protocol.project.Inbox.take_messages()
+        assert scans.len() == 1 && scans[0].event is .Listed { folder: "src", .. }
+    }
+    let _ = std.sync.Mutex.into_inner(move world)
+}
+
+test "after a rename a refresh still reads the destination before its children" {
+    let project = miso_text.protocol.project.ProjectState.new("/p", [(".dst/lib/main.rs", .Text(""))])
+    let world = std.sync.Mutex.new(move project)
+    provide { miso_text.protocol.project.InMemoryProject(world) } {
+        let _ = miso_text.protocol.project.ProjectReader.open("/p")
+        let _ = miso_text.protocol.project.Inbox.take_messages()
+        let orders: Vec<Vec<str>> = [["", ".dst", ".dst/lib", "src"], ["", ".dst/lib", "src", "src/lib"]]
+        for listed in orders {
+            let e = State { listed: listed.clone(), shows_hidden: false }
+            let _ = miso_text.protocol.project.Inbox.take_messages()
+            e.rename_paths("src", ".dst")
+            assert e.show_hidden(true)
+            e.refresh()
+            let scans = miso_text.protocol.project.Inbox.take_messages()
+            assert scans.len() == 3
+            for scan in scans { assert e.on_response(scan.request_id ?? .new(0), scan.event, 1) }
+            e.set_open(".dst", true, 2)
+            e.set_open(".dst/lib", true, 3)
+            assert e.tree.is_open(".dst/lib") && e.tree.name_of(".dst/lib/main.rs") == .Some("main.rs")
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move world)
+}
+
+test "a rename retires only the listings it replaces before the next refresh" {
+    let world = std.sync.Mutex.new(miso_text.protocol.project.ProjectState.new("/p", []))
+    provide { miso_text.protocol.project.InMemoryProject(world) } {
+        let e = State { listed: ["", "app", "app/lib", "src", "src/lib", "src/tools", "src2"] }
+        e.refresh()
+        let before = miso_text.protocol.project.Inbox.take_messages()
+        let lost = miso_text.protocol.project.Event.Failed { path: "src", reason: .ServerLost }
+        assert e.on_response(before[4].request_id ?? .new(0), .Failed { path: "src/lib", reason: .Busy }, 1)
+        assert e.on_response(before[6].request_id ?? .new(0), .Failed { path: "src2", reason: .Busy }, 2)
+        assert e.on_response(before[5].request_id ?? .new(0), .Failed { path: "src/tools", reason: .Busy }, 3)
+        assert e.on_response(before[2].request_id ?? .new(0), .Failed { path: "app/lib", reason: .Busy }, 4)
+        e.rename_paths("app", "src")
+        assert !e.on_response(before[3].request_id ?? .new(0), lost, 5)
+        assert e.deferred() == ["src2", "src/tools", "src/lib"]
+        assert miso_text.protocol.project.Inbox.take_messages().len() == 1
+        e.refresh()
+        let scans = miso_text.protocol.project.Inbox.take_messages()
+        assert scans.len() == 5
+        assert e.on_response(scans[1].request_id ?? .new(0), lost, 6)
+        assert e.deferred() == ["src"]
+        e.list_deferred()
+        e.list_deferred()
+        assert miso_text.protocol.project.Inbox.take_messages().len() == 1
+    }
+    let _ = std.sync.Mutex.into_inner(move world)
+}
+
+test "pending folder listings and openings follow a rename and end on removal" {
+    let world = std.sync.Mutex.new(miso_text.protocol.project.ProjectState.new("/p", []))
+    provide { miso_text.protocol.project.InMemoryProject(world) } {
+        let e = State {
+            listed: ["", "src", "src/lib", "src2"]
+            pending_open: ["src/lib/tools", "src2"], ignore_queue: ["src", "src/lib", "src2"]
+        }
+        e.wait_for_listing("src/lib", .new(1))
+        e.wait_for_listing("src2", .new(2))
+        assert e.on_response(.new(1), .Failed { path: "src/lib", reason: .Busy }, 1)
+        assert e.on_response(.new(2), .Failed { path: "src2", reason: .Busy }, 2)
+        e.rename_paths("src", "src")
+        e.rename_paths("src", "app")
+        assert miso_text.protocol.project.Inbox.take_messages().is_empty()
+        assert e.listed == ["", "app", "app/lib", "src2"]
+        assert e.deferred() == ["app/lib", "src2"]
+        assert e.pending_open == ["app/lib/tools", "src2"]
+        assert e.ignore_queue == ["app", "app/lib", "src2"]
+        e.remove("app")
+        assert e.listed == ["", "src2"]
+        assert e.deferred() == ["src2"] && e.pending_open == ["src2"] && e.ignore_queue == ["src2"]
     }
     let _ = std.sync.Mutex.into_inner(move world)
 }
