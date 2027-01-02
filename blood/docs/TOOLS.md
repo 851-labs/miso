@@ -110,6 +110,8 @@ Live tests, `--tag`, `--update`, `./b style --shrink` and unrecognized Blood opt
 git config --local miso.testHost NAME
 ```
 
+Each run uses a private SSH connection for preparation, any upload and the command. The runner closes it when the command ends. If interrupted, the connection expires after ten idle seconds. When a private socket is unavailable the commands use separate connections.
+
 When it doesn’t answer within a few seconds or breaks off, a line says so and the run is here. When all its folders are busy, the run takes a free one on this Mac, or waits for the first on either. A run that needs the machine alone waits for the other Mac. Whatever stays in the worktree also stays on this Mac.
 
 ## Bringing work to main
