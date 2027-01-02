@@ -1,0 +1,1 @@
+- When a new commit changes the lines shown in the change popover, it closes so Revert can’t put back lines you haven’t seen.
