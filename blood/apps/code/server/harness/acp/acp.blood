@@ -16,9 +16,9 @@ priv const MAX_EMPTY_ANSWERS: u64 = 40
 /// Antigravity says this for some milliseconds after a question has its answer.
 priv const STILL_WAITS_ERROR: str = "waiting for a permission or question answer"
 
-/// A message on the way: the number that it has here, and the one of its prompt. `second_try` is its line once more, if
-/// it came right after a question was left.
-priv struct Steer { id: u64, request: u64, second_try: str = "" }
+/// A message on the way, by its number in the queue. Keep its line for one retry if it came just after a question.
+priv struct Steer { id: u64, second_try: str = "" }
+fn Steer.request(s: Steer) -> u64 { steer_request(s.id) }
 /// How far the requests for this turn have gone, in order. A running program can begin work at Initial.
 @derive(Copy, Eq, Ord) priv enum Setup { Initial, Opening, Mode, Model, Effort, Prompt }
 pub struct Adapter {
@@ -87,26 +87,27 @@ fn Adapter.is_opening(t: Adapter) -> bool { t.setup is .Opening | .Mode | .Model
 
 pub fn Adapter.read_line(mut t: Adapter, n: std.json.DocNode) -> miso_code.server.harness.io.HarnessOutput {
     let w = miso_code.server.harness.io.HarnessOutput {}
+    t.read_message(n, mut w)
+    t.add_steer_events(mut w)
+    w
+}
+priv fn Adapter.read_message(mut t: Adapter, n: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput) {
     let method = miso_code.server.harness.io.text_at(n, "method")
-    if method.is_empty() {
-        t.read_response(n, mut w)
-        return w
-    }
-    let .Some(params) = n.get("params") else { return w }
+    if method.is_empty() { return t.read_response(n, mut w) }
+    let .Some(params) = n.get("params") else { return }
     if n.get("id") is .Some(id) {
         if !id.is_null() { t.answer_request(id.encode(), method, params, mut w) }
-        return w
+        return
     }
     // The sessions of subagents are others.
-    if miso_code.server.harness.io.text_at(params, "sessionId") != t.session { return w }
+    if miso_code.server.harness.io.text_at(params, "sessionId") != t.session { return }
     if method != "session/update" {
         if t.profile.dialect is .Grok { t.read_grok_line(method, params, mut w) }
-        return w
+        return
     }
     if t.profile.dialect is .Grok && !t.is_opening() { t.read_grok_context_use(params.get("_meta"), mut w) }
-    if t.profile.dialect is .Grok && t.is_late_text(params) { return w }
+    if t.profile.dialect is .Grok && t.is_late_text(params) { return }
     if params.get("update") is .Some(update) { t.read_update(update, mut w) }
-    w
 }
 priv fn Adapter.read_response(
     mut t: Adapter, n: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput
@@ -212,7 +213,7 @@ priv fn Adapter.read_error(
         t.error_event(error, is_from_session, why)
     }
     if t.questions.is_empty() && why.contains(STILL_WAITS_ERROR) {
-        if t.steers.find_index({ s => s.request == number && !s.second_try.is_empty() }) is .Some(i) {
+        if t.steers.find_index({ s => s.request() == number && !s.second_try.is_empty() }) is .Some(i) {
             w.reply = std.mem.take(mut t.steers[i].second_try)
             return
         }
@@ -220,8 +221,8 @@ priv fn Adapter.read_error(
     if number == PROMPT_REQUEST || number >= FIRST_STEER_REQUEST {
         if !t.take_prompt(number) { return }
         // A later prompt goes on, and this one was refused or is over. It isn’t in the conversation then.
-        for s in t.steers { if s.request == number { t.declined_steers.push(s.id) } }
-        t.steers.retain({ s => s.request != number })
+        for s in t.steers { if s.request() == number { t.declined_steers.push(s.id) } }
+        t.steers.retain({ s => s.request() != number })
         if !t.open_prompts.is_empty() { return }
     }
     t.failure = ""
@@ -323,12 +324,13 @@ pub fn Adapter.end_after_quiet(mut t: Adapter) -> miso_code.server.harness.io.Ha
     let w = miso_code.server.harness.io.HarnessOutput {}
     if t.profile.dialect is .Grok {
         t.end_grok_after_quiet(mut w)
-        return w
+    } else {
+        // It would wait for its model for ever, and take no other message.
+        if !t.open_prompts.is_empty() { w.reply = cancel_input(t.session) }
+        t.open_prompts.clear()
+        t.end_turn(.Finished, mut w)
     }
-    // It would wait for its model for ever, and take no other message.
-    if !t.open_prompts.is_empty() { w.reply = cancel_input(t.session) }
-    t.open_prompts.clear()
-    t.end_turn(.Finished, mut w)
+    t.add_steer_events(mut w)
     w
 }
 
@@ -340,9 +342,7 @@ pub fn Adapter.has_begun(t: Adapter) -> bool {
     !(t.profile.steering is .None) && t.has_begun && !t.is_opening() && !t.is_cancelled && t.failure.is_empty()
         && !t.grok.is_ending()
 }
-pub fn Adapter.steer(
-    mut t: Adapter, request: miso_code.server.harness.io.TurnRequest, id: u64
-) -> str {
+pub fn Adapter.steer(mut t: Adapter, request: miso_code.server.harness.io.TurnRequest, id: u64) -> str {
     // It isn't an answer, so all that the agent waits for is over.
     let left = t.leave_questions()
     if t.profile.steering is .None {
@@ -358,17 +358,30 @@ pub fn Adapter.steer(
 }
 /// An earlier `Adapter` gave it this message.
 pub fn Adapter.mark_sent(mut t: Adapter, id: u64) {
-    let request = steer_request(id)
-    t.steers.push(Steer { id, request })
+    t.steers.push(Steer { id })
     if t.profile.steering is .Interjection { return }
-    t.open_prompts.push(request)
+    t.open_prompts.push(steer_request(id))
     // The turn that it began by itself has no prompt, so there is none that this one takes the place of.
     if t.open_prompts.len() == 1 { t.received_steers += 1 }
 }
-/// The messages that it read since this was asked last.
-pub fn Adapter.take_accepted_messages(mut t: Adapter) -> Vec<u64> { std.mem.take(mut t.accepted_steers) }
-/// The same for those that it will never read.
-pub fn Adapter.take_declined_messages(mut t: Adapter) -> Vec<u64> { std.mem.take(mut t.declined_steers) }
+/// The write failed. The caller gives the message back to the queue.
+pub fn Adapter.withdraw_steer(mut t: Adapter, id: u64) {
+    t.declined_steers.retain { n => n != id }
+    let i = t.steers.find_index({ s => s.id == id }) ?? return
+    let steer = t.steers.try_remove(i) ?? return
+    if !(t.profile.steering is .Interjection) { let _ = t.take_prompt(steer.request()) }
+    if i < t.received_steers { t.received_steers -= 1 }
+    if i < t.asked_steers { t.asked_steers -= 1 }
+}
+/// An agent without steering has already refused the message, but the queue hears that on the next line.
+pub fn Adapter.has_unconfirmed_messages(t: Adapter) -> bool {
+    !t.steers.is_empty() || !t.declined_steers.is_empty()
+}
+priv fn Adapter.add_steer_events(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
+    // The last one first, as each goes before the others.
+    while t.accepted_steers.try_pop() is .Some(id) { w.insert_first(.SteerAccepted(id)) }
+    for id in std.mem.take(mut t.declined_steers) { w.insert_first(.SteerDeclined(id)) }
+}
 /// It has read the first ones of those that it didn’t have.
 fn Adapter.accept_steers(mut t: Adapter, count: u64) {
     for _ in 0..count { t.accepted_steers.push((t.steers.try_remove(0) ?? break).id) }
