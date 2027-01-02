@@ -1,0 +1,1 @@
+- The inspector no longer lists the harness, the model and the effort. The model and the effort are under the message box.
