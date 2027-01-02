@@ -210,6 +210,7 @@ Check production and test callers separately with `./b tree pkg/markdown/parser 
 
 | Package | Why it stands alone |
 |---|---|
+| [tools/build_inputs](../tools/build_inputs/package.blood) | Dev and the frame benchmark share source snapshots and production import traversal. Neither executable imports the other. |
 | [tools/commands](../tools/commands/package.blood) | Help, drive and documentation checks share app discovery with filesystem access only. |
 | [tools/common](../tools/common/package.blood) | File access, commands and process execution stay here. The source scanner and rule data have no use for those capabilities. |
 | [tools/crash_trials](../tools/crash_trials/package.blood) | Owns crash injection and cleanup for Code and Text. It shares process inspection with dev while keeping its own ownership rules. |
