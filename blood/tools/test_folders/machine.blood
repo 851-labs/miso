@@ -8,12 +8,18 @@ priv const REMOTE_FOLDER: str = "miso-tests"
 priv const CONNECT_TIMEOUT_S: str = "2"
 /// For the first command on it, with all that `ssh` does before.
 priv const PREPARE_TIMEOUT_NS: u64 = 5_000_000_000
+/// OpenSSH creates a second name with a random suffix before publishing the socket. Keep both under 104 bytes.
+priv const MAX_SOCKET_BYTES: u64 = 88
+/// An interrupted run may not get to ask the connection to close.
+priv const MAX_IDLE_S: u64 = 10
 
 struct Machine {
     /// As `ssh` knows it, and nothing for this Mac.
     host: str
     /// The folder that has all of it. On another machine it is as from the home there.
     folder: str
+    /// A socket in a private temporary directory for the duration of one request.
+    socket: str = ""
 }
 fn Machine.local() -> Machine needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
@@ -25,18 +31,37 @@ fn Machine.name(m: Machine) -> str { if m.is_local() { "this Mac" } else { m.hos
 
 /// One word for a shell, whatever is in it.
 fn quote(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
-priv fn ssh_options() -> Vec<str> {
+/// An unusually long path or one that SSH itself would expand leaves the connections separate.
+fn Machine.with_socket(m: Machine, directory: str) -> Machine {
+    let socket = "$directory/s"
+    if m.is_local() || socket.len() > MAX_SOCKET_BYTES || !socket.starts_with("/")
+        || socket.contains("%") || socket.contains("$") { return m.clone() }
+    Machine { socket, ..m.clone() }
+}
+fn Machine.close_connection(m: Machine) needs { std.sys.Process } {
+    if m.socket.is_empty() { return }
+    let c = std.sys.command("/usr/bin/ssh")
+    c.args = ["-S", m.socket.clone(), "-O", "exit", m.host.clone()]
+    c.timeout_ns = PREPARE_TIMEOUT_NS
+    // It may already be gone. An idle connection will also close by itself.
+    let _ = try std.sys.Process.run_status(c)
+}
+priv fn Machine.ssh_options(m: Machine) -> Vec<str> {
     // A question would wait for ever, as nobody sees it. A connection that breaks is noticed within half a minute.
-    [
+    let options: Vec<str> = [
         "-o", "BatchMode=yes", "-o", "ConnectTimeout=$CONNECT_TIMEOUT_S", "-o", "ServerAliveInterval=5"
         "-o", "ServerAliveCountMax=5"
     ]
+    if !m.socket.is_empty() {
+        options.append_move(["-S", m.socket.clone(), "-o", "ControlMaster=auto", "-o", "ControlPersist=$MAX_IDLE_S"])
+    }
+    options
 }
 /// A program with its words, as it is started on that machine from this one.
 fn Machine.command(m: Machine, words: Vec<str>) -> Vec<str> {
     if m.is_local() { return words.clone() }
     let out: Vec<str> = ["/usr/bin/ssh", "-T"]
-    out.append_move(move ssh_options())
+    out.append_move(move m.ssh_options())
     out.push(m.host.clone())
     out.push(std.text.join([quote(w) for w in words], " "))
     out
@@ -94,7 +119,7 @@ fn Machine.prepare(m: Machine, program: str, commit: str, ref_name: str) -> bool
 fn Machine.send_snapshot(m: Machine, commit: str, ref_name: str, root: str)
     needs { std.sys.Env, std.sys.Process } fails { MachineError } {
     let to = if m.is_local() { "${m.folder}/repo.git" } else { "${m.host}:${m.folder}/repo.git" }
-    let ssh = "/usr/bin/ssh ${std.text.join(ssh_options(), " ")}"
+    let ssh = "/usr/bin/ssh ${std.text.join([quote(w) for w in m.ssh_options()], " ")}"
     let words: Vec<str> = ["send-pack", "--quiet", "--force", to]
     words.push("$commit:$ref_name")
     let sent = run_git(root, words, ["GIT_SSH_COMMAND=$ssh"])
