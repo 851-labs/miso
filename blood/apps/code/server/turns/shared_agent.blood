@@ -19,14 +19,14 @@ priv enum AgentChoice { Start, Join { name: str, password: str }, Refused, Stopp
 /// Finds the program for a turn. While an earlier one still has its session, this waits until that is gone, and says so
 /// in the chat if it takes long.
 priv fn choose_shared_agent(
-    server: std.sync.Mutex<miso_code.server.state.ServerState>, data: str, turn: miso_code.server.state.TurnJob
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, data: str, run_id: Option<u64>
     q: miso_code.server.state.SharedAgentRequest
 ) -> AgentChoice needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, miso_code.server.state.Signals } {
     let started_at_ms = worker.now_ms()
     let told = ""
     let choice: AgentChoice = loop {
         // Nobody can stop one that only starts the program.
-        if !is_preparation(turn) && !miso_code.server.state.is_wanted(server, turn.run_id) { break .Stopped }
+        if run_id is .Some(id) && !miso_code.server.state.is_wanted(server, id) { break .Stopped }
         let waited_ms = worker.now_ms() - started_at_ms
         let is_leftover = !q.session.is_empty() && waited_ms < KILL_TIMEOUT_MS && has_leftover_program(server, data)
         let use = if is_leftover { miso_code.server.state.SharedAgentUse.WaitForEnd { has_chats: false } } else {
@@ -40,14 +40,14 @@ priv fn choose_shared_agent(
             .WaitForEnd { has_chats } => {
                 let text = session_wait_text(q.harness.title(), has_chats)
                 if waited_ms > PROGRESS_DELAY_MS && text != told {
-                    tell_waiting(server, turn.run_id, text)
+                    tell_waiting(server, run_id, text)
                     told = text
                 }
             }
         }
         std.tasks.sleep(std.time.millis(5)) ?? break .Detached
     }
-    if !told.is_empty() { tell_waiting(server, turn.run_id, "") }
+    if !told.is_empty() { tell_waiting(server, run_id, "") }
     choice
 }
 priv fn session_wait_text(title: str, has_chats: bool) -> str {
@@ -56,13 +56,13 @@ priv fn session_wait_text(title: str, has_chats: bool) -> str {
     }
 }
 priv fn tell_waiting(
-    server: std.sync.Mutex<miso_code.server.state.ServerState>, run_id: u64, what: str
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, run_id: Option<u64>, what: str
 ) needs { std.sys.Clock, miso_code.server.state.Signals } {
+    let run_id = run_id ?? return
     miso_code.server.state.apply_output(
         server, run_id, [miso_code.server.harness.io.HarnessOutput { events: [.WaitingFor(what.clone())] }]
     )
 }
-priv fn is_preparation(turn: miso_code.server.state.TurnJob) -> bool { turn.run_id == 0 }
 /// Whether a program that the last server left without work still ends.
 priv fn has_leftover_program(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, data: str
@@ -72,10 +72,9 @@ priv fn has_leftover_program(
     })
 }
 /// The session that the program opens for the turn, if no other program can have that open. A fork only reads it.
-priv fn session_to_lock(turn: miso_code.server.state.TurnJob) -> str {
-    let request = turn.request
+priv fn session_to_lock(request: miso_code.server.harness.io.TurnRequest) -> str {
     let locks_it = miso_code.server.harness.io.process_policy(request.harness).locks_sessions
-    if locks_it && !request.should_fork_session && !is_preparation(turn) { request.session.clone() } else { "" }
+    if locks_it && !request.should_fork_session { request.session.clone() } else { "" }
 }
 
 // What the next server has to know of a program with several chats: `program` is its file, and an empty file for each
@@ -106,17 +105,18 @@ fn note_open_session(
     let _ = try fs.private.replace("${turn_folder(data, agent.name)}/$SESSION_PREFIX$session", "", 0o600)
 }
 
-/// Gives the turn the program of its harness, and starts that if there is none.
+/// Gives an agent the program of its harness, and starts that if there is none. Without a `run_id` it is there before
+/// its first turn.
 fn join_shared_agent(
     server: std.sync.Mutex<miso_code.server.state.ServerState>, writer: std.sync.Mutex<ChatWriter>
-    turn: miso_code.server.state.TurnJob
+    launch: miso_code.server.state.AgentLaunch, run_id: Option<u64>
 ) -> JoinResult needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
     std.sys.Random, std.tasks.Tasks, miso_code.server.state.Signals
     miso_code.server.images.ImageCalls, miso_code.server.agent_process.SupervisorLauncher
 } {
-    let (harness, title) = (turn.request.harness, turn.request.title())
-    if turn.program.is_empty() { return .Failed("$title isn’t installed on this Mac.") }
+    let (harness, title) = (launch.request.harness, launch.request.title())
+    if launch.program.is_empty() { return .Failed("$title isn’t installed on this Mac.") }
     let data = writer.with { p => p.data_folder() }
     let new_name = new_uuid()
     // Other programs of the person could use a server without one.
@@ -126,12 +126,12 @@ fn join_shared_agent(
         return .Failed("$title can’t be given a name.")
     }
     let q = miso_code.server.state.SharedAgentRequest {
-        chat: turn.chat.clone(), harness, session: session_to_lock(turn), launch: launch_identity(turn), new_name
-        new_password
+        chat: launch.chat.clone(), harness, launch: launch_identity(launch), new_name, new_password
+        session: if run_id is .Some(_) { session_to_lock(launch.request) } else { "" }
     }
     loop {
-        let (name, password) = match choose_shared_agent(server, data, turn, q) {
-            .Start => return start_shared_agent(server, data, turn, q)
+        let (name, password) = match choose_shared_agent(server, data, run_id, q) {
+            .Start => return start_shared_agent(server, data, launch, q)
             .Join { name, password } => (name, password)
             .Refused => return .Failed("$title is being updated.")
             .Stopped => return .Stopped
@@ -140,8 +140,9 @@ fn join_shared_agent(
         match move (try miso_code.server.agent_process.join(turn_folder(data, name))) {
             .Ok(process) => {
                 let agent = OpenAgent {
-                    name, process: move process, harness, chat: turn.chat.clone(), folder: turn.request.folder.clone()
-                    session: turn.request.session.clone(), events: AgentEvents.for_harness(harness, password)
+                    name, process: move process, harness, chat: launch.chat.clone()
+                    folder: launch.request.folder.clone(), session: launch.request.session.clone()
+                    events: AgentEvents.for_harness(harness, password)
                 }
                 let output_size = agent.process.output_size()
                 // Where a server is, is the first that its program says.
@@ -149,23 +150,23 @@ fn join_shared_agent(
                 if output_size < MAX_OUTPUT_BYTES { return .Joined(move agent) }
                 leave_broken_agent(server, writer, move agent)
             }
-            .Err(_) => leave_missing_agent(server, data, name, turn.chat)
+            .Err(_) => leave_missing_agent(server, data, name, launch.chat)
         }
     }
 }
 priv fn start_shared_agent(
-    server: std.sync.Mutex<miso_code.server.state.ServerState>, data: str, turn: miso_code.server.state.TurnJob
+    server: std.sync.Mutex<miso_code.server.state.ServerState>, data: str, launch: miso_code.server.state.AgentLaunch
     q: miso_code.server.state.SharedAgentRequest
 ) -> JoinResult needs {
     std.sys.Clock, std.sys.Fs, miso_code.server.agent_process.SupervisorLauncher
 } {
-    let (request, name, password) = (turn.request.clone(), q.new_name.clone(), q.new_password.clone())
-    let launch = miso_code.server.harness.launch(request)
-    let env = launch.add_to_env(turn.env)
+    let (request, name, password) = (launch.request.clone(), q.new_name.clone(), q.new_password.clone())
+    let options = miso_code.server.harness.launch(request)
+    let env = options.add_to_env(launch.env)
     if !password.is_empty() { miso_code.server.harness.opencode.http.set_password(mut env, password) }
     // Each turn says where it works.
     let program = miso_code.server.agent_process.Program {
-        path: turn.program.clone(), args: launch.args.clone(), env: .Some(move env), folder: data.clone()
+        path: launch.program.clone(), args: options.args.clone(), env: .Some(move env), folder: data.clone()
     }
     let folder = turn_folder(data, name)
     if q.launch is .Some(l) {
@@ -175,17 +176,17 @@ priv fn start_shared_agent(
             fs.private.replace("$folder/$PROGRAM_FILE", l.file_text(), 0o600)?
         }
     }
-    match move (try miso_code.server.agent_process.start(folder, launch.first_input, program)) {
+    match move (try miso_code.server.agent_process.start(folder, options.first_input, program)) {
         .Ok(process) => {
             miso_code.server.state.mark_shared_agent_ready(server, name)
             .Joined(OpenAgent {
-                name: name.clone(), process: move process, harness: request.harness, chat: turn.chat.clone()
+                name: name.clone(), process: move process, harness: request.harness, chat: launch.chat.clone()
                 folder: request.folder.clone(), session: request.session.clone(), is_unused: true
                 events: AgentEvents.for_harness(request.harness, password)
             })
         }
         .Err(e) => {
-            leave_missing_agent(server, data, name, turn.chat)
+            leave_missing_agent(server, data, name, launch.chat)
             .Failed("${request.title()} can’t be started: ${e.reason}")
         }
     }
