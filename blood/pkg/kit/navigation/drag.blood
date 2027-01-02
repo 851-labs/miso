@@ -6,6 +6,7 @@ const DRAG_THRESHOLD: f32 = 4.0
 /// This close to the top or the bottom, the list scrolls.
 priv const AUTOSCROLL_MARGIN: f32 = 28.0
 priv const AUTOSCROLL_INTERVAL_MS: i64 = 16
+priv const RETURN_DURATION_NS: u64 = 215_000_000
 /// The line between two rows where a dragged one would be dropped.
 const INSERTION_LINE_HEIGHT: f32 = 2.0
 
@@ -21,7 +22,22 @@ const INSERTION_LINE_HEIGHT: f32 = 2.0
 
 /// Where a drop would go, and where the line that says so is, in the list's own box.
 @derive(Eq) struct DropPosition { group: Option<str>, before: Option<str>, line: f32 }
-struct DragState {
+enum DragState {
+    /// After Escape the button can stay down longer than it takes the row to return.
+    Inactive { returning: Option<ReturningRow>, ignore_until_release: bool }
+    Dragging(ActiveDrag)
+}
+struct ReturningRow { row: DraggedRow, start_ns: u64 }
+struct ActiveDrag {
+    row: DraggedRow
+    drop: Option<DropPosition> = .None
+    /// The pointer is outside the part of the list that accepts drops.
+    is_outside: bool = false
+    /// How fast the list scrolls under the row. Zero while no timer is running.
+    autoscroll_speed: f32 = 0.0
+}
+/// The row keeps the same starting place and grip on its way back.
+struct DraggedRow {
     id: str
     /// The list in the window: its left edge, its top and its width.
     x: f32
@@ -32,75 +48,105 @@ struct DragState {
     grab: f32
     dx: f32 = 0.0
     dy: f32 = 0.0
-    /// The pointer is beside the list.
-    is_outside: bool = false
-    /// How fast the list scrolls under the row, up or down. `generation` tells its timer when to stop.
-    autoscroll_speed: f32 = 0.0
-    generation: u64 = 0
-    drop: Option<DropPosition> = .None
-    /// When a row that isn't dropped anywhere began to move back.
-    return_start_ns: Option<u64> = .None
 }
 @budget(max_heap_allocs: 0)
-priv fn DragState.y(d: DragState) -> f32 { d.from_y + d.dy }
+priv fn DraggedRow.y(d: DraggedRow) -> f32 { d.from_y + d.dy }
+
+fn DragState.idle() -> DragState { .Inactive { returning: .None, ignore_until_release: false } }
+@budget(max_heap_allocs: 0)
+fn DragState.row(d: DragState) -> Option<view DraggedRow> from { d } {
+    match d {
+        .Dragging(active) => .Some(active.row)
+        .Inactive { returning: .Some(r), .. } => .Some(r.row)
+        .Inactive { returning: .None, .. } => .None
+    }
+}
+@budget(max_heap_allocs: 0)
+fn DragState.return_end_ns(d: DragState) -> Option<u64> {
+    let .Inactive { returning: .Some(r), .. } = d else { return .None }
+    .Some(r.start_ns + RETURN_DURATION_NS)
+}
+fn DragState.ignores_moves(d: DragState) -> bool { d is .Inactive { ignore_until_release: true, .. } }
+fn DragState.clear_row(mut d: DragState) {
+    d = .Inactive { returning: .None, ignore_until_release: d.ignores_moves() }
+}
+/// A new press or a release allows movement again without interrupting the return.
+fn DragState.set_ignore_until_release(mut d: DragState, ignore: bool) {
+    if d.ignores_moves() == ignore { return }
+    d = match move std.mem.replace(mut d, DragState.idle()) {
+        .Inactive { returning, .. } => .Inactive { returning: move returning, ignore_until_release: ignore }
+        .Dragging(active) => .Dragging(move active)
+    }
+}
+priv fn DragState.take_active(mut d: DragState) -> Option<ActiveDrag> {
+    match move std.mem.replace(mut d, DragState.idle()) {
+        .Dragging(active) => .Some(move active)
+        .Inactive { returning, ignore_until_release } => {
+            d = .Inactive { returning: move returning, ignore_until_release }
+            .None
+        }
+    }
+}
 
 /// A row is under the pointer.
-fn State.is_dragging(s: State) -> bool { match s.drag { .Some(d) => d.return_start_ns is .None, .None => false } }
+fn State.is_dragging(s: State) -> bool { s.drag is .Dragging(_) }
 
 /// The row under the pointer.
 pub fn State.dragged_id(s: State) -> Option<str> {
-    if s.is_dragging() && s.drag is .Some(d) { .Some(d.id.clone()) } else { .None }
+    if s.drag is .Dragging(d) { .Some(d.row.id.clone()) } else { .None }
 }
 
 fn State.drag_to(mut s: State, id: str, by: RowDrag, now: u64, mut cmds: ui.Cmds<Msg>) {
-    if !s.can_drag_rows { return }
-    if !s.is_dragging() {
+    if !s.can_drag_rows || s.drag.ignores_moves() { return }
+    let d = if s.drag.take_active() is .Some(active) {
+        move active
+    } else {
         s.finish()
         let .Some(r) = s.rect(id, now) else { return }
-        let from_y = r.y + by.grab
-        s.drag = .Some(
-            DragState { id: id.clone(), x: by.row.x, top: by.row.y - r.y, w: by.row.w, from_y, grab: by.grab }
-        )
+        let row = DraggedRow {
+            id: id.clone(), x: by.row.x, top: by.row.y - r.y, w: by.row.w, from_y: r.y + by.grab, grab: by.grab
+        }
+        ActiveDrag { row: move row }
     }
-    let .Some(d) = std.mem.replace(mut s.drag, .None) else { return }
-    d.dx = by.dx
-    d.dy = by.dy
-    // Over a footer it can't be dropped, but the list goes on as at the edge of it.
-    let scrolls = !by.is_outside && d.y() >= s.top && d.y() <= s.scroll.viewport_len
-    d.is_outside = !scrolls || d.y() > s.bottom_edge()
+    d.row.dx = by.dx
+    d.row.dy = by.dy
     let still = d.autoscroll_speed == 0.0
-    let above = std.num.max(0.0, AUTOSCROLL_MARGIN - (d.y() - s.top))
-    let below = std.num.clamp(AUTOSCROLL_MARGIN - (s.bottom_edge() - d.y()), 0.0, AUTOSCROLL_MARGIN)
+    let y = d.row.y()
+    // Over a footer it can't be dropped, but the list goes on as at the edge of it.
+    let scrolls = !by.is_outside && y >= s.top && y <= s.scroll.viewport_len
+    d.is_outside = !scrolls || y > s.bottom_edge()
+    let above = std.num.max(0.0, AUTOSCROLL_MARGIN - (y - s.top))
+    let below = std.num.clamp(AUTOSCROLL_MARGIN - (s.bottom_edge() - y), 0.0, AUTOSCROLL_MARGIN)
     d.autoscroll_speed = if scrolls { below - above } else { 0.0 }
-    if d.autoscroll_speed == 0.0 && !still { d.generation += 1 }
     let begins = still && d.autoscroll_speed != 0.0
-    let turn = d.generation
-    s.drag = .Some(move d)
-    if begins { s.auto_scroll(turn, now, mut cmds) } else { s.update_drop(now) }
+    if begins {
+        s.drag = .Dragging(move d)
+        s.autoscroll_generation += 1
+        s.auto_scroll(s.autoscroll_generation, now, mut cmds)
+    } else { s.update_drop(move d, now) }
 }
 
 /// Scrolls one step while the row is dragged near an edge.
 fn State.auto_scroll(mut s: State, turn: u64, now: u64, mut cmds: ui.Cmds<Msg>) {
-    let .Some(d) = s.drag else { return }
-    if d.generation != turn || d.autoscroll_speed == 0.0 { return }
+    if turn != s.autoscroll_generation { return }
+    if !(s.drag is .Dragging(active) && active.autoscroll_speed != 0.0) { return }
+    let d = s.drag.take_active() ?? return
     let from = s.scroll.offset(now)
     s.scroll.jump_to(from + d.autoscroll_speed * 24.0 * AUTOSCROLL_INTERVAL_MS.to_f32() / 1000.0)
     if (s.scroll.offset(now) - from).abs() > 0.01 {
         cmds.after(std.time.millis(AUTOSCROLL_INTERVAL_MS), .AutoScroll(turn))
-    }
-    s.update_drop(now)
+    } else { d.autoscroll_speed = 0.0 }
+    s.update_drop(move d, now)
 }
-priv fn State.update_drop(mut s: State, now: u64) {
-    let to = s.drop_position(now)
-    let .Some(d) = std.mem.replace(mut s.drag, .None) else { return }
-    d.drop = move to
-    s.drag = .Some(move d)
+priv fn State.update_drop(mut s: State, move d: ActiveDrag, now: u64) {
+    d.drop = s.drop_position(d, now)
+    s.drag = .Dragging(move d)
 }
 
 /// On a group a row goes right after its heading, on another row before or after it.
-priv fn State.drop_position(s: State, now: u64) -> Option<DropPosition> {
-    let .Some(d) = s.drag else { return .None }
-    if d.is_outside || d.return_start_ns is .Some(_) { return .None }
+priv fn State.drop_position(s: State, drag: ActiveDrag, now: u64) -> Option<DropPosition> {
+    if drag.is_outside { return .None }
+    let d: view DraggedRow = drag.row
     let shift = s.top - s.scroll.offset(now)
     let y = d.y() - shift
     if s.item(d.id) is .Some(item) && item.can_move && !(item.role is .Item) {
@@ -166,33 +212,29 @@ priv fn State.drop_position_among(s: State, id: str, y: f32, shift: f32) -> Opti
 }
 
 fn State.drop(mut s: State, now: u64) -> Option<Event> {
-    s.is_drag_cancelled = false
-    if !s.is_dragging() { return .None }
-    s.update_drop(now)
-    if s.drag is .Some(d) && d.drop is .Some(l) {
-        let e = Event.Dropped { id: d.id.clone(), group: l.group.clone(), before: l.before.clone() }
-        s.drag = .None
-        return .Some(move e)
+    s.drag.set_ignore_until_release(false)
+    let d = s.drag.take_active() ?? return .None
+    if s.drop_position(d, now) is .Some(to) {
+        return .Some(.Dropped { id: move d.row.id, group: move to.group, before: move to.before })
     }
-    s.cancel_drag(now)
+    s.return_row(move d.row, false, now)
     .None
 }
-/// So long it takes to move back.
-const RETURN_DURATION_NS: u64 = 215_000_000
+fn State.cancel_drag(mut s: State, keys: bool, now: u64) {
+    let d = s.drag.take_active() ?? return s.drag.set_ignore_until_release(keys)
+    s.return_row(move d.row, keys, now)
+}
 /// Sends a row that isn't dropped anywhere back to its place.
-fn State.cancel_drag(mut s: State, now: u64) {
-    if !s.is_dragging() { return }
-    let .Some(d) = std.mem.replace(mut s.drag, .None) else { return }
-    if s.is_motion_reduced { return }
-    d.autoscroll_speed = 0.0
-    d.drop = .None
-    d.return_start_ns = .Some(now)
-    s.drag = .Some(move d)
+priv fn State.return_row(mut s: State, move row: DraggedRow, keys: bool, now: u64) {
+    let returning: Option<ReturningRow> = if s.is_motion_reduced { .None } else {
+        .Some(ReturningRow { row: move row, start_ns: now })
+    }
+    s.drag = .Inactive { returning: move returning, ignore_until_release: keys }
 }
 
 /// The line where a dragged row would be dropped.
 fn State.draw_insertion_line(s: State, mut v: ui.View<Msg>, p: kit.Palette, w: f32) {
-    if s.drag is .Some(d) && d.drop is .Some(to) {
+    if s.drag is .Dragging(d) && d.drop is .Some(to) {
         let style = ui.Style { bg: .Some(p.accent), radius: 1.0 }
         kit.decoration(
             mut v, "line", ui.Rect.new(kit.SPACE_M, to.line, w - kit.SPACE_M * 2.0, INSERTION_LINE_HEIGHT), style
@@ -203,12 +245,13 @@ fn State.draw_insertion_line(s: State, mut v: ui.View<Msg>, p: kit.Palette, w: f
 /// The row under the pointer, over everything in the window. Call it at the end of the window's root,
 /// with the same messages as `draw`. The list itself cuts off what leaves it.
 pub fn State.draw_dragged(s: State, p: kit.Palette, mut v: ui.View<Msg>) {
-    let .Some(d) = s.drag else { return }
+    let d = s.drag.row() ?? return
     let .Some(i) = s.layout.index.get_cloned(d.id) else { return }
     let now = v.now_ns
     let x = d.x + d.dx
     let y = d.y() - d.grab
-    if d.return_start_ns is .Some(since) && s.rect(d.id, now) is .Some(home) {
+    if s.drag is .Inactive { returning: .Some(r), .. } && s.rect(d.id, now) is .Some(home) {
+        let since = r.start_ns
         let t = if now > since { std.num.min(1.0, (now - since).to_f32() / RETURN_DURATION_NS.to_f32()) } else { 0.0 }
         if t >= 1.0 { return }
         let left = (1.0 - t) * (1.0 - t) * (1.0 - t)

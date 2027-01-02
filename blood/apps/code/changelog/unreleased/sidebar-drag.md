@@ -1,0 +1,1 @@
+- Dragging a chat straight from one end of the sidebar to the other starts scrolling again.
