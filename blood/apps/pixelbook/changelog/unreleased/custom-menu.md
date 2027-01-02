@@ -1,0 +1,1 @@
+- In Menus, Left Arrow keeps Move To highlighted even if the pointer was about to open Other.
