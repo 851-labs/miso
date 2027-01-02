@@ -1,0 +1,1 @@
+- If a chat disappears before the sidebar opens and later returns, you can still scroll away from it.

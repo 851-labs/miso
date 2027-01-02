@@ -1,27 +1,239 @@
-/// When an interactive request can be answered.
+/// Script timing, benchmark reports and when an interactive request can be answered.
 namespace dev_tools.tools
+
+priv fn DevTools.script_turn(mut k: DevTools, now: u64, frames: u64) -> ScriptTurn
+    needs { std.sys.Clock, std.sys.Stdio } {
+    k.advance_script(now, { => now }, { => frames }, { _ => 60 })
+}
+
+priv fn Replay.finish_steps(mut r: Replay, count: u64) {
+    let .Some(p) = r.take_playback() else { assert false; return }
+    for _ in 0..count { p.advance_step() }
+    r = .Playing(move p)
+}
+
+test "a script without a bench warms up, sends Quit and has nothing to measure" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let k = DevTools.new()
+        assert k.start_script([dev_tools.script.Step { at_ms: 0, action: .Settle }]) is .None
+        assert !k.is_picture_done() && k.script_turn(100, 0) is .Play
+        let start = 100 + WARM_UP_NS
+        assert k.script_turn(200, 0) is .Play && k.replay is .Playing(p) && p.start_ns == start
+        assert k.replay is .Playing(p) && p.steps.len() == 2 && p.steps[1].at_ms == 500 && p.steps[1].action is .Quit
+        k.replay.finish_steps(2)
+        assert k.script_turn(start + 500 * NS_PER_MS, 1) is .Sleep(wait) && wait == SLEEP_MS
+        assert k.benchmark_page().is_empty() && std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}
+
+test "only the first picture waits for the window to appear" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let k = DevTools.new()
+        k.start_picture("first", { => assert false; 0 })
+        assert !k.is_picture_done() && k.script_turn(100, 0) is .Play
+        assert k.replay is .Playing(p) && p.start_ns == 100 + WARM_UP_NS
+        k.replay.finish_steps(2)
+        assert k.is_picture_done()
+        let now = 3_000 * NS_PER_MS
+        k.start_picture("second", { => now })
+        assert !k.is_picture_done() && k.script_turn(now + NS_PER_MS, 1) is .Play
+        assert k.replay is .Playing(p) && p.start_ns == now && p.steps[1].action is .Screenshot { name: "second" }
+    }
+}
+
+test "drive starts at once and leaves waits and capture time out of the script clock" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let k = DevTools.new()
+        let .Ok(steps) = dev_tools.script.parse("0 settle\n0 shot one\n0 settle") else { assert false; return }
+        let start = 100 * NS_PER_MS
+        k.start_run(move steps, start)
+        assert k.script_turn(start + NS_PER_MS, 0) is .Play
+        let .Some(p) = k.replay.take_playback() else { assert false; return }
+        let first = start + NS_PER_MS
+        assert p.start_ns == start && !p.settle(mut k, first)
+        let ready = first + 100 * NS_PER_MS
+        assert p.settle(mut k, ready)
+        p.advance_step()
+        p.delay_steps(40 * NS_PER_MS)
+        p.advance_step()
+        let after = ready + 40 * NS_PER_MS
+        assert p.start_ns == start + 140 * NS_PER_MS && !p.settle(mut k, after)
+        assert p.settle(mut k, after + 100 * NS_PER_MS)
+        p.advance_step()
+        k.replay = .Playing(move p)
+        assert k.has_reply() && k.script_turn(after + 100 * NS_PER_MS, 1) is .Sleep(_)
+        assert k.replay is .Playing(_)
+        assert k.take_reply() is .Some(.Text("")) && k.replay is .Idle
+    }
+}
+
+test "a bench keeps even a zero duration while it settles and reports the idle interval once" {
+    for ms in [0u64, 250] {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            let k = DevTools.new()
+            let step = dev_tools.script.Step { at_ms: ms, action: .Mark { name: "end" } }
+            assert k.start_script([move step], bench: "panels") is .None
+            std.sys.Clock.Test.advance(std.time.millis(7))
+            assert k.script_turn(100, 0) is .Play
+            let end = 100 + WARM_UP_NS + ms * NS_PER_MS
+            k.replay.finish_steps(1)
+            assert k.script_turn(end, 0) is .Sleep(20)
+            assert k.script_turn(end + 80 * NS_PER_MS, 0) is .Sleep(20)
+            let idle = end + 100 * NS_PER_MS
+            assert k.script_turn(idle, 0) is .Sleep(1500)
+            assert k.script_turn(idle + 1000 * NS_PER_MS, 2) is .Sleep(501)
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert k.script_turn(idle + 1500 * NS_PER_MS, 3) is .Quit
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            let report = std.json.Value.parse(text)?
+            assert report.get("page")?.as_str() == .Some("panels")
+            assert report.get("first_frame_at_ns")?.as_u64() == .Some(7 * NS_PER_MS)
+            assert report.get("seconds")?.as_f64() == .Some(ms.to_f64() / 1000.0)
+            assert report.get("cut_short")?.as_bool() == .Some(false)
+            let stats = report.get("idle")?
+            assert stats.get("came_to_rest")?.as_bool() == .Some(true)
+            assert stats.get("ms")?.as_u64() == .Some(1500)
+            assert stats.get("frames")?.as_u64() == .Some(3) && stats.get("wakeups")?.as_u64() == .Some(2)
+            assert k.benchmark_page().is_empty()
+            assert k.script_turn(idle + 1600 * NS_PER_MS, 4) is .Sleep(wait) && wait == SLEEP_MS
+            assert std.sys.Stdio.Capture.stdout_text()? == text
+        }
+    }
+}
+
+test "the bench limit ends a pending step and gives the moving window a fresh wait" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let k = DevTools.new()
+        assert k.start_script(dev_tools.script.picture_steps("panels"), bench: "panels") is .None
+        assert k.script_turn(100, 0) is .Play
+        let limit = 100 + WARM_UP_NS + MAX_BENCH_MS * NS_PER_MS
+        let .Some(p) = k.replay.take_playback() else { assert false; return }
+        p.delay_steps(500 * NS_PER_MS)
+        assert !p.settle(mut k, limit - 100 * NS_PER_MS)
+        k.replay = .Playing(move p)
+        assert k.script_turn(limit, 1) is .Play
+        let end = limit + NS_PER_MS
+        assert k.advance_script(limit + 1, { => end }, { => 1 }, { _ => 60 }) is .Sleep(20)
+        assert k.is_picture_done()
+        k.last_change_ns = end + MAX_SETTLE_NS
+        assert k.script_turn(k.last_change_ns, 4) is .Sleep(20)
+        let idle = k.last_change_ns + NS_PER_MS
+        assert k.script_turn(idle, 5) is .Sleep(1500)
+        assert k.script_turn(idle + 1500 * NS_PER_MS, 6) is .Quit
+        let report = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.get("cut_short")?.as_bool() == .Some(true)
+        assert report.get("seconds")?.as_f64() == .Some(14.001)
+        let stats = report.get("idle")?
+        assert stats.get("came_to_rest")?.as_bool() == .Some(false)
+        assert stats.get("frames")?.as_u64() == .Some(1) && stats.get("wakeups")?.as_u64() == .Some(1)
+    }
+}
+
+test "a bench keeps waiting from the same time if the side window goes away during settle" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let k = DevTools.new()
+        let .Ok(steps) = dev_tools.script.parse("0 side settle") else { assert false; return }
+        assert k.start_script(move steps, bench: "panels") is .None
+        assert k.script_turn(100, 0) is .Play
+        let .Some(p) = k.replay.take_playback() else { assert false; return }
+        let start = p.start_ns
+        assert !p.settle(mut k, start)
+        // The next turn skips the step because there is no window beside the main one.
+        p.advance_step()
+        k.replay = .Playing(move p)
+        assert k.script_turn(start + 60 * NS_PER_MS, 1) is .Sleep(20)
+        assert k.script_turn(start + 100 * NS_PER_MS, 1) is .Sleep(1500)
+    }
+}
+
+test "drive can supply steps while a bench waits for rest, up to the original limit" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let k = DevTools.new()
+        assert k.start_script(dev_tools.script.picture_steps("panels"), bench: "panels") is .None
+        assert k.script_turn(100, 0) is .Play
+        k.replay.finish_steps(2)
+        let end = 100 + WARM_UP_NS + NS_PER_MS
+        assert k.script_turn(end, 1) is .Sleep(20)
+        let limit = 100 + WARM_UP_NS + MAX_BENCH_MS * NS_PER_MS
+        k.start_wait(end + NS_PER_MS)
+        assert k.script_turn(limit, 2) is .Play
+        assert k.script_turn(limit + 1, 2) is .Sleep(20)
+        assert k.has_reply() && k.benchmark_page() == "panels" && std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}
+
+test "a drive key at the idle deadline cannot replace a bench report after cutoff" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let k = DevTools.new()
+        k.headless.is_on = true
+        let .Ok(script) = dev_tools.script.parse("14 settle") else { assert false; return }
+        assert k.start_script(move script, bench: "panels") is .None
+        assert k.script_turn(100, 0) is .Play
+        let end = 100 + WARM_UP_NS + (MAX_BENCH_MS + 1) * NS_PER_MS
+        assert k.script_turn(end, 1) is .Sleep(20)
+        let idle = end + 100 * NS_PER_MS
+        assert k.script_turn(idle, 2) is .Sleep(1500)
+        assert k.script_turn(idle + 500 * NS_PER_MS, 3) is .Sleep(1001)
+        let due = idle + 1500 * NS_PER_MS
+        let .Ok(.Run(steps)) = dev_tools.drive.parse_request("do key cmd+f") else { assert false; return }
+        k.start_run(move steps, due)
+        assert k.script_turn(due, 5) is .Quit && k.has_reply()
+        let report = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.get("cut_short")?.as_bool() == .Some(true)
+        assert report.get("seconds")?.as_f64() == .Some(14.001)
+        let stats = report.get("idle")?
+        assert stats.get("frames")?.as_u64() == .Some(3) && stats.get("wakeups")?.as_u64() == .Some(2)
+    }
+}
+
+test "a tree includes the windows in order and leaves none for the next tree" {
+    let k = DevTools.new()
+    let main = ui.Scene.headless<u64>(300.0, 200.0)
+    k.start_tree(main, .Lines)
+    k.describe("beside", ui.Scene.headless<u64>(150.0, 100.0))
+    let expected = "window main 300x200, still moving\n\nwindow beside 150x100, still moving\n"
+    assert k.take_reply() is .Some(.Text(text)) && text == expected
+    assert !k.has_pending_reply() && k.take_reply() is .None
+    k.start_tree(main, .Json)
+    assert k.take_reply() is .Some(.JsonWindows(text)) && text.contains("\"main\"") && !text.contains("beside")
+}
 
 test "a wait gives a moving window longer than a replay does" {
     let k = DevTools.new()
-    k.pending_reply = .Some(.Wait)
-    assert !can_finish_wait(mut k, 1)
-    k.last_change_ns = MAX_SETTLE_NS + 2
-    assert !can_finish_wait(mut k, MAX_SETTLE_NS + 2)
-    k.pending_reply = .Some(.Run)
-    assert can_finish_wait(mut k, MAX_SETTLE_NS + 2) && !k.is_settled
-    k.pending_reply = .Some(.Wait)
-    k.last_change_ns = MAX_WAIT_NS + 2
-    assert can_finish_wait(mut k, MAX_WAIT_NS + 2) && !k.is_settled
+    k.start_run(dev_tools.script.picture_steps("page"), 1)
+    assert !can_finish_wait(mut k, 1, 1)
+    k.last_change_ns = MAX_SETTLE_NS + 1
+    assert !can_finish_wait(mut k, MAX_SETTLE_NS + 1, 1)
+    assert can_finish_wait(mut k, MAX_SETTLE_NS + 2, 1) && !k.is_settled
+    k.replay.finish_steps(2)
+    assert k.take_reply() is .Some(.Text("still moving after 3 s"))
+
+    let start = MAX_SETTLE_NS + 3
+    k.start_wait(start)
+    assert !can_finish_wait(mut k, start, start)
+    k.last_change_ns = start + MAX_WAIT_NS
+    assert !can_finish_wait(mut k, start + MAX_WAIT_NS, start)
+    assert can_finish_wait(mut k, start + MAX_WAIT_NS + 1, start) && !k.is_settled
+    k.replay.finish_steps(1)
+    assert k.take_reply() is .Some(.Error("still busy after 10 s"))
 }
 
-test "the window answers a replay only after it has run all steps" {
-    let k = DevTools.new()
-    assert !k.has_reply()
-    k.pending_reply = .Some(.Run)
-    k.start_steps(dev_tools.script.picture_steps("page"), 50)
-    assert !k.has_reply()
-    k.next_step = 1
-    assert !k.has_reply()
-    k.next_step = 2
-    assert k.has_reply()
+test "a failed replay leaves no errors or notes for the next one" {
+    provide { std.sys.Stdio.Null } {
+        let k = DevTools.new()
+        k.start_run(dev_tools.script.picture_steps("one"), 50)
+        k.add_note("first")
+        k.report_error("missing")
+        k.report_error("missing")
+        k.report_error("busy")
+        k.replay.finish_steps(1)
+        assert !k.has_reply() && k.take_reply() is .None
+        k.replay.finish_steps(1)
+        assert k.has_reply() && k.take_reply() is .Some(.Error("missing; busy"))
+        k.start_run(dev_tools.script.picture_steps("two"), 100)
+        k.add_note("second")
+        k.replay.finish_steps(2)
+        assert k.take_reply() is .Some(.Text("second"))
+        assert k.replay is .Idle && !k.has_pending_reply()
+    }
 }

@@ -16,34 +16,113 @@ fn read_receipts(mut k: DevTools) needs { ui.ProbeHost } {
     }
 }
 
-/// After the script: waits until the page rests, watches it do nothing, prints the report and quits.
-fn measure_idle(mut k: DevTools, sh: ui.Window) -> u64 needs { ui.WindowHost, ui.ProbeHost, std.sys.Stdio } {
-    let now = ui.ProbeHost.clock()
-    if k.idle_start_ns == 0 {
-        if k.ran_ns == 0 { k.ran_ns = now - k.script_start_ns }
-        if !can_finish_wait(mut k, now) { return 20 }
-        k.idle_start_ns = now
-        k.idle_seq = ui.ProbeHost.count()
-        k.idle_turns = 0
-        return (IDLE_NS / NS_PER_MS)
+struct Benchmark { page: str, phase: BenchPhase }
+
+@derive(Copy) priv enum BenchPhase {
+    Starting
+    Playing(BenchStart)
+    Settling { timing: BenchTiming, since_ns: u64 }
+    MeasuringIdle { timing: BenchTiming, start_ns: u64, seq: u64, turns: u64, settled: bool }
+}
+
+/// A wait, a screenshot or a drive request can move the script's start, but the bench keeps its own.
+@derive(Copy) priv struct BenchStart {
+    start_ns: u64
+    /// Nanoseconds since 1970: whoever started the app has that clock too.
+    first_frame_ns: i64
+}
+
+@derive(Copy) priv struct BenchTiming {
+    start: BenchStart
+    ran_ns: u64
+    cut_short: bool
+}
+
+/// Even without a script, a named bench lets a headless window load pictures after their frame.
+fn DevTools.prepare_benchmark(mut k: DevTools, move page: str) {
+    k.benchmark = .Some(Benchmark { page: move page, phase: .Starting })
+}
+
+/// The page being measured, or empty.
+pub fn DevTools.benchmark_page(k: DevTools) -> view str {
+    if k.benchmark is .Some(b) { b.page } else { "" }
+}
+
+@derive(Copy) enum ScriptTurn { Play, Sleep(u64), Quit }
+
+/// The turn's time decides the cutoff. Sample the clock again after the last step, and count frames
+/// only at the two ends of the idle interval.
+@inline
+fn DevTools.advance_script(
+    mut k: DevTools, now: u64, clock: () -> u64, count: () -> u64, refresh_hz: (DevTools) -> u64
+) -> ScriptTurn needs { std.sys.Clock, std.sys.Stdio } {
+    let warm_up = k.replay.warm_up(now)
+    let pending = !k.replay.is_done()
+    let .Some(b) = move std.mem.replace(mut k.benchmark, .None) else {
+        return if pending { .Play } else { .Sleep(SLEEP_MS) }
     }
-    k.idle_turns += 1
-    if now - k.idle_start_ns < IDLE_NS { return (IDLE_NS - (now - k.idle_start_ns)) / NS_PER_MS + 1 }
-    let idle = dev_tools.report.IdleStats {
-        ms: IDLE_NS / NS_PER_MS, frames: ui.ProbeHost.count() - k.idle_seq, wakeups: k.idle_turns
-        is_settled: k.is_settled
-    }
-    let json = dev_tools.report.json(
-        dev_tools.report.BenchRun {
-            page: k.bench, refresh_hz: k.refresh_hz(sh), duration_ns: k.ran_ns, was_cut_short: k.was_cut_short
-            headless: k.headless.is_on, first_frame_ns: k.first_frame_ns, parts: k.parts.clone()
+    let start = match b.phase {
+        .Starting => if warm_up is .Some(start_ns) {
+            BenchStart { start_ns, first_frame_ns: std.sys.Clock.wall().ns }
+        } else {
+            // A drive request before the first turn skipped the warm-up and its two clock readings.
+            BenchStart { start_ns: 0, first_frame_ns: 0 }
         }
-        k.log, idle
-    )
-    print(json)
-    let _ = sh.post_event(ui.engine.EV_QUIT, ui.QUIT_APP, 0, 0)
-    k.bench = ""
-    0
+        .Playing(start) => start
+        .Settling { timing, .. } => timing.start
+        .MeasuringIdle { timing, .. } => timing.start
+    }
+    // Drive can supply steps even while the bench waits for rest or measures idle.
+    if pending && now <= start.start_ns + MAX_BENCH_MS * NS_PER_MS {
+        if b.phase is .Starting { b.phase = .Playing(start) }
+        k.benchmark = .Some(move b)
+        return .Play
+    }
+    if pending { k.replay.cut_off() }
+    let end = clock()
+    let timing = match b.phase {
+        .Starting | .Playing(_) => BenchTiming { start, ran_ns: end - start.start_ns, cut_short: false }
+        .Settling { timing, .. } => timing
+        .MeasuringIdle { timing, .. } => timing
+    }
+    if pending { timing.cut_short = true }
+    let next: ScriptTurn = if b.phase is .MeasuringIdle { start_ns, seq, turns, settled, .. } {
+        let elapsed = end - start_ns
+        let wakeups = turns + 1
+        if elapsed >= IDLE_NS {
+            let idle = dev_tools.report.IdleStats {
+                ms: IDLE_NS / NS_PER_MS, frames: count() - seq, wakeups, is_settled: settled
+            }
+            let run = dev_tools.report.BenchRun {
+                page: move b.page, refresh_hz: refresh_hz(k), duration_ns: timing.ran_ns
+                was_cut_short: timing.cut_short, headless: k.headless.is_on
+                first_frame_ns: start.first_frame_ns, parts: k.parts.clone()
+            }
+            print(dev_tools.report.json(run, k.log, idle))
+            return .Quit
+        }
+        b.phase = .MeasuringIdle { timing, start_ns, seq, turns: wakeups, settled }
+        .Sleep((IDLE_NS - elapsed) / NS_PER_MS + 1)
+    } else {
+        // If the side window vanished during a settle, the wait continues after the skipped step.
+        let since_ns = if !pending && b.phase is .Settling { since_ns, .. } { since_ns }
+        else if k.replay is .Playing(p) { p.settle_start_ns ?? end }
+        else { end }
+        b.settle(mut k, timing, end, since_ns, count)
+    }
+    k.benchmark = .Some(move b)
+    next
+}
+
+priv fn Benchmark.settle(
+    mut b: Benchmark, mut k: DevTools, timing: BenchTiming, now: u64, since_ns: u64, count: () -> u64
+) -> ScriptTurn {
+    if !can_finish_wait(mut k, now, since_ns) {
+        b.phase = .Settling { timing, since_ns }
+        return .Sleep(20)
+    }
+    b.phase = .MeasuringIdle { timing, start_ns: now, seq: count(), turns: 0, settled: k.is_settled }
+    .Sleep(IDLE_NS / NS_PER_MS)
 }
 
 fn DevTools.refresh_hz(k: DevTools, sh: ui.Window) -> u64 needs { ui.ProbeHost } {
@@ -53,5 +132,11 @@ fn DevTools.refresh_hz(k: DevTools, sh: ui.Window) -> u64 needs { ui.ProbeHost }
 /// Whether pictures may come after their frame. A bench measures the app and not the wait for them, unless it also
 /// takes pictures of the window: those have to be complete.
 fn DevTools.can_skip_waiting(k: DevTools) -> bool {
-    !k.bench.is_empty() && !k.steps.any({ s => s.action is .Screenshot { .. } })
+    if k.benchmark is .None { return false }
+    let steps = match k.replay {
+        .Idle => return true
+        .Queued(steps) => steps.view_of()
+        .Playing(p) => p.steps.view_of()
+    }
+    !steps.any({ s => s.action is .Screenshot { .. } })
 }
