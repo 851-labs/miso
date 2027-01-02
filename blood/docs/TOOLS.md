@@ -85,7 +85,9 @@ A machine takes one run for every 5 cores and 12 GB of memory. The tests of ever
 
 `./b test pkg/settings --list --all` lists ordinary and live tests in one shared query. Use `--list --live` for live tests alone. Listings execute no tests and can wait for a free folder.
 
-Live test execution (including the live part of `--all`), `--tag`, `--update`, `./b style --shrink`, `MISO_REPLAY` and unrecognized Blood options stay in the worktree. `MISO_IN_PLACE=1 ./b test pkg/fs/disk` keeps any run there.
+With a path or a filter, `--all` runs once in the worktree. The selection can contain only ordinary tests, only live tests or both. An empty selection still fails. A bare `./b test --all` runs the ordinary groups in a test folder and the live groups in the worktree.
+
+Live tests, `--tag`, `--update`, `./b style --shrink`, `MISO_REPLAY` and unrecognized Blood options stay in the worktree. `MISO_IN_PLACE=1 ./b test pkg/fs/disk` keeps any run there.
 
 **On another Mac.** With this setting the test folders of another Mac are used, in `~/miso-tests` there. `ssh` has to reach it without a question, and it needs git, a network and nothing of Miso: it gets the snapshot and the program, and installs Blood by itself. The setting is only in your checkout, for all its worktrees.
 

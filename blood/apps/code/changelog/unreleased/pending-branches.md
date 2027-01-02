@@ -1,0 +1,1 @@
+- When you switch projects while Miso Code is busy, the branch list follows the latest project.
