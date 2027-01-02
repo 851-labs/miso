@@ -1,0 +1,1 @@
+- In Files, arrows and loading spinners stay with the right folders when several folders close at once.
