@@ -1,0 +1,1 @@
+- Search Pixelbook for states like “disabled” and “focused”. Previous Section and Next Section now follow the search results, and `--list` accepts the same search words.

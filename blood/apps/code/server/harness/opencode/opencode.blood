@@ -20,11 +20,7 @@ pub struct Adapter {
     priv model: str
     priv effort: str
     priv session: str
-    /// The session to leave after this message of the person, until there is one of its own.
-    priv fork_source: str
-    priv session_position: str
-    /// Its last page had the message as the last one, so the next one begins with what comes after it.
-    priv is_fork_point_next: bool = false
+    priv pending_fork: Option<SessionFork>
     priv text: str
     /// The message only asks it to sum up the session.
     priv is_compaction: bool
@@ -68,8 +64,9 @@ pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter 
     Adapter {
         folder: request.folder.clone(), model: request.model.clone(), effort: request.effort.clone()
         session: if request.should_fork_session { "" } else { request.session.clone() }
-        fork_source: if request.should_fork_session { request.session.clone() } else { "" }
-        session_position: request.session_position.clone()
+        pending_fork: if request.should_fork_session && !request.session.is_empty() {
+            .Some(SessionFork { source: request.session.clone(), after: request.session_position.clone() })
+        } else { .None }
         text: request.prompt_text(), prompt: prompt_body(request, message_id, ""), message_id
         has_begun: request.is_own_turn
         is_compaction: miso_code.protocol.chats.is_compact_command(request.text)
@@ -79,7 +76,7 @@ pub fn Adapter.new(request: miso_code.server.harness.io.TurnRequest) -> Adapter 
 pub fn Adapter.watch_background(
     mut t: Adapter, session: str, tasks: Vec<miso_code.protocol.chats.BackgroundTask>
 ) {
-    if t.fork_source.is_empty() { t.session = session.clone() }
+    if t.pending_fork is .None { t.session = session.clone() }
     t.background_tasks = tasks.clone()
 }
 pub fn Adapter.watch_subagents(mut t: Adapter, subagents: SubagentReader) {
@@ -224,7 +221,7 @@ pub fn Adapter.read_http_error(_t: Adapter, body: str) -> miso_code.server.harne
 
 priv fn Adapter.open_session(mut t: Adapter, mut w: miso_code.server.harness.io.HarnessOutput) {
     if t.has_begun { return }
-    if !t.fork_source.is_empty() { return t.request_messages("", mut w) }
+    if t.pending_fork is .Some(fork) { return fork.request_messages("", mut w) }
     let model = t.model_param()
     if t.session.is_empty() {
         // With a title, no model is asked for one.
@@ -261,19 +258,19 @@ test "an address has no space, and no letter that could end it" {
     assert percent_encoded("a/b=", "") == "a%2Fb%3D"
 }
 
-/// It forks before a message, and what is known is the last one of the turn. So it is asked for all that the person
-/// wrote, a page at a time, to find the one after that.
-priv fn Adapter.request_messages(t: Adapter, cursor: str, mut w: miso_code.server.harness.io.HarnessOutput) {
-    let how = if cursor.is_empty() { "type=user&order=asc&limit=$MESSAGES_PER_PAGE" } else {
-        "type=user&limit=$MESSAGES_PER_PAGE&cursor=${percent_encoded(cursor, "-._~")}"
-    }
-    w.add_http_request("GET", "$SESSIONS_PATH/${t.fork_source}/message?$how", "")
-}
-priv const MESSAGES_PER_PAGE: u64 = 100
 pub fn Adapter.read_http_response(
-    mut t: Adapter, request: miso_code.server.harness.io.HttpRequest, n: std.json.DocNode
+    mut t: Adapter, request: miso_code.server.harness.io.HttpRequest, body: str
 ) -> miso_code.server.harness.io.HarnessOutput {
     let w = miso_code.server.harness.io.HarnessOutput {}
+    let is_fork = request.path.ends_with("/fork")
+    let doc = std.json.Doc.parse(body) ?? {
+        // Only session creation and the pages leading to a fork need a reply before work can continue.
+        if is_fork || request.path == SESSIONS_PATH || request.method == "GET" && t.pending_fork is .Some(_) {
+            return Adapter.failed("OpenCode sent an unreadable response while opening the chat.")
+        }
+        return w
+    }
+    let n = doc.root()
     if request.path.ends_with("/prompt") {
         // One that was given on the way is the last one only once it is read, see
         // `miso_code.server.harness.Adapter.check_steer_messages`.
@@ -285,31 +282,20 @@ pub fn Adapter.read_http_response(
         if t.session.is_empty() { return Adapter.failed("OpenCode didn’t begin a conversation.") }
         w.session = t.session.clone()
         t.send_prompt(mut w)
-    } else if request.path.ends_with("/fork") {
-        t.session = miso_code.server.harness.io.text_at(n, "data/id")
-        t.fork_source = ""
+    } else if is_fork {
+        let id = miso_code.server.harness.io.text_at(n, "data/id")
+        if id.is_empty() || t.pending_fork is .Some(fork) && id == fork.source {
+            return Adapter.failed("OpenCode didn’t create a copy of the chat.")
+        }
+        t.session = id
+        t.pending_fork = .None
         w.session = t.session.clone()
         t.open_session(mut w)
-    } else if request.method == "GET" && !t.fork_source.is_empty() { t.read_messages(n, mut w) }
-    w
-}
-priv fn Adapter.read_messages(mut t: Adapter, n: std.json.DocNode, mut w: miso_code.server.harness.io.HarnessOutput) {
-    let .Some(data) = n.get("data") else { return }
-    let all = data.elems()
-    while all.next(data) is .Some(m) {
-        let id = miso_code.server.harness.io.text_at(m, "id")
-        if t.is_fork_point_next {
-            return w.add_http_request(
-                "POST", "$SESSIONS_PATH/${t.fork_source}/fork", "{\"before\":${std.json.encode(id)}}"
-            )
-        }
-        t.is_fork_point_next = id == t.session_position
+    } else if request.method == "GET" && move std.mem.replace(mut t.pending_fork, .None) is .Some(fork) {
+        fork.read_messages(n, mut w)
+        t.pending_fork = .Some(move fork)
     }
-    let cursor = miso_code.server.harness.io.text_at(n, "cursor/next")
-    if !cursor.is_empty() && data.len() > 0 { return t.request_messages(cursor, mut w) }
-    // Nothing came after it, so the new one has everything.
-    if t.is_fork_point_next { return w.add_http_request("POST", "$SESSIONS_PATH/${t.fork_source}/fork", "{}") }
-    w.add_event(.Failed("OpenCode doesn’t have that part of the chat any more."))
+    w
 }
 priv fn Adapter.failed(why: str) -> miso_code.server.harness.io.HarnessOutput {
     miso_code.server.harness.io.HarnessOutput { events: [.Failed(why.clone())] }
