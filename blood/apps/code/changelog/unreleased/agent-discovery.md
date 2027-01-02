@@ -1,1 +1,0 @@
-- Miso Code finishes looking for agents you add even if you close the window or the server is busy.

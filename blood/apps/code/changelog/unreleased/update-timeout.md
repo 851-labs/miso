@@ -1,1 +1,0 @@
-- Update checks stop waiting if a helper stalls after sending its last message.

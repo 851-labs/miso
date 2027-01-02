@@ -1,1 +1,0 @@
-- Fixed “Try Again” on videos. It reopens the file so you can play it after restoring or repairing it.

@@ -1,1 +1,0 @@
-- Fixed: when the connection to the server broke right after you had dragged a waiting message, the arrow keys could go to another message than the one that shows there, and Delete removed the wrong one.

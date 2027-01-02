@@ -1,1 +1,0 @@
-- The last output of a program stays visible when another terminal prints a lot at once.

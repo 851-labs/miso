@@ -1,1 +1,0 @@
-- Resizing the terminal with a long history uses less memory.

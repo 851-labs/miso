@@ -1,1 +1,0 @@
-- The tabs of the inspector slide under the glass buttons and fade out there as it closes, and come back the same way. Before, they were cut off in front of the buttons.

@@ -1,1 +1,0 @@
-- You can pause a video while it loads and still see the frame you picked on the timeline.

@@ -1,1 +1,0 @@
-- Fixed: when a new chat can’t begin, its files come back before those that you attached meanwhile, and each only once. If there are more than 20 files then, the message box says so, and the message can go once you take some away.

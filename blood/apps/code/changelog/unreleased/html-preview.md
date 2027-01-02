@@ -1,1 +1,0 @@
-- An HTML file can show its page in place of its source, with the eye button at the end of its path or Shift-Command-V.

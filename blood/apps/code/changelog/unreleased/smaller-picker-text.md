@@ -1,1 +1,0 @@
-- The model and the reasoning under a message are in smaller type, which fits their symbols better.
