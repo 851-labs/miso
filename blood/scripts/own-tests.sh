@@ -2,6 +2,11 @@
 # ./b test with a path runs the tests that are in it. For code with tests in the same file Blood adds those of all
 # that calls it, which --callers keeps. This prints what leaves them out: `-k` with each namespace of the paths.
 set -eu
+# VS Code passes absolute paths, including spaces and glob characters in the workspace name.
+# Keep the file list in find's line format through the namespace scan.
+IFS='
+'
+set -f
 paths= before=
 for argument in "$@"; do
     case "$before" in --tag | --skip-tag | --engine | --timeout | --seed | --seeds | --fuzz | --trials | --shrink-probes | --slowest | --slot | --db) before=; continue ;; esac
@@ -13,10 +18,9 @@ for argument in "$@"; do
     esac
     # The name of a function or of a test.
     if [ ! -e "$argument" ]; then exit 0; fi
-    paths="$paths $argument"
+    paths="${paths:+$paths$IFS}$argument"
 done
 if [ -z "$paths" ]; then exit 0; fi
-# No path of ours has a space.
 files=$(find $paths -name '*.blood' ! -name package.blood)
 if [ -z "$files" ]; then exit 0; fi
 # A test without a namespace has no name to go by, so then all run.
