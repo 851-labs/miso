@@ -190,6 +190,9 @@ says nothing for 30 seconds, the turn fails.
 
 ## Stop
 
+The supervisor checks for a pending kill before launching the agent. It records the exit even if no child ran.
+That lets a replacement server distinguish an explicit stop from a launch that it can safely retry.
+
 Stop ends the turn, and not the program: Claude Code gets `interrupt`, Codex `turn/interrupt`, OpenCode its own. One that
 doesn't answer in time is killed if no other chat is in it. If there is another, the turn is left, and the program takes
 no new ones. Work in the background goes on, and has its own button.

@@ -1,0 +1,1 @@
+- Closing the last window now lets an Undo or Redo in progress finish changing the files.
