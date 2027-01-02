@@ -1,0 +1,1 @@
+- Press Right Arrow on an expanded package to select its first section, skipping group labels.
