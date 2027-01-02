@@ -1,0 +1,1 @@
+- If Miso Code can’t send a message while Antigravity or Grok is working, the turn now ends without waiting for a reply to that message.
