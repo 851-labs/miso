@@ -43,3 +43,80 @@ test "more than one request can bring goes on where the newest ones end" {
     }
     assert h.replace_newest(reset) && h.commits.len() == 1 && h.next == .Some(other)
 }
+
+priv fn commits_with_more() -> CommitHistory {
+    CommitHistory {
+        commits: [.{ id: "1a", author: "Ada", time_s: 0, subject: "One", message: "One" }], is_stale: false
+        next: .Some(.{ head: "1a", skip: 1 })
+    }
+}
+/// Sends what is needed, away from the end of the list. Returns the ranges that were asked for.
+priv fn send(mut h: CommitHistory) -> Vec<miso_text.protocol.source_control.CommitRange> {
+    let world = std.sync.Mutex.new(miso_text.protocol.source_control.RepositoryState.new([]))
+    provide { miso_text.protocol.source_control.InMemoryRepository(world) } {
+        h.send_requests("/p", .None, true, false)
+    }
+    let world = std.sync.Mutex.into_inner(move world)
+    [range.clone() for r in world.requests if r is .ReadCommits { range, .. }]
+}
+priv fn answer(mut h: CommitHistory, event: miso_text.protocol.source_control.Event) -> Option<bool> {
+    h.on_commits(.{ request_id: h.request_id()?, event: event.clone() })
+}
+
+test "Try Again asks for the older commits that couldn’t be read" {
+    let h = commits_with_more()
+    assert send(mut h).is_empty()
+    h.retry(.ShowMore)
+    assert send(mut h).len() == 1 && h.load is .Older(_) && send(mut h).is_empty()
+    assert answer(mut h, .Failed(.TimedOut)) == .Some(true)
+    assert h.load is .Failed { .. } && !h.is_stale && h.commits.len() == 1 && send(mut h).is_empty()
+    h.retry(.RetryCommits)
+    let again = send(mut h)
+    assert again.len() == 1 && again[0].from == h.next && h.load is .Older(_)
+}
+test "a failed refresh keeps the commits and is tried again by the person or when git is used" {
+    for is_person in [true, false] {
+        let h = commits_with_more()
+        h.mark_stale()
+        assert send(mut h).len() == 1 && h.load is .Newest { .. }
+        // Something changed meanwhile, so one more follows.
+        h.mark_stale()
+        assert send(mut h).is_empty() && answer(mut h, .Failed(.TimedOut)) == .Some(true)
+        assert h.load is .Failed { .. } && h.commits.len() == 1 && send(mut h).is_empty()
+        if is_person { h.retry(.RetryCommits) } else { h.mark_stale() }
+        let again = send(mut h)
+        assert again.len() == 1 && again[0].from is .None && h.load is .Newest { .. }
+    }
+}
+test "progress belongs to the request that takes long, and a dropped refresh is needed again" {
+    let h = CommitHistory {}
+    let _ = send(mut h)
+    let first = h.request_id() ?? .new(0)
+    h.show_progress(.new(1000))
+    assert h.is_first_load() && h.load is .Newest { shows_progress: false, .. }
+    h.show_progress(first)
+    assert h.load is .Newest { shows_progress: true, .. }
+    h.clear()
+    assert h.request_id() == .Some(first) && h.load is .Newest { shows_progress: false, .. }
+    h.is_stale = false
+    h.drop_request()
+    h.show_progress(first)
+    assert h.load is .Idle && h.is_stale
+}
+test "the same commits after a failure take Try Again off the page" {
+    let s = State.new()
+    s.page.repository = .Found(.{})
+    s.page.history = commits_with_more()
+    s.page.history.mark_stale()
+    let list = miso_text.protocol.source_control.CommitList {
+        commits: s.page.history.commits.clone(), next: s.page.history.next.clone()
+    }
+    for event in [miso_text.protocol.source_control.Event.Failed(.TimedOut), .Commits(list)] {
+        let _ = send(mut s.page.history)
+        let .Some(request_id) = s.page.history.request_id() else { assert false; return }
+        let _ = s.on_repository_response(.{ request_id, event: event.clone() }, 1)
+        assert s.page.tree.name_of("commit:1a") is .Some(_)
+        assert (s.page.tree.name_of("retry") is .Some(_)) == (event is .Failed(_))
+        s.page.history.retry(.RetryCommits)
+    }
+}
